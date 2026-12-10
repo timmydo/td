@@ -14,7 +14,7 @@
 //! [`SCHEMA`]: crate::SCHEMA
 
 /// An unsigned td-db integer type a PostgreSQL integer narrows to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Width {
     U8,
     U16,
@@ -362,7 +362,7 @@ pub const TABLES: &[TableMap] = &[
         columns: &[
             c!("account", Same),
             c!("email_id", Same),
-            c!("ordinal", U16),
+            c!("ordinal", U32),
             c!("address", Same),
         ],
         omitted: &[],
@@ -413,7 +413,7 @@ pub const TABLES: &[TableMap] = &[
             c!("reverse_path", Same),
             c!("send_at", Time),
             c!("expires_at", Time),
-            c!("recipient_count", U16),
+            c!("recipient_count", U32),
             c!("completed_at", Time),
             c!("notification", U8),
             c!("notification_email_id", Same),
@@ -427,7 +427,7 @@ pub const TABLES: &[TableMap] = &[
         columns: &[
             c!("account", Same),
             c!("submission_id", Same),
-            c!("ordinal", U16),
+            c!("ordinal", U32),
             c!("address", Same),
             c!("state", U8),
             c!("uncertain", Bool),
@@ -484,7 +484,7 @@ pub const TABLES: &[TableMap] = &[
         columns: &[
             c!("account", Same),
             c!("sequence", Seq),
-            c!("operation", U16),
+            c!("operation", U32),
             c!("kind", U8),
             c!("action", U8),
             c!("object", Same),
@@ -1015,7 +1015,7 @@ pub const TABLES: &[TableMap] = &[
         columns: &[
             c!("account", Same),
             c!("email_id", Same),
-            c!("ordinal", U8),
+            c!("ordinal", U32),
             c!("result", Same),
             c!("algorithm", Same),
             c!("domain", Same),
@@ -1046,12 +1046,34 @@ pub const TABLES: &[TableMap] = &[
     },
 ];
 
-/// Indexes `mail.tdb` declares that PostgreSQL has none of: td-db's
-/// foreign key needs its columns to lead the primary key or an index.
+/// Indexes `mail.tdb` declares that PostgreSQL has none of. td-db's
+/// foreign key needs its columns to lead the primary key or an index
+/// (the `_fk` three), and a td-db lookup reads only by a key's order:
+/// `emails_received_asc` serves the ascending email page in
+/// PostgreSQL's (received_at, id) order, which `emails_received_order`
+/// (received_at descending) cannot, and `imports_local` the lookups by
+/// local object that imports' hashed key no longer orders.
 pub const ADDED_INDEXES: &[&str] = &[
     "config_selection_version_id_fk",
     "config_selection_receipts_version_id_fk",
     "replica_accounts_source_fk",
+    "emails_received_asc",
+    "imports_local",
+];
+
+/// Integer columns wider than their own check needs, because a
+/// statement writes them from a `for` loop's ordinal, a `u32`, and
+/// td-db converts no integer type to another: (PostgreSQL table,
+/// column, width). The check keeps the bound. blob_summary_fields'
+/// `ordinal`, which [`Transform::Elements`] fills, is `u32` for the
+/// same reason.
+pub const WIDENED: &[(&str, &str, Width)] = &[
+    ("td_mta.smtp_receipt_recipients", "ordinal", Width::U32),
+    ("td_mta.recipients", "ordinal", Width::U32),
+    ("td_mta.changes", "operation", Width::U32),
+    ("td_mta.email_dkim_signatures", "ordinal", Width::U32),
+    // submission_publish stores its recipients' `count(*)`, a u32.
+    ("td_mta.submissions", "recipient_count", Width::U32),
 ];
 
 const PATTERN_CHECKED: &str = "td-mta's config::values::profile_name, which every configured profile and route name passes before it is stored";

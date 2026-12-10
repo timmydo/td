@@ -4,14 +4,18 @@
 //! the mapping of every table of td-mta's PostgreSQL schema onto it
 //! ([`map`]), which the converter from PostgreSQL reads.
 //!
-//! The schema declares tables only; statements come with the code that
-//! calls them. td-db's compiler and planner check it in the tests, as
-//! the server does at `create`.
+//! The schema is `mail.tdb`'s tables followed by `statements.tdb`'s
+//! roles and statements, one source. td-db's compiler and planner check
+//! it in the tests, as the server does at `create`, and the tests run
+//! the statements in td-db's executor.
 
 pub mod map;
 
-/// The td-db schema source.
-pub const SCHEMA: &str = include_str!("../mail.tdb");
+/// The td-db schema source: the tables, then the statements.
+pub const SCHEMA: &str = concat!(
+    include_str!("../mail.tdb"),
+    include_str!("../statements.tdb")
+);
 
 /// The PostgreSQL schema version [`map`] maps: td-mta's
 /// `postgres_schema::VERSION`.

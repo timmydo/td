@@ -1,0 +1,2582 @@
+//! statements.tdb run in td-db's executor against td-db alone. Each
+//! test loads rows, runs the statements as td-mta's port would (a
+//! snapshot read, td-mta's own checks, one guarded Txn) and holds the
+//! results to what the PostgreSQL statement each replaces returns on
+//! the same rows, written by hand from reading that SQL.
+
+use super::exec::*;
+use std::collections::{BTreeMap, BTreeSet};
+use td_db_server::exec::Upload;
+
+/// Seeding and inspection statements the tests add to the schema; the
+/// store's own schema is `SCHEMA` and these.
+const SEED: &str = "
+command seed_account(id bytes(16), sequence u64) for owner {
+    insert accounts (id, sequence, floor) values ($id, $sequence, 0);
+}
+command seed_selection(generation u64, version bytes(16), content blob)
+        for owner {
+    insert config_versions (id, length, checksum, content)
+        values ($version, 1, x'0000000000000000000000000000000000000000000000000000000000000000',
+            $content);
+    insert config_selection (singleton, generation, version_id)
+        values (true, $generation, $version);
+}
+command seed_select(generation u64) for owner {
+    update config_selection set generation = $generation where singleton = true;
+}
+command seed_device(account bytes(16), id bytes(16)) for owner {
+    insert devices (account, id, salt, verifier, label, created_at,
+            creation_digest)
+        values ($account, $id,
+            x'1111111111111111111111111111111111111111111111111111111111111111',
+            x'2222222222222222222222222222222222222222222222222222222222222222',
+            'phone', 1,
+            x'3333333333333333333333333333333333333333333333333333333333333333');
+}
+command seed_revoke(account bytes(16), id bytes(16), at time) for owner {
+    update devices set revoked_at = $at, revocation_id = $id,
+            revocation_digest = x'4444444444444444444444444444444444444444444444444444444444444444'
+        where account = $account and id = $id;
+}
+command seed_mailbox(account bytes(16), id bytes(16), name text(1024),
+                     parent bytes(16)?, role text(64)?, changed u64) for owner {
+    insert mailboxes (account, id, name, parent_id, role, sort_order,
+            subscribed, changed)
+        values ($account, $id, $name, $parent, $role, 0, true, $changed);
+}
+command seed_email(account bytes(16), id bytes(16), thread bytes(16),
+                   received time, mailbox bytes(16), body blob, changed u64)
+        for owner {
+    insert blob_ids (account, id) values ($account, $id);
+    insert blobs (account, id, length, digest, created_at, changed, body)
+        values ($account, $id, 4,
+            x'5555555555555555555555555555555555555555555555555555555555555555',
+            0, $changed, $body);
+    insert threads (account, id, changed) values ($account, $thread, $changed)
+        on conflict ignore;
+    insert emails (account, id, blob_id, thread_id, received_at, origin, changed)
+        values ($account, $id, $id, $thread, $received, 2, $changed);
+    insert memberships (account, email_id, mailbox_id, changed)
+        values ($account, $id, $mailbox, $changed);
+}
+command seed_membership(account bytes(16), email bytes(16), mailbox bytes(16),
+                        changed u64) for owner {
+    insert memberships (account, email_id, mailbox_id, changed)
+        values ($account, $email, $mailbox, $changed);
+}
+command seed_thread_changed(account bytes(16), id bytes(16), changed u64)
+        for owner {
+    update threads set changed = $changed where account = $account and id = $id;
+}
+command seed_keyword(account bytes(16), email bytes(16), keyword text(255),
+                     changed u64) for owner {
+    insert keywords (account, email_id, keyword, changed)
+        values ($account, $email, $keyword, $changed);
+}
+command seed_usage(account bytes(16), body u64, blobs u64, queue u64,
+                   submissions u64) for owner {
+    insert account_usage (account, body_bytes, blob_count, upload_bytes,
+            queue_bytes, queue_submissions)
+        values ($account, $body, $blobs, 0, $queue, $submissions);
+}
+command seed_owner(account bytes(16), route text(64), destination bytes(32),
+                   generation u64, boot bytes(16)?, operation bytes(16)?,
+                   last time, expires time?) for owner {
+    insert route_owners (account, route_name, destination, generation,
+            owner_boot, operation, last_clock, expires_at)
+        values ($account, $route, $destination, $generation, $boot,
+            $operation, $last, $expires);
+}
+command seed_owners(account bytes(16), routes [text(64); 1024]) for owner {
+    for route in $routes {
+        insert route_owners (account, route_name, destination, generation,
+                last_clock)
+            values ($account, route,
+                x'6666666666666666666666666666666666666666666666666666666666666666',
+                1, 0);
+    }
+}
+command seed_import(account bytes(16), instance bytes(16), kind u8,
+                    ref bytes(32), source_account bytes(..998),
+                    source_object bytes(..998), local bytes(16),
+                    historical bytes(16)?, digest bytes(32)) for owner {
+    insert imports (account, source_instance, source_kind, source_ref,
+            source_account, source_object, local_object, historical_blob,
+            source_digest, changed)
+        values ($account, $instance, $kind, $ref, $source_account,
+            $source_object, $local, $historical, $digest, 1);
+}
+-- The tally as one stream with the keywords as exists lookups, which
+-- mailbox_counts_at_scale measures against statements.tdb's two.
+query tally_joined(account bytes(16), seq u64, after_email bytes(16),
+                   after_mailbox bytes(16)) for frontend, owner {
+    select m.mailbox_id, m.email_id, e.thread_id,
+        exists(select keyword from keywords as s
+            where s.account = m.account and s.email_id = m.email_id
+                and s.keyword = '$seen') as seen,
+        exists(select keyword from keywords as d
+            where d.account = m.account and d.email_id = m.email_id
+                and d.keyword = '$draft') as draft,
+        m.changed <= $seq and e.changed <= $seq and t.changed <= $seq
+            and not exists(select keyword from keywords as k
+                where k.account = m.account and k.email_id = m.email_id
+                    and k.keyword in ('$seen', '$draft') and k.changed > $seq
+                scan 4)
+            as valid
+    from memberships as m
+        join emails as e on e.account = m.account and e.id = m.email_id
+        join threads as t on t.account = e.account and t.id = e.thread_id
+    where m.account = $account
+        and (m.email_id, m.mailbox_id) >= ($after_email, $after_mailbox)
+    order by key limit 4096
+}
+command seed_flag_receipts(account bytes(16), at time,
+                           ops [bytes(16); 1024]) for owner {
+    for op in $ops {
+        insert flag_receipts (account, operation, request_digest,
+                old_sequence, new_sequence, results, created_at)
+            values ($account, op,
+                x'8888888888888888888888888888888888888888888888888888888888888888',
+                1, 2, x'01', $at);
+    }
+}
+query dump_flag_receipts(account bytes(16)) for owner {
+    select operation, request_digest, old_sequence, new_sequence, results,
+        created_at
+    from flag_receipts where account = $account order by key limit 1024
+}
+query dump_changes(account bytes(16)) for owner {
+    select sequence, operation, kind, action, object from changes
+    where account = $account order by key limit 4096
+}
+query dump_memberships(account bytes(16)) for owner {
+    select email_id, mailbox_id, changed from memberships
+    where account = $account order by key limit 4096
+}
+query dump_keywords(account bytes(16)) for owner {
+    select email_id, keyword, changed from keywords
+    where account = $account order by key limit 4096
+}
+query dump_emails(account bytes(16)) for owner {
+    select id, changed from emails where account = $account
+    order by key limit 4096
+}
+query dump_owners(account bytes(16)) for owner {
+    select route_name, generation, owner_boot, operation, last_clock,
+        expires_at
+    from route_owners where account = $account order by key limit 4096
+}
+query dump_submission(account bytes(16), id bytes(16)) for owner {
+    select email_id, thread_id, identity_id, transmitted_blob_id,
+        reverse_path, send_at, expires_at, recipient_count, completed_at,
+        notification, changed
+    from submissions where account = $account and id = $id
+}
+query dump_route(account bytes(16), id bytes(16)) for owner {
+    select submitting_profile, route_name, destination from submission_routes
+    where account = $account and submission_id = $id
+}
+query dump_recipients(account bytes(16), id bytes(16)) for owner {
+    select ordinal, address, state, uncertain, attempt_count, phase,
+        next_attempt_at, reason, diagnostic, changed
+    from recipients where account = $account and submission_id = $id
+    order by key limit 1000
+}
+query dump_blob(account bytes(16), id bytes(16)) for owner {
+    select length, created_at, changed, body from blobs
+    where account = $account and id = $id
+}
+";
+
+/// The test schema: td-mta's and the seeding statements.
+fn source() -> String {
+    format!("{}{SEED}", crate::SCHEMA)
+}
+
+const OWNER: &str = "owner";
+const FRONTEND: &str = "frontend";
+const RELAY: &str = "relay";
+
+fn a(v: V) -> A {
+    A::V(v)
+}
+
+fn u(n: u64) -> A {
+    A::V(V::U(n))
+}
+
+fn t(n: i64) -> A {
+    A::V(V::T(n))
+}
+
+fn s(x: &str) -> A {
+    A::V(txt(x))
+}
+
+fn null() -> A {
+    A::V(V::N)
+}
+
+fn bytes(n: u8, len: usize) -> V {
+    V::By(vec![n; len])
+}
+
+fn ok(end: End) -> Vec<Vec<V>> {
+    match end {
+        End::Committed(rows) => rows,
+        e => panic!("{e:?}"),
+    }
+}
+
+const ACCOUNT: u8 = 1;
+const VERSION: u8 = 0x70;
+const DEVICE: u8 = 30;
+const REVOKED: u8 = 31;
+// Mailboxes.
+const INBOX: u8 = 10;
+const ARCHIVE: u8 = 11;
+const DRAFTS: u8 = 12;
+const EMPTY: u8 = 13;
+
+/// One transaction of `seed_email` calls, each referencing one upload
+/// of `body`; the blob is shared, as td-db stores by content.
+fn seed_emails(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>, rows: &[(u8, V, u8, i64, u8, u64)]) {
+    let body = b"body";
+    for chunk in rows.chunks(64) {
+        let tk = upload(db, body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: None,
+        }];
+        let blob = V::Blob(td_db::checksum::sha256(body));
+        let calls: Vec<(&str, Vec<A>)> = chunk
+            .iter()
+            .map(|(acct, email, thread, received, mailbox, changed)| {
+                let (acct, thread, received, mailbox, changed) =
+                    (*acct, *thread, *received, *mailbox, *changed);
+                (
+                    "seed_email",
+                    vec![
+                        a(id(acct)),
+                        a(email.clone()),
+                        a(id(thread)),
+                        t(received),
+                        a(id(mailbox)),
+                        a(blob.clone()),
+                        u(changed),
+                    ],
+                )
+            })
+            .collect();
+        ok(m.txn_op(e, OWNER, [0; 16], &calls, &up));
+    }
+}
+
+/// The fixture most tests share: account 1 at sequence 10, a selected
+/// configuration, an active and a revoked device, four mailboxes and
+/// six emails in three threads.
+///
+/// | email | thread | mailboxes      | keywords            |
+/// |-------|--------|----------------|---------------------|
+/// | 1     | 50     | Inbox          | $seen               |
+/// | 2     | 50     | Inbox          |                     |
+/// | 3     | 51     | Inbox, Archive | $seen               |
+/// | 4     | 51     | Archive        |                     |
+/// | 5     | 52     | Drafts         | $draft              |
+/// | 6     | 52     | Archive        | $flagged            |
+fn fixture(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) {
+    ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(ACCOUNT)), u(10)])]));
+    let content = b"configuration";
+    let tk = upload(db, content);
+    let up = [Upload {
+        add: tk.add(),
+        trigrams: None,
+    }];
+    let blob = V::Blob(td_db::checksum::sha256(content));
+    ok(m.txn_op(
+        e,
+        OWNER,
+        [0; 16],
+        &[("seed_selection", vec![u(1), a(id(VERSION)), a(blob)])],
+        &up,
+    ));
+    ok(m.txn(
+        e,
+        OWNER,
+        &[
+            ("seed_device", vec![a(id(ACCOUNT)), a(id(DEVICE))]),
+            ("seed_device", vec![a(id(ACCOUNT)), a(id(REVOKED))]),
+            (
+                "seed_revoke",
+                vec![a(id(ACCOUNT)), a(id(REVOKED)), t(NOW - 1)],
+            ),
+        ],
+    ));
+    let boxes = [
+        (INBOX, "Inbox", Some("inbox")),
+        (ARCHIVE, "Archive", None),
+        (DRAFTS, "Drafts", Some("drafts")),
+        (EMPTY, "Empty", None),
+    ];
+    for (b, name, role) in boxes {
+        let role = role.map_or(null(), s);
+        let args = vec![a(id(ACCOUNT)), a(id(b)), s(name), null(), role, u(1)];
+        ok(m.txn(e, OWNER, &[("seed_mailbox", args)]));
+    }
+    seed_emails(
+        m,
+        db,
+        e,
+        &[
+            (ACCOUNT, id(1), 50, 100, INBOX, 2),
+            (ACCOUNT, id(2), 50, 200, INBOX, 3),
+            (ACCOUNT, id(3), 51, 200, INBOX, 4),
+            (ACCOUNT, id(4), 51, 300, ARCHIVE, 5),
+            (ACCOUNT, id(5), 52, 50, DRAFTS, 6),
+            (ACCOUNT, id(6), 52, 400, ARCHIVE, 7),
+        ],
+    );
+    let kw = |email: u8, k: &str| {
+        (
+            "seed_keyword",
+            vec![a(id(ACCOUNT)), a(id(email)), s(k), u(8)],
+        )
+    };
+    ok(m.txn(
+        e,
+        OWNER,
+        &[
+            (
+                "seed_membership",
+                vec![a(id(ACCOUNT)), a(id(3)), a(id(ARCHIVE)), u(8)],
+            ),
+            kw(1, "$seen"),
+            kw(3, "$seen"),
+            kw(5, "$draft"),
+            kw(6, "$flagged"),
+        ],
+    ));
+}
+
+/// Run `f` over a fresh store holding the fixture.
+fn with_fixture(f: impl FnOnce(&mut Mta<'_>, &SDb<'_>, &mut Eng<'_>, &td_db::sim::SimClock)) {
+    let src = source();
+    let sch = schema(&src);
+    let p = plans(&sch);
+    with_store(48, |db, e, clock| {
+        let cat = bootstrap(e, &sch);
+        let mut m = Mta::new(&sch, &p, &cat);
+        fixture(&mut m, db, e);
+        f(&mut m, db, e, clock);
+    });
+}
+
+// ---- mailbox counts ----------------------------------------------------
+
+/// A mailbox's counts as MAILBOXES returns them: total, unread,
+/// threads, unread threads, valid.
+type Counts = (u64, u64, u64, u64, bool);
+
+/// An account's two tally streams, whole: mailbox_tally's membership
+/// rows and keyword_tally's keyword rows.
+struct Tally {
+    members: Vec<Vec<V>>,
+    words: Vec<Vec<V>>,
+}
+
+/// One membership's part in MAILBOXES' aggregates: its mailbox, thread,
+/// whether it is unread (neither $seen nor $draft) and valid.
+type Member = (V, V, bool, bool);
+
+/// td-mta's fold of membership rows into MAILBOXES' aggregates:
+/// count(*), count(*) FILTER (unseen and not a draft), count(DISTINCT
+/// thread_id) with and without that filter, and bool_and(valid); a
+/// mailbox with no memberships gets the coalesce defaults, and one
+/// past the 257 listed is not counted.
+fn fold_members(mailboxes: &[V], members: impl Iterator<Item = Member>) -> BTreeMap<V, Counts> {
+    #[derive(Default)]
+    struct Acc {
+        total: u64,
+        unread: u64,
+        threads: BTreeSet<V>,
+        unread_threads: BTreeSet<V>,
+        valid: bool,
+    }
+    let mut acc: BTreeMap<V, Acc> = mailboxes
+        .iter()
+        .map(|b| {
+            let a = Acc {
+                valid: true,
+                ..Acc::default()
+            };
+            (b.clone(), a)
+        })
+        .collect();
+    for (mailbox, thread, unread, valid) in members {
+        let Some(x) = acc.get_mut(&mailbox) else {
+            continue;
+        };
+        x.total += 1;
+        x.threads.insert(thread.clone());
+        if unread {
+            x.unread += 1;
+            x.unread_threads.insert(thread);
+        }
+        x.valid &= valid;
+    }
+    acc.into_iter()
+        .map(|(k, x)| {
+            let c = (
+                x.total,
+                x.unread,
+                x.threads.len() as u64,
+                x.unread_threads.len() as u64,
+                x.valid,
+            );
+            (k, c)
+        })
+        .collect()
+}
+
+/// The fold over the two streams: an email's keyword rows say whether
+/// it is seen or a draft (MAILBOXES' LEFT JOINs s and d) and are valid
+/// with changed at most `seq`.
+fn fold(mailboxes: &[V], t: &Tally, seq: u64) -> BTreeMap<V, Counts> {
+    // Per email: (seen, draft, its keyword rows valid).
+    let mut words: BTreeMap<&V, (bool, bool, bool)> = BTreeMap::new();
+    for w in &t.words {
+        let x = words.entry(&w[0]).or_insert((false, false, true));
+        match &w[1] {
+            V::S(k) if k == "$seen" => x.0 = true,
+            V::S(k) if k == "$draft" => x.1 = true,
+            k => panic!("keyword_tally returned {k:?}"),
+        }
+        x.2 &= w[2].u() <= seq;
+    }
+    let members = t.members.iter().map(|r| {
+        let (seen, draft, valid) = words.get(&r[1]).copied().unwrap_or((false, false, true));
+        (
+            r[0].clone(),
+            r[2].clone(),
+            !seen && !draft,
+            r[3].b() && valid,
+        )
+    });
+    fold_members(mailboxes, members)
+}
+
+/// Every row of a keyset-paged statement: `first` its leading
+/// arguments, `next` the continuation from the last row, a page of
+/// `limit` rows meaning more may follow.
+fn keyset(
+    m: &mut Mta<'_>,
+    e: &Eng<'_>,
+    name: &str,
+    first: &[A],
+    start: Vec<A>,
+    next: impl Fn(&[V]) -> Vec<A>,
+) -> Vec<Vec<V>> {
+    let mut out: Vec<Vec<V>> = vec![];
+    let mut position = start;
+    loop {
+        let mut args = first.to_vec();
+        args.extend(position);
+        let rows = m.all(e, FRONTEND, name, &args);
+        let full = rows.len() == 4096;
+        position = match rows.last() {
+            Some(last) => next(last),
+            None => vec![],
+        };
+        out.extend(rows);
+        if !full {
+            return out;
+        }
+    }
+}
+
+/// The whole tally of an account.
+fn tally(m: &mut Mta<'_>, e: &Eng<'_>, seq: u64) -> Tally {
+    let zero = || a(V::By(vec![0; 16]));
+    let members = keyset(
+        m,
+        e,
+        "mailbox_tally",
+        &[a(id(ACCOUNT)), u(seq)],
+        vec![zero(), zero()],
+        |l| vec![a(l[1].clone()), a(V::By(successor(l[0].by()).unwrap()))],
+    );
+    let words = keyset(
+        m,
+        e,
+        "keyword_tally",
+        &[a(id(ACCOUNT))],
+        vec![zero(), s("")],
+        // The next text after k: k and the least byte text holds.
+        |l| {
+            let V::S(k) = &l[1] else { panic!() };
+            vec![a(l[0].clone()), s(&format!("{k}\u{1}"))]
+        },
+    );
+    Tally { members, words }
+}
+
+/// The next 16-byte key, or `None` past the last.
+fn successor(b: &[u8]) -> Option<Vec<u8>> {
+    let mut v = b.to_vec();
+    for byte in v.iter_mut().rev() {
+        if *byte == 0xFF {
+            *byte = 0;
+        } else {
+            *byte += 1;
+            return Some(v);
+        }
+    }
+    None
+}
+
+#[test]
+fn mailbox_counts_equal_postgres_aggregates() {
+    with_fixture(|m, _, e, _| {
+        let state = m.query(e, FRONTEND, "account_state", &[a(id(ACCOUNT))]);
+        assert_eq!(state, [vec![V::U(10), V::U(0)]]);
+        let list = m.query(e, FRONTEND, "mailbox_list", &[a(id(ACCOUNT))]);
+        let names: Vec<&V> = list.iter().map(|r| &r[1]).collect();
+        assert_eq!(
+            names,
+            [
+                &txt("Inbox"),
+                &txt("Archive"),
+                &txt("Drafts"),
+                &txt("Empty")
+            ]
+        );
+        assert_eq!(list[0][3], txt("inbox"));
+        assert_eq!(list[1][3], V::N);
+        let ids: Vec<V> = list.iter().map(|r| r[0].clone()).collect();
+
+        // MAILBOXES on the fixture, by hand: Inbox holds 1, 2, 3 (2
+        // unread, threads 50 and 51, unread thread 50); Archive 3, 4, 6
+        // (4 and 6 unread: 6 is only $flagged; threads 51 and 52, both
+        // unread); Drafts 5 (a draft is never unread); Empty nothing,
+        // so coalesce's zeros and true.
+        let want: BTreeMap<V, Counts> = [
+            (id(INBOX), (3, 1, 2, 1, true)),
+            (id(ARCHIVE), (3, 2, 2, 2, true)),
+            (id(DRAFTS), (1, 0, 1, 0, true)),
+            (id(EMPTY), (0, 0, 0, 0, true)),
+        ]
+        .into_iter()
+        .collect();
+        let t = tally(m, e, 10);
+        assert_eq!(t.members.len(), 7, "one row a membership");
+        // $flagged is not a tally keyword.
+        assert_eq!(t.words.len(), 3);
+        assert_eq!(fold(&ids, &t, 10), want);
+
+        // Keyset: from (3, Archive) on, in (email, mailbox) order.
+        let args = [a(id(ACCOUNT)), u(10), a(id(3)), a(id(ARCHIVE))];
+        let rest = m.query(e, FRONTEND, "mailbox_tally", &args);
+        let keys: Vec<(V, V)> = rest.iter().map(|r| (r[1].clone(), r[0].clone())).collect();
+        assert_eq!(
+            keys,
+            [
+                (id(3), id(ARCHIVE)),
+                (id(4), id(ARCHIVE)),
+                (id(5), id(DRAFTS)),
+                (id(6), id(ARCHIVE)),
+            ]
+        );
+        // From (3, "$seen\x01"): past email 3's $seen.
+        let args = [a(id(ACCOUNT)), a(id(3)), s("$seen\u{1}")];
+        let rest = m.all(e, FRONTEND, "keyword_tally", &args);
+        assert_eq!(rest, [vec![id(5), txt("$draft"), V::U(8)]]);
+
+        // bool_and(.. s.changed<=$2 ..): a $draft newer than the
+        // account's sequence invalidates Inbox and Archive (email 3); a
+        // newer $flagged, which MAILBOXES does not join, invalidates
+        // nothing; a newer membership invalidates its own mailbox.
+        let kw = |email: u8, k: &str| {
+            let args = vec![a(id(ACCOUNT)), a(id(email)), s(k), u(11)];
+            ("seed_keyword", args)
+        };
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                kw(3, "$draft"),
+                kw(1, "$flagged"),
+                (
+                    "seed_membership",
+                    vec![a(id(ACCOUNT)), a(id(5)), a(id(EMPTY)), u(11)],
+                ),
+            ],
+        ));
+        let mut want = want;
+        // Email 3 is a draft too now: it was read already, so the
+        // unread counts stand; Inbox and Archive are invalid.
+        want.insert(id(INBOX), (3, 1, 2, 1, false));
+        want.insert(id(ARCHIVE), (3, 2, 2, 2, false));
+        want.insert(id(EMPTY), (1, 0, 1, 0, false));
+        assert_eq!(fold(&ids, &tally(m, e, 10), 10), want);
+        // An unread email made a draft leaves the unread counts.
+        ok(m.txn(e, OWNER, &[kw(4, "$draft")]));
+        want.insert(id(ARCHIVE), (3, 1, 2, 1, false));
+        assert_eq!(fold(&ids, &tally(m, e, 10), 10), want);
+        // t.changed<=$2: thread 52 newer invalidates Drafts (email 5).
+        let thread = vec![a(id(ACCOUNT)), a(id(52)), u(11)];
+        ok(m.txn(e, OWNER, &[("seed_thread_changed", thread)]));
+        want.insert(id(DRAFTS), (1, 0, 1, 0, false));
+        assert_eq!(fold(&ids, &tally(m, e, 10), 10), want);
+    });
+}
+
+// ---- the flag publication ---------------------------------------------
+
+/// One Email/set update: (email, seen, flagged, mailbox).
+type Update = (u8, Option<bool>, Option<bool>, Option<u8>);
+
+/// What postgres_email_set::publish_record returns, and the Txn that
+/// writes it.
+struct Planned {
+    results: Vec<u8>,
+    calls: Vec<(&'static str, Vec<A>)>,
+    /// The operation's flag_receipts row, when it has one: td-mta
+    /// answers from it and plans nothing.
+    receipt: Option<Vec<V>>,
+    digest: V,
+}
+
+/// The digest of a batch, as td-mta's request digest stands for it.
+fn batch_digest(updates: &[Update]) -> V {
+    let flag = |v: Option<bool>| v.map_or(0, |b| 1 + u8::from(b));
+    let bytes: Vec<u8> = updates
+        .iter()
+        .flat_map(|u| [u.0, flag(u.1), flag(u.2), u.3.unwrap_or(0)])
+        .collect();
+    V::By(td_db::checksum::sha256(&bytes).to_vec())
+}
+
+/// td-mta's port of publish_record's checks and plan, over one
+/// snapshot: the queries here stand for its unnest .. LEFT JOIN
+/// LATERAL query and its affected-mailbox query.
+fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Update]) -> Planned {
+    let acct = || a(id(ACCOUNT));
+    let state = m.query(e, FRONTEND, "account_state", &[acct()]);
+    let old = state[0][0].u();
+    let digest = batch_digest(updates);
+    let receipt = m.query(e, FRONTEND, "flag_receipt", &[acct(), a(id(op))]);
+    if let Some(r) = receipt.into_iter().next() {
+        return Planned {
+            results: r[3].by().to_vec(),
+            calls: vec![],
+            receipt: Some(r),
+            digest,
+        };
+    }
+    let sel = m.query(e, FRONTEND, "selection_state", &[]);
+    let (generation, version) = (sel[0][0].u(), sel[0][1].clone());
+    let cred = m.query(e, FRONTEND, "device_credential", &[acct(), a(id(device))]);
+    assert_eq!(
+        cred.len(),
+        1,
+        "the device exists; td-mta checks the password here"
+    );
+    let requested: Vec<u8> = updates.iter().map(|u| u.0).collect();
+    let exist: BTreeMap<V, u64> = m
+        .query(e, FRONTEND, "emails_changed", &[acct(), ids(&requested)])
+        .into_iter()
+        .map(|r| (r[0].clone(), r[1].u()))
+        .collect();
+    let words = m.query(e, FRONTEND, "flag_keywords", &[acct(), ids(&requested)]);
+    let has = |email: u8, k: &str| words.iter().any(|r| r[0] == id(email) && r[1] == txt(k));
+    let mut members: BTreeMap<V, Vec<V>> = BTreeMap::new();
+    for chunk in requested.chunks(15) {
+        for r in m.query(e, FRONTEND, "email_memberships", &[acct(), ids(chunk)]) {
+            assert!(r[2].u() <= old && r[3].u() <= old, "valid");
+            members.entry(r[0].clone()).or_default().push(r[1].clone());
+        }
+    }
+    let targets: Vec<u8> = updates.iter().filter_map(|u| u.3).collect();
+    let boxes: BTreeSet<V> = if targets.is_empty() {
+        BTreeSet::new()
+    } else {
+        m.query(e, FRONTEND, "mailbox_rows", &[acct(), ids(&targets)])
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect()
+    };
+    let mut results = vec![];
+    let mut changed = vec![];
+    let (mut seen_add, mut seen_del, mut flag_add, mut flag_del) = (vec![], vec![], vec![], vec![]);
+    let mut adds: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+    let mut removes: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut affected: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for &(email, seen, flagged, mailbox) in updates {
+        if !exist.contains_key(&id(email)) {
+            results.push(2);
+            continue;
+        }
+        let mine = members.get(&id(email)).cloned().unwrap_or_default();
+        let mut moved = false;
+        if let Some(target) = mailbox {
+            if !boxes.contains(&id(target)) {
+                results.push(3);
+                continue;
+            }
+            let present = mine.contains(&id(target));
+            if mine.len() != 1 || !present {
+                moved = true;
+                if !present {
+                    adds.entry(target).or_default().push(email);
+                    affected.insert(vec![target; 16]);
+                }
+                for b in mine.iter().filter(|b| **b != id(target)) {
+                    removes.entry(b.by().to_vec()).or_default().push(email);
+                    affected.insert(b.by().to_vec());
+                }
+            }
+        }
+        results.push(1);
+        let seen = seen.filter(|v| *v != has(email, "$seen"));
+        let flagged = flagged.filter(|v| *v != has(email, "$flagged"));
+        if seen.is_some() {
+            for b in &mine {
+                affected.insert(b.by().to_vec());
+            }
+        }
+        match seen {
+            Some(true) => seen_add.push(email),
+            Some(false) => seen_del.push(email),
+            None => {}
+        }
+        match flagged {
+            Some(true) => flag_add.push(email),
+            Some(false) => flag_del.push(email),
+            None => {}
+        }
+        if seen.is_some() || flagged.is_some() || moved {
+            changed.push(email);
+        }
+    }
+    let advance = !changed.is_empty();
+    let next = old + u64::from(advance);
+    let mut calls: Vec<(&'static str, Vec<A>)> = vec![(
+        "publish_begin",
+        vec![
+            acct(),
+            u(old),
+            a(V::B(advance)),
+            u(generation),
+            a(version),
+            a(id(device)),
+        ],
+    )];
+    if advance {
+        calls.push(("emails_touch", vec![acct(), u(next), ids(&changed)]));
+        for (keyword, set, add) in [
+            ("$seen", &seen_del, false),
+            ("$seen", &seen_add, true),
+            ("$flagged", &flag_del, false),
+            ("$flagged", &flag_add, true),
+        ] {
+            if !set.is_empty() {
+                let name = if add {
+                    "keywords_add"
+                } else {
+                    "keywords_remove"
+                };
+                calls.push((name, vec![acct(), u(next), s(keyword), ids(set)]));
+            }
+        }
+        for (b, emails) in &removes {
+            calls.push((
+                "memberships_remove",
+                vec![acct(), u(next), a(V::By(b.clone())), ids(emails)],
+            ));
+        }
+        for (b, emails) in &adds {
+            calls.push((
+                "memberships_add",
+                vec![acct(), u(next), a(id(*b)), ids(emails)],
+            ));
+        }
+        if !affected.is_empty() {
+            let list = A::Arr(affected.iter().map(|b| V::By(b.clone())).collect());
+            calls.push((
+                "mailboxes_touch",
+                vec![acct(), u(next), u(changed.len() as u64), list],
+            ));
+        }
+    }
+    calls.push((
+        "flag_receipt_add",
+        vec![
+            acct(),
+            u(next),
+            a(id(op)),
+            a(digest.clone()),
+            u(old),
+            a(V::By(results.clone())),
+        ],
+    ));
+    Planned {
+        results,
+        calls,
+        receipt: None,
+        digest,
+    }
+}
+
+/// The batch of the flag tests, and what publish_record answers it on
+/// the fixture: email 1 unseen and flagged, 2 seen and moved Inbox to
+/// Archive, 99 missing, 3 moved from Inbox and Archive to Empty, 4 to
+/// a mailbox that does not exist, 5 seen.
+const BATCH: &[Update] = &[
+    (1, Some(false), Some(true), None),
+    (2, Some(true), None, Some(ARCHIVE)),
+    (99, Some(true), None, None),
+    (3, None, None, Some(EMPTY)),
+    (4, None, None, Some(77)),
+    (5, Some(true), None, None),
+];
+
+fn dumps(m: &mut Mta<'_>, e: &Eng<'_>) -> Vec<Vec<Vec<V>>> {
+    let acct = [a(id(ACCOUNT))];
+    vec![
+        m.query(e, OWNER, "account_state", &acct),
+        m.query(e, OWNER, "dump_changes", &acct),
+        m.query(e, OWNER, "dump_memberships", &acct),
+        m.query(e, OWNER, "dump_keywords", &acct),
+        m.query(e, OWNER, "dump_emails", &acct),
+        m.query(e, OWNER, "mailbox_list", &acct),
+        m.query(e, OWNER, "dump_flag_receipts", &acct),
+    ]
+}
+
+#[test]
+fn flag_publication_writes_what_postgres_writes() {
+    with_fixture(|m, _, e, _| {
+        let p = plan_flags(m, e, DEVICE, 1, BATCH);
+        // publish_record's results bytes: Updated 1, NotFound 2,
+        // InvalidMailbox 3.
+        assert_eq!(p.results, [1, 1, 2, 1, 3, 1]);
+        let rows = ok(m.txn(e, FRONTEND, &p.calls));
+        assert_eq!(rows, [vec![V::U(11)]], "the new sequence");
+        let acct = [a(id(ACCOUNT))];
+        assert_eq!(
+            m.query(e, OWNER, "account_state", &acct),
+            [vec![V::U(11), V::U(0)]]
+        );
+        // changes: the emails in update order from 0, kind 3 action 2;
+        // then the affected mailboxes in id order from 4, kind 1.
+        let ch =
+            |op: u64, kind: u64, obj: u8| vec![V::U(11), V::U(op), V::U(kind), V::U(2), id(obj)];
+        assert_eq!(
+            m.query(e, OWNER, "dump_changes", &acct),
+            [
+                ch(0, 3, 1),
+                ch(1, 3, 2),
+                ch(2, 3, 3),
+                ch(3, 3, 5),
+                ch(4, 1, INBOX),
+                ch(5, 1, ARCHIVE),
+                ch(6, 1, DRAFTS),
+                ch(7, 1, EMPTY),
+            ]
+        );
+        let mb = |email: u8, b: u8, c: u64| vec![id(email), id(b), V::U(c)];
+        assert_eq!(
+            m.query(e, OWNER, "dump_memberships", &acct),
+            [
+                mb(1, INBOX, 2),
+                mb(2, ARCHIVE, 11),
+                mb(3, EMPTY, 11),
+                mb(4, ARCHIVE, 5),
+                mb(5, DRAFTS, 6),
+                mb(6, ARCHIVE, 7),
+            ]
+        );
+        let kw = |email: u8, k: &str, c: u64| vec![id(email), txt(k), V::U(c)];
+        assert_eq!(
+            m.query(e, OWNER, "dump_keywords", &acct),
+            [
+                kw(1, "$flagged", 11),
+                kw(2, "$seen", 11),
+                kw(3, "$seen", 8),
+                kw(5, "$draft", 8),
+                kw(5, "$seen", 11),
+                kw(6, "$flagged", 8),
+            ]
+        );
+        let em = |email: u8, c: u64| vec![id(email), V::U(c)];
+        assert_eq!(
+            m.query(e, OWNER, "dump_emails", &acct),
+            [
+                em(1, 11),
+                em(2, 11),
+                em(3, 11),
+                em(4, 5),
+                em(5, 11),
+                em(6, 7)
+            ]
+        );
+        let changed: Vec<V> = m
+            .query(e, OWNER, "mailbox_list", &acct)
+            .into_iter()
+            .map(|r| r[6].clone())
+            .collect();
+        assert_eq!(changed, [V::U(11), V::U(11), V::U(11), V::U(11)]);
+
+        // Its receipt: receipt() and inspect_batch read the old and new
+        // sequence and the results by the operation.
+        let receipt = vec![
+            p.digest.clone(),
+            V::U(10),
+            V::U(11),
+            V::By(vec![1, 1, 2, 1, 3, 1]),
+        ];
+        let op = |n: u8| [a(id(ACCOUNT)), a(id(n))];
+        assert_eq!(
+            m.query(e, OWNER, "flag_receipt", &op(1)),
+            std::slice::from_ref(&receipt)
+        );
+        // The operation again is answered from it, whatever the role or
+        // op id of the Txn that wrote it; td-mta refuses another
+        // digest (Conflict).
+        let resent = plan_flags(m, e, DEVICE, 1, BATCH);
+        assert_eq!(resent.receipt, Some(receipt));
+        assert!(resent.calls.is_empty());
+        let other = plan_flags(m, e, DEVICE, 1, &BATCH[..1]);
+        assert_ne!(Some(&other.digest), other.receipt.as_ref().map(|r| &r[0]));
+        // The same batch under a new operation changes nothing: the
+        // sequence stays, and only its receipt is written, at
+        // PostgreSQL's next == old.
+        let before = dumps(m, e);
+        let again = plan_flags(m, e, DEVICE, 2, BATCH);
+        assert_eq!(again.results, [1, 1, 2, 1, 3, 1]);
+        let names: Vec<&str> = again.calls.iter().map(|c| c.0).collect();
+        assert_eq!(names, ["publish_begin", "flag_receipt_add"]);
+        assert_eq!(ok(m.txn(e, FRONTEND, &again.calls)), [vec![V::U(11)]]);
+        let after = dumps(m, e);
+        assert_eq!(after[..6], before[..6]);
+        assert_eq!(
+            m.query(e, OWNER, "flag_receipt", &op(2)),
+            [vec![
+                again.digest,
+                V::U(11),
+                V::U(11),
+                V::By(vec![1, 1, 2, 1, 3, 1])
+            ]]
+        );
+    });
+}
+
+/// postgres_receipt_expiry::admit for flag receipts: at 1,024 live ones
+/// a publication is refused Capacity; past 60 s they go, and it commits.
+#[test]
+fn flag_receipts_are_admitted_as_postgres_admits_them() {
+    with_fixture(|m, _, e, clock| {
+        let acct = || a(id(ACCOUNT));
+        let ops: Vec<V> = (0..1024u16)
+            .map(|n| {
+                let mut v = vec![0xEE; 16];
+                v[..2].copy_from_slice(&n.to_be_bytes());
+                V::By(v)
+            })
+            .collect();
+        ok(m.txn(
+            e,
+            OWNER,
+            &[("seed_flag_receipts", vec![acct(), t(NOW), A::Arr(ops)])],
+        ));
+        let p = plan_flags(m, e, DEVICE, 1, BATCH);
+        let before = dumps(m, e);
+        let last = (p.calls.len() - 1) as u8;
+        assert_eq!(
+            m.txn(e, FRONTEND, &p.calls),
+            End::Refused(last, m.code("capacity"))
+        );
+        assert_eq!(dumps(m, e), before);
+        // created_at < now - 60 s goes: not yet at exactly 60 s.
+        clock.advance_ms(60_000);
+        assert_eq!(
+            m.txn(e, FRONTEND, &p.calls),
+            End::Refused(last, m.code("capacity"))
+        );
+        clock.advance_ms(1);
+        assert_eq!(ok(m.txn(e, FRONTEND, &p.calls)), [vec![V::U(11)]]);
+        let left = m.query(e, OWNER, "dump_flag_receipts", &[acct()]);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0][0], id(1));
+        assert_eq!(left[0][5], V::T(NOW + 60_001));
+    });
+}
+
+/// flag_receipt_add ties `old` to `next` as receipt() requires on read
+/// (new_sequence is old_sequence or one past it); another pair is
+/// refused integrity. Its boundary: alone, without publish_begin, it
+/// commits a receipt at the current sequence with no policy or device
+/// guard, which td-mta's facade must not send (gap 11).
+#[test]
+fn a_flag_receipt_s_sequences_are_tied() {
+    with_fixture(|m, _, e, _| {
+        let acct = || a(id(ACCOUNT));
+        let receipt = |op: u8, old: u64| {
+            (
+                "flag_receipt_add",
+                vec![
+                    acct(),
+                    u(10),
+                    a(id(op)),
+                    a(bytes(0xD1, 32)),
+                    u(old),
+                    a(V::By(vec![1])),
+                ],
+            )
+        };
+        let before = dumps(m, e);
+        for old in [3, 11] {
+            assert_eq!(
+                m.txn(e, FRONTEND, &[receipt(1, old)]),
+                End::Refused(0, m.code("integrity")),
+                "old {old}"
+            );
+        }
+        assert_eq!(dumps(m, e), before);
+        ok(m.txn(e, FRONTEND, &[receipt(1, 9)]));
+        ok(m.txn(e, FRONTEND, &[receipt(2, 10)]));
+        let rows = m.query(e, OWNER, "dump_flag_receipts", &[acct()]);
+        let pairs: Vec<(V, V)> = rows.iter().map(|r| (r[2].clone(), r[3].clone())).collect();
+        assert_eq!(pairs, [(V::U(9), V::U(10)), (V::U(10), V::U(10))]);
+    });
+}
+
+#[test]
+fn a_publication_s_guards_refuse_and_apply_nothing() {
+    with_fixture(|m, _, e, _| {
+        let stale = m.code("stale");
+        let before = dumps(m, e);
+        // Two publishers read one snapshot; the first commits, the
+        // second's sequence guard refuses it, PostgreSQL's FOR UPDATE
+        // wait and state compare.
+        let first = plan_flags(m, e, DEVICE, 1, &[(1, Some(false), None, None)]);
+        let second = plan_flags(m, e, DEVICE, 2, BATCH);
+        ok(m.txn(e, FRONTEND, &first.calls));
+        let after_first = dumps(m, e);
+        assert_eq!(m.txn(e, FRONTEND, &second.calls), End::Refused(0, stale));
+        assert_eq!(dumps(m, e), after_first);
+        // From a fresh snapshot it commits at the next sequence.
+        let retry = plan_flags(m, e, DEVICE, 2, BATCH);
+        assert_eq!(ok(m.txn(e, FRONTEND, &retry.calls)), [vec![V::U(12)]]);
+        assert_ne!(dumps(m, e), before);
+    });
+    with_fixture(|m, _, e, _| {
+        let before = dumps(m, e);
+        let p = plan_flags(m, e, DEVICE, 1, BATCH);
+        // A revoked device: postgres_devices::authenticate's active test.
+        let revoked = plan_flags(m, e, REVOKED, 1, BATCH);
+        assert_eq!(
+            m.txn(e, FRONTEND, &revoked.calls),
+            End::Refused(0, m.code("unauthenticated"))
+        );
+        // A later call's guard refuses the whole Txn: publish_begin's
+        // sequence advance is not applied either.
+        let mut broken = p.calls.clone();
+        broken.push((
+            "keywords_remove",
+            vec![a(id(ACCOUNT)), u(11), s("$seen"), ids(&[4])],
+        ));
+        let at = (broken.len() - 1) as u8;
+        assert_eq!(
+            m.txn(e, FRONTEND, &broken),
+            End::Refused(at, m.code("integrity"))
+        );
+        // A write call without its publish_begin: the sequence it names
+        // is not the account's.
+        assert_eq!(
+            m.txn(e, FRONTEND, &p.calls[1..]),
+            End::Refused(0, m.code("stale"))
+        );
+        assert_eq!(dumps(m, e), before);
+        // A selection changed since the snapshot: the FOR SHARE policy
+        // compare.
+        ok(m.txn(e, OWNER, &[("seed_select", vec![u(2)])]));
+        assert_eq!(
+            m.txn(e, FRONTEND, &p.calls),
+            End::Refused(0, m.code("policy"))
+        );
+        assert_eq!(dumps(m, e), before);
+    });
+    // The boundary the statements cannot hold: a write call naming the
+    // account's current sequence, without publish_begin, commits rows at
+    // an already published state, the sequence not advancing. No state a
+    // later call reads tells a publish_begin of its own Txn from an
+    // earlier one's, so td-mta's facade must begin every write Txn with
+    // publish_begin and pass its result as `next`. A td-db change that
+    // closes this (td-db gaps, the commit message) turns this red.
+    with_fixture(|m, _, e, _| {
+        let acct = || a(id(ACCOUNT));
+        let touch = [("emails_touch", vec![acct(), u(10), ids(&[1])])];
+        assert_eq!(m.txn(e, FRONTEND, &touch), End::Committed(vec![]));
+        assert_eq!(
+            m.query(e, OWNER, "account_state", &[acct()])[0][0],
+            V::U(10)
+        );
+        assert_eq!(
+            m.query(e, OWNER, "dump_changes", &[acct()]),
+            [vec![V::U(10), V::U(0), V::U(3), V::U(2), id(1)]]
+        );
+    });
+    // The same boundary behind a publish_begin that does not advance:
+    // only flag_receipt_add may follow one, and a write call that does
+    // commits at the old sequence.
+    with_fixture(|m, _, e, _| {
+        let acct = || a(id(ACCOUNT));
+        let calls = [
+            (
+                "publish_begin",
+                vec![
+                    acct(),
+                    u(10),
+                    a(V::B(false)),
+                    u(1),
+                    a(id(VERSION)),
+                    a(id(DEVICE)),
+                ],
+            ),
+            ("emails_touch", vec![acct(), u(10), ids(&[1])]),
+        ];
+        assert_eq!(
+            m.txn(e, FRONTEND, &calls),
+            End::Committed(vec![vec![V::U(10)]])
+        );
+        assert_eq!(
+            m.query(e, OWNER, "account_state", &[acct()])[0][0],
+            V::U(10)
+        );
+        assert_eq!(
+            m.query(e, OWNER, "dump_changes", &[acct()]),
+            [vec![V::U(10), V::U(0), V::U(3), V::U(2), id(1)]]
+        );
+    });
+}
+
+// ---- route owner claims -----------------------------------------------
+
+const ROUTE: &str = "smtp";
+
+fn dest() -> V {
+    bytes(0xD0, 32)
+}
+
+/// A claimant's identity: boot and claim operation.
+#[derive(Clone, Copy)]
+struct Claimant {
+    boot: u8,
+    op: u8,
+}
+
+const A_: Claimant = Claimant {
+    boot: 0xA1,
+    op: 0xA2,
+};
+const B_: Claimant = Claimant {
+    boot: 0xB1,
+    op: 0xB2,
+};
+
+/// The owner row's generation in the snapshot, 0 for none.
+fn old_generation(m: &mut Mta<'_>, e: &Eng<'_>, route: &str) -> u64 {
+    m.query(e, RELAY, "route_owner", &[a(id(ACCOUNT)), s(route)])
+        .first()
+        .map_or(0, |r| r[0].u())
+}
+
+fn claim(route: &str, old: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
+    vec![
+        ("route_reclaim", vec![a(id(ACCOUNT))]),
+        (
+            "route_claim",
+            vec![
+                a(id(ACCOUNT)),
+                s(route),
+                a(dest()),
+                u(old),
+                a(id(c.boot)),
+                a(id(c.op)),
+                u(1),
+                a(id(VERSION)),
+            ],
+        ),
+    ]
+}
+
+fn renew(generation: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
+    vec![(
+        "route_renew",
+        vec![
+            a(id(ACCOUNT)),
+            s(ROUTE),
+            a(dest()),
+            u(generation),
+            a(id(c.boot)),
+            a(id(c.op)),
+            u(1),
+            a(id(VERSION)),
+        ],
+    )]
+}
+
+fn release(generation: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
+    vec![(
+        "route_release",
+        vec![
+            a(id(ACCOUNT)),
+            s(ROUTE),
+            a(dest()),
+            u(generation),
+            a(id(c.boot)),
+            a(id(c.op)),
+        ],
+    )]
+}
+
+fn grant(generation: u64, at: i64) -> Vec<Vec<V>> {
+    vec![vec![V::U(generation), V::T(at), V::T(at + 30_000)]]
+}
+
+#[test]
+fn route_claims_serialize_two_claimants() {
+    with_fixture(|m, _, e, clock| {
+        let code = |n: &str| m.code(n);
+        let (stale, busy) = (code("stale"), code("busy"));
+        // Both read the same snapshot: no owner.
+        let old_a = old_generation(m, e, ROUTE);
+        let old_b = old_generation(m, e, ROUTE);
+        assert_eq!((old_a, old_b), (0, 0));
+        let op_a = [0xA9; 16];
+        let a_claim = claim(ROUTE, old_a, A_);
+        assert_eq!(
+            m.txn_op(e, RELAY, op_a, &a_claim, &[]),
+            End::Committed(grant(1, NOW))
+        );
+        // B's claim from the same snapshot: the row it saw absent exists.
+        assert_eq!(
+            m.txn(e, RELAY, &claim(ROUTE, old_b, B_)),
+            End::Refused(1, stale)
+        );
+        // B reads again: A's lease is live (expires_at > now): busy.
+        let seen = old_generation(m, e, ROUTE);
+        assert_eq!(seen, 1);
+        assert_eq!(
+            m.txn(e, RELAY, &claim(ROUTE, seen, B_)),
+            End::Refused(1, busy)
+        );
+        // A resends its claim, say after a lost answer: the engine's
+        // receipt answers the original grant and writes nothing, as
+        // route_owner_receipts did.
+        let owners = m.query(e, OWNER, "dump_owners", &[a(id(ACCOUNT))]);
+        assert_eq!(
+            m.txn_op(e, RELAY, op_a, &a_claim, &[]),
+            End::Committed(grant(1, NOW))
+        );
+        assert_eq!(m.query(e, OWNER, "dump_owners", &[a(id(ACCOUNT))]), owners);
+        // A renews within its lease.
+        clock.advance_ms(10_000);
+        assert_eq!(
+            ok(m.txn(e, RELAY, &renew(1, A_))),
+            [vec![V::T(NOW + 40_000)]]
+        );
+        // The lease runs out at expires_at exactly (PostgreSQL's busy
+        // test is expiry > timestamp): B takes over with the next
+        // generation.
+        clock.advance_ms(30_000);
+        let at = NOW + 40_000;
+        // An expired lease does not renew: current(.., unexpired).
+        assert_eq!(m.txn(e, RELAY, &renew(1, A_)), End::Refused(0, stale));
+        assert_eq!(old_generation(m, e, ROUTE), 1);
+        assert_eq!(ok(m.txn(e, RELAY, &claim(ROUTE, 1, B_))), grant(2, at));
+        // A's renewal and release name a superseded claim: stale.
+        assert_eq!(m.txn(e, RELAY, &renew(1, A_)), End::Refused(0, stale));
+        assert_eq!(m.txn(e, RELAY, &release(1, A_)), End::Refused(0, stale));
+        // A's original receipt still answers the historical grant.
+        assert_eq!(
+            m.txn_op(e, RELAY, op_a, &a_claim, &[]),
+            End::Committed(grant(1, NOW))
+        );
+        // B renews, then releases; the released row keeps its
+        // generation and its clock.
+        clock.advance_ms(5_000);
+        assert_eq!(
+            ok(m.txn(e, RELAY, &renew(2, B_))),
+            [vec![V::T(at + 35_000)]]
+        );
+        ok(m.txn(e, RELAY, &release(2, B_)));
+        assert_eq!(
+            m.query(e, OWNER, "dump_owners", &[a(id(ACCOUNT))]),
+            [vec![
+                txt(ROUTE),
+                V::U(2),
+                V::N,
+                V::N,
+                V::T(at + 5_000),
+                V::N
+            ]]
+        );
+        // Released, a renewal is stale (no lease) and a claim from the
+        // snapshot takes generation 3 at once.
+        assert_eq!(m.txn(e, RELAY, &renew(2, B_)), End::Refused(0, stale));
+        assert_eq!(
+            ok(m.txn(e, RELAY, &claim(ROUTE, 2, A_))),
+            grant(3, at + 5_000)
+        );
+    });
+}
+
+#[test]
+fn route_claims_reclaim_fence_and_count() {
+    with_fixture(|m, _, e, clock| {
+        let acct = a(id(ACCOUNT));
+        // An expired owner of another route, and one whose clock is ahead
+        // of the store's (a row converted from a faster clock).
+        let owner = |route: &str, last: i64, expires: Option<i64>| {
+            let lease = |b: u8| expires.map_or(null(), |_| a(id(b)));
+            (
+                "seed_owner",
+                vec![
+                    a(id(ACCOUNT)),
+                    s(route),
+                    a(dest()),
+                    u(4),
+                    lease(0xC1),
+                    lease(0xC2),
+                    t(last),
+                    expires.map_or(null(), t),
+                ],
+            )
+        };
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                owner("old", NOW - 50_000, Some(NOW - 1)),
+                owner("skew", NOW + 60_000, None),
+            ],
+        ));
+        // reclaim_abandoned fences the expired lease in the claim's Txn.
+        assert_eq!(ok(m.txn(e, RELAY, &claim(ROUTE, 0, A_))), grant(1, NOW));
+        let rows = m.query(e, OWNER, "dump_owners", std::slice::from_ref(&acct));
+        assert_eq!(
+            rows[0],
+            vec![txt("old"), V::U(4), V::N, V::N, V::T(NOW - 50_000), V::N]
+        );
+        // current()'s clock test: now < last_clock.
+        assert_eq!(
+            m.txn(e, RELAY, &claim("skew", 4, B_)),
+            End::Refused(1, m.code("clock"))
+        );
+        // A policy changed since the claim was prepared.
+        ok(m.txn(e, OWNER, &[("seed_select", vec![u(2)])]));
+        assert_eq!(
+            m.txn(e, RELAY, &claim("new", 0, B_)),
+            End::Refused(1, m.code("policy"))
+        );
+        ok(m.txn(e, OWNER, &[("seed_select", vec![u(1)])]));
+        // MAX_ROWS: with 1,024 owner rows a new route is refused, and an
+        // existing one may still be claimed.
+        let routes: Vec<V> = (0..1021).map(|n| txt(&format!("r{n:04}"))).collect();
+        ok(m.txn(
+            e,
+            OWNER,
+            &[("seed_owners", vec![acct.clone(), A::Arr(routes)])],
+        ));
+        assert_eq!(
+            m.query(e, OWNER, "dump_owners", std::slice::from_ref(&acct))
+                .len(),
+            1024
+        );
+        assert_eq!(
+            m.txn(e, RELAY, &claim("new", 0, B_)),
+            End::Refused(1, m.code("capacity"))
+        );
+        clock.advance_ms(1);
+        assert_eq!(
+            ok(m.txn(e, RELAY, &claim("r0007", 1, B_))),
+            grant(2, NOW + 1)
+        );
+    });
+}
+
+// ---- the submission publication and its relay wake ---------------------
+
+const SUBMISSION: u8 = 0x41;
+const TRANSMITTED: u8 = 0x42;
+const IDENTITY: u8 = 0x43;
+const LIFETIME: i64 = 5 * 24 * 60 * 60 * 1000;
+
+/// submission_publish's call at `next`.
+fn publish_call(
+    next: u64,
+    submission: u8,
+    blob: u8,
+    body: &[u8],
+    body_cap: u64,
+) -> (&'static str, Vec<A>) {
+    let len = body.len() as u64;
+    (
+        "submission_publish",
+        vec![
+            a(id(ACCOUNT)),
+            u(next),
+            a(id(submission)),
+            a(id(1)),
+            a(id(50)),
+            a(id(IDENTITY)),
+            a(id(blob)),
+            a(V::Blob(td_db::checksum::sha256(body))),
+            u(len),
+            u(len),
+            a(bytes(0x77, 32)),
+            s("me@example.org"),
+            s("default"),
+            s(ROUTE),
+            a(dest()),
+            u(body_cap),
+            u(100),
+            u(1 << 30),
+            u(100),
+        ],
+    )
+}
+
+/// A recipients_add call at `next` from ordinal `first`.
+fn recipients_call(
+    next: u64,
+    submission: u8,
+    first: u64,
+    recipients: &[&str],
+) -> (&'static str, Vec<A>) {
+    (
+        "recipients_add",
+        vec![
+            a(id(ACCOUNT)),
+            u(next),
+            a(id(submission)),
+            u(first),
+            A::Arr(recipients.iter().map(|r| txt(r)).collect()),
+        ],
+    )
+}
+
+/// publish()'s Txn: publish_begin, recipients_add 256 a call, and
+/// submission_publish.
+fn submit(
+    old: u64,
+    submission: u8,
+    blob: u8,
+    body: &[u8],
+    body_cap: u64,
+    recipients: &[&str],
+) -> Vec<(&'static str, Vec<A>)> {
+    let next = old + 1;
+    let mut calls = vec![(
+        "publish_begin",
+        vec![
+            a(id(ACCOUNT)),
+            u(old),
+            a(V::B(true)),
+            u(1),
+            a(id(VERSION)),
+            a(id(DEVICE)),
+        ],
+    )];
+    for (i, chunk) in recipients.chunks(256).enumerate() {
+        calls.push(recipients_call(next, submission, i as u64 * 256, chunk));
+    }
+    calls.push(publish_call(next, submission, blob, body, body_cap));
+    calls
+}
+
+#[test]
+fn a_submission_publishes_its_rows_and_wakes_the_relay() {
+    with_fixture(|m, db, e, _| {
+        let acct = || a(id(ACCOUNT));
+        ok(m.txn(
+            e,
+            OWNER,
+            &[("seed_usage", vec![acct(), u(100), u(2), u(0), u(0)])],
+        ));
+        let body = b"From: me\r\n\r\nhello";
+        let len = body.len() as u64;
+        let tk = upload(db, body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: None,
+        }];
+        let calls = submit(
+            10,
+            SUBMISSION,
+            TRANSMITTED,
+            body,
+            1 << 20,
+            &["a@x.org", "b@y.org"],
+        );
+        let end = m.txn_op(e, FRONTEND, [0; 16], &calls, &up);
+        assert_eq!(
+            end,
+            End::Committed(vec![vec![V::U(11)], vec![V::T(NOW), V::T(NOW + LIFETIME)]])
+        );
+        // publish()'s INSERTs, as PostgreSQL makes them.
+        let sub = [acct(), a(id(SUBMISSION))];
+        assert_eq!(
+            m.query(e, OWNER, "dump_submission", &sub),
+            [vec![
+                id(1),
+                id(50),
+                id(IDENTITY),
+                id(TRANSMITTED),
+                txt("me@example.org"),
+                V::T(NOW),
+                V::T(NOW + LIFETIME),
+                V::U(2),
+                V::N,
+                V::U(0),
+                V::U(11),
+            ]]
+        );
+        assert_eq!(
+            m.query(e, OWNER, "dump_route", &sub),
+            [vec![txt("default"), txt(ROUTE), dest()]]
+        );
+        let rcpt = |n: u64, addr: &str| {
+            vec![
+                V::U(n),
+                txt(addr),
+                V::U(1),
+                V::B(false),
+                V::U(0),
+                V::U(0),
+                V::T(NOW),
+                V::U(0),
+                txt(""),
+                V::U(11),
+            ]
+        };
+        assert_eq!(
+            m.query(e, OWNER, "dump_recipients", &sub),
+            [rcpt(0, "a@x.org"), rcpt(1, "b@y.org")]
+        );
+        assert_eq!(
+            m.query(e, OWNER, "dump_changes", &[acct()]),
+            [vec![V::U(11), V::U(0), V::U(5), V::U(1), id(SUBMISSION)]]
+        );
+        assert_eq!(
+            m.query(e, FRONTEND, "account_usage", &[acct()]),
+            [vec![V::U(100 + len), V::U(3), V::U(0), V::U(len), V::U(1)]]
+        );
+        assert_eq!(
+            m.query(e, OWNER, "dump_blob", &[acct(), a(id(TRANSMITTED))]),
+            [vec![
+                V::U(len),
+                V::T(NOW),
+                V::U(11),
+                V::Blob(td_db::checksum::sha256(body))
+            ]]
+        );
+        // The wake: submission_publish alone notifies td_mta_relay, which
+        // the server counts at commit and a relay's Wait sees.
+        let relay = m.s.channel("td_mta_relay").unwrap();
+        for (i, st) in m.s.statements().iter().enumerate() {
+            let want = if m.s.text(st.name) == "submission_publish" {
+                1 << relay
+            } else {
+                0
+            };
+            assert_eq!(st.notify, want, "statement {i}");
+        }
+
+        // The same submission id again: the used-id check.
+        let tk = upload(db, body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: None,
+        }];
+        let again = submit(11, SUBMISSION, 0x44, body, 1 << 20, &["a@x.org"]);
+        assert_eq!(
+            m.txn_op(e, FRONTEND, [0; 16], &again, &up),
+            End::Refused(1, m.code("conflict"))
+        );
+        // A body past the cap: admit()'s Quota.
+        let over = submit(11, 0x45, 0x46, body, 100 + 2 * len - 1, &["a@x.org"]);
+        assert_eq!(
+            m.txn_op(e, FRONTEND, [0; 16], &over, &up),
+            End::Refused(2, m.code("quota"))
+        );
+        let fits = submit(11, 0x45, 0x46, body, 100 + 2 * len, &["a@x.org"]);
+        assert_eq!(
+            m.txn_op(e, FRONTEND, [0; 16], &fits, &up),
+            End::Committed(vec![vec![V::U(12)], vec![V::T(NOW), V::T(NOW + LIFETIME)]])
+        );
+    });
+}
+
+/// A submission's recipients are its publication's alone, and its
+/// recipient_count is their rows: ordinals 0 to count - 1, as
+/// publish()'s unnest .. WITH ORDINALITY wrote them.
+#[test]
+fn recipients_are_their_publication_s_and_counted() {
+    with_fixture(|m, db, e, _| {
+        let acct = || a(id(ACCOUNT));
+        ok(m.txn(
+            e,
+            OWNER,
+            &[("seed_usage", vec![acct(), u(100), u(2), u(0), u(0)])],
+        ));
+        let body = b"From: me\r\n\r\nhello";
+        let tk = upload(db, body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: None,
+        }];
+        let owned: Vec<String> = (0..300).map(|n| format!("r{n}@x.org")).collect();
+        let addrs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let calls = submit(10, SUBMISSION, TRANSMITTED, body, 1 << 20, &addrs);
+        assert_eq!(calls.len(), 4);
+        ok(m.txn_op(e, FRONTEND, [0; 16], &calls, &up));
+        let sub = [acct(), a(id(SUBMISSION))];
+        assert_eq!(m.query(e, OWNER, "dump_submission", &sub)[0][7], V::U(300));
+        let rows = m.query(e, OWNER, "dump_recipients", &sub);
+        let ordinals: Vec<u64> = rows.iter().map(|r| r[0].u()).collect();
+        assert_eq!(ordinals, (0..300).collect::<Vec<u64>>());
+        assert_eq!(rows[299][1], txt("r299@x.org"));
+        let dumps_before = (
+            m.query(e, OWNER, "dump_recipients", &sub),
+            m.query(e, OWNER, "dump_changes", &[acct()]),
+        );
+        let unchanged = |m: &mut Mta<'_>, e: &Eng<'_>| {
+            assert_eq!(
+                (
+                    m.query(e, OWNER, "dump_recipients", &sub),
+                    m.query(e, OWNER, "dump_changes", &[acct()]),
+                ),
+                dumps_before
+            );
+        };
+
+        // A recipient added to the published submission later, at the
+        // account's sequence, with or without a publish_begin.
+        let late = [recipients_call(11, SUBMISSION, 300, &["late@x.org"])];
+        assert_eq!(
+            m.txn(e, FRONTEND, &late),
+            End::Refused(0, m.code("conflict"))
+        );
+        let late = [
+            (
+                "publish_begin",
+                vec![
+                    acct(),
+                    u(11),
+                    a(V::B(true)),
+                    u(1),
+                    a(id(VERSION)),
+                    a(id(DEVICE)),
+                ],
+            ),
+            recipients_call(12, SUBMISSION, 300, &["late@x.org"]),
+        ];
+        assert_eq!(
+            m.txn(e, FRONTEND, &late),
+            End::Refused(1, m.code("conflict"))
+        );
+        unchanged(m, e);
+
+        // A new publication's recipients without its publish_begin.
+        let bare = [
+            recipients_call(12, 0x45, 0, &["a@x.org"]),
+            publish_call(12, 0x45, 0x46, body, 1 << 20),
+        ];
+        // A fresh upload each Txn: a commit spends its ticket.
+        let tk = upload(db, body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: None,
+        }];
+        assert_eq!(
+            m.txn_op(e, FRONTEND, [0; 16], &bare, &up),
+            End::Refused(0, m.code("stale"))
+        );
+        // A gap in the ordinals: 0, 1, then 3.
+        let mut gap = submit(11, 0x45, 0x46, body, 1 << 20, &["a@x.org", "b@x.org"]);
+        gap.insert(2, recipients_call(12, 0x45, 3, &["d@x.org"]));
+        let tk = upload(db, body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: None,
+        }];
+        assert_eq!(
+            m.txn_op(e, FRONTEND, [0; 16], &gap, &up),
+            End::Refused(2, m.code("integrity"))
+        );
+        // No recipients: the submission's check refuses a count of 0.
+        let none = submit(11, 0x45, 0x46, body, 1 << 20, &[]);
+        // Code 0: a constraint, not a declared abort.
+        let tk = upload(db, body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: None,
+        }];
+        assert_eq!(
+            m.txn_op(e, FRONTEND, [0; 16], &none, &up),
+            End::Refused(1, 0)
+        );
+        unchanged(m, e);
+        assert_eq!(
+            m.query(e, OWNER, "account_state", &[acct()])[0][0],
+            V::U(11)
+        );
+    });
+}
+
+// ---- keyset email pages -------------------------------------------------
+
+/// An email of the page tests: its id, received_at and one mailbox.
+type Paged = (V, i64, u8);
+
+/// Account 2's emails for the page tests: (email, received_at,
+/// mailbox). Mailbox 0x40 holds b, d and f.
+const PAGED: &[(u8, i64, u8)] = &[
+    (0x21, 100, 0x41), // a
+    (0x22, 200, 0x40), // b
+    (0x23, 200, 0x41), // c
+    (0x24, 200, 0x40), // d
+    (0x25, 300, 0x41), // e
+    (0x26, 50, 0x40),  // f
+];
+
+/// Account `account` at sequence 5, its mailboxes 0x40 and 0x41, and
+/// `rows`, all in thread 0x30.
+fn seed_paged(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>, account: u8, rows: &[Paged]) {
+    ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(account)), u(5)])]));
+    for b in [0x40, 0x41] {
+        let args = vec![a(id(account)), a(id(b)), s("box"), null(), null(), u(1)];
+        ok(m.txn(e, OWNER, &[("seed_mailbox", args)]));
+    }
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(x, r, b)| (account, x.clone(), 0x30, *r, *b, 1))
+        .collect();
+    seed_emails(m, db, e, &rows);
+}
+
+/// The rows each page holds: PostgreSQL's LIMIT 2.
+const PAGE: usize = 2;
+
+/// postgres_email_page_{asc,desc}.sql over `rows`, by hand: the
+/// mailbox, `$5 <= received_at < $6`, ORDER BY received_at ASC or DESC
+/// then id ASC, LIMIT 2 OFFSET 0, 2, 4 ..: each page's ids.
+fn limit_offset(
+    rows: &[Paged],
+    desc: bool,
+    mailbox: Option<u8>,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> Vec<Vec<V>> {
+    let mut hits: Vec<&Paged> = rows
+        .iter()
+        .filter(|(_, at, b)| {
+            mailbox.is_none_or(|m| m == *b)
+                && since.is_none_or(|s| *at >= s)
+                && until.is_none_or(|u| *at < u)
+        })
+        .collect();
+    hits.sort_by(|x, y| {
+        let at = if desc { y.1.cmp(&x.1) } else { x.1.cmp(&y.1) };
+        at.then_with(|| x.0.by().cmp(y.0.by()))
+    });
+    hits.chunks(PAGE)
+        .map(|c| c.iter().map(|r| r.0.clone()).collect())
+        .collect()
+}
+
+/// td-mta's walk of those pages as keyset pages over `account`'s
+/// emails, of which there are `count`: each page's ids.
+#[allow(clippy::too_many_arguments)]
+fn walk(
+    m: &mut Mta<'_>,
+    e: &Eng<'_>,
+    account: u8,
+    count: usize,
+    desc: bool,
+    mailbox: Option<u8>,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> Vec<Vec<V>> {
+    let lower = since.unwrap_or(i64::MIN);
+    let upper = until.map_or(i64::MAX, |u| u - 1);
+    let suffix = if mailbox.is_some() { "_in" } else { "" };
+    let mut args = |name: &str, rest: Vec<A>| -> Vec<Vec<V>> {
+        let mut v = vec![a(id(account))];
+        if let Some(b) = mailbox {
+            v.push(a(id(b)));
+        }
+        v.extend(rest);
+        let mut rows = m.all(e, FRONTEND, &format!("{name}{suffix}"), &v);
+        rows.truncate(PAGE);
+        rows
+    };
+    let mut pages = vec![];
+    // The position past the last row: (received_at, id).
+    let mut last: Option<(i64, Vec<u8>)> = None;
+    loop {
+        let rows = if desc {
+            let mut rows = vec![];
+            let top = match &last {
+                None => upper,
+                Some((at, after)) => {
+                    rows = args("email_page_desc_tie", vec![t(*at), a(V::By(after.clone()))]);
+                    at - 1
+                }
+            };
+            if rows.len() < PAGE {
+                rows.extend(args("email_page_desc", vec![t(top), t(lower)]));
+            }
+            rows.truncate(PAGE);
+            rows
+        } else {
+            let (at, after) = match &last {
+                None => (lower, vec![0; 16]),
+                Some((at, after)) => match successor(after) {
+                    Some(next) => (*at, next),
+                    None => (at + 1, vec![0; 16]),
+                },
+            };
+            args("email_page_asc", vec![t(at), a(V::By(after)), t(upper)])
+        };
+        if rows.is_empty() {
+            return pages;
+        }
+        for r in &rows {
+            assert!(r[1].t() >= lower && r[1].t() <= upper);
+        }
+        let end = rows.last().unwrap();
+        last = Some((end[1].t(), end[0].by().to_vec()));
+        pages.push(rows.iter().map(|r| r[0].clone()).collect());
+        // A walk that repeats a row never ends: more pages than rows.
+        assert!(pages.len() <= count, "{pages:?}");
+    }
+}
+
+#[test]
+fn keyset_pages_equal_limit_offset_pages() {
+    with_fixture(|m, db, e, _| {
+        let rows: Vec<Paged> = PAGED.iter().map(|&(x, r, b)| (id(x), r, b)).collect();
+        seed_paged(m, db, e, 2, &rows);
+        let pages = |ns: &[&[u8]]| -> Vec<Vec<V>> {
+            ns.iter()
+                .map(|p| p.iter().map(|&x| id(x)).collect())
+                .collect()
+        };
+        let (a_, b, c, d, e_, f) = (0x21, 0x22, 0x23, 0x24, 0x25, 0x26);
+        // The oracle itself. ORDER BY received_at ASC, id ASC: f a b c d
+        // e; DESC, id ASC: e b c d a f; the mailbox 0x40: b d f.
+        let all = limit_offset(&rows, false, None, None, None);
+        assert_eq!(all, pages(&[&[f, a_], &[b, c], &[d, e_]]));
+        let all = limit_offset(&rows, true, None, None, None);
+        assert_eq!(all, pages(&[&[e_, b], &[c, d], &[a_, f]]));
+        let inbox = limit_offset(&rows, true, Some(0x40), Some(51), Some(201));
+        assert_eq!(inbox, pages(&[&[b, d]]));
+        // Every filter the SQL takes: no mailbox, each mailbox and one
+        // with none; $5 and $6 absent, and at and either side of each
+        // received_at, $5 inclusive and $6 not.
+        let ends = [
+            None,
+            Some(50),
+            Some(51),
+            Some(200),
+            Some(201),
+            Some(300),
+            Some(301),
+        ];
+        for desc in [false, true] {
+            for mailbox in [None, Some(0x40), Some(0x41), Some(0x42)] {
+                for since in ends {
+                    for until in ends {
+                        assert_eq!(
+                            walk(m, e, 2, rows.len(), desc, mailbox, since, until),
+                            limit_offset(&rows, desc, mailbox, since, until),
+                            "desc {desc} mailbox {mailbox:?} [{since:?}, {until:?})"
+                        );
+                    }
+                }
+            }
+        }
+        // A row's columns: e.id, e.received_at, e.changed, m.changed.
+        let row = m.query(
+            e,
+            FRONTEND,
+            "email_page_desc_in",
+            &[a(id(2)), a(id(0x40)), t(i64::MAX), t(i64::MIN)],
+        );
+        assert_eq!(row[0], vec![id(b), V::T(200), V::U(1), V::U(1)]);
+        let row = m.query(
+            e,
+            FRONTEND,
+            "email_page_desc",
+            &[a(id(2)), t(i64::MAX), t(i64::MIN)],
+        );
+        assert_eq!(row[0], vec![id(e_), V::T(300), V::U(1)]);
+    });
+}
+
+/// A mailbox's pages are not ended by their limit of 256 rows: account
+/// 3 has 300 emails in 0x41 received before 0x40's five and 300 after,
+/// more than the limit ahead of the mailbox's first row in either
+/// order, where a limit counting emails read would return none. They
+/// are within one page's storage reads, so no page here is cut;
+/// a_cut_mailbox_page_resumes_by_token cuts one.
+#[test]
+fn mailbox_pages_pass_emails_outside_the_mailbox() {
+    with_fixture(|m, db, e, _| {
+        let wide = |n: u16| {
+            let mut v = vec![0x80; 16];
+            v[..2].copy_from_slice(&n.to_be_bytes());
+            V::By(v)
+        };
+        let mut rows = vec![];
+        for n in 0..300u16 {
+            rows.push((wide(n), i64::from(n), 0x41));
+            rows.push((wide(1000 + n), 1000 + i64::from(n), 0x41));
+        }
+        for (n, at) in [(500, 500), (501, 500), (502, 600), (503, 700), (504, 700)] {
+            rows.push((wide(n), at, 0x40));
+        }
+        seed_paged(m, db, e, 3, &rows);
+        for desc in [false, true] {
+            for (since, until) in [(None, None), (Some(500), Some(700)), (Some(0), Some(701))] {
+                let want = limit_offset(&rows, desc, Some(0x40), since, until);
+                assert!(!want.is_empty());
+                assert_eq!(
+                    walk(m, e, 3, rows.len(), desc, Some(0x40), since, until),
+                    want,
+                    "desc {desc} [{since:?}, {until:?})"
+                );
+            }
+        }
+    });
+}
+
+/// A mailbox page cut before its limit: 900 emails outside mailbox
+/// 0x40 ahead of its three in each order. A page's 4,096 storage reads
+/// (a get its tree's height, each email's membership probe one) cut it
+/// well before its scan of 4,096, so it returns partial; resumed by its
+/// token it returns every row.
+#[test]
+fn a_cut_mailbox_page_resumes_by_token() {
+    with_fixture(|m, db, e, _| {
+        let wide = |n: u16| {
+            let mut v = vec![0x80; 16];
+            v[..2].copy_from_slice(&n.to_be_bytes());
+            V::By(v)
+        };
+        let mut rows = vec![];
+        for n in 0..900u16 {
+            rows.push((wide(n), i64::from(n), 0x41));
+            rows.push((wide(2000 + n), 2000 + i64::from(n), 0x41));
+        }
+        for (n, at) in [(1000, 1000), (1001, 1000), (1002, 1100)] {
+            rows.push((wide(n), at, 0x40));
+        }
+        seed_paged(m, db, e, 3, &rows);
+        let walk = |m: &mut Mta<'_>, name: &str, rest: Vec<A>| {
+            let mut args = vec![a(id(3)), a(id(0x40))];
+            args.extend(rest);
+            let (mut got, mut cuts) = (vec![], 0);
+            let mut cont: Option<Vec<u8>> = None;
+            loop {
+                let (d, page, next) = m.page(e, FRONTEND, name, &args, cont.as_deref()).unwrap();
+                got.extend(page.into_iter().map(|r| r[0].clone()));
+                if !d.partial {
+                    return (got, cuts);
+                }
+                cuts += 1;
+                assert!(cuts <= rows.len(), "{name} never ends");
+                cont = Some(next);
+            }
+        };
+        let (asc, cuts) = walk(
+            m,
+            "email_page_asc_in",
+            vec![t(i64::MIN), a(V::By(vec![0; 16])), t(i64::MAX)],
+        );
+        assert!(cuts >= 1, "the ascending page was not cut");
+        assert_eq!(asc, [wide(1000), wide(1001), wide(1002)]);
+        let (desc, cuts) = walk(m, "email_page_desc_in", vec![t(i64::MAX), t(i64::MIN)]);
+        assert!(cuts >= 1, "the descending page was not cut");
+        assert_eq!(desc, [wide(1002), wide(1000), wide(1001)]);
+    });
+}
+
+// ---- array_agg and LATERAL prefixes -------------------------------------
+
+#[test]
+fn value_prefixes_equal_array_agg() {
+    with_fixture(|m, db, e, _| {
+        let acct = || a(id(ACCOUNT));
+        for b in 14..20u8 {
+            let args = vec![acct(), a(id(b)), s("more"), null(), null(), u(1)];
+            ok(m.txn(e, OWNER, &[("seed_mailbox", args)]));
+        }
+        seed_emails(m, db, e, &[(ACCOUNT, id(7), 53, 500, INBOX, 9)]);
+        let calls: Vec<(&str, Vec<A>)> = (11..20u8)
+            .map(|b| ("seed_membership", vec![acct(), a(id(7)), a(id(b)), u(9)]))
+            .collect();
+        ok(m.txn(e, OWNER, &calls));
+        let words = [
+            "e", "d", "c", "b", "alpha", "a", "Zeta", "Beta", "$junk", "$flagged",
+        ];
+        let calls: Vec<(&str, Vec<A>)> = words
+            .iter()
+            .map(|k| ("seed_keyword", vec![acct(), a(id(1)), s(k), u(9)]))
+            .collect();
+        ok(m.txn(e, OWNER, &calls));
+
+        // Window::read's mailboxes for (7, 2, 99): ORDER BY i.id, each
+        // the first nine by mailbox id, 99 empty.
+        let rows = m.query(
+            e,
+            FRONTEND,
+            "email_mailbox_prefixes",
+            &[acct(), ids(&[7, 2, 99])],
+        );
+        let mut grouped: BTreeMap<u8, Vec<(u8, u64, u64)>> =
+            [(2, vec![]), (7, vec![]), (99, vec![])]
+                .into_iter()
+                .collect();
+        for r in &rows {
+            grouped
+                .get_mut(&r[0].by()[0])
+                .unwrap()
+                .push((r[1].by()[0], r[2].u(), r[3].u()));
+        }
+        let mut want: BTreeMap<u8, Vec<(u8, u64, u64)>> = BTreeMap::new();
+        want.insert(2, vec![(INBOX, 3, 1)]);
+        want.insert(7, (10..19u8).map(|b| (b, 9, 1)).collect());
+        want.insert(99, vec![]);
+        assert_eq!(grouped, want);
+        // An email's rows come in email order, as ORDER BY i.id.
+        let order: Vec<u8> = rows.iter().map(|r| r[0].by()[0]).collect();
+        assert!(order.windows(2).all(|w| w[0] <= w[1]));
+
+        // Keywords: the first nine of eleven by COLLATE "C".
+        let rows = m.query(
+            e,
+            FRONTEND,
+            "email_keyword_prefixes",
+            &[acct(), ids(&[1, 4])],
+        );
+        let got: Vec<(u8, String)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r[0].by()[0],
+                    match &r[1] {
+                        V::S(k) => k.clone(),
+                        v => panic!("{v:?}"),
+                    },
+                )
+            })
+            .collect();
+        let want: Vec<(u8, String)> = [
+            "$flagged", "$junk", "$seen", "Beta", "Zeta", "a", "alpha", "b", "c",
+        ]
+        .iter()
+        .map(|k| (1, k.to_string()))
+        .collect();
+        assert_eq!(got, want);
+    });
+}
+
+// ---- imports by local object ----------------------------------------------
+
+fn source_ref(account: &[u8], object: &[u8]) -> V {
+    let mut buf = [0u8; 2 * (2 + 998)];
+    let n = crate::map::source_ref_preimage(account, object, &mut buf).unwrap();
+    V::By(td_db::checksum::sha256(&buf[..n]).to_vec())
+}
+
+#[test]
+fn imports_are_found_by_digest_and_by_local_object() {
+    with_fixture(|m, _, e, _| {
+        let (i1, i2) = (0x50u8, 0x51u8);
+        let sa = b"me@source.example";
+        let row = |inst: u8, kind: u64, obj: &str, local: u8, hist: Option<u8>| {
+            (
+                "seed_import",
+                vec![
+                    a(id(ACCOUNT)),
+                    a(id(inst)),
+                    u(kind),
+                    a(source_ref(sa, obj.as_bytes())),
+                    a(V::By(sa.to_vec())),
+                    a(V::By(obj.as_bytes().to_vec())),
+                    a(id(local)),
+                    hist.map_or(null(), |h| a(id(h))),
+                    a(bytes(0x99, 32)),
+                ],
+            )
+        };
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                row(i1, 1, "INBOX", INBOX, None),
+                row(i1, 1, "INBOX/Sub", DRAFTS, None),
+                row(i1, 1, "Other", ARCHIVE, None),
+                row(i2, 1, "X", INBOX, None),
+                row(i1, 3, "msg-1", 1, Some(0x60)),
+            ],
+        ));
+        // postgres_imports' lookup by the pair, now by its digest, the
+        // pair rechecked; a missing pair has no row. td-mta sorts by
+        // source_object, folders.rs's ORDER BY.
+        let refs = A::Arr(
+            ["INBOX", "INBOX/Sub", "Missing"]
+                .iter()
+                .map(|o| source_ref(sa, o.as_bytes()))
+                .collect(),
+        );
+        let mut rows = m.query(
+            e,
+            OWNER,
+            "import_rows",
+            &[a(id(ACCOUNT)), a(id(i1)), u(1), refs],
+        );
+        rows.sort_by(|x, y| x[2].cmp(&y[2]));
+        let objs: Vec<(V, V, V, V)> = rows
+            .iter()
+            .map(|r| (r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone()))
+            .collect();
+        assert_eq!(
+            objs,
+            [
+                (
+                    V::By(sa.to_vec()),
+                    V::By(b"INBOX".to_vec()),
+                    id(INBOX),
+                    V::N
+                ),
+                (
+                    V::By(sa.to_vec()),
+                    V::By(b"INBOX/Sub".to_vec()),
+                    id(DRAFTS),
+                    V::N
+                ),
+            ]
+        );
+        // Every claim of Inbox and Drafts, in (local, instance) order.
+        let claims = m.query(
+            e,
+            OWNER,
+            "import_claims",
+            &[a(id(ACCOUNT)), u(1), ids(&[INBOX, DRAFTS])],
+        );
+        let got: Vec<(u8, u8, Vec<u8>)> = claims
+            .iter()
+            .map(|r| (r[0].by()[0], r[1].by()[0], r[3].by().to_vec()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (INBOX, i1, b"INBOX".to_vec()),
+                (INBOX, i2, b"X".to_vec()),
+                (DRAFTS, i1, b"INBOX/Sub".to_vec()),
+            ]
+        );
+        // folders.rs: NOT EXISTS(a .. same instance and source account,
+        // a.local_object = i.local_object, another source_object) for
+        // INBOX: true, I2's claim being another instance's.
+        let other_object = claims.iter().any(|r| {
+            r[0] == id(INBOX)
+                && r[1] == id(i1)
+                && r[2] == V::By(sa.to_vec())
+                && r[3] != V::By(b"INBOX".to_vec())
+        });
+        assert!(!other_object);
+        // mailbox_reconcile.rs: NOT EXISTS(.. local_object = m.id AND
+        // (instance <> $3 OR account <> $4 OR object <> $5)) for Inbox
+        // as (I1, INBOX): false, I2 claims it.
+        let foreign = claims.iter().any(|r| {
+            r[0] == id(INBOX)
+                && (r[1] != id(i1)
+                    || r[2] != V::By(sa.to_vec())
+                    || r[3] != V::By(b"INBOX".to_vec()))
+        });
+        assert!(foreign);
+        // mailbox.rs: EXISTS(.. I1, the account, local_object = Archive).
+        let claimed = m.query(
+            e,
+            OWNER,
+            "import_claims",
+            &[a(id(ACCOUNT)), u(1), ids(&[ARCHIVE])],
+        );
+        assert!(claimed
+            .iter()
+            .any(|r| r[1] == id(i1) && r[2] == V::By(sa.to_vec())));
+        // The kind is part of the path: an email import is not a folder's.
+        assert!(m
+            .query(
+                e,
+                OWNER,
+                "import_claims",
+                &[a(id(ACCOUNT)), u(1), ids(&[1])]
+            )
+            .is_empty());
+        assert_eq!(
+            m.query(
+                e,
+                OWNER,
+                "import_claims",
+                &[a(id(ACCOUNT)), u(3), ids(&[1])]
+            )
+            .len(),
+            1
+        );
+    });
+}
+
+// ---- the statements and their grants --------------------------------------
+
+/// statements.tdb's statements in order, each with its roles: the
+/// landing's list, which a later landing extends.
+const STATEMENTS: &[(&str, &str)] = &[
+    ("account_state", "frontend receive relay migadu owner"),
+    ("selection_state", "frontend receive relay migadu owner"),
+    ("device_credential", "frontend owner"),
+    ("mailbox_list", "frontend owner"),
+    ("mailbox_tally", "frontend owner"),
+    ("keyword_tally", "frontend owner"),
+    ("emails_changed", "frontend owner"),
+    ("flag_keywords", "frontend owner"),
+    ("email_memberships", "frontend owner"),
+    ("mailbox_rows", "frontend owner"),
+    ("publish_begin", "frontend owner"),
+    ("flag_receipt", "frontend owner"),
+    ("flag_receipt_add", "frontend owner"),
+    ("emails_touch", "frontend owner"),
+    ("keywords_add", "frontend owner"),
+    ("keywords_remove", "frontend owner"),
+    ("memberships_add", "frontend owner"),
+    ("memberships_remove", "frontend owner"),
+    ("mailboxes_touch", "frontend receive owner"),
+    ("route_owner", "relay migadu owner"),
+    ("route_reclaim", "relay migadu owner"),
+    ("route_claim", "relay migadu owner"),
+    ("route_renew", "relay migadu owner"),
+    ("route_release", "relay migadu owner"),
+    ("submission_source", "frontend owner"),
+    ("account_usage", "frontend receive relay owner"),
+    ("submission_publish", "frontend owner"),
+    ("recipients_add", "frontend owner"),
+    ("email_page_asc", "frontend owner"),
+    ("email_page_asc_in", "frontend owner"),
+    ("email_page_desc", "frontend owner"),
+    ("email_page_desc_tie", "frontend owner"),
+    ("email_page_desc_in", "frontend owner"),
+    ("email_page_desc_tie_in", "frontend owner"),
+    ("email_mailbox_prefixes", "frontend owner"),
+    ("email_keyword_prefixes", "frontend owner"),
+    ("import_rows", "owner"),
+    ("import_claims", "owner"),
+];
+
+#[test]
+fn the_statements_and_their_roles_are_pinned() {
+    let b = budget();
+    let sch = schema(crate::SCHEMA);
+    let roles: Vec<&str> = sch.roles().iter().map(|r| sch.text(*r)).collect();
+    assert_eq!(
+        roles,
+        ["frontend", "receive", "relay", "migadu", "acme", "owner"]
+    );
+    let got: Vec<(String, String)> = sch
+        .statements()
+        .iter()
+        .map(|st| {
+            let held: Vec<&str> = roles
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| st.roles & (1 << i) != 0)
+                .map(|(_, r)| *r)
+                .collect();
+            (sch.text(st.name).to_string(), held.join(" "))
+        })
+        .collect();
+    let want: Vec<(String, String)> = STATEMENTS
+        .iter()
+        .map(|(n, r)| (n.to_string(), r.to_string()))
+        .collect();
+    assert_eq!(got, want);
+    // The plans' share of td-db's 4 MiB plan arena.
+    let before = b.used();
+    let _p = td_db_plan::Plans::new(&sch, &b).unwrap();
+    let used = b.used() - before;
+    assert!(used < 4 << 20, "{used}");
+    // A loop ordinal fills these, so they are u32 (map::WIDENED).
+    for (table, column) in [
+        ("changes", "operation"),
+        ("recipients", "ordinal"),
+        ("smtp_receipt_recipients", "ordinal"),
+        ("email_dkim_signatures", "ordinal"),
+        ("blob_summary_fields", "ordinal"),
+    ] {
+        let t = &sch.tables()[sch.table(table).unwrap() as usize];
+        let c = sch.columns()[t.columns.range()]
+            .iter()
+            .find(|c| sch.text(c.name) == column)
+            .unwrap();
+        assert_eq!(c.ty, td_db_types::Type::U32, "{table}.{column}");
+    }
+}
+
+// ---- the aggregate decision, measured --------------------------------------
+
+/// Mailbox counts at production's scale (PRODUCTION.md: about 33,000
+/// stored messages): 33,000 emails in 20,000 threads, an Inbox of
+/// 24,000, Archive 5,000, Sent 2,000, Trash 1,000, Junk 500, Drafts
+/// 100 and 400 across 20 folders, 988 of them in a second mailbox;
+/// 85% seen, 3% flagged, the drafts $draft. Reports the time and work
+/// of the whole tally and of td-mta's fold; asserts the counts. Run
+/// with `cargo test --release -- --ignored --nocapture
+/// mailbox_counts_at_scale`.
+#[test]
+#[ignore = "a measurement: minutes in a debug build"]
+fn mailbox_counts_at_scale() {
+    use std::time::Instant;
+    const EMAILS: u32 = 33_000;
+    // The plan arena the schema takes, tables alone and with statements.
+    for (what, text) in [
+        ("mail.tdb", include_str!("../../mail.tdb")),
+        ("SCHEMA", crate::SCHEMA),
+    ] {
+        let b = budget();
+        let s = schema(text);
+        let before = b.used();
+        let p = td_db_plan::Plans::new(&s, &b).unwrap();
+        eprintln!("plans of {what}: {} bytes", b.used() - before);
+        drop(p);
+    }
+    let src = source();
+    let sch = schema(&src);
+    let p = plans(&sch);
+    with_store_frames(320, 8192, |db, e, _| {
+        let cat = bootstrap(e, &sch);
+        let mut m = Mta::new(&sch, &p, &cat);
+        let m = &mut m;
+        ok(m.txn(
+            e,
+            OWNER,
+            &[("seed_account", vec![a(id(ACCOUNT)), u(1_000_000)])],
+        ));
+        // Mailbox k: 0 Inbox, 1 Archive, 2 Sent, 3 Trash, 4 Junk, 5
+        // Drafts, 6.. folders.
+        let mbox = |k: u32| -> V { V::By([&[0xB0u8][..], &k.to_be_bytes(), &[0; 11]].concat()) };
+        for k in 0..26 {
+            let args = vec![a(id(ACCOUNT)), a(mbox(k)), s("box"), null(), null(), u(1)];
+            ok(m.txn(e, OWNER, &[("seed_mailbox", args)]));
+        }
+        let home = |n: u32| match n {
+            0..24_000 => 0,
+            24_000..29_000 => 1,
+            29_000..31_000 => 2,
+            31_000..32_000 => 3,
+            32_000..32_500 => 4,
+            32_500..32_600 => 5,
+            n => 6 + n % 20,
+        };
+        let email = |n: u32| -> V { V::By([&[0xE0u8][..], &n.to_be_bytes(), &[0; 11]].concat()) };
+        let thread = |n: u32| -> V {
+            V::By([&[0x70u8][..], &(n * 20 / 33).to_be_bytes(), &[0; 11]].concat())
+        };
+        let start = Instant::now();
+        let body = b"body";
+        let blob = V::Blob(td_db::checksum::sha256(body));
+        let ns: Vec<u32> = (0..EMAILS).collect();
+        for chunk in ns.chunks(64) {
+            let tk = upload(db, body);
+            let up = [Upload {
+                add: tk.add(),
+                trigrams: None,
+            }];
+            let calls: Vec<(&str, Vec<A>)> = chunk
+                .iter()
+                .map(|&n| {
+                    let args = vec![
+                        a(id(ACCOUNT)),
+                        a(email(n)),
+                        a(thread(n)),
+                        t(i64::from(n)),
+                        a(mbox(home(n))),
+                        a(blob.clone()),
+                        u(5),
+                    ];
+                    ("seed_email", args)
+                })
+                .collect();
+            ok(m.txn_op(e, OWNER, [0; 16], &calls, &up));
+        }
+        let mut calls: Vec<(&str, Vec<A>)> = vec![];
+        let flush = |m: &mut Mta<'_>, calls: &mut Vec<(&str, Vec<A>)>, e: &mut Eng<'_>| {
+            if !calls.is_empty() {
+                ok(m.txn(e, OWNER, calls));
+                calls.clear();
+            }
+        };
+        for n in 0..EMAILS {
+            let kw = |k: &str| {
+                (
+                    "seed_keyword",
+                    vec![a(id(ACCOUNT)), a(email(n)), s(k), u(5)],
+                )
+            };
+            if home(n) == 5 {
+                calls.push(kw("$draft"));
+            } else if n % 20 < 17 {
+                calls.push(kw("$seen"));
+            }
+            if n % 33 == 0 {
+                calls.push(kw("$flagged"));
+            }
+            if n % 33 == 1 && n < 32_600 {
+                calls.push((
+                    "seed_membership",
+                    vec![a(id(ACCOUNT)), a(email(n)), a(mbox(6 + n % 20)), u(5)],
+                ));
+            }
+            if calls.len() >= 62 {
+                flush(m, &mut calls, e);
+            }
+        }
+        flush(m, &mut calls, e);
+        eprintln!("load: {EMAILS} emails in {:?}", start.elapsed());
+
+        let list = m.query(e, FRONTEND, "mailbox_list", &[a(id(ACCOUNT))]);
+        let boxes: Vec<V> = list.iter().map(|r| r[0].clone()).collect();
+        let seq = 1_000_000;
+        let zero = || a(V::By(vec![0; 16]));
+        let members_next = |l: &[V]| vec![a(l[1].clone()), a(V::By(successor(l[0].by()).unwrap()))];
+        let words_next = |l: &[V]| {
+            let V::S(k) = &l[1] else { panic!() };
+            vec![a(l[0].clone()), s(&format!("{k}\u{1}"))]
+        };
+        let first = [a(id(ACCOUNT)), u(seq)];
+        let mut runs: Vec<(
+            std::time::Duration,
+            std::time::Duration,
+            Stats,
+            Stats,
+            Stats,
+        )> = vec![];
+        let mut last = None;
+        for _ in 0..5 {
+            // The two streams of statements.tdb, and td-mta's fold.
+            let t0 = Instant::now();
+            let (members, ms) = measure(
+                m,
+                e,
+                "mailbox_tally",
+                &first,
+                vec![zero(), zero()],
+                members_next,
+            );
+            let (words, ws) = measure(
+                m,
+                e,
+                "keyword_tally",
+                &[a(id(ACCOUNT))],
+                vec![zero(), s("")],
+                words_next,
+            );
+            let counts = fold(&boxes, &Tally { members, words }, seq);
+            let two = t0.elapsed();
+            // The one joined stream with exists lookups, for comparison.
+            let t1 = Instant::now();
+            let (joined, js) = measure(
+                m,
+                e,
+                "tally_joined",
+                &first,
+                vec![zero(), zero()],
+                members_next,
+            );
+            let folded = fold_members(
+                &boxes,
+                joined
+                    .into_iter()
+                    .map(|r| (r[0].clone(), r[2].clone(), !r[3].b() && !r[4].b(), r[5].b())),
+            );
+            let one = t1.elapsed();
+            assert_eq!(folded, counts, "both designs count alike");
+            runs.push((two, one, ms, ws, js));
+            last = Some(counts);
+        }
+        runs.sort_by_key(|r| r.0);
+        for (two, one, ms, ws, js) in &runs {
+            eprintln!(
+                "two streams {two:?}: memberships {ms:?}, keywords {ws:?}; joined {one:?}: {js:?}"
+            );
+        }
+        let counts = last.unwrap();
+        assert_eq!(
+            counts.values().map(|c| c.0).sum::<u64>(),
+            u64::from(EMAILS) + 988
+        );
+        let inbox = counts[&mbox(0)];
+        // Inbox: 24,000 emails, every n % 20 >= 17 unseen; its threads
+        // are n * 20 / 33 for n below 24,000.
+        assert_eq!(inbox.0, 24_000);
+        assert_eq!(inbox.1, 24_000 * 3 / 20);
+        assert_eq!(inbox.2, 23_999 * 20 / 33 + 1);
+        assert!(inbox.4);
+        eprintln!("inbox {inbox:?}, drafts {:?}", counts[&mbox(5)]);
+    });
+}
+
+/// A stream's pages and visits: (rows, pages, visits).
+type Stats = (usize, u64, u64);
+
+/// Every row of a keyset-paged query, as [`keyset`] reads it, with its
+/// pages and visits.
+fn measure(
+    m: &mut Mta<'_>,
+    e: &Eng<'_>,
+    name: &str,
+    first: &[A],
+    start: Vec<A>,
+    next: impl Fn(&[V]) -> Vec<A>,
+) -> (Vec<Vec<V>>, Stats) {
+    let (mut out, mut pages, mut work): (Vec<Vec<V>>, u64, u64) = (vec![], 0, 0);
+    let mut position = start;
+    loop {
+        let mut args = first.to_vec();
+        args.extend(position);
+        let mut cont: Option<Vec<u8>> = None;
+        let mut got = 0;
+        loop {
+            let (d, rows, token) = m.page(e, FRONTEND, name, &args, cont.as_deref()).unwrap();
+            pages += 1;
+            work += d.work;
+            got += rows.len();
+            out.extend(rows);
+            if !d.partial {
+                break;
+            }
+            cont = Some(token);
+        }
+        if got < 4096 {
+            let n = out.len();
+            return (out, (n, pages, work));
+        }
+        position = next(out.last().unwrap());
+    }
+}

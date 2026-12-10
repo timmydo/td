@@ -1,12 +1,14 @@
 -- td-mta's tables as td-db holds them, mapped from PostgreSQL schema 46
 -- by src/map.rs. Tables follow the PostgreSQL migration order. Names
 -- match PostgreSQL's, indexes and unique constraints included, so the
--- converter and the mapping tests can pair them by name. Statements
--- and roles come later; this file declares tables only.
+-- converter and the mapping tests can pair them by name. The roles
+-- and statements are statements.tdb's, which follows this file in the
+-- one schema source.
 --
 -- Shapes: an 8-byte big-endian sequence is u64; a timestamp is time
--- (milliseconds); each bigint takes the narrowest type its PostgreSQL
--- check allows; a length check is a declared bound. A check that only
+-- (milliseconds); each integer takes the narrowest type its PostgreSQL
+-- check allows, or u32 where map.rs's WIDENED says a statement needs
+-- it; a length check is a declared bound. A check that only
 -- restates a bound the type holds is not repeated. Chunk tables are
 -- blob columns, and a value past the 64 KiB row is a blob or a child
 -- row. Where a foreign key's columns lead no PostgreSQL index, td-db
@@ -116,6 +118,8 @@ table emails {
     index emails_blob (account, blob_id),
     index emails_thread (account, thread_id, id),
     index emails_received_order (account, received_at desc, id),
+    -- Ascending email pages in PostgreSQL's (received_at, id) order.
+    index emails_received_asc (account, received_at, id),
     check (origin >= 1 and origin <= 4),
     check (gateway is null or len(gateway) >= 1),
     check ((origin = 1 and peer_family is not null and peer_family in (4, 6)
@@ -134,7 +138,7 @@ table emails {
 table smtp_receipt_recipients {
     account bytes(16),
     email_id bytes(16),
-    ordinal u16,
+    ordinal u32,
     address text(254),
     primary key (account, email_id, ordinal),
     foreign key (account, email_id) references emails on delete cascade(1000),
@@ -188,7 +192,8 @@ table submissions {
     reverse_path text(254),
     send_at time,
     expires_at time,
-    recipient_count u16,
+    -- u32: submission_publish counts the recipient rows into it.
+    recipient_count u32,
     completed_at time?,
     notification u8,
     notification_email_id bytes(16)?,
@@ -206,7 +211,7 @@ table submissions {
 table recipients {
     account bytes(16),
     submission_id bytes(16),
-    ordinal u16,
+    ordinal u32,
     address text(254),
     state u8,
     uncertain bool,
@@ -266,6 +271,8 @@ table imports {
     changed u64,
     primary key (account, source_instance, source_kind, source_ref),
     foreign key (account) references accounts,
+    -- The lookups by local object the hashed key no longer orders.
+    index imports_local (account, source_kind, local_object),
     check (source_kind in (1, 3)),
     check (len(source_account) >= 1),
     check (len(source_object) >= 1),
@@ -276,7 +283,7 @@ table imports {
 table changes {
     account bytes(16),
     sequence u64,
-    operation u16,
+    operation u32,
     kind u8,
     action u8,
     object bytes(16),
@@ -788,7 +795,7 @@ table blob_summaries {
 table blob_summary_fields {
     account bytes(16),
     blob_id bytes(16),
-    ordinal u8,
+    ordinal u32,
     field bytes(..16384),
     primary key (account, blob_id, ordinal),
     foreign key (account, blob_id) references blob_summaries
@@ -974,7 +981,7 @@ table email_authentication {
 table email_dkim_signatures {
     account bytes(16),
     email_id bytes(16),
-    ordinal u8,
+    ordinal u32,
     result text(9),
     algorithm text(14)?,
     domain text(253)?,

@@ -4,7 +4,10 @@
 //! a model (tables, columns, defaults, named checks, keys, indexes,
 //! cascades), and the validated td-db tree.
 
-use super::map::{TableMap, Transform, Why, Width, ADDED_INDEXES, TABLES, UNCARRIED};
+mod exec;
+mod statements;
+
+use super::map::{TableMap, Transform, Why, Width, ADDED_INDEXES, TABLES, UNCARRIED, WIDENED};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use td_alloc::Budget;
@@ -32,7 +35,6 @@ fn schema_parses_and_plans() {
     }
     assert_eq!(s.store(), "mail");
     assert_eq!(s.version(), 1);
-    assert!(s.statements().is_empty(), "tables only");
     assert_eq!(s.tables().len(), 63);
 }
 
@@ -1576,6 +1578,7 @@ fn each_transform_fits_both_columns() {
     let tdb = tdb_tables(&s);
     let integer = |t: &str| matches!(t, "int2" | "int4" | "int8" | "integer" | "bigint");
     let (mut unheld, mut hand_used) = (Vec::new(), BTreeSet::new());
+    let mut widened_used = BTreeSet::new();
     for (pg_table, table, c) in mapped_columns() {
         let source = &pg.tables[pg_table];
         let (t, col) = target(table, &c);
@@ -1693,18 +1696,27 @@ fn each_transform_fits_both_columns() {
             let table_bound = TABLE_BOUNDED
                 .iter()
                 .find(|(t, n, _)| *t == pg_table && *n == first.name);
+            let widened = WIDENED
+                .iter()
+                .find(|(t, n, _)| *t == pg_table && *n == first.name);
             match c.how {
                 Transform::Int(w) => {
-                    let want = match (table_bound, hi) {
-                        (Some((_, _, w)), _) => *w,
-                        (None, Some(max)) => narrowest(max),
-                        (None, None) => match first.ty.as_str() {
+                    let want = match (widened, table_bound, hi) {
+                        (Some((_, _, wide)), _, Some(max)) => {
+                            // Wider than the check needs, and the check kept.
+                            assert!(*wide > narrowest(max), "{at}: widened");
+                            widened_used.insert((pg_table, first.name.clone()));
+                            *wide
+                        }
+                        (_, Some((_, _, w)), _) => *w,
+                        (_, None, Some(max)) => narrowest(max),
+                        (_, None, None) => match first.ty.as_str() {
                             "int2" => Width::U16,
                             "int4" | "integer" => Width::U32,
                             _ => Width::U64,
                         },
                     };
-                    assert_eq!(w, want, "{at}: the narrowest width");
+                    assert_eq!(w, want, "{at}: the narrowest or widened width");
                     // Unsigned only where PostgreSQL's check says so.
                     if table_bound.is_none() {
                         assert!(lo.is_some_and(|l| l >= 0), "{at}: no lower bound {lo:?}");
@@ -1724,6 +1736,7 @@ fn each_transform_fits_both_columns() {
         HAND_BOUNDS.len(),
         "a HAND_BOUNDS entry unused"
     );
+    assert_eq!(widened_used.len(), WIDENED.len(), "a WIDENED entry unused");
 }
 
 // ---- checks ----------------------------------------------------------

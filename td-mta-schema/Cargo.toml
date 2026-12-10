@@ -11,12 +11,19 @@ description = "The mail server's tables as a td-db schema, and their mapping fro
 
 [package.metadata.td-gate]
 clippy-all-targets = true
+# The executor tests hold in-memory stores, each its storage twice and
+# an engine's preallocation; four at once fit the test memory ceiling.
+test-args = "--test-threads=4"
+gate-test-args = "-- --test-threads=4"
 
 [dev-dependencies]
 td-alloc = { path = "../td-alloc" }
+td-db = { path = "../td-db" }
 td-db-client = { path = "../td-db-client" }
 td-db-plan = { path = "../td-db-plan" }
+td-db-server = { path = "../td-db-server" }
 td-db-types = { path = "../td-db-types" }
+td-primitives = { path = "../td-primitives" }
 
 [lints.rust]
 unsafe_code = "forbid"
