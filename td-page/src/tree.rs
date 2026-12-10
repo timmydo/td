@@ -17,6 +17,9 @@ pub const MAX_TITLE: usize = 200;
 pub const TEXT_PREFIX: &str = "<!doctype html><plaintext>";
 /// The most bytes of text td-web writes a page of its own from.
 pub const MAX_OWN_TEXT: usize = 4096;
+/// The most bytes of markup td-web writes a page of its own as
+/// (`pipeline::own_markup_page`).
+pub const MAX_OWN_MARKUP: usize = 1 << 20;
 
 /// What a page was made from, which decides what `F9` and a relayout do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,7 +28,8 @@ pub enum Source {
     Markup,
     /// A text page (td-web/DESIGN.md §10, "Cuts"), a reply's text or rung 3's.
     Text,
-    /// A page td-web wrote: an error, or a type it does not show.
+    /// A page td-web wrote: an error, a type it does not show, or a list
+    /// of its own (its history, its bookmarks).
     Own,
 }
 

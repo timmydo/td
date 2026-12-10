@@ -28,12 +28,22 @@ fn visits_of(value: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(value.get(8..HEAD)?.try_into().ok()?))
 }
 
-/// The last visit a row's value holds, by which the oldest is let go.
+/// The last visit a row's value holds, in seconds since the epoch.
+pub fn last_visit(value: &[u8]) -> Option<u64> {
+    Some(u64::from_be_bytes(value.get(..8)?.try_into().ok()?))
+}
+
+/// A row's visits and its title; none when td-web did not write it.
+pub fn visits_and_title(value: &[u8]) -> Option<(u32, &str)> {
+    Some((
+        visits_of(value)?,
+        core::str::from_utf8(value.get(HEAD..)?).ok()?,
+    ))
+}
+
+/// The last visit, by which the oldest is let go.
 fn last_of(value: &[u8]) -> u64 {
-    value
-        .get(..8)
-        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-        .map_or(0, u64::from_be_bytes)
+    last_visit(value).unwrap_or(0)
 }
 
 /// Records a visit to `url`, titled `title`, at `now`: its visits one

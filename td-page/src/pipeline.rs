@@ -551,6 +551,35 @@ pub fn own_page(
     })
 }
 
+/// A page td-web writes as markup of its own (a list of the pages it
+/// visited, its bookmarks), laid for `want`: no sheet but the user
+/// agent's, no picture, and `Source::Own`, so the caller knows it is not
+/// web content. Refused past `tree::MAX_OWN_MARKUP` bytes.
+pub fn own_markup_page(
+    markup: &str,
+    want: Want,
+    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    cancel: &AtomicBool,
+    page: &Budget,
+) -> Result<Page, Refusal> {
+    if markup.len() > tree::MAX_OWN_MARKUP {
+        return Err(Refusal::Limit("own markup"));
+    }
+    let tree = BudgetShared::new(page, Tree::parse(markup, Source::Own, page)?)?;
+    let styled = style(&tree, None, false, want, markup.len(), 0, cancel, page)?;
+    let laid = lay(styled, measure, want, 0, cancel, page, None, None)?;
+    Ok(Page {
+        tree,
+        markup: None,
+        sheets: None,
+        laid: Some(laid),
+        rung: Rung::Own,
+        notes: Notes::default(),
+        budget: page.try_clone()?,
+        witness: Witnessed::none("page"),
+    })
+}
+
 /// What a relayout is given: the page's parts, and the old layout kept
 /// beside the new one, or let go first.
 pub struct Again {
@@ -1950,5 +1979,26 @@ pub(crate) mod tests {
         let text = relaid_within(limit).unwrap();
         assert_eq!(text.rung, Rung::Text);
         assert_eq!(text.laid.as_ref().unwrap().want.pictures, 0);
+    }
+
+    /// td-web's own markup is a page of its own, its links laid with
+    /// their `href`s as written; past `MAX_OWN_MARKUP` it is refused.
+    #[test]
+    fn own_markup_is_laid_as_a_page_of_its_own() {
+        let page = Budget::new(256 << 20).unwrap();
+        let never = AtomicBool::new(false);
+        let markup = "<!doctype html><title>History</title><h1>History</h1>\
+                      <ul><li><a href=\"https://example.org/a?b=1&amp;c\">A</a></ul>";
+        let made = own_markup_page(markup, WANT, &mut measure(WANT), &never, &page).unwrap();
+        assert_eq!(made.rung, Rung::Own);
+        assert_eq!(made.tree.source(), Source::Own);
+        let laid = made.laid.as_ref().unwrap();
+        let &(link, _) = laid.links().first().unwrap();
+        assert_eq!(laid.tree().href(link), Some("https://example.org/a?b=1&c"));
+        let past = "x".repeat(tree::MAX_OWN_MARKUP + 1);
+        assert!(matches!(
+            own_markup_page(&past, WANT, &mut measure(WANT), &never, &page),
+            Err(Refusal::Limit("own markup"))
+        ));
     }
 }

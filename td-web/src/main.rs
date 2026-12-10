@@ -65,6 +65,7 @@ mod message;
     reason = "the shared broker codec is broader than one client"
 )]
 mod name;
+mod pages;
 mod pick;
 mod picture;
 mod pictures;

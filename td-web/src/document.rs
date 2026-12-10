@@ -101,6 +101,10 @@ pub struct Document {
     /// Ctrl+O opens in td-pdf-view where one is beside td-web
     /// (td-pdf/DESIGN.md §8.5).
     pub pdf: bool,
+    /// Whether it is a list td-web wrote from its profile (DESIGN.md §6,
+    /// "Pages of td-web's own"): its links are absolute addresses the
+    /// person chooses, as one typed is.
+    pub own_list: bool,
     /// Told the thread the document is dropped on, in tests.
     #[cfg(test)]
     pub recorder: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
@@ -143,6 +147,7 @@ impl Document {
             body,
             held: None,
             pdf: false,
+            own_list: false,
             #[cfg(test)]
             recorder: None,
         }
@@ -998,6 +1003,28 @@ impl Renderer {
     /// A page td-web writes, laid on the calling thread.
     pub fn error(&self, url: Option<Url>, why: &str, want: Want) -> Document {
         Document::own(url, 0, why, want, self.fonts(), self.budget())
+    }
+
+    /// A list td-web writes as markup of its own (DESIGN.md §6, "Pages
+    /// of td-web's own"), titled `title`, laid on the calling thread; it
+    /// has no URL, or rung 4's notice.
+    pub fn own_markup(&self, title: &str, markup: &str, want: Want) -> Document {
+        let made = (|| {
+            let memory = self
+                .budget()
+                .child(self.budget().limit())
+                .map_err(Refusal::from)?;
+            let mut measure = measure_for(self.fonts(), want, &memory);
+            let never = AtomicBool::new(false);
+            pipeline::own_markup_page(markup, want, &mut measure, &never, &memory)
+        })();
+        let mut doc = match made {
+            Ok(page) => Document::with_body(None, 0, Body::Page(page)),
+            Err(_) => Document::resources(None, 0),
+        };
+        doc.title = Some(title.into());
+        doc.own_list = true;
+        doc
     }
 
     /// Claim a reusable slot, restarting a lost worker before retrying.

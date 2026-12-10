@@ -1052,6 +1052,28 @@ takes none of its lock, and stays private: `Ctrl+Shift+P` there says
 so. A save into Downloads (§5, "Saving") is the person's own file and
 is made as in any window.
 
+**Pages of td-web's own.** td-web shows lists it writes from its
+profile as pages of its own: `pages.rs` writes their markup, every text
+and attribute escaped (`&`, `<`, `>`, `"`), into one string of at most
+td-page's `MAX_OWN_MARKUP` (1 MiB), reserved from the window's budget,
+and td-page lays it as a page of its own (`pipeline::own_markup_page`,
+td-page/DESIGN.md §4, "Pages of td-web's own"): the user agent's sheet
+alone, no picture, no URL. Such a page is shown as a page arriving
+would be: what loads is stopped, the page shown before it is a step
+back (or, on the paper a page let go for a picture's room leaves, that
+page's held entry), the forward steps go, and the list itself is no
+step. The document is marked a list of td-web's own (`own_list`), and
+that mark, not the missing URL, is what makes each link on it an
+absolute URL the profile kept, followed as one the person typed
+(`Context::SameSite` for its cookies): a list td-web wrote is no site
+of the target's, and the person chose the address from it.
+
+- **History** (`Ctrl+H`, seam action `history`): the pages visited, the
+  most recent first, each a link named by its title, else its URL, with
+  its visits; entries past the 1 MiB are counted, `N more not shown`,
+  the oldest left out. It says `Ctrl+Shift+Backspace` forgets them. In a
+  window with no profile the status row says `no history is kept`.
+
 ## 7. Other programs
 
 Firefox remains `BROWSER` for td's applications and the OpenURI
@@ -1150,6 +1172,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
 | `Ctrl+Shift+E` | the encoding row: a label typed and `Enter` decode the page in that encoding, an empty one in its own (§5, "Encodings") |
 | `Ctrl+Shift+Delete` | forget every cookie, the profile's and, in a private window, both jars' (§6, "Cookies", "Private windows") |
+| `Ctrl+H` | the history page (§6, "Pages of td-web's own") |
 | `Ctrl+Shift+Backspace` | forget the history (§6, "History") |
 | `Ctrl+Shift+P` | make the window private, or not (§6, "Private windows") |
 | `Ctrl+Shift+B` | turn blocking off for the page's site for this session, or on again, and load the page again ("Blocking") |
@@ -1283,7 +1306,7 @@ prints the action table.
   `stop`, `next-link`, `previous-link`, `follow`, `find`, `encoding`,
   `page-down`,
   `page-up`, `top`, `bottom`, `select-all`, `copy`, `save`,
-  `forget-cookies`, `forget-history`, `private`, `blocking`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
+  `forget-cookies`, `history`, `forget-history`, `private`, `blocking`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
   so; a paste is not one of its inputs.
 - **Inputs.** A key, a press and a release go through the window's own

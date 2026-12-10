@@ -167,6 +167,12 @@ pub const BINDINGS: &[Binding] = &[
         help: "Forget every cookie the session keeps; the status row says how many.",
     },
     Binding {
+        name: "history",
+        chord: Some("C-h"),
+        arguments: "",
+        help: "Show the history page: the pages visited, the latest first, each a link.",
+    },
+    Binding {
         name: "forget-history",
         chord: Some("C-S-Backspace"),
         arguments: "",

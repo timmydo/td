@@ -175,6 +175,16 @@ takes one of the tree's `MAX_PICTURES` (128) places, so that many
 further use is its own amendment, and the one that makes a rule here
 caller-neutral moves that rule from td-web/DESIGN.md to this file.
 
+**Pages of td-web's own.** td-web alone also gives td-page markup it
+writes itself, its history and bookmarks lists (td-web/DESIGN.md §6,
+"Pages of td-web's own"), through `pipeline::own_markup_page`: parsed
+as `tree::Source::Own` and laid on rung `Own`, with the user agent's
+sheet and no other, no picture, and at most `tree::MAX_OWN_MARKUP`
+(1 MiB) of markup, refused past it. It is not a path for web content:
+td-web writes that markup from its own profile, escaping every text
+and attribute it takes from there, and its links are absolute URLs the
+caller resolves without a base.
+
 ## 5. The vector painter
 
 `vector` paints a td-svg `Drawing` (td-svg/DESIGN.md §3) into a

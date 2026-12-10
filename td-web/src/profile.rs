@@ -312,6 +312,19 @@ impl Profile {
         }
     }
 
+    /// `scan` over `table`'s entries, in key order, as one snapshot.
+    pub fn scan<R>(
+        &self,
+        table: &Table,
+        scan: impl FnOnce(&mut dyn Iterator<Item = (&[u8], &[u8])>) -> R,
+    ) -> R {
+        let read = self.store.read();
+        match read.table(table.name) {
+            Some(found) => scan(&mut found.iter()),
+            None => scan(&mut core::iter::empty()),
+        }
+    }
+
     /// One write, made whole by `Writing::commit`; another waits for it.
     pub fn writing(&self) -> Writing<'_> {
         let txn = self.store.write();

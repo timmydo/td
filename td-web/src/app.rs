@@ -42,6 +42,7 @@ use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Rendere
 use crate::fetch;
 use crate::forms::Forms;
 use crate::history;
+use crate::pages;
 use crate::pick::{self, Picked, Picker};
 use crate::pictures::{self, Pictures};
 use crate::profile::{self, Forgetting, Profile, Unkept};
@@ -2934,8 +2935,15 @@ impl App {
     }
 
     fn follow_link(&mut self, link: usize) {
+        // A link on a list td-web wrote is the person's choice of an
+        // address the profile kept, as one typed is.
+        let by = if self.current.doc.own_list {
+            Chooser::Person
+        } else {
+            Chooser::Page
+        };
         match self.link_target(link) {
-            Some(Ok(reference)) => self.follow(reference, Chooser::Page),
+            Some(Ok(reference)) => self.follow(reference, by),
             Some(Err(why)) => {
                 self.message = Some(status_message(
                     self.renderer.budget(),
@@ -2965,6 +2973,10 @@ impl App {
         let laid = self.current.laid()?;
         let &(node, _) = self.current.view.ring(laid).get(link)?;
         let href = laid.tree().href(node)?;
+        if self.current.doc.own_list {
+            // A list td-web wrote has no URL; its links are absolute.
+            return Some(td_url::address(href.trim()));
+        }
         let base = self.base()?;
         Some(td_url::resolve(&base, href.trim()))
     }
@@ -4168,6 +4180,43 @@ impl App {
         history::record(profile, url, doc.title.as_deref(), cookies::now());
     }
 
+    /// Shows the history page (`Ctrl+H`, DESIGN.md §6, "Pages of
+    /// td-web's own"), the page shown before it a step back.
+    fn show_history(&mut self) {
+        let Ok(profile) = &self.profile else {
+            self.message = Some(Cow::Borrowed("no history is kept"));
+            return;
+        };
+        let Ok(markup) = pages::history(profile, &self.window_budget) else {
+            self.message = Some(Cow::Borrowed("no memory for the history page"));
+            return;
+        };
+        let doc = self
+            .renderer
+            .own_markup("History", markup.as_str(), self.want());
+        drop(markup);
+        self.show_own(doc);
+    }
+
+    /// Shows `doc`, a page of td-web's own, as a navigation would: what
+    /// loads is stopped, and the page shown is a step back.
+    fn show_own(&mut self, doc: Document) {
+        self.end_loading();
+        // As a page arriving: the entry held on the paper a page let go
+        // for a picture's room is the step back, else the page shown's;
+        // `install` lets a prompt the page waited on go.
+        let here = match self.current.held.take() {
+            Some(held) => Some(held),
+            None => self.leaving(),
+        };
+        if let Some(here) = here {
+            push_bounded(&mut self.back, here);
+        }
+        self.forward.clear();
+        self.install(doc, None, None);
+        self.focus = Focus::Page;
+    }
+
     /// Forgets the whole history (`Ctrl+Shift+Backspace`), and says how
     /// many pages went.
     fn forget_history(&mut self, admission: td_alloc::Alloc) {
@@ -4294,6 +4343,7 @@ impl App {
             "C-o" => return self.open_pdf(),
             "C-S-Delete" => return self.forget_cookies(td_alloc::Alloc::UNLIMITED),
             "C-S-Backspace" => return self.forget_history(td_alloc::Alloc::UNLIMITED),
+            "C-h" => return self.show_history(),
             "C-S-p" => return self.toggle_private(),
             "C-S-b" => return self.toggle_blocking(),
             "F8" => return self.toggle_body(),
@@ -4892,6 +4942,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+O", "open a PDF td-web does not show in td-pdf-view"),
     ("Ctrl+Shift+E", "the encoding the page is decoded in"),
     ("Ctrl+Shift+Delete", "forget every cookie"),
+    ("Ctrl+H", "the history"),
     ("Ctrl+Shift+Backspace", "forget the history"),
     (
         "Ctrl+Shift+P",
@@ -6722,6 +6773,69 @@ mod tests {
         drop(held);
         assert_eq!(term.used() - none, one);
         assert_eq!(term.limit(), cookies::TERM);
+    }
+
+    /// `Ctrl+H` shows the history, the page before a step back; a link on
+    /// it goes to its page as one typed does, with the site's `Strict`
+    /// cookies.
+    #[test]
+    fn the_history_page_lists_and_follows_the_pages_visited() {
+        let dir = td_fs::TempDir::new("td-web-history").unwrap();
+        let table = Arc::new(cookie_sites());
+        let mut app = app_with_profile(table.clone(), &dir);
+        typed(&mut app, "example.org/");
+        typed(&mut app, "example.org/next");
+        key(&mut app, "C-h");
+        settle(&mut app);
+        assert_eq!(app.title, "History - td-web");
+        assert!(app.current.doc.url.is_none());
+        let text = page_text(&app);
+        // Two visits within a second may list either first; `pages.rs`
+        // holds the order.
+        assert!(text.contains("https://example.org/next") && text.contains("Home"));
+        assert_eq!(app.back.len(), 2);
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        settle(&mut app);
+        let followed = app.current.doc.url.as_ref().unwrap().text();
+        assert!(followed.starts_with("https://example.org/"), "{followed}");
+        assert_eq!(table.sent().last().unwrap().1, "s=1; l=1", "as one typed");
+        // The history page itself is no step.
+        assert_eq!(app.back.len(), 2);
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        assert_eq!(
+            app.current.doc.url.as_ref().unwrap().text(),
+            "https://example.org/next"
+        );
+        let mut bare = app_over(Arc::new(cookie_sites()));
+        key(&mut bare, "C-h");
+        assert_eq!(bare.status_text(), "no history is kept");
+    }
+
+    /// On the paper a page let go for a picture's room left, `Ctrl+H`
+    /// keeps that page's held entry as its step back, as an arrival does;
+    /// the forward steps and a prompt the page waited on go.
+    #[test]
+    fn the_history_page_steps_back_to_a_page_let_go() {
+        let dir = td_fs::TempDir::new("td-web-history").unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        typed(&mut app, "example.org/");
+        typed(&mut app, "example.org/next");
+        key(&mut app, "M-Left");
+        settle(&mut app);
+        assert_eq!(history(&app).1, ["https://example.org/next"]);
+        app.make_room();
+        assert!(app.current.held.is_some(), "the paper");
+        // A key takes a waiting prompt before it reaches the window, so
+        // this is the window's own call, as the key's would be.
+        app.current.pending = Some((Pending::Resend(Motion::Reload), RESEND_PROMPT));
+        app.message = Some(Cow::Borrowed(RESEND_PROMPT));
+        app.show_history();
+        assert_eq!(history(&app), (vec!["https://example.org/".into()], vec![]));
+        assert!(app.current.held.is_none());
+        assert!(app.current.pending.is_none());
+        assert_ne!(app.status_text(), RESEND_PROMPT);
     }
 
     /// A navigation out as the window turns private, or back, is stopped
