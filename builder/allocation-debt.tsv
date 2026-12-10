@@ -48,10 +48,10 @@ builder/src/crypto_build.rs	allocating-conversion	12
 builder/src/crypto_build.rs	allocation-macro	32
 builder/src/crypto_build.rs	heap-owner	1
 builder/src/crypto_build.rs	unchecked-growth-or-clone	1
-builder/src/crypto_isolated.rs	allocating-conversion	83
-builder/src/crypto_isolated.rs	allocation-macro	166
+builder/src/crypto_isolated.rs	allocating-conversion	72
+builder/src/crypto_isolated.rs	allocation-macro	146
 builder/src/crypto_isolated.rs	heap-owner	2
-builder/src/crypto_isolated.rs	unchecked-growth-or-clone	19
+builder/src/crypto_isolated.rs	unchecked-growth-or-clone	14
 builder/src/crypto_musl.rs	allocating-conversion	13
 builder/src/crypto_musl.rs	allocation-macro	20
 builder/src/crypto_musl.rs	unchecked-growth-or-clone	1

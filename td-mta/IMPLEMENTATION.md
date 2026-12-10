@@ -2965,10 +2965,11 @@ code and its direct dependency do not change with backend selection.
    measurement") found no |t| above 4.5 at a million samples a path, in the
    test executables of the x86-64 portable artifact, which the pinned Rust
    1.99.1 builds with the portable flags but which are not the `td-mta`
-   binary itself; on x86-64 only: not on aarch64, whose only runs here are
-   emulated, and not for power, EM or microarchitectural leakage. Both
-   portable builds also run td-primitives' own suites, its unit tests and
-   both known-answer suites, on x86-64 and under emulation on aarch64.
+   binary itself; on x86-64 only: not on aarch64, where td runs no
+   aarch64 code, and not for power, EM or microarchitectural leakage. The
+   x86-64 portable runtime also runs td-primitives' own suites, its unit
+   tests and both known-answer suites; the aarch64 cross-build compiles
+   them.
    Both portable builds assert
    that the out-of-line bodies of routines it found branch-free (point
    addition, the bitsliced AES rounds and GHASH, kept out of line for it)
@@ -3007,10 +3008,9 @@ code and its direct dependency do not change with backend selection.
    ECDHE-RSA suites and every admitted scheme, with corrupted signatures and
    curve, hash and scheme mismatches refused (td-crypto/DESIGN.md).
    Resources and the static x86-64 musl build were
-   requalified, and the aarch64 artifact rebuilt and its functional cases
-   run under QEMU user-mode emulation; td-crypto/PORTABLE.md and
-   RESOURCES.md record the evidence. Emulation leaves aarch64 timing, core
-   behavior and resources unqualified.
+   requalified, with the evidence in td-crypto/PORTABLE.md and
+   RESOURCES.md, and the aarch64 artifact rebuilt. Its behavior, timing
+   and resources are unqualified: td runs no aarch64 code.
    Rustls remains private inside td-crypto; this replacement does not make
    its closure std-only. Algorithm, trust or format changes are
    separate explicit compatibility work.

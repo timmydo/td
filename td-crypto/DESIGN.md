@@ -1129,10 +1129,8 @@ in PORTABLE.md. M03b2d1 adds compiler-resolved API confinement;
 M03b2d2 adds the bounded local TLS smoke specified in PORTABLE.md.
 The aarch64 cross-build uses the separately pinned target library and the
 build root's Debian aarch64 cross binutils described there. It checks
-static ELF architecture
-and API confinement; PORTABLE.md's separate emulated runtime runs its
-functional cases under QEMU user-mode emulation, functional evidence only.
-Neither is x86-64 runtime or resource qualification.
+static ELF architecture and API confinement and runs no ARM code; it is
+neither aarch64 nor x86-64 runtime or resource qualification.
 Reuse compatible reviewed pins without inheriting td-net's dependency set.
 Rustls is a direct dependency of td-crypto and of td-tls-provider, with the
 same pinned line and no built-in backend. td-primitives supplies bulk digests,
@@ -1455,8 +1453,7 @@ points and six other spellings of them, refused, beside a prime-order, a
 mixed-order and an undecodable key, taken.
 
 The same tests run on the portable musl artifact as named smoke cases
-(PORTABLE.md); its aarch64 cross-build compiles them, and the emulated
-aarch64 runtime runs them under qemu-aarch64. This is functional evidence.
+(PORTABLE.md); its aarch64 cross-build compiles them but runs none.
 Allocation, stack and RSS evidence is in td-mta/RESOURCES.md and
 PORTABLE.md. The model-run cryptographic and side-channel reviews are
 scoped above; the M07 mail/TLS service integration remains open

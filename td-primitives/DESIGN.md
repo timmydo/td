@@ -302,8 +302,8 @@ differing byte, at 100,000 samples, where the `ct::eq` path reached
 |t| 82. A t below the threshold is not a proof
 that no difference exists; a smaller one needs more samples, and other
 classes may differ where these do not. Nothing was measured on aarch64:
-the only aarch64 here is QEMU's emulation (td-crypto/PORTABLE.md), whose
-timing says nothing of a real core. Power, electromagnetic emanation,
+td cross-compiles for it (td-crypto/PORTABLE.md) but runs no aarch64
+code. Power, electromagnetic emanation,
 cache-line and speculative leakage, and operand-dependent latency on other
 CPUs are not measured.
 

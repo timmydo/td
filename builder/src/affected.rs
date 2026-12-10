@@ -3680,22 +3680,8 @@ pub(crate) fn gate_crates_cli(
                 Err(e) => fail(&e),
             }
         }
-        [op] if op == "crypto-portable-emulated-runtime-inner" => {
-            match crate::crypto_isolated::emulated_runtime_inner() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => fail(&e),
-            }
-        }
         [op, flag, artifact] if op == "crypto-portable-leakage" && flag == "--artifact" => {
             match crate::crypto_isolated::leakage(&root, Path::new(artifact)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => fail(&e),
-            }
-        }
-        [op, flag, artifact]
-            if op == "crypto-portable-emulated-runtime" && flag == "--artifact" =>
-        {
-            match crate::crypto_isolated::emulated_runtime(&root, Path::new(artifact)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&e),
             }
@@ -3720,10 +3706,7 @@ pub(crate) fn gate_crates_cli(
             }
             match crate::crypto_isolated::cross_build(&root, Path::new(archives)) {
                 Ok(path) => {
-                    println!(
-                        "aarch64 cross-compiled artifact (run it with crypto-portable-emulated-runtime --artifact): {}",
-                        path.display()
-                    );
+                    println!("aarch64 cross-compiled artifact: {}", path.display());
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e),
@@ -3797,9 +3780,6 @@ pub(crate) fn gate_crates_cli(
             eprintln!("       td-builder gate-crates crypto-portable-build --archives DIRECTORY");
             eprintln!(
                 "       td-builder gate-crates crypto-portable-cross-build --archives DIRECTORY"
-            );
-            eprintln!(
-                "       td-builder gate-crates crypto-portable-emulated-runtime --artifact DIRECTORY"
             );
             eprintln!("       td-builder gate-crates crypto-portable-leakage --artifact DIRECTORY");
             eprintln!(concat!(

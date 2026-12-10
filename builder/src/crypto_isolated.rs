@@ -1223,17 +1223,10 @@ fn suite_summary(all: usize, ignored: usize) -> Result<String> {
     ))
 }
 
-/// Runs a whole td-primitives suite, under `emulator` when one is named.
-fn primitive_suite_run(binary: &str, emulator: Option<&str>, timeout: u64) -> Result<String> {
+/// Runs a whole td-primitives suite.
+fn primitive_suite_run(binary: &str, timeout: u64) -> Result<String> {
     let command = |args: &[&str]| {
-        let mut command = match emulator {
-            Some(emulator) => {
-                let mut command = Command::new(emulator);
-                command.arg(format!("/artifacts/{binary}"));
-                command
-            }
-            None => Command::new(format!("/artifacts/{binary}")),
-        };
+        let mut command = Command::new(format!("/artifacts/{binary}"));
         command.args(args).env_clear().stdin(Stdio::null());
         crate::host_bin::arm_check_child(&mut command);
         command
@@ -1287,16 +1280,8 @@ fn suite_passed(output: &str, summary: &str) -> bool {
 
 /// Which of td-primitives' hardware backends this machine selected, as its
 /// `hardware_backends_exercised` test reports them on stderr.
-fn primitive_backends(emulator: Option<&str>, timeout: u64) -> Result<Vec<String>> {
-    let binary = "/artifacts/td-primitives-smoke";
-    let mut command = match emulator {
-        Some(emulator) => {
-            let mut command = Command::new(emulator);
-            command.arg(binary);
-            command
-        }
-        None => Command::new(binary),
-    };
+fn primitive_backends(timeout: u64) -> Result<Vec<String>> {
+    let mut command = Command::new("/artifacts/td-primitives-smoke");
     let name = "td-primitives-backends";
     let errors = Path::new("/output").join(format!("{name}.err"));
     let file = fs::OpenOptions::new()
@@ -2262,9 +2247,9 @@ const STACK_PROBES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The functional cases, by executable, that every architecture's runtime
-/// runs by exact name.
-pub(crate) const FUNCTIONAL_CASES: &[(&str, &[&str])] = &[
+/// The functional cases, by executable, that the clean x86-64 runtime runs
+/// by exact name.
+const FUNCTIONAL_CASES: &[(&str, &[&str])] = &[
     ("td-crypto-smoke", CRYPTO_SMOKE_CASES),
     ("td-mta-format-smoke", FORMAT_SMOKE_CASES),
     ("td-mta-config-smoke", CONFIG_SMOKE_CASES),
@@ -2282,93 +2267,6 @@ fn portable_cases() -> impl Iterator<Item = (&'static str, &'static str, bool)> 
                 .iter()
                 .map(|(binary, case)| (*binary, *case, true)),
         )
-}
-
-/// The aarch64 functional cases under the mounted emulator, one process per
-/// case. The resource probes are x86-64 only and are not run.
-pub(crate) fn emulated_runtime_inner() -> Result<()> {
-    require_namespace(&[
-        EMULATOR,
-        "/output",
-        "/artifacts/td-mta",
-        "/artifacts/td-crypto-smoke",
-        "/artifacts/td-mta-config-smoke",
-        "/artifacts/td-mta-format-smoke",
-        "/artifacts/td-mta-transport-smoke",
-        "/artifacts/td-primitives-smoke",
-        "/artifacts/td-primitives-vectors",
-        "/artifacts/td-primitives-ssh-vectors",
-    ])?;
-    let mut command = Command::new(EMULATOR);
-    command
-        .args(["/artifacts/td-mta", "--version"])
-        .env_clear()
-        .stdin(Stdio::null());
-    crate::host_bin::arm_check_child(&mut command);
-    if bounded_output(&mut command, "arm-version", 4096, 120)? != "td-mta 0.1.0\n" {
-        return Err("emulated aarch64 binary returned an unexpected version".into());
-    }
-    println!("aarch64 emulated: PASS td-mta --version");
-    let mut passed = 0usize;
-    for (index, (binary, case)) in FUNCTIONAL_CASES
-        .iter()
-        .flat_map(|(binary, cases)| cases.iter().map(move |case| (*binary, *case)))
-        .enumerate()
-    {
-        let started = Instant::now();
-        let mut command = Command::new(EMULATOR);
-        command
-            .arg(format!("/artifacts/{binary}"))
-            .args(["--exact", case, "--test-threads=1"])
-            .env_clear()
-            .stdin(Stdio::null());
-        if binary == "td-mta-transport-smoke" {
-            command
-                .env("TD_MTA_TEST_TLS_PEER", "/artifacts/td-crypto-smoke")
-                .env("TD_MTA_TEST_PEER_EMULATOR", EMULATOR);
-        }
-        crate::host_bin::arm_check_child(&mut command);
-        let name = format!("arm-{binary}-{index}");
-        let output = bounded_output(&mut command, &name, 64 * 1024, 300).inspect_err(|_| {
-            println!("aarch64 emulated: FAIL {binary} {case}");
-            let path = Path::new("/output").join(format!("{name}.log"));
-            if let Ok(log) = read_output(&path, &name, 64 * 1024) {
-                eprintln!("emulated aarch64 failure in {case}:\n{log}");
-            }
-        })?;
-        if !output
-            .lines()
-            .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;"))
-        {
-            println!("aarch64 emulated: FAIL {binary} {case} (no single passing test)");
-            return Err(format!("emulated aarch64 case did not execute: {case}"));
-        }
-        passed += 1;
-        println!(
-            "aarch64 emulated: PASS {binary} {case} ({:.2}s)",
-            started.elapsed().as_secs_f64()
-        );
-    }
-    for PrimitiveSuite {
-        installed: binary, ..
-    } in PRIMITIVE_SUITES
-    {
-        let started = Instant::now();
-        let result = primitive_suite_run(binary, Some(EMULATOR), 900).inspect_err(|_| {
-            println!("aarch64 emulated: FAIL {binary}");
-        })?;
-        println!(
-            "aarch64 emulated: PASS {result} ({:.2}s)",
-            started.elapsed().as_secs_f64()
-        );
-    }
-    for line in primitive_backends(Some(EMULATOR), 900)? {
-        println!("aarch64 emulated: {line}");
-    }
-    println!(
-        "aarch64 emulated runtime: version, all {passed} named functional cases and the three td-primitives suites passed under user-mode emulation; the x86-64 stack, allocation and RSS probes were not run"
-    );
-    Ok(())
 }
 
 pub(crate) fn runtime_inner() -> Result<()> {
@@ -2471,12 +2369,9 @@ pub(crate) fn runtime_inner() -> Result<()> {
         installed: binary, ..
     } in PRIMITIVE_SUITES
     {
-        println!(
-            "portable runtime: {}",
-            primitive_suite_run(binary, None, 120)?
-        );
+        println!("portable runtime: {}", primitive_suite_run(binary, 120)?);
     }
-    for line in primitive_backends(None, 30)? {
+    for line in primitive_backends(30)? {
         println!("portable runtime: {line}");
     }
     let mut command = Command::new("/artifacts/td-mta-rust-allocation-probe");
@@ -2624,15 +2519,11 @@ fn portable_helper(root: &Path) -> Result<PathBuf> {
     Ok(helper)
 }
 
-/// Where the emulated runtime's namespace mounts the host's emulator.
-const EMULATOR: &str = "/emulator/qemu-aarch64";
-const EMULATOR_NAME: &str = "qemu-aarch64";
-const ARM_ARTIFACT_PREFIX: &str = "crypto-artifact-aarch64-cross-";
 const ARTIFACT_PREFIX: &str = "crypto-artifact-";
 
-/// A published portable artifact: a directory directly in .td-build-cache
-/// named by `prefix` and the NAR hash it still has.
-fn published_artifact(root: &Path, artifact: &Path, prefix: &str) -> Result<PathBuf> {
+/// A published x86-64 portable artifact: a directory directly in
+/// .td-build-cache named by `ARTIFACT_PREFIX` and the NAR hash it still has.
+fn published_artifact(root: &Path, artifact: &Path) -> Result<PathBuf> {
     let cache = root
         .join(".td-build-cache")
         .canonicalize()
@@ -2643,7 +2534,7 @@ fn published_artifact(root: &Path, artifact: &Path, prefix: &str) -> Result<Path
     let digest = artifact
         .file_name()
         .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(prefix))
+        .and_then(|name| name.strip_prefix(ARTIFACT_PREFIX))
         // So the x86-64 prefix does not also take an aarch64 artifact.
         .filter(|digest| {
             digest.len() == 64
@@ -2653,7 +2544,7 @@ fn published_artifact(root: &Path, artifact: &Path, prefix: &str) -> Result<Path
         })
         .filter(|_| artifact.parent() == Some(cache.as_path()))
         .ok_or(format!(
-            "name a published {prefix}<hash> directory in .td-build-cache"
+            "name a published {ARTIFACT_PREFIX}<hash> directory in .td-build-cache"
         ))?;
     let actual = crate::sandbox::nar_hash_of(&artifact)
         .map_err(|e| format!("hash portable artifact: {e}"))?;
@@ -2678,7 +2569,7 @@ pub(crate) fn leakage(root: &Path, artifact: &Path) -> Result<()> {
     if std::env::consts::ARCH != "x86_64" || std::env::consts::OS != "linux" {
         return Err("the leakage run measures the x86-64 artifact on x86-64 Linux only".into());
     }
-    let artifact = published_artifact(root, artifact, ARTIFACT_PREFIX)?;
+    let artifact = published_artifact(root, artifact)?;
     // The hash proves the directory unchanged, not which tree built it: name
     // both, so a recorded run cites what it measured.
     let inputs = read_output(&artifact.join("BUILD-INPUTS"), "build inputs", 256 * 1024)?;
@@ -2712,191 +2603,6 @@ pub(crate) fn leakage(root: &Path, artifact: &Path) -> Result<()> {
         crate::native_tests::run_cases(command)?;
     }
     Ok(())
-}
-
-/// The host's QEMU user-mode emulator for aarch64, the first `qemu-aarch64`
-/// on PATH. It is a host tool of this qualification, mounted read-only into
-/// the runtime namespace only, and never a build or target input.
-fn host_emulator() -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for directory in std::env::split_paths(&path) {
-        if !directory.is_absolute() {
-            continue;
-        }
-        let Ok(resolved) = directory.join(EMULATOR_NAME).canonicalize() else {
-            continue;
-        };
-        if fs::metadata(&resolved).is_ok_and(|m| m.is_file()) {
-            return Ok(resolved);
-        }
-    }
-    Err(format!(
-        "the aarch64 runtime needs QEMU user-mode emulation, and no {EMULATOR_NAME} is on PATH; nothing was run"
-    ))
-}
-
-/// The library paths `ld.so --list` printed, each as the loader named it:
-/// the target of `=>`, or a line's own absolute path (the interpreter).
-/// The vDSO has no path. An unresolved library refuses.
-fn loader_paths(listing: &str) -> Result<Vec<String>> {
-    let mut paths = Vec::new();
-    for line in listing.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.contains("not found") {
-            return Err(format!("emulator library unresolved: {line}"));
-        }
-        let named = match line.split_once("=>") {
-            Some((_, target)) => target.trim(),
-            None => line,
-        };
-        let Some(path) = named.split_whitespace().next() else {
-            continue;
-        };
-        if path.starts_with('/') && !paths.iter().any(|known| known == path) {
-            paths.push(path.to_owned());
-        }
-    }
-    Ok(paths)
-}
-
-/// Where a loader-named spelling lands inside the namespace, whose
-/// directories are all plain: `.` and empty components dropped and each
-/// `..` taking its parent. A path that is not absolute, climbs past the
-/// root or names no file refuses. (Guix's loader prints RUNPATH spellings
-/// such as `.../lib/../lib/libffi.so.8`.)
-fn lexical_path(path: &str) -> Result<String> {
-    let rest = path
-        .strip_prefix('/')
-        .ok_or_else(|| format!("emulator library path is not absolute: {path}"))?;
-    let mut parts: Vec<&str> = Vec::new();
-    for part in rest.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts
-                    .pop()
-                    .ok_or_else(|| format!("emulator library path climbs past the root: {path}"))?;
-            }
-            _ => parts.push(part),
-        }
-    }
-    if parts.is_empty() {
-        return Err(format!("emulator library path names no file: {path}"));
-    }
-    Ok(format!("/{}", parts.join("/")))
-}
-
-/// A loader-named library's host file and the namespace path to bind it at.
-/// On the host a `..` climbs out of a symlinked directory physically, so the
-/// spelling and its lexical form must reach the same file, or it refuses
-/// rather than bind one file where the guest's loader expects another.
-fn library_bind(path: &str) -> Result<(PathBuf, String)> {
-    let lexical = lexical_path(path)?;
-    let source = Path::new(path)
-        .canonicalize()
-        .map_err(|e| format!("resolve emulator library {path}: {e}"))?;
-    let reached = Path::new(&lexical)
-        .canonicalize()
-        .map_err(|e| format!("resolve emulator library {lexical}: {e}"))?;
-    if source != reached {
-        return Err(format!(
-            "emulator library {path} is {} on the host, but its spelling reaches {}",
-            source.display(),
-            reached.display()
-        ));
-    }
-    Ok((source, lexical))
-}
-
-/// What a dynamically linked emulator loads, as its own interpreter resolves
-/// it; a static emulator loads nothing.
-fn emulator_closure(emulator: &Path) -> Result<Vec<String>> {
-    let bytes = fs::read(emulator).map_err(|e| format!("read {EMULATOR_NAME}: {e}"))?;
-    let Some((offset, size)) = td_engine::elf::interp_slot(&bytes)? else {
-        return Ok(Vec::new());
-    };
-    let interpreter = bytes
-        .get(offset..offset.saturating_add(size))
-        .ok_or("emulator interpreter is out of range")?;
-    let interpreter = std::str::from_utf8(interpreter)
-        .map_err(|_| "emulator interpreter is not UTF-8")?
-        .trim_end_matches('\0');
-    lexical_path(interpreter)?;
-    let output = Command::new(interpreter)
-        .arg("--list")
-        .arg(emulator)
-        .env_clear()
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("list {EMULATOR_NAME}'s libraries: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("{interpreter} --list {EMULATOR_NAME} failed"));
-    }
-    let listing = String::from_utf8(output.stdout)
-        .map_err(|_| "emulator library listing is not UTF-8".to_owned())?;
-    let mut paths = loader_paths(&listing)?;
-    if !paths.iter().any(|path| path == interpreter) {
-        paths.push(interpreter.to_owned());
-    }
-    Ok(paths)
-}
-
-/// Run a published aarch64 cross-build's functional cases under the host's
-/// user-mode emulator, in a fresh namespace holding only those executables,
-/// the emulator and what it loads. Functional evidence only: emulation says
-/// nothing of aarch64 timing or of a real core's behavior.
-pub(crate) fn emulated_runtime(root: &Path, artifact: &Path) -> Result<()> {
-    if std::env::consts::ARCH != "x86_64" || std::env::consts::OS != "linux" {
-        return Err("the emulated aarch64 runtime currently runs on x86-64 Linux only".into());
-    }
-    let emulator = host_emulator()?;
-    let artifact = published_artifact(root, artifact, ARM_ARTIFACT_PREFIX)?;
-    let scratch = Scratch::new(root)?;
-    let artifacts = scratch.0.join("artifacts");
-    fs::create_dir(&artifacts).map_err(|e| format!("create emulated artifacts: {e}"))?;
-    for name in ARM_BINARIES.iter().chain(&["td-mta.debug"]) {
-        copy_binary(&artifact.join(name), &artifacts.join(name))?;
-    }
-    qualify_artifacts_architecture(&artifacts, Architecture::Aarch64)?;
-    let version = Command::new(&emulator)
-        .arg("--version")
-        .env_clear()
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("run {EMULATOR_NAME} --version: {e}"))?;
-    let version = String::from_utf8_lossy(&version.stdout);
-    let version = version.lines().next().unwrap_or_default().to_owned();
-    let helper = portable_helper(root)?;
-    let mut binds = vec![
-        bind(&artifacts, "/artifacts", true)?,
-        bind(&helper, "/td-builder", true)?,
-        bind(&emulator, EMULATOR, true)?,
-    ];
-    let mut bound: Vec<String> = Vec::new();
-    for path in emulator_closure(&emulator)? {
-        let (source, destination) = library_bind(&path)?;
-        if !bound.contains(&destination) {
-            binds.push(bind(&source, &destination, true)?);
-            bound.push(destination);
-        }
-    }
-    println!(
-        "aarch64 runtime: {} ({version}), user-mode emulation; functional evidence only, no aarch64 timing or core behavior",
-        emulator.display()
-    );
-    enter(
-        "/td-builder",
-        &[
-            "gate-crates".into(),
-            "crypto-portable-emulated-runtime-inner".into(),
-        ],
-        &binds,
-        &scratch.0.join("runtime"),
-        true,
-    )
 }
 
 fn build_architecture(
@@ -3243,68 +2949,6 @@ Disassembly of section .text:\n\n\
     }
 
     #[test]
-    fn emulator_closure_takes_each_resolved_path_once_and_refuses_a_missing_one() {
-        let listing = "\tlinux-vdso.so.1 (0x00007ffd)\n\
-            \tlibz.so.1 => /gnu/store/z/lib/libz.so.1 (0x00007f01)\n\
-            \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f02)\n\
-            \tlibz.so.1 => /gnu/store/z/lib/libz.so.1 (0x00007f01)\n\
-            \t/lib64/ld-linux-x86-64.so.2 (0x00007f03)\n";
-        assert_eq!(
-            loader_paths(listing).unwrap(),
-            [
-                "/gnu/store/z/lib/libz.so.1",
-                "/lib/x86_64-linux-gnu/libc.so.6",
-                "/lib64/ld-linux-x86-64.so.2",
-            ]
-        );
-        assert!(loader_paths("\tlibgnutls.so.30 => not found\n").is_err());
-        assert!(loader_paths("").unwrap().is_empty());
-        // Guix's loader prints RUNPATH spellings, kept as printed.
-        let runpath = "\tlibffi.so.8 => /gnu/store/f/lib/../lib/libffi.so.8 (0x1)\n";
-        assert_eq!(
-            loader_paths(runpath).unwrap(),
-            ["/gnu/store/f/lib/../lib/libffi.so.8"]
-        );
-    }
-
-    #[test]
-    fn library_paths_bind_where_their_spelling_lands_and_nowhere_else() {
-        for (path, lexical) in [
-            (
-                "/gnu/store/f/lib/../lib/libffi.so.8",
-                "/gnu/store/f/lib/libffi.so.8",
-            ),
-            ("/lib/./x.so", "/lib/x.so"),
-            ("/lib//x.so", "/lib/x.so"),
-            ("/lib64/ld-linux-x86-64.so.2", "/lib64/ld-linux-x86-64.so.2"),
-        ] {
-            assert_eq!(lexical_path(path).unwrap(), lexical, "{path}");
-        }
-        for path in ["lib/x.so", "/..", "/lib/../../x.so", "/", "/lib/.."] {
-            assert!(lexical_path(path).is_err(), "{path}");
-        }
-        let scratch = crate::test_temp::TempDir::new("td-crypto-emulator-libs").unwrap();
-        let real = scratch.join("store/lib");
-        fs::create_dir_all(&real).unwrap();
-        fs::write(real.join("x.so"), b"real").unwrap();
-        symlink(real.join("x.so"), real.join("x.so.1")).unwrap();
-        let root = scratch.to_str().unwrap();
-        // A symlinked file and a `..` through plain directories bind fine.
-        let (source, destination) =
-            library_bind(&format!("{root}/store/lib/../lib/x.so.1")).unwrap();
-        assert_eq!(source, real.join("x.so").canonicalize().unwrap());
-        assert_eq!(destination, format!("{root}/store/lib/x.so.1"));
-        // A `..` out of a symlinked directory reaches another file on the
-        // host than its spelling does in the namespace.
-        symlink(&real, scratch.join("link")).unwrap();
-        fs::create_dir_all(scratch.join("lib")).unwrap();
-        fs::write(scratch.join("lib/x.so"), b"other").unwrap();
-        let error = library_bind(&format!("{root}/link/../lib/x.so")).unwrap_err();
-        assert!(error.contains("its spelling reaches"), "{error}");
-        assert!(library_bind(&format!("{root}/store/lib/missing.so")).is_err());
-    }
-
-    #[test]
     fn every_portable_case_is_named_once_and_probes_follow_the_functional_cases() {
         let cases: Vec<_> = portable_cases().collect();
         let functional: usize = FUNCTIONAL_CASES.iter().map(|(_, cases)| cases.len()).sum();
@@ -3313,7 +2957,7 @@ Disassembly of section .text:\n\n\
         for (binary, case, ignored) in &cases {
             assert!(seen.insert((*binary, *case)), "{binary} {case}");
             assert_eq!(*ignored, STACK_PROBES.contains(&(*binary, *case)));
-            assert!(ARM_BINARIES.contains(binary), "{binary}");
+            assert!(BINARIES.contains(binary), "{binary}");
         }
         assert!(cases
             .iter()
@@ -3962,20 +3606,18 @@ Disassembly of section .text:\n\n\
             crate::crypto_portable::publish_tree(&source, &cache, "artifact-aarch64-cross", &hash)
                 .unwrap();
         assert_eq!(
-            published_artifact(root.path(), &x86, ARTIFACT_PREFIX).unwrap(),
+            published_artifact(root.path(), &x86).unwrap(),
             x86.canonicalize().unwrap()
         );
-        assert!(published_artifact(root.path(), &arm, ARM_ARTIFACT_PREFIX).is_ok());
-        // Each command takes only its own architecture's artifact.
-        assert!(published_artifact(root.path(), &arm, ARTIFACT_PREFIX).is_err());
-        assert!(published_artifact(root.path(), &x86, ARM_ARTIFACT_PREFIX).is_err());
+        // An aarch64 artifact is refused even when its hash matches.
+        assert!(published_artifact(root.path(), &arm).is_err());
         // A directory outside the cache is refused even when its hash matches.
         let outside = root
             .path()
             .join(x86.file_name().and_then(|name| name.to_str()).unwrap());
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("binary"), b"same").unwrap();
-        assert!(published_artifact(root.path(), &outside, ARTIFACT_PREFIX).is_err());
+        assert!(published_artifact(root.path(), &outside).is_err());
         // A name whose digest is not 64 lowercase hex digits names nothing.
         let digest = hash.strip_prefix("sha256:").unwrap();
         for name in [
@@ -3987,7 +3629,7 @@ Disassembly of section .text:\n\n\
             fs::create_dir(&path).unwrap();
             fs::write(path.join("binary"), b"same").unwrap();
             // Refused by the name check, before any hash is compared.
-            assert!(published_artifact(root.path(), &path, ARTIFACT_PREFIX)
+            assert!(published_artifact(root.path(), &path)
                 .unwrap_err()
                 .contains("name a published"));
         }
@@ -3995,10 +3637,10 @@ Disassembly of section .text:\n\n\
         // the published directory.
         let link = cache.join("crypto-artifact-link");
         symlink(&outside, &link).unwrap();
-        assert!(published_artifact(root.path(), &link, ARTIFACT_PREFIX).is_err());
+        assert!(published_artifact(root.path(), &link).is_err());
         // Changed bytes no longer match the name.
         fs::write(x86.join("binary"), b"evil").unwrap();
-        assert!(published_artifact(root.path(), &x86, ARTIFACT_PREFIX)
+        assert!(published_artifact(root.path(), &x86)
             .unwrap_err()
             .contains("differs from its published hash"));
     }
