@@ -8,8 +8,10 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::time::Instant;
 
-use td_kv::{Error as KvError, Store};
+use td_kv::{Error as KvError, ReadTxn, Store, WriteTxn};
 use td_ui::xdg::{self, Base};
 
 /// The store's path under the data directory.
@@ -22,6 +24,11 @@ pub const VERSION: &[u8] = b"1";
 /// The table the version is kept in, under `VERSION_KEY`.
 const META: &str = "meta";
 const VERSION_KEY: &[u8] = b"version";
+/// `meta`'s mark that a rewrite of the log is owed (DESIGN.md §6, "The
+/// profile", "Rewrites owed"), put in the commit that asks for it.
+const REWRITE_KEY: &[u8] = b"rewrite";
+/// The fewest seconds between two rewrites a commit makes when owed.
+pub const REWRITE_INTERVAL: u64 = 60;
 /// The most bytes the profile's entries hold together, as td-kv counts
 /// an entry: its table's name, key and value and 13 bytes of framing.
 pub const BUDGET: usize = 1536 << 10;
@@ -37,6 +44,28 @@ pub const MAX_FILE: u64 = 6 << 20;
 const MAX_PATH: usize = 4096;
 /// What td-kv adds to an entry's table, key and value.
 const ENTRY_FRAMING: usize = 13;
+
+/// A table the profile keeps, and its share of the bounds.
+pub struct Table {
+    pub name: &'static str,
+    /// The most entries it holds.
+    pub rows: usize,
+    /// The most bytes its entries hold, as `BUDGET` counts them.
+    pub bytes: usize,
+}
+
+/// The persistent cookies (DESIGN.md §6, "Cookies"), at most as many as
+/// the jar keeps.
+pub const COOKIES: Table = Table {
+    name: "cookies",
+    rows: crate::cookies::MAX_COOKIES,
+    bytes: 768 << 10,
+};
+
+/// Every table but `meta`, whose shares fit `BUDGET` and `MAX_ROWS` with
+/// `meta`'s two entries beside them.
+#[cfg(test)]
+const TABLES: &[&Table] = &[&COOKIES];
 
 /// Why the profile is not kept this run: td-web runs on, keeping
 /// nothing between runs.
@@ -55,6 +84,8 @@ pub enum Unkept {
     Version,
     /// The file system refused it.
     Io,
+    /// No memory to share it between the window and its fetches.
+    Memory,
 }
 
 impl Unkept {
@@ -67,6 +98,7 @@ impl Unkept {
             Self::TooLarge => "too-large",
             Self::Version => "version",
             Self::Io => "unreadable",
+            Self::Memory => "no-memory",
         }
     }
 
@@ -81,6 +113,7 @@ impl Unkept {
                 "nothing is kept between runs: the profile is of another td-web, left as it is"
             }
             Self::Io => "nothing is kept between runs: the profile could not be read",
+            Self::Memory => "nothing is kept between runs: no memory for the profile",
         }
     }
 }
@@ -94,6 +127,36 @@ impl fmt::Display for Unkept {
 /// The open profile.
 pub struct Profile {
     store: Store,
+    /// The clock rewrites are spaced by.
+    began: Instant,
+    /// The second, since `began`, of the last rewrite tried, plus one;
+    /// none tried, zero.
+    rewritten: AtomicU64,
+    /// The generation the last owed mark was written with: each mark is
+    /// another, so a rewrite takes away only the mark it found.
+    marks: AtomicU64,
+    /// Called between a rewrite and its taking the mark away, in tests.
+    #[cfg(test)]
+    between: std::sync::Mutex<Option<Between>>,
+}
+
+/// What a test runs between a rewrite and its taking the mark away.
+#[cfg(test)]
+type Between = Box<dyn FnOnce(&Profile) + Send>;
+
+/// The most bytes of an owed mark a rewrite remembers: a generation's.
+const MARK: usize = 8;
+
+/// What forgetting a table's rows did to the profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forgetting {
+    /// The rows are gone, and their bytes from the file.
+    Done,
+    /// The rows are gone, but the disk refused the rewrite: their bytes
+    /// stay in the file until the rewrite owed is made.
+    Owed,
+    /// The profile refused the write: it holds them still.
+    Refused,
 }
 
 /// A profile opened, and whether a damaged one was set aside for it.
@@ -141,8 +204,24 @@ pub fn open_at(file: &Path, aside: &Path) -> Result<Opened, Unkept> {
         }
         Err(other) => return Err(kv_unkept(other)),
     };
-    let profile = Profile { store };
+    let profile = Profile {
+        store,
+        began: Instant::now(),
+        rewritten: AtomicU64::new(0),
+        marks: AtomicU64::new(0),
+        #[cfg(test)]
+        between: std::sync::Mutex::new(None),
+    };
     profile.admit()?;
+    // Past the generation a mark kept from the last run holds.
+    let (found, len) = profile.mark();
+    if let Some(generation) = found.get(..len).and_then(|bytes| bytes.try_into().ok()) {
+        profile.marks.store(u64::from_be_bytes(generation), SeqCst);
+    }
+    if profile.owes_rewrite() {
+        // Kept owed when refused, for the next commit past the interval.
+        let _ = profile.rewrite();
+    }
     Ok(Opened { profile, set_aside })
 }
 
@@ -199,10 +278,298 @@ impl Profile {
         }
         (rows, bytes)
     }
+
+    /// Calls `row` with each of `table`'s entries, in key order.
+    pub fn each(&self, table: &Table, mut row: impl FnMut(&[u8], &[u8])) {
+        let read = self.store.read();
+        if let Some(found) = read.table(table.name) {
+            for (key, value) in found.iter() {
+                row(key, value);
+            }
+        }
+    }
+
+    /// One write, made whole by `Writing::commit`; another waits for it.
+    pub fn writing(&self) -> Writing<'_> {
+        let txn = self.store.write();
+        // Taken under the writer's lock, so it is the write's base.
+        let base = self.store.read();
+        Writing {
+            profile: self,
+            txn,
+            base: Some(base),
+            added_rows: 0,
+            added_bytes: 0,
+        }
+    }
+}
+
+/// What an entry of `table` with `key` and `value` costs of `BUDGET`.
+fn entry_bytes(table: &Table, key: &[u8], value: &[u8]) -> usize {
+    ENTRY_FRAMING
+        .saturating_add(table.name.len())
+        .saturating_add(key.len())
+        .saturating_add(value.len())
+}
+
+/// A write to the profile: puts and removals, fitted to a table's bounds
+/// and committed together, or not at all.
+pub struct Writing<'a> {
+    profile: &'a Profile,
+    txn: WriteTxn<'a>,
+    /// The tables as the write found them, dropped before the commit so
+    /// td-kv need not copy them.
+    base: Option<ReadTxn>,
+    /// The entries, and their bytes, the write adds under keys the base
+    /// does not hold.
+    added_rows: usize,
+    added_bytes: usize,
+}
+
+impl Writing<'_> {
+    /// Whether `table` held `key` as the write found it, before its own
+    /// changes.
+    pub fn found(&self, table: &Table, key: &[u8]) -> bool {
+        self.base
+            .as_ref()
+            .and_then(|base| base.table(table.name))
+            .is_some_and(|found| found.get(key).is_some())
+    }
+
+    /// Accounts for `key` leaving the write's view of `table`.
+    fn leaving(&mut self, table: &Table, key: &[u8]) {
+        if self.found(table, key) {
+            return;
+        }
+        if let Some(old) = self.txn.get(table.name, key) {
+            let old = entry_bytes(table, key, old);
+            self.added_rows = self.added_rows.saturating_sub(1);
+            self.added_bytes = self.added_bytes.saturating_sub(old);
+        }
+    }
+
+    /// What `table` holds under `key`, the write's own changes included.
+    pub fn get(&self, table: &Table, key: &[u8]) -> Option<&[u8]> {
+        self.txn.get(table.name, key)
+    }
+
+    /// Puts `value` under `key` in `table`.
+    pub fn put(&mut self, table: &Table, key: &[u8], value: &[u8]) {
+        self.leaving(table, key);
+        if !self.found(table, key) {
+            self.added_rows = self.added_rows.saturating_add(1);
+            self.added_bytes = self
+                .added_bytes
+                .saturating_add(entry_bytes(table, key, value));
+        }
+        self.put_entry(table.name, key, value);
+    }
+
+    /// td-kv's insert, the write's one (recorded allocation debt).
+    fn put_entry(&mut self, table: &str, key: &[u8], value: &[u8]) {
+        self.txn.insert(table, key, value);
+    }
+
+    /// Removes `key` from `table`, writing nothing when it holds none:
+    /// whether it held one.
+    pub fn remove(&mut self, table: &Table, key: &[u8]) -> bool {
+        if self.txn.get(table.name, key).is_none() {
+            return false;
+        }
+        self.leaving(table, key);
+        self.txn.remove(table.name, key);
+        true
+    }
+
+    /// Removes every entry of `table` the write found; made before any
+    /// put to it.
+    pub fn clear(&mut self, table: &Table) {
+        let Some(base) = self.base.take() else {
+            return;
+        };
+        if let Some(found) = base.table(table.name) {
+            for (key, _) in found.iter() {
+                self.txn.remove(table.name, key);
+            }
+        }
+        self.base = Some(base);
+        self.added_rows = 0;
+        self.added_bytes = 0;
+    }
+
+    /// Removes each entry of `table` the write found that `keep` refuses.
+    pub fn retain(&mut self, table: &Table, keep: impl Fn(&[u8], &[u8]) -> bool) {
+        let Some(base) = self.base.take() else {
+            return;
+        };
+        if let Some(found) = base.table(table.name) {
+            for (key, value) in found.iter() {
+                if !keep(key, value) {
+                    self.txn.remove(table.name, key);
+                }
+            }
+        }
+        self.base = Some(base);
+    }
+
+    /// `table`'s entries and bytes as the write leaves them.
+    fn usage(&self, table: &Table) -> (usize, usize) {
+        let (mut rows, mut bytes) = (self.added_rows, self.added_bytes);
+        if let Some(found) = self.base.as_ref().and_then(|base| base.table(table.name)) {
+            for (key, _) in found.iter() {
+                if let Some(value) = self.txn.get(table.name, key) {
+                    rows = rows.saturating_add(1);
+                    bytes = bytes.saturating_add(entry_bytes(table, key, value));
+                }
+            }
+        }
+        (rows, bytes)
+    }
+
+    /// Removes the entries the base held of `table`, and the write left as
+    /// it found them, that `order` puts first, the least first, until the
+    /// table is within its bounds: whether it is. Entries the write puts,
+    /// new or again, the same bytes put again included, are not removed.
+    pub fn fit<K: Ord>(&mut self, table: &Table, order: impl Fn(&[u8]) -> K) -> bool {
+        loop {
+            let (rows, bytes) = self.usage(table);
+            if rows <= table.rows && bytes <= table.bytes {
+                return true;
+            }
+            let Some(base) = self.base.take() else {
+                return false;
+            };
+            // An entry the write left alone reads through to the base's
+            // own bytes; one it put is its own copy, whatever its bytes.
+            let least = base.table(table.name).and_then(|found| {
+                found
+                    .iter()
+                    .filter(|(key, value)| {
+                        self.txn
+                            .get(table.name, key)
+                            .is_some_and(|now| core::ptr::eq(now, *value))
+                    })
+                    .min_by_key(|(_, value)| order(value))
+                    .map(|(key, _)| key)
+            });
+            let Some(least) = least else {
+                self.base = Some(base);
+                return false;
+            };
+            self.txn.remove(table.name, least);
+            self.base = Some(base);
+        }
+    }
+
+    /// Marks the profile as owing a rewrite of its log, durable with
+    /// this write (DESIGN.md §6, "The profile", "Rewrites owed").
+    pub fn owe_rewrite(&mut self) {
+        let generation = self.profile.marks.fetch_add(1, SeqCst).wrapping_add(1);
+        self.put_entry(META, REWRITE_KEY, &generation.to_be_bytes());
+    }
+
+    /// Makes the write durable, or refuses it whole; then makes a
+    /// rewrite owed, unless one was tried within `REWRITE_INTERVAL`.
+    pub fn commit(self) -> Result<(), Unkept> {
+        let profile = self.profile;
+        self.commit_only()?;
+        if profile.owes_rewrite() && profile.rewrite_due() {
+            // Refused, it stays owed.
+            let _ = profile.rewrite();
+        }
+        Ok(())
+    }
+
+    /// Makes the write durable and the profile's log rewritten at once,
+    /// as the person's forgetting asks: what it removed leaves the file.
+    pub fn commit_and_rewrite(mut self) -> Forgetting {
+        self.owe_rewrite();
+        let profile = self.profile;
+        if self.commit_only().is_err() {
+            return Forgetting::Refused;
+        }
+        match profile.rewrite() {
+            Ok(()) => Forgetting::Done,
+            Err(_) => Forgetting::Owed,
+        }
+    }
+
+    fn commit_only(mut self) -> Result<(), Unkept> {
+        self.base = None;
+        self.txn.commit().map_err(|_| Unkept::Io)
+    }
+}
+
+impl Profile {
+    /// Whether a rewrite of the log is owed.
+    fn owes_rewrite(&self) -> bool {
+        let read = self.store.read();
+        read.table(META)
+            .and_then(|meta| meta.get(REWRITE_KEY))
+            .is_some()
+    }
+
+    /// Whether no rewrite was tried within `REWRITE_INTERVAL`; if so, the
+    /// one about to be is counted from now.
+    fn rewrite_due(&self) -> bool {
+        let now = self.began.elapsed().as_secs().saturating_add(1);
+        let last = self.rewritten.load(SeqCst);
+        (last == 0 || now.saturating_sub(last) >= REWRITE_INTERVAL)
+            && self
+                .rewritten
+                .compare_exchange(last, now, SeqCst, SeqCst)
+                .is_ok()
+    }
+
+    /// Rewrites the store's log to hold its live entries alone, so what
+    /// was removed is no longer in the file, then lets the owed mark go
+    /// (DESIGN.md §6, "The profile", "At rest").
+    pub fn rewrite(&self) -> Result<(), Unkept> {
+        let now = self.began.elapsed().as_secs().saturating_add(1);
+        self.rewritten.store(now, SeqCst);
+        let (found, len) = self.mark();
+        self.store.compact().map_err(|_| Unkept::Io)?;
+        #[cfg(test)]
+        if let Some(between) = self.between.lock().ok().and_then(|mut slot| slot.take()) {
+            between(self);
+        }
+        // After the rewrite, so a crash between leaves it owed; and only
+        // the mark it found, so one a commit put meanwhile stays owed.
+        let mut txn = self.store.write();
+        if len > 0 && txn.get(META, REWRITE_KEY) == found.get(..len) {
+            txn.remove(META, REWRITE_KEY);
+        }
+        txn.commit().map_err(|_| Unkept::Io)
+    }
+
+    /// The owed mark as it stands, at most `MARK` bytes of it, and how
+    /// many; none owed, none. A longer mark is no generation, and never
+    /// matches.
+    fn mark(&self) -> ([u8; MARK], usize) {
+        let mut found = [0u8; MARK];
+        let read = self.store.read();
+        let len = match read.table(META).and_then(|meta| meta.get(REWRITE_KEY)) {
+            Some(mark) if mark.len() <= MARK => {
+                if let Some(to) = found.get_mut(..mark.len()) {
+                    to.copy_from_slice(mark);
+                }
+                mark.len()
+            }
+            Some(_) => MARK.saturating_add(1),
+            None => 0,
+        };
+        (found, len)
+    }
+
+    /// As though `REWRITE_INTERVAL` had passed since the last rewrite.
+    #[cfg(test)]
+    pub fn let_interval_pass(&self) {
+        self.rewritten.store(0, SeqCst);
+    }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use std::ffi::OsString;
@@ -333,6 +700,168 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         rows(MAX_ROWS);
         assert!(matches!(open_in(&dir), Err(Unkept::TooLarge)));
+    }
+
+    /// The tables' shares, with `meta`'s two entries, fit the profile's
+    /// bounds, so a profile td-web wrote always opens again.
+    #[test]
+    fn the_tables_fit_the_profiles_bounds() {
+        let meta = 2 * ENTRY_FRAMING
+            + 2 * META.len()
+            + VERSION_KEY.len()
+            + VERSION.len()
+            + REWRITE_KEY.len()
+            + MARK;
+        let bytes: usize = TABLES.iter().map(|table| table.bytes).sum();
+        let rows: usize = TABLES.iter().map(|table| table.rows).sum();
+        assert!(bytes + meta <= BUDGET, "{bytes}");
+        assert!(rows + 2 <= MAX_ROWS, "{rows}");
+    }
+
+    const SMALL: Table = Table {
+        name: "small",
+        rows: 3,
+        bytes: 3 * (ENTRY_FRAMING + 5 + 1 + 8),
+    };
+
+    fn small_rows(profile: &Profile) -> Vec<(u8, u64)> {
+        let mut all = Vec::new();
+        profile.each(&SMALL, |key, value| {
+            all.push((key[0], u64::from_be_bytes(value.try_into().unwrap())));
+        });
+        all
+    }
+
+    /// A write past its table's bounds lets the base's least go first,
+    /// never what it added itself; one it cannot fit is not committed.
+    #[test]
+    fn a_write_fits_its_table_letting_the_least_go() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        let profile = open_in(&dir).unwrap().profile;
+        let mut writing = profile.writing();
+        for (key, order) in [(b'a', 30u64), (b'b', 10), (b'c', 20)] {
+            writing.put(&SMALL, &[key], &order.to_be_bytes());
+        }
+        assert!(writing.fit(&SMALL, |value| u64::from_be_bytes(
+            value.try_into().unwrap()
+        )));
+        writing.commit().unwrap();
+        let mut writing = profile.writing();
+        writing.put(&SMALL, b"d", &40u64.to_be_bytes());
+        writing.put(&SMALL, b"a", &50u64.to_be_bytes());
+        assert!(writing.fit(&SMALL, |value| u64::from_be_bytes(
+            value.try_into().unwrap()
+        )));
+        writing.commit().unwrap();
+        assert_eq!(small_rows(&profile), [(b'a', 50), (b'c', 20), (b'd', 40)]);
+        // A row the write puts again stays, however early its order.
+        let mut writing = profile.writing();
+        writing.put(&SMALL, b"c", &5u64.to_be_bytes());
+        writing.put(&SMALL, b"e", &60u64.to_be_bytes());
+        assert!(writing.fit(&SMALL, |value| u64::from_be_bytes(
+            value.try_into().unwrap()
+        )));
+        writing.commit().unwrap();
+        assert_eq!(small_rows(&profile), [(b'a', 50), (b'c', 5), (b'e', 60)]);
+        // So does one put again with the bytes it had.
+        let mut writing = profile.writing();
+        writing.put(&SMALL, b"c", &5u64.to_be_bytes());
+        writing.put(&SMALL, b"f", &70u64.to_be_bytes());
+        assert!(writing.fit(&SMALL, |value| u64::from_be_bytes(
+            value.try_into().unwrap()
+        )));
+        writing.commit().unwrap();
+        assert_eq!(small_rows(&profile), [(b'c', 5), (b'e', 60), (b'f', 70)]);
+        // Removing what is absent writes nothing.
+        let before = profile.store.log_len();
+        let mut writing = profile.writing();
+        writing.remove(&SMALL, b"z");
+        writing.commit().unwrap();
+        assert_eq!(profile.store.log_len(), before);
+        // Four added at once cannot fit three, whatever the base gives.
+        let mut writing = profile.writing();
+        for key in *b"wxyz" {
+            writing.put(&SMALL, &[key], &1u64.to_be_bytes());
+        }
+        assert!(!writing.fit(&SMALL, |_| 0));
+        drop(writing);
+        assert_eq!(small_rows(&profile).len(), 3);
+        let mut writing = profile.writing();
+        writing.clear(&SMALL);
+        writing.commit().unwrap();
+        assert!(small_rows(&profile).is_empty());
+    }
+
+    fn file_holds(dir: &TempDir, needle: &[u8]) -> bool {
+        let bytes = std::fs::read(paths(dir).0).unwrap();
+        bytes.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// A rewrite the disk refuses stays owed: the first commit past the
+    /// interval makes it, and so does the next start.
+    #[test]
+    fn a_refused_rewrite_stays_owed() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        // td-kv writes its rewrite here, which a directory refuses.
+        let blocker = dir.path().join("td-web/profile.tdkv.compact");
+        let profile = open_in(&dir).unwrap().profile;
+        let forget = |profile: &Profile, secret: &[u8]| {
+            let mut writing = profile.writing();
+            writing.put(&SMALL, b"s", secret);
+            writing.commit().unwrap();
+            std::fs::create_dir(&blocker).unwrap();
+            let mut writing = profile.writing();
+            writing.clear(&SMALL);
+            assert_eq!(writing.commit_and_rewrite(), Forgetting::Owed);
+            std::fs::remove_dir(&blocker).unwrap();
+            assert!(profile.owes_rewrite());
+        };
+        forget(&profile, b"s3cr3t-one");
+        let mut writing = profile.writing();
+        writing.put(&SMALL, b"t", b"1");
+        writing.commit().unwrap();
+        assert!(file_holds(&dir, b"s3cr3t-one"), "tried within the interval");
+        profile.let_interval_pass();
+        let mut writing = profile.writing();
+        writing.put(&SMALL, b"t", b"2");
+        writing.commit().unwrap();
+        assert!(!file_holds(&dir, b"s3cr3t-one"), "made past it");
+        assert!(!profile.owes_rewrite());
+        forget(&profile, b"s3cr3t-two");
+        drop(profile);
+        let profile = open_in(&dir).unwrap().profile;
+        assert!(!file_holds(&dir, b"s3cr3t-two"), "made at the start");
+        assert!(!profile.owes_rewrite());
+        let mut writing = profile.writing();
+        writing.clear(&SMALL);
+        assert_eq!(writing.commit_and_rewrite(), Forgetting::Done);
+    }
+
+    /// A rewrite takes away only the mark it found: one a commit put
+    /// between the rewrite and its taking the mark away stays owed, and
+    /// so does the value that commit removed.
+    #[test]
+    fn a_mark_put_during_a_rewrite_stays_owed() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        let profile = open_in(&dir).unwrap().profile;
+        let mut writing = profile.writing();
+        writing.put(&SMALL, b"s", b"s3cr3t");
+        writing.commit().unwrap();
+        *profile.between.lock().unwrap() = Some(Box::new(|profile: &Profile| {
+            // A logout within the interval: its rewrite is not yet due.
+            let mut writing = profile.writing();
+            writing.remove(&SMALL, b"s");
+            writing.owe_rewrite();
+            writing.commit().unwrap();
+        }));
+        let mut writing = profile.writing();
+        writing.put(&SMALL, b"t", b"1");
+        assert_eq!(writing.commit_and_rewrite(), Forgetting::Done);
+        assert!(profile.owes_rewrite(), "the logout's mark");
+        assert!(file_holds(&dir, b"s3cr3t"));
+        drop(profile);
+        let _reopened = open_in(&dir).unwrap().profile;
+        assert!(!file_holds(&dir, b"s3cr3t"), "made at the start");
     }
 
     /// A store td-kv cannot read is set aside, its bytes kept, and a new

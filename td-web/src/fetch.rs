@@ -1170,7 +1170,7 @@ pub mod tests {
             term.used(),
             empty + "sid".len() + "active".len() + "example.org".len() + "/".len()
         );
-        assert_eq!(cookies.forget(), 1);
+        assert_eq!(cookies.forget().cookies, 1);
         assert_eq!(term.used(), empty);
         drop(cookies);
         assert_eq!(term.used(), metadata);

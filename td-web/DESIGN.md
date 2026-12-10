@@ -804,14 +804,45 @@ the jail is the account's own (§3). `profile.rs` holds it:
   under LUKS2 when the machine was installed encrypted
   (td-install/ENCRYPTION.md, "Scope"); on an unencrypted install
   anyone who reads the disk reads it. Within the running system the
-  account's home is td-web's alone (§3).
+  account's home is td-web's alone (§3). td-kv's log is append-only: a
+  removed entry stays in the file until td-kv rewrites the log, which
+  it does once the log is past twice its live entries and 1 MiB, and
+  which td-web asks for when the person forgets what a table holds,
+  and when a site expires a cookie the profile held ("Cookies", "Kept
+  between runs"; "Rewrites owed", below). A rewrite renames a new file
+  into place; the disk blocks the old one held are freed, not
+  overwritten (btrfs copies on write), so what was removed stays on
+  the disk until reused, and only the disk layer's encryption keeps it
+  from a reader of the disk. A profile set aside as damaged is the
+  person's file, never read or written by td-web again, forgetting
+  included: it may hold what was forgotten since, until the person
+  removes it.
+- **Rewrites owed.** A write that asks for a rewrite marks it owed in
+  the same commit (`meta`'s `rewrite`), so the removal and the mark
+  are durable together. Each mark is a generation of its own, and a
+  rewrite takes away only the mark it found before it began, so one a
+  commit put meanwhile stays owed. The person's forgetting rewrites at
+  once. A site's logout rewrites at most once in `REWRITE_INTERVAL`
+  (60 seconds) of the run, so no site can make each answer rewrite the
+  whole profile. A rewrite asked
+  sooner, or one the disk refused, stays owed: the first commit after
+  the interval makes it, and so does the next startup, so a crash
+  between a commit and its rewrite leaves what was removed in the file
+  no further than the next start.
 
 The control seam's `profile` field (§8, "Driving") is `kept` and the
 bytes the profile holds, or why none is kept: `none`, `no-directory`,
-`locked`, `too-large`, `version` or `unreadable`.
+`locked`, `too-large`, `version`, `unreadable` or `no-memory`.
+
+Each table beside `meta` has its share of the bounds, the shares and
+`meta`'s two entries within `BUDGET` and `MAX_ROWS` (a test holds the sum),
+so a profile td-web wrote always opens again: `cookies`, 1,000 rows and
+768 KiB ("Cookies", "Kept between runs"). A write to a table is one
+td-kv commit, fitted to its share before it is made, its oldest rows
+let go first.
 
 **Cookies.** td-web keeps a cookie jar, `cookies.rs`, as RFC 6265bis
-specifies one, with the four decisions the user took (2026-12-05):
+specifies one, with the four decisions the user took:
 
 - **Domain is clamped to the host.** td has no public suffix list, so
   it cannot tell a site (`example.co.uk`) from a suffix (`co.uk`,
@@ -823,15 +854,19 @@ specifies one, with the four decisions the user took (2026-12-05):
   sends, does not reach it. A pinned public suffix list, as reviewed
   upstream data (TRUST.md, "Pinned upstream data"), would let a parent
   domain's cookie reach its hosts; it is later, and its own amendment.
-- **Session only.** The jar is in memory and gone when td-web exits;
-  whether cookies are ever kept on disk is a separate decision not
-  taken.
+- **Persistent cookies outlive the run.** A cookie with `Expires` or
+  `Max-Age` is mirrored into the profile (§6, "The profile") and kept
+  again when td-web next starts, unless it has expired by then; a
+  session cookie, one with neither, stays in memory and ends with the
+  run. They are plain bytes on the disk under the disk layer's
+  protection alone ("The profile", "At rest").
 - **No third-party cookies.** Navigations carry the jar's cookies, and
   so do subresources of the page's own site; a subresource of another
   site sends none and keeps none of its `set-cookie`. With no script
   td-web shows nothing a third party's cookie serves.
 - **One key forgets them all.** `Ctrl+Shift+Delete` (Firefox's clearing
   key) empties the jar wherever the focus is, its places kept, and the
+  profile's cookies with it, and the
   status row says how many cookies went ("forgot 3 cookies", or "no
   cookies to forget", the expired not counted); a jar a panicked fetch
   poisoned is emptied too and still sends and keeps nothing. A fetch
@@ -915,6 +950,60 @@ them sends none but still keeps what it is set. The window gives the jar
 and the header term independent reservation allowances. Each follows its
 budget across fetch threads. A fetch that panics holding the jar leaves it sending
 and keeping nothing more for the session, its state not to be trusted.
+
+**Kept between runs.** The profile's `cookies` table mirrors the jar's
+persistent cookies, one row each: its key the domain's and the path's
+lengths in two bytes each, the domain, the path and the name; its value
+when it expires and its creation in eight bytes each, a byte of flags
+(`Secure`, then `SameSite` in two bits) and the value's text. While the
+jar keeps an answer's `set-cookie` lines it tells the profile of each
+cookie it keeps and each it removes, expired, evicted or expired by its
+site, and the answer's changes are one td-kv commit: a persistent cookie
+kept is put, a cookie gone, or replaced by a session cookie of its
+name, domain and path, removed, and a removal of a row the table does
+not hold writes nothing. A fetch's thread makes that commit under the
+jar's lock, so the jar and its mirror change in one order. Rows expired
+since they were written are removed at the next answer's commit, or at
+startup.
+
+The table holds at most `MAX_COOKIES` (1,000) rows and 768 KiB, its
+share of the profile (`profile::COOKIES`). Past either, the commit lets
+rows go in the jar's own order of eviction, every non-Secure row before
+any Secure one and then the earliest created, so another site's flood
+of cookies cannot take a login's Secure row; it never lets go a row the
+commit itself puts, new or again, and the jar keeps those let go for
+the session. A commit refused, by the disk or past those bounds, keeps
+nothing new between runs and changes nothing in the jar; the status row
+says so once a run (`some cookies are kept for this run only: ...`),
+and the next answer's commit makes it good: rows the jar does not hold
+go and those it holds are put again, but for rows the table holds as
+they are, which stay the commit's to let go to fit, so a cookie expired
+meanwhile does not return at the next start.
+
+At startup, before any request, the jar takes the profile's rows in key
+order, each keeping its expiry, attributes and creation, so the order a
+`cookie` header sends them in survives, and the jar's clock goes on past
+the latest; a row expired since, malformed, or past the jar's room, is
+not kept and is removed.
+
+`Ctrl+Shift+Delete` empties the table with the jar, and then has td-kv
+rewrite the log (`Store::compact`) so the forgotten values leave the
+file at once. A commit in which a site expired a cookie the table held
+before that answer, as a logout does, owes a rewrite, made at most once
+in `REWRITE_INTERVAL` ("The profile", "Rewrites owed"); a cookie an
+answer sets and expires again is no logout, its value never written.
+Any other removal, an eviction or a cookie replaced, leaves its old
+value in the log until td-kv's next rewrite, once the log is past twice
+its live entries and 1 MiB, or the next rewrite owed ("The profile",
+"At rest"). The status row says when the profile refused to forget
+(`the cookies are forgotten for this run, but the profile refused to
+forget them; tried again`), and the next answer's commit tries again;
+and when it forgot them but the disk refused the rewrite (`the cookies
+are forgotten, but their bytes stay in the profile's file until a
+rewrite the disk refused; tried again`), which stays owed. The row's
+bytes td-web writes are zeroed on its stack once
+written, behind `black_box` so the stores stand; td-kv's own copies are
+not.
 
 ## 7. Other programs
 

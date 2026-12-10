@@ -43,7 +43,7 @@ use crate::fetch;
 use crate::forms::Forms;
 use crate::pick::{self, Picked, Picker};
 use crate::pictures::{self, Pictures};
-use crate::profile::{self, Profile, Unkept};
+use crate::profile::{self, Forgetting, Profile, Unkept};
 use crate::save;
 use crate::subresource::{self, Slots};
 use td_page::controls::State as _;
@@ -273,6 +273,15 @@ const CHOOSING: &str = "choosing files in td-portal's file chooser";
 /// files says: their bytes were not kept.
 const FILES_NOT_KEPT: &str =
     "the form is not sent again: its files are not kept; choose them again on its page";
+
+/// Said when the jar forgot its cookies and the profile refused to.
+const FORGOT_IN_MEMORY: &str =
+    "the cookies are forgotten for this run, but the profile refused to forget them; tried again";
+/// Said when the profile forgot them but the disk refused the rewrite
+/// that takes their bytes out of its file.
+const FORGOT_NOT_REWRITTEN: &str =
+    "the cookies are forgotten, but their bytes stay in the profile's file until a rewrite \
+     the disk refused; tried again";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Motion {
@@ -812,7 +821,7 @@ pub struct App {
     cookies: cookies::Shared,
     /// What td-web keeps between runs (DESIGN.md §6, "The profile"), or
     /// why it keeps nothing this run.
-    profile: Result<Profile, Unkept>,
+    profile: Result<BudgetShared<Profile>, Unkept>,
     /// What the session's requests are blocked by, and the sites the
     /// person turned blocking off for (DESIGN.md, "Blocking").
     blocking: Blocking,
@@ -1274,21 +1283,29 @@ impl App {
         self.go(address);
     }
 
-    /// Keeps `opened` as the run's profile; the status row says once
-    /// why there is none, or that a damaged one was set aside.
+    /// Keeps `opened` as the run's profile, the jar taking the cookies it
+    /// kept (DESIGN.md §6, "Cookies"); the status row says once why there
+    /// is none, or that a damaged one was set aside.
     fn keep_profile(&mut self, opened: Result<profile::Opened, Unkept>) {
-        self.profile = match opened {
-            Ok(opened) => {
-                if opened.set_aside {
-                    self.message = Some(Cow::Borrowed(profile::SET_ASIDE_NOTICE));
+        let shared = opened.and_then(|opened| {
+            if opened.set_aside {
+                self.message = Some(Cow::Borrowed(profile::SET_ASIDE_NOTICE));
+            }
+            BudgetShared::new(&self.window_budget, opened.profile).map_err(|_| Unkept::Memory)
+        });
+        self.profile = match shared {
+            Ok(profile) => match profile.try_clone() {
+                Ok(mirrored) => {
+                    self.cookies.restore(mirrored);
+                    Ok(profile)
                 }
-                Ok(opened.profile)
-            }
-            Err(unkept) => {
-                self.message = Some(Cow::Borrowed(unkept.notice()));
-                Err(unkept)
-            }
+                Err(_) => Err(Unkept::Memory),
+            },
+            Err(unkept) => Err(unkept),
         };
+        if let Err(unkept) = self.profile {
+            self.message = Some(Cow::Borrowed(unkept.notice()));
+        }
     }
 
     // Geometry.
@@ -4103,7 +4120,10 @@ impl App {
     /// Forgets every cookie the session keeps (DESIGN.md §6, "Cookies"),
     /// and says how many went.
     fn forget_cookies(&mut self, admission: td_alloc::Alloc) {
-        self.message = match self.cookies.forget() {
+        let forgot = self.cookies.forget();
+        self.message = match forgot.cookies {
+            _ if forgot.profile == Forgetting::Refused => Some(Cow::Borrowed(FORGOT_IN_MEMORY)),
+            _ if forgot.profile == Forgetting::Owed => Some(Cow::Borrowed(FORGOT_NOT_REWRITTEN)),
             0 => Some(Cow::Borrowed("no cookies to forget")),
             1 => Some(Cow::Borrowed("forgot 1 cookie")),
             many => Some(status_message(
@@ -4876,6 +4896,12 @@ impl Handler for App {
                 }
                 _ => "td-pdf-view ended with an error",
             }));
+            self.redraw = true;
+        }
+        // A profile refusing cookies, said once a run (DESIGN.md §6,
+        // "Kept between runs").
+        if !self.prompted() && self.cookies.unkept_once() {
+            self.message = Some(Cow::Borrowed(cookies::UNKEPT_NOTICE));
             self.redraw = true;
         }
         if self.saving.is_some() {
@@ -6413,6 +6439,38 @@ mod tests {
         assert!(BROWSER_KEYS
             .iter()
             .any(|(keys, _)| *keys == "Ctrl+Shift+Delete"));
+    }
+
+    /// Cookies the profile refused are said once a run on the status row.
+    #[test]
+    fn refused_cookies_are_said_once() {
+        let mut app = app_over(Arc::new(cookie_sites()));
+        app.message = None;
+        app.poll(0);
+        assert_ne!(app.status_text(), cookies::UNKEPT_NOTICE);
+        app.cookies.refuse();
+        app.poll(0);
+        assert_eq!(app.status_text(), cookies::UNKEPT_NOTICE);
+        app.message = None;
+        app.cookies.refuse();
+        app.poll(0);
+        assert_ne!(app.status_text(), cookies::UNKEPT_NOTICE);
+    }
+
+    /// Cookies the profile forgot, but whose bytes a refused rewrite left
+    /// in its file, are said to be so.
+    #[test]
+    fn a_refused_rewrite_is_said() {
+        let dir = td_fs::TempDir::new("td-web-forget").unwrap();
+        let mut app = app_over(Arc::new(cookie_sites()));
+        let file = dir.path().join("td-web/profile.tdkv");
+        let aside = dir.path().join("td-web/profile.tdkv.damaged");
+        app.keep_profile(crate::profile::open_at(&file, &aside));
+        typed(&mut app, "example.org/");
+        // td-kv writes its rewrite here, which a directory refuses.
+        std::fs::create_dir(dir.path().join("td-web/profile.tdkv.compact")).unwrap();
+        key(&mut app, "C-S-Delete");
+        assert_eq!(app.status_text(), FORGOT_NOT_REWRITTEN);
     }
 
     /// Answers from a table, stopping the save `state` once asked.

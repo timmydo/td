@@ -8,11 +8,14 @@
 //! cookie to.
 
 use core::cmp::Ordering;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_url::Url;
+
+use crate::profile::{self, Forgetting, Profile, Writing};
 
 /// The most bytes of a cookie's name and value together (6265bis §5.6):
 /// a longer one is ignored.
@@ -196,7 +199,20 @@ impl Jar {
     /// spare `MAX_TEXT`, a non-Secure one before any Secure at each; the
     /// cookie itself removed is `Ignored`. A reservation refused is
     /// returned before any cookie is removed: the jar is as it was.
+    #[cfg(test)]
     pub fn store(&mut self, url: &Url, line: &str, now: u64) -> Result<Set, BudgetError> {
+        self.store_noting(url, line, now, &mut |_| {})
+    }
+
+    /// `store`, telling `note` of each cookie it removes, and of the one
+    /// it keeps, as the profile mirrors them (DESIGN.md §6, "Cookies").
+    fn store_noting(
+        &mut self,
+        url: &Url,
+        line: &str,
+        now: u64,
+        note: &mut dyn FnMut(Note<'_>),
+    ) -> Result<Set, BudgetError> {
         let host = url.destination.host.as_str();
         let Some(cookie) = parse(url, line, now) else {
             return Ok(Set::Ignored);
@@ -218,9 +234,11 @@ impl Jar {
             old.name() == cookie.name && old.domain() == host && old.path() == cookie.path
         };
         if cookie.expires.is_some_and(|at| at <= now) {
-            self.purge(now);
+            self.purge(now, note);
             if let Some(at) = self.cookies.iter().position(same) {
-                self.cookies.remove(at);
+                if let Some(old) = self.cookies.remove(at) {
+                    note(Note::Gone(&old));
+                }
             }
             return Ok(Set::Expired);
         }
@@ -229,7 +247,7 @@ impl Jar {
             &self.budget,
             &[cookie.name, cookie.value, host, cookie.path],
         )?;
-        self.purge(now);
+        self.purge(now, note);
         self.clock = self.clock.saturating_add(1);
         let created = self
             .cookies
@@ -265,19 +283,21 @@ impl Jar {
             .count()
             > MAX_PER_SITE
         {
-            if !self.evict(|old| old.domain() == host) {
+            if !self.evict(|old| old.domain() == host, note) {
                 break;
             }
         }
         while self.cookies.len() > MAX_COOKIES || self.room() < MAX_TEXT {
-            if !self.evict(|_| true) {
+            if !self.evict(|_| true, note) {
                 break;
             }
         }
-        Ok(if self.cookies.iter().any(same) {
-            Set::Kept
-        } else {
-            Set::Ignored
+        Ok(match self.cookies.iter().find(|old| same(old)) {
+            Some(kept) => {
+                note(Note::Kept(kept));
+                Set::Kept
+            }
+            None => Set::Ignored,
         })
     }
 
@@ -295,7 +315,7 @@ impl Jar {
         out: &mut BudgetString,
     ) -> Result<(), BudgetError> {
         out.clear();
-        self.purge(now);
+        self.purge(now, &mut |_| {});
         self.cookies.sort_unstable_by(Cookie::order);
         let host = url.destination.host.as_str();
         let path = request_path(url);
@@ -354,7 +374,7 @@ impl Jar {
     /// Forgets every cookie, as `clear`: how many were live at `now`,
     /// the expired not counted.
     pub fn forget(&mut self, now: u64) -> usize {
-        self.purge(now);
+        self.purge(now, &mut |_| {});
         self.clear()
     }
 
@@ -365,8 +385,8 @@ impl Jar {
 
     /// Removes the least recently used cookie of those `within` takes, a
     /// non-Secure one before any Secure, the earlier created first among
-    /// those used together: whether one was.
-    fn evict(&mut self, within: impl Fn(&Cookie) -> bool) -> bool {
+    /// those used together, telling `note`: whether one was.
+    fn evict(&mut self, within: impl Fn(&Cookie) -> bool, note: &mut dyn FnMut(Note<'_>)) -> bool {
         let oldest = self
             .cookies
             .iter()
@@ -374,15 +394,244 @@ impl Jar {
             .filter(|(_, cookie)| within(cookie))
             .min_by_key(|(_, cookie)| (cookie.secure, cookie.accessed, cookie.created))
             .map(|(at, _)| at);
-        oldest.and_then(|at| self.cookies.remove(at)).is_some()
-    }
-
-    /// Removes the cookies expired at `now`.
-    fn purge(&mut self, now: u64) {
-        while let Some(at) = self.cookies.iter().position(|cookie| cookie.expired(now)) {
-            self.cookies.remove(at);
+        match oldest.and_then(|at| self.cookies.remove(at)) {
+            Some(old) => {
+                note(Note::Gone(&old));
+                true
+            }
+            None => false,
         }
     }
+
+    /// Removes the cookies expired at `now`, telling `note`.
+    fn purge(&mut self, now: u64, note: &mut dyn FnMut(Note<'_>)) {
+        while let Some(at) = self.cookies.iter().position(|cookie| cookie.expired(now)) {
+            if let Some(old) = self.cookies.remove(at) {
+                note(Note::Gone(&old));
+            }
+        }
+    }
+
+    /// Whether the jar holds a persistent cookie of `row`'s name, domain
+    /// and path.
+    fn holds(&self, row: &Row<'_>) -> bool {
+        self.cookies.iter().any(|cookie| {
+            cookie.expires.is_some()
+                && cookie.name() == row.name
+                && cookie.domain() == row.domain
+                && cookie.path() == row.path
+        })
+    }
+
+    /// Keeps the cookie the profile kept as `row` (DESIGN.md §6,
+    /// "Cookies"), unless it has expired at `now`, is not one the jar
+    /// would keep, or has no room: whether it was kept. Its creation keeps
+    /// its order among those kept before, and the jar's clock goes on
+    /// past it.
+    fn restore(&mut self, row: &Row<'_>, now: u64) -> bool {
+        if row.expires <= now
+            || row.name.len().saturating_add(row.value.len()) > MAX_NAME_VALUE
+            || (row.name.is_empty() && row.value.is_empty())
+            || row.domain.len() > MAX_ATTRIBUTE
+            || row.domain.is_empty()
+            || row.path.len() > MAX_ATTRIBUTE
+            || !row.path.starts_with('/')
+            || self.room() < MAX_TEXT.saturating_add(MAX_TEXT)
+            || self.cookies.iter().any(|old| {
+                old.name() == row.name && old.domain() == row.domain && old.path() == row.path
+            })
+        {
+            return false;
+        }
+        let Ok(text) = text(&self.budget, &[row.name, row.value, row.domain, row.path]) else {
+            return false;
+        };
+        let name = row.name.len();
+        let value = name.saturating_add(row.value.len());
+        let domain = value.saturating_add(row.domain.len());
+        let cookie = Cookie {
+            text,
+            name,
+            value,
+            domain,
+            expires: Some(row.expires),
+            secure: row.secure,
+            same_site: row.same_site,
+            created: row.created,
+            accessed: row.created,
+            sending: false,
+        };
+        if self.cookies.len() >= MAX_COOKIES || self.cookies.push_within_capacity(cookie).is_err() {
+            return false;
+        }
+        self.clock = self.clock.max(row.created);
+        true
+    }
+}
+
+/// What forgetting the cookies did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forgot {
+    /// How many the jar held, the expired not counted.
+    pub cookies: usize,
+    /// What the profile did; done when there is none.
+    pub profile: Forgetting,
+}
+
+/// What the jar tells the profile as it changes (DESIGN.md §6,
+/// "Cookies").
+enum Note<'c> {
+    /// The cookie kept, new or in place of one of its name, domain and
+    /// path.
+    Kept(&'c Cookie),
+    /// A cookie removed: expired, evicted or expired by its site.
+    Gone(&'c Cookie),
+}
+
+/// A cookie as the profile keeps it: its key, the length of its domain
+/// and of its path, each as two bytes, its domain, its path and its name;
+/// its value, when it expires and its creation, each eight bytes, a byte
+/// of flags (`Secure`, then `SameSite` in two bits) and its value's text.
+struct Row<'a> {
+    domain: &'a str,
+    path: &'a str,
+    name: &'a str,
+    value: &'a str,
+    expires: u64,
+    created: u64,
+    secure: bool,
+    same_site: SameSite,
+}
+
+/// The most bytes of a row's key and value.
+const KEY_MOST: usize = 4 + 2 * MAX_ATTRIBUTE + MAX_NAME_VALUE;
+const VALUE_MOST: usize = 17 + MAX_NAME_VALUE;
+
+/// Appends `bytes` to `out` at `at`.
+fn put_bytes(out: &mut [u8], at: &mut usize, bytes: &[u8]) -> Option<()> {
+    let end = at.checked_add(bytes.len())?;
+    out.get_mut(*at..end)?.copy_from_slice(bytes);
+    *at = end;
+    Some(())
+}
+
+/// `cookie`'s key, written into `out`.
+fn row_key<'o>(cookie: &Cookie, out: &'o mut [u8; KEY_MOST]) -> Option<&'o [u8]> {
+    let mut at = 0;
+    for part in [cookie.domain(), cookie.path()] {
+        let length = u16::try_from(part.len()).ok()?;
+        put_bytes(out, &mut at, &length.to_be_bytes())?;
+        put_bytes(out, &mut at, part.as_bytes())?;
+    }
+    put_bytes(out, &mut at, cookie.name().as_bytes())?;
+    out.get(..at)
+}
+
+/// `cookie`'s value as the profile keeps it, written into `out`; none for
+/// a session cookie.
+fn row_value<'o>(cookie: &Cookie, out: &'o mut [u8; VALUE_MOST]) -> Option<&'o [u8]> {
+    let expires = cookie.expires?;
+    let same_site = match cookie.same_site {
+        SameSite::Strict => 0,
+        SameSite::Lax => 1,
+        SameSite::None => 2,
+        SameSite::Default => 3,
+    };
+    let flags = u8::from(cookie.secure) | same_site << 1;
+    let mut at = 0;
+    put_bytes(out, &mut at, &expires.to_be_bytes())?;
+    put_bytes(out, &mut at, &cookie.created.to_be_bytes())?;
+    put_bytes(out, &mut at, &[flags])?;
+    put_bytes(out, &mut at, cookie.value().as_bytes())?;
+    out.get(..at)
+}
+
+/// A row's creation, by which the profile evicts its oldest.
+fn row_created(value: &[u8]) -> u64 {
+    value
+        .get(8..16)
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map_or(0, u64::from_be_bytes)
+}
+
+/// The row the profile keeps under `key`, `value`; none when it is not
+/// one td-web wrote.
+fn read_row<'a>(key: &'a [u8], value: &'a [u8]) -> Option<Row<'a>> {
+    let mut at = 0usize;
+    let mut part = || -> Option<&'a str> {
+        let length = key.get(at..at.checked_add(2)?)?;
+        let length = usize::from(u16::from_be_bytes(<[u8; 2]>::try_from(length).ok()?));
+        let start = at.checked_add(2)?;
+        let end = start.checked_add(length)?;
+        at = end;
+        core::str::from_utf8(key.get(start..end)?).ok()
+    };
+    let domain = part()?;
+    let path = part()?;
+    let name = core::str::from_utf8(key.get(at..)?).ok()?;
+    let expires = u64::from_be_bytes(<[u8; 8]>::try_from(value.get(..8)?).ok()?);
+    let flags = *value.get(16)?;
+    let same_site = match flags >> 1 {
+        0 => SameSite::Strict,
+        1 => SameSite::Lax,
+        2 => SameSite::None,
+        3 => SameSite::Default,
+        _ => return None,
+    };
+    Some(Row {
+        domain,
+        path,
+        name,
+        value: core::str::from_utf8(value.get(17..)?).ok()?,
+        expires,
+        created: row_created(value),
+        secure: flags & 1 == 1,
+        same_site,
+    })
+}
+
+/// The order the profile lets its rows go in, as the jar evicts: a
+/// non-Secure one before any Secure, then the earlier created.
+fn row_order(value: &[u8]) -> (bool, u64) {
+    let secure = value.get(16).is_some_and(|flags| flags & 1 == 1);
+    (secure, row_created(value))
+}
+
+/// Mirrors `note` into `writing`: a persistent cookie kept is put, and a
+/// cookie gone, or replaced by a session one, removed: whether it removed
+/// a row the profile held before this write, which a row the write itself
+/// put is not. The row's bytes are zeroed once written, as td's other
+/// private buffers are.
+fn mirror(writing: &mut Writing<'_>, note: Note<'_>) -> bool {
+    let mut key = [0u8; KEY_MOST];
+    let mut value = [0u8; VALUE_MOST];
+    let (cookie, kept) = match note {
+        Note::Kept(cookie) => (cookie, true),
+        Note::Gone(cookie) => (cookie, false),
+    };
+    let removed = match row_key(cookie, &mut key) {
+        Some(key) => match row_value(cookie, &mut value).filter(|_| kept) {
+            Some(value) => {
+                // A row the profile holds as it is stays the base's own,
+                // so `fit` may still let it go (the owed write puts
+                // every cookie the jar keeps).
+                if writing.get(&profile::COOKIES, key) != Some(value) {
+                    writing.put(&profile::COOKIES, key, value);
+                }
+                false
+            }
+            None => {
+                let held = writing.found(&profile::COOKIES, key);
+                writing.remove(&profile::COOKIES, key) && held
+            }
+        },
+        None => false,
+    };
+    key.fill(0);
+    value.fill(0);
+    // So the zeroing is not elided as a store nothing reads.
+    core::hint::black_box((&key, &value));
+    removed
 }
 
 /// The most fetches holding a `cookie` header at once: the window's
@@ -398,7 +647,26 @@ pub const HEADERS: usize = FETCHES * MAX_HEADER + Budget::metadata_bytes();
 pub struct Cookies {
     jar: Mutex<Jar>,
     headers: Budget,
+    /// The profile its persistent cookies are mirrored into, once the
+    /// window has one (DESIGN.md §6, "Cookies").
+    profile: OnceLock<BudgetShared<Profile>>,
+    /// Whether an answer's cookies could not be kept between runs, and
+    /// whether the window has said so (`unkept_once`).
+    unkept: AtomicU8,
+    /// Whether the profile may hold rows, or bytes in its log, the jar
+    /// does not: a write or a rewrite it refused, made good at the next.
+    owed: AtomicBool,
 }
+
+/// No cookie the profile refused; one refused, not yet said; said.
+const UNKEPT_NONE: u8 = 0;
+const UNKEPT_UNTOLD: u8 = 1;
+const UNKEPT_TOLD: u8 = 2;
+
+/// What the status row says, once a run, when the profile refused an
+/// answer's cookies.
+pub const UNKEPT_NOTICE: &str =
+    "some cookies are kept for this run only: the profile refused them (its bound, or the disk)";
 
 /// The jar as the window and its fetch threads hold it.
 pub type Shared = BudgetShared<Cookies>;
@@ -419,6 +687,9 @@ impl Cookies {
         let cookies = Self {
             jar: Mutex::new(Jar::new(term)?),
             headers: headers.try_clone()?,
+            profile: OnceLock::new(),
+            unkept: AtomicU8::new(UNKEPT_NONE),
+            owed: AtomicBool::new(false),
         };
         let shared = BudgetShared::new(term, cookies)?;
         if term.limit().saturating_sub(term.used()) < MAX_TEXT {
@@ -451,30 +722,152 @@ impl Cookies {
         }
     }
 
-    /// Forgets every cookie the jar keeps (`Ctrl+Shift+Delete`): how many
-    /// there were. A jar a fetch left by a panic is emptied too, and
-    /// still sends and keeps nothing more.
-    pub fn forget(&self) -> usize {
-        match self.jar.lock() {
-            Ok(mut jar) => jar.forget(now()),
+    /// Forgets every cookie the jar keeps (`Ctrl+Shift+Delete`), and the
+    /// profile's, its log rewritten so their bytes leave the file: how
+    /// many there were, and what the profile did. A jar a fetch left by a
+    /// panic is emptied too, and still sends and keeps nothing more.
+    pub fn forget(&self) -> Forgot {
+        let (mut jar, poisoned) = match self.jar.lock() {
+            Ok(jar) => (jar, false),
             // Half made, perhaps: dropped, never read.
-            Err(poisoned) => poisoned.into_inner().clear(),
+            Err(poisoned) => (poisoned.into_inner(), true),
+        };
+        let had = if poisoned {
+            jar.clear()
+        } else {
+            jar.forget(now())
+        };
+        // Under the jar's lock, so no cookie kept meanwhile is lost.
+        let profile = match self.profile.get() {
+            None => Forgetting::Done,
+            Some(profile) => {
+                let mut writing = profile.writing();
+                writing.clear(&profile::COOKIES);
+                writing.commit_and_rewrite()
+            }
+        };
+        if profile == Forgetting::Refused {
+            // Made good at the next answer's write; a rewrite refused is
+            // the profile's to make (`Writing::commit`).
+            self.owed.store(true, SeqCst);
+        }
+        Forgot {
+            cookies: had,
+            profile,
         }
     }
 
     /// Keeps each `set-cookie` among `headers` (names in lower case),
-    /// `url`'s answer; none once a fetch that held the jar ended in a
-    /// panic.
+    /// `url`'s answer, the persistent ones mirrored into the profile;
+    /// none once a fetch that held the jar ended in a panic.
     pub fn keep(&self, url: &Url, headers: &[(String, String)]) {
+        let mut lines = headers
+            .iter()
+            .filter(|(name, _)| name == "set-cookie")
+            .peekable();
+        if lines.peek().is_none() {
+            return;
+        }
         let Ok(mut jar) = self.jar.lock() else {
             return;
         };
         let now = now();
-        for (_, line) in headers.iter().filter(|(name, _)| name == "set-cookie") {
-            // A refused reservation leaves the jar as it was: the cookie
-            // is not kept.
-            let _ = jar.store(url, line, now);
+        let Some(profile) = self.profile.get() else {
+            for (_, line) in lines {
+                // A refused reservation leaves the jar as it was: the
+                // cookie is not kept.
+                let _ = jar.store_noting(url, line, now, &mut |_| {});
+            }
+            return;
+        };
+        let mut writing = profile.writing();
+        let owed = self.owed.swap(false, SeqCst);
+        if owed {
+            // What a refused write left: rows the jar does not hold go,
+            // and those it holds are put again.
+            writing.retain(&profile::COOKIES, |key, value| {
+                read_row(key, value).is_some_and(|row| jar.holds(&row))
+            });
+            for cookie in jar.cookies.iter() {
+                mirror(&mut writing, Note::Kept(cookie));
+            }
         }
+        // Whether a site expired a cookie the profile held before this
+        // answer: a logout, whose value should leave the file soon, not at
+        // td-kv's own rewrite. A row this answer put and then expired was
+        // never written.
+        let mut expired = false;
+        for (_, line) in lines {
+            let mut removed = false;
+            let set = jar.store_noting(url, line, now, &mut |note| {
+                removed |= mirror(&mut writing, note);
+            });
+            expired |= removed && matches!(set, Ok(Set::Expired));
+        }
+        if expired || owed {
+            // Made by the commit, or the first past `REWRITE_INTERVAL`.
+            writing.owe_rewrite();
+        }
+        // Past its bounds the profile lets its oldest rows go, which the
+        // jar keeps for the session; a write refused keeps none.
+        let kept = writing.fit(&profile::COOKIES, row_order) && writing.commit().is_ok();
+        if !kept {
+            self.owed.store(true, SeqCst);
+            let _ = self
+                .unkept
+                .compare_exchange(UNKEPT_NONE, UNKEPT_UNTOLD, SeqCst, SeqCst);
+        }
+    }
+
+    /// Marks the profile as owing the jar a write, as a disk refusing a
+    /// commit does.
+    #[cfg(test)]
+    pub fn owe(&self) {
+        self.owed.store(true, SeqCst);
+    }
+
+    /// Marks the profile as having refused an answer's cookies, as a disk
+    /// refusing a commit does.
+    #[cfg(test)]
+    pub fn refuse(&self) {
+        let _ = self
+            .unkept
+            .compare_exchange(UNKEPT_NONE, UNKEPT_UNTOLD, SeqCst, SeqCst);
+    }
+
+    /// Whether the profile refused an answer's cookies and the window has
+    /// not said so yet: true once a run.
+    pub fn unkept_once(&self) -> bool {
+        self.unkept
+            .compare_exchange(UNKEPT_UNTOLD, UNKEPT_TOLD, SeqCst, SeqCst)
+            .is_ok()
+    }
+
+    /// Mirrors the jar's persistent cookies into `profile` from now on,
+    /// first keeping those it holds that have not expired: how many. Rows
+    /// not kept, expired, malformed or past the jar's room, are removed.
+    /// A jar given a profile already keeps the first.
+    pub fn restore(&self, profile: BudgetShared<Profile>) -> usize {
+        let Ok(mut jar) = self.jar.lock() else {
+            return 0;
+        };
+        let now = now();
+        let mut writing = profile.writing();
+        let mut kept = 0usize;
+        profile.each(&profile::COOKIES, |key, value| {
+            if read_row(key, value).is_some_and(|row| jar.restore(&row, now)) {
+                kept = kept.saturating_add(1);
+            } else {
+                writing.remove(&profile::COOKIES, key);
+            }
+        });
+        // Nothing to remove writes nothing; a removal refused is made good
+        // at the next answer's write.
+        if writing.commit().is_err() {
+            self.owed.store(true, SeqCst);
+        }
+        let _ = self.profile.set(profile);
+        kept
     }
 }
 
@@ -1703,9 +2096,9 @@ mod tests {
         cookies.keep(&home, &lines);
         cookies.keep(&url("https://other.example/"), &lines);
         assert!(term.used() > empty);
-        assert_eq!(cookies.forget(), 4);
+        assert_eq!(cookies.forget().cookies, 4);
         assert_eq!(term.used(), empty, "their text given back, the places kept");
-        assert_eq!(cookies.forget(), 0);
+        assert_eq!(cookies.forget().cookies, 0);
         let mut out = cookies.header_buffer().unwrap();
         cookies.header(&home, Context::SameSite, &mut out);
         assert_eq!(out.as_str(), "");
@@ -1717,7 +2110,7 @@ mod tests {
             panic!("a fetch ended holding the jar");
         });
         assert!(poisoned.is_err());
-        assert_eq!(cookies.forget(), 2);
+        assert_eq!(cookies.forget().cookies, 2);
         assert!(cookies.jar.lock().is_err(), "still poisoned");
         assert_eq!(term.used(), empty, "its text given back");
         cookies.header(&home, Context::SameSite, &mut out);
@@ -1748,5 +2141,339 @@ mod tests {
             panic!("the jar is no longer poisoned");
         };
         assert_eq!(poisoned.into_inner().cookies.len(), 1, "b was not kept");
+    }
+
+    /// A profile in `dir`, shared as the window shares it.
+    fn profile_in(dir: &td_fs::TempDir) -> BudgetShared<Profile> {
+        let file = dir.path().join("td-web/profile.tdkv");
+        let aside = dir.path().join("td-web/profile.tdkv.damaged");
+        let opened = crate::profile::open_at(&file, &aside).unwrap();
+        BudgetShared::new(&Budget::new(4096).unwrap(), opened.profile).unwrap()
+    }
+
+    /// A window's jar, given `dir`'s profile: how many cookies it kept.
+    fn restored(dir: &td_fs::TempDir) -> (Shared, BudgetShared<Profile>, usize) {
+        let cookies = Cookies::for_window(usize::MAX, usize::MAX).unwrap();
+        let profile = profile_in(dir);
+        let kept = cookies.restore(profile.try_clone().unwrap());
+        (cookies, profile, kept)
+    }
+
+    fn lines(list: &[&str]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|line| ("set-cookie".to_string(), line.to_string()))
+            .collect()
+    }
+
+    fn sent_by(cookies: &Cookies, at: &str, context: Context) -> String {
+        let mut out = cookies.header_buffer().unwrap();
+        cookies.header(&url(at), context, &mut out);
+        out.as_str().to_string()
+    }
+
+    /// The profile's cookie rows, as `name=value` in key order.
+    fn rows(profile: &Profile) -> Vec<String> {
+        let mut all = Vec::new();
+        profile.each(&profile::COOKIES, |key, value| {
+            let row = read_row(key, value).unwrap();
+            all.push(format!("{}={}", row.name, row.value));
+        });
+        all
+    }
+
+    /// A cookie with an expiry outlives the run, its attributes and its
+    /// order kept; a session cookie does not.
+    #[test]
+    fn persistent_cookies_outlive_the_run_and_session_ones_do_not() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let (cookies, profile, kept) = restored(&dir);
+        assert_eq!(kept, 0);
+        let home = "https://example.org/";
+        cookies.keep(
+            &url(home),
+            &lines(&[
+                "a=1; Max-Age=3600",
+                "s=2",
+                "__Host-x=3; Secure; Path=/; SameSite=Strict; Max-Age=3600",
+            ]),
+        );
+        cookies.keep(
+            &url("http://other.example/p/q"),
+            &lines(&["o=4; Max-Age=60"]),
+        );
+        assert_eq!(rows(&profile), ["__Host-x=3", "a=1", "o=4"]);
+        assert_eq!(
+            sent_by(&cookies, home, Context::SameSite),
+            "a=1; s=2; __Host-x=3"
+        );
+        drop((cookies, profile));
+        let (cookies, profile, kept) = restored(&dir);
+        assert_eq!(kept, 3);
+        // A cookie set after the restart is created after those restored.
+        cookies.keep(&url(home), &lines(&["b=5; Max-Age=60"]));
+        assert_eq!(
+            sent_by(&cookies, home, Context::SameSite),
+            "a=1; __Host-x=3; b=5"
+        );
+        cookies.keep(&url(home), &lines(&["b=; Max-Age=0"]));
+        assert_eq!(
+            sent_by(&cookies, home, Context::SameSite),
+            "a=1; __Host-x=3"
+        );
+        assert_eq!(sent_by(&cookies, home, Context::CrossSiteNavigation), "a=1");
+        assert_eq!(
+            sent_by(&cookies, "http://example.org/", Context::SameSite),
+            "a=1"
+        );
+        assert_eq!(
+            sent_by(&cookies, "http://other.example/p/r", Context::SameSite),
+            "o=4"
+        );
+        assert_eq!(
+            sent_by(&cookies, "http://other.example/", Context::SameSite),
+            ""
+        );
+        assert_eq!(rows(&profile), ["__Host-x=3", "a=1", "o=4"]);
+    }
+
+    /// A cookie expired by its site, or replaced by a session cookie of
+    /// its name, leaves the profile; one forgotten leaves it whole.
+    #[test]
+    fn the_profile_lets_go_what_the_jar_lets_go() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let (cookies, profile, _) = restored(&dir);
+        let home = url("https://example.org/");
+        cookies.keep(
+            &home,
+            &lines(&["a=1; Max-Age=60", "b=1; Max-Age=60", "c=1; Max-Age=60"]),
+        );
+        cookies.keep(&home, &lines(&["a=; Max-Age=0", "b=2"]));
+        assert_eq!(rows(&profile), ["c=1"]);
+        cookies.keep(&home, &lines(&["c=2; Max-Age=60"]));
+        assert_eq!(rows(&profile), ["c=2"]);
+        assert_eq!(cookies.forget().cookies, 2);
+        assert!(rows(&profile).is_empty());
+        drop((cookies, profile));
+        assert_eq!(restored(&dir).2, 0);
+    }
+
+    /// A row expired since it was kept, or one td-web did not write, is
+    /// not kept and is removed.
+    #[test]
+    fn expired_and_malformed_rows_are_not_restored() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        {
+            let profile = profile_in(&dir);
+            let mut writing = profile.writing();
+            let key = b"\0\x0bexample.org\0\x01/x";
+            writing.put(
+                &profile::COOKIES,
+                key,
+                b"\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x05\x06v",
+            );
+            writing.put(&profile::COOKIES, b"\0\x09short", b"\xff");
+            let live = b"\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0\0\0\0\x05\x06v";
+            writing.put(&profile::COOKIES, b"\0\x0bexample.org\0\x01/y", live);
+            writing.commit().unwrap();
+        }
+        let (cookies, profile, kept) = restored(&dir);
+        assert_eq!(kept, 1);
+        assert_eq!(rows(&profile), ["y=v"]);
+        assert_eq!(
+            sent_by(&cookies, "https://example.org/", Context::SameSite),
+            "y=v"
+        );
+    }
+
+    /// Past its bound in bytes the profile lets its oldest rows go, the
+    /// newest kept; the jar keeps them all for the session.
+    #[test]
+    fn the_profile_keeps_its_newest_cookies_within_its_bound() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let (cookies, profile, _) = restored(&dir);
+        let value = "v".repeat(3900);
+        let mut set = 0;
+        for site in 0..5 {
+            flood(&cookies, site, &value);
+            set += MAX_PER_SITE;
+        }
+        let mut bytes = 0;
+        let mut names = Vec::new();
+        profile.each(&profile::COOKIES, |key, row| {
+            bytes += 13 + "cookies".len() + key.len() + row.len();
+            names.push(read_row(key, row).unwrap().name.to_string());
+        });
+        assert!(bytes <= profile::COOKIES.bytes, "{bytes}");
+        assert!(names.len() < set, "{}", names.len());
+        assert!(names.iter().any(|name| name == "c4x49"), "the newest kept");
+        assert!(
+            !names.iter().any(|name| name == "c0x0"),
+            "the oldest let go"
+        );
+        let jar = cookies.jar.lock().unwrap();
+        assert_eq!(jar.cookies.len(), set);
+    }
+
+    /// Whether the profile's file holds `needle` anywhere, live or not.
+    fn file_holds(dir: &td_fs::TempDir, needle: &[u8]) -> bool {
+        let bytes = std::fs::read(dir.path().join("td-web/profile.tdkv")).unwrap();
+        bytes.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// Forgetting the cookies, and a site expiring one (a logout), take
+    /// their values out of the file, not just out of the live rows.
+    #[test]
+    fn forgotten_and_expired_values_leave_the_file() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let (cookies, profile, _) = restored(&dir);
+        let home = url("https://example.org/");
+        cookies.keep(&home, &lines(&["session=s3cr3t-login; Max-Age=3600"]));
+        cookies.keep(&home, &lines(&["keep=k33p; Max-Age=3600"]));
+        assert!(file_holds(&dir, b"s3cr3t-login"));
+        cookies.keep(&home, &lines(&["session=; Max-Age=0"]));
+        assert!(!file_holds(&dir, b"s3cr3t-login"), "the logout's value");
+        assert!(file_holds(&dir, b"k33p"));
+        let forgot = cookies.forget();
+        assert_eq!(
+            forgot,
+            Forgot {
+                cookies: 1,
+                profile: Forgetting::Done
+            }
+        );
+        assert!(!file_holds(&dir, b"k33p"), "the forgotten value");
+        assert!(rows(&profile).is_empty());
+    }
+
+    /// A logout rewrites the profile at most once an interval: a cookie
+    /// set and expired in one answer is none, one sooner stays owed, and
+    /// the first commit past the interval, or the next start, makes it.
+    #[test]
+    fn a_logout_rewrites_at_most_once_an_interval() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let (cookies, profile, _) = restored(&dir);
+        let home = url("https://example.org/");
+        // A value replaced stays in the log until a rewrite.
+        cookies.keep(&home, &lines(&["a=0ld-value; Max-Age=60"]));
+        cookies.keep(&home, &lines(&["a=s3cr3t-one; Max-Age=60"]));
+        cookies.keep(&home, &lines(&["b=1; Max-Age=60", "b=; Max-Age=0"]));
+        assert!(file_holds(&dir, b"0ld-value"), "no logout, no rewrite");
+        cookies.keep(&home, &lines(&["a=; Max-Age=0"]));
+        assert!(!file_holds(&dir, b"s3cr3t-one"), "the first logout's");
+        assert!(!file_holds(&dir, b"0ld-value"));
+        cookies.keep(&home, &lines(&["c=s3cr3t-two; Max-Age=60"]));
+        cookies.keep(&home, &lines(&["c=; Max-Age=0"]));
+        assert!(file_holds(&dir, b"s3cr3t-two"), "within the interval");
+        profile.let_interval_pass();
+        cookies.keep(&home, &lines(&["d=1; Max-Age=60"]));
+        assert!(!file_holds(&dir, b"s3cr3t-two"), "the owed rewrite made");
+        cookies.keep(&home, &lines(&["e=s3cr3t-three; Max-Age=60"]));
+        cookies.keep(&home, &lines(&["e=; Max-Age=0"]));
+        assert!(file_holds(&dir, b"s3cr3t-three"), "within the interval");
+        drop(cookies);
+        drop(profile);
+        let (_, profile, kept) = restored(&dir);
+        assert!(!file_holds(&dir, b"s3cr3t-three"), "made at the start");
+        assert_eq!(kept, 1);
+        assert_eq!(rows(&profile), ["d=1"]);
+    }
+
+    /// A row's SameSite survives the run, each as it was set.
+    #[test]
+    fn same_site_survives_the_run() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let (cookies, _, _) = restored(&dir);
+        let home = "https://example.org/";
+        cookies.keep(
+            &url(home),
+            &lines(&[
+                "strict=1; SameSite=Strict; Max-Age=60",
+                "lax=1; SameSite=Lax; Max-Age=60",
+                "none=1; SameSite=None; Secure; Max-Age=60",
+                "default=1; Max-Age=60",
+            ]),
+        );
+        drop(cookies);
+        let (cookies, _, kept) = restored(&dir);
+        assert_eq!(kept, 4);
+        assert_eq!(
+            sent_by(&cookies, home, Context::CrossSiteNavigation),
+            "lax=1; none=1; default=1"
+        );
+        assert_eq!(sent_by(&cookies, home, Context::CrossSitePost), "none=1");
+    }
+
+    /// Past its bound the profile lets non-Secure rows go before any
+    /// Secure one, however old: another site's flood does not take a
+    /// login's Secure cookie.
+    #[test]
+    fn the_profile_lets_non_secure_rows_go_first() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let (cookies, profile, _) = restored(&dir);
+        cookies.keep(
+            &url("https://bank.example/"),
+            &lines(&["login=1; Secure; Max-Age=60"]),
+        );
+        let value = "v".repeat(3900);
+        for site in 0..5 {
+            flood(&cookies, site, &value);
+        }
+        assert!(rows(&profile).iter().any(|row| row == "login=1"));
+    }
+
+    /// `MAX_PER_SITE` cookies of `value` from site `site`, in one answer:
+    /// one commit, not one a cookie.
+    fn flood(cookies: &Cookies, site: usize, value: &str) {
+        let at = url(&format!("https://s{site}.example/"));
+        let set: Vec<String> = (0..MAX_PER_SITE)
+            .map(|name| format!("c{site}x{name}={value}; Max-Age=60"))
+            .collect();
+        let set: Vec<&str> = set.iter().map(String::as_str).collect();
+        cookies.keep(&at, &lines(&set));
+    }
+
+    /// A write the profile owes is made good at the next answer: rows
+    /// the jar does not hold go, and those it holds are put again.
+    #[test]
+    fn an_owed_write_is_made_good_at_the_next_answer() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let (cookies, profile, _) = restored(&dir);
+        let home = url("https://example.org/");
+        cookies.keep(&home, &lines(&["kept=1; Max-Age=60"]));
+        {
+            let mut writing = profile.writing();
+            writing.clear(&profile::COOKIES);
+            let stale = b"\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0\0\0\0\x05\x06v";
+            writing.put(&profile::COOKIES, b"\0\x0bexample.org\0\x01/stale", stale);
+            writing.commit().unwrap();
+        }
+        assert_eq!(rows(&profile), ["stale=v"]);
+        cookies.owe();
+        cookies.keep(&home, &lines(&["other=2"]));
+        assert_eq!(rows(&profile), ["kept=1"]);
+    }
+
+    /// An owed write is made good with the jar's persistent cookies past
+    /// the profile's share: rows it holds as they are stay the base's,
+    /// so the commit can still let them go to fit, and a logout reaches
+    /// the profile.
+    #[test]
+    fn an_owed_write_fits_with_the_jar_past_the_share() {
+        let dir = td_fs::TempDir::new("td-web-cookies").unwrap();
+        let (cookies, profile, _) = restored(&dir);
+        let value = "v".repeat(3900);
+        for site in 0..5 {
+            flood(&cookies, site, &value);
+        }
+        let bank = url("https://bank.example/");
+        cookies.keep(&bank, &lines(&["session=1; Max-Age=60"]));
+        assert!(rows(&profile).iter().any(|row| row == "session=1"));
+        cookies.owe();
+        cookies.keep(&bank, &lines(&["session=; Max-Age=0"]));
+        assert!(
+            !rows(&profile).iter().any(|row| row == "session=1"),
+            "the logout reached the profile"
+        );
+        assert!(!cookies.unkept_once(), "no commit refused");
     }
 }
