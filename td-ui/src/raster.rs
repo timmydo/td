@@ -9,7 +9,7 @@
 //! draw stream, and one given the prose faces (`with_prose`) draws a
 //! prose glyph (`TextFamily`) in its proportional face.
 
-use crate::atlas::{Entry, Slot, Style, PAGE_WIDTH};
+use crate::atlas::{Entry, Slot, PAGE_WIDTH};
 use crate::face::Face;
 use crate::font::Font;
 use crate::picture::Fitted;
@@ -30,18 +30,6 @@ pub use td_draw::{
     fill, Composition, Draw, GlyphStyle, Primitive, Rect, Scrollbar, Surface, TextFamily, Weight,
     MAX_AXIS, MAX_FRAME_BYTES,
 };
-
-fn fringe(style: GlyphStyle) -> u32 {
-    // One-third ink, two-thirds background, independently per RGB channel.
-    // Explicit colors make partial/repeated repaints independent of old pixels.
-    let mut color = 0;
-    for shift in [0, 8, 16] {
-        let ink = (style.ink >> shift) & 255;
-        let background = (style.background >> shift) & 255;
-        color |= ((ink + 2 * background) / 3) << shift;
-    }
-    color
-}
 
 pub use td_draw::{hint_run, text_run};
 
@@ -314,66 +302,23 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
 
     /// Paint a fill, or a bitmap glyph or mark at a whole `scale`.
     fn shape_at(&mut self, clip: Rect, primitive: Primitive, scale: usize) {
-        let (x, y, scalar, style) = match primitive {
-            Primitive::Fill { rect, color } => return self.buffer.fill(clip, rect, color),
-            Primitive::Mark { x, y, scalar, ink } => {
-                return self.buffer.mark(clip, (x, y), scalar, ink)
-            }
-            Primitive::Image { .. } => return,
+        match primitive {
+            Primitive::Fill { rect, color } => self.buffer.fill(clip, rect, color),
+            Primitive::Mark { x, y, scalar, ink } => self.buffer.mark(clip, (x, y), scalar, ink),
+            Primitive::Image { .. } => {}
             Primitive::Glyph {
                 x,
                 y,
                 scalar,
                 style,
-            } => (x, y, scalar, style),
-        };
-        let rect = Rect {
-            x,
-            y,
-            width: (CELL_WIDTH * scale) as u32,
-            height: (CELL_HEIGHT * scale) as u32,
-        };
-        let Some(area) = rect.intersection(clip) else {
-            return;
-        };
-        let index = self.font.index(scalar);
-        let fringe =
-            (style.weight == Weight::Medium).then(|| (fringe(style) | 0xff000000).to_le_bytes());
-        let bold = matches!(style.font_style, Style::Bold | Style::BoldItalic);
-        let italic = matches!(style.font_style, Style::Italic | Style::BoldItalic);
-        let bytes = (style.ink | 0xff000000).to_le_bytes();
-        for y in area.y..area.y + i64::from(area.height) {
-            let row = (y - rect.y) as usize / scale;
-            let Some(line) = self.buffer.row_mut(y as usize) else {
-                continue;
-            };
-            for x in area.x..area.x + i64::from(area.width) {
-                let mut paint = &bytes;
-                let col = x.saturating_sub(rect.x) as usize / scale;
-                // Italic leans the top half a pixel right; bold
-                // lights the column right of each lit one.
-                let lean = usize::from(italic && row < self.font.height() / 2);
-                let font = self.font;
-                let lit = |column: usize| {
-                    column.checked_sub(lean).is_some_and(|source| {
-                        font.pixel(index, source, row)
-                            || (bold
-                                && source
-                                    .checked_sub(1)
-                                    .is_some_and(|left| font.pixel(index, left, row)))
-                    })
-                };
-                if !lit(col) {
-                    let Some(fringe) = &fringe else {
-                        continue;
-                    };
-                    if !col.checked_sub(1).is_some_and(lit) {
-                        continue;
-                    }
-                    paint = fringe;
-                }
-                if let Some(pixel) = line.get_mut(x as usize) {
-                    pixel.copy_from_slice(paint);
+            } => {
+                let index = self.font.index(scalar);
+                if let Some(rows) = self
+                    .font
+                    .bitmap(index)
+                    .and_then(|glyph| glyph.try_into().ok())
+                {
+                    self.buffer.glyph(clip, (x, y), rows, style, scale as u8);
                 }
             }
         }

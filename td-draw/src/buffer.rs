@@ -1,5 +1,6 @@
-use crate::{Rect, Surface};
-use td_font::prose::GeometryError;
+use crate::{GlyphStyle, Rect, Surface, Weight};
+use td_font::prose::{GeometryError, CELL_HEIGHT, CELL_WIDTH};
+use td_font::style::Style;
 use td_pixels::Fitted;
 
 /// A caller-owned XRGB frame with four-byte pixels in B, G, R, X order.
@@ -59,6 +60,53 @@ impl<'a> XrgbBuffer<'a> {
         self.bitmap(clip, rect, scale, |row| {
             let bits = rows.get(row).copied().unwrap_or(0);
             move |column| (bits & (0b1000 >> column) != 0).then_some(color)
+        });
+    }
+
+    /// Paints a fixed cell from borrowed MSB-first rows. Each source pixel
+    /// covers a square of side `scale`; zero scale paints nothing.
+    pub fn glyph(
+        &mut self,
+        clip: Rect,
+        (x, y): (i64, i64),
+        rows: &[u8; CELL_HEIGHT],
+        style: GlyphStyle,
+        scale: u8,
+    ) {
+        let rect = Rect {
+            x,
+            y,
+            width: CELL_WIDTH as u32 * u32::from(scale),
+            height: CELL_HEIGHT as u32 * u32::from(scale),
+        };
+        let ink = (style.ink | 0xff000000).to_le_bytes();
+        let fringe = (style.weight == Weight::Medium).then(|| {
+            let background = style.background.to_le_bytes();
+            let mix = |ink, bg| ((u16::from(ink) + 2 * u16::from(bg)) / 3) as u8;
+            let [b, g, r, _] = ink;
+            let [bb, bg, br, _] = background;
+            [mix(b, bb), mix(g, bg), mix(r, br), 255]
+        });
+        let bold = matches!(style.font_style, Style::Bold | Style::BoldItalic);
+        let italic = matches!(style.font_style, Style::Italic | Style::BoldItalic);
+        self.bitmap(clip, rect, usize::from(scale), |row| {
+            let mut lit = rows.get(row).copied().unwrap_or(0);
+            if italic && row < CELL_HEIGHT / 2 {
+                lit >>= 1;
+            }
+            if bold {
+                lit |= lit >> 1;
+            }
+            move |column| {
+                let mask = 0x80 >> column;
+                if lit & mask != 0 {
+                    Some(ink)
+                } else if (lit >> 1) & mask != 0 {
+                    fringe
+                } else {
+                    None
+                }
+            }
         });
     }
 

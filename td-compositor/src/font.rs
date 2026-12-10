@@ -180,16 +180,17 @@ impl Font {
             .unwrap_or(self.fallback)
     }
 
+    /// All rows of one glyph, in PSF2 order.
+    pub fn bitmap(&self, index: usize) -> Option<&[u8]> {
+        let start = index.checked_mul(self.charsize)?;
+        self.glyphs.get(start..start.checked_add(self.charsize)?)
+    }
+
     /// One row of a glyph's bitmap, already bounded. `row` beyond the cell
     /// yields nothing rather than the next glyph's pixels.
     pub fn row(&self, index: usize, row: usize) -> Option<&[u8]> {
-        if row >= self.height || index >= self.count {
-            return None;
-        }
-        let at = index
-            .checked_mul(self.charsize)?
-            .checked_add(row.checked_mul(self.row_bytes)?)?;
-        self.glyphs.get(at..at.checked_add(self.row_bytes)?)
+        let at = row.checked_mul(self.row_bytes)?;
+        self.bitmap(index)?.get(at..at.checked_add(self.row_bytes)?)
     }
 
     /// Whether the pixel at (`column`, `row`) of a glyph is set. Columns are
