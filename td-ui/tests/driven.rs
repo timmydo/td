@@ -79,6 +79,7 @@ const BINDINGS: &[Binding] = &[
 
 struct Counter {
     count: i64,
+    admission: td_alloc::Alloc,
     held: Held,
     focused: bool,
     surface: Surface,
@@ -92,6 +93,7 @@ impl Counter {
     fn new() -> Self {
         Self {
             count: 0,
+            admission: td_alloc::Alloc::UNLIMITED,
             held: Held::default(),
             focused: false,
             surface: Surface::new(160, 48, Scale::new(1).unwrap()).unwrap(),
@@ -257,6 +259,13 @@ impl Controller for Counter {
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Error> {
         Ok(view(self))
+    }
+
+    fn compose_with_reservations<R>(
+        &self,
+        view: impl FnOnce(&dyn td_alloc::Reservations, &dyn Composition) -> R,
+    ) -> Result<R, Error> {
+        Ok(view(&self.admission, self))
     }
 
     fn request(&mut self, name: &str, arguments: &[&str]) -> Result<String, Error> {
@@ -609,6 +618,20 @@ fn text_readback_refuses_each_buffer_and_preserves_unicode_and_blank_rows() {
     }
     let read = driven::text_in(&td_alloc::Alloc::new(4), &scene);
     assert_eq!(read, Ok(expected));
+}
+
+#[test]
+fn frame_and_frame_page_use_one_pixel_buffer_reservation() {
+    let mut counter = Counter::new();
+    for query in ["1\t9\tframe", "1\t9\tframe-page\t1\t7"] {
+        counter.admission = td_alloc::Alloc::UNLIMITED;
+        let expected = ask(&mut counter, query);
+        assert!(expected.starts_with("1\t9\tok\t"));
+        counter.admission = td_alloc::Alloc::new(0);
+        assert_eq!(ask(&mut counter, query), refusal(9, "limit"));
+        counter.admission = td_alloc::Alloc::new(1);
+        assert_eq!(ask(&mut counter, query), expected);
+    }
 }
 
 #[test]

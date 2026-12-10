@@ -1434,12 +1434,13 @@ Columns of prose do not line up with the pixels it stands at.
 
 That is the accessibility question answered at the seam the
 toolkit already has: every widget emits its text as Unicode scalars, so nothing
-is retyped for the agent. `paint` paints the composition into a fresh buffer
-through the pinned face, parsed once per process, and returns the `Frame`, its
-surface and tight RGB rows, whose `ppm` is the binary image; `raster::rgb` and
-`raster::ppm` are the one XRGB-to-PPM writer, which td-setup's `preview_ppm` and
-td-editor's `--preview` use (td-photo's PPM writer is for its RGB thumbnails,
-not frames, and stays its own).
+is retyped for the agent. `paint_in` takes the controller's reservation
+allowance for one XRGB pixel buffer. The no_std bitmap painter borrows
+the pinned face's cell rows, parsed once per process, and packs the result
+into the same allocation as tight RGB. The `Frame` owns those rows and its surface; its `ppm`
+writes the binary image. `paint` supplies the default allowance.
+td-setup's `preview_ppm` and td-editor's `--preview` use `raster::rgb`
+and `raster::ppm` on existing XRGB frames; td-photo writes RGB thumbnails.
 
 ## Invariants
 

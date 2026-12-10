@@ -1710,7 +1710,7 @@ prints the action table.
   charged to §3's root, at most `MAX_RECORDED` draws (the page's
   `MAX_PAINT` and 65,536 for the two rows), and replayed; a recording
   refused answers `limit`. The window also supplies the page root's reservation
-  allowance for reading that recording as text. The page's glyphs come after its fills and
+  allowance for text readback and for frame pixel storage. The page's glyphs come after its fills and
   its spaces are drawn (§10, "Painting"), as the seam's read-back of
   prose assumes. td-ui paints the seam's frame with its pinned cell
   face alone and its default theme, so with the prose faces loaded the

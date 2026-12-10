@@ -15,9 +15,10 @@ use crate::control::{
 };
 use crate::font::Font;
 use crate::keyboard::Held;
-use crate::raster::{self, Composition, Primitive, Raster, Rect, Scale, Surface, TextFamily};
+use crate::raster::{self, CellFont, Composition, Primitive, Rect, Scale, Surface, TextFamily};
 use crate::{CELL_HEIGHT, CELL_WIDTH};
 use std::sync::OnceLock;
+use td_draw::XrgbBuffer;
 
 /// A key chord on the wire: bytes after hex decoding.
 pub const KEY_BYTES: usize = 32;
@@ -129,7 +130,7 @@ pub trait Controller {
     /// whose scene borrows its model builds the scene here, per request,
     /// and may fail with its own error.
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Self::Error>;
-    /// Supplies the reservation allowance for reading a composition as text.
+    /// Supplies the reservation allowance for text readback and frame pixel storage.
     fn compose_with_reservations<R>(
         &self,
         view: impl FnOnce(&dyn td_alloc::Reservations, &dyn Composition) -> R,
@@ -367,7 +368,9 @@ fn dispatch<C: Controller>(
             format!("{rows}\t{columns}\t{}", hex(text.as_bytes()))
         }
         ("frame", []) => {
-            let frame = controller.compose(paint)?.map_err(wire)?;
+            let frame = controller
+                .compose_with_reservations(paint_in)?
+                .map_err(wire)?;
             format!(
                 "{}\t{}\t{}\t{:016x}",
                 frame.surface.width,
@@ -385,7 +388,9 @@ fn dispatch<C: Controller>(
             if limit > PAGE_BYTES {
                 return Err(control::Error::Limit.into());
             }
-            let frame = controller.compose(paint)?.map_err(wire)?;
+            let frame = controller
+                .compose_with_reservations(paint_in)?
+                .map_err(wire)?;
             let end = offset.saturating_add(limit).min(frame.rgb.len());
             let page = frame.rgb.get(offset..end).ok_or(Protocol)?;
             format!(
@@ -797,27 +802,43 @@ impl Frame {
 
 /// The embedded face, parsed once per process, for every frame the seam
 /// paints.
-fn face() -> Result<&'static Font, raster::Error> {
+fn face() -> Result<CellFont<'static>, raster::Error> {
     static FACE: OnceLock<Option<Font>> = OnceLock::new();
-    FACE.get_or_init(|| crate::font::pinned().ok())
+    let font = FACE
+        .get_or_init(|| crate::font::pinned().ok())
         .as_ref()
         // The face is a compile-time constant. A build whose face does not
         // parse cannot paint at all, which is the seam's limit, not a fault
         // of the request.
-        .ok_or(raster::Error::Limit)
+        .ok_or(raster::Error::Limit)?;
+    CellFont::new(font)
 }
 
 /// Paints the composition into a fresh buffer through the pinned face.
 pub fn paint(composition: &dyn Composition) -> Result<Frame, raster::Error> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    paint_in(&admission, composition)
+}
+
+/// Paints through the pinned cell face with one reservation for the frame's
+/// pixels. The RGB result reuses the XRGB allocation.
+pub fn paint_in(
+    admission: &dyn td_alloc::Reservations,
+    composition: &dyn Composition,
+) -> Result<Frame, raster::Error> {
     let surface = composition.surface();
     surface.check()?;
     let font = face()?;
-    let stride = surface.width.saturating_mul(4);
-    let mut pixels = vec![0u8; stride.saturating_mul(surface.height)];
-    Raster::new(&mut pixels, font, surface, stride)?.paint(composition, surface.bounds())?;
+    let stride = surface.width * 4;
+    let mut pixels = td_alloc::filled_vec(admission, stride * surface.height, 0)
+        .map_err(|_| raster::Error::Limit)?;
+    let mut buffer = XrgbBuffer::new(&mut pixels, surface, stride)?;
+    buffer.paint_bitmap(composition, surface.bounds(), |scalar| font.rows(scalar))?;
+    let len = buffer.pack_rgb();
+    pixels.truncate(len);
     Ok(Frame {
         surface,
-        rgb: raster::rgb(&pixels, surface, stride)?,
+        rgb: pixels,
     })
 }
 
