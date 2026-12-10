@@ -20,12 +20,12 @@ pub use td_draw::prose::{Items, Line, Piece, Placed, Run};
 
 use crate::atlas::{Atlas, Slot, Style, PAGE_HEIGHT, PAGE_WIDTH};
 use crate::face::Face;
-use crate::raster::{Draw, Primitive, Rect, Scale, TextFamily};
+use crate::raster::{Scale, TextFamily};
 use crate::sfnt::Error;
 use crate::typeface::Typeface;
 
 pub(crate) use td_font::prose::bitmap_scale;
-use td_font::prose::{default_pixels, Styles, MAX_SCALE};
+use td_font::prose::{default_pixels, Styles};
 pub use td_font::prose::{
     shown, FontData, Refused, Size, Source, CELL_BASELINE, MAX_MEASURES, MAX_SIZE, MIN_SIZE, SIZE,
 };
@@ -54,11 +54,8 @@ const SCRATCH: usize = 3 << 20;
 /// at most: `PAGES` pages with their key maps and shelves, and their
 /// shared scratch; 13,512,704 bytes (13.5 MB, 12.9 MiB).
 pub const ATLAS: usize = PAGES * PAGE_BYTES + SCRATCH;
-/// How far left of its pen a glyph's ink may hang and still be drawn by
-/// `draw`: one em of the prose size at the largest scale. A glyph of
-/// another `Size` hangs as far as `overhang` says.
-pub const OVERHANG: u32 = SIZE as u32 * MAX_SCALE as u32;
 pub use td_draw::overhang;
+pub use td_draw::prose::OVERHANG;
 
 fn face_in(styles: &Styles, atlas: Atlas, pixels: u16) -> Result<Face, Error> {
     let (regular, [bold, italic, bold_italic]) = styles.styles();
@@ -318,50 +315,4 @@ pub fn wrap_at_most(
     td_draw::prose::wrap_at_most(&mut metrics.0, runs, width, most, budget)
 }
 
-/// Streams `line`'s glyphs with its left at `x` and its top at `y`, each
-/// in its piece's style, inside `bounds` and clipped to `damage`; nothing
-/// when the two do not meet, and no glyph whose pen is past the clip's
-/// right by `OVERHANG` or by the em of the line's largest `Size`,
-/// whichever is more, so a glyph whose ink hangs left of its pen still
-/// draws its part inside the clip and a repaint of part of a line equals
-/// the whole line's inside its damage. Each glyph's line box at its size
-/// has its top at `y`: glyphs of several sizes are top-aligned, not on
-/// one baseline (`Metrics::top_at` places them on one).
-pub fn draw(
-    line: &Line,
-    (x, y): (i64, i64),
-    bounds: Rect,
-    damage: Rect,
-    sink: &mut dyn FnMut(Draw),
-) {
-    let Some(clip) = bounds.intersection(damage) else {
-        return;
-    };
-    let reach = line
-        .pieces
-        .iter()
-        .filter_map(|piece| piece.style.size.fixed())
-        .map(u32::from)
-        .fold(OVERHANG, u32::max);
-    let right = clip
-        .x
-        .saturating_add(i64::from(clip.width))
-        .saturating_add(i64::from(reach));
-    for piece in &line.pieces {
-        for placed in line.glyphs.get(piece.glyphs.clone()).unwrap_or(&[]) {
-            let pen = x.saturating_add(i64::from(placed.x));
-            if pen >= right {
-                return;
-            }
-            sink(Draw {
-                clip,
-                primitive: Primitive::Glyph {
-                    x: pen,
-                    y,
-                    scalar: placed.scalar,
-                    style: piece.style,
-                },
-            });
-        }
-    }
-}
+pub use td_draw::prose::draw;

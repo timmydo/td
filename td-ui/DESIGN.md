@@ -4726,7 +4726,8 @@ draws one. Each line keeps its width, its glyphs (`Placed`: a scalar and
 its pen in pixels from the line's left) and its `Piece`s, one per run on
 the line in order, with the run's index, tag and style, the bytes of its
 text the line shows, and its extent in pixels; `Line::hit` finds the
-piece under a pixel, so a consumer hit-tests a link by pixel. `draw`
+piece under a pixel, so a consumer hit-tests a link by pixel.
+`draw`, re-exported from `td_draw::prose`,
 streams a line's glyphs at an origin inside its bounds, clipped to the
 damage, up to the first whose pen is `OVERHANG` (one em of the prose
 size at the largest scale, 64 pixels), or the em of the line's largest

@@ -2,11 +2,11 @@
 mod items;
 pub use items::Items;
 
-use crate::GlyphStyle;
+use crate::{Draw, GlyphStyle, Primitive, Rect};
 use core::ops::Range;
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_font::metrics::pixels;
-use td_font::prose::{shown, Metrics};
+use td_font::prose::{shown, Metrics, MAX_SCALE, SIZE};
 
 /// A piece of styled text handed to `wrap`: its glyphs' style, family
 /// included, and a tag of the caller's that comes back on every piece of
@@ -255,4 +255,61 @@ fn finish(pending: &[Pending], budget: &Budget) -> Result<Line, BudgetError> {
         line.width = line.width.max(right);
     }
     Ok(line)
+}
+
+/// How far left of its pen a glyph's ink may hang and still be drawn by
+/// `draw`: one em of the prose size at the largest scale. A glyph of
+/// another `Size` hangs as far as `overhang` says.
+pub const OVERHANG: u32 = SIZE as u32 * MAX_SCALE as u32;
+
+/// Streams `line`'s glyphs with its left at `x` and its top at `y`, each
+/// in its piece's style, inside `bounds` and clipped to `damage`; nothing
+/// when the two do not meet, and no glyph whose pen is past the clip's
+/// right by `OVERHANG` or by the em of the line's largest `Size`,
+/// whichever is more, so a glyph whose ink hangs left of its pen still
+/// draws its part inside the clip and a repaint of part of a line equals
+/// the whole line's inside its damage. Each glyph's line box at its size
+/// has its top at `y`: glyphs of several sizes are top-aligned, not on
+/// one baseline (`Metrics::top_at` places them on one).
+pub fn draw(
+    line: &Line,
+    (x, y): (i64, i64),
+    bounds: Rect,
+    damage: Rect,
+    sink: &mut dyn FnMut(Draw),
+) {
+    let Some(clip) = bounds.intersection(damage) else {
+        return;
+    };
+    let reach = line
+        .pieces
+        .iter()
+        .filter_map(|piece| piece.style.size.fixed())
+        .map(u32::from)
+        .fold(OVERHANG, u32::max);
+    let right = clip
+        .x
+        .saturating_add(i64::from(clip.width))
+        .saturating_add(i64::from(reach));
+    for piece in &line.pieces {
+        for placed in line
+            .glyphs
+            .get(piece.glyphs.start..piece.glyphs.end)
+            .unwrap_or(&[])
+        {
+            let pen = x.saturating_add(i64::from(placed.x));
+            if pen >= right {
+                return;
+            }
+            sink(Draw {
+                clip,
+                primitive: Primitive::Glyph {
+                    x: pen,
+                    y,
+                    scalar: placed.scalar,
+                    style: piece.style,
+                },
+            });
+        }
+    }
 }
