@@ -1150,6 +1150,25 @@ query plus(x u32) for r { select id from p where id = $x + 1 }
 query one_p(id u32) for r { select n from p where id = $id }
 query find(a u32, term text(200)) for r {
     select id from doc where a = $a and w contains $term limit 100 scan 7 }
+command settle(p u32, ks [u32; 8]) for r {
+    for x in $ks {
+        insert c (p, k, v) values ($p, x,
+            case when exists(select y.id from q as y using by_p where y.p = x) then 2 else 3 end)
+            on conflict update set v = case
+                when exists(select z.id from q as z using by_p where z.p = x + 1) then 4
+                else 5 end;
+    } }
+command clone_p(src u32, dst u32) for r {
+    let x = select name from p where id = $src;
+    update p set name = null where id = $src;
+    insert p (id, n, name) values ($dst,
+        case when exists(select d.id from doc as d where d.a = $src and d.id = $dst) then 2 else 3 end,
+        x); }
+command mark(p u32, ks [u32; 8]) for r {
+    for x in $ks {
+        insert c (p, k, v) values ($p, x,
+            case when exists(select d.id from doc as d where d.a = $p and d.id = x) then 2 else 3 end);
+    } }
 ";
 
 fn small_world<R>(
@@ -2472,6 +2491,55 @@ fn a_walk_off_its_given_row_spends_the_positions_under_it() {
         rows.extend(more);
         assert_eq!(rows, w.m.query(st, &a, r));
         assert_eq!(rows.len(), 1);
+    });
+}
+
+/// An `exists` in an insert's values, as a `case` reads one, and in
+/// its `on conflict update set`: planned, so it runs (td-mta-schema
+/// gap 14). The values see no row, and their lookups take the
+/// register the insert then binds for its new row.
+#[test]
+fn an_exists_in_an_insert_s_values_runs() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        for id in 1..=2u64 {
+            w.both(e, ex, r, &[("put_p", vec![u(id), u(1), null()])], &[])
+                .unwrap();
+        }
+        w.both(e, ex, r, &[("put_q", vec![u(1), u(2)])], &[])
+            .unwrap();
+        let ks = |v: &[u64]| MArg::A(v.iter().map(|&k| O::Uint(k)).collect());
+        // Its lookup's row image beside the new row's: a doc row is
+        // wider than a c row.
+        w.both(e, ex, r, &[("put_doc", vec![u(2), u(7), t("x")])], &[])
+            .unwrap();
+        w.both(e, ex, r, &[("mark", vec![u(2), ks(&[6, 7])])], &[])
+            .unwrap();
+        w.both(e, ex, r, &[("settle", vec![u(1), ks(&[1, 2, 3])])], &[])
+            .unwrap();
+        // Again: k 1 and 2 conflict, and k 1's update finds q under 2.
+        w.both(e, ex, r, &[("settle", vec![u(1), ks(&[1, 2, 4])])], &[])
+            .unwrap();
+        for p in 1..=2 {
+            let rows = w.query(e, ex, r, "cs", vec![u(p), u(0)]);
+            assert_eq!(rows.len(), [4, 2][p as usize - 1]);
+        }
+        // A let's text, borrowed from its row below the arena mark,
+        // inserted beside an `exists` that carves above it and the
+        // register bound after: the stored name is the let's, though
+        // its source row's is cleared first.
+        for (id, name) in [(3u64, "a name"), (7, "another name")] {
+            w.both(e, ex, r, &[("put_p", vec![u(id), u(1), t(name)])], &[])
+                .unwrap();
+        }
+        w.both(e, ex, r, &[("put_doc", vec![u(3), u(4), t("x")])], &[])
+            .unwrap();
+        for (src, dst) in [(3u64, 4u64), (7, 5), (1, 6)] {
+            w.both(e, ex, r, &[("clone_p", vec![u(src), u(dst)])], &[])
+                .unwrap();
+        }
+        let rows = w.query(e, ex, r, "one_p", vec![u(4)]);
+        assert_eq!(rows, w.m.query(w.st("one_p"), &[u(4)], r));
     });
 }
 

@@ -1983,9 +1983,11 @@ a statement's projection and fixed predicates are the view.
 - An insert names each column once; an omitted column is nullable,
   stored null, or has a default. `on conflict` is a primary key
   conflict; a unique index violation still aborts with `Constraint`.
-  An insert's values do not see its row; `on conflict update set` and
-  `returning` read the stored row. `on conflict ignore` returns before
-  any check of the row it does not insert runs. `set` cannot change a
+  An insert's values do not see its row: they are read, an `exists`
+  among them too, before its row's register is bound; `on conflict
+  update set` and `returning` read the stored row. `on conflict
+  ignore` returns before any check of the row it does not insert
+  runs. `set` cannot change a
   primary key column. A blob column takes a `blob` parameter or null
   (section 11).
 - A foreign key whose referencing columns include a null is not

@@ -91,7 +91,8 @@ impl Executor<'_> {
     ) -> Result<(), Fail> {
         let tm = self.meta.table(wp.table)?;
         let reg = usize::from(wp.reg);
-        self.bind(reg, wp.table, PRIMARY_PATH)?;
+        // The values see no row, and are planned before the register
+        // is: an `exists` among them takes it, so it is bound after.
         let mut cells = [V::Null; TABLE_COLUMNS];
         for (off, c) in (tm.first..tm.first.saturating_add(tm.ncols as u32)).enumerate() {
             if let Some(d) = self.c.default_of(c) {
@@ -105,6 +106,7 @@ impl Executor<'_> {
             let off = col.checked_sub(tm.first).ok_or_else(bad)? as usize;
             *cells.get_mut(off).ok_or_else(bad)? = v;
         }
+        self.bind(reg, wp.table, PRIMARY_PATH)?;
         self.set_cells(reg, cells)?;
         let klen = self.encode_pk(cx, wp.table, reg)?;
         // The primary key conflict probe.
