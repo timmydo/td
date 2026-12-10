@@ -343,7 +343,7 @@ table uses it for a live boot, whose initramfs alone mounts the install
 medium at `/run/td-media`: window-evidence and media units name that path,
 so the live session opens only the installer (td-install/INSTALLER.md "Live
 startup") while boot health, which requires the terminal, still runs.
-The terminal, Firefox, mail, news and web with the workspace switches around
+The terminal, Firefox, mail, news, web and pdf with the workspace switches around
 them, and the oracles' install and request-path evidence name
 `/run/td-applications-on-demand` instead, which the init creates on every
 boot without the autotest token and on every live one, so they run at boot
@@ -454,7 +454,7 @@ ordering alone does not establish either result.
 Application units require successful firstboot and invoke the root typed
 launcher, with `cgroup=session` because the leader moves into its
 application's session leaf (`td-app-UID/session`). Like Firefox's,
-the mail, news and web units run at boot only on an oracle's (§3's
+the mail, news, web and pdf units run at boot only on an oracle's (§3's
 `unless-exists=`); an ordinary session starts every application from its
 launcher card
 (`applications/updates.md#relaunching-a-shipped-application`). No unit

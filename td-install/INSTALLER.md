@@ -621,7 +621,7 @@ and nothing else: the live session is for installing td. The stock session's
 window-evidence units name the live medium's mount, `/run/td-media`, in
 td-svc's `unless-exists=` (td-svc/DESIGN.md §3), so each settles ready
 without running and what requires it, such as boot health after the
-terminal, still runs. The terminal, Firefox, mail, news and web, and the
+terminal, still runs. The terminal, Firefox, mail, news, web and pdf, and the
 workspace switches that place them, name `/run/td-applications-on-demand`
 instead, which a live boot also has
 (`applications/updates.md#relaunching-a-shipped-application`,

@@ -52,7 +52,7 @@ These are fixed by the deployment, and this proposal keeps them fixed:
   `/etc/td-launcher.tsv` (`applications/architecture.md#the-launcher`,
   "Launcher integration");
 - the workload account ledger `/var/lib/td/accounts.tsv`, whose carried
-  rows give Firefox 65536, mail 65537, news 65538 and web 65540 (and a
+  rows give Firefox 65536, mail 65537, news 65538, web 65540 and pdf 65541 (and a
   retained install keeps Claude's 65539)
   (`applications/privilege-separation.md`; td-authd/DESIGN.md, "Workload
   account ledger"); rows are never removed, and the one added at run

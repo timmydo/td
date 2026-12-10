@@ -1314,19 +1314,28 @@ What each part amends, in its own landing:
   newest 16 copies. A compromised portal now writes every handler's
   `Opened` and calls every handler's intake, which
   `applications/privilege-separation.md` states beside Firefox's view.
-- **The viewer as a td application.** `pdf`'s carried ledger row
-  (WORKLOADS.md); its package, unit and launcher card; its jail's
-  allowlist (`unsafe/td-jail.md`,
-  `applications/jail.md#per-application-allowlists`) and the boot check
-  of the application filter (`--probe-application-filter`); the bus
-  intake's grant, `org.td.pdf.*=own`, in `applications/bus.md`;
-  `applications/architecture.md#the-launcher`. The intake itself is
-  built (td-pdf-view/DESIGN.md, "Documents the portal hands it"):
-  `Open(directory, name)` from the portal alone, started with no
-  document. It ships in every image, source-built, so a PDF's chooser
-  always has both rows.
-- **Resources.** Its jail's `memory-high` and `memory-max` cover §8.4's
-  memory at the portal's 64 MiB handoff limit.
+- **The viewer as a td application** (built). `pdf` is carried in the
+  ledger at 65541 (WORKLOADS.md) and ships in every image, source-built,
+  so a PDF's card always has both rows: the `td-pdf-view` program recipe
+  and the `pdf` package, with `PDF_DOCUMENTS_FROM=portal`, the Wayland
+  socket, `~/Opened` read-only and `org.td.pdf.*=own` and nothing else,
+  its launcher card "PDF Viewer", and the `[pdf]` unit an oracle's boot
+  starts it by. It runs the standard seccomp program until an allowlist
+  is derived from its realized binary
+  (`applications/jail.md#per-application-allowlists`), which its
+  `[pdf-evidence]` asks `--probe-application-filter` for by name. Its
+  bus traffic is driven by `[pdf-open-evidence]` (`applications/bus.md`):
+  a boot whose host presses the card's key asks the portal to open a PDF,
+  waits on the compositor's report for the card to offer td-pdf-view
+  first and settle, prints the line the host answers with `1`, and then
+  requires td-pdf-view's window to show the document, td-open's answer 0
+  and the portal's record.
+- **Resources** (built). Its jail's `memory-high`, 2497 MiB, is the sum of
+  the budgets §8.4 names with td-ui's buffers on a 3840x2160 output, a
+  document's own counted twice, since a handed document opens on a worker
+  while the one shown keeps its budgets until it is replaced. So a budget
+  refuses before the cap, far above a 64 MiB handoff; `memory-max` is
+  128 MiB above it.
 - **td-web.** td-web calls no portal and forbids `unsafe`, so it cannot
   pass a descriptor itself. Its route is through a file in its own
   private `/tmp`, as td-news writes its digest, opened through a td-open
@@ -1402,10 +1411,11 @@ Each a reviewed commit that passes on its own:
    increments: the compositor's chooser, the portal cut over to its
    protocol (built: td-compositor/DESIGN.md, "Open with"); `OpenFile`
    through it, starting a closed Firefox (built: applications/portals.md,
-   OpenURI); td-pdf-view as a td application (its intake built:
-   td-pdf-view/DESIGN.md); and PDFs routed to it (built, the portal's
-   side: applications/portals.md, OpenURI), with root's handoff
-   directory for it (built: td-authd/DESIGN.md, "Portal handoff").
+   OpenURI); td-pdf-view as a td application, with its intake (built:
+   td-pdf-view/DESIGN.md, and §8.5's bullets); and PDFs routed to it
+   (built: applications/portals.md, OpenURI), with root's handoff
+   directory for it (built: td-authd/DESIGN.md, "Portal handoff"). The
+   step is built; td-web's route to the viewer on td (§8.5) remains.
 7. Find, selection and copy, with td-web's bounds on a find's scratch
    and a copy's size as the model.
 8. Then, in order: the standard security handler from revisions 5 and

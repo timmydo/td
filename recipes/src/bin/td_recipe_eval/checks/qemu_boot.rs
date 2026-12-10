@@ -353,6 +353,10 @@ const TD_WEB_BOOT_MARKER: &str = td_recipe::shared::TD_WEB_BOOT_MARKER;
 // Printed by the `web-link-evidence` unit once the portal handed td-web a
 // link the human's own process asked td-web for, and td-web showed it.
 const TD_WEB_LINK_MARKER: &str = td_recipe::shared::TD_WEB_LINK_MARKER;
+const TD_PDF_BOOT_MARKER: &str = td_recipe::shared::TD_PDF_BOOT_MARKER;
+const TD_PDF_CARD_READY_MARKER: &str = td_recipe::shared::TD_PDF_CARD_READY_MARKER;
+const TD_PDF_OPENED_MARKER: &str = td_recipe::shared::TD_PDF_OPENED_MARKER;
+const PDF_OPEN_CMDLINE_TOKEN: &str = td_recipe::shared::PDF_OPEN_CMDLINE_TOKEN;
 const TD_APPLICATIONS_PLACED_MARKER: &str = td_recipe::shared::TD_APPLICATIONS_PLACED_MARKER;
 
 /// The line `/etc/rootcheck` prints once it has confirmed `/` is a READ-ONLY erofs
@@ -727,6 +731,10 @@ struct ConsoleEvidence {
     td_news_running: bool,
     td_web_running: bool,
     td_web_link_opened: bool,
+    td_pdf_running: bool,
+    /// The open evidence asked the host for the card's key.
+    td_pdf_card_ready: bool,
+    td_pdf_opened: bool,
     td_applications_placed: bool,
     persist_write: bool,
     persist_read: bool,
@@ -986,12 +994,20 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
 
     let healthy_tokens =
         format!("{AUTOTEST_CMDLINE_TOKEN} {wait_token} {PERSIST_READ_CMDLINE_TOKEN}");
+    // This boot alone asks for the PDF open evidence: it has no Firefox input
+    // for the open-with card to take keys from, and its host presses the
+    // card's key when the guest says the card is ready.
+    let pdf_open_tokens = td_engine::allocation::format_in(
+        runner.admission,
+        format_args!("{healthy_tokens} {PDF_OPEN_CMDLINE_TOKEN}"),
+    )
+    .map_err(|_| "no memory for the PDF open boot's tokens")?;
     let healthy_candidate = boot_system_once(
         &machine,
         &bzimage,
         &init_cpio,
         &volume,
-        &healthy_tokens,
+        &pdf_open_tokens,
         "healthy pending candidate",
         runner.scratch_dir(),
         true,
@@ -1013,6 +1029,8 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         "healthy pending candidate",
         SelectionExpectation::Current,
     )?;
+    // After the boot's general proof, so a failure there is named as itself.
+    require_pdf_opened(runner.admission, &healthy_candidate)?;
     require_selected_deployment(
         &healthy_candidate,
         td_boot_protocol::SELECTED_CURRENT_MARKER,
@@ -1926,6 +1944,34 @@ fn validate_firefox_seccomp_audit(result: &BootResult, expected: bool) -> Result
     ))
 }
 
+/// The PDF open evidence, in the boot that asked for it: the card was up and
+/// ready for the host's key, and the document then reached td-pdf-view.
+fn require_pdf_opened(admission: &Alloc, result: &BootResult) -> Result<(), String> {
+    if result.evidence.td_pdf_card_ready && result.evidence.td_pdf_opened {
+        return Ok(());
+    }
+    let said = |seen| if seen { "seen" } else { "absent" };
+    // Refused, the complaint is empty, which still fails the boot.
+    Err(td_engine::allocation::format_in(
+        admission,
+        format_args!(
+            "the PDF open evidence was incomplete: card marker \
+             {TD_PDF_CARD_READY_MARKER:?} {}, opened marker {TD_PDF_OPENED_MARKER:?} \
+             {}. Without the first, the portal did not raise the open-with card \
+             offering td-pdf-view first, or the compositor's report never said it \
+             settled. Without the second, the key the host pressed did not pick it, \
+             the portal did not copy the file into td-pdf-view's handoff view or call \
+             its intake, td-pdf-view's window never showed the document, td-open was \
+             not answered 0, or the portal's log did not record it opened for pdf; \
+             pdf-open-evidence's own line says which. Last serial output:\n{}",
+            said(result.evidence.td_pdf_card_ready),
+            said(result.evidence.td_pdf_opened),
+            ConsoleLines(last_lines(&result.console, 80))
+        ),
+    )
+    .unwrap_or_default())
+}
+
 fn require_action_marker(
     result: &BootResult,
     seen: bool,
@@ -2485,6 +2531,22 @@ fn validate_system_boot(
             said(result.evidence.td_web_link_opened),
             tail(&result.console, 80)
         ));
+    }
+    if !result.evidence.td_pdf_running {
+        return Err(td_engine::allocation::format_in(
+            admission,
+            format_args!(
+                "td-pdf-view's running marker {TD_PDF_BOOT_MARKER:?} was absent: its \
+                 launch as its own account (its workload ledger row, td-firstboot's \
+                 home and runtime directory for it), the handoff view root prepares \
+                 for it, its jail, or the program itself failed within the settle \
+                 window, its waiting window never reported ready, or its stage 2 did \
+                 not hold the standard program (--probe-application-filter). \
+                 Last serial output:\n{}",
+                ConsoleLines(last_lines(&result.console, 80))
+            ),
+        )
+        .unwrap_or_default());
     }
     if !result.evidence.td_applications_placed {
         return Err(format!(
@@ -5461,6 +5523,15 @@ fn boot_source(
         return Err("raw and SATA packet installer media require td-vmm".into());
     }
     validate_boot_plan_tokens(plan.extra_append)?;
+    // Only td-vmm's boot presses the open-with card's key; a QEMU boot asked
+    // for the PDF open evidence would leave its card waiting for a person.
+    if plan
+        .extra_append
+        .split_ascii_whitespace()
+        .any(|token| token == PDF_OPEN_CMDLINE_TOKEN)
+    {
+        return Err("the PDF open evidence requires td-vmm".into());
+    }
     let setup_input = plan
         .extra_append
         .split_ascii_whitespace()
@@ -7049,6 +7120,17 @@ fn validate_boot_plan_tokens(extra_append: &str) -> Result<(), String> {
              {FIREFOX_INPUT_CMDLINE_TOKEN} local-fixture input plan are mutually exclusive"
         ));
     }
+    // While the open-with card is up every key is the card's, so the PDF open
+    // evidence and Firefox's keyboard input never share a boot.
+    if has(PDF_OPEN_CMDLINE_TOKEN)
+        && (has(FIREFOX_INPUT_CMDLINE_TOKEN) || !has(AUTOTEST_CMDLINE_TOKEN))
+    {
+        return Err(
+            "the PDF open evidence's token requires the autotest token and \
+                    excludes Firefox's input token"
+                .into(),
+        );
+    }
     let autotest = has(AUTOTEST_CMDLINE_TOKEN);
     let input = has(FIREFOX_INPUT_CMDLINE_TOKEN);
     let audit = has(FIREFOX_AUDIT_CMDLINE_TOKEN);
@@ -7341,6 +7423,9 @@ fn evidence_marker_max_len(target: &[u8]) -> usize {
         exact_line_window(TD_NEWS_BOOT_MARKER),
         exact_line_window(TD_WEB_BOOT_MARKER),
         exact_line_window(TD_WEB_LINK_MARKER),
+        exact_line_window(TD_PDF_BOOT_MARKER),
+        exact_line_window(TD_PDF_CARD_READY_MARKER),
+        exact_line_window(TD_PDF_OPENED_MARKER),
         exact_line_window(TD_APPLICATIONS_PLACED_MARKER),
         SYSTEM_PERSIST_WRITE_MARKER.len(),
         SYSTEM_PERSIST_READ_MARKER.len(),
@@ -7965,6 +8050,13 @@ fn latch_console_evidence_from(
         TD_WEB_LINK_MARKER.as_bytes(),
         starts_at_stream_boundary,
     );
+    for (seen, marker) in [
+        (&mut evidence.td_pdf_running, TD_PDF_BOOT_MARKER),
+        (&mut evidence.td_pdf_card_ready, TD_PDF_CARD_READY_MARKER),
+        (&mut evidence.td_pdf_opened, TD_PDF_OPENED_MARKER),
+    ] {
+        latch_line_marker(seen, buf, marker.as_bytes(), starts_at_stream_boundary);
+    }
     latch_line_marker(
         &mut evidence.td_applications_placed,
         buf,
@@ -12878,6 +12970,9 @@ mod tests {
             TD_NEWS_BOOT_MARKER,
             TD_WEB_BOOT_MARKER,
             TD_WEB_LINK_MARKER,
+            TD_PDF_BOOT_MARKER,
+            TD_PDF_CARD_READY_MARKER,
+            TD_PDF_OPENED_MARKER,
             TD_APPLICATIONS_PLACED_MARKER,
         ]
     }
@@ -13249,6 +13344,7 @@ mod tests {
         evidence.td_news_running = true;
         evidence.td_web_running = true;
         evidence.td_web_link_opened = true;
+        evidence.td_pdf_running = true;
         evidence.td_applications_placed = true;
         evidence.td_txt_runtime = true;
         evidence.td_util_runtime = true;
@@ -14406,6 +14502,35 @@ mod tests {
         assert!(!QEMU_USER_NETDEV.contains("hostfwd"));
         let enabled = ["user_net:", " true"].concat();
         assert_eq!(include_str!("qemu_boot.rs").matches(&enabled).count(), 1);
+    }
+
+    /// The PDF open evidence needs the autotest token and never shares a
+    /// boot with Firefox's keyboard input, since the open-with card takes
+    /// every key while it is up; the boot that asks for it must carry both
+    /// of its markers.
+    #[test]
+    fn the_pdf_open_plan_is_closed_and_its_evidence_required() {
+        let open = format!("{AUTOTEST_CMDLINE_TOKEN} {PDF_OPEN_CMDLINE_TOKEN}");
+        assert!(validate_boot_plan_tokens(&open).is_ok());
+        assert!(validate_boot_plan_tokens(PDF_OPEN_CMDLINE_TOKEN).is_err());
+        let with_input = firefox_input_boot_tokens(&open);
+        assert!(validate_boot_plan_tokens(&with_input).is_err());
+        let mut result = BootResult {
+            evidence: ConsoleEvidence::default(),
+            exited_clean: true,
+            marker_killed: false,
+            reason: String::new(),
+            console: String::new(),
+            elapsed: Duration::from_secs(1),
+            firefox_audio: FirefoxAudioCapture::NotRequested,
+        };
+        assert!(require_pdf_opened(&TEST_ADMISSION, &result).is_err());
+        result.evidence.td_pdf_card_ready = true;
+        assert!(require_pdf_opened(&TEST_ADMISSION, &result).is_err());
+        result.evidence.td_pdf_opened = true;
+        assert!(require_pdf_opened(&TEST_ADMISSION, &result).is_ok());
+        result.evidence.td_pdf_card_ready = false;
+        assert!(require_pdf_opened(&TEST_ADMISSION, &result).is_err());
     }
 
     #[test]

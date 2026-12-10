@@ -155,7 +155,7 @@ the existing application mount attributes and the existing publication;
 no syscall, flag value or caller-selected path is added. Each handler is
 tried whatever became of another's, and the first failure is the
 unit's. Firefox and the portal order after this unit without requiring
-it, as td-pdf-view's unit will once it is packaged: an unavailable
+it, as td-pdf-view's does: an unavailable
 view refuses the copies for that handler alone (the portal offers a PDF
 to Firefox alone without td-pdf-view's), and the handler still starts.
 Only a missing or unreadable directory stops a handler, since the jail
@@ -744,7 +744,7 @@ one writer, at boot and when root allocates (below). Under the
 principal ledger's lock its `--enroll-principals` mode merges
 the reservations, then seeds the account ledger with the rows the image
 reserved before it existed (firefox 65536, mail 65537, news 65538, web
-65540) and every application row the retained reservations hold, a
+65540, pdf 65541) and every application row the retained reservations hold, a
 retired application's included, such as a former install's Claude Code at
 65539. Both are computed and checked before either is published, so a
 seed that would give a name another uid, or a uid to a second name,

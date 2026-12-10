@@ -2256,6 +2256,7 @@ fn require_installed_applications(result: &BootResult) -> Result<(), String> {
         (TD_NEWS_BOOT_MARKER, result.evidence.td_news_running),
         (TD_FIREFOX_BOOT_MARKER, result.evidence.td_firefox),
         (TD_WEB_BOOT_MARKER, result.evidence.td_web_running),
+        (TD_PDF_BOOT_MARKER, result.evidence.td_pdf_running),
     ] {
         if !present {
             return Err(format!(
@@ -3447,6 +3448,7 @@ mod tests {
         let healthy = || {
             let mut result = healthy_system();
             result.evidence.td_web_running = true;
+            result.evidence.td_pdf_running = true;
             result.evidence.shutdown = true;
             result.evidence.td_mail_running = true;
             result.evidence.td_news_running = true;
@@ -3465,6 +3467,7 @@ mod tests {
         for remove in [
             |e: &mut ConsoleEvidence| e.td_mail_running = false,
             |e: &mut ConsoleEvidence| e.td_web_running = false,
+            |e: &mut ConsoleEvidence| e.td_pdf_running = false,
             |e: &mut ConsoleEvidence| e.shutdown = false,
             |e: &mut ConsoleEvidence| e.td_news_running = false,
             |e: &mut ConsoleEvidence| e.td_firefox = false,

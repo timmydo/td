@@ -976,10 +976,12 @@ signals, so a sandboxed peer permitted to call the portal cannot send it
 a signal or a forged method return.
 
 The image asserts its bus-holding applications. The second, web's link
-intake (td-web/DESIGN.md §7), has its reviewed service decision, its
-exact `org.td.web.*` grant and its boot oracle; a third needs the same
-and must not weaken the assertion merely because the broker mechanisms
-exist. The other applications — mail and news — hold no name
+intake (td-web/DESIGN.md §7), and the third, td-pdf-view's document
+intake (td-pdf/DESIGN.md §8.5), each have their reviewed service decision,
+their exact `org.td.web.*` or `org.td.pdf.*` grant and their boot oracle; a
+fourth needs the same and must not weaken the assertion merely because
+the broker mechanisms exist. The other applications, mail and news, hold
+no name
 (`applications/bus.md`).
 
 For `td-compositor`, the minimum useful Firefox target is Software WebRender

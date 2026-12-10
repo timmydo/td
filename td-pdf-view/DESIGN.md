@@ -7,8 +7,12 @@ painter and the view. This document states the program. td-mail opens
 a PDF attachment in it, and td-web a PDF it does not show (its
 `Ctrl+O`), on a host, finding it beside their own file where
 `./install-apps` puts them (td-ui's `viewer`, td-pdf/DESIGN.md §8.5).
-The program on td, find and links are the roadmap's (td-pdf/DESIGN.md
-§8.4, §8.5 and §8.7) until they land and state themselves here.
+On td it is the `pdf` application, under its own account with its
+document intake on: its launcher card starts it waiting, and the desktop
+portal hands it what the person gives it on the compositor's open-with
+card (td-pdf/DESIGN.md §8.5 states the package, jail and boot evidence).
+Find and links are the roadmap's (td-pdf/DESIGN.md §8.7) until they land
+and state themselves here.
 
 ## 1. Scope
 

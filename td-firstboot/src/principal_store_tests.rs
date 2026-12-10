@@ -366,7 +366,7 @@ fn notebook_ledger_preserves_legacy_boots_and_recovers_partial_publication() {
     temp.cleanup().unwrap();
 }
 
-const SEEDED: &str = "td-accounts-v1\napplication\tfirefox\t65536\napplication\tmail\t65537\napplication\tnews\t65538\napplication\tweb\t65540\n";
+const SEEDED: &str = "td-accounts-v1\napplication\tfirefox\t65536\napplication\tmail\t65537\napplication\tnews\t65538\napplication\tpdf\t65541\napplication\tweb\t65540\n";
 
 fn account_directory(temp: &notebook_temp::TempDir) -> Directory {
     let metadata = fs::metadata(temp.path()).unwrap();
@@ -663,7 +663,7 @@ fn a_removed_applications_reservation_keeps_its_account_row() {
         "{}workspace\tagent-1\t98304\n",
         ledger.encode().replace(
             "application\tweb",
-            "application\tphoto\t65541\napplication\tweb"
+            "application\tphoto\t66560\napplication\tweb"
         )
     );
     directory
@@ -784,8 +784,8 @@ fn the_image_check_wants_declarations_the_carried_rows_cover() {
 fn a_reassignment_or_malformed_account_ledger_refuses_and_is_never_reset() {
     for text in [
         "broken ledger\n".to_string(),
-        SEEDED.replace("mail\t65537", "mail\t65541"),
-        SEEDED.replace("application\tnews\t65538\n", "application\tnews\t65541\n"),
+        SEEDED.replace("mail\t65537", "mail\t65542"),
+        SEEDED.replace("application\tnews\t65538\n", "application\tnews\t65542\n"),
     ] {
         let temp = notebook_temp::TempDir::new("td-account-ledger").unwrap();
         let directory = account_directory(&temp);

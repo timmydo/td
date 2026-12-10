@@ -35,6 +35,9 @@ pub(super) fn boot(
     timeout: Duration,
     link: Option<UnixDatagram>,
 ) -> Result<BootResult, String> {
+    // The same closed token plans the QEMU path keeps: among them, the PDF
+    // open evidence never shares a boot with Firefox's keyboard input.
+    validate_boot_plan_tokens(plan.extra_append)?;
     let endpoints = native_console::Endpoints::new(admission, "td-live")?;
     let root = endpoints.files();
     let mut directory = [0; native_console::FD_PATH_BYTES];
@@ -178,6 +181,11 @@ pub(super) fn boot(
     let mut bytes = Vec::new();
     let mut file = None;
     let mut restart = None;
+    // Owed once, and only to a plan that asked for the PDF open evidence.
+    let mut pdf_card_owed = plan
+        .extra_append
+        .split_ascii_whitespace()
+        .any(|token| token == PDF_OPEN_CMDLINE_TOKEN);
     let mut shell = plan.shell.map(serial_shell::SerialShell::new);
     let mut display = match plan.screen {
         Some(expect) => {
@@ -234,6 +242,12 @@ pub(super) fn boot(
         }
         if let Some(input) = &mut physical {
             input.progress(&mut evidence)?;
+        }
+        // The PDF open evidence's card reported settled: its first row,
+        // td-pdf-view, is picked with the one key a person would press.
+        if evidence.td_pdf_card_ready && pdf_card_owed {
+            native_input::key(admission, &tx, &keyboard, &["1"], end)?;
+            pdf_card_owed = false;
         }
         if let Some(asked) = restart {
             setup_input::restart_progress(&evidence, asked, Instant::now())?;

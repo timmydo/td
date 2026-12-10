@@ -972,6 +972,9 @@ name, by `--probe-application-filter`, before it may print
 `TD-MAIL-RUNNING`, `TD-NEWS-RUNNING` or `TD-WEB-RUNNING` (asked as
 `tda65540`, whose cgroup holds td-web's jail), because an application on
 the standard program runs as well as ever and nothing else would notice.
+`pdf`, td-pdf-view, runs on the standard program until a list is derived
+from its realized binary; its boot asks the same probe, as `tda65541`, for
+`standard` before it prints `TD-PDF-RUNNING`.
 That reads what stage 2 was told; that stage 2 installs what it was told
 is the launch path's unit test and its one call. Whether a list is
 sufficient is established by running under it: the boot starts all three

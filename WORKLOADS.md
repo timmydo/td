@@ -63,6 +63,7 @@ must NOT share a uid with anything an application can become").
 | Firefox | `tda65536` | td-authd `application-start` |
 | mail, news | `tda65537`, `tda65538`, each with its own fetch service | td-authd `application-start` from the launcher card |
 | td-web | `tda65540`, with a fetch service of its own; on a host, the human | `application-start` from its launcher card; on a host, `./install-apps`, unjailed |
+| td-pdf-view (`pdf`) | `tda65541`, with no network; on a host, the human | `application-start` from its launcher card or the open-with card; on a host, beside the application that opens it, unjailed |
 | td-sandbox | `tdw<uid>`, the sandbox's own, from 98304 up | `td-sandbox` → root's workspace intake → `td-jail --workspace` as the account |
 | td-agent conversation tool jails | a per-conversation `agent-N` ledger account on td, or the existing sandbox account explicitly named by its template; the caller on a development host | td-agent → root intake → td-login → td-jail |
 | td-agent reviews | a leased `review-N` ledger account on td; the caller on a development host | td-agent → root intake → td-login → td-jail |
@@ -227,7 +228,8 @@ guarantees. An application is allocated when td-software installs it, not
 when the image declares it.
 
 The uids the image reserves today carry over as rows already present:
-Firefox 65536 and td-web 65540, and mail 65537 and news 65538, in active use. A
+Firefox 65536, td-web 65540 and td-pdf-view 65541, and mail 65537 and news
+65538, in active use. A
 workload's kind and name join the ledger to its policy: an application's
 reviewed declaration in the image, or the grants the human made for a
 sandbox or workspace. So the bus broker and td-portal take an

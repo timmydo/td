@@ -1548,14 +1548,19 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // td-pdf and its readers, td-pdf-paint and td-pdf-view, have no recipe
-    // yet (td-pdf/DESIGN.md §8.7): the cargo-test preflight is everything
-    // that compiles them. The recipe-free test below fails once a recipe
-    // names one or any gains another reader, so the arm is revisited then.
+    // td-pdf and its readers, td-pdf-paint and td-pdf-view, the same way as
+    // td-web: td-pdf-view is a toolkit consumer built static from its own
+    // `local_source` tree, with the other two staged beside it, and
+    // packaged as the `pdf` application (td-pdf/DESIGN.md §8.5). Their
+    // source takes the cargo-test preflight and the realized-output proofs
+    // (the `pdf` package check, rust-userland-auto-test) through
+    // recipe-checks.
     if (p.starts_with("td-pdf/") || p.starts_with("td-pdf-paint/") || p.starts_with("td-pdf-view/"))
         && !p.contains("..")
     {
         sel.add_preflight("cargo-test");
+        sel.add_target("check");
+        sel.add_target("recipe-checks");
         return;
     }
 
@@ -12071,11 +12076,12 @@ mod tests {
         }
     }
 
-    /// The PDF reader, its painter and its viewer have no recipe: an edit
-    /// to any runs its crate's legs and its readers', never the recipe
-    /// checks, and each crate's own readers follow it down the chain.
+    /// The PDF reader, its painter and its viewer reach the `pdf` package: an
+    /// edit to any runs its crate's legs and its readers', each crate's own
+    /// readers following it down the chain, and the recipe checks that
+    /// build the viewer, but boots nothing on the branch.
     #[test]
-    fn pdf_paths_run_their_crates_and_readers_without_distro_checks() {
+    fn pdf_paths_run_their_crates_readers_and_the_package_check() {
         let root = repo_root();
         if !root.join("td-pdf-paint/Cargo.toml").is_file() {
             return;
@@ -12098,8 +12104,15 @@ mod tests {
                     );
                 }
                 let output = path_output(&root, &path);
-                assert!(!output.contains("td-builder check"), "{path}: {output}");
-                assert!(!output.contains("recipe-checks scope"), "{path}: {output}");
+                let targets = output
+                    .lines()
+                    .find(|line| line.trim_start().starts_with("td-builder check "))
+                    .unwrap_or_default();
+                assert!(targets.contains("recipe-checks"), "{path}: {output}");
+                assert!(
+                    !targets.contains(crate::integration::GOAL),
+                    "{path}: {output}"
+                );
             }
             let design = format!("{krate}/DESIGN.md");
             assert!(path_output(&root, &design).contains("Selected checks: none"));
@@ -12287,17 +12300,8 @@ mod tests {
             })
             .collect();
         // td-header, td-mime and td-nfc share the recipe-free routing arm until packaging gains
-        // a consumer, and td-pdf, td-pdf-paint and td-pdf-view have their own. Any such
-        // admission must
-        // revisit that arm too.
-        for name in names.into_iter().chain([
-            "td-header",
-            "td-mime",
-            "td-nfc",
-            "td-pdf",
-            "td-pdf-paint",
-            "td-pdf-view",
-        ]) {
+        // a consumer. Any such admission must revisit that arm too.
+        for name in names.into_iter().chain(["td-header", "td-mime", "td-nfc"]) {
             for (path, text) in &texts {
                 assert!(
                     !text.contains(name),

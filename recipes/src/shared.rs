@@ -140,6 +140,13 @@ pub const TD_WEB_NAME: &str = "web";
 pub const TD_WEB_ENTRY: &str = "/app/bin/td-web";
 pub const TD_WEB_DISPLAY_NAME: &str = "Web";
 pub const TD_WEB_SEARCH_TERMS: &[&str] = &["web", "browser", "www", "td-web"];
+// td-pdf-view, td's PDF viewer (td-pdf/DESIGN.md §8.5): a static program on
+// the same runtime under its own service account, as web is, taking the
+// documents the portal hands it; its launcher card starts it empty.
+pub const TD_PDF_NAME: &str = "pdf";
+pub const TD_PDF_ENTRY: &str = "/app/bin/td-pdf-view";
+pub const TD_PDF_DISPLAY_NAME: &str = "PDF Viewer";
+pub const TD_PDF_SEARCH_TERMS: &[&str] = &["pdf", "document", "viewer", "td-pdf-view"];
 /// The program a jailed entry runs as: the final component of its `/app`
 /// path, which `td-jail --probe-process-token` matches and the boot
 /// evidence names.
@@ -1503,6 +1510,23 @@ pub const TD_NEWS_BOOT_MARKER: &str = "TD-NEWS-RUNNING";
 // the workload ledger's account with its own fetch service's directory
 // bound, and its stage 2 holds its allowlist's name.
 pub const TD_WEB_BOOT_MARKER: &str = "TD-WEB-RUNNING";
+// Printed by the `pdf-evidence` unit under the autotest token as web's
+// marker is, asked as td-pdf-view's own service account, tda65541: the
+// viewer is still in its instance a few seconds after its waiting window
+// reported ready, launched through the workload ledger's account with its
+// handoff directory bound, and its stage 2 holds the standard program.
+pub const TD_PDF_BOOT_MARKER: &str = "TD-PDF-RUNNING";
+// Printed by the `pdf-open-evidence` unit once the open-with card it asked
+// for, through the portal, is up offering td-pdf-view first and would take a
+// key: the host then presses `1` on the machine's keyboard, the one input a
+// boot oracle gives the card (td-pdf/DESIGN.md §8.5).
+pub const TD_PDF_CARD_READY_MARKER: &str = "TD-PDF-CARD-READY";
+// Printed by the `pdf-open-evidence` unit once the PDF the human's own
+// process asked the portal to open was offered on the card, picked for
+// td-pdf-view, copied into its handoff view and handed to it through its
+// `org.td.pdf.*` intake, td-pdf-view's window shows it, td-open was answered
+// 0 and the portal's log records it opened for pdf.
+pub const TD_PDF_OPENED_MARKER: &str = "TD-PDF-OPENED";
 // Printed by the `web-link-evidence` unit under the autotest token once a
 // link the human's own process asked the portal to give td-web
 // (`td-open --with web`) was routed to td-web's bus name beside Firefox's,
@@ -1618,6 +1642,10 @@ pub const TD_FIREFOX_FILE_CHOOSER_FOCUSED_MARKER: &str = "TD-FIREFOX-FILE-CHOOSE
 pub const TD_FIREFOX_FILE_CHOOSER_MARKER: &str = "TD-FIREFOX-FILE-CHOOSER-OK bytes=23";
 /// Selects the physical-input oracle without changing an ordinary Firefox boot.
 pub const FIREFOX_INPUT_CMDLINE_TOKEN: &str = "td.firefox-input=1";
+// Asks for the PDF open-with oracle (`pdf-open-evidence`): only a boot whose
+// host presses the card's key when it is ready appends it, so no other boot
+// leaves a card waiting for a person.
+pub const PDF_OPEN_CMDLINE_TOKEN: &str = "td.pdf-open=1";
 /// Selects the dedicated Firefox outer-filter audit variant.
 pub const FIREFOX_AUDIT_CMDLINE_TOKEN: &str = "td.firefox-seccomp-audit=1";
 /// Enables the kernel audit subsystem for that closed proof variant.

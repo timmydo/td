@@ -1914,14 +1914,20 @@ gives the broker a pid in the INIT namespace, and a jailed or unproved
 caller is told none, its own included, by either credentials method.
 
 Every one of those was a problem between PEERS, and each has a test that
-drives it through the broker. Firefox and `web` are the selected
+drives it through the broker. Firefox, `web` and `pdf` are the selected
 applications that hold a bus name: web's link intake holds one under
-`org.td.web.*` (td-web/DESIGN.md §7). The first-window oracle drives one
-peer; `web-link-evidence` drives the portal's call to the second holder
-beside Firefox's, a link the human's own unconfined process asked td-web
-for (`app=-`), shown in td-web's window and logged as opened for td-web. A
-jailed caller's link to td-web, and any message one application's peer
-routes to another's without the portal, remain undriven. `mail` and `news`
+`org.td.web.*` (td-web/DESIGN.md §7), and td-pdf-view's document intake
+one under `org.td.pdf.*` (td-pdf/DESIGN.md §8.5). The first-window oracle
+drives one peer; `web-link-evidence` drives the portal's call to the second
+holder beside Firefox's, a link the human's own unconfined process asked
+td-web for (`app=-`), shown in td-web's window and logged as opened for
+td-web; `pdf-open-evidence` drives its call to the third, a PDF the same
+process asked the portal to open, picked for td-pdf-view on the
+compositor's open-with card by the one key the boot's host presses once the
+compositor's report says the card would take it, shown in td-pdf-view's
+window and logged as opened for pdf. A jailed caller's link to td-web or
+document to td-pdf-view, and any message one application's peer routes to
+another's without the portal, remain undriven. `mail` and `news`
 ship beside them with NO bus policy: they are static td-owned programs
 whose one D-Bus client is td-open's and td-secret's portal call, drawing in
 td-ui windows of their own and started direct, as Firefox is
@@ -1932,9 +1938,10 @@ connect, and the broker would admit it as a peer that sees and addresses
 only the portal and itself, with the shared descriptor budget and its
 own init-namespace pid bounded as above. What can be machine-checked
 today is narrower: the system recipe asserts that
-exactly Firefox's and web's permission files carry a `[Session Bus Policy]`
-entry, web's being `org.td.web.*` alone, and that every shipped application
-has an evidence unit; a third bus-holding entry, or another application
+exactly Firefox's, web's and pdf's permission files carry a `[Session Bus Policy]`
+entry, web's being `org.td.web.*` alone and pdf's `org.td.pdf.*` alone, and that
+every shipped application
+has an evidence unit; a fourth bus-holding entry, or another application
 without its oracle, breaks the build. The first message routed between two
 applications' peers without the portal between them is an oracle still to
 write.

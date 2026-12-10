@@ -16,7 +16,7 @@ use crate::shared::{
     FIREFOX_AUDIT_LOG_BUFFER_CMDLINE_TOKEN, FIREFOX_INPUT_CMDLINE_TOKEN,
     FIREFOX_NETWORK_RUNTIME_MARKER, GIT_HTTPS_RUNTIME_MARKER, GIT_HTTPS_TEST_URL,
     GIT_RUNTIME_MARKER, GREETER_MARKER, KERNEL_AUDIT_CMDLINE_TOKEN, NETTEST_CMDLINE_TOKEN,
-    NETTEST_DEFAULT_HOST, NETTEST_DEFAULT_PORT, PERSIST_READ_CMDLINE_TOKEN,
+    NETTEST_DEFAULT_HOST, NETTEST_DEFAULT_PORT, PDF_OPEN_CMDLINE_TOKEN, PERSIST_READ_CMDLINE_TOKEN,
     PERSIST_WRITE_CMDLINE_TOKEN, POST_RUST_SH, RIPGREP_FD_RUNTIME_MARKER,
     ROOT_SSH_REFUSAL_KEY_FINGERPRINT, ROOT_SSH_REFUSED_MARKER, SERVER_HEALTH_REBOOT_MARKER,
     SERVER_HEALTH_STEADY_MARKER, SETUP_INPUT_CMDLINE_TOKEN, SSHD_JAIL_MARKER, SSHD_MARKER,
@@ -32,7 +32,8 @@ use crate::shared::{
     TD_JAIL_APPLICATION_FILTER_PROBE_MARKER, TD_JAIL_KILL_REAPS_MARKER,
     TD_JAIL_SECCOMP_PROBE_MARKER, TD_JAIL_TRANSITION_MARKER, TD_LOGIN_RUNTIME_MARKER,
     TD_MAIL_BOOT_MARKER, TD_MAIL_ENTRY, TD_MAIL_NAME, TD_NEWS_BOOT_MARKER, TD_NEWS_ENTRY,
-    TD_NEWS_NAME, TD_PORTAL_REQUEST_RUNTIME_MARKER, TD_PORTAL_RUNTIME_MARKER,
+    TD_NEWS_NAME, TD_PDF_BOOT_MARKER, TD_PDF_CARD_READY_MARKER, TD_PDF_ENTRY, TD_PDF_NAME,
+    TD_PDF_OPENED_MARKER, TD_PORTAL_REQUEST_RUNTIME_MARKER, TD_PORTAL_RUNTIME_MARKER,
     TD_PORTAL_UNAVAILABLE_RUNTIME_MARKER, TD_SANDBOX_ACCOUNT_MARKER, TD_SANDBOX_KERNEL_MARKER,
     TD_SETUP_LIVE_MARKER, TD_SOFTWARE_INSTALL_MARKER, TD_TXT_RUNTIME_MARKER,
     TD_UTIL_RUNTIME_MARKER, TD_WEB_BOOT_MARKER, TD_WEB_ENTRY, TD_WEB_LINK_MARKER,
@@ -174,6 +175,20 @@ struct User {
     /// Such an account is refused by login, login -f and ordinary exec-as;
     /// only exec-service-as may enter it.
     service_only: bool,
+}
+
+/// Lines as shell words, each in double quotes followed by a space, for a
+/// unit to print one per line inside its `sh -c '...'`; every line is the
+/// image's own text, with no `"`, `\`, `$`, backquote or `'` in it.
+struct QuotedLines(&'static [&'static str]);
+
+impl std::fmt::Display for QuotedLines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for line in self.0 {
+            write!(f, "\"{line}\" ")?;
+        }
+        Ok(())
+    }
 }
 
 /// One application selected into this immutable deployment. The package is a
@@ -409,6 +424,47 @@ const GRANT_REQUEST_ATTEMPTS: u32 = 8;
 /// layout, while td-web paints the link's page, and the portal's log.
 const WEB_LINK_OPEN_ATTEMPTS: u32 = 5;
 const WEB_LINK_ATTEMPTS: u32 = 10;
+/// How often pdf-open-evidence reads the layout, a second apart: for the
+/// card to be up and settled, then for td-pdf-view to show the document;
+/// and the portal log, as web-link-evidence reads it.
+const PDF_CARD_ATTEMPTS: u32 = 30;
+const PDF_OPEN_ATTEMPTS: u32 = 30;
+/// The one-page PDF pdf-open-evidence asks the portal to open, line by line
+/// with its exact cross-reference offsets: a blue square on a 200-point
+/// page, which td-pdf-view opens and titles by its name.
+const PDF_OPEN_DOCUMENT: &[&str] = &[
+    "%PDF-1.7",
+    "1 0 obj",
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "endobj",
+    "2 0 obj",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "endobj",
+    "3 0 obj",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+    "endobj",
+    "4 0 obj",
+    "<< /Length 27 >>",
+    "stream",
+    "0 0 1 rg 20 20 160 160 re f",
+    "endstream",
+    "endobj",
+    "xref",
+    "0 5",
+    "0000000000 65535 f ",
+    "0000000009 00000 n ",
+    "0000000058 00000 n ",
+    "0000000115 00000 n ",
+    "0000000202 00000 n ",
+    "trailer",
+    "<< /Size 5 /Root 1 0 R >>",
+    "startxref",
+    "279",
+    "%%EOF",
+];
+/// Where pdf-open-evidence writes it: its name is what the portal captures
+/// and td-pdf-view's title shows.
+const PDF_OPEN_FILE: &str = "/run/td-pdf-open-evidence.pdf";
 /// The directory of the human's grant-request grants Firefox, read-only,
 /// and grant-evidence revokes.
 const GRANT_EVIDENCE_DIRECTORY: &str = "Pictures";
@@ -459,6 +515,9 @@ const TERMINAL_APPLICATION_WORKSPACE: u8 = 2;
 /// td-web's service account (td-web/DESIGN.md §3), which its fetch
 /// service's unit names as well as its registry row.
 const WEB_UID: u32 = 65540;
+/// td-pdf-view's service account (td-pdf/DESIGN.md §8.5), which its
+/// evidence unit asks td-jail as.
+const PDF_UID: u32 = 65541;
 const MAIL_UID: u32 = 65537;
 const NEWS_UID: u32 = 65538;
 
@@ -497,6 +556,17 @@ const SHIPPED_APPLICATIONS: &[ShippedApplication] = &[
         name: TD_WEB_NAME,
         package: TD_WEB_NAME,
         package_recipe: super::web::recipe,
+        class: Class::Service,
+        runtime: "static-runtime",
+        runtime_recipe: Some(super::static_runtime::recipe),
+    },
+    // td-pdf-view, td's PDF viewer, under its own service account as web
+    // is: the portal hands it the documents the person gives it on the
+    // open-with card (td-pdf/DESIGN.md §8.5).
+    ShippedApplication {
+        name: TD_PDF_NAME,
+        package: TD_PDF_NAME,
+        package_recipe: super::pdf::recipe,
         class: Class::Service,
         runtime: "static-runtime",
         runtime_recipe: Some(super::static_runtime::recipe),
@@ -1654,6 +1724,9 @@ const TD_SVC_UNITS: &[&str] = &[
     "web",
     "web-evidence",
     "web-link-evidence",
+    "pdf",
+    "pdf-evidence",
+    "pdf-open-evidence",
     "shell-workspace",
     "placement-evidence",
     "setup",
@@ -1746,6 +1819,10 @@ mod svc_timeouts {
     /// 30-second deadline and a second apart, then the layout's and the
     /// portal log's, a second apart (pinned beside the unit's test).
     pub const WEB_LINK_EVIDENCE: u32 = 240;
+    /// pdf-open-evidence's bounded reads, a second apart: the card's, the
+    /// window's and the portal log's, with td-open answered between
+    /// (pinned beside the unit's test).
+    pub const PDF_OPEN_EVIDENCE: u32 = 200;
     /// td-software's install of an installed Firefox, through the control
     /// socket and root: a check against the host's feed that finds both
     /// refs where they are, polled a second at a time.
@@ -2586,6 +2663,54 @@ fn build_desktop_td_svc_conf() -> String {
          requires=web,portal\n\
          timeout={web_link_evidence}\n\
          \n\
+         # td-pdf-view, td's PDF viewer (td-pdf/DESIGN.md §8.5): a td-ui\n\
+         # window under its own service account, as web's is, started empty:\n\
+         # the portal hands it the documents the person gives it on the\n\
+         # open-with card, copied into the ~/Opened firefox-handoff prepares\n\
+         # for it. On an ordinary boot its launcher card or that card starts\n\
+         # it; only an oracle's boot starts it here, on the applications'\n\
+         # workspace.\n\
+         [pdf]\n\
+         type=daemon\n\
+         cgroup=session\n\
+         unless-exists={applications_on_demand}\n\
+         exec=/bin/td-authd application-start {ui_uid} {pdf_name} direct --\n\
+         after=busd,firefox-handoff,applications-workspace\n\
+         requires=wayland,busd,td-firstboot\n\
+         ready=/bin/sh -c 'layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{pdf_program} title=\"'\n\
+         ready-timeout=30\n\
+         restart=never\n\
+         \n\
+         # As web-evidence, for pdf, asked as td-pdf-view's own account; its\n\
+         # stage 2 holds the standard program, since no allowlist has been\n\
+         # derived from its binary yet.\n\
+         [pdf-evidence]\n\
+         type=oneshot\n\
+         unless-exists={live_medium}\n\
+         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; /bin/td-util sleep {application_settle}; /bin/td-login exec-service-as tda{pdf_uid} -- /bin/td-jail --probe-process-token {pdf_name} {pdf_program} && /bin/td-login exec-service-as tda{pdf_uid} -- /bin/td-jail --probe-application-filter {pdf_name} standard && /bin/echo {pdf_marker}'\n\
+         after=pdf,firefox-tls-setup\n\
+         requires=pdf\n\
+         timeout={application_evidence}\n\
+         \n\
+         # A PDF the human's own process asks the portal to open, on a boot\n\
+         # whose host presses the open-with card's key (td-pdf/DESIGN.md\n\
+         # §8.5): news's td-open hands the portal the file by descriptor, the\n\
+         # portal raises the compositor's card offering td-pdf-view first,\n\
+         # and once the compositor's own report says the card is up and would\n\
+         # take a key, the card-ready line asks the host for `1`. td-pdf-view\n\
+         # runs already, so the pick starts nothing new: the portal copies the\n\
+         # file into its handoff view and calls its intake, its window shows\n\
+         # the document by name, td-open is answered 0, and the portal's log\n\
+         # records it opened for pdf. Each read repeats a second apart, a\n\
+         # bounded number of times.\n\
+         [pdf-open-evidence]\n\
+         type=oneshot\n\
+         unless-exists={applications_on_demand}\n\
+         exec=/bin/sh -c 'line=\" $(/bin/cat /proc/cmdline) \"; case \"$line\" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; case \"$line\" in *\" {pdf_open_token} \"*) :;; *) exit 0;; esac; package=$(/bin/rg -o -r \"\\$1\" \"^{news_name}\\t(.+)$\" /etc/td-applications.tsv) || {{ /bin/td-util printf \"pdf-open-evidence: no {news_name} package\\n\"; exit 1; }}; /bin/td-util printf \"%s\\n\" {pdf_open_document}> {pdf_open_file} || exit 1; /bin/td-util chmod 0644 {pdf_open_file} || exit 1; /bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" {pdf_open_file} > /run/td-pdf-open-evidence.log 2>&1 & opener=$!; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -qx \"open-with shown=yes rows=pdf[a-z,]* settled=yes\" && break; n=$((n+1)); [ \"$n\" -lt {pdf_card_attempts} ] || {{ /bin/td-util printf \"pdf-open-evidence: no settled card offered td-pdf-view first: %s; td-open said: %s\\n\" \"$layout\" \"$(/bin/cat /run/td-pdf-open-evidence.log)\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/echo {pdf_card_marker}; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{pdf_program} title=td-pdf-open-evidence.pdf \" && break; n=$((n+1)); [ \"$n\" -lt {pdf_open_attempts} ] || {{ /bin/td-util printf \"pdf-open-evidence: td-pdf-view did not show the document: %s; td-open said: %s\\n\" \"$layout\" \"$(/bin/cat /run/td-pdf-open-evidence.log)\"; exit 1; }}; /bin/td-util sleep 1; done; wait \"$opener\" || {{ /bin/td-util printf \"pdf-open-evidence: td-open was not answered 0: %s\\n\" \"$(/bin/cat /run/td-pdf-open-evidence.log)\"; exit 1; }}; n=0; while :; do /bin/rg -qF \"TD-PORTAL-OPEN-URI app=- scheme=file handler=pdf response=0 outcome=opened\" {portal_service_log} && break; n=$((n+1)); [ \"$n\" -lt {pdf_open_attempts} ] || {{ /bin/td-util printf \"pdf-open-evidence: the portal did not record the opening\\n\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/echo {pdf_opened_marker}'\n\
+         after=pdf-evidence,portal,firefox-tls-setup\n\
+         requires=pdf,portal\n\
+         timeout={pdf_open_evidence}\n\
+         \n\
          # The view returns to the first workspace once the applications are\n\
          # decided, ready or not, so Firefox maps beside the shell.\n\
          [shell-workspace]\n\
@@ -2593,7 +2718,7 @@ fn build_desktop_td_svc_conf() -> String {
          cgroup=session\n\
          unless-exists={applications_on_demand}\n\
          exec=/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} workspace 1\n\
-         after=mail,news,web\n\
+         after=mail,news,web,pdf\n\
          requires=wayland\n\
          timeout={application_place}\n\
          \n\
@@ -2945,6 +3070,9 @@ fn build_desktop_td_svc_conf() -> String {
         mail_uid = MAIL_UID,
         news_uid = NEWS_UID,
         web_uid = WEB_UID,
+        pdf_name = TD_PDF_NAME,
+        pdf_program = entry_program(TD_PDF_ENTRY),
+        pdf_uid = PDF_UID,
         window_record = WINDOW_RECORD,
         focused_record = FOCUSED_WINDOW_RECORD,
         live_cmdline_token = td_boot_protocol::LIVE_CMDLINE_TOKEN,
@@ -2961,6 +3089,15 @@ fn build_desktop_td_svc_conf() -> String {
         mail_marker = TD_MAIL_BOOT_MARKER,
         news_marker = TD_NEWS_BOOT_MARKER,
         web_marker = TD_WEB_BOOT_MARKER,
+        pdf_marker = TD_PDF_BOOT_MARKER,
+        pdf_card_marker = TD_PDF_CARD_READY_MARKER,
+        pdf_opened_marker = TD_PDF_OPENED_MARKER,
+        pdf_open_token = PDF_OPEN_CMDLINE_TOKEN,
+        pdf_open_file = PDF_OPEN_FILE,
+        pdf_open_document = QuotedLines(PDF_OPEN_DOCUMENT),
+        pdf_card_attempts = PDF_CARD_ATTEMPTS,
+        pdf_open_attempts = PDF_OPEN_ATTEMPTS,
+        pdf_open_evidence = svc_timeouts::PDF_OPEN_EVIDENCE,
         web_link_marker = TD_WEB_LINK_MARKER,
         web_link = TD_WEB_LINK_TARGET,
         web_link_attempts = WEB_LINK_ATTEMPTS,
@@ -8006,6 +8143,7 @@ mod tests {
         firefox\tfirefox-stable\tforeign\truntime/org.freedesktop.Platform/x86_64/25.08\tforeign\n\
         mail\tmail-0.1\tsource\tstatic-runtime-1\tsource\n\
         news\tnews-0.1\tsource\tstatic-runtime-1\tsource\n\
+        pdf\tpdf-0.1\tsource\tstatic-runtime-1\tsource\n\
         web\tweb-0.1\tsource\tstatic-runtime-1\tsource\n"
         )));
         assert!(steps.iter().any(|step| matches!(
@@ -8923,7 +9061,7 @@ mod tests {
                 TERMINAL_APPLICATION_WORKSPACE,
                 vec!["terminal"],
             ),
-            ("shell-workspace", 1, vec!["mail", "news", "web"]),
+            ("shell-workspace", 1, vec!["mail", "news", "web", "pdf"]),
         ] {
             let switch = format!(
                 "/bin/td-login exec-primary -- /bin/td-ctl --socket {CONTROL_SOCKET} \
@@ -9288,17 +9426,22 @@ mod tests {
         ] {
             assert_eq!(AUTHORITY.matches(&declaration).count(), 1, "{declaration}");
         }
-        // And a fourth static application is a decision, not a silent
-        // default: each of these three has a list derived from its realized
-        // binary (applications/jail.md#per-application-allowlists), and
-        // td-jail's selection names each.
+        // And another static application is a decision, not a silent
+        // default: mail, news and web each have a list derived from their
+        // realized binary (applications/jail.md#per-application-allowlists),
+        // and td-jail's selection names each. pdf, td-pdf-view, keeps the
+        // standard program until its list is derived, which its evidence
+        // unit asks td-jail for by name.
         let mut on_the_runtime: Vec<&str> = SHIPPED_APPLICATIONS
             .iter()
             .filter(|application| application.runtime == runtime.name)
             .map(|application| application.name)
             .collect();
         on_the_runtime.sort_unstable();
-        assert_eq!(on_the_runtime, [TD_MAIL_NAME, TD_NEWS_NAME, TD_WEB_NAME]);
+        assert_eq!(
+            on_the_runtime,
+            [TD_MAIL_NAME, TD_NEWS_NAME, TD_PDF_NAME, TD_WEB_NAME]
+        );
         let selection = AUTHORITY
             .split("fn application_filter(")
             .nth(1)
@@ -9311,6 +9454,7 @@ mod tests {
         ] {
             assert!(selection.contains(arm), "{arm}");
         }
+        assert!(!selection.contains("PDF") && !selection.contains("\"pdf\""));
     }
 
     #[test]
@@ -10108,6 +10252,8 @@ mod tests {
                                     | "news"
                                     | "web"
                                     | "web-link-evidence"
+                                    | "pdf"
+                                    | "pdf-open-evidence"
                                     | "shell-workspace"
                             ) =>
                     {
@@ -10145,6 +10291,9 @@ mod tests {
             "web",
             "web-evidence",
             "web-link-evidence",
+            "pdf",
+            "pdf-evidence",
+            "pdf-open-evidence",
         ];
         expected.sort();
         assert_eq!(skipped, expected);
@@ -10640,7 +10789,16 @@ mod tests {
                 "web-link-evidence",
                 vec!["web-evidence", "portal", "firefox-tls-setup"],
             ),
-            ("shell-workspace", vec!["mail", "news", "web"]),
+            (
+                "pdf",
+                vec!["busd", "firefox-handoff", "applications-workspace"],
+            ),
+            ("pdf-evidence", vec!["pdf", "firefox-tls-setup"]),
+            (
+                "pdf-open-evidence",
+                vec!["pdf-evidence", "portal", "firefox-tls-setup"],
+            ),
+            ("shell-workspace", vec!["mail", "news", "web", "pdf"]),
             (
                 "placement-evidence",
                 vec!["shell-workspace", "firefox-tls-setup"],
@@ -10708,16 +10866,18 @@ mod tests {
         }
     }
 
-    /// The image ships exactly TWO applications that hold a bus name, Firefox
-    /// and web, each with its oracle. This is a review tripwire on a third
-    /// packaged bus-policy surface, not a proof that the bus has two peers.
+    /// The image ships exactly THREE applications that hold a bus name, Firefox,
+    /// web and pdf, each with its oracle. This is a review tripwire on a fourth
+    /// packaged bus-policy surface, not a proof that the bus has three peers.
     ///
     /// td-jail binds `/run/td-bus/1000/bus` into every jail because the broker is
     /// the policy boundary. Well-known names, match rules, per-caller filtering
     /// and per-instance admission have landed, a jailed caller is told no
     /// host pid, and the descriptor budget is charged per admission key. web's
     /// link intake lifted the count to two and brought web-link-evidence, the
-    /// portal's call to the second holder beside Firefox's; a message one
+    /// portal's call to the second holder beside Firefox's; td-pdf-view's
+    /// document intake lifted it to three and brought pdf-open-evidence, the
+    /// portal's call to the third once the open-with card is picked; a message one
     /// application's peer routes to another's without the portal is still no
     /// oracle's, so the entry that lifts this count again brings its own. mail
     /// and news ship with no bus policy at all: their one D-Bus client is
@@ -10750,18 +10910,20 @@ mod tests {
             .collect();
         assert_eq!(
             bus_holders,
-            vec![FIREFOX_NAME, TD_WEB_NAME],
-            "a third application holding a bus name would be traffic no boot \
+            vec![FIREFOX_NAME, TD_WEB_NAME, TD_PDF_NAME],
+            "a fourth application holding a bus name would be traffic no boot \
              oracle drives: web's is driven by web-link-evidence, a portal \
-             call to the second holder beside Firefox's. The entry that lifts \
-             this count brings its oracle. See applications/bus.md for the \
-             limits of this tripwire"
+             call to the second holder beside Firefox's, and pdf's by \
+             pdf-open-evidence, the portal's call to the third once the \
+             open-with card is picked. The entry that lifts this count brings \
+             its oracle. See applications/bus.md for the limits of this \
+             tripwire"
         );
         // Every other shipped application holds no bus name but web's link
-        // intake's; the broker would admit it as a peer that sees and
-        // addresses only the portal and itself. mail, news and web are
-        // td-owned source builds on the data-only static runtime, each in a
-        // td-ui window of its own.
+        // intake's and pdf's document intake's; the broker would admit it as a
+        // peer that sees and addresses only the portal and itself. mail, news,
+        // web and pdf are td-owned source builds on the data-only static
+        // runtime, each in a td-ui window of its own.
         for application in SHIPPED_APPLICATIONS
             .iter()
             .filter(|application| application.name != FIREFOX_NAME)
@@ -10775,10 +10937,10 @@ mod tests {
                 .session_bus()
                 .map(|(name, access)| format!("{name}={access:?}"))
                 .collect::<Vec<_>>();
-            let expected: &[&str] = if application.name == TD_WEB_NAME {
-                &["org.td.web.*=Own"]
-            } else {
-                &[]
+            let expected: &[&str] = match application.name {
+                TD_WEB_NAME => &["org.td.web.*=Own"],
+                TD_PDF_NAME => &["org.td.pdf.*=Own"],
+                _ => &[],
             };
             assert_eq!(names, expected, "{}", application.name);
             // They draw in td-ui windows of their own and hold no terminal.
@@ -10795,6 +10957,132 @@ mod tests {
         }
     }
 
+    /// td-pdf-view is started as web is, as its own service account, with no
+    /// fetch service: an oracle's boot starts it empty, its evidence asks
+    /// td-jail as that account for the standard program, and the open
+    /// evidence drives a PDF through the portal and the open-with card.
+    #[test]
+    fn the_pdf_viewer_is_started_proven_and_handed_a_document() {
+        assert_eq!(entry_program(TD_PDF_ENTRY), "td-pdf-view");
+        assert_eq!(
+            unit_key(TD_PDF_NAME, "exec"),
+            Some(format!(
+                "/bin/td-authd application-start {UI_UID} {TD_PDF_NAME} direct --"
+            ))
+        );
+        assert_eq!(
+            unit_key(TD_PDF_NAME, "ready"),
+            Some(format!(
+                "/bin/sh -c 'layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {CONTROL_SOCKET} layout) && /bin/echo \"$layout\" | /bin/grep -q \"{WINDOW_RECORD}td-pdf-view title=\"'"
+            ))
+        );
+        for (key, value) in [
+            ("type", "daemon"),
+            ("restart", "never"),
+            ("cgroup", "session"),
+            ("unless-exists", APPLICATIONS_ON_DEMAND),
+            ("requires", "wayland,busd,td-firstboot"),
+        ] {
+            assert_eq!(unit_key(TD_PDF_NAME, key).as_deref(), Some(value), "{key}");
+        }
+        // Its handoff view is root's before it launches: the jail refuses a
+        // read-only grant whose source is missing.
+        assert_eq!(
+            unit_after(TD_PDF_NAME),
+            vec!["busd", "firefox-handoff", "applications-workspace"]
+        );
+        let pdf = SHIPPED_APPLICATIONS
+            .iter()
+            .find(|application| application.name == TD_PDF_NAME)
+            .unwrap();
+        assert_eq!(pdf.class, Class::Service);
+        assert_eq!(
+            td_engine::workload_accounts::Ledger::default()
+                .seed([])
+                .unwrap()
+                .uid_of(td_engine::workload_accounts::Kind::Application, TD_PDF_NAME),
+            Some(PDF_UID)
+        );
+        let exec = unit_key("pdf-evidence", "exec").unwrap_or_default();
+        assert!(
+            exec.contains(&format!(
+                "/bin/td-util sleep {APPLICATION_SETTLE_SECS}; /bin/td-login exec-service-as tda{PDF_UID} -- /bin/td-jail --probe-process-token {TD_PDF_NAME} td-pdf-view && /bin/td-login exec-service-as tda{PDF_UID} -- /bin/td-jail --probe-application-filter {TD_PDF_NAME} standard && /bin/echo {TD_PDF_BOOT_MARKER}'"
+            )),
+            "{exec}"
+        );
+        assert_eq!(
+            unit_after("pdf-evidence"),
+            vec![TD_PDF_NAME, "firefox-tls-setup"]
+        );
+        // The open evidence: only under both tokens; the card read from the
+        // compositor's report, settled, td-pdf-view first; the host's line;
+        // the window, td-open's answer and the portal's record.
+        let exec = unit_key("pdf-open-evidence", "exec").unwrap_or_default();
+        for part in [
+            format!("*\" {AUTOTEST_CMDLINE_TOKEN} \"*) :;; *) exit 0;; esac;"),
+            format!("*\" {PDF_OPEN_CMDLINE_TOKEN} \"*) :;; *) exit 0;; esac;"),
+            format!("/bin/td-util printf \"%s\\n\" \"%PDF-1.7\" "),
+            format!("\"%%EOF\" > {PDF_OPEN_FILE} "),
+            format!("\"$package/files/bin/td-open\" {PDF_OPEN_FILE} > "),
+            "/bin/grep -qx \"open-with shown=yes rows=pdf[a-z,]* settled=yes\"".to_string(),
+            format!("/bin/echo {TD_PDF_CARD_READY_MARKER};"),
+            format!("/bin/grep -q \"{WINDOW_RECORD}td-pdf-view title=td-pdf-open-evidence.pdf \""),
+            "wait \"$opener\" ||".to_string(),
+            "handler=pdf response=0 outcome=opened".to_string(),
+            format!("/bin/echo {TD_PDF_OPENED_MARKER}'"),
+        ] {
+            assert!(exec.contains(&part), "{part}: {exec}");
+        }
+        assert!(PDF_OPEN_FILE.ends_with("/td-pdf-open-evidence.pdf"));
+        assert_eq!(
+            unit_key("pdf-open-evidence", "requires").as_deref(),
+            Some("pdf,portal")
+        );
+        assert_eq!(
+            unit_after("pdf-open-evidence"),
+            vec!["pdf-evidence", "portal", "firefox-tls-setup"]
+        );
+        // The card's reads, the window's and the log's, a second apart, with
+        // the per-read work's headroom.
+        assert!((PDF_CARD_ATTEMPTS + PDF_OPEN_ATTEMPTS * 2) * 2 <= svc_timeouts::PDF_OPEN_EVIDENCE);
+    }
+
+    /// The document pdf-open-evidence writes is a PDF td-pdf-view opens
+    /// without repair: each cross-reference offset names its object, and
+    /// `startxref` names the table, counting the newline the unit prints
+    /// after each line. No line carries a character the unit's quoting
+    /// would expand or end.
+    #[test]
+    fn the_open_evidence_document_is_a_well_formed_pdf() {
+        let text: String = PDF_OPEN_DOCUMENT
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        for line in PDF_OPEN_DOCUMENT {
+            assert!(!line.contains(['"', '\\', '$', '`', '\'']), "{line}");
+        }
+        let offset_of = |needle: &str| text.find(needle).unwrap();
+        for (number, entry) in ["0000000009", "0000000058", "0000000115", "0000000202"]
+            .iter()
+            .enumerate()
+        {
+            let at: usize = entry.parse().unwrap();
+            assert!(
+                text[at..].starts_with(&format!("{} 0 obj\n", number + 1)),
+                "object {}",
+                number + 1
+            );
+            assert!(text.contains(&format!("{entry} 00000 n \n")));
+        }
+        let table = offset_of("xref\n");
+        assert!(text.contains(&format!("startxref\n{table}\n%%EOF\n")));
+        let stream = "0 0 1 rg 20 20 160 160 re f";
+        assert!(text.contains(&format!(
+            "<< /Length {} >>\nstream\n{stream}\n",
+            stream.len()
+        )));
+    }
+
     /// Every shipped application has a boot oracle unit of its own, named
     /// `<name>-evidence`, and the roster's length is pinned so that adding
     /// an entry is a reviewed change here rather than a silent one.
@@ -10802,7 +11090,7 @@ mod tests {
     fn every_shipped_application_has_a_boot_oracle_unit() {
         assert_eq!(
             SHIPPED_APPLICATIONS.len(),
-            4,
+            5,
             "the roster changed: another application brings its own boot \
              oracle unit, named below, and applications/bus.md says what a \
              package count cannot cover"
@@ -11366,6 +11654,7 @@ mod tests {
             format!("{{payload:{FIREFOX_NAME}}}"),
             format!("{{payload:{TD_MAIL_NAME}}}"),
             format!("{{payload:{TD_NEWS_NAME}}}"),
+            format!("{{payload:{TD_PDF_NAME}}}"),
             "{payload:static-runtime}".to_string(),
             format!("{{payload:{TD_WEB_NAME}}}"),
         ];
@@ -12256,7 +12545,7 @@ mod tests {
             "all applications launch under their own accounts through root"
         );
 
-        assert_eq!(SYSTEM.applications.len(), 4);
+        assert_eq!(SYSTEM.applications.len(), 5);
         let shipped: Vec<_> = SYSTEM
             .applications
             .iter()
@@ -12269,9 +12558,10 @@ mod tests {
                 (TD_MAIL_NAME, TD_MAIL_NAME, "static-runtime"),
                 (TD_NEWS_NAME, TD_NEWS_NAME, "static-runtime"),
                 (TD_WEB_NAME, TD_WEB_NAME, "static-runtime"),
+                (TD_PDF_NAME, TD_PDF_NAME, "static-runtime"),
             ],
             "the system image pairs each reviewed package with its runtime: \
-             Firefox, then the source-built mail, news and web"
+             Firefox, then the source-built mail, news, web and pdf"
         );
         let system_recipe = recipe();
         assert_eq!(
@@ -12280,6 +12570,7 @@ mod tests {
                 FIREFOX_NAME.into(),
                 TD_MAIL_NAME.into(),
                 TD_NEWS_NAME.into(),
+                TD_PDF_NAME.into(),
                 "static-runtime".into(),
                 TD_WEB_NAME.into(),
             ]),
@@ -12924,10 +13215,16 @@ mod tests {
         let shape = shape_check(&TEST_ALLOC, &SYSTEM);
         assert_eq!(
             application_names(&SYSTEM),
-            vec![FIREFOX_NAME, TD_MAIL_NAME, TD_NEWS_NAME, TD_WEB_NAME]
+            vec![
+                FIREFOX_NAME,
+                TD_MAIL_NAME,
+                TD_NEWS_NAME,
+                TD_WEB_NAME,
+                TD_PDF_NAME
+            ]
         );
         assert!(shape.contains(&format!(
-            "for a in {FIREFOX_NAME} {TD_MAIL_NAME} {TD_NEWS_NAME} {TD_WEB_NAME}; do \
+            "for a in {FIREFOX_NAME} {TD_MAIL_NAME} {TD_NEWS_NAME} {TD_WEB_NAME} {TD_PDF_NAME}; do \
              if [ -e \"$root/bin/$a\" ] || [ -L \"$root/bin/$a\" ]; then"
         )));
     }

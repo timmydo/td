@@ -24,6 +24,7 @@ td-net-source net engine,td-alloc,td-inflate,td-std,td-fs,td-calendar,td-primiti
 td-news-source td-news td-calendar,td-civil,td-civil-std,td-fetch-client,td-fs,td-html,td-json,td-kv,td-toml,td-std,td-alloc,td-draw,td-ui,td-font,td-coverage,td-pixels,td-math,td-compositor
 td-open-source td-open td-busd,td-secret
 td-pass-source td-pass td-secret,td-alloc,td-draw,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor,td-authd,td-busd,td-firstboot,engine,td-tpm,td-fido,td-test-compositor,td-fs,td-calendar,td-time,td-disks
+td-pdf-view-source td-pdf-view td-alloc,td-busd,td-compositor,td-coverage,td-draw,td-font,td-fs,td-inflate,td-jpeg,td-math,td-pdf,td-pdf-paint,td-pixels,td-std,td-test-compositor,td-ui,engine
 td-photo-source td-photo td-av1,td-calendar,td-civil,td-fs,td-jpeg,td-std,td-alloc,td-draw,td-ui,td-font,td-coverage,td-pixels,td-math,td-compositor,td-test-compositor
 td-portal-source td-portal td-secret,td-busd,td-compositor,engine,td-alloc,td-draw,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-tpm,td-fido,td-test-compositor
 td-review-source td-review td-fs,td-alloc,td-alloc-std,td-draw,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor

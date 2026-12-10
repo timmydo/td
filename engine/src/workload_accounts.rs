@@ -215,7 +215,8 @@ impl std::fmt::Display for DelegationName {
     }
 }
 
-/// The uids the image reserved before the ledger existed. Every seeded
+/// The uids the image carries: those it reserved before the ledger existed,
+/// and those of applications it added since, such as pdf. Every seeded
 /// ledger holds them, whether or not the deployment ships the application.
 /// Each lies in `CARRIED_UIDS`, as does an application the image adds.
 const CARRIED: &[(&str, u32)] = &[
@@ -223,6 +224,7 @@ const CARRIED: &[(&str, u32)] = &[
     ("mail", 65537),
     ("news", 65538),
     ("web", 65540),
+    ("pdf", 65541),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -605,7 +607,7 @@ mod tests {
 
     use super::*;
 
-    const SEEDED: &str = "td-accounts-v1\napplication\tfirefox\t65536\napplication\tmail\t65537\napplication\tnews\t65538\napplication\tweb\t65540\n";
+    const SEEDED: &str = "td-accounts-v1\napplication\tfirefox\t65536\napplication\tmail\t65537\napplication\tnews\t65538\napplication\tpdf\t65541\napplication\tweb\t65540\n";
 
     fn seeded() -> Ledger {
         Ledger::default().seed([]).unwrap()
@@ -676,6 +678,7 @@ mod tests {
             ("mail", 65537),
             ("news", 65538),
             ("web", 65540),
+            ("pdf", 65541),
         ];
         assert_eq!(ledger.seed(image).unwrap(), ledger);
         // An install enrolled while Claude Code shipped keeps 65539.
@@ -685,7 +688,7 @@ mod tests {
         assert_eq!(ledger.seed([("claude", 65539)]).unwrap(), imported);
         // A row the ledger already holds, an allocation's, survives.
         let allocated = Ledger::parse(&format!(
-            "{}application\twriter\t65541\n",
+            "{}application\twriter\t66560\n",
             imported.encode()
         ))
         .unwrap();
@@ -709,9 +712,9 @@ mod tests {
             assert!(Ledger::default().seed([imported]).is_err(), "{imported:?}");
         }
         // One name under two owners in the principal table.
-        assert!(ledger.seed([("mail", 65537), ("mail", 65541)]).is_err());
+        assert!(ledger.seed([("mail", 65537), ("mail", 65542)]).is_err());
         assert!(ledger.seed([("claude", 65539), ("other", 65539)]).is_err());
-        let moved = Ledger::parse(&SEEDED.replace("mail\t65537", "mail\t65541")).unwrap();
+        let moved = Ledger::parse(&SEEDED.replace("mail\t65537", "mail\t65542")).unwrap();
         assert!(moved.seed([]).is_err());
         let taken = Ledger::parse("td-accounts-v1\napplication\tclaude\t65536\n").unwrap();
         assert!(taken.seed([]).is_err());

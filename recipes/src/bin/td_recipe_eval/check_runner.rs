@@ -8372,6 +8372,7 @@ mod tests {
                 "td-news",
                 "td-open",
                 "td-pass",
+                "td-pdf-view",
                 "td-photo",
                 "td-portal",
                 "td-profiler",
