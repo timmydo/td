@@ -11,6 +11,7 @@
 //! So scanout sits behind `OutputBackend`, and `paint` is defined as SUBMIT.
 //! `Submission` is how a backend says which of the two it did.
 
+use crate::buffer::DamageRegion;
 use crate::scene::{Scene, SurfaceKey};
 
 pub(crate) const REFRESH_HZ: u16 = 60;
@@ -481,7 +482,10 @@ pub trait OutputBackend {
     #[cfg(test)]
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 
-    /// Prepare a frame and hand back the bytes to render into.
+    /// Prepare a frame and hand back the bytes to render into. They hold
+    /// what the last paint left, a whole frame after a successful one,
+    /// while the output keeps its size: a status paint and a clipped paint
+    /// redraw only part of them.
     fn begin_frame(&mut self, damage: Damage) -> Result<FrameTarget<'_>, String>;
 
     /// SUBMIT the frame prepared by the last `begin_frame`. Not "the pixels
@@ -554,6 +558,25 @@ pub trait OutputBackend {
         } else {
             scene.render_display(target.pixels, target.width, target.height, target.stride)?;
         }
+        self.present()
+    }
+
+    /// `paint` of a frame target that still holds the last paint, redrawing
+    /// only `damage` (`Scene::render_clipped`). The result is the same frame
+    /// a full render gives.
+    fn paint_clipped(
+        &mut self,
+        scene: &Scene,
+        damage: &DamageRegion,
+    ) -> Result<Submission, String> {
+        let target = self.begin_frame(Damage::Unknown)?;
+        scene.render_clipped(
+            target.pixels,
+            target.width,
+            target.height,
+            target.stride,
+            damage,
+        )?;
         self.present()
     }
 }

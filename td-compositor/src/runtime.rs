@@ -1,4 +1,4 @@
-use crate::buffer::{BufferCharge, Contents, Surface};
+use crate::buffer::{BufferCharge, Contents, DamageRegion, Surface};
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::configure::ConfigureTracker;
 use crate::control::ControlSnapshot;
@@ -747,6 +747,14 @@ pub struct Runtime {
     /// case it cannot: pixels the compositor did not write and its shadow
     /// copy therefore cannot see.
     owed_damage: Damage,
+    /// What the retained frame lacks: `None` when it may differ anywhere
+    /// from the scene, which every request but a refilled client commit
+    /// says; otherwise only the output damage refilled commits named since
+    /// the last successful paint. A paint may then redraw just that.
+    owed_clip: Option<DamageRegion>,
+    /// Paints that redrew only `owed_clip`.
+    #[cfg(test)]
+    clipped_paints: usize,
     /// The latest requested paint's answer, or None before a paint, while
     /// pending, or after failure. No `Presented` default, so observing
     /// `Presented` proves a paint answered it, which a default would make
@@ -990,6 +998,8 @@ struct PlaneShown {
 #[derive(Default)]
 struct CompoundSettle {
     paint: bool,
+    /// A refilled commit owes a paint of `owed_clip` alone.
+    paint_contents: bool,
     focus: bool,
     layout_changed: bool,
     application_ready: Option<(SurfaceKey, SurfaceKey, [usize; 2])>,
@@ -1094,6 +1104,9 @@ impl Runtime {
             backend: Box::new(backend),
             comparison: Vec::new(),
             owed_damage: Damage::Unknown,
+            owed_clip: None,
+            #[cfg(test)]
+            clipped_paints: 0,
             last_submission: None,
             in_flight: None,
             recovered: VecDeque::new(),
@@ -1697,6 +1710,7 @@ impl Runtime {
     /// pixels are on glass is `last_submission`'s to answer, and against a
     /// KMS backend the answer would be "not yet".
     pub fn repaint(&mut self) -> Result<(), String> {
+        self.owed_clip = None;
         self.repaint_with_damage(self.owed_damage)
     }
 
@@ -1753,15 +1767,29 @@ impl Runtime {
         } else {
             damage
         };
-        let submission = self.backend.paint(&self.scene, damage)?;
+        let clip = match (damage, self.owed_clip) {
+            (Damage::Unknown, Some(region)) if self.scene.clip_allowed() => Some(region),
+            _ => None,
+        };
+        let submission = match clip {
+            Some(region) => self.backend.paint_clipped(&self.scene, &region),
+            None => self.backend.paint(&self.scene, damage),
+        };
+        // A paint that failed may have left its target half drawn.
+        let submission = submission.inspect_err(|_| self.owed_clip = None)?;
+        self.owed_clip = Some(DamageRegion::default());
+        #[cfg(test)]
+        if clip.is_some() {
+            self.clipped_paints = self.clipped_paints.saturating_add(1);
+        }
         self.paints = epoch;
-        // A status-only paint keeps the rows below the bar from the last
-        // whole one, so it cannot begin a pointer-free run.
+        // A status-only or clipped paint keeps pixels from the last whole
+        // one, so it cannot begin a pointer-free run.
         let pointer_free = !self.scene.private_screen() && self.scene.pointer_on_plane();
         self.pointer_free_since = match self.pointer_free_since {
             _ if !pointer_free => None,
             Some(since) => Some(since),
-            None if damage == Damage::StatusBar => None,
+            None if damage == Damage::StatusBar || clip.is_some() => None,
             None => Some(epoch),
         };
         match submission {
@@ -2064,6 +2092,8 @@ impl Runtime {
         }
         self.display.asleep = false;
         self.pending_paint = true;
+        // Whole: the wake is what may begin a pointer-free run.
+        self.owed_clip = None;
         if let Err(error) = self.flush_paint() {
             eprintln!("td-compositor: waking the display: {error}");
         }
@@ -2276,13 +2306,16 @@ impl Runtime {
     /// Owe a paint instead of taking one. The scene is already current, so any
     /// repaint before the flush settles the debt.
     pub fn defer_repaint(&mut self) {
+        self.owed_clip = None;
         self.last_submission = None;
         self.pending_paint = true;
     }
 
+    /// Take a paint already owed, which asks for nothing new: what it must
+    /// redraw is whatever the requests that owed it said.
     pub fn flush_paint(&mut self) -> Result<(), String> {
         if self.pending_paint {
-            return self.repaint();
+            return self.repaint_with_damage(self.owed_damage);
         }
         Ok(())
     }
@@ -2378,7 +2411,12 @@ impl Runtime {
             return None;
         }
         let target = self.scene.refill_target(key, width, height, format)?;
-        Some(read(target))
+        let read = read(target);
+        // A read that failed part way left pixels no damage names.
+        if read.is_err() {
+            self.owed_clip = None;
+        }
+        Some(read)
     }
 
     /// `apply_commit` for contents that may already be in the scene, as a
@@ -2396,12 +2434,16 @@ impl Runtime {
         let attached = contents.is_some();
         let measured_application_content = self.application_content_of(key, contents.as_ref());
         let mut application_content = None;
+        let mut refilled = None;
         if let Some(contents) = contents {
             // A refill is of a surface already stored and mapped, which a
             // same-shaped copy would only replace: no layout change.
-            if let Contents::Copied(surface) = contents {
-                let parent = self.toplevel_parent(key);
-                layout_changed = self.scene.commit_parented(key, surface, parent)?;
+            match contents {
+                Contents::Copied(surface) => {
+                    let parent = self.toplevel_parent(key);
+                    layout_changed = self.scene.commit_parented(key, surface, parent)?;
+                }
+                Contents::Refilled(damage) => refilled = Some(damage),
             }
             application_content =
                 self.application_content_committed(key, measured_application_content);
@@ -2410,11 +2452,15 @@ impl Runtime {
         if let Some(input_region) = input_region {
             aimed |= self.scene.set_input_region(key, input_region);
         }
-        if geometry.is_some() {
-            painted |= self.crop_shows(key, geometry);
-        }
+        let cropped = geometry.is_some() && self.crop_shows(key, geometry);
+        painted |= cropped;
         if painted {
-            self.settle(layout_changed)?;
+            match refilled {
+                Some(damage) if !cropped && !layout_changed => {
+                    self.settle_contents(key, &damage)?
+                }
+                _ => self.settle(layout_changed)?,
+            }
             if attached {
                 if let Some((root, content_pixels)) = application_content {
                     self.application_window_mapped(root, key, content_pixels)?;
@@ -2452,9 +2498,11 @@ impl Runtime {
         let mut aimed = false;
         let measured_application_content = self.application_content_of(key, contents.as_ref());
         let mut application_content = None;
+        let mut refilled = None;
         if let Some(contents) = contents {
-            if let Contents::Copied(surface) = contents {
-                self.scene.commit_subsurface(key, surface)?;
+            match contents {
+                Contents::Copied(surface) => self.scene.commit_subsurface(key, surface)?,
+                Contents::Refilled(damage) => refilled = Some(damage),
             }
             application_content =
                 self.application_content_committed(key, measured_application_content);
@@ -2464,7 +2512,10 @@ impl Runtime {
             aimed |= self.scene.set_input_region(key, input_region);
         }
         if painted {
-            self.settle(false)?;
+            match refilled {
+                Some(damage) => self.settle_contents(key, &damage)?,
+                None => self.settle(false)?,
+            }
             if let Some((root, content_pixels)) = application_content {
                 self.application_window_mapped(root, key, content_pixels)?;
             }
@@ -2608,6 +2659,7 @@ impl Runtime {
         // refuses too, the same safe direction `Client::popup_dismissed`
         // takes: no thread can be trusted to have finished a take-down.
         let dismissed = self.popup_dismissed(key);
+        let mut refilled = None;
         let mut painted = false;
         if let Some(contents) = contents {
             // The PIXELS are what a dismissal refuses, and only the pixels.
@@ -2636,7 +2688,13 @@ impl Runtime {
                     Contents::Copied(surface) => {
                         self.scene.commit_popup(key, surface, placement)?
                     }
-                    Contents::Refilled => self.scene.place_popup(key, placement),
+                    // Only a menu that stayed where it was changed nothing
+                    // but its pixels.
+                    Contents::Refilled(damage) => {
+                        if !self.scene.place_popup(key, placement) {
+                            refilled = Some(damage);
+                        }
+                    }
                 }
                 painted = true;
             }
@@ -2648,11 +2706,13 @@ impl Runtime {
         // A menu's geometry is what a toolkit draws its SHADOW outside, so a
         // popup that ignored one would anchor the shadow's corner at the
         // positioner's point and clip the menu itself away at the far edge.
-        if geometry.is_some() {
-            painted |= self.crop_shows(key, geometry);
-        }
+        let cropped = geometry.is_some() && self.crop_shows(key, geometry);
+        painted |= cropped;
         if painted {
-            return self.settle(false);
+            return match refilled {
+                Some(damage) if !cropped => self.settle_contents(key, &damage),
+                _ => self.settle(false),
+            };
         }
         if aimed {
             return self.refresh_focus();
@@ -2782,6 +2842,14 @@ impl Runtime {
         Ok(())
     }
 
+    /// `settle` for a commit that changed nothing but `key`'s pixels inside
+    /// `damage`, in its buffer's pixels: the paint it owes may redraw only
+    /// where that shows on the output, unless something else already owes
+    /// more.
+    fn settle_contents(&mut self, key: SurfaceKey, damage: &DamageRegion) -> Result<(), String> {
+        self.settle_owing(false, Some((key, damage)))
+    }
+
     /// Settle the screen, the input aim and the clients for a change already
     /// made to the scene. `layout_changed` false skips rebuilding the
     /// published map, which the commit path takes on every client frame.
@@ -2790,19 +2858,40 @@ impl Runtime {
     /// owed anywhere, so a step skipped here is lost outright. Failures are
     /// reported together rather than first-wins, as the overlay rollback
     /// paths report theirs.
-    fn settle(&mut self, mut layout_changed: bool) -> Result<(), String> {
+    fn settle(&mut self, layout_changed: bool) -> Result<(), String> {
+        self.settle_owing(layout_changed, None)
+    }
+
+    fn settle_owing(
+        &mut self,
+        mut layout_changed: bool,
+        contents: Option<(SurfaceKey, &DamageRegion)>,
+    ) -> Result<(), String> {
         if layout_changed {
             layout_changed |= self.enforce_parent_layout();
         }
+        match (contents, self.owed_clip.as_mut()) {
+            (Some((key, damage)), Some(owed)) => {
+                let crate::output::OutputDimensions { width, height } =
+                    self.backend.output().dimensions;
+                self.scene
+                    .damage_on_output(key, damage, width, height, owed);
+            }
+            (Some(_), None) => {}
+            (None, _) => self.owed_clip = None,
+        }
         if let Some(compound) = self.compound_settle.as_mut() {
             self.last_submission = None;
-            compound.paint = true;
+            match contents {
+                Some(_) => compound.paint_contents = true,
+                None => compound.paint = true,
+            }
             compound.focus = true;
             compound.layout_changed |= layout_changed;
             return Ok(());
         }
         let mut failures = Vec::new();
-        if let Err(error) = self.repaint() {
+        if let Err(error) = self.repaint_with_damage(self.owed_damage) {
             failures.push(error);
         }
         if let Err(error) = self.refresh_focus() {
@@ -2835,10 +2924,15 @@ impl Runtime {
             layout_changed |= self.enforce_parent_layout();
         }
         let mut failures = Vec::new();
-        if compound.paint {
-            if let Err(error) = self.repaint() {
-                failures.push(error);
-            }
+        let painted = if compound.paint {
+            self.repaint()
+        } else if compound.paint_contents {
+            self.repaint_with_damage(self.owed_damage)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = painted {
+            failures.push(error);
         }
         if compound.focus {
             if let Err(error) = self.refresh_focus() {
@@ -2974,7 +3068,7 @@ impl Runtime {
         let surface = match contents {
             None => None,
             Some(Contents::Copied(surface)) => Some(surface),
-            Some(Contents::Refilled) => self.scene.surface(key),
+            Some(Contents::Refilled(_)) => self.scene.surface(key),
         };
         scan_application_content(&mut self.application_ready, &self.scene, key, surface)
     }
@@ -4215,7 +4309,12 @@ impl Runtime {
                 outcome.watch(false);
             }
         }
-        self.scene.set_launch(text)
+        // The bar changed, which no clip names.
+        let changed = self.scene.set_launch(text);
+        if changed {
+            self.owed_clip = None;
+        }
+        changed
     }
 
     /// What starts a handler picked on the open-with card.
@@ -4580,6 +4679,8 @@ impl Runtime {
         } else {
             self.owed_damage
         };
+        // The bar changed, which no clip names.
+        self.owed_clip = None;
         if let Err(error) = self.repaint_with_damage(damage) {
             if let Some(previous) = previous {
                 self.scene.set_status(previous);
@@ -8372,6 +8473,7 @@ mod tests {
             runtime.compound_settle,
             Some(CompoundSettle {
                 paint: false,
+                paint_contents: false,
                 focus: false,
                 layout_changed: false,
                 application_ready: None,
@@ -10988,6 +11090,202 @@ mod tests {
         stop.stop();
     }
 
+    /// What the backend knows is on glass equals a full render of the scene.
+    fn shows_full_render(runtime: &Runtime) -> bool {
+        let Some(view) = runtime.backend.completed() else {
+            return false;
+        };
+        let mut full = vec![0u8; view.stride * view.height];
+        runtime
+            .scene
+            .render(&mut full, view.width, view.height, view.stride);
+        full.chunks_exact(view.stride)
+            .zip(view.pixels.chunks_exact(view.stride))
+            .all(|(rendered, held)| rendered[..view.width * 4] == held[..view.width * 4])
+    }
+
+    /// Refill `key` (100x100 XRGB) with `color` inside `rect` and commit it.
+    fn refill_rect(runtime: &mut Runtime, key: SurfaceKey, color: u8, rect: [i32; 4]) {
+        let mut damage = DamageRegion::default();
+        damage.add(crate::buffer::DamageRect::from_request(
+            rect[0], rect[1], rect[2], rect[3],
+        ));
+        let damage = damage.clipped(100, 100);
+        runtime
+            .refill_surface(key, 100, 100, SHM_XRGB8888, |pixels| {
+                for rect in damage.rects() {
+                    for y in rect.y0..rect.y1 {
+                        let row = usize::try_from(y).unwrap() * 400;
+                        let x0 = usize::try_from(rect.x0).unwrap() * 4;
+                        let x1 = usize::try_from(rect.x1).unwrap() * 4;
+                        pixels[row + x0..row + x1].fill(color);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        runtime
+            .apply_contents(key, Some(Contents::Refilled(damage)), None, None)
+            .unwrap();
+    }
+
+    /// A refilled commit redraws only its damage into the retained frame,
+    /// and the frame still equals a full render. Any other request since
+    /// the last paint, a failed paint, or an overlay makes the paint whole.
+    #[test]
+    fn a_refilled_commit_redraws_only_its_damage() {
+        let dir = crate::temp_dir::TempDir::new("td-runtime-clip").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&dir.path().join("fb"), 240, 240, 240 * 4).unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        let window = SurfaceKey {
+            client: 1,
+            object: 4,
+        };
+        runtime.commit(window, surface([1, 2, 3, 0])).unwrap();
+        assert_eq!(runtime.clipped_paints, 0, "a first map was clipped");
+        refill_rect(&mut runtime, window, 9, [10, 10, 20, 20]);
+        assert_eq!(runtime.clipped_paints, 1);
+        assert!(shows_full_render(&runtime));
+        // A refill that changed the pointer's pixels too: the drawn cross
+        // over the damage is redrawn whole.
+        runtime.scene.move_pointer(30, 50, 240, 240);
+        runtime.repaint().unwrap();
+        refill_rect(&mut runtime, window, 7, [0, 0, 100, 100]);
+        assert_eq!(runtime.clipped_paints, 2);
+        assert!(shows_full_render(&runtime));
+        // A failed paint leaves the target unknown: the next is whole.
+        runtime.fail_next_repaint();
+        runtime.begin_compound_commit().unwrap();
+        refill_rect(&mut runtime, window, 5, [0, 0, 4, 4]);
+        assert!(runtime.finish_compound_commit().is_err());
+        refill_rect(&mut runtime, window, 6, [0, 0, 4, 4]);
+        assert_eq!(
+            runtime.clipped_paints, 2,
+            "a paint after a failure was clipped"
+        );
+        assert!(shows_full_render(&runtime));
+        // Inside a compound, a refill alone is clipped, and anything else
+        // the compound settles makes it whole.
+        runtime.begin_compound_commit().unwrap();
+        refill_rect(&mut runtime, window, 4, [5, 5, 4, 4]);
+        runtime.finish_compound_commit().unwrap();
+        assert_eq!(runtime.clipped_paints, 3);
+        runtime.begin_compound_commit().unwrap();
+        refill_rect(&mut runtime, window, 3, [5, 5, 4, 4]);
+        runtime
+            .set_window_geometry(
+                window,
+                Some(WindowGeometry {
+                    x: 1,
+                    y: 1,
+                    width: 90,
+                    height: 90,
+                }),
+            )
+            .unwrap();
+        runtime.finish_compound_commit().unwrap();
+        assert_eq!(runtime.clipped_paints, 3, "a crop was clipped");
+        assert!(shows_full_render(&runtime));
+        // A copied commit settles the ordinary way, whatever refills join it.
+        runtime.begin_compound_commit().unwrap();
+        runtime
+            .apply_commit(window, Some(surface([8, 8, 8, 0])), None, None)
+            .unwrap();
+        refill_rect(&mut runtime, window, 1, [5, 5, 4, 4]);
+        runtime.finish_compound_commit().unwrap();
+        assert_eq!(runtime.clipped_paints, 3, "a copied commit was clipped");
+        assert!(shows_full_render(&runtime));
+        // An overlay up is drawn whole.
+        assert!(runtime.help(HelpAction::Toggle).unwrap());
+        refill_rect(&mut runtime, window, 2, [5, 5, 4, 4]);
+        assert_eq!(
+            runtime.clipped_paints, 3,
+            "a paint under an overlay was clipped"
+        );
+        assert!(shows_full_render(&runtime));
+        dir.cleanup().unwrap();
+    }
+
+    /// A paint that ends a launch changes the bar as it paints, so it is
+    /// drawn whole however little the refill owing it named.
+    #[test]
+    fn a_paint_that_ends_a_launch_is_drawn_whole() {
+        let dir = crate::temp_dir::TempDir::new("td-runtime-clip-launch").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&dir.path().join("fb"), 240, 240, 240 * 4).unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        runtime.set_launcher_table(crate::launcher_table::tests::image());
+        let window = SurfaceKey {
+            client: 1,
+            object: 4,
+        };
+        runtime.commit(window, surface([1, 2, 3, 0])).unwrap();
+        runtime.launch_application("firefox", || Ok(())).unwrap();
+        assert!(runtime.scene.launch().is_some());
+        assert!(shows_full_render(&runtime));
+        runtime
+            .set_application_id(window, "org.mozilla.firefox")
+            .unwrap();
+        runtime.begin_compound_commit().unwrap();
+        refill_rect(&mut runtime, window, 9, [10, 10, 20, 20]);
+        runtime.finish_compound_commit().unwrap();
+        assert!(runtime.scene.launch().is_none());
+        assert_eq!(
+            runtime.clipped_paints, 0,
+            "a paint ending a launch was clipped"
+        );
+        assert!(shows_full_render(&runtime));
+        dir.cleanup().unwrap();
+    }
+
+    /// Under a backend that queues, refills coalesce into the paint the
+    /// completion takes, clipped to their union; a request among them makes
+    /// that paint whole.
+    #[test]
+    fn coalesced_refills_paint_their_union_unless_something_else_changed() {
+        let (chain, _log) = crate::drm::testing::chain(240, 240);
+        let mut runtime = Runtime::new(chain);
+        let window = SurfaceKey {
+            client: 1,
+            object: 4,
+        };
+        runtime.commit(window, surface([1, 2, 3, 0])).unwrap();
+        land_frames(&mut runtime);
+        refill_rect(&mut runtime, window, 9, [0, 0, 10, 10]);
+        refill_rect(&mut runtime, window, 8, [50, 50, 10, 10]);
+        refill_rect(&mut runtime, window, 7, [90, 0, 10, 10]);
+        land_frames(&mut runtime);
+        assert_eq!(
+            runtime.clipped_paints, 2,
+            "the owed refills were not clipped"
+        );
+        assert!(shows_full_render(&runtime));
+        refill_rect(&mut runtime, window, 6, [0, 0, 10, 10]);
+        runtime.scene.move_pointer(20, 20, 240, 240);
+        runtime.defer_repaint();
+        refill_rect(&mut runtime, window, 5, [50, 50, 10, 10]);
+        land_frames(&mut runtime);
+        assert_eq!(runtime.clipped_paints, 3, "a deferred request was clipped");
+        assert!(shows_full_render(&runtime));
+        // A status change while refills are owed behind a flip.
+        refill_rect(&mut runtime, window, 3, [0, 0, 10, 10]);
+        refill_rect(&mut runtime, window, 2, [50, 50, 10, 10]);
+        runtime.set_status("changed".to_string()).unwrap();
+        land_frames(&mut runtime);
+        assert_eq!(runtime.clipped_paints, 4, "a status change was clipped");
+        assert!(shows_full_render(&runtime));
+        // An ordinary commit settling while a paint is owed.
+        refill_rect(&mut runtime, window, 4, [0, 0, 10, 10]);
+        runtime
+            .apply_commit(window, Some(surface([8, 8, 8, 0])), None, None)
+            .unwrap();
+        land_frames(&mut runtime);
+        assert_eq!(runtime.clipped_paints, 5, "a copied commit was clipped");
+        assert!(shows_full_render(&runtime));
+    }
+
     /// A refill is a commit of the same window: a tile keeps its handle and
     /// place and repaints, a menu keeps its stacking and takes its new
     /// placement, and a dismissed menu is never written.
@@ -11026,7 +11324,12 @@ mod tests {
             .unwrap()
             .unwrap();
         runtime
-            .apply_contents(window, Some(Contents::Refilled), None, None)
+            .apply_contents(
+                window,
+                Some(Contents::Refilled(DamageRegion::whole(100, 100))),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(runtime.scene.handle(window), handle);
         assert_eq!(runtime.scene.tiled_placements(240, 240), placed);
@@ -11062,7 +11365,13 @@ mod tests {
             .unwrap()
             .unwrap();
         runtime
-            .commit_popup_contents(menu, Some(Contents::Refilled), placement(6), None, None)
+            .commit_popup_contents(
+                menu,
+                Some(Contents::Refilled(DamageRegion::whole(100, 100))),
+                placement(6),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(
             runtime.popup_stack(),
@@ -11126,7 +11435,12 @@ mod tests {
             .unwrap()
             .unwrap();
         runtime
-            .apply_contents(key, Some(Contents::Refilled), None, None)
+            .apply_contents(
+                key,
+                Some(Contents::Refilled(DamageRegion::whole(100, 100))),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(ready.try_recv().unwrap().content_pixels, [5_000; 2]);
         dir.cleanup().unwrap();

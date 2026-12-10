@@ -1053,9 +1053,10 @@ by default. Clients combine that per-key property with
 Scanout sits behind `output.rs`'s `OutputBackend`, implemented by fbdev's
 `Framebuffer` and by the KMS swap chain in `drm.rs`. The trait is `output`,
 `supported_formats`, `begin_frame(damage)`, `present`, `frame_presented` and
-`recover_stalled_frame`, with two provided methods:
-`dimensions`, a view of `output()`, and `paint`, which renders a scene into
-the target and submits it. That split is
+`recover_stalled_frame`, with provided methods:
+`dimensions`, a view of `output()`, `paint`, which renders a scene into
+the target and submits it, and `paint_clipped`, which redraws only damage
+into the retained target and submits it. That split is
 `applications/hardware-rendering.md`'s output-backend row, and it exists
 so the fbdev assumptions the renderer had absorbed become one backend's
 answers rather than the shape of the code.
@@ -1103,6 +1104,32 @@ present that frame through their usual shadow comparison. Each KMS buffer
 can therefore catch up even if its last contents predate the current window.
 Initial, deferred, failed and whole-output paints require the full scene,
 as do compositor overlays, drag hints and private screens.
+
+A paint owed only by refilled client commits (see the wl_shm passage)
+redraws only their damage. Each such commit maps its buffer damage
+through every layer its surface is drawn as onto the output
+(`Scene::damage_on_output`) and adds it to `Runtime::owed_clip`. Every
+other request for a paint — `repaint`, `defer_repaint`, an ordinary
+settle, a status change, a launch cell changing (even inside the paint
+that ends it) — sets `owed_clip` to `None`, meaning the retained frame
+may differ anywhere; a failed paint and a refill read that failed part
+way do the same, and a successful paint leaves it empty. A clipped
+paint, like a status one, cannot begin a pointer-free run. The paint
+relies on `begin_frame` handing back the frame the last successful paint
+rendered, which both backends' single composed frame does. Taking a paint
+already owed (`flush_paint` at a flip's completion, the watchdog) asks
+for nothing new; a wake from sleep paints whole, since it is what may
+begin a pointer-free run. When
+`owed_clip` holds a region, the damage is `Unknown` and the scene allows
+it — no overlay, private screen, drag hint, portal dialog or viewport —
+`OutputBackend::paint_clipped` renders each rectangle into the retained
+frame (`Scene::render_clipped`). A rectangle is first grown until it
+holds whole every title band, border strip, the bar and the drawn
+pointer it touches, which are then drawn whole; the background and
+client layers are cut to it, in the full render's order. The result
+equals a full render byte for byte, which randomized tests check over
+scenes of tiles, stacked and tabbed runs, fullscreen windows, crops,
+subsurfaces above and below, menus, the bar and software cursors.
 
 Completions are DELIVERED to the runtime, not polled from a repaint. An
 earlier trait carried a `poll_events` that nothing called, because a draft had

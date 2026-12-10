@@ -259,10 +259,13 @@ pub enum SurfaceBuffer {
 }
 
 /// What a committed buffer became: a surface of its own, or new bytes in
-/// the surface the scene already holds (`Surface::refill_target`).
+/// the surface the scene already holds (`Surface::refill_target`) within
+/// the damage, in buffer pixels, that the refill read. It lives on the
+/// stack for one commit, so the larger variant is held by value.
+#[allow(clippy::large_enum_variant)]
 pub enum Contents {
     Copied(Surface),
-    Refilled,
+    Refilled(DamageRegion),
 }
 
 /// Which pixels of a buffer composite opaque, as `Surface::opacity` answers.

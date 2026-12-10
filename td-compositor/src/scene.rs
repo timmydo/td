@@ -1,5 +1,7 @@
 use crate::bar::{self, BAR_HEIGHT};
-use crate::buffer::{BufferCeiling, BufferCharge, Opacity, Surface, SHM_BYTES_PER_PIXEL};
+use crate::buffer::{
+    BufferCeiling, BufferCharge, DamageRect, DamageRegion, Opacity, Surface, SHM_BYTES_PER_PIXEL,
+};
 use crate::control::{ControlSnapshot, ControlWindow};
 use crate::help::Help;
 use crate::launcher::{LaunchRequest, Launcher, LauncherAction};
@@ -10,6 +12,7 @@ use crate::output::{CursorImage, CursorPlaneSize};
 use crate::ui;
 use crate::MAX_UI_DIMENSION;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 // The buffer owns the format vocabulary; the scene re-exports it so the
@@ -1527,18 +1530,20 @@ impl Scene {
     }
 
     /// A popup's placement for pixels already in the scene: the commit
-    /// refilled the surface it holds (`refill_target`).
-    pub fn place_popup(&mut self, key: SurfaceKey, placement: PopupPlacement) {
+    /// refilled the surface it holds (`refill_target`). Answers whether the
+    /// popup moved or is new.
+    pub fn place_popup(&mut self, key: SurfaceKey, placement: PopupPlacement) -> bool {
         // A popup already up keeps the place it was given: a client that
         // recommits its menu has not raised it over a submenu opened since.
-        let order = match self.popups.get(&key) {
-            Some(placed) => placed.order,
+        let (order, moved) = match self.popups.get(&key) {
+            Some(placed) => (placed.order, placed.placement != placement),
             None => {
                 self.popup_order = self.popup_order.saturating_add(1);
-                self.popup_order
+                (self.popup_order, true)
             }
         };
         self.popups.insert(key, PlacedPopup { placement, order });
+        moved
     }
 
     /// The bytes of `key`'s current surface a copy of this shape may
@@ -3969,13 +3974,45 @@ impl Scene {
         furniture: Furniture,
     ) {
         let placements = self.tiled_placements(width, height);
+        let target = (width, height, stride);
+        self.paint_scene_within(frame, target, &placements, omitted, furniture, None);
+    }
+
+    /// `paint_scene`, or with `clip` only the pixels inside it. A clip
+    /// must already hold whole every band, border strip, bar and pointer it
+    /// touches (`clip_area`), which are drawn whole; client layers and the
+    /// background are cut to it.
+    fn paint_scene_within(
+        &self,
+        frame: &mut [u8],
+        (width, height, stride): (usize, usize, usize),
+        placements: &[Placement],
+        omitted: Option<SurfaceKey>,
+        furniture: Furniture,
+        clip: Option<Rect>,
+    ) {
         let modal = self.portal_modal();
+        let touches = |part: Option<Rect>| match clip {
+            None => true,
+            Some(clip) => part.is_some_and(|part| shares_pixel(clip, part)),
+        };
+        let cut = |layer: SurfaceLayer| match clip {
+            None => Some(layer),
+            Some(clip) => clip_surface_layer(layer, ImageRect::tile(clip)),
+        };
         // Only for rows that do not overlap in memory, which every backend's
         // frame satisfies; the skip is then simple to argue.
         let covered = if stride >= width.saturating_mul(4) {
-            self.covered_areas(&placements, modal, omitted, width, height)
+            self.covered_areas(placements, modal, omitted, width, height)
         } else {
             Covered::default()
+        };
+        let (rows, columns) = match clip {
+            Some(clip) => (
+                clip.y..clip.y.saturating_add(clip.height),
+                clip.x..clip.x.saturating_add(clip.width),
+            ),
+            None => (0..height, 0..width),
         };
         // `take(height)`: every other painter here clips to the output, and
         // the shadow buffer being exactly that tall is the framebuffer's
@@ -3983,9 +4020,12 @@ impl Scene {
         // layer later overwrites every byte of what it covers, so the
         // background under it is never seen.
         for (y, row) in frame.chunks_mut(stride).take(height).enumerate() {
+            if !rows.contains(&y) {
+                continue;
+            }
             let visible = width.saturating_mul(4).min(row.len());
             if let Some(pixels) = row.get_mut(..visible) {
-                covered.fill_uncovered(pixels, y, BACKGROUND);
+                covered.fill_uncovered(pixels, y, columns.start..columns.end, BACKGROUND);
             }
         }
 
@@ -3995,11 +4035,14 @@ impl Scene {
         // interleaving them lets a band drawn later erase a border drawn
         // earlier, and only when the shown leaf is not the last of its run.
         // Same argument one pass down as decoration before client pixels.
-        for placement in &placements {
+        for placement in placements {
             if modal == Some(placement.key) {
                 continue;
             }
             if !self.surfaces.contains_key(&placement.key) {
+                continue;
+            }
+            if !touches(output_rect(placement.band, width, height)) {
                 continue;
             }
             // Whether or not the client is shown: a leaf stacked away behind a
@@ -4024,6 +4067,26 @@ impl Scene {
             if outline.width == 0 || outline.height == 0 {
                 continue;
             }
+            if clip.is_some() {
+                // Only the strips the clip holds, each whole.
+                let color = border_color(placement.focused);
+                for strip in border_strips(outline, width, height) {
+                    if let Some(strip) = strip.filter(|strip| touches(Some(*strip))) {
+                        fill_rect(
+                            frame,
+                            width,
+                            height,
+                            stride,
+                            i64::try_from(strip.x).unwrap_or(i64::MAX),
+                            i64::try_from(strip.y).unwrap_or(i64::MAX),
+                            strip.width,
+                            strip.height,
+                            color,
+                        );
+                    }
+                }
+                continue;
+            }
             let x = i64::try_from(outline.x).unwrap_or(i64::MAX);
             let y = i64::try_from(outline.y).unwrap_or(i64::MAX);
             draw_border(
@@ -4038,7 +4101,7 @@ impl Scene {
                 placement.focused,
             );
         }
-        for placement in &placements {
+        for placement in placements {
             if modal == Some(placement.key) {
                 continue;
             }
@@ -4053,6 +4116,9 @@ impl Scene {
                     continue;
                 }
                 let Some(surface) = self.surfaces.get(&layer.key) else {
+                    continue;
+                };
+                let Some(layer) = cut(layer) else {
                     continue;
                 };
                 draw_surface(
@@ -4073,7 +4139,7 @@ impl Scene {
             {
                 continue;
             }
-            let Some(rect) = self.popup_rect(key, &placements) else {
+            let Some(rect) = self.popup_rect(key, placements) else {
                 continue;
             };
             for layer in self.surface_layers(key, rect) {
@@ -4081,6 +4147,9 @@ impl Scene {
                     continue;
                 }
                 let Some(surface) = self.surfaces.get(&layer.key) else {
+                    continue;
+                };
+                let Some(layer) = cut(layer) else {
                     continue;
                 };
                 draw_surface(
@@ -4135,7 +4204,7 @@ impl Scene {
                     if self.popup_root(key) != Some(modal) {
                         continue;
                     }
-                    let Some(rect) = self.popup_rect(key, &placements) else {
+                    let Some(rect) = self.popup_rect(key, placements) else {
                         continue;
                     };
                     for layer in self.surface_layers(key, rect) {
@@ -4152,7 +4221,9 @@ impl Scene {
                 }
             }
         }
-        self.paint_bar(frame, width, height, stride, furniture);
+        if touches(bar_strip(width, height)) {
+            self.paint_bar(frame, width, height, stride, furniture);
+        }
         // A workspace block is the one that goes OVER the bar rather than
         // under it. The rule above — a block must not hide the bar — is about
         // a block that would obscure something it is not talking about; this
@@ -4175,7 +4246,205 @@ impl Scene {
             let label = |name: &str| self.launcher.label(name);
             card.paint(frame, (width, height, stride), &self.text, label);
         }
-        self.paint_pointer(frame, width, height, stride);
+        if touches(self.pointer_area(width, height)) {
+            self.paint_pointer(frame, width, height, stride);
+        }
+    }
+
+    /// Whether a paint may redraw only damaged areas of the retained
+    /// frame: nothing is up that `paint_scene_within` does not cut to a
+    /// clip — no private screen, overlay, drag hint, portal dialog or
+    /// viewport.
+    pub(crate) fn clip_allowed(&self) -> bool {
+        !self.modal()
+            && self.hint.is_none()
+            && self.portal_modal().is_none()
+            && self.viewport.is_none()
+    }
+
+    /// Redraw only `damage`, in output pixels, into `frame`, which must
+    /// hold this scene's full render apart from what changed inside it. The
+    /// result equals a full render. A scene that does not allow it is
+    /// rendered whole.
+    pub(crate) fn render_clipped(
+        &self,
+        frame: &mut [u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+        damage: &DamageRegion,
+    ) -> Result<(), String> {
+        if !self.clip_allowed() {
+            return self.render_display(frame, width, height, stride);
+        }
+        let placements = self.tiled_placements(width, height);
+        for rect in damage.rects() {
+            let Some(area) = rect.clipped(width, height).and_then(damage_rect) else {
+                continue;
+            };
+            let clip = self.clip_area(area, &placements, width, height);
+            self.paint_scene_within(
+                frame,
+                (width, height, stride),
+                &placements,
+                None,
+                Furniture::Drawn,
+                Some(clip),
+            );
+        }
+        Ok(())
+    }
+
+    /// `area` grown until every band, border strip, the bar and the pointer
+    /// it touches lies wholly inside it, so those are drawn whole.
+    fn clip_area(&self, area: Rect, placements: &[Placement], width: usize, height: usize) -> Rect {
+        let mut area = area;
+        let pointer = self.pointer_area(width, height);
+        let bar = bar_strip(width, height);
+        // Each pass that grows takes in a part it did not hold; a bounded
+        // number of passes is a safety net, past which all of it is drawn.
+        for _ in 0..=placements.len().saturating_mul(5).saturating_add(2) {
+            let mut grown = false;
+            let mut take = |part: Option<Rect>| {
+                if let Some(part) = part {
+                    if shares_pixel(area, part) && !holds(area, part) {
+                        area = bounding(area, part);
+                        grown = true;
+                    }
+                }
+            };
+            for placement in placements {
+                if !self.surfaces.contains_key(&placement.key) {
+                    continue;
+                }
+                take(output_rect(placement.band, width, height));
+                if placement.visible {
+                    for strip in border_strips(frame_rect(placement), width, height) {
+                        take(strip);
+                    }
+                }
+            }
+            take(bar);
+            take(pointer);
+            if !grown {
+                return area;
+            }
+        }
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    /// Add to `output` where `damage`, in `key`'s buffer pixels, shows on the
+    /// output: through every layer `key` is drawn as, cut to what it draws.
+    /// A surface drawn nowhere adds nothing.
+    pub(crate) fn damage_on_output(
+        &self,
+        key: SurfaceKey,
+        damage: &DamageRegion,
+        width: usize,
+        height: usize,
+        output: &mut DamageRegion,
+    ) {
+        let mut add = |layer: SurfaceLayer| {
+            if layer.key != key {
+                return;
+            }
+            let Some(drawn) = clip_surface_layer(
+                layer,
+                ImageRect::tile(Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }),
+            ) else {
+                return;
+            };
+            let origin_x = drawn
+                .rect
+                .x
+                .saturating_sub(i64::try_from(drawn.crop.x).unwrap_or(i64::MAX));
+            let origin_y = drawn
+                .rect
+                .y
+                .saturating_sub(i64::try_from(drawn.crop.y).unwrap_or(i64::MAX));
+            let bounds = DamageRect {
+                x0: drawn.rect.x,
+                y0: drawn.rect.y,
+                x1: drawn
+                    .rect
+                    .x
+                    .saturating_add(i64::try_from(drawn.rect.width).unwrap_or(i64::MAX)),
+                y1: drawn
+                    .rect
+                    .y
+                    .saturating_add(i64::try_from(drawn.rect.height).unwrap_or(i64::MAX)),
+            };
+            for rect in damage.rects() {
+                let shown = DamageRect {
+                    x0: origin_x.saturating_add(rect.x0).max(bounds.x0),
+                    y0: origin_y.saturating_add(rect.y0).max(bounds.y0),
+                    x1: origin_x.saturating_add(rect.x1).min(bounds.x1),
+                    y1: origin_y.saturating_add(rect.y1).min(bounds.y1),
+                };
+                output.add(shown);
+            }
+        };
+        let placements = self.tiled_placements(width, height);
+        let modal = self.portal_modal();
+        for placement in &placements {
+            if modal == Some(placement.key)
+                || !placement.visible
+                || placement.rect.width == 0
+                || placement.rect.height == 0
+            {
+                continue;
+            }
+            self.visit_surface_layers(placement.key, ImageRect::tile(placement.rect), &mut add);
+        }
+        for popup in self.popups_stacked() {
+            if self
+                .popup_root(popup)
+                .is_some_and(|root| self.portal_dialogs.contains(&root))
+            {
+                continue;
+            }
+            if let Some(rect) = self.popup_rect(popup, &placements) {
+                self.visit_surface_layers(popup, rect, &mut add);
+            }
+        }
+    }
+
+    /// Where the pointer is drawn into the frame, if it is.
+    fn pointer_area(&self, width: usize, height: usize) -> Option<Rect> {
+        if self.pointer_on_plane() {
+            return None;
+        }
+        let (x, y) = (i64::from(self.pointer_x), i64::from(self.pointer_y));
+        let at = match self.drawn_cursor() {
+            Some(DrawnCursor::Nothing) => return None,
+            Some(DrawnCursor::Image {
+                image,
+                hotspot_x,
+                hotspot_y,
+            }) => ImageRect {
+                x: x.saturating_sub(hotspot_x),
+                y: y.saturating_sub(hotspot_y),
+                width: image.width(),
+                height: image.height(),
+            },
+            None => ImageRect {
+                x: x.saturating_sub(CROSS_HOTSPOT),
+                y: y.saturating_sub(CROSS_HOTSPOT),
+                width: CROSS_SIDE,
+                height: CROSS_SIDE,
+            },
+        };
+        image_on_output(at, width, height)
     }
 
     /// The output areas the tile pass below overwrites whole: every tile
@@ -4401,11 +4670,7 @@ fn draw_border(
     surface_height: usize,
     focused: bool,
 ) {
-    let color = if focused {
-        [0xc0, 0x70, 0xf0, 0]
-    } else {
-        [0x70, 0x70, 0x70, 0]
-    };
+    let color = border_color(focused);
     let border = i64::try_from(BORDER).unwrap_or(0);
     let start_x = x.saturating_sub(border);
     let start_y = y.saturating_sub(border);
@@ -4522,13 +4787,14 @@ impl Covered {
         }
     }
 
-    /// `color` over row `y`'s pixels outside every covered area.
-    fn fill_uncovered(&self, row: &mut [u8], y: usize, color: [u8; 4]) {
+    /// `color` over row `y`'s `columns` outside every covered area.
+    fn fill_uncovered(&self, row: &mut [u8], y: usize, columns: Range<usize>, color: [u8; 4]) {
         let pixels = row.as_chunks_mut::<4>().0;
         let areas = self.areas.get(..self.count).unwrap_or(&[]);
         let across = |area: &&Rect| y >= area.y && y - area.y < area.height;
-        let mut at = 0;
-        while at < pixels.len() {
+        let end = columns.end.min(pixels.len());
+        let mut at = columns.start;
+        while at < end {
             // Past every area that covers `at`; else fill up to the next one.
             let covered_to = areas
                 .iter()
@@ -4537,7 +4803,7 @@ impl Covered {
                 .map(|area| area.x.saturating_add(area.width))
                 .max();
             let next = match covered_to {
-                Some(end) => end,
+                Some(past) => past,
                 None => {
                     let next = areas
                         .iter()
@@ -4545,8 +4811,8 @@ impl Covered {
                         .map(|area| area.x)
                         .filter(|x| *x > at)
                         .min()
-                        .unwrap_or(pixels.len())
-                        .min(pixels.len());
+                        .unwrap_or(end)
+                        .min(end);
                     if let Some(gap) = pixels.get_mut(at..next) {
                         gap.fill(color);
                     }
@@ -4629,6 +4895,125 @@ fn composite_row(target: &mut [u8], source: &[u8], opacity: Opacity) {
                 .min(255) as u8;
         }
     }
+}
+
+/// Whether two rectangles share a pixel.
+fn shares_pixel(a: Rect, b: Rect) -> bool {
+    a.width != 0
+        && a.height != 0
+        && b.width != 0
+        && b.height != 0
+        && a.x < b.x.saturating_add(b.width)
+        && b.x < a.x.saturating_add(a.width)
+        && a.y < b.y.saturating_add(b.height)
+        && b.y < a.y.saturating_add(a.height)
+}
+
+/// Whether `outer` holds every pixel of `inner`.
+fn holds(outer: Rect, inner: Rect) -> bool {
+    outer.x <= inner.x
+        && outer.y <= inner.y
+        && inner.x.saturating_add(inner.width) <= outer.x.saturating_add(outer.width)
+        && inner.y.saturating_add(inner.height) <= outer.y.saturating_add(outer.height)
+}
+
+fn bounding(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));
+    let bottom =
+        a.y.saturating_add(a.height)
+            .max(b.y.saturating_add(b.height));
+    Rect {
+        x,
+        y,
+        width: right.saturating_sub(x),
+        height: bottom.saturating_sub(y),
+    }
+}
+
+/// The part of an image placed at a signed origin that is on the output.
+fn image_on_output(at: ImageRect, width: usize, height: usize) -> Option<Rect> {
+    let (skip_x, columns) = visible_span(at.x, at.width, width)?;
+    let (skip_y, rows) = visible_span(at.y, at.height, height)?;
+    Some(Rect {
+        x: usize::try_from(at.x.saturating_add(i64::try_from(skip_x).ok()?)).ok()?,
+        y: usize::try_from(at.y.saturating_add(i64::try_from(skip_y).ok()?)).ok()?,
+        width: columns,
+        height: rows,
+    })
+}
+
+/// The part of a layout rectangle that is on the output.
+fn output_rect(rect: Rect, width: usize, height: usize) -> Option<Rect> {
+    image_on_output(ImageRect::tile(rect), width, height)
+}
+
+/// A non-empty damage rectangle already inside the output, unsigned.
+fn damage_rect(rect: DamageRect) -> Option<Rect> {
+    let x = usize::try_from(rect.x0).ok()?;
+    let y = usize::try_from(rect.y0).ok()?;
+    Some(Rect {
+        x,
+        y,
+        width: usize::try_from(rect.x1).ok()?.checked_sub(x)?,
+        height: usize::try_from(rect.y1).ok()?.checked_sub(y)?,
+    })
+}
+
+/// The status bar's strip, which `bar::paint` fills whole.
+fn bar_strip(width: usize, height: usize) -> Option<Rect> {
+    output_rect(
+        Rect {
+            x: 0,
+            y: 0,
+            width,
+            height: BAR_HEIGHT,
+        },
+        width,
+        height,
+    )
+}
+
+fn border_color(focused: bool) -> [u8; 4] {
+    if focused {
+        [0xc0, 0x70, 0xf0, 0]
+    } else {
+        [0x70, 0x70, 0x70, 0]
+    }
+}
+
+/// The four strips `draw_border` fills around `outline`, on the output.
+fn border_strips(outline: Rect, width: usize, height: usize) -> [Option<Rect>; 4] {
+    let x = i64::try_from(outline.x).unwrap_or(i64::MAX);
+    let y = i64::try_from(outline.y).unwrap_or(i64::MAX);
+    let border = i64::try_from(BORDER).unwrap_or(0);
+    let outer = outline.width.saturating_add(BORDER.saturating_mul(2));
+    let right = x.saturating_add(i64::try_from(outline.width).unwrap_or(i64::MAX));
+    let bottom = y.saturating_add(i64::try_from(outline.height).unwrap_or(i64::MAX));
+    let strip = |x, y, strip_width, strip_height| {
+        image_on_output(
+            ImageRect {
+                x,
+                y,
+                width: strip_width,
+                height: strip_height,
+            },
+            width,
+            height,
+        )
+    };
+    [
+        strip(
+            x.saturating_sub(border),
+            y.saturating_sub(border),
+            outer,
+            BORDER,
+        ),
+        strip(x.saturating_sub(border), bottom, outer, BORDER),
+        strip(x.saturating_sub(border), y, BORDER, outline.height),
+        strip(right, y, BORDER, outline.height),
+    ]
 }
 
 fn visible_span(origin: i64, length: usize, limit: usize) -> Option<(usize, usize)> {
@@ -11609,7 +11994,7 @@ mod tests {
             let y = noise.below(8);
             let before = noise.bytes(width * 4);
             let mut row = before.clone();
-            covered.fill_uncovered(&mut row, y, BACKGROUND);
+            covered.fill_uncovered(&mut row, y, 0..width, BACKGROUND);
             let areas = &covered.areas[..covered.count];
             for (x, (pixel, was)) in row
                 .as_chunks::<4>()
@@ -11735,5 +12120,257 @@ mod tests {
             covered += assert_render_ignores_prior_bytes(&scene, width, height, &mut noise);
         }
         assert!(covered > 0, "no case skipped any background");
+    }
+
+    fn noisy_pixels(noise: &mut Noise, width: usize, height: usize, format: u32) -> Vec<u8> {
+        let mut pixels = noise.bytes(width * height * 4);
+        if format == SHM_ARGB8888 {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                if noise.below(2) == 0 {
+                    pixel[3] = u8::MAX;
+                }
+                let alpha = pixel[3];
+                for channel in &mut pixel[..3] {
+                    *channel = (*channel).min(alpha);
+                }
+            }
+        }
+        pixels
+    }
+
+    /// A scene of tiles, cropped windows, translucent and opaque
+    /// subsurfaces, a menu (sometimes over the bar) and a drawn pointer,
+    /// sometimes a client's translucent cursor.
+    fn noisy_scene(noise: &mut Noise, width: usize, height: usize) -> Scene {
+        let key = |object| SurfaceKey { client: 1, object };
+        let mut scene = Scene::new();
+        for object in 1..=1 + noise.below(3) {
+            let object = u32::try_from(object).unwrap();
+            let format = [SHM_XRGB8888, SHM_ARGB8888][noise.below(2)];
+            let (w, h) = (8 + noise.below(120), 8 + noise.below(120));
+            let pixels = noisy_pixels(noise, w, h, format);
+            scene
+                .commit(
+                    key(object),
+                    Surface::from_shm_pixels(w, h, pixels, format).unwrap(),
+                )
+                .unwrap();
+            if noise.below(2) == 0 {
+                scene.set_window_geometry(
+                    key(object),
+                    Some(WindowGeometry {
+                        x: i32::try_from(noise.below(8)).unwrap(),
+                        y: i32::try_from(noise.below(8)).unwrap(),
+                        width: i32::try_from(1 + noise.below(w)).unwrap(),
+                        height: i32::try_from(1 + noise.below(h)).unwrap(),
+                    }),
+                );
+            }
+            if noise.below(2) == 0 {
+                let mut stack = vec![None];
+                for (child, format) in [(100, SHM_ARGB8888), (200, SHM_XRGB8888)] {
+                    let child = key(object + child);
+                    let (w, h) = (1 + noise.below(30), 1 + noise.below(30));
+                    let pixels = noisy_pixels(noise, w, h, format);
+                    scene
+                        .commit_subsurface(
+                            child,
+                            Surface::from_shm_pixels(w, h, pixels, format).unwrap(),
+                        )
+                        .unwrap();
+                    let offset = |noise: &mut Noise| i32::try_from(noise.signed(12)).unwrap();
+                    scene.associate_subsurface(child, key(object), offset(noise), offset(noise));
+                    if noise.below(2) == 0 {
+                        stack.insert(0, Some(child));
+                    } else {
+                        stack.push(Some(child));
+                    }
+                }
+                scene.stack_subsurfaces(key(object), stack);
+            }
+        }
+        if noise.below(2) == 0 {
+            let (w, h) = (1 + noise.below(40), 1 + noise.below(40));
+            let format = [SHM_XRGB8888, SHM_ARGB8888][noise.below(2)];
+            let menu =
+                Surface::from_shm_pixels(w, h, noisy_pixels(noise, w, h, format), format).unwrap();
+            let placement = PopupPlacement {
+                parent: key(1),
+                x: i32::try_from(noise.signed(30)).unwrap(),
+                y: i32::try_from(noise.signed(30)).unwrap(),
+                width: i32::try_from(w).unwrap(),
+                height: i32::try_from(h).unwrap(),
+            };
+            scene.commit_popup(key(400), menu, placement).unwrap();
+        }
+        if noise.below(2) == 0 {
+            let (w, h) = (1 + noise.below(16), 1 + noise.below(16));
+            let image = Surface::from_shm_pixels(
+                w,
+                h,
+                noisy_pixels(noise, w, h, SHM_ARGB8888),
+                SHM_ARGB8888,
+            )
+            .unwrap();
+            scene.commit_cursor(key(900), image);
+            scene.set_cursor(
+                1,
+                Some(CursorRequest {
+                    surface: 900,
+                    hotspot_x: i32::try_from(noise.signed(8)).unwrap(),
+                    hotspot_y: i32::try_from(noise.signed(8)).unwrap(),
+                }),
+            );
+        }
+        // Stacked and tabbed runs, whose bands and borders overlap, a
+        // fullscreen window, focus moves and a window sent away.
+        for _ in 0..noise.below(4) {
+            let command = match noise.below(7) {
+                0 => Command::SetPresentation(layout::Presentation::Stacked),
+                1 => Command::SetPresentation(layout::Presentation::Tabbed),
+                2 => Command::ToggleGrouped,
+                3 => Command::ToggleFullscreen,
+                4 => Command::Focus(layout::Direction::Left),
+                5 => Command::Move(layout::Direction::Right),
+                _ => Command::MoveToWorkspace(2),
+            };
+            scene.command(command);
+        }
+        // Over the bar a third of the time, where the bar is drawn under it.
+        let rows = if noise.below(3) == 0 {
+            BAR_HEIGHT + 4
+        } else {
+            height
+        };
+        let (x, y) = (noise.below(width), noise.below(rows));
+        scene.move_pointer(
+            i32::try_from(x).unwrap(),
+            i32::try_from(y).unwrap(),
+            width,
+            height,
+        );
+        scene
+    }
+
+    /// A menu reaching up over the bar redraws the whole bar, and with it a
+    /// pointer drawn on the bar away from the menu.
+    #[test]
+    fn a_clip_touching_the_bar_redraws_all_of_it_and_what_lies_on_it() {
+        let (width, height) = (160, least_output_height(60));
+        let key = |object| SurfaceKey { client: 1, object };
+        let mut scene = Scene::new();
+        scene
+            .commit(key(1), surface([1, 2, 3, 0], 100, 100))
+            .unwrap();
+        let menu =
+            Surface::from_shm_pixels(20, 40, [9u8, 9, 9, 0].repeat(800), SHM_XRGB8888).unwrap();
+        let placement = PopupPlacement {
+            parent: key(1),
+            x: 4,
+            y: -31,
+            width: 20,
+            height: 40,
+        };
+        scene.commit_popup(key(400), menu, placement).unwrap();
+        scene.move_pointer(150, 2, width, height);
+        let stride = width * 4;
+        let mut retained = vec![0u8; stride * height];
+        scene.render(&mut retained, width, height, stride);
+        let rect = scene
+            .popup_rect(key(400), &scene.tiled_placements(width, height))
+            .unwrap();
+        assert!(
+            rect.y < i64::try_from(BAR_HEIGHT).unwrap(),
+            "the menu is not over the bar"
+        );
+        scene
+            .refill_target(key(400), 20, 40, SHM_XRGB8888)
+            .unwrap()
+            .fill(5);
+        let mut damage = DamageRegion::default();
+        scene.damage_on_output(
+            key(400),
+            &DamageRegion::whole(20, 40),
+            width,
+            height,
+            &mut damage,
+        );
+        scene
+            .render_clipped(&mut retained, width, height, stride, &damage)
+            .unwrap();
+        let mut full = vec![0u8; stride * height];
+        scene.render(&mut full, width, height, stride);
+        assert!(retained == full);
+    }
+
+    #[test]
+    fn a_clipped_render_of_changed_contents_equals_a_full_render() {
+        let mut noise = Noise(0xbb67_ae85_84ca_a73b);
+        let mut clipped_pixels = 0usize;
+        for case in 0..800 {
+            let (width, height) = (
+                64 + noise.below(96),
+                least_output_height(40) + noise.below(64),
+            );
+            let mut scene = noisy_scene(&mut noise, width, height);
+            let stride = width * 4;
+            let mut retained = noise.bytes(stride * height);
+            scene.render(&mut retained, width, height, stride);
+            // New contents for some surfaces, read only inside their damage.
+            let mut output = DamageRegion::default();
+            let keys: Vec<SurfaceKey> = scene.surfaces.keys().copied().collect();
+            for key in keys {
+                if noise.below(2) == 0 {
+                    continue;
+                }
+                let surface = scene.surface(key).unwrap();
+                let (w, h, format) = (surface.width(), surface.height(), surface.format());
+                let mut damage = DamageRegion::default();
+                for _ in 0..1 + noise.below(4) {
+                    damage.add(DamageRect::from_request(
+                        i32::try_from(noise.signed(w + 4)).unwrap(),
+                        i32::try_from(noise.signed(h + 4)).unwrap(),
+                        i32::try_from(noise.below(w + 8)).unwrap(),
+                        i32::try_from(noise.below(h + 8)).unwrap(),
+                    ));
+                }
+                let damage = damage.clipped(w, h);
+                let fresh = noisy_pixels(&mut noise, w, h, format);
+                let pixels = scene.refill_target(key, w, h, format).unwrap();
+                for rect in damage.rects() {
+                    for y in rect.y0..rect.y1 {
+                        let row = usize::try_from(y).unwrap() * w * 4;
+                        let span = row + usize::try_from(rect.x0).unwrap() * 4
+                            ..row + usize::try_from(rect.x1).unwrap() * 4;
+                        pixels[span.clone()].copy_from_slice(&fresh[span]);
+                    }
+                }
+                scene.damage_on_output(key, &damage, width, height, &mut output);
+            }
+            for rect in output.rects() {
+                clipped_pixels +=
+                    usize::try_from((rect.x1 - rect.x0) * (rect.y1 - rect.y0)).unwrap();
+            }
+            scene
+                .render_clipped(&mut retained, width, height, stride, &output)
+                .unwrap();
+            let mut full = noise.bytes(stride * height);
+            scene.render(&mut full, width, height, stride);
+            let wrong: Vec<(usize, usize)> = retained
+                .chunks(4)
+                .zip(full.chunks(4))
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| (i % width, i / width))
+                .take(8)
+                .collect();
+            assert!(
+                retained == full,
+                "case {case}: {width}x{height} wrong {wrong:?} damage {:?} pointer {:?}",
+                output.rects(),
+                scene.pointer_area(width, height)
+            );
+        }
+        assert!(clipped_pixels > 0, "no case damaged anything on screen");
     }
 }

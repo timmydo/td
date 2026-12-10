@@ -4555,7 +4555,7 @@ impl Client {
             });
         if let Some(read) = read {
             read?;
-            return Ok(Contents::Refilled);
+            return Ok(Contents::Refilled(region));
         }
         Self::copy_new(buffer).map(Contents::Copied)
     }
