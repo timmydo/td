@@ -19,6 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::buffer::{DamageRect, DamageRegion};
 use crate::output::{
     CursorFault, CursorImage, CursorPlaneSize, Damage, Fourcc, FrameId, FrameTarget, FrameView,
     Output, OutputBackend, OutputDimensions, OutputId, OutputScale, OutputTransform, Submission,
@@ -1045,8 +1046,8 @@ impl Drop for CardCrtc {
 /// One of the chain's two buffers and what it is known to hold.
 struct Slot<M> {
     memory: M,
-    /// A copy of `memory`'s first `stride * height` bytes, kept so the rows a
-    /// frame changes are found by comparing ordinary memory rather than by
+    /// A copy of `memory`'s first `stride * height` bytes, kept so what a
+    /// frame changes is found by comparing ordinary memory rather than by
     /// reading back through a scanout mapping, which is write-combined on
     /// real hardware and slow to read.
     shadow: Vec<u8>,
@@ -1054,6 +1055,10 @@ struct Slot<M> {
     /// from `shadow`. Set when the shadow is not known to describe the
     /// memory, and by a caller's `Damage::Whole`.
     stale: bool,
+    /// Every region presented since this buffer was last written: the frame
+    /// differs from `shadow` only inside it. `None` when a present said
+    /// nothing, so only a comparison can tell.
+    owed: Option<DamageRegion>,
 }
 
 /// The cursor plane's two images at the plane's size, written alternately
@@ -1233,10 +1238,11 @@ fn cursor_fault(failure: sys::DrmFailure) -> CursorFault {
 /// trusting that, since a CRTC with a flip pending answers `-EBUSY` to
 /// another.
 ///
-/// Rendering goes into `frame`, ordinary memory, and only the rows that
-/// differ from what the back buffer already holds are copied into it. The
-/// back buffer is two frames old rather than one, which is why each buffer
-/// keeps its own shadow instead of the chain keeping one.
+/// Rendering goes into `frame`, ordinary memory, and only what the back
+/// buffer lacks is copied into it: the rectangles callers named since that
+/// buffer was last written, or else the rows that differ from its shadow.
+/// The back buffer is two frames old rather than one, which is why each
+/// buffer keeps its own shadow instead of the chain keeping one.
 pub struct SwapChain<C, M> {
     /// Declared first so its teardown runs first: see `CardCrtc`.
     crtc: C,
@@ -1255,6 +1261,13 @@ pub struct SwapChain<C, M> {
     frame: Vec<u8>,
     /// The caller said `Damage::Whole`: flip even if nothing changed.
     force: bool,
+    /// Where the frame `begin_frame` handed out may differ from the one last
+    /// presented, when the caller named it (`Damage::Region`).
+    damage: Option<DamageRegion>,
+    /// A frame target was handed out and its changes not yet counted into
+    /// the buffers' `owed`: a target abandoned before `present` changed
+    /// bytes no later region names.
+    unfolded: bool,
     /// The CRTC is off (`sleep_display`). The next `present` lights it by
     /// modeset onto the frame it presents, never onto the stale front.
     dark: bool,
@@ -1308,11 +1321,13 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
                     memory: first,
                     shadow: zeroed(size)?,
                     stale: false,
+                    owed: None,
                 },
                 Slot {
                     memory: second,
                     shadow: zeroed(size)?,
                     stale: true,
+                    owed: None,
                 },
             ],
             cursor: None,
@@ -1322,6 +1337,8 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
             next: FIRST_FLIP,
             frame: zeroed(size)?,
             force: false,
+            damage: None,
+            unfolded: false,
             dark: false,
             idle: None,
             output,
@@ -1436,6 +1453,19 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
                 slot.stale = true;
             }
         }
+        // A target handed out before and never presented may have changed
+        // anywhere.
+        if self.unfolded {
+            for slot in &mut self.buffers {
+                slot.owed = None;
+            }
+        }
+        self.unfolded = true;
+        let OutputDimensions { width, height } = self.output.dimensions;
+        self.damage = match damage {
+            Damage::Region(region) => Some(region.clipped(width, height)),
+            Damage::StatusBar | Damage::Unknown | Damage::Whole => None,
+        };
         Ok(FrameTarget {
             pixels: &mut self.frame,
             width: self.output.dimensions.width,
@@ -1450,6 +1480,12 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
     /// flip: queuing it would only wait a vblank to show nothing new.
     fn present(&mut self) -> Result<Submission, String> {
         if let Some((queued, _)) = self.queued {
+            // The refused frame's changes are in no buffer and no region.
+            for slot in &mut self.buffers {
+                slot.owed = None;
+            }
+            self.damage = None;
+            self.unfolded = false;
             return Err(format!(
                 "frame {:#x} is still queued, and a CRTC takes one flip at a time",
                 queued.cookie()
@@ -1457,22 +1493,40 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         }
         // Read, not taken: a flip the kernel refuses keeps the repair owed.
         let force = self.force;
+        let stride = self.stride;
+        // Each buffer now also lacks whatever this frame changed.
+        let damage = self.damage.take();
+        for slot in &mut self.buffers {
+            match (&mut slot.owed, &damage) {
+                (Some(owed), Some(damage)) => owed.union(damage),
+                (owed, _) => *owed = None,
+            }
+        }
+        self.unfolded = false;
         let unchanged = self
             .buffers
             .get(self.front)
-            .is_some_and(|front| front.shadow == self.frame);
+            .is_some_and(|front| match &front.owed {
+                Some(owed) => same_within(&front.shadow, &self.frame, stride, owed),
+                None => front.shadow == self.frame,
+            });
         if !force && self.shown && !self.dark && unchanged {
             return Ok(Submission::Presented);
         }
         let back = self.front ^ 1;
-        let stride = self.stride;
         let slot = self
             .buffers
             .get_mut(back)
             .ok_or("the swap chain has no back buffer")?;
         let rows = self.frame.len().checked_div(stride).unwrap_or(0);
+        // What the buffer lacks: everything when stale, the regions owed
+        // since it was last written when those are known, else whichever
+        // rows a comparison finds.
+        let owed = if slot.stale { None } else { slot.owed };
         let band = if slot.stale {
             rows.checked_sub(1).map(|last| (0, last))
+        } else if owed.is_some() {
+            None
         } else {
             crate::framebuffer::damaged_rows(&slot.shadow, &self.frame, stride)
         };
@@ -1502,7 +1556,14 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
                 .ok_or_else(|| format!("scanout damage {start}..{end} is outside the shadow"))?
                 .copy_from_slice(rows);
         }
+        if let Some(owed) = owed {
+            slot.stale = true;
+            for rect in owed.rects() {
+                copy_rect(slot, &self.frame, stride, rect)?;
+            }
+        }
         slot.stale = false;
+        slot.owed = Some(DamageRegion::default());
         let fb_id = slot.memory.fb_id();
         // Waking: a modeset, since a dark CRTC has no vblank to flip on. It
         // lights this frame, so nothing older reaches the glass.
@@ -1612,6 +1673,73 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         }
         self.crtc.hide_cursor().map_err(cursor_fault)
     }
+}
+
+/// Where `rect`'s pixels lie in a frame `stride` bytes a row: `count` spans
+/// of `bytes` each from `start`, `stride` apart, or one span when its rows
+/// are whole and therefore contiguous.
+fn rect_spans(rect: &DamageRect, stride: usize) -> Option<(usize, usize, usize)> {
+    let x0 = usize::try_from(rect.x0).ok()?.checked_mul(4)?;
+    let x1 = usize::try_from(rect.x1).ok()?.checked_mul(4)?;
+    let y0 = usize::try_from(rect.y0).ok()?;
+    let y1 = usize::try_from(rect.y1).ok()?;
+    let start = y0.checked_mul(stride)?.checked_add(x0)?;
+    let rows = y1.checked_sub(y0)?;
+    let bytes = x1.checked_sub(x0)?;
+    if bytes == stride {
+        return Some((start, bytes.checked_mul(rows)?, 1));
+    }
+    Some((start, bytes, rows))
+}
+
+/// The byte range of span `index` of `rect_spans`' answer.
+fn span(start: usize, bytes: usize, stride: usize, index: usize) -> Option<std::ops::Range<usize>> {
+    let at = start.checked_add(index.checked_mul(stride)?)?;
+    Some(at..at.checked_add(bytes)?)
+}
+
+/// Whether `shadow` and `frame` agree everywhere inside `region`. A span
+/// either lacks is a disagreement.
+fn same_within(shadow: &[u8], frame: &[u8], stride: usize, region: &DamageRegion) -> bool {
+    region.rects().iter().all(|rect| {
+        let Some((start, bytes, count)) = rect_spans(rect, stride) else {
+            return false;
+        };
+        (0..count).all(|index| {
+            span(start, bytes, stride, index).is_some_and(|range| {
+                shadow
+                    .get(range.start..range.end)
+                    .is_some_and(|held| frame.get(range) == Some(held))
+            })
+        })
+    })
+}
+
+/// Copy `rect` of `frame` into a buffer's memory and its shadow.
+fn copy_rect<M: ScanoutMemory>(
+    slot: &mut Slot<M>,
+    frame: &[u8],
+    stride: usize,
+    rect: &DamageRect,
+) -> Result<(), String> {
+    let (start, bytes, count) =
+        rect_spans(rect, stride).ok_or("scanout damage rectangle overflows")?;
+    for index in 0..count {
+        let range = span(start, bytes, stride, index).ok_or("scanout damage span overflows")?;
+        let pixels = frame
+            .get(range.start..range.end)
+            .ok_or("scanout damage is outside the frame")?;
+        slot.memory
+            .bytes_mut()
+            .get_mut(range.start..range.end)
+            .ok_or("scanout damage is outside the buffer")?
+            .copy_from_slice(pixels);
+        slot.shadow
+            .get_mut(range.start..range.end)
+            .ok_or("scanout damage is outside the shadow")?
+            .copy_from_slice(pixels);
+    }
+    Ok(())
 }
 
 /// A zeroed buffer of `size` bytes, or the reason there is none. Not `vec!`,
@@ -1971,11 +2099,22 @@ pub(crate) mod testing {
     /// A chain at `width`x`height`, its buffers pre-filled with `0xee` so a
     /// copy that skipped a row is visible, and the log its CRTC writes.
     pub fn chain(width: usize, height: usize) -> (TestChain, Arc<Mutex<CrtcLog>>) {
-        let stride = width * 4;
+        padded_chain(width, height, 0, 0)
+    }
+
+    /// `chain`'s, with `pad` bytes after each row and buffers `tail` bytes
+    /// longer than the frame, as a dumb buffer's pitch and size may be.
+    pub fn padded_chain(
+        width: usize,
+        height: usize,
+        pad: usize,
+        tail: usize,
+    ) -> (TestChain, Arc<Mutex<CrtcLog>>) {
+        let stride = width * 4 + pad;
         let log = Arc::new(Mutex::new(CrtcLog::default()));
         let memory = |fb_id| TestMemory {
             fb_id,
-            view: vec![0xee; stride * height],
+            view: vec![0xee; stride * height + tail],
         };
         let output = Output {
             id: OutputId::FIRST,
@@ -2017,6 +2156,12 @@ pub(crate) mod testing {
         /// The bytes buffer `index` holds.
         pub fn buffer(&self, index: usize) -> &[u8] {
             &self.buffers[index].memory.view
+        }
+
+        /// What the chain believes buffer `index` holds, unless it is stale.
+        pub fn shadow(&self, index: usize) -> Option<&[u8]> {
+            let slot = &self.buffers[index];
+            (!slot.stale).then_some(&slot.shadow[..])
         }
 
         /// The bytes cursor image `index` holds.
@@ -2388,6 +2533,210 @@ mod tests {
         assert_eq!(chain.buffer(0), chain.frame());
         chain.frame_presented(second).unwrap();
         assert_eq!(chain.front_index(), 0);
+    }
+
+    /// A region a caller names is all that is copied, into the back buffer
+    /// with every region presented since that buffer was last written, so
+    /// the glass ends up holding exactly the frame across any run of region,
+    /// unknown, whole and unchanged presents.
+    #[test]
+    fn named_regions_reach_both_buffers_and_nothing_else_does() {
+        let (width, height) = (16usize, 12usize);
+        let (mut chain, _log) = testing::chain(width, height);
+        fill(&mut chain, Damage::Unknown, 1, 0..height);
+        chain.present().unwrap();
+        chain.frame_presented(FIRST_FLIP).unwrap();
+        // Buffer 0's first write is found by comparison; from then on both
+        // buffers know what they lack.
+        let target = chain
+            .begin_frame(Damage::Region(region(&[[0, 0, 1, 1]])))
+            .unwrap();
+        target.pixels[0] = 2;
+        chain.present().unwrap();
+        chain.frame_presented(FIRST_FLIP.next()).unwrap();
+        // A region present copies only what is owed: a change outside it,
+        // which a caller must not make, stays out of the buffer.
+        let target = chain
+            .begin_frame(Damage::Region(region(&[[2, 3, 5, 6]])))
+            .unwrap();
+        target.pixels.fill(7);
+        chain.present().unwrap();
+        // Buffer 1 lacked the first region and the second, and nothing else.
+        let back = chain.buffer(1);
+        for y in 0..height {
+            for x in 0..width {
+                let inside = (2..5).contains(&x) && (3..6).contains(&y) || (x, y) == (0, 0);
+                let at = (y * width + x) * 4;
+                assert_eq!(back[at], if inside { 7 } else { 1 }, "{x},{y}");
+            }
+        }
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(bound).unwrap()).unwrap()
+        };
+        // Rows padded or not, and buffers longer than the frame.
+        for (pad, tail) in [(0, 0), (8, 7)] {
+            let (mut chain, log) = testing::padded_chain(width, height, pad, tail);
+            let stride = width * 4 + pad;
+            let size = stride * height;
+            let mut frame = chain.frame().to_vec();
+            // A failed paint is followed by one that names no region, as
+            // the runtime's `owed_clip` makes it.
+            let mut failed = false;
+            for step in 0..600 {
+                let kind = next(12);
+                let damage = match kind {
+                    0 => Damage::Unknown,
+                    1 => Damage::Whole,
+                    2 => Damage::StatusBar,
+                    _ if failed => Damage::Unknown,
+                    _ => {
+                        let mut named = DamageRegion::default();
+                        for _ in 0..next(4) {
+                            let (x, y) = (next(width + 2), next(height + 2));
+                            named.add(DamageRect {
+                                x0: i64::try_from(x).unwrap() - 1,
+                                y0: i64::try_from(y).unwrap() - 1,
+                                x1: i64::try_from(x + next(width + 4)).unwrap(),
+                                y1: i64::try_from(y + next(height + 4)).unwrap(),
+                            });
+                        }
+                        Damage::Region(named)
+                    }
+                };
+                failed = false;
+                // The frame changes only where the caller says, or anywhere
+                // when it does not say.
+                for y in 0..height {
+                    for x in 0..width {
+                        let free = match &damage {
+                            Damage::Region(named) => named.rects().iter().any(|rect| {
+                                rect.x0 <= x as i64
+                                    && (x as i64) < rect.x1
+                                    && rect.y0 <= y as i64
+                                    && (y as i64) < rect.y1
+                            }),
+                            _ => true,
+                        };
+                        if free && next(3) == 0 {
+                            frame[y * stride + x * 4] = next(256) as u8;
+                        }
+                    }
+                }
+                let target = chain.begin_frame(damage).unwrap();
+                target.pixels.copy_from_slice(&frame);
+                match next(10) {
+                    // Rendered and abandoned: the next paint must not rely
+                    // on this one's region.
+                    0 => {
+                        for byte in frame.iter_mut().step_by(4 * 7) {
+                            *byte = byte.wrapping_add(1);
+                        }
+                        chain
+                            .begin_frame(damage)
+                            .unwrap()
+                            .pixels
+                            .copy_from_slice(&frame);
+                    }
+                    1 => log.lock().unwrap().fail_next_flip = true,
+                    2 => {
+                        let _ = chain.sleep_display();
+                    }
+                    _ => {}
+                }
+                match chain.present() {
+                    Ok(Submission::Queued(id)) => match next(6) {
+                        0 => {
+                            log.lock().unwrap().fail_next_set = next(2) == 0;
+                            if chain.recover_stalled_frame(id).is_err() {
+                                chain.recover_stalled_frame(id).unwrap();
+                            }
+                        }
+                        _ => chain.frame_presented(id).unwrap(),
+                    },
+                    Ok(Submission::Presented) => {}
+                    Err(_) => {
+                        failed = true;
+                        continue;
+                    }
+                }
+                let front = chain.front_index();
+                assert_eq!(
+                    &chain.buffer(front)[..size],
+                    &frame[..],
+                    "step {step} kind {kind}"
+                );
+                assert_eq!(chain.completed().unwrap().pixels, &frame[..]);
+                for index in 0..2 {
+                    let buffer = chain.buffer(index);
+                    if let Some(shadow) = chain.shadow(index) {
+                        assert_eq!(&buffer[..size], shadow, "step {step} buffer {index}");
+                    }
+                    assert!(
+                        buffer[size..].iter().all(|byte| *byte == 0xee),
+                        "tail written"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A target handed out with `Whole` and never presented leaves both
+    /// buffers to be copied whole, whatever region the next paint names.
+    #[test]
+    fn an_abandoned_frame_is_copied_whole_by_the_next_region_present() {
+        let (width, height) = (8usize, 6usize);
+        let (mut chain, _log) = testing::chain(width, height);
+        for (byte, id) in [(1, FIRST_FLIP), (2, FIRST_FLIP.next())] {
+            fill(&mut chain, Damage::Unknown, byte, 0..height);
+            if let Submission::Queued(frame) = chain.present().unwrap() {
+                assert_eq!(frame, id);
+                chain.frame_presented(frame).unwrap();
+            }
+        }
+        fill(&mut chain, Damage::Whole, 4, 0..height);
+        let target = chain
+            .begin_frame(Damage::Region(region(&[[0, 0, 1, 1]])))
+            .unwrap();
+        target.pixels[0] = 5;
+        let Submission::Queued(frame) = chain.present().unwrap() else {
+            panic!("a changed frame was not flipped");
+        };
+        chain.frame_presented(frame).unwrap();
+        assert_eq!(chain.buffer(chain.front_index()), chain.frame());
+    }
+
+    #[test]
+    fn regions_compare_by_their_rectangles_alone() {
+        let mut collapsed = DamageRegion::default();
+        for index in 0..=crate::buffer::MAX_DAMAGE_RECTS {
+            let at = i64::try_from(index).unwrap() * 3;
+            collapsed.add(DamageRect {
+                x0: at,
+                y0: 0,
+                x1: at + 1,
+                y1: 1,
+            });
+        }
+        // Collapsed to one rectangle, with stale slots behind it.
+        let bounds = collapsed.rects()[0];
+        assert_eq!(
+            collapsed,
+            region(&[[bounds.x0, bounds.y0, bounds.x1, bounds.y1]])
+        );
+        assert_ne!(collapsed, DamageRegion::default());
+    }
+
+    fn region(rects: &[[i64; 4]]) -> DamageRegion {
+        let mut region = DamageRegion::default();
+        for [x0, y0, x1, y1] in rects.iter().copied() {
+            region.add(DamageRect { x0, y0, x1, y1 });
+        }
+        region
     }
 
     /// A frame the glass already shows is answered without a flip: queuing

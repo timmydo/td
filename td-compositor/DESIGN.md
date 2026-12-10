@@ -1090,7 +1090,8 @@ consumer.
 
 `Damage` travels the other way. `Unknown` means the caller does not know what
 changed and a backend may discover it — fbdev compares its own shadow copy —
-while `Whole` means what the device holds cannot be trusted. A tiling command requests
+while `Whole` means what the device holds cannot be trusted, and `Region`
+that the frame changed only inside the rectangles it names. A tiling command requests
 `Whole` to repair the device. Fbdev has one shadow of the written pixels,
 and KMS has a shadow for each scanout buffer. Damage is cleared only
 on a successful paint, so a failed one still owes the whole output —
@@ -4700,7 +4701,18 @@ is rendered at it and copied into either.
   real hardware is write-combined and slow to read. A frame identical to the
   one on glass answers `Presented` with no flip. `Damage::Whole` marks both
   buffers for a whole copy, each made when that buffer is next written, and
-  flips even when nothing changed.
+  flips even when nothing changed. `Damage::Region`, which a clipped paint
+  passes, names the only output rectangles the frame changed in; each
+  buffer accumulates the regions presented since it was last written, so
+  the back buffer, two frames old, receives just the column spans of
+  those rectangles (one copy for a rectangle of whole rows) in its memory
+  and its shadow, and the unchanged test compares only them against the
+  front. A region is relative to the frame last handed to `present`. Any
+  present that names no region, a target handed out and never presented,
+  and a present refused while a flip is queued make both buffers fall
+  back to the row comparison until each is written again; the runtime
+  follows a failed paint with one that names no region. fbdev treats a region as
+  `Unknown` and keeps its row bands, since its write is a syscall per band.
 - **One flip at a time.** `present` refuses a second flip while one is queued,
   and the runtime never asks it to. A repaint requested while a frame is in
   flight is OWED rather than taken, however many are requested. The completion

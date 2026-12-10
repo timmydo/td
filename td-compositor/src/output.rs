@@ -42,8 +42,10 @@ impl Fourcc {
 /// `DRM_FORMAT_XRGB8888` — `fourcc_code('X', 'R', '2', '4')`.
 pub const DRM_FORMAT_XRGB8888: Fourcc = Fourcc(0x3432_5258);
 
-/// What the caller knows about what changed since the last frame.
+/// What the caller knows about what changed since the last frame. Copied
+/// once a paint, so a region is carried by value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Damage {
     /// Only the status strip changed since the last successful paint.
     /// The software backends retain that frame in their render target.
@@ -57,6 +59,10 @@ pub enum Damage {
     /// an operator reaches for when the screen looks wrong, so it repairs
     /// pixels the compositor did not write and its shadow copy cannot see.
     Whole,
+    /// The frame differs from the one last handed to `present` only inside
+    /// these output rectangles, as a clipped paint (`paint_clipped`) leaves
+    /// it. A backend may copy just them.
+    Region(DamageRegion),
 }
 
 /// One output's dimensions in pixels.
@@ -563,13 +569,18 @@ pub trait OutputBackend {
 
     /// `paint` of a frame target that still holds the last paint, redrawing
     /// only `damage` (`Scene::render_clipped`). The result is the same frame
-    /// a full render gives.
+    /// a full render gives, and differs from the last only inside `damage`,
+    /// which the backend is told. A scene that allows no clip is painted
+    /// whole.
     fn paint_clipped(
         &mut self,
         scene: &Scene,
         damage: &DamageRegion,
     ) -> Result<Submission, String> {
-        let target = self.begin_frame(Damage::Unknown)?;
+        if !scene.clip_allowed() {
+            return self.paint(scene, Damage::Unknown);
+        }
+        let target = self.begin_frame(Damage::Region(*damage))?;
         scene.render_clipped(
             target.pixels,
             target.width,

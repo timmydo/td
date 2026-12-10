@@ -494,6 +494,16 @@ pub struct DamageRegion {
     count: usize,
 }
 
+/// Equal when they hold the same rectangles in the same order; slots past
+/// `count` are not part of a region.
+impl PartialEq for DamageRegion {
+    fn eq(&self, other: &DamageRegion) -> bool {
+        self.rects() == other.rects()
+    }
+}
+
+impl Eq for DamageRegion {}
+
 impl DamageRegion {
     pub fn add(&mut self, rect: DamageRect) {
         if rect.is_empty() || self.rects().iter().any(|held| held.contains(&rect)) {
