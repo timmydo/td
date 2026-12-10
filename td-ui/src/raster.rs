@@ -12,7 +12,6 @@
 use crate::atlas::{Entry, Slot, Style, PAGE_WIDTH};
 use crate::face::Face;
 use crate::font::Font;
-use crate::hint;
 use crate::picture::Fitted;
 use crate::prose::{bitmap_scale, AtSize, Faces, Metrics, Source, CELL_BASELINE};
 use crate::theme::{Theme, SAND};
@@ -69,19 +68,6 @@ pub fn ppm(surface: Surface, rgb: &[u8]) -> Vec<u8> {
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(rgb);
     out
-}
-
-/// What a glyph or mark paints inside its rectangle: the face's
-/// pixels of a glyph (and its fringe when medium), or the hint face's
-/// rows of a mark.
-enum Shape {
-    Glyph {
-        index: usize,
-        fringe: Option<[u8; 4]>,
-        bold: bool,
-        italic: bool,
-    },
-    Mark([u8; hint::HEIGHT]),
 }
 
 pub struct Raster<'pixels, 'font> {
@@ -328,99 +314,63 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
 
     /// Paint a fill, or a bitmap glyph or mark at a whole `scale`.
     fn shape_at(&mut self, clip: Rect, primitive: Primitive, scale: usize) {
-        let (rect, color, shape) = match primitive {
+        let (x, y, scalar, style) = match primitive {
             Primitive::Fill { rect, color } => return self.buffer.fill(clip, rect, color),
+            Primitive::Mark { x, y, scalar, ink } => {
+                return self.buffer.mark(clip, (x, y), scalar, ink)
+            }
+            Primitive::Image { .. } => return,
             Primitive::Glyph {
                 x,
                 y,
                 scalar,
                 style,
-            } => (
-                Rect {
-                    x,
-                    y,
-                    width: (CELL_WIDTH * scale) as u32,
-                    height: (CELL_HEIGHT * scale) as u32,
-                },
-                style.ink,
-                Shape::Glyph {
-                    index: self.font.index(scalar),
-                    fringe: (style.weight == Weight::Medium)
-                        .then(|| (fringe(style) | 0xff000000).to_le_bytes()),
-                    bold: matches!(style.font_style, Style::Bold | Style::BoldItalic),
-                    italic: matches!(style.font_style, Style::Italic | Style::BoldItalic),
-                },
-            ),
-            // A picture is drawn by `paint`, which has its composition;
-            // a bare draw of one has nothing to draw.
-            Primitive::Image { .. } => return,
-            Primitive::Mark { x, y, scalar, ink } => (
-                Rect {
-                    x,
-                    y,
-                    width: (hint::WIDTH * scale) as u32,
-                    height: (hint::HEIGHT * scale) as u32,
-                },
-                ink,
-                Shape::Mark(hint::glyph(scalar)),
-            ),
+            } => (x, y, scalar, style),
+        };
+        let rect = Rect {
+            x,
+            y,
+            width: (CELL_WIDTH * scale) as u32,
+            height: (CELL_HEIGHT * scale) as u32,
         };
         let Some(area) = rect.intersection(clip) else {
             return;
         };
-        let bytes = (color | 0xff000000).to_le_bytes();
+        let index = self.font.index(scalar);
+        let fringe =
+            (style.weight == Weight::Medium).then(|| (fringe(style) | 0xff000000).to_le_bytes());
+        let bold = matches!(style.font_style, Style::Bold | Style::BoldItalic);
+        let italic = matches!(style.font_style, Style::Italic | Style::BoldItalic);
+        let bytes = (style.ink | 0xff000000).to_le_bytes();
         for y in area.y..area.y + i64::from(area.height) {
-            // Intersection with an at-most-96x192 shape (a bitmap glyph
-            // at `prose::MAX_SIZE`) makes these differences small even
-            // for hostile signed origins.
-            let row = y.saturating_sub(rect.y) as usize / scale;
+            let row = (y - rect.y) as usize / scale;
             let Some(line) = self.buffer.row_mut(y as usize) else {
                 continue;
             };
             for x in area.x..area.x + i64::from(area.width) {
                 let mut paint = &bytes;
-                match &shape {
-                    Shape::Glyph {
-                        index,
-                        fringe,
-                        bold,
-                        italic,
-                    } => {
-                        let col = x.saturating_sub(rect.x) as usize / scale;
-                        // Italic leans the top half a pixel right; bold
-                        // lights the column right of each lit one.
-                        let lean = usize::from(*italic && row < self.font.height() / 2);
-                        let font = self.font;
-                        let lit = |column: usize| {
-                            column.checked_sub(lean).is_some_and(|source| {
-                                font.pixel(*index, source, row)
-                                    || (*bold
-                                        && source
-                                            .checked_sub(1)
-                                            .is_some_and(|left| font.pixel(*index, left, row)))
-                            })
-                        };
-                        if !lit(col) {
-                            let Some(fringe) = fringe else {
-                                continue;
-                            };
-                            if !col.checked_sub(1).is_some_and(lit) {
-                                continue;
-                            }
-                            paint = fringe;
-                        }
+                let col = x.saturating_sub(rect.x) as usize / scale;
+                // Italic leans the top half a pixel right; bold
+                // lights the column right of each lit one.
+                let lean = usize::from(italic && row < self.font.height() / 2);
+                let font = self.font;
+                let lit = |column: usize| {
+                    column.checked_sub(lean).is_some_and(|source| {
+                        font.pixel(index, source, row)
+                            || (bold
+                                && source
+                                    .checked_sub(1)
+                                    .is_some_and(|left| font.pixel(index, left, row)))
+                    })
+                };
+                if !lit(col) {
+                    let Some(fringe) = &fringe else {
+                        continue;
+                    };
+                    if !col.checked_sub(1).is_some_and(lit) {
+                        continue;
                     }
-                    Shape::Mark(rows) => {
-                        let col = x.saturating_sub(rect.x) as usize / scale;
-                        let lit = rows.get(row).is_some_and(|bits| {
-                            (hint::WIDTH - 1)
-                                .checked_sub(col)
-                                .is_some_and(|bit| bits >> bit & 1 != 0)
-                        });
-                        if !lit {
-                            continue;
-                        }
-                    }
+                    paint = fringe;
                 }
                 if let Some(pixel) = line.get_mut(x as usize) {
                     pixel.copy_from_slice(paint);

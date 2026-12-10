@@ -45,6 +45,43 @@ impl<'a> XrgbBuffer<'a> {
         clip.intersection(self.surface.bounds())?.intersection(rect)
     }
 
+    /// Paints the lit pixels of a hint at the surface's integer scale.
+    pub fn mark(&mut self, clip: Rect, (x, y): (i64, i64), scalar: char, ink: u32) {
+        let scale = self.surface.scale.value();
+        let rect = Rect {
+            x,
+            y,
+            width: (crate::hint::WIDTH * scale) as u32,
+            height: (crate::hint::HEIGHT * scale) as u32,
+        };
+        let rows = crate::hint::glyph(scalar);
+        let color = (ink | 0xff000000).to_le_bytes();
+        self.bitmap(clip, rect, scale, |row| {
+            let bits = rows.get(row).copied().unwrap_or(0);
+            move |column| (bits & (0b1000 >> column) != 0).then_some(color)
+        });
+    }
+
+    fn bitmap<P>(&mut self, clip: Rect, rect: Rect, scale: usize, row: impl Fn(usize) -> P)
+    where
+        P: Fn(usize) -> Option<[u8; 4]>,
+    {
+        let Some(area) = self.area(clip, rect) else {
+            return;
+        };
+        let left = (area.x - rect.x) as usize;
+        for y in area.y..area.y + i64::from(area.height) {
+            let paint = row((y - rect.y) as usize / scale);
+            if let Some(span) = self.span_mut(y, area) {
+                for (offset, out) in span.iter_mut().enumerate() {
+                    if let Some(color) = paint((left + offset) / scale) {
+                        *out = color;
+                    }
+                }
+            }
+        }
+    }
+
     fn image_area(&self, clip: Rect, rect: Rect, fitted: &Fitted, factor: usize) -> Option<Rect> {
         let extent = |n: usize| u32::try_from(n.saturating_mul(factor)).unwrap_or(u32::MAX);
         self.area(

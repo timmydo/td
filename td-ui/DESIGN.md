@@ -379,7 +379,7 @@ of its own files may name each module.
   composition reports the surface it was laid out for and streams the draws
   inside a damage rectangle. The raster stores its caller-owned pixels in
   `td_draw::XrgbBuffer`, whose rows exclude padding and excess storage.
-  It paints clipped fills and fitted pictures over those pixels. At an integer
+  It paints clipped fills, fixed-face hint marks and fitted pictures. At an integer
   magnification it blends each visible source pixel across its span in place.
   `Raster::new` validates surface, font, stride and
   buffer before any write, and `Raster::paint` refuses a composition laid out
