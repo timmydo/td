@@ -416,6 +416,154 @@ impl Surface {
     }
 }
 
+// The parts of a buffer a commit changed, as a bounded set of rectangles.
+// Past `MAX_DAMAGE_RECTS` the set collapses to their bounding box, so
+// holding one costs a fixed size whatever a client sends.
+
+/// How many rectangles a region keeps before it collapses to one.
+pub const MAX_DAMAGE_RECTS: usize = 16;
+
+/// A half-open rectangle, `x0..x1` by `y0..y1`. Wide enough that a client's
+/// `i32` origin plus its `i32` extent cannot overflow.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DamageRect {
+    pub x0: i64,
+    pub y0: i64,
+    pub x1: i64,
+    pub y1: i64,
+}
+
+impl DamageRect {
+    /// A request's `x, y, width, height`.
+    pub fn from_request(x: i32, y: i32, width: i32, height: i32) -> DamageRect {
+        let (x, y) = (i64::from(x), i64::from(y));
+        DamageRect {
+            x0: x,
+            y0: y,
+            x1: x.saturating_add(i64::from(width)),
+            y1: y.saturating_add(i64::from(height)),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    fn contains(&self, other: &DamageRect) -> bool {
+        self.x0 <= other.x0 && self.y0 <= other.y0 && other.x1 <= self.x1 && other.y1 <= self.y1
+    }
+
+    /// The pixels inside, saturating.
+    pub fn area(&self) -> u64 {
+        let width = u64::try_from(self.x1.saturating_sub(self.x0)).unwrap_or(0);
+        let height = u64::try_from(self.y1.saturating_sub(self.y0)).unwrap_or(0);
+        width.saturating_mul(height)
+    }
+
+    fn bounding(&self, other: &DamageRect) -> DamageRect {
+        DamageRect {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    /// This rectangle inside `0..width` by `0..height`, if any of it is.
+    pub fn clipped(&self, width: usize, height: usize) -> Option<DamageRect> {
+        let width = i64::try_from(width).unwrap_or(i64::MAX);
+        let height = i64::try_from(height).unwrap_or(i64::MAX);
+        let rect = DamageRect {
+            x0: self.x0.clamp(0, width),
+            y0: self.y0.clamp(0, height),
+            x1: self.x1.clamp(0, width),
+            y1: self.y1.clamp(0, height),
+        };
+        (!rect.is_empty()).then_some(rect)
+    }
+}
+
+/// A bounded union of damage rectangles. Empty rectangles, and rectangles
+/// another held one contains, are never held.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DamageRegion {
+    rects: [DamageRect; MAX_DAMAGE_RECTS],
+    count: usize,
+}
+
+impl DamageRegion {
+    pub fn add(&mut self, rect: DamageRect) {
+        if rect.is_empty() || self.rects().iter().any(|held| held.contains(&rect)) {
+            return;
+        }
+        // Drop what the new rectangle contains, keeping the rest in order.
+        let mut kept = 0;
+        for index in 0..self.count {
+            let Some(held) = self.rects.get(index).copied() else {
+                break;
+            };
+            if rect.contains(&held) {
+                continue;
+            }
+            if let Some(slot) = self.rects.get_mut(kept) {
+                *slot = held;
+            }
+            kept = kept.saturating_add(1);
+        }
+        self.count = kept;
+        if let Some(slot) = self.rects.get_mut(self.count) {
+            *slot = rect;
+            self.count = self.count.saturating_add(1);
+            return;
+        }
+        let bounds = self
+            .rects()
+            .iter()
+            .fold(rect, |all, held| all.bounding(held));
+        if let Some(first) = self.rects.first_mut() {
+            *first = bounds;
+            self.count = 1;
+        }
+    }
+
+    /// All of a `width` by `height` image.
+    pub fn whole(width: usize, height: usize) -> DamageRegion {
+        let mut region = DamageRegion::default();
+        region.add(DamageRect {
+            x0: 0,
+            y0: 0,
+            x1: i64::try_from(width).unwrap_or(i64::MAX),
+            y1: i64::try_from(height).unwrap_or(i64::MAX),
+        });
+        region
+    }
+
+    pub fn union(&mut self, other: &DamageRegion) {
+        for rect in other.rects() {
+            self.add(*rect);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn rects(&self) -> &[DamageRect] {
+        self.rects.get(..self.count).unwrap_or(&[])
+    }
+
+    /// The same region inside `0..width` by `0..height`.
+    pub fn clipped(&self, width: usize, height: usize) -> DamageRegion {
+        let mut clipped = DamageRegion::default();
+        for rect in self.rects() {
+            if let Some(rect) = rect.clipped(width, height) {
+                clipped.add(rect);
+            }
+        }
+        clipped
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +719,103 @@ mod tests {
         }
         assert_eq!(surface.linear_bytes().and_then(<[u8]>::first), Some(&1));
         assert_eq!(surface.charge().host_bytes(), 8);
+    }
+
+    fn covers(region: &DamageRegion, x: i64, y: i64) -> bool {
+        region
+            .rects()
+            .iter()
+            .any(|rect| rect.x0 <= x && x < rect.x1 && rect.y0 <= y && y < rect.y1)
+    }
+
+    #[test]
+    fn a_region_keeps_its_rectangles_until_it_must_collapse() {
+        let mut region = DamageRegion::default();
+        region.add(DamageRect::from_request(0, 0, 0, 5));
+        region.add(DamageRect::from_request(0, 0, 5, -1));
+        assert!(region.is_empty(), "an empty request was held");
+        for index in 0..MAX_DAMAGE_RECTS {
+            let at = i32::try_from(index).unwrap() * 10;
+            region.add(DamageRect::from_request(at, at, 2, 2));
+        }
+        assert_eq!(region.rects().len(), MAX_DAMAGE_RECTS);
+        assert!(!covers(&region, 5, 5), "kept rectangles grew");
+        region.add(DamageRect::from_request(-3, 400, 1, 1));
+        assert_eq!(
+            region.rects(),
+            &[DamageRect {
+                x0: -3,
+                y0: 0,
+                x1: 152,
+                y1: 401,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_region_holds_no_rectangle_another_contains() {
+        let mut region = DamageRegion::default();
+        for _ in 0..MAX_DAMAGE_RECTS * 2 {
+            region.add(DamageRect::from_request(0, 0, i32::MAX, i32::MAX));
+        }
+        assert_eq!(region.rects().len(), 1, "repeated whole damage was kept");
+        let mut region = DamageRegion::default();
+        region.add(DamageRect::from_request(2, 2, 1, 1));
+        region.add(DamageRect::from_request(9, 9, 1, 1));
+        region.add(DamageRect::from_request(4, 4, 1, 1));
+        region.add(DamageRect::from_request(0, 0, 6, 6));
+        assert_eq!(
+            region.rects(),
+            &[
+                DamageRect::from_request(9, 9, 1, 1),
+                DamageRect::from_request(0, 0, 6, 6),
+            ]
+        );
+        region.add(DamageRect::from_request(1, 1, 2, 2));
+        assert_eq!(region.rects().len(), 2);
+    }
+
+    #[test]
+    fn a_union_and_a_collapse_never_lose_a_damaged_pixel() {
+        let mut seed = 0x853c_49e6_748f_ea9bu64;
+        let mut next = |bound: i64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            i64::try_from(seed % u64::try_from(bound).unwrap()).unwrap()
+        };
+        for _ in 0..200 {
+            let mut first = DamageRegion::default();
+            let mut second = DamageRegion::default();
+            let mut sent = Vec::new();
+            for _ in 0..next(40) {
+                let rect = DamageRect::from_request(
+                    i32::try_from(next(40) - 10).unwrap(),
+                    i32::try_from(next(40) - 10).unwrap(),
+                    i32::try_from(next(12) - 2).unwrap(),
+                    i32::try_from(next(12) - 2).unwrap(),
+                );
+                sent.push(rect);
+                if next(2) == 0 {
+                    first.add(rect);
+                } else {
+                    second.add(rect);
+                }
+            }
+            first.union(&second);
+            let clipped = first.clipped(24, 16);
+            for y in -12..44 {
+                for x in -12..44 {
+                    let damaged = sent
+                        .iter()
+                        .any(|rect| rect.x0 <= x && x < rect.x1 && rect.y0 <= y && y < rect.y1);
+                    if damaged {
+                        assert!(covers(&first, x, y), "lost {x},{y}");
+                    }
+                    let inside = (0..24).contains(&x) && (0..16).contains(&y);
+                    assert_eq!(covers(&clipped, x, y), inside && covers(&first, x, y));
+                }
+            }
+        }
     }
 }

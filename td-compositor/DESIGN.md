@@ -2036,6 +2036,26 @@ size or format, a detached surface, a dismissed popup, the cursor and a
 role-less or retired surface's contents take a fresh copy (`copy_new`).
 The charge and the buffer's release are the same either way.
 
+A refill reads only what the commit damaged. `wl_surface.damage` and,
+from wl_surface version 4 (the version of the wl_compositor that made
+the surface), `damage_buffer` add rectangles to the surface's pending
+`DamageRegion`; with scale 1 and no transform the two coordinate
+spaces coincide. A region keeps up to `MAX_DAMAGE_RECTS` (16)
+rectangles, never one another holds, and collapses to their bounding
+box past that, so it costs a fixed size whatever a client sends. A
+synchronized subsurface's cached commit unions its damage with every
+commit it replaced, since the snapshot still holds the frame before all
+of them; a cached detach, or a cached buffer that named no damage,
+makes the buffer finally applied read whole. At the commit the region
+is clipped to the buffer. A commit that named no damage, or whose
+rectangles add up to the buffer's area or more, is read whole, and
+damage without a buffer is dropped with the commit. A fresh copy always
+reads the whole buffer. `read_buffer` reads each rectangle with one
+positioned read per row, or with one read when its rows are contiguous
+both in the pool and in the snapshot (full width, with the stride a
+row). A client that under-reports its damage leaves stale pixels in its
+own window only, which is what the protocol permits a compositor to do.
+
 What that copy becomes is a BUFFER rather than a pixel array. `buffer.rs`
 holds a `SurfaceBuffer` whose one variant today is `ShmSnapshot` — the copied
 bytes, their geometry, and the format the client declared — and the

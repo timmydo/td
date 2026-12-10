@@ -1,5 +1,6 @@
 use crate::buffer::{
-    BufferCeiling, BufferCharge, Contents, ShmSnapshot, Surface, SHM_BYTES_PER_PIXEL,
+    BufferCeiling, BufferCharge, Contents, DamageRect, DamageRegion, ShmSnapshot, Surface,
+    SHM_BYTES_PER_PIXEL,
 };
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::configure::{Configure, ConfigureTracker, ToplevelState, ViewStatus};
@@ -482,6 +483,11 @@ struct SurfaceState {
     /// Current pixels before a role exists, or while a permanent subsurface
     /// role has no live object. Charged to the scene but never tiled.
     inactive_contents: Option<Arc<Surface>>,
+    /// The wl_compositor version the surface was created through.
+    version: u32,
+    /// `damage` and `damage_buffer` since the last commit, in buffer
+    /// pixels: with scale 1 and no transform the two spaces coincide.
+    pending_damage: DamageRegion,
 }
 
 #[derive(Clone, Default)]
@@ -490,6 +496,12 @@ struct CachedSurfaceCommit {
     /// empty child commit is still the boundary that applies that child's own
     /// pending subsurface positions and stack.
     committed: bool,
+    /// Every cached commit's damage, so a buffer that replaced one never
+    /// read still names what changed since the scene's snapshot.
+    pending_damage: DamageRegion,
+    /// A cached commit detached or attached a buffer naming no damage, so
+    /// the buffer applied is read whole whatever damage the others named.
+    read_whole: bool,
     pending_buffer: Option<PendingBuffer>,
     pending_input_region: Option<Option<SharedInputRegion>>,
     frame_callbacks: Vec<u32>,
@@ -499,7 +511,9 @@ struct CachedSurfaceCommit {
 enum Object {
     Display,
     Registry,
-    Compositor,
+    Compositor {
+        version: u32,
+    },
     Region(SharedInputRegion),
     Shm,
     Pool(Pool),
@@ -2293,6 +2307,74 @@ fn require_surface_dimensions(
         ));
     }
     Ok(())
+}
+
+/// Where one damage rectangle's bytes lie in a pool and in the packed
+/// snapshot: `reads` reads of `bytes` each, stepping by a stride. A
+/// rectangle whose rows are contiguous in both — full width, with the
+/// stride a row — is a single read.
+struct ReadSpan {
+    source: usize,
+    target: usize,
+    bytes: usize,
+    reads: usize,
+    source_step: usize,
+    target_step: usize,
+}
+
+impl ReadSpan {
+    /// `None` for a rectangle outside the buffer or arithmetic that
+    /// overflows.
+    fn of(buffer: &Buffer, rect: &DamageRect) -> Option<ReadSpan> {
+        let x0 = usize::try_from(rect.x0).ok()?;
+        let y0 = usize::try_from(rect.y0).ok()?;
+        let x1 = usize::try_from(rect.x1).ok()?;
+        let y1 = usize::try_from(rect.y1).ok()?;
+        if x1 > buffer.width || y1 > buffer.height {
+            return None;
+        }
+        let row = buffer.width.checked_mul(SHM_BYTES_PER_PIXEL)?;
+        let left = x0.checked_mul(SHM_BYTES_PER_PIXEL)?;
+        let bytes = x1.checked_sub(x0)?.checked_mul(SHM_BYTES_PER_PIXEL)?;
+        let rows = y1.checked_sub(y0)?;
+        let source = buffer
+            .offset
+            .checked_add(y0.checked_mul(buffer.stride)?)?
+            .checked_add(left)?;
+        let target = y0.checked_mul(row)?.checked_add(left)?;
+        if bytes == row && buffer.stride == row {
+            return Some(ReadSpan {
+                source,
+                target,
+                bytes: bytes.checked_mul(rows)?,
+                reads: 1,
+                source_step: 0,
+                target_step: 0,
+            });
+        }
+        Some(ReadSpan {
+            source,
+            target,
+            bytes,
+            reads: rows,
+            source_step: buffer.stride,
+            target_step: row,
+        })
+    }
+
+    /// The pool offset and snapshot range of read `index`.
+    fn read(&self, index: usize) -> Option<(u64, std::ops::Range<usize>)> {
+        let source = self
+            .source
+            .checked_add(index.checked_mul(self.source_step)?)?;
+        let target = self
+            .target
+            .checked_add(index.checked_mul(self.target_step)?)?;
+        Some((
+            u64::try_from(source).ok()?,
+            target..target.checked_add(self.bytes)?,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -4191,7 +4273,7 @@ impl Client {
     ) -> Result<(), String> {
         match (name, interface) {
             (GLOBAL_COMPOSITOR, "wl_compositor") if (1..=4).contains(&version) => {
-                self.insert(id, Object::Compositor)
+                self.insert(id, Object::Compositor { version })
             }
             (GLOBAL_SUBCOMPOSITOR, "wl_subcompositor") if version == 1 => {
                 self.insert(id, Object::Subcompositor)
@@ -4443,14 +4525,33 @@ impl Client {
     /// the bytes the scene already holds (`Runtime::refill_surface`); any
     /// other is copied into storage of its own by `copy_new`, which the
     /// cursor and role-less surfaces, held outside the scene, use alone.
+    /// Only the rectangles the commit damaged are read into a refilled
+    /// snapshot, which holds the frame they were drawn against; a commit
+    /// that named no damage is read whole.
     fn copy_buffer(
         buffer: &Buffer,
+        damage: &DamageRegion,
         runtime: &mut Runtime,
         key: SurfaceKey,
     ) -> Result<Contents, String> {
+        let clipped = damage.clipped(buffer.width, buffer.height);
+        // Rectangles that overlap would be read twice; past the buffer's
+        // own area, one whole read costs less.
+        let area = u64::try_from(buffer.width)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(buffer.height).unwrap_or(u64::MAX));
+        let damaged = clipped
+            .rects()
+            .iter()
+            .fold(0u64, |sum, rect| sum.saturating_add(rect.area()));
+        let region = if damage.is_empty() || damaged >= area {
+            DamageRegion::whole(buffer.width, buffer.height)
+        } else {
+            clipped
+        };
         let read =
             runtime.refill_surface(key, buffer.width, buffer.height, buffer.format, |pixels| {
-                Self::read_buffer(buffer, pixels)
+                Self::read_buffer(buffer, pixels, &region)
             });
         if let Some(read) = read {
             read?;
@@ -4466,7 +4567,8 @@ impl Client {
             .and_then(|row| row.checked_mul(buffer.height))
             .ok_or_else(|| "surface size overflow".to_string())?;
         let mut pixels = vec![0; total];
-        Self::read_buffer(buffer, &mut pixels)?;
+        let whole = DamageRegion::whole(buffer.width, buffer.height);
+        Self::read_buffer(buffer, &mut pixels, &whole)?;
         // Not the only place a snapshot is built — `selftest` builds a
         // one-pixel one — which is exactly why the constructor re-checks the
         // packing this read just produced rather than this site being
@@ -4479,38 +4581,29 @@ impl Client {
         )?))
     }
 
-    /// The buffer's rows, tightly packed into `pixels`, which its callers size
-    /// to the buffer exactly. The compositor's one read of client memory.
-    fn read_buffer(buffer: &Buffer, pixels: &mut [u8]) -> Result<(), String> {
-        let row = buffer
-            .width
-            .checked_mul(SHM_BYTES_PER_PIXEL)
-            .ok_or_else(|| "surface row overflow".to_string())?;
-        for source_y in 0..buffer.height {
-            let source = buffer
-                .offset
-                .checked_add(
-                    source_y
-                        .checked_mul(buffer.stride)
-                        .ok_or_else(|| "source row overflow".to_string())?,
-                )
-                .ok_or_else(|| "source offset overflow".to_string())?;
-            let target = source_y
-                .checked_mul(row)
-                .ok_or_else(|| "target row overflow".to_string())?;
-            let target_end = target
-                .checked_add(row)
-                .ok_or_else(|| "target row end overflow".to_string())?;
-            let destination = pixels
-                .get_mut(target..target_end)
-                .ok_or_else(|| "target row escaped surface".to_string())?;
-            buffer
-                .file
-                .read_exact_at(
-                    destination,
-                    u64::try_from(source).map_err(|_| "source offset exceeds u64".to_string())?,
-                )
-                .map_err(|e| format!("read wl_shm row {source_y}: {e}"))?;
+    /// `region`'s pixels of the buffer, into the same places in `pixels`,
+    /// which holds the buffer's rows tightly packed and which its callers
+    /// size to the buffer exactly. The compositor's one read of client
+    /// memory.
+    fn read_buffer(
+        buffer: &Buffer,
+        pixels: &mut [u8],
+        region: &DamageRegion,
+    ) -> Result<(), String> {
+        for rect in region.rects() {
+            let span = ReadSpan::of(buffer, rect)
+                .ok_or_else(|| "wl_shm damage escapes its buffer".to_string())?;
+            for index in 0..span.reads {
+                let read = span
+                    .read(index)
+                    .and_then(|(source, target)| Some((source, pixels.get_mut(target)?)));
+                let (source, destination) =
+                    read.ok_or_else(|| "wl_shm read escapes its surface".to_string())?;
+                buffer
+                    .file
+                    .read_exact_at(destination, source)
+                    .map_err(|e| format!("read wl_shm at {source}: {e}"))?;
+            }
         }
         Ok(())
     }
@@ -4613,6 +4706,13 @@ impl Client {
             require_surface_dimensions(buffer, runtime.width(), runtime.height())?;
         }
         let replacement = state.pending_buffer.take();
+        // A detach, or a buffer naming no damage, leaves nothing a later
+        // buffer's damage can be read against.
+        let read_whole = match &replacement {
+            Some(PendingBuffer::Detach { .. }) => true,
+            Some(PendingBuffer::Buffer { .. }) => state.pending_damage.is_empty(),
+            None => false,
+        };
         let previous = {
             let Some(Object::Subsurface { cached, .. }) = self.objects.get_mut(&object) else {
                 return Err(format!("wl_surface {surface} lost wl_subsurface {object}"));
@@ -4628,6 +4728,9 @@ impl Client {
             if state.pending_input_region.is_some() {
                 cached.pending_input_region = state.pending_input_region.take();
             }
+            cached.pending_damage.union(&state.pending_damage);
+            cached.read_whole |= read_whole;
+            state.pending_damage = DamageRegion::default();
             cached.committed = true;
             cached.frame_callbacks.append(&mut state.frame_callbacks);
             previous
@@ -4673,14 +4776,22 @@ impl Client {
         let next_pending_buffer = state.pending_buffer.take();
         let next_pending_input_region = state.pending_input_region.take();
         let next_frame_callbacks = std::mem::take(&mut state.frame_callbacks);
+        let next_pending_damage = std::mem::take(&mut state.pending_damage);
         state.pending_buffer = cached.pending_buffer;
         state.pending_input_region = cached.pending_input_region;
         state.frame_callbacks = cached.frame_callbacks;
+        // An empty region reads the whole buffer.
+        state.pending_damage = if cached.read_whole {
+            DamageRegion::default()
+        } else {
+            cached.pending_damage
+        };
         let applied = self.commit_surface_with_runtime(surface, state, runtime);
         if let Some(Object::Surface(current)) = self.objects.get_mut(&surface) {
             current.pending_buffer = next_pending_buffer;
             current.pending_input_region = next_pending_input_region;
             current.frame_callbacks = next_frame_callbacks;
+            current.pending_damage = next_pending_damage;
         }
         applied?;
         Ok(true)
@@ -5289,6 +5400,7 @@ impl Client {
             false
         };
         let input_region = state.input_region.clone();
+        let damage = state.pending_damage;
         let attaching_buffer = matches!(state.pending_buffer, Some(PendingBuffer::Buffer { .. }));
         let was_mapped = self.mapped_charges.contains_key(&id);
         let cursor = state.role == Some(SurfaceRole::Cursor);
@@ -5601,7 +5713,7 @@ impl Client {
                             .unwrap_or_else(BufferCharge::none);
                         let next =
                             client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
-                        let contents = Self::copy_buffer(&buffer, runtime, key)?;
+                        let contents = Self::copy_buffer(&buffer, &damage, runtime, key)?;
                         self.resources.observe_copied(next);
                         runtime.commit_subsurface_contents(
                             key,
@@ -5667,7 +5779,7 @@ impl Client {
                             .unwrap_or_else(BufferCharge::none);
                         let next =
                             client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
-                        let contents = Self::copy_buffer(&buffer, runtime, key)?;
+                        let contents = Self::copy_buffer(&buffer, &damage, runtime, key)?;
                         self.resources.observe_copied(next);
                         runtime.commit_popup_contents(
                             key,
@@ -5724,7 +5836,7 @@ impl Client {
                             .unwrap_or_else(BufferCharge::none);
                         let next =
                             client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
-                        let contents = Self::copy_buffer(&buffer, runtime, key)?;
+                        let contents = Self::copy_buffer(&buffer, &damage, runtime, key)?;
                         self.resources.observe_copied(next);
                         runtime.apply_contents(
                             key,
@@ -5785,6 +5897,7 @@ impl Client {
         if let Some(Object::Surface(current)) = self.objects.get_mut(&id) {
             current.pending_buffer = None;
             current.pending_input_region = None;
+            current.pending_damage = DamageRegion::default();
             current.input_region = input_region;
             current.frame_callbacks.clear();
             current.inactive_contents = state.inactive_contents;
@@ -5931,11 +6044,15 @@ impl Client {
                     message.opcode
                 )),
             },
-            Object::Compositor => match message.opcode {
+            Object::Compositor { version } => match message.opcode {
                 0 => {
                     let surface = args.u32()?;
                     args.finish()?;
-                    self.insert(surface, Object::Surface(SurfaceState::default()))
+                    let state = SurfaceState {
+                        version,
+                        ..SurfaceState::default()
+                    };
+                    self.insert(surface, Object::Surface(state))
                 }
                 1 => {
                     let region = args.u32()?;
@@ -6066,11 +6183,18 @@ impl Client {
                     self.objects.insert(message.object, Object::Surface(state));
                     Ok(())
                 }
-                2 | 9 => {
-                    for _ in 0..4 {
-                        args.i32()?;
+                // `damage` in surface coordinates and, from version 4,
+                // `damage_buffer` in buffer ones: the same space here.
+                2 | 9 if message.opcode == 2 || state.version >= 4 => {
+                    let (x, y) = (args.i32()?, args.i32()?);
+                    let (width, height) = (args.i32()?, args.i32()?);
+                    args.finish()?;
+                    if let Some(Object::Surface(current)) = self.objects.get_mut(&message.object) {
+                        current
+                            .pending_damage
+                            .add(DamageRect::from_request(x, y, width, height));
                     }
-                    args.finish()
+                    Ok(())
                 }
                 3 => {
                     let callback = args.u32()?;
@@ -14240,6 +14364,499 @@ mod tests {
         body.i32(0);
         body.i32(0);
         client.dispatch(request(surface, 1, body).unwrap(), &mut VecDeque::new())
+    }
+
+    /// A client whose wl_compositor is bound at `version`, with surface 5
+    /// mapped through the runtime and surface 6 its subsurface (role 30,
+    /// synchronized), and `buffers` as (object, offset, width, height,
+    /// stride, format) over one pool holding `pool`.
+    fn refill_fixture(
+        tag: &str,
+        version: u32,
+        pool: &[u8],
+        buffers: &[(u32, usize, usize, usize, usize, u32)],
+    ) -> (
+        crate::temp_dir::TempDir,
+        Client,
+        Arc<Mutex<Runtime>>,
+        UnixStream,
+    ) {
+        let root = crate::temp_dir::TempDir::new(tag).unwrap();
+        let pool_path = root.path().join("pool");
+        fs::write(&pool_path, pool).unwrap();
+        let framebuffer = Framebuffer::test_file(
+            &root.path().join("fb"),
+            80,
+            crate::scene::least_output_height(8),
+            80 * 4,
+        )
+        .unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        let (server, peer) = UnixStream::pair().unwrap();
+        let mut client = Client::new(88, server, Arc::clone(&runtime), test_keymap()).unwrap();
+        client.insert(2, Object::Compositor { version }).unwrap();
+        for surface in [5, 6] {
+            let mut body = wire::Builder::new();
+            body.u32(surface);
+            client
+                .dispatch(request(2, 0, body).unwrap(), &mut VecDeque::new())
+                .unwrap();
+        }
+        client.insert(20, Object::Subcompositor).unwrap();
+        let parent =
+            Surface::from_shm_pixels(8, 8, [1u8, 2, 90, 0].repeat(64), SHM_XRGB8888).unwrap();
+        runtime
+            .lock()
+            .unwrap()
+            .commit(
+                SurfaceKey {
+                    client: 88,
+                    object: 5,
+                },
+                parent,
+            )
+            .unwrap();
+        for (object, offset, width, height, stride, format) in buffers.iter().copied() {
+            client
+                .insert(
+                    object,
+                    Object::Buffer(Buffer {
+                        serial: u64::from(object),
+                        file: Arc::new(File::open(&pool_path).unwrap()),
+                        pool_charge: Arc::new(AtomicUsize::new(pool.len())),
+                        offset,
+                        width,
+                        height,
+                        stride,
+                        format,
+                    }),
+                )
+                .unwrap();
+        }
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        (root, client, runtime, peer)
+    }
+
+    fn damage_surface(
+        client: &mut Client,
+        opcode: u16,
+        [x, y, width, height]: [i32; 4],
+    ) -> Result<(), String> {
+        let mut body = wire::Builder::new();
+        for value in [x, y, width, height] {
+            body.i32(value);
+        }
+        client.dispatch(request(6, opcode, body).unwrap(), &mut VecDeque::new())
+    }
+
+    fn commit_surface_request(client: &mut Client, surface: u32) {
+        client
+            .dispatch(
+                request(surface, 6, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+    }
+
+    /// `base` with each rectangle's pixels taken from `from`, both packed
+    /// `width` pixels a row.
+    fn patched(base: &[u8], from: &[u8], width: usize, rects: &[[usize; 4]]) -> Vec<u8> {
+        let mut expected = base.to_vec();
+        for [x0, y0, x1, y1] in rects.iter().copied() {
+            for y in y0..y1 {
+                let span = (y * width + x0) * 4..(y * width + x1) * 4;
+                expected[span.clone()].copy_from_slice(&from[span]);
+            }
+        }
+        expected
+    }
+
+    const CHILD: SurfaceKey = SurfaceKey {
+        client: 88,
+        object: 6,
+    };
+
+    #[test]
+    fn only_the_damaged_rectangles_of_a_refilled_buffer_are_read() {
+        // Two 4x3 XRGB buffers, A at 0 and B at 48, tightly packed.
+        let pool: Vec<u8> = (0..96u8).map(|byte| byte.wrapping_mul(7)).collect();
+        let shapes = [
+            (40, 0, 4, 3, 16, SHM_XRGB8888),
+            (41, 48, 4, 3, 16, SHM_XRGB8888),
+        ];
+        let (root, mut client, runtime, _peer) = refill_fixture("td-damage", 4, &pool, &shapes);
+        let (a, b) = (&pool[..48], &pool[48..]);
+        client
+            .dispatch(
+                request(30, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        let snapshot = |runtime: &Arc<Mutex<Runtime>>| {
+            runtime
+                .lock()
+                .unwrap()
+                .surface_bytes(CHILD)
+                .unwrap()
+                .to_vec()
+        };
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(snapshot(&runtime), a, "a first map is read whole");
+
+        attach_surface(&mut client, 6, 41).unwrap();
+        damage_surface(&mut client, 2, [1, 1, 2, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        let first = patched(a, b, 4, &[[1, 1, 3, 2]]);
+        assert_eq!(snapshot(&runtime), first, "only the damage was read");
+
+        // Clipped to the buffer, and both requests count.
+        attach_surface(&mut client, 6, 40).unwrap();
+        damage_surface(&mut client, 9, [-5, -5, 7, 6]).unwrap();
+        damage_surface(&mut client, 2, [3, 2, 10, 10]).unwrap();
+        commit_surface_request(&mut client, 6);
+        let second = patched(&first, a, 4, &[[0, 0, 2, 1], [3, 2, 4, 3]]);
+        assert_eq!(snapshot(&runtime), second);
+
+        // Damage outside the buffer reads nothing; no damage reads all.
+        attach_surface(&mut client, 6, 41).unwrap();
+        damage_surface(&mut client, 2, [4, 0, 3, 3]).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(snapshot(&runtime), second);
+        attach_surface(&mut client, 6, 41).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(
+            snapshot(&runtime),
+            b,
+            "an undamaged commit was not read whole"
+        );
+        // Damage without a buffer is dropped at its commit.
+        damage_surface(&mut client, 2, [0, 0, 4, 3]).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 6, 40).unwrap();
+        damage_surface(&mut client, 2, [0, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(snapshot(&runtime), patched(b, a, 4, &[[0, 0, 1, 1]]));
+        drop(client);
+        root.cleanup().unwrap();
+    }
+
+    #[test]
+    fn damage_buffer_is_a_version_four_request() {
+        let (root, mut client, _runtime, _peer) = refill_fixture("td-damage-v3", 4, &[0; 4], &[]);
+        // Bound through the registry at version 3, so its surfaces are too.
+        client.insert(70, Object::Registry).unwrap();
+        let mut bind = wire::Builder::new();
+        bind.u32(GLOBAL_COMPOSITOR);
+        bind.string("wl_compositor").unwrap();
+        bind.u32(3);
+        bind.u32(71);
+        client
+            .dispatch(request(70, 0, bind).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        let mut create = wire::Builder::new();
+        create.u32(72);
+        client
+            .dispatch(request(71, 0, create).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        let damage = |client: &mut Client, surface: u32, opcode: u16| {
+            let mut body = wire::Builder::new();
+            for value in [0, 0, 1, 1] {
+                body.i32(value);
+            }
+            client.dispatch(
+                request(surface, opcode, body).unwrap(),
+                &mut VecDeque::new(),
+            )
+        };
+        damage(&mut client, 72, 2).unwrap();
+        let error = damage(&mut client, 72, 9).unwrap_err();
+        assert!(
+            error.contains("unsupported wl_surface request 9"),
+            "{error}"
+        );
+        // The fixture's own compositor is version 4.
+        damage(&mut client, 6, 9).unwrap();
+        drop(client);
+        root.cleanup().unwrap();
+    }
+
+    #[test]
+    fn a_toplevel_reads_only_its_damage() {
+        let root = crate::temp_dir::TempDir::new("td-damage-toplevel").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&root.path().join("fb"), 120, 80 + BAR_HEIGHT, 120 * 4).unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut client = Client::new(88, server, Arc::clone(&runtime), test_keymap()).unwrap();
+        install_foreign_toplevel(&mut client, 5, 9, 10, 50);
+        // Two 4x3 XRGB buffers, A at 0 and B at 48.
+        let pool: Vec<u8> = (0..96u8).map(|byte| byte.wrapping_mul(11)).collect();
+        fs::write(root.path().join("pool"), &pool).unwrap();
+        let shm = Pool {
+            file: Arc::new(File::open(root.path().join("pool")).unwrap()),
+            charge: Arc::new(AtomicUsize::new(pool.len())),
+            size: pool.len(),
+        };
+        for (id, offset) in [(40, 0), (41, 48)] {
+            client
+                .create_buffer(shm.clone(), id, offset, 4, 3, 16, SHM_XRGB8888)
+                .unwrap();
+        }
+        commit_surface_request(&mut client, 5);
+        let (_, serial, _) = receive_configure(&mut peer, &mut Vec::new(), 9, 10);
+        let mut ack = wire::Builder::new();
+        ack.u32(serial);
+        client
+            .dispatch(request(9, 4, ack).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        let window = SurfaceKey {
+            client: 88,
+            object: 5,
+        };
+        attach_surface(&mut client, 5, 40).unwrap();
+        commit_surface_request(&mut client, 5);
+        attach_surface(&mut client, 5, 41).unwrap();
+        let mut body = wire::Builder::new();
+        for value in [2, 0, 2, 2] {
+            body.i32(value);
+        }
+        client
+            .dispatch(request(5, 2, body).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        commit_surface_request(&mut client, 5);
+        let shown = runtime
+            .lock()
+            .unwrap()
+            .surface_bytes(window)
+            .unwrap()
+            .to_vec();
+        assert_eq!(shown, patched(&pool[..48], &pool[48..], 4, &[[2, 0, 4, 2]]));
+        drop(client);
+        root.cleanup().unwrap();
+    }
+
+    #[test]
+    fn cached_damage_is_read_once_and_kept_across_a_parent_commit() {
+        // Three 4x3 XRGB buffers at 0, 48 and 96.
+        let pool: Vec<u8> = (0..144u8).map(|byte| byte.wrapping_mul(13)).collect();
+        let shapes = [
+            (40, 0, 4, 3, 16, SHM_XRGB8888),
+            (41, 48, 4, 3, 16, SHM_XRGB8888),
+            (42, 96, 4, 3, 16, SHM_XRGB8888),
+        ];
+        let (root, mut client, runtime, _peer) =
+            refill_fixture("td-damage-rounds", 4, &pool, &shapes);
+        let (a, b, c) = (&pool[..48], &pool[48..96], &pool[96..]);
+        let shown = |runtime: &Arc<Mutex<Runtime>>| {
+            runtime
+                .lock()
+                .unwrap()
+                .surface_bytes(CHILD)
+                .unwrap()
+                .to_vec()
+        };
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        // Round one: B over the first pixel.
+        attach_surface(&mut client, 6, 41).unwrap();
+        damage_surface(&mut client, 2, [0, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        // Damage sent between the child's commit and the parent's belongs
+        // to the child's next commit, not this one.
+        damage_surface(&mut client, 2, [3, 2, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 5);
+        let first = patched(a, b, 4, &[[0, 0, 1, 1]]);
+        assert_eq!(shown(&runtime), first);
+        // Round two: C over the second pixel, plus the damage held over.
+        attach_surface(&mut client, 6, 42).unwrap();
+        damage_surface(&mut client, 2, [1, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        let second = patched(&first, c, 4, &[[1, 0, 2, 1], [3, 2, 4, 3]]);
+        assert_eq!(shown(&runtime), second, "round one's damage was read again");
+        // A cached buffer naming no damage makes the next one read whole.
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 6, 41).unwrap();
+        damage_surface(&mut client, 2, [0, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        assert_eq!(shown(&runtime), b);
+        // So does a cached detach.
+        attach_surface(&mut client, 6, 0).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 6, 42).unwrap();
+        damage_surface(&mut client, 2, [0, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        assert_eq!(shown(&runtime), c);
+        drop(client);
+        root.cleanup().unwrap();
+    }
+
+    #[test]
+    fn more_damage_than_a_region_holds_reads_its_bounding_box() {
+        // Two 8x8 XRGB buffers, A at 0 and B at 256.
+        let pool: Vec<u8> = (0..512u32).map(|byte| (byte * 7) as u8).collect();
+        let shapes = [
+            (40, 0, 8, 8, 32, SHM_XRGB8888),
+            (41, 256, 8, 8, 32, SHM_XRGB8888),
+        ];
+        let (root, mut client, runtime, _peer) =
+            refill_fixture("td-damage-collapse", 4, &pool, &shapes);
+        client
+            .dispatch(
+                request(30, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 6, 41).unwrap();
+        // Seventeen distinct single pixels in columns 1..=6 of rows 1..=3,
+        // which collapse to their bounding box.
+        for index in 0..=crate::buffer::MAX_DAMAGE_RECTS {
+            let x = 1 + i32::try_from(index % 6).unwrap();
+            let y = 1 + i32::try_from(index / 6).unwrap();
+            damage_surface(&mut client, 2, [x, y, 1, 1]).unwrap();
+        }
+        commit_surface_request(&mut client, 6);
+        let shown = runtime
+            .lock()
+            .unwrap()
+            .surface_bytes(CHILD)
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            shown,
+            patched(&pool[..256], &pool[256..], 8, &[[1, 1, 7, 4]])
+        );
+        drop(client);
+        root.cleanup().unwrap();
+    }
+
+    #[test]
+    fn a_replaced_cached_commit_carries_its_damage_forward() {
+        // Three 4x3 XRGB buffers at 0, 48 and 96.
+        let pool: Vec<u8> = (0..144u8).map(|byte| byte.wrapping_mul(5)).collect();
+        let shapes = [
+            (40, 0, 4, 3, 16, SHM_XRGB8888),
+            (41, 48, 4, 3, 16, SHM_XRGB8888),
+            (42, 96, 4, 3, 16, SHM_XRGB8888),
+        ];
+        let (root, mut client, runtime, _peer) =
+            refill_fixture("td-damage-cache", 4, &pool, &shapes);
+        let (a, c) = (&pool[..48], &pool[96..]);
+        // Synchronized: each child commit is cached until the parent's.
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        let shown = runtime
+            .lock()
+            .unwrap()
+            .surface_bytes(CHILD)
+            .unwrap()
+            .to_vec();
+        assert_eq!(shown, a);
+        attach_surface(&mut client, 6, 41).unwrap();
+        damage_surface(&mut client, 2, [0, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        // B is replaced before it was ever read: its damage still holds.
+        attach_surface(&mut client, 6, 42).unwrap();
+        damage_surface(&mut client, 9, [2, 2, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        let shown = runtime
+            .lock()
+            .unwrap()
+            .surface_bytes(CHILD)
+            .unwrap()
+            .to_vec();
+        assert_eq!(shown, patched(a, c, 4, &[[0, 0, 1, 1], [2, 2, 3, 3]]));
+        drop(client);
+        root.cleanup().unwrap();
+    }
+
+    #[test]
+    fn read_buffer_reads_exactly_the_clipped_damage() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(bound.max(1)).unwrap()).unwrap()
+        };
+        let root = crate::temp_dir::TempDir::new("td-read-buffer").unwrap();
+        let path = root.path().join("pool");
+        let pool: Vec<u8> = (0..4096).map(|_| next(256) as u8).collect();
+        fs::write(&path, &pool).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        for case in 0..2000 {
+            let (width, height) = (1 + next(12), 1 + next(12));
+            let stride = width * 4 + 4 * next(2) + next(2) * next(4);
+            let offset = next(64);
+            // Now and then a pool that ends where `create_buffer` lets the
+            // buffer end, so a read past it fails short.
+            let file = if next(4) == 0 {
+                let exact = root.path().join("exact");
+                let end = offset + (height - 1) * stride + width * 4;
+                fs::write(&exact, &pool[..end]).unwrap();
+                Arc::new(File::open(&exact).unwrap())
+            } else {
+                Arc::clone(&file)
+            };
+            let buffer = Buffer {
+                serial: 1,
+                file,
+                pool_charge: Arc::new(AtomicUsize::new(pool.len())),
+                offset,
+                width,
+                height,
+                stride,
+                format: SHM_XRGB8888,
+            };
+            let mut damage = DamageRegion::default();
+            for _ in 0..next(20) {
+                let request = |value: usize| i32::try_from(value).unwrap() - 4;
+                damage.add(DamageRect::from_request(
+                    request(next(20)),
+                    request(next(20)),
+                    request(next(16)),
+                    request(next(16)),
+                ));
+            }
+            let region = damage.clipped(width, height);
+            let before: Vec<u8> = (0..width * height * 4).map(|_| next(256) as u8).collect();
+            let mut pixels = before.clone();
+            Client::read_buffer(&buffer, &mut pixels, &region).unwrap();
+            for y in 0..height {
+                for x in 0..width {
+                    let inside = region.rects().iter().any(|rect| {
+                        (rect.x0..rect.x1).contains(&i64::try_from(x).unwrap())
+                            && (rect.y0..rect.y1).contains(&i64::try_from(y).unwrap())
+                    });
+                    let at = (y * width + x) * 4;
+                    let source = buffer.offset + y * stride + x * 4;
+                    let expected = if inside {
+                        &pool[source..source + 4]
+                    } else {
+                        &before[at..at + 4]
+                    };
+                    assert_eq!(&pixels[at..at + 4], expected, "case {case} at {x},{y}");
+                }
+            }
+            for rect in region.rects() {
+                let span = ReadSpan::of(&buffer, rect).unwrap();
+                let full = rect.x0 == 0 && rect.x1 == i64::try_from(width).unwrap();
+                let rows = usize::try_from(rect.y1 - rect.y0).unwrap();
+                let expected = if full && stride == width * 4 { 1 } else { rows };
+                assert_eq!(span.reads, expected, "case {case}: {rect:?}");
+            }
+        }
+        root.cleanup().unwrap();
     }
 
     #[test]
