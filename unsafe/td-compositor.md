@@ -126,18 +126,54 @@ allocate a scanout-sized buffer, report the offset to map it at, and
 free it. They are what makes `mmap` unavoidable and the mapping class
 below real.
 
-Five requests serve the MODESET, and this is the group that CHANGES WHAT
-IS ON SCREEN. `SET_MASTER` (0x641e) is the authority for the rest:
-opening a primary node already grants mastership when `dev->master` is
-NULL and `open_card` gives it straight back, so `open_kms` re-takes it
-deliberately and holds it for the KMS backend's life; the backend's
-teardown gives it back with `DROP_MASTER` after restoring the CRTC.
-`MODE_GETCRTC`/`MODE_SETCRTC` (0xc06864a1/0xc06864a2) read and write one
-CRTC's mode, framebuffer and connector set, both carrying the 104-byte
-`drm_mode_crtc`; `MODE_ADDFB2` (0xc06864b8) registers a buffer as a
-scanout framebuffer and `MODE_RMFB` (0xc00464af) unregisters one, and
-`RMFB`'s size field is 4 rather than a struct's because it takes a bare
-`unsigned int`.
+Four requests hold MASTERSHIP and FRAMEBUFFERS. `SET_MASTER` (0x641e) is
+the authority for every commit: opening a primary node already grants
+mastership when `dev->master` is NULL and `open_card` gives it straight
+back, so `open_kms` re-takes it deliberately and holds it for the KMS
+backend's life; the backend's teardown gives it back with `DROP_MASTER`
+after restoring the CRTC. `MODE_GETCRTC` (0xc06864a1) reads one CRTC's
+mode, framebuffer and position into the 104-byte `drm_mode_crtc`: the
+state the restore puts back, and the read-back that confirms a modeset.
+`MODE_ADDFB2` (0xc06864b8) registers a buffer as a scanout framebuffer and
+`MODE_RMFB` (0xc00464af) unregisters one, and `RMFB`'s size field is 4
+rather than a struct's because it takes a bare `unsigned int`.
+
+Three requests COMMIT, and this is the group that CHANGES WHAT IS ON
+SCREEN (applications/hardware-rendering.md, "Atomic KMS and planes").
+
+- `MODE_ATOMIC` (0xc038_64bc, 56-byte `drm_mode_atomic`) applies a set of
+  object properties at once. Its flags come from a three-armed
+  `AtomicMode` enum: `Modeset`, a blocking commit with `ALLOW_MODESET`,
+  for the first lit state, a wake, a stalled frame's recovery, off and
+  the restore; `Flip`, a nonblocking commit with `PAGE_FLIP_EVENT`, for
+  each frame and each cursor change committed alone; and `Test`,
+  `TEST_ONLY` alone, which asks whether the cursor plane takes an image
+  before it is used. No caller composes another flag, so
+  `PAGE_FLIP_ASYNC` arrives by amendment. The kernel only READS the three arrays and the
+  per-object counts it points at, and it reads as many properties as the
+  counts add up to: `AtomicRequest` holds all four in fixed storage (32
+  objects, 128 properties), adds to them only through `set`, which keeps
+  an object's properties together and its count in step, and the wrapper
+  refuses a request whose counts do not add up to its properties before
+  it is issued. `reserved` is zero; the kernel refuses anything else.
+- `MODE_CREATEPROPBLOB` (0xc010_64bd, 16-byte `drm_mode_create_blob`)
+  copies one 68-byte `drm_mode_modeinfo` into a blob a CRTC's `MODE_ID`
+  names. Its length is `size_of::<DrmModeInfo>()`, which the size test
+  pins at 68, the one length `MODE_ID` accepts.
+- `MODE_DESTROYPROPBLOB` (0xc004_64be, 4-byte `drm_mode_destroy_blob`)
+  releases a blob this descriptor created; a commit that named it keeps
+  its own reference. Only the blob guard's `Drop` issues it.
+
+`MODE_ATOMIC` is `DRM_MASTER` (`drm_ioctl.c:714`); the blob requests are
+not. They issue through the quiet loop and report a `Copy` `DrmFailure`.
+The struct size and field-offset tests pin all three against the request
+numbers and the kernel's byte counts: 56, 16 and 4. Pure functions build
+every commit's property list, and host tests pin each object by object:
+the lit state (mode blob, `ACTIVE`, the connector's `CRTC_ID`, the primary
+plane's framebuffer, CRTC and both rectangles, the cursor plane as
+staged, other routed connectors detached and overlays off), a frame (the
+primary plane's `FB_ID`, and the cursor plane's placement and hotspot or
+its clear when it changes), off, and the restore.
 
 Once the backend's framebuffer is on the primary plane, the fbdev console's
 damage stops reaching the screen: `drm_atomic_helper_dirtyfb` skips every
@@ -150,20 +186,12 @@ compositor's descriptors close.
 Boot evidence is the compositor's own `TD-COMPOSITOR-KMS-READY` and
 `TD-COMPOSITOR-FLIP-OK` lines.
 
-`MODE_PAGE_FLIP` (0xc018_64b0) is the fourteenth DRM request in the
-roster. It carries the 24-byte
-`drm_mode_crtc_page_flip`, which is four `u32` and a `u64`; the kernel's own
-handler takes the wider `drm_mode_crtc_page_flip_target`, but the request
-number is sized for the narrower struct and the repurposed field is read only
-under a `TARGET` flag this crate never sets, so the narrower one is what must
-be sent and its reserved word must be zero.
-
-The `u64` is `user_data`: it goes in with the flip and comes back in the
-completion event, so a page flip is SELF-IDENTIFYING: a caller with two
-frames in flight can tell which one completed without keeping a side
-table and without assuming completions arrive in the order frames were
-queued. `FrameId` is the newtype that keeps that identity from being a
-bare integer.
+A frame's commit carries a `u64` `user_data` that comes back in its
+completion event, so a frame is SELF-IDENTIFYING: a caller with two frames
+in flight can tell which one completed without keeping a side table and
+without assuming completions arrive in the order frames were queued.
+`FrameId` is the newtype that keeps that identity from being a bare
+integer.
 
 Reading those completions adds NO syscall surface. They arrive on the card
 descriptor as ordinary readable bytes, so `File`'s own `read` serves: the
@@ -175,19 +203,25 @@ event shorter than its header must be refused rather than advanced past, and
 an event type this build has never heard of is stepped over by the length it
 declared rather than by any assumption here.
 
-The plane-discovery six READ (applications/hardware-rendering.md, "Atomic
-KMS and planes").
+The plane-discovery six READ, but for the capability that opens atomic
+commits (applications/hardware-rendering.md, "Atomic KMS and planes").
 
 **The requests.**
 
 - `SET_CLIENT_CAP` (0x4010_640d, 16-byte `drm_set_client_cap`) sets
-  `UNIVERSAL_PLANES` and nothing else. The capability comes from a
-  one-armed `ClientCap` enum, so `ATOMIC` arrives by amendment. It changes
-  only which planes this descriptor is shown.
+  `ATOMIC` (3), which also lists primary and cursor planes, and
+  `CURSOR_PLANE_HOTSPOT` (6), without which a virtual driver hides its
+  cursor plane from an atomic client, each to 1 and nothing else. The
+  capability comes from a two-armed `ClientCap` enum. A driver without
+  atomic refuses the first, which fails the start; every driver but a
+  virtual one refuses the second, which changes nothing.
 - `GETPLANERESOURCES` (0xc010_64b5) lists plane ids.
-- `GETPLANE` (0xc020_64b6) reads one plane's CRTC mask and formats.
-- `OBJ_GETPROPERTIES` (0xc020_64b9) reads a plane's property ids and
-  values. The object type is fixed to `DRM_MODE_OBJECT_PLANE`.
+- `GETPLANE` (0xc020_64b6) reads one plane's current CRTC, CRTC mask and
+  formats.
+- `OBJ_GETPROPERTIES` (0xc020_64b9) reads an object's property ids and
+  values. The object type comes from a `DrmObject` arm, `Crtc`,
+  `Connector` or `Plane`, so an id is never read as another kind of
+  object.
 - `GETPROPERTY` (0xc040_64aa) reads a property's name, flags and values.
   It never reads enum names.
 - `GETPROPBLOB` (0xc010_64ac) reads a blob such as `IN_FORMATS`. The
@@ -214,7 +248,8 @@ through, and a confinement test pins each such pairing.
 So nothing is written past the storage. A plane or property list past
 it is refused, never truncated. A property whose value list is longer
 is reported with its full count, and its values are not read. Only
-`zpos`'s two bounds are ever consumed.
+`zpos`'s two bounds are ever consumed. The property ids an atomic
+commit sets are matched by whole name.
 
 **Errors.** These wrappers report a `Copy` `DrmFailure` rather than a
 `String`, so their own diagnostics allocate nothing
@@ -223,47 +258,37 @@ bounded retry as `drm_ioctl`, which reaches the one allow-list through
 `ioctl_checked`. That guard formats a string only when it refuses, and
 it cannot refuse a rostered constant on an open card.
 
-**Never fatal.** A card that will not describe its planes still drives
-its primary, and the KMS marker says why its planes are unavailable. An
-unreadable `IN_FORMATS` blob costs only that plane's pair count.
+**Fatal only for the commit.** A card that will not describe its
+planes, or whose CRTC has no primary plane free for it with every
+property a commit sets, fails the start: an atomic commit has nothing
+else to name. An unreadable `IN_FORMATS` blob costs only that plane's
+pair count.
 
-The cursor three put the pointer on the driven CRTC's cursor plane
-(td-compositor/DESIGN.md, "The pointer on the cursor plane"). They are
-the legacy path beside the atomic migration, which moves the cursor to
-the plane's own properties and deletes them.
+The pointer rides the driven CRTC's cursor plane on the plane's own
+properties, in the atomic commits above (td-compositor/DESIGN.md, "The
+pointer on the cursor plane"). One more request serves it:
 
 - `GET_CAP` (0xc010_640c, 16-byte `drm_get_cap`) reads the plane's
   width or height. The capability comes from a two-armed `CursorCap`
   enum, so no other capability can be read. The kernel answers 64 for a
   driver that never set a size, so the plane's presence is read from
-  discovery instead. Both cursor requests act on the CRTC's own cursor
-  plane or the driver's legacy hooks; discovery's cursor plane for the
-  driven CRTC is that plane on amdgpu, i915 and virtio-gpu.
-- `MODE_CURSOR2` (0xc024_64bb, 36-byte `drm_mode_cursor2`) shows a dumb
-  buffer this crate created, by GEM handle, with `BO | MOVE`, a position
-  and a hotspot. The kernel wraps the handle in a framebuffer of its own
-  at a pitch of `width * 4`, so the buffer is refused unless its pitch is
-  exactly that, and every image is written at the plane's whole size.
-- `MODE_CURSOR` (0xc01c_64a3, 28-byte `drm_mode_cursor`) moves the image
-  with `MOVE`, or clears the plane with `BO` and handle 0.
+  discovery instead. It issues through the quiet loop and reports a
+  `Copy` `DrmFailure`; the size and field-offset test pins its 16 bytes.
 
-Both cursor requests are `DRM_MASTER`, which the backend holds for its
-life, and send no completion event. They issue through the quiet loop
-and report a `Copy` `DrmFailure`, so the pointer's path allocates
-nothing. A refusal is never fatal: at open the KMS marker's `cursor=`
-field says why the plane is unused, and later the pointer goes back
-into the frame. The struct size and field-offset tests pin all three
-against the request numbers and the kernel's byte counts: 16, 28 and
-36. The plane is cleared once after the modeset, and the CRTC's drop
-clears it before it restores the CRTC.
+The cursor images are dumb buffers this crate created, mapped as the
+scanout buffers are and registered with `ADDFB2` as ARGB8888, the format
+chosen by a two-armed `FbFormat` enum. A refusal is never fatal: at open
+the KMS marker's `cursor=` field says why the plane is unused, and later
+a commit that carried a refused cursor change is retried without it and
+the pointer goes back into the frame. The modeset and the restore clear
+the plane in their own commits.
 
-`MODE_SETPLANE` and `MODE_ATOMIC` hold the ABSENT role: a request named
+`MODE_SETPLANE`, and the legacy `MODE_SETCRTC`, `MODE_PAGE_FLIP`,
+`MODE_CURSOR` and `MODE_CURSOR2`, hold the ABSENT role: a request named
 "not ours" after it is admitted asserts nothing while still passing, so
-the stand-in moves when one is rostered. The two are the next real
-steps, not arbitrary: `SETPLANE` puts a buffer on an overlay plane,
-which is what direct scanout of a dmabuf needs, and `ATOMIC` commits a
-whole display state at once, which is what replaces this legacy
-modeset-and-flip pair once more than one plane is in play.
+the stand-in moves when one is rostered. The confinement test refuses
+each one's declaration and number in the shipped source, and the
+allow-list test proves each is refused.
 
 Every rostered DRM request is pinned for `EVIOCGABS`'s reason, arriving at it
 a third way.
@@ -298,7 +323,7 @@ rather than believed, since the kernel copies a connector's mode and encoder
 arrays all-or-nothing.
 
 The request roster is enforced in code, not only in a test — one
-allow-list refuses anything outside the twenty-six before any entry
+allow-list refuses anything outside the twenty-five before any entry
 point issues the syscall. Received Wayland descriptors preserve the
 exact open-file description installed by SCM_RIGHTS. Reopening a regular
 file checks inode permissions again and can fail across the

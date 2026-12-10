@@ -1438,7 +1438,7 @@ td-compositor/src/control.rs	heap-owner	2
 td-compositor/src/control.rs	unchecked-growth-or-clone	16
 td-compositor/src/drm.rs	allocating-constructor	2
 td-compositor/src/drm.rs	allocating-conversion	2
-td-compositor/src/drm.rs	allocation-macro	30
+td-compositor/src/drm.rs	allocation-macro	31
 td-compositor/src/drm.rs	direct-reservation	1
 td-compositor/src/drm.rs	heap-owner	1
 td-compositor/src/drm.rs	unchecked-growth-or-clone	4
@@ -1514,7 +1514,7 @@ td-compositor/src/session.rs	unchecked-growth-or-clone	3
 td-compositor/src/socket.rs	allocating-conversion	1
 td-compositor/src/socket.rs	allocation-macro	8
 td-compositor/src/sys.rs	allocating-conversion	11
-td-compositor/src/sys.rs	allocation-macro	26
+td-compositor/src/sys.rs	allocation-macro	25
 td-compositor/src/text.rs	allocating-conversion	2
 td-compositor/src/text.rs	allocation-macro	1
 td-compositor/src/ui.rs	allocating-conversion	11

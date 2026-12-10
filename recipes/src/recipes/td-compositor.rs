@@ -1000,7 +1000,9 @@ mod tests {
             "discovery no longer describes the fields the boot check reads"
         );
         assert!(
-            drm.contains(r#""{} fb={},{} modeset=ok cursor={cursor}""#),
+            drm.contains(
+                r#""{} fb={},{} modeset=ok atomic=1 primary={} cursor={cursor} cursor-plane={}""#
+            ),
             "open_kms no longer describes the swap chain and its cursor plane the way the \
              boot check reads them"
         );

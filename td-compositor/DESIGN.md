@@ -1148,10 +1148,9 @@ reasons the poll was wrong are the constraints the delivery path meets:
   the way each input device's reader does.
 - a completion drained after submitting frame N could not be distinguished
   from N-1's, because neither `Submission` nor `OutputEvent` carried a frame
-  identity. The draft marked the just-queued frame as on glass. SOLVED by the
-  page-flip landing: both now carry a `FrameId`, and it is the `u64` the flip
-  ioctl already round-trips through the kernel rather than a correlation kept
-  beside it.
+  identity, and marking the just-queued frame as on glass was wrong. MET:
+  both carry a `FrameId`, the `u64` a frame's commit round-trips through
+  the kernel rather than a correlation kept beside it.
 - `Changed` invalidates everything computed from a previous `output()`, not
   only the damage: the shadow copy, the frame storage, and the layout the
   views were configured against. The scale and the transform change with it
@@ -1165,8 +1164,8 @@ reasons the poll was wrong are the constraints the delivery path meets:
     They are published once that epoch is on glass, judged against
     `completed()`, the bytes known to be on glass. The frame last composed is
     no longer on the trait at all. Cursor evidence for a pointer on the KMS
-    cursor plane waits for the plane to show it instead, since no frame
-    does.
+    cursor plane waits for the commit that carries it to complete instead,
+    since no frame does.
   - The trusted prompt waits for its own paint, below.
   - One boundary remains submission-timed, deliberately. Hiding the
     secure-attention overlay returns its input cutoff when the ordinary
@@ -3277,7 +3276,7 @@ app id is still a launcher candidate, but cannot complete another connection's
 proof. Retained cursor buffers which are not selected, the fallback cross, a
 null cursor, and another client's image cannot satisfy it.
 Publication follows the repaint that selected or committed the image, or,
-on the KMS cursor plane, the `MODE_CURSOR2` that shows it, and
+on the KMS cursor plane, the completion of the commit that shows it, and
 emits exactly one bounded
 `TD-APPLICATION-CURSOR-READY app-id=ID width=N height=N` line from a separate
 publisher thread, so stdout I/O never occurs under the runtime lock. The
@@ -4648,51 +4647,75 @@ The `syscall5` body carries:
   clipboard source writes and restore the destination's prior status;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
-  CLOCK_MONOTONIC, and the twenty-three DRM requests below;
+  CLOCK_MONOTONIC, and the twenty-two DRM requests below;
 - clock_gettime(2), fixed to CLOCK_MONOTONIC for the attention cutoff; and
 - munmap(2), for an owned dumb-buffer mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
 
-The DRM twenty-three are reached only from `drm.rs`.
+The DRM twenty-two are reached only from `drm.rs`.
 
 - **Four read the card**: `DRM_IOCTL_VERSION`, `MODE_GETRESOURCES`,
   `MODE_GETCONNECTOR` and `MODE_GETENCODER`.
 - **Three allocate**: `MODE_CREATE_DUMB`, `MODE_MAP_DUMB` and
   `MODE_DESTROY_DUMB`. They are what makes `mmap` unavoidable and the
   mapping class real.
-- **Five modeset**: `SET_MASTER`, `MODE_GETCRTC`, `MODE_SETCRTC`,
-  `MODE_ADDFB2` and `MODE_RMFB`. With `DROP_MASTER` they are joined by
-  `MODE_PAGE_FLIP`, which exchanges the framebuffer a CRTC is scanning
-  out for another and reports when.
-- **Six read planes**: `SET_CLIENT_CAP` (universal planes only),
-  `MODE_GETPLANERESOURCES`, `MODE_GETPLANE`, `MODE_OBJ_GETPROPERTIES`,
-  `MODE_GETPROPERTY` and `MODE_GETPROPBLOB`. They report a `Copy`
-  `DrmFailure` through a third, quiet retry loop over the same
-  allow-list (`unsafe/td-compositor.md`).
-- **Three drive the cursor plane**: `GET_CAP` reads its width and
-  height, `MODE_CURSOR2` shows a dumb buffer on it by GEM handle with a
-  hotspot, and `MODE_CURSOR` moves or clears it. They report through the
-  same quiet loop.
+- **Five hold mastership and framebuffers**: `SET_MASTER` and
+  `DROP_MASTER`, `MODE_GETCRTC`, which saves the CRTC and reads a modeset
+  back, and `MODE_ADDFB2` and `MODE_RMFB`.
+- **Three commit**: `MODE_ATOMIC` makes a modeset, queues a frame or a
+  cursor change, turns the CRTC off or tests a cursor image, with flags an
+  `AtomicMode` arm chooses; `MODE_CREATEPROPBLOB` and
+  `MODE_DESTROYPROPBLOB` hold the mode a CRTC's `MODE_ID` names.
+- **Six read planes and properties**: `SET_CLIENT_CAP` (atomic, and a
+  virtual driver's cursor plane with its hotspot), `MODE_GETPLANERESOURCES`,
+  `MODE_GETPLANE`, `MODE_OBJ_GETPROPERTIES` (of a plane, a CRTC or a
+  connector, by enum arm), `MODE_GETPROPERTY` and `MODE_GETPROPBLOB`.
+- **One sizes the cursor plane**: `GET_CAP` reads its width and height.
+  It, the three that commit and the six above report a `Copy`
+  `DrmFailure` through a third, quiet retry loop over the same allow-list
+  (`unsafe/td-compositor.md`).
 
-The confinement test names `MODE_SETPLANE` and `MODE_ATOMIC` as absent,
-so that `applications/hardware-rendering.md`'s remaining rows add them
-by amendment.
+The confinement test names `MODE_SETPLANE`, and the legacy `MODE_SETCRTC`,
+`MODE_PAGE_FLIP`, `MODE_CURSOR` and `MODE_CURSOR2`, as absent.
 
-A page flip is the completion path this document recorded as missing, and it
-needed no invented correlation: `DRM_IOCTL_MODE_PAGE_FLIP` carries a `u64`
-`user_data` that the kernel copies into the completion event. `FrameId` is that
-value as a type, and `Submission::Queued` and `OutputEvent::Presented` both
-carry one. The backend delivers completions from a thread, and its shape is
-the rest of this subsection.
+A frame's completion is matched without a correlation of td's own: a
+nonblocking `DRM_IOCTL_MODE_ATOMIC` with `PAGE_FLIP_EVENT` carries a `u64`
+`user_data`
+that the kernel copies into the completion event. `FrameId` is that value
+as a type, and `Submission::Queued` and `OutputEvent::Presented` both carry
+one. The backend delivers completions from a thread, and its shape is the
+rest of this subsection.
 
 **The KMS backend** is `SwapChain` in `drm.rs`, built by `open_kms` for
 `run --card`. It opens the card, re-takes the mastership `open_card` gave
 back — permitted to the non-root compositor account only because its
 descriptor was master when opened — and keeps it for the backend's life. It
-then discovers as master, saves the CRTC state and routing, allocates, maps
-and registers two dumb buffers at the mode's size, and modesets onto a
-blanked buffer 0. Both buffers must come back at one pitch, since one frame
-is rendered at it and copied into either.
+asks for atomic commits, which a driver without them refuses and so fails
+the start, and for a virtual driver's cursor plane with its hotspot, which
+every other driver refuses harmlessly. It then discovers as master, reads
+the property ids its commits set (the CRTC's `ACTIVE` and `MODE_ID`, the
+connectors' `CRTC_ID`, and the primary plane's framebuffer, CRTC and
+rectangles), saves the CRTC state and routing, creates a blob holding the
+mode, allocates, maps and registers two dumb buffers at the mode's size,
+and modesets onto a blanked buffer 0. Both buffers must come back at one
+pitch, since one frame is rendered at it and copied into either.
+
+- **Which planes.** The primary plane driven is the one discovery found on
+  the CRTC, else a free one; a plane another CRTC shows is never taken,
+  since a commit naming it would change that CRTC's picture and deliver its
+  completion too. Every modeset turns off the overlay planes on the CRTC or
+  on none, which nothing is placed on yet, and detaches any other connector
+  the saved state routed to the CRTC, so the driven connector is the
+  CRTC's only one.
+- **Commits.** The modeset is one blocking commit with `ALLOW_MODESET`:
+  the mode blob, `ACTIVE`, the connector's routing, the primary plane
+  filled at the mode's size, the cursor plane as staged, and the overlays
+  off. Each frame is a nonblocking commit with `PAGE_FLIP_EVENT` that
+  changes the primary plane's framebuffer and the cursor plane when a
+  change is staged, and nothing else, tagged with its `FrameId`. Off is a
+  blocking commit with no mode, not active, no connector and nothing on
+  the primary or cursor plane. Pure functions build each property list,
+  and host tests pin them object by object.
 
 - **Rendering and copying.** The scene renders into an ordinary CPU frame,
   which is `composed()`. `present` copies into the BACK buffer only the rows
@@ -4759,56 +4782,88 @@ is rendered at it and copied into either.
   frozen, and a paint failure reaches a committing client as it does under
   fbdev, as an implementation error that disconnects it.
 - **The pointer on the cursor plane.** When discovery lists a cursor
-  plane for the driven CRTC, `open_kms` reads its size with `GET_CAP`,
-  capped at `MAX_CURSOR_DIMENSION`. It maps two dumb buffers of that
-  size, whose pitch must be exactly `width * 4`, and keeps them only if
-  the plane takes a clear. Otherwise, and under fbdev and headless, the
-  pointer is drawn into the frame. Presence is read from discovery,
-  which agrees with the CRTC's own cursor plane on amdgpu, i915 and
-  virtio-gpu; a driver with legacy cursor hooks and no cursor plane
-  object reports `none`.
+  plane on the driven CRTC or on none, with every placement property,
+  `open_kms` reads its size with `GET_CAP`, capped at
+  `MAX_CURSOR_DIMENSION`. It allocates two dumb buffers of that size,
+  whose pitch must be exactly `width * 4` (amdgpu's display core reads a
+  cursor at that pitch), registers each as an ARGB8888 framebuffer, and
+  keeps them only if a `TEST_ONLY` commit of one shown on the plane
+  passes. Otherwise, and under fbdev and headless, the pointer is drawn
+  into the frame. A virtual driver (virtio-gpu) lists its cursor plane
+  only to a client that set `CURSOR_PLANE_HOTSPOT`, and the plane's
+  `HOTSPOT_X` and `HOTSPOT_Y` are then set with every image.
   - `Scene::plane_cursor` is the one answer every render follows, the
     comparison renders included. The pointer is drawn into the frame
     without a plane, under a desktop viewport (it scales with the scene),
     and for a client image larger than the plane or unreadable. It is
     shown nowhere on a private screen or for a hidden cursor. Otherwise it
     is on the plane, and no frame carries it.
-  - An image is written at the top left of the buffer not on glass, the
-    rest transparent, and shown with `MODE_CURSOR2` at the pointer less
-    its hotspot. The hotspot the plane is told is clamped into the image,
-    and the corner to just off the output. An XRGB image gets full alpha.
-    ARGB is passed premultiplied, as amdgpu's display core blends a
-    cursor; hardware has yet to confirm it.
-  - Motion that changes nothing else is a `MODE_CURSOR` move: no paint
-    and no flip. Cursor requests queue no frame and complete none, so the
-    runtime's one flip in flight does not count them. The kernel may
-    still hold a show behind a pending flip, up to one refresh: every
-    `MODE_CURSOR2` makes a new internal framebuffer, which amdgpu does
-    not update asynchronously. A move keeps the framebuffer.
+  - Requests to the plane are STAGED, and the commits carry them on the
+    plane's own properties (`FB_ID`, `CRTC_ID`, the source and CRTC
+    rectangles, unscaled, and the hotspot). A frame's commit carries
+    whatever is staged with the frame; with no frame to make, the change
+    is committed alone, naming the cursor plane and no primary
+    framebuffer, so a driver that uploads on every `FB_ID` (virtio-gpu)
+    uploads nothing for it. That commit is in flight like a frame and
+    completes like one, so the one commit in flight counts it: a paint
+    requested meanwhile is owed, and a change staged while any commit is
+    in flight waits for its completion, which takes the owed paint with
+    it or commits it alone. Motion is therefore one position-only commit
+    per vblank at most, with no composition.
+  - What that costs: a cursor-only commit holds the next vblank, so a
+    client that commits a frame just after one is queued lands a vblank
+    later. Under continuous motion over an animating client, client
+    frames and cursor commits can alternate, halving the client's rate.
+    Scheduling the cursor-only commit late in the refresh interval, so
+    it rides with a client frame, is not built: it needs a frame clock
+    the runtime does not have.
+  - An image is written at the top left of a buffer neither on glass nor
+    in flight, the rest transparent, and staged at the pointer less its
+    hotspot. With one buffer on glass and the other in flight there is
+    none, and the show waits for the completion, which asks again. The
+    hotspot the plane is told is clamped into the image, and the corner
+    to just off the output. An XRGB image gets full alpha. ARGB is passed
+    premultiplied, as amdgpu's display core blends a cursor; hardware has
+    yet to confirm it. A move keeps the image.
   - The image's identity is the selection and a generation that a change
     of the selection or of the drawn surface's pixels advances, so
     another surface's commits never turn a move into a show, and a
     surface selected again after its pixels changed is shown anew.
-  - Clearing is never put off. Every repaint request clears the plane
-    before any gate, so it is clear before a private screen's frame is
-    queued, and from the first repaint request while a resume withholds
-    paints (pointer reports are dropped meanwhile). It shows again only
-    once a paint that was public and drew no pointer is on glass, so it
-    never doubles a drawn pointer or rides over a private screen still
-    shown. The remote desktop's pointer moves nothing on it while locked.
-    Before the display sleeps ("Display sleep") the plane is cleared;
-    asleep it shows nothing, and it shows again only once the frame that
-    wakes the display is on glass, never onto a CRTC still off.
-  - A refused cursor request, a refused clear included, gives the
-    pointer back to the frame for the rest of the backend's life after
-    one more attempt to clear; a plane that refuses both may keep its
-    last image.
+  - Clearing is never put off. Every repaint request stages the clear
+    before any gate, so the private screen's own commit, or one before it,
+    carries it, and from the first repaint request while a resume
+    withholds paints the clear is committed alone (pointer reports are
+    dropped meanwhile). It shows again only once a paint that was public
+    and drew no pointer is on glass, so it never doubles a drawn pointer
+    or rides over a private screen still shown. The remote desktop's
+    pointer moves nothing on it while locked. The off commit of display
+    sleep ("Display sleep") clears the plane with the CRTC; asleep it
+    shows nothing, and it shows again only once the frame that wakes the
+    display is on glass, never onto a CRTC still off.
+  - Cursor evidence on the plane waits for the commit carrying the image
+    to complete: the backend answers whether the plane shows what is
+    staged and nothing in flight changes it.
+  - A refusal that says the commit could not be made now (`EBUSY`,
+    `ENOMEM`, `EINTR`, `EAGAIN`, a request interrupted on every attempt)
+    leaves the change staged for the next commit. Any other answer, an
+    unexpected one included, abandons the plane: the pointer goes back to
+    the frame for the rest of the backend's life, and one more commit
+    tries to clear the plane.
+  - A refused frame that carried an image or a move is retried at once
+    without it, so the plane never holds a frame back. A refused frame
+    that carried a clear is not: no frame goes out without the clear
+    staged before it, so a private screen never reaches the glass under
+    a client's image; the paint stays owed. Only when an abandoned
+    plane's last clear is refused too do frames go without it, and such
+    a plane may keep its last image. A refused modeset (a wake or a
+    stalled frame's recovery) with an image on the plane is made again
+    with the plane clear, and the plane is abandoned.
 - **Teardown.** `SwapChain` declares its `CardCrtc` before its buffers, so
-  the CRTC's drop runs first: it clears the cursor plane and restores the
-  CRTC (each `DRM_MASTER`, while still master), and then mastership is
-  given back. Each `ScanoutBuffer` then unmaps, unregisters its framebuffer
-  if it has one, and frees its handle; the cursor images have none.
-  Confinement tests pin both orders. It runs when a
+  the CRTC's drop runs first: its restore commit, which clears the cursor
+  plane in the same commit, runs while still master, and then mastership
+  is given back. Each `ScanoutBuffer`, the cursor images among them, then
+  unmaps, unregisters its framebuffer and frees its handle. Confinement
+  tests pin both orders. It runs when a
   start fails once the CRTC state is saved; a running compositor's backend
   lives until the process ends. At exit the kernel releases mastership, and
   `drm_lastclose` restores the fbdev client once the last descriptor
@@ -4817,10 +4872,10 @@ is rendered at it and copied into either.
 **Display sleep.** The KMS backend turns its display off after
 `IDLE_SLEEP` (five minutes) without physical input, or at the attention
 menu's `D: DISPLAY OFF`, and physical input wakes it.
-- **Off** is the backend's one forward `SETCRTC` with no mode, no
-  framebuffer and no connector, which disables the CRTC; the sink loses
-  its signal and sleeps. No new kernel request is involved: it is the
-  request a restore of a dark CRTC already sends. Where off saves nothing
+- **Off** is the backend's blocking atomic commit with no mode, not
+  active, no connector and no primary framebuffer, which disables the
+  CRTC; the sink loses its signal and sleeps. It is the commit a restore
+  of a dark CRTC also sends. Where off saves nothing
   (`IDLE_EXEMPT_DRIVERS`) the idle limit is never and only `D` sleeps: a
   virtual GPU (virtio-gpu, bochs, QXL and the like) is a window on a
   host, which would go black under whoever watches the guest, and a
@@ -4905,23 +4960,34 @@ The image runs `run --card /run/td-seat-card --framebuffer /dev/fb0`: the KMS
 backend, with fbdev only for a machine that has no card. Its boot evidence is
 two stdout lines the compositor prints itself, each flushed and pinned
 byte-for-byte by a unit test. `TD-COMPOSITOR-KMS-READY` follows `open_kms`'s
-modeset once, carrying discovery's report, both framebuffer ids, the
-cursor plane's size as used (`cursor=WxH`, capped at
+modeset once, carrying discovery's report, both framebuffer ids,
+`modeset=ok` (the CRTC read back what was committed), `atomic=1` (the
+backend drives the card by atomic commits, its only path), `primary=ID`
+(the primary plane those commits drive, which the boot check requires to
+be listed as a primary plane in `planes=`), the cursor plane's size as
+used (`cursor=WxH`, capped at
 `MAX_CURSOR_DIMENSION`; `none` when discovery listed no cursor plane;
-`unavailable/REASON` when the planes, the size or the images could not
-be had, or the plane refused a clear), and the output geometry and
-stride the runtime renders at.
+`unavailable/REASON` when the planes, the plane's properties, the size or
+the images could not be had, or the plane refused the test of an image),
+`cursor-plane=ID` (the cursor plane the commits drive, `none` without
+one; when `cursor=` is `unavailable/...` the commits still name it, to
+keep it clear), and the output geometry and stride the runtime renders
+at. The boot check requires a `cursor-plane=` that names a plane
+`planes=` lists as a cursor whenever `cursor=` is a size; whether a
+driver puts the pointer on its plane at all is checked on hardware.
 
 Discovery's report includes `planes=`, the planes the driven CRTC can
-use, read after `UNIVERSAL_PLANES` (`applications/hardware-rendering.md`,
+use, read after the atomic capability (`applications/hardware-rendering.md`,
 "Atomic KMS and planes"):
 
 - Each plane is `id/kind/fFORMATS/pPAIRS/zMIN-MAX`, with `-` for an
   absent `IN_FORMATS` or `zpos` and `p?` for an `IN_FORMATS` blob that
   could not be read or parsed.
 - The field reads `none` when the CRTC has no usable plane, or
-  `unavailable/REASON` when the card would not describe them. Plane
-  reads are never fatal, so the legacy modeset still proceeds.
+  `unavailable/REASON` when the card would not describe them. Either
+  fails the start, since an atomic commit needs the primary plane, and
+  so does a primary plane missing a property the commits set
+  (`REASON/missing`).
 - On real hardware the line records each plane's counts and zpos range,
   in the `wayland` log. Plane assignment's host tests need each plane's
   format and modifier lists as well, which a later increment records in
@@ -4950,22 +5016,35 @@ selector's disk-recovery prompt on the VT
 exists, so this loss never reaches it.
 
 The backend unwinds in one order, for a narrower reason than it first appears.
-`SETCRTC` is the only teardown step the kernel flags `DRM_MASTER`
-(`drm_ioctl.c:687`); `GETCRTC`, `ADDFB2` and `RMFB` need no master at all. The
-restore is a `SETCRTC`, so mastership is released after it. Unregistering the
-framebuffer first would not fail — `drm_framebuffer_remove` disables the CRTCs
-using it, as the DRM ABI requires — it would blank the CRTC and leave the
-restore to turn it back on, which is a flicker rather than an error.
+The atomic commit is the only teardown step the kernel flags `DRM_MASTER`
+(`drm_ioctl.c:714`); `GETCRTC`, `ADDFB2`, `RMFB` and `DESTROYPROPBLOB` need
+no master at all. The restore is an atomic commit, so mastership is released
+after it. Unregistering the framebuffer first would not fail —
+`drm_framebuffer_remove` disables the CRTCs using it, as the DRM ABI requires
+— it would blank the CRTC and leave the restore to turn it back on, which is
+a flicker rather than an error. The mode blobs are destroyed after the
+restore, by their own guards; a commit that named one keeps its own
+reference, so destroying one never changes the screen.
 
 `GETCRTC` reports the mode, framebuffer and position but NOT the connector
 routing, so the routing is read the other way round — every connector names its
 encoder and every encoder names its CRTC — under the mastership just taken and
 before anything is changed. An earlier revision substituted the connector the
 backend was about to drive; on a card with two connected sinks that is not the
-same set, and restoring to it would leave the other sink dark. A saved state
-that `SETCRTC` would refuse — an enabled CRTC with no primary framebuffer, or a
-mode with no connectors — is turned into a deliberate disable rather than sent
-and silently failed, and a restore that fails anyway says so on stderr.
+same set, and restoring to it would leave the other sink dark. The restore
+commit is built at open from what was read: the saved mode as a blob of its
+own, `ACTIVE`, each routed connector's `CRTC_ID`, the driven connector
+detached if it was not routed, and the saved framebuffer on the primary
+plane at the saved panning offset, filling the mode, and the cursor plane
+cleared. The replay assumes an unrotated primary plane, as fbcon leaves
+it on every machine td drives; a rotated one fails the restore, which
+says so, and `drm_lastclose` still puts fbcon back. Properties the
+backend does not set (rotation, alpha, gamma) are left as found by both
+the modeset and the restore. A saved state a replay
+cannot express — an enabled CRTC with no primary framebuffer, or a mode with
+no connectors — or a saved mode the kernel will not take as a blob is
+turned into a deliberate disable rather than sent and silently failed, and
+a restore that fails anyway says so on stderr.
 
 The kernel's own backstop is real but conditional: `drm_lastclose` puts the
 fbdev client back exactly, and `drm_release` reaches it only when the device's
@@ -5000,7 +5079,8 @@ mode-config lock interruptibly — that entry point shares the one allow-list, s
 the roster stays a single list. Each request number's `_IOC` size field is
 tested against `size_of` of the struct it carries, and `DrmModeInfo` is pinned
 at 68 bytes separately because it is not an argument but the ELEMENT of the
-array `modes_ptr` points at, making its size the kernel's copy stride.
+array `modes_ptr` points at, making its size the kernel's copy stride, and
+the exact length a `MODE_ID` blob must have.
 
 devtmpfs creates each `/dev/dri/cardN` root-owned at mode 0600, and td runs no
 udev. `td-seatd` therefore assigns the selected card to the compositor account beside
@@ -5075,7 +5155,7 @@ matrix also rejects a wrong-family call from an otherwise admitted module,
 and aliases cannot bypass it. The extracted connection is crate-visible,
 so its naming roster is separately pinned to `client.rs` and `conn.rs`.
 
-`ioctl(2)` carries twenty-six value-pinned requests. One allow-list refuses
+`ioctl(2)` carries twenty-five value-pinned requests. One allow-list refuses
 any other value before the ordinary, bounded-retry or quiet DRM entry point
 issues the syscall. Tests pin each value, the shared guard, all three entry
 points, and each wrapper's operand shape. Two values also pin a length: the
@@ -6785,7 +6865,7 @@ The receipt is the prompt's OWN paint reaching the screen:
   so its completion does not count.
 - The wait is bounded by `ATTENTION_PRESENTATION_DEADLINE`: two flips' worth
   of the watchdog's bound, and never past the attempt's own deadline. A
-  recovery's blocking `SETCRTC` can outlast it, and the prompt is then
+  recovery's blocking modeset commit can outlast it, and the prompt is then
   withdrawn although it may be about to land. That fails closed.
 - The receipt itself re-checks that the prompt's epoch is on glass, so
   skipping the wait cannot make one.

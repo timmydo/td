@@ -312,7 +312,7 @@ impl FrameView<'_> {
 /// Which frame — minted when one is queued, compared when it completes.
 ///
 /// This is the identity a completion is matched on. It is NOT invented
-/// out of band: `DRM_IOCTL_MODE_PAGE_FLIP` takes a `u64 user_data` and the
+/// out of band: a nonblocking atomic commit takes a `u64 user_data` and the
 /// kernel copies it into the completion event, so the correlation channel is
 /// the ABI's and this newtype is what keeps it from being a bare integer that
 /// any other number could be passed as.
@@ -412,6 +412,15 @@ pub struct CursorImage<'a> {
     pub opaque: bool,
     /// The pixel of the image the pointer sits on.
     pub hotspot: (i64, i64),
+}
+
+/// What became of a cursor request the plane took.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorUpdate {
+    /// Staged for the next commit.
+    Staged,
+    /// Not taken yet: the image buffers are both on glass or in flight.
+    Deferred,
 }
 
 /// Why the cursor plane did not take a request. `Copy`, so a refusal on
@@ -525,31 +534,52 @@ pub trait OutputBackend {
     }
 
     /// The cursor plane the pointer may be shown on, if this backend drives
-    /// one. Cursor requests take effect outside `present`: they queue no
-    /// frame and complete no `FrameId`.
+    /// one. Cursor requests are STAGED: the next commit carries them, the
+    /// next frame's `present` or, with no frame to make, `commit_cursor`.
     fn cursor_plane(&self) -> Option<CursorPlaneSize> {
         None
     }
 
-    /// Show `image` on the cursor plane with its top-left pixel at `corner`
-    /// in output pixels, which may lie partly or wholly off the output.
+    /// Stage `image` on the cursor plane with its top-left pixel at
+    /// `corner` in output pixels, which may lie partly or wholly off the
+    /// output. `Deferred` when no image buffer is free while a commit is in
+    /// flight: nothing changed, and the caller asks again once it lands.
     fn show_cursor(
         &mut self,
         _image: CursorImage<'_>,
         _corner: (i64, i64),
-    ) -> Result<(), CursorFault> {
+    ) -> Result<CursorUpdate, CursorFault> {
         Err(CursorFault::Absent)
     }
 
-    /// Move the image last shown so its top-left pixel is at `corner`.
-    fn move_cursor(&mut self, _corner: (i64, i64)) -> Result<(), CursorFault> {
+    /// Stage the image last staged at `corner`.
+    fn move_cursor(&mut self, _corner: (i64, i64)) -> Result<CursorUpdate, CursorFault> {
         Err(CursorFault::Absent)
     }
 
-    /// Take the image off the cursor plane. A backend without one has
-    /// nothing to hide.
-    fn hide_cursor(&mut self) -> Result<(), CursorFault> {
-        Ok(())
+    /// Stage the cursor plane clear. A backend without one has nothing to
+    /// hide.
+    fn hide_cursor(&mut self) {}
+
+    /// Commit a staged cursor change alone, when nothing is in flight and
+    /// no frame is about to carry it, answering the commit's `FrameId`: it
+    /// is in flight like a frame and completes like one. `None` when there
+    /// is nothing to commit, or the plane refused it, which
+    /// `take_cursor_fault` then reports.
+    fn commit_cursor(&mut self) -> Option<FrameId> {
+        None
+    }
+
+    /// The cursor plane refused a staged change a commit carried, once: the
+    /// commit went ahead without it, and the plane takes no new image.
+    fn take_cursor_fault(&mut self) -> Option<CursorFault> {
+        None
+    }
+
+    /// Whether what the cursor plane shows is what was last staged: on
+    /// glass, not still staged or in flight. Cursor evidence waits for it.
+    fn cursor_settled(&self) -> bool {
+        true
     }
 
     /// Render `scene` into this backend's target and submit it.

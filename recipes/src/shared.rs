@@ -1401,8 +1401,8 @@ pub const TD_JAIL_APPLICATION_FILTER_PROBE_MARKER: &str = "TD-JAIL-APPLICATION-F
 /// or whose connector went to `disconnected`, still has a card and would still
 /// satisfy a bare "it worked". It names the driver, connector, CRTC and mode
 /// from discovery, the two framebuffers of the swap chain, `modeset=ok` once
-/// the CRTC read back what was set, and the output size and stride frames are
-/// rendered at.
+/// the CRTC read back what was set, `atomic=1` and the primary plane the
+/// commits drive, and the output size and stride frames are rendered at.
 ///
 /// Absent under the fbdev fallback, which the compositor takes only when the
 /// machine has no card; QEMU always attaches one.
@@ -1410,7 +1410,8 @@ pub const TD_COMPOSITOR_KMS_MARKER: &str = "TD-COMPOSITOR-KMS-READY";
 
 /// The running compositor's first page flip completed and the runtime took it:
 /// the completion came back carrying the frame identity it was queued with,
-/// the `u64` `DRM_IOCTL_MODE_PAGE_FLIP` round-trips through the kernel.
+/// the `u64` user data a nonblocking atomic commit round-trips through the
+/// kernel.
 ///
 /// Printed once, for the first completion the runtime accepted: the frame in
 /// flight's, or the late one of a frame the watchdog recovered. The runtime

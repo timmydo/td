@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use crate::buffer::{DamageRect, DamageRegion};
 use crate::output::{
-    CursorFault, CursorImage, CursorPlaneSize, Damage, Fourcc, FrameId, FrameTarget, FrameView,
-    Output, OutputBackend, OutputDimensions, OutputId, OutputScale, OutputTransform, Submission,
-    DRM_FORMAT_XRGB8888,
+    CursorFault, CursorImage, CursorPlaneSize, CursorUpdate, Damage, Fourcc, FrameId, FrameTarget,
+    FrameView, Output, OutputBackend, OutputDimensions, OutputId, OutputScale, OutputTransform,
+    Submission, DRM_FORMAT_XRGB8888,
 };
 use crate::sys;
 
@@ -31,6 +31,17 @@ use crate::sys;
 /// card descriptor must not survive into a client or a jailed application,
 /// which is the one thing an inherited DRM fd would hand them.
 const O_CLOEXEC: i32 = 0o2_000_000;
+
+/// `ENOENT`: an object id that no longer names one, as a connector unplugged
+/// between being listed and being read answers.
+const ENOENT: i32 = 2;
+
+/// `EBUSY`, `ENOMEM`, `EINTR` and `EAGAIN`: the answers that say a commit
+/// could not be made now, not that the driver will not take it.
+const EBUSY: i32 = 16;
+const ENOMEM: i32 = 12;
+const EINTR: i32 = 4;
+const EAGAIN: i32 = 11;
 
 /// `DRM_MODE_CONNECTOR_*`, for reporting only. A connector's type does not
 /// change what td does with it — a virtual sink and an HDMI one are scanned out
@@ -203,6 +214,10 @@ pub struct PlaneShape {
     pub modifier_pairs: ModifierPairs,
     /// Its `zpos` bounds, or `None` when it has no range-typed `zpos`.
     pub zpos: Option<(u64, u64)>,
+    /// The CRTC it is on now, or zero for none.
+    pub crtc_id: u32,
+    /// The ids of the properties an atomic commit sets on it.
+    pub properties: PlaneProperties,
 }
 
 /// A plane's `IN_FORMATS`, kept apart from its absence so a hardware log
@@ -223,7 +238,88 @@ const NO_PLANE: PlaneShape = PlaneShape {
     formats: 0,
     modifier_pairs: ModifierPairs::Absent,
     zpos: None,
+    crtc_id: 0,
+    properties: PlaneProperties::NONE,
 };
+
+/// A plane property an atomic commit sets, by the name the kernel gives it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlaneProperty {
+    FbId,
+    CrtcId,
+    SrcX,
+    SrcY,
+    SrcW,
+    SrcH,
+    CrtcX,
+    CrtcY,
+    CrtcW,
+    CrtcH,
+    /// A virtual driver's cursor plane: where in its image the pointer is.
+    HotspotX,
+    HotspotY,
+}
+
+/// Each `PlaneProperty` and its name; its index is the property's place
+/// in `PlaneProperties`.
+const PLANE_PROPERTY_NAMES: [(PlaneProperty, &str); PLANE_PROPERTY_COUNT] = [
+    (PlaneProperty::FbId, "FB_ID"),
+    (PlaneProperty::CrtcId, "CRTC_ID"),
+    (PlaneProperty::SrcX, "SRC_X"),
+    (PlaneProperty::SrcY, "SRC_Y"),
+    (PlaneProperty::SrcW, "SRC_W"),
+    (PlaneProperty::SrcH, "SRC_H"),
+    (PlaneProperty::CrtcX, "CRTC_X"),
+    (PlaneProperty::CrtcY, "CRTC_Y"),
+    (PlaneProperty::CrtcW, "CRTC_W"),
+    (PlaneProperty::CrtcH, "CRTC_H"),
+    (PlaneProperty::HotspotX, "HOTSPOT_X"),
+    (PlaneProperty::HotspotY, "HOTSPOT_Y"),
+];
+const PLANE_PROPERTY_COUNT: usize = 12;
+
+/// The property ids a plane answered for each `PlaneProperty`, zero for one
+/// it does not have.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaneProperties {
+    ids: [u32; PLANE_PROPERTY_COUNT],
+}
+
+impl PlaneProperties {
+    const NONE: PlaneProperties = PlaneProperties {
+        ids: [0; PLANE_PROPERTY_COUNT],
+    };
+
+    fn index(property: PlaneProperty) -> Option<usize> {
+        PLANE_PROPERTY_NAMES
+            .iter()
+            .position(|(named, _)| *named == property)
+    }
+
+    fn record(&mut self, property: PlaneProperty, id: u32) {
+        if let Some(slot) = Self::index(property).and_then(|at| self.ids.get_mut(at)) {
+            *slot = id;
+        }
+    }
+
+    /// The property's id, if the plane has it.
+    pub fn get(&self, property: PlaneProperty) -> Option<u32> {
+        Self::index(property)
+            .and_then(|at| self.ids.get(at))
+            .copied()
+            .filter(|id| *id != 0)
+    }
+
+    /// The property's id, or which one is missing.
+    fn require(&self, property: PlaneProperty) -> Result<u32, sys::DrmFailure> {
+        self.get(property).ok_or(sys::DrmFailure::Missing {
+            property: PLANE_PROPERTY_NAMES
+                .iter()
+                .find(|(named, _)| *named == property)
+                .map_or("PLANE_PROPERTY", |(_, name)| *name),
+        })
+    }
+}
 
 /// Ceilings on discovery's fixed storage. A plane or property list past one
 /// is reported, not truncated; a property's value list past
@@ -365,8 +461,8 @@ pub fn in_formats_pairs(blob: &[u8]) -> Option<usize> {
 
 /// Read the planes `crtc_index` can use, or report why not.
 ///
-/// Never fatal: plane state informs later placement, and a card that will
-/// not describe its planes still drives a primary through the legacy path.
+/// Not fatal here: the report says why, and `open_kms` refuses a card whose
+/// CRTC has no primary plane it can drive.
 fn discover_planes(card: &File, crtc_index: Option<usize>) -> Planes {
     let Some(crtc_index) = crtc_index else {
         return Planes::failed(sys::DrmFailure::Refused {
@@ -395,6 +491,7 @@ enum PropertyUse {
     Kind(PlaneKind),
     Zpos(u64, u64),
     InFormats(u32),
+    Control(PlaneProperty),
     Ignored,
 }
 
@@ -410,13 +507,19 @@ fn classify(property: &sys::DrmProperty, value: u64, values: Option<&[u64]>) -> 
         }
     } else if property.is_named("IN_FORMATS") {
         u32::try_from(value).map_or(PropertyUse::Ignored, PropertyUse::InFormats)
+    } else if let Some((control, _)) = PLANE_PROPERTY_NAMES
+        .iter()
+        .find(|(_, name)| property.is_named(name))
+    {
+        PropertyUse::Control(*control)
     } else {
         PropertyUse::Ignored
     }
 }
 
+/// Read every plane the card lists for this descriptor. Run after
+/// `ClientCap::Atomic`, so primary and cursor planes are listed too.
 fn read_planes(card: &File, crtc_index: usize) -> Result<Planes, sys::DrmFailure> {
-    sys::drm_set_client_cap(card, sys::ClientCap::UniversalPlanes)?;
     let mut ids = [0u32; MAX_CARD_PLANES];
     let ids = sys::drm_plane_ids(card, &mut ids)?;
     let mut planes = Planes::empty();
@@ -428,6 +531,7 @@ fn read_planes(card: &File, crtc_index: usize) -> Result<Planes, sys::DrmFailure
         }
         let mut shape = read_plane_properties(card, id)?;
         shape.formats = plane.format_count;
+        shape.crtc_id = plane.crtc_id;
         planes.add(shape)?;
     }
     Ok(planes)
@@ -436,7 +540,8 @@ fn read_planes(card: &File, crtc_index: usize) -> Result<Planes, sys::DrmFailure
 fn read_plane_properties(card: &File, plane_id: u32) -> Result<PlaneShape, sys::DrmFailure> {
     let mut ids = [0u32; MAX_PLANE_PROPERTIES];
     let mut values = [0u64; MAX_PLANE_PROPERTIES];
-    let count = sys::drm_plane_properties(card, plane_id, &mut ids, &mut values)?;
+    let count =
+        sys::drm_object_properties(card, sys::DrmObject::Plane(plane_id), &mut ids, &mut values)?;
     let mut shape = PlaneShape {
         id: plane_id,
         ..NO_PLANE
@@ -456,10 +561,408 @@ fn read_plane_properties(card: &File, plane_id: u32) -> Result<PlaneShape, sys::
                     .and_then(in_formats_pairs)
                     .map_or(ModifierPairs::Unreadable, ModifierPairs::Count);
             }
+            PropertyUse::Control(control) => shape.properties.record(control, *property_id),
             PropertyUse::Ignored => {}
         }
     }
     Ok(shape)
+}
+
+/// The plane of `kind` a commit on `crtc_id` drives: one already on that
+/// CRTC, else the first on none. A plane another CRTC shows is never taken,
+/// which would change that CRTC's picture and add its completion event to
+/// ours.
+fn select_plane(planes: &Planes, kind: PlaneKind, crtc_id: u32) -> Option<PlaneShape> {
+    let of_kind = || {
+        planes
+            .shapes()
+            .iter()
+            .filter(move |plane| plane.kind == kind)
+    };
+    of_kind()
+        .find(|plane| plane.crtc_id == crtc_id)
+        .or_else(|| of_kind().find(|plane| plane.crtc_id == 0))
+        .copied()
+}
+
+/// The ids of the properties named in `names` on `object`, in that order,
+/// zero for each it does not have.
+fn property_ids<const N: usize>(
+    card: &File,
+    object: sys::DrmObject,
+    names: [&str; N],
+) -> Result<[u32; N], sys::DrmFailure> {
+    let mut ids = [0u32; MAX_PLANE_PROPERTIES];
+    let mut values = [0u64; MAX_PLANE_PROPERTIES];
+    let count = sys::drm_object_properties(card, object, &mut ids, &mut values)?;
+    let mut bounds = [0u64; MAX_PROPERTY_VALUES];
+    let mut found = [0u32; N];
+    for property_id in ids.iter().take(count) {
+        // A property that will not describe itself is not one of the named
+        // ones this asks for; the caller refuses one it needs by name.
+        let Ok(property) = sys::drm_property(card, *property_id, &mut bounds) else {
+            continue;
+        };
+        for (slot, name) in found.iter_mut().zip(names) {
+            if property.is_named(name) {
+                *slot = *property_id;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A property id read as present, or the property named missing.
+fn present(id: u32, property: &'static str) -> Result<u32, sys::DrmFailure> {
+    (id != 0)
+        .then_some(id)
+        .ok_or(sys::DrmFailure::Missing { property })
+}
+
+/// The CRTC an atomic commit drives, and its two properties.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CrtcControl {
+    id: u32,
+    active: u32,
+    mode_id: u32,
+}
+
+impl CrtcControl {
+    fn read(card: &File, id: u32) -> Result<CrtcControl, sys::DrmFailure> {
+        let [active, mode_id] =
+            property_ids(card, sys::DrmObject::Crtc(id), ["ACTIVE", "MODE_ID"])?;
+        Ok(CrtcControl {
+            id,
+            active: present(active, "ACTIVE")?,
+            mode_id: present(mode_id, "MODE_ID")?,
+        })
+    }
+}
+
+/// A connector and its `CRTC_ID` property, which routes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ConnectorControl {
+    id: u32,
+    crtc_id: u32,
+}
+
+impl ConnectorControl {
+    fn read(card: &File, id: u32) -> Result<ConnectorControl, sys::DrmFailure> {
+        let [crtc_id] = property_ids(card, sys::DrmObject::Connector(id), ["CRTC_ID"])?;
+        Ok(ConnectorControl {
+            id,
+            crtc_id: present(crtc_id, "CRTC_ID")?,
+        })
+    }
+}
+
+/// A plane an atomic commit puts a framebuffer on: every property a whole
+/// placement sets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PlaneControl {
+    id: u32,
+    fb_id: u32,
+    crtc_id: u32,
+    /// `SRC_X`, `SRC_Y`, `SRC_W`, `SRC_H`: the framebuffer's rectangle in
+    /// 16.16 fixed point.
+    src: [u32; 4],
+    /// `CRTC_X`, `CRTC_Y`, `CRTC_W`, `CRTC_H`: where on the CRTC it goes.
+    dst: [u32; 4],
+}
+
+impl PlaneControl {
+    fn from_shape(shape: &PlaneShape) -> Result<PlaneControl, sys::DrmFailure> {
+        let properties = &shape.properties;
+        Ok(PlaneControl {
+            id: shape.id,
+            fb_id: properties.require(PlaneProperty::FbId)?,
+            crtc_id: properties.require(PlaneProperty::CrtcId)?,
+            src: [
+                properties.require(PlaneProperty::SrcX)?,
+                properties.require(PlaneProperty::SrcY)?,
+                properties.require(PlaneProperty::SrcW)?,
+                properties.require(PlaneProperty::SrcH)?,
+            ],
+            dst: [
+                properties.require(PlaneProperty::CrtcX)?,
+                properties.require(PlaneProperty::CrtcY)?,
+                properties.require(PlaneProperty::CrtcW)?,
+                properties.require(PlaneProperty::CrtcH)?,
+            ],
+        })
+    }
+
+    /// Show `fb_id` on `crtc`: the framebuffer's `src` rectangle (pixels,
+    /// at `x`, `y`, `width` by `height`) at `dst` on the CRTC.
+    fn place(
+        &self,
+        request: &mut sys::AtomicRequest,
+        crtc: u32,
+        fb_id: u32,
+        src: (u32, u32, u32, u32),
+        dst: (i32, i32, u32, u32),
+    ) -> Result<(), sys::DrmFailure> {
+        let fixed = |pixels: u32| u64::from(pixels) << 16;
+        // `CRTC_X` and `CRTC_Y` are signed ranges, read as the `i64` the
+        // `u64` holds.
+        let signed = |at: i32| i64::from(at).cast_unsigned();
+        let [src_x, src_y, src_w, src_h] = self.src;
+        let [dst_x, dst_y, dst_w, dst_h] = self.dst;
+        for (property, value) in [
+            (self.fb_id, u64::from(fb_id)),
+            (self.crtc_id, u64::from(crtc)),
+            (src_x, fixed(src.0)),
+            (src_y, fixed(src.1)),
+            (src_w, fixed(src.2)),
+            (src_h, fixed(src.3)),
+            (dst_x, signed(dst.0)),
+            (dst_y, signed(dst.1)),
+            (dst_w, u64::from(dst.2)),
+            (dst_h, u64::from(dst.3)),
+        ] {
+            request.set(self.id, property, value)?;
+        }
+        Ok(())
+    }
+
+    /// Take the plane off every CRTC: no framebuffer, no CRTC.
+    fn clear(&self, request: &mut sys::AtomicRequest) -> Result<(), sys::DrmFailure> {
+        request.set(self.id, self.fb_id, 0)?;
+        request.set(self.id, self.crtc_id, 0)
+    }
+}
+
+/// An overlay plane the backend keeps off: the two properties that do it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OverlayControl {
+    id: u32,
+    fb_id: u32,
+    crtc_id: u32,
+}
+
+const NO_OVERLAY: OverlayControl = OverlayControl {
+    id: 0,
+    fb_id: 0,
+    crtc_id: 0,
+};
+
+const NO_CONNECTOR: ConnectorControl = ConnectorControl { id: 0, crtc_id: 0 };
+
+/// How many connectors the saved state may route to the driven CRTC. A
+/// CRTC cloned to more sinks than this is refused rather than restored to
+/// some of them.
+const MAX_ROUTED_CONNECTORS: usize = 8;
+
+/// The cursor plane an atomic commit puts the pointer on: a placement, and
+/// the hotspot properties a virtual driver's cursor plane has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CursorControl {
+    plane: PlaneControl,
+    hotspot: Option<(u32, u32)>,
+}
+
+impl CursorControl {
+    fn from_shape(shape: &PlaneShape) -> Result<CursorControl, sys::DrmFailure> {
+        let hotspot = shape
+            .properties
+            .get(PlaneProperty::HotspotX)
+            .zip(shape.properties.get(PlaneProperty::HotspotY));
+        Ok(CursorControl {
+            plane: PlaneControl::from_shape(shape)?,
+            hotspot,
+        })
+    }
+}
+
+/// Everything an atomic commit on the driven CRTC names, read once at open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct KmsControls {
+    crtc: CrtcControl,
+    connector: ConnectorControl,
+    /// The connectors the saved state routed to the CRTC, the driven one
+    /// among them or not. The modeset detaches the others and the restore
+    /// routes them back.
+    routed: [ConnectorControl; MAX_ROUTED_CONNECTORS],
+    routed_len: usize,
+    primary: PlaneControl,
+    /// The cursor plane the pointer is shown on, when the backend drives
+    /// one. Every commit that names the whole state names it.
+    cursor: Option<CursorControl>,
+    /// The overlay planes on the CRTC or on none, which every modeset turns
+    /// off: nothing is placed on them yet.
+    overlays: [OverlayControl; MAX_CRTC_PLANES],
+    overlays_len: usize,
+}
+
+impl KmsControls {
+    fn routed(&self) -> &[ConnectorControl] {
+        self.routed.get(..self.routed_len).unwrap_or_default()
+    }
+
+    fn overlays(&self) -> &[OverlayControl] {
+        self.overlays.get(..self.overlays_len).unwrap_or_default()
+    }
+
+    /// The whole lit state: `mode_blob` on the CRTC, the driven connector
+    /// routed to it and every other one the saved state routed there
+    /// detached, `fb_id` filling the primary plane at `width` by `height`,
+    /// `cursor` on the cursor plane, and every overlay off.
+    fn lit(
+        &self,
+        request: &mut sys::AtomicRequest,
+        mode_blob: u32,
+        (width, height): (u32, u32),
+        fb_id: u32,
+        cursor: CursorState,
+    ) -> Result<(), sys::DrmFailure> {
+        let crtc = self.crtc.id;
+        request.set(crtc, self.crtc.mode_id, u64::from(mode_blob))?;
+        request.set(crtc, self.crtc.active, 1)?;
+        request.set(self.connector.id, self.connector.crtc_id, u64::from(crtc))?;
+        for other in self.routed() {
+            if other.id != self.connector.id {
+                request.set(other.id, other.crtc_id, 0)?;
+            }
+        }
+        self.primary.place(
+            request,
+            crtc,
+            fb_id,
+            (0, 0, width, height),
+            (0, 0, width, height),
+        )?;
+        self.cursor(request, cursor)?;
+        for overlay in self.overlays() {
+            request.set(overlay.id, overlay.fb_id, 0)?;
+            request.set(overlay.id, overlay.crtc_id, 0)?;
+        }
+        Ok(())
+    }
+
+    /// One frame: `fb_id` on the primary plane when there is a new one, and
+    /// `cursor` on the cursor plane when it changes; nothing else. A cursor
+    /// change alone names no primary framebuffer, so a driver that uploads
+    /// on every `FB_ID` (virtio-gpu) uploads nothing for it; the cursor
+    /// plane brings its CRTC into the commit, and with it the event.
+    fn flip(
+        &self,
+        request: &mut sys::AtomicRequest,
+        fb_id: Option<u32>,
+        cursor: Option<CursorState>,
+    ) -> Result<(), sys::DrmFailure> {
+        if let Some(fb_id) = fb_id {
+            request.set(self.primary.id, self.primary.fb_id, u64::from(fb_id))?;
+        }
+        match cursor {
+            Some(cursor) => self.cursor(request, cursor),
+            None => Ok(()),
+        }
+    }
+
+    /// `cursor` on the cursor plane: its image unscaled at its corner, with
+    /// the hotspot where the plane has one; or the plane on nothing. A
+    /// backend without a cursor plane names nothing, and shows nothing.
+    fn cursor(
+        &self,
+        request: &mut sys::AtomicRequest,
+        cursor: CursorState,
+    ) -> Result<(), sys::DrmFailure> {
+        let Some(control) = self.cursor else {
+            return match cursor {
+                CursorState::Hidden => Ok(()),
+                CursorState::Shown { .. } => Err(sys::DrmFailure::Missing {
+                    property: "CURSOR_PLANE",
+                }),
+            };
+        };
+        let CursorState::Shown {
+            fb_id,
+            x,
+            y,
+            width,
+            height,
+            hot_x,
+            hot_y,
+        } = cursor
+        else {
+            return control.plane.clear(request);
+        };
+        control.plane.place(
+            request,
+            self.crtc.id,
+            fb_id,
+            (0, 0, width, height),
+            (x, y, width, height),
+        )?;
+        if let Some((hotspot_x, hotspot_y)) = control.hotspot {
+            let signed = |at: i32| i64::from(at).cast_unsigned();
+            request.set(control.plane.id, hotspot_x, signed(hot_x))?;
+            request.set(control.plane.id, hotspot_y, signed(hot_y))?;
+        }
+        Ok(())
+    }
+
+    /// The CRTC off: no mode, not active, no connector, no primary
+    /// framebuffer and nothing on the cursor plane, so the sink loses its
+    /// signal.
+    fn dark(&self, request: &mut sys::AtomicRequest) -> Result<(), sys::DrmFailure> {
+        request.set(self.crtc.id, self.crtc.active, 0)?;
+        request.set(self.crtc.id, self.crtc.mode_id, 0)?;
+        request.set(self.connector.id, self.connector.crtc_id, 0)?;
+        self.primary.clear(request)?;
+        self.cursor(request, CursorState::Hidden)
+    }
+
+    /// Put back what `saved` read, with `saved_blob` holding its mode, or
+    /// turn the CRTC off when there is no blob, because the saved state is
+    /// not one a commit can replay (`is_restorable`). Either way the cursor
+    /// plane is cleared, so the restored picture carries no image this
+    /// process put there.
+    fn restore(
+        &self,
+        request: &mut sys::AtomicRequest,
+        saved: &sys::DrmModeCrtc,
+        saved_blob: Option<u32>,
+    ) -> Result<(), sys::DrmFailure> {
+        let crtc = self.crtc.id;
+        let Some(blob) = saved_blob else {
+            // Off, with every connector the saved state routed detached and
+            // every overlay off, which a CRTC switched off may not keep.
+            self.dark(request)?;
+            for other in self.routed() {
+                if other.id != self.connector.id {
+                    request.set(other.id, other.crtc_id, 0)?;
+                }
+            }
+            for overlay in self.overlays() {
+                request.set(overlay.id, overlay.fb_id, 0)?;
+                request.set(overlay.id, overlay.crtc_id, 0)?;
+            }
+            return Ok(());
+        };
+        request.set(crtc, self.crtc.mode_id, u64::from(blob))?;
+        request.set(crtc, self.crtc.active, 1)?;
+        if !self
+            .routed()
+            .iter()
+            .any(|routed| routed.id == self.connector.id)
+        {
+            request.set(self.connector.id, self.connector.crtc_id, 0)?;
+        }
+        for routed in self.routed() {
+            request.set(routed.id, routed.crtc_id, u64::from(crtc))?;
+        }
+        let width = u32::from(saved.mode.hdisplay);
+        let height = u32::from(saved.mode.vdisplay);
+        self.primary.place(
+            request,
+            crtc,
+            saved.fb_id,
+            (saved.x, saved.y, width, height),
+            (0, 0, width, height),
+        )?;
+        self.cursor(request, CursorState::Hidden)
+    }
 }
 
 /// Is this CRTC actually showing what was asked for?
@@ -527,39 +1030,22 @@ fn buffer_covers_scanout(pitch: u32, width: u32, height: u32, size: u64) -> Resu
     Ok(())
 }
 
-/// Can this saved state be sent back as-is?
+/// Can this saved state be replayed, or must the restore switch the CRTC
+/// off?
 ///
-/// Split out of `restorable` so the shapes the kernel refuses are testable
-/// against recorded CRTC states rather than against a card, for the reason
-/// `crtc_shows` is split out. All three have to hold at once: a mode to set, a
-/// framebuffer to set it onto, and at least one connector to send it to. Any
-/// one missing and `SETCRTC` answers `-EINVAL` or `-ENOENT` rather than
-/// restoring anything.
-fn is_restorable(saved: &sys::DrmModeCrtc, connectors: &[u32]) -> bool {
+/// Split out so the shapes a replay cannot express are testable against
+/// recorded CRTC states rather than against a card, for the reason
+/// `crtc_shows` is split out. All three have to hold at once: a mode to set,
+/// a framebuffer to put on the primary plane, and at least one connector to
+/// send it to. The gap is reachable: `drm_mode_getcrtc` fills `mode_valid`
+/// from `crtc->state->enable` and `fb_id` from the primary plane
+/// INDEPENDENTLY (`drm_crtc.c:577`, `:562`), so an enabled CRTC with no
+/// primary framebuffer reads back as `mode_valid = 1, fb_id = 0`, and a mode
+/// with no connector is one the atomic check refuses as an enabled CRTC
+/// with none. Switching off is a worse restore than the real one and a
+/// better one than a commit sent and silently failed.
+fn is_restorable(saved: &sys::DrmModeCrtc, connectors: &[ConnectorControl]) -> bool {
     saved.mode_valid != 0 && saved.fb_id != 0 && !connectors.is_empty()
-}
-
-/// A saved CRTC state as a request `SETCRTC` will accept: itself when it is
-/// restorable, and otherwise "switch the CRTC off", the one request that is
-/// always well-formed.
-///
-/// The saved state and a well-formed request are not the same thing, and the
-/// gap is reachable. `drm_mode_getcrtc` fills `mode_valid` from
-/// `crtc->state->enable` and `fb_id` from the primary plane INDEPENDENTLY
-/// (`drm_crtc.c:577`, `:562`), so an enabled CRTC with no primary framebuffer
-/// reads back as `mode_valid = 1, fb_id = 0`. Replaying that asks the kernel
-/// to look up framebuffer 0, which answers `-ENOENT` (`:773`). Two more shapes
-/// are refused outright: a mode with no connectors (`:824`) and connectors
-/// with no mode or no framebuffer (`:830`). Switching off is a worse restore
-/// than the real one and a better one than a request sent and silently failed.
-fn restorable(saved: sys::DrmModeCrtc, connectors: Vec<u32>) -> (sys::DrmModeCrtc, Vec<u32>) {
-    if is_restorable(&saved, &connectors) {
-        return (saved, connectors);
-    }
-    let mut off = saved;
-    off.mode_valid = 0;
-    off.fb_id = 0;
-    (off, Vec::new())
 }
 
 /// Which connectors the kernel is currently routing to `crtc_id`.
@@ -842,8 +1328,8 @@ impl Drop for Registration {
 }
 
 /// One scanout buffer the backend owns outright: a dumb buffer, its mapping,
-/// and, for the primary's two, its framebuffer registration. A cursor image
-/// has none: the legacy cursor ioctls name it by handle.
+/// and its framebuffer registration, XRGB for a frame and ARGB for a cursor
+/// image.
 ///
 /// Released in the reverse of acquisition, by field order: `region` is
 /// declared first, so it unmaps before the registration unregisters and
@@ -857,37 +1343,36 @@ pub struct ScanoutBuffer {
 }
 
 impl ScanoutBuffer {
-    /// Allocate and map one buffer, unregistered, answering the kernel's
-    /// pitch beside it.
+    /// Allocate, map and register one buffer in `format`, answering the
+    /// kernel's pitch beside it.
     ///
     /// The registration guard exists before anything after the allocation
     /// can fail, so every `?` below releases what was taken: the locals drop
-    /// in reverse, the mapping first.
-    fn map(card: &Card, width: u32, height: u32) -> Result<(ScanoutBuffer, u32), String> {
+    /// in reverse, the mapping first, and a refused registration drops the
+    /// mapped buffer, which releases it.
+    fn allocate(
+        card: &Card,
+        format: sys::FbFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<(ScanoutBuffer, u32), String> {
         let buffer = sys::drm_create_dumb(&**card, width, height)?;
-        let registration = Registration {
+        let mut registration = Registration {
             card: Arc::clone(card),
             handle: buffer.handle,
             fb_id: 0,
         };
         buffer_covers_scanout(buffer.pitch, width, height, buffer.size)?;
         let region = sys::drm_map_dumb(&**card, &buffer)?;
+        let (pitch, handle) = (buffer.pitch, buffer.handle);
+        registration.fb_id = sys::drm_add_fb(&**card, format, (width, height), pitch, handle)?;
         Ok((
             ScanoutBuffer {
                 region,
                 registration,
             },
-            buffer.pitch,
+            pitch,
         ))
-    }
-
-    /// Allocate, map and register one buffer at the mode's size. A refused
-    /// registration drops the mapped buffer, which releases it.
-    fn allocate(card: &Card, width: u32, height: u32) -> Result<(ScanoutBuffer, u32), String> {
-        let (mut buffer, pitch) = ScanoutBuffer::map(card, width, height)?;
-        let handle = buffer.registration.handle;
-        buffer.registration.fb_id = sys::drm_add_fb(&**card, width, height, pitch, handle)?;
-        Ok((buffer, pitch))
     }
 }
 
@@ -899,8 +1384,6 @@ impl ScanoutBuffer {
 pub trait ScanoutMemory {
     fn bytes_mut(&mut self) -> &mut [u8];
     fn fb_id(&self) -> u32;
-    /// The GEM handle, which a cursor image is named by.
-    fn handle(&self) -> u32;
 }
 
 impl ScanoutMemory for ScanoutBuffer {
@@ -911,40 +1394,61 @@ impl ScanoutMemory for ScanoutBuffer {
     fn fb_id(&self) -> u32 {
         self.registration.fb_id
     }
+}
 
-    fn handle(&self) -> u32 {
-        self.registration.handle
+/// What the cursor plane shows, or is asked to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorState {
+    Hidden,
+    /// Framebuffer `fb_id`, `width` by `height`, with its corner at `x`,
+    /// `y` on the CRTC and the pointer on its pixel `hot_x`, `hot_y`.
+    Shown {
+        fb_id: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        hot_x: i32,
+        hot_y: i32,
+    },
+}
+
+impl CursorState {
+    fn fb_id(self) -> Option<u32> {
+        match self {
+            CursorState::Hidden => None,
+            CursorState::Shown { fb_id, .. } => Some(fb_id),
+        }
     }
 }
 
 /// What a swap chain asks of the CRTC it drives, for `ScanoutMemory`'s
-/// reason.
+/// reason. Each is one atomic commit.
 pub trait ScanoutCrtc {
-    /// Queue `fb_id` for the next vblank, tagged `cookie`.
-    fn flip(&mut self, fb_id: u32, cookie: u64) -> Result<(), String>;
-    /// Put `fb_id` on the CRTC now, by modeset, and confirm it took.
-    fn set(&mut self, fb_id: u32) -> Result<(), String>;
-    /// Turn the CRTC off: no mode, no framebuffer, no connector, so the
-    /// sink loses its signal and sleeps. `set` lights it again.
-    fn off(&mut self) -> Result<(), String>;
-    /// Show a cursor image with its corner at `x`, `y`.
-    fn show_cursor(
+    /// Queue `fb_id` on the primary plane, when there is one, and `cursor`
+    /// on the cursor plane when it changes, tagged `cookie`.
+    fn flip(
         &mut self,
-        shape: sys::CursorShape,
-        x: i32,
-        y: i32,
+        fb_id: Option<u32>,
+        cursor: Option<CursorState>,
+        cookie: u64,
     ) -> Result<(), sys::DrmFailure>;
-    /// Move the cursor image shown.
-    fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), sys::DrmFailure>;
-    /// Take any image off the CRTC's cursor plane.
-    fn hide_cursor(&mut self) -> Result<(), sys::DrmFailure>;
+    /// Put `fb_id` on the CRTC now, by modeset, with `cursor` on its cursor
+    /// plane, and confirm it took.
+    fn set(&mut self, fb_id: u32, cursor: CursorState) -> Result<(), String>;
+    /// Turn the CRTC off: no mode, no framebuffer, no connector, nothing on
+    /// its cursor plane, so the sink loses its signal and sleeps. `set`
+    /// lights it again.
+    fn off(&mut self) -> Result<(), String>;
+    /// Ask whether the cursor plane would take `cursor`, applying nothing.
+    fn test_cursor(&mut self, cursor: CursorState) -> Result<(), sys::DrmFailure>;
 }
 
 /// The CRTC the backend drives, mastership over it, and the state to put back.
 ///
 /// Its `Drop` restores the saved state and then gives mastership back, in that
-/// order because the restore is a `SETCRTC`, the one step the kernel flags
-/// `DRM_MASTER` (`drm_ioctl.c:687`). It is declared FIRST in
+/// order because the restore is an atomic commit, which the kernel flags
+/// `DRM_MASTER` (`drm_ioctl.c:714`). It is declared FIRST in
 /// `SwapChain`, so it runs before any buffer is unregistered -- unregistering
 /// a framebuffer the CRTC still scans out blanks the CRTC, which the restore
 /// would then have to light again.
@@ -957,86 +1461,112 @@ pub trait ScanoutCrtc {
 /// restores the fbdev client once the last one closes.
 pub struct CardCrtc {
     card: Card,
-    crtc_id: u32,
-    connector_id: u32,
+    controls: KmsControls,
     mode: sys::DrmModeInfo,
-    saved: sys::DrmModeCrtc,
-    routed: Vec<u32>,
+    /// The mode as the blob every lit commit names.
+    mode_blob: ModeBlob,
+    /// The commit `Drop` makes, built at open from the state read then.
+    restore: sys::AtomicRequest,
+    /// The saved mode's blob, which `restore` names; none when the restore
+    /// switches the CRTC off. Released after the restore, with `mode_blob`.
+    _saved_blob: Option<ModeBlob>,
 }
 
-impl ScanoutCrtc for CardCrtc {
-    fn flip(&mut self, fb_id: u32, cookie: u64) -> Result<(), String> {
-        sys::drm_page_flip(&*self.card, self.crtc_id, fb_id, cookie)
-    }
+/// A mode blob this descriptor created, destroyed on drop. A commit that
+/// named it holds its own reference, so destroying it never changes the
+/// screen.
+struct ModeBlob {
+    card: Card,
+    id: u32,
+}
 
-    /// Read back: `SETCRTC` answering success says the request was accepted,
-    /// not that this framebuffer is the one the CRTC is committed to. The
-    /// kernel may validate the request into another mode, and a driver that
-    /// kept the previous framebuffer would still answer success.
-    fn set(&mut self, fb_id: u32) -> Result<(), String> {
-        self.modeset(Some(fb_id))?;
-        let live = sys::drm_get_crtc(&*self.card, self.crtc_id)?;
-        crtc_shows(&live, self.crtc_id, fb_id, &self.mode)
+impl ModeBlob {
+    fn create(card: &Card, mode: &sys::DrmModeInfo) -> Result<ModeBlob, sys::DrmFailure> {
+        Ok(ModeBlob {
+            card: Arc::clone(card),
+            id: sys::drm_create_mode_blob(&**card, mode)?,
+        })
     }
+}
 
-    fn off(&mut self) -> Result<(), String> {
-        self.modeset(None)
+impl Drop for ModeBlob {
+    fn drop(&mut self) {
+        let _ = sys::drm_destroy_blob(&*self.card, self.id);
     }
+}
 
-    fn show_cursor(
-        &mut self,
-        shape: sys::CursorShape,
-        x: i32,
-        y: i32,
-    ) -> Result<(), sys::DrmFailure> {
-        sys::drm_cursor_show(&*self.card, self.crtc_id, shape, x, y)
-    }
-
-    fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), sys::DrmFailure> {
-        sys::drm_cursor_move(&*self.card, self.crtc_id, x, y)
-    }
-
-    fn hide_cursor(&mut self) -> Result<(), sys::DrmFailure> {
-        sys::drm_cursor_hide(&*self.card, self.crtc_id)
-    }
+/// A refused KMS request as the backend's error, naming what was asked.
+/// The one place a `DrmFailure` becomes a string.
+fn refused(what: &str, failure: sys::DrmFailure) -> String {
+    format!("{what}: {failure}")
 }
 
 impl CardCrtc {
-    /// The backend's one forward `SETCRTC`: `fb_id` at the selected mode on
-    /// the selected connector, or, with none, the CRTC off -- an empty
-    /// connector list with `mode_valid` clear, which is how
-    /// `drm_mode_setcrtc` is asked to disable a CRTC.
-    fn modeset(&mut self, fb_id: Option<u32>) -> Result<(), String> {
-        let mut wanted = sys::DrmModeCrtc::empty();
-        wanted.crtc_id = self.crtc_id;
-        if let Some(fb_id) = fb_id {
-            wanted.fb_id = fb_id;
-            wanted.mode_valid = 1;
-            wanted.mode = self.mode;
-        }
-        let mut selected = [self.connector_id];
-        let connectors = selected
-            .get_mut(..usize::from(fb_id.is_some()))
-            .ok_or("the selected connector list is empty")?;
-        sys::drm_set_crtc(&*self.card, &wanted, connectors)?;
-        Ok(())
+    fn commit(
+        &mut self,
+        mut request: sys::AtomicRequest,
+        mode: sys::AtomicMode,
+    ) -> Result<(), sys::DrmFailure> {
+        sys::drm_atomic_commit(&*self.card, &mut request, mode)
+    }
+}
+
+impl ScanoutCrtc for CardCrtc {
+    fn flip(
+        &mut self,
+        fb_id: Option<u32>,
+        cursor: Option<CursorState>,
+        cookie: u64,
+    ) -> Result<(), sys::DrmFailure> {
+        let mut request = sys::AtomicRequest::new();
+        self.controls.flip(&mut request, fb_id, cursor)?;
+        self.commit(request, sys::AtomicMode::Flip { user_data: cookie })
+    }
+
+    /// Read back: a modeset answering success says the commit was accepted,
+    /// not that this framebuffer is the one the CRTC is committed to. The
+    /// kernel may validate the request into another mode, and a driver that
+    /// kept the previous framebuffer would still answer success.
+    fn set(&mut self, fb_id: u32, cursor: CursorState) -> Result<(), String> {
+        let size = (u32::from(self.mode.hdisplay), u32::from(self.mode.vdisplay));
+        let mut request = sys::AtomicRequest::new();
+        self.controls
+            .lit(&mut request, self.mode_blob.id, size, fb_id, cursor)
+            .and_then(|()| self.commit(request, sys::AtomicMode::Modeset))
+            .map_err(|failure| refused("modeset", failure))?;
+        let live = sys::drm_get_crtc(&*self.card, self.controls.crtc.id)?;
+        crtc_shows(&live, self.controls.crtc.id, fb_id, &self.mode)
+    }
+
+    fn off(&mut self) -> Result<(), String> {
+        let mut request = sys::AtomicRequest::new();
+        self.controls
+            .dark(&mut request)
+            .and_then(|()| self.commit(request, sys::AtomicMode::Modeset))
+            .map_err(|failure| refused("turn the CRTC off", failure))
+    }
+
+    fn test_cursor(&mut self, cursor: CursorState) -> Result<(), sys::DrmFailure> {
+        let mut request = sys::AtomicRequest::new();
+        self.controls.cursor(&mut request, cursor)?;
+        self.commit(request, sys::AtomicMode::Test)
     }
 }
 
 impl Drop for CardCrtc {
     fn drop(&mut self) {
-        // The cursor plane first, while still master: the restored picture
-        // must carry no cursor image this process or an earlier master put
-        // there. A CRTC without a working cursor refuses harmlessly.
-        let _ = sys::drm_cursor_hide(&*self.card, self.crtc_id);
         // Reported rather than swallowed: a failed restore leaves a screen in a
         // state nothing intended. On stderr, because stdout carries the boot
-        // markers the image's check reads whole-line.
-        if let Err(error) = sys::drm_set_crtc(&*self.card, &self.saved, &mut self.routed) {
+        // markers the image's check reads whole-line. The restore clears the
+        // cursor plane in the same commit, so the restored picture carries no
+        // image this process put there.
+        if let Err(failure) =
+            sys::drm_atomic_commit(&*self.card, &mut self.restore, sys::AtomicMode::Modeset)
+        {
             let _ = writeln!(
                 std::io::stderr(),
-                "td-compositor: restoring CRTC {} failed: {error}",
-                self.crtc_id
+                "td-compositor: restoring CRTC {} failed: {failure}",
+                self.controls.crtc.id
             );
         }
         let _ = sys::drm_drop_master(&*self.card);
@@ -1061,23 +1591,34 @@ struct Slot<M> {
     owed: Option<DamageRegion>,
 }
 
-/// The cursor plane's two images at the plane's size, written alternately
-/// so the one being scanned out is never the one being written.
+/// The cursor plane's two images at the plane's size, and what the plane is
+/// asked to show and shows. A new image is written only into a buffer
+/// neither on glass nor in flight.
 struct CursorImages<M> {
     buffers: [M; 2],
     size: CursorPlaneSize,
-    /// Which of `buffers` the next image goes into.
-    next: usize,
+    /// What the runtime last asked for, committed or not.
+    staged: CursorState,
+    /// What the plane shows: the state the last completed or blocking
+    /// commit carried.
+    glass: CursorState,
+    /// A refusal not yet taken by `take_cursor_fault`.
+    fault: Option<CursorFault>,
+    /// The plane refused a change, so it takes no new image; one more
+    /// clear is tried, and once that has been carried or refused nothing
+    /// is asked of the plane again.
+    abandoned: bool,
+    clear_tried: bool,
 }
 
 /// What the cursor plane probe found, for the KMS marker: one
 /// whitespace-free field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CursorReport {
-    /// Discovery listed no cursor plane for the driven CRTC.
+    /// Discovery listed no cursor plane free for the driven CRTC.
     Absent,
-    /// The planes, the plane's size or its two images could not be had,
-    /// or the plane refused a clear.
+    /// The planes, the plane's properties, its size or its two images
+    /// could not be had, or the plane refused a test of an image.
     Unavailable(sys::DrmFailure),
     /// The plane is the pointer's, at this size as used: capped at
     /// `MAX_CURSOR_DIMENSION`.
@@ -1111,43 +1652,33 @@ fn cursor_extent(answer: Result<u64, sys::DrmFailure>) -> Result<u32, CursorRepo
     })
 }
 
-/// Whether discovery listed a cursor plane for the driven CRTC. Planes it
-/// could not read leave that unknown, which is not absence.
-fn cursor_listed(planes: &Planes) -> Result<(), CursorReport> {
+/// The cursor plane discovery found for the driven CRTC, on it or on none,
+/// and its properties. Planes it could not read leave that unknown, which
+/// is not absence.
+fn cursor_listed(planes: &Planes, crtc_id: u32) -> Result<CursorControl, CursorReport> {
     if let Some(failure) = planes.failure {
         return Err(CursorReport::Unavailable(failure));
     }
-    if planes
-        .shapes()
-        .iter()
-        .any(|plane| plane.kind == PlaneKind::Cursor)
-    {
-        Ok(())
-    } else {
-        Err(CursorReport::Absent)
-    }
+    let shape = select_plane(planes, PlaneKind::Cursor, crtc_id).ok_or(CursorReport::Absent)?;
+    CursorControl::from_shape(&shape).map_err(CursorReport::Unavailable)
 }
 
-/// One cursor image buffer. The legacy cursor ioctls read it at a pitch of
-/// exactly `width * 4`, so a driver that pads the row cannot be used.
+/// One cursor image buffer, registered as ARGB8888. amdgpu's display core
+/// reads a cursor at a pitch of exactly `width * 4`, so a driver that pads
+/// the row cannot be used.
 fn cursor_buffer(card: &Card, width: u32, height: u32) -> Result<ScanoutBuffer, CursorReport> {
     let refused = |operation| CursorReport::Unavailable(sys::DrmFailure::Refused { operation });
-    let (buffer, pitch) =
-        ScanoutBuffer::map(card, width, height).map_err(|_| refused("CURSOR_BUFFER"))?;
+    let (buffer, pitch) = ScanoutBuffer::allocate(card, sys::FbFormat::Argb8888, width, height)
+        .map_err(|_| refused("CURSOR_BUFFER"))?;
     if Some(pitch) != width.checked_mul(4) {
         return Err(refused("CURSOR_PITCH"));
     }
     Ok(buffer)
 }
 
-/// The cursor plane's size as used and two images, when discovery found a
-/// cursor plane for the driven CRTC. Never fatal: without one the pointer
-/// is drawn into the frame.
-fn cursor_plane(
-    card: &Card,
-    planes: &Planes,
-) -> Result<([ScanoutBuffer; 2], CursorPlaneSize), CursorReport> {
-    cursor_listed(planes)?;
+/// The cursor plane's size as used and two images. Never fatal: without
+/// them the pointer is drawn into the frame.
+fn cursor_images(card: &Card) -> Result<([ScanoutBuffer; 2], CursorPlaneSize), CursorReport> {
     let width = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Width))?;
     let height = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Height))?;
     let first = cursor_buffer(card, width, height)?;
@@ -1222,7 +1753,10 @@ fn cursor_fault(failure: sys::DrmFailure) -> CursorFault {
         sys::DrmFailure::Errno { operation, errno } => CursorFault::Refused { operation, errno },
         sys::DrmFailure::Refused { operation }
         | sys::DrmFailure::Interrupted { operation }
-        | sys::DrmFailure::Exceeds { operation, .. } => CursorFault::Refused {
+        | sys::DrmFailure::Exceeds { operation, .. }
+        | sys::DrmFailure::Missing {
+            property: operation,
+        } => CursorFault::Refused {
             operation,
             errno: 0,
         },
@@ -1232,11 +1766,11 @@ fn cursor_fault(failure: sys::DrmFailure) -> CursorFault {
 /// Two scanout buffers alternating on one CRTC: the KMS output backend.
 ///
 /// One buffer is FRONT -- on glass, or about to be replaced by a queued flip
-/// -- and the other is written and flipped to. At most one flip is in flight.
-/// The runtime keeps it that way by owing a paint rather than taking one
-/// while a flip is queued; `present` refuses a second flip rather than
-/// trusting that, since a CRTC with a flip pending answers `-EBUSY` to
-/// another.
+/// -- and the other is written and flipped to. At most one commit is in
+/// flight, a frame's or the cursor plane's alone. The runtime keeps it that
+/// way by owing a paint rather than taking one while a commit is queued;
+/// `present` refuses a second rather than trusting that, since a CRTC with a
+/// commit pending answers `-EBUSY` to another.
 ///
 /// Rendering goes into `frame`, ordinary memory, and only what the back
 /// buffer lacks is copied into it: the rectangles callers named since that
@@ -1248,12 +1782,13 @@ pub struct SwapChain<C, M> {
     crtc: C,
     buffers: [Slot<M>; 2],
     /// The cursor plane's images, when the CRTC has a plane that took the
-    /// probe. After `crtc`, so the plane is hidden before they are freed.
+    /// probe. After `crtc`, whose restore clears the plane before they are
+    /// freed.
     cursor: Option<CursorImages<M>>,
     /// Which of `buffers` is front: 0 or 1.
     front: usize,
-    /// The frame a flip is in flight for, and the buffer it flips to.
-    queued: Option<(FrameId, usize)>,
+    /// The commit in flight.
+    queued: Option<Queued>,
     /// Whether the front buffer is known to be on glass. False before the
     /// first modeset answers and across a failed recovery.
     shown: bool,
@@ -1277,6 +1812,16 @@ pub struct SwapChain<C, M> {
     stride: usize,
 }
 
+/// A commit in flight: its frame, the buffer it puts on the primary plane
+/// (the front one for a cursor change alone), and what the cursor plane
+/// shows once it lands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Queued {
+    frame: FrameId,
+    buffer: usize,
+    cursor: CursorState,
+}
+
 /// The KMS backend as `run --card` builds it.
 pub type Kms = SwapChain<CardCrtc, ScanoutBuffer>;
 
@@ -1286,7 +1831,8 @@ pub type Kms = SwapChain<CardCrtc, ScanoutBuffer>;
 pub const FIRST_FLIP: FrameId = FrameId::FIRST.next();
 
 impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
-    /// Build the chain and modeset onto a blank buffer 0.
+    /// Build the chain and modeset onto a blank buffer 0, the cursor plane
+    /// clear.
     ///
     /// The modeset is issued on the ASSEMBLED chain rather than before it, so
     /// a modeset that fails unwinds in field order: the CRTC's restore before
@@ -1345,14 +1891,15 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
             stride,
         };
         let fb_id = chain.fb_id(0)?;
-        chain.crtc.set(fb_id)?;
+        chain.crtc.set(fb_id, CursorState::Hidden)?;
         chain.shown = true;
         Ok(chain)
     }
 
     /// Take the cursor plane, given its two images: cleared transparent,
-    /// and kept only if the plane takes a hide, which a CRTC with no
-    /// working cursor refuses. Refused images are dropped, which frees them.
+    /// and kept only if the plane passes a test of showing one, which a
+    /// driver that cannot scan this image out refuses. Refused images are
+    /// dropped, which frees them. The modeset already cleared the plane.
     fn with_cursor(mut self, images: [M; 2], size: CursorPlaneSize) -> (Self, CursorReport) {
         let mut images = images;
         let bytes = size.width.saturating_mul(size.height).saturating_mul(4);
@@ -1367,13 +1914,36 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
             };
             pixels.fill(0);
         }
-        if let Err(failure) = self.crtc.hide_cursor() {
+        let (Ok(width), Ok(height)) = (u32::try_from(size.width), u32::try_from(size.height))
+        else {
+            return (
+                self,
+                CursorReport::Unavailable(sys::DrmFailure::Refused {
+                    operation: "CURSOR_SIZE",
+                }),
+            );
+        };
+        let [first, _] = &images;
+        let probe = CursorState::Shown {
+            fb_id: first.fb_id(),
+            x: 0,
+            y: 0,
+            width,
+            height,
+            hot_x: 0,
+            hot_y: 0,
+        };
+        if let Err(failure) = self.crtc.test_cursor(probe) {
             return (self, CursorReport::Unavailable(failure));
         }
         self.cursor = Some(CursorImages {
             buffers: images,
             size,
-            next: 0,
+            staged: CursorState::Hidden,
+            glass: CursorState::Hidden,
+            fault: None,
+            abandoned: false,
+            clear_tried: false,
         });
         (self, CursorReport::Plane(size))
     }
@@ -1385,22 +1955,138 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
             .ok_or_else(|| format!("the swap chain has no buffer {index}"))
     }
 
-    /// The buffer `frame` was queued to, taken out of flight. Anything but
-    /// the queued frame is refused: a completion this chain cannot place is
-    /// not one it may act on.
-    fn queued_buffer(&self, frame: FrameId) -> Result<usize, String> {
+    /// The commit in flight for `frame`. Anything but the queued frame is
+    /// refused: a completion this chain cannot place is not one it may act
+    /// on.
+    fn queued_for(&self, frame: FrameId) -> Result<Queued, String> {
         match self.queued {
-            Some((queued, back)) if queued == frame => Ok(back),
-            Some((queued, _)) => Err(format!(
+            Some(queued) if queued.frame == frame => Ok(queued),
+            Some(queued) => Err(format!(
                 "frame {:#x} is not the frame in flight, {:#x}",
                 frame.cookie(),
-                queued.cookie()
+                queued.frame.cookie()
             )),
             None => Err(format!(
                 "frame {:#x} is not in flight: nothing is",
                 frame.cookie()
             )),
         }
+    }
+
+    /// What the cursor plane shows now, `Hidden` without one.
+    fn cursor_glass(&self) -> CursorState {
+        self.cursor
+            .as_ref()
+            .map_or(CursorState::Hidden, |images| images.glass)
+    }
+
+    /// The cursor change the next commit carries: what is staged, when it
+    /// differs from what the plane shows. An abandoned plane is asked for
+    /// its one last clear and then nothing.
+    fn cursor_change(&self) -> Option<CursorState> {
+        let images = self.cursor.as_ref()?;
+        if images.abandoned && images.clear_tried {
+            return None;
+        }
+        (images.staged != images.glass).then_some(images.staged)
+    }
+
+    /// A commit that carried a cursor change was refused. A refusal that
+    /// says the plane will not take it (`refuses_the_plane`) abandons the
+    /// plane, reported once; a refused last clear is the end of asking. Any
+    /// other leaves the change staged for the next commit.
+    fn cursor_refused(&mut self, failure: sys::DrmFailure) {
+        if !refuses_the_plane(failure) {
+            return;
+        }
+        let Some(images) = self.cursor.as_mut() else {
+            return;
+        };
+        if images.abandoned {
+            images.clear_tried = true;
+            return;
+        }
+        images.abandoned = true;
+        images.staged = CursorState::Hidden;
+        images.fault = Some(cursor_fault(failure));
+    }
+
+    /// Queue `fb_id` on the primary plane, or nothing there for a cursor
+    /// change alone, with the staged cursor change when there is one, as
+    /// `frame`. Answers what the cursor plane will show once it lands, or
+    /// `None` when nothing was queued.
+    ///
+    /// A refused commit that carried an image or a move is retried once as
+    /// the frame alone, so the plane never holds a frame back. A refused
+    /// clear is not: a frame never goes out without the clear staged before
+    /// it, which is what keeps a private screen's frame from reaching the
+    /// glass under a client's cursor image. The paint stays owed instead,
+    /// and once an abandoned plane's last clear has been refused too, frames
+    /// go without it.
+    fn queue(&mut self, fb_id: Option<u32>, frame: FrameId) -> Result<Option<CursorState>, String> {
+        let glass = self.cursor_glass();
+        let change = self.cursor_change();
+        match self.crtc.flip(fb_id, change, frame.cookie()) {
+            Ok(()) => {
+                if let Some(images) = self.cursor.as_mut() {
+                    if images.abandoned && change.is_some() {
+                        images.clear_tried = true;
+                    }
+                }
+                Ok(Some(change.unwrap_or(glass)))
+            }
+            Err(failure) => match change {
+                None => Err(refused("queue a frame", failure)),
+                Some(CursorState::Hidden) => {
+                    self.cursor_refused(failure);
+                    Err(refused("clear the cursor plane", failure))
+                }
+                Some(CursorState::Shown { .. }) => {
+                    self.cursor_refused(failure);
+                    if fb_id.is_none() {
+                        return Ok(None);
+                    }
+                    self.crtc
+                        .flip(fb_id, None, frame.cookie())
+                        .map_err(|retry| refused("queue a frame", retry))?;
+                    Ok(Some(glass))
+                }
+            },
+        }
+    }
+
+    /// Modeset onto `fb_id` with `cursor` on the cursor plane, answering
+    /// what the plane shows. A modeset refused with an image on the plane
+    /// is made again with the plane clear, and if that is taken the plane
+    /// was what the driver refused: it is abandoned, as a refused flip's
+    /// would be.
+    fn set_with_cursor(&mut self, fb_id: u32, cursor: CursorState) -> Result<CursorState, String> {
+        match self.crtc.set(fb_id, cursor) {
+            Ok(()) => Ok(cursor),
+            Err(error) if cursor == CursorState::Hidden => Err(error),
+            Err(_) => {
+                self.crtc.set(fb_id, CursorState::Hidden)?;
+                self.cursor_refused(sys::DrmFailure::Refused {
+                    operation: "MODESET_CURSOR",
+                });
+                Ok(CursorState::Hidden)
+            }
+        }
+    }
+}
+
+/// Whether a refused commit counts against the cursor plane. Only what says
+/// the commit could not be made NOW is transient: `EBUSY`, `ENOMEM`, and a
+/// request interrupted on every attempt. Every other answer counts, so an
+/// errno no one expected cannot hold every frame back behind a clear, or
+/// leave the pointer believed shown, for good.
+fn refuses_the_plane(failure: sys::DrmFailure) -> bool {
+    match failure {
+        sys::DrmFailure::Errno { errno, .. } => !matches!(errno, EBUSY | ENOMEM | EINTR | EAGAIN),
+        sys::DrmFailure::Refused { .. }
+        | sys::DrmFailure::Exceeds { .. }
+        | sys::DrmFailure::Missing { .. } => true,
+        sys::DrmFailure::Interrupted { .. } => false,
     }
 }
 
@@ -1474,12 +2160,15 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         })
     }
 
-    /// Copy the rows the back buffer lacks and queue it.
+    /// Copy the rows the back buffer lacks and queue it, with any staged
+    /// cursor change.
     ///
     /// A frame identical to the one already on glass is `Presented` with no
-    /// flip: queuing it would only wait a vblank to show nothing new.
+    /// commit when the cursor plane has nothing new either: queuing it would
+    /// only wait a vblank to show nothing new. With a cursor change it is
+    /// committed onto the front buffer, and queued.
     fn present(&mut self) -> Result<Submission, String> {
-        if let Some((queued, _)) = self.queued {
+        if let Some(queued) = self.queued {
             // The refused frame's changes are in no buffer and no region.
             for slot in &mut self.buffers {
                 slot.owed = None;
@@ -1487,8 +2176,8 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
             self.damage = None;
             self.unfolded = false;
             return Err(format!(
-                "frame {:#x} is still queued, and a CRTC takes one flip at a time",
-                queued.cookie()
+                "frame {:#x} is still queued, and a CRTC takes one commit at a time",
+                queued.frame.cookie()
             ));
         }
         // Read, not taken: a flip the kernel refuses keeps the repair owed.
@@ -1510,10 +2199,214 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
                 Some(owed) => same_within(&front.shadow, &self.frame, stride, owed),
                 None => front.shadow == self.frame,
             });
-        if !force && self.shown && !self.dark && unchanged {
+        let settled = !force && self.shown && !self.dark && unchanged;
+        if settled && self.cursor_change().is_none() {
             return Ok(Submission::Presented);
         }
+        let target = if settled {
+            self.front
+        } else {
+            self.copy_to_back()?
+        };
+        let fb_id = self.fb_id(target)?;
+        // Waking: a modeset, since a dark CRTC has no vblank to flip on. It
+        // lights this frame and the staged cursor together, so nothing older
+        // reaches the glass.
+        if self.dark {
+            let staged = self
+                .cursor
+                .as_ref()
+                .map_or(CursorState::Hidden, |images| images.staged);
+            let cursor = self.set_with_cursor(fb_id, staged)?;
+            if let Some(images) = self.cursor.as_mut() {
+                images.glass = cursor;
+            }
+            self.dark = false;
+            self.force = false;
+            self.front = target;
+            self.shown = true;
+            return Ok(Submission::Presented);
+        }
+        let frame = self.next;
+        // A frame identical to the one on glass names no primary
+        // framebuffer: only its cursor change is committed.
+        let primary = (!settled).then_some(fb_id);
+        let Some(cursor) = self.queue(primary, frame)? else {
+            return Ok(Submission::Presented);
+        };
+        self.force = false;
+        self.next = frame.next();
+        self.queued = Some(Queued {
+            frame,
+            buffer: target,
+            cursor,
+        });
+        Ok(Submission::Queued(frame))
+    }
+
+    fn idle_sleep(&self) -> Option<Duration> {
+        self.idle
+    }
+
+    /// Off only with nothing queued: a CRTC disabled under a pending flip
+    /// would leave the runtime waiting on a completion with no vblank. The
+    /// off commit clears the cursor plane with the CRTC.
+    fn sleep_display(&mut self) -> Result<bool, String> {
+        if self.queued.is_some() {
+            return Err("a frame is still queued, so the display stays on".into());
+        }
+        if !self.dark {
+            self.crtc.off()?;
+            self.dark = true;
+            if let Some(images) = self.cursor.as_mut() {
+                images.glass = CursorState::Hidden;
+            }
+        }
+        Ok(true)
+    }
+
+    fn frame_presented(&mut self, frame: FrameId) -> Result<(), String> {
+        let queued = self.queued_for(frame)?;
+        self.queued = None;
+        self.front = queued.buffer;
+        self.shown = true;
+        if let Some(images) = self.cursor.as_mut() {
+            images.glass = queued.cursor;
+        }
+        Ok(())
+    }
+
+    /// Modeset onto the buffer and cursor the stalled commit was for. Not
+    /// known to be on glass until the modeset answers, so `completed`
+    /// answers nothing across it; a failed one leaves the frame queued for
+    /// the caller to try again or give up on.
+    fn recover_stalled_frame(&mut self, frame: FrameId) -> Result<(), String> {
+        let queued = self.queued_for(frame)?;
+        let fb_id = self.fb_id(queued.buffer)?;
+        self.shown = false;
+        let cursor = self.set_with_cursor(fb_id, queued.cursor)?;
+        self.queued = None;
+        self.front = queued.buffer;
+        self.shown = true;
+        if let Some(images) = self.cursor.as_mut() {
+            images.glass = cursor;
+        }
+        Ok(())
+    }
+
+    fn cursor_plane(&self) -> Option<CursorPlaneSize> {
+        self.cursor
+            .as_ref()
+            .filter(|images| !images.abandoned)
+            .map(|images| images.size)
+    }
+
+    /// Written into an image neither on glass nor in flight, so the plane
+    /// never scans out a half-written image, and staged at the pointer
+    /// less its hotspot.
+    fn show_cursor(
+        &mut self,
+        image: CursorImage<'_>,
+        corner: (i64, i64),
+    ) -> Result<CursorUpdate, CursorFault> {
+        let output = self.output.dimensions;
+        let in_flight = self.queued.map(|queued| queued.cursor);
+        let images = self
+            .cursor
+            .as_mut()
+            .filter(|images| !images.abandoned)
+            .ok_or(CursorFault::Absent)?;
+        let busy = [images.glass.fb_id(), in_flight.and_then(CursorState::fb_id)];
+        let Some(memory) = images
+            .buffers
+            .iter_mut()
+            .find(|buffer| !busy.contains(&Some(buffer.fb_id())))
+        else {
+            return Ok(CursorUpdate::Deferred);
+        };
+        let size = images.size;
+        write_cursor(memory.bytes_mut(), size, &image)?;
+        let axis = |value: usize| u32::try_from(value).map_err(|_| CursorFault::Image);
+        let hotspot = |at: i64, extent: usize| {
+            let last = i64::try_from(extent.saturating_sub(1)).unwrap_or(0);
+            i32::try_from(at.max(0).min(last)).unwrap_or(0)
+        };
+        images.staged = CursorState::Shown {
+            fb_id: memory.fb_id(),
+            x: plane_coordinate(corner.0, size.width, output.width),
+            y: plane_coordinate(corner.1, size.height, output.height),
+            width: axis(size.width)?,
+            height: axis(size.height)?,
+            hot_x: hotspot(image.hotspot.0, image.width),
+            hot_y: hotspot(image.hotspot.1, image.height),
+        };
+        Ok(CursorUpdate::Staged)
+    }
+
+    fn move_cursor(&mut self, corner: (i64, i64)) -> Result<CursorUpdate, CursorFault> {
+        let output = self.output.dimensions;
+        let images = self
+            .cursor
+            .as_mut()
+            .filter(|images| !images.abandoned)
+            .ok_or(CursorFault::Absent)?;
+        let size = images.size;
+        let CursorState::Shown { x, y, .. } = &mut images.staged else {
+            return Ok(CursorUpdate::Deferred);
+        };
+        *x = plane_coordinate(corner.0, size.width, output.width);
+        *y = plane_coordinate(corner.1, size.height, output.height);
+        Ok(CursorUpdate::Staged)
+    }
+
+    fn hide_cursor(&mut self) {
+        if let Some(images) = self.cursor.as_mut() {
+            images.staged = CursorState::Hidden;
+        }
+    }
+
+    /// A cursor change committed alone, the front buffer staying on glass:
+    /// only with nothing in flight and the CRTC lit, since a dark CRTC's
+    /// plane shows what its wake commits. A refusal is `queue`'s.
+    fn commit_cursor(&mut self) -> Option<FrameId> {
+        if self.queued.is_some() || self.dark || !self.shown {
+            return None;
+        }
+        self.cursor_change()?;
+        let frame = self.next;
+        let cursor = self.queue(None, frame).ok()??;
+        self.next = frame.next();
+        self.queued = Some(Queued {
+            frame,
+            buffer: self.front,
+            cursor,
+        });
+        Some(frame)
+    }
+
+    fn take_cursor_fault(&mut self) -> Option<CursorFault> {
+        self.cursor.as_mut().and_then(|images| images.fault.take())
+    }
+
+    /// Settled when the plane shows what is staged and no commit in flight
+    /// is about to change it.
+    fn cursor_settled(&self) -> bool {
+        let Some(images) = self.cursor.as_ref() else {
+            return true;
+        };
+        images.staged == images.glass
+            && self
+                .queued
+                .is_none_or(|queued| queued.cursor == images.glass)
+    }
+}
+
+impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
+    /// Copy the rows the back buffer lacks from the frame, answering its
+    /// index.
+    fn copy_to_back(&mut self) -> Result<usize, String> {
         let back = self.front ^ 1;
+        let stride = self.stride;
         let slot = self
             .buffers
             .get_mut(back)
@@ -1564,114 +2457,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         }
         slot.stale = false;
         slot.owed = Some(DamageRegion::default());
-        let fb_id = slot.memory.fb_id();
-        // Waking: a modeset, since a dark CRTC has no vblank to flip on. It
-        // lights this frame, so nothing older reaches the glass.
-        if self.dark {
-            self.crtc.set(fb_id)?;
-            self.dark = false;
-            self.force = false;
-            self.front = back;
-            self.shown = true;
-            return Ok(Submission::Presented);
-        }
-        let frame = self.next;
-        self.crtc.flip(fb_id, frame.cookie())?;
-        self.force = false;
-        self.next = frame.next();
-        self.queued = Some((frame, back));
-        Ok(Submission::Queued(frame))
-    }
-
-    fn idle_sleep(&self) -> Option<Duration> {
-        self.idle
-    }
-
-    /// Off only with nothing queued: a CRTC disabled under a pending flip
-    /// would leave the runtime waiting on a completion with no vblank.
-    fn sleep_display(&mut self) -> Result<bool, String> {
-        if self.queued.is_some() {
-            return Err("a frame is still queued, so the display stays on".into());
-        }
-        if !self.dark {
-            self.crtc.off()?;
-            self.dark = true;
-        }
-        Ok(true)
-    }
-
-    fn frame_presented(&mut self, frame: FrameId) -> Result<(), String> {
-        let back = self.queued_buffer(frame)?;
-        self.queued = None;
-        self.front = back;
-        self.shown = true;
-        Ok(())
-    }
-
-    /// Modeset onto the buffer the stalled flip was for. Not known to be on
-    /// glass until the modeset answers, so `completed` answers nothing across
-    /// it; a failed one leaves the frame queued for the caller to try again
-    /// or give up on.
-    fn recover_stalled_frame(&mut self, frame: FrameId) -> Result<(), String> {
-        let back = self.queued_buffer(frame)?;
-        let fb_id = self.fb_id(back)?;
-        self.shown = false;
-        self.crtc.set(fb_id)?;
-        self.queued = None;
-        self.front = back;
-        self.shown = true;
-        Ok(())
-    }
-
-    fn cursor_plane(&self) -> Option<CursorPlaneSize> {
-        self.cursor.as_ref().map(|images| images.size)
-    }
-
-    /// Written into the image not on glass, then shown with `CURSOR2`, so
-    /// the plane never scans out a half-written image.
-    fn show_cursor(
-        &mut self,
-        image: CursorImage<'_>,
-        corner: (i64, i64),
-    ) -> Result<(), CursorFault> {
-        let output = self.output.dimensions;
-        let images = self.cursor.as_mut().ok_or(CursorFault::Absent)?;
-        let size = images.size;
-        let index = images.next;
-        let memory = images.buffers.get_mut(index).ok_or(CursorFault::Absent)?;
-        write_cursor(memory.bytes_mut(), size, &image)?;
-        let axis = |value: usize| u32::try_from(value).map_err(|_| CursorFault::Image);
-        let hotspot = |at: i64, extent: usize| {
-            let last = i64::try_from(extent.saturating_sub(1)).unwrap_or(0);
-            i32::try_from(at.max(0).min(last)).unwrap_or(0)
-        };
-        let shape = sys::CursorShape {
-            handle: memory.handle(),
-            width: axis(size.width)?,
-            height: axis(size.height)?,
-            hot_x: hotspot(image.hotspot.0, image.width),
-            hot_y: hotspot(image.hotspot.1, image.height),
-        };
-        let x = plane_coordinate(corner.0, size.width, output.width);
-        let y = plane_coordinate(corner.1, size.height, output.height);
-        self.crtc.show_cursor(shape, x, y).map_err(cursor_fault)?;
-        images.next = index ^ 1;
-        Ok(())
-    }
-
-    fn move_cursor(&mut self, corner: (i64, i64)) -> Result<(), CursorFault> {
-        let output = self.output.dimensions;
-        let size = self.cursor.as_ref().ok_or(CursorFault::Absent)?.size;
-        let x = plane_coordinate(corner.0, size.width, output.width);
-        let y = plane_coordinate(corner.1, size.height, output.height);
-        self.crtc.move_cursor(x, y).map_err(cursor_fault)
-    }
-
-    fn hide_cursor(&mut self) -> Result<(), CursorFault> {
-        if self.cursor.is_none() {
-            return Ok(());
-        }
-        self.crtc.hide_cursor().map_err(cursor_fault)
+        Ok(back)
     }
 }
 
@@ -1864,6 +2650,13 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
             path.display()
         )
     })?;
+    // Atomic commits are the only way this backend changes the screen, and
+    // the capability also lists primary and cursor planes. A virtual
+    // driver lists its cursor plane only to a client that sets its hotspot;
+    // every other driver refuses that capability, which changes nothing.
+    sys::drm_set_client_cap(&card, sys::ClientCap::Atomic)
+        .map_err(|failure| refused("enable atomic modesetting", failure))?;
+    let _ = sys::drm_set_client_cap(&card, sys::ClientCap::CursorPlaneHotspot);
     // Discovery reads the mode list the kernel already has (fbcon probed it
     // at boot); it never forces a probe, which "can be slow, might cause
     // flickering and the ioctl will block" (drm_mode.h). A sink that changed
@@ -1888,18 +2681,44 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
     // would leave that sink dark. So the routing is read, not assumed.
     let saved = sys::drm_get_crtc(&card, scanout.crtc_id)?;
     let routed = connectors_on_crtc(&card, scanout.crtc_id)?;
-    let (saved, routed) = restorable(saved, routed);
+    let controls = kms_controls(&card, &discovery, &routed)
+        .map_err(|failure| refused("describe the CRTC for atomic commits", failure))?;
     let card: Card = Arc::new(card);
+    let mode_blob = ModeBlob::create(&card, &scanout.mode)
+        .map_err(|failure| refused("store the mode", failure))?;
+    // The cursor plane joins the controls before anything commits, so the
+    // modeset and the restore both clear it.
+    let mut controls = controls;
+    // A cursor plane found is cleared by both even when its images cannot
+    // be had, so no image an earlier master left rides over td's frames.
+    let cursor = cursor_listed(&discovery.planes, scanout.crtc_id).and_then(|control| {
+        controls.cursor = Some(control);
+        cursor_images(&card)
+    });
+    // A saved mode the kernel will not take as a blob is restored as a dark
+    // CRTC, as an unreplayable saved state is.
+    let saved_blob = is_restorable(&saved, controls.routed())
+        .then(|| ModeBlob::create(&card, &saved.mode).ok())
+        .flatten();
+    let mut restore = sys::AtomicRequest::new();
+    controls
+        .restore(
+            &mut restore,
+            &saved,
+            saved_blob.as_ref().map(|blob| blob.id),
+        )
+        .map_err(|failure| refused("build the restore", failure))?;
     let crtc = CardCrtc {
         card: Arc::clone(&card),
-        crtc_id: scanout.crtc_id,
-        connector_id: scanout.connector_id,
+        controls,
         mode: scanout.mode,
-        saved,
-        routed,
+        mode_blob,
+        restore,
+        _saved_blob: saved_blob,
     };
-    let (first, pitch) = ScanoutBuffer::allocate(&card, width, height)?;
-    let (second, second_pitch) = ScanoutBuffer::allocate(&card, width, height)?;
+    let (first, pitch) = ScanoutBuffer::allocate(&card, sys::FbFormat::Xrgb8888, width, height)?;
+    let (second, second_pitch) =
+        ScanoutBuffer::allocate(&card, sys::FbFormat::Xrgb8888, width, height)?;
     // One stride for both, because one frame is rendered at it and copied
     // into either. A driver that pitched two identical allocations
     // differently is not one this backend can drive.
@@ -1918,7 +2737,6 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
         pending: Vec::with_capacity(sys::DRM_EVENT_VBLANK_LEN * 4),
         chunk: zeroed(4096)?,
     };
-    let cursor = cursor_plane(&card, &discovery.planes);
     let mut chain = SwapChain::new(crtc, [first, second], output, stride)?;
     chain.idle = idle_sleep(&discovery.driver);
     let (chain, cursor) = match cursor {
@@ -1926,12 +2744,115 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
         Err(report) => (chain, report),
     };
     let described = format!(
-        "{} fb={},{} modeset=ok cursor={cursor}",
+        "{} fb={},{} modeset=ok atomic=1 primary={} cursor={cursor} cursor-plane={}",
         discovery.describe(),
         fbs.0,
-        fbs.1
+        fbs.1,
+        controls.primary.id,
+        PlaneId(controls.cursor.map(|control| control.plane.id))
     );
     Ok((chain, events, described))
+}
+
+/// A plane id for the KMS marker, `none` for no plane.
+struct PlaneId(Option<u32>);
+
+impl std::fmt::Display for PlaneId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(id) => write!(f, "{id}"),
+            None => f.write_str("none"),
+        }
+    }
+}
+
+/// What an atomic commit on the selected CRTC names: its own and its
+/// connector's properties, the connectors the saved state routed to it,
+/// the primary plane, and the overlays to keep off. Refused when the planes
+/// could not be read, when the CRTC has no primary plane free for it, or
+/// when a property a commit must set is missing.
+fn kms_controls(
+    card: &File,
+    discovery: &Discovery,
+    routed: &[u32],
+) -> Result<KmsControls, sys::DrmFailure> {
+    if let Some(failure) = discovery.planes.failure {
+        return Err(failure);
+    }
+    let crtc_id = discovery.scanout.crtc_id;
+    let primary = select_plane(&discovery.planes, PlaneKind::Primary, crtc_id).ok_or(
+        sys::DrmFailure::Missing {
+            property: "PRIMARY_PLANE",
+        },
+    )?;
+    let (overlays, overlays_len) = overlays_to_clear(&discovery.planes, crtc_id)?;
+    let mut controls = KmsControls {
+        crtc: CrtcControl::read(card, crtc_id)?,
+        connector: ConnectorControl::read(card, discovery.scanout.connector_id)?,
+        routed: [NO_CONNECTOR; MAX_ROUTED_CONNECTORS],
+        routed_len: 0,
+        primary: PlaneControl::from_shape(&primary)?,
+        cursor: None,
+        overlays,
+        overlays_len,
+    };
+    for id in routed {
+        // A connector that vanished since it was listed (`ENOENT`) is not
+        // routed here, as `connectors_on_crtc` itself skips one. Any other
+        // failure would leave a routed connector neither detached by the
+        // modeset nor routed back by the restore, so it is refused.
+        let connector = match ConnectorControl::read(card, *id) {
+            Ok(connector) => connector,
+            Err(sys::DrmFailure::Errno { errno: ENOENT, .. }) => continue,
+            Err(failure) => return Err(failure),
+        };
+        let slot =
+            controls
+                .routed
+                .get_mut(controls.routed_len)
+                .ok_or(sys::DrmFailure::Exceeds {
+                    operation: "ROUTED_CONNECTORS",
+                    reported: u64::try_from(routed.len()).unwrap_or(u64::MAX),
+                    capacity: u64::try_from(MAX_ROUTED_CONNECTORS).unwrap_or(u64::MAX),
+                })?;
+        *slot = connector;
+        controls.routed_len += 1;
+    }
+    Ok(controls)
+}
+
+/// The overlay planes on `crtc_id` or on none, which a modeset turns off.
+/// One that lacks either property can be put on no CRTC by a commit and is
+/// left alone.
+fn overlays_to_clear(
+    planes: &Planes,
+    crtc_id: u32,
+) -> Result<([OverlayControl; MAX_CRTC_PLANES], usize), sys::DrmFailure> {
+    let mut overlays = [NO_OVERLAY; MAX_CRTC_PLANES];
+    let mut len = 0usize;
+    for plane in planes.shapes() {
+        if plane.kind != PlaneKind::Overlay || (plane.crtc_id != 0 && plane.crtc_id != crtc_id) {
+            continue;
+        }
+        let (Some(fb_id), Some(crtc)) = (
+            plane.properties.get(PlaneProperty::FbId),
+            plane.properties.get(PlaneProperty::CrtcId),
+        ) else {
+            continue;
+        };
+        let slot = overlays.get_mut(len).ok_or(sys::DrmFailure::Exceeds {
+            operation: "OVERLAYS",
+            reported: u64::try_from(planes.shapes().len()).unwrap_or(u64::MAX),
+            capacity: u64::try_from(MAX_CRTC_PLANES).unwrap_or(u64::MAX),
+        })?;
+        *slot = OverlayControl {
+            id: plane.id,
+            fb_id,
+            crtc_id: crtc,
+        };
+        len += 1;
+    }
+    Ok((overlays, len))
 }
 
 /// How long without input before a display on hardware sleeps.
@@ -1967,33 +2888,43 @@ fn idle_sleep(driver: &str) -> Option<Duration> {
 /// asked, for tests of the chain and of the runtime driving it.
 #[cfg(test)]
 pub(crate) mod testing {
-    use super::{ScanoutCrtc, ScanoutMemory, SwapChain};
+    use super::{CursorState, ScanoutCrtc, ScanoutMemory, SwapChain};
     use crate::output::{
         CursorPlaneSize, Output, OutputDimensions, OutputId, OutputScale, OutputTransform,
     };
     use crate::sys;
     use std::sync::{Arc, Mutex};
 
+    /// One commit the chain asked of its CRTC.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum CrtcCall {
+        /// A frame, or a cursor change alone with no `fb_id`: `cursor`
+        /// is the change it carried, if any.
         Flip {
-            fb_id: u32,
+            fb_id: Option<u32>,
+            cursor: Option<CursorState>,
             cookie: u64,
         },
         Set {
             fb_id: u32,
+            cursor: CursorState,
         },
         Off,
-        CursorShow {
-            shape: sys::CursorShape,
-            x: i32,
-            y: i32,
+        TestCursor {
+            cursor: CursorState,
         },
-        CursorMove {
-            x: i32,
-            y: i32,
-        },
-        CursorHide,
+    }
+
+    impl CrtcCall {
+        /// The cursor state this commit asked the plane for, if it named one.
+        pub fn cursor(&self) -> Option<CursorState> {
+            match *self {
+                CrtcCall::Flip { cursor, .. } => cursor,
+                CrtcCall::Set { cursor, .. } => Some(cursor),
+                CrtcCall::Off => Some(CursorState::Hidden),
+                CrtcCall::TestCursor { .. } => None,
+            }
+        }
     }
 
     #[derive(Default)]
@@ -2001,43 +2932,56 @@ pub(crate) mod testing {
         pub calls: Vec<CrtcCall>,
         pub fail_next_flip: bool,
         pub fail_next_set: bool,
+        /// Refuse the next commit or test that names a cursor change.
         pub fail_next_cursor: bool,
+        /// Answer the next commit naming a cursor change `EBUSY`.
+        pub busy_next_cursor: bool,
     }
 
     pub struct RecordingCrtc(pub Arc<Mutex<CrtcLog>>);
 
-    impl RecordingCrtc {
-        /// Record a cursor request, or refuse it once when asked to.
-        fn cursor(&mut self, call: CrtcCall) -> Result<(), sys::DrmFailure> {
-            let refused = sys::DrmFailure::Errno {
-                operation: "CURSOR_TEST",
-                errno: 22,
-            };
-            let mut log = self.0.lock().map_err(|_| refused)?;
-            if std::mem::take(&mut log.fail_next_cursor) {
-                return Err(refused);
-            }
-            log.calls.push(call);
-            Ok(())
-        }
-    }
+    const REFUSED: sys::DrmFailure = sys::DrmFailure::Errno {
+        operation: "CURSOR_TEST",
+        errno: 22,
+    };
 
     impl ScanoutCrtc for RecordingCrtc {
-        fn flip(&mut self, fb_id: u32, cookie: u64) -> Result<(), String> {
-            let mut log = self.0.lock().map_err(|_| "crtc log poisoned")?;
-            if std::mem::take(&mut log.fail_next_flip) {
-                return Err("injected flip failure".into());
+        fn flip(
+            &mut self,
+            fb_id: Option<u32>,
+            cursor: Option<CursorState>,
+            cookie: u64,
+        ) -> Result<(), sys::DrmFailure> {
+            let mut log = self.0.lock().map_err(|_| REFUSED)?;
+            if cursor.is_some() && std::mem::take(&mut log.busy_next_cursor) {
+                return Err(sys::DrmFailure::Errno {
+                    operation: "CURSOR_BUSY",
+                    errno: 16,
+                });
             }
-            log.calls.push(CrtcCall::Flip { fb_id, cookie });
+            if cursor.is_some() && std::mem::take(&mut log.fail_next_cursor) {
+                return Err(REFUSED);
+            }
+            if std::mem::take(&mut log.fail_next_flip) {
+                return Err(sys::DrmFailure::Errno {
+                    operation: "FLIP_TEST",
+                    errno: 16,
+                });
+            }
+            log.calls.push(CrtcCall::Flip {
+                fb_id,
+                cursor,
+                cookie,
+            });
             Ok(())
         }
 
-        fn set(&mut self, fb_id: u32) -> Result<(), String> {
+        fn set(&mut self, fb_id: u32, cursor: CursorState) -> Result<(), String> {
             let mut log = self.0.lock().map_err(|_| "crtc log poisoned")?;
             if std::mem::take(&mut log.fail_next_set) {
                 return Err("injected modeset failure".into());
             }
-            log.calls.push(CrtcCall::Set { fb_id });
+            log.calls.push(CrtcCall::Set { fb_id, cursor });
             Ok(())
         }
 
@@ -2047,21 +2991,13 @@ pub(crate) mod testing {
             Ok(())
         }
 
-        fn show_cursor(
-            &mut self,
-            shape: sys::CursorShape,
-            x: i32,
-            y: i32,
-        ) -> Result<(), sys::DrmFailure> {
-            self.cursor(CrtcCall::CursorShow { shape, x, y })
-        }
-
-        fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), sys::DrmFailure> {
-            self.cursor(CrtcCall::CursorMove { x, y })
-        }
-
-        fn hide_cursor(&mut self) -> Result<(), sys::DrmFailure> {
-            self.cursor(CrtcCall::CursorHide)
+        fn test_cursor(&mut self, cursor: CursorState) -> Result<(), sys::DrmFailure> {
+            let mut log = self.0.lock().map_err(|_| REFUSED)?;
+            if std::mem::take(&mut log.fail_next_cursor) {
+                return Err(REFUSED);
+            }
+            log.calls.push(CrtcCall::TestCursor { cursor });
+            Ok(())
         }
     }
 
@@ -2079,19 +3015,14 @@ pub(crate) mod testing {
         fn fb_id(&self) -> u32 {
             self.fb_id
         }
-
-        /// The framebuffer id stands in for the handle: distinct per buffer.
-        fn handle(&self) -> u32 {
-            self.fb_id
-        }
     }
 
     pub type TestChain = SwapChain<RecordingCrtc, TestMemory>;
 
-    /// `bytes` of `0xee`, named `handle`: a cursor image's buffer.
-    pub fn memory(handle: u32, bytes: usize) -> TestMemory {
+    /// `bytes` of `0xee`, registered as `fb_id`: a cursor image's buffer.
+    pub fn memory(fb_id: u32, bytes: usize) -> TestMemory {
         TestMemory {
-            fb_id: handle,
+            fb_id,
             view: vec![0xee; bytes],
         }
     }
@@ -2132,9 +3063,9 @@ pub(crate) mod testing {
         (chain, log)
     }
 
-    /// `chain`'s, with a `side`x`side` cursor plane whose images (handles
-    /// 51 and 52) are pre-filled with `0xee`. The probe's hide is cleared
-    /// from the log.
+    /// `chain`'s, with a `side`x`side` cursor plane whose images
+    /// (framebuffers 51 and 52) are pre-filled with `0xee`. The probe's
+    /// test is cleared from the log.
     pub fn chain_with_cursor(
         width: usize,
         height: usize,
@@ -2269,6 +3200,7 @@ mod tests {
             formats: 12,
             modifier_pairs: ModifierPairs::Count(24),
             zpos: Some((0, 0)),
+            ..NO_PLANE
         };
         planes.shapes[1] = PlaneShape {
             id: 33,
@@ -2276,6 +3208,7 @@ mod tests {
             formats: 1,
             modifier_pairs: ModifierPairs::Absent,
             zpos: None,
+            ..NO_PLANE
         };
         planes.shapes[2] = PlaneShape {
             id: 35,
@@ -2283,6 +3216,7 @@ mod tests {
             formats: 2,
             modifier_pairs: ModifierPairs::Unreadable,
             zpos: Some((1, 254)),
+            ..NO_PLANE
         };
         assert_eq!(
             planes.to_string(),
@@ -2339,6 +3273,14 @@ mod tests {
         );
         let other = sys::DrmProperty::for_test("rotation", 32, 6);
         assert_eq!(classify(&other, 1, None), PropertyUse::Ignored);
+        // Each placement property by its whole name, and nothing that only
+        // shares a prefix with one.
+        for (control, name) in PLANE_PROPERTY_NAMES {
+            let property = sys::DrmProperty::for_test(name, 0, 0);
+            assert_eq!(classify(&property, 0, None), PropertyUse::Control(control));
+        }
+        let prefixed = sys::DrmProperty::for_test("CRTC_ID_EXTRA", 0, 0);
+        assert_eq!(classify(&prefixed, 0, None), PropertyUse::Ignored);
     }
 
     /// A property listing more values than were offered is reported, and its
@@ -2381,6 +3323,7 @@ mod tests {
                 formats: 6,
                 modifier_pairs: ModifierPairs::Count(6),
                 zpos: None,
+                ..NO_PLANE
             })
             .unwrap();
         let discovery = Discovery {
@@ -2435,7 +3378,13 @@ mod tests {
     #[test]
     fn a_new_chain_modesets_a_blank_front_and_queues_a_whole_first_frame() {
         let (mut chain, log) = testing::chain(4, 3);
-        assert_eq!(log.lock().unwrap().calls, [CrtcCall::Set { fb_id: 41 }]);
+        assert_eq!(
+            log.lock().unwrap().calls,
+            [CrtcCall::Set {
+                fb_id: 41,
+                cursor: CursorState::Hidden
+            }]
+        );
         assert!(chain.buffer(0).iter().all(|byte| *byte == 0));
         let blank = chain.completed().unwrap();
         assert!(blank.pixels.iter().all(|byte| *byte == 0));
@@ -2446,7 +3395,8 @@ mod tests {
         assert_eq!(
             log.lock().unwrap().calls.last(),
             Some(&CrtcCall::Flip {
-                fb_id: 42,
+                fb_id: Some(42),
+                cursor: None,
                 cookie: FIRST_FLIP.cookie()
             })
         );
@@ -2492,7 +3442,10 @@ mod tests {
         assert_eq!(chain.present().unwrap(), Submission::Presented);
         assert_eq!(
             log.lock().unwrap().calls.last(),
-            Some(&CrtcCall::Set { fb_id: 41 })
+            Some(&CrtcCall::Set {
+                fb_id: 41,
+                cursor: CursorState::Hidden
+            })
         );
         assert_eq!(chain.front_index(), 0);
         assert_eq!(chain.buffer(0), chain.frame());
@@ -2788,7 +3741,10 @@ mod tests {
         chain.recover_stalled_frame(FIRST_FLIP).unwrap();
         assert_eq!(
             log.lock().unwrap().calls.last(),
-            Some(&CrtcCall::Set { fb_id: 42 })
+            Some(&CrtcCall::Set {
+                fb_id: 42,
+                cursor: CursorState::Hidden
+            })
         );
         assert_eq!(chain.front_index(), 1);
         assert_eq!(chain.completed().unwrap().pixels, chain.frame());
@@ -2922,33 +3878,47 @@ mod tests {
         );
     }
 
-    /// A listed cursor plane is present; none listed is absent; planes that
-    /// could not be read leave it unknown, reported with discovery's cause.
+    /// The cursor plane on the CRTC or free is the pointer's, with its
+    /// hotspot properties when it has them; none listed is absent; a plane
+    /// without its placement properties, or planes that could not be read,
+    /// leave it unavailable with the cause.
     #[test]
     fn a_cursor_plane_is_present_only_when_discovery_lists_one() {
         let mut planes = Planes::empty();
         planes
-            .add(PlaneShape {
-                id: 32,
-                kind: PlaneKind::Primary,
-                ..NO_PLANE
-            })
+            .add(placeable(32, PlaneKind::Primary, 29, 100))
             .unwrap();
-        assert_eq!(cursor_listed(&planes), Err(CursorReport::Absent));
+        assert_eq!(cursor_listed(&planes, 29), Err(CursorReport::Absent));
         planes
-            .add(PlaneShape {
-                id: 34,
-                kind: PlaneKind::Cursor,
-                ..NO_PLANE
-            })
+            .add(placeable(33, PlaneKind::Cursor, 30, 200))
             .unwrap();
-        assert_eq!(cursor_listed(&planes), Ok(()));
+        assert_eq!(cursor_listed(&planes, 29), Err(CursorReport::Absent));
+        planes
+            .add(placeable(34, PlaneKind::Cursor, 0, 400))
+            .unwrap();
+        let control = cursor_listed(&planes, 29).unwrap();
+        assert_eq!(control.plane.id, 34);
+        assert_eq!(control.plane.fb_id, 400);
+        assert_eq!(control.hotspot, Some((410, 411)));
+        let mut bare = Planes::empty();
+        bare.add(PlaneShape {
+            id: 34,
+            kind: PlaneKind::Cursor,
+            ..NO_PLANE
+        })
+        .unwrap();
+        assert_eq!(
+            cursor_listed(&bare, 29),
+            Err(CursorReport::Unavailable(sys::DrmFailure::Missing {
+                property: "FB_ID"
+            }))
+        );
         let failure = sys::DrmFailure::Errno {
             operation: "GETPLANE",
             errno: 22,
         };
         assert_eq!(
-            cursor_listed(&Planes::failed(failure)),
+            cursor_listed(&Planes::failed(failure), 29),
             Err(CursorReport::Unavailable(failure))
         );
     }
@@ -2963,53 +3933,132 @@ mod tests {
         assert_eq!(plane.to_string(), "64x64");
         assert_eq!(CursorReport::Absent.to_string(), "none");
         let refused = CursorReport::Unavailable(sys::DrmFailure::Errno {
-            operation: "CURSOR_HIDE",
-            errno: 6,
+            operation: "ATOMIC",
+            errno: 22,
         });
-        assert_eq!(refused.to_string(), "unavailable/CURSOR_HIDE/errno6");
+        assert_eq!(refused.to_string(), "unavailable/ATOMIC/errno22");
+        assert_eq!(PlaneId(Some(376)).to_string(), "376");
+        assert_eq!(PlaneId(None).to_string(), "none");
     }
 
-    /// Each image goes into the buffer not on glass, and is shown by its
-    /// handle with its hotspot; a move names only the corner; and nothing
-    /// of it is a flip.
-    #[test]
-    fn cursor_images_alternate_and_motion_is_a_move() {
-        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
-        let pixels = [9; 2 * 2 * 4];
-        let image = cursor(&pixels, 2, false, (1, 1));
-        chain.show_cursor(image, (10, -1)).unwrap();
-        chain.show_cursor(image, (11, 2)).unwrap();
-        chain.move_cursor((-500, 60)).unwrap();
-        chain.hide_cursor().unwrap();
-        let shape = |handle| sys::CursorShape {
-            handle,
+    /// The 4x4 plane's image `fb_id` with its corner at `x`, `y` and the
+    /// pointer on its pixel (1, 1).
+    fn shown(fb_id: u32, x: i32, y: i32) -> CursorState {
+        CursorState::Shown {
+            fb_id,
+            x,
+            y,
             width: 4,
             height: 4,
             hot_x: 1,
             hot_y: 1,
+        }
+    }
+
+    /// The cursor change each commit carried, in order.
+    fn cursor_commits(log: &std::sync::Mutex<testing::CrtcLog>) -> Vec<Option<CursorState>> {
+        log.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .map(testing::CrtcCall::cursor)
+            .collect()
+    }
+
+    /// Cursor requests are staged and committed: alone onto the front
+    /// buffer when no frame is made, or with the next frame. Each image
+    /// goes into a buffer the plane is not showing, and a move keeps it.
+    #[test]
+    fn staged_cursor_changes_ride_the_next_commit() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 2 * 2 * 4];
+        let image = cursor(&pixels, 2, false, (1, 1));
+        assert_eq!(chain.show_cursor(image, (10, -1)), Ok(CursorUpdate::Staged));
+        assert!(!chain.cursor_settled());
+        assert!(log.lock().unwrap().calls.is_empty(), "staging committed");
+        // Nothing else changed, so the change goes alone onto the front.
+        let frame = chain.commit_cursor().unwrap();
+        assert_eq!(
+            log.lock().unwrap().calls.last(),
+            Some(&CrtcCall::Flip {
+                fb_id: None,
+                cursor: Some(shown(51, 10, -1)),
+                cookie: frame.cookie(),
+            })
+        );
+        assert_eq!(chain.commit_cursor(), None, "a second commit in flight");
+        assert!(!chain.cursor_settled());
+        chain.frame_presented(frame).unwrap();
+        assert!(chain.cursor_settled());
+        assert_eq!(chain.front_index(), 0);
+        // Image 51 is on glass, so the next goes into 52; the move keeps it.
+        chain.show_cursor(image, (11, 2)).unwrap();
+        chain.move_cursor((-500, 60)).unwrap();
+        fill(&mut chain, Damage::Unknown, 7, 0..1);
+        let Submission::Queued(frame) = chain.present().unwrap() else {
+            panic!("a changed frame was not queued");
         };
         assert_eq!(
-            log.lock().unwrap().calls,
+            log.lock().unwrap().calls.last(),
+            Some(&CrtcCall::Flip {
+                fb_id: Some(42),
+                cursor: Some(shown(52, -4, 50)),
+                cookie: frame.cookie(),
+            })
+        );
+        chain.frame_presented(frame).unwrap();
+        // A frame identical to the one on glass carries a clear alone.
+        chain.hide_cursor();
+        fill(&mut chain, Damage::Unknown, 7, 0..1);
+        let Submission::Queued(frame) = chain.present().unwrap() else {
+            panic!("a cursor change was answered without a commit");
+        };
+        chain.frame_presented(frame).unwrap();
+        assert_eq!(
+            cursor_commits(&log),
             [
-                CrtcCall::CursorShow {
-                    shape: shape(51),
-                    x: 10,
-                    y: -1
-                },
-                CrtcCall::CursorShow {
-                    shape: shape(52),
-                    x: 11,
-                    y: 2
-                },
-                CrtcCall::CursorMove { x: -4, y: 50 },
-                CrtcCall::CursorHide,
+                Some(shown(51, 10, -1)),
+                Some(shown(52, -4, 50)),
+                Some(CursorState::Hidden)
             ]
         );
+        // Nothing staged: neither a commit nor a flip.
+        assert_eq!(chain.commit_cursor(), None);
+        assert_eq!(chain.present().unwrap(), Submission::Presented);
         for index in 0..2 {
             let written = chain.cursor_buffer(index);
             assert_eq!(written[..8], [9; 8]);
             assert!(written[8..16].iter().all(|byte| *byte == 0));
         }
+    }
+
+    /// With one image on glass and the other in flight no buffer is free,
+    /// so a new image waits; a move and a clear are staged regardless.
+    #[test]
+    fn a_new_image_waits_while_both_buffers_are_busy() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 2 * 2 * 4];
+        let image = cursor(&pixels, 2, false, (1, 1));
+        chain.show_cursor(image, (0, 0)).unwrap();
+        let first = chain.commit_cursor().unwrap();
+        chain.frame_presented(first).unwrap();
+        chain.show_cursor(image, (1, 1)).unwrap();
+        let second = chain.commit_cursor().unwrap();
+        assert_eq!(chain.show_cursor(image, (2, 2)), Ok(CursorUpdate::Deferred));
+        assert_eq!(chain.move_cursor((3, 3)), Ok(CursorUpdate::Staged));
+        chain.frame_presented(second).unwrap();
+        // Image 52 is on glass now and 51 free again.
+        assert_eq!(chain.show_cursor(image, (4, 4)), Ok(CursorUpdate::Staged));
+        let third = chain.commit_cursor().unwrap();
+        chain.frame_presented(third).unwrap();
+        assert_eq!(
+            cursor_commits(&log),
+            [
+                Some(shown(51, 0, 0)),
+                Some(shown(52, 1, 1)),
+                Some(shown(51, 4, 4))
+            ]
+        );
     }
 
     /// A hotspot outside its image is the client's accumulator, not a pixel:
@@ -3021,54 +4070,223 @@ mod tests {
         chain
             .show_cursor(cursor(&pixels, 2, false, (-7, 40)), (3, 3))
             .unwrap();
-        let calls = &log.lock().unwrap().calls;
-        assert!(matches!(
-            calls.as_slice(),
-            [CrtcCall::CursorShow {
-                shape: sys::CursorShape {
-                    hot_x: 0,
-                    hot_y: 1,
-                    ..
-                },
+        chain.commit_cursor().unwrap();
+        assert_eq!(
+            cursor_commits(&log),
+            [Some(CursorState::Shown {
+                fb_id: 51,
                 x: 3,
-                y: 3
-            }]
-        ));
+                y: 3,
+                width: 4,
+                height: 4,
+                hot_x: 0,
+                hot_y: 1,
+            })]
+        );
     }
 
-    /// A refused show leaves the plane's next image where it was, and the
-    /// fault names the request; a chain with no plane asks nothing.
+    /// A frame whose commit carried a refused cursor change is queued
+    /// without it: the plane is abandoned, the fault reported once, and one
+    /// last clear tried with the next commit; a refused clear ends the
+    /// asking.
     #[test]
-    fn a_refused_cursor_request_is_reported_and_no_plane_asks_nothing() {
+    fn a_refused_cursor_change_leaves_the_frame_and_abandons_the_plane() {
         let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
-        let pixels = [9; 4];
+        let pixels = [9; 2 * 2 * 4];
+        let image = cursor(&pixels, 2, false, (1, 1));
+        chain.show_cursor(image, (5, 5)).unwrap();
+        let frame = chain.commit_cursor().unwrap();
+        chain.frame_presented(frame).unwrap();
+        chain.move_cursor((6, 6)).unwrap();
         log.lock().unwrap().fail_next_cursor = true;
+        fill(&mut chain, Damage::Unknown, 7, 0..1);
+        let Submission::Queued(frame) = chain.present().unwrap() else {
+            panic!("the frame was not queued without its cursor");
+        };
         assert_eq!(
-            chain.show_cursor(cursor(&pixels, 1, false, (0, 0)), (0, 0)),
-            Err(CursorFault::Refused {
+            log.lock().unwrap().calls.last(),
+            Some(&CrtcCall::Flip {
+                fb_id: Some(42),
+                cursor: None,
+                cookie: frame.cookie(),
+            })
+        );
+        assert_eq!(
+            chain.take_cursor_fault(),
+            Some(CursorFault::Refused {
                 operation: "CURSOR_TEST",
                 errno: 22
             })
         );
-        chain
-            .show_cursor(cursor(&pixels, 1, false, (0, 0)), (0, 0))
-            .unwrap();
-        assert!(matches!(
-            log.lock().unwrap().calls.as_slice(),
-            [CrtcCall::CursorShow {
-                shape: sys::CursorShape { handle: 51, .. },
-                ..
-            }]
-        ));
+        assert_eq!(chain.take_cursor_fault(), None);
+        assert_eq!(chain.cursor_plane(), None);
+        assert_eq!(chain.show_cursor(image, (0, 0)), Err(CursorFault::Absent));
+        chain.frame_presented(frame).unwrap();
+        // The last clear, refused too: nothing is asked of the plane again.
+        log.lock().unwrap().fail_next_cursor = true;
+        assert_eq!(chain.commit_cursor(), None);
+        assert_eq!(chain.take_cursor_fault(), None);
+        assert_eq!(chain.commit_cursor(), None);
+        fill(&mut chain, Damage::Unknown, 9, 0..1);
+        let Submission::Queued(frame) = chain.present().unwrap() else {
+            panic!("a changed frame was not queued");
+        };
+        assert_eq!(
+            log.lock().unwrap().calls.last(),
+            Some(&CrtcCall::Flip {
+                fb_id: Some(41),
+                cursor: None,
+                cookie: frame.cookie(),
+            })
+        );
+    }
 
+    /// A frame never goes out without the clear staged before it: a refused
+    /// commit carrying a clear fails the present, the paint stays owed, and
+    /// the next carries the clear again.
+    #[test]
+    fn a_refused_clear_holds_its_frame_back() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 2 * 2 * 4];
+        chain
+            .show_cursor(cursor(&pixels, 2, false, (1, 1)), (5, 5))
+            .unwrap();
+        let frame = chain.commit_cursor().unwrap();
+        chain.frame_presented(frame).unwrap();
+        chain.hide_cursor();
+        log.lock().unwrap().fail_next_cursor = true;
+        fill(&mut chain, Damage::Unknown, 7, 0..1);
+        let committed = log.lock().unwrap().calls.len();
+        assert!(
+            chain.present().is_err(),
+            "a frame went out without its clear"
+        );
+        assert_eq!(log.lock().unwrap().calls.len(), committed);
+        assert!(chain.take_cursor_fault().is_some());
+        let Submission::Queued(frame) = chain.present().unwrap() else {
+            panic!("the owed frame was not queued");
+        };
+        assert_eq!(
+            log.lock().unwrap().calls.last(),
+            Some(&CrtcCall::Flip {
+                fb_id: Some(42),
+                cursor: Some(CursorState::Hidden),
+                cookie: frame.cookie(),
+            })
+        );
+    }
+
+    /// Only `EBUSY`, `ENOMEM`, `EINTR`, `EAGAIN` and an interrupted request
+    /// are transient; any other answer, an unexpected `EIO` included, counts
+    /// against the plane.
+    #[test]
+    fn only_a_refusal_for_now_leaves_the_plane_in_use() {
+        let errno = |errno| sys::DrmFailure::Errno {
+            operation: "ATOMIC",
+            errno,
+        };
+        for transient in [16, 12, 4, 11] {
+            assert!(!refuses_the_plane(errno(transient)), "{transient}");
+        }
+        assert!(!refuses_the_plane(sys::DrmFailure::Interrupted {
+            operation: "ATOMIC"
+        }));
+        for counted in [22, 34, 28, 5, 2, 95] {
+            assert!(refuses_the_plane(errno(counted)), "{counted}");
+        }
+        assert!(refuses_the_plane(sys::DrmFailure::Missing {
+            property: "CURSOR_PLANE"
+        }));
+    }
+
+    /// A refusal for now (`EBUSY`) leaves the change staged: nothing is
+    /// abandoned, and the next commit carries it.
+    #[test]
+    fn a_busy_refusal_keeps_the_change_staged() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 2 * 2 * 4];
+        chain
+            .show_cursor(cursor(&pixels, 2, false, (1, 1)), (5, 5))
+            .unwrap();
+        log.lock().unwrap().busy_next_cursor = true;
+        assert_eq!(chain.commit_cursor(), None);
+        assert_eq!(chain.take_cursor_fault(), None);
+        assert!(chain.cursor_plane().is_some());
+        let frame = chain.commit_cursor().unwrap();
+        chain.frame_presented(frame).unwrap();
+        assert_eq!(cursor_commits(&log), [Some(shown(51, 5, 5))]);
+        assert!(chain.cursor_settled());
+    }
+
+    /// A stalled frame recovered by a modeset the driver refuses with an
+    /// image on the plane is recovered with the plane clear, and the plane
+    /// abandoned.
+    #[test]
+    fn a_recovery_refused_with_an_image_recovers_without_it() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 2 * 2 * 4];
+        chain
+            .show_cursor(cursor(&pixels, 2, false, (1, 1)), (5, 5))
+            .unwrap();
+        let frame = chain.commit_cursor().unwrap();
+        log.lock().unwrap().fail_next_set = true;
+        chain.recover_stalled_frame(frame).unwrap();
+        assert_eq!(
+            log.lock().unwrap().calls.last(),
+            Some(&CrtcCall::Set {
+                fb_id: 41,
+                cursor: CursorState::Hidden
+            })
+        );
+        assert_eq!(
+            chain.take_cursor_fault(),
+            Some(CursorFault::Refused {
+                operation: "MODESET_CURSOR",
+                errno: 0
+            })
+        );
+        assert_eq!(chain.cursor_plane(), None);
+        assert!(chain.cursor_settled());
+    }
+
+    /// The last clear of an abandoned plane is committed once, and the
+    /// plane is left alone after it.
+    #[test]
+    fn an_abandoned_plane_is_cleared_once() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 2 * 2 * 4];
+        chain
+            .show_cursor(cursor(&pixels, 2, false, (1, 1)), (5, 5))
+            .unwrap();
+        let frame = chain.commit_cursor().unwrap();
+        chain.frame_presented(frame).unwrap();
+        chain.move_cursor((6, 6)).unwrap();
+        log.lock().unwrap().fail_next_cursor = true;
+        assert_eq!(chain.commit_cursor(), None, "a refused move committed");
+        assert!(chain.take_cursor_fault().is_some());
+        let clear = chain.commit_cursor().unwrap();
+        chain.frame_presented(clear).unwrap();
+        assert_eq!(chain.commit_cursor(), None);
+        assert_eq!(
+            cursor_commits(&log),
+            [Some(shown(51, 5, 5)), Some(CursorState::Hidden)]
+        );
+    }
+
+    /// A chain with no plane asks nothing of one.
+    #[test]
+    fn no_cursor_plane_asks_nothing() {
         let (mut bare, log) = testing::chain(100, 50);
+        let pixels = [9; 4];
         assert_eq!(bare.cursor_plane(), None);
-        assert_eq!(bare.hide_cursor(), Ok(()));
+        bare.hide_cursor();
         assert_eq!(
             bare.show_cursor(cursor(&pixels, 1, false, (0, 0)), (0, 0)),
             Err(CursorFault::Absent)
         );
         assert_eq!(bare.move_cursor((0, 0)), Err(CursorFault::Absent));
+        assert_eq!(bare.commit_cursor(), None);
+        assert!(bare.cursor_settled());
         assert!(log
             .lock()
             .unwrap()
@@ -3077,8 +4295,37 @@ mod tests {
             .all(|call| matches!(call, CrtcCall::Set { .. })));
     }
 
-    /// The probe keeps a plane only if it takes a clear, and short images
-    /// are not kept; a kept plane's images start transparent.
+    /// Off clears the plane with the CRTC, and the wake commits what is
+    /// staged with the frame that lights it.
+    #[test]
+    fn sleep_clears_the_plane_and_the_wake_shows_what_is_staged() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 2 * 2 * 4];
+        let image = cursor(&pixels, 2, false, (1, 1));
+        chain.show_cursor(image, (5, 5)).unwrap();
+        let frame = chain.commit_cursor().unwrap();
+        chain.frame_presented(frame).unwrap();
+        chain.hide_cursor();
+        assert!(chain.sleep_display().unwrap());
+        assert_eq!(chain.commit_cursor(), None, "committed onto a dark CRTC");
+        chain.show_cursor(image, (8, 8)).unwrap();
+        fill(&mut chain, Damage::Unknown, 7, 0..1);
+        assert_eq!(chain.present().unwrap(), Submission::Presented);
+        assert_eq!(
+            log.lock().unwrap().calls[1..],
+            [
+                CrtcCall::Off,
+                CrtcCall::Set {
+                    fb_id: 42,
+                    cursor: shown(51, 8, 8)
+                }
+            ]
+        );
+        assert!(chain.cursor_settled());
+    }
+
+    /// The probe keeps a plane only if a test of an image on it passes, and
+    /// short images are not kept; a kept plane's images start transparent.
     #[test]
     fn a_cursor_plane_that_refuses_the_probe_is_not_used() {
         let size = CursorPlaneSize {
@@ -3097,6 +4344,20 @@ mod tests {
         assert_eq!(chain.cursor_plane(), Some(size));
         assert!(chain.cursor_buffer(0).iter().all(|byte| *byte == 0));
         assert!(chain.cursor_buffer(1).iter().all(|byte| *byte == 0));
+        assert_eq!(
+            log.lock().unwrap().calls.last(),
+            Some(&CrtcCall::TestCursor {
+                cursor: CursorState::Shown {
+                    fb_id: 51,
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                    hot_x: 0,
+                    hot_y: 0,
+                }
+            })
+        );
 
         let (chain, _) = testing::chain(100, 50);
         let short = [testing::memory(51, 15), testing::memory(52, 16)];
@@ -3239,7 +4500,7 @@ mod tests {
         );
     }
 
-    /// `SETCRTC` answering success is not the same claim as the CRTC being on.
+    /// A modeset answering success is not the same claim as the CRTC being on.
     #[test]
     fn a_crtc_that_stayed_dark_is_refused() {
         let wanted = mode(1280, 800, true, "1280x800");
@@ -3272,31 +4533,355 @@ mod tests {
     /// it: the only shape that can be replayed as it stands.
     #[test]
     fn a_lit_crtc_is_restored_as_it_was() {
-        assert!(is_restorable(&live_crtc(7, 1280, 800, 1), &[31]));
+        assert!(is_restorable(&live_crtc(7, 1280, 800, 1), &[ROUTED]));
     }
 
     /// A CRTC that was already off. Replaying it means switching it off, which
-    /// `restorable` expresses as the empty request rather than as this one.
+    /// the restore expresses as the off commit rather than as this one.
     #[test]
     fn a_dark_crtc_is_not_replayed() {
-        assert!(!is_restorable(&live_crtc(7, 1280, 800, 0), &[31]));
+        assert!(!is_restorable(&live_crtc(7, 1280, 800, 0), &[ROUTED]));
     }
 
     /// The edge `GETCRTC` makes reachable: `mode_valid` comes from
     /// `crtc->state->enable` and `fb_id` from the primary plane, filled
     /// INDEPENDENTLY, so an enabled CRTC with no primary framebuffer reads
-    /// back like this. Sent as-is the kernel looks up framebuffer 0 and
-    /// answers `-ENOENT`, which the old restore discarded.
+    /// back like this, and a replay would put no framebuffer on the primary
+    /// plane of a CRTC it lights.
     #[test]
     fn an_enabled_crtc_with_no_framebuffer_is_not_replayed() {
-        assert!(!is_restorable(&live_crtc(0, 1280, 800, 1), &[31]));
+        assert!(!is_restorable(&live_crtc(0, 1280, 800, 1), &[ROUTED]));
     }
 
-    /// A mode with no connectors is refused outright by `drm_mode_setcrtc`
-    /// (`count_connectors == 0 && mode`), so it is never sent.
+    /// An enabled CRTC with no connector is one the atomic check refuses,
+    /// so it is never sent.
     #[test]
     fn a_mode_with_nowhere_to_send_it_is_not_replayed() {
         assert!(!is_restorable(&live_crtc(7, 1280, 800, 1), &[]));
+    }
+
+    /// A connector the saved state routed to the CRTC, with its `CRTC_ID`.
+    const ROUTED: ConnectorControl = ConnectorControl {
+        id: 50,
+        crtc_id: 501,
+    };
+
+    /// A plane with every placement property, numbered from `base`.
+    fn placeable(id: u32, kind: PlaneKind, crtc_id: u32, base: u32) -> PlaneShape {
+        let mut properties = PlaneProperties::NONE;
+        for (offset, (property, _)) in PLANE_PROPERTY_NAMES.iter().enumerate() {
+            properties.record(*property, base + u32::try_from(offset).unwrap());
+        }
+        PlaneShape {
+            id,
+            kind,
+            crtc_id,
+            properties,
+            ..NO_PLANE
+        }
+    }
+
+    /// CRTC 29 (`ACTIVE` 291, `MODE_ID` 292) driving connector 31
+    /// (`CRTC_ID` 311), whose saved state also routed `ROUTED`; primary 32
+    /// with properties 100..; cursor 34 with properties 400.., its hotspot
+    /// 410 and 411; overlay 35 (`FB_ID` 300, `CRTC_ID` 301).
+    fn controls() -> KmsControls {
+        let mut routed = [NO_CONNECTOR; MAX_ROUTED_CONNECTORS];
+        routed[0] = ROUTED;
+        let mut overlays = [NO_OVERLAY; MAX_CRTC_PLANES];
+        overlays[0] = OverlayControl {
+            id: 35,
+            fb_id: 300,
+            crtc_id: 301,
+        };
+        KmsControls {
+            crtc: CrtcControl {
+                id: 29,
+                active: 291,
+                mode_id: 292,
+            },
+            connector: ConnectorControl {
+                id: 31,
+                crtc_id: 311,
+            },
+            routed,
+            routed_len: 1,
+            primary: PlaneControl::from_shape(&placeable(32, PlaneKind::Primary, 29, 100)).unwrap(),
+            cursor: Some(
+                CursorControl::from_shape(&placeable(34, PlaneKind::Cursor, 29, 400)).unwrap(),
+            ),
+            overlays,
+            overlays_len: 1,
+        }
+    }
+
+    /// The lit state names the mode blob, routes the driven connector and
+    /// detaches the other, fills the primary plane at the mode's size in
+    /// 16.16 source and whole-pixel destination, clears the cursor plane,
+    /// and turns the overlay off.
+    #[test]
+    fn a_modeset_names_the_whole_lit_state() {
+        let mut request = sys::AtomicRequest::new();
+        controls()
+            .lit(&mut request, 77, (1920, 1200), 41, CursorState::Hidden)
+            .unwrap();
+        assert_eq!(
+            request.entries().collect::<Vec<_>>(),
+            [
+                (29, 292, 77),
+                (29, 291, 1),
+                (31, 311, 29),
+                (50, 501, 0),
+                (32, 100, 41),
+                (32, 101, 29),
+                (32, 102, 0),
+                (32, 103, 0),
+                (32, 104, 1920 << 16),
+                (32, 105, 1200 << 16),
+                (32, 106, 0),
+                (32, 107, 0),
+                (32, 108, 1920),
+                (32, 109, 1200),
+                (34, 400, 0),
+                (34, 401, 0),
+                (35, 300, 0),
+                (35, 301, 0),
+            ]
+        );
+    }
+
+    /// A frame changes the primary plane's framebuffer and nothing else
+    /// unless it carries a cursor change: then the cursor plane's whole
+    /// placement, unscaled at its corner, and its hotspot, or its clear.
+    #[test]
+    fn a_flip_names_the_primary_framebuffer_and_any_cursor_change() {
+        let mut request = sys::AtomicRequest::new();
+        controls().flip(&mut request, Some(42), None).unwrap();
+        assert_eq!(request.entries().collect::<Vec<_>>(), [(32, 100, 42)]);
+        let cursor = CursorState::Shown {
+            fb_id: 51,
+            x: -3,
+            y: 7,
+            width: 64,
+            height: 64,
+            hot_x: 3,
+            hot_y: 5,
+        };
+        let mut request = sys::AtomicRequest::new();
+        controls()
+            .flip(&mut request, Some(42), Some(cursor))
+            .unwrap();
+        assert_eq!(
+            request.entries().collect::<Vec<_>>(),
+            [
+                (32, 100, 42),
+                (34, 400, 51),
+                (34, 401, 29),
+                (34, 402, 0),
+                (34, 403, 0),
+                (34, 404, 64 << 16),
+                (34, 405, 64 << 16),
+                (34, 406, (-3i64).cast_unsigned()),
+                (34, 407, 7),
+                (34, 408, 64),
+                (34, 409, 64),
+                (34, 410, 3),
+                (34, 411, 5),
+            ]
+        );
+        let mut request = sys::AtomicRequest::new();
+        controls()
+            .flip(&mut request, None, Some(CursorState::Hidden))
+            .unwrap();
+        assert_eq!(
+            request.entries().collect::<Vec<_>>(),
+            [(34, 400, 0), (34, 401, 0)]
+        );
+        // A plane without hotspot properties is placed without them, and a
+        // backend without a cursor plane cannot be asked to show one.
+        let mut bare = controls();
+        bare.cursor = bare.cursor.map(|control| CursorControl {
+            hotspot: None,
+            ..control
+        });
+        let mut request = sys::AtomicRequest::new();
+        bare.cursor(&mut request, cursor).unwrap();
+        assert_eq!(request.entries().count(), 10);
+        bare.cursor = None;
+        let mut request = sys::AtomicRequest::new();
+        assert_eq!(bare.cursor(&mut request, CursorState::Hidden), Ok(()));
+        assert_eq!(request.entries().count(), 0);
+        assert_eq!(
+            bare.cursor(&mut request, cursor),
+            Err(sys::DrmFailure::Missing {
+                property: "CURSOR_PLANE"
+            })
+        );
+    }
+
+    /// Off: not active, no mode, the connector unrouted, the primary and
+    /// cursor planes on nothing.
+    #[test]
+    fn off_takes_the_crtc_its_connector_and_its_plane_down() {
+        let mut request = sys::AtomicRequest::new();
+        controls().dark(&mut request).unwrap();
+        assert_eq!(
+            request.entries().collect::<Vec<_>>(),
+            [
+                (29, 291, 0),
+                (29, 292, 0),
+                (31, 311, 0),
+                (32, 100, 0),
+                (32, 101, 0),
+                (34, 400, 0),
+                (34, 401, 0),
+            ]
+        );
+    }
+
+    /// A replayable saved state is put back as it was read: its mode blob,
+    /// its routing in place of the driven connector, and its framebuffer at
+    /// its panning offset.
+    #[test]
+    fn a_restore_replays_the_saved_routing_and_framebuffer() {
+        let mut saved = live_crtc(9, 1280, 800, 1);
+        saved.x = 16;
+        saved.y = 8;
+        let mut request = sys::AtomicRequest::new();
+        controls().restore(&mut request, &saved, Some(88)).unwrap();
+        assert_eq!(
+            request.entries().collect::<Vec<_>>(),
+            [
+                (29, 292, 88),
+                (29, 291, 1),
+                (31, 311, 0),
+                (50, 501, 29),
+                (32, 100, 9),
+                (32, 101, 29),
+                (32, 102, 16 << 16),
+                (32, 103, 8 << 16),
+                (32, 104, 1280 << 16),
+                (32, 105, 800 << 16),
+                (32, 106, 0),
+                (32, 107, 0),
+                (32, 108, 1280),
+                (32, 109, 800),
+                (34, 400, 0),
+                (34, 401, 0),
+            ]
+        );
+        // With no blob the restore is off, and every connector the saved
+        // state routed is detached with the driven one, and the overlay is
+        // turned off.
+        let mut request = sys::AtomicRequest::new();
+        controls().restore(&mut request, &saved, None).unwrap();
+        assert_eq!(
+            request.entries().collect::<Vec<_>>(),
+            [
+                (29, 291, 0),
+                (29, 292, 0),
+                (31, 311, 0),
+                (32, 100, 0),
+                (32, 101, 0),
+                (34, 400, 0),
+                (34, 401, 0),
+                (50, 501, 0),
+                (35, 300, 0),
+                (35, 301, 0),
+            ]
+        );
+    }
+
+    /// A negative destination is the signed range's own `i64`, not a large
+    /// unsigned position.
+    #[test]
+    fn a_negative_destination_is_sign_extended() {
+        let plane = PlaneControl::from_shape(&placeable(34, PlaneKind::Cursor, 29, 400)).unwrap();
+        let mut request = sys::AtomicRequest::new();
+        plane
+            .place(&mut request, 29, 7, (0, 0, 64, 64), (-6, -1, 64, 64))
+            .unwrap();
+        let entries: Vec<_> = request.entries().collect();
+        assert_eq!(entries[6], (34, 406, (-6i64).cast_unsigned()));
+        assert_eq!(entries[7], (34, 407, u64::MAX));
+    }
+
+    /// A plane missing a placement property cannot be driven, and says
+    /// which.
+    #[test]
+    fn a_plane_without_a_placement_property_is_refused_by_name() {
+        let mut shape = placeable(32, PlaneKind::Primary, 29, 100);
+        shape.properties.record(PlaneProperty::SrcW, 0);
+        assert_eq!(
+            PlaneControl::from_shape(&shape),
+            Err(sys::DrmFailure::Missing { property: "SRC_W" })
+        );
+    }
+
+    /// The primary an atomic commit drives is the one already on the CRTC,
+    /// else a free one; a plane another CRTC shows is never taken.
+    #[test]
+    fn a_plane_is_selected_from_the_crtc_or_the_free_ones() {
+        let mut planes = Planes::empty();
+        planes
+            .add(placeable(40, PlaneKind::Primary, 30, 0))
+            .unwrap();
+        assert_eq!(select_plane(&planes, PlaneKind::Primary, 29), None);
+        planes.add(placeable(41, PlaneKind::Primary, 0, 0)).unwrap();
+        assert_eq!(
+            select_plane(&planes, PlaneKind::Primary, 29).map(|plane| plane.id),
+            Some(41)
+        );
+        planes
+            .add(placeable(42, PlaneKind::Primary, 29, 0))
+            .unwrap();
+        assert_eq!(
+            select_plane(&planes, PlaneKind::Primary, 29).map(|plane| plane.id),
+            Some(42)
+        );
+        assert_eq!(select_plane(&planes, PlaneKind::Cursor, 29), None);
+    }
+
+    /// Overlays on the CRTC or on none are turned off; one another CRTC
+    /// shows, a primary, and one without the two properties are not.
+    #[test]
+    fn the_overlays_to_clear_are_this_crtcs_and_the_free_ones() {
+        let mut planes = Planes::empty();
+        planes
+            .add(placeable(32, PlaneKind::Primary, 29, 100))
+            .unwrap();
+        planes
+            .add(placeable(35, PlaneKind::Overlay, 29, 300))
+            .unwrap();
+        planes
+            .add(placeable(36, PlaneKind::Overlay, 30, 320))
+            .unwrap();
+        planes
+            .add(placeable(37, PlaneKind::Overlay, 0, 340))
+            .unwrap();
+        planes
+            .add(PlaneShape {
+                id: 38,
+                kind: PlaneKind::Overlay,
+                ..NO_PLANE
+            })
+            .unwrap();
+        let (overlays, len) = overlays_to_clear(&planes, 29).unwrap();
+        assert_eq!(
+            overlays[..len],
+            [
+                OverlayControl {
+                    id: 35,
+                    fb_id: 300,
+                    crtc_id: 301
+                },
+                OverlayControl {
+                    id: 37,
+                    fb_id: 340,
+                    crtc_id: 341
+                },
+            ]
+        );
     }
 
     fn mode(width: u16, height: u16, preferred: bool, name: &str) -> sys::DrmModeInfo {

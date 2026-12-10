@@ -2974,7 +2974,7 @@ fn validate_compositor_boot(result: &BootResult, expected_driver: &str) -> Resul
         return Err(format!(
             "td-compositor's KMS marker ({TD_COMPOSITOR_KMS_MARKER:?}) was absent. The kernel \
              must provide a usable DRM card to td-seatd. The compositor may have fallen \
-             back to /dev/fb0, lacked mastership or a driveable mode, or the swap chain's ADDFB2, SETCRTC or \
+             back to /dev/fb0, lacked mastership or a driveable mode, or the swap chain's ADDFB2, atomic modeset or \
              read-back failed. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
@@ -2995,14 +2995,19 @@ fn validate_compositor_boot(result: &BootResult, expected_driver: &str) -> Resul
         ));
     }
     // `modeset=ok` is printed only after the CRTC was read BACK and agreed:
-    // valid mode, the swap chain's first framebuffer, its size. `SETCRTC`
-    // answering success is a weaker claim and is not what this asserts.
-    if !report.split_whitespace().any(|entry| entry == "modeset=ok") {
+    // valid mode, the swap chain's first framebuffer, its size. A modeset
+    // commit answering success is a weaker claim and is not what this
+    // asserts. `atomic=1` says the backend drives the card by atomic commits,
+    // the only path it has.
+    if !report.split_whitespace().any(|entry| entry == "modeset=ok")
+        || !report.split_whitespace().any(|entry| entry == "atomic=1")
+    {
         return Err(format!(
-            "td-compositor opened the card without a completed modeset. The backend takes \
-             mastership, registers its two dumb buffers with ADDFB2, drives the connector from \
-             its CRTC with SETCRTC and reads the CRTC back; `modeset=ok` is printed only when \
-             the CRTC reports a valid mode, that framebuffer and that size. Report was: {report}"
+            "td-compositor opened the card without a completed atomic modeset. The backend \
+             takes mastership, asks for atomic commits, registers its two dumb buffers with \
+             ADDFB2, commits the mode onto its CRTC and reads the CRTC back; `modeset=ok \
+             atomic=1` is printed only when the CRTC reports a valid mode, that framebuffer and \
+             that size. Report was: {report}"
         ));
     }
     let output = field("output=");
@@ -3051,25 +3056,44 @@ fn validate_compositor_boot(result: &BootResult, expected_driver: &str) -> Resul
             ));
         }
     }
-    // Plane discovery reads after UNIVERSAL_PLANES, so the driven CRTC's
-    // primary plane is listed. Discovery is not fatal to the compositor, so
-    // this is where a broken read is caught (applications/hardware-rendering.md).
+    // Plane discovery reads after the atomic capability, so the driven
+    // CRTC's primary plane is listed, and `primary=` names the one the
+    // commits drive (applications/hardware-rendering.md).
     let planes = field("planes=");
-    let primary = planes
-        .split(',')
-        .any(|plane| plane.split('/').nth(1) == Some("primary"));
-    if !primary {
+    let driven = field("primary=");
+    let primary = !driven.is_empty()
+        && planes.split(',').any(|plane| {
+            let mut parts = plane.split('/');
+            parts.next() == Some(driven) && parts.next() == Some("primary")
+        });
+    // A cursor plane in use (`cursor=WxH`) is one discovery listed as a
+    // cursor; `cursor-plane=` is printed whatever the cursor's state.
+    let cursor_plane = field("cursor-plane=");
+    let cursor_in_use = field("cursor=")
+        .split_once('x')
+        .is_some_and(|(width, height)| {
+            width.parse::<u32>().is_ok() && height.parse::<u32>().is_ok()
+        });
+    let cursor = !cursor_plane.is_empty()
+        && (!cursor_in_use
+            || planes.split(',').any(|plane| {
+                let mut parts = plane.split('/');
+                parts.next() == Some(cursor_plane) && parts.next() == Some("cursor")
+            }));
+    if !primary || !cursor {
         return Err(format!(
-            "td-compositor listed no primary plane for its CRTC ({planes:?}). Discovery sets \
-             UNIVERSAL_PLANES and reads each plane's type; `unavailable/...` names the request \
-             that failed. Report was: {report}"
+            "td-compositor's driven primary plane ({driven:?}) or cursor plane \
+             ({cursor_plane:?}, cursor {:?}) is not one listed for its CRTC as that kind \
+             ({planes:?}). Discovery asks for atomic and reads each plane's type; \
+             `unavailable/...` names the request that failed. Report was: {report}",
+            field("cursor=")
         ));
     }
     let Some(flip) = result.evidence.td_compositor_flip.as_deref() else {
         return Err(format!(
             "td-compositor's page-flip marker ({TD_COMPOSITOR_FLIP_MARKER:?}) was absent. The \
              KMS row passed, so a mode was programmed and the CRTC agreed; this is the FLIP \
-             failing: PAGE_FLIP refused the back buffer, the kernel never delivered the \
+             failing: the atomic commit refused the back buffer, the kernel never delivered the \
              completion, or it carried an identity that was not the frame in flight, which the \
              runtime refuses. A flip the watchdog recovered by modeset prints the marker only if \
              its late completion arrives. Last serial output:\n{}",
@@ -13863,7 +13887,8 @@ mod tests {
     /// read-back modeset, and the size and stride frames are rendered at.
     const HEALTHY_KMS_REPORT: &str = "driver=virtio_gpu connector=Virtual-1#31 \
         status=connected crtc=29 encoder=30 mode=1280x800@60 name=1280x800 preferred=true \
-        mm=0x0 planes=32/primary/f6/p-/z-,34/cursor/f1/p-/z- fb=7,8 modeset=ok \
+        mm=0x0 planes=32/primary/f6/p-/z-,34/cursor/f1/p-/z- fb=7,8 modeset=ok atomic=1 primary=32 \
+        cursor=64x64 cursor-plane=34 \
         output=1280x800 stride=5120";
 
     /// The whole report is read back off its own line.
@@ -14118,6 +14143,15 @@ mod tests {
             ("driver=virtio_gpu", "driver=bochs-drm"),
             ("modeset=ok", "modeset=okay"),
             ("modeset=ok", ""),
+            ("atomic=1", "atomic=0"),
+            ("atomic=1", ""),
+            ("primary=32", "primary=34"),
+            ("primary=32", "primary=99"),
+            ("primary=32", "primary="),
+            ("primary=32", ""),
+            ("cursor-plane=34", "cursor-plane=32"),
+            ("cursor-plane=34", "cursor-plane=none"),
+            ("cursor-plane=34", ""),
             ("output=1280x800", "output=0x800"),
             ("output=1280x800", "output=1280x"),
             ("output=1280x800", ""),
@@ -14150,6 +14184,18 @@ mod tests {
             compositor_complaint(Some(&padded), Some(HEALTHY_FLIP_REPORT)),
             ""
         );
+        // A pointer drawn into the frame names a cursor plane or none.
+        for drawn in [
+            "cursor=none cursor-plane=none",
+            "cursor=unavailable/ATOMIC/errno22 cursor-plane=34",
+        ] {
+            let report = HEALTHY_KMS_REPORT.replacen("cursor=64x64 cursor-plane=34", drawn, 1);
+            assert_eq!(
+                compositor_complaint(Some(&report), Some(HEALTHY_FLIP_REPORT)),
+                "",
+                "{drawn}"
+            );
+        }
     }
 
     /// The flip row wants a real frame identity and `flip=ok`.

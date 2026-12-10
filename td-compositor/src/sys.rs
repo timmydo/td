@@ -99,49 +99,60 @@ const DRM_IOCTL_MODE_GETCONNECTOR: usize = 0xc050_64a7;
 /// `drm_mode_destroy_dumb` 4 — and `the_drm_requests_encode_the_structs_they_carry`
 /// checks each number against the Rust type actually passed to it, which is
 /// what catches a hand-derived request that disagrees with its payload.
-///
-/// Still absent, and named absent by the confinement test: `MODE_ADDFB2`,
-/// `MODE_SETCRTC`, `MODE_PAGE_FLIP` and `MODE_ATOMIC`. Allocating a buffer and
-/// mapping it changes nothing on screen; those four are what put pixels on
-/// glass, and they arrive with the backend that has somewhere to put them.
 const DRM_IOCTL_MODE_CREATE_DUMB: usize = 0xc020_64b2;
 const DRM_IOCTL_MODE_MAP_DUMB: usize = 0xc010_64b3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: usize = 0xc004_64b4;
 
-/// The modeset five. These are the ones that CHANGE WHAT IS ON SCREEN, and
-/// every earlier increment named them absent precisely so this one has to
-/// arrive by amendment rather than by sharing a module with requests that only
-/// read.
+/// The framebuffer and mastership four.
 ///
-/// `SET_MASTER` (0x641e) is the authority to do any of it. Opening a primary
-/// node already grants mastership when `dev->master` is NULL, and `open_card`
-/// gives it straight back; this RE-TAKES it deliberately, for a bounded window,
-/// and the difference between those two is the whole reason `DROP_MASTER`
-/// landed on the roster two increments before its opposite.
+/// `SET_MASTER` (0x641e) is the authority to change the screen at all.
+/// Opening a primary node already grants mastership when `dev->master` is
+/// NULL, and `open_card` gives it straight back; this RE-TAKES it
+/// deliberately, for the backend's life.
 ///
-/// `MODE_GETCRTC`/`MODE_SETCRTC` (0xc06864a1/0xc06864a2) read and write one
-/// CRTC's mode, framebuffer and connector set; both carry `drm_mode_crtc`,
-/// which is 104 bytes because it embeds a whole 68-byte `drm_mode_modeinfo`.
-/// `MODE_ADDFB2` (0xc06864b8) registers a buffer as a scanout framebuffer and
-/// `MODE_RMFB` (0xc00464af) unregisters one; `RMFB` takes a bare `unsigned int`,
-/// which is why its size field is 4 and not the struct the others carry.
-///
-/// `MODE_PAGE_FLIP` and `MODE_ATOMIC` remain ABSENT. A modeset puts a picture
-/// on a screen once; a page flip is what makes a SEQUENCE of them a display,
-/// and it needs a completion path this increment does not build.
+/// `MODE_GETCRTC` (0xc06864a1) reads one CRTC's mode, framebuffer and
+/// position into `drm_mode_crtc`, which is 104 bytes because it embeds a
+/// whole 68-byte `drm_mode_modeinfo`: the state a restore puts back, and the
+/// read-back that confirms a modeset. `MODE_ADDFB2` (0xc06864b8) registers a
+/// buffer as a scanout framebuffer and `MODE_RMFB` (0xc00464af) unregisters
+/// one; `RMFB` takes a bare `unsigned int`, which is why its size field is 4
+/// and not the struct the others carry.
 const DRM_IOCTL_SET_MASTER: usize = 0x0000_641e;
 const DRM_IOCTL_MODE_GETCRTC: usize = 0xc068_64a1;
-const DRM_IOCTL_MODE_SETCRTC: usize = 0xc068_64a2;
 const DRM_IOCTL_MODE_RMFB: usize = 0xc004_64af;
 const DRM_IOCTL_MODE_ADDFB2: usize = 0xc068_64b8;
-const DRM_IOCTL_MODE_PAGE_FLIP: usize = 0xc018_64b0;
+
+/// The atomic three, which CHANGE WHAT IS ON SCREEN (applications/
+/// hardware-rendering.md, "Atomic KMS and planes").
+///
+/// `MODE_ATOMIC` (0xc03864bc, 56-byte `drm_mode_atomic`) commits a set of
+/// object properties at once: a modeset, a frame, or a test of either. Its
+/// flags come from `AtomicMode`, so no caller composes another. The kernel
+/// only READS the three arrays it points at, and the request is refused
+/// before it is issued unless the per-object counts add up to exactly the
+/// properties offered (`AtomicRequest`).
+///
+/// `MODE_CREATEPROPBLOB` (0xc01064bd, 16-byte `drm_mode_create_blob`) copies
+/// one 68-byte mode into a blob a CRTC's `MODE_ID` can name, and
+/// `MODE_DESTROYPROPBLOB` (0xc00464be, 4-byte `drm_mode_destroy_blob`)
+/// releases one this descriptor created.
+const DRM_IOCTL_MODE_ATOMIC: usize = 0xc038_64bc;
+const DRM_IOCTL_MODE_CREATEPROPBLOB: usize = 0xc010_64bd;
+const DRM_IOCTL_MODE_DESTROYPROPBLOB: usize = 0xc004_64be;
+
+/// `DRM_MODE_ATOMIC_TEST_ONLY`, `DRM_MODE_ATOMIC_NONBLOCK` and
+/// `DRM_MODE_ATOMIC_ALLOW_MODESET`, with `DRM_MODE_PAGE_FLIP_EVENT` the
+/// flags an `AtomicMode` is made of.
+const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
+const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;
+const DRM_MODE_ATOMIC_ALLOW_MODESET: u32 = 0x0400;
 
 /// The plane-discovery six (applications/hardware-rendering.md, "Atomic KMS
 /// and planes"). They READ: which planes a card has, what each scans out,
 /// and the named properties atomic modesetting addresses. `SET_CLIENT_CAP`
-/// changes only what this descriptor is shown, and only to the value
-/// `ClientCap` names, so primary and cursor planes are listed beside
-/// overlays.
+/// changes only what this descriptor is shown and may ask, and only to the
+/// values `ClientCap` names: atomic, which lists primary and cursor planes
+/// beside overlays, and a virtual driver's cursor plane with its hotspot.
 const DRM_IOCTL_SET_CLIENT_CAP: usize = 0x4010_640d;
 const DRM_IOCTL_MODE_GETPROPERTY: usize = 0xc040_64aa;
 const DRM_IOCTL_MODE_GETPROPBLOB: usize = 0xc010_64ac;
@@ -149,31 +160,25 @@ const DRM_IOCTL_MODE_GETPLANERESOURCES: usize = 0xc010_64b5;
 const DRM_IOCTL_MODE_GETPLANE: usize = 0xc020_64b6;
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;
 
-/// The cursor three. `GET_CAP` (0xc010_640c, 16-byte `drm_get_cap`) reads the
-/// cursor plane's size and nothing else: `CursorCap` names the two
-/// capabilities. `MODE_CURSOR2` (0xc024_64bb, 36-byte `drm_mode_cursor2`)
-/// puts a dumb buffer, named by its GEM handle, on the CRTC's cursor plane
-/// with a hotspot; `MODE_CURSOR` (0xc01c_64a3, 28-byte `drm_mode_cursor`)
-/// moves or hides it. Both are `DRM_MASTER` and send no completion event.
-/// They are the legacy path beside the atomic migration, which moves the
-/// cursor to the cursor plane's own properties.
+/// `GET_CAP` (0xc010_640c, 16-byte `drm_get_cap`) reads the cursor plane's
+/// size and nothing else: `CursorCap` names the two capabilities. The
+/// cursor plane itself is driven by its own properties in atomic commits.
 const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;
-const DRM_IOCTL_MODE_CURSOR: usize = 0xc01c_64a3;
-const DRM_IOCTL_MODE_CURSOR2: usize = 0xc024_64bb;
 
 /// `DRM_CAP_CURSOR_WIDTH` and `DRM_CAP_CURSOR_HEIGHT`. The kernel answers 64
 /// for a driver that never set a size, so the plane's presence is read from
 /// discovery rather than from these.
 const DRM_CAP_CURSOR_WIDTH: u64 = 0x8;
 const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;
-/// `DRM_MODE_CURSOR_BO` (set or, with handle 0, clear the image) and
-/// `DRM_MODE_CURSOR_MOVE` (take `x` and `y`).
-const DRM_MODE_CURSOR_BO: u32 = 0x01;
-const DRM_MODE_CURSOR_MOVE: u32 = 0x02;
 
-/// `DRM_CLIENT_CAP_UNIVERSAL_PLANES`.
-const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
-/// `DRM_MODE_OBJECT_PLANE`, the object type a plane's properties are read as.
+/// `DRM_CLIENT_CAP_ATOMIC`, which implies universal planes, and
+/// `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT`, without which a virtual driver
+/// hides its cursor plane from an atomic client.
+const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+const DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT: u64 = 6;
+/// `DRM_MODE_OBJECT_*`, the object types whose properties are read.
+const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;
+const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
 const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
 /// `DRM_PROP_NAME_LEN`.
 const DRM_PROP_NAME_LEN: usize = 32;
@@ -184,13 +189,14 @@ pub const DRM_PLANE_TYPE_OVERLAY: u64 = 0;
 pub const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
 pub const DRM_PLANE_TYPE_CURSOR: u64 = 2;
 
-/// Ask the kernel to send a completion event when the flip takes effect.
+/// Ask the kernel to send a completion event when a nonblocking commit
+/// takes effect.
 ///
-/// The flip is asynchronous either way; this flag is what makes it
+/// The commit is asynchronous either way; this flag is what makes it
 /// OBSERVABLE. Without it a caller has queued a frame and has no moment at
 /// which it may say the frame is on glass, which is the distinction
 /// `Submission` exists to keep.
-pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 
 /// The event type a completed page flip arrives as, on the card descriptor.
 ///
@@ -200,11 +206,14 @@ pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 /// type is what keeps the two apart.
 pub const DRM_EVENT_FLIP_COMPLETE: u32 = 0x02;
 
-/// `DRM_FORMAT_XRGB8888`, the one pixel format this compositor scans out.
+/// `DRM_FORMAT_XRGB8888`, the format this compositor's frames scan out in,
+/// and `DRM_FORMAT_ARGB8888`, its cursor images'.
 ///
 /// The same four characters `Fourcc` carries for the Wayland side, spelled here
-/// as the `__u32` `drm_mode_fb_cmd2` wants: 'X','R','2','4' little-endian.
+/// as the `__u32` `drm_mode_fb_cmd2` wants: 'X','R','2','4' and 'A','R','2','4'
+/// little-endian.
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 
 /// `PROT_READ | PROT_WRITE` and `MAP_SHARED`, the only protection and
 /// visibility a scanout mapping may ask for. Shared because the entire point is
@@ -416,10 +425,11 @@ fn ioctl_checked(
             | DRM_IOCTL_MODE_DESTROY_DUMB
             | DRM_IOCTL_SET_MASTER
             | DRM_IOCTL_MODE_GETCRTC
-            | DRM_IOCTL_MODE_SETCRTC
             | DRM_IOCTL_MODE_RMFB
             | DRM_IOCTL_MODE_ADDFB2
-            | DRM_IOCTL_MODE_PAGE_FLIP
+            | DRM_IOCTL_MODE_ATOMIC
+            | DRM_IOCTL_MODE_CREATEPROPBLOB
+            | DRM_IOCTL_MODE_DESTROYPROPBLOB
             | DRM_IOCTL_SET_CLIENT_CAP
             | DRM_IOCTL_MODE_GETPROPERTY
             | DRM_IOCTL_MODE_GETPROPBLOB
@@ -427,8 +437,6 @@ fn ioctl_checked(
             | DRM_IOCTL_MODE_GETPLANE
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
-            | DRM_IOCTL_MODE_CURSOR
-            | DRM_IOCTL_MODE_CURSOR2
     ) {
         return Err(format!(
             "{operation}: refusing unreviewed ioctl request {request:#x}"
@@ -786,7 +794,7 @@ struct DrmModeGetEncoder {
 /// The kernel's `struct drm_mode_modeinfo`, one scanout timing.
 ///
 /// The whole 68-byte layout is carried rather than the two fields td reads
-/// today, because this struct is also what `DRM_IOCTL_MODE_SETCRTC` takes BACK:
+/// today, because this struct is also what a `MODE_ID` blob holds:
 /// a mode is read here and handed to the kernel unchanged, so dropping the
 /// timings on the way through would leave a modeset asking for a resolution
 /// with no clock to drive it.
@@ -1149,10 +1157,9 @@ fn mappable_length(size: u64) -> Result<usize, String> {
 /// The kernel's `struct drm_mode_crtc`, 104 bytes: a `__u64` pointer, seven
 /// `__u32`s, and a whole embedded `drm_mode_modeinfo`.
 ///
-/// One type for BOTH `GETCRTC` and `SETCRTC`, because it is one struct in the
-/// kernel too. That is what makes save-and-restore exact: the state read back
-/// is handed to the setter unchanged, with no field this code had to know to
-/// copy.
+/// Only ever READ, by `GETCRTC`: the saved state a restore replays and the
+/// read-back that confirms a modeset. The connector pointer and count are
+/// the kernel's layout and stay zero.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DrmModeCrtc {
@@ -1205,13 +1212,13 @@ struct DrmModeFbCmd2 {
 /// Become the DRM master of this card.
 ///
 /// The authority to modeset, and the reason it is separate from opening:
-/// `drm_ioctl.c` flags `MODE_SETCRTC` `DRM_MASTER` (`:687`), so without this
-/// the modeset is refused. A caller takes it for a bounded window and gives it
-/// back.
+/// `drm_ioctl.c` flags `MODE_ATOMIC` `DRM_MASTER` (`:714`), so without this
+/// every commit is refused. The backend takes it for its life and gives it
+/// back after its restore.
 ///
 /// Holding it does not by itself blank anything — see `DRM_IOCTL_DROP_MASTER`
 /// above for what it does and does not cost. The screen changes at the
-/// `SETCRTC`, not here.
+/// first commit, not here.
 pub fn drm_set_master(card: &impl AsRawFd) -> Result<(), String> {
     drm_ioctl(
         card.as_raw_fd(),
@@ -1233,60 +1240,6 @@ pub fn drm_get_crtc(card: &impl AsRawFd, crtc_id: u32) -> Result<DrmModeCrtc, St
         "DRM_IOCTL_MODE_GETCRTC",
     )?;
     Ok(request)
-}
-
-/// Drive `connectors` from `crtc` with `fb_id` at `mode`, or hand back a state
-/// read from `drm_get_crtc` to restore it.
-///
-/// `connectors` is borrowed for the call and its address handed to the kernel,
-/// so it must outlive the ioctl -- which is why it is a parameter rather than a
-/// temporary built inside. An empty list with `mode_valid` clear is how a CRTC
-/// is turned off, and is what a restore of a previously-dark CRTC sends.
-pub fn drm_set_crtc(
-    card: &impl AsRawFd,
-    state: &DrmModeCrtc,
-    connectors: &mut [u32],
-) -> Result<(), String> {
-    let mut request = *state;
-    request.count_connectors = u32::try_from(connectors.len()).map_err(|_| {
-        format!(
-            "DRM_IOCTL_MODE_SETCRTC: {} connectors is not a u32",
-            connectors.len()
-        )
-    })?;
-    request.set_connectors_ptr = address_of(connectors);
-    drm_ioctl(
-        card.as_raw_fd(),
-        DRM_IOCTL_MODE_SETCRTC,
-        std::ptr::from_mut(&mut request) as usize,
-        "DRM_IOCTL_MODE_SETCRTC",
-    )?;
-    Ok(())
-}
-
-/// `struct drm_mode_crtc_page_flip`, 24 bytes: four `u32` then a `u64`.
-///
-/// The kernel's handler actually takes `drm_mode_crtc_page_flip_target`,
-/// which is the SAME 24 bytes with `reserved` repurposed as `sequence`, so
-/// either name describes the identical wire layout and the UAPI request number
-/// (0x18 in its size field) is right for both.
-///
-/// The reserved word must be zero, and the reason is the opposite of what an
-/// earlier revision of this comment said. It claimed the field is read only
-/// under a `TARGET` flag; in fact `drm_mode_page_flip_ioctl` reads it
-/// UNCONDITIONALLY — `u32 target_vblank = page_flip->sequence;`
-/// (`drm_plane.c:1389`) — and then refuses the request outright if it is
-/// non-zero without a `TARGET` flag (`:1399`). Zero is required precisely
-/// BECAUSE the field is always read, which is a reason to keep it zero rather
-/// than a reason it would not matter.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct DrmModeCrtcPageFlip {
-    crtc_id: u32,
-    fb_id: u32,
-    flags: u32,
-    reserved: u32,
-    user_data: u64,
 }
 
 /// What a completed page flip reports back.
@@ -1359,41 +1312,21 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(field))
 }
 
-/// Queue a page flip on `crtc_id` to `fb_id`, tagged with `user_data`.
-///
-/// The CRTC must already be scanning out a framebuffer: `drm_mode_page_flip_ioctl`
-/// answers `-EBUSY` when the primary plane has none (`drm_plane.c:1473`), so a
-/// flip is a thing done to an established modeset rather than a way to
-/// establish one. It also needs mastership — `drm_ioctl.c:706` flags it
-/// `DRM_MASTER` — and the new framebuffer must cover the plane's source
-/// rectangle.
-pub fn drm_page_flip(
-    card: &impl AsRawFd,
-    crtc_id: u32,
-    fb_id: u32,
-    user_data: u64,
-) -> Result<(), String> {
-    let mut request = DrmModeCrtcPageFlip {
-        crtc_id,
-        fb_id,
-        flags: DRM_MODE_PAGE_FLIP_EVENT,
-        reserved: 0,
-        user_data,
-    };
-    drm_ioctl(
-        card.as_raw_fd(),
-        DRM_IOCTL_MODE_PAGE_FLIP,
-        std::ptr::from_mut(&mut request) as usize,
-        "DRM_IOCTL_MODE_PAGE_FLIP",
-    )?;
-    Ok(())
+/// The two formats a buffer this crate creates is registered in. An enum
+/// rather than a fourcc, so no call site registers another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FbFormat {
+    /// A frame: the fourth byte is padding.
+    Xrgb8888,
+    /// A cursor image: the fourth byte is premultiplied alpha.
+    Argb8888,
 }
 
-/// Register one linear XRGB8888 buffer as a scanout framebuffer.
+/// Register one linear buffer as a scanout framebuffer.
 pub fn drm_add_fb(
     card: &impl AsRawFd,
-    width: u32,
-    height: u32,
+    format: FbFormat,
+    (width, height): (u32, u32),
     pitch: u32,
     handle: u32,
 ) -> Result<u32, String> {
@@ -1401,7 +1334,10 @@ pub fn drm_add_fb(
         fb_id: 0,
         width,
         height,
-        pixel_format: DRM_FORMAT_XRGB8888,
+        pixel_format: match format {
+            FbFormat::Xrgb8888 => DRM_FORMAT_XRGB8888,
+            FbFormat::Argb8888 => DRM_FORMAT_ARGB8888,
+        },
         flags: 0,
         handles: [handle, 0, 0, 0],
         pitches: [pitch, 0, 0, 0],
@@ -1644,8 +1580,8 @@ pub fn drm_encoder(card: &impl AsRawFd, encoder_id: u32) -> Result<DrmEncoder, S
     })
 }
 
-/// Why a plane-discovery request failed, without allocating a diagnostic
-/// (td-alloc/DESIGN.md): the request, and what went wrong with it.
+/// Why a plane-discovery or atomic request failed, without allocating a
+/// diagnostic (td-alloc/DESIGN.md): the request, and what went wrong with it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DrmFailure {
     /// The kernel answered this errno.
@@ -1660,6 +1596,8 @@ pub enum DrmFailure {
         reported: u64,
         capacity: u64,
     },
+    /// An object lacks a property an atomic commit has to set.
+    Missing { property: &'static str },
 }
 
 impl std::fmt::Display for DrmFailure {
@@ -1667,6 +1605,7 @@ impl std::fmt::Display for DrmFailure {
         match *self {
             DrmFailure::Errno { operation, errno } => write!(f, "{operation}/errno{errno}"),
             DrmFailure::Refused { operation } => write!(f, "{operation}/refused"),
+            DrmFailure::Missing { property } => write!(f, "{property}/missing"),
             DrmFailure::Interrupted { operation } => write!(f, "{operation}/interrupted"),
             DrmFailure::Exceeds {
                 operation,
@@ -1719,11 +1658,25 @@ fn storage_len(capacity: usize, operation: &'static str) -> Result<u32, DrmFailu
     u32::try_from(capacity).map_err(|_| DrmFailure::Refused { operation })
 }
 
-/// A client capability this crate may set. An enum rather than a number,
-/// so no call site can ask for another (`ATOMIC` arrives by amendment).
+/// A client capability this crate may set, to 1. An enum rather than a
+/// number, so no call site can ask for another.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientCap {
-    UniversalPlanes,
+    /// Atomic commits, and with them every plane and the aspect-ratio bits
+    /// of a mode.
+    Atomic,
+    /// A virtual driver's cursor plane, whose image the host draws at a
+    /// hotspot it is told. Refused (`EOPNOTSUPP`) by any other driver.
+    CursorPlaneHotspot,
+}
+
+/// An object whose properties are read: the type is fixed by the arm, so
+/// an id is never read as another kind of object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DrmObject {
+    Crtc(u32),
+    Connector(u32),
+    Plane(u32),
 }
 
 /// The kernel's `struct drm_set_client_cap`.
@@ -1790,6 +1743,8 @@ struct DrmModeGetBlob {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DrmPlane {
     pub id: u32,
+    /// The CRTC the plane is on now, or zero for none.
+    pub crtc_id: u32,
     /// A bitmask over INDEXES into `DrmResources::crtcs`, as an encoder's is.
     pub possible_crtcs: u32,
     pub format_count: usize,
@@ -1823,10 +1778,11 @@ impl DrmProperty {
 }
 
 /// Set a client capability on this descriptor. It changes only what this
-/// descriptor is shown.
+/// descriptor is shown and may ask.
 pub fn drm_set_client_cap(card: &impl AsRawFd, cap: ClientCap) -> Result<(), DrmFailure> {
     let capability = match cap {
-        ClientCap::UniversalPlanes => DRM_CLIENT_CAP_UNIVERSAL_PLANES,
+        ClientCap::Atomic => DRM_CLIENT_CAP_ATOMIC,
+        ClientCap::CursorPlaneHotspot => DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT,
     };
     let mut request = DrmSetClientCap {
         capability,
@@ -1889,27 +1845,33 @@ pub fn drm_plane(
     let format_count = fits(request.count_format_types, formats.len(), OPERATION)?;
     Ok(DrmPlane {
         id: request.plane_id,
+        crtc_id: request.crtc_id,
         possible_crtcs: request.possible_crtcs,
         format_count,
     })
 }
 
-/// A plane's property ids and current values, written pairwise into `ids`
+/// An object's property ids and current values, written pairwise into `ids`
 /// and `values`. Returns how many pairs were written.
-pub fn drm_plane_properties(
+pub fn drm_object_properties(
     card: &impl AsRawFd,
-    plane_id: u32,
+    object: DrmObject,
     ids: &mut [u32],
     values: &mut [u64],
 ) -> Result<usize, DrmFailure> {
     const OPERATION: &str = "OBJ_GETPROPERTIES";
     let capacity = ids.len().min(values.len());
+    let (obj_id, obj_type) = match object {
+        DrmObject::Crtc(id) => (id, DRM_MODE_OBJECT_CRTC),
+        DrmObject::Connector(id) => (id, DRM_MODE_OBJECT_CONNECTOR),
+        DrmObject::Plane(id) => (id, DRM_MODE_OBJECT_PLANE),
+    };
     let mut request = DrmModeObjGetProperties {
         props_ptr: address_of(ids),
         prop_values_ptr: address_of(values),
         count_props: storage_len(capacity, OPERATION)?,
-        obj_id: plane_id,
-        obj_type: DRM_MODE_OBJECT_PLANE,
+        obj_id,
+        obj_type,
         pad: 0,
     };
     drm_ioctl_quiet(
@@ -2004,6 +1966,247 @@ pub fn drm_property_blob<'a>(
     })
 }
 
+/// The kernel's `struct drm_mode_atomic`, 56 bytes: two `__u32` and six
+/// `__u64`.
+#[repr(C)]
+struct DrmModeAtomic {
+    flags: u32,
+    count_objs: u32,
+    objs_ptr: u64,
+    count_props_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    reserved: u64,
+    user_data: u64,
+}
+
+/// The kernel's `struct drm_mode_create_blob`.
+#[repr(C)]
+struct DrmModeCreateBlob {
+    data: u64,
+    length: u32,
+    blob_id: u32,
+}
+
+/// The kernel's `struct drm_mode_destroy_blob`.
+#[repr(C)]
+struct DrmModeDestroyBlob {
+    blob_id: u32,
+}
+
+/// The most objects and properties one commit names. A modeset names the
+/// CRTC, its connectors, the primary and cursor planes and each overlay it
+/// switches off: well inside both.
+pub const MAX_ATOMIC_OBJECTS: usize = 32;
+pub const MAX_ATOMIC_PROPERTIES: usize = 128;
+
+/// One atomic commit's properties, in fixed storage, as the kernel reads
+/// them: the objects, how many properties each sets, and the properties
+/// and values in that order. Built only through `set`, so the counts always
+/// add up to the properties held.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AtomicRequest {
+    objects: [u32; MAX_ATOMIC_OBJECTS],
+    counts: [u32; MAX_ATOMIC_OBJECTS],
+    properties: [u32; MAX_ATOMIC_PROPERTIES],
+    values: [u64; MAX_ATOMIC_PROPERTIES],
+    object_len: usize,
+    property_len: usize,
+}
+
+impl AtomicRequest {
+    pub const fn new() -> AtomicRequest {
+        AtomicRequest {
+            objects: [0; MAX_ATOMIC_OBJECTS],
+            counts: [0; MAX_ATOMIC_OBJECTS],
+            properties: [0; MAX_ATOMIC_PROPERTIES],
+            values: [0; MAX_ATOMIC_PROPERTIES],
+            object_len: 0,
+            property_len: 0,
+        }
+    }
+
+    /// Set `property` of `object` to `value`. Settings of one object made
+    /// one after another share its entry. Zero names no object or property.
+    pub fn set(&mut self, object: u32, property: u32, value: u64) -> Result<(), DrmFailure> {
+        const OPERATION: &str = "ATOMIC_REQUEST";
+        if object == 0 || property == 0 {
+            return Err(DrmFailure::Refused {
+                operation: "ATOMIC_ZERO_ID",
+            });
+        }
+        let exceeds = |capacity: usize| DrmFailure::Exceeds {
+            operation: OPERATION,
+            reported: u64::try_from(capacity)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+            capacity: u64::try_from(capacity).unwrap_or(u64::MAX),
+        };
+        if self.property_len >= MAX_ATOMIC_PROPERTIES {
+            return Err(exceeds(MAX_ATOMIC_PROPERTIES));
+        }
+        let last = self.object_len.checked_sub(1);
+        let current = last.filter(|&at| self.objects.get(at) == Some(&object));
+        let at = match current {
+            Some(at) => at,
+            None => {
+                let at = self.object_len;
+                let slot = self
+                    .objects
+                    .get_mut(at)
+                    .ok_or_else(|| exceeds(MAX_ATOMIC_OBJECTS))?;
+                *slot = object;
+                if let Some(count) = self.counts.get_mut(at) {
+                    *count = 0;
+                }
+                self.object_len = at.saturating_add(1);
+                at
+            }
+        };
+        let count = self
+            .counts
+            .get_mut(at)
+            .ok_or_else(|| exceeds(MAX_ATOMIC_OBJECTS))?;
+        *count = count.saturating_add(1);
+        if let (Some(slot), Some(held)) = (
+            self.properties.get_mut(self.property_len),
+            self.values.get_mut(self.property_len),
+        ) {
+            *slot = property;
+            *held = value;
+        }
+        self.property_len = self.property_len.saturating_add(1);
+        Ok(())
+    }
+
+    /// Every setting held, as (object, property, value), in order.
+    #[cfg(test)]
+    pub fn entries(&self) -> impl Iterator<Item = (u32, u32, u64)> + '_ {
+        self.objects
+            .iter()
+            .zip(self.counts.iter())
+            .take(self.object_len)
+            .flat_map(|(object, count)| {
+                std::iter::repeat_n(*object, usize::try_from(*count).unwrap_or(0))
+            })
+            .zip(self.properties.iter().zip(self.values.iter()))
+            .map(|(object, (property, value))| (object, *property, *value))
+    }
+}
+
+/// How a commit is made: its flags, chosen here so no call site composes
+/// another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AtomicMode {
+    /// Check the request against the driver and apply nothing. No modeset
+    /// may be needed for it to pass, so it answers for a commit a frame can
+    /// carry.
+    Test,
+    /// Apply the request, a modeset allowed, and answer once it is done.
+    Modeset,
+    /// Queue the request for the next vblank and answer at once; the
+    /// completion arrives on the card carrying `user_data`.
+    Flip { user_data: u64 },
+}
+
+/// Commit `request` to the card as `mode` says.
+///
+/// The kernel reads `count_objs` object ids and as many counts, then as
+/// many properties and values as the counts add up to. All four come from
+/// the one request, and a request whose counts do not add up to the
+/// properties it holds is refused before it is issued.
+pub fn drm_atomic_commit(
+    card: &impl AsRawFd,
+    request: &mut AtomicRequest,
+    mode: AtomicMode,
+) -> Result<(), DrmFailure> {
+    const OPERATION: &str = "ATOMIC";
+    let refused = DrmFailure::Refused {
+        operation: OPERATION,
+    };
+    let (flags, user_data) = match mode {
+        AtomicMode::Test => (DRM_MODE_ATOMIC_TEST_ONLY, 0),
+        AtomicMode::Modeset => (DRM_MODE_ATOMIC_ALLOW_MODESET, 0),
+        AtomicMode::Flip { user_data } => (
+            DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,
+            user_data,
+        ),
+    };
+    let objects = request
+        .objects
+        .get_mut(..request.object_len)
+        .ok_or(refused)?;
+    let counts = request
+        .counts
+        .get_mut(..request.object_len)
+        .ok_or(refused)?;
+    let properties = request
+        .properties
+        .get_mut(..request.property_len)
+        .ok_or(refused)?;
+    let values = request
+        .values
+        .get_mut(..request.property_len)
+        .ok_or(refused)?;
+    let counted: u64 = counts.iter().map(|count| u64::from(*count)).sum();
+    if Some(counted) != u64::try_from(properties.len()).ok() || properties.len() != values.len() {
+        return Err(refused);
+    }
+    let mut arg = DrmModeAtomic {
+        flags,
+        count_objs: storage_len(objects.len(), OPERATION)?,
+        objs_ptr: address_of(objects),
+        count_props_ptr: address_of(counts),
+        props_ptr: address_of(properties),
+        prop_values_ptr: address_of(values),
+        reserved: 0,
+        user_data,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_ATOMIC,
+        std::ptr::from_mut(&mut arg) as usize,
+        OPERATION,
+    )?;
+    Ok(())
+}
+
+/// Copy `mode` into a new blob, which a CRTC's `MODE_ID` names. The kernel
+/// reads exactly one `drm_mode_modeinfo` from it.
+pub fn drm_create_mode_blob(card: &impl AsRawFd, mode: &DrmModeInfo) -> Result<u32, DrmFailure> {
+    const OPERATION: &str = "CREATEPROPBLOB";
+    let mut request = DrmModeCreateBlob {
+        data: std::ptr::from_ref(mode) as usize as u64,
+        length: storage_len(std::mem::size_of::<DrmModeInfo>(), OPERATION)?,
+        blob_id: 0,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_CREATEPROPBLOB,
+        std::ptr::from_mut(&mut request) as usize,
+        OPERATION,
+    )?;
+    if request.blob_id == 0 {
+        return Err(DrmFailure::Refused {
+            operation: "CREATEPROPBLOB_ID_ZERO",
+        });
+    }
+    Ok(request.blob_id)
+}
+
+/// Release a blob this descriptor created. A commit that named it keeps
+/// its own reference.
+pub fn drm_destroy_blob(card: &impl AsRawFd, blob_id: u32) -> Result<(), DrmFailure> {
+    let mut request = DrmModeDestroyBlob { blob_id };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_DESTROYPROPBLOB,
+        std::ptr::from_mut(&mut request) as usize,
+        "DESTROYPROPBLOB",
+    )?;
+    Ok(())
+}
+
 /// A cursor-plane size this crate may ask for. An enum rather than a
 /// number, so no call site can read another capability.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2017,44 +2220,6 @@ pub enum CursorCap {
 struct DrmGetCap {
     capability: u64,
     value: u64,
-}
-
-/// The kernel's `struct drm_mode_cursor`.
-#[repr(C)]
-struct DrmModeCursor {
-    flags: u32,
-    crtc_id: u32,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    handle: u32,
-}
-
-/// The kernel's `struct drm_mode_cursor2`: `drm_mode_cursor` and a hotspot.
-#[repr(C)]
-struct DrmModeCursor2 {
-    flags: u32,
-    crtc_id: u32,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    handle: u32,
-    hot_x: i32,
-    hot_y: i32,
-}
-
-/// One cursor image: a dumb buffer's GEM handle, its size, and the pixel of
-/// it the pointer sits on. The kernel reads the buffer as ARGB8888 at a
-/// pitch of `width * 4`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CursorShape {
-    pub handle: u32,
-    pub width: u32,
-    pub height: u32,
-    pub hot_x: i32,
-    pub hot_y: i32,
 }
 
 /// The cursor plane's width or height as the driver states it.
@@ -2074,79 +2239,6 @@ pub fn drm_cursor_cap(card: &impl AsRawFd, cap: CursorCap) -> Result<u64, DrmFai
         "GET_CAP",
     )?;
     Ok(request.value)
-}
-
-/// Show `shape` on `crtc_id`'s cursor plane with its corner at `x`, `y`.
-pub fn drm_cursor_show(
-    card: &impl AsRawFd,
-    crtc_id: u32,
-    shape: CursorShape,
-    x: i32,
-    y: i32,
-) -> Result<(), DrmFailure> {
-    let mut request = DrmModeCursor2 {
-        flags: DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE,
-        crtc_id,
-        x,
-        y,
-        width: shape.width,
-        height: shape.height,
-        handle: shape.handle,
-        hot_x: shape.hot_x,
-        hot_y: shape.hot_y,
-    };
-    drm_ioctl_quiet(
-        card.as_raw_fd(),
-        DRM_IOCTL_MODE_CURSOR2,
-        std::ptr::from_mut(&mut request) as usize,
-        "CURSOR2",
-    )?;
-    Ok(())
-}
-
-/// Move the image `crtc_id`'s cursor plane shows to `x`, `y`.
-pub fn drm_cursor_move(
-    card: &impl AsRawFd,
-    crtc_id: u32,
-    x: i32,
-    y: i32,
-) -> Result<(), DrmFailure> {
-    let mut request = DrmModeCursor {
-        flags: DRM_MODE_CURSOR_MOVE,
-        crtc_id,
-        x,
-        y,
-        width: 0,
-        height: 0,
-        handle: 0,
-    };
-    drm_ioctl_quiet(
-        card.as_raw_fd(),
-        DRM_IOCTL_MODE_CURSOR,
-        std::ptr::from_mut(&mut request) as usize,
-        "CURSOR_MOVE",
-    )?;
-    Ok(())
-}
-
-/// Take the image off `crtc_id`'s cursor plane: a buffer of handle 0.
-pub fn drm_cursor_hide(card: &impl AsRawFd, crtc_id: u32) -> Result<(), DrmFailure> {
-    let mut request = DrmModeCursor {
-        flags: DRM_MODE_CURSOR_BO,
-        crtc_id,
-        x: 0,
-        y: 0,
-        width: 0,
-        height: 0,
-        handle: 0,
-    };
-    drm_ioctl_quiet(
-        card.as_raw_fd(),
-        DRM_IOCTL_MODE_CURSOR,
-        std::ptr::from_mut(&mut request) as usize,
-        "CURSOR_HIDE",
-    )?;
-    Ok(())
 }
 
 pub fn write_peer_disconnected(error: &io::Error) -> bool {
@@ -2519,9 +2611,11 @@ mod tests {
             DRM_IOCTL_MODE_DESTROY_DUMB,
             DRM_IOCTL_SET_MASTER,
             DRM_IOCTL_MODE_GETCRTC,
-            DRM_IOCTL_MODE_SETCRTC,
             DRM_IOCTL_MODE_RMFB,
             DRM_IOCTL_MODE_ADDFB2,
+            DRM_IOCTL_MODE_ATOMIC,
+            DRM_IOCTL_MODE_CREATEPROPBLOB,
+            DRM_IOCTL_MODE_DESTROYPROPBLOB,
             DRM_IOCTL_SET_CLIENT_CAP,
             DRM_IOCTL_MODE_GETPROPERTY,
             DRM_IOCTL_MODE_GETPROPBLOB,
@@ -2529,25 +2623,21 @@ mod tests {
             DRM_IOCTL_MODE_GETPLANE,
             DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
             DRM_IOCTL_GET_CAP,
-            DRM_IOCTL_MODE_CURSOR,
-            DRM_IOCTL_MODE_CURSOR2,
         ] {
             let error = drm_ioctl(-1, request, 0, "pinned").unwrap_err();
             assert!(error.contains("invalid descriptor -1"), "{error}");
         }
-        // `DRM_IOCTL_MODE_SETPLANE` and `DRM_IOCTL_MODE_ATOMIC`. The next
-        // landing's, and not this one's.
-        //
-        // This pin has now moved twice: it named SETCRTC until the modeset
-        // landing rostered it, then PAGE_FLIP until this one did. That is the
-        // pin doing its job rather than drifting — a request named "not ours"
-        // after it is admitted asserts nothing while still passing, so it must
-        // move to something genuinely unissued each time the roster grows.
-        // SETPLANE is what an overlay plane needs and ATOMIC is what replaces
-        // this legacy pair; neither is issued anywhere in this crate.
+        // Not ours: `MODE_SETPLANE`, which overlay placement would add by
+        // amendment, and the legacy `MODE_SETCRTC`, `MODE_PAGE_FLIP`,
+        // `MODE_CURSOR` and `MODE_CURSOR2`, none of which td issues. A
+        // request named absent after it is admitted asserts nothing while
+        // still passing.
         for (request, spelled) in [
             (0xc030_64b7usize, "0xc03064b7"),
-            (0xc038_64bcusize, "0xc03864bc"),
+            (0xc068_64a2usize, "0xc06864a2"),
+            (0xc018_64b0usize, "0xc01864b0"),
+            (0xc01c_64a3usize, "0xc01c64a3"),
+            (0xc024_64bbusize, "0xc02464bb"),
         ] {
             let error = drm_ioctl(0, request, 0, "absent").unwrap_err();
             assert!(
@@ -2599,15 +2689,8 @@ mod tests {
             argument_size(DRM_IOCTL_MODE_DESTROY_DUMB),
             std::mem::size_of::<DrmModeDestroyDumb>()
         );
-        // The modeset requests. `GETCRTC` and `SETCRTC` share one struct
-        // because the kernel shares it, which is what makes save-and-restore
-        // exact rather than field-by-field.
         assert_eq!(
             argument_size(DRM_IOCTL_MODE_GETCRTC),
-            std::mem::size_of::<DrmModeCrtc>()
-        );
-        assert_eq!(
-            argument_size(DRM_IOCTL_MODE_SETCRTC),
             std::mem::size_of::<DrmModeCrtc>()
         );
         assert_eq!(
@@ -2620,6 +2703,15 @@ mod tests {
             std::mem::size_of::<u32>()
         );
         for (request, size) in [
+            (DRM_IOCTL_MODE_ATOMIC, std::mem::size_of::<DrmModeAtomic>()),
+            (
+                DRM_IOCTL_MODE_CREATEPROPBLOB,
+                std::mem::size_of::<DrmModeCreateBlob>(),
+            ),
+            (
+                DRM_IOCTL_MODE_DESTROYPROPBLOB,
+                std::mem::size_of::<DrmModeDestroyBlob>(),
+            ),
             (
                 DRM_IOCTL_SET_CLIENT_CAP,
                 std::mem::size_of::<DrmSetClientCap>(),
@@ -2645,11 +2737,6 @@ mod tests {
                 std::mem::size_of::<DrmModeGetBlob>(),
             ),
             (DRM_IOCTL_GET_CAP, std::mem::size_of::<DrmGetCap>()),
-            (DRM_IOCTL_MODE_CURSOR, std::mem::size_of::<DrmModeCursor>()),
-            (
-                DRM_IOCTL_MODE_CURSOR2,
-                std::mem::size_of::<DrmModeCursor2>(),
-            ),
         ] {
             assert_eq!(argument_size(request), size, "{request:#x}");
         }
@@ -2696,66 +2783,45 @@ mod tests {
         assert_eq!(std::mem::size_of::<DrmModeObjGetProperties>(), 32);
         assert_eq!(std::mem::size_of::<DrmModeGetProperty>(), 64);
         assert_eq!(std::mem::size_of::<DrmModeGetBlob>(), 16);
-        // The cursor three: two `__u64`, seven 32-bit words, and nine.
+        // The atomic three: two `__u32` and six `__u64`; a `__u64` and two
+        // `__u32`; one `__u32`.
+        assert_eq!(std::mem::size_of::<DrmModeAtomic>(), 56);
+        assert_eq!(std::mem::size_of::<DrmModeCreateBlob>(), 16);
+        assert_eq!(std::mem::size_of::<DrmModeDestroyBlob>(), 4);
+        // `GET_CAP`: two `__u64`.
         assert_eq!(std::mem::size_of::<DrmGetCap>(), 16);
-        assert_eq!(std::mem::size_of::<DrmModeCursor>(), 28);
-        assert_eq!(std::mem::size_of::<DrmModeCursor2>(), 36);
     }
 
-    /// The cursor structs are runs of same-sized words, so an order slip
-    /// keeps every size and hands the kernel a width as a position.
+    /// `GET_CAP`'s two words, and the capabilities and formats the cursor
+    /// plane is read and fed with, from drm.h and drm_fourcc.h.
     #[test]
-    fn the_cursor_structs_lay_out_as_the_kernels() {
+    fn the_cursor_plane_numbers_are_the_kernels() {
         use std::mem::offset_of;
         assert_eq!(offset_of!(DrmGetCap, capability), 0);
         assert_eq!(offset_of!(DrmGetCap, value), 8);
-        assert_eq!(offset_of!(DrmModeCursor, flags), 0);
-        assert_eq!(offset_of!(DrmModeCursor, crtc_id), 4);
-        assert_eq!(offset_of!(DrmModeCursor, x), 8);
-        assert_eq!(offset_of!(DrmModeCursor, y), 12);
-        assert_eq!(offset_of!(DrmModeCursor, width), 16);
-        assert_eq!(offset_of!(DrmModeCursor, height), 20);
-        assert_eq!(offset_of!(DrmModeCursor, handle), 24);
-        assert_eq!(offset_of!(DrmModeCursor2, flags), 0);
-        assert_eq!(offset_of!(DrmModeCursor2, crtc_id), 4);
-        assert_eq!(offset_of!(DrmModeCursor2, x), 8);
-        assert_eq!(offset_of!(DrmModeCursor2, y), 12);
-        assert_eq!(offset_of!(DrmModeCursor2, width), 16);
-        assert_eq!(offset_of!(DrmModeCursor2, height), 20);
-        assert_eq!(offset_of!(DrmModeCursor2, handle), 24);
-        assert_eq!(offset_of!(DrmModeCursor2, hot_x), 28);
-        assert_eq!(offset_of!(DrmModeCursor2, hot_y), 32);
-        // The capability and flag numbers, from drm.h and drm_mode.h.
         assert_eq!((DRM_CAP_CURSOR_WIDTH, DRM_CAP_CURSOR_HEIGHT), (8, 9));
-        assert_eq!((DRM_MODE_CURSOR_BO, DRM_MODE_CURSOR_MOVE), (1, 2));
+        assert_eq!(&DRM_FORMAT_XRGB8888.to_le_bytes(), b"XR24");
+        assert_eq!(&DRM_FORMAT_ARGB8888.to_le_bytes(), b"AR24");
     }
 
-    /// Each cursor wrapper reaches the kernel: on a file that is not a card
-    /// the answer is `ENOTTY`, never the allow-list's refusal.
+    /// `GET_CAP` reaches the kernel: on a file that is not a card the answer
+    /// is `ENOTTY`, never the allow-list's refusal; and a framebuffer of
+    /// either format is asked of the kernel, not refused before it.
     #[test]
-    fn the_cursor_wrappers_reach_the_kernel() {
+    fn the_cursor_plane_wrappers_reach_the_kernel() {
         let null = File::open("/dev/null").unwrap();
-        let errno = |operation| DrmFailure::Errno {
-            operation,
-            errno: 25,
-        };
         assert_eq!(
             drm_cursor_cap(&null, CursorCap::Width),
-            Err(errno("GET_CAP"))
+            Err(DrmFailure::Errno {
+                operation: "GET_CAP",
+                errno: 25,
+            })
         );
-        let shape = CursorShape {
-            handle: 1,
-            width: 64,
-            height: 64,
-            hot_x: 0,
-            hot_y: 0,
-        };
-        assert_eq!(
-            drm_cursor_show(&null, 1, shape, 0, 0),
-            Err(errno("CURSOR2"))
-        );
-        assert_eq!(drm_cursor_move(&null, 1, 0, 0), Err(errno("CURSOR_MOVE")));
-        assert_eq!(drm_cursor_hide(&null, 1), Err(errno("CURSOR_HIDE")));
+        for format in [FbFormat::Xrgb8888, FbFormat::Argb8888] {
+            let error = drm_add_fb(&null, format, (64, 64), 256, 1).unwrap_err();
+            assert!(error.contains("DRM_IOCTL_MODE_ADDFB2"), "{error}");
+            assert!(!error.contains("refusing"), "{error}");
+        }
     }
 
     /// Field ORDER, which sizes cannot see: swapping two `u32`s keeps a
@@ -2792,6 +2858,139 @@ mod tests {
         assert_eq!(offset_of!(DrmModeGetBlob, data), 8);
     }
 
+    /// The atomic structs at `drm_mode.h`'s offsets: four of the six
+    /// `__u64` are pointers or counts the kernel follows, so a swap is a
+    /// read through the wrong array.
+    #[test]
+    fn the_atomic_structs_lay_out_as_the_kernels() {
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(DrmModeAtomic, flags), 0);
+        assert_eq!(offset_of!(DrmModeAtomic, count_objs), 4);
+        assert_eq!(offset_of!(DrmModeAtomic, objs_ptr), 8);
+        assert_eq!(offset_of!(DrmModeAtomic, count_props_ptr), 16);
+        assert_eq!(offset_of!(DrmModeAtomic, props_ptr), 24);
+        assert_eq!(offset_of!(DrmModeAtomic, prop_values_ptr), 32);
+        assert_eq!(offset_of!(DrmModeAtomic, reserved), 40);
+        assert_eq!(offset_of!(DrmModeAtomic, user_data), 48);
+        assert_eq!(offset_of!(DrmModeCreateBlob, data), 0);
+        assert_eq!(offset_of!(DrmModeCreateBlob, length), 8);
+        assert_eq!(offset_of!(DrmModeCreateBlob, blob_id), 12);
+        assert_eq!(offset_of!(DrmModeDestroyBlob, blob_id), 0);
+        // The flag and capability numbers, from drm_mode.h and drm.h.
+        assert_eq!(
+            (
+                DRM_MODE_PAGE_FLIP_EVENT,
+                DRM_MODE_ATOMIC_TEST_ONLY,
+                DRM_MODE_ATOMIC_NONBLOCK,
+                DRM_MODE_ATOMIC_ALLOW_MODESET
+            ),
+            (0x01, 0x100, 0x200, 0x400)
+        );
+        assert_eq!(
+            (DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT),
+            (3, 6)
+        );
+        assert_eq!(
+            (
+                DRM_MODE_OBJECT_CRTC,
+                DRM_MODE_OBJECT_CONNECTOR,
+                DRM_MODE_OBJECT_PLANE
+            ),
+            (0xcccc_cccc, 0xc0c0_c0c0, 0xeeee_eeee)
+        );
+    }
+
+    /// Settings of one object made in a row share its entry, so the counts
+    /// always add up to the properties held; another object starts a new
+    /// entry; zero ids and settings past the storage are refused without
+    /// changing what is held.
+    #[test]
+    fn an_atomic_request_groups_each_objects_properties() {
+        let mut request = AtomicRequest::new();
+        request.set(7, 1, 10).unwrap();
+        request.set(7, 2, 20).unwrap();
+        request.set(9, 1, u64::MAX).unwrap();
+        request.set(7, 3, 30).unwrap();
+        assert_eq!(
+            request.entries().collect::<Vec<_>>(),
+            [(7, 1, 10), (7, 2, 20), (9, 1, u64::MAX), (7, 3, 30)]
+        );
+        assert_eq!(request.counts[..request.object_len], [2, 1, 1]);
+        let held = request;
+        assert!(request.set(0, 1, 0).is_err());
+        assert!(request.set(7, 0, 0).is_err());
+        assert_eq!(request, held);
+
+        let mut full = AtomicRequest::new();
+        for property in 0..MAX_ATOMIC_PROPERTIES {
+            full.set(5, u32::try_from(property).unwrap() + 1, 0)
+                .unwrap();
+        }
+        let before = full;
+        assert!(matches!(
+            full.set(5, 1, 0),
+            Err(DrmFailure::Exceeds { capacity: 128, .. })
+        ));
+        assert_eq!(full, before);
+
+        let mut objects = AtomicRequest::new();
+        for object in 0..MAX_ATOMIC_OBJECTS {
+            objects
+                .set(u32::try_from(object).unwrap() + 1, 1, 0)
+                .unwrap();
+        }
+        let before = objects;
+        assert!(matches!(
+            objects.set(1_000, 1, 0),
+            Err(DrmFailure::Exceeds { capacity: 32, .. })
+        ));
+        assert_eq!(objects, before);
+    }
+
+    /// Each atomic wrapper reaches the kernel: on a file that is not a card
+    /// the answer is `ENOTTY`, never the allow-list's refusal.
+    #[test]
+    fn the_atomic_wrappers_reach_the_kernel() {
+        let null = File::open("/dev/null").unwrap();
+        let errno = |operation| DrmFailure::Errno {
+            operation,
+            errno: 25,
+        };
+        let mut request = AtomicRequest::new();
+        request.set(1, 2, 3).unwrap();
+        for mode in [
+            AtomicMode::Test,
+            AtomicMode::Modeset,
+            AtomicMode::Flip { user_data: 2 },
+        ] {
+            assert_eq!(
+                drm_atomic_commit(&null, &mut request, mode),
+                Err(errno("ATOMIC"))
+            );
+        }
+        let mode = DrmModeInfo::empty();
+        assert_eq!(
+            drm_create_mode_blob(&null, &mode),
+            Err(errno("CREATEPROPBLOB"))
+        );
+        assert_eq!(drm_destroy_blob(&null, 1), Err(errno("DESTROYPROPBLOB")));
+        assert_eq!(
+            drm_set_client_cap(&null, ClientCap::Atomic),
+            Err(errno("SET_CLIENT_CAP"))
+        );
+        let (mut ids, mut values) = ([0u32; 4], [0u64; 4]);
+        for object in [
+            DrmObject::Crtc(1),
+            DrmObject::Connector(1),
+            DrmObject::Plane(1),
+        ] {
+            assert_eq!(
+                drm_object_properties(&null, object, &mut ids, &mut values),
+                Err(errno("OBJ_GETPROPERTIES"))
+            );
+        }
+    }
+
     /// The quiet loop reaches the same allow-list as `drm_ioctl`: a bad
     /// descriptor and an unrostered request are both refused, and a rostered
     /// request on a non-DRM file reports its errno rather than a string.
@@ -2804,9 +3003,9 @@ mod tests {
             })
         );
         assert_eq!(
-            drm_ioctl_quiet(0, 0xc038_64bc, 0, "ATOMIC"),
+            drm_ioctl_quiet(0, 0xc030_64b7, 0, "SETPLANE"),
             Err(DrmFailure::Refused {
-                operation: "ATOMIC"
+                operation: "SETPLANE"
             })
         );
         let null = File::open("/dev/null").unwrap();

@@ -233,11 +233,11 @@ policy, which is what makes the selection testable against recorded
 connector shapes rather than against a card. `unsafe/td-compositor.md`
 carries the amendment and the current count.
 
-The confinement test names `SETPLANE` and `ATOMIC` as ABSENT, so the
-backend adds each by amendment rather than arriving with a module that
-already has them; a test naming an admitted request as absent asserts
-nothing while still passing. Read the test, not this sentence, for what
-it pins.
+The confinement test names `SETPLANE` and the legacy `SETCRTC`,
+`PAGE_FLIP`, `CURSOR` and `CURSOR2` as ABSENT, so the backend adds a
+request by amendment rather than arriving with a module that already has
+it; a test naming an admitted request as absent asserts nothing while
+still passing. Read the test, not this sentence, for what it pins.
 
 The DRM/KMS output backend's MAPPING half: the swap chain's two buffers
 are dumb buffers at the chosen mode's size, mapped through `mmap`, which
@@ -247,13 +247,15 @@ The QEMU boot check asserts that the stride frames are rendered at
 covers the output's width.
 
 The DRM/KMS output backend's MODESET half: the backend takes DRM
-mastership, registers both buffers with `ADDFB2`, drives the discovered
-connector from its CRTC with `SETCRTC` onto the first, and then reads
-the CRTC BACK with `GETCRTC` — because `SETCRTC` answering success is a
-weaker claim than the CRTC showing what was asked for, and a driver that
-kept the previous framebuffer would answer success while displaying the
-old picture. Reading it back is the strongest statement about what is on
-a screen that a headless process can make.
+mastership, asks for atomic commits, reads the property ids its commits
+set, registers both buffers with `ADDFB2`, and commits the discovered
+connector, its CRTC and the mode (as a blob) with the first buffer on the
+primary plane, in one blocking `ATOMIC` commit with `ALLOW_MODESET`. It
+then reads the CRTC BACK with `GETCRTC` — because a commit answering
+success is a weaker claim than the CRTC showing what was asked for, and a
+driver that kept the previous framebuffer would answer success while
+displaying the old picture. Reading it back is the strongest statement
+about what is on a screen that a headless process can make.
 
 The routing that restore puts back is READ rather than assumed. No
 ioctl reports a CRTC's connector set, so the backend walks the reverse
@@ -264,32 +266,33 @@ the wrong one and leave the other dark.
 
 When a start fails after the modeset, everything is restored in an order the
 types carry: the CRTC is restored, then mastership is released, then the
-framebuffers are unregistered. Only `SETCRTC` is flagged `DRM_MASTER`;
-`ADDFB2` and `RMFB` need no master, and `RMFB` on a live framebuffer does not
-fail — the kernel disables the CRTCs using it, as the DRM ABI requires. What
-the order buys is that the restore, a `SETCRTC`, still has mastership when it
-runs, and that the screen is not blanked and then repainted on the way out. A
-running backend lives until the process exits, where `drm_lastclose` restores
-the fbdev client.
+framebuffers are unregistered. Only `ATOMIC` is flagged `DRM_MASTER`;
+`ADDFB2`, `RMFB` and the blob requests need no master, and `RMFB` on a live
+framebuffer does not fail — the kernel disables the CRTCs using it, as the
+DRM ABI requires. What the order buys is that the restore, an atomic commit
+built at open from the saved state, still has mastership when it runs, and
+that the screen is not blanked and then repainted on the way out. A running
+backend lives until the process exits, where `drm_lastclose` restores the
+fbdev client.
 
-The DRM/KMS output backend's PAGE-FLIP half: the backend is NOT
-complete. Its target is atomic modeset with planes and page-flip vsync
-("Atomic KMS and planes"), and it uses the LEGACY `SETCRTC`-plus-`PAGE_FLIP` pair.
-`MODE_ATOMIC` is still absent and is what replaces both once more than
-one plane is in play. The KMS backend sets a mode onto the first of two
-dumb buffers, then queues each frame with `MODE_PAGE_FLIP` and learns of
-its completion on the card descriptor. That is what makes a sequence of
-pictures a display rather than one modeset.
+The DRM/KMS output backend's PAGE-FLIP half: the backend sets a mode onto
+the first of two dumb buffers, then queues each frame as a nonblocking
+`ATOMIC` commit with `PAGE_FLIP_EVENT` that changes the primary plane's
+framebuffer, and learns of its completion on the card descriptor. That is
+what makes a sequence of pictures a display rather than one modeset. Off,
+a wake and a stalled frame's recovery are blocking commits with
+`ALLOW_MODESET`. Every modeset turns off the overlay planes on the CRTC;
+placing anything on them is "Atomic KMS and planes"'s plane assignment.
 
-A completion is matched to its frame through the ABI:
-`DRM_IOCTL_MODE_PAGE_FLIP` takes a `u64 user_data` and the kernel copies
-it verbatim into the completion event. `FrameId` is that `u64` as a
-type, and both `Submission` and `OutputEvent` carry one. The runtime
-accepts only the completion of the frame in flight, or the late one of a
-frame the watchdog recovered, and the compositor prints its boot flip
-marker only after it accepted one, so the marker is the round-trip
-rather than a constant. Frames are numbered from 2, so a kernel echoing
-a zeroed `user_data` has nothing accepted.
+A completion is matched to its frame through the ABI: a nonblocking
+`DRM_IOCTL_MODE_ATOMIC` takes a `u64 user_data` and the kernel copies it
+verbatim into the completion event. `FrameId` is that `u64` as a type, and
+both `Submission` and `OutputEvent` carry one. The runtime accepts only
+the completion of the frame in flight, or the late one of a frame the
+watchdog recovered, and the compositor prints its boot flip marker only
+after it accepted one, so the marker is the round-trip rather than a
+constant. Frames are numbered from 2, so a kernel echoing a zeroed
+`user_data` has nothing accepted.
 
 The delivery path is the other half. A compositor cannot wait for its
 own flip, because a flip arrives asynchronously and draining only from a
@@ -623,19 +626,26 @@ keeps one reference-counted handle per dmabuf.
 
 ## Atomic KMS and planes
 
-**The backend moves to atomic.** It replaces legacy `SETCRTC` and
-`PAGE_FLIP` with `ATOMIC`, and deletes the legacy path in the same
-landing. That landing proves the atomic backend on every machine the
-compositor drives, not only in QEMU: amdgpu on both targets and on the
-Cezanne desktop, i915 on the T430s, virtio-gpu, and simpledrm.
+**The backend is atomic.** Every change it makes to the screen is an
+`ATOMIC` commit; the legacy `SETCRTC` and `PAGE_FLIP` are not on the
+roster. The atomic backend lands only once it is proven on every machine
+the compositor drives, not only in QEMU: amdgpu on both targets and on
+the Cezanne desktop, i915 on the T430s, virtio-gpu, and simpledrm; the
+landing's commit message records which. The KMS marker says `atomic=1`
+and names the primary and cursor planes the commits drive, so a machine
+is checked by reading that state rather than the screen.
 
-The request roster in `unsafe/td-compositor.md` gains:
+The request roster in `unsafe/td-compositor.md` holds:
 
-- `SET_CLIENT_CAP` for universal planes and atomic;
+- `SET_CLIENT_CAP` for atomic, which lists every plane, and a virtual
+  driver's cursor plane with its hotspot;
 - `GETPLANERESOURCES`, `GETPLANE`, `OBJ_GETPROPERTIES`, `GETPROPERTY`
   and `GETPROPBLOB`;
 - `CREATEPROPBLOB` and `DESTROYPROPBLOB` for the mode;
-- `ATOMIC`;
+- `ATOMIC`.
+
+It gains:
+
 - `PRIME_FD_TO_HANDLE` and `GEM_CLOSE`;
 - `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` on client dmabufs;
 - from the grant's increment, amdgpu's `CTX` request, for the reset
@@ -649,16 +659,17 @@ The compositor's syscall roster gains:
 
 Each lands with the increment that first uses it.
 
-The pointer already rides the cursor plane through the legacy cursor
-requests, `GET_CAP`, `MODE_CURSOR2` and `MODE_CURSOR`
-(`td-compositor/DESIGN.md`, "The pointer on the cursor plane"), so
-pointer motion costs no composition and no flip. That is a step beside
-this migration, not part of it: atomic moves the cursor to the cursor
-plane's own properties, in the same commits as the frame, and deletes
-the two cursor requests in the same landing.
+The pointer rides the cursor plane on the plane's own properties, in the
+same commits as the frame (`td-compositor/DESIGN.md`, "The pointer on the
+cursor plane"); `GET_CAP` reads its size. Motion with no frame to make is
+a position-only commit: no composition, and at most one per vblank,
+since it is the commit in flight. The cursor plane is tested with
+`TEST_ONLY` before it is used, and a virtual driver's is asked for with
+`CURSOR_PLANE_HOTSPOT` and told the hotspot. The KMS marker names the
+cursor plane the commits drive (`cursor-plane=`).
 
-`FrameId` travels as the atomic commit's user data, as it does through
-the flip today.
+`FrameId` travels as each commit's user data, a cursor change committed
+alone included.
 
 **Plane assignment.** Assignment runs per frame over the scene.
 

@@ -1883,35 +1883,27 @@ unsafe impl Send for MappedRegion {}"#;
     }
 
     /// `ioctl(2)`'s request number chooses the operation, so the roster is the
-    /// confinement: these twenty-six values, one allow-list, and twenty-six
-    /// wrapper functions.
+    /// confinement: these twenty-five values and one allow-list.
     ///
     /// Four DRM numbers READ a card. `DROP_MASTER` releases authority that
     /// opening a primary node granted without being asked, and `SET_MASTER`
     /// takes it back deliberately, for the KMS backend's life. The dumb trio
-    /// allocates, maps and frees. The modeset four register a framebuffer,
-    /// read a CRTC, drive one, and unregister. The plane-discovery six read
-    /// planes and their properties, after `SET_CLIENT_CAP` shows this
-    /// descriptor every plane; they report a `Copy` `DrmFailure` through
-    /// their own retry loop, which reaches the same allow-list. The cursor
-    /// three read the cursor plane's size (`GET_CAP`), show an image on it
-    /// (`MODE_CURSOR2`), and move or clear it (`MODE_CURSOR`), through the
-    /// same quiet loop.
+    /// allocates, maps and frees. `GETCRTC` reads a CRTC, `ADDFB2` registers
+    /// a framebuffer and `RMFB` unregisters one. The atomic three commit a
+    /// modeset, a frame, a cursor change or a test of one, and create and
+    /// destroy the mode's blob. The plane-discovery six read planes and the
+    /// properties of planes, CRTCs and connectors, after `SET_CLIENT_CAP`
+    /// asks for atomic; they, the atomic three and `GET_CAP`, which reads the
+    /// cursor plane's size, report a `Copy` `DrmFailure` through their own
+    /// retry loop, which reaches the same allow-list.
     ///
-    /// `MODE_SETPLANE` and `MODE_ATOMIC` remain deliberately absent, and the
-    /// stand-in has moved AGAIN: this increment rosters `MODE_PAGE_FLIP`, which
-    /// the last one named here as absent. That movement is the test working
-    /// rather than the test churning — a request named absent after it is
-    /// admitted asserts nothing while still passing, so each landing that grows
-    /// the roster must hand the role to something it genuinely does not issue.
-    ///
-    /// The two that inherit it are the next two real steps and not arbitrary:
-    /// `SETPLANE` puts a second buffer on an overlay plane, which is what
-    /// direct scanout of a dmabuf needs (applications/hardware-rendering.md's leases row), and
-    /// `ATOMIC` commits a whole display state at once, which is what replaces this legacy
-    /// modeset-and-flip pair when more than one plane is in play.
+    /// `MODE_SETPLANE` is absent, and so are the legacy `MODE_SETCRTC`,
+    /// `MODE_PAGE_FLIP`, `MODE_CURSOR` and `MODE_CURSOR2`. A request named
+    /// absent after it is admitted asserts nothing while still passing, so a
+    /// landing that grows the roster hands the role to something it does not
+    /// issue.
     #[test]
-    fn the_ioctl_surface_is_twenty_six_pinned_requests_and_twenty_six_wrappers() {
+    fn the_ioctl_surface_is_twenty_five_pinned_requests() {
         for request in [
             "const EVIOCGABS_X: usize = 0x8018_4540;",
             "const EVIOCGABS_Y: usize = 0x8018_4541;",
@@ -1926,10 +1918,11 @@ unsafe impl Send for MappedRegion {}"#;
             "const DRM_IOCTL_MODE_DESTROY_DUMB: usize = 0xc004_64b4;",
             "const DRM_IOCTL_SET_MASTER: usize = 0x0000_641e;",
             "const DRM_IOCTL_MODE_GETCRTC: usize = 0xc068_64a1;",
-            "const DRM_IOCTL_MODE_SETCRTC: usize = 0xc068_64a2;",
             "const DRM_IOCTL_MODE_RMFB: usize = 0xc004_64af;",
             "const DRM_IOCTL_MODE_ADDFB2: usize = 0xc068_64b8;",
-            "const DRM_IOCTL_MODE_PAGE_FLIP: usize = 0xc018_64b0;",
+            "const DRM_IOCTL_MODE_ATOMIC: usize = 0xc038_64bc;",
+            "const DRM_IOCTL_MODE_CREATEPROPBLOB: usize = 0xc010_64bd;",
+            "const DRM_IOCTL_MODE_DESTROYPROPBLOB: usize = 0xc004_64be;",
             "const DRM_IOCTL_SET_CLIENT_CAP: usize = 0x4010_640d;",
             "const DRM_IOCTL_MODE_GETPROPERTY: usize = 0xc040_64aa;",
             "const DRM_IOCTL_MODE_GETPROPBLOB: usize = 0xc010_64ac;",
@@ -1937,49 +1930,59 @@ unsafe impl Send for MappedRegion {}"#;
             "const DRM_IOCTL_MODE_GETPLANE: usize = 0xc020_64b6;",
             "const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;",
             "const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;",
-            "const DRM_IOCTL_MODE_CURSOR: usize = 0xc01c_64a3;",
-            "const DRM_IOCTL_MODE_CURSOR2: usize = 0xc024_64bb;",
         ] {
             assert!(SYS.contains(request), "{request}");
         }
-        // The one client capability, by enum, so no caller can ask for
-        // `ATOMIC` (3) before it is rostered.
-        assert!(SYS.contains("const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;"));
-        assert!(SYS.contains("ClientCap::UniversalPlanes => DRM_CLIENT_CAP_UNIVERSAL_PLANES,"));
-        // `GET_CAP` reads the cursor plane's two extents and nothing else,
-        // chosen by enum; each cursor request carries the flags its wrapper
-        // is named for, and only the show names a buffer.
+        // The two client capabilities, by enum, each set to 1 and to nothing
+        // else.
         let production_sys = production(SYS);
+        for contract in [
+            "const DRM_CLIENT_CAP_ATOMIC: u64 = 3;",
+            "const DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT: u64 = 6;",
+            "        ClientCap::Atomic => DRM_CLIENT_CAP_ATOMIC,\n        ClientCap::CursorPlaneHotspot => DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT,",
+            "        capability,\n        value: 1,\n",
+        ] {
+            assert_eq!(occurrences(production_sys, contract), 1, "{contract:?}");
+        }
+        assert_eq!(occurrences(production_sys, "=> DRM_CLIENT_CAP_"), 2);
+        // An atomic commit's flags come from its mode's arm and no caller
+        // composes them; the kernel reads only the request's own four arrays,
+        // each sliced to the length its count states, and a request whose
+        // per-object counts do not add up to its properties is refused before
+        // it is issued. A mode blob is read from one whole `DrmModeInfo`.
+        for contract in [
+            "const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;",
+            "const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;",
+            "const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200;",
+            "const DRM_MODE_ATOMIC_ALLOW_MODESET: u32 = 0x0400;",
+            "        AtomicMode::Test => (DRM_MODE_ATOMIC_TEST_ONLY, 0),\n        AtomicMode::Modeset => (DRM_MODE_ATOMIC_ALLOW_MODESET, 0),\n        AtomicMode::Flip { user_data } => (\n            DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT,\n            user_data,\n        ),",
+            "    let objects = request\n        .objects\n        .get_mut(..request.object_len)\n        .ok_or(refused)?;\n    let counts = request\n        .counts\n        .get_mut(..request.object_len)\n        .ok_or(refused)?;\n    let properties = request\n        .properties\n        .get_mut(..request.property_len)\n        .ok_or(refused)?;\n    let values = request\n        .values\n        .get_mut(..request.property_len)\n        .ok_or(refused)?;",
+            "    if Some(counted) != u64::try_from(properties.len()).ok() || properties.len() != values.len() {",
+            "        count_objs: storage_len(objects.len(), OPERATION)?,\n        objs_ptr: address_of(objects),\n        count_props_ptr: address_of(counts),\n        props_ptr: address_of(properties),\n        prop_values_ptr: address_of(values),\n        reserved: 0,",
+            "pub fn drm_create_mode_blob(card: &impl AsRawFd, mode: &DrmModeInfo) -> Result<u32, DrmFailure> {",
+            "        data: std::ptr::from_ref(mode) as usize as u64,\n        length: storage_len(std::mem::size_of::<DrmModeInfo>(), OPERATION)?,",
+        ] {
+            assert_eq!(occurrences(production_sys, contract), 1, "{contract:?}");
+        }
+        assert_eq!(occurrences(production_sys, "from_ref("), 1);
+        // A framebuffer is registered in one of two formats, by enum.
+        for contract in [
+            "const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;",
+            "const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;",
+            "            FbFormat::Xrgb8888 => DRM_FORMAT_XRGB8888,\n            FbFormat::Argb8888 => DRM_FORMAT_ARGB8888,",
+        ] {
+            assert_eq!(occurrences(production_sys, contract), 1, "{contract:?}");
+        }
+        // `GET_CAP` reads the cursor plane's two extents and nothing else,
+        // chosen by enum.
         for contract in [
             "const DRM_CAP_CURSOR_WIDTH: u64 = 0x8;",
             "const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;",
             "        CursorCap::Width => DRM_CAP_CURSOR_WIDTH,\n        CursorCap::Height => DRM_CAP_CURSOR_HEIGHT,",
-            "const DRM_MODE_CURSOR_BO: u32 = 0x01;",
-            "const DRM_MODE_CURSOR_MOVE: u32 = 0x02;",
-            "        flags: DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE,",
-            "        flags: DRM_MODE_CURSOR_MOVE,",
-            "        flags: DRM_MODE_CURSOR_BO,",
         ] {
-            assert_eq!(
-                occurrences(production_sys, contract),
-                1,
-                "the cursor requests no longer spell {contract:?}"
-            );
+            assert_eq!(occurrences(production_sys, contract), 1, "{contract:?}");
         }
         assert_eq!(occurrences(production_sys, "=> DRM_CAP_CURSOR_"), 2);
-        assert_eq!(
-            occurrences(production_sys, "        handle: shape.handle,"),
-            1
-        );
-        assert_eq!(
-            occurrences(
-                production_sys,
-                "        flags: DRM_MODE_CURSOR_BO,\n        crtc_id,\n        x: 0,\n        y: 0,\n        \
-                 width: 0,\n        height: 0,\n        handle: 0,\n"
-            ),
-            1,
-            "the hide no longer clears the plane with handle 0"
-        );
         // The terminal's PTY requests left with td-term, which owns them in
         // td-ui's surface; the compositor owns no terminal.
         assert_eq!(occurrences(SYS, "const TIOC"), 0);
@@ -1987,24 +1990,27 @@ unsafe impl Send for MappedRegion {}"#;
             assert!(!production(SYS).contains(number), "{number}");
         }
         assert_eq!(occurrences(SYS, "const EVIOCGABS"), 2);
-        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 23);
-        // No write-side DRM request is DECLARED, and none of their numbers
-        // appears at all. The declaration is the thing to forbid rather than
-        // the name: `DrmModeInfo`'s own doc says a mode is what `SETCRTC` takes
-        // back, which is why it carries the whole 68-byte layout instead of the
-        // two fields read today, and a scan that tripped over saying so would
-        // be a reason to stop explaining rather than a reason to stop.
+        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 22);
+        // The legacy modeset, flip and cursor requests and `SETPLANE`, which
+        // overlay placement would add, are not DECLARED, and none of their
+        // numbers appears at all. The declaration is the thing to forbid
+        // rather than the name, which prose may still use.
         //
         // Listed individually rather than by prefix: the claim is that each of
         // these is absent, and a prefix count of zero would also pass if the
         // naming convention changed. Over the SHIPPED half, because `sys.rs`'s
-        // own test issues `SETCRTC` to prove the allow-list refuses it — a pin
+        // own test issues each to prove the allow-list refuses it — a pin
         // that moved whenever a test did would pin nothing.
         for absent in [
             "const DRM_IOCTL_MODE_SETPLANE",
-            "const DRM_IOCTL_MODE_ATOMIC",
+            "const DRM_IOCTL_MODE_SETCRTC",
+            "const DRM_IOCTL_MODE_PAGE_FLIP",
+            "const DRM_IOCTL_MODE_CURSOR",
             "0xc030_64b7",
-            "0xc038_64bc",
+            "0xc068_64a2",
+            "0xc018_64b0",
+            "0xc01c_64a3",
+            "0xc024_64bb",
         ] {
             assert!(
                 !production(SYS).contains(absent),
@@ -2038,10 +2044,11 @@ unsafe impl Send for MappedRegion {}"#;
             | DRM_IOCTL_MODE_DESTROY_DUMB
             | DRM_IOCTL_SET_MASTER
             | DRM_IOCTL_MODE_GETCRTC
-            | DRM_IOCTL_MODE_SETCRTC
             | DRM_IOCTL_MODE_RMFB
             | DRM_IOCTL_MODE_ADDFB2
-            | DRM_IOCTL_MODE_PAGE_FLIP
+            | DRM_IOCTL_MODE_ATOMIC
+            | DRM_IOCTL_MODE_CREATEPROPBLOB
+            | DRM_IOCTL_MODE_DESTROYPROPBLOB
             | DRM_IOCTL_SET_CLIENT_CAP
             | DRM_IOCTL_MODE_GETPROPERTY
             | DRM_IOCTL_MODE_GETPROPBLOB
@@ -2049,8 +2056,6 @@ unsafe impl Send for MappedRegion {}"#;
             | DRM_IOCTL_MODE_GETPLANE
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
-            | DRM_IOCTL_MODE_CURSOR
-            | DRM_IOCTL_MODE_CURSOR2
     ) {"#;
         assert_eq!(occurrences(SYS, guard), 1);
         let entry = r#"    Ok(syscall5(SYS_IOCTL, fd as usize, request, argument, 0, 0))"#;
@@ -2067,21 +2072,21 @@ unsafe impl Send for MappedRegion {}"#;
         // keep its errno. A third wrapper reusing a pinned request would
         // satisfy every other assertion here.
         assert_eq!(every - drm, 2);
-        // One definition plus the seventeen requests the fourteen DRM wrappers
+        // One definition plus the fifteen requests the twelve DRM wrappers
         // issue: two each for the three that ask a count before they ask for
         // data, one for the encoder, whose answer is a fixed-size struct, one
         // each to take and give back mastership, one each to create, map and
-        // destroy a dumb buffer, one each to read a CRTC, drive one, register a
-        // framebuffer and unregister it, and one to queue a page flip.
-        assert_eq!(drm, 18);
+        // destroy a dumb buffer, one to read a CRTC, and one each to register
+        // a framebuffer and unregister it.
+        assert_eq!(drm, 16);
         // Both entry points reach the SAME allow-list, and it is defined once.
         // This is the assertion that stops a second `syscall5(SYS_IOCTL, ..)`
         // growing beside the roster instead of behind it.
         assert_eq!(occurrences(production_sys, "ioctl_checked("), 5);
         // The quiet loop: one definition, plane discovery's seven calls (the
-        // blob asks its length first) and the cursor's four. It issues
-        // through `ioctl_checked`, so it shares the one allow-list rather
-        // than growing a second.
+        // blob asks its length first), the atomic three's and `GET_CAP`'s
+        // one. It issues through `ioctl_checked`, so it shares the one
+        // allow-list rather than growing a second.
         assert_eq!(occurrences(production_sys, "fn drm_ioctl_quiet("), 1);
         assert_eq!(occurrences(production_sys, "drm_ioctl_quiet("), 12);
         assert!(SYS.contains(
@@ -2120,11 +2125,17 @@ unsafe impl Send for MappedRegion {}"#;
             ("pub fn drm_plane_ids<", "DRM_IOCTL_MODE_GETPLANERESOURCES"),
             ("pub fn drm_plane(", "DRM_IOCTL_MODE_GETPLANE"),
             (
-                "pub fn drm_plane_properties(",
+                "pub fn drm_object_properties(",
                 "DRM_IOCTL_MODE_OBJ_GETPROPERTIES",
             ),
             ("pub fn drm_property(", "DRM_IOCTL_MODE_GETPROPERTY"),
             ("pub fn drm_property_blob<", "DRM_IOCTL_MODE_GETPROPBLOB"),
+            ("pub fn drm_atomic_commit(", "DRM_IOCTL_MODE_ATOMIC"),
+            (
+                "pub fn drm_create_mode_blob(",
+                "DRM_IOCTL_MODE_CREATEPROPBLOB",
+            ),
+            ("pub fn drm_destroy_blob(", "DRM_IOCTL_MODE_DESTROYPROPBLOB"),
         ] {
             assert!(SYS.contains(wrapper), "{wrapper}");
             // The declaration, the guard arm, and the call that issues it.
@@ -2134,22 +2145,21 @@ unsafe impl Send for MappedRegion {}"#;
                 "{request} is not reached from {wrapper}"
             );
         }
-        // The cursor wrappers, each issuing its own request once. Pinned in
-        // the body, since `MODE_CURSOR` is a prefix of `MODE_CURSOR2` and a
-        // count would not tell them apart.
+        // The cursor plane's size wrapper, issuing its own request once, and
+        // each atomic wrapper its own.
         for (wrapper, issued) in [
             ("pub fn drm_cursor_cap(", "        DRM_IOCTL_GET_CAP,\n"),
             (
-                "pub fn drm_cursor_show(",
-                "        DRM_IOCTL_MODE_CURSOR2,\n",
+                "pub fn drm_atomic_commit(",
+                "        DRM_IOCTL_MODE_ATOMIC,\n",
             ),
             (
-                "pub fn drm_cursor_move(",
-                "        DRM_IOCTL_MODE_CURSOR,\n",
+                "pub fn drm_create_mode_blob(",
+                "        DRM_IOCTL_MODE_CREATEPROPBLOB,\n",
             ),
             (
-                "pub fn drm_cursor_hide(",
-                "        DRM_IOCTL_MODE_CURSOR,\n",
+                "pub fn drm_destroy_blob(",
+                "        DRM_IOCTL_MODE_DESTROYPROPBLOB,\n",
             ),
         ] {
             let body = production(SYS)
@@ -2168,14 +2178,18 @@ unsafe impl Send for MappedRegion {}"#;
         // derived from the same slice whose address it writes through, so a
         // count can never exceed the storage; the property read never offers
         // enum storage, whose 40-byte records the kernel would otherwise write
-        // through a null pointer; and the properties read are a plane's.
+        // through a null pointer; and an object's type comes from the arm
+        // naming it, so an id is never read as another kind of object.
         let production_sys = production(SYS);
         for operand in [
             "        plane_id_ptr: address_of(ids),\n        count_planes: storage_len(ids.len(), OPERATION)?,",
             "        count_format_types: storage_len(formats.len(), OPERATION)?,\n        format_type_ptr: address_of(formats),",
             "    let capacity = ids.len().min(values.len());",
             "        props_ptr: address_of(ids),\n        prop_values_ptr: address_of(values),\n        count_props: storage_len(capacity, OPERATION)?,",
-            "        obj_type: DRM_MODE_OBJECT_PLANE,",
+            "        DrmObject::Crtc(id) => (id, DRM_MODE_OBJECT_CRTC),\n        DrmObject::Connector(id) => (id, DRM_MODE_OBJECT_CONNECTOR),\n        DrmObject::Plane(id) => (id, DRM_MODE_OBJECT_PLANE),",
+            "        obj_id,\n        obj_type,\n",
+            "const DRM_MODE_OBJECT_CRTC: u32 = 0xcccc_cccc;",
+            "const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;",
             "const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;",
             "        values_ptr: address_of(values),\n        enum_blob_ptr: 0,",
             "        count_values: storage_len(values.len(), OPERATION)?,\n        count_enum_blobs: 0,",
@@ -2208,7 +2222,7 @@ unsafe impl Send for MappedRegion {}"#;
         assert_eq!(occurrences(production(DRM), "OpenOptions::new()"), 1);
         // And the policy module DECLARES no request of its own: the ABI lives
         // in `sys.rs`, so the only requests `drm.rs` can cause are the
-        // twenty-three DRM requests the allow-list admits, reached through the
+        // twenty-two DRM requests the allow-list admits, reached through the
         // calls pinned above. It may still NAME one in prose, so the claim is
         // about a declaration.
         assert!(!production(DRM).contains("const DRM_IOCTL"));
@@ -2230,10 +2244,11 @@ unsafe impl Send for MappedRegion {}"#;
     /// The backend unwinds in the one order that works, and that order is
     /// field declaration order.
     ///
-    /// The restore is a `SETCRTC`, which is the ONE teardown step that
-    /// carries `DRM_MASTER` in the kernel's ioctl table -- `GETCRTC`, `ADDFB2`
-    /// and `RMFB` carry no flag (`drm_ioctl.c:686`, `687`, `703`, `704`). So
-    /// mastership has to outlive the restore, and is released after it.
+    /// The restore is an atomic commit, which is the ONE teardown step that
+    /// carries `DRM_MASTER` in the kernel's ioctl table -- `GETCRTC`,
+    /// `ADDFB2`, `RMFB` and `DESTROYPROPBLOB` carry no flag
+    /// (`drm_ioctl.c:686`, `703`, `704`, `716` against `714`). So mastership
+    /// has to outlive the restore, and is released after it.
     ///
     /// `RMFB` on a framebuffer still being scanned out is not refused:
     /// `drm_framebuffer_remove` disables the CRTCs using it, because "drm ABI
@@ -2289,7 +2304,9 @@ unsafe impl Send for MappedRegion {}"#;
             .get(..teardown.find("\n}").unwrap_or(teardown.len()))
             .unwrap_or_default();
         let restore_call = teardown
-            .find("sys::drm_set_crtc(&*self.card, &self.saved, &mut self.routed)")
+            .find(
+                "sys::drm_atomic_commit(&*self.card, &mut self.restore, sys::AtomicMode::Modeset)",
+            )
             .expect("CardCrtc no longer restores its saved state");
         let master_call = teardown
             .find("sys::drm_drop_master(&*self.card)")
@@ -2298,15 +2315,45 @@ unsafe impl Send for MappedRegion {}"#;
             restore_call < master_call,
             "CardCrtc gives mastership back before the restore that needs it"
         );
-        // The cursor plane is cleared first, while still master: `CURSOR`
-        // is `DRM_MASTER` too.
-        let hide_call = teardown
-            .find("sys::drm_cursor_hide(&*self.card, self.crtc_id)")
-            .expect("CardCrtc no longer clears the cursor plane");
-        assert!(
-            hide_call < restore_call,
-            "CardCrtc restores the CRTC before clearing the cursor plane"
+        // The restore clears the cursor plane in the same commit, and it is
+        // built only once the cursor plane has joined the controls.
+        let restore_fn = drm
+            .split_once("    fn restore(\n")
+            .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+            .map(|(body, _)| body)
+            .expect("KmsControls no longer builds a restore");
+        assert_eq!(
+            occurrences(restore_fn, "self.cursor(request, CursorState::Hidden)"),
+            1
         );
+        assert_eq!(occurrences(restore_fn, "self.dark(request)?;"), 1);
+        let dark_fn = drm
+            .split_once("    fn dark(")
+            .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+            .map(|(body, _)| body)
+            .expect("KmsControls no longer turns the CRTC off");
+        assert!(dark_fn.contains("self.cursor(request, CursorState::Hidden)"));
+        let joined = drm
+            .find("controls.cursor = Some(control);")
+            .expect("open_kms no longer drives the cursor plane it found");
+        let built = drm
+            .find("        .restore(\n            &mut restore,")
+            .expect("open_kms no longer builds the restore");
+        assert!(
+            joined < built,
+            "the restore is built before the cursor plane joins the controls, so it \
+             leaves an image on the plane"
+        );
+        // The restore commit is built at open from the state read then, and
+        // its blob outlives the restore: `CardCrtc`'s own `Drop` runs before
+        // its fields drop, and only `ModeBlob`'s destroys a blob.
+        assert!(drm.contains(
+            "        .restore(\n            &mut restore,\n            &saved,\n            saved_blob.as_ref().map(|blob| blob.id),\n        )"
+        ));
+        assert_eq!(occurrences(drm, "sys::drm_destroy_blob("), 1);
+        assert!(drm.contains(
+            "impl Drop for ModeBlob {\n    fn drop(&mut self) {\n        let _ = sys::drm_destroy_blob(&*self.card, self.id);"
+        ));
         // The restore's connector set is READ rather than substituted. Pinned
         // as the CALL, not merely as the function's existence: reverting this
         // one line to the selected connector leaves `connectors_on_crtc`
@@ -2670,34 +2717,40 @@ pub struct MappedRegion {
             "let listed = sys::drm_resources(card)?;",
             "let Ok(connector) = sys::drm_connector(card, *id) else {",
             "let Ok(encoder) = sys::drm_encoder(card, connector.encoder_id) else {",
-            // The backend's twelve.
+            // The backend's: mastership and the atomic capability, the
+            // saved CRTC, the buffers, the mode blob, the commits and the
+            // read-back, and the releases.
             "sys::drm_set_master(&card).map_err(|error| {",
+            "sys::drm_set_client_cap(&card, sys::ClientCap::Atomic)",
+            "let _ = sys::drm_set_client_cap(&card, sys::ClientCap::CursorPlaneHotspot);",
             "let saved = sys::drm_get_crtc(&card, scanout.crtc_id)?;",
             "let buffer = sys::drm_create_dumb(&**card, width, height)?;",
             "let region = sys::drm_map_dumb(&**card, &buffer)?;",
-            "sys::drm_add_fb(&**card, width, height, pitch, handle)?;",
+            "registration.fb_id = sys::drm_add_fb(&**card, format, (width, height), pitch, handle)?;",
             "let _ = sys::drm_rm_fb(&*self.card, self.fb_id);",
             "let _ = sys::drm_destroy_dumb(&*self.card, self.handle);",
-            "sys::drm_page_flip(&*self.card, self.crtc_id, fb_id, cookie)",
-            "sys::drm_set_crtc(&*self.card, &wanted, connectors)?;",
-            "let live = sys::drm_get_crtc(&*self.card, self.crtc_id)?;",
-            "if let Err(error) = sys::drm_set_crtc(&*self.card, &self.saved, &mut self.routed) {",
+            "id: sys::drm_create_mode_blob(&**card, mode)?,",
+            "let _ = sys::drm_destroy_blob(&*self.card, self.id);",
+            "self.commit(request, sys::AtomicMode::Flip { user_data: cookie })",
+            "self.commit(request, sys::AtomicMode::Test)",
+            "sys::drm_atomic_commit(&*self.card, &mut request, mode)",
+            "let live = sys::drm_get_crtc(&*self.card, self.controls.crtc.id)?;",
+            "sys::drm_atomic_commit(&*self.card, &mut self.restore, sys::AtomicMode::Modeset)",
             "let _ = sys::drm_drop_master(&*self.card);",
-            // Plane discovery's six, each a read into fixed storage.
-            "sys::drm_set_client_cap(card, sys::ClientCap::UniversalPlanes)?;",
+            // Plane discovery's reads, each into fixed storage, and the
+            // CRTC's and connector's property ids.
             "let ids = sys::drm_plane_ids(card, &mut ids)?;",
             "let plane = sys::drm_plane(card, id, &mut formats)?;",
-            "let count = sys::drm_plane_properties(card, plane_id, &mut ids, &mut values)?;",
+            "sys::drm_object_properties(card, sys::DrmObject::Plane(plane_id), &mut ids, &mut values)?;",
+            "let count = sys::drm_object_properties(card, object, &mut ids, &mut values)?;",
             "let property = sys::drm_property(card, *property_id, &mut bounds)?;",
             "shape.modifier_pairs = sys::drm_property_blob(card, blob_id, &mut blob)",
-            // The cursor plane's six: its two extents, then show, move and
-            // clear on the driven CRTC, and the clear at teardown.
+            "property_ids(card, sys::DrmObject::Crtc(id), [\"ACTIVE\", \"MODE_ID\"])?;",
+            "property_ids(card, sys::DrmObject::Connector(id), [\"CRTC_ID\"])?;",
+            // The cursor plane's two extents; the plane itself is driven by
+            // the commits above.
             "let width = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Width))?;",
             "let height = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Height))?;",
-            "sys::drm_cursor_show(&*self.card, self.crtc_id, shape, x, y)",
-            "sys::drm_cursor_move(&*self.card, self.crtc_id, x, y)",
-            "Result<(), sys::DrmFailure> {\n        sys::drm_cursor_hide(&*self.card, self.crtc_id)\n    }",
-            "let _ = sys::drm_cursor_hide(&*self.card, self.crtc_id);",
         ] {
             assert!(drm.contains(call), "drm.rs no longer spells `{call}`");
         }
@@ -2708,15 +2761,16 @@ pub struct MappedRegion {
         // driven right now" for the restore -- and `drm_encoder` a third time
         // inside `crtc_for`'s fallback; and the driver's name.
         //
-        // The backend adds twelve, one per step of its life: take mastership
-        // and save the CRTC; allocate, map and register each buffer; flip,
-        // set (or turn off) and read back; and restore, give back, unregister and free on
-        // the way out. Each of the four release calls is reached from a
-        // `Drop` and from nowhere else, which is what makes the unwind a
-        // property of field order rather than of a path some early return
-        // can miss. Plane discovery adds six reads, none of them fatal, and
-        // the cursor plane six. Its images are allocated and mapped by the
-        // same two calls as the scanout buffers, unregistered.
+        // The backend adds fifteen, one per step of its life: take
+        // mastership, ask for atomic and the cursor hotspot, and save the
+        // CRTC; allocate, map and register each buffer, its cursor images
+        // among them, and create the mode blob; commit, through the one
+        // `CardCrtc::commit`, and read back; and restore, give back, destroy
+        // the blob, unregister and free on the way out. Each release call is
+        // reached from a `Drop` and from nowhere else, which is what makes
+        // the unwind a property of field order rather than of a path some
+        // early return can miss. Plane discovery adds seven reads and the
+        // property lookup two, and the cursor plane's two extents two.
         assert_eq!(occurrences(drm, "sys::drm_"), 33);
         // `drm_add_fb` is pinned by COUNT as well as by spelling, because it
         // is the worst of these to get wrong: four bare `u32`s in a row, so
@@ -2726,8 +2780,11 @@ pub struct MappedRegion {
         // two registrations for its life.
         assert_eq!(occurrences(drm, "sys::drm_add_fb("), 1);
         assert_eq!(occurrences(drm, "sys::drm_resources("), 2);
-        // One queue: the backend's CRTC.
-        assert_eq!(occurrences(drm, "sys::drm_page_flip("), 1);
+        // Two commit sites: `CardCrtc::commit`, through which a frame, a
+        // modeset, an off and a test go, and the restore. Each request is
+        // built by `KmsControls` for the backend's one CRTC.
+        assert_eq!(occurrences(drm, "sys::drm_atomic_commit("), 2);
+        assert_eq!(occurrences(drm, "self.commit(request, "), 4);
         let production_main = production(MAIN);
         let bar = production(include_str!("bar.rs"));
         assert_eq!(occurrences(bar, "sys::"), 1);
@@ -3022,7 +3079,8 @@ pub struct MappedRegion {
         let (chain, _) = crate::drm::testing::chain(4, 3);
         let lit = "driver=virtio_gpu connector=Virtual-1#36 status=connected crtc=35 \
                    encoder=37 mode=4x3@60 name=4x3 preferred=true mm=0x0 \
-                   planes=33/primary/f6/p6/z- fb=40,41 modeset=ok";
+                   planes=33/primary/f6/p6/z- fb=40,41 modeset=ok atomic=1 primary=33 \
+                   cursor=none cursor-plane=none";
         let mut out = Vec::new();
         super::announce_kms_ready(&mut out, lit, &chain).unwrap();
         assert_eq!(
@@ -3763,8 +3821,9 @@ pub struct MappedRegion {
         // lock is owed, and nothing on a private screen; Print captures
         // nothing then either, `Super+q` closes nothing, a client's own
         // fullscreen request changes nothing, and the cursor plane shows
-        // nothing.
-        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 13);
+        // nothing, and a staged cursor change does not wait on a withheld
+        // paint.
+        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 14);
         assert!(runtime.contains(
             "        !self.scene.private_screen() && self.resume.as_ref().is_some_and(|resume| resume.holds())\n"
         ));
