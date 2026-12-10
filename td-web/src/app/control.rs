@@ -657,9 +657,7 @@ impl Canvas for Recording {
     fn draw(&mut self, draw: Draw) {
         self.keep(draw);
     }
-    /// The picture as its id, which `Recorded` hands over; td-ui draws a
-    /// composition's picture at its fitted size, so one the window draws
-    /// at a factor is drawn smaller.
+    /// Replay resolves the id against the same layout that supplied the draw.
     fn image(&mut self, clip: Rect, rect: Rect, id: u64, _: &Fitted, _: usize) {
         self.keep(Draw {
             clip,
@@ -688,14 +686,18 @@ impl Composition for Recorded<'_> {
     }
 
     fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
+        self.picture_scaled(id, &mut |fitted, _| with(fitted));
+    }
+
+    fn picture_scaled(&self, id: u64, with: &mut dyn FnMut(&Fitted, usize)) {
         if id == PAGE_PICTURE {
             if let PictureFit::Ready(fitted) = &self.app.current.fitted {
-                with(fitted);
+                with(fitted, 1);
             }
-        } else if let Some((fitted, _)) =
+        } else if let Some((fitted, factor)) =
             self.app.current.laid().and_then(|laid| laid.fitted_by(id))
         {
-            with(fitted);
+            with(fitted, factor);
         }
     }
 }
@@ -1173,6 +1175,9 @@ mod tests {
             .picture("https://example.org/w.png", &png(40, 30, [200, 0, 0]));
         let mut app = app(table);
         open(&mut app, "https://example.org/p");
+        pictured(&mut app);
+        assert_frames(&mut app);
+        assert_eq!(body(&ask(&mut app, "1\t1\tresize\t640\t400\t2")), "changed");
         pictured(&mut app);
         assert_frames(&mut app);
         open(&mut app, "https://example.org/w.png");

@@ -1715,11 +1715,9 @@ prints the action table.
   prose assumes. td-ui paints the seam's frame with its pinned cell
   face alone and its default theme, so with the prose faces loaded the
   page's text is drawn there in the bitmap face at the pens the prose
-  laid, and in that theme; the draws are the window's. The key list
-  td-ui's window draws over the page is not in it, and td-ui draws a
-  composition's picture at its fitted size, so a picture the window
-  draws at a factor (at scale two, one at its own size, §10,
-  "Subresources") is drawn smaller in `frame`; `text` reads no picture.
+  laid, and in that theme. The key list drawn over the window stays outside
+  the recording. A recorded picture uses the window layout's fitted pixels
+  and integer magnification, including at scale two. `text` reads no picture.
 - **On a host only.** td-jail's `web` allowlist admits no `bind`,
   `listen` or `accept4`, which answer `ENOSYS` there, so a socket asked
   for in the jail fails before a window appears, and the application's
@@ -5087,9 +5085,7 @@ order; each is its own design amendment when it starts:
   private socket directory into the `web` jail and `bind`, `listen` and
   `accept4` in its allowlist
   (`applications/jail.md#per-application-allowlists`;
-  `unsafe/td-jail.md`), with the probe's witness. td-ui's
-  composition naming a picture's factor would let the seam's `frame`
-  draw one as the window does.
+  `unsafe/td-jail.md`), with the probe's witness.
 - **HTML mail.** td-mail shows a message's HTML through td-page
   (td-page/DESIGN.md §4), styled, with the pictures its `cid:` URLs
   name among the message's own parts through td-picture, SVG ones
