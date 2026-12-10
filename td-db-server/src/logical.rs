@@ -17,7 +17,9 @@
 //! mapped onto the target's columns by name and inserted through the
 //! insert path a batch a transaction, each in the oldest row format
 //! that holds it, each blob a row names uploaded from the export and
-//! linked as a client's upload is. Once every row is in, the store is
+//! linked as a client's upload is, its trigram set extracted as a
+//! connection extracts one where its table has a trigram index on a
+//! blob column. Once every row is in, the store is
 //! checkpointed and verified whole, which checks the foreign keys; into
 //! the export's own version its state digest must be the export's. Only
 //! then is it linked under its name, while the temporary name still
@@ -34,6 +36,7 @@ use crate::exec::{
     BUSY_TRIGRAM, EXPORT_EXTRA, IMPORT_ROWS, MERGE_SLICE,
 };
 use crate::file::{self, FileError, DEFAULT_SIZE, VERIFY_BUDGET};
+use crate::server::{on_blob, Set, Sets, SET_BYTES};
 use std::cell::Cell;
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -66,7 +69,10 @@ use td_db_plan::Plans;
 use td_primitives::sha::{Digest, Sha256};
 
 /// Memory an import's schemas, executor and buffers take at most.
-pub const IMPORT_BUDGET: usize = 3 * file::SCHEMA_BUDGET + (40 << 20);
+pub const IMPORT_BUDGET: usize = 3 * file::SCHEMA_BUDGET + (40 << 20) + SETS_BYTES;
+/// The blobs' trigram sets: a buffer for each upload a batch holds, and
+/// their free list.
+const SETS_BYTES: usize = MAX_UPLOADS * SET_BYTES + 4096;
 // The export's bound on a source is the schema's (DESIGN.md §18).
 const _: () = assert!(SOURCE_MAX == td_db_client::schema::SOURCE_MAX);
 
@@ -336,6 +342,9 @@ pub struct Loaded {
     /// Rows of tables `--drop` left out.
     pub dropped: u64,
     pub uploads: u64,
+    /// Uploads whose trigram set was extracted: those of tables with a
+    /// trigram index on a blob column.
+    pub sets: u64,
     /// Loaded into the export's own version.
     pub same_version: bool,
 }
@@ -395,6 +404,20 @@ fn outcome_message(o: &Outcome) -> &'static str {
     }
 }
 
+/// A blob uploaded from the export: its ticket and its trigram set,
+/// held until its batch commits or is run again.
+type Uploaded<'d, 'p, S, C> = (Ticket<'d, S, C>, Option<Set<'p>>);
+
+/// What a batch's program takes of an upload: its blob and its set,
+/// `None` indexing its row as `overflow`.
+fn as_upload<'u, S: Storage + Copy, C: Clock>(u: &'u Uploaded<'_, '_, S, C>) -> Upload<'u> {
+    let (k, set) = u;
+    Upload {
+        add: k.add(),
+        trigrams: set.as_ref().and_then(Set::sorted),
+    }
+}
+
 /// The rows of one table on their way in.
 struct Loader<'a, 'd, 's, S: Storage + Copy, C: Clock> {
     line: &'a mut dyn FnMut(fmt::Arguments<'_>) -> bool,
@@ -406,6 +429,11 @@ struct Loader<'a, 'd, 's, S: Storage + Copy, C: Clock> {
     summary: &'a Summary,
     blob: &'a mut [u8],
     pending: &'a mut [u8],
+    /// The trigram sets' buffers, while the target has a trigram index
+    /// on a blob column.
+    sets: Option<&'a Sets>,
+    /// The table's blobs' sets are extracted: it has such an index.
+    extract: bool,
     len: usize,
     rows: usize,
     limit: usize,
@@ -421,7 +449,7 @@ struct Loader<'a, 'd, 's, S: Storage + Copy, C: Clock> {
     merge_slice: u32,
 }
 
-impl<'d, S: Storage + Copy, C: Clock> Loader<'_, 'd, '_, S, C> {
+impl<'a, 'd, S: Storage + Copy, C: Clock> Loader<'a, 'd, '_, S, C> {
     /// Say `a`, then refuse with `r`.
     fn say(&mut self, r: Refusal, a: fmt::Arguments<'_>) -> FileError {
         (self.line)(a);
@@ -435,14 +463,19 @@ impl<'d, S: Storage + Copy, C: Clock> Loader<'_, 'd, '_, S, C> {
         self.row_no = 0;
         self.tname = Name::of(t.name, None);
         self.table = map_table(self.s, t, &mut self.drops, &mut self.from, self.line)?;
+        self.extract = false;
         if let Some(ti) = self.table {
-            let tbl = self
-                .s
+            let s = self.s;
+            let tbl = s
                 .tables()
                 .get(ti as usize)
                 .ok_or(FileError::Schema("a table"))?;
             self.ncols = tbl.columns.len as usize;
             self.loaded.tables += 1;
+            self.extract = tbl
+                .indexes
+                .ids()
+                .any(|i| s.indexes().get(i as usize).is_some_and(|ix| on_blob(s, ix)));
         }
         Ok(())
     }
@@ -496,9 +529,15 @@ impl<'d, S: Storage + Copy, C: Clock> Loader<'_, 'd, '_, S, C> {
         }
     }
 
-    /// Upload the blob `id` from the export: its ticket, or none when
-    /// the store's uploads are all taken.
-    fn upload(&mut self, id: &[u8; 32], row: u64) -> Result<Option<Ticket<'d, S, C>>, FileError> {
+    /// Upload the blob `id` from the export: its ticket and, where the
+    /// table's blobs have them, its trigram set, extracted from the
+    /// bytes as a connection extracts an upload's (DESIGN.md §14); none
+    /// when the store's uploads are all taken.
+    fn upload(
+        &mut self,
+        id: &[u8; 32],
+        row: u64,
+    ) -> Result<Option<Uploaded<'d, 'a, S, C>>, FileError> {
         let Some(off) =
             export::find_blob(self.file, self.summary, id).map_err(FileError::Export)?
         else {
@@ -509,6 +548,15 @@ impl<'d, S: Storage + Copy, C: Clock> Loader<'_, 'd, '_, S, C> {
             ));
         };
         let db = self.db;
+        // A batch holds at most a buffer for each of its uploads, so
+        // the pool has one; none would make the row `overflow` by
+        // chance, and it is refused instead.
+        let mut set = match self.sets {
+            Some(sets) if self.extract => {
+                Some(sets.take().ok_or(FileError::Schema("a trigram set"))?)
+            }
+            _ => None,
+        };
         let mut up = None;
         let mut busy = false;
         let r = export::read_blob(self.file, off, self.blob, &mut |p| match p {
@@ -528,6 +576,10 @@ impl<'d, S: Storage + Copy, C: Clock> Loader<'_, 'd, '_, S, C> {
                 for c in d.chunks(MAX_FRAME) {
                     u.write(c)?;
                 }
+                // The bytes the store took, as its hash did.
+                if let Some(s) = set.as_mut() {
+                    s.write(d);
+                }
                 Ok(())
             }
         });
@@ -544,8 +596,12 @@ impl<'d, S: Storage + Copy, C: Clock> Loader<'_, 'd, '_, S, C> {
             .ok_or(FileError::Schema("an upload"))?
             .end()
             .map_err(FileError::Store)?;
+        if let Some(s) = set.as_mut() {
+            s.end();
+            self.loaded.sets += 1;
+        }
         self.loaded.uploads += 1;
-        Ok(Some(t))
+        Ok(Some((t, set)))
     }
 
     /// Run the batch gathered, a transaction at a time, until it is in.
@@ -558,7 +614,7 @@ impl<'d, S: Storage + Copy, C: Clock> Loader<'_, 'd, '_, S, C> {
         let mut busy = 0u32;
         while self.rows > 0 {
             self.merge(t)?;
-            let mut tickets: [Option<Ticket<'d, S, C>>; MAX_UPLOADS] =
+            let mut tickets: [Option<Uploaded<'d, '_, S, C>>; MAX_UPLOADS] =
                 std::array::from_fn(|_| None);
             let (mut nt, mut refs, mut take, mut at) = (0usize, 0usize, 0usize, 0usize);
             let mut first_row = 0u64;
@@ -586,7 +642,7 @@ impl<'d, S: Storage + Copy, C: Clock> Loader<'_, 'd, '_, S, C> {
                     break;
                 }
                 for id in ids.iter().take(nb) {
-                    if tickets.iter().flatten().any(|k| k.id() == id) {
+                    if tickets.iter().flatten().any(|(k, _)| k.id() == id) {
                         continue;
                     }
                     if nt == MAX_UPLOADS {
@@ -610,17 +666,11 @@ impl<'d, S: Storage + Copy, C: Clock> Loader<'_, 'd, '_, S, C> {
                 take += 1;
                 at += n;
             }
-            let first = tickets.iter().flatten().next().map(|k| Upload {
-                add: k.add(),
-                trigrams: None,
-            });
+            let first = tickets.iter().flatten().next().map(as_upload);
             let mut ups = first.map(|f| [f; MAX_UPLOADS]);
             if let Some(u) = ups.as_mut() {
                 for (d, k) in u.iter_mut().zip(tickets.iter().flatten()) {
-                    *d = Upload {
-                        add: k.add(),
-                        trigrams: None,
-                    };
+                    *d = as_upload(k);
                 }
             }
             let ups = ups.as_ref().and_then(|u| u.get(..nt)).unwrap_or_default();
@@ -1166,6 +1216,14 @@ fn load_admitted<S: Storage + Copy, C: Clock>(
         BudgetVec::filled(budget, BODY_MAX, 0u8).map_err(|_| FileError::Schema("memory"))?;
     let mut buf =
         BudgetVec::filled(budget, BODY_MAX, 0u8).map_err(|_| FileError::Schema("memory"))?;
+    let sets = if s.indexes().iter().any(|ix| on_blob(s, ix)) {
+        let b = budget
+            .child(SETS_BYTES)
+            .map_err(|_| FileError::Schema("memory"))?;
+        Some(Sets::new(&b, MAX_UPLOADS).ok_or(FileError::Schema("memory"))?)
+    } else {
+        None
+    };
     let db = engine.db();
     let mut l = Loader {
         line,
@@ -1177,6 +1235,8 @@ fn load_admitted<S: Storage + Copy, C: Clock>(
         summary,
         blob: &mut blob,
         pending: &mut pending,
+        sets: sets.as_ref(),
+        extract: false,
         len: 0,
         rows: 0,
         limit: IMPORT_ROWS,

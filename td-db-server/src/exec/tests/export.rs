@@ -1751,3 +1751,358 @@ fn a_canonical_row_at_its_bound_exports() {
     });
     drop(disk);
 }
+
+/// A trigram index's five trees: number to key, its back mapping and
+/// counter, pending, postings and counts.
+type Trees = Vec<BTreeMap<Vec<u8>, Vec<u8>>>;
+
+/// Trigram index `ii`'s trees in the store whose catalog is `cat`.
+fn trigram_trees(e: &Eng<'_>, cat: &Catalog, ii: usize) -> Trees {
+    let base = cat.indexes()[ii];
+    (0..5).map(|k| dump(e, base + k)).collect()
+}
+
+/// The rows trigram index `ii` holds as `overflow`, each a candidate of
+/// every search: pending overflow parts, and the numbers the overflow
+/// list's blocks hold.
+fn overflow_rows(e: &Eng<'_>, cat: &Catalog, ii: usize) -> usize {
+    use crate::exec::merge::{OVERFLOW_LIST, OVERFLOW_PART};
+    let base = cat.indexes()[ii];
+    let pending = dump(e, base + 2)
+        .keys()
+        .filter(|k| k.last() == Some(&OVERFLOW_PART))
+        .count();
+    let posted: usize = dump(e, base + 3)
+        .iter()
+        .filter(|(k, _)| k[k.len() - 8..k.len() - 4] == OVERFLOW_LIST.to_be_bytes())
+        .map(|(_, v)| v.len() / 4)
+        .sum();
+    pending + posted
+}
+
+/// The one trigram index of `s`.
+fn the_trigram_index(s: &Schema<'_>) -> usize {
+    let ix = super::trigram::trigram_indexes(s);
+    assert_eq!(ix.len(), 1, "{ix:?}");
+    ix[0]
+}
+
+#[test]
+fn an_imported_body_is_searched_by_its_trigrams() {
+    let _slot = Slot::take();
+    let d = super::migrate::disk();
+    populated(&d, |e, s2, c2, _| {
+        let p2 = plans(s2);
+        let mut x = Executor::new(s2, &p2, c2, &key(), &budget()).unwrap();
+        let ii = the_trigram_index(s2);
+        let st = s2.statement("search_text").unwrap();
+        // Terms of one body, of two, of none, and one too short for a
+        // trigram, which takes every row.
+        let terms = ["lunch", "the quarterly", "Subject: ", "zebra", "no"];
+        let search = |e: &Eng<'_>, x: &mut Executor<'_>| -> Vec<usize> {
+            terms
+                .iter()
+                .map(|term| {
+                    let a = [id(1), t(term)];
+                    let (d, rows, _) = query(e, x, "frontend", st, &a, None).unwrap();
+                    assert!(!d.partial, "{term}");
+                    rows.len()
+                })
+                .collect()
+        };
+        let found = search(e, &mut x);
+        assert_eq!(found, [1, 1, 2, 0, 3]);
+        assert_eq!(overflow_rows(e, c2, ii), 0);
+        let trees = trigram_trees(e, c2, ii);
+        let (bytes, made) = exported(e, Some(&mut x));
+        let disk = on_disk(&bytes);
+        load(&disk, NOW, None, "", |r, ie| {
+            assert!(r.unwrap().same_version);
+            let ic = stored(ie, s2);
+            let mut ix = Executor::new(s2, &p2, &ic, &key(), &budget()).unwrap();
+            let (ia, ifound) = audit(ie, &mut ix);
+            assert_eq!(ifound, vec![]);
+            assert_eq!(ia.state, made.header.state);
+            // Each body's set as its upload gave it: no row is one
+            // every search takes for its caller to verify.
+            assert_eq!(overflow_rows(ie, &ic, ii), 0);
+            assert_eq!(search(ie, &mut ix), found);
+            // The index the bodies' uploads built, number for number.
+            assert!(trigram_trees(ie, &ic, ii) == trees, "another index");
+        });
+        drop(disk);
+    });
+}
+
+/// A store of bodies in a blob column, under a trigram index when
+/// `indexed`.
+fn bodies_schema(version: u64, indexed: bool) -> String {
+    let (index, find) = if indexed {
+        (
+            " trigram index bd_body (a; body),",
+            "query find_bd(a u32, term text(64)) for r {\n    \
+             select id from bd where a = $a and body contains $term limit 100 scan 4096 }\n",
+        )
+    } else {
+        ("", "")
+    };
+    format!(
+        "store bodies version {version}; role r;\n\
+         table bd {{ a u32, id u32, body blob, primary key (a, id),{index} }}\n\
+         command put_bd(a u32, id u32, body blob) for r {{\n    \
+         insert bd (a, id, body) values ($a, $id, $body); }}\n{find}"
+    )
+}
+
+/// Bytes whose first `n` hold exactly `distinct` distinct trigrams, and
+/// whose last makes one more: `n` with them.
+fn trigram_prefix(distinct: usize) -> (Vec<u8>, usize) {
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut at = None;
+    loop {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push(x as u8);
+        if let [.., a, b, c] = out[..] {
+            seen.insert([a, b, c]);
+        }
+        match (at, seen.len()) {
+            (None, n) if n == distinct => at = Some(out.len()),
+            (Some(n), m) if m > distinct => return (out, n),
+            _ => {}
+        }
+    }
+}
+
+/// `n` notes sharing most of their trigrams, note `i` alone holding
+/// `m{i:03}x`.
+fn notes(n: usize) -> Vec<Vec<u8>> {
+    (0..n)
+        .map(|i| {
+            format!(
+                "Subject: note {i}\r\n\r\nthe minutes of meeting {i}, filed as m{i:03}x, {}",
+                "and the rest of the agenda ".repeat(i % 7)
+            )
+            .into_bytes()
+        })
+        .collect()
+}
+
+/// Bodies, in key order: 40 notes, 16 of 20,000 random bytes, one of
+/// exactly the 65,536 trigrams a set holds, and one a trigram past it.
+fn trigram_bodies() -> Vec<Vec<u8>> {
+    let mut bodies = notes(40);
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    for _ in 0..16 {
+        let body = (0..20_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        bodies.push(body);
+    }
+    let (stream, n) = trigram_prefix(65_536);
+    bodies.push(stream[..n].to_vec());
+    bodies.push(stream);
+    bodies
+}
+
+/// A store of `src` holding `bodies` under account 1, ids from 1, each
+/// uploaded with the set its connection gives (`None` past 65,536, or
+/// with no index on a blob column): its export, and its one trigram
+/// index's trees and overflow rows when it has one.
+fn blob_store(src: &str, bodies: &[Vec<u8>]) -> (Vec<u8>, Option<(Trees, usize)>) {
+    let d = super::migrate::disk();
+    let database = super::migrate::db(&d);
+    let mut e = super::migrate::create(&database);
+    let s = schema(src);
+    let p = plans(&s);
+    let c = bootstrap(&mut e, &s);
+    let mut x = Executor::new(&s, &p, &c, &key(), &budget()).unwrap();
+    let st = s.statement("put_bd").unwrap();
+    let indexed = !super::trigram::trigram_indexes(&s).is_empty();
+    for (n, body) in bodies.iter().enumerate() {
+        let sum = td_db::checksum::sha256(body);
+        let mut up = database
+            .begin_upload(body.len() as u64, &sum, 60_000)
+            .unwrap();
+        for frame in body.chunks(td_db::blob::MAX_FRAME) {
+            up.write(frame).unwrap();
+        }
+        let tk = up.end().unwrap();
+        let set = super::model::trigrams(body).filter(|_| indexed);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: set.as_deref(),
+        }];
+        let a = [u(1), u(n as u64 + 1), MArg::V(O::Blob(sum))];
+        let (o, _) = command(&mut e, &mut x, "r", &[(st, &a, &up)]);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+    }
+    let index = indexed.then(|| {
+        let ii = the_trigram_index(&s);
+        (trigram_trees(&e, &c, ii), overflow_rows(&e, &c, ii))
+    });
+    (exported(&e, Some(&mut x)).0, index)
+}
+
+#[test]
+fn an_import_extracts_each_blobs_set_as_its_upload_did() {
+    let _slot = Slot::take();
+    let bodies = trigram_bodies();
+    assert_eq!(super::model::trigrams(&bodies[56]).unwrap().len(), 65_536);
+    assert_eq!(super::model::trigrams(&bodies[57]), None);
+    let src = bodies_schema(1, true);
+    let (bytes, index) = blob_store(&src, &bodies);
+    let (trees, over) = index.unwrap();
+    // The body a trigram past the bound is the source's one overflow
+    // row, as a client's upload of it is.
+    assert_eq!(over, 1);
+    let disk = on_disk(&bytes);
+    let s = schema(&src);
+    let p = plans(&s);
+    let ii = the_trigram_index(&s);
+    let st = s.statement("find_bd").unwrap();
+    // Into a store of the default log, and of a 1 MiB one whose ring
+    // halves the batches and so uploads each blob again into a set's
+    // buffer another used: the source's index either way.
+    for log in [8 << 20, 1 << 20] {
+        load_log(&disk, NOW, None, "", log, |r, ie| {
+            let l = r.unwrap();
+            assert_eq!(l.rows, 58, "{l:?}");
+            // Each blob uploaded once, or again for each halved batch.
+            if log == 8 << 20 {
+                assert_eq!(l.uploads, 58, "{l:?}");
+            } else {
+                assert!(l.uploads > 58, "{l:?}");
+            }
+            assert_eq!(l.sets, l.uploads, "{l:?}");
+            let ic = stored(ie, &s);
+            let mut ix = Executor::new(&s, &p, &ic, &key(), &budget()).unwrap();
+            let (ia, found) = audit(ie, &mut ix);
+            assert_eq!(found, vec![]);
+            assert_eq!(ia.state, disk.summary.header.state);
+            assert_eq!(overflow_rows(ie, &ic, ii), 1, "log {log}");
+            assert!(
+                trigram_trees(ie, &ic, ii) == trees,
+                "log {log}: another index"
+            );
+            // A term of one note: it, and the overflow row every search
+            // takes.
+            let (d, rows, _) = query(ie, &mut ix, "r", st, &[u(1), t("m017x")], None).unwrap();
+            assert!(!d.partial);
+            assert_eq!(rows.len(), 2, "log {log}");
+        });
+    }
+    drop(disk);
+}
+
+#[test]
+fn an_import_indexes_blobs_a_migration_could_not() {
+    let _slot = Slot::take();
+    // Version 2 adds a trigram index on an existing table's blob
+    // column, which no build makes (DESIGN.md §15): an import into it
+    // indexes each body by its set, past 256 rows merging them.
+    let bodies = notes(300);
+    let (bytes, index) = blob_store(&bodies_schema(1, false), &bodies);
+    assert!(index.is_none());
+    let disk = on_disk(&bytes);
+    let v2 = bodies_schema(2, true);
+    let s2 = schema(&v2);
+    let p2 = plans(&s2);
+    let ii = the_trigram_index(&s2);
+    load(&disk, NOW, Some(&v2), "", |r, ie| {
+        assert!(!r.unwrap().same_version);
+        let ic = stored(ie, &s2);
+        let mut ix = Executor::new(&s2, &p2, &ic, &key(), &budget()).unwrap();
+        let (_, found) = audit(ie, &mut ix);
+        assert_eq!(found, vec![]);
+        assert_eq!(overflow_rows(ie, &ic, ii), 0);
+        let st = s2.statement("find_bd").unwrap();
+        let snap = ie.snapshot().unwrap();
+        let state = ix.trigram_state(&snap, ii as u32).unwrap();
+        drop(snap);
+        assert!(state.total > 0 && state.pending <= 256, "{state:?}");
+        for (term, n) in [("m003x", 1), ("m299x", 1), ("zebra", 0)] {
+            let (d, rows, _) = query(ie, &mut ix, "r", st, &[u(1), t(term)], None).unwrap();
+            assert!(!d.partial, "{term}");
+            assert_eq!(rows.len(), n, "{term}");
+        }
+    });
+    drop(disk);
+}
+
+#[test]
+fn an_import_extracts_sets_only_for_an_indexed_tables_blobs() {
+    let _slot = Slot::take();
+    // `bd`, indexed, loads before `plain`, whose blob column is not;
+    // two of `bd`'s rows in one batch name one body.
+    let src = format!(
+        "{}table plain {{ id u32, body blob, primary key (id), }}\n\
+         command put_plain(id u32, body blob) for r {{\n    \
+         insert plain (id, body) values ($id, $body); }}\n",
+        bodies_schema(1, true)
+    );
+    let bodies = notes(4);
+    let rows: [(&str, u64, usize); 7] = [
+        ("put_bd", 1, 0),
+        ("put_bd", 2, 1),
+        ("put_bd", 3, 1),
+        ("put_bd", 4, 2),
+        ("put_plain", 1, 0),
+        ("put_plain", 2, 2),
+        ("put_plain", 3, 3),
+    ];
+    let d = super::migrate::disk();
+    let database = super::migrate::db(&d);
+    let mut e = super::migrate::create(&database);
+    let s = schema(&src);
+    let p = plans(&s);
+    let c = bootstrap(&mut e, &s);
+    let mut x = Executor::new(&s, &p, &c, &key(), &budget()).unwrap();
+    for (name, id, b) in rows {
+        let body = &bodies[b];
+        let tk = upload(&database, body);
+        let set = super::model::trigrams(body).filter(|_| name == "put_bd");
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: set.as_deref(),
+        }];
+        let sum = td_db::checksum::sha256(body);
+        let a: Vec<MArg> = match name {
+            "put_bd" => vec![u(1), u(id), MArg::V(O::Blob(sum))],
+            _ => vec![u(id), MArg::V(O::Blob(sum))],
+        };
+        let st = s.statement(name).unwrap();
+        let (o, _) = command(&mut e, &mut x, "r", &[(st, &a, &up)]);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+    }
+    let ii = the_trigram_index(&s);
+    let trees = trigram_trees(&e, &c, ii);
+    let (bytes, _) = exported(&e, Some(&mut x));
+    let disk = on_disk(&bytes);
+    let st = s.statement("find_bd").unwrap();
+    load(&disk, NOW, None, "", |r, ie| {
+        let l = r.unwrap();
+        // `bd`'s three bodies, its shared one once, each with its set;
+        // `plain`'s three with none.
+        assert_eq!((l.rows, l.uploads, l.sets), (7, 6, 3), "{l:?}");
+        let ic = stored(ie, &s);
+        let mut ix = Executor::new(&s, &p, &ic, &key(), &budget()).unwrap();
+        let (ia, found) = audit(ie, &mut ix);
+        assert_eq!(found, vec![]);
+        assert_eq!(ia.state, disk.summary.header.state);
+        assert_eq!(overflow_rows(ie, &ic, ii), 0);
+        assert!(trigram_trees(ie, &ic, ii) == trees, "another index");
+        // Both rows of the shared body, by its set.
+        let (_, rows, _) = query(ie, &mut ix, "r", st, &[u(1), t("m001x")], None).unwrap();
+        assert_eq!(rows.len(), 2);
+    });
+    drop(disk);
+}

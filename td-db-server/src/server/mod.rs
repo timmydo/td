@@ -34,10 +34,9 @@ pub(crate) use conn::{EXPIRE_READ, PAUSED_FLAGS, PAUSE_FLAGS};
 pub(crate) use serve::{audit_bytes, effective_uid, serve_with_budget, upload_sets, AS_ROOT};
 pub(crate) use serve::{audit_store, budget_limit};
 pub use serve::{serve, Exit, Fail, Options, Where};
-#[cfg(test)]
-pub(crate) use tset::SET_BYTES;
-// td-db-bench measures an upload's trigram extraction (DESIGN.md §20).
-pub(crate) use tset::Sets;
+// td-db-bench measures an upload's trigram extraction (DESIGN.md §20),
+// and an import extracts its blobs' sets (§17).
+pub(crate) use tset::{on_blob, Set, Sets, SET_BYTES};
 pub(crate) use writer::EXEC_BYTES;
 #[cfg(test)]
 pub(crate) use writer::{FAIL_BUILDER, FAIL_GENERATION};
@@ -60,7 +59,6 @@ use td_db::engine::Engine;
 use td_db::io::{FileStorage, SystemClock};
 use td_db_client::schema::{Schema, SOURCE_MAX};
 use td_db_client::wire::{Answer, BUF, CALLS_MAX, CONTINUATION_MAX, HEAD};
-use tset::Set;
 use wake::Wake;
 
 pub(crate) type SDb<'d> = Db<&'d FileStorage, SystemClock>;

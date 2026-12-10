@@ -4,11 +4,14 @@
 //! the server's pool, and it goes with the ticket to the writer, which
 //! stores it as the row's pending parts as it is. Past
 //! [`SET_MAX`] distinct trigrams the buffer goes back to the pool and
-//! the row is `overflow`.
+//! the row is `overflow`. An import extracts its blobs' sets the same
+//! way, from the export's bytes (DESIGN.md §17).
 
 use super::lock;
 use std::sync::Mutex;
 use td_alloc::{Budget, BudgetVec};
+use td_db::types::Type;
+use td_db_client::schema::{Index, IndexKind, Schema};
 
 /// Distinct trigrams a set holds: one more and its row is `overflow`.
 pub(crate) const SET_MAX: usize = crate::exec::TRIGRAMS_MAX;
@@ -23,6 +26,15 @@ const RECENT: usize = 1 << RECENT_BITS;
 const EMPTY: u32 = u32::MAX;
 /// A set's buffer: the set, the piece being gathered, the recent ones.
 pub(crate) const SET_BYTES: usize = 4 * (SET_MAX + PIECE + RECENT);
+
+/// Whether `ix` is a trigram index on a blob column, whose rows' sets
+/// come with their blobs' uploads.
+pub(crate) fn on_blob(s: &Schema<'_>, ix: &Index) -> bool {
+    ix.kind == IndexKind::Trigram
+        && s.columns()
+            .get(ix.indexed.column as usize)
+            .is_some_and(|c| c.ty == Type::Blob)
+}
 
 /// The sets' buffers, taken from the server's budget at its start: one
 /// for each upload or unlinked ticket its connections may hold at once.

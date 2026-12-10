@@ -2,7 +2,7 @@
 
 use super::archiver::{Archiver, ARCHIVER_BYTES};
 use super::log::Log;
-use super::tset::{Sets, SET_BYTES};
+use super::tset::{self, Sets, SET_BYTES};
 use super::wake::Wake;
 use super::writer::EXEC_BYTES;
 use super::{
@@ -29,7 +29,7 @@ use td_db::io::SystemClock;
 use td_db::layout::BLOCK64;
 use td_db::superblock::{FLAG_ARCHIVE, FLAG_BARRIER};
 use td_db::types::Type;
-use td_db_client::schema::{Body, IndexKind, Schema, Ty, SOURCE_MAX};
+use td_db_client::schema::{Body, Schema, Ty, SOURCE_MAX};
 use td_db_client::wire::Answer;
 use td_db_plan::Plans;
 
@@ -940,12 +940,7 @@ fn generation<'d>(
         *slot = s.role(r.name());
         *b = slot.is_some_and(|x| takes_blob(&s, x));
     }
-    let blob_trigrams = s.indexes().iter().any(|ix| {
-        ix.kind == IndexKind::Trigram
-            && s.columns()
-                .get(ix.indexed.column as usize)
-                .is_some_and(|c| c.ty == Type::Blob)
-    });
+    let blob_trigrams = s.indexes().iter().any(|ix| tset::on_blob(&s, ix));
     // The pool's executors and the writer's, each within its own share.
     let eb = budget
         .child((hub.cfg.executors as usize + 1).saturating_mul(EXEC_BYTES))

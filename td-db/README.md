@@ -706,7 +706,8 @@ the store file, identified by its SHA-256 and reference-counted (§11
 argument to a command that stores it. Reading uses a handle a query
 returned within a `Begin` snapshot. A blob is at most `blob-max` (64 MiB
 by default, 1 GiB ceiling). A trigram index on a blob column indexes
-the bytes as the connection uploads them.
+the bytes as the connection uploads them, and an import as it loads
+them from the export.
 
 ### Queries
 
@@ -1073,7 +1074,8 @@ What can change online:
   primary key or a trigram index's scope or column, or changing the
   default of a column a migration added. Do these by export and import
   ("Export and import"). A trigram index on an existing table's blob
-  column cannot be built at all.
+  column cannot be built online either: import an export into the
+  version that adds it.
 
 Steps, for version 2 of the quick start's schema adding
 `index by_sender (account, sender)` and a query that uses it, on a
@@ -1444,10 +1446,13 @@ imported commit 4 of store 4ac4152a4840eef4f41c22a129d5b876: 2 tables, 3 rows, 0
 `export --store FILE --out FILE` exports a stopped store. `import`
 creates a new store (`--size` and `--log` as for `create`) and loads
 every row through the normal insert path, so every index and constraint
-is rebuilt and checked. The state digest matches the export's when the
-schema is the same. With `--schema FILE` it imports into a later
-version, matching columns by name; columns or tables the new version
-removed must be named with `--drop`:
+is rebuilt and checked. A trigram index on a blob column is rebuilt from
+each blob's bytes as a client's upload of them builds it: a search finds
+an imported row by its trigrams, and only a blob past 65,536 distinct
+trigrams is a candidate of every search. The state digest matches the
+export's when the schema is the same. With `--schema FILE` it imports
+into a later version, matching columns by name; columns or tables the
+new version removed must be named with `--drop`:
 
 ```text
 $ td-db-server import --in mail.export --store v3.store --schema mail-v3.tdb

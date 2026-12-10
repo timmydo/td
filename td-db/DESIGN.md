@@ -2506,7 +2506,11 @@ pending row, confirms; each later row's key must be as long.
   the connection keeps it, under the slot the group holds, and stores it as
   it is, part by part, checking it ascending and below 2^24. An upload
   begun while no trigram index is on a blob column carries none: a row a
-  later schema's index takes it into is `overflow`.
+  later schema's index takes it into is `overflow`. An import extracts
+  each blob's set by the same code from the export's bytes as it uploads
+  them, for a table with a trigram index on a blob column (section 17),
+  so an imported row holds the set a client's upload of its bytes would
+  have given it.
 - Cap: an insert that finds 1,024 rows pending aborts `Busy("trigram index
   pending full")`, retryable, nothing applied. A delete of a pending row
   frees a place; merges drain the rest.
@@ -2778,7 +2782,8 @@ client may hold (section 12).
   export and import rewrites rows without it. Not built in this
   format (`Refusal::Build`): a trigram index on an existing table's
   blob column, whose trigram sets come with uploads a build cannot
-  read.
+  read. An export imported into a version that declares it builds it,
+  the import extracting each blob's set (section 17).
 - **Builds**: a begun migration is served by a `Builder`, an executor
   over the new schema and the prepared catalog that checks the head
   holds the base's version and digest, its own pending and the
@@ -4434,20 +4439,30 @@ its primary key probe and needs no order.
    upload is, its SHA-256 checked at its end; a batch holds at most 16
    uploads and 64 blob references. A blob rows of two batches name is
    uploaded for each, the store keeping one and giving back the other's
-   extents. An imported blob's trigram document is `overflow`: an
-   import uploads through the engine, not a server's connection, and
-   extracts no trigram set (section 14). A batch past a transaction's
-   bounds, or past the whole log ring, runs again halved; `Busy` for
-   trigram pending rows merges them first, and trigram indexes are
-   merged before each batch while they need it and at the end; `Busy`
-   for space or for a full log checkpoints; `Space` refuses the import,
-   a larger `--size` the remedy. A row the target refuses refuses the
-   import, naming its table, its place among the export's rows of that
-   table from 1, its key, and why: its primary key repeated, which check
-   (its place in its table, from 1), a unique index, or the column whose
-   value it cannot hold (its key unsaid only when the value is the
-   key's), or a row past a page's inline bound in its table's oldest
-   format that holds it.
+   extents. Into a table with a trigram index on a blob column, each
+   blob's trigram set is extracted from the bytes as they are uploaded,
+   by the code a connection extracts an upload's with (section 14), in
+   one of 16 buffers of 352 KiB the import's budget holds, one for each
+   upload a batch holds, and goes with its upload to the insert path. A
+   set is a function of the blob's bytes alone, so an import gives each
+   row the set a client's upload of the same bytes gives, however the
+   export's frames or the batches split the bytes: past 65,536 distinct
+   trigrams the row is `overflow`, as a client's would be, and below it
+   a search finds the row by its trigrams. Rows take their document
+   numbers in the export's row order, a batch run again having applied
+   nothing, so two imports of one export number its rows alike; the
+   numbers, as every index tree, are outside the state digest. A batch
+   past a transaction's bounds, or past the whole log ring, runs again
+   halved; `Busy` for trigram pending rows merges them first, and
+   trigram indexes are merged before each batch while they need it and
+   at the end; `Busy` for space or for a full log checkpoints; `Space`
+   refuses the import, a larger `--size` the remedy. A row the target
+   refuses refuses the import, naming its table, its place among the
+   export's rows of that table from 1, its key, and why: its primary key
+   repeated, which check (its place in its table, from 1), a unique
+   index, or the column whose value it cannot hold (its key unsaid only
+   when the value is the key's), or a row past a page's inline bound in
+   its table's oldest format that holds it.
 6. Foreign keys are not checked a row at a time: tables load in name
    order, a table may name itself or one after it, and references may
    cycle. Once every row is in, the store is checkpointed and verified
@@ -5643,12 +5658,23 @@ answer.
   3,900-byte row under a 200-byte defaulted column added instantly
   imports into its version in its own row format; 200 rows of 3 KiB load
   into a 1 MiB log, a batch past its ring halved, one past what is left
-  of it checkpointed; the export's digest asks whether to go on before
-  its first byte, and stops; an export whose table frame omits a
-  declared column, whose header's version is not its source's, whose
-  ledger row does not decode or whose last ledger row names another
-  source or a program its source does not declare is refused by the
-  export's check and the import; an import running elsewhere is refused;
+  of it checkpointed; an imported store's blobs keep the trigram sets
+  their uploads gave them, td-mta's bodies searched to the same rows
+  with no `overflow` row and the index's trees the source's, and 58
+  bodies, one of exactly 65,536 trigrams and one past them, imported
+  into an 8 MiB and a 1 MiB log, whose batches halve, give the source's
+  trees, the one past the bound alone `overflow`; an export of 300
+  bodies at a version without a trigram index, imported into one with it
+  on the blob column, indexes every body by its set, merged past 256
+  pending; a table with the index then one whose blob column has none
+  extract sets for the first's blobs alone, one body two of its rows
+  name uploaded once and found by both; the export's digest asks
+  whether to go on before its first byte, and stops; an export whose
+  table frame omits a declared column, whose header's version is not its
+  source's, whose ledger row does not decode or whose last ledger row
+  names another source or a program its source does not declare is
+  refused by the export's check and the import; an import running
+  elsewhere is refused;
   a file at the temporary name with no lock beside it, held locked or
   not, is named and left as found, and the import is made once it is
   removed; an existing store is refused, and a damaged export refused
