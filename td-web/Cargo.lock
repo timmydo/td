@@ -159,6 +159,7 @@ dependencies = [
  "td-math",
  "td-picture",
  "td-pixels",
+ "td-std",
  "td-svg-paint",
  "td-url",
 ]

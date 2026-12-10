@@ -5,7 +5,7 @@
 //! the caller fetches, and td-mail, which takes only `src`, never calls
 //! it.
 
-use std::cell::Cell;
+use core::cell::Cell;
 
 use crate::tree::{SourceWalk, Tree};
 use td_alloc::Budget;
@@ -527,7 +527,7 @@ fn typed(kind: Option<&str>, source_type: &impl Fn(&str) -> bool) -> bool {
     };
     slot.copy_from_slice(essence.as_bytes());
     slot.make_ascii_lowercase();
-    std::str::from_utf8(slot).is_ok_and(source_type)
+    core::str::from_utf8(slot).is_ok_and(source_type)
 }
 
 /// `chosen`'s density in `env`, `img` the one it was chosen for: a `w`

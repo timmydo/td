@@ -114,8 +114,8 @@ const MAX_ENTRIES: usize = 2 * MAX_SHEET_FETCHES;
 pub const MAX_URL: usize = td_url::MAX_URL;
 /// What a page's sheets hold beside their text: their entries, reserved
 /// at once, room for each fetched one's URL, and the budgets' own blocks.
-const BOOKKEEPING: usize = MAX_ENTRIES * std::mem::size_of::<Entry>()
-    + MAX_SHEET_FETCHES * std::mem::size_of::<u32>()
+const BOOKKEEPING: usize = MAX_ENTRIES * core::mem::size_of::<Entry>()
+    + MAX_SHEET_FETCHES * core::mem::size_of::<u32>()
     + MAX_SHEET_FETCHES * MAX_URL
     + 4 * 1024;
 /// The most a page's sheets hold, of the sheets term: their text and
@@ -1172,7 +1172,7 @@ fn css_text(
     let bytes = body.get(chosen.bom_len..).unwrap_or_default();
     let encoding = chosen.encoding;
     if encoding == Encoding::Utf8 {
-        if let Ok(text) = std::str::from_utf8(bytes) {
+        if let Ok(text) = core::str::from_utf8(bytes) {
             if text.len() > MAX_SHEET {
                 return Ok(None);
             }

@@ -102,6 +102,7 @@ and "Painting"; §5's "Encodings" for `charset`; and §8's motions for
 
 ## 2. The boundary
 
+The production library and its dependencies build without std.
 td-page fetches nothing, starts no thread and holds no window. Its
 caller brings:
 
@@ -129,9 +130,9 @@ on the thread that dropped it; none is given in production.
 
 ## 3. Trust and build
 
-A standalone `td-*` roster crate (AGENTS.md "Rust code"): `std` and
+A standalone `td-*` roster crate (AGENTS.md "Rust code") built with core and
 td's own crates by path (td-alloc, td-charset, td-css, td-draw, td-font, td-html,
-td-layout, td-math, td-picture, td-pixels, td-svg-paint, td-url), no external dependency, and
+td-layout, td-math, td-picture, td-pixels, td-std, td-svg-paint, td-url), no external dependency, and
 `#![forbid(unsafe_code)]`. Its inputs are hostile: every parser it
 feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.
 Its storage is td-alloc's, budgeted, and its sources are guarded paths

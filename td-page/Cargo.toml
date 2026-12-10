@@ -38,5 +38,6 @@ td-layout = { path = "../td-layout" }
 td-math = { path = "../td-math" }
 td-pixels = { path = "../td-pixels" }
 td-picture = { path = "../td-picture" }
+td-std = { path = "../td-std" }
 td-svg-paint = { path = "../td-svg-paint" }
 td-url = { path = "../td-url" }

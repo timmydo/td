@@ -10,7 +10,7 @@ use crate::fonts::{Font, Measure};
 use crate::page::{marker_box, meeting, Laid, Styled, CHUNK, LINE_THROUGH, OVERLINE, UNDERLINE};
 use crate::search::Hit;
 use crate::text::{self, Place};
-use std::ops::ControlFlow;
+use core::ops::ControlFlow;
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_css::values::{ComputedValue, Property};
 use td_css::ComputedStyle;

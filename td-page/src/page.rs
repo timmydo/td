@@ -1430,20 +1430,20 @@ impl Laid {
     pub fn bytes(&self) -> usize {
         let spans =
             (self.line_spans.capacity() + self.box_spans.capacity() + self.marker_spans.capacity())
-                * std::mem::size_of::<Span>();
+                * core::mem::size_of::<Span>();
         self.layout
             .output_bytes
             .saturating_add(spans)
             .saturating_add(
                 (self.painted.capacity() + self.parents.capacity() + self.node_geometry.capacity())
                     * 4
-                    + self.clips.capacity() * std::mem::size_of::<Clip>()
-                    + self.pseudo_geometry.capacity() * std::mem::size_of::<PseudoGeometry>()
+                    + self.clips.capacity() * core::mem::size_of::<Clip>()
+                    + self.pseudo_geometry.capacity() * core::mem::size_of::<PseudoGeometry>()
                     + (self.links.capacity() + self.focusables.capacity())
-                        * std::mem::size_of::<(NodeId, u32)>()
+                        * core::mem::size_of::<(NodeId, u32)>()
                     + self.outer.capacity() * 4
                     + self.joins.capacity() * 8
-                    + self.fits.capacity() * std::mem::size_of::<Fit>()
+                    + self.fits.capacity() * core::mem::size_of::<Fit>()
                     + self.short.capacity() * core::mem::size_of::<Short>(),
             )
     }

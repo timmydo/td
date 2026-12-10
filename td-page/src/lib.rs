@@ -4,6 +4,7 @@
 //! the places, text, find and selection over a layout. No fetching, no
 //! threads and no window: the caller brings the markup, the sheets and
 //! the pictures, runs each step where it likes and shows the frame.
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 pub mod charset;

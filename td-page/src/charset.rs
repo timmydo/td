@@ -4,6 +4,7 @@
 
 use td_charset::sniff::{self, Source};
 use td_charset::{Decoder, Encoding};
+use td_std::{string::String, vec::Vec};
 
 /// Which rules choose a document's encoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -258,14 +259,14 @@ enum Utf8 {
 /// `caf\xe9` is, as a sequence a server cut short.
 fn utf8(bytes: &[u8], most: usize) -> Utf8 {
     let shown = bytes.get(..most).unwrap_or(bytes);
-    let cut = match std::str::from_utf8(shown) {
+    let cut = match core::str::from_utf8(shown) {
         Ok(_) => return Utf8::InPlace(shown.len()),
         Err(cut) if cut.error_len().is_none() => cut.valid_up_to(),
         Err(_) => return Utf8::Not,
     };
     let rest = bytes.get(cut..).unwrap_or_default();
     let next = rest.get(..4).unwrap_or(rest);
-    match std::str::from_utf8(next) {
+    match core::str::from_utf8(next) {
         // The bound cut a character the bytes past it finish.
         Ok(_) => return Utf8::InPlace(cut),
         Err(after) if after.valid_up_to() > 0 => return Utf8::InPlace(cut),
