@@ -58,9 +58,30 @@ pub fn ppm(surface: Surface, rgb: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A PSF2 face with the cell dimensions used by bitmap compositions.
+#[derive(Clone, Copy)]
+pub(crate) struct CellFont<'a>(&'a Font);
+
+impl<'a> CellFont<'a> {
+    pub(crate) fn new(font: &'a Font) -> Result<Self, Error> {
+        if (font.width(), font.height()) == (CELL_WIDTH, CELL_HEIGHT) {
+            Ok(Self(font))
+        } else {
+            Err(Error::InvalidArgument)
+        }
+    }
+
+    pub(crate) fn rows(self, scalar: char) -> &'a [u8; CELL_HEIGHT] {
+        self.0
+            .bitmap(self.0.index(scalar))
+            .and_then(|glyph| glyph.try_into().ok())
+            .unwrap_or(&[0; CELL_HEIGHT])
+    }
+}
+
 pub struct Raster<'pixels, 'font> {
     buffer: XrgbBuffer<'pixels>,
-    font: &'font Font,
+    font: CellFont<'font>,
     face: Option<&'font mut Face>,
     /// The prose faces at this raster's scale, when it was given them.
     prose: Option<&'font mut AtSize>,
@@ -77,10 +98,8 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         surface: Surface,
         stride: usize,
     ) -> Result<Self, Error> {
-        if (font.width(), font.height()) != (CELL_WIDTH, CELL_HEIGHT) {
-            surface.check()?;
-            return Err(Error::InvalidArgument);
-        }
+        surface.check()?;
+        let font = CellFont::new(font)?;
         Ok(Self {
             buffer: XrgbBuffer::new(pixels, surface, stride)?,
             font,
@@ -314,14 +333,8 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                 scalar,
                 style,
             } => {
-                let index = self.font.index(scalar);
-                if let Some(rows) = self
-                    .font
-                    .bitmap(index)
-                    .and_then(|glyph| glyph.try_into().ok())
-                {
-                    self.buffer.glyph(clip, (x, y), rows, style, scale as u8);
-                }
+                self.buffer
+                    .glyph(clip, (x, y), self.font.rows(scalar), style, scale as u8);
             }
         }
     }
