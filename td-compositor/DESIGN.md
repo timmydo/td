@@ -2057,8 +2057,16 @@ Opacity is the second question. `pixel_is_opaque` answers per kind instead of
 each caller comparing a raw format number against a `wl_shm` enumerant, which
 a DRM fourcc would satisfy or fail by accident. `ShmSnapshot::new` admits
 only the two formats that rule is total over, so the predicate never meets a
-value it cannot answer for. Cost is the third, and it has a part of its own
-below.
+value it cannot answer for. `opacity` answers the same question once per
+buffer, every pixel or those whose alpha is `u8::MAX`, so the renderer can
+copy an opaque row whole and blend only a row that needs it; a test holds
+the two answers together, and randomized tests hold the renderer's row
+paths byte-equal to the per-pixel ones over crops, clips, strides and
+alphas. Because a tile layer drawn from an `Opaque` buffer overwrites
+every byte it draws, the background is not painted under up to sixteen
+such layers a paint; a render must therefore not depend on what the
+frame held before, which a test checks over two frames of noise. Cost is
+the third, and it has a part of its own below.
 
 `ShmSnapshot::new` re-checks that the bytes are exactly `width * 4 * height`,
 that neither dimension is zero, and that the format is one of the two. All

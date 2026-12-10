@@ -258,6 +258,15 @@ pub enum SurfaceBuffer {
     Shm(ShmSnapshot),
 }
 
+/// Which pixels of a buffer composite opaque, as `Surface::opacity` answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Opacity {
+    /// Every pixel, whatever its fourth byte holds.
+    Opaque,
+    /// Those whose alpha byte is `u8::MAX`.
+    Alpha,
+}
+
 /// What a surface holds. A newtype over the buffer rather than the buffer
 /// itself, so the scene's vocabulary stays "surface" while the thing it holds
 /// gains kinds.
@@ -346,6 +355,17 @@ impl Surface {
         }
     }
 
+    /// `pixel_is_opaque` answered once for the whole buffer, so a renderer
+    /// can pick a per-row path without asking per pixel. `Alpha` means a
+    /// pixel is opaque exactly when its alpha byte is `u8::MAX`; the test
+    /// `opacity_answers_as_pixel_is_opaque_does` holds the two together.
+    pub fn opacity(&self) -> Opacity {
+        match &self.buffer {
+            SurfaceBuffer::Shm(shm) if shm.format == SHM_XRGB8888 => Opacity::Opaque,
+            SurfaceBuffer::Shm(_) => Opacity::Alpha,
+        }
+    }
+
     /// The pixels, tightly packed, if this kind of buffer has any without a
     /// mapping. `None` is not an error: it is a dmabuf saying that reading it
     /// on the CPU costs an `mmap` plus `DMA_BUF_IOCTL_SYNC`, so a caller that
@@ -370,6 +390,25 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opacity_answers_as_pixel_is_opaque_does() {
+        for format in [SHM_XRGB8888, SHM_ARGB8888] {
+            let surface = Surface::from_shm_pixels(1, 1, vec![0; 4], format).unwrap();
+            let opacity = surface.opacity();
+            for alpha in 0..=u8::MAX {
+                let by_opacity = match opacity {
+                    Opacity::Opaque => true,
+                    Opacity::Alpha => alpha == u8::MAX,
+                };
+                assert_eq!(
+                    by_opacity,
+                    surface.pixel_is_opaque(alpha),
+                    "{format} {alpha}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_charge_counts_bytes_and_holdings_separately() {

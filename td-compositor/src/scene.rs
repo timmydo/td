@@ -1,5 +1,5 @@
 use crate::bar::{self, BAR_HEIGHT};
-use crate::buffer::{BufferCeiling, BufferCharge, Surface};
+use crate::buffer::{BufferCeiling, BufferCharge, Opacity, Surface, SHM_BYTES_PER_PIXEL};
 use crate::control::{ControlSnapshot, ControlWindow};
 use crate::help::Help;
 use crate::launcher::{LaunchRequest, Launcher, LauncherAction};
@@ -1700,7 +1700,7 @@ impl Scene {
         root_rect: Option<ImageRect>,
         root_clip: ImageRect,
         depth: usize,
-        layers: &mut Vec<SurfaceLayer>,
+        visit: &mut dyn FnMut(SurfaceLayer),
     ) {
         if depth > MAX_SUBSURFACE_DEPTH {
             return;
@@ -1726,7 +1726,7 @@ impl Scene {
             match entry {
                 None => {
                     if let Some(layer) = layer {
-                        layers.push(layer);
+                        visit(layer);
                     }
                 }
                 Some(child) => {
@@ -1745,7 +1745,7 @@ impl Scene {
                         None,
                         root_clip,
                         depth.saturating_add(1),
-                        layers,
+                        visit,
                     );
                 }
             }
@@ -1754,8 +1754,19 @@ impl Scene {
 
     fn surface_layers(&self, root: SurfaceKey, rect: ImageRect) -> Vec<SurfaceLayer> {
         let mut layers = Vec::new();
+        self.visit_surface_layers(root, rect, &mut |layer| layers.push(layer));
+        layers
+    }
+
+    /// `surface_layers` in drawing order, handed to `visit` one at a time.
+    fn visit_surface_layers(
+        &self,
+        root: SurfaceKey,
+        rect: ImageRect,
+        visit: &mut dyn FnMut(SurfaceLayer),
+    ) {
         let Some(surface) = self.surfaces.get(&root) else {
-            return layers;
+            return;
         };
         let crop = self.crop_of(root, surface);
         let origin = (
@@ -1764,8 +1775,7 @@ impl Scene {
             rect.y
                 .saturating_sub(i64::try_from(crop.y).unwrap_or(i64::MAX)),
         );
-        self.append_surface_layers(root, origin, Some(rect), rect, 0, &mut layers);
-        layers
+        self.append_surface_layers(root, origin, Some(rect), rect, 0, visit);
     }
 
     /// This popup holds the seat's grab. Answers whether that was news, so a
@@ -3920,23 +3930,27 @@ impl Scene {
         omitted: Option<SurfaceKey>,
         furniture: Furniture,
     ) {
+        let placements = self.tiled_placements(width, height);
+        let modal = self.portal_modal();
+        // Only for rows that do not overlap in memory, which every backend's
+        // frame satisfies; the skip is then simple to argue.
+        let covered = if stride >= width.saturating_mul(4) {
+            self.covered_areas(&placements, modal, omitted, width, height)
+        } else {
+            Covered::default()
+        };
         // `take(height)`: every other painter here clips to the output, and
         // the shadow buffer being exactly that tall is the framebuffer's
-        // arithmetic rather than this function's contract.
-        for row in frame.chunks_mut(stride).take(height) {
+        // arithmetic rather than this function's contract. An opaque tile
+        // layer later overwrites every byte of what it covers, so the
+        // background under it is never seen.
+        for (y, row) in frame.chunks_mut(stride).take(height).enumerate() {
             let visible = width.saturating_mul(4).min(row.len());
             if let Some(pixels) = row.get_mut(..visible) {
-                for [blue, green, red, unused] in pixels.as_chunks_mut::<4>().0 {
-                    *blue = 0x30;
-                    *green = 0x25;
-                    *red = 0x20;
-                    *unused = 0;
-                }
+                covered.fill_uncovered(pixels, y, BACKGROUND);
             }
         }
 
-        let placements = self.tiled_placements(width, height);
-        let modal = self.portal_modal();
         // EVERY band before ANY border, rather than the two per placement.
         // They are separate rectangles that overlap in a stack — the shown
         // leaf's border rides one border up into the run's last band — so
@@ -4124,6 +4138,44 @@ impl Scene {
             card.paint(frame, (width, height, stride), &self.text, label);
         }
         self.paint_pointer(frame, width, height, stride);
+    }
+
+    /// The output areas the tile pass below overwrites whole: every tile
+    /// layer it draws from a buffer whose every pixel is opaque.
+    fn covered_areas(
+        &self,
+        placements: &[Placement],
+        modal: Option<SurfaceKey>,
+        omitted: Option<SurfaceKey>,
+        width: usize,
+        height: usize,
+    ) -> Covered {
+        let mut covered = Covered::default();
+        for placement in placements {
+            // The tile pass's own conditions.
+            if modal == Some(placement.key)
+                || !placement.visible
+                || placement.rect.width == 0
+                || placement.rect.height == 0
+            {
+                continue;
+            }
+            let rect = ImageRect::tile(placement.rect);
+            self.visit_surface_layers(placement.key, rect, &mut |layer| {
+                if omitted == Some(layer.key) {
+                    return;
+                }
+                let Some(surface) = self.surfaces.get(&layer.key) else {
+                    return;
+                };
+                if surface.opacity() == Opacity::Opaque && surface.linear_bytes().is_some() {
+                    if let Some(area) = drawn_area(width, height, layer.rect, surface, layer.crop) {
+                        covered.add(area);
+                    }
+                }
+            });
+        }
+        covered
     }
 
     /// The pointer, unless the cursor plane shows it or nothing does.
@@ -4386,11 +4438,157 @@ fn fill_rect(
     };
     let start_x = x.saturating_add(i64::try_from(source_x).unwrap_or(i64::MAX));
     let start_y = y.saturating_add(i64::try_from(source_y).unwrap_or(i64::MAX));
-    for row in 0..rows {
-        let target_y = start_y.saturating_add(i64::try_from(row).unwrap_or(i64::MAX));
-        for column in 0..columns {
-            let target_x = start_x.saturating_add(i64::try_from(column).unwrap_or(i64::MAX));
-            put_pixel(frame, width, height, stride, target_x, target_y, color);
+    let (Ok(column), Ok(first_row)) = (usize::try_from(start_x), usize::try_from(start_y)) else {
+        return;
+    };
+    for target_y in first_row..first_row.saturating_add(rows) {
+        match frame_span(frame, stride, column, target_y, columns) {
+            Some(span) => span.as_chunks_mut::<4>().0.fill(color),
+            None => {
+                for target_x in column..column.saturating_add(columns) {
+                    put_pixel(
+                        frame,
+                        width,
+                        height,
+                        stride,
+                        i64::try_from(target_x).unwrap_or(i64::MAX),
+                        i64::try_from(target_y).unwrap_or(i64::MAX),
+                        color,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The desktop behind every window.
+const BACKGROUND: [u8; 4] = [0x30, 0x25, 0x20, 0];
+
+/// How many opaque areas one paint remembers; further ones are painted
+/// over the background like any other layer.
+const COVERED: usize = 16;
+
+/// Output areas an opaque layer overwrites whole, so the background pass
+/// can leave them alone.
+#[derive(Default)]
+struct Covered {
+    areas: [Rect; COVERED],
+    count: usize,
+}
+
+impl Covered {
+    fn add(&mut self, area: Rect) {
+        if let Some(slot) = self.areas.get_mut(self.count) {
+            *slot = area;
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    /// `color` over row `y`'s pixels outside every covered area.
+    fn fill_uncovered(&self, row: &mut [u8], y: usize, color: [u8; 4]) {
+        let pixels = row.as_chunks_mut::<4>().0;
+        let areas = self.areas.get(..self.count).unwrap_or(&[]);
+        let across = |area: &&Rect| y >= area.y && y - area.y < area.height;
+        let mut at = 0;
+        while at < pixels.len() {
+            // Past every area that covers `at`; else fill up to the next one.
+            let covered_to = areas
+                .iter()
+                .filter(across)
+                .filter(|area| area.x <= at && at < area.x.saturating_add(area.width))
+                .map(|area| area.x.saturating_add(area.width))
+                .max();
+            let next = match covered_to {
+                Some(end) => end,
+                None => {
+                    let next = areas
+                        .iter()
+                        .filter(across)
+                        .map(|area| area.x)
+                        .filter(|x| *x > at)
+                        .min()
+                        .unwrap_or(pixels.len())
+                        .min(pixels.len());
+                    if let Some(gap) = pixels.get_mut(at..next) {
+                        gap.fill(color);
+                    }
+                    next
+                }
+            };
+            at = next;
+        }
+    }
+}
+
+/// The output pixels `draw_surface` writes for this layer: its placement
+/// clipped to the crop, the surface and the output.
+fn drawn_area(
+    width: usize,
+    height: usize,
+    at: ImageRect,
+    surface: &Surface,
+    from: Crop,
+) -> Option<Rect> {
+    let columns = from
+        .width
+        .min(at.width)
+        .min(surface.width().saturating_sub(from.x));
+    let rows = from
+        .height
+        .min(at.height)
+        .min(surface.height().saturating_sub(from.y));
+    let (skip_x, columns) = visible_span(at.x, columns, width)?;
+    let (skip_y, rows) = visible_span(at.y, rows, height)?;
+    Some(Rect {
+        x: usize::try_from(at.x.saturating_add(i64::try_from(skip_x).ok()?)).ok()?,
+        y: usize::try_from(at.y.saturating_add(i64::try_from(skip_y).ok()?)).ok()?,
+        width: columns,
+        height: rows,
+    })
+}
+
+/// `pixels` pixels of row `y` from column `x`, when the frame holds all of
+/// them. `None` sends a caller to the per-pixel path, which writes whatever
+/// part of a short frame exists.
+fn frame_span(
+    frame: &mut [u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    pixels: usize,
+) -> Option<&mut [u8]> {
+    let start = y.checked_mul(stride)?.checked_add(x.checked_mul(4)?)?;
+    frame.get_mut(start..start.checked_add(pixels.checked_mul(4)?)?)
+}
+
+/// One row of surface pixels over the frame, exactly as `put_pixel` and
+/// `blend_pixel` would write them one at a time: an opaque pixel lands with
+/// a zero fourth byte, a translucent one is blended premultiplied and leaves
+/// the frame's fourth byte alone.
+fn composite_row(target: &mut [u8], source: &[u8], opacity: Opacity) {
+    let target = target.as_chunks_mut::<4>().0;
+    let source = source.as_chunks::<4>().0;
+    let opaque = match opacity {
+        Opacity::Opaque => true,
+        Opacity::Alpha => source.iter().all(|[_, _, _, alpha]| *alpha == u8::MAX),
+    };
+    if opaque {
+        for (to, [blue, green, red, _]) in target.iter_mut().zip(source) {
+            *to = [*blue, *green, *red, 0];
+        }
+        return;
+    }
+    for (to, [blue, green, red, alpha]) in target.iter_mut().zip(source) {
+        if *alpha == u8::MAX {
+            *to = [*blue, *green, *red, 0];
+            continue;
+        }
+        let inverse = u16::from(u8::MAX.saturating_sub(*alpha));
+        let [to_blue, to_green, to_red, _] = to;
+        for (channel, source) in [(to_blue, blue), (to_green, green), (to_red, red)] {
+            *channel = u16::from(*source)
+                .saturating_add(u16::from(*channel) * inverse / 255)
+                .min(255) as u8;
         }
     }
 }
@@ -4445,48 +4643,58 @@ fn draw_surface(
     let Some(pixels) = surface.linear_bytes() else {
         return;
     };
-    // `skip` before `enumerate` in both walks: the index has to count from the
-    // CROP's own origin, because that is the pixel the destination starts at.
+    let opacity = surface.opacity();
+    let Ok(column) =
+        usize::try_from(x.saturating_add(i64::try_from(source_x_start).unwrap_or(i64::MAX)))
+    else {
+        return;
+    };
+    // The crop's first visible column, in bytes of a source row.
+    let first_byte = from
+        .x
+        .saturating_add(source_x_start)
+        .saturating_mul(SHM_BYTES_PER_PIXEL);
+    // `skip` before `enumerate`: the index has to count from the CROP's own
+    // origin, because that is the pixel the destination starts at.
     for (source_y, row) in pixels
-        .chunks_exact(surface.width().saturating_mul(4))
+        .chunks_exact(surface.width().saturating_mul(SHM_BYTES_PER_PIXEL))
         .take(surface.height())
         .skip(from.y)
         .enumerate()
         .skip(source_y_start)
         .take(visible_rows)
     {
-        let target_y = y.saturating_add(i64::try_from(source_y).unwrap_or(i64::MAX));
-        for (source_x, pixel) in row
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .skip(from.x)
-            .enumerate()
-            .skip(source_x_start)
-            .take(visible_columns)
-        {
-            let target_x = x.saturating_add(i64::try_from(source_x).unwrap_or(i64::MAX));
-            let [blue, green, red, alpha] = pixel;
-            if !surface.pixel_is_opaque(*alpha) {
-                blend_pixel(
-                    frame,
-                    width,
-                    height,
-                    stride,
-                    target_x,
-                    target_y,
-                    [*blue, *green, *red, *alpha],
-                );
-            } else {
-                put_pixel(
-                    frame,
-                    width,
-                    height,
-                    stride,
-                    target_x,
-                    target_y,
-                    [*blue, *green, *red, 0],
-                );
+        let Ok(target_y) =
+            usize::try_from(y.saturating_add(i64::try_from(source_y).unwrap_or(i64::MAX)))
+        else {
+            continue;
+        };
+        let last_byte = first_byte
+            .saturating_add(visible_columns.saturating_mul(SHM_BYTES_PER_PIXEL))
+            .min(row.len());
+        let source = row.get(first_byte..last_byte).unwrap_or(&[]);
+        let count = source.len() / SHM_BYTES_PER_PIXEL;
+        match frame_span(frame, stride, column, target_y, count) {
+            Some(target) => composite_row(target, source, opacity),
+            None => {
+                for (offset, pixel) in source.as_chunks::<4>().0.iter().enumerate() {
+                    let target_x = i64::try_from(column.saturating_add(offset)).unwrap_or(i64::MAX);
+                    let target_y = i64::try_from(target_y).unwrap_or(i64::MAX);
+                    let [blue, green, red, alpha] = *pixel;
+                    if surface.pixel_is_opaque(alpha) {
+                        put_pixel(
+                            frame,
+                            width,
+                            height,
+                            stride,
+                            target_x,
+                            target_y,
+                            [blue, green, red, 0],
+                        );
+                    } else {
+                        blend_pixel(frame, width, height, stride, target_x, target_y, *pixel);
+                    }
+                }
             }
         }
     }
@@ -11041,5 +11249,453 @@ mod tests {
                 Some(299),
             )
             .is_ok());
+    }
+
+    /// A deterministic xorshift, so a failing case replays.
+    struct Noise(u64);
+
+    impl Noise {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(bound.max(1)).unwrap()).unwrap()
+        }
+
+        fn signed(&mut self, span: usize) -> i64 {
+            i64::try_from(self.below(span.saturating_mul(2))).unwrap()
+                - i64::try_from(span).unwrap()
+        }
+
+        /// A row pitch: usually padded by whole pixels, sometimes by a
+        /// stray byte, sometimes shorter than the row so rows overlap.
+        fn stride(&mut self, width: usize) -> usize {
+            match self.below(6) {
+                0 => self.below(width * 4),
+                1 => width * 4 + 1 + self.below(3),
+                _ => width * 4 + 4 * self.below(3),
+            }
+        }
+
+        /// A placement near the output, or now and then at an extreme.
+        fn origin(&mut self) -> i64 {
+            match self.below(16) {
+                0 => [i64::MIN, i64::MAX, -(1 << 40), 1 << 40][self.below(4)],
+                _ => self.signed(40),
+            }
+        }
+
+        fn bytes(&mut self, length: usize) -> Vec<u8> {
+            (0..length).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    /// The surface draw one pixel at a time through `put_pixel` and
+    /// `blend_pixel`: the reference the row paths must equal.
+    fn draw_surface_per_pixel(
+        frame: &mut [u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+        at: ImageRect,
+        surface: &Surface,
+        from: Crop,
+    ) {
+        let (x, y) = (at.x, at.y);
+        let draw_width = from.width.min(at.width);
+        let draw_height = from.height.min(at.height);
+        let Some((source_x_start, visible_columns)) = visible_span(x, draw_width, width) else {
+            return;
+        };
+        let Some((source_y_start, visible_rows)) = visible_span(y, draw_height, height) else {
+            return;
+        };
+        let pixels = surface.linear_bytes().unwrap();
+        for (source_y, row) in pixels
+            .chunks_exact(surface.width() * 4)
+            .take(surface.height())
+            .skip(from.y)
+            .enumerate()
+            .skip(source_y_start)
+            .take(visible_rows)
+        {
+            let target_y = y.saturating_add(i64::try_from(source_y).unwrap());
+            for (source_x, pixel) in row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .skip(from.x)
+                .enumerate()
+                .skip(source_x_start)
+                .take(visible_columns)
+            {
+                let target_x = x.saturating_add(i64::try_from(source_x).unwrap());
+                let [blue, green, red, alpha] = *pixel;
+                if surface.pixel_is_opaque(alpha) {
+                    put_pixel(
+                        frame,
+                        width,
+                        height,
+                        stride,
+                        target_x,
+                        target_y,
+                        [blue, green, red, 0],
+                    );
+                } else {
+                    blend_pixel(frame, width, height, stride, target_x, target_y, *pixel);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rect_per_pixel(
+        frame: &mut [u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+        x: i64,
+        y: i64,
+        rect_width: usize,
+        rect_height: usize,
+        color: [u8; 4],
+    ) {
+        let Some((source_x, columns)) = visible_span(x, rect_width, width) else {
+            return;
+        };
+        let Some((source_y, rows)) = visible_span(y, rect_height, height) else {
+            return;
+        };
+        let start_x = x.saturating_add(i64::try_from(source_x).unwrap());
+        let start_y = y.saturating_add(i64::try_from(source_y).unwrap());
+        for row in 0..rows {
+            for column in 0..columns {
+                put_pixel(
+                    frame,
+                    width,
+                    height,
+                    stride,
+                    start_x.saturating_add(i64::try_from(column).unwrap()),
+                    start_y.saturating_add(i64::try_from(row).unwrap()),
+                    color,
+                );
+            }
+        }
+    }
+
+    /// Surface pixels whose alpha is all opaque, all translucent, or
+    /// mixed by row and by pixel, so every row path is taken.
+    fn noisy_surface(noise: &mut Noise, format: u32) -> Surface {
+        let width = 1 + noise.below(24);
+        let height = 1 + noise.below(24);
+        let mut pixels = noise.bytes(width * height * 4);
+        let style = noise.below(4);
+        for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let row = index / width;
+            pixel[3] = match style {
+                0 => u8::MAX,
+                1 => pixel[3],
+                2 if row.is_multiple_of(2) => u8::MAX,
+                _ => [0, 1, 0x80, 0xfe, u8::MAX][noise.below(5)],
+            };
+            // Premultiplied, as a client must send it; an XRGB pixel's
+            // fourth byte is noise either way.
+            if format == SHM_ARGB8888 {
+                let alpha = pixel[3];
+                for channel in &mut pixel[..3] {
+                    *channel = (*channel).min(alpha);
+                }
+            }
+        }
+        Surface::from_shm_pixels(width, height, pixels, format).unwrap()
+    }
+
+    #[test]
+    fn row_compositing_draws_exactly_what_the_per_pixel_path_draws() {
+        let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
+        for case in 0..4000 {
+            let format = if noise.below(2) == 0 {
+                SHM_XRGB8888
+            } else {
+                SHM_ARGB8888
+            };
+            let surface = noisy_surface(&mut noise, format);
+            let width = 1 + noise.below(32);
+            let height = 1 + noise.below(32);
+            let stride = noise.stride(width);
+            // Sometimes short, so the last rows take the per-pixel fallback.
+            let length = if noise.below(8) == 0 {
+                noise.below(stride * height)
+            } else {
+                stride * height
+            };
+            // Crops inside the surface, as `crop_of` makes them, and
+            // sometimes past it, which the draw must still clip.
+            let crop_x = noise.below(surface.width() + 2);
+            let crop_y = noise.below(surface.height() + 2);
+            let from = Crop {
+                x: crop_x,
+                y: crop_y,
+                width: noise.below(surface.width() + 4),
+                height: noise.below(surface.height() + 4),
+            };
+            let at = ImageRect {
+                x: noise.origin(),
+                y: noise.origin(),
+                width: noise.below(48),
+                height: noise.below(48),
+            };
+            let before = noise.bytes(length);
+            let mut fast = before.clone();
+            let mut slow = before;
+            draw_surface(&mut fast, width, height, stride, at, &surface, from);
+            draw_surface_per_pixel(&mut slow, width, height, stride, at, &surface, from);
+            assert_eq!(
+                fast, slow,
+                "case {case}: {at:?} {from:?} {width}x{height}/{stride}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_fills_paint_exactly_what_the_per_pixel_path_paints() {
+        let mut noise = Noise(0x2545_f491_4f6c_dd1d);
+        for case in 0..4000 {
+            let width = 1 + noise.below(32);
+            let height = 1 + noise.below(32);
+            let stride = noise.stride(width);
+            let length = if noise.below(8) == 0 {
+                noise.below(stride * height)
+            } else {
+                stride * height
+            };
+            let (x, y) = (noise.origin(), noise.origin());
+            let (rect_width, rect_height) = (noise.below(48), noise.below(48));
+            let color = [
+                noise.next() as u8,
+                noise.next() as u8,
+                noise.next() as u8,
+                0,
+            ];
+            let before = noise.bytes(length);
+            let mut fast = before.clone();
+            let mut slow = before;
+            fill_rect(
+                &mut fast,
+                width,
+                height,
+                stride,
+                x,
+                y,
+                rect_width,
+                rect_height,
+                color,
+            );
+            fill_rect_per_pixel(
+                &mut slow,
+                width,
+                height,
+                stride,
+                x,
+                y,
+                rect_width,
+                rect_height,
+                color,
+            );
+            assert_eq!(
+                fast, slow,
+                "case {case}: {x},{y} {rect_width}x{rect_height}"
+            );
+        }
+    }
+
+    /// A full render owes nothing to what the frame held before: over two
+    /// frames of different noise its visible bytes must agree. A pixel the
+    /// background skipped and no opaque layer then overwrote whole keeps
+    /// noise, so it differs. Answers how many areas the skip covered.
+    fn assert_render_ignores_prior_bytes(
+        scene: &Scene,
+        width: usize,
+        height: usize,
+        noise: &mut Noise,
+    ) -> usize {
+        let stride = width * 4 + 4 * noise.below(3);
+        let mut keys = vec![None];
+        keys.extend(scene.surfaces.keys().copied().map(Some));
+        let mut covered = 0;
+        for omitted in keys {
+            for furniture in [Furniture::Drawn, Furniture::Omitted] {
+                let mut first = noise.bytes(stride * height);
+                let mut second = noise.bytes(stride * height);
+                for frame in [&mut first, &mut second] {
+                    scene.paint_scene(frame, width, height, stride, omitted, furniture);
+                }
+                for (row, (a, b)) in first
+                    .chunks_exact(stride)
+                    .zip(second.chunks_exact(stride))
+                    .enumerate()
+                {
+                    assert!(
+                        a[..width * 4] == b[..width * 4],
+                        "{width}x{height}/{stride} row {row} omitting {omitted:?}"
+                    );
+                }
+            }
+            let placements = scene.tiled_placements(width, height);
+            covered += scene
+                .covered_areas(&placements, scene.portal_modal(), omitted, width, height)
+                .count;
+        }
+        covered
+    }
+
+    #[test]
+    fn covered_areas_are_skipped_and_everything_else_is_filled() {
+        let mut noise = Noise(0x3c6e_f372_fe94_f82b);
+        for case in 0..2000 {
+            let mut covered = Covered::default();
+            let width = 1 + noise.below(40);
+            for _ in 0..noise.below(COVERED + 4) {
+                covered.add(Rect {
+                    x: noise.below(48),
+                    y: noise.below(8),
+                    width: noise.below(24),
+                    height: noise.below(8),
+                });
+            }
+            assert!(covered.count <= COVERED);
+            let y = noise.below(8);
+            let before = noise.bytes(width * 4);
+            let mut row = before.clone();
+            covered.fill_uncovered(&mut row, y, BACKGROUND);
+            let areas = &covered.areas[..covered.count];
+            for (x, (pixel, was)) in row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(before.as_chunks::<4>().0)
+                .enumerate()
+            {
+                let inside = areas.iter().any(|area| contains(*area, x, y));
+                let expected = if inside { *was } else { BACKGROUND };
+                assert_eq!(*pixel, expected, "case {case} column {x} row {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_background_is_skipped_only_where_an_opaque_layer_overwrites_it() {
+        let mut noise = Noise(0x6a09_e667_f3bc_c909);
+        let key = |object| SurfaceKey { client: 1, object };
+        let mut covered = 0;
+        for case in 0..60 {
+            let (width, height) = (
+                64 + noise.below(96),
+                least_output_height(40) + noise.below(64),
+            );
+            let mut scene = Scene::new();
+            // Now and then more opaque layers than `COVERED` remembers.
+            let windows = 1 + noise.below(if case % 5 == 0 { 10 } else { 3 });
+            for object in 1..=windows {
+                let format = if noise.below(3) == 0 {
+                    SHM_ARGB8888
+                } else {
+                    SHM_XRGB8888
+                };
+                let (w, h) = (8 + noise.below(120), 8 + noise.below(120));
+                let mut pixels = noise.bytes(w * h * 4);
+                if format == SHM_ARGB8888 {
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
+                        pixel[3] = if noise.below(2) == 0 {
+                            u8::MAX
+                        } else {
+                            pixel[3]
+                        };
+                        let alpha = pixel[3];
+                        for channel in &mut pixel[..3] {
+                            *channel = (*channel).min(alpha);
+                        }
+                    }
+                }
+                let object = u32::try_from(object).unwrap();
+                scene
+                    .commit(
+                        key(object),
+                        Surface::from_shm_pixels(w, h, pixels, format).unwrap(),
+                    )
+                    .unwrap();
+                if noise.below(2) == 0 {
+                    scene.set_window_geometry(
+                        key(object),
+                        Some(WindowGeometry {
+                            x: i32::try_from(noise.below(8)).unwrap(),
+                            y: i32::try_from(noise.below(8)).unwrap(),
+                            width: i32::try_from(1 + noise.below(w)).unwrap(),
+                            height: i32::try_from(1 + noise.below(h)).unwrap(),
+                        }),
+                    );
+                }
+                // A translucent subsurface above or below, and an opaque one.
+                if noise.below(2) == 0 {
+                    let (below, above) = (key(object + 100), key(object + 200));
+                    let child = |noise: &mut Noise, format| {
+                        let (w, h) = (1 + noise.below(30), 1 + noise.below(30));
+                        let mut pixels = noise.bytes(w * h * 4);
+                        for pixel in pixels.as_chunks_mut::<4>().0 {
+                            let alpha = pixel[3];
+                            for channel in &mut pixel[..3] {
+                                *channel = (*channel).min(alpha);
+                            }
+                        }
+                        Surface::from_shm_pixels(w, h, pixels, format).unwrap()
+                    };
+                    scene
+                        .commit_subsurface(below, child(&mut noise, SHM_ARGB8888))
+                        .unwrap();
+                    scene
+                        .commit_subsurface(above, child(&mut noise, SHM_XRGB8888))
+                        .unwrap();
+                    let offset = |noise: &mut Noise| i32::try_from(noise.signed(12)).unwrap();
+                    scene.associate_subsurface(
+                        below,
+                        key(object),
+                        offset(&mut noise),
+                        offset(&mut noise),
+                    );
+                    scene.associate_subsurface(
+                        above,
+                        key(object),
+                        offset(&mut noise),
+                        offset(&mut noise),
+                    );
+                    let stack = if case % 2 == 0 {
+                        vec![Some(below), None, Some(above)]
+                    } else {
+                        vec![Some(above), None, Some(below)]
+                    };
+                    scene.stack_subsurfaces(key(object), stack);
+                }
+            }
+            // An opaque menu over the first window.
+            if noise.below(2) == 0 {
+                let (w, h) = (1 + noise.below(40), 1 + noise.below(40));
+                let menu =
+                    Surface::from_shm_pixels(w, h, noise.bytes(w * h * 4), SHM_XRGB8888).unwrap();
+                let placement = PopupPlacement {
+                    parent: key(1),
+                    x: i32::try_from(noise.signed(20)).unwrap(),
+                    y: i32::try_from(noise.signed(20)).unwrap(),
+                    width: i32::try_from(w).unwrap(),
+                    height: i32::try_from(h).unwrap(),
+                };
+                scene.commit_popup(key(400), menu, placement).unwrap();
+            }
+            covered += assert_render_ignores_prior_bytes(&scene, width, height, &mut noise);
+        }
+        assert!(covered > 0, "no case skipped any background");
     }
 }
