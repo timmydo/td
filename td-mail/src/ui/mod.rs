@@ -2713,7 +2713,9 @@ impl Handler for Session {
                 chooser: self.chooser.as_ref().map(|chooser| &chooser.finder),
                 menu: self.menu.as_ref(),
             };
-            frame::paint(raster, &frame);
+            raster.paint(&frame, surface.bounds()).map_err(|error| {
+                td_alloc::format_in(&self.admission, format_args!("{error}")).unwrap_or_default()
+            })?;
         }
         self.dirty = false;
         Ok(())

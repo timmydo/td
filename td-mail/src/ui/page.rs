@@ -1165,13 +1165,6 @@ impl Paged {
             with(fitted, factor);
         }
     }
-
-    /// `picture_scaled` at its fitted size, as td-ui's composition draws
-    /// one: the tests'.
-    #[cfg(test)]
-    pub fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
-        self.picture_scaled(id, &mut |fitted, _| with(fitted));
-    }
 }
 
 /// The parts `Paged::emit` paints, head, page and band, by which it
@@ -1748,13 +1741,18 @@ mod tests {
 
     impl Composition for Shown<'_> {
         fn surface(&self) -> Surface {
-            Surface::new(640, 480, Scale::default()).unwrap()
+            Surface::new(
+                640,
+                480,
+                Scale::new(self.0.scale.try_into().unwrap()).unwrap(),
+            )
+            .unwrap()
         }
         fn emit(&self, damage: Rect, sink: &mut dyn FnMut(Draw)) {
             self.0.emit(damage, sink);
         }
-        fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
-            self.0.picture(id, with);
+        fn picture_scaled(&self, id: u64, with: &mut dyn FnMut(&Fitted, usize)) {
+            self.0.picture_scaled(id, with);
         }
     }
 
@@ -2076,12 +2074,11 @@ mod tests {
     }
 
     /// At a scale of 2 a picture laid at twice its pixels is drawn so,
-    /// filling its box, as the window draws it (`frame::paint`): more
+    /// filling its box in the recorded frame too: more
     /// than its own pixels' worth of the window is its colour.
     #[test]
     fn a_picture_is_drawn_at_the_multiple_it_is_laid_at() {
         use crate::ui::pictures::tests::{attached_come, png};
-        use td_ui::raster::Raster;
         let two = Scale::new(2).expect("scale");
         let pictures = attached_come(&[("photo.png", &png(160, 120))]);
         let band = pictures
@@ -2099,25 +2096,7 @@ mod tests {
             Some(&pictures),
         )
         .expect("made");
-        let surface = Surface::new(640, 480, two).expect("surface");
-        let font = td_ui::font::pinned().expect("face");
-        let stride = 640 * 4;
-        let mut pixels = vec![0u8; stride * 480];
-        let mut raster = Raster::new(&mut pixels, &font, surface, stride).expect("raster");
-        paged.emit(surface.bounds(), &mut |draw| match draw.primitive {
-            Primitive::Image { id, rect } => paged.picture_scaled(id, &mut |fitted, factor| {
-                raster.image_scaled(draw.clip, rect, fitted, factor)
-            }),
-            _ => raster.draw(draw),
-        });
-        drop(raster);
-        let rgb = td_ui::raster::rgb(&pixels, surface, stride).expect("rgb");
-        let drawn = rgb
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .filter(|pixel| **pixel == [40, 90, 160])
-            .count();
+        let drawn = painted_picture(&paged);
         assert!(drawn > 2 * 160 * 120, "{drawn}");
     }
 

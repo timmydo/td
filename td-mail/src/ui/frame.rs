@@ -15,7 +15,7 @@ use td_ui::editor::{Controller, Event, Outcome, PointerPhase as PanePhase};
 use td_ui::editor_clipboard::{Paste, Snapshot};
 use td_ui::editor_model::{Command, SavePoint, Selection, TabId};
 use td_ui::finder;
-use td_ui::raster::{Composition, Draw, Primitive, Raster, Rect, Surface, PAPER};
+use td_ui::raster::{Composition, Draw, Primitive, Rect, Surface, PAPER};
 use td_ui::window::PointerPhase;
 
 use super::input::{Key, Menu};
@@ -933,15 +933,10 @@ impl Composition for Frame<'_> {
         }
     }
 
-    /// A picture the message's pages emitted, at its fitted size, as
-    /// td-ui's own paint of a composition draws one; the window draws it
-    /// at its multiple (`paint`).
     fn picture(&self, id: u64, with: &mut dyn FnMut(&td_ui::picture::Fitted)) {
         self.picture_scaled(id, &mut |fitted, _| with(fitted));
     }
-}
 
-impl Frame<'_> {
     /// A picture the message's pages emitted, the only pictures drawn,
     /// and the whole multiple of its size it is drawn at.
     fn picture_scaled(&self, id: u64, with: &mut dyn FnMut(&td_ui::picture::Fitted, usize)) {
@@ -949,21 +944,6 @@ impl Frame<'_> {
             page.picture_scaled(id, with);
         }
     }
-}
-
-/// Paints the frame whole into the raster.
-/// A picture is drawn at the multiple of its size the page lays it at,
-/// as td-web's window draws one: td-ui's `Composition::picture` hands
-/// over no multiple, so a picture laid at twice its pixels, as at a
-/// scale of 2, would be drawn at half its box. The frame's surface is the
-/// one the window paints, which the session sets from it.
-pub fn paint(raster: &mut Raster<'_, '_>, frame: &Frame<'_>) {
-    frame.emit(frame.surface.bounds(), &mut |draw| match draw.primitive {
-        Primitive::Image { id, rect } => frame.picture_scaled(id, &mut |fitted, factor| {
-            raster.image_scaled(draw.clip, rect, fitted, factor)
-        }),
-        _ => raster.draw(draw),
-    });
 }
 
 #[cfg(test)]
