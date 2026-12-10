@@ -648,6 +648,14 @@ The compositor's syscall roster gains:
 
 Each lands with the increment that first uses it.
 
+The pointer already rides the cursor plane through the legacy cursor
+requests, `GET_CAP`, `MODE_CURSOR2` and `MODE_CURSOR`
+(`td-compositor/DESIGN.md`, "The pointer on the cursor plane"), so
+pointer motion costs no composition and no flip. That is a step beside
+this migration, not part of it: atomic moves the cursor to the cursor
+plane's own properties, in the same commits as the frame, and deletes
+the two cursor requests in the same landing.
+
 `FrameId` travels as the atomic commit's user data, as it does through
 the flip today.
 

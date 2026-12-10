@@ -1879,7 +1879,7 @@ unsafe impl Send for MappedRegion {}"#;
     }
 
     /// `ioctl(2)`'s request number chooses the operation, so the roster is the
-    /// confinement: these twenty-five values, one allow-list, and twenty-four
+    /// confinement: these twenty-six values, one allow-list, and twenty-six
     /// wrapper functions.
     ///
     /// Four DRM numbers READ a card. `DROP_MASTER` releases authority that
@@ -1890,8 +1890,9 @@ unsafe impl Send for MappedRegion {}"#;
     /// planes and their properties, after `SET_CLIENT_CAP` shows this
     /// descriptor every plane; they report a `Copy` `DrmFailure` through
     /// their own retry loop, which reaches the same allow-list. The cursor
-    /// two read the cursor plane's size (`GET_CAP`) and clear it
-    /// (`MODE_CURSOR`), through the same quiet loop.
+    /// three read the cursor plane's size (`GET_CAP`), show an image on it
+    /// (`MODE_CURSOR2`), and move or clear it (`MODE_CURSOR`), through the
+    /// same quiet loop.
     ///
     /// `MODE_SETPLANE` and `MODE_ATOMIC` remain deliberately absent, and the
     /// stand-in has moved AGAIN: this increment rosters `MODE_PAGE_FLIP`, which
@@ -1906,7 +1907,7 @@ unsafe impl Send for MappedRegion {}"#;
     /// `ATOMIC` commits a whole display state at once, which is what replaces this legacy
     /// modeset-and-flip pair when more than one plane is in play.
     #[test]
-    fn the_ioctl_surface_is_twenty_five_pinned_requests_and_twenty_four_wrappers() {
+    fn the_ioctl_surface_is_twenty_six_pinned_requests_and_twenty_six_wrappers() {
         for request in [
             "const EVIOCGABS_X: usize = 0x8018_4540;",
             "const EVIOCGABS_Y: usize = 0x8018_4541;",
@@ -1933,6 +1934,7 @@ unsafe impl Send for MappedRegion {}"#;
             "const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;",
             "const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;",
             "const DRM_IOCTL_MODE_CURSOR: usize = 0xc01c_64a3;",
+            "const DRM_IOCTL_MODE_CURSOR2: usize = 0xc024_64bb;",
         ] {
             assert!(SYS.contains(request), "{request}");
         }
@@ -1941,15 +1943,18 @@ unsafe impl Send for MappedRegion {}"#;
         assert!(SYS.contains("const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;"));
         assert!(SYS.contains("ClientCap::UniversalPlanes => DRM_CLIENT_CAP_UNIVERSAL_PLANES,"));
         // `GET_CAP` reads the cursor plane's two extents and nothing else,
-        // chosen by enum; `MODE_CURSOR` only clears, with handle 0.
+        // chosen by enum; each cursor request carries the flags its wrapper
+        // is named for, and only the show names a buffer.
         let production_sys = production(SYS);
         for contract in [
             "const DRM_CAP_CURSOR_WIDTH: u64 = 0x8;",
             "const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;",
             "        CursorCap::Width => DRM_CAP_CURSOR_WIDTH,\n        CursorCap::Height => DRM_CAP_CURSOR_HEIGHT,",
             "const DRM_MODE_CURSOR_BO: u32 = 0x01;",
-            "        flags: DRM_MODE_CURSOR_BO,\n        crtc_id,\n        x: 0,\n        y: 0,\n        \
-             width: 0,\n        height: 0,\n        handle: 0,\n",
+            "const DRM_MODE_CURSOR_MOVE: u32 = 0x02;",
+            "        flags: DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE,",
+            "        flags: DRM_MODE_CURSOR_MOVE,",
+            "        flags: DRM_MODE_CURSOR_BO,",
         ] {
             assert_eq!(
                 occurrences(production_sys, contract),
@@ -1958,7 +1963,19 @@ unsafe impl Send for MappedRegion {}"#;
             );
         }
         assert_eq!(occurrences(production_sys, "=> DRM_CAP_CURSOR_"), 2);
-        assert_eq!(occurrences(production_sys, "flags: DRM_MODE_CURSOR_"), 1);
+        assert_eq!(
+            occurrences(production_sys, "        handle: shape.handle,"),
+            1
+        );
+        assert_eq!(
+            occurrences(
+                production_sys,
+                "        flags: DRM_MODE_CURSOR_BO,\n        crtc_id,\n        x: 0,\n        y: 0,\n        \
+                 width: 0,\n        height: 0,\n        handle: 0,\n"
+            ),
+            1,
+            "the hide no longer clears the plane with handle 0"
+        );
         // The terminal's PTY requests left with td-term, which owns them in
         // td-ui's surface; the compositor owns no terminal.
         assert_eq!(occurrences(SYS, "const TIOC"), 0);
@@ -1966,7 +1983,7 @@ unsafe impl Send for MappedRegion {}"#;
             assert!(!production(SYS).contains(number), "{number}");
         }
         assert_eq!(occurrences(SYS, "const EVIOCGABS"), 2);
-        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 22);
+        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 23);
         // No write-side DRM request is DECLARED, and none of their numbers
         // appears at all. The declaration is the thing to forbid rather than
         // the name: `DrmModeInfo`'s own doc says a mode is what `SETCRTC` takes
@@ -2029,6 +2046,7 @@ unsafe impl Send for MappedRegion {}"#;
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
             | DRM_IOCTL_MODE_CURSOR
+            | DRM_IOCTL_MODE_CURSOR2
     ) {"#;
         assert_eq!(occurrences(SYS, guard), 1);
         let entry = r#"    Ok(syscall5(SYS_IOCTL, fd as usize, request, argument, 0, 0))"#;
@@ -2057,11 +2075,11 @@ unsafe impl Send for MappedRegion {}"#;
         // growing beside the roster instead of behind it.
         assert_eq!(occurrences(production_sys, "ioctl_checked("), 5);
         // The quiet loop: one definition, plane discovery's seven calls (the
-        // blob asks its length first) and the cursor's two. It issues
+        // blob asks its length first) and the cursor's four. It issues
         // through `ioctl_checked`, so it shares the one allow-list rather
         // than growing a second.
         assert_eq!(occurrences(production_sys, "fn drm_ioctl_quiet("), 1);
-        assert_eq!(occurrences(production_sys, "drm_ioctl_quiet("), 10);
+        assert_eq!(occurrences(production_sys, "drm_ioctl_quiet("), 12);
         assert!(SYS.contains(
             "        let Ok(raw) = ioctl_checked(fd, request, argument, operation) else {"
         ));
@@ -2112,10 +2130,19 @@ unsafe impl Send for MappedRegion {}"#;
                 "{request} is not reached from {wrapper}"
             );
         }
-        // The cursor wrappers, each issuing its own request once, pinned in
-        // the body.
+        // The cursor wrappers, each issuing its own request once. Pinned in
+        // the body, since `MODE_CURSOR` is a prefix of `MODE_CURSOR2` and a
+        // count would not tell them apart.
         for (wrapper, issued) in [
             ("pub fn drm_cursor_cap(", "        DRM_IOCTL_GET_CAP,\n"),
+            (
+                "pub fn drm_cursor_show(",
+                "        DRM_IOCTL_MODE_CURSOR2,\n",
+            ),
+            (
+                "pub fn drm_cursor_move(",
+                "        DRM_IOCTL_MODE_CURSOR,\n",
+            ),
             (
                 "pub fn drm_cursor_hide(",
                 "        DRM_IOCTL_MODE_CURSOR,\n",
@@ -2177,7 +2204,7 @@ unsafe impl Send for MappedRegion {}"#;
         assert_eq!(occurrences(production(DRM), "OpenOptions::new()"), 1);
         // And the policy module DECLARES no request of its own: the ABI lives
         // in `sys.rs`, so the only requests `drm.rs` can cause are the
-        // twenty-two DRM requests the allow-list admits, reached through the
+        // twenty-three DRM requests the allow-list admits, reached through the
         // calls pinned above. It may still NAME one in prose, so the claim is
         // about a declaration.
         assert!(!production(DRM).contains("const DRM_IOCTL"));
@@ -2238,6 +2265,16 @@ unsafe impl Send for MappedRegion {}"#;
             crtc_field < buffers_field,
             "SwapChain declares its buffers before its CRTC, so the framebuffers are \
              unregistered while the CRTC still scans one out"
+        );
+        // The cursor images likewise, after the CRTC whose drop clears the
+        // plane that may show one.
+        let cursor_field = chain
+            .find("    cursor: Option<CursorImages<M>>,")
+            .expect("SwapChain lost its cursor field");
+        assert!(
+            crtc_field < cursor_field,
+            "SwapChain declares its cursor images before its CRTC, so they are freed \
+             while the cursor plane may show one"
         );
         assert!(!drm.contains("Drop for SwapChain"));
         let teardown = drm
@@ -2634,7 +2671,7 @@ pub struct MappedRegion {
             "let saved = sys::drm_get_crtc(&card, scanout.crtc_id)?;",
             "let buffer = sys::drm_create_dumb(&**card, width, height)?;",
             "let region = sys::drm_map_dumb(&**card, &buffer)?;",
-            "sys::drm_add_fb(&**card, width, height, buffer.pitch, buffer.handle)?;",
+            "sys::drm_add_fb(&**card, width, height, pitch, handle)?;",
             "let _ = sys::drm_rm_fb(&*self.card, self.fb_id);",
             "let _ = sys::drm_destroy_dumb(&*self.card, self.handle);",
             "sys::drm_page_flip(&*self.card, self.crtc_id, fb_id, cookie)",
@@ -2649,16 +2686,18 @@ pub struct MappedRegion {
             "let count = sys::drm_plane_properties(card, plane_id, &mut ids, &mut values)?;",
             "let property = sys::drm_property(card, *property_id, &mut bounds)?;",
             "shape.modifier_pairs = sys::drm_property_blob(card, blob_id, &mut blob)",
-            // The cursor plane's four: its two extents, the clear after the
-            // modeset, and the clear at teardown.
+            // The cursor plane's six: its two extents, then show, move and
+            // clear on the driven CRTC, and the clear at teardown.
             "let width = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Width))?;",
             "let height = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Height))?;",
+            "sys::drm_cursor_show(&*self.card, self.crtc_id, shape, x, y)",
+            "sys::drm_cursor_move(&*self.card, self.crtc_id, x, y)",
             "Result<(), sys::DrmFailure> {\n        sys::drm_cursor_hide(&*self.card, self.crtc_id)\n    }",
             "let _ = sys::drm_cursor_hide(&*self.card, self.crtc_id);",
         ] {
             assert!(drm.contains(call), "drm.rs no longer spells `{call}`");
         }
-        // Thirty-one calls and no thirty-second. Nine are discovery's and
+        // Thirty-three calls and no thirty-fourth. Nine are discovery's and
         // the open's: `drop_master` once in `open_card`; `drm_resources`,
         // `drm_connector` and `drm_encoder` read twice for two different
         // questions -- "what could be driven" for discovery and "what is being
@@ -2672,8 +2711,9 @@ pub struct MappedRegion {
         // `Drop` and from nowhere else, which is what makes the unwind a
         // property of field order rather than of a path some early return
         // can miss. Plane discovery adds six reads, none of them fatal, and
-        // the cursor plane four.
-        assert_eq!(occurrences(drm, "sys::drm_"), 31);
+        // the cursor plane six. Its images are allocated and mapped by the
+        // same two calls as the scanout buffers, unregistered.
+        assert_eq!(occurrences(drm, "sys::drm_"), 33);
         // `drm_add_fb` is pinned by COUNT as well as by spelling, because it
         // is the worst of these to get wrong: four bare `u32`s in a row, so
         // swapping width for height, or pitch for handle, type-checks, passes
@@ -3717,9 +3757,10 @@ pub struct MappedRegion {
         ));
         // The runtime withholds a client's paint, focus and input while a
         // lock is owed, and nothing on a private screen; Print captures
-        // nothing then either, `Super+q` closes nothing, and a client's own
-        // fullscreen request changes nothing.
-        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 12);
+        // nothing then either, `Super+q` closes nothing, a client's own
+        // fullscreen request changes nothing, and the cursor plane shows
+        // nothing.
+        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 13);
         assert!(runtime.contains(
             "        !self.scene.private_screen() && self.resume.as_ref().is_some_and(|resume| resume.holds())\n"
         ));

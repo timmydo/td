@@ -10,14 +10,14 @@ use crate::keyboard::{
 };
 use crate::launcher::{LaunchRequest, LauncherAction};
 use crate::layout::{Command, Direction, ViewLayout};
-use crate::output::{Damage, FrameId, Output, OutputBackend, OutputEvent, Submission};
+use crate::output::{CursorFault, Damage, FrameId, Output, OutputBackend, OutputEvent, Submission};
 use crate::pointer::{
     PointerButtonInput, PointerButtonState, PointerScroll, PointerSnapshot, PointerState,
     PointerTarget, PressOwner, RoutedPointerFrame,
 };
 use crate::scene::{
-    BandPress, CursorRequest, Fraction, PopupConstraint, PopupPlacement, Scene, SharedInputRegion,
-    SurfaceKey, WindowGeometry,
+    BandPress, CursorIdentity, CursorRequest, Fraction, PlaneCursor, PopupConstraint,
+    PopupPlacement, Scene, SharedInputRegion, SurfaceKey, WindowGeometry,
 };
 use crate::screenshot::{Capture, Destination, Job, ScreenshotAction};
 use std::io::Write;
@@ -869,6 +869,13 @@ pub struct Runtime {
     /// the manager generation which authorizes its lifetime.
     portal_dialogs: BTreeMap<SurfaceKey, PortalDialog>,
     pending_paint: bool,
+    /// What the cursor plane shows, `None` while it is clear.
+    plane_shows: Option<PlaneShown>,
+    /// The first paint since which every frame was public and left the
+    /// pointer to the cursor plane. The plane shows nothing until it is on
+    /// glass, so it never doubles a drawn pointer or rides over a private
+    /// screen still shown.
+    pointer_free_since: Option<u64>,
     /// Resume detection, which a repaint that could show a client asks
     /// first (td-compositor/DESIGN.md item 7); the paired profile's alone.
     resume: Option<Arc<crate::input::Resume>>,
@@ -973,6 +980,13 @@ impl ClipboardStage {
     }
 }
 
+/// What the cursor plane was last told to show, and where.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PlaneShown {
+    identity: CursorIdentity,
+    corner: (i64, i64),
+}
+
 #[derive(Default)]
 struct CompoundSettle {
     paint: bool,
@@ -1070,9 +1084,11 @@ impl Runtime {
             requested: false,
             asleep: false,
         };
+        let mut scene = Scene::new();
+        scene.set_cursor_plane(backend.cursor_plane());
         Runtime {
             admission: crate::allocation::Alloc::UNLIMITED,
-            scene: Scene::new(),
+            scene,
             desktop: Default::default(),
             attention_enabled: false,
             backend: Box::new(backend),
@@ -1123,6 +1139,8 @@ impl Runtime {
             toplevel_parents: BTreeMap::new(),
             portal_dialogs: BTreeMap::new(),
             pending_paint: false,
+            plane_shows: None,
+            pointer_free_since: None,
             resume: None,
             compound_settle: None,
             application_ready: None,
@@ -1688,6 +1706,13 @@ impl Runtime {
         if self.launch.is_some() && self.launch_mapped() {
             self.refresh_launch();
         }
+        // Before the gates below: a private screen or a withheld resume
+        // clears the cursor plane at the request, not at the paint. Not
+        // inside a compound commit, whose scene is half applied; neither
+        // a private screen nor a resume can begin under its lock.
+        if self.compound_settle.is_none() {
+            self.sync_cursor_plane();
+        }
         self.last_submission = None;
         if let Some(compound) = self.compound_settle.as_mut() {
             compound.paint = true;
@@ -1730,6 +1755,15 @@ impl Runtime {
         };
         let submission = self.backend.paint(&self.scene, damage)?;
         self.paints = epoch;
+        // A status-only paint keeps the rows below the bar from the last
+        // whole one, so it cannot begin a pointer-free run.
+        let pointer_free = !self.scene.private_screen() && self.scene.pointer_on_plane();
+        self.pointer_free_since = match self.pointer_free_since {
+            _ if !pointer_free => None,
+            Some(since) => Some(since),
+            None if damage == Damage::StatusBar => None,
+            None => Some(epoch),
+        };
         match submission {
             Submission::Queued(frame) => {
                 self.in_flight = Some(InFlight {
@@ -1768,6 +1802,9 @@ impl Runtime {
     /// and publish evidence that was waiting for it.
     fn mark_on_glass(&mut self, epoch: u64) {
         self.on_glass = self.on_glass.max(epoch);
+        // A pointer-free frame on glass is what the cursor plane waits for,
+        // and before the evidence below, which may be the plane's.
+        self.sync_cursor_plane();
         self.presented.publish(epoch);
         self.publish_presented_evidence();
         self.wake_paced_callbacks();
@@ -2065,12 +2102,28 @@ impl Runtime {
             return;
         }
         self.display.requested = false;
+        // The cursor plane first: asleep it shows nothing, and a CRTC
+        // turned off under a plane still showing is a state a driver may
+        // refuse. It shows again only once the frame that wakes the display
+        // is on glass, never onto a CRTC still off.
+        let pointer_free = self.pointer_free_since.take();
+        if self.plane_shows.is_some() {
+            match self.backend.hide_cursor() {
+                Ok(()) => self.plane_shows = None,
+                Err(fault) => self.cursor_plane_refused(fault),
+            }
+        }
         match self.backend.sleep_display() {
             Ok(asleep) => self.display.asleep = asleep,
             Err(error) => {
                 self.display.last_input = now;
                 eprintln!("td-compositor: turning the display off: {error}");
             }
+        }
+        // Still lit: the frame on glass is as pointer-free as it was.
+        if !self.display.asleep && self.scene.cursor_plane().is_some() {
+            self.pointer_free_since = pointer_free;
+            self.sync_cursor_plane();
         }
     }
 
@@ -2127,6 +2180,97 @@ impl Runtime {
     /// own paint and focus never do.
     fn resume_withholds(&self) -> bool {
         !self.scene.private_screen() && self.resume.as_ref().is_some_and(|resume| resume.holds())
+    }
+
+    /// Bring the cursor plane to what the scene asks of it. Clearing it is
+    /// never put off; showing waits for `pointer_free_since` on glass and is
+    /// withheld while a resume is. A new image is written and shown, the
+    /// same one moved. These requests take effect outside the one flip in
+    /// flight. A refusal gives the pointer back to the frame for good.
+    fn sync_cursor_plane(&mut self) {
+        if self.scene.cursor_plane().is_none() {
+            return;
+        }
+        let ready = !self.display.asleep
+            && !self.resume_withholds()
+            && self
+                .pointer_free_since
+                .is_some_and(|since| since <= self.on_glass);
+        let shown = self.plane_shows;
+        // Cursor evidence follows whichever shows the pointer: a new image
+        // on the plane, or a frame that draws it again.
+        let mut owner_changed = false;
+        let result = match self.scene.plane_cursor() {
+            PlaneCursor::Shown {
+                image,
+                corner,
+                identity,
+            } if ready => {
+                let request = match shown {
+                    Some(shown) if shown.identity == identity && shown.corner == corner => Ok(()),
+                    Some(shown) if shown.identity == identity => self.backend.move_cursor(corner),
+                    _ => {
+                        owner_changed = true;
+                        self.backend.show_cursor(image, corner)
+                    }
+                };
+                request.map(|()| Some(PlaneShown { identity, corner }))
+            }
+            cursor => {
+                // Once, at the hand-over: asking on every paint would keep
+                // raising the epoch the evidence waits for.
+                owner_changed = matches!(cursor, PlaneCursor::Software) && shown.is_some();
+                match shown {
+                    Some(_) => self.backend.hide_cursor().map(|()| None),
+                    None => Ok(None),
+                }
+            }
+        };
+        match result {
+            Ok(shows) => {
+                self.plane_shows = shows;
+                if owner_changed {
+                    // A hand-over to the frame is shown by a paint not yet
+                    // made: owed first, so the evidence waits for it.
+                    if shows.is_none() {
+                        self.defer_repaint();
+                    }
+                    self.republish_application_cursor();
+                }
+            }
+            Err(fault) => self.cursor_plane_refused(fault),
+        }
+    }
+
+    /// The cursor plane refused a request: clear it if it will, and draw the
+    /// pointer into the frame from the next paint on.
+    fn cursor_plane_refused(&mut self, fault: CursorFault) {
+        eprintln!("td-compositor: cursor plane refused ({fault}); drawing the pointer instead");
+        let _ = self.backend.hide_cursor();
+        self.plane_shows = None;
+        self.pointer_free_since = None;
+        self.scene.set_cursor_plane(None);
+        self.defer_repaint();
+        self.republish_application_cursor();
+    }
+
+    /// Ask again for cursor evidence a change of owner may now give.
+    /// Logged, not returned: an observer that went away does not fail the
+    /// pointer.
+    fn republish_application_cursor(&mut self) {
+        if let Err(error) = self.publish_application_cursor() {
+            eprintln!("td-compositor: application cursor: {error}");
+        }
+    }
+
+    /// Whether the cursor plane shows the scene's cursor as it stands.
+    fn plane_shows_scene_cursor(&self) -> bool {
+        match self.scene.plane_cursor() {
+            PlaneCursor::Shown { identity, .. } => self
+                .plane_shows
+                .is_some_and(|shown| shown.identity == identity),
+            PlaneCursor::Software | PlaneCursor::Hidden => false,
+        }
     }
 
     /// Owe a paint instead of taking one. The scene is already current, so any
@@ -3081,6 +3225,15 @@ impl Runtime {
         {
             return Ok(());
         }
+        // On the cursor plane the request shows it, not a paint: published
+        // once the plane shows this image, and `sync_cursor_plane` asks again
+        // when it does.
+        if self.scene.pointer_on_plane() {
+            if self.plane_shows_scene_cursor() {
+                return self.send_application_cursor();
+            }
+            return Ok(());
+        }
         let due = self.current_epoch();
         if self.on_glass < due {
             if let Some(ready) = self.application_ready.as_mut() {
@@ -3092,6 +3245,10 @@ impl Runtime {
     }
 
     fn send_application_cursor(&mut self) -> Result<(), String> {
+        // A paint on glass proves nothing of a pointer the plane owns.
+        if self.scene.pointer_on_plane() && !self.plane_shows_scene_cursor() {
+            return Ok(());
+        }
         let Some((key, width, height)) = self.scene.drawn_cursor_image() else {
             return Ok(());
         };
@@ -4851,12 +5008,16 @@ impl Runtime {
         // pointer, because a grab holds focus off its own surface and a
         // client dragging with a resize cursor keeps it for the whole drag.
         let cursor_changed = self.settle_cursor();
-        if moved || cursor_changed {
+        if cursor_changed || (moved && !self.scene.pointer_on_plane()) {
             // Coalesced by the caller: a reader batch that carries many reports
             // owes one paint, not one per report. Before the focus below, so a
             // focusing repaint settles this debt instead of being followed by
             // a second paint of the identical scene.
             self.defer_repaint();
+        } else if moved {
+            // Only the pointer moved, and the cursor plane shows it: no frame
+            // changed, so none is painted.
+            self.sync_cursor_plane();
         }
         if cursor_changed {
             // Logged, not returned: this is the shared input thread, and an
@@ -9590,6 +9751,389 @@ mod tests {
                 app_id: "org.mozilla.firefox".to_string(),
                 width: 4,
                 height: 5,
+            }
+        );
+    }
+
+    /// The cursor plane's requests, in order, without the frames.
+    fn cursor_calls(
+        log: &Mutex<crate::drm::testing::CrtcLog>,
+    ) -> Vec<crate::drm::testing::CrtcCall> {
+        use crate::drm::testing::CrtcCall;
+        log.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| !matches!(call, CrtcCall::Flip { .. } | CrtcCall::Set { .. }))
+            .copied()
+            .collect()
+    }
+
+    /// Complete every frame queued, and those queued by the completions.
+    fn land_frames(runtime: &mut Runtime) {
+        while let Some(frame) = runtime.frame_in_flight() {
+            runtime.output_event(OutputEvent::Presented(frame)).unwrap();
+        }
+    }
+
+    /// A runtime on a 120x80 chain with a 64-pixel cursor plane, one window
+    /// mapped and its frame landed, so the plane shows td's cross.
+    fn plane_runtime() -> (Runtime, Arc<Mutex<crate::drm::testing::CrtcLog>>) {
+        let (chain, log) = crate::drm::testing::chain_with_cursor(120, 80, 64);
+        let mut runtime = Runtime::new(chain);
+        runtime
+            .commit(
+                SurfaceKey {
+                    client: 1,
+                    object: 1,
+                },
+                surface([1, 2, 3, 0]),
+            )
+            .unwrap();
+        land_frames(&mut runtime);
+        (runtime, log)
+    }
+
+    /// Motion the cursor plane shows is a move, with no paint and no flip;
+    /// and the plane shows nothing before a frame without the pointer is
+    /// on glass.
+    #[test]
+    fn pointer_motion_on_the_cursor_plane_is_a_move_and_no_flip() {
+        use crate::drm::testing::CrtcCall;
+        let (chain, log) = crate::drm::testing::chain_with_cursor(120, 80, 64);
+        let mut runtime = Runtime::new(chain);
+        runtime
+            .commit(
+                SurfaceKey {
+                    client: 1,
+                    object: 1,
+                },
+                surface([1, 2, 3, 0]),
+            )
+            .unwrap();
+        assert_eq!(cursor_calls(&log), [], "shown before its frame landed");
+        land_frames(&mut runtime);
+        assert!(matches!(
+            cursor_calls(&log).as_slice(),
+            [CrtcCall::CursorShow { x: -6, y: -6, .. }]
+        ));
+        let (painted, flipped) = (runtime.paints, flips(&log));
+        for (dx, dy) in [(30, 20), (5, 5)] {
+            runtime
+                .pointer_frame(1, dx, dy, &[], PointerScroll::default())
+                .unwrap();
+            runtime.flush_paint().unwrap();
+        }
+        // Not even a frame identical to the one on glass is rendered.
+        assert_eq!(runtime.paints, painted, "pointer motion rendered a frame");
+        assert_eq!(flips(&log), flipped, "pointer motion queued a flip");
+        assert!(!runtime.paint_pending());
+        assert_eq!(
+            cursor_calls(&log)[1..],
+            [
+                CrtcCall::CursorMove { x: 24, y: 14 },
+                CrtcCall::CursorMove { x: 29, y: 19 },
+            ]
+        );
+    }
+
+    /// A private screen clears the plane at the request, before the frame
+    /// that shows it is queued, and takes no motion; the plane shows again
+    /// only once the public frame after it is on glass.
+    #[test]
+    fn a_private_screen_clears_the_cursor_plane_until_the_public_frame_lands() {
+        use crate::drm::testing::CrtcCall;
+        let (mut runtime, log) = plane_runtime();
+        let origin = crate::input::test_origin();
+        runtime.enable_attention(true);
+        let before = log.lock().unwrap().calls.len();
+        runtime.attention(&origin, true).unwrap();
+        let opened = log.lock().unwrap().calls[before..].to_vec();
+        let hide = opened.iter().position(|call| *call == CrtcCall::CursorHide);
+        let flip = opened
+            .iter()
+            .position(|call| matches!(call, CrtcCall::Flip { .. }));
+        assert!(
+            matches!((hide, flip), (Some(hide), Some(flip)) if hide < flip),
+            "the attention screen was queued before the plane was cleared: {opened:?}"
+        );
+        land_frames(&mut runtime);
+        runtime
+            .pointer_frame(1, 7, 7, &[], PointerScroll::default())
+            .unwrap();
+        runtime.flush_paint().unwrap();
+        assert_eq!(cursor_calls(&log).last(), Some(&CrtcCall::CursorHide));
+
+        runtime.attention(&origin, false).unwrap();
+        assert!(runtime.frame_in_flight().is_some());
+        assert_eq!(
+            cursor_calls(&log).last(),
+            Some(&CrtcCall::CursorHide),
+            "shown over the attention screen still on glass"
+        );
+        land_frames(&mut runtime);
+        assert!(matches!(
+            cursor_calls(&log).last(),
+            Some(CrtcCall::CursorShow { .. })
+        ));
+    }
+
+    /// Under a viewport the pointer scales with the scene, so the frame
+    /// draws it and the plane is cleared first; without one the plane
+    /// takes it back once a frame without it lands.
+    #[test]
+    fn a_viewport_draws_the_pointer_into_the_frame() {
+        use crate::drm::testing::CrtcCall;
+        let (mut runtime, log) = plane_runtime();
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let viewport = crate::desktop_viewport::Viewport::new(
+            &admission,
+            crate::output::OutputDimensions {
+                width: 640,
+                height: 480,
+            },
+            runtime.backend.dimensions(),
+        )
+        .unwrap();
+        runtime.install_desktop_viewport(Some(viewport), 1).unwrap();
+        assert_eq!(cursor_calls(&log).last(), Some(&CrtcCall::CursorHide));
+        assert!(!runtime.scene.pointer_on_plane());
+        land_frames(&mut runtime);
+        let painted = flips(&log);
+        runtime
+            .pointer_frame(1, 9, 9, &[], PointerScroll::default())
+            .unwrap();
+        runtime.flush_paint().unwrap();
+        land_frames(&mut runtime);
+        assert!(
+            flips(&log) > painted,
+            "a drawn pointer moved without a frame"
+        );
+        assert_eq!(cursor_calls(&log).last(), Some(&CrtcCall::CursorHide));
+
+        runtime.install_desktop_viewport(None, 2).unwrap();
+        assert_eq!(cursor_calls(&log).last(), Some(&CrtcCall::CursorHide));
+        land_frames(&mut runtime);
+        assert!(matches!(
+            cursor_calls(&log).last(),
+            Some(CrtcCall::CursorShow { .. })
+        ));
+    }
+
+    /// The cursor plane is cleared before the display sleeps, shows nothing
+    /// while it is dark, and shows again only after the frame that wakes it.
+    #[test]
+    fn a_sleeping_display_clears_the_cursor_plane_until_its_wake_lands() {
+        use crate::drm::testing::CrtcCall;
+        let (mut runtime, log) = plane_runtime();
+        let now = Instant::now();
+        runtime.request_display_sleep();
+        runtime.display_idle_tick(now);
+        assert!(runtime.display_asleep());
+        let slept = log.lock().unwrap().calls.clone();
+        assert_eq!(
+            slept[slept.len() - 2..],
+            [CrtcCall::CursorHide, CrtcCall::Off],
+            "the display went dark with the cursor plane still showing"
+        );
+        assert!(runtime.input_activity(now));
+        assert!(!runtime.display_asleep());
+        let woke = log.lock().unwrap().calls[slept.len()..].to_vec();
+        let lit = woke
+            .iter()
+            .position(|call| matches!(call, CrtcCall::Set { .. }));
+        let shown = woke
+            .iter()
+            .position(|call| matches!(call, CrtcCall::CursorShow { .. }));
+        assert!(
+            matches!((lit, shown), (Some(lit), Some(shown)) if lit < shown),
+            "the cursor plane was shown before the wake lit the CRTC: {woke:?}"
+        );
+    }
+
+    /// A refused cursor request gives the pointer back to the frame for
+    /// good: the plane is cleared, the frame is repainted with the pointer,
+    /// and later motion paints.
+    #[test]
+    fn a_refused_cursor_request_draws_the_pointer_into_the_frame() {
+        let (mut runtime, log) = plane_runtime();
+        let painted = flips(&log);
+        log.lock().unwrap().fail_next_cursor = true;
+        runtime
+            .pointer_frame(1, 9, 9, &[], PointerScroll::default())
+            .unwrap();
+        runtime.flush_paint().unwrap();
+        assert_eq!(runtime.scene.cursor_plane(), None);
+        assert_eq!(flips(&log), painted + 1);
+        land_frames(&mut runtime);
+        let shown = cursor_calls(&log).len();
+        runtime
+            .pointer_frame(1, 9, 9, &[], PointerScroll::default())
+            .unwrap();
+        runtime.flush_paint().unwrap();
+        assert_eq!(flips(&log), painted + 2);
+        assert_eq!(
+            cursor_calls(&log).len(),
+            shown,
+            "a refused plane was asked again"
+        );
+    }
+
+    /// On the cursor plane a client's cursor is evidence once the plane
+    /// shows it, which a frame landing does not prove; and a plane that
+    /// refuses it leaves the evidence to the frame that draws it.
+    #[test]
+    fn cursor_evidence_on_the_plane_follows_the_plane() {
+        use crate::drm::testing::CrtcCall;
+        for refused in [false, true] {
+            let (chain, log) = crate::drm::testing::chain_with_cursor(400, 300, 64);
+            let mut runtime = Runtime::new(chain);
+            let (wake, ready) = mpsc::sync_channel(1);
+            let (cursor_wake, cursor_ready) = mpsc::sync_channel(1);
+            runtime
+                .watch_application_with_cursor(
+                    "org.mozilla.firefox".to_string(),
+                    APPLICATION_CONTENT_RGBS,
+                    wake,
+                    cursor_wake,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .unwrap();
+            let key = SurfaceKey {
+                client: 7,
+                object: 11,
+            };
+            lend_application_resources(&mut runtime, key.client);
+            runtime
+                .set_application_id(key, "org.mozilla.firefox")
+                .unwrap();
+            runtime
+                .apply_commit(key, Some(application_content_surface()), None, None)
+                .unwrap();
+            land_frames(&mut runtime);
+            assert_eq!(ready.try_recv().unwrap().content_pixels, [5_000; 2]);
+            let cursor = SurfaceKey {
+                client: key.client,
+                object: 31,
+            };
+            log.lock().unwrap().fail_next_cursor = refused;
+            runtime.begin_compound_commit().unwrap();
+            runtime
+                .set_cursor(
+                    cursor.client,
+                    Some(CursorRequest {
+                        surface: cursor.object,
+                        hotspot_x: 1,
+                        hotspot_y: 2,
+                    }),
+                )
+                .unwrap();
+            runtime
+                .commit_cursor(
+                    cursor,
+                    Surface::from_shm_pixels(4, 5, vec![9; 4 * 5 * 4], SHM_XRGB8888).unwrap(),
+                    (0, 0),
+                )
+                .unwrap();
+            assert_eq!(cursor_ready.try_recv(), Err(TryRecvError::Empty));
+            runtime.finish_compound_commit().unwrap();
+            let evidence = ApplicationCursorEvidence {
+                app_id: "org.mozilla.firefox".to_string(),
+                width: 4,
+                height: 5,
+            };
+            if refused {
+                assert_eq!(runtime.scene.cursor_plane(), None);
+                assert_eq!(cursor_ready.try_recv(), Err(TryRecvError::Empty));
+                land_frames(&mut runtime);
+            } else {
+                assert!(matches!(
+                    cursor_calls(&log).last(),
+                    Some(CrtcCall::CursorShow {
+                        shape: crate::sys::CursorShape {
+                            hot_x: 1,
+                            hot_y: 2,
+                            ..
+                        },
+                        ..
+                    })
+                ));
+            }
+            assert_eq!(cursor_ready.try_recv().unwrap(), evidence, "{refused}");
+        }
+    }
+
+    /// A cursor too large for the plane hands the pointer back to the frame,
+    /// and its evidence waits for the frame that draws it to land.
+    #[test]
+    fn cursor_evidence_after_a_hand_over_to_the_frame_waits_for_it() {
+        use crate::drm::testing::CrtcCall;
+        let (chain, log) = crate::drm::testing::chain_with_cursor(400, 300, 64);
+        let mut runtime = Runtime::new(chain);
+        let (wake, ready) = mpsc::sync_channel(1);
+        let (cursor_wake, cursor_ready) = mpsc::sync_channel(1);
+        runtime
+            .watch_application_with_cursor(
+                "org.mozilla.firefox".to_string(),
+                APPLICATION_CONTENT_RGBS,
+                wake,
+                cursor_wake,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        let key = SurfaceKey {
+            client: 7,
+            object: 11,
+        };
+        lend_application_resources(&mut runtime, key.client);
+        runtime
+            .set_application_id(key, "org.mozilla.firefox")
+            .unwrap();
+        runtime
+            .apply_commit(key, Some(application_content_surface()), None, None)
+            .unwrap();
+        land_frames(&mut runtime);
+        assert_eq!(ready.try_recv().unwrap().content_pixels, [5_000; 2]);
+        assert!(matches!(
+            cursor_calls(&log).last(),
+            Some(CrtcCall::CursorShow { .. })
+        ));
+        runtime
+            .set_cursor(
+                key.client,
+                Some(CursorRequest {
+                    surface: 31,
+                    hotspot_x: 0,
+                    hotspot_y: 0,
+                }),
+            )
+            .unwrap();
+        let side = 65;
+        runtime
+            .commit_cursor(
+                SurfaceKey {
+                    client: key.client,
+                    object: 31,
+                },
+                Surface::from_shm_pixels(side, side, vec![9; side * side * 4], SHM_XRGB8888)
+                    .unwrap(),
+                (0, 0),
+            )
+            .unwrap();
+        assert_eq!(cursor_calls(&log).last(), Some(&CrtcCall::CursorHide));
+        assert!(runtime.frame_in_flight().is_some());
+        assert_eq!(
+            cursor_ready.try_recv(),
+            Err(TryRecvError::Empty),
+            "evidence named a cursor neither the plane nor a landed frame shows"
+        );
+        land_frames(&mut runtime);
+        assert_eq!(
+            cursor_ready.try_recv().unwrap(),
+            ApplicationCursorEvidence {
+                app_id: "org.mozilla.firefox".to_string(),
+                width: side,
+                height: side,
             }
         );
     }

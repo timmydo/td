@@ -1097,7 +1097,8 @@ on a successful paint, so a failed one still owes the whole output —
 that, and it fails if the clear is hoisted above the paint.
 
 An idle status tick renders only the top 24 rows into the retained software
-frame, including the part of the pointer that overlaps them. Both backends
+frame, including the part of a drawn pointer that overlaps them; a pointer
+on the KMS cursor plane is in no frame. Both backends
 present that frame through their usual shadow comparison. Each KMS buffer
 can therefore catch up even if its last contents predate the current window.
 Initial, deferred, failed and whole-output paints require the full scene,
@@ -1135,7 +1136,9 @@ reasons the poll was wrong are the constraints the delivery path meets:
   - Readiness and cursor evidence are retained with the epoch that shows them.
     They are published once that epoch is on glass, judged against
     `completed()`, the bytes known to be on glass. The frame last composed is
-    no longer on the trait at all.
+    no longer on the trait at all. Cursor evidence for a pointer on the KMS
+    cursor plane waits for the plane to show it instead, since no frame
+    does.
   - The trusted prompt waits for its own paint, below.
   - One boundary remains submission-timed, deliberately. Hiding the
     secure-attention overlay returns its input cutoff when the ordinary
@@ -3197,7 +3200,8 @@ rendered content satisfied that publication. A second client with the same
 app id is still a launcher candidate, but cannot complete another connection's
 proof. Retained cursor buffers which are not selected, the fallback cross, a
 null cursor, and another client's image cannot satisfy it.
-Publication follows the repaint that selected or committed the image and
+Publication follows the repaint that selected or committed the image, or,
+on the KMS cursor plane, the `MODE_CURSOR2` that shows it, and
 emits exactly one bounded
 `TD-APPLICATION-CURSOR-READY app-id=ID width=N height=N` line from a separate
 publisher thread, so stdout I/O never occurs under the runtime lock. The
@@ -4568,12 +4572,12 @@ The `syscall5` body carries:
   clipboard source writes and restore the destination's prior status;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
-  CLOCK_MONOTONIC, and the twenty-two DRM requests below;
+  CLOCK_MONOTONIC, and the twenty-three DRM requests below;
 - clock_gettime(2), fixed to CLOCK_MONOTONIC for the attention cutoff; and
 - munmap(2), for an owned dumb-buffer mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
 
-The DRM twenty-two are reached only from `drm.rs`.
+The DRM twenty-three are reached only from `drm.rs`.
 
 - **Four read the card**: `DRM_IOCTL_VERSION`, `MODE_GETRESOURCES`,
   `MODE_GETCONNECTOR` and `MODE_GETENCODER`.
@@ -4589,9 +4593,10 @@ The DRM twenty-two are reached only from `drm.rs`.
   `MODE_GETPROPERTY` and `MODE_GETPROPBLOB`. They report a `Copy`
   `DrmFailure` through a third, quiet retry loop over the same
   allow-list (`unsafe/td-compositor.md`).
-- **Two read and clear the cursor plane**: `GET_CAP` reads its width and
-  height, and `MODE_CURSOR` clears it. They report through the same
-  quiet loop.
+- **Three drive the cursor plane**: `GET_CAP` reads its width and
+  height, `MODE_CURSOR2` shows a dumb buffer on it by GEM handle with a
+  hotspot, and `MODE_CURSOR` moves or clears it. They report through the
+  same quiet loop.
 
 The confinement test names `MODE_SETPLANE` and `MODE_ATOMIC` as absent,
 so that `applications/hardware-rendering.md`'s remaining rows add them
@@ -4666,19 +4671,57 @@ is rendered at it and copied into either.
   logging when that starts and stops failing. Up is not usable: the screen is
   frozen, and a paint failure reaches a committing client as it does under
   fbdev, as an implementation error that disconnects it.
-- **The cursor plane.** When discovery lists a cursor plane for the
-  driven CRTC, `open_kms` reads its size with `GET_CAP`, capped at
-  `MAX_CURSOR_DIMENSION`, and clears it after the modeset, since an
-  earlier master may have left an image there. Neither step is fatal.
-  The pointer is drawn into the frame. Presence is read from discovery,
+- **The pointer on the cursor plane.** When discovery lists a cursor
+  plane for the driven CRTC, `open_kms` reads its size with `GET_CAP`,
+  capped at `MAX_CURSOR_DIMENSION`. It maps two dumb buffers of that
+  size, whose pitch must be exactly `width * 4`, and keeps them only if
+  the plane takes a clear. Otherwise, and under fbdev and headless, the
+  pointer is drawn into the frame. Presence is read from discovery,
   which agrees with the CRTC's own cursor plane on amdgpu, i915 and
   virtio-gpu; a driver with legacy cursor hooks and no cursor plane
   object reports `none`.
+  - `Scene::plane_cursor` is the one answer every render follows, the
+    comparison renders included. The pointer is drawn into the frame
+    without a plane, under a desktop viewport (it scales with the scene),
+    and for a client image larger than the plane or unreadable. It is
+    shown nowhere on a private screen or for a hidden cursor. Otherwise it
+    is on the plane, and no frame carries it.
+  - An image is written at the top left of the buffer not on glass, the
+    rest transparent, and shown with `MODE_CURSOR2` at the pointer less
+    its hotspot. The hotspot the plane is told is clamped into the image,
+    and the corner to just off the output. An XRGB image gets full alpha.
+    ARGB is passed premultiplied, as amdgpu's display core blends a
+    cursor; hardware has yet to confirm it.
+  - Motion that changes nothing else is a `MODE_CURSOR` move: no paint
+    and no flip. Cursor requests queue no frame and complete none, so the
+    runtime's one flip in flight does not count them. The kernel may
+    still hold a show behind a pending flip, up to one refresh: every
+    `MODE_CURSOR2` makes a new internal framebuffer, which amdgpu does
+    not update asynchronously. A move keeps the framebuffer.
+  - The image's identity is the selection and a generation that a change
+    of the selection or of the drawn surface's pixels advances, so
+    another surface's commits never turn a move into a show, and a
+    surface selected again after its pixels changed is shown anew.
+  - Clearing is never put off. Every repaint request clears the plane
+    before any gate, so it is clear before a private screen's frame is
+    queued, and from the first repaint request while a resume withholds
+    paints (pointer reports are dropped meanwhile). It shows again only
+    once a paint that was public and drew no pointer is on glass, so it
+    never doubles a drawn pointer or rides over a private screen still
+    shown. The remote desktop's pointer moves nothing on it while locked.
+    Before the display sleeps ("Display sleep") the plane is cleared;
+    asleep it shows nothing, and it shows again only once the frame that
+    wakes the display is on glass, never onto a CRTC still off.
+  - A refused cursor request, a refused clear included, gives the
+    pointer back to the frame for the rest of the backend's life after
+    one more attempt to clear; a plane that refuses both may keep its
+    last image.
 - **Teardown.** `SwapChain` declares its `CardCrtc` before its buffers, so
   the CRTC's drop runs first: it clears the cursor plane and restores the
   CRTC (each `DRM_MASTER`, while still master), and then mastership is
-  given back. Each `ScanoutBuffer` then unmaps, unregisters its framebuffer,
-  and frees its handle. Confinement tests pin both orders. It runs when a
+  given back. Each `ScanoutBuffer` then unmaps, unregisters its framebuffer
+  if it has one, and frees its handle; the cursor images have none.
+  Confinement tests pin both orders. It runs when a
   start fails once the CRTC state is saved; a running compositor's backend
   lives until the process ends. At exit the kernel releases mastership, and
   `drm_lastclose` restores the fbdev client once the last descriptor
@@ -4778,9 +4821,9 @@ byte-for-byte by a unit test. `TD-COMPOSITOR-KMS-READY` follows `open_kms`'s
 modeset once, carrying discovery's report, both framebuffer ids, the
 cursor plane's size as used (`cursor=WxH`, capped at
 `MAX_CURSOR_DIMENSION`; `none` when discovery listed no cursor plane;
-`unavailable/REASON` when planes or the size could not be read or the
-plane refused a clear), and the output geometry and stride the runtime
-renders at.
+`unavailable/REASON` when the planes, the size or the images could not
+be had, or the plane refused a clear), and the output geometry and
+stride the runtime renders at.
 
 Discovery's report includes `planes=`, the planes the driven CRTC can
 use, read after `UNIVERSAL_PLANES` (`applications/hardware-rendering.md`,
@@ -4945,7 +4988,7 @@ matrix also rejects a wrong-family call from an otherwise admitted module,
 and aliases cannot bypass it. The extracted connection is crate-visible,
 so its naming roster is separately pinned to `client.rs` and `conn.rs`.
 
-`ioctl(2)` carries twenty-five value-pinned requests. One allow-list refuses
+`ioctl(2)` carries twenty-six value-pinned requests. One allow-list refuses
 any other value before the ordinary, bounded-retry or quiet DRM entry point
 issues the syscall. Tests pin each value, the shared guard, all three entry
 points, and each wrapper's operand shape. Two values also pin a length: the

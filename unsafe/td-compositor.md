@@ -227,27 +227,35 @@ it cannot refuse a rostered constant on an open card.
 its primary, and the KMS marker says why its planes are unavailable. An
 unreadable `IN_FORMATS` blob costs only that plane's pair count.
 
-The cursor two read and clear the driven CRTC's cursor plane. They are
+The cursor three put the pointer on the driven CRTC's cursor plane
+(td-compositor/DESIGN.md, "The pointer on the cursor plane"). They are
 the legacy path beside the atomic migration, which moves the cursor to
-the plane's own properties.
+the plane's own properties and deletes them.
 
 - `GET_CAP` (0xc010_640c, 16-byte `drm_get_cap`) reads the plane's
   width or height. The capability comes from a two-armed `CursorCap`
   enum, so no other capability can be read. The kernel answers 64 for a
   driver that never set a size, so the plane's presence is read from
-  discovery instead. `MODE_CURSOR` acts on the CRTC's own cursor plane
-  or the driver's legacy hooks; discovery's cursor plane for the driven
-  CRTC is that plane on amdgpu, i915 and virtio-gpu.
-- `MODE_CURSOR` (0xc01c_64a3, 28-byte `drm_mode_cursor`) clears the
-  plane with `BO` and handle 0, once after the modeset and again in the
-  CRTC's drop, before the restore.
+  discovery instead. Both cursor requests act on the CRTC's own cursor
+  plane or the driver's legacy hooks; discovery's cursor plane for the
+  driven CRTC is that plane on amdgpu, i915 and virtio-gpu.
+- `MODE_CURSOR2` (0xc024_64bb, 36-byte `drm_mode_cursor2`) shows a dumb
+  buffer this crate created, by GEM handle, with `BO | MOVE`, a position
+  and a hotspot. The kernel wraps the handle in a framebuffer of its own
+  at a pitch of `width * 4`, so the buffer is refused unless its pitch is
+  exactly that, and every image is written at the plane's whole size.
+- `MODE_CURSOR` (0xc01c_64a3, 28-byte `drm_mode_cursor`) moves the image
+  with `MOVE`, or clears the plane with `BO` and handle 0.
 
-`MODE_CURSOR` is `DRM_MASTER`, which the backend holds for its life,
-and sends no completion event. Both issue through the quiet loop and
-report a `Copy` `DrmFailure`; neither is fatal, and the KMS marker's
-`cursor=` field says what was found. The struct size and field-offset
-tests pin both against the request numbers and the kernel's byte
-counts, 16 and 28.
+Both cursor requests are `DRM_MASTER`, which the backend holds for its
+life, and send no completion event. They issue through the quiet loop
+and report a `Copy` `DrmFailure`, so the pointer's path allocates
+nothing. A refusal is never fatal: at open the KMS marker's `cursor=`
+field says why the plane is unused, and later the pointer goes back
+into the frame. The struct size and field-offset tests pin all three
+against the request numbers and the kernel's byte counts: 16, 28 and
+36. The plane is cleared once after the modeset, and the CRTC's drop
+clears it before it restores the CRTC.
 
 `MODE_SETPLANE` and `MODE_ATOMIC` hold the ABSENT role: a request named
 "not ours" after it is admitted asserts nothing while still passing, so
@@ -290,7 +298,7 @@ rather than believed, since the kernel copies a connector's mode and encoder
 arrays all-or-nothing.
 
 The request roster is enforced in code, not only in a test — one
-allow-list refuses anything outside the twenty-five before any entry
+allow-list refuses anything outside the twenty-six before any entry
 point issues the syscall. Received Wayland descriptors preserve the
 exact open-file description installed by SCM_RIGHTS. Reopening a regular
 file checks inode permissions again and can fail across the
@@ -385,7 +393,8 @@ mapping, and a class nobody named is a class somebody adds quietly.
   with `DRM_IOCTL_MODE_CREATE_DUMB`. `munmap` receives only the owned
   pair, from `Drop`. That is td-profiler's pinning, for td-profiler's
   reason. The protection and visibility are constants, not parameters,
-  so this is one scanout target rather than a general mapping facility.
+  so this maps scanout buffers rather than being a general mapping
+  facility.
 - `MappedRegion` owns the pair. Its `length` is the length `mmap` was
   called with, held in the type rather than recomputed at each use; both
   come from the single construction site, so there is no second path on
@@ -426,7 +435,8 @@ mapping that is not tied to a thread. Its bytes are reached only through
 NOT implemented: a shared reference lends nothing, and nothing needs
 one. The confinement test pins the impl by its exact text, the allowance
 count at five, and the absence of `Sync`. It adds no syscall, no request
-and no second construction site; the backend maps two buffers through
+and no second construction site; the backend maps its two scanout
+buffers, and the cursor plane's two images when it has one, through
 the same `drm_map_dumb`, each owned by its own region.
 
 `mmap(2)` takes six arguments and the `syscall5` body five, so

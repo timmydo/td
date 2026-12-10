@@ -6,6 +6,7 @@ use crate::launcher::{LaunchRequest, Launcher, LauncherAction};
 use crate::layout::{
     self, Axis, Command, DropKind, Layout, Placement, Presentation, Rect, ViewLayout,
 };
+use crate::output::{CursorImage, CursorPlaneSize};
 use crate::ui;
 use crate::MAX_UI_DIMENSION;
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,6 +202,52 @@ enum DrawnCursor<'a> {
         hotspot_x: i64,
         hotspot_y: i64,
     },
+}
+
+/// Where the pointer is shown, as `Scene::plane_cursor` answers.
+pub(crate) enum PlaneCursor<'a> {
+    /// Drawn into the frame by the renderer.
+    Software,
+    /// Not shown at all, and the cursor plane is clear.
+    Hidden,
+    /// On the cursor plane, with the image's top-left pixel at `corner`.
+    Shown {
+        image: CursorImage<'a>,
+        corner: (i64, i64),
+        identity: CursorIdentity,
+    },
+}
+
+/// Which image the cursor plane shows: the selection and the generation,
+/// equal only while the selection and the drawn pixels are.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CursorIdentity {
+    paint: CursorPaint,
+    generation: u64,
+}
+
+/// td's own cross: a plus `CROSS_SIDE` pixels across whose centre is the
+/// pointer.
+const CROSS_SIDE: usize = 13;
+const CROSS_HOTSPOT: i64 = (CROSS_SIDE / 2) as i64;
+
+/// The cross as a cursor-plane image: opaque white on transparent.
+static CROSS_IMAGE: [u8; CROSS_SIDE * CROSS_SIDE * 4] = cross_image();
+
+const fn cross_image() -> [u8; CROSS_SIDE * CROSS_SIDE * 4] {
+    let mut pixels = [0u8; CROSS_SIDE * CROSS_SIDE * 4];
+    let centre = CROSS_SIDE / 2;
+    let mut rest: &mut [u8] = &mut pixels;
+    let mut at = 0;
+    while let Some((byte, tail)) = rest.split_first_mut() {
+        let pixel = at / 4;
+        if pixel / CROSS_SIDE == centre || pixel % CROSS_SIDE == centre {
+            *byte = 0xff;
+        }
+        rest = tail;
+        at += 1;
+    }
+    pixels
 }
 
 /// A `set_cursor` that named a surface: which one, and where on it the
@@ -861,6 +908,13 @@ pub struct Scene {
     /// client by its departure.
     cursor_images: BTreeMap<SurfaceKey, Surface>,
     cursor_charge: BufferCharge,
+    /// Advanced by every change of the selection and of the drawn surface's
+    /// pixels, so the cursor plane can tell an image it shows from a new one
+    /// without comparing pixels, and another surface's commits leave a move
+    /// a move. A departing client advances it too.
+    cursor_generation: u64,
+    /// The backend's cursor plane, while the pointer may be shown on it.
+    cursor_plane: Option<CursorPlaneSize>,
     launcher: Launcher,
     help: Help,
     /// Print's chooser card, which holds its capture while it is up.
@@ -937,6 +991,8 @@ impl Scene {
             cursor: None,
             cursor_images: BTreeMap::new(),
             cursor_charge: BufferCharge::none(),
+            cursor_generation: 0,
+            cursor_plane: None,
             launcher: Launcher::new(),
             help: Help::default(),
             screenshot: crate::screenshot::Chooser::default(),
@@ -1010,7 +1066,11 @@ impl Scene {
                 },
             },
         ));
-        was != self.cursor_paint()
+        let changed = was != self.cursor_paint();
+        if changed {
+            self.cursor_generation = self.cursor_generation.wrapping_add(1);
+        }
+        changed
     }
 
     /// What a cursor-role surface contains. Retained whether or not the
@@ -1044,6 +1104,9 @@ impl Scene {
         self.forget_cursor_image(key);
         self.cursor_charge = self.cursor_charge.saturating_add(image.charge());
         self.cursor_images.insert(key, image);
+        if drawn {
+            self.cursor_generation = self.cursor_generation.wrapping_add(1);
+        }
         drawn
     }
 
@@ -1115,6 +1178,9 @@ impl Scene {
             return false;
         };
         self.cursor_charge = self.cursor_charge.saturating_sub(held.charge());
+        if self.drawn_cursor_key() == Some(key) {
+            self.cursor_generation = self.cursor_generation.wrapping_add(1);
+        }
         true
     }
 
@@ -1196,6 +1262,82 @@ impl Scene {
                 None => CursorPaint::Cross,
             },
         }
+    }
+
+    /// Let the pointer use the backend's cursor plane, or stop it: a backend
+    /// without one, or one whose plane refused a request.
+    pub(crate) fn set_cursor_plane(&mut self, plane: Option<CursorPlaneSize>) {
+        self.cursor_plane = plane;
+    }
+
+    pub(crate) fn cursor_plane(&self) -> Option<CursorPlaneSize> {
+        self.cursor_plane
+    }
+
+    /// Where the pointer is shown: drawn into the frame, on the cursor
+    /// plane, or nowhere. One answer for every render, the comparison
+    /// renders among them, so they agree with what was presented.
+    ///
+    /// Drawn into the frame without a plane, under a viewport (the pointer
+    /// scales with the scene), and for an image the plane cannot hold or
+    /// the renderer cannot read. Nowhere on a private screen, which draws no
+    /// pointer, and for a client's hidden cursor.
+    pub(crate) fn plane_cursor(&self) -> PlaneCursor<'_> {
+        let Some(plane) = self.cursor_plane else {
+            return PlaneCursor::Software;
+        };
+        if self.viewport.is_some() {
+            return PlaneCursor::Software;
+        }
+        if self.private_screen() {
+            return PlaneCursor::Hidden;
+        }
+        let image = match self.drawn_cursor() {
+            Some(DrawnCursor::Nothing) => return PlaneCursor::Hidden,
+            None => CursorImage {
+                pixels: &CROSS_IMAGE,
+                width: CROSS_SIDE,
+                height: CROSS_SIDE,
+                opaque: false,
+                hotspot: (CROSS_HOTSPOT, CROSS_HOTSPOT),
+            },
+            Some(DrawnCursor::Image {
+                image,
+                hotspot_x,
+                hotspot_y,
+            }) => {
+                let Some(pixels) = image.linear_bytes() else {
+                    return PlaneCursor::Software;
+                };
+                CursorImage {
+                    pixels,
+                    width: image.width(),
+                    height: image.height(),
+                    // XRGB: the fourth byte is padding, every pixel opaque.
+                    opaque: image.pixel_is_opaque(0),
+                    hotspot: (hotspot_x, hotspot_y),
+                }
+            }
+        };
+        if image.width > plane.width || image.height > plane.height {
+            return PlaneCursor::Software;
+        }
+        PlaneCursor::Shown {
+            image,
+            corner: (
+                i64::from(self.pointer_x).saturating_sub(image.hotspot.0),
+                i64::from(self.pointer_y).saturating_sub(image.hotspot.1),
+            ),
+            identity: CursorIdentity {
+                paint: self.cursor_paint(),
+                generation: self.cursor_generation,
+            },
+        }
+    }
+
+    /// Whether the cursor plane, not the frame, shows the pointer.
+    pub(crate) fn pointer_on_plane(&self) -> bool {
+        !matches!(self.plane_cursor(), PlaneCursor::Software)
     }
 
     /// The cursor as the renderer will draw it: the hotspot and the size of
@@ -2238,6 +2380,7 @@ impl Scene {
             true
         });
         self.cursor_charge = self.cursor_charge.saturating_sub(cursors);
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         if self
             .cursor
             .as_ref()
@@ -3983,7 +4126,11 @@ impl Scene {
         self.paint_pointer(frame, width, height, stride);
     }
 
+    /// The pointer, unless the cursor plane shows it or nothing does.
     fn paint_pointer(&self, frame: &mut [u8], width: usize, height: usize, stride: usize) {
+        if self.pointer_on_plane() {
+            return;
+        }
         draw_pointer(
             frame,
             width,
@@ -4586,7 +4733,7 @@ fn abuts(child: ImageRect, parent: ImageRect) -> bool {
 }
 
 fn draw_cross(frame: &mut [u8], width: usize, height: usize, stride: usize, x: i32, y: i32) {
-    for delta in -6i64..=6 {
+    for delta in -CROSS_HOTSPOT..=CROSS_HOTSPOT {
         put_pixel(
             frame,
             width,
@@ -7018,6 +7165,159 @@ mod tests {
         // The weight is still there: a refusal drops the surface's own image
         // and nobody else's.
         assert_eq!(scene.cursor_bytes(), weight);
+    }
+
+    const PLANE_64: CursorPlaneSize = CursorPlaneSize {
+        width: 64,
+        height: 64,
+    };
+
+    /// With a cursor plane the frame carries no pointer, in every render,
+    /// the status strip's and the comparisons' among them; the plane is
+    /// asked for td's cross at the pointer less its hotspot.
+    #[test]
+    fn a_pointer_on_the_cursor_plane_is_drawn_into_no_frame() {
+        let (mut scene, mut frame, width, height, stride) = bare_output();
+        scene.pointer_x = 40;
+        scene.pointer_y = 4;
+        scene.render(&mut frame, width, height, stride);
+        assert_eq!(pixel(&frame, stride, 40, 4), CROSS);
+        let mut strip = frame.clone();
+        scene
+            .render_status(&mut strip, width, height, stride)
+            .unwrap();
+        assert_eq!(pixel(&strip, stride, 40, 4), CROSS);
+
+        scene.set_cursor_plane(Some(PLANE_64));
+        let mut planed = vec![0; frame.len()];
+        scene.render(&mut planed, width, height, stride);
+        assert_ne!(pixel(&planed, stride, 40, 4), CROSS);
+        let mut omitted = vec![0; frame.len()];
+        scene.render_screenshot(&mut omitted, width, height, stride);
+        assert_eq!(
+            planed, omitted,
+            "the plane's frame differs from a pointer-free one"
+        );
+        let mut strip = planed.clone();
+        scene
+            .render_status(&mut strip, width, height, stride)
+            .unwrap();
+        assert_eq!(strip, planed);
+        let PlaneCursor::Shown { image, corner, .. } = scene.plane_cursor() else {
+            panic!("the cross is not on the plane");
+        };
+        assert_eq!((image.width, image.height), (CROSS_SIDE, CROSS_SIDE));
+        assert_eq!(image.hotspot, (6, 6));
+        assert_eq!(corner, (34, -2));
+        // Opaque white on transparent, the plus through the hotspot.
+        let at = |x: usize, y: usize| &image.pixels[(y * CROSS_SIDE + x) * 4..][..4];
+        assert_eq!(at(6, 0), [0xff; 4]);
+        assert_eq!(at(0, 6), [0xff; 4]);
+        assert_eq!(at(0, 0), [0; 4]);
+        assert_eq!(at(12, 12), [0; 4]);
+    }
+
+    /// The renderer keeps the pointer where the plane cannot show it: an
+    /// image larger than the plane, and a viewport, which scales it with
+    /// the scene. A private screen and a hidden cursor show none at all.
+    #[test]
+    fn the_pointer_falls_back_to_the_frame_where_the_plane_cannot_show_it() {
+        let (mut scene, mut frame, width, height, stride) = bare_output();
+        scene.set_cursor_plane(Some(PLANE_64));
+        scene.pointer_x = 40;
+        scene.pointer_y = 60;
+        scene.set_cursor(7, Some(aim(1, 2)));
+        assert!(scene.commit_cursor(cursor_key(7, CURSOR_SURFACE), surface(INK, 64, 64)));
+        let PlaneCursor::Shown {
+            image,
+            corner,
+            identity,
+        } = scene.plane_cursor()
+        else {
+            panic!("a 64-pixel cursor is not on a 64-pixel plane");
+        };
+        assert_eq!((image.width, image.height), (64, 64));
+        assert!(image.opaque, "an XRGB cursor is opaque");
+        assert_eq!(corner, (39, 58));
+        scene.render(&mut frame, width, height, stride);
+        assert_ne!(pixel(&frame, stride, 40, 60), INK);
+
+        // Motion keeps the identity, and so does a commit to a surface not
+        // drawn; a new commit of the drawn one, even of the same pixels,
+        // does not.
+        scene.pointer_x = 41;
+        assert!(!scene.commit_cursor(cursor_key(7, CURSOR_SURFACE + 1), surface(INK, 4, 4)));
+        assert!(!scene.detach_cursor(cursor_key(7, CURSOR_SURFACE + 1)));
+        assert!(matches!(
+            scene.plane_cursor(),
+            PlaneCursor::Shown { identity: same, .. } if same == identity
+        ));
+        assert!(scene.commit_cursor(cursor_key(7, CURSOR_SURFACE), surface(INK, 64, 64)));
+        let PlaneCursor::Shown {
+            identity: committed,
+            ..
+        } = scene.plane_cursor()
+        else {
+            panic!("the recommitted cursor left the plane");
+        };
+        assert_ne!(committed, identity);
+        // Unselected and selected again with the same request, its pixels
+        // changed meanwhile: a different image, whatever the selection says.
+        assert!(scene.focus_cursor(None));
+        assert!(!scene.commit_cursor(cursor_key(7, CURSOR_SURFACE), surface(OTHER_INK, 64, 64)));
+        assert!(scene.set_cursor(7, Some(aim(1, 2))));
+        assert!(matches!(
+            scene.plane_cursor(),
+            PlaneCursor::Shown { identity: again, .. } if again != committed
+        ));
+
+        assert!(scene.commit_cursor(cursor_key(7, CURSOR_SURFACE), surface(INK, 65, 65)));
+        assert!(matches!(scene.plane_cursor(), PlaneCursor::Software));
+        scene.render(&mut frame, width, height, stride);
+        assert_eq!(pixel(&frame, stride, 41, 60), INK);
+
+        assert!(scene.commit_cursor(cursor_key(7, CURSOR_SURFACE), surface(INK, 4, 4)));
+        let screen = crate::output::OutputDimensions { width, height };
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        scene.viewport = Some(
+            crate::desktop_viewport::Viewport::new(
+                &admission,
+                crate::output::OutputDimensions {
+                    width: 640,
+                    height: 480,
+                },
+                screen,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(scene.plane_cursor(), PlaneCursor::Software));
+        scene.viewport = None;
+        assert!(matches!(scene.plane_cursor(), PlaneCursor::Shown { .. }));
+
+        scene.set_cursor(7, None);
+        assert!(matches!(scene.plane_cursor(), PlaneCursor::Hidden));
+        scene.set_cursor(7, Some(aim(1, 2)));
+        scene.set_attention(true);
+        assert!(matches!(scene.plane_cursor(), PlaneCursor::Hidden));
+        scene.set_attention(false);
+        scene.lock();
+        assert!(matches!(scene.plane_cursor(), PlaneCursor::Hidden));
+    }
+
+    /// A premultiplied ARGB cursor goes to the plane as it is, alpha kept.
+    #[test]
+    fn a_translucent_cursor_keeps_its_alpha_on_the_plane() {
+        let mut scene = Scene::new();
+        scene.set_cursor_plane(Some(PLANE_64));
+        scene.set_cursor(7, Some(aim(0, 0)));
+        let pixels = [0x10, 0x20, 0x30, 0x40].repeat(4);
+        let image = Surface::from_shm_pixels(2, 2, pixels.clone(), SHM_ARGB8888).unwrap();
+        assert!(scene.commit_cursor(cursor_key(7, CURSOR_SURFACE), image));
+        let PlaneCursor::Shown { image, .. } = scene.plane_cursor() else {
+            panic!("an ARGB cursor is not on the plane");
+        };
+        assert!(!image.opaque);
+        assert_eq!(image.pixels, pixels.as_slice());
     }
 
     #[test]

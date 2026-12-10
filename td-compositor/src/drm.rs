@@ -5,8 +5,9 @@
 //! and which CRTC can drive it. It is kept apart from the chain so the
 //! selection is testable against recorded connector shapes instead of against
 //! a card. `open_kms` then takes DRM mastership for the compositor's life,
-//! modesets, and hands back a `SwapChain` of two dumb buffers and the reader
-//! for its page-flip completions.
+//! modesets, and hands back a `SwapChain` of two dumb buffers, with the
+//! cursor plane's two images when the CRTC has one, and the reader for its
+//! page-flip completions.
 //!
 //! The kernel ABI lives in `sys.rs` with the rest of it. What is here is
 //! policy.
@@ -19,8 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::output::{
-    CursorPlaneSize, Damage, Fourcc, FrameId, FrameTarget, FrameView, Output, OutputBackend,
-    OutputDimensions, OutputId, OutputScale, OutputTransform, Submission, DRM_FORMAT_XRGB8888,
+    CursorFault, CursorImage, CursorPlaneSize, Damage, Fourcc, FrameId, FrameTarget, FrameView,
+    Output, OutputBackend, OutputDimensions, OutputId, OutputScale, OutputTransform, Submission,
+    DRM_FORMAT_XRGB8888,
 };
 use crate::sys;
 
@@ -839,7 +841,8 @@ impl Drop for Registration {
 }
 
 /// One scanout buffer the backend owns outright: a dumb buffer, its mapping,
-/// and its framebuffer registration.
+/// and, for the primary's two, its framebuffer registration. A cursor image
+/// has none: the legacy cursor ioctls name it by handle.
 ///
 /// Released in the reverse of acquisition, by field order: `region` is
 /// declared first, so it unmaps before the registration unregisters and
@@ -853,22 +856,21 @@ pub struct ScanoutBuffer {
 }
 
 impl ScanoutBuffer {
-    /// Allocate, map and register one buffer at the mode's size, answering
-    /// the kernel's pitch beside it.
+    /// Allocate and map one buffer, unregistered, answering the kernel's
+    /// pitch beside it.
     ///
     /// The registration guard exists before anything after the allocation
     /// can fail, so every `?` below releases what was taken: the locals drop
     /// in reverse, the mapping first.
-    fn allocate(card: &Card, width: u32, height: u32) -> Result<(ScanoutBuffer, u32), String> {
+    fn map(card: &Card, width: u32, height: u32) -> Result<(ScanoutBuffer, u32), String> {
         let buffer = sys::drm_create_dumb(&**card, width, height)?;
-        let mut registration = Registration {
+        let registration = Registration {
             card: Arc::clone(card),
             handle: buffer.handle,
             fb_id: 0,
         };
         buffer_covers_scanout(buffer.pitch, width, height, buffer.size)?;
         let region = sys::drm_map_dumb(&**card, &buffer)?;
-        registration.fb_id = sys::drm_add_fb(&**card, width, height, buffer.pitch, buffer.handle)?;
         Ok((
             ScanoutBuffer {
                 region,
@@ -876,6 +878,15 @@ impl ScanoutBuffer {
             },
             buffer.pitch,
         ))
+    }
+
+    /// Allocate, map and register one buffer at the mode's size. A refused
+    /// registration drops the mapped buffer, which releases it.
+    fn allocate(card: &Card, width: u32, height: u32) -> Result<(ScanoutBuffer, u32), String> {
+        let (mut buffer, pitch) = ScanoutBuffer::map(card, width, height)?;
+        let handle = buffer.registration.handle;
+        buffer.registration.fb_id = sys::drm_add_fb(&**card, width, height, pitch, handle)?;
+        Ok((buffer, pitch))
     }
 }
 
@@ -887,6 +898,8 @@ impl ScanoutBuffer {
 pub trait ScanoutMemory {
     fn bytes_mut(&mut self) -> &mut [u8];
     fn fb_id(&self) -> u32;
+    /// The GEM handle, which a cursor image is named by.
+    fn handle(&self) -> u32;
 }
 
 impl ScanoutMemory for ScanoutBuffer {
@@ -896,6 +909,10 @@ impl ScanoutMemory for ScanoutBuffer {
 
     fn fb_id(&self) -> u32 {
         self.registration.fb_id
+    }
+
+    fn handle(&self) -> u32 {
+        self.registration.handle
     }
 }
 
@@ -909,6 +926,15 @@ pub trait ScanoutCrtc {
     /// Turn the CRTC off: no mode, no framebuffer, no connector, so the
     /// sink loses its signal and sleeps. `set` lights it again.
     fn off(&mut self) -> Result<(), String>;
+    /// Show a cursor image with its corner at `x`, `y`.
+    fn show_cursor(
+        &mut self,
+        shape: sys::CursorShape,
+        x: i32,
+        y: i32,
+    ) -> Result<(), sys::DrmFailure>;
+    /// Move the cursor image shown.
+    fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), sys::DrmFailure>;
     /// Take any image off the CRTC's cursor plane.
     fn hide_cursor(&mut self) -> Result<(), sys::DrmFailure>;
 }
@@ -954,6 +980,19 @@ impl ScanoutCrtc for CardCrtc {
 
     fn off(&mut self) -> Result<(), String> {
         self.modeset(None)
+    }
+
+    fn show_cursor(
+        &mut self,
+        shape: sys::CursorShape,
+        x: i32,
+        y: i32,
+    ) -> Result<(), sys::DrmFailure> {
+        sys::drm_cursor_show(&*self.card, self.crtc_id, shape, x, y)
+    }
+
+    fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), sys::DrmFailure> {
+        sys::drm_cursor_move(&*self.card, self.crtc_id, x, y)
     }
 
     fn hide_cursor(&mut self) -> Result<(), sys::DrmFailure> {
@@ -1017,16 +1056,25 @@ struct Slot<M> {
     stale: bool,
 }
 
+/// The cursor plane's two images at the plane's size, written alternately
+/// so the one being scanned out is never the one being written.
+struct CursorImages<M> {
+    buffers: [M; 2],
+    size: CursorPlaneSize,
+    /// Which of `buffers` the next image goes into.
+    next: usize,
+}
+
 /// What the cursor plane probe found, for the KMS marker: one
 /// whitespace-free field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CursorReport {
     /// Discovery listed no cursor plane for the driven CRTC.
     Absent,
-    /// The planes or the plane's size could not be read, or the plane
-    /// refused a clear.
+    /// The planes, the plane's size or its two images could not be had,
+    /// or the plane refused a clear.
     Unavailable(sys::DrmFailure),
-    /// The plane, clear, at this size as used: capped at
+    /// The plane is the pointer's, at this size as used: capped at
     /// `MAX_CURSOR_DIMENSION`.
     Plane(CursorPlaneSize),
 }
@@ -1075,16 +1123,105 @@ fn cursor_listed(planes: &Planes) -> Result<(), CursorReport> {
     }
 }
 
-/// The cursor plane's size as used, when discovery found a cursor plane
-/// for the driven CRTC. Never fatal.
-fn cursor_plane(card: &Card, planes: &Planes) -> Result<CursorPlaneSize, CursorReport> {
+/// One cursor image buffer. The legacy cursor ioctls read it at a pitch of
+/// exactly `width * 4`, so a driver that pads the row cannot be used.
+fn cursor_buffer(card: &Card, width: u32, height: u32) -> Result<ScanoutBuffer, CursorReport> {
+    let refused = |operation| CursorReport::Unavailable(sys::DrmFailure::Refused { operation });
+    let (buffer, pitch) =
+        ScanoutBuffer::map(card, width, height).map_err(|_| refused("CURSOR_BUFFER"))?;
+    if Some(pitch) != width.checked_mul(4) {
+        return Err(refused("CURSOR_PITCH"));
+    }
+    Ok(buffer)
+}
+
+/// The cursor plane's size as used and two images, when discovery found a
+/// cursor plane for the driven CRTC. Never fatal: without one the pointer
+/// is drawn into the frame.
+fn cursor_plane(
+    card: &Card,
+    planes: &Planes,
+) -> Result<([ScanoutBuffer; 2], CursorPlaneSize), CursorReport> {
     cursor_listed(planes)?;
     let width = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Width))?;
     let height = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Height))?;
-    Ok(CursorPlaneSize {
+    let first = cursor_buffer(card, width, height)?;
+    let second = cursor_buffer(card, width, height)?;
+    let size = CursorPlaneSize {
         width: usize::try_from(width).unwrap_or(0),
         height: usize::try_from(height).unwrap_or(0),
-    })
+    };
+    Ok(([first, second], size))
+}
+
+/// Write `image` into a plane-sized buffer: the image at the top left, and
+/// every other pixel transparent. Premultiplied alpha is copied as it is;
+/// an opaque image's padding byte becomes full alpha.
+fn write_cursor(
+    target: &mut [u8],
+    size: CursorPlaneSize,
+    image: &CursorImage<'_>,
+) -> Result<(), CursorFault> {
+    if image.width > size.width || image.height > size.height {
+        return Err(CursorFault::Image);
+    }
+    let row = size.width.checked_mul(4).ok_or(CursorFault::Image)?;
+    let image_row = image.width.checked_mul(4).ok_or(CursorFault::Image)?;
+    let target = target
+        .get_mut(..row.checked_mul(size.height).ok_or(CursorFault::Image)?)
+        .ok_or(CursorFault::Image)?;
+    let source = image
+        .pixels
+        .get(
+            ..image_row
+                .checked_mul(image.height)
+                .ok_or(CursorFault::Image)?,
+        )
+        .ok_or(CursorFault::Image)?;
+    let mut source_rows = source.chunks_exact(image_row.max(1));
+    for line in target.chunks_exact_mut(row.max(1)) {
+        let (left, right) = line.split_at_mut(image_row.min(line.len()));
+        match source_rows.next().filter(|_| image_row != 0) {
+            Some(pixels) => {
+                for (out, &[blue, green, red, alpha]) in left
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels.as_chunks::<4>().0)
+                {
+                    *out = [blue, green, red, if image.opaque { 0xff } else { alpha }];
+                }
+                right.fill(0);
+            }
+            None => line.fill(0),
+        }
+    }
+    Ok(())
+}
+
+/// One axis of the plane's corner: `at` clamped to where an image `extent`
+/// wide is wholly off an output `span` wide and no further, so a hotspot
+/// far outside its image never asks the kernel for a position it refuses.
+fn plane_coordinate(at: i64, extent: usize, span: usize) -> i32 {
+    let low = i64::try_from(extent).map_or(i64::MIN, i64::wrapping_neg);
+    let high = i64::try_from(span).unwrap_or(i64::MAX);
+    let clamped = at
+        .max(low.max(i64::from(i32::MIN)))
+        .min(high.min(i64::from(i32::MAX)));
+    i32::try_from(clamped).unwrap_or(0)
+}
+
+/// The fault a refused cursor request reports, without allocating.
+fn cursor_fault(failure: sys::DrmFailure) -> CursorFault {
+    match failure {
+        sys::DrmFailure::Errno { operation, errno } => CursorFault::Refused { operation, errno },
+        sys::DrmFailure::Refused { operation }
+        | sys::DrmFailure::Interrupted { operation }
+        | sys::DrmFailure::Exceeds { operation, .. } => CursorFault::Refused {
+            operation,
+            errno: 0,
+        },
+    }
 }
 
 /// Two scanout buffers alternating on one CRTC: the KMS output backend.
@@ -1104,6 +1241,9 @@ pub struct SwapChain<C, M> {
     /// Declared first so its teardown runs first: see `CardCrtc`.
     crtc: C,
     buffers: [Slot<M>; 2],
+    /// The cursor plane's images, when the CRTC has a plane that took the
+    /// probe. After `crtc`, so the plane is hidden before they are freed.
+    cursor: Option<CursorImages<M>>,
     /// Which of `buffers` is front: 0 or 1.
     front: usize,
     /// The frame a flip is in flight for, and the buffer it flips to.
@@ -1175,6 +1315,7 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
                     stale: true,
                 },
             ],
+            cursor: None,
             front: 0,
             queued: None,
             shown: false,
@@ -1192,17 +1333,32 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
         Ok(chain)
     }
 
-    /// Clear the cursor plane discovery found, which a CRTC with no working
-    /// cursor refuses: whatever an earlier master left there is not this
-    /// compositor's pointer.
-    fn clear_cursor(&mut self, plane: Result<CursorPlaneSize, CursorReport>) -> CursorReport {
-        match plane {
-            Ok(size) => match self.crtc.hide_cursor() {
-                Ok(()) => CursorReport::Plane(size),
-                Err(failure) => CursorReport::Unavailable(failure),
-            },
-            Err(report) => report,
+    /// Take the cursor plane, given its two images: cleared transparent,
+    /// and kept only if the plane takes a hide, which a CRTC with no
+    /// working cursor refuses. Refused images are dropped, which frees them.
+    fn with_cursor(mut self, images: [M; 2], size: CursorPlaneSize) -> (Self, CursorReport) {
+        let mut images = images;
+        let bytes = size.width.saturating_mul(size.height).saturating_mul(4);
+        for image in &mut images {
+            let Some(pixels) = image.bytes_mut().get_mut(..bytes) else {
+                return (
+                    self,
+                    CursorReport::Unavailable(sys::DrmFailure::Refused {
+                        operation: "CURSOR_BUFFER_SHORT",
+                    }),
+                );
+            };
+            pixels.fill(0);
         }
+        if let Err(failure) = self.crtc.hide_cursor() {
+            return (self, CursorReport::Unavailable(failure));
+        }
+        self.cursor = Some(CursorImages {
+            buffers: images,
+            size,
+            next: 0,
+        });
+        (self, CursorReport::Plane(size))
     }
 
     fn fb_id(&self, index: usize) -> Result<u32, String> {
@@ -1405,6 +1561,57 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         self.shown = true;
         Ok(())
     }
+
+    fn cursor_plane(&self) -> Option<CursorPlaneSize> {
+        self.cursor.as_ref().map(|images| images.size)
+    }
+
+    /// Written into the image not on glass, then shown with `CURSOR2`, so
+    /// the plane never scans out a half-written image.
+    fn show_cursor(
+        &mut self,
+        image: CursorImage<'_>,
+        corner: (i64, i64),
+    ) -> Result<(), CursorFault> {
+        let output = self.output.dimensions;
+        let images = self.cursor.as_mut().ok_or(CursorFault::Absent)?;
+        let size = images.size;
+        let index = images.next;
+        let memory = images.buffers.get_mut(index).ok_or(CursorFault::Absent)?;
+        write_cursor(memory.bytes_mut(), size, &image)?;
+        let axis = |value: usize| u32::try_from(value).map_err(|_| CursorFault::Image);
+        let hotspot = |at: i64, extent: usize| {
+            let last = i64::try_from(extent.saturating_sub(1)).unwrap_or(0);
+            i32::try_from(at.max(0).min(last)).unwrap_or(0)
+        };
+        let shape = sys::CursorShape {
+            handle: memory.handle(),
+            width: axis(size.width)?,
+            height: axis(size.height)?,
+            hot_x: hotspot(image.hotspot.0, image.width),
+            hot_y: hotspot(image.hotspot.1, image.height),
+        };
+        let x = plane_coordinate(corner.0, size.width, output.width);
+        let y = plane_coordinate(corner.1, size.height, output.height);
+        self.crtc.show_cursor(shape, x, y).map_err(cursor_fault)?;
+        images.next = index ^ 1;
+        Ok(())
+    }
+
+    fn move_cursor(&mut self, corner: (i64, i64)) -> Result<(), CursorFault> {
+        let output = self.output.dimensions;
+        let size = self.cursor.as_ref().ok_or(CursorFault::Absent)?.size;
+        let x = plane_coordinate(corner.0, size.width, output.width);
+        let y = plane_coordinate(corner.1, size.height, output.height);
+        self.crtc.move_cursor(x, y).map_err(cursor_fault)
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), CursorFault> {
+        if self.cursor.is_none() {
+            return Ok(());
+        }
+        self.crtc.hide_cursor().map_err(cursor_fault)
+    }
 }
 
 /// A zeroed buffer of `size` bytes, or the reason there is none. Not `vec!`,
@@ -1583,10 +1790,13 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
         pending: Vec::with_capacity(sys::DRM_EVENT_VBLANK_LEN * 4),
         chunk: zeroed(4096)?,
     };
-    let plane = cursor_plane(&card, &discovery.planes);
+    let cursor = cursor_plane(&card, &discovery.planes);
     let mut chain = SwapChain::new(crtc, [first, second], output, stride)?;
     chain.idle = idle_sleep(&discovery.driver);
-    let cursor = chain.clear_cursor(plane);
+    let (chain, cursor) = match cursor {
+        Ok((images, size)) => chain.with_cursor(images, size),
+        Err(report) => (chain, report),
+    };
     let described = format!(
         "{} fb={},{} modeset=ok cursor={cursor}",
         discovery.describe(),
@@ -1630,15 +1840,31 @@ fn idle_sleep(driver: &str) -> Option<Duration> {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::{ScanoutCrtc, ScanoutMemory, SwapChain};
-    use crate::output::{Output, OutputDimensions, OutputId, OutputScale, OutputTransform};
+    use crate::output::{
+        CursorPlaneSize, Output, OutputDimensions, OutputId, OutputScale, OutputTransform,
+    };
     use crate::sys;
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum CrtcCall {
-        Flip { fb_id: u32, cookie: u64 },
-        Set { fb_id: u32 },
+        Flip {
+            fb_id: u32,
+            cookie: u64,
+        },
+        Set {
+            fb_id: u32,
+        },
         Off,
+        CursorShow {
+            shape: sys::CursorShape,
+            x: i32,
+            y: i32,
+        },
+        CursorMove {
+            x: i32,
+            y: i32,
+        },
         CursorHide,
     }
 
@@ -1651,6 +1877,22 @@ pub(crate) mod testing {
     }
 
     pub struct RecordingCrtc(pub Arc<Mutex<CrtcLog>>);
+
+    impl RecordingCrtc {
+        /// Record a cursor request, or refuse it once when asked to.
+        fn cursor(&mut self, call: CrtcCall) -> Result<(), sys::DrmFailure> {
+            let refused = sys::DrmFailure::Errno {
+                operation: "CURSOR_TEST",
+                errno: 22,
+            };
+            let mut log = self.0.lock().map_err(|_| refused)?;
+            if std::mem::take(&mut log.fail_next_cursor) {
+                return Err(refused);
+            }
+            log.calls.push(call);
+            Ok(())
+        }
+    }
 
     impl ScanoutCrtc for RecordingCrtc {
         fn flip(&mut self, fb_id: u32, cookie: u64) -> Result<(), String> {
@@ -1677,17 +1919,21 @@ pub(crate) mod testing {
             Ok(())
         }
 
+        fn show_cursor(
+            &mut self,
+            shape: sys::CursorShape,
+            x: i32,
+            y: i32,
+        ) -> Result<(), sys::DrmFailure> {
+            self.cursor(CrtcCall::CursorShow { shape, x, y })
+        }
+
+        fn move_cursor(&mut self, x: i32, y: i32) -> Result<(), sys::DrmFailure> {
+            self.cursor(CrtcCall::CursorMove { x, y })
+        }
+
         fn hide_cursor(&mut self) -> Result<(), sys::DrmFailure> {
-            let refused = sys::DrmFailure::Errno {
-                operation: "CURSOR_TEST",
-                errno: 22,
-            };
-            let mut log = self.0.lock().map_err(|_| refused)?;
-            if std::mem::take(&mut log.fail_next_cursor) {
-                return Err(refused);
-            }
-            log.calls.push(CrtcCall::CursorHide);
-            Ok(())
+            self.cursor(CrtcCall::CursorHide)
         }
     }
 
@@ -1705,9 +1951,22 @@ pub(crate) mod testing {
         fn fb_id(&self) -> u32 {
             self.fb_id
         }
+
+        /// The framebuffer id stands in for the handle: distinct per buffer.
+        fn handle(&self) -> u32 {
+            self.fb_id
+        }
     }
 
     pub type TestChain = SwapChain<RecordingCrtc, TestMemory>;
+
+    /// `bytes` of `0xee`, named `handle`: a cursor image's buffer.
+    pub fn memory(handle: u32, bytes: usize) -> TestMemory {
+        TestMemory {
+            fb_id: handle,
+            view: vec![0xee; bytes],
+        }
+    }
 
     /// A chain at `width`x`height`, its buffers pre-filled with `0xee` so a
     /// copy that skipped a row is visible, and the log its CRTC writes.
@@ -1734,10 +1993,35 @@ pub(crate) mod testing {
         (chain, log)
     }
 
+    /// `chain`'s, with a `side`x`side` cursor plane whose images (handles
+    /// 51 and 52) are pre-filled with `0xee`. The probe's hide is cleared
+    /// from the log.
+    pub fn chain_with_cursor(
+        width: usize,
+        height: usize,
+        side: usize,
+    ) -> (TestChain, Arc<Mutex<CrtcLog>>) {
+        let (chain, log) = chain(width, height);
+        let size = CursorPlaneSize {
+            width: side,
+            height: side,
+        };
+        let bytes = side * side * 4;
+        let (chain, report) = chain.with_cursor([memory(51, bytes), memory(52, bytes)], size);
+        assert_eq!(report, super::CursorReport::Plane(size));
+        log.lock().unwrap().calls.clear();
+        (chain, log)
+    }
+
     impl TestChain {
         /// The bytes buffer `index` holds.
         pub fn buffer(&self, index: usize) -> &[u8] {
             &self.buffers[index].memory.view
+        }
+
+        /// The bytes cursor image `index` holds.
+        pub fn cursor_buffer(&self, index: usize) -> &[u8] {
+            &self.cursor.as_ref().unwrap().buffers[index].view
         }
 
         pub fn front_index(&self) -> usize {
@@ -2186,6 +2470,86 @@ mod tests {
         assert_eq!(chain.present().unwrap(), Submission::Queued(FIRST_FLIP));
     }
 
+    fn cursor(pixels: &[u8], width: usize, opaque: bool, hotspot: (i64, i64)) -> CursorImage<'_> {
+        CursorImage {
+            pixels,
+            width,
+            height: pixels.len() / 4 / width,
+            opaque,
+            hotspot,
+        }
+    }
+
+    const PLANE_4: CursorPlaneSize = CursorPlaneSize {
+        width: 4,
+        height: 3,
+    };
+
+    /// The image sits at the top left of a plane-sized buffer and every
+    /// other byte is cleared, whatever the buffer held: the hardware reads
+    /// all of it. Premultiplied alpha is copied as it is.
+    #[test]
+    fn a_cursor_image_is_padded_transparent_to_the_plane() {
+        let pixels = [1, 2, 3, 0x80, 4, 5, 6, 0x40];
+        let mut target = [0xee; 4 * 3 * 4];
+        write_cursor(&mut target, PLANE_4, &cursor(&pixels, 2, false, (0, 0))).unwrap();
+        let mut expected = [0u8; 4 * 3 * 4];
+        expected[..8].copy_from_slice(&pixels);
+        assert_eq!(target, expected);
+    }
+
+    /// An XRGB image's fourth byte is padding, so the plane is told opaque.
+    #[test]
+    fn an_opaque_cursor_image_gets_full_alpha() {
+        let pixels = [1, 2, 3, 0, 4, 5, 6, 0x11];
+        let mut target = [0u8; 4 * 3 * 4];
+        write_cursor(&mut target, PLANE_4, &cursor(&pixels, 1, true, (0, 0))).unwrap();
+        assert_eq!(target[..4], [1, 2, 3, 0xff]);
+        assert_eq!(target[16..20], [4, 5, 6, 0xff]);
+        assert!(target[4..16].iter().all(|byte| *byte == 0));
+    }
+
+    /// An image larger than the plane, or bytes short of what it claims, is
+    /// refused rather than cropped or read past.
+    #[test]
+    fn a_cursor_image_that_does_not_fit_is_refused() {
+        let mut target = [0u8; 4 * 3 * 4];
+        let wide = [0u8; 5 * 4];
+        assert_eq!(
+            write_cursor(&mut target, PLANE_4, &cursor(&wide, 5, false, (0, 0))),
+            Err(CursorFault::Image)
+        );
+        let short = CursorImage {
+            height: 2,
+            ..cursor(&wide[..8], 2, false, (0, 0))
+        };
+        assert_eq!(
+            write_cursor(&mut target, PLANE_4, &short),
+            Err(CursorFault::Image)
+        );
+        assert_eq!(
+            write_cursor(
+                &mut target[..20],
+                PLANE_4,
+                &cursor(&wide[..8], 2, false, (0, 0))
+            ),
+            Err(CursorFault::Image)
+        );
+    }
+
+    /// The corner may be off the output, but no further than where the
+    /// image is wholly hidden, so a far hotspot asks nothing the kernel's
+    /// overflow check refuses.
+    #[test]
+    fn a_plane_corner_is_clamped_to_just_off_the_output() {
+        assert_eq!(plane_coordinate(10, 64, 800), 10);
+        assert_eq!(plane_coordinate(-6, 64, 800), -6);
+        assert_eq!(plane_coordinate(-1_000, 64, 800), -64);
+        assert_eq!(plane_coordinate(i64::MIN, 64, 800), -64);
+        assert_eq!(plane_coordinate(5_000, 64, 800), 800);
+        assert_eq!(plane_coordinate(i64::MAX, 64, 800), 800);
+    }
+
     /// The kernel's extent, capped by the largest cursor td draws; zero and
     /// a refusal leave the plane unused.
     #[test]
@@ -2256,31 +2620,140 @@ mod tests {
         assert_eq!(refused.to_string(), "unavailable/CURSOR_HIDE/errno6");
     }
 
-    /// A found plane is cleared once, after the modeset, and reported at
-    /// its size; one that refuses is reported unavailable; without one
-    /// nothing is asked.
+    /// Each image goes into the buffer not on glass, and is shown by its
+    /// handle with its hotspot; a move names only the corner; and nothing
+    /// of it is a flip.
     #[test]
-    fn a_found_cursor_plane_is_cleared_and_reported() {
-        let size = CursorPlaneSize {
-            width: 64,
-            height: 64,
+    fn cursor_images_alternate_and_motion_is_a_move() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 2 * 2 * 4];
+        let image = cursor(&pixels, 2, false, (1, 1));
+        chain.show_cursor(image, (10, -1)).unwrap();
+        chain.show_cursor(image, (11, 2)).unwrap();
+        chain.move_cursor((-500, 60)).unwrap();
+        chain.hide_cursor().unwrap();
+        let shape = |handle| sys::CursorShape {
+            handle,
+            width: 4,
+            height: 4,
+            hot_x: 1,
+            hot_y: 1,
         };
-        let (mut chain, log) = testing::chain(4, 3);
-        assert_eq!(chain.clear_cursor(Ok(size)), CursorReport::Plane(size));
         assert_eq!(
             log.lock().unwrap().calls,
-            [CrtcCall::Set { fb_id: 41 }, CrtcCall::CursorHide]
+            [
+                CrtcCall::CursorShow {
+                    shape: shape(51),
+                    x: 10,
+                    y: -1
+                },
+                CrtcCall::CursorShow {
+                    shape: shape(52),
+                    x: 11,
+                    y: 2
+                },
+                CrtcCall::CursorMove { x: -4, y: 50 },
+                CrtcCall::CursorHide,
+            ]
         );
-        log.lock().unwrap().fail_next_cursor = true;
+        for index in 0..2 {
+            let written = chain.cursor_buffer(index);
+            assert_eq!(written[..8], [9; 8]);
+            assert!(written[8..16].iter().all(|byte| *byte == 0));
+        }
+    }
+
+    /// A hotspot outside its image is the client's accumulator, not a pixel:
+    /// the corner carries it, and the hotspot the plane is told stays inside.
+    #[test]
+    fn a_hotspot_outside_its_image_is_clamped_into_it() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 2 * 2 * 4];
+        chain
+            .show_cursor(cursor(&pixels, 2, false, (-7, 40)), (3, 3))
+            .unwrap();
+        let calls = &log.lock().unwrap().calls;
         assert!(matches!(
-            chain.clear_cursor(Ok(size)),
-            CursorReport::Unavailable(sys::DrmFailure::Errno { errno: 22, .. })
+            calls.as_slice(),
+            [CrtcCall::CursorShow {
+                shape: sys::CursorShape {
+                    hot_x: 0,
+                    hot_y: 1,
+                    ..
+                },
+                x: 3,
+                y: 3
+            }]
         ));
+    }
+
+    /// A refused show leaves the plane's next image where it was, and the
+    /// fault names the request; a chain with no plane asks nothing.
+    #[test]
+    fn a_refused_cursor_request_is_reported_and_no_plane_asks_nothing() {
+        let (mut chain, log) = testing::chain_with_cursor(100, 50, 4);
+        let pixels = [9; 4];
+        log.lock().unwrap().fail_next_cursor = true;
         assert_eq!(
-            chain.clear_cursor(Err(CursorReport::Absent)),
-            CursorReport::Absent
+            chain.show_cursor(cursor(&pixels, 1, false, (0, 0)), (0, 0)),
+            Err(CursorFault::Refused {
+                operation: "CURSOR_TEST",
+                errno: 22
+            })
         );
-        assert_eq!(log.lock().unwrap().calls.len(), 2);
+        chain
+            .show_cursor(cursor(&pixels, 1, false, (0, 0)), (0, 0))
+            .unwrap();
+        assert!(matches!(
+            log.lock().unwrap().calls.as_slice(),
+            [CrtcCall::CursorShow {
+                shape: sys::CursorShape { handle: 51, .. },
+                ..
+            }]
+        ));
+
+        let (mut bare, log) = testing::chain(100, 50);
+        assert_eq!(bare.cursor_plane(), None);
+        assert_eq!(bare.hide_cursor(), Ok(()));
+        assert_eq!(
+            bare.show_cursor(cursor(&pixels, 1, false, (0, 0)), (0, 0)),
+            Err(CursorFault::Absent)
+        );
+        assert_eq!(bare.move_cursor((0, 0)), Err(CursorFault::Absent));
+        assert!(log
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .all(|call| matches!(call, CrtcCall::Set { .. })));
+    }
+
+    /// The probe keeps a plane only if it takes a clear, and short images
+    /// are not kept; a kept plane's images start transparent.
+    #[test]
+    fn a_cursor_plane_that_refuses_the_probe_is_not_used() {
+        let size = CursorPlaneSize {
+            width: 2,
+            height: 2,
+        };
+        let (chain, log) = testing::chain(100, 50);
+        log.lock().unwrap().fail_next_cursor = true;
+        let images = || [testing::memory(51, 16), testing::memory(52, 16)];
+        let (chain, report) = chain.with_cursor(images(), size);
+        assert!(matches!(report, CursorReport::Unavailable(_)));
+        assert_eq!(chain.cursor_plane(), None);
+
+        let (chain, report) = chain.with_cursor(images(), size);
+        assert_eq!(report, CursorReport::Plane(size));
+        assert_eq!(chain.cursor_plane(), Some(size));
+        assert!(chain.cursor_buffer(0).iter().all(|byte| *byte == 0));
+        assert!(chain.cursor_buffer(1).iter().all(|byte| *byte == 0));
+
+        let (chain, _) = testing::chain(100, 50);
+        let short = [testing::memory(51, 15), testing::memory(52, 16)];
+        let (chain, report) = chain.with_cursor(short, size);
+        assert!(matches!(report, CursorReport::Unavailable(_)));
+        assert_eq!(chain.cursor_plane(), None);
     }
 
     /// One DRM event: `kind`, a 32-byte length, the cookie, and CRTC `crtc`.

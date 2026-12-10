@@ -149,22 +149,27 @@ const DRM_IOCTL_MODE_GETPLANERESOURCES: usize = 0xc010_64b5;
 const DRM_IOCTL_MODE_GETPLANE: usize = 0xc020_64b6;
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;
 
-/// The cursor two. `GET_CAP` (0xc010_640c, 16-byte `drm_get_cap`) reads the
+/// The cursor three. `GET_CAP` (0xc010_640c, 16-byte `drm_get_cap`) reads the
 /// cursor plane's size and nothing else: `CursorCap` names the two
-/// capabilities. `MODE_CURSOR` (0xc01c_64a3, 28-byte `drm_mode_cursor`)
-/// clears the CRTC's cursor plane; it is `DRM_MASTER` and sends no
-/// completion event. It is the legacy path beside the atomic migration,
-/// which moves the cursor to the cursor plane's own properties.
+/// capabilities. `MODE_CURSOR2` (0xc024_64bb, 36-byte `drm_mode_cursor2`)
+/// puts a dumb buffer, named by its GEM handle, on the CRTC's cursor plane
+/// with a hotspot; `MODE_CURSOR` (0xc01c_64a3, 28-byte `drm_mode_cursor`)
+/// moves or hides it. Both are `DRM_MASTER` and send no completion event.
+/// They are the legacy path beside the atomic migration, which moves the
+/// cursor to the cursor plane's own properties.
 const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;
 const DRM_IOCTL_MODE_CURSOR: usize = 0xc01c_64a3;
+const DRM_IOCTL_MODE_CURSOR2: usize = 0xc024_64bb;
 
 /// `DRM_CAP_CURSOR_WIDTH` and `DRM_CAP_CURSOR_HEIGHT`. The kernel answers 64
 /// for a driver that never set a size, so the plane's presence is read from
 /// discovery rather than from these.
 const DRM_CAP_CURSOR_WIDTH: u64 = 0x8;
 const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;
-/// `DRM_MODE_CURSOR_BO`: set the image, or with handle 0 clear it.
+/// `DRM_MODE_CURSOR_BO` (set or, with handle 0, clear the image) and
+/// `DRM_MODE_CURSOR_MOVE` (take `x` and `y`).
 const DRM_MODE_CURSOR_BO: u32 = 0x01;
+const DRM_MODE_CURSOR_MOVE: u32 = 0x02;
 
 /// `DRM_CLIENT_CAP_UNIVERSAL_PLANES`.
 const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
@@ -423,6 +428,7 @@ fn ioctl_checked(
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
             | DRM_IOCTL_MODE_CURSOR
+            | DRM_IOCTL_MODE_CURSOR2
     ) {
         return Err(format!(
             "{operation}: refusing unreviewed ioctl request {request:#x}"
@@ -2025,6 +2031,32 @@ struct DrmModeCursor {
     handle: u32,
 }
 
+/// The kernel's `struct drm_mode_cursor2`: `drm_mode_cursor` and a hotspot.
+#[repr(C)]
+struct DrmModeCursor2 {
+    flags: u32,
+    crtc_id: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    handle: u32,
+    hot_x: i32,
+    hot_y: i32,
+}
+
+/// One cursor image: a dumb buffer's GEM handle, its size, and the pixel of
+/// it the pointer sits on. The kernel reads the buffer as ARGB8888 at a
+/// pitch of `width * 4`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CursorShape {
+    pub handle: u32,
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: i32,
+    pub hot_y: i32,
+}
+
 /// The cursor plane's width or height as the driver states it.
 pub fn drm_cursor_cap(card: &impl AsRawFd, cap: CursorCap) -> Result<u64, DrmFailure> {
     let capability = match cap {
@@ -2042,6 +2074,59 @@ pub fn drm_cursor_cap(card: &impl AsRawFd, cap: CursorCap) -> Result<u64, DrmFai
         "GET_CAP",
     )?;
     Ok(request.value)
+}
+
+/// Show `shape` on `crtc_id`'s cursor plane with its corner at `x`, `y`.
+pub fn drm_cursor_show(
+    card: &impl AsRawFd,
+    crtc_id: u32,
+    shape: CursorShape,
+    x: i32,
+    y: i32,
+) -> Result<(), DrmFailure> {
+    let mut request = DrmModeCursor2 {
+        flags: DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE,
+        crtc_id,
+        x,
+        y,
+        width: shape.width,
+        height: shape.height,
+        handle: shape.handle,
+        hot_x: shape.hot_x,
+        hot_y: shape.hot_y,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_CURSOR2,
+        std::ptr::from_mut(&mut request) as usize,
+        "CURSOR2",
+    )?;
+    Ok(())
+}
+
+/// Move the image `crtc_id`'s cursor plane shows to `x`, `y`.
+pub fn drm_cursor_move(
+    card: &impl AsRawFd,
+    crtc_id: u32,
+    x: i32,
+    y: i32,
+) -> Result<(), DrmFailure> {
+    let mut request = DrmModeCursor {
+        flags: DRM_MODE_CURSOR_MOVE,
+        crtc_id,
+        x,
+        y,
+        width: 0,
+        height: 0,
+        handle: 0,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_CURSOR,
+        std::ptr::from_mut(&mut request) as usize,
+        "CURSOR_MOVE",
+    )?;
+    Ok(())
 }
 
 /// Take the image off `crtc_id`'s cursor plane: a buffer of handle 0.
@@ -2445,6 +2530,7 @@ mod tests {
             DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
             DRM_IOCTL_GET_CAP,
             DRM_IOCTL_MODE_CURSOR,
+            DRM_IOCTL_MODE_CURSOR2,
         ] {
             let error = drm_ioctl(-1, request, 0, "pinned").unwrap_err();
             assert!(error.contains("invalid descriptor -1"), "{error}");
@@ -2560,6 +2646,10 @@ mod tests {
             ),
             (DRM_IOCTL_GET_CAP, std::mem::size_of::<DrmGetCap>()),
             (DRM_IOCTL_MODE_CURSOR, std::mem::size_of::<DrmModeCursor>()),
+            (
+                DRM_IOCTL_MODE_CURSOR2,
+                std::mem::size_of::<DrmModeCursor2>(),
+            ),
         ] {
             assert_eq!(argument_size(request), size, "{request:#x}");
         }
@@ -2606,9 +2696,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<DrmModeObjGetProperties>(), 32);
         assert_eq!(std::mem::size_of::<DrmModeGetProperty>(), 64);
         assert_eq!(std::mem::size_of::<DrmModeGetBlob>(), 16);
-        // The cursor two: two `__u64`, and seven 32-bit words.
+        // The cursor three: two `__u64`, seven 32-bit words, and nine.
         assert_eq!(std::mem::size_of::<DrmGetCap>(), 16);
         assert_eq!(std::mem::size_of::<DrmModeCursor>(), 28);
+        assert_eq!(std::mem::size_of::<DrmModeCursor2>(), 36);
     }
 
     /// The cursor structs are runs of same-sized words, so an order slip
@@ -2625,9 +2716,18 @@ mod tests {
         assert_eq!(offset_of!(DrmModeCursor, width), 16);
         assert_eq!(offset_of!(DrmModeCursor, height), 20);
         assert_eq!(offset_of!(DrmModeCursor, handle), 24);
+        assert_eq!(offset_of!(DrmModeCursor2, flags), 0);
+        assert_eq!(offset_of!(DrmModeCursor2, crtc_id), 4);
+        assert_eq!(offset_of!(DrmModeCursor2, x), 8);
+        assert_eq!(offset_of!(DrmModeCursor2, y), 12);
+        assert_eq!(offset_of!(DrmModeCursor2, width), 16);
+        assert_eq!(offset_of!(DrmModeCursor2, height), 20);
+        assert_eq!(offset_of!(DrmModeCursor2, handle), 24);
+        assert_eq!(offset_of!(DrmModeCursor2, hot_x), 28);
+        assert_eq!(offset_of!(DrmModeCursor2, hot_y), 32);
         // The capability and flag numbers, from drm.h and drm_mode.h.
         assert_eq!((DRM_CAP_CURSOR_WIDTH, DRM_CAP_CURSOR_HEIGHT), (8, 9));
-        assert_eq!(DRM_MODE_CURSOR_BO, 1);
+        assert_eq!((DRM_MODE_CURSOR_BO, DRM_MODE_CURSOR_MOVE), (1, 2));
     }
 
     /// Each cursor wrapper reaches the kernel: on a file that is not a card
@@ -2643,6 +2743,18 @@ mod tests {
             drm_cursor_cap(&null, CursorCap::Width),
             Err(errno("GET_CAP"))
         );
+        let shape = CursorShape {
+            handle: 1,
+            width: 64,
+            height: 64,
+            hot_x: 0,
+            hot_y: 0,
+        };
+        assert_eq!(
+            drm_cursor_show(&null, 1, shape, 0, 0),
+            Err(errno("CURSOR2"))
+        );
+        assert_eq!(drm_cursor_move(&null, 1, 0, 0), Err(errno("CURSOR_MOVE")));
         assert_eq!(drm_cursor_hide(&null, 1), Err(errno("CURSOR_HIDE")));
     }
 

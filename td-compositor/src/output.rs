@@ -386,11 +386,52 @@ pub enum OutputEvent {
 }
 
 /// A cursor plane's size in pixels, as td uses it: the driver's, capped at
-/// the largest cursor td draws.
+/// the largest cursor td draws. Every image shown on it is padded to it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CursorPlaneSize {
     pub width: usize,
     pub height: usize,
+}
+
+/// An image for the cursor plane: `height` rows of `width` pixels, each
+/// blue, green, red and alpha, tightly packed. Alpha is premultiplied, as a
+/// `wl_shm` ARGB8888 buffer's is.
+#[derive(Clone, Copy, Debug)]
+pub struct CursorImage<'a> {
+    pub pixels: &'a [u8],
+    pub width: usize,
+    pub height: usize,
+    /// The fourth byte is padding, as in XRGB8888: shown opaque.
+    pub opaque: bool,
+    /// The pixel of the image the pointer sits on.
+    pub hotspot: (i64, i64),
+}
+
+/// Why the cursor plane did not take a request. `Copy`, so a refusal on
+/// the pointer's path allocates nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorFault {
+    /// This backend has no cursor plane.
+    Absent,
+    /// The image is larger than the plane, or its bytes do not describe it.
+    Image,
+    /// The kernel refused the request; `errno` is 0 when it never answered
+    /// one.
+    Refused { operation: &'static str, errno: i32 },
+}
+
+impl std::fmt::Display for CursorFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            CursorFault::Absent => f.write_str("no cursor plane"),
+            CursorFault::Image => f.write_str("the image does not fit the cursor plane"),
+            CursorFault::Refused {
+                operation,
+                errno: 0,
+            } => write!(f, "{operation} refused"),
+            CursorFault::Refused { operation, errno } => write!(f, "{operation}: errno {errno}"),
+        }
+    }
 }
 
 /// Scanout, behind one interface.
@@ -471,6 +512,34 @@ pub trait OutputBackend {
     /// runtime presents nothing until it means to wake it.
     fn sleep_display(&mut self) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// The cursor plane the pointer may be shown on, if this backend drives
+    /// one. Cursor requests take effect outside `present`: they queue no
+    /// frame and complete no `FrameId`.
+    fn cursor_plane(&self) -> Option<CursorPlaneSize> {
+        None
+    }
+
+    /// Show `image` on the cursor plane with its top-left pixel at `corner`
+    /// in output pixels, which may lie partly or wholly off the output.
+    fn show_cursor(
+        &mut self,
+        _image: CursorImage<'_>,
+        _corner: (i64, i64),
+    ) -> Result<(), CursorFault> {
+        Err(CursorFault::Absent)
+    }
+
+    /// Move the image last shown so its top-left pixel is at `corner`.
+    fn move_cursor(&mut self, _corner: (i64, i64)) -> Result<(), CursorFault> {
+        Err(CursorFault::Absent)
+    }
+
+    /// Take the image off the cursor plane. A backend without one has
+    /// nothing to hide.
+    fn hide_cursor(&mut self) -> Result<(), CursorFault> {
+        Ok(())
     }
 
     /// Render `scene` into this backend's target and submit it.
@@ -733,6 +802,40 @@ mod tests {
         assert_eq!(capture(&padded).unwrap(), expected);
         padded[stride + 1] ^= 0xff;
         assert!(capture(&padded).is_err());
+    }
+
+    /// The comparison renders follow the scene's one answer for where the
+    /// pointer is: a frame painted for the cursor plane, without it, is the
+    /// public scene, and one with the pointer drawn is not.
+    #[test]
+    fn a_capture_compares_against_the_frame_painted_for_the_cursor_plane() {
+        let (width, height, stride) = (80, 60, 320);
+        let mut scene = Scene::new();
+        scene.move_pointer(40, 40, width, height);
+        let mut drawn = vec![0u8; stride * height];
+        scene
+            .render_display(&mut drawn, width, height, stride)
+            .unwrap();
+        scene.set_cursor_plane(Some(CursorPlaneSize {
+            width: 64,
+            height: 64,
+        }));
+        let mut planed = vec![0u8; stride * height];
+        scene
+            .render_display(&mut planed, width, height, stride)
+            .unwrap();
+        assert_ne!(drawn, planed, "the plane's frame still draws the pointer");
+        let capture = |pixels: &[u8]| {
+            let view = FrameView {
+                pixels,
+                width,
+                height,
+                stride,
+            };
+            completed_public_ppm(Some(view), &mut Vec::new(), &scene, STAMP)
+        };
+        assert!(capture(&planed).is_ok());
+        assert!(capture(&drawn).is_err());
     }
 
     #[test]
