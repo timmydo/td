@@ -1522,6 +1522,13 @@ impl Scene {
         placement: PopupPlacement,
     ) -> Result<(), String> {
         self.store_surface(key, surface)?;
+        self.place_popup(key, placement);
+        Ok(())
+    }
+
+    /// A popup's placement for pixels already in the scene: the commit
+    /// refilled the surface it holds (`refill_target`).
+    pub fn place_popup(&mut self, key: SurfaceKey, placement: PopupPlacement) {
         // A popup already up keeps the place it was given: a client that
         // recommits its menu has not raised it over a submenu opened since.
         let order = match self.popups.get(&key) {
@@ -1532,7 +1539,25 @@ impl Scene {
             }
         };
         self.popups.insert(key, PlacedPopup { placement, order });
-        Ok(())
+    }
+
+    /// The bytes of `key`'s current surface a copy of this shape may
+    /// overwrite in place; see `Surface::refill_target`.
+    pub(crate) fn refill_target(
+        &mut self,
+        key: SurfaceKey,
+        width: usize,
+        height: usize,
+        format: u32,
+    ) -> Option<&mut [u8]> {
+        self.surfaces
+            .get_mut(&key)?
+            .refill_target(width, height, format)
+    }
+
+    /// The surface `key` currently shows, if it has pixels.
+    pub(crate) fn surface(&self, key: SurfaceKey) -> Option<&Surface> {
+        self.surfaces.get(&key)
     }
 
     /// Store a subsurface frame without introducing a layout leaf. Its parent

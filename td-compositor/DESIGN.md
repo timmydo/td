@@ -2019,6 +2019,21 @@ positioned reads, so client mutation after commit cannot race the renderer.
 The compositor never maps client memory. ARGB8888 follows Wayland's
 premultiplied-alpha rule.
 
+A tile, popup or subsurface whose new buffer has the geometry and format
+of the snapshot the scene already shows is read into that snapshot's
+bytes in place (`Runtime::refill_surface`, `Surface::refill_target`), so
+a client's steady stream of same-sized frames reuses one allocation; the
+commit then carries `Contents::Refilled` instead of a new surface. The
+read runs under the runtime lock, as every render does, so no paint sees
+a read in progress. A read that fails part way (a client shrinking its
+pool under the commit) leaves the snapshot torn between that client's
+own old and new rows, its geometry intact, and fails the commit, which
+ends the client; a paint before the client is removed may show the
+tear. A first map, a new
+size or format, a detached surface, a dismissed popup, the cursor and a
+role-less or retired surface's contents take a fresh copy (`copy_new`).
+The charge and the buffer's release are the same either way.
+
 What that copy becomes is a BUFFER rather than a pixel array. `buffer.rs`
 holds a `SurfaceBuffer` whose one variant today is `ShmSnapshot` — the copied
 bytes, their geometry, and the format the client declared — and the
@@ -2077,7 +2092,9 @@ image with nothing to say why. `chunks_exact(0)` panics, so a zero dimension
 is a panicking shape rather than an empty picture. And `pixel_is_opaque` is
 total only over the two admitted formats, so a third would BLEND where the
 old renderer drew opaque — a changed appearance with no error anywhere.
-`server.rs::copy_buffer` remains the single buffer-ingestion point. It is
+`server.rs::copy_buffer`, and the `copy_new` it falls back to (which the
+cursor and role-less surfaces call directly), remain the single
+buffer-ingestion point; both read client memory through `read_buffer`. It is
 not the only place a `Surface` is constructed — the `selftest` subcommand
 builds a one-pixel one — and that is the point of moving the checks into the
 constructor: they hold at every construction site rather than at a privileged
@@ -2226,7 +2243,7 @@ replaced a cached one before it applied; or the surface or subsurface
 went away, which is every caller of `release_cached_commit` — the
 `wl_subsurface.destroy` and `destroy_surface` paths, and the unreachable
 missing-surface arm this commit added. The cursor site is both of the
-first two — `copy_buffer` sits inside the size check and the release
+first two — `copy_new` sits inside the size check and the release
 sits outside it — which is why counting sites per case gets it wrong.
 
 "Released at commit" was therefore never quite the rule: a teardown releases a

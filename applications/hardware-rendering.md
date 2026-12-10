@@ -358,7 +358,8 @@ deliberately release nothing.
 Three seams are already right and must stay: `Scene::render` is pure
 bytes-in-bytes-out and needs nothing; the output backends
 (`framebuffer.rs` and `drm.rs`) are the only modules that touch the
-display device; and `server.rs::copy_buffer` is the
+display device; and `server.rs::copy_buffer`, with the `copy_new` and
+`read_buffer` beneath it, is the
 single buffer-ingestion point — do not let a second pixel path grow
 elsewhere.
 

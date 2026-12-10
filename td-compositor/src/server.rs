@@ -1,4 +1,6 @@
-use crate::buffer::{BufferCeiling, BufferCharge, ShmSnapshot, Surface, SHM_BYTES_PER_PIXEL};
+use crate::buffer::{
+    BufferCeiling, BufferCharge, Contents, ShmSnapshot, Surface, SHM_BYTES_PER_PIXEL,
+};
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::configure::{Configure, ConfigureTracker, ToplevelState, ViewStatus};
 use crate::keyboard::{KeyboardEvent, KeyboardSnapshot, XKB_KEYMAP};
@@ -4436,15 +4438,54 @@ impl Client {
         )
     }
 
-    fn copy_buffer(buffer: &Buffer) -> Result<Surface, String> {
+    /// The single buffer-ingestion point, for the surfaces the scene shows.
+    /// A buffer of the surface's current geometry and format is read into
+    /// the bytes the scene already holds (`Runtime::refill_surface`); any
+    /// other is copied into storage of its own by `copy_new`, which the
+    /// cursor and role-less surfaces, held outside the scene, use alone.
+    fn copy_buffer(
+        buffer: &Buffer,
+        runtime: &mut Runtime,
+        key: SurfaceKey,
+    ) -> Result<Contents, String> {
+        let read =
+            runtime.refill_surface(key, buffer.width, buffer.height, buffer.format, |pixels| {
+                Self::read_buffer(buffer, pixels)
+            });
+        if let Some(read) = read {
+            read?;
+            return Ok(Contents::Refilled);
+        }
+        Self::copy_new(buffer).map(Contents::Copied)
+    }
+
+    fn copy_new(buffer: &Buffer) -> Result<Surface, String> {
+        let total = buffer
+            .width
+            .checked_mul(SHM_BYTES_PER_PIXEL)
+            .and_then(|row| row.checked_mul(buffer.height))
+            .ok_or_else(|| "surface size overflow".to_string())?;
+        let mut pixels = vec![0; total];
+        Self::read_buffer(buffer, &mut pixels)?;
+        // Not the only place a snapshot is built — `selftest` builds a
+        // one-pixel one — which is exactly why the constructor re-checks the
+        // packing this read just produced rather than this site being
+        // trusted to have got it right.
+        Ok(Surface::shm(ShmSnapshot::new(
+            buffer.width,
+            buffer.height,
+            pixels,
+            buffer.format,
+        )?))
+    }
+
+    /// The buffer's rows, tightly packed into `pixels`, which its callers size
+    /// to the buffer exactly. The compositor's one read of client memory.
+    fn read_buffer(buffer: &Buffer, pixels: &mut [u8]) -> Result<(), String> {
         let row = buffer
             .width
             .checked_mul(SHM_BYTES_PER_PIXEL)
             .ok_or_else(|| "surface row overflow".to_string())?;
-        let total = row
-            .checked_mul(buffer.height)
-            .ok_or_else(|| "surface size overflow".to_string())?;
-        let mut pixels = vec![0; total];
         for source_y in 0..buffer.height {
             let source = buffer
                 .offset
@@ -4471,16 +4512,7 @@ impl Client {
                 )
                 .map_err(|e| format!("read wl_shm row {source_y}: {e}"))?;
         }
-        // The single buffer-INGESTION point. Not the only place a snapshot is
-        // built — `selftest` builds a one-pixel one — which is exactly why
-        // the constructor re-checks the packing this loop just produced
-        // rather than this site being trusted to have got it right.
-        Ok(Surface::shm(ShmSnapshot::new(
-            buffer.width,
-            buffer.height,
-            pixels,
-            buffer.format,
-        )?))
+        Ok(())
     }
 
     fn subsurface_parent(&self, surface: u32) -> Option<u32> {
@@ -4811,7 +4843,7 @@ impl Client {
     ///   this commit added.
     ///
     /// The cursor site is BOTH of the first two, which is why counting sites
-    /// per case gets it wrong: `copy_buffer` sits inside the size check and
+    /// per case gets it wrong: `copy_new` sits inside the size check and
     /// the release sits outside it.
     ///
     /// The last case is why "released at commit" was never quite the rule —
@@ -5509,7 +5541,7 @@ impl Client {
                             .unwrap_or_else(BufferCharge::none);
                         let next =
                             client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
-                        let surface = Self::copy_buffer(&buffer)?;
+                        let surface = Self::copy_new(&buffer)?;
                         runtime.replace_inactive_surface(key, charge)?;
                         self.resources.observe_copied(next);
                         state.inactive_contents = Some(Arc::new(surface));
@@ -5528,7 +5560,7 @@ impl Client {
                     PendingBuffer::Detach { .. } => runtime.detach_cursor(key, offset)?,
                     PendingBuffer::Buffer { object, buffer, .. } => {
                         // The dimension bound is applied HERE rather than at
-                        // the scene, because `copy_buffer` allocates and
+                        // the scene, because `copy_new` allocates and
                         // reads the whole image: refusing it afterwards
                         // bounds what is RETAINED and not what is spent, so
                         // every connected client could make td materialise a
@@ -5538,7 +5570,7 @@ impl Client {
                         if buffer.width <= MAX_CURSOR_DIMENSION
                             && buffer.height <= MAX_CURSOR_DIMENSION
                         {
-                            let image = Self::copy_buffer(&buffer)?;
+                            let image = Self::copy_new(&buffer)?;
                             runtime.commit_cursor(key, image, offset)?;
                         } else {
                             // Still a REPLACEMENT: the surface's contents are
@@ -5569,11 +5601,11 @@ impl Client {
                             .unwrap_or_else(BufferCharge::none);
                         let next =
                             client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
-                        let surface = Self::copy_buffer(&buffer)?;
+                        let contents = Self::copy_buffer(&buffer, runtime, key)?;
                         self.resources.observe_copied(next);
-                        runtime.commit_subsurface(
+                        runtime.commit_subsurface_contents(
                             key,
-                            Some(surface),
+                            Some(contents),
                             Some(input_region.clone()),
                         )?;
                         self.mapped_charges.insert(id, charge);
@@ -5635,11 +5667,11 @@ impl Client {
                             .unwrap_or_else(BufferCharge::none);
                         let next =
                             client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
-                        let surface = Self::copy_buffer(&buffer)?;
+                        let contents = Self::copy_buffer(&buffer, runtime, key)?;
                         self.resources.observe_copied(next);
-                        runtime.commit_popup(
+                        runtime.commit_popup_contents(
                             key,
-                            Some(surface),
+                            Some(contents),
                             placement,
                             Some(input_region.clone()),
                             geometry,
@@ -5692,11 +5724,11 @@ impl Client {
                             .unwrap_or_else(BufferCharge::none);
                         let next =
                             client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
-                        let surface = Self::copy_buffer(&buffer)?;
+                        let contents = Self::copy_buffer(&buffer, runtime, key)?;
                         self.resources.observe_copied(next);
-                        runtime.apply_commit(
+                        runtime.apply_contents(
                             key,
-                            Some(surface),
+                            Some(contents),
                             Some(input_region.clone()),
                             geometry,
                         )?;
@@ -14208,6 +14240,177 @@ mod tests {
         body.i32(0);
         body.i32(0);
         client.dispatch(request(surface, 1, body).unwrap(), &mut VecDeque::new())
+    }
+
+    #[test]
+    fn a_same_shaped_buffer_is_read_into_the_surface_it_replaces() {
+        let root = crate::temp_dir::TempDir::new("td-refill").unwrap();
+        let pool_path = root.path().join("pool");
+        let pool: Vec<u8> = (0u8..56).collect();
+        fs::write(&pool_path, &pool).unwrap();
+        let framebuffer = Framebuffer::test_file(
+            &root.path().join("fb"),
+            80,
+            crate::scene::least_output_height(8),
+            80 * 4,
+        )
+        .unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        let (server, _peer) = UnixStream::pair().unwrap();
+        let mut client = Client::new(88, server, Arc::clone(&runtime), test_keymap()).unwrap();
+        for surface in [5, 6] {
+            client
+                .insert(surface, Object::Surface(SurfaceState::default()))
+                .unwrap();
+        }
+        client.insert(20, Object::Subcompositor).unwrap();
+        let parent = SurfaceKey {
+            client: 88,
+            object: 5,
+        };
+        let child = SurfaceKey {
+            client: 88,
+            object: 6,
+        };
+        let parent_pixels = [1u8, 2, 90, 0].repeat(64);
+        let parent_surface = Surface::from_shm_pixels(8, 8, parent_pixels, SHM_XRGB8888).unwrap();
+        runtime
+            .lock()
+            .unwrap()
+            .commit(parent, parent_surface)
+            .unwrap();
+        // 2x2 XRGB at 0 and 16, 3x2 XRGB at 32, and 2x2 ARGB at 16.
+        let shapes = [
+            (40, 0usize, 2usize, SHM_XRGB8888),
+            (41, 16, 2, SHM_XRGB8888),
+            (42, 32, 3, SHM_XRGB8888),
+            (43, 16, 2, SHM_ARGB8888),
+        ];
+        for (object, offset, width, format) in shapes {
+            client
+                .insert(
+                    object,
+                    Object::Buffer(Buffer {
+                        serial: u64::from(object),
+                        file: Arc::new(File::open(&pool_path).unwrap()),
+                        pool_charge: Arc::new(AtomicUsize::new(pool.len())),
+                        offset,
+                        width,
+                        height: 2,
+                        stride: width * 4,
+                        format,
+                    }),
+                )
+                .unwrap();
+        }
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        // Synchronized first: each child commit is cached and copied when
+        // the parent's applies it, through the same refill.
+        let commit = |client: &mut Client, surface: u32| {
+            client
+                .dispatch(
+                    request(surface, 6, wire::Builder::new()).unwrap(),
+                    &mut VecDeque::new(),
+                )
+                .unwrap();
+        };
+        let mut synchronized = Vec::new();
+        for buffer in [40, 41] {
+            attach_surface(&mut client, 6, buffer).unwrap();
+            commit(&mut client, 6);
+            commit(&mut client, 5);
+            let runtime = runtime.lock().unwrap();
+            let bytes = runtime.surface_bytes(child).unwrap();
+            let offset = if buffer == 40 { 0 } else { 16 };
+            assert_eq!(bytes, &pool[offset..offset + 16]);
+            synchronized.push(bytes.as_ptr());
+        }
+        assert_eq!(
+            synchronized[0], synchronized[1],
+            "a cached commit took new storage"
+        );
+        client
+            .dispatch(
+                request(30, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        let show = |client: &mut Client, buffer: u32| {
+            attach_surface(client, 6, buffer).unwrap();
+            client
+                .dispatch(
+                    request(6, 6, wire::Builder::new()).unwrap(),
+                    &mut VecDeque::new(),
+                )
+                .unwrap();
+            let runtime = runtime.lock().unwrap();
+            let bytes = runtime.surface_bytes(child).unwrap();
+            let (_, offset, width, _) = shapes
+                .iter()
+                .find(|shape| shape.0 == buffer)
+                .copied()
+                .unwrap();
+            assert_eq!(bytes, &pool[offset..offset + width * 8], "buffer {buffer}");
+            bytes.as_ptr()
+        };
+        let first = show(&mut client, 40);
+        // Same shape: the bytes the scene held are overwritten in place.
+        assert_eq!(
+            show(&mut client, 41),
+            first,
+            "a same-shaped commit took new storage"
+        );
+        assert_eq!(show(&mut client, 40), first);
+        // A new width, then a new format at the old width, each copy into
+        // storage of their own, allocated while the old storage is held.
+        let wider = show(&mut client, 42);
+        assert_ne!(wider, first);
+        let argb = show(&mut client, 43);
+        assert_ne!(argb, wider);
+        assert_eq!(
+            show(&mut client, 43),
+            argb,
+            "a same-shaped ARGB commit took new storage"
+        );
+        let xrgb = show(&mut client, 41);
+        assert_ne!(xrgb, argb, "a format change refilled the old surface");
+        // The charge is the buffer's, refilled or copied.
+        assert_eq!(client.mapped_total.host_bytes(), 16);
+        // A detached surface has nothing to refill.
+        attach_surface(&mut client, 6, 0).unwrap();
+        client
+            .dispatch(
+                request(6, 6, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert!(runtime.lock().unwrap().surface_bytes(child).is_none());
+        show(&mut client, 40);
+        // A pool cut short under a same-shaped commit fails the read and
+        // the commit; the snapshot keeps its shape, torn or not.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&pool_path)
+            .unwrap()
+            .set_len(20)
+            .unwrap();
+        attach_surface(&mut client, 6, 41).unwrap();
+        assert!(client
+            .dispatch(
+                request(6, 6, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .is_err());
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .surface_bytes(child)
+                .map(<[u8]>::len),
+            Some(16)
+        );
+        drop(client);
+        root.cleanup().unwrap();
     }
 
     #[test]

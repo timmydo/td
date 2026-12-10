@@ -1,4 +1,4 @@
-use crate::buffer::{BufferCharge, Surface};
+use crate::buffer::{BufferCharge, Contents, Surface};
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::configure::ConfigureTracker;
 use crate::control::ControlSnapshot;
@@ -2351,15 +2351,58 @@ impl Runtime {
         input_region: Option<Option<SharedInputRegion>>,
         geometry: Option<WindowGeometry>,
     ) -> Result<(), String> {
+        self.apply_contents(key, surface.map(Contents::Copied), input_region, geometry)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn surface_bytes(&self, key: SurfaceKey) -> Option<&[u8]> {
+        self.scene.surface(key)?.linear_bytes()
+    }
+
+    /// Hand `read` the bytes of `key`'s current surface when the copy it
+    /// makes has the same geometry and format, so they are overwritten in
+    /// place; `None` when the copy needs storage of its own. A dismissed
+    /// popup is never refilled, so its refusal still holds the old pixels.
+    /// Runs under the runtime lock like every render, so no paint sees a
+    /// read in progress. A failed read leaves the surface torn between the
+    /// client's own old and new rows and fails the commit, ending the client.
+    pub fn refill_surface(
+        &mut self,
+        key: SurfaceKey,
+        width: usize,
+        height: usize,
+        format: u32,
+        read: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Option<Result<(), String>> {
+        if self.popup_dismissed(key) {
+            return None;
+        }
+        let target = self.scene.refill_target(key, width, height, format)?;
+        Some(read(target))
+    }
+
+    /// `apply_commit` for contents that may already be in the scene, as a
+    /// refill (`refill_surface`) leaves them.
+    pub fn apply_contents(
+        &mut self,
+        key: SurfaceKey,
+        contents: Option<Contents>,
+        input_region: Option<Option<SharedInputRegion>>,
+        geometry: Option<WindowGeometry>,
+    ) -> Result<(), String> {
         let mut layout_changed = false;
         let mut painted = false;
         let mut aimed = false;
-        let attached = surface.is_some();
-        let measured_application_content = self.application_content_pixels(key, surface.as_ref());
+        let attached = contents.is_some();
+        let measured_application_content = self.application_content_of(key, contents.as_ref());
         let mut application_content = None;
-        if let Some(surface) = surface {
-            let parent = self.toplevel_parent(key);
-            layout_changed = self.scene.commit_parented(key, surface, parent)?;
+        if let Some(contents) = contents {
+            // A refill is of a surface already stored and mapped, which a
+            // same-shaped copy would only replace: no layout change.
+            if let Contents::Copied(surface) = contents {
+                let parent = self.toplevel_parent(key);
+                layout_changed = self.scene.commit_parented(key, surface, parent)?;
+            }
             application_content =
                 self.application_content_committed(key, measured_application_content);
             painted = true;
@@ -2395,12 +2438,24 @@ impl Runtime {
         surface: Option<Surface>,
         input_region: Option<Option<SharedInputRegion>>,
     ) -> Result<(), String> {
+        self.commit_subsurface_contents(key, surface.map(Contents::Copied), input_region)
+    }
+
+    /// `commit_subsurface` for contents a refill may have put in place.
+    pub fn commit_subsurface_contents(
+        &mut self,
+        key: SurfaceKey,
+        contents: Option<Contents>,
+        input_region: Option<Option<SharedInputRegion>>,
+    ) -> Result<(), String> {
         let mut painted = false;
         let mut aimed = false;
-        let measured_application_content = self.application_content_pixels(key, surface.as_ref());
+        let measured_application_content = self.application_content_of(key, contents.as_ref());
         let mut application_content = None;
-        if let Some(surface) = surface {
-            self.scene.commit_subsurface(key, surface)?;
+        if let Some(contents) = contents {
+            if let Contents::Copied(surface) = contents {
+                self.scene.commit_subsurface(key, surface)?;
+            }
             application_content =
                 self.application_content_committed(key, measured_application_content);
             painted = true;
@@ -2515,6 +2570,26 @@ impl Runtime {
         input_region: Option<Option<SharedInputRegion>>,
         geometry: Option<WindowGeometry>,
     ) -> Result<(), String> {
+        self.commit_popup_contents(
+            key,
+            surface.map(Contents::Copied),
+            placement,
+            input_region,
+            geometry,
+        )
+    }
+
+    /// `commit_popup` for contents a refill may have put in place. A
+    /// dismissed popup is never refilled (`refill_surface`), so the refusal
+    /// below still keeps a dismissed menu's new pixels off the screen.
+    pub fn commit_popup_contents(
+        &mut self,
+        key: SurfaceKey,
+        contents: Option<Contents>,
+        placement: PopupPlacement,
+        input_region: Option<Option<SharedInputRegion>>,
+        geometry: Option<WindowGeometry>,
+    ) -> Result<(), String> {
         // A menu td has already recorded as OVER does not come back, and this
         // is the line that makes the dismissal enforced rather than advised.
         // The client's commit and the dismissal are separated by nothing it
@@ -2534,7 +2609,7 @@ impl Runtime {
         // takes: no thread can be trusted to have finished a take-down.
         let dismissed = self.popup_dismissed(key);
         let mut painted = false;
-        if let Some(surface) = surface {
+        if let Some(contents) = contents {
             // The PIXELS are what a dismissal refuses, and only the pixels.
             // The shell takes its pending geometry to get here, so returning
             // early would drop that crop on the floor and the menu would map
@@ -2557,7 +2632,12 @@ impl Runtime {
             // mis-crop in a compositor that has already had a thread panic
             // under it, and cheaper than dropping the crop for everyone.
             if !dismissed {
-                self.scene.commit_popup(key, surface, placement)?;
+                match contents {
+                    Contents::Copied(surface) => {
+                        self.scene.commit_popup(key, surface, placement)?
+                    }
+                    Contents::Refilled => self.scene.place_popup(key, placement),
+                }
                 painted = true;
             }
         }
@@ -2881,14 +2961,22 @@ impl Runtime {
     }
 
     fn application_diagnostic_slot(&mut self) -> bool {
-        let Some(ready) = self.application_ready.as_mut() else {
-            return false;
+        diagnostic_slot(&mut self.application_ready)
+    }
+
+    /// `application_content_pixels` for what a commit brought, which a
+    /// refill has already put in the scene.
+    fn application_content_of(
+        &mut self,
+        key: SurfaceKey,
+        contents: Option<&Contents>,
+    ) -> Option<[usize; 2]> {
+        let surface = match contents {
+            None => None,
+            Some(Contents::Copied(surface)) => Some(surface),
+            Some(Contents::Refilled) => self.scene.surface(key),
         };
-        if ready.diagnosed_messages >= MAX_APPLICATION_SCAN_DIAGNOSTICS {
-            return false;
-        }
-        ready.diagnosed_messages = ready.diagnosed_messages.saturating_add(1);
-        true
+        scan_application_content(&mut self.application_ready, &self.scene, key, surface)
     }
 
     fn application_content_pixels(
@@ -2896,98 +2984,123 @@ impl Runtime {
         key: SurfaceKey,
         surface: Option<&Surface>,
     ) -> Option<[usize; 2]> {
-        let observed_client = self.application_ready.as_ref().is_some_and(|ready| {
-            ready.published_client.is_none()
-                && ready
-                    .candidates
-                    .iter()
-                    .any(|candidate| candidate.client == key.client)
-        });
-        if !observed_client {
-            return None;
+        scan_application_content(&mut self.application_ready, &self.scene, key, surface)
+    }
+}
+
+/// The candidate-content counts of one committed surface, as the
+/// application observer reads them; the fields it touches are passed apart
+/// so a surface may be borrowed from the scene.
+fn scan_application_content(
+    application_ready: &mut Option<ApplicationReady>,
+    scene: &Scene,
+    key: SurfaceKey,
+    surface: Option<&Surface>,
+) -> Option<[usize; 2]> {
+    let observed_client = application_ready.as_ref().is_some_and(|ready| {
+        ready.published_client.is_none()
+            && ready
+                .candidates
+                .iter()
+                .any(|candidate| candidate.client == key.client)
+    });
+    if !observed_client {
+        return None;
+    }
+    let Some(surface) = surface else {
+        if let Some(ready) = application_ready.as_mut() {
+            ready.surface_content.remove(&key);
         }
-        let Some(surface) = surface else {
-            if let Some(ready) = self.application_ready.as_mut() {
-                ready.surface_content.remove(&key);
+        return None;
+    };
+    // A candidate whose buffer the compositor cannot read on the CPU takes
+    // the same path as one with no buffer at all, above: the scan says
+    // nothing, AND any count stored for an earlier buffer is dropped.
+    // Retaining it would leave a stale number describing a buffer that has
+    // already been replaced, which `application_stored_surface` reads as
+    // current — the opposite of saying nothing.
+    let Some(pixels) = surface.linear_bytes() else {
+        if let Some(ready) = application_ready.as_mut() {
+            ready.surface_content.remove(&key);
+        }
+        return None;
+    };
+    let ready = application_ready.as_ref()?;
+    let [[red_a, green_a, blue_a], [red_b, green_b, blue_b]] = ready.expected_content_rgbs;
+    let root = scene.mapped_subsurface_root(key);
+    // Geometry is the buffer's and does not change under the fold, so ask
+    // for it once rather than per pixel.
+    let scan_width = surface.width();
+    let content_pixels = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .take(MAX_APPLICATION_PIXEL_SCAN)
+        .fold([0usize; 2], |counts, (index, pixel)| {
+            let [mut count_a, mut count_b] = counts;
+            let x = if scan_width == 0 {
+                0
+            } else {
+                index % scan_width
+            };
+            let opaque = pixel
+                .get(3)
+                .is_some_and(|alpha| surface.pixel_is_opaque(*alpha));
+            let color = pixel.get(..3);
+            if opaque
+                && x.saturating_mul(2) < scan_width
+                && color == Some(&[blue_a, green_a, red_a])
+            {
+                count_a = count_a.saturating_add(1);
             }
-            return None;
-        };
-        // A candidate whose buffer the compositor cannot read on the CPU takes
-        // the same path as one with no buffer at all, above: the scan says
-        // nothing, AND any count stored for an earlier buffer is dropped.
-        // Retaining it would leave a stale number describing a buffer that has
-        // already been replaced, which `application_stored_surface` reads as
-        // current — the opposite of saying nothing.
-        let Some(pixels) = surface.linear_bytes() else {
-            if let Some(ready) = self.application_ready.as_mut() {
-                ready.surface_content.remove(&key);
+            if opaque
+                && x.saturating_mul(2) >= scan_width
+                && color == Some(&[blue_b, green_b, red_b])
+            {
+                count_b = count_b.saturating_add(1);
             }
-            return None;
-        };
-        let ready = self.application_ready.as_ref()?;
-        let [[red_a, green_a, blue_a], [red_b, green_b, blue_b]] = ready.expected_content_rgbs;
-        let root = self.scene.mapped_subsurface_root(key);
-        // Geometry is the buffer's and does not change under the fold, so ask
-        // for it once rather than per pixel.
-        let scan_width = surface.width();
-        let content_pixels = pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .enumerate()
-            .take(MAX_APPLICATION_PIXEL_SCAN)
-            .fold([0usize; 2], |counts, (index, pixel)| {
-                let [mut count_a, mut count_b] = counts;
-                let x = if scan_width == 0 {
-                    0
-                } else {
-                    index % scan_width
-                };
-                let opaque = pixel
-                    .get(3)
-                    .is_some_and(|alpha| surface.pixel_is_opaque(*alpha));
-                let color = pixel.get(..3);
-                if opaque
-                    && x.saturating_mul(2) < scan_width
-                    && color == Some(&[blue_a, green_a, red_a])
-                {
-                    count_a = count_a.saturating_add(1);
-                }
-                if opaque
-                    && x.saturating_mul(2) >= scan_width
-                    && color == Some(&[blue_b, green_b, red_b])
-                {
-                    count_b = count_b.saturating_add(1);
-                }
-                [count_a, count_b]
-            });
-        let [content_pixels_a, content_pixels_b] = content_pixels;
-        if self.application_diagnostic_slot() {
-            let sample_a = surface_rgb_at(surface, surface.width() / 4, surface.height() / 2);
-            let sample_b = surface_rgb_at(
-                surface,
-                surface.width().saturating_mul(3) / 4,
-                surface.height() / 2,
-            );
-            eprintln!(
-                "td-compositor: application observer scanned candidate \
+            [count_a, count_b]
+        });
+    let [content_pixels_a, content_pixels_b] = content_pixels;
+    if diagnostic_slot(application_ready) {
+        let sample_a = surface_rgb_at(surface, surface.width() / 4, surface.height() / 2);
+        let sample_b = surface_rgb_at(
+            surface,
+            surface.width().saturating_mul(3) / 4,
+            surface.height() / 2,
+        );
+        eprintln!(
+            "td-compositor: application observer scanned candidate \
                  client={} surface={} width={} height={} format={} \
                  content-pixels-a={} content-pixels-b={} \
                  sample-a={} sample-b={} root={root:?}",
-                key.client,
-                key.object,
-                surface.width(),
-                surface.height(),
-                surface.format(),
-                content_pixels_a,
-                content_pixels_b,
-                rgb_diagnostic(sample_a),
-                rgb_diagnostic(sample_b),
-            );
-        }
-        Some(content_pixels)
+            key.client,
+            key.object,
+            surface.width(),
+            surface.height(),
+            surface.format(),
+            content_pixels_a,
+            content_pixels_b,
+            rgb_diagnostic(sample_a),
+            rgb_diagnostic(sample_b),
+        );
     }
+    Some(content_pixels)
+}
 
+fn diagnostic_slot(application_ready: &mut Option<ApplicationReady>) -> bool {
+    let Some(ready) = application_ready.as_mut() else {
+        return false;
+    };
+    if ready.diagnosed_messages >= MAX_APPLICATION_SCAN_DIAGNOSTICS {
+        return false;
+    }
+    ready.diagnosed_messages = ready.diagnosed_messages.saturating_add(1);
+    true
+}
+
+impl Runtime {
     fn application_content_committed(
         &mut self,
         key: SurfaceKey,
@@ -10870,6 +10983,150 @@ mod tests {
         );
         runtime.unsubscribe(7);
         stop.stop();
+    }
+
+    /// A refill is a commit of the same window: a tile keeps its handle and
+    /// place and repaints, a menu keeps its stacking and takes its new
+    /// placement, and a dismissed menu is never written.
+    #[test]
+    fn refilled_contents_commit_like_a_copy_of_the_same_shape() {
+        let dir = crate::temp_dir::TempDir::new("td-runtime-refill").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&dir.path().join("fb"), 240, 240, 240 * 4).unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        let window = SurfaceKey {
+            client: 1,
+            object: 4,
+        };
+        let (menu, submenu) = (
+            SurfaceKey {
+                client: 1,
+                object: 20,
+            },
+            SurfaceKey {
+                client: 1,
+                object: 21,
+            },
+        );
+        let registrations = lend_popups(&mut runtime, 1, &[menu.object, submenu.object]);
+        runtime.commit(window, surface([1, 2, 3, 0])).unwrap();
+        let handle = runtime.scene.handle(window);
+        let placed = runtime.scene.tiled_placements(240, 240);
+        let fill = |color: u8| {
+            move |pixels: &mut [u8]| {
+                pixels.fill(color);
+                Ok(())
+            }
+        };
+        runtime
+            .refill_surface(window, 100, 100, SHM_XRGB8888, fill(9))
+            .unwrap()
+            .unwrap();
+        runtime
+            .apply_contents(window, Some(Contents::Refilled), None, None)
+            .unwrap();
+        assert_eq!(runtime.scene.handle(window), handle);
+        assert_eq!(runtime.scene.tiled_placements(240, 240), placed);
+        let shown = std::fs::read(dir.path().join("fb")).unwrap();
+        assert!(
+            shown.as_chunks::<4>().0.contains(&[9, 9, 9, 0]),
+            "a refilled tile was not repainted"
+        );
+        // Another shape is not refilled.
+        assert!(runtime
+            .refill_surface(window, 100, 99, SHM_XRGB8888, fill(1))
+            .is_none());
+        assert!(runtime
+            .refill_surface(window, 100, 100, SHM_ARGB8888, fill(1))
+            .is_none());
+
+        let placement = |x| PopupPlacement {
+            parent: window,
+            x,
+            y: 7,
+            width: 10,
+            height: 10,
+        };
+        let menu_pixels =
+            || Surface::from_shm_pixels(10, 10, [7u8, 8, 9, 0].repeat(100), SHM_XRGB8888).unwrap();
+        for key in [menu, submenu] {
+            runtime
+                .commit_popup(key, Some(menu_pixels()), placement(5), None, None)
+                .unwrap();
+        }
+        runtime
+            .refill_surface(menu, 10, 10, SHM_XRGB8888, fill(3))
+            .unwrap()
+            .unwrap();
+        runtime
+            .commit_popup_contents(menu, Some(Contents::Refilled), placement(6), None, None)
+            .unwrap();
+        assert_eq!(
+            runtime.popup_stack(),
+            [menu, submenu],
+            "a refill raised the menu"
+        );
+        assert_eq!(runtime.popup_placement(menu), Some(placement(6)));
+
+        // Dismissed but still mapped, as a poisoned take-down leaves it.
+        registrations
+            .lock()
+            .unwrap()
+            .get_mut(&menu.object)
+            .unwrap()
+            .dismissed = true;
+        assert!(runtime
+            .refill_surface(menu, 10, 10, SHM_XRGB8888, fill(4))
+            .is_none());
+        assert_eq!(runtime.surface_bytes(menu), Some(&[3u8; 400][..]));
+        dir.cleanup().unwrap();
+    }
+
+    /// The application observer scans a refilled surface as it scanned a
+    /// copied one: a blank first frame, then the content in place.
+    #[test]
+    fn application_evidence_reads_a_refilled_surface() {
+        let dir = crate::temp_dir::TempDir::new("td-runtime-refill-ready").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&dir.path().join("fb"), 240, 240, 240 * 4).unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        let (wake, ready) = mpsc::sync_channel(1);
+        let (cursor_wake, _cursor_ready) = mpsc::sync_channel(1);
+        runtime
+            .watch_application_with_cursor(
+                "org.mozilla.firefox".to_string(),
+                APPLICATION_CONTENT_RGBS,
+                wake,
+                cursor_wake,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        let key = SurfaceKey {
+            client: 7,
+            object: 11,
+        };
+        lend_application_resources(&mut runtime, key.client);
+        runtime
+            .set_application_id(key, "org.mozilla.firefox")
+            .unwrap();
+        runtime
+            .apply_commit(key, Some(surface([1, 2, 3, 0])), None, None)
+            .unwrap();
+        assert_eq!(ready.try_recv(), Err(TryRecvError::Empty));
+        let content = application_content_surface();
+        let content = content.linear_bytes().unwrap();
+        runtime
+            .refill_surface(key, 100, 100, SHM_XRGB8888, |pixels| {
+                pixels.copy_from_slice(content);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        runtime
+            .apply_contents(key, Some(Contents::Refilled), None, None)
+            .unwrap();
+        assert_eq!(ready.try_recv().unwrap().content_pixels, [5_000; 2]);
+        dir.cleanup().unwrap();
     }
 
     /// A grabbing menu holds the keyboard but is not a window, so the close

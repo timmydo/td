@@ -258,6 +258,13 @@ pub enum SurfaceBuffer {
     Shm(ShmSnapshot),
 }
 
+/// What a committed buffer became: a surface of its own, or new bytes in
+/// the surface the scene already holds (`Surface::refill_target`).
+pub enum Contents {
+    Copied(Surface),
+    Refilled,
+}
+
 /// Which pixels of a buffer composite opaque, as `Surface::opacity` answers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Opacity {
@@ -376,9 +383,31 @@ impl Surface {
         }
     }
 
-    /// The same bytes to write into. Test-only: the compositor never edits a
-    /// client's image, and a production caller that wanted to would be
-    /// changing what the client believes it committed.
+    /// The bytes the next copy of a buffer with this geometry and format
+    /// may overwrite in place, so a client's steady stream of same-sized
+    /// frames reuses one allocation. `None` for any other shape: the copy
+    /// then takes storage of its own. The writer is the ingestion point,
+    /// writing what the client committed, so the snapshot's invariants
+    /// hold throughout.
+    pub(crate) fn refill_target(
+        &mut self,
+        width: usize,
+        height: usize,
+        format: u32,
+    ) -> Option<&mut [u8]> {
+        match &mut self.buffer {
+            SurfaceBuffer::Shm(shm)
+                if shm.width == width && shm.height == height && shm.format == format =>
+            {
+                Some(&mut shm.pixels)
+            }
+            SurfaceBuffer::Shm(_) => None,
+        }
+    }
+
+    /// The same bytes to write into. Test-only: the compositor edits a
+    /// client's image only by refilling it with what the client committed
+    /// (`refill_target`); any other write would alter what it committed.
     #[cfg(test)]
     pub fn linear_bytes_mut(&mut self) -> Option<&mut [u8]> {
         match &mut self.buffer {
