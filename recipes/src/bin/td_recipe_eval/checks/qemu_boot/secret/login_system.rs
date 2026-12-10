@@ -22,7 +22,7 @@ const MENU: &[&str] = &[
     "U: UPDATE FROM TRUSTED MAIN",
     "V: CREDENTIAL STORE",
     "K: LOGIN KEYS",
-    "L: LOCK SCREEN",
+    "L: LOCK SCREEN  D: DISPLAY OFF",
     "S: DISK ENCRYPTION",
     "R: REBOOT  P: POWER OFF  Z: SLEEP",
     "ESC TO RETURN",

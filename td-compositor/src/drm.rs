@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::output::{
     Damage, Fourcc, FrameId, FrameTarget, FrameView, Output, OutputBackend, OutputDimensions,
@@ -905,6 +906,9 @@ pub trait ScanoutCrtc {
     fn flip(&mut self, fb_id: u32, cookie: u64) -> Result<(), String>;
     /// Put `fb_id` on the CRTC now, by modeset, and confirm it took.
     fn set(&mut self, fb_id: u32) -> Result<(), String>;
+    /// Turn the CRTC off: no mode, no framebuffer, no connector, so the
+    /// sink loses its signal and sleeps. `set` lights it again.
+    fn off(&mut self) -> Result<(), String>;
 }
 
 /// The CRTC the backend drives, mastership over it, and the state to put back.
@@ -941,15 +945,35 @@ impl ScanoutCrtc for CardCrtc {
     /// kernel may validate the request into another mode, and a driver that
     /// kept the previous framebuffer would still answer success.
     fn set(&mut self, fb_id: u32) -> Result<(), String> {
-        let mut wanted = sys::DrmModeCrtc::empty();
-        wanted.crtc_id = self.crtc_id;
-        wanted.fb_id = fb_id;
-        wanted.mode_valid = 1;
-        wanted.mode = self.mode;
-        let mut connectors = [self.connector_id];
-        sys::drm_set_crtc(&*self.card, &wanted, &mut connectors)?;
+        self.modeset(Some(fb_id))?;
         let live = sys::drm_get_crtc(&*self.card, self.crtc_id)?;
         crtc_shows(&live, self.crtc_id, fb_id, &self.mode)
+    }
+
+    fn off(&mut self) -> Result<(), String> {
+        self.modeset(None)
+    }
+}
+
+impl CardCrtc {
+    /// The backend's one forward `SETCRTC`: `fb_id` at the selected mode on
+    /// the selected connector, or, with none, the CRTC off -- an empty
+    /// connector list with `mode_valid` clear, which is how
+    /// `drm_mode_setcrtc` is asked to disable a CRTC.
+    fn modeset(&mut self, fb_id: Option<u32>) -> Result<(), String> {
+        let mut wanted = sys::DrmModeCrtc::empty();
+        wanted.crtc_id = self.crtc_id;
+        if let Some(fb_id) = fb_id {
+            wanted.fb_id = fb_id;
+            wanted.mode_valid = 1;
+            wanted.mode = self.mode;
+        }
+        let mut selected = [self.connector_id];
+        let connectors = selected
+            .get_mut(..usize::from(fb_id.is_some()))
+            .ok_or("the selected connector list is empty")?;
+        sys::drm_set_crtc(&*self.card, &wanted, connectors)?;
+        Ok(())
     }
 }
 
@@ -1011,6 +1035,11 @@ pub struct SwapChain<C, M> {
     frame: Vec<u8>,
     /// The caller said `Damage::Whole`: flip even if nothing changed.
     force: bool,
+    /// The CRTC is off (`sleep_display`). The next `present` lights it by
+    /// modeset onto the frame it presents, never onto the stale front.
+    dark: bool,
+    /// How long without input before the runtime turns the display off.
+    idle: Option<Duration>,
     output: Output,
     stride: usize,
 }
@@ -1072,6 +1101,8 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
             next: FIRST_FLIP,
             frame: zeroed(size)?,
             force: false,
+            dark: false,
+            idle: None,
             output,
             stride,
         };
@@ -1125,9 +1156,9 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
     /// The front buffer's shadow, and only while nothing is queued: once a
     /// flip is, the glass holds the front buffer until a vblank and the back
     /// one after it, and which of the two is not known until the completion
-    /// says so.
+    /// says so. Nothing while the CRTC is dark.
     fn completed(&self) -> Option<FrameView<'_>> {
-        if !self.shown || self.queued.is_some() {
+        if !self.shown || self.dark || self.queued.is_some() {
             return None;
         }
         let front = self.buffers.get(self.front)?;
@@ -1181,7 +1212,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
             .buffers
             .get(self.front)
             .is_some_and(|front| front.shadow == self.frame);
-        if !force && self.shown && unchanged {
+        if !force && self.shown && !self.dark && unchanged {
             return Ok(Submission::Presented);
         }
         let back = self.front ^ 1;
@@ -1223,13 +1254,40 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
                 .copy_from_slice(rows);
         }
         slot.stale = false;
-        let frame = self.next;
         let fb_id = slot.memory.fb_id();
+        // Waking: a modeset, since a dark CRTC has no vblank to flip on. It
+        // lights this frame, so nothing older reaches the glass.
+        if self.dark {
+            self.crtc.set(fb_id)?;
+            self.dark = false;
+            self.force = false;
+            self.front = back;
+            self.shown = true;
+            return Ok(Submission::Presented);
+        }
+        let frame = self.next;
         self.crtc.flip(fb_id, frame.cookie())?;
         self.force = false;
         self.next = frame.next();
         self.queued = Some((frame, back));
         Ok(Submission::Queued(frame))
+    }
+
+    fn idle_sleep(&self) -> Option<Duration> {
+        self.idle
+    }
+
+    /// Off only with nothing queued: a CRTC disabled under a pending flip
+    /// would leave the runtime waiting on a completion with no vblank.
+    fn sleep_display(&mut self) -> Result<bool, String> {
+        if self.queued.is_some() {
+            return Err("a frame is still queued, so the display stays on".into());
+        }
+        if !self.dark {
+            self.crtc.off()?;
+            self.dark = true;
+        }
+        Ok(true)
     }
 
     fn frame_presented(&mut self, frame: FrameId) -> Result<(), String> {
@@ -1432,9 +1490,39 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
         pending: Vec::with_capacity(sys::DRM_EVENT_VBLANK_LEN * 4),
         chunk: zeroed(4096)?,
     };
-    let chain = SwapChain::new(crtc, [first, second], output, stride)?;
+    let mut chain = SwapChain::new(crtc, [first, second], output, stride)?;
+    chain.idle = idle_sleep(&discovery.driver);
     let described = format!("{} fb={},{} modeset=ok", discovery.describe(), fbs.0, fbs.1);
     Ok((chain, events, described))
+}
+
+/// How long without input before a display on hardware sleeps.
+pub const IDLE_SLEEP: Duration = Duration::from_secs(5 * 60);
+
+/// Drivers whose CRTC off saves nothing. A virtual one's display is a
+/// window on a host, not glass, and a guest watched from the host would go
+/// black. A firmware framebuffer's (simpledrm and its kin, which td-vmm's
+/// guests also use) cannot power its sink down at all.
+const IDLE_EXEMPT_DRIVERS: &[&str] = &[
+    "simpledrm",
+    "efidrm",
+    "vesadrm",
+    "ofdrm",
+    "virtio_gpu",
+    "bochs-drm",
+    "qxl",
+    "cirrus",
+    "cirrus-qemu",
+    "vmwgfx",
+    "vboxvideo",
+    "hyperv_drm",
+    "vkms",
+];
+
+/// `IDLE_SLEEP` where off saves power; an exempt display sleeps only when
+/// asked.
+fn idle_sleep(driver: &str) -> Option<Duration> {
+    (!IDLE_EXEMPT_DRIVERS.contains(&driver)).then_some(IDLE_SLEEP)
 }
 
 /// A swap chain over ordinary memory and a CRTC that records what it was
@@ -1449,6 +1537,7 @@ pub(crate) mod testing {
     pub enum CrtcCall {
         Flip { fb_id: u32, cookie: u64 },
         Set { fb_id: u32 },
+        Off,
     }
 
     #[derive(Default)]
@@ -1476,6 +1565,12 @@ pub(crate) mod testing {
                 return Err("injected modeset failure".into());
             }
             log.calls.push(CrtcCall::Set { fb_id });
+            Ok(())
+        }
+
+        fn off(&mut self) -> Result<(), String> {
+            let mut log = self.0.lock().map_err(|_| "crtc log poisoned")?;
+            log.calls.push(CrtcCall::Off);
             Ok(())
         }
     }
@@ -1823,6 +1918,57 @@ mod tests {
         chain.frame_presented(FIRST_FLIP).unwrap();
         assert_eq!(chain.front_index(), 1);
         assert_eq!(chain.completed().unwrap().pixels, chain.frame());
+    }
+
+    /// The display sleeps only with nothing queued. Dark, a present lights
+    /// it by modeset onto the frame presented, even one identical to the
+    /// front, and answers `Presented`; the next change flips again.
+    #[test]
+    fn a_dark_chain_wakes_by_modeset_onto_the_frame_it_presents() {
+        let (mut chain, log) = testing::chain(4, 3);
+        fill(&mut chain, Damage::Unknown, 7, 1..2);
+        chain.present().unwrap();
+        assert!(chain.sleep_display().is_err(), "slept under a queued flip");
+        chain.frame_presented(FIRST_FLIP).unwrap();
+        assert!(chain.sleep_display().unwrap());
+        assert!(chain.sleep_display().unwrap());
+        let offs = |log: &std::sync::Mutex<testing::CrtcLog>| {
+            log.lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|call| **call == CrtcCall::Off)
+                .count()
+        };
+        assert_eq!(offs(&log), 1, "a second sleep turned the CRTC off again");
+        assert!(chain.completed().is_none(), "a dark CRTC claimed a frame");
+
+        fill(&mut chain, Damage::Unknown, 7, 1..2);
+        assert_eq!(chain.present().unwrap(), Submission::Presented);
+        assert_eq!(
+            log.lock().unwrap().calls.last(),
+            Some(&CrtcCall::Set { fb_id: 41 })
+        );
+        assert_eq!(chain.front_index(), 0);
+        assert_eq!(chain.buffer(0), chain.frame());
+
+        fill(&mut chain, Damage::Unknown, 9, 0..1);
+        assert_eq!(
+            chain.present().unwrap(),
+            Submission::Queued(FIRST_FLIP.next())
+        );
+    }
+
+    /// Hardware sleeps after five idle minutes; a virtual display never
+    /// does on its own.
+    #[test]
+    fn only_hardware_displays_sleep_when_idle() {
+        assert_eq!(idle_sleep("i915"), Some(IDLE_SLEEP));
+        assert_eq!(idle_sleep("amdgpu"), Some(IDLE_SLEEP));
+        assert_eq!(IDLE_SLEEP, Duration::from_secs(300));
+        for driver in IDLE_EXEMPT_DRIVERS {
+            assert_eq!(idle_sleep(driver), None, "{driver}");
+        }
     }
 
     /// The back buffer is two frames old, so its copy is the rows IT lacks,

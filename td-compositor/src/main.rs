@@ -842,7 +842,12 @@ fn start_flip_threads(
             let checked = watched
                 .lock()
                 .map_err(|_| "runtime lock poisoned".to_string())
-                .and_then(|mut runtime| runtime.output_watchdog(std::time::Instant::now()));
+                .and_then(|mut runtime| {
+                    let now = std::time::Instant::now();
+                    let checked = runtime.output_watchdog(now);
+                    runtime.display_idle_tick(now);
+                    checked
+                });
             if let Err(error) = checked {
                 eprintln!("td-compositor: page-flip watchdog: {error}");
                 process::exit(1);
@@ -2577,7 +2582,7 @@ pub struct MappedRegion {
             "let _ = sys::drm_rm_fb(&*self.card, self.fb_id);",
             "let _ = sys::drm_destroy_dumb(&*self.card, self.handle);",
             "sys::drm_page_flip(&*self.card, self.crtc_id, fb_id, cookie)",
-            "sys::drm_set_crtc(&*self.card, &wanted, &mut connectors)?;",
+            "sys::drm_set_crtc(&*self.card, &wanted, connectors)?;",
             "let live = sys::drm_get_crtc(&*self.card, self.crtc_id)?;",
             "if let Err(error) = sys::drm_set_crtc(&*self.card, &self.saved, &mut self.routed) {",
             "let _ = sys::drm_drop_master(&*self.card);",
@@ -2600,7 +2605,7 @@ pub struct MappedRegion {
         //
         // The backend adds twelve, one per step of its life: take mastership
         // and save the CRTC; allocate, map and register each buffer; flip,
-        // set and read back; and restore, give back, unregister and free on
+        // set (or turn off) and read back; and restore, give back, unregister and free on
         // the way out. Each of the four release calls is reached from a
         // `Drop` and from nowhere else, which is what makes the unwind a
         // property of field order rather than of a path some early return

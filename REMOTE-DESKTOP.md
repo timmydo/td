@@ -6,7 +6,10 @@ Connecting, using the desktop and disconnecting must preserve an existing
 physical lock. An unlocked monitor stays visible for shared use. A physical
 lock or unlock during the connection changes only local presentation and
 local input admission. The viewer uses application focus while physical
-input stays with the local console.
+input stays with the local console. Attaching wakes a sleeping local
+display, which stays on while the viewer is attached: the session's
+frames are paced by the local glass (td-compositor/DESIGN.md, "Display
+sleep").
 
 ## Connection and authority
 

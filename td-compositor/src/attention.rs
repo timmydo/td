@@ -761,7 +761,7 @@ fn menu_rows(intake: HostnameIntake) -> impl Iterator<Item = &'static str> {
             .install()
             .then_some("I: REVIEW PENDING SYSTEM INSTALLATION"),
         Some("K: LOGIN KEYS"),
-        Some("L: LOCK SCREEN"),
+        Some("L: LOCK SCREEN  D: DISPLAY OFF"),
         intake
             .previous()
             .then_some("B: ROLL BACK TO THE PREVIOUS SYSTEM"),
@@ -1328,7 +1328,7 @@ mod tests {
             "W: REVIEW PENDING CREDENTIAL WRITE",
             "I: REVIEW PENDING SYSTEM INSTALLATION",
             "K: LOGIN KEYS",
-            "L: LOCK SCREEN",
+            "L: LOCK SCREEN  D: DISPLAY OFF",
             "B: ROLL BACK TO THE PREVIOUS SYSTEM",
             "S: DISK ENCRYPTION",
             "R: REBOOT  P: POWER OFF  Z: SLEEP",
@@ -1409,7 +1409,7 @@ mod tests {
             "U: UPDATE FROM TRUSTED MAIN",
             "V: CREDENTIAL STORE",
             "K: LOGIN KEYS",
-            "L: LOCK SCREEN",
+            "L: LOCK SCREEN  D: DISPLAY OFF",
             "S: DISK ENCRYPTION",
             "R: REBOOT  P: POWER OFF  Z: SLEEP",
         ];
@@ -1422,7 +1422,7 @@ mod tests {
                 "W: REVIEW PENDING CREDENTIAL WRITE",
                 "I: REVIEW PENDING SYSTEM INSTALLATION",
                 "K: LOGIN KEYS",
-                "L: LOCK SCREEN",
+                "L: LOCK SCREEN  D: DISPLAY OFF",
                 "B: ROLL BACK TO THE PREVIOUS SYSTEM",
                 "H: REVIEW SETTINGS - 2 DENIED",
                 "S: DISK ENCRYPTION",

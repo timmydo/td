@@ -1410,8 +1410,9 @@ state is decided by the directory-and-name check before any helper runs,
 so no helper failure can change an unenrolled machine. Increment 4 has
 exactly three exceptions, live on every machine the paired compositor
 runs, record or not: `Super+l` is consumed, and does nothing while
-unenrolled; the attention menu always shows `L: LOCK SCREEN` below `K`,
-which answers `NO LOGIN KEYS ENROLLED` while unenrolled; and `D` without
+unenrolled; the attention menu always shows `L: LOCK SCREEN` below `K`
+(on a row shared with `D: DISPLAY OFF`), and `L` answers `NO LOGIN KEYS
+ENROLLED` while unenrolled; and on the login-keys screen `D` without
 a key list answers `NO LOGIN KEYS ENROLLED` where it answered the
 build refusal that A5 retired. Lid-switch admission and resume sampling are
 no exceptions: they run only while the state is enrolled or unavailable
@@ -1639,7 +1640,8 @@ and the oracle that shows it.
      reached only from the bindings' decision for `Super+l` and `L`.
      `Super+l` is read before the sheet's and launcher's capture, always
      consumed, and locks only an enrolled or unavailable session; the
-     direct profile leaves it the client's. `L: LOCK SCREEN` sits below
+     direct profile leaves it the client's. `L: LOCK SCREEN`, on a row
+     it shares with `D: DISPLAY OFF`, sits below
      `K` on the menu alone, where the menu's last row moved to 564 on
      1280x800 (later rows moved it further; the compositor's DESIGN.md,
      "The menu's rows", gives the current places) and every

@@ -451,6 +451,20 @@ pub trait OutputBackend {
     /// come; the completion that may still arrive afterwards is stale.
     fn recover_stalled_frame(&mut self, frame: FrameId) -> Result<(), String>;
 
+    /// How long without physical input before the runtime turns this
+    /// display off, or `None` for never. Only a backend that can sleep
+    /// answers one.
+    fn idle_sleep(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Turn the display off, answering whether this backend can. Asleep, the
+    /// next `present` lights it again with the frame it presents; the
+    /// runtime presents nothing until it means to wake it.
+    fn sleep_display(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Render `scene` into this backend's target and submit it.
     ///
     /// Named `paint` because that is what every caller has always called it,

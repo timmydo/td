@@ -649,7 +649,7 @@ impl<'a> Guest<'a> {
                     let above = menu_top(disk.saturating_sub(1));
                     shown = disk > 0
                         && if row == HOSTNAME_EMPTY {
-                            menu_row_matches(pixels, above, "L: LOCK SCREEN")?
+                            menu_row_matches(pixels, above, "L: LOCK SCREEN  D: DISPLAY OFF")?
                                 || menu_row_matches(
                                     pixels,
                                     above,

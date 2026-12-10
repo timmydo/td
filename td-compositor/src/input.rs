@@ -38,6 +38,8 @@ const EV_CNT: u16 = 0x20;
 const SW_LID: u16 = 0;
 /// `SW_LID`'s value for a closed lid.
 const LID_CLOSED: i32 = 1;
+/// `SW_LID`'s value for an open lid.
+const LID_OPEN: i32 = 0;
 const SYN_REPORT: u16 = 0;
 const SYN_DROPPED: u16 = 3;
 const REL_X: u16 = 0;
@@ -427,6 +429,9 @@ struct KeyDecision {
     /// Lock the session: `Super+l`, or the attention menu's `L`, while
     /// root's last `1a` answer is enrolled or unavailable.
     lock: bool,
+    /// The attention menu's `D`: the lifetime drains, and the display
+    /// sleeps once its screen has closed.
+    display_off: bool,
     draining: bool,
     brightness: Option<bool>,
     volume: Option<crate::audio::Key>,
@@ -478,6 +483,7 @@ impl KeyBindings {
             field: None,
             unlock: false,
             lock: false,
+            display_off: false,
             draining: false,
             brightness: None,
             volume: None,
@@ -1056,6 +1062,16 @@ impl KeyBindings {
                 } else {
                     decision.notice = Some(no_login_keys(self.login.state()));
                 }
+                None
+            }
+            // The display off: the lifetime ends as Escape ends it, and
+            // the display sleeps once the screen has closed. It asks root
+            // nothing, so it needs no fresh press as `U` does.
+            KEY_D => {
+                self.secret_selected = true;
+                self.attention = AttentionState::Draining;
+                decision.draining = true;
+                decision.display_off = true;
                 None
             }
             // Any other typed character ends the lifetime unchosen: a
@@ -1958,6 +1974,16 @@ trait InputTarget {
     fn lock_screen(&mut self) -> Result<crate::runtime::NoticePresentation, String> {
         Err("no lock surface on this input target".into())
     }
+    /// A physical key or a pointer report that moved, pressed or scrolled:
+    /// restarts the display's idle count and wakes it, answering whether
+    /// it was asleep. A target with no display is never asleep.
+    fn input_activity(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// The attention menu's `D`; a target with no display takes none.
+    fn display_off(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 
     fn attention(&mut self, visible: bool) -> Result<u128, String>;
     fn drain_attention(&mut self) -> Result<(), String>;
@@ -2337,6 +2363,26 @@ fn read_lid<T: InputTarget>(
                 .get(at..at.saturating_add(EVENT_SIZE))
                 .ok_or_else(|| format!("input {} lost a record", path.display()))?;
             let event = parse(record)?;
+            // An opened lid is the display's activity: the panel it shows
+            // was dark, by the close or by idling before it.
+            if event.kind == EV_SW && event.code == SW_LID && event.value == LID_OPEN {
+                // Bindings, then target: every input reader's order.
+                let held = bindings.lock();
+                let woken = match (held.is_ok(), target.lock()) {
+                    (true, Ok(mut target)) => target.input_activity().map(|_| ()),
+                    _ => {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "td-compositor: lid: an input lock is poisoned"
+                        );
+                        Ok(())
+                    }
+                };
+                drop(held);
+                if let Err(error) = woken {
+                    let _ = writeln!(std::io::stderr().lock(), "td-compositor: lid: {error}");
+                }
+            }
             if event.kind == EV_SW && event.code == SW_LID && event.value == LID_CLOSED {
                 let mut bindings = bindings
                     .lock()
@@ -3014,6 +3060,28 @@ impl InputTarget for LiveInputTarget {
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?
             .lock_session(&EvdevOrigin { _private: () })
+    }
+
+    fn input_activity(&mut self) -> Result<bool, String> {
+        Ok(self
+            .runtime
+            .lock()
+            .map_err(|poison| {
+                crate::allocation::string_in(&poison.get_ref().admission, "runtime lock poisoned")
+                    .unwrap_or_default()
+            })?
+            .input_activity(Instant::now()))
+    }
+
+    fn display_off(&mut self) -> Result<(), String> {
+        self.runtime
+            .lock()
+            .map_err(|poison| {
+                crate::allocation::string_in(&poison.get_ref().admission, "runtime lock poisoned")
+                    .unwrap_or_default()
+            })?
+            .request_display_sleep();
+        Ok(())
     }
 
     fn drain_attention(&mut self) -> Result<(), String> {
@@ -4420,11 +4488,39 @@ fn apply_locked<T: InputTarget>(
     if event.kind == EV_SYN && event.code == SYN_REPORT {
         bindings.pointer_pending.remove(&device);
     }
+    // Any key, and a report that moved, pressed or scrolled: the display's
+    // activity (td-compositor/DESIGN.md, "Display sleep"). Taken before the
+    // bindings, and woken first, so whatever this input paints is lit, not
+    // owed. A key press that woke the display only wakes it: the bindings
+    // never see it, so its release finds nothing pressed and is dropped
+    // too. A button's press is the pointer's, already in its frame. A
+    // modifier wakes and is kept, so a chord begun at a dark screen, the
+    // attention chord above all, is read whole; held alone it types nothing.
+    let active = event.kind == EV_KEY || frame.is_some();
+    let lock = || {
+        runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())
+    };
+    let mut target = None;
+    if active {
+        let mut locked = lock()?;
+        if locked.input_activity()?
+            && event.kind == EV_KEY
+            && event.value == KEY_PRESS
+            && !(BTN_MOUSE..=BTN_TASK).contains(&event.code)
+            && !MODIFIER_KEYS.contains(&event.code)
+        {
+            return Ok(());
+        }
+        target = Some(locked);
+    }
     let mut decision = bindings.feed_device(device, event);
     if frame.is_none() && bindings.attention_can_close() {
         decision.attention = Some(false);
     }
-    if !decision.draining
+    if !active
+        && !decision.draining
         && !decision.lock
         && decision.attention.is_none()
         && decision.secret.is_none()
@@ -4450,9 +4546,10 @@ fn apply_locked<T: InputTarget>(
         return Ok(());
     }
     // Keep seat decisions and delivery in one cross-device order.
-    let mut runtime = runtime
-        .lock()
-        .map_err(|_| "runtime lock poisoned".to_string())?;
+    let mut runtime = match target {
+        Some(locked) => locked,
+        None => lock()?,
+    };
     deliver_key_decision(&mut *runtime, bindings, decision)?;
     if let Some(frame) = frame {
         deliver_pointer_frame(&mut *runtime, bindings, device, &frame, &pointer.pressed)?;
@@ -4544,6 +4641,9 @@ fn deliver_key_decision<T: InputTarget>(
     }
     if decision.draining {
         runtime.drain_attention()?;
+    }
+    if decision.display_off {
+        runtime.display_off()?;
     }
     // The lock surface runs no ordinary binding (td-login/TOKEN-LOGIN.md,
     // "Session lock"); the runtime withholds keys from clients itself.
@@ -7819,6 +7919,12 @@ mod tests {
         locked: bool,
         /// How many times the lock surface was put up.
         lock_screens: usize,
+        /// How many reports counted as the display's activity.
+        activity: usize,
+        /// The display is asleep until the next activity.
+        asleep: bool,
+        /// How many times the menu's `D` asked for the display off.
+        display_offs: usize,
     }
 
     impl RecordingTarget {
@@ -7833,6 +7939,14 @@ mod tests {
     }
 
     impl InputTarget for RecordingTarget {
+        fn input_activity(&mut self) -> Result<bool, String> {
+            self.activity += 1;
+            Ok(std::mem::take(&mut self.asleep))
+        }
+        fn display_off(&mut self) -> Result<(), String> {
+            self.display_offs += 1;
+            Ok(())
+        }
         fn brightness(&mut self, brighter: bool) -> Result<(), String> {
             self.brightness_events.push(brighter);
             Ok(())
@@ -12859,6 +12973,99 @@ mod tests {
         login
     }
 
+    /// The menu's `D` asks for the display off and ends the lifetime as
+    /// Escape does: nothing goes to root, and a security key's `u` and
+    /// Enter after it select nothing.
+    #[test]
+    fn the_menus_d_turns_the_display_off_and_ends_the_lifetime() {
+        let target = Mutex::new(RecordingTarget::default());
+        let bindings = attention_bindings(None);
+        read_reports(&target, &bindings, 0, &chord_reports(10));
+        read_reports(
+            &target,
+            &bindings,
+            0,
+            &presses(&[KEY_D, KEY_U, KEY_ENTER], 600),
+        );
+        let target = target.lock().unwrap();
+        assert_eq!(target.display_offs, 1);
+        assert_eq!(target.draining_events, 1);
+        assert!(target.secret_roles.is_empty());
+        assert!(target.notices.is_empty());
+        assert_eq!(target.attention_events, [true, false]);
+    }
+
+    /// Every key and every report that moved, pressed or scrolled is the
+    /// display's activity; a report that did none of those is not.
+    #[test]
+    fn keys_and_pointer_reports_that_did_something_are_activity() {
+        let target = Mutex::new(RecordingTarget::default());
+        let bindings = Mutex::new(KeyBindings::default());
+        read_reports(&target, &bindings, 0, &presses(&[KEY_A], 10));
+        assert_eq!(target.lock().unwrap().activity, 2, "press and release");
+        let moved = Event {
+            timestamp: 20_000_000,
+            time: 20,
+            kind: EV_REL,
+            code: REL_X,
+            value: 4,
+        };
+        read_reports(&target, &bindings, 1, &[moved, syn(20), syn(21)]);
+        assert_eq!(target.lock().unwrap().activity, 3, "one moving report");
+    }
+
+    /// A key press that wakes the display only wakes it: neither it nor its
+    /// release reaches a client, and the next press types.
+    #[test]
+    fn the_key_that_wakes_the_display_types_nothing() {
+        let target = Mutex::new(RecordingTarget {
+            asleep: true,
+            ..RecordingTarget::default()
+        });
+        let bindings = Mutex::new(KeyBindings::default());
+        read_reports(&target, &bindings, 0, &presses(&[KEY_A], 10));
+        assert!(target.lock().unwrap().keys.is_empty());
+        read_reports(&target, &bindings, 0, &presses(&[KEY_A], 20));
+        assert_eq!(target.lock().unwrap().keys.len(), 2, "press and release");
+    }
+
+    /// A modifier that wakes the display is kept, so a chord begun at a
+    /// dark screen is read whole: the attention chord opens attention, and
+    /// `Super+q` closes rather than typing `q` into a client.
+    #[test]
+    fn a_chord_begun_at_a_dark_screen_is_read_whole() {
+        let target = Mutex::new(RecordingTarget {
+            asleep: true,
+            ..RecordingTarget::default()
+        });
+        let bindings = attention_bindings(None);
+        read_reports(&target, &bindings, 0, &chord_reports(10));
+        assert_eq!(target.lock().unwrap().attention_events, [true]);
+
+        let target = Mutex::new(RecordingTarget {
+            asleep: true,
+            ..RecordingTarget::default()
+        });
+        let bindings = Mutex::new(KeyBindings::default());
+        let super_q: Vec<Event> = [
+            (KEY_LEFTMETA, KEY_PRESS),
+            (KEY_Q, KEY_PRESS),
+            (KEY_Q, KEY_RELEASE),
+            (KEY_LEFTMETA, KEY_RELEASE),
+        ]
+        .into_iter()
+        .zip(10..)
+        .flat_map(|((code, value), time)| [at_millis(key(code, value), time), syn(time)])
+        .collect();
+        read_reports(&target, &bindings, 0, &super_q);
+        let target = target.lock().unwrap();
+        assert_eq!(target.closes, 1);
+        assert!(target
+            .keys
+            .iter()
+            .all(|input| input.key != u32::from(KEY_Q)));
+    }
+
     #[test]
     fn a_physical_sleep_request_locks_before_the_first_root_request() {
         let seat = LockedSeat::open(&[]);
@@ -14184,7 +14391,8 @@ mod tests {
             assert!(target.secret_roles.is_empty());
         }
         let bound = [
-            KEY_U, KEY_V, KEY_W, KEY_I, KEY_K, KEY_L, KEY_B, KEY_H, KEY_S, KEY_R, KEY_P, KEY_Z,
+            KEY_U, KEY_V, KEY_W, KEY_I, KEY_K, KEY_L, KEY_D, KEY_B, KEY_H, KEY_S, KEY_R, KEY_P,
+            KEY_Z,
         ];
         let typed = [
             KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J, KEY_K, KEY_L,

@@ -4672,6 +4672,60 @@ is rendered at it and copied into either.
   `drm_lastclose` restores the fbdev client once the last descriptor
   closes.
 
+**Display sleep.** The KMS backend turns its display off after
+`IDLE_SLEEP` (five minutes) without physical input, or at the attention
+menu's `D: DISPLAY OFF`, and physical input wakes it.
+- **Off** is the backend's one forward `SETCRTC` with no mode, no
+  framebuffer and no connector, which disables the CRTC; the sink loses
+  its signal and sleeps. No new kernel request is involved: it is the
+  request a restore of a dark CRTC already sends. Where off saves nothing
+  (`IDLE_EXEMPT_DRIVERS`) the idle limit is never and only `D` sleeps: a
+  virtual GPU (virtio-gpu, bochs, QXL and the like) is a window on a
+  host, which would go black under whoever watches the guest, and a
+  firmware framebuffer (simpledrm and its kin, td-vmm's guests among
+  them) cannot power its sink down. fbdev and the headless backend never
+  sleep.
+- **When.** The watchdog thread's once-a-second tick sleeps the display
+  when the idle limit has passed or `D` asked, but never while the
+  attention screen is up, since every frame of the trusted path must be
+  seen, nor with a flip in flight or a compound commit settling; those
+  wait for a later tick. Nor while a remote viewer is attached: its
+  frames, paced callbacks and the lock epoch it waits on
+  (`REMOTE-DESKTOP.md`) all follow the glass, so attaching wakes the
+  display and a `D` then is dropped. `D` ends the attention lifetime as
+  Escape does, so the display goes dark only after that screen closed,
+  once held keys are released. It asks root nothing, so it is not gated
+  as `U` is. Input after the screen closed withdraws a `D` not yet taken.
+- **Asleep, every paint is owed**, as while a flip is in flight. No paint
+  reaches the glass or is recorded as on it, and `completed()` answers
+  nothing, so no presentation receipt, prompt cutoff, capture or paced
+  frame callback claims a frame nobody could see; clients waiting on
+  frame callbacks stop drawing until the wake.
+- **Activity** is every key event, every pointer report that moved,
+  pressed a button or scrolled, and an opened lid. The evdev adapter
+  reads it before the bindings, so whatever that input paints is lit, not
+  owed. A key press that woke the display only wakes it: the bindings
+  never see it, and its release, finding nothing pressed, is dropped too,
+  so a key pressed at a dark screen confirms nothing the person cannot
+  see. A modifier is the exception: it wakes and is kept, so a chord
+  begun at a dark screen, the attention chord above all, is read whole
+  rather than reaching a client without its first key; held alone, a
+  modifier types nothing. A pointer report is delivered as usual. Control-socket and remote
+  desktop input are not activity.
+- **Waking** takes the owed paint, and the backend lights the CRTC by a
+  modeset onto the frame that paint rendered, never onto the front buffer
+  it went dark with: a lock made while dark (a lid close) is the first
+  thing shown, and a paint withheld for a resume's lock keeps the display
+  dark until the lock frame is ready. A wake whose modeset fails leaves
+  the paint owed for the watchdog's next tick. The wake's frame counts as
+  on glass when the modeset answers, as the first modeset's does; a sink
+  still resynchronising is not observable. A chord begun at a dark screen
+  can open the attention menu in the same gesture, perhaps while the sink
+  resynchronises; every choice on it still needs a later press, and `U`
+  one after the menu's presentation settles.
+- There is no idle-inhibit protocol yet, so a video played without input
+  sleeps at the limit like anything else.
+
 Frame callbacks are PACED to presentation. A client drawing on
 `wl_callback.done` otherwise draws once per commit, and a queued paint no
 longer holds it to the screen's rate the way a synchronous one did:
@@ -6293,8 +6347,9 @@ client directory. A bare readiness filename without a directory is refused.
 ## Physical secure attention
 
 **The menu's rows.** Below the title, in this order: `U: UPDATE FROM
-TRUSTED MAIN`, `V: CREDENTIAL STORE`, `W`, `I`, `K`, `L`, `B`, `H`, `S`,
-the power row and `ESC TO RETURN`. The menu draws only rows that apply,
+TRUSTED MAIN`, `V: CREDENTIAL STORE`, `W`, `I`, `K`, `L: LOCK SCREEN  D:
+DISPLAY OFF` (one row), `B`, `H`, `S`, the power row and `ESC TO
+RETURN`. The menu draws only rows that apply,
 packed 36 pixels apart from 312 on 1280x800 (title at 276): `W` while a
 credential write waits, `I` while an installation waits, `B` while the
 selectors name a previous system, and `H` while a settings change waits,
@@ -6336,7 +6391,10 @@ does. `U` is modhex, so beside the exclusion of a security key's own
 keyboard, every letter, digit, `-` or space the menu does not bind ends
 the lifetime unchosen with `NOT A MENU CHOICE - REOPEN TO TRY AGAIN`: a
 password typed past a failed exclusion is spent on its first character.
-Keys that type nothing, such as Tab, stay inert. Every other attention screen pads to the title
+Keys that type nothing, such as Tab, stay inert. `D` ends the lifetime
+as Escape does and sleeps the display once the screen has closed
+("Display sleep"), so a password's later characters select nothing
+either. Every other attention screen pads to the title
 and six rows and draws its last at 528. Places an increment below gives
 for the menu's rows were that increment's; these are current.
 

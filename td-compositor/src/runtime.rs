@@ -906,6 +906,19 @@ pub struct Runtime {
     /// A press on the bar's audio field, for the adapter to start the
     /// sound panel as `launcher_button` asks it to open the launcher.
     mixer_button: bool,
+    display: DisplayPower,
+}
+
+/// Display sleep (td-compositor/DESIGN.md, "Display sleep").
+struct DisplayPower {
+    /// The backend's idle limit, `None` for never.
+    idle: Option<Duration>,
+    last_input: Instant,
+    /// The attention menu's `D`, taken once its screen has closed.
+    requested: bool,
+    /// The backend turned the display off; every paint is owed until input
+    /// wakes it.
+    asleep: bool,
 }
 
 #[derive(Default)]
@@ -1051,6 +1064,12 @@ impl Drag {
 
 impl Runtime {
     pub fn new(backend: impl OutputBackend + Send + 'static) -> Runtime {
+        let display = DisplayPower {
+            idle: backend.idle_sleep(),
+            last_input: Instant::now(),
+            requested: false,
+            asleep: false,
+        };
         Runtime {
             admission: crate::allocation::Alloc::UNLIMITED,
             scene: Scene::new(),
@@ -1112,6 +1131,7 @@ impl Runtime {
             launcher_button: false,
             pointer_in_margin: false,
             mixer_button: false,
+            display,
         }
     }
 
@@ -1685,6 +1705,11 @@ impl Runtime {
         if self.resume_withholds() {
             return Ok(());
         }
+        // Asleep, nothing is on glass: the paint is owed until input wakes
+        // the display, so no presentation is claimed that nobody saw.
+        if self.display.asleep {
+            return Ok(());
+        }
         let next_output = self
             .headless_output
             .map(|stamp| {
@@ -1977,6 +2002,86 @@ impl Runtime {
         self.recovered.push_back(in_flight.frame);
         self.frame_on_glass(in_flight);
         Ok(())
+    }
+
+    /// Physical input (td-compositor/DESIGN.md, "Display sleep"): restarts
+    /// the idle count and wakes a sleeping display, whose owed paint lights
+    /// it with the scene as it is now. A wake that fails to paint is logged,
+    /// and the paint stays owed for the watchdog's next tick.
+    /// Answers whether the display was asleep, so the adapter can keep the
+    /// waking key press from reaching anything. Input after the trusted
+    /// screen has closed also withdraws a `D` not yet taken.
+    pub(crate) fn input_activity(&mut self, now: Instant) -> bool {
+        self.display.last_input = now;
+        if !self.scene.attention_visible() {
+            self.display.requested = false;
+        }
+        self.wake_display()
+    }
+
+    /// Light a sleeping display with its owed paint, answering whether it
+    /// was asleep.
+    fn wake_display(&mut self) -> bool {
+        if !self.display.asleep {
+            return false;
+        }
+        self.display.asleep = false;
+        self.pending_paint = true;
+        if let Err(error) = self.flush_paint() {
+            eprintln!("td-compositor: waking the display: {error}");
+        }
+        true
+    }
+
+    /// The attention menu's `D`: the display sleeps at the next idle tick
+    /// once the trusted screen has closed, unless input comes first.
+    pub(crate) fn request_display_sleep(&mut self) {
+        self.display.requested = true;
+    }
+
+    /// Once a second, beside the output watchdog: turn the display off when
+    /// asked to or when input has been idle for the backend's limit. Never
+    /// under the trusted screen, every frame of which must be seen, nor with
+    /// a frame in flight or a compound commit settling; those wait for a
+    /// later tick. Never while a remote viewer is attached, either: its
+    /// frames and the lock epoch it waits on are paced by the glass, so a
+    /// `D` then is dropped. A backend that refuses is logged and asked
+    /// again only after another idle period.
+    pub(crate) fn display_idle_tick(&mut self, now: Instant) {
+        if self.desktop.attached {
+            self.display.requested = false;
+            return;
+        }
+        let display = &self.display;
+        let idle = display
+            .idle
+            .is_some_and(|limit| now.saturating_duration_since(display.last_input) >= limit);
+        if display.asleep
+            || !(display.requested || idle)
+            || self.scene.attention_visible()
+            || self.in_flight.is_some()
+            || self.compound_settle.is_some()
+        {
+            return;
+        }
+        self.display.requested = false;
+        match self.backend.sleep_display() {
+            Ok(asleep) => self.display.asleep = asleep,
+            Err(error) => {
+                self.display.last_input = now;
+                eprintln!("td-compositor: turning the display off: {error}");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_idle_sleep(&mut self, idle: Option<Duration>) {
+        self.display.idle = idle;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn display_asleep(&self) -> bool {
+        self.display.asleep
     }
 
     /// A queued frame is on glass. If it is still the latest paint's answer,
@@ -5367,6 +5472,9 @@ impl Runtime {
         self.desktop.menu_keys = [0; 4];
         self.desktop.menu_buttons = 0;
         self.desktop.attached = true;
+        // A viewer is paced by frames on glass, the lock epoch's among
+        // them, so the display stays on while one is attached.
+        self.wake_display();
         true
     }
 
@@ -9008,6 +9116,143 @@ mod tests {
         assert_eq!(flips(&log), 2);
         assert_eq!(runtime.frame_in_flight(), None);
         assert_eq!(runtime.last_submission(), Some(Submission::Presented));
+    }
+
+    /// Idle input turns the display off once nothing is in flight; asleep,
+    /// every paint is owed rather than flipped, and input wakes it by a
+    /// modeset onto the scene as it is then, never the stale front.
+    #[test]
+    fn idle_input_sleeps_the_display_and_input_wakes_it_with_the_current_scene() {
+        use crate::drm::testing::CrtcCall;
+        let (chain, log) = crate::drm::testing::chain(120, 80);
+        let mut runtime = Runtime::new(chain);
+        // The test chain is a virtual one; give it hardware's limit.
+        runtime.set_idle_sleep(Some(crate::drm::IDLE_SLEEP));
+        let start = Instant::now();
+        runtime.input_activity(start);
+        let key = SurfaceKey {
+            client: 1,
+            object: 1,
+        };
+        runtime.commit(key, surface([1, 2, 3, 0])).unwrap();
+        let first = crate::drm::FIRST_FLIP;
+        let idle = start + crate::drm::IDLE_SLEEP;
+        runtime.display_idle_tick(start + Duration::from_secs(60));
+        runtime.display_idle_tick(idle);
+        assert!(!runtime.display_asleep(), "slept with a frame in flight");
+        runtime.output_event(OutputEvent::Presented(first)).unwrap();
+        runtime.display_idle_tick(idle - Duration::from_secs(1));
+        assert!(!runtime.display_asleep(), "slept before the idle limit");
+        runtime.display_idle_tick(idle);
+        assert!(runtime.display_asleep());
+        assert_eq!(log.lock().unwrap().calls.last(), Some(&CrtcCall::Off));
+
+        // A client's commit and then a lock (a lid close) while dark: the
+        // lock surface is the first frame the wake lights.
+        runtime.commit(key, surface([9, 8, 7, 0])).unwrap();
+        runtime.scene.lock();
+        runtime.owed_damage = Damage::Whole;
+        runtime.repaint().unwrap();
+        runtime.output_watchdog(idle).unwrap();
+        assert_eq!(flips(&log), 1, "a paint reached a dark CRTC");
+        assert!(runtime.paint_pending());
+        assert_eq!(runtime.last_submission(), None);
+
+        // A wake whose modeset fails stays dark with its paint owed, and
+        // the watchdog's next tick lights it.
+        log.lock().unwrap().fail_next_set = true;
+        assert!(runtime.input_activity(idle + Duration::from_secs(1)));
+        assert!(!runtime.display_asleep());
+        assert!(runtime.paint_pending());
+        assert_eq!(log.lock().unwrap().calls.last(), Some(&CrtcCall::Off));
+        runtime.output_watchdog(idle).unwrap();
+        assert!(!runtime.input_activity(idle + Duration::from_secs(1)));
+        assert_eq!(
+            log.lock().unwrap().calls.last(),
+            Some(&CrtcCall::Set { fb_id: 41 })
+        );
+        assert!(!runtime.paint_pending());
+        assert_eq!(runtime.frame_in_flight(), None);
+        assert_eq!(runtime.last_submission(), Some(Submission::Presented));
+        // The modeset lit the frame rendered after the wake: its pixels are
+        // what a re-render of the current, locked, scene gives.
+        assert!(runtime.scene.locked());
+        let width = runtime.width();
+        let height = runtime.height();
+        let mut current = vec![0u8; width * height * 4];
+        runtime
+            .scene
+            .render_display(&mut current, width, height, width * 4)
+            .unwrap();
+        let chain = runtime
+            .backend
+            .as_any_mut()
+            .downcast_mut::<crate::drm::testing::TestChain>()
+            .unwrap();
+        assert_eq!(chain.front_index(), 0);
+        assert_eq!(&chain.buffer(0)[..current.len()], &current[..]);
+    }
+
+    /// The menu's `D` sleeps the display at the next tick without waiting
+    /// for the idle limit, even on a virtual display, but never under the
+    /// trusted screen.
+    #[test]
+    fn a_requested_sleep_waits_for_the_trusted_screen_to_close() {
+        use crate::drm::testing::CrtcCall;
+        let (chain, log) = crate::drm::testing::chain(120, 80);
+        let mut runtime = Runtime::new(chain);
+        let now = Instant::now();
+        runtime.display_idle_tick(now + Duration::from_secs(3600));
+        assert!(!runtime.display_asleep(), "a virtual display slept idle");
+        runtime.request_display_sleep();
+        runtime.scene.set_attention(true);
+        runtime.display_idle_tick(now);
+        assert!(!runtime.display_asleep(), "slept under the trusted screen");
+        runtime.scene.set_attention(false);
+        runtime.scene.finish_attention_close();
+        runtime.display_idle_tick(now);
+        assert!(runtime.display_asleep());
+        assert_eq!(log.lock().unwrap().calls.last(), Some(&CrtcCall::Off));
+        runtime.input_activity(now);
+        assert!(!runtime.display_asleep());
+        // Taken once: the next tick leaves the woken display on.
+        runtime.display_idle_tick(now);
+        assert!(!runtime.display_asleep());
+
+        // Input after the trusted screen closed withdraws a `D` not yet
+        // taken; input while it is up (the `D` key's own release) does not.
+        runtime.request_display_sleep();
+        runtime.input_activity(now);
+        runtime.display_idle_tick(now);
+        assert!(!runtime.display_asleep(), "input did not withdraw the D");
+        runtime.scene.set_attention(true);
+        runtime.request_display_sleep();
+        runtime.input_activity(now);
+        runtime.scene.set_attention(false);
+        runtime.scene.finish_attention_close();
+        runtime.display_idle_tick(now);
+        assert!(runtime.display_asleep(), "the D's release withdrew it");
+    }
+
+    /// A remote viewer is paced by frames on glass, so attaching one wakes
+    /// the display and neither idling nor `D` sleeps it while attached.
+    #[test]
+    fn an_attached_viewer_keeps_the_display_on() {
+        let (chain, _log) = crate::drm::testing::chain(120, 80);
+        let mut runtime = Runtime::new(chain);
+        runtime.set_idle_sleep(Some(crate::drm::IDLE_SLEEP));
+        let now = Instant::now();
+        runtime.request_display_sleep();
+        runtime.display_idle_tick(now);
+        assert!(runtime.display_asleep());
+        assert!(runtime.attach_desktop());
+        assert!(!runtime.display_asleep(), "attaching left the display dark");
+        runtime.request_display_sleep();
+        runtime.display_idle_tick(now + Duration::from_secs(3600));
+        assert!(!runtime.display_asleep(), "slept under an attached viewer");
+        runtime.detach_desktop().unwrap();
+        runtime.display_idle_tick(now);
+        assert!(!runtime.display_asleep(), "a dropped D outlived the viewer");
     }
 
     /// A completion the runtime never queued is refused, and one that
