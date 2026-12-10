@@ -201,7 +201,6 @@ dependencies = [
  "td-picture",
  "td-pixels",
  "td-svg-paint",
- "td-ui",
  "td-url",
 ]
 

@@ -10928,7 +10928,6 @@ mod tests {
                 "td-mta",
                 "td-news",
                 "td-open",
-                "td-page",
                 "td-pass",
                 "td-pdf-view",
                 "td-photo",
@@ -10953,8 +10952,7 @@ mod tests {
         // td-agent's, td-photo's, td-mail's, td-pass's, td-pinentry's and
         // td-web's native cases make their commands three, as td-setup's are;
         // td-dua, td-news, td-review, td-software and td-term, toolkit
-        // consumers with no native case, add two each, as does
-        // td-page, the page engine td-web draws through td-ui.
+        // consumers with no native case, add two each.
         // td-crypto's test-only P-256 oracle is td-fido's, which reads no
         // compositor source, so td-crypto is not a reader here. The native mail read
         // fixture makes td-mta a reader through td-mail.
@@ -10972,7 +10970,7 @@ mod tests {
             .iter()
             .filter(|name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name).unwrap())
             .count();
-        assert_eq!(comp.len(), 88 + declared, "{comp:?}");
+        assert_eq!(comp.len(), 86 + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -10997,7 +10995,6 @@ mod tests {
                 "td-mta",
                 "td-news",
                 "td-open",
-                "td-page",
                 "td-pass",
                 "td-pdf-view",
                 "td-photo",
@@ -11044,7 +11041,6 @@ mod tests {
                 "td-mta",
                 "td-news",
                 "td-open",
-                "td-page",
                 "td-pass",
                 "td-pdf-view",
                 "td-photo",

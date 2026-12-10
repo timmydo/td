@@ -1,6 +1,6 @@
 //! A styled page, made, laid out and painted (DESIGN.md): td-html's tree,
 //! its sheets gathered and compiled by td-css, cascaded and laid out by
-//! td-layout over td-ui's faces, and painted into a td-ui raster, with
+//! td-layout over td-font metrics, and painted with td-draw commands, with
 //! the places, text, find and selection over a layout. No fetching, no
 //! threads and no window: the caller brings the markup, the sheets and
 //! the pictures, runs each step where it likes and shows the frame.

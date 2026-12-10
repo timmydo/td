@@ -768,8 +768,7 @@ pub(crate) mod tests {
     use crate::page::tests::WANT;
     use std::cell::{Cell, RefCell};
     use std::sync::OnceLock;
-    use td_ui::prose::Metrics as PaintMetrics;
-    use td_ui::raster::Scale;
+    use td_font::prose::Scale;
 
     /// Whether a hook sets the flag as a step's check reads it or once the
     /// check has passed, so that the next step's own reads see it first.
@@ -825,7 +824,7 @@ pub(crate) mod tests {
 
     pub(crate) fn measure(want: Want) -> PaintMeasure {
         PaintMeasure::new(
-            PaintMetrics::new(None, Scale::new(want.scale).unwrap()),
+            Metrics::with_budget_provider(None, Scale::new(want.scale).unwrap(), Budget::new),
             want.body,
         )
     }
@@ -1606,7 +1605,7 @@ pub(crate) mod tests {
             let laid = made.laid.unwrap();
             let memory = Budget::new(64 << 20).unwrap();
             let mut scratch = crate::paint::Scratch::new(&memory);
-            let pane = td_ui::raster::Rect {
+            let pane = td_pixels::Rect {
                 x: 0,
                 y: 0,
                 width: 1920,

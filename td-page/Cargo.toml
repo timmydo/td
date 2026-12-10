@@ -2,7 +2,7 @@
 name = "td-page"
 version = "0.1.0"
 edition = "2021"
-description = "A styled page made, laid out and painted: td-html, td-css and td-layout over td-ui's faces and raster, for td's browser and mail client"
+description = "A styled page made, laid out and painted: td-html, td-css and td-layout over shared font data and drawing commands, for td's browser and mail client"
 license = "MIT"
 
 [package.metadata.td-gate]
@@ -26,7 +26,7 @@ indexing_slicing = "deny"
 
 # td's own crates, by the one sibling-dependency spelling the lock guard
 # admits (AGENTS.md 'Rust code'): the HTML document tree, CSS and layout,
-# legacy text encodings, picture decoding and the SVG painter, the shared UI toolkit's faces, raster and rasterizer, and URLs.
+# legacy text encodings, picture decoding and the SVG painter, font metrics, drawing commands, and URLs.
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-charset = { path = "../td-charset" }
@@ -38,5 +38,4 @@ td-layout = { path = "../td-layout" }
 td-pixels = { path = "../td-pixels" }
 td-picture = { path = "../td-picture" }
 td-svg-paint = { path = "../td-svg-paint" }
-td-ui = { path = "../td-ui" }
 td-url = { path = "../td-url" }

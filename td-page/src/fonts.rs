@@ -1,10 +1,11 @@
 //! Page painting and layout share td-layout's CSS font adapter.
 use td_css::ComputedStyle;
+use td_draw::GlyphStyle;
+use td_font::metrics::Reach;
+use td_font::prose::{FontData, Metrics, Scale, Size, TextFamily};
+use td_font::style::Style;
 use td_layout::fonts as layout;
 use td_layout::inline::{FontLine, FontMetrics};
-use td_ui::atlas::Style;
-use td_ui::prose::{FontData, Metrics, Reach, Size};
-use td_ui::raster::{GlyphStyle, Scale, TextFamily};
 
 pub use td_layout::fonts::{css, family, size};
 
@@ -65,7 +66,7 @@ pub fn font(style: &ComputedStyle, body: TextFamily, scale: Scale) -> Font {
     layout::font(style, body, scale).into()
 }
 
-/// The shared layout adapter with the UI metrics a page can also paint with.
+/// A page measures layout and paint with the same font cache.
 pub struct Measure(layout::Measure<Metrics>);
 
 impl core::ops::Deref for Measure {
@@ -90,11 +91,11 @@ impl Measure {
         body: TextFamily,
         budget: &td_alloc::Budget,
     ) -> Self {
-        Self::new(Metrics::from_data_in(data, scale, budget), body)
+        Self(layout::Measure::from_data(data, scale, body, budget))
     }
 
-    pub fn new(metrics: Metrics, body: TextFamily) -> Self {
-        Self(layout::Measure::new(metrics, body))
+    pub fn new(metrics: impl Into<Metrics>, body: TextFamily) -> Self {
+        Self(layout::Measure::new(metrics.into(), body))
     }
     pub fn scale(&self) -> Scale {
         self.0.scale()
