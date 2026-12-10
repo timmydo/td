@@ -1,6 +1,22 @@
 //! Fallible prose wrapping. Every retained array and temporary owns admission.
-use super::{pixels, shown, GlyphStyle, Items, Metrics, Range, Run};
+mod items;
+pub use items::Items;
+
+use crate::GlyphStyle;
+use core::ops::Range;
 use td_alloc::{Budget, BudgetError, BudgetVec};
+use td_font::metrics::pixels;
+use td_font::prose::{shown, Metrics};
+
+/// A piece of styled text handed to `wrap`: its glyphs' style, family
+/// included, and a tag of the caller's that comes back on every piece of
+/// it (a link's index, say).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Run<'a> {
+    pub text: &'a str,
+    pub style: GlyphStyle,
+    pub tag: usize,
+}
 
 /// The part of one run on one line: the run's index and tag, its style,
 /// the bytes of its text the line shows, the pixels it spans from the

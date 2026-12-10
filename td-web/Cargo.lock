@@ -83,6 +83,7 @@ dependencies = [
 name = "td-draw"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-font",
  "td-pixels",
 ]

@@ -14,17 +14,13 @@
 use td_alloc::Budget;
 pub(crate) use td_font::metrics::pixels;
 pub use td_font::metrics::{LineBox, Reach, UNIT};
-mod items;
 mod pages;
-mod wrap;
-pub use items::Items;
-use std::ops::Range;
 use std::sync::Arc;
-pub use wrap::{wrap, wrap_at_most, Line, Piece, Placed};
+pub use td_draw::prose::{Items, Line, Piece, Placed, Run};
 
 use crate::atlas::{Atlas, Slot, Style, PAGE_HEIGHT, PAGE_WIDTH};
 use crate::face::Face;
-use crate::raster::{Draw, GlyphStyle, Primitive, Rect, Scale, TextFamily};
+use crate::raster::{Draw, Primitive, Rect, Scale, TextFamily};
 use crate::sfnt::Error;
 use crate::typeface::Typeface;
 
@@ -301,14 +297,25 @@ impl From<Metrics> for td_font::prose::Metrics {
     }
 }
 
-/// A piece of styled text handed to `wrap`: its glyphs' style, family
-/// included, and a tag of the caller's that comes back on every piece of
-/// it (a link's index, say).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Run<'a> {
-    pub text: &'a str,
-    pub style: GlyphStyle,
-    pub tag: usize,
+/// Wrap runs measured with the UI's font cache and charged to `budget`.
+pub fn wrap(
+    metrics: &mut Metrics,
+    runs: &[Run],
+    width: u32,
+    budget: &Budget,
+) -> Result<td_alloc::BudgetVec<Line>, td_alloc::BudgetError> {
+    td_draw::prose::wrap(&mut metrics.0, runs, width, budget)
+}
+
+/// Wrap at most `most` lines using the same cache and storage policy.
+pub fn wrap_at_most(
+    metrics: &mut Metrics,
+    runs: &[Run],
+    width: u32,
+    most: usize,
+    budget: &Budget,
+) -> Result<td_alloc::BudgetVec<Line>, td_alloc::BudgetError> {
+    td_draw::prose::wrap_at_most(&mut metrics.0, runs, width, most, budget)
 }
 
 /// Streams `line`'s glyphs with its left at `x` and its top at `y`, each

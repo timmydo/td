@@ -4709,7 +4709,8 @@ proportional faces `Metrics` answers the cell: every scalar one
 interface and its oracles stay on the bitmap face, as a cell consumer's
 do.
 
-`prose::wrap` takes an explicit `td_alloc::Budget` and lays `Run`s (text, a `GlyphStyle` whose family and font
+The toolkit lends its font cache to `td_draw::prose::wrap` and re-exports
+its line and hit-test types. `prose::wrap` takes an explicit `td_alloc::Budget` and lays `Run`s (text, a `GlyphStyle` whose family and font
 style it is measured in, and a caller's tag, such as a link's index)
 into `Line`s no wider than a width in pixels. It breaks after a space,
 and inside a word only when the word alone is wider than the line; a

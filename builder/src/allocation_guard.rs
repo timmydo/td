@@ -284,9 +284,9 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
 
 const UI_STORAGE_SOURCES: &[&str] = &[
     "td-font/src/prose/cache.rs",
-    "td-ui/src/prose/items.rs",
+    "td-draw/src/prose/items.rs",
     "td-ui/src/prose/pages.rs",
-    "td-ui/src/prose/wrap.rs",
+    "td-draw/src/prose.rs",
     "td-page/src/controls.rs",
     "td-layout/src/fonts.rs",
     "td-page/src/fonts.rs",

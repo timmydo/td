@@ -1,6 +1,6 @@
 //! Optional owned storage makes an empty line allocation-free. A default
 //! value cannot grow; a funded value retains its original budget on every move.
-use std::ops::{Deref, DerefMut};
+use core::ops::{Deref, DerefMut};
 use td_alloc::{Budget, BudgetError, BudgetVec};
 
 #[derive(Debug)]
@@ -81,21 +81,21 @@ impl<T> DerefMut for Items<T> {
 }
 impl<'a, T> IntoIterator for &'a Items<T> {
     type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
+    type IntoIter = core::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 impl<'a, T> IntoIterator for &'a mut Items<T> {
     type Item = &'a mut T;
-    type IntoIter = std::slice::IterMut<'a, T>;
+    type IntoIter = core::slice::IterMut<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter_mut()
     }
 }
 impl<T> IntoIterator for Items<T> {
     type Item = T;
-    type IntoIter = std::iter::Flatten<std::option::IntoIter<BudgetVec<T>>>;
+    type IntoIter = core::iter::Flatten<core::option::IntoIter<BudgetVec<T>>>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter().flatten()
     }

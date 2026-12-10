@@ -4,6 +4,7 @@
 
 pub mod hint;
 pub mod palette;
+pub mod prose;
 mod runs;
 pub use runs::{hint_run, text_run};
 
