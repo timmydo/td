@@ -1,4 +1,4 @@
-use crate::{GlyphStyle, Rect, Surface, Weight};
+use crate::{Composition, GlyphStyle, Primitive, Rect, Surface, Weight};
 use td_font::prose::{GeometryError, CELL_HEIGHT, CELL_WIDTH};
 use td_font::style::Style;
 use td_pixels::Fitted;
@@ -26,6 +26,37 @@ impl<'a> XrgbBuffer<'a> {
 
     pub fn surface(&self) -> Surface {
         self.surface
+    }
+
+    /// Paints a composition in stream order, using its colors and the fixed
+    /// bitmap faces. The caller lends a cell (including its chosen fallback)
+    /// for each scalar. The scene and buffer must agree on size and scale.
+    pub fn paint_bitmap<'font>(
+        &mut self,
+        scene: &(impl Composition + ?Sized),
+        damage: Rect,
+        mut rows: impl FnMut(char) -> &'font [u8; CELL_HEIGHT],
+    ) -> Result<(), GeometryError> {
+        if self.surface != scene.surface() {
+            return Err(GeometryError::InvalidArgument);
+        }
+        let scale = self.surface.scale.value() as u8;
+        scene.emit(damage, &mut |draw| match draw.primitive {
+            Primitive::Fill { rect, color } => self.fill(draw.clip, rect, color),
+            Primitive::Glyph {
+                x,
+                y,
+                scalar,
+                style,
+            } => {
+                self.glyph(draw.clip, (x, y), rows(scalar), style, scale);
+            }
+            Primitive::Mark { x, y, scalar, ink } => self.mark(draw.clip, (x, y), scalar, ink),
+            Primitive::Image { id, rect } => {
+                scene.picture(id, &mut |picture| self.image(draw.clip, rect, picture));
+            }
+        });
+        Ok(())
     }
 
     /// Visible pixels only, excluding row padding and trailing storage.

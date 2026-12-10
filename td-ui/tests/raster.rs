@@ -817,3 +817,103 @@ fn scrollbar_thumb_and_travel_are_bounded_along_either_axis() {
         }
     }
 }
+
+#[test]
+fn headless_bitmap_scene_matches_ui_for_partial_and_full_repaints() {
+    use td_ui::picture::Fitted;
+
+    struct Scene {
+        surface: Surface,
+        image: Fitted,
+    }
+    impl Composition for Scene {
+        fn surface(&self) -> Surface {
+            self.surface
+        }
+
+        fn emit(&self, damage: Rect, sink: &mut dyn FnMut(Draw)) {
+            let bounds = self.surface.bounds();
+            let Some(clip) = damage.intersection(bounds) else {
+                return;
+            };
+            let rect = Rect {
+                x: 6,
+                y: 5,
+                width: 3,
+                height: 1,
+            };
+            for primitive in [
+                Primitive::Fill {
+                    rect: bounds,
+                    color: PAPER,
+                },
+                Primitive::Glyph {
+                    x: -1,
+                    y: -3,
+                    scalar: 'R',
+                    style: GlyphStyle::medium(INK, PAPER).bold().italic(),
+                },
+                Primitive::Mark {
+                    x: 3,
+                    y: 2,
+                    scalar: 'a',
+                    ink: CHROME,
+                },
+                Primitive::Image { id: 19, rect },
+            ] {
+                sink(Draw { clip, primitive });
+            }
+        }
+
+        fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
+            assert_eq!(id, 19);
+            with(&self.image);
+        }
+    }
+
+    let surface = surface(23, 27, 2);
+    let scene = Scene {
+        surface,
+        image: Fitted {
+            width: 3,
+            height: 1,
+            bgra: vec![0, 0, 0, 0, 17, 31, 53, 128, 1, 2, 3, 255],
+        },
+    };
+    let font = font::pinned().unwrap();
+    let rows = |scalar| font.bitmap(font.index(scalar)).unwrap().try_into().unwrap();
+    let stride = surface.width * 4 + 8;
+    let mut actual = vec![0x5a; stride * surface.height + 13];
+    let mut expected = actual.clone();
+    let damage = Rect {
+        x: 4,
+        y: 4,
+        width: 11,
+        height: 6,
+    };
+    for clip in [damage, damage, surface.bounds()] {
+        Raster::new(&mut expected, &font, surface, stride)
+            .unwrap()
+            .paint(&scene, clip)
+            .unwrap();
+        td_draw::XrgbBuffer::new(&mut actual, surface, stride)
+            .unwrap()
+            .paint_bitmap(&scene as &dyn Composition, clip, rows)
+            .unwrap();
+        assert_eq!(actual, expected);
+        let last = 5 * stride + 8 * 4;
+        assert_eq!(&actual[last..last + 4], &[1, 2, 3, 255]);
+    }
+    let before = actual.clone();
+    let other = Surface {
+        scale: Scale::new(1).unwrap(),
+        ..surface
+    };
+    let result = td_draw::XrgbBuffer::new(&mut actual, other, stride)
+        .unwrap()
+        .paint_bitmap(&scene, surface.bounds(), |_| {
+            panic!("font accessed on mismatched surface")
+        });
+    assert_eq!(result, Err(Error::InvalidArgument));
+    assert_eq!(actual, before);
+}
