@@ -1264,7 +1264,9 @@ two images, write order and five bitmaps.
 `max_blocks` is the larger of the engine's maximum
 (`DbConfig::max_blocks`) and the store's size, in blocks: the server
 opens a store for its `max-size`, 64 GiB by default (its own size under
-`max-size 0`), an offline growth for its target. The
+`max-size 0`), an offline growth for its target, a recovery for its
+store's size, and at each reopening to grow twice it, or the growth's
+target when larger (section 17). The
 six bitmaps come to 96 KiB a GiB of it: 768 KiB for an 8 GiB store,
 6 MiB for the server's default maximum.
 Capacity past the store's size is reserved at open and untouched until
@@ -3225,7 +3227,8 @@ been:
   succeeds when sent again.
 
 Never past the maximum. A refusal `Busy("free space too fragmented")`
-records nothing: the store has the blocks.
+records nothing: the store has the blocks. (`recover` grows for it,
+section 17: nothing in a replay frees a run.)
 
 A slice runs once the last slice's own duration has passed since it
 ended, the last growth's slice included: growth has at most half the
@@ -3817,7 +3820,7 @@ td-db-server archive-disable --store FILE
 td-db-server verify-archive --dir EPOCHDIR
 td-db-server prune-archive --dir EPOCHDIR --before BACKUP
 td-db-server recover --backup FILE --archive DIR --store NEW
-    [--to-commit N | --to-time MS] [--size N]
+    [--to-commit N | --to-time MS] [--size N] [--max-size N]
 ```
 
 Every directory these commands and the configuration's `archive` name
@@ -4060,7 +4063,34 @@ end (LSN, chain, next commit, clock), its blobs uploaded from their
 `blob-` files without a sync and linked in the new store's own
 extents, the chunk hashes the entry's. No sync and nothing is written
 to the new store's log until a checkpoint, which the replay takes when
-the writer would, and on `Space` or `Busy`, once, before refusing.
+the writer would, and on `Space` or `Busy`, once. The recovery's engine
+is opened for the store's own size. An entry then still refused
+`Space`, or `Busy("free space too fragmented")` (its blocks free but in
+more runs than a blob takes, which nothing in a replay mends), ends the
+pass. The store then grows by the largest of an eighth of its size,
+`MIN_GROW`, and the blocks the entry's blobs take with `MIN_GROW`
+(which pays for the free set at the new size), so one growth holds
+the entry's blobs unless `--max-size` caps it or its rows need more
+than `MIN_GROW` leaves, when the entry is refused and grows again by
+its blobs (a store kept larger than it needed, never too small); the
+engine is opened again, as it is for a larger
+cache, for twice the store's size or that target when larger, the
+target at most that maximum, both within `--max-size`. Each growth is
+one line of the report ("an entry past the store's room: growing it
+from A to B bytes, at most M"), and the entry is applied again, as
+often as it takes. `--max-size` is whole blocks, by default and at
+most the ceiling; as with the server's `max-size`, one at or under the
+backup's size, 0 among them, means the store never grows, and a
+`--size` past it is refused. When even `MIN_GROW` would pass it the
+recovery refuses, naming it, and leaves nothing. Any other `Busy`
+refuses, naming its reason. Each pass states the count the last one
+published (section 3). So a backup from before a growth replays
+through the archive past its old size: the log names no block the new
+store must honour (section 5), and the new store's size is its own, as
+its layout is. Memory follows the store: the first pass's floor is a
+store fixed at that size's, so a primary under `max-size 0` recovers
+without growing, and nothing is admitted for a size the recovery may
+never reach.
 The backup's place, the store's log end and its clock, is checked by
 the prune's `PlaceCheck`, each segment's header and entry given to it
 before any entry is applied or a target can stop the replay, and no

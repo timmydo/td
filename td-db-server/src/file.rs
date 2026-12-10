@@ -65,6 +65,15 @@ pub enum FileError {
     Segment(td_db::archive::ArchiveError),
     /// An offline growth that stopped short, and the store's size then.
     Grow(&'static str, u64),
+    /// A recovery whose replay needs a store past its `--max-size`,
+    /// `max` bytes, the store `size` bytes then (DESIGN.md §17).
+    MaxSize {
+        max: u64,
+        size: u64,
+    },
+    /// A recovery's entry refused `Busy` for this reason after a
+    /// checkpoint, not for room a growth gives.
+    ReplayBusy(&'static str),
 }
 
 impl std::fmt::Display for FileError {
@@ -86,6 +95,16 @@ impl std::fmt::Display for FileError {
             FileError::Archive(m) => write!(f, "the archive: {m}"),
             FileError::Segment(e) => write!(f, "{e}"),
             FileError::Grow(why, size) => write!(f, "{why}: the store is {size} bytes"),
+            FileError::MaxSize { max, size } => write!(
+                f,
+                "the replay needs more room than --max-size {max} allows, the store at \
+                 {size} bytes: nothing is made; recover with a larger --max-size"
+            ),
+            FileError::ReplayBusy(why) => write!(
+                f,
+                "the archive: the store refused an entry busy, {why}, after a checkpoint: \
+                 nothing is made"
+            ),
         }
     }
 }
@@ -432,25 +451,37 @@ pub(crate) fn grow_storage(
     with_recovered(budget, storage, blocks, &config, |engine| grown(engine, to))
 }
 
-/// Grow `engine`'s store to `blocks`, offline.
-fn grown(engine: &mut Engine<'_, &FileStorage, SystemClock>, blocks: u64) -> Result<(), FileError> {
+/// What a growth that stopped short says: the filesystem refused space,
+/// or what it filled was not published.
+pub(crate) type ShortWords = (&'static str, &'static str);
+
+/// An offline growth's: what was filled is a tail at the next open.
+const OFFLINE: ShortWords = (
+    "the filesystem refused space; what was filled past the store is a tail the next grow \
+     writes over",
+    "filled and not published; what was filled is a tail the next grow writes over",
+);
+
+/// Grow `engine`'s store to `blocks`, offline, a growth cut short said
+/// in `words`.
+pub(crate) fn grown_saying(
+    engine: &mut Engine<'_, &FileStorage, SystemClock>,
+    blocks: u64,
+    (no_space, unpublished): ShortWords,
+) -> Result<(), FileError> {
     growth(engine.superblock().block_count, blocks)?;
     let r = engine.grow_blocking(blocks, 0)?;
     let size = engine.superblock().block_count.saturating_mul(BLOCK64);
     match r {
         Grown::Published => Ok(()),
-        Grown::NoSpace => Err(FileError::Grow(
-            "the filesystem refused space; what was filled past the store is a tail the next \
-             grow writes over",
-            size,
-        )),
-        // Offline nothing pins releases, so this is not expected; what
-        // was filled is a tail at the next open.
-        Grown::Unpublished => Err(FileError::Grow(
-            "filled and not published; what was filled is a tail the next grow writes over",
-            size,
-        )),
+        Grown::NoSpace => Err(FileError::Grow(no_space, size)),
+        // Offline nothing pins releases, so this is not expected.
+        Grown::Unpublished => Err(FileError::Grow(unpublished, size)),
     }
+}
+
+fn grown(engine: &mut Engine<'_, &FileStorage, SystemClock>, blocks: u64) -> Result<(), FileError> {
+    grown_saying(engine, blocks, OFFLINE)
 }
 
 /// Whether `e` is the cache's own limit, which a larger cache lifts: its

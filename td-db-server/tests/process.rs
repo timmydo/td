@@ -3678,6 +3678,8 @@ fn an_archive_recovers_a_backup_to_a_commit_a_time_and_its_end() {
         let target: Vec<&str> = target.iter().map(String::as_str).collect();
         let (st, said) = recover(&base, dir, &store, &target);
         assert!(st.success(), "{target:?}: {said}");
+        // The primary never grew, and neither does its recovery.
+        assert!(!said.contains("past the store's room"), "{said}");
         assert_eq!(
             &digests(&verify_offline(&store)),
             want,
@@ -5948,4 +5950,405 @@ fn a_stop_publishes_what_a_refused_fill_filled() {
         f.log_text()
     );
     assert!(f.stop(child).success());
+}
+
+// `recover` grows the new store as the replay needs room (DESIGN.md
+// §17).
+
+/// `recover` with `args` besides: its status, output and error.
+fn recover_full(
+    backup: &Path,
+    archive: &Path,
+    store: &Path,
+    args: &[&str],
+) -> (ExitStatus, String, String) {
+    let mut all = vec![
+        os("recover"),
+        os("--backup"),
+        backup.as_os_str(),
+        os("--archive"),
+        archive.as_os_str(),
+        os("--store"),
+        store.as_os_str(),
+    ];
+    all.extend(args.iter().map(|a| os(a)));
+    let o = cli(&all);
+    (
+        o.status,
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+/// The growths a recovery's report says: from, to, and the maximum of
+/// the pass that grows, in bytes.
+fn recovery_growths(said: &str) -> Vec<(u64, u64, u64)> {
+    said.lines()
+        .filter_map(|l| l.strip_prefix("an entry past the store's room: growing it from "))
+        .map(|r| {
+            let (from, r) = r.split_once(" to ").unwrap();
+            let (to, max) = r.split_once(" bytes, at most ").unwrap();
+            (
+                from.parse().unwrap(),
+                to.parse().unwrap(),
+                max.parse().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A blob of `len` bytes that no other `row` makes.
+fn blob_of(len: u64, row: u32) -> Vec<u8> {
+    let mut d = distinct(len, row);
+    d[..4].copy_from_slice(&row.to_le_bytes());
+    d
+}
+
+/// Upload `data` and link it as `row`, sent again while the store,
+/// growing, refuses it for space.
+fn put_growing(f: &Fixture, c: &mut Client<'_, Sock>, e: [u8; 16], row: u32, data: &[u8]) {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        match upload_retrying(c, data) {
+            Ok(id) => return link_row(c, e, row, &id),
+            Err(Error::Aborted(wire::AbortReason::Space)) => {
+                assert!(Instant::now() < end, "never room: {}", f.log_text());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("{e:?}: {}", c.message()),
+        }
+    }
+}
+
+/// `f`'s configuration `cfg`, its archive under `parent`.
+fn archived(f: &Fixture, cfg: &str, parent: &Path) {
+    std::fs::write(&f.config, format!("{cfg}archive {}\n", parent.display())).unwrap();
+}
+
+/// A backup taken before its primary grew recovers through the archive
+/// with no `--size`: an entry the new store has no room for, after a
+/// checkpoint, ends the pass, and the next grows the store, said in a
+/// line, to at most twice its size then and by the least growth at
+/// least, as often as the replay needs, to the primary's state. The
+/// backup alone grows nothing. A `--max-size` the replay needs more than
+/// refuses, naming it, after the growths it allows, and makes nothing;
+/// one off a block, past the ceiling or under `--size` is a usage error.
+#[test]
+fn a_backup_from_before_a_growth_recovers_by_growing() {
+    let parent = archive_parent();
+    let g = gid();
+    let cfg = format!("connections 4\nmax-size 64M\nrole app group {g}\n");
+    let f = Fixture::with_args(Some(GROWS), &cfg, &["--size", "8M"]);
+    let archive = enable(&f, parent.path());
+    archived(&f, &cfg, parent.path());
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
+    put_growing(&f, &mut c, e, 0, &blob_of(MIB / 2, 0));
+    let base = f.store.with_file_name("base");
+    let base_commit = backup(&f, &base);
+    // 15 MiB past the backup: past its 8 MiB, and past 16 MiB with the
+    // log and the reserve.
+    for row in 1..=30 {
+        put_growing(&f, &mut c, e, row, &blob_of(MIB / 2, row));
+    }
+    drop(c);
+    assert!(space(&f)["size_bytes"] > 16 * MIB);
+    until("the archive copies the last commit", || {
+        stat(&f, "archive_behind_bytes") == 0
+    });
+    assert!(f.stop(child).success());
+    let want = digests(&verify_offline(&f.store));
+
+    let store = f.import.join("pitr");
+    let (st, said, err) = recover_full(&base, &archive, &store, &[]);
+    assert!(st.success(), "{said}{err}");
+    assert_eq!(digests(&verify_offline(&store)), want, "{said}");
+    let grew = recovery_growths(&said);
+    // The first refused entry links a half-MiB blob, 64 blocks: the
+    // store grows by them and the least growth, 8 MiB, past twice its
+    // size, and its maximum with it.
+    let first = 8 * MIB + (64 + 1024) * 8192;
+    assert_eq!(grew.first(), Some(&(8 * MIB, first, first)), "{said}");
+    assert!(grew.windows(2).all(|w| w[0].1 == w[1].0), "{grew:?}");
+    // By the least growth at least, to the maximum at most, which is
+    // twice the size or the target.
+    assert!(
+        grew.iter()
+            .all(|&(a, b, m)| b >= a + 8 * MIB && b <= m && m <= (2 * a).max(b)),
+        "{grew:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(&store).unwrap().len(),
+        grew.last().unwrap().1
+    );
+    std::fs::remove_file(&store).unwrap();
+
+    // The backup alone needs no room.
+    let (st, said, err) = recover_full(
+        &base,
+        &archive,
+        &store,
+        &["--to-commit", &base_commit.to_string()],
+    );
+    assert!(st.success(), "{said}{err}");
+    assert!(recovery_growths(&said).is_empty(), "{said}");
+    std::fs::remove_file(&store).unwrap();
+
+    // A maximum the replay needs more than: refused after the growths
+    // it allows, nothing made. One at or under the backup's size, 0
+    // among them, grows nothing, as a server's max-size does.
+    for (max, named_max, at, grows) in [
+        ("0", 0, 8 * MIB, 0),
+        ("4M", 4 * MIB, 8 * MIB, 0),
+        ("8M", 8 * MIB, 8 * MIB, 0),
+        ("16M", 16 * MIB, 16 * MIB, 1),
+    ] {
+        let (st, said, err) = recover_full(&base, &archive, &store, &["--max-size", max]);
+        assert_eq!(st.code(), Some(1), "{max}: {said}{err}");
+        assert!(
+            err.contains(&format!(
+                "the replay needs more room than --max-size {named_max} allows, the store at \
+                 {at} bytes: nothing is made; recover with a larger --max-size"
+            )),
+            "{max}: {err}"
+        );
+        assert_eq!(recovery_growths(&said).len(), grows, "{max}: {said}");
+        assert!(named(&f.import, "").is_empty(), "{max}: {err}");
+    }
+    for (args, why) in [
+        (
+            &["--max-size", "8396801"][..],
+            "--max-size 8396801: in whole 8 KiB blocks, at most 137438953472 bytes",
+        ),
+        (
+            &["--max-size", "256G"][..],
+            "--max-size 274877906944: in whole 8 KiB blocks, at most 137438953472 bytes",
+        ),
+        (
+            &["--size", "16M", "--max-size", "8M"][..],
+            "--size 16777216 is past --max-size 8388608",
+        ),
+    ] {
+        let (st, said, err) = recover_full(&base, &archive, &store, args);
+        assert_eq!(st.code(), Some(2), "{args:?}: {said}{err}");
+        assert!(err.contains(why), "{args:?}: {err}");
+        assert!(named(&f.import, "").is_empty(), "{args:?}: {err}");
+    }
+}
+
+/// A store whose free blocks are scattered in many runs refuses a blob
+/// that no 64 of them hold `Busy("free space too fragmented")`, which no
+/// checkpoint mends. Recovery from a backup of such a store, of a blob
+/// its primary stored after growing, grows the new store for it.
+#[test]
+fn a_recovery_grows_a_store_too_fragmented_for_a_blob() {
+    let parent = archive_parent();
+    let g = gid();
+    // Growth only by `Grow`, so the holes stay the primary's free space.
+    let cfg = format!("connections 4\nmax-size 64M\ngrow-step 0\nrole app group {g}\n");
+    let f = Fixture::with_args(Some(GROWS), &cfg, &["--size", "16M"]);
+    let archive = enable(&f, parent.path());
+    archived(&f, &cfg, parent.path());
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
+    // One-block blobs fill the top of the store from the top down; the
+    // odd ones deleted leave as many one-block holes among the even.
+    const HOLES: u32 = 200;
+    for row in 0..2 * HOLES {
+        put_growing(&f, &mut c, e, row, &blob_of(8192, row));
+    }
+    let del = c.statement("del").unwrap();
+    for row in (1..2 * HOLES).step_by(2) {
+        let args = [Arg::Value(Value::Uint(row.into()))];
+        let h = head(&mut c, e, op_id(22));
+        let o = c.txn(
+            &h,
+            &[CallIn {
+                statement: del,
+                args: &args,
+            }],
+        );
+        assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    }
+    for _ in 0..2 {
+        let (st, out) = run(&[os("checkpoint"), os("--run"), f.run.as_os_str()]);
+        assert!(st.success(), "{out}");
+    }
+    let v = space_when(&f, "the deletes reclaimed", |v| v["pending_bytes"] == 0);
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    // A blob past the free blocks below the holes by more than the 63
+    // holes above them, within all the free blocks less a checkpoint's
+    // need: the backup's store has the blocks, in too many runs.
+    let low = v["free_bytes"] / 8192 - u64::from(HOLES);
+    let big = blob_of((low + 96) * 8192, 9999);
+    let (st, out, err) = grow_run(&f, &["--to", "32M", "--wait"]);
+    assert!(st.success(), "{out}{err}");
+    put_growing(&f, &mut c, e, 9999, &big);
+    drop(c);
+    until("the archive copies the last commit", || {
+        stat(&f, "archive_behind_bytes") == 0
+    });
+    assert!(f.stop(child).success());
+    let want = digests(&verify_offline(&f.store));
+
+    let store = f.import.join("pitr");
+    let (st, said, err) = recover_full(&base, &archive, &store, &[]);
+    assert!(st.success(), "{said}{err}");
+    // One growth, by the blob and the least growth: its blocks in one
+    // new run.
+    let grew = recovery_growths(&said);
+    assert_eq!(grew.len(), 1, "{said}");
+    let (from, to, _) = grew[0];
+    assert_eq!(from, 16 * MIB, "{said}");
+    assert!(to >= from + big.len() as u64 + 8 * MIB, "{said}");
+    assert_eq!(digests(&verify_offline(&store)), want, "{said}");
+}
+
+/// `recover` with `args` besides, under a file-size limit of `limit`
+/// bytes with `SIGXFSZ` ignored, as `Fixture::start_limited` runs a
+/// server: its status and error.
+fn recover_limited(limit: u64, args: &[&std::ffi::OsStr]) -> (ExitStatus, String) {
+    let o = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -f {} && trap '' XFSZ && exec \"$0\" \"$@\"",
+            limit / fsize_unit()
+        ))
+        .arg(bin())
+        .arg("recover")
+        .args(args)
+        .output()
+        .unwrap();
+    (o.status, String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+/// One blob three times the backup's store recovers in one growth, by
+/// what the blob needs, not by eighths. A filesystem that refuses that
+/// growth (here a file-size limit) refuses the recovery, and nothing
+/// is made.
+#[test]
+fn a_blob_past_the_stores_size_recovers_in_one_growth() {
+    let parent = archive_parent();
+    let g = gid();
+    let cfg = format!("connections 4\nmax-size 64M\nrole app group {g}\n");
+    let f = Fixture::with_args(Some(GROWS), &cfg, &["--size", "8M"]);
+    let archive = enable(&f, parent.path());
+    archived(&f, &cfg, parent.path());
+    let child = f.start();
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    let b = budget();
+    let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
+    put_growing(&f, &mut c, e, 1, &blob_of(24 * MIB, 1));
+    drop(c);
+    until("the archive copies the last commit", || {
+        stat(&f, "archive_behind_bytes") == 0
+    });
+    assert!(f.stop(child).success());
+    let want = digests(&verify_offline(&f.store));
+
+    let store = f.import.join("pitr");
+    let (st, err) = recover_limited(
+        24 * MIB,
+        &[
+            os("--backup"),
+            base.as_os_str(),
+            os("--archive"),
+            archive.as_os_str(),
+            os("--store"),
+            store.as_os_str(),
+        ],
+    );
+    assert_eq!(st.code(), Some(1), "{err}");
+    assert!(
+        err.contains(
+            "the filesystem refused space to grow the store for the replay: nothing is made"
+        ),
+        "{err}"
+    );
+    assert!(named(&f.import, "").is_empty(), "{err}");
+
+    let (st, said, err) = recover_full(&base, &archive, &store, &[]);
+    assert!(st.success(), "{said}{err}");
+    // 3,072 blocks and the least growth, 1,024: 40 MiB, the maximum.
+    assert_eq!(
+        recovery_growths(&said),
+        [(8 * MIB, 40 * MIB, 40 * MIB)],
+        "{said}"
+    );
+    assert_eq!(digests(&verify_offline(&store)), want, "{said}");
+}
+
+/// A primary fixed at its size (`max-size 0`), filled to `Space` four
+/// times with half its rows deleted and checkpointed between, recovers
+/// at that size without growing: the recovery's engine is opened for
+/// the store's own size, so its checkpoint floor is the primary's.
+#[test]
+fn a_primary_fixed_at_its_size_recovers_without_growing() {
+    let parent = archive_parent();
+    let g = gid();
+    let cfg = format!("connections 4\nmax-size 0\nrole app group {g}\n");
+    let f = Fixture::with_args(Some(GROWS), &cfg, &["--size", "8M"]);
+    let archive = enable(&f, parent.path());
+    archived(&f, &cfg, parent.path());
+    let child = f.start();
+    let base = f.store.with_file_name("base");
+    backup(&f, &base);
+    let b = budget();
+    let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
+    let del = c.statement("del").unwrap();
+    let mut row = 0;
+    for _ in 0..4 {
+        let mut rows = vec![];
+        loop {
+            match upload_retrying(&mut c, &blob_of(MIB / 2, row)) {
+                Ok(id) => link_row(&mut c, e, row, &id),
+                Err(Error::Aborted(wire::AbortReason::Space)) => break,
+                Err(e) => panic!("{e:?}: {}", c.message()),
+            }
+            rows.push(row);
+            row += 1;
+        }
+        assert!(!rows.is_empty(), "{row}");
+        for &r in rows.iter().step_by(2) {
+            let args = [Arg::Value(Value::Uint(r.into()))];
+            let h = head(&mut c, e, op_id(23));
+            let o = c.txn(
+                &h,
+                &[CallIn {
+                    statement: del,
+                    args: &args,
+                }],
+            );
+            assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+        }
+        for _ in 0..2 {
+            let (st, out) = run(&[os("checkpoint"), os("--run"), f.run.as_os_str()]);
+            assert!(st.success(), "{out}");
+        }
+    }
+    drop(c);
+    until("the archive copies the last commit", || {
+        stat(&f, "archive_behind_bytes") == 0
+    });
+    assert!(f.stop(child).success());
+    let want = digests(&verify_offline(&f.store));
+
+    let store = f.import.join("pitr");
+    let (st, said, err) = recover_full(&base, &archive, &store, &[]);
+    assert!(st.success(), "{said}{err}");
+    assert!(recovery_growths(&said).is_empty(), "{said}");
+    assert_eq!(std::fs::metadata(&store).unwrap().len(), 8 * MIB);
+    assert_eq!(digests(&verify_offline(&store)), want, "{said}");
 }

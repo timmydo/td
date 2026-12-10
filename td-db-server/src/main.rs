@@ -27,7 +27,7 @@
 //! td-db-server verify-archive --dir DIR
 //! td-db-server prune-archive --dir DIR --before FILE
 //! td-db-server recover --backup FILE --archive DIR --store NEW
-//!     [--to-commit N | --to-time MS] [--size N]
+//!     [--to-commit N | --to-time MS] [--size N] [--max-size N]
 //! ```
 //!
 //! `verify` and `export` with `--store` act on a store no process
@@ -40,7 +40,8 @@
 //! directory; `prune-archive` removes what recovery from the backup
 //! `--before` and later ones does not need. `recover` restores a backup
 //! into a new store and replays the archive's log to commit `N`, to wall
-//! time `MS` in milliseconds, or to its end (DESIGN.md §17).
+//! time `MS` in milliseconds, or to its end (DESIGN.md §17), growing it
+//! as the replay needs room, up to `--max-size`, by default the ceiling.
 //!
 //! `grow --store` grows a stopped store; `grow --run` asks the serving
 //! one to grow to `N` and, with `--wait`, waits until it has.
@@ -86,7 +87,7 @@ const USAGE: &str = "usage: td-db-server create --store FILE [--size N] [--log N
        td-db-server verify-archive --dir DIR
        td-db-server prune-archive --dir DIR --before FILE
        td-db-server recover --backup FILE --archive DIR --store NEW
-           [--to-commit N | --to-time MS] [--size N]
+           [--to-commit N | --to-time MS] [--size N] [--max-size N]
 ";
 
 fn fail(code: u8, args: std::fmt::Arguments<'_>) -> ExitCode {
@@ -118,6 +119,7 @@ const TO_TIME: u32 = 1 << 14;
 const BEFORE: u32 = 1 << 15;
 const BARRIER: u32 = 1 << 16;
 const WAIT: u32 = 1 << 17;
+const MAX_SIZE: u32 = 1 << 18;
 
 /// Each flag by name, its bit.
 const FLAG_BITS: &[(&str, u32)] = &[
@@ -140,6 +142,7 @@ const FLAG_BITS: &[(&str, u32)] = &[
     ("--clear", BARRIER),
     ("--set", BARRIER),
     ("--wait", WAIT),
+    ("--max-size", MAX_SIZE),
 ];
 
 /// Each command's forms and the flags each takes: a command is run only
@@ -173,7 +176,7 @@ const COMMANDS: &[(&str, u32)] = &[
     ("prune-archive", DIR | BEFORE),
     (
         "recover",
-        BACKUP | ARCHIVE | STORE | TO_COMMIT | TO_TIME | SIZE,
+        BACKUP | ARCHIVE | STORE | TO_COMMIT | TO_TIME | SIZE | MAX_SIZE,
     ),
 ];
 
@@ -205,6 +208,7 @@ struct Flags {
     to_commit: Option<String>,
     to_time: Option<String>,
     before: Option<String>,
+    max_size: Option<String>,
     /// `--clear` or `--set`: the barrier's.
     barrier: Option<bool>,
     /// `--wait`: `grow --run`'s.
@@ -266,6 +270,7 @@ fn flags(mut it: impl Iterator<Item = std::ffi::OsString>) -> Option<Flags> {
             "--to-commit" => &mut f.to_commit,
             "--to-time" => &mut f.to_time,
             "--before" => &mut f.before,
+            "--max-size" => &mut f.max_size,
             _ => return None,
         };
         if slot.is_some() {
@@ -495,12 +500,33 @@ fn recover(f: &Flags) -> ExitCode {
     let Some(sz) = f.size.as_deref().map_or(Some(None), |s| size(s).map(Some)) else {
         return usage();
     };
+    let Some(max_size) = f
+        .max_size
+        .as_deref()
+        .map_or(Some(None), |s| size(s).map(Some))
+    else {
+        return usage();
+    };
+    let ceiling = pitr::max_size_ceiling();
+    if let Some(m) = max_size.filter(|&m| !m.is_multiple_of(td_db::layout::BLOCK64) || m > ceiling)
+    {
+        return fail(
+            2,
+            format_args!("--max-size {m}: in whole 8 KiB blocks, at most {ceiling} bytes"),
+        );
+    }
+    if let (Some(s), Some(m)) = (sz, max_size) {
+        if s > m {
+            return fail(2, format_args!("--size {s} is past --max-size {m}"));
+        }
+    }
     let o = RecoverOptions {
         backup: Path::new(backup),
         archive: Path::new(archive),
         store: Path::new(store),
         target,
         size: sz,
+        max_size,
     };
     match pitr::recover(&o, &mut print) {
         Ok(r) => {

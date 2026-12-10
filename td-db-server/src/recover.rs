@@ -9,6 +9,14 @@
 //! and published as an import's is, under its temporary name until
 //! whole.
 //!
+//! An entry the store has no room for, `Space` or the fragmented `Busy`
+//! even after a checkpoint, ends the pass: the next grows the store by
+//! an eighth, the least growth, or the entry's blobs with the least
+//! growth, the most, its engine opened for twice the store's size or
+//! that target when larger, within `--max-size`, and applies the entry
+//! again, as often as it takes. Past `--max-size` the recovery refuses
+//! and makes nothing.
+//!
 //! The archive is the backup's store's and epoch's, from its header on:
 //! a backup before its start, a segment of another store or epoch, one
 //! that does not begin where the one before it ends, one that does not
@@ -28,13 +36,14 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use td_alloc::{Budget, BudgetVec};
-use td_db::archive::{ArchiveHeader, Place};
+use td_db::archive::{each_link, ArchiveHeader, Place};
 use td_db::backup::{self, Summary};
-use td_db::blob::{BLOB_MAX_CEILING, CHUNK};
+use td_db::blob::{blocks_for, BLOB_MAX_CEILING, CHUNK};
 use td_db::cache::{Cache, DEFAULT_FRAMES};
-use td_db::db::{Db, DbConfig};
-use td_db::engine::{Engine, REPLAY_FRAMES_MAX};
-use td_db::error::Error;
+use td_db::db::{Db, DbConfig, SLICE_BLOCKS};
+use td_db::engine::{min_grow, Engine, REPLAY_FRAMES_MAX};
+use td_db::error::{Error, BUSY_FRAGMENTED};
+use td_db::freeset::Layout;
 use td_db::io::{FileStorage, Storage, SystemClock};
 use td_db::layout::BLOCK64;
 use td_db::log::{EntryHeader, MAX_ENTRY};
@@ -65,6 +74,41 @@ pub struct RecoverOptions<'a> {
     pub target: Target,
     /// Its size, at least the backup's store's.
     pub size: Option<u64>,
+    /// The most it may grow to as replay needs room, in bytes: whole
+    /// blocks, at most the ceiling, which is the default.
+    pub max_size: Option<u64>,
+}
+
+/// The largest `--max-size`, and its default: the ceiling, in bytes.
+pub fn max_size_ceiling() -> u64 {
+    td_db::store::ceiling(Layout::REAL).saturating_mul(BLOCK64)
+}
+
+/// The next pass's maximum and the size it grows the store to, in
+/// blocks, for a store of `size` blocks that replay found without room
+/// for an entry whose blobs take `need` blocks, under `most`. The store
+/// grows by the largest of an eighth of its size and the least growth
+/// at the maximum, and `need` with that least growth, which pays for
+/// the free set at the new size: new blocks a blob takes in one run.
+/// The maximum is twice the size, or that target when larger, within
+/// `most`; the target is at most the maximum. None when even the least
+/// growth passes `most`.
+fn next_growth(size: u64, need: u64, most: u64) -> Option<(u64, u64)> {
+    let least = |max| min_grow(Layout::REAL, max, SLICE_BLOCKS);
+    let target = |least: u64| size.saturating_add((size / 8).max(need.saturating_add(least)));
+    // Raising the maximum can raise the least growth with it (by a
+    // slice, past maxima td-db reaches today): a few rounds settle it.
+    let mut max = size.saturating_mul(2).min(most);
+    for _ in 0..4 {
+        let want = target(least(max));
+        if want <= max || max == most {
+            break;
+        }
+        max = want.min(most);
+    }
+    let least = least(max);
+    let to = target(least).min(max);
+    (to > size && to >= size.saturating_add(least)).then_some((max, to))
 }
 
 /// What a recovery did.
@@ -107,6 +151,9 @@ struct Progress {
 enum Short {
     /// An entry needs a larger cache.
     Cache,
+    /// An entry needs a larger store: one with room for its blobs, this
+    /// many blocks.
+    Room(u64),
     Refused(FileError),
 }
 
@@ -158,10 +205,14 @@ fn blob_bytes(
 /// Replay `entry` into `engine`, its blobs from `dir`: once more after a
 /// checkpoint when the store's room ran out, since what replay released
 /// is the store's again only then; `Short::Cache` when the cache cannot
-/// hold the entry's group.
+/// hold the entry's group; `Short::Room` when the store, checkpointed,
+/// is still without room for it, or has its free blocks in too many
+/// runs for a blob, which nothing in a replay mends and a growth does.
+/// `eh` is the entry's header.
 fn replay_entry(
     engine: &mut FEngine<'_>,
     dir: &Path,
+    eh: &EntryHeader,
     entry: &[u8],
     chunk: &mut [u8],
 ) -> Result<(), Short> {
@@ -188,11 +239,17 @@ fn replay_entry(
                 engine.checkpoint()?;
                 tries += 1;
             }
-            Err(Error::Space | Error::Busy(_)) => {
-                return Err(
-                    refused("the store has no room for it: recover with a larger --size").into(),
-                )
+            Err(Error::Space | Error::Busy(BUSY_FRAGMENTED)) => {
+                // The group went whole: every blob it links is uploaded
+                // again.
+                let mut need = 0u64;
+                each_link(entry, eh, |l| {
+                    need = need.saturating_add(blocks_for(l.length));
+                    Ok::<(), Error>(())
+                })?;
+                return Err(Short::Room(need));
             }
+            Err(Error::Busy(why)) => return Err(FileError::ReplayBusy(why).into()),
             Err(Error::Corrupt(_) | Error::BlobCorrupt(_) | Error::Invalid(_)) => {
                 return Err(refused("an entry or blob that does not replay onto the backup").into())
             }
@@ -207,8 +264,8 @@ fn replay_entry(
 
 /// One pass of the replay: the archive at `dir`, its header `h`, read
 /// from the segment that holds the store's log end, each entry past it
-/// to `target` applied. A pass that ends short for the cache is taken
-/// up by the next from where the store is.
+/// to `target` applied. A pass that ends short for the cache or the
+/// store's room is taken up by the next from where the store is.
 fn replay(
     budget: &Budget,
     engine: &mut FEngine<'_>,
@@ -290,7 +347,7 @@ fn replay(
                         return Ok(());
                     }
                 }
-                match replay_entry(engine, dir, entry, &mut chunk) {
+                match replay_entry(engine, dir, eh, entry, &mut chunk) {
                     Ok(()) => {
                         p.now_ms = eh.now_ms;
                         p.entries += 1;
@@ -354,6 +411,16 @@ pub fn recover(
     o: &RecoverOptions<'_>,
     line: &mut dyn FnMut(fmt::Arguments<'_>) -> bool,
 ) -> Result<Recovered, FileError> {
+    let most = o.max_size.unwrap_or_else(max_size_ceiling);
+    if !most.is_multiple_of(BLOCK64) || most > max_size_ceiling() {
+        return Err(FileError::Store(Error::Invalid(
+            "--max-size off a block or past the ceiling",
+        )));
+    }
+    if o.size.is_some_and(|s| o.max_size.is_some() && s > most) {
+        return Err(FileError::Store(Error::Invalid("--size past --max-size")));
+    }
+    let most = most / BLOCK64;
     let input = File::open(o.backup).map_err(|e| FileError::Io("open the backup", e))?;
     let input_id = logical::ident(&input)?;
     // The backup read whole, its place in the log known, and the archive
@@ -393,7 +460,7 @@ pub fn recover(
         &After::real(),
         line,
         &mut |_| Ok(()),
-        &mut |f, p, line| fill(f, p, o, dir.path(), &h, &input, &summary, line),
+        &mut |f, p, line| fill(f, p, o, most, dir.path(), &h, &input, &summary, line),
     )
     .map(|mut r| {
         r.base_commit = base.commit_seq;
@@ -401,11 +468,18 @@ pub fn recover(
     })
 }
 
+/// What a growth for the replay cut short says.
+const REPLAY_GROWTH: file::ShortWords = (
+    "the filesystem refused space to grow the store for the replay: nothing is made",
+    "a growth for the replay filled and not published: nothing is made",
+);
+
 #[allow(clippy::too_many_arguments)]
 fn fill(
     f: File,
     p: &Publication<'_>,
     o: &RecoverOptions<'_>,
+    most: u64,
     dir: &Path,
     h: &ArchiveHeader,
     mut input: &File,
@@ -429,12 +503,16 @@ fn fill(
         file::grow_storage(&admission, &storage, have / BLOCK64, n)?;
     }
     // Every pass opens the storage this process made and grew, at the
-    // count it published.
-    let config = DbConfig {
+    // count it published; the first for the store's own size, and each
+    // after an entry found no room for twice the size then, or what
+    // the entry needs when more.
+    let mut config = DbConfig {
         blob_max: BLOB_MAX_CEILING,
         expect_blocks: Some(storage.size().map_err(Error::Io)? / BLOCK64),
         ..DbConfig::default()
     };
+    // The size the next pass grows the store to before it replays.
+    let mut grow: Option<u64> = None;
     let mut progress = Progress {
         now_ms: base.now_ms,
         entries: 0,
@@ -456,6 +534,9 @@ fn fill(
             &config,
         )?;
         let (mut engine, _) = Engine::open_retrying(&db)?;
+        if let Some(to) = grow.take() {
+            file::grown_saying(&mut engine, to, REPLAY_GROWTH)?;
+        }
         let r = replay(&read_budget, &mut engine, dir, h, o.target, &mut progress);
         match r {
             Ok(()) => {
@@ -472,8 +553,30 @@ fn fill(
                 }
             }
             Err(Short::Cache) => return Err(refused("an entry that no cache fits")),
+            Err(Short::Room(need)) => {
+                engine.checkpoint()?;
+                let size = engine.superblock().block_count;
+                let Some((max, to)) = next_growth(size, need, most) else {
+                    return Err(FileError::MaxSize {
+                        max: most.saturating_mul(BLOCK64),
+                        size: size.saturating_mul(BLOCK64),
+                    });
+                };
+                config.max_blocks = max;
+                grow = Some(to);
+                if !line(format_args!(
+                    "an entry past the store's room: growing it from {} to {} bytes, at most {}",
+                    size.saturating_mul(BLOCK64),
+                    to.saturating_mul(BLOCK64),
+                    max.saturating_mul(BLOCK64)
+                )) {
+                    return Err(refused("standard output failed: nothing is made"));
+                }
+            }
             Err(Short::Refused(e)) => return Err(e),
         }
+        // The next pass states the count this one published.
+        config.expect_blocks = Some(engine.superblock().block_count);
     };
     storage.sync().map_err(Error::Io)?;
     file::sync_parent(p.tmp())?;
@@ -502,4 +605,65 @@ fn fill(
         store_epoch: new_epoch,
         verified: v,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn least(max: u64) -> u64 {
+        min_grow(Layout::REAL, max, SLICE_BLOCKS)
+    }
+
+    /// Each reopening is for twice the store's size, or what the entry
+    /// needs when more, within the cap, and grows it by an eighth, the
+    /// least growth at that maximum, or what the entry needs with the
+    /// least growth, the largest, at most to the maximum; none when the
+    /// least growth passes the cap.
+    #[test]
+    fn each_growth_sizes_the_maximum_and_the_target_within_the_cap() {
+        let ceiling = max_size_ceiling() / BLOCK64;
+        // 8 MiB: the least growth, 8 MiB, is more than an eighth.
+        assert_eq!(least(2048), 1024);
+        assert_eq!(next_growth(1024, 0, ceiling), Some((2048, 2048)));
+        // 4 MiB: twice it is under the least growth past it.
+        assert_eq!(least(1536), 1024);
+        assert_eq!(next_growth(512, 0, ceiling), Some((1536, 1536)));
+        // 8 GiB: an eighth.
+        let big = 1 << 20;
+        assert_eq!(next_growth(big, 0, ceiling), Some((2 * big, big + big / 8)));
+        // A 24 MiB blob into an 8 MiB store: one growth holds it.
+        assert_eq!(next_growth(1024, 3072, ceiling), Some((5120, 5120)));
+        // The cap: at it, within the least growth of it, and past that;
+        // an entry past it grows the store to it.
+        assert_eq!(next_growth(1024, 0, 1024), None);
+        assert_eq!(next_growth(1024, 0, 2047), None);
+        assert_eq!(next_growth(1024, 0, 2048), Some((2048, 2048)));
+        assert_eq!(next_growth(8192, 0, 9216), Some((9216, 9216)));
+        assert_eq!(next_growth(1024, 3072, 3000), Some((3000, 3000)));
+        assert_eq!(next_growth(ceiling, 0, ceiling), None);
+        assert_eq!(next_growth(1024, 0, 0), None);
+        let sizes = (512..=4100).chain((4101..=ceiling).step_by(4_194_301));
+        for size in sizes {
+            for need in [0, 100, size, 5 * size] {
+                for most in [0, size, size + 1023, size + 1024, size * 2, ceiling] {
+                    let at = format!("{size} {need} {most}");
+                    match next_growth(size, need, most) {
+                        Some((m, to)) => {
+                            let l = least(m);
+                            let want = size + (size / 8).max(need + l);
+                            assert!(m <= most && m >= (2 * size).min(most), "{at}: {m}");
+                            // No more memory than twice the size or the
+                            // target asks.
+                            assert!(m <= (2 * size).max(want), "{at}: {m}");
+                            assert!(to > size && to <= m, "{at}: {to}");
+                            assert!(to >= size + l, "{at}: {to}");
+                            assert_eq!(to, want.min(m), "{at}");
+                        }
+                        None => assert!(most < size + least(most), "{at}"),
+                    }
+                }
+            }
+        }
+    }
 }

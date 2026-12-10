@@ -1513,6 +1513,38 @@ $ td-db-server recover --backup base.bak --archive /srv/tddb/archive --store pit
 `--size` grows the recovered store as for `restore`. The recovered
 store has a new epoch, its barrier set, and no archive.
 
+The recovered store starts at the backup's size (or `--size`) and grows
+as the replay needs room, so a backup taken before the server's store
+grew needs no `--size`. When an entry does not fit, even after a
+checkpoint, or the free space is in too many pieces for one of its
+blobs, the recovery grows the store by the most of an eighth of its
+size, 8 MiB (the least growth), and the entry's blobs plus the least
+growth, and says so. The last line below is a 24 MiB blob replayed into
+an 8 MiB store:
+
+```text
+$ td-db-server recover --backup base.bak --archive /srv/tddb/archive --store pitr.store
+an entry past the store's room: growing it from 8388608 to 17301504 bytes, at most 17301504
+an entry past the store's room: growing it from 17301504 to 26214400 bytes, at most 34603008
+...
+an entry past the store's room: growing it from 8388608 to 41943040 bytes, at most 41943040
+```
+
+"At most" is the largest size that pass's memory is sized for: twice
+the store's size, or the growth's target when that is more. The first
+pass's is the store's own size, so a recovery's memory follows the
+store, and a primary that never grew recovers at its size.
+
+`--max-size N` caps the growth (whole 8 KiB blocks, by default and at
+most the 128 GiB ceiling). As with a server's `max-size`, one at or
+under the backup's size, `0` among them, means the store never grows,
+and `--size` past it is refused. A replay that needs more than it
+allows is refused, and nothing is made:
+
+```text
+td-db-server: pitr.store: the replay needs more room than --max-size 16777216 allows, the store at 16777216 bytes: nothing is made; recover with a larger --max-size
+```
+
 `prune-archive` removes what recovery from a given backup (and later
 ones) no longer needs. It needs the server stopped; while it runs it
 answers "another process holds the archive":
@@ -1727,7 +1759,8 @@ To grow past `max-size`, raise it and restart, or stop the server and
 grow the file offline (4 MiB to 128 GiB, by at least 8 MiB, in whole
 8 KiB blocks; `restore` and `recover` with a larger `--size` grow the
 same way, and refuse a `--size` that growth would refuse before they
-copy anything):
+copy anything; `recover` also grows as its replay needs, up to
+`--max-size`):
 
 ```text
 $ td-db-server stop --run $RUN
@@ -1919,6 +1952,10 @@ Messages are as the programs print them.
 | `the growth waits: no space on the filesystem, ...` (from `grow --run --wait`), `growth stopped at ... no space on the filesystem` (log) | The filesystem refused the fill. Free space or grow the filesystem: the growth tries again by itself, within a minute. |
 | `N bytes past the store's size, ...: a growth did not finish; growth waits 60 s` (log) | A growth was stopped, killed or refused part way. Nothing is lost; the store grows again after a minute, or at once with `grow --run`. If it recurs at every start, look for a file-size limit or a filesystem that fails writes ("Running it as a service user"). |
 | `max-size N is under the store's M: the store will not grow`, `the store's M bytes are past the default max-size, ...` (log) | The store is larger than `max-size`; it serves at its size. Name a larger `max-size` to let it grow. |
+| `the replay needs more room than --max-size N allows, ...` (from `recover`) | The replay grew the store as far as `--max-size` lets it and still needs more. Nothing was made; recover again with a larger `--max-size`, or none (the ceiling). |
+| `--max-size N: in whole 8 KiB blocks, at most ... bytes` / `--size N is past --max-size M` (from `recover`) | Give a `--max-size` in whole 8 KiB blocks up to the ceiling, and at least `--size`. |
+| `the filesystem refused space to grow the store for the replay: nothing is made: ...` (from `recover`) | The recovered store's filesystem is full, or a file-size limit applies: free space there, or recover onto another filesystem. |
+| `the archive: the store refused an entry busy, REASON, after a checkpoint: nothing is made` (from `recover`) | A refusal a larger store does not mend, such as `release queue full`. Report it with the reason. |
 | `configuration line 0: grow-step past max-size` and the other growth rules | See "Configuration reference": `max-size 0` takes no `grow-step` or `grow-below`, and neither may pass `max-size`. |
 | `Busy: a commit holds the room` (from `blob_begin`) | A commit in progress counted on the room; it is back when the commit ends. Send it again after a pause. |
 | `Busy: the uploads hold the room` (from `blob_begin`) | Uploads and tickets not yet linked hold the room, your own among them. Link or drop yours, or send it again after a pause. |
