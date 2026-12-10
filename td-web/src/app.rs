@@ -121,6 +121,8 @@ struct Entry {
     /// a page shown, but, for one a navigation was cut short going to, as
     /// that navigation stood ("Cookies" under State).
     context: Context,
+    /// Its page's source shown, not the page (DESIGN.md §8, "Source").
+    source: bool,
 }
 
 /// A form's POST kept for its history entry: its body in its encoding,
@@ -184,6 +186,7 @@ impl Entry {
             },
             encoding: self.encoding,
             context: self.context,
+            source: self.source,
         })
     }
 
@@ -430,6 +433,8 @@ struct Loading {
     /// How its first hop stands to its site, kept in its entry when it
     /// is cut short.
     context: Context,
+    /// Its page's source is shown, not the page.
+    source: bool,
     /// Told once the page waits for its sheets.
     styles: Receiver<()>,
     styling: bool,
@@ -477,6 +482,11 @@ struct Sheets {
     encoding: Option<td_charset::Encoding>,
     /// The form body the navigation POSTs.
     post: Option<Posted>,
+    /// The page's source is shown, not the page.
+    source: bool,
+    /// That source as the page shown holds it, decoded, and the status its
+    /// page was answered with: nothing is fetched (DESIGN.md, "Source").
+    held: Option<(Vec<u8>, u16)>,
 }
 
 impl Drop for Stopped {
@@ -1071,7 +1081,7 @@ impl Drop for Worker {
 /// it, is tried once more. A page whose sheets are to be fetched waits
 /// for them here (DESIGN.md §10, "Waiting").
 fn arrive(
-    sheets: &Sheets,
+    sheets: &mut Sheets,
     renderer: &Renderer,
     url: Url,
     fragment: Option<String>,
@@ -1079,6 +1089,24 @@ fn arrive(
     stopped: &Arc<AtomicBool>,
     told: &Told,
 ) -> Option<Arrival> {
+    // A source the page shown holds is made into its page with no fetch,
+    // decoded already: in UTF-8, as its label says.
+    if let Some((body, status)) = sheets.held.take() {
+        let reading = (Some("text/html; charset=utf-8"), None, true);
+        let budget = renderer.budget();
+        return match renderer
+            .navigated_as(budget, url, status, reading, body, want, None, stopped)?
+        {
+            Ok(Made::Document(doc)) => Some((doc, fragment)),
+            // Not reached: a source is a text page, which has no sheets
+            // and no picture to make room for.
+            Ok(Made::Styles(styling)) => {
+                renderer.let_go(Dropped::Styling(styling));
+                None
+            }
+            Err(retry) => Some((retry.refused(), fragment)),
+        };
+    }
     let fetcher = sheets.fetcher.as_ref();
     let gone = || stopped.load(Ordering::SeqCst);
     let post = sheets.post.as_ref().and_then(Posted::post);
@@ -1120,7 +1148,7 @@ fn arrive(
                 renderer.budget(),
                 loaded.url,
                 loaded.reply.status,
-                (content_type.as_deref(), sheets.encoding),
+                (content_type.as_deref(), sheets.encoding, sheets.source),
                 loaded.reply.body,
                 want,
                 name,
@@ -1160,7 +1188,12 @@ fn arrive(
         }
         // Stopped or overtaken: nothing is made, as for a page.
         Err(_) if gone() => None,
-        Err(why) => Some((renderer.error(Some(url), &why, want), fragment)),
+        Err(why) => {
+            // A source's tab whose fetch failed is a source's still.
+            let mut doc = renderer.error(Some(url), &why, want);
+            doc.source = sheets.source;
+            Some((doc, fragment))
+        }
     }
 }
 
@@ -1653,6 +1686,7 @@ impl App {
                 posted,
                 encoding,
                 context,
+                source,
                 ..
             } = loading;
             stopped.0.store(true, Ordering::SeqCst);
@@ -1668,6 +1702,7 @@ impl App {
                 posted: posted.map(Posted::kept),
                 encoding,
                 context,
+                source,
             };
             (motion == Motion::New || restores).then_some((motion == Motion::New, entry))
         });
@@ -1896,6 +1931,7 @@ impl App {
             posted: None,
             encoding: None,
             context,
+            source: false,
         };
         let budget = &self.window_budget;
         let mut name = [0u8; MAX_TAB_LABEL];
@@ -2017,6 +2053,84 @@ impl App {
         true
     }
 
+    /// The decoded source the page shown holds, with the status its page
+    /// was answered with, or why there is none to show (DESIGN.md,
+    /// "Source" under Window and keys).
+    fn held_source(&self) -> Result<(&Url, &str, u16), &'static str> {
+        let doc = &self.current.doc;
+        if doc.source {
+            return Err("this is a page's source already");
+        }
+        if self.loading.is_some() {
+            return Err("no source while the page loads; Escape stops it");
+        }
+        // Its tab, shown again or reloaded, would fetch it by GET.
+        if doc.posted.is_some() {
+            return Err("no source to show: a form's answer is not fetched again");
+        }
+        match (&doc.body, &doc.url) {
+            (Body::Page(page), Some(url)) => match (&page.markup, page.tree.source()) {
+                (Some(markup), _) => Ok((url, markup.as_str(), doc.status)),
+                (None, Source::Text) => Err("no source to show: a text page shows its text whole"),
+                (None, _) if doc.holds() => {
+                    Err("no source to show: td-web shows the source of HTML and text alone")
+                }
+                (None, _) => Err("no source to show: this page is td-web's own"),
+            },
+            (Body::Picture(_), _) => Err("no source to show: td-web keeps no source of a picture"),
+            (Body::Resources, _) => Err("no source to show: the page was refused for memory"),
+            _ if self.current.held.is_some() => {
+                Err("no source to show: the page was let go for room; Ctrl+R loads it again")
+            }
+            _ => Err("no source to show: no page from the web is shown"),
+        }
+    }
+
+    /// The page shown's source in a new tab after it, shown (DESIGN.md,
+    /// "Source" under Window and keys): its decoded markup as the page
+    /// holds it, laid as a text page under the status its page was
+    /// answered with, nothing fetched; where it holds none, the status
+    /// row says why.
+    fn view_source(&mut self) {
+        let budget = &self.window_budget;
+        let held = self.held_source().and_then(|(url, markup, status)| {
+            let url = copy_url(budget, url);
+            let body = td_alloc::copy_vec(budget, markup.as_bytes()).ok();
+            url.zip(body.map(|body| (body, status)))
+                .ok_or("no source to show: no memory for it")
+        });
+        let (url, body) = match held {
+            Ok(held) => held,
+            Err(why) => {
+                self.message = Some(Cow::Borrowed(why));
+                return;
+            }
+        };
+        if self.workers.load(Ordering::SeqCst) >= MAX_WORKERS {
+            self.message = Some(Cow::Borrowed(
+                "earlier pages are still loading; try again shortly",
+            ));
+            return;
+        }
+        // Fetched again, it is decoded in the encoding the person chose
+        // for the page, if they did.
+        let encoding = self.current.encoding;
+        if !self.new_tab(true) {
+            return;
+        }
+        let entry = Entry {
+            url,
+            fragment: None,
+            top: None,
+            posted: None,
+            encoding,
+            context: Context::SameSite,
+            source: true,
+        };
+        // Stopped or refused, the paper holds it, which a reload fetches.
+        self.start(entry, Motion::New, true, Context::SameSite, Some(body));
+    }
+
     /// Scrolls to the element the fragment names, else the top.
     fn show_fragment(&mut self) -> bool {
         let fragment = self.current.fragment.clone();
@@ -2065,6 +2179,7 @@ impl App {
             posted: None,
             encoding: None,
             context,
+            source: false,
         };
         self.load_restoring(entry, motion, false, context);
     }
@@ -2072,6 +2187,19 @@ impl App {
     /// `load`; with `restores`, `entry` is the page let go for a picture's
     /// room, held again if this navigation does not start.
     fn load_restoring(&mut self, entry: Entry, motion: Motion, restores: bool, context: Context) {
+        self.start(entry, motion, restores, context, None);
+    }
+
+    /// `load_restoring`, a source the page shown holds (`held`) made into
+    /// the page with no fetch.
+    fn start(
+        &mut self,
+        entry: Entry,
+        motion: Motion,
+        restores: bool,
+        context: Context,
+        held: Option<(Vec<u8>, u16)>,
+    ) {
         // A navigation begun, whoever asked it, lets what waited on the
         // person go, its prompt with it.
         self.let_pending_go();
@@ -2082,6 +2210,7 @@ impl App {
             posted,
             encoding,
             context: _,
+            source,
         } = entry;
         let refused = |app: &mut Self, url: Url, fragment: Option<String>, top, posted| {
             if restores {
@@ -2092,6 +2221,7 @@ impl App {
                     posted,
                     encoding,
                     context,
+                    source,
                 });
             }
         };
@@ -2117,6 +2247,8 @@ impl App {
                     Some(posted) => Some(posted.try_share()?),
                     None => None,
                 },
+                source,
+                held,
             };
             let target = copy_url(budget, &url)?;
             let named = fragment
@@ -2126,7 +2258,7 @@ impl App {
                 .ok()?;
             Some((renderer, sheets, target, named, tally))
         };
-        let Some((renderer, sheets, target, named, tally)) = prepare() else {
+        let Some((renderer, mut sheets, target, named, tally)) = prepare() else {
             self.message = Some(Cow::Borrowed(
                 "the page could not be started: memory exhausted",
             ));
@@ -2156,7 +2288,15 @@ impl App {
         let worker = Worker(Arc::clone(&self.workers));
         let spawned = subresource::fetch_thread(budget, "td-web fetch").spawn(move || {
             let _worker = worker;
-            let arrival = arrive(&sheets, &renderer, target, named, want, &told, &channels);
+            let arrival = arrive(
+                &mut sheets,
+                &renderer,
+                target,
+                named,
+                want,
+                &told,
+                &channels,
+            );
             // An answer the window no longer takes is let go on the
             // render thread.
             if let Err(mpsc::SendError(Some((doc, _)))) = channels.send.send(arrival) {
@@ -2189,6 +2329,7 @@ impl App {
             posted,
             encoding,
             context,
+            source,
             tally,
         });
         // The navigation's page is made before the page shown is laid
@@ -2343,6 +2484,15 @@ impl App {
         let private = if self.private { " (private)" } else { "" };
         let doc = &self.current.doc;
         self.title = match (&doc.title, &doc.url) {
+            (_, Some(url)) if doc.source => td_alloc::format_in(
+                &self.window_budget,
+                format_args!(
+                    "source of {}{} - td-web{private}",
+                    url.origin(),
+                    url.path_and_query()
+                ),
+            )
+            .unwrap_or_default(),
             (Some(title), _) => format!("{title} - td-web{private}"),
             (None, Some(url)) => format!("{} - td-web{private}", url.text()),
             (None, None) if self.private => "td-web (private)".into(),
@@ -2547,6 +2697,7 @@ impl App {
             encoding: self.current.encoding,
             // Fetched again, a page shown is the person's choice.
             context: Context::SameSite,
+            source: self.current.doc.source,
         })
     }
 
@@ -2788,6 +2939,7 @@ impl App {
             posted,
             encoding,
             context,
+            source,
             ..
         } = loading;
         stopped.0.store(true, Ordering::SeqCst);
@@ -2802,6 +2954,7 @@ impl App {
                 posted,
                 encoding,
                 context,
+                source,
             });
         }
         true
@@ -4353,6 +4506,7 @@ impl App {
                     }),
                     encoding: None,
                     context,
+                    source: false,
                 };
                 self.load_restoring(entry, Motion::New, false, context);
             }
@@ -4751,13 +4905,14 @@ impl App {
     }
 
     /// Records the page shown in the history (DESIGN.md §6, "History"):
-    /// one a site answered with success, unless the window is private.
+    /// one a site answered with success, unless the window is private; a
+    /// page's source is no visit of the page (DESIGN.md, "Source").
     fn remember_visit(&mut self) {
         let doc = &self.current.doc;
         let (Some(url), Ok(profile)) = (&doc.url, &self.profile) else {
             return;
         };
-        if self.private || !(200..300).contains(&doc.status) {
+        if self.private || doc.source || !(200..300).contains(&doc.status) {
             return;
         }
         history::record(profile, url, doc.title.as_deref(), cookies::now());
@@ -5308,6 +5463,7 @@ impl App {
                 return;
             }
             "C-f" => return self.open_find(),
+            "C-u" => return self.view_source(),
             "C-S-e" => return self.open_encoding(),
             "C-c" => return self.copy(clipboard),
             "C-s" => return self.save(td_alloc::Alloc::UNLIMITED),
@@ -5955,6 +6111,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ),
     ("Ctrl+S", "save the document in Downloads"),
     ("Ctrl+O", "open a PDF td-web does not show in td-pdf-view"),
+    ("Ctrl+U", "the page's source in a new tab"),
     ("Ctrl+Shift+E", "the encoding the page is decoded in"),
     ("Ctrl+Shift+Delete", "forget every cookie"),
     ("Ctrl+H", "the history"),
@@ -7231,6 +7388,226 @@ mod tests {
         idle(&app);
     }
 
+    /// A page in windows-1252 by its `<meta>`, its markup's text holding
+    /// an é and a tag a page shows none of.
+    fn latin_page() -> Table {
+        let mut body = b"<meta charset=windows-1252><title>Caf".to_vec();
+        body.extend_from_slice(b"\xe9</title><p>caf\xe9 <b>bold</b>");
+        Table::default()
+            .reply(
+                "https://example.org/",
+                200,
+                &[("content-type", "text/html")],
+                &body,
+            )
+            .page("https://example.org/t", "text/plain", "plain <b>text</b>")
+            .picture("https://example.org/p.png", &png(2, 2, [1, 2, 3]))
+            .page("https://example.org/z", "application/zip", "PK")
+            .reply(
+                "https://example.org/gone",
+                404,
+                &[("content-type", "text/html")],
+                b"<title>Gone</title><p>not here",
+            )
+            .reply("https://example.org/empty", 404, &[], b"")
+            .page(
+                "https://example.org/f",
+                "text/html",
+                "<form method=post action=/answer><input type=submit id=go></form>",
+            )
+            .reply(
+                "POST https://example.org/answer",
+                200,
+                &[("content-type", "text/html")],
+                b"<title>Answer</title><p>answered",
+            )
+    }
+
+    /// `Ctrl+U` shows the page's source in a new tab after it, its markup
+    /// decoded as the page was, laid as text, with no fetch; find finds in
+    /// it. Its tab's entry keeps it a source: a reload, or the tab shown
+    /// again, fetches the page and shows its source, decoded by the page's
+    /// rules.
+    #[test]
+    fn ctrl_u_shows_the_held_source_in_a_tab_and_finds_in_it() {
+        let table = Arc::new(latin_page());
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org");
+        let from = table.urls().len();
+        key(&mut app, "C-u");
+        assert_eq!((app.tabs.len(), app.tabs.active()), (2, 1));
+        settle(&mut app);
+        assert_eq!(asked_since(&table, from), Vec::<String>::new(), "no fetch");
+        let source = "<meta charset=windows-1252><title>Café</title><p>café <b>bold</b>";
+        assert_eq!(page_text(&app), source);
+        assert!(app.current.doc.source);
+        assert_eq!(app.title(), "source of https://example.org/ - td-web");
+        assert_eq!(app.address.text(), "https://example.org/");
+        key(&mut app, "C-f");
+        for c in ["c", "a", "f", "é"] {
+            key(&mut app, c);
+        }
+        assert_eq!(
+            app.current.view.hits().len(),
+            2,
+            "in the title and the text"
+        );
+        key(&mut app, "Escape");
+        // Fetched again, it is the source still.
+        key(&mut app, "C-r");
+        settle(&mut app);
+        assert_eq!(asked_since(&table, from), ["https://example.org/"]);
+        assert_eq!(page_text(&app), source);
+        key(&mut app, "C-1");
+        settle(&mut app);
+        assert_eq!(app.title(), "Café - td-web", "the page itself");
+        key(&mut app, "C-2");
+        settle(&mut app);
+        assert_eq!(page_text(&app), source);
+        assert!(app.entry().unwrap().source);
+        key(&mut app, "C-u");
+        assert_eq!(app.status_text(), "this is a page's source already");
+        assert_eq!(app.tabs.len(), 2);
+        idle(&app);
+    }
+
+    /// A page decoded in an encoding the person chose shows its source
+    /// so, and fetched again, its source is decoded so too.
+    #[test]
+    fn a_source_keeps_the_encoding_the_person_chose() {
+        let mut app = app(latin_page());
+        typed(&mut app, "example.org");
+        key(&mut app, "C-S-e");
+        for c in "utf-8".chars() {
+            key(&mut app, &c.to_string());
+        }
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert!(page_text(&app).contains("caf\u{fffd}"));
+        key(&mut app, "C-u");
+        settle(&mut app);
+        assert!(page_text(&app).contains("<p>caf\u{fffd} <b>"));
+        key(&mut app, "C-r");
+        settle(&mut app);
+        assert!(
+            page_text(&app).contains("<p>caf\u{fffd} <b>"),
+            "fetched again"
+        );
+        idle(&app);
+    }
+
+    /// Where the page shown holds no source, `Ctrl+U` opens nothing and
+    /// says why; fetched as a source, a picture's reply says it has none.
+    #[test]
+    fn ctrl_u_says_why_there_is_no_source() {
+        let table = Arc::new(latin_page());
+        let mut app = app_over(table.clone());
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "no source to show: no page from the web is shown"
+        );
+        typed(&mut app, "example.org/t");
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "no source to show: a text page shows its text whole"
+        );
+        typed(&mut app, "example.org/p.png");
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "no source to show: td-web keeps no source of a picture"
+        );
+        typed(&mut app, "example.org/z");
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "no source to show: td-web shows the source of HTML and text alone"
+        );
+        typed(&mut app, "example.org/missing");
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "no source to show: this page is td-web's own"
+        );
+        // A form's answer would be fetched again by GET in its tab.
+        typed(&mut app, "example.org/f");
+        let at = on_control(&app, by_id(&app, "go"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert_eq!(app.title(), "Answer - td-web");
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "no source to show: a form's answer is not fetched again"
+        );
+        typed(&mut app, "example.org/");
+        type_address(&mut app, "example.org/t");
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "no source while the page loads; Escape stops it"
+        );
+        settle(&mut app);
+        app.current.doc.body = Body::Resources;
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "no source to show: the page was refused for memory"
+        );
+        app.current.held = app.entry();
+        app.current.doc = Document::blank();
+        key(&mut app, "C-u");
+        assert_eq!(
+            app.status_text(),
+            "no source to show: the page was let go for room; Ctrl+R loads it again"
+        );
+        assert_eq!(app.tabs.len(), 1, "no tab opened");
+        // Fetched as a source, a picture's reply, an answer with nothing
+        // to show and a fetch that fails each say so, a source still.
+        for (address, says) in [
+            ("https://example.org/p.png", crate::document::NO_SOURCE),
+            ("https://example.org/empty", "sent nothing to show"),
+            ("https://example.org/missing", "missing"),
+        ] {
+            let entry = Entry {
+                url: Url::parse(address).unwrap(),
+                fragment: None,
+                top: None,
+                posted: None,
+                encoding: None,
+                context: Context::SameSite,
+                source: true,
+            };
+            app.load_restoring(entry, Motion::Reload, false, Context::SameSite);
+            settle(&mut app);
+            assert!(app.current.doc.source, "{address}");
+            assert!(
+                page_text(&app).contains(says),
+                "{address}: {}",
+                page_text(&app)
+            );
+        }
+        idle(&app);
+    }
+
+    /// A source is shown under its page's status, so `Ctrl+S` in its tab
+    /// refuses what the page refuses.
+    #[test]
+    fn a_source_keeps_its_pages_status() {
+        let mut app = app(latin_page());
+        typed(&mut app, "example.org/gone");
+        key(&mut app, "C-u");
+        settle(&mut app);
+        assert!(app.current.doc.source);
+        assert_eq!(app.current.doc.status, 404);
+        key(&mut app, "C-s");
+        assert_eq!(app.status_text(), "not saved: the server answered 404");
+        idle(&app);
+    }
+
     /// A parked tab's history and entry are charged to the window's
     /// budget while it is parked and given back when it is shown; a
     /// budget that refuses them leaves the tab shown and says so.
@@ -7387,6 +7764,7 @@ mod tests {
                 posted: None,
                 encoding: None,
                 context: Context::SameSite,
+                source: false,
             };
             // The page's tally, and the host, origin, path and fragment,
             // each need one buffer.
@@ -8669,6 +9047,25 @@ mod tests {
         assert_eq!(app.back.len(), 2);
     }
 
+    /// A page's source is no visit: shown from the page held, or fetched
+    /// again by `Ctrl+R`, it records nothing in the history.
+    #[test]
+    fn a_source_is_no_visit() {
+        let dir = td_fs::TempDir::new("td-web-history").unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        typed(&mut app, "example.org/");
+        let kept = history_rows(&app);
+        assert_eq!(kept, ["https://example.org/ Home 1"]);
+        key(&mut app, "C-u");
+        settle(&mut app);
+        assert!(app.current.doc.source);
+        assert_eq!(history_rows(&app), kept);
+        key(&mut app, "C-r");
+        settle(&mut app);
+        assert!(app.current.doc.source);
+        assert_eq!(history_rows(&app), kept);
+    }
+
     /// `Ctrl+Shift+Delete` in a private window forgets both jars.
     #[test]
     fn a_private_window_forgets_both_jars() {
@@ -8805,7 +9202,7 @@ mod tests {
             stop: Arc::clone(&stopped),
         });
         let app = app_over(fetcher.clone());
-        let sheets = Sheets {
+        let mut sheets = Sheets {
             fetcher,
             cookies: app.cookies.try_clone().unwrap(),
             blocking: app.blocking.try_clone().unwrap(),
@@ -8815,6 +9212,8 @@ mod tests {
             wait: app.style_wait,
             encoding: None,
             post: None,
+            source: false,
+            held: None,
         };
         let (send, _answer) = mpsc::channel();
         let (room, _asked) = mpsc::channel();
@@ -8829,7 +9228,15 @@ mod tests {
         let renderer = app.renderer.try_clone().unwrap();
         let used = renderer.budget().used();
         let late = Url::parse("https://example.org/late").unwrap();
-        let arrived = arrive(&sheets, &renderer, late, None, app.want(), &stopped, &told);
+        let arrived = arrive(
+            &mut sheets,
+            &renderer,
+            late,
+            None,
+            app.want(),
+            &stopped,
+            &told,
+        );
         assert!(arrived.is_none(), "an error page was made");
         assert_eq!(renderer.budget().used(), used);
     }
@@ -9531,6 +9938,7 @@ mod tests {
                 posted: None,
                 encoding: None,
                 context: Context::SameSite,
+                source: false,
                 tally: Tally::new(&app.window_budget).unwrap(),
             });
             given

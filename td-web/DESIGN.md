@@ -1027,7 +1027,8 @@ The query is kept as it was sent: a search's terms, or a token a site
 put in a link, are in the history as in the address row. A visit is
 recorded when a page arrives, by any navigation, reload or history
 step, whose answer a site gave with a 2xx status: an error page of
-td-web's own, a failed fetch and a 4xx or 5xx answer are not recorded.
+td-web's own, a failed fetch and a 4xx or 5xx answer are not recorded,
+nor is a page's source (§8, "Source").
 A visit again counts one more and takes the latest title and time. The
 window's thread makes the commit, its `fdatasync` included, as the page
 arrives: a few milliseconds on a local disk, once a page. The table
@@ -1262,6 +1263,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+C` | copy the address, find or encoding row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
+| `Ctrl+U` | the page's source as text in a new tab, as the page holds it ("Source") |
 | `Ctrl+Shift+E` | the encoding row: a label typed and `Enter` decode the page in that encoding, an empty one in its own (§5, "Encodings") |
 | `Ctrl+Shift+Delete` | forget every cookie, the profile's and, in a private window, both jars' (§6, "Cookies", "Private windows") |
 | `Ctrl+H` | the history page (§6, "Pages of td-web's own") |
@@ -1428,6 +1430,39 @@ lets the tabs closed go (State, "Private windows"), so a private
 window's tabs all take its jar and record nothing, and no tab of one
 mode is shown, stepped back to or opened again in the other.
 
+**Source.** `Ctrl+U` shows the page's source in a new tab after the
+tab shown, and shows that tab (the tab left parked as any is, "Tabs"):
+the markup the page was made from, decoded as the page was (Documents,
+"Encodings") and cut where the page was (`MAX_MARKUP`), laid as a text
+page is (Styled documents, "Cuts"), so find, selection and copying
+work in it as on any page. A markup page keeps its decoded markup for
+its life (Styled documents, "Pipeline and threads", step 1), rung 3's
+among them, so nothing is fetched: the window copies it, as UTF-8,
+into a navigation's body, which takes a worker's slot as any
+navigation's body does (Account and confinement, "Memory"), and the
+render thread lays it, labelled UTF-8, as text, under the status its
+page was answered with. The tab's title is `source of` the page's URL,
+and its history entry keeps it a source: a reload, a history step to
+it or the tab shown again fetches the page as a reload does and shows
+its source, decoded by the page's own rules, or in the encoding the
+person chose for the page if they did, an answer that is neither
+markup nor text, one with nothing to show and a fetch that fails each
+saying so, a source still. `Ctrl+S` in a source's tab saves the page,
+as on the page: fetched again by GET when the server answered it with
+success (Documents, "Saving"), refused under any other status. A
+source is no visit of its page: neither shown from the page held nor
+fetched again is it recorded in the history (State, "History"). `Ctrl+D`
+in a source's tab keeps or lets go the bookmark of its page's URL, as
+on the page, but a source has no title, so a bookmark it makes is
+named by that URL (State, "Bookmarks").
+Where there is no source to show, `Ctrl+U` opens nothing and the status
+row says why: a page still loading; a form's answer, which its tab
+would fetch again by GET; a text page, which shows its text whole; a
+picture, of which td-web keeps no source, and a reply it does not
+show; its own pages; a page refused for memory, or let go for a
+picture's room (`Ctrl+R` loads it again); and a source, which is one
+already.
+
 **Selection.** Text in the page is selected as two places (§10,
 "Places"): where it was begun and where it is now, in either order. So
 it is kept unchanged however far the page scrolls, and through a
@@ -1526,7 +1561,7 @@ prints the action table.
   `forget-cookies`, `history`, `forget-history`, `bookmark`,
   `file-bookmark`, `bookmarks`, `import-bookmarks`, `export-bookmarks`,
   `private`, `blocking`, `body-face`, `page-styles`, `new-tab`,
-  `next-tab`, `previous-tab`, `close-tab`, `reopen-tab` and `close`. The
+  `next-tab`, `previous-tab`, `close-tab`, `reopen-tab`, `source` and `close`. The
   seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
   so; a paste is not one of its inputs.

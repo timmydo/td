@@ -105,6 +105,9 @@ pub struct Document {
     /// "Pages of td-web's own"): its links are absolute addresses the
     /// person chooses, as one typed is.
     pub own_list: bool,
+    /// A page's source shown as text, not the page (DESIGN.md §8,
+    /// "Source").
+    pub source: bool,
     /// Told the thread the document is dropped on, in tests.
     #[cfg(test)]
     pub recorder: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
@@ -118,6 +121,10 @@ impl Drop for Document {
         }
     }
 }
+
+/// What the source of a reply that is neither markup nor text shows.
+pub const NO_SOURCE: &str =
+    "td-web shows the source of HTML and text alone, and this reply is neither.";
 
 /// What a reply is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -148,6 +155,7 @@ impl Document {
             held: None,
             pdf: false,
             own_list: false,
+            source: false,
             #[cfg(test)]
             recorder: None,
         }
@@ -199,7 +207,7 @@ impl Document {
         match Self::from_reply(
             url,
             status,
-            (content_type, None),
+            (content_type, None, false),
             body,
             want,
             fonts,
@@ -240,12 +248,41 @@ impl Document {
     /// be fetched first; none once `stopped` is seen. With
     /// `room`, a picture the root has no room for hands its body back
     /// there, and none, so the window can let the page shown go and the
-    /// picture be tried once more (DESIGN.md §10, "Memory").
+    /// picture be tried once more (DESIGN.md §10, "Memory"). Read as a
+    /// `source`, whatever it is made into is marked a source, a notice
+    /// and an error page among it, so its entry stays one.
     #[allow(clippy::too_many_arguments)]
     fn from_reply(
         url: Url,
         status: u16,
-        (content_type, chosen): (Option<&str>, Option<Encoding>),
+        reading: (Option<&str>, Option<Encoding>, bool),
+        body: Vec<u8>,
+        want: Want,
+        fonts: Option<&FontData>,
+        stopped: &AtomicBool,
+        root: &Budget,
+        name: Option<&str>,
+        room: Option<&mut Option<(Url, Vec<u8>)>>,
+    ) -> Option<Result<Self, Gathered>> {
+        let source = reading.2;
+        let made = Self::read_reply(
+            url, status, reading, body, want, fonts, stopped, root, name, room,
+        )?;
+        match made {
+            Ok(mut doc) => {
+                doc.source = source;
+                Some(Ok(doc))
+            }
+            gathered => Some(gathered),
+        }
+    }
+
+    /// `from_reply`, its source unmarked.
+    #[allow(clippy::too_many_arguments)]
+    fn read_reply(
+        url: Url,
+        status: u16,
+        (content_type, chosen, source): (Option<&str>, Option<Encoding>, bool),
         body: Vec<u8>,
         want: Want,
         fonts: Option<&FontData>,
@@ -279,6 +316,17 @@ impl Document {
             return Some(Ok(Self::resources(Some(url), status)));
         };
         let size = body.len();
+        // A picture or a reply td-web does not show has no source it reads.
+        if source && !matches!(kind, Kind::Html | Kind::Text) {
+            return Some(Ok(Self::own(
+                Some(url),
+                status,
+                NO_SOURCE,
+                want,
+                fonts,
+                &memory,
+            )));
+        }
         match kind {
             Kind::Html | Kind::Text => {
                 // XML, as markup or shown as text, takes XML's rules.
@@ -299,7 +347,8 @@ impl Document {
                 let note = noted(&memory, decoded.encoding, decoded.read, size);
                 let encoding = decoded.encoding;
                 let mut measure = measure_for(fonts, want, &memory);
-                let made = if kind == Kind::Text {
+                // A source is its decoded markup, laid as a text page is.
+                let made = if kind == Kind::Text || source {
                     pipeline::text_page(&decoded.text, want, &mut measure, stopped, &memory)
                 } else {
                     let markup = BudgetString::copy(&memory, &decoded.text)
@@ -481,6 +530,8 @@ struct Reply {
     kind: Option<ContentType>,
     /// The encoding the person chose for the page, if any.
     chosen: Option<Encoding>,
+    /// Its source shown, not its page.
+    source: bool,
     body: Vec<u8>,
     want: Want,
     fonts: SharedFonts,
@@ -757,6 +808,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         status,
         kind,
         chosen,
+        source,
         body,
         want,
         fonts,
@@ -768,7 +820,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
     let made = Document::from_reply(
         url,
         status,
-        (kind.as_ref().map(ContentType::as_str), chosen),
+        (kind.as_ref().map(ContentType::as_str), chosen, source),
         body,
         want,
         fonts.as_ref().as_ref(),
@@ -792,6 +844,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
             status,
             kind,
             chosen,
+            source,
             body,
             want,
             fonts,
@@ -1166,7 +1219,7 @@ impl Renderer {
         name: Option<String>,
         stopped: &Arc<AtomicBool>,
     ) -> Option<Result<Made, Retry>> {
-        let reply = (content_type, None);
+        let reply = (content_type, None, false);
         self.navigated_as(handoff, url, status, reply, body, want, name, stopped)
     }
 
@@ -1184,7 +1237,7 @@ impl Renderer {
         handoff: &Budget,
         url: Url,
         status: u16,
-        (content_type, chosen): (Option<&str>, Option<Encoding>),
+        (content_type, chosen, source): (Option<&str>, Option<Encoding>, bool),
         body: Vec<u8>,
         want: Want,
         name: Option<String>,
@@ -1203,6 +1256,7 @@ impl Renderer {
                 status,
                 kind,
                 chosen,
+                source,
                 body,
                 want,
                 fonts: self.0.fonts.try_clone()?,
@@ -1567,7 +1621,7 @@ pub(crate) mod tests {
         let made = Document::from_reply(
             base(),
             200,
-            (Some(content_type), None),
+            (Some(content_type), None, false),
             body.to_vec(),
             WANT,
             None,

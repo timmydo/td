@@ -161,6 +161,12 @@ pub const BINDINGS: &[Binding] = &[
         help: "Save the document into the Downloads the human granted td-web.",
     },
     Binding {
+        name: "source",
+        chord: Some("C-u"),
+        arguments: "",
+        help: "Show the page's source as text in a new tab, as the page holds it, nothing fetched; where it holds none, the status row says why.",
+    },
+    Binding {
         name: "forget-cookies",
         chord: Some("C-S-Delete"),
         arguments: "",
@@ -974,6 +980,19 @@ mod tests {
         ask(&mut app, "1\t9\taction\tclose-tab");
         settle(&mut app);
         assert_eq!(body(&ask(&mut app, "1\t10\taction\tclose-tab")), "quit");
+    }
+
+    /// The seam's `source` is `Ctrl+U`: the page's source in a new tab.
+    #[test]
+    fn the_source_action_shows_the_source_in_a_tab() {
+        let mut app = app(site());
+        open(&mut app, "example.org");
+        assert_eq!(body(&ask(&mut app, "1\t4\taction\tsource")), "changed");
+        settle(&mut app);
+        let facts = state(&mut app);
+        assert!(has(&facts, "tabs=2"), "{facts:?}");
+        let title = "title=source of https://example.org/ - td-web";
+        assert!(has(&facts, title), "{facts:?}");
     }
 
     #[test]
