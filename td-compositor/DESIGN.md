@@ -4568,12 +4568,12 @@ The `syscall5` body carries:
   clipboard source writes and restore the destination's prior status;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
-  CLOCK_MONOTONIC, and the twenty DRM requests below;
+  CLOCK_MONOTONIC, and the twenty-two DRM requests below;
 - clock_gettime(2), fixed to CLOCK_MONOTONIC for the attention cutoff; and
 - munmap(2), for an owned dumb-buffer mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
 
-The DRM twenty are reached only from `drm.rs`.
+The DRM twenty-two are reached only from `drm.rs`.
 
 - **Four read the card**: `DRM_IOCTL_VERSION`, `MODE_GETRESOURCES`,
   `MODE_GETCONNECTOR` and `MODE_GETENCODER`.
@@ -4589,6 +4589,9 @@ The DRM twenty are reached only from `drm.rs`.
   `MODE_GETPROPERTY` and `MODE_GETPROPBLOB`. They report a `Copy`
   `DrmFailure` through a third, quiet retry loop over the same
   allow-list (`unsafe/td-compositor.md`).
+- **Two read and clear the cursor plane**: `GET_CAP` reads its width and
+  height, and `MODE_CURSOR` clears it. They report through the same
+  quiet loop.
 
 The confinement test names `MODE_SETPLANE` and `MODE_ATOMIC` as absent,
 so that `applications/hardware-rendering.md`'s remaining rows add them
@@ -4663,8 +4666,17 @@ is rendered at it and copied into either.
   logging when that starts and stops failing. Up is not usable: the screen is
   frozen, and a paint failure reaches a committing client as it does under
   fbdev, as an implementation error that disconnects it.
+- **The cursor plane.** When discovery lists a cursor plane for the
+  driven CRTC, `open_kms` reads its size with `GET_CAP`, capped at
+  `MAX_CURSOR_DIMENSION`, and clears it after the modeset, since an
+  earlier master may have left an image there. Neither step is fatal.
+  The pointer is drawn into the frame. Presence is read from discovery,
+  which agrees with the CRTC's own cursor plane on amdgpu, i915 and
+  virtio-gpu; a driver with legacy cursor hooks and no cursor plane
+  object reports `none`.
 - **Teardown.** `SwapChain` declares its `CardCrtc` before its buffers, so
-  the CRTC is restored first (a `SETCRTC`, while still master) and then mastership is
+  the CRTC's drop runs first: it clears the cursor plane and restores the
+  CRTC (each `DRM_MASTER`, while still master), and then mastership is
   given back. Each `ScanoutBuffer` then unmaps, unregisters its framebuffer,
   and frees its handle. Confinement tests pin both orders. It runs when a
   start fails once the CRTC state is saved; a running compositor's backend
@@ -4763,8 +4775,12 @@ The image runs `run --card /run/td-seat-card --framebuffer /dev/fb0`: the KMS
 backend, with fbdev only for a machine that has no card. Its boot evidence is
 two stdout lines the compositor prints itself, each flushed and pinned
 byte-for-byte by a unit test. `TD-COMPOSITOR-KMS-READY` follows `open_kms`'s
-modeset once, carrying discovery's report, both framebuffer ids, and the
-output geometry and stride the runtime renders at.
+modeset once, carrying discovery's report, both framebuffer ids, the
+cursor plane's size as used (`cursor=WxH`, capped at
+`MAX_CURSOR_DIMENSION`; `none` when discovery listed no cursor plane;
+`unavailable/REASON` when planes or the size could not be read or the
+plane refused a clear), and the output geometry and stride the runtime
+renders at.
 
 Discovery's report includes `planes=`, the planes the driven CRTC can
 use, read after `UNIVERSAL_PLANES` (`applications/hardware-rendering.md`,
@@ -4929,7 +4945,7 @@ matrix also rejects a wrong-family call from an otherwise admitted module,
 and aliases cannot bypass it. The extracted connection is crate-visible,
 so its naming roster is separately pinned to `client.rs` and `conn.rs`.
 
-`ioctl(2)` carries twenty-three value-pinned requests. One allow-list refuses
+`ioctl(2)` carries twenty-five value-pinned requests. One allow-list refuses
 any other value before the ordinary, bounded-retry or quiet DRM entry point
 issues the syscall. Tests pin each value, the shared guard, all three entry
 points, and each wrapper's operand shape. Two values also pin a length: the

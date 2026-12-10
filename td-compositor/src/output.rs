@@ -385,6 +385,14 @@ pub enum OutputEvent {
     Changed,
 }
 
+/// A cursor plane's size in pixels, as td uses it: the driver's, capped at
+/// the largest cursor td draws.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CursorPlaneSize {
+    pub width: usize,
+    pub height: usize,
+}
+
 /// Scanout, behind one interface.
 pub trait OutputBackend {
     /// This output, named: id, scanout size, scale and transform.

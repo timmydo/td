@@ -227,6 +227,28 @@ it cannot refuse a rostered constant on an open card.
 its primary, and the KMS marker says why its planes are unavailable. An
 unreadable `IN_FORMATS` blob costs only that plane's pair count.
 
+The cursor two read and clear the driven CRTC's cursor plane. They are
+the legacy path beside the atomic migration, which moves the cursor to
+the plane's own properties.
+
+- `GET_CAP` (0xc010_640c, 16-byte `drm_get_cap`) reads the plane's
+  width or height. The capability comes from a two-armed `CursorCap`
+  enum, so no other capability can be read. The kernel answers 64 for a
+  driver that never set a size, so the plane's presence is read from
+  discovery instead. `MODE_CURSOR` acts on the CRTC's own cursor plane
+  or the driver's legacy hooks; discovery's cursor plane for the driven
+  CRTC is that plane on amdgpu, i915 and virtio-gpu.
+- `MODE_CURSOR` (0xc01c_64a3, 28-byte `drm_mode_cursor`) clears the
+  plane with `BO` and handle 0, once after the modeset and again in the
+  CRTC's drop, before the restore.
+
+`MODE_CURSOR` is `DRM_MASTER`, which the backend holds for its life,
+and sends no completion event. Both issue through the quiet loop and
+report a `Copy` `DrmFailure`; neither is fatal, and the KMS marker's
+`cursor=` field says what was found. The struct size and field-offset
+tests pin both against the request numbers and the kernel's byte
+counts, 16 and 28.
+
 `MODE_SETPLANE` and `MODE_ATOMIC` hold the ABSENT role: a request named
 "not ours" after it is admitted asserts nothing while still passing, so
 the stand-in moves when one is rostered. The two are the next real
@@ -268,7 +290,7 @@ rather than believed, since the kernel copies a connector's mode and encoder
 arrays all-or-nothing.
 
 The request roster is enforced in code, not only in a test — one
-allow-list refuses anything outside the twenty-three before any entry
+allow-list refuses anything outside the twenty-five before any entry
 point issues the syscall. Received Wayland descriptors preserve the
 exact open-file description installed by SCM_RIGHTS. Reopening a regular
 file checks inode permissions again and can fail across the

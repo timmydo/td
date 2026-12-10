@@ -149,6 +149,23 @@ const DRM_IOCTL_MODE_GETPLANERESOURCES: usize = 0xc010_64b5;
 const DRM_IOCTL_MODE_GETPLANE: usize = 0xc020_64b6;
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;
 
+/// The cursor two. `GET_CAP` (0xc010_640c, 16-byte `drm_get_cap`) reads the
+/// cursor plane's size and nothing else: `CursorCap` names the two
+/// capabilities. `MODE_CURSOR` (0xc01c_64a3, 28-byte `drm_mode_cursor`)
+/// clears the CRTC's cursor plane; it is `DRM_MASTER` and sends no
+/// completion event. It is the legacy path beside the atomic migration,
+/// which moves the cursor to the cursor plane's own properties.
+const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;
+const DRM_IOCTL_MODE_CURSOR: usize = 0xc01c_64a3;
+
+/// `DRM_CAP_CURSOR_WIDTH` and `DRM_CAP_CURSOR_HEIGHT`. The kernel answers 64
+/// for a driver that never set a size, so the plane's presence is read from
+/// discovery rather than from these.
+const DRM_CAP_CURSOR_WIDTH: u64 = 0x8;
+const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;
+/// `DRM_MODE_CURSOR_BO`: set the image, or with handle 0 clear it.
+const DRM_MODE_CURSOR_BO: u32 = 0x01;
+
 /// `DRM_CLIENT_CAP_UNIVERSAL_PLANES`.
 const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
 /// `DRM_MODE_OBJECT_PLANE`, the object type a plane's properties are read as.
@@ -404,6 +421,8 @@ fn ioctl_checked(
             | DRM_IOCTL_MODE_GETPLANERESOURCES
             | DRM_IOCTL_MODE_GETPLANE
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
+            | DRM_IOCTL_GET_CAP
+            | DRM_IOCTL_MODE_CURSOR
     ) {
         return Err(format!(
             "{operation}: refusing unreviewed ioctl request {request:#x}"
@@ -1979,6 +1998,72 @@ pub fn drm_property_blob<'a>(
     })
 }
 
+/// A cursor-plane size this crate may ask for. An enum rather than a
+/// number, so no call site can read another capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorCap {
+    Width,
+    Height,
+}
+
+/// The kernel's `struct drm_get_cap`.
+#[repr(C)]
+struct DrmGetCap {
+    capability: u64,
+    value: u64,
+}
+
+/// The kernel's `struct drm_mode_cursor`.
+#[repr(C)]
+struct DrmModeCursor {
+    flags: u32,
+    crtc_id: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    handle: u32,
+}
+
+/// The cursor plane's width or height as the driver states it.
+pub fn drm_cursor_cap(card: &impl AsRawFd, cap: CursorCap) -> Result<u64, DrmFailure> {
+    let capability = match cap {
+        CursorCap::Width => DRM_CAP_CURSOR_WIDTH,
+        CursorCap::Height => DRM_CAP_CURSOR_HEIGHT,
+    };
+    let mut request = DrmGetCap {
+        capability,
+        value: 0,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_GET_CAP,
+        std::ptr::from_mut(&mut request) as usize,
+        "GET_CAP",
+    )?;
+    Ok(request.value)
+}
+
+/// Take the image off `crtc_id`'s cursor plane: a buffer of handle 0.
+pub fn drm_cursor_hide(card: &impl AsRawFd, crtc_id: u32) -> Result<(), DrmFailure> {
+    let mut request = DrmModeCursor {
+        flags: DRM_MODE_CURSOR_BO,
+        crtc_id,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        handle: 0,
+    };
+    drm_ioctl_quiet(
+        card.as_raw_fd(),
+        DRM_IOCTL_MODE_CURSOR,
+        std::ptr::from_mut(&mut request) as usize,
+        "CURSOR_HIDE",
+    )?;
+    Ok(())
+}
+
 pub fn write_peer_disconnected(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -2358,6 +2443,8 @@ mod tests {
             DRM_IOCTL_MODE_GETPLANERESOURCES,
             DRM_IOCTL_MODE_GETPLANE,
             DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
+            DRM_IOCTL_GET_CAP,
+            DRM_IOCTL_MODE_CURSOR,
         ] {
             let error = drm_ioctl(-1, request, 0, "pinned").unwrap_err();
             assert!(error.contains("invalid descriptor -1"), "{error}");
@@ -2471,6 +2558,8 @@ mod tests {
                 DRM_IOCTL_MODE_GETPROPBLOB,
                 std::mem::size_of::<DrmModeGetBlob>(),
             ),
+            (DRM_IOCTL_GET_CAP, std::mem::size_of::<DrmGetCap>()),
+            (DRM_IOCTL_MODE_CURSOR, std::mem::size_of::<DrmModeCursor>()),
         ] {
             assert_eq!(argument_size(request), size, "{request:#x}");
         }
@@ -2517,6 +2606,44 @@ mod tests {
         assert_eq!(std::mem::size_of::<DrmModeObjGetProperties>(), 32);
         assert_eq!(std::mem::size_of::<DrmModeGetProperty>(), 64);
         assert_eq!(std::mem::size_of::<DrmModeGetBlob>(), 16);
+        // The cursor two: two `__u64`, and seven 32-bit words.
+        assert_eq!(std::mem::size_of::<DrmGetCap>(), 16);
+        assert_eq!(std::mem::size_of::<DrmModeCursor>(), 28);
+    }
+
+    /// The cursor structs are runs of same-sized words, so an order slip
+    /// keeps every size and hands the kernel a width as a position.
+    #[test]
+    fn the_cursor_structs_lay_out_as_the_kernels() {
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(DrmGetCap, capability), 0);
+        assert_eq!(offset_of!(DrmGetCap, value), 8);
+        assert_eq!(offset_of!(DrmModeCursor, flags), 0);
+        assert_eq!(offset_of!(DrmModeCursor, crtc_id), 4);
+        assert_eq!(offset_of!(DrmModeCursor, x), 8);
+        assert_eq!(offset_of!(DrmModeCursor, y), 12);
+        assert_eq!(offset_of!(DrmModeCursor, width), 16);
+        assert_eq!(offset_of!(DrmModeCursor, height), 20);
+        assert_eq!(offset_of!(DrmModeCursor, handle), 24);
+        // The capability and flag numbers, from drm.h and drm_mode.h.
+        assert_eq!((DRM_CAP_CURSOR_WIDTH, DRM_CAP_CURSOR_HEIGHT), (8, 9));
+        assert_eq!(DRM_MODE_CURSOR_BO, 1);
+    }
+
+    /// Each cursor wrapper reaches the kernel: on a file that is not a card
+    /// the answer is `ENOTTY`, never the allow-list's refusal.
+    #[test]
+    fn the_cursor_wrappers_reach_the_kernel() {
+        let null = File::open("/dev/null").unwrap();
+        let errno = |operation| DrmFailure::Errno {
+            operation,
+            errno: 25,
+        };
+        assert_eq!(
+            drm_cursor_cap(&null, CursorCap::Width),
+            Err(errno("GET_CAP"))
+        );
+        assert_eq!(drm_cursor_hide(&null, 1), Err(errno("CURSOR_HIDE")));
     }
 
     /// Field ORDER, which sizes cannot see: swapping two `u32`s keeps a

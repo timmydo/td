@@ -19,8 +19,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::output::{
-    Damage, Fourcc, FrameId, FrameTarget, FrameView, Output, OutputBackend, OutputDimensions,
-    OutputId, OutputScale, OutputTransform, Submission, DRM_FORMAT_XRGB8888,
+    CursorPlaneSize, Damage, Fourcc, FrameId, FrameTarget, FrameView, Output, OutputBackend,
+    OutputDimensions, OutputId, OutputScale, OutputTransform, Submission, DRM_FORMAT_XRGB8888,
 };
 use crate::sys;
 
@@ -909,6 +909,8 @@ pub trait ScanoutCrtc {
     /// Turn the CRTC off: no mode, no framebuffer, no connector, so the
     /// sink loses its signal and sleeps. `set` lights it again.
     fn off(&mut self) -> Result<(), String>;
+    /// Take any image off the CRTC's cursor plane.
+    fn hide_cursor(&mut self) -> Result<(), sys::DrmFailure>;
 }
 
 /// The CRTC the backend drives, mastership over it, and the state to put back.
@@ -953,6 +955,10 @@ impl ScanoutCrtc for CardCrtc {
     fn off(&mut self) -> Result<(), String> {
         self.modeset(None)
     }
+
+    fn hide_cursor(&mut self) -> Result<(), sys::DrmFailure> {
+        sys::drm_cursor_hide(&*self.card, self.crtc_id)
+    }
 }
 
 impl CardCrtc {
@@ -979,6 +985,10 @@ impl CardCrtc {
 
 impl Drop for CardCrtc {
     fn drop(&mut self) {
+        // The cursor plane first, while still master: the restored picture
+        // must carry no cursor image this process or an earlier master put
+        // there. A CRTC without a working cursor refuses harmlessly.
+        let _ = sys::drm_cursor_hide(&*self.card, self.crtc_id);
         // Reported rather than swallowed: a failed restore leaves a screen in a
         // state nothing intended. On stderr, because stdout carries the boot
         // markers the image's check reads whole-line.
@@ -1005,6 +1015,76 @@ struct Slot<M> {
     /// from `shadow`. Set when the shadow is not known to describe the
     /// memory, and by a caller's `Damage::Whole`.
     stale: bool,
+}
+
+/// What the cursor plane probe found, for the KMS marker: one
+/// whitespace-free field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorReport {
+    /// Discovery listed no cursor plane for the driven CRTC.
+    Absent,
+    /// The planes or the plane's size could not be read, or the plane
+    /// refused a clear.
+    Unavailable(sys::DrmFailure),
+    /// The plane, clear, at this size as used: capped at
+    /// `MAX_CURSOR_DIMENSION`.
+    Plane(CursorPlaneSize),
+}
+
+impl std::fmt::Display for CursorReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CursorReport::Absent => f.write_str("none"),
+            CursorReport::Unavailable(failure) => write!(f, "unavailable/{failure}"),
+            CursorReport::Plane(size) => write!(f, "{}x{}", size.width, size.height),
+        }
+    }
+}
+
+/// One cursor-plane extent as the kernel states it, capped by the largest
+/// cursor td draws. Zero is refused: no image fits it.
+fn cursor_extent(answer: Result<u64, sys::DrmFailure>) -> Result<u32, CursorReport> {
+    let value = answer.map_err(CursorReport::Unavailable)?;
+    let cap = u64::try_from(crate::scene::MAX_CURSOR_DIMENSION).unwrap_or(u64::MAX);
+    if value == 0 {
+        return Err(CursorReport::Unavailable(sys::DrmFailure::Refused {
+            operation: "CURSOR_SIZE_ZERO",
+        }));
+    }
+    u32::try_from(value.min(cap)).map_err(|_| {
+        CursorReport::Unavailable(sys::DrmFailure::Refused {
+            operation: "CURSOR_SIZE",
+        })
+    })
+}
+
+/// Whether discovery listed a cursor plane for the driven CRTC. Planes it
+/// could not read leave that unknown, which is not absence.
+fn cursor_listed(planes: &Planes) -> Result<(), CursorReport> {
+    if let Some(failure) = planes.failure {
+        return Err(CursorReport::Unavailable(failure));
+    }
+    if planes
+        .shapes()
+        .iter()
+        .any(|plane| plane.kind == PlaneKind::Cursor)
+    {
+        Ok(())
+    } else {
+        Err(CursorReport::Absent)
+    }
+}
+
+/// The cursor plane's size as used, when discovery found a cursor plane
+/// for the driven CRTC. Never fatal.
+fn cursor_plane(card: &Card, planes: &Planes) -> Result<CursorPlaneSize, CursorReport> {
+    cursor_listed(planes)?;
+    let width = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Width))?;
+    let height = cursor_extent(sys::drm_cursor_cap(&**card, sys::CursorCap::Height))?;
+    Ok(CursorPlaneSize {
+        width: usize::try_from(width).unwrap_or(0),
+        height: usize::try_from(height).unwrap_or(0),
+    })
 }
 
 /// Two scanout buffers alternating on one CRTC: the KMS output backend.
@@ -1110,6 +1190,19 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
         chain.crtc.set(fb_id)?;
         chain.shown = true;
         Ok(chain)
+    }
+
+    /// Clear the cursor plane discovery found, which a CRTC with no working
+    /// cursor refuses: whatever an earlier master left there is not this
+    /// compositor's pointer.
+    fn clear_cursor(&mut self, plane: Result<CursorPlaneSize, CursorReport>) -> CursorReport {
+        match plane {
+            Ok(size) => match self.crtc.hide_cursor() {
+                Ok(()) => CursorReport::Plane(size),
+                Err(failure) => CursorReport::Unavailable(failure),
+            },
+            Err(report) => report,
+        }
     }
 
     fn fb_id(&self, index: usize) -> Result<u32, String> {
@@ -1490,9 +1583,16 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
         pending: Vec::with_capacity(sys::DRM_EVENT_VBLANK_LEN * 4),
         chunk: zeroed(4096)?,
     };
+    let plane = cursor_plane(&card, &discovery.planes);
     let mut chain = SwapChain::new(crtc, [first, second], output, stride)?;
     chain.idle = idle_sleep(&discovery.driver);
-    let described = format!("{} fb={},{} modeset=ok", discovery.describe(), fbs.0, fbs.1);
+    let cursor = chain.clear_cursor(plane);
+    let described = format!(
+        "{} fb={},{} modeset=ok cursor={cursor}",
+        discovery.describe(),
+        fbs.0,
+        fbs.1
+    );
     Ok((chain, events, described))
 }
 
@@ -1531,6 +1631,7 @@ fn idle_sleep(driver: &str) -> Option<Duration> {
 pub(crate) mod testing {
     use super::{ScanoutCrtc, ScanoutMemory, SwapChain};
     use crate::output::{Output, OutputDimensions, OutputId, OutputScale, OutputTransform};
+    use crate::sys;
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1538,6 +1639,7 @@ pub(crate) mod testing {
         Flip { fb_id: u32, cookie: u64 },
         Set { fb_id: u32 },
         Off,
+        CursorHide,
     }
 
     #[derive(Default)]
@@ -1545,6 +1647,7 @@ pub(crate) mod testing {
         pub calls: Vec<CrtcCall>,
         pub fail_next_flip: bool,
         pub fail_next_set: bool,
+        pub fail_next_cursor: bool,
     }
 
     pub struct RecordingCrtc(pub Arc<Mutex<CrtcLog>>);
@@ -1571,6 +1674,19 @@ pub(crate) mod testing {
         fn off(&mut self) -> Result<(), String> {
             let mut log = self.0.lock().map_err(|_| "crtc log poisoned")?;
             log.calls.push(CrtcCall::Off);
+            Ok(())
+        }
+
+        fn hide_cursor(&mut self) -> Result<(), sys::DrmFailure> {
+            let refused = sys::DrmFailure::Errno {
+                operation: "CURSOR_TEST",
+                errno: 22,
+            };
+            let mut log = self.0.lock().map_err(|_| refused)?;
+            if std::mem::take(&mut log.fail_next_cursor) {
+                return Err(refused);
+            }
+            log.calls.push(CrtcCall::CursorHide);
             Ok(())
         }
     }
@@ -2068,6 +2184,103 @@ mod tests {
         log.lock().unwrap().fail_next_flip = true;
         assert!(chain.present().is_err());
         assert_eq!(chain.present().unwrap(), Submission::Queued(FIRST_FLIP));
+    }
+
+    /// The kernel's extent, capped by the largest cursor td draws; zero and
+    /// a refusal leave the plane unused.
+    #[test]
+    fn a_cursor_extent_is_capped_and_zero_is_refused() {
+        assert_eq!(cursor_extent(Ok(64)), Ok(64));
+        assert_eq!(
+            cursor_extent(Ok(512)),
+            Ok(u32::try_from(crate::scene::MAX_CURSOR_DIMENSION).unwrap())
+        );
+        assert!(matches!(
+            cursor_extent(Ok(0)),
+            Err(CursorReport::Unavailable(_))
+        ));
+        let refused = sys::DrmFailure::Errno {
+            operation: "GET_CAP",
+            errno: 22,
+        };
+        assert_eq!(
+            cursor_extent(Err(refused)),
+            Err(CursorReport::Unavailable(refused))
+        );
+    }
+
+    /// A listed cursor plane is present; none listed is absent; planes that
+    /// could not be read leave it unknown, reported with discovery's cause.
+    #[test]
+    fn a_cursor_plane_is_present_only_when_discovery_lists_one() {
+        let mut planes = Planes::empty();
+        planes
+            .add(PlaneShape {
+                id: 32,
+                kind: PlaneKind::Primary,
+                ..NO_PLANE
+            })
+            .unwrap();
+        assert_eq!(cursor_listed(&planes), Err(CursorReport::Absent));
+        planes
+            .add(PlaneShape {
+                id: 34,
+                kind: PlaneKind::Cursor,
+                ..NO_PLANE
+            })
+            .unwrap();
+        assert_eq!(cursor_listed(&planes), Ok(()));
+        let failure = sys::DrmFailure::Errno {
+            operation: "GETPLANE",
+            errno: 22,
+        };
+        assert_eq!(
+            cursor_listed(&Planes::failed(failure)),
+            Err(CursorReport::Unavailable(failure))
+        );
+    }
+
+    /// One whitespace-free field for the KMS marker.
+    #[test]
+    fn the_cursor_report_is_one_field() {
+        let plane = CursorReport::Plane(CursorPlaneSize {
+            width: 64,
+            height: 64,
+        });
+        assert_eq!(plane.to_string(), "64x64");
+        assert_eq!(CursorReport::Absent.to_string(), "none");
+        let refused = CursorReport::Unavailable(sys::DrmFailure::Errno {
+            operation: "CURSOR_HIDE",
+            errno: 6,
+        });
+        assert_eq!(refused.to_string(), "unavailable/CURSOR_HIDE/errno6");
+    }
+
+    /// A found plane is cleared once, after the modeset, and reported at
+    /// its size; one that refuses is reported unavailable; without one
+    /// nothing is asked.
+    #[test]
+    fn a_found_cursor_plane_is_cleared_and_reported() {
+        let size = CursorPlaneSize {
+            width: 64,
+            height: 64,
+        };
+        let (mut chain, log) = testing::chain(4, 3);
+        assert_eq!(chain.clear_cursor(Ok(size)), CursorReport::Plane(size));
+        assert_eq!(
+            log.lock().unwrap().calls,
+            [CrtcCall::Set { fb_id: 41 }, CrtcCall::CursorHide]
+        );
+        log.lock().unwrap().fail_next_cursor = true;
+        assert!(matches!(
+            chain.clear_cursor(Ok(size)),
+            CursorReport::Unavailable(sys::DrmFailure::Errno { errno: 22, .. })
+        ));
+        assert_eq!(
+            chain.clear_cursor(Err(CursorReport::Absent)),
+            CursorReport::Absent
+        );
+        assert_eq!(log.lock().unwrap().calls.len(), 2);
     }
 
     /// One DRM event: `kind`, a 32-byte length, the cookie, and CRTC `crtc`.
