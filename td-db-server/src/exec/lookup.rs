@@ -57,11 +57,24 @@ pub(crate) struct Walk<C> {
     next: usize,
     lo: EdgeKind,
     hi: EdgeKind,
+    /// Rows yielded toward its `limit`, across pages; none without one.
     pub rows: u64,
     /// Visits the `scan` bound counts.
     pub scanned: u64,
     /// A trigram search's own state.
     pub tri: Option<Tri>,
+}
+
+impl<C> Walk<C> {
+    /// A row yielded. Only a `limit` reads the count: an `exists` or
+    /// `require` stops at its first row whole, but its first source
+    /// over a join yields every row the join refuses, up to its scan
+    /// on each page, and a continuation would carry them unbounded.
+    pub(crate) fn yielded(&mut self) {
+        if self.l.limit > 0 {
+            self.rows += 1;
+        }
+    }
 }
 
 /// Split the arena into a read-only and a writable buffer.
@@ -721,11 +734,14 @@ impl Executor<'_> {
                         r.buf.key.len
                     };
                     self.read_whole(cx, w, len)?;
-                    if self.residuals(a, cx, w)? {
-                        if cx.query && self.st.partial {
-                            return Ok(false);
-                        }
-                        w.rows += 1;
+                    let pass = self.residuals(a, cx, w)?;
+                    // An `exists` the residual ran may have cut the
+                    // query, which then reads no further row.
+                    if cx.query && self.st.partial {
+                        return Ok(false);
+                    }
+                    if pass {
+                        w.yielded();
                         return Ok(true);
                     }
                     continue;
@@ -806,12 +822,14 @@ impl Executor<'_> {
             // Read whole: a continuation resumes past it.
             self.read_whole(cx, w, kl)?;
             self.load(w.reg)?;
-            if self.residuals(a, cx, w)? {
-                // An `exists` the residual ran may have cut the query.
-                if cx.query && self.st.partial {
-                    return Ok(false);
-                }
-                w.rows += 1;
+            let pass = self.residuals(a, cx, w)?;
+            // An `exists` the residual ran may have cut the query,
+            // which then reads no further row.
+            if cx.query && self.st.partial {
+                return Ok(false);
+            }
+            if pass {
+                w.yielded();
                 return Ok(true);
             }
         }
@@ -1199,7 +1217,8 @@ impl Executor<'_> {
     ) -> Result<bool, Fail> {
         for k in w.l.residual.ids() {
             let p = *self.p.conds().get(k as usize).ok_or_else(bad)?;
-            if !self.test(a, cx, p)? {
+            // A query cut by an `exists` judges nothing more.
+            if !self.test(a, cx, p)? || (cx.query && self.st.partial) {
                 return Ok(false);
             }
         }

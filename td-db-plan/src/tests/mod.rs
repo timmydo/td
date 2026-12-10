@@ -431,6 +431,51 @@ fn a_fixed_bytes_term_is_bounded_as_any_other() {
     assert_eq!(qf.work_bytes - q3.work_bytes, 4 * (500 - 3));
 }
 
+/// A lookup's sorted probe keys and a search's buffers are held from
+/// its open, so beneath the `exists` its residuals run: with an
+/// `exists` over `big` the peak, each adds to it rather than hiding
+/// under it.
+#[test]
+fn a_residual_exists_runs_over_its_lookups_probe_keys_and_search() {
+    let probed = |name: &str, n: u32| {
+        format!(
+            "query {name}(x bytes(16), bs [u32; {n}]) for r {{ select c from t \
+             where a = $x and b in $bs \
+             and exists(select id from big where id = t.a and w = 'z') limit 5 scan 9 }}\n"
+        )
+    };
+    let search = |name: &str, ty: &str, ex: bool| {
+        let ex = if ex {
+            " and exists(select id from big where id = t.a and w = 'z')"
+        } else {
+            ""
+        };
+        format!(
+            "query {name}(x bytes(16), y {ty}) for r {{ select c from t \
+             where a = $x and d contains $y{ex} limit 5 scan 9 }}\n"
+        )
+    };
+    let src = with(&format!(
+        "{}{}{}{}{}{}",
+        probed("p2", 2),
+        probed("p64", 64),
+        search("s500", "text(500)", true),
+        search("s3", "text(3)", true),
+        search("n500", "text(500)", false),
+        search("n3", "text(3)", false),
+    ));
+    let s = schema(&src);
+    let p = plans(&s);
+    let w = |name| plan_of(&s, &p, name).bounds.work_bytes;
+    // Each probe's key: a bytes(16) and b u32.
+    assert_eq!(w("p64") - w("p2"), (64 - 2) * (16 + 4));
+    // The term's trigrams, as without the `exists`.
+    assert_eq!(w("s500") - w("s3"), 4 * (500 - 3));
+    assert_eq!(w("n500") - w("n3"), 4 * (500 - 3));
+    // The `exists` is the peak: the search's buffers lie under it.
+    assert!(w("s3") > w("n3") + 65_000, "{} {}", w("s3"), w("n3"));
+}
+
 /// A store to build refusing cases on.
 const BASE: &str = "store s version 1; role r; abort a = 1;
 table t { a bytes(16), b u32, c u64, d text(64)?, e blob,

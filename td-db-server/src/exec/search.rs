@@ -468,13 +468,16 @@ impl Executor<'_> {
             }
             t.noted = u64::from(x) + 1;
             self.load(w.reg)?;
-            if !self.residuals(a, cx, w)? {
-                continue;
-            }
+            let pass = self.residuals(a, cx, w)?;
+            // An `exists` the residual ran may have cut the query,
+            // which then judges no further candidate.
             if cx.query && self.st.partial {
                 return Ok(false);
             }
-            w.rows += 1;
+            if !pass {
+                continue;
+            }
+            w.yielded();
             return Ok(true);
         }
     }

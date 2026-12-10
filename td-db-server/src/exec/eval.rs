@@ -301,6 +301,12 @@ impl Executor<'_> {
                 }
                 Instr::Exists(sel) => {
                     let found = self.select_first(a, cx, sel)?;
+                    // A query cut inside it stops where it is: nothing
+                    // after is judged on this page, which reads no
+                    // more, and the value is the caller's to ignore.
+                    if cx.query && self.st.partial {
+                        return Ok(V::Bool(false));
+                    }
                     st.put(V::Bool(found))?
                 }
             }

@@ -2288,10 +2288,11 @@ Working memory is the statement's peak in the execution arena (section
 stay until the statement ends and are held over the step that fills them
 too; for each lookup bound at once (an `exists` above the one it
 filters), its row's key and value by the table's declared bounds, three
-key buffers of its path (prefix and two range bounds) and its sorted
-probe keys; a write's new row and its largest index entry or trigram
-pending part; a delete's cascades' rows and keys, level below level; a
-`contains` search's sorted term trigrams and one pending part; and an
+key buffers of its path (prefix and two range bounds), its sorted
+probe keys and, for a `contains` search, its sorted term trigrams, one
+pending part and its scope, all under its residuals' `exists`; a
+write's new row and its largest index entry or trigram pending part; a
+delete's cascades' rows and keys, level below level; and an
 expression's stack at 32 bytes a value, as values are numbers or borrow
 their bytes. A command's `return name` is its let's rows after a `u32`
 count.
@@ -2431,7 +2432,9 @@ server's to check before either runs.
   holds none. A walk of one full
   unique key cut at the storage reads holds none and runs again under
   the rows restarted. Each position names its lookup and the rows it
-  yielded before, so a lookup's `limit` holds across pages, and a
+  yielded before, so a lookup's `limit` holds across pages (one with
+  none, an `exists`'s, counts none: over a join its first source
+  yields a row for each its join refuses), and a
   partial `count` carries its running count and emits it once, on the
   last page. An `exists` that cannot decide within its scan so leaves
   its outer row pending and resumes past its last key on the next

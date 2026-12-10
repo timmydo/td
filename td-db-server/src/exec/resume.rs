@@ -137,7 +137,7 @@ fn put_level(
     key: &[u8],
 ) -> Result<usize, Fail> {
     let len = u16::try_from(key.len()).map_err(|_| bad())?;
-    // A lookup's `limit` is at most 4,096 and its probes 1,024.
+    // Rows count only toward a lookup's `limit`, at most 4,096.
     let rows = u16::try_from(rows).map_err(|_| bad())?;
     let end = at
         .checked_add(LEVEL_HEAD)
@@ -363,15 +363,11 @@ impl Executor<'_> {
                 }
                 continue;
             }
-            let most = if l.limit > 0 {
-                u64::from(l.limit)
-            } else {
-                l.probes.max(1)
-            };
             // A row's position is a whole key of its path; a probe's,
-            // within its bound.
+            // within its bound. Its rows count toward its `limit`, and
+            // a lookup without one, an `exists`'s, counts none.
             let row = r.mode == AT || r.mode == PAST;
-            if r.rows > most || !self.key_fits(&l, key, row) {
+            if r.rows > u64::from(l.limit) || !self.key_fits(&l, key, row) {
                 return Err(OTHER);
             }
         }

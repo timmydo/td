@@ -58,7 +58,9 @@ impl Executor<'_> {
         let mut open = true;
         for k in sp.guard.ids() {
             let g = *self.p.conds().get(k as usize).ok_or_else(bad)?;
-            if !self.test(a, cx, g)? {
+            // A guard's `exists` may have cut the query: no other
+            // guard is judged.
+            if !self.test(a, cx, g)? || (cx.query && self.st.partial) {
                 open = false;
                 break;
             }
@@ -192,6 +194,11 @@ impl Executor<'_> {
         for (k, i) in items.ids().enumerate() {
             let prog = *self.p.items().get(i as usize).ok_or_else(bad)?;
             let v = self.eval(a, cx, prog)?;
+            // An item's `exists` cut the query: the row is the next
+            // page's, and no later item runs.
+            if cx.query && self.st.partial {
+                return Ok(0);
+            }
             *vals.get_mut(k).ok_or_else(bad)? = v;
         }
         let types = super::eval::item_types(self.s, items);

@@ -1169,6 +1169,24 @@ command mark(p u32, ks [u32; 8]) for r {
         insert c (p, k, v) values ($p, x,
             case when exists(select d.id from doc as d where d.a = $p and d.id = x) then 2 else 3 end);
     } }
+query probes_ex(ps [u32; 8]) for r {
+    select p, k from c where p in $ps
+        and exists(select y.id from q as y using by_p where y.p = c.v scan 2)
+    limit 100 scan 4 }
+query cut_then(x u8) for r {
+    select p.id from p
+    where p.n + $x > 0
+        and exists(select y.id from q as y using by_p where y.p = p.id and y.id + 0 > 50 scan 2)
+    limit 1 scan 50 }
+query ex_join() for r {
+    select p.id from p
+    where exists(select c.k from c join p as z on z.id = c.v where c.p = p.id scan 3)
+    limit 100 scan 50 }
+query find_ex_join(a u32, term text(200)) for r {
+    select d.id from doc as d
+    where d.a = $a and d.w contains $term
+        and exists(select c.k from c join p as z on z.id = c.v where c.p = d.id scan 3)
+    limit 100 scan 7 }
 ";
 
 fn small_world<R>(
@@ -2540,6 +2558,217 @@ fn an_exists_in_an_insert_s_values_runs() {
         }
         let rows = w.query(e, ex, r, "one_p", vec![u(4)]);
         assert_eq!(rows, w.m.query(w.st("one_p"), &[u(4)], r));
+    });
+}
+
+/// An `exists` over a join reads its first source's rows until one
+/// joins: each its join refuses is a row it yielded. Cut at its scan
+/// past two such rows, its position is its last key with no rows,
+/// as a lookup without a `limit` counts none, and the server takes
+/// the token it gave back (td-mta-schema gap 16); one tagged as the
+/// server would but carrying such rows is refused.
+#[test]
+fn an_exists_over_a_join_resumes_from_its_own_continuation() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        for id in 1..=3u64 {
+            w.both(e, ex, r, &[("put_p", vec![u(id), u(1), null()])], &[])
+                .unwrap();
+            w.both(e, ex, r, &[("put_doc", vec![u(1), u(id), t("hello")])], &[])
+                .unwrap();
+        }
+        // p 1's c rows name no p but the last; p 2's none.
+        for k in 1..=7u64 {
+            let v = if k == 7 { 2 } else { 99 };
+            w.both(e, ex, r, &[("put_c", vec![u(1), u(k), u(v)])], &[])
+                .unwrap();
+        }
+        for k in 1..=4u64 {
+            w.both(e, ex, r, &[("put_c", vec![u(2), u(k), u(99)])], &[])
+                .unwrap();
+        }
+        let st = w.st("ex_join");
+        let (rows, n) = pages(e, ex, st, &[]);
+        assert_eq!(rows, w.m.query(st, &[], r));
+        assert_eq!(rows.len(), 1);
+        assert!(n > 2, "{n}");
+        // The first page's token: the `exists`'s place, cut past rows
+        // its join refused, names no rows. Rows there, tagged as the
+        // server would tag them, are another query's.
+        let (d, _, token) = query(e, ex, r, st, &[], None).unwrap();
+        assert!(d.partial);
+        let cont = token[..token.len() - TAG].to_vec();
+        let mut at = resume::HEAD;
+        let mut place = None;
+        while at < cont.len() {
+            let src = u32::from_le_bytes(cont[at + 1..at + 5].try_into().unwrap());
+            let rows = u16::from_le_bytes([cont[at + 5], cont[at + 6]]);
+            let len = u16::from_le_bytes([cont[at + 7], cont[at + 8]]) as usize;
+            let l = ex.p.lookups()[src as usize];
+            if cont[at] == resume::PAST && l.limit == 0 {
+                assert_eq!(rows, 0);
+                place = Some(at);
+            }
+            at += resume::LEVEL_HEAD + len;
+        }
+        let at = place.expect("the `exists`'s position");
+        let mut c = cont.clone();
+        c[at + 5..at + 7].copy_from_slice(&1u16.to_le_bytes());
+        let bytes = wire_args(ex.s, st, &[]);
+        let args = decoded(ex.s, st, &bytes);
+        let tag = ex.tag(st, r, &args, &c).unwrap();
+        c.extend_from_slice(&tag);
+        assert_eq!(
+            query(e, ex, r, st, &[], Some(&c)).unwrap_err(),
+            ExecError::Invalid("a continuation of another query")
+        );
+        let st = w.st("find_ex_join");
+        let a = [u(1), t("hello")];
+        let (rows, n) = pages(e, ex, st, &a);
+        trigram::check_search(&w.m, st, &a, r, &rows);
+        assert_eq!(rows.len(), 1);
+        assert!(n > 2, "{n}");
+    });
+}
+
+/// Residual `exists` of every shape (over a join, beneath probes,
+/// beneath a search, two beside each other, under a join), over seeded
+/// worlds, cut by every storage read budget and their scans and
+/// resumed: each token the server gave is taken back, the rows are
+/// the reference's, and no page's arena passes its plan's.
+#[test]
+fn every_cut_of_a_residual_exists_resumes() {
+    const STALL: ExecError = ExecError::Budget("a row needs more than one page");
+    for seed in [3u64, 17, 101] {
+        small_world(|_, e, ex, w| {
+            let r = "r";
+            let mut rng = Rng(seed);
+            for id in 1..=6u64 {
+                w.both(e, ex, r, &[("put_p", vec![u(id), u(1), null()])], &[])
+                    .unwrap();
+                let text = *rng.pick(&["hello", "hello there", "goodbye"]);
+                w.both(e, ex, r, &[("put_doc", vec![u(1), u(id), t(text)])], &[])
+                    .unwrap();
+            }
+            for id in 1..=12u64 {
+                let p = 1 + rng.below(6);
+                w.both(e, ex, r, &[("put_q", vec![u(id), u(p)])], &[])
+                    .unwrap();
+            }
+            // c rows naming p 1 to 6 or none (90 to 99), so joins and
+            // `exists` refuse runs of them.
+            for p in 1..=6u64 {
+                for k in 0..rng.below(9) {
+                    let v = if rng.below(3) == 0 {
+                        1 + rng.below(6)
+                    } else {
+                        90 + rng.below(10)
+                    };
+                    w.both(e, ex, r, &[("put_c", vec![u(p), u(k), u(v)])], &[])
+                        .unwrap();
+                }
+            }
+            let ps = MArg::A((1..=6u64).map(O::Uint).collect());
+            let shapes: Vec<(&str, Vec<MArg>)> = vec![
+                ("ex_join", vec![]),
+                ("find_ex_join", vec![u(1), t("hello")]),
+                ("probes_ex", vec![ps]),
+                ("twice_joined", vec![]),
+                ("verdicts", vec![]),
+                ("stale", vec![u(1)]),
+            ];
+            for (name, a) in &shapes {
+                let st = w.st(name);
+                let plan = ex.p.statement(st).unwrap().bounds;
+                // The budgets whose pages ran to the end and compared.
+                let mut compared = vec![];
+                let mut cuts = 0;
+                for reads in (1..=60).chain([u64::MAX]) {
+                    ex.st.reads = (reads != u64::MAX).then_some(reads);
+                    let mut rows = vec![];
+                    let mut cont: Option<Vec<u8>> = None;
+                    let mut done = false;
+                    for _ in 0..2000 {
+                        let (d, page, next) = match query(e, ex, r, st, a, cont.as_deref()) {
+                            Ok(x) => x,
+                            Err(err) => {
+                                // Only a page that would repeat stalls:
+                                // answered as it is, it never ends.
+                                assert_eq!(err, STALL, "{seed} {name} {reads}");
+                                ex.st.no_stall = true;
+                                let run = pages_upto(e, ex, st, a, 2000);
+                                ex.st.no_stall = false;
+                                assert_eq!(run, Ok(None), "{seed} {name} {reads}: a false stall");
+                                done = true;
+                                break;
+                            }
+                        };
+                        assert!(ex.st.peak as u64 <= plan.work_bytes, "{name}");
+                        rows.extend(page);
+                        if !d.partial {
+                            if trigram::is_search(ex, st) {
+                                trigram::check_search(&w.m, st, a, r, &rows);
+                            } else {
+                                assert_eq!(rows, w.m.query(st, a, r), "{seed} {name} {reads}");
+                            }
+                            compared.push(reads);
+                            done = true;
+                            break;
+                        }
+                        cuts += 1;
+                        cont = Some(next);
+                    }
+                    assert!(done, "{seed} {name} {reads}: no end of pages");
+                }
+                // Not vacuous: pages are cut, and unbounded and mid
+                // budgets finish.
+                assert!(cuts > 0, "{seed} {name}: never cut");
+                assert!(compared.contains(&u64::MAX), "{seed} {name}");
+                assert!(
+                    compared.iter().any(|&n| (20..=40).contains(&n)),
+                    "{seed} {name}: {compared:?}"
+                );
+            }
+            ex.st.reads = None;
+        });
+    }
+}
+
+/// A query cut inside a residual `exists` stops there: no later row
+/// is read or judged on that page. A later row whose residual
+/// overflows would fail the page, though the row the cut was under
+/// meets the `limit` on the next, and the page spends what it spends
+/// with no rows after the cut row.
+#[test]
+fn a_query_cut_in_a_residual_exists_reads_no_further() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        w.both(e, ex, r, &[("put_p", vec![u(1), u(1), null()])], &[])
+            .unwrap();
+        // q 1 to 3 refused under p 1, q 51 admitted: scan 2 cuts.
+        for id in [1u64, 2, 3, 51] {
+            w.both(e, ex, r, &[("put_q", vec![u(id), u(1)])], &[])
+                .unwrap();
+        }
+        let st = w.st("cut_then");
+        let (d, rows, _) = query(e, ex, r, st, &[u(0)], None).unwrap();
+        assert!(d.partial && rows.is_empty());
+        let alone = d.work;
+        // Rows after the cut one: p 2's n + 100 overflows a u8.
+        w.both(e, ex, r, &[("put_p", vec![u(2), u(199), null()])], &[])
+            .unwrap();
+        for id in 3..=20u64 {
+            w.both(e, ex, r, &[("put_p", vec![u(id), u(1), null()])], &[])
+                .unwrap();
+        }
+        let (rows, n) = pages(e, ex, st, &[u(100)]);
+        assert_eq!(rows, w.m.query(st, &[u(100)], r));
+        // Through by_p a q row is two visits: one a page, q 51 on the
+        // fourth.
+        assert_eq!((rows.len(), n), (1, 4));
+        let (d, rows, _) = query(e, ex, r, st, &[u(0)], None).unwrap();
+        assert!(d.partial && rows.is_empty());
+        assert_eq!(d.work, alone, "rows read past the cut");
     });
 }
 

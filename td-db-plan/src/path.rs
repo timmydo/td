@@ -283,24 +283,6 @@ impl Planner<'_, '_> {
         })
     }
 
-    /// The bytes a lookup's sorted probe keys take.
-    fn probe_bytes(&self, l: &Lookup) -> Result<u64, Error> {
-        if l.probes <= 1 {
-            return Ok(0);
-        }
-        let mut width = 0u64;
-        for k in l.fixed.ids() {
-            let part = self.p.keys.get(k as usize).ok_or(self.bad(0))?;
-            let c = self
-                .s
-                .columns()
-                .get(part.column as usize)
-                .ok_or(self.bad(0))?;
-            width += c.ty.key_width(c.nullable) as u64;
-        }
-        Ok(l.probes.saturating_mul(width))
-    }
-
     /// The columns of a source's path, in key order.
     fn path_columns(
         &self,
@@ -803,6 +785,27 @@ impl Planner<'_, '_> {
             }
         }
 
+        // Held while its register is, from its open, so beneath the
+        // `exists` its residuals run: its sorted probe keys, and a
+        // search's term trigrams, pending part and scope with a number.
+        let probe_keys = if l.probes > 1 {
+            let width = cols
+                .iter()
+                .take(nfix)
+                .fold(0u64, |w, c| w.saturating_add(c.width));
+            l.probes.saturating_mul(width)
+        } else {
+            0
+        };
+        let search = match term {
+            Some((_, e)) => trigram_term_max(self.expr(e)?.ty)
+                .saturating_mul(TRIGRAM_BYTES)
+                .saturating_add(TRIGRAM_PART)
+                .saturating_add(TRIGRAM_SCOPE),
+            None => 0,
+        };
+        self.hold(probe_keys.saturating_add(search), src.table_name.at)?;
+
         // Residuals: every conjunct of this lookup the path left.
         let mut first_residual = None;
         for i in from..to {
@@ -970,9 +973,6 @@ impl Planner<'_, '_> {
             start: fstart,
             len: nfix as u32,
         };
-        // Sorted probe keys, held while this lookup's register is.
-        let probe_keys = self.probe_bytes(&l)?;
-        self.hold(probe_keys, at)?;
         let mut lo_bound = self.bound(lo, &cols, nfix)?;
         let mut hi_bound = self.bound(hi, &cols, nfix)?;
         let ranged = lo_bound.expr != NONE || hi_bound.expr != NONE;
@@ -1003,17 +1003,6 @@ impl Planner<'_, '_> {
                 index,
                 term: self.compile(term)?,
             };
-            // The term's trigrams, sorted, a pending part's key and
-            // value, and the scope with a number, held while it
-            // searches.
-            let bound = trigram_term_max(self.expr(term)?.ty);
-            self.hold(
-                bound
-                    .saturating_mul(TRIGRAM_BYTES)
-                    .saturating_add(TRIGRAM_PART)
-                    .saturating_add(TRIGRAM_SCOPE),
-                at,
-            )?;
         }
         let rstart = u32::try_from(self.p.conds.len()).map_err(|_| self.bad(at))?;
         for i in from..to {
