@@ -1,4 +1,5 @@
 use crate::{Composition, GlyphStyle, Primitive, Rect, Surface, Weight};
+use core::cell::Cell;
 use td_font::prose::{GeometryError, CELL_HEIGHT, CELL_WIDTH};
 use td_font::style::Style;
 use td_pixels::Fitted;
@@ -73,6 +74,25 @@ impl<'a> XrgbBuffer<'a> {
                 .as_chunks_mut::<4>()
                 .0,
         )
+    }
+
+    /// Replaces the beginning of the backing storage with tight RGB rows
+    /// and returns their length. Bytes past that prefix stay as they were.
+    pub fn pack_rgb(self) -> usize {
+        let cells = Cell::from_mut(self.pixels).as_slice_of_cells();
+        let source = cells
+            .chunks_exact(self.stride)
+            .take(self.surface.height)
+            .flat_map(|row| row.as_chunks::<4>().0.iter().take(self.surface.width));
+        for ([blue, green, red, _], [out_r, out_g, out_b]) in source.zip(cells.as_chunks::<3>().0) {
+            // The shorter destination never overtakes the source. Read
+            // the whole pixel first where the two still overlap.
+            let rgb = (red.get(), green.get(), blue.get());
+            out_r.set(rgb.0);
+            out_g.set(rgb.1);
+            out_b.set(rgb.2);
+        }
+        self.surface.width * self.surface.height * 3
     }
 
     fn area(&self, clip: Rect, rect: Rect) -> Option<Rect> {

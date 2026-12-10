@@ -116,3 +116,26 @@ fn magnified_damage_matches_the_same_crop_of_an_exact_fit() {
         assert_eq!(actual, expected, "factor {factor}");
     }
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn packed_rgb_overlaps_its_source_and_skips_padding_and_tail() {
+    let surface = Surface::new(3, 2, Default::default()).unwrap();
+    for stride in [12, 16, 32] {
+        let mut bytes = [0xaa; 71];
+        let expected: Vec<u8> = (1..=18).collect();
+        let mut buffer = XrgbBuffer::new(&mut bytes, surface, stride).unwrap();
+        for y in 0..2 {
+            for (x, out) in buffer.row_mut(y).unwrap().iter_mut().enumerate() {
+                let red = (y * 3 + x) as u8 * 3 + 1;
+                *out = [red + 2, red + 1, red, 0xfe];
+            }
+        }
+        let before = bytes;
+        let len = XrgbBuffer::new(&mut bytes, surface, stride)
+            .unwrap()
+            .pack_rgb();
+        assert_eq!(bytes.get(..len), Some(expected.as_slice()));
+        assert_eq!(bytes.get(len..), before.get(len..));
+    }
+}
