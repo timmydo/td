@@ -2,7 +2,10 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod hint;
 pub mod palette;
+mod runs;
+pub use runs::{hint_run, text_run};
 
 use td_font::prose::{Scale, Size};
 use td_font::style::Style;

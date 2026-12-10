@@ -271,7 +271,7 @@ among them). A program that depends on td-ui is built by a cargo recipe
 that stages sibling source trees (`local_source_trees`, the td-net
 shape); a flat-staged direct-rustc recipe cannot link a second crate.
 td-portal, td-taskmgr, td-editor, td-news, td-mail, td-review, td-agent,
-td-setup, td-mixer and td-term are built that way: each stages `td-ui`, `td-draw` (its drawing commands and palette roles),
+td-setup, td-mixer and td-term are built that way: each stages `td-ui`, `td-draw` (its drawing commands, fixed-cell and hint runs, and palette roles),
 `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
 reader, rasterizer and stroker, their arithmetic and its heap facade),
 and `td-compositor` because td-ui mounts the font and wire modules from

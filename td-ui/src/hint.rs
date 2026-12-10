@@ -3,11 +3,7 @@
 //! modifier is held (`chrome::Button::emit_hinted`). Hand-authored, no
 //! source but this file; a scalar it lacks is drawn as a box.
 
-/// A glyph's columns and rows, and the advance from one to the next
-/// (a column of space between).
-pub const WIDTH: usize = 4;
-pub const HEIGHT: usize = 5;
-pub const ADVANCE: usize = 5;
+pub use td_draw::hint::{width, ADVANCE, HEIGHT, WIDTH};
 
 /// The glyph a scalar draws: a row a byte, bit 3 the leftmost column.
 pub fn glyph(scalar: char) -> [u8; HEIGHT] {
@@ -114,15 +110,6 @@ pub fn glyph(scalar: char) -> [u8; HEIGHT] {
 /// The box a scalar the face lacks draws.
 const BOX: [u8; HEIGHT] = [0b1111, 0b1001, 0b1001, 0b1001, 0b1111];
 
-/// The width of `text` in pixels: a glyph and a column of space each,
-/// the last space left off; zero for nothing.
-pub fn width(text: &str) -> usize {
-    text.chars()
-        .count()
-        .saturating_mul(ADVANCE)
-        .saturating_sub(ADVANCE - WIDTH)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,9 +124,6 @@ mod tests {
         }
         assert_eq!(glyph(' '), [0; HEIGHT]);
         assert_eq!(glyph('\u{e9}'), BOX);
-        assert_eq!(width(""), 0);
-        assert_eq!(width("F1"), 9);
-        assert_eq!(width("Backspace"), 44);
     }
 
     #[test]
