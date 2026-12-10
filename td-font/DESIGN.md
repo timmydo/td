@@ -277,7 +277,47 @@ share its file handles, and a layout can borrow the same families.
 
 The budgeted `prose::Metrics` cache retains at most 8192 selected glyph
 advances. A refused reservation continues with exact uncached lookup.
-Callers supply a shared budget or a provider called on first use.
+Callers supply a shared budget or a provider called on first use. An
+entry names its family by `TextFamily::code` in a byte, so an entry,
+a page font's among them, stays within 16 bytes.
+
+### Page fonts
+
+A document may bring fonts of its own: td-web's pages do, from their
+`@font-face` rules (td-web/DESIGN.md, "Web fonts"). Their bytes are an
+`sfnt::FaceBytes`: `Shared`, the `Arc<[u8]>` a pinned face is read
+into, or `Charged`, storage a caller holds and charges to its own budget
+(any `sfnt::Held`, a byte slice owner such as td-alloc's
+`BudgetVec<u8>`), shared behind one `Arc`, so the bytes stay charged
+until the last face or measure holding them drops. The `Arc` a charged
+owner is put behind is the allocation debt `builder/allocation-debt.tsv`
+records for `td-font/src/sfnt.rs`, its contents charged to the caller.
+The type lives in `sfnt.rs` because td-ui's `face`, which every mounter
+compiles beside it, holds it (td-ui/DESIGN.md, "Page faces").
+
+`prose::PageFaces` holds up to `MAX_PAGE_FACES` (16) of them, each one
+style of TrueType outlines, by place; `add` refuses bytes
+`sfnt::Font::parse` refuses, and a seventeenth (`Limit("page faces")`);
+`maps` says whether one has a scalar; `same` compares the bytes'
+identity. A glyph names one by its place, `TextFamily::Page(n)`. Unlike
+a family's, a page font is not sized at every size before it is taken.
+`FontData` carries the page fonts a `Metrics` measures, none as built:
+`Metrics::set_page` takes a page's in place of those given before,
+unless they are the very same, forgetting what it measured.
+`Metrics` measures a `Page(n)` glyph from that font where it maps the
+scalar, `Source::Page`, its advance its units at the glyph's size;
+where it does not, or no font is at the place, as Sans in the glyph's
+style, through Sans's chain. The cache holds a page font's measure as
+its own kind beside `Measured`. The line box stays the families'
+(`line_at`); `reach_at` takes in each page font's `InkBounds` beside
+the families', so a consumer culling by line boxes keeps a tall page
+font's ink.
+
+`sfnt::Cell::page` is a page font's grid at a size, as a raster covers
+it from the pen: a font with neither `0` nor `M` (an icon font) takes
+half an em as its width, and one whose line box is empty an em as its
+height, where `Cell::sized` would refuse it; past `MAX_CELL_AXIS` it is
+refused all the same.
 
 ### Style selection
 
@@ -332,8 +372,9 @@ the bitmap cell. The result keeps the selected outline or cell advance.
 
 So that every mounter can compile it, `src/sfnt.rs` names nothing of
 std, nothing of its mounter (`crate`, `super`), declares no module and
-mounts no file, and takes its heap type as `td_std::vec::Vec`, which
-every mounter has; `src/lib.rs` holds the crate-level attributes a
+mounts no file, and takes its heap types as `td_std::vec::Vec` and
+`td_std::sync::Arc` (`FaceBytes`), which every mounter has;
+`src/lib.rs` holds the crate-level attributes a
 mounted file cannot, and its test holds `sfnt.rs` to those rules.
 
 ## 3. Tests
@@ -341,8 +382,14 @@ mounted file cannot, and its test holds `sfnt.rs` to those rules.
 The reader's behaviour is tested through td-ui's re-export, where its
 fixtures already were: `td-ui/tests/sfnt.rs` encodes its own fonts (every
 compact coordinate form, composites, the cmap formats and each refusal)
-and rasterizes them through td-ui's `coverage`. td-font's own unit tests
-pin the mount rule (§2) and its manifest. `tests/embedded.rs` builds
+and rasterizes them through td-ui's `coverage`; `td-ui/tests/prose.rs`
+holds the page fonts' measuring, reach and refusals through td-ui's
+`Metrics` (td-ui/DESIGN.md, "Page faces"). td-font's own unit tests
+pin the mount rule (§2) and its manifest, and the measures' cache:
+collisions, growth and restarts across families and page places, the
+same scalars in every family and page place each read back as its
+own, and another family's entry where a key's probe starts not taken
+for it. `tests/embedded.rs` builds
 programs byte by byte, as small as the reader admits, for what a
 document embeds: a program with no Unicode map or metrics, a face
 refused as before beside the same bytes read as a program, the byte,

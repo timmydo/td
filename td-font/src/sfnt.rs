@@ -7,7 +7,62 @@
 //! reads the environment, a clock, a descriptor or the filesystem: a
 //! consumer hands over the font's bytes.
 
+use td_std::sync::Arc;
 use td_std::vec::Vec;
+
+/// Storage that holds a font's bytes and owns their charge, such as
+/// td-alloc's `BudgetVec<u8>`.
+pub trait Held: core::ops::Deref<Target = [u8]> + Send + Sync {}
+impl<T: core::ops::Deref<Target = [u8]> + Send + Sync> Held for T {}
+
+/// A font's bytes, shared between the faces and measures made from them:
+/// bytes a program read (its pinned faces), or bytes held in a caller's
+/// storage and charged to its budget, as a page's own fonts are. A clone
+/// shares them; the charge goes with the last.
+#[derive(Clone)]
+pub enum FaceBytes {
+    Shared(Arc<[u8]>),
+    Charged(Arc<dyn Held>),
+}
+
+impl FaceBytes {
+    /// Bytes in `storage`, held until the last owner drops, so its charge
+    /// with them: only their shared owner is had beside it.
+    pub fn charged(storage: impl Held + 'static) -> Self {
+        Self::Charged(Arc::new(storage))
+    }
+
+    /// Whether two are the same bytes, not merely equal ones.
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shared(a), Self::Shared(b)) => Arc::ptr_eq(a, b),
+            (Self::Charged(a), Self::Charged(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl core::ops::Deref for FaceBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Charged(bytes) => bytes,
+        }
+    }
+}
+
+impl From<Arc<[u8]>> for FaceBytes {
+    fn from(bytes: Arc<[u8]>) -> Self {
+        Self::Shared(bytes)
+    }
+}
+
+impl core::fmt::Debug for FaceBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "FaceBytes({} bytes)", self.len())
+    }
+}
 
 pub const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TABLES: usize = 64;
@@ -39,6 +94,18 @@ pub struct Cell {
 impl Cell {
     /// Validate the regular face's grid without creating a raster face.
     pub fn sized(regular: &[u8], size: f32) -> Result<Cell, Error> {
+        Self::of(regular, size, false)
+    }
+
+    /// A page's own font's grid at `size`, drawn from the pen on a prose
+    /// line, so the cell is not laid on: a font with neither `0` nor `M`,
+    /// as an icon font is, takes half an em as its width, and one whose
+    /// line box is empty an em as its height.
+    pub fn page(regular: &[u8], size: f32) -> Result<Cell, Error> {
+        Self::of(regular, size, true)
+    }
+
+    fn of(regular: &[u8], size: f32, page: bool) -> Result<Cell, Error> {
         let range = f32::from(MIN_PIXELS_PER_EM)..=f32::from(MAX_PIXELS_PER_EM);
         if !range.contains(&size) {
             return Err(Error::Limit("pixels per em"));
@@ -50,12 +117,20 @@ impl Cell {
             // Widen before adding half so the largest float below a tie stays below.
             (f64::from(value) + 0.5) as usize
         };
-        let width = pixels(f32::from(
-            font.cell_advance().ok_or(Error::Missing("cell advance"))?,
-        ));
+        let advance = match font.cell_advance() {
+            None if page => font.units_per_em() / 2,
+            advance => advance.ok_or(Error::Missing("cell advance"))?,
+        };
+        let mut width = pixels(f32::from(advance));
         let baseline = pixels(f32::from(font.ascender()));
-        let height =
+        let mut height =
             baseline + pixels(-f32::from(font.descender())) + pixels(f32::from(font.line_gap()));
+        if page {
+            width = width.max(1);
+            if height == 0 {
+                height = pixels(f32::from(font.units_per_em())).max(1);
+            }
+        }
         if width == 0 || height == 0 {
             return Err(Error::Malformed("cell metrics"));
         }

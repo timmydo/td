@@ -33,12 +33,14 @@ use std::fs;
 use fonts::{encoded, encoded_per_em, encoded_reaching, rectangle, Glyph};
 use td_ui::atlas::{Style, PAGE_HEIGHT, PAGE_WIDTH};
 use td_ui::driven;
+use td_ui::face::FaceBytes;
 use td_ui::face_file::Family;
 use td_ui::font::pinned;
 use td_ui::pinned_face::{load_styled_in, prose_from, prose_in, prose_in_or_note};
 use td_ui::prose::{
-    draw, overhang, Faces, Line, LineBox, Metrics, Reach, Refused, Run, Size, Source, ATLAS,
-    CELL_BASELINE, MAX_SIZE, MIN_SIZE, OVERHANG, PAGES, PAGE_KEYS, SIZE, UNIT,
+    draw, overhang, Faces, Line, LineBox, Metrics, PageFaces, Reach, Refused, Run, Size, Source,
+    ATLAS, CELL_BASELINE, MAX_PAGE_FACES, MAX_SIZE, MIN_SIZE, OVERHANG, PAGES, PAGE_KEYS, SIZE,
+    UNIT,
 };
 use td_ui::raster::{
     text_run, Composition, Draw, GlyphStyle, Primitive, Raster, Rect, Scale, Surface, TextFamily,
@@ -2033,4 +2035,322 @@ fn cache_refusal_is_exact_and_clones_keep_the_same_budget() {
     assert_eq!((budget.limit() - budget.used()), 0);
     drop((uncached, blocker));
     assert_eq!(budget.used(), base);
+}
+
+// A page's own fonts.
+
+/// A page's font: U+E000 an icon 900 units wide, 'm' `m` wide, no '0' or
+/// 'M', and a head reaching `high` units above the baseline.
+fn page_font(m: u16, high: i16) -> Vec<u8> {
+    encoded_reaching(
+        &[
+            (
+                '\u{e000}',
+                Glyph::Simple(vec![rectangle(0, 0, 900, 500)]),
+                900,
+            ),
+            (
+                'm',
+                Glyph::Simple(vec![rectangle(0, 0, i32::from(m), 500)]),
+                m,
+            ),
+        ],
+        800,
+        -200,
+        (-200, high),
+    )
+}
+
+fn shared(bytes: Vec<u8>) -> FaceBytes {
+    FaceBytes::from(std::sync::Arc::<[u8]>::from(bytes))
+}
+
+/// `bytes` held in storage charged to `budget`.
+fn charged(budget: &td_alloc::Budget, bytes: &[u8]) -> FaceBytes {
+    let mut storage = td_alloc::BudgetVec::with_capacity(budget, bytes.len()).unwrap();
+    storage.try_extend_from_slice(bytes).unwrap();
+    FaceBytes::charged(storage)
+}
+
+fn one_page(bytes: FaceBytes) -> PageFaces {
+    let mut page = PageFaces::default();
+    assert_eq!(page.add(bytes).unwrap(), 0);
+    page
+}
+
+/// The pixels a raster over `faces` drawing `page`'s fonts leaves after
+/// `draws`.
+fn painted_page(surface: Surface, faces: &mut Faces, page: &PageFaces, draws: &[Draw]) -> Vec<u8> {
+    let font = pinned().unwrap();
+    let mut pixels = vec![GARBAGE; surface.width * surface.height * 4];
+    {
+        let mut raster = Raster::new(&mut pixels, &font, surface, surface.width * 4)
+            .unwrap()
+            .with_prose(Some(faces));
+        raster.set_page(page);
+        for draw in draws {
+            raster.draw(*draw);
+        }
+    }
+    pixels
+}
+
+/// `metrics` measuring `page`'s fonts from now on: td-font's `set_page`
+/// on the metrics they wrap.
+fn page_fonts_of(metrics: &mut Metrics, page: &PageFaces) {
+    core::borrow::BorrowMut::<td_font::prose::Metrics>::borrow_mut(metrics).set_page(page);
+}
+
+/// `faces`' metrics at scale one measuring `page`'s fonts.
+fn page_metrics(faces: &Faces, page: &PageFaces) -> Metrics {
+    let mut metrics = Metrics::new(Some(faces), scale(1));
+    page_fonts_of(&mut metrics, page);
+    metrics
+}
+
+#[test]
+fn a_page_font_measures_the_scalars_it_maps_and_sans_the_rest() {
+    let budget = td_alloc::Budget::new(1 << 20).unwrap();
+    let base = budget.used();
+    let bytes = page_font(500, 800);
+    let page = one_page(charged(&budget, &bytes));
+    assert!(budget.used() >= base + bytes.len(), "its bytes are charged");
+    let faces = faces();
+    let mut metrics = page_metrics(&faces, &page);
+    let face = TextFamily::Page(0);
+    // 500 units at 16 px/em: 8 pixels, 512 of 1/64.
+    assert_eq!(metrics.advance(face, Style::Regular, 'm'), 512);
+    assert_eq!(metrics.source(face, Style::Regular, 'm'), Source::Page);
+    assert_eq!(
+        metrics.source(face, Style::Regular, '\u{e000}'),
+        Source::Page
+    );
+    // 900 units at 32 px/em.
+    let size = Size::new(32).unwrap();
+    assert_eq!(
+        metrics.advance_at(size, face, Style::Regular, '\u{e000}'),
+        at(900, 32)
+    );
+    // What it does not map is Sans's, in the style asked.
+    assert_eq!(metrics.source(face, Style::Regular, 'i'), Source::Family);
+    assert_eq!(
+        metrics.advance(face, Style::Italic, 'i'),
+        metrics.advance(TextFamily::Sans, Style::Italic, 'i')
+    );
+    // A place holding no font is Sans's too.
+    let empty = TextFamily::Page(3);
+    assert_eq!(
+        metrics.advance(empty, Style::Regular, 'm'),
+        metrics.advance(TextFamily::Sans, Style::Regular, 'm')
+    );
+    assert_eq!(metrics.source(empty, Style::Regular, 'm'), Source::Family);
+    // On the cell a page's font is the cell's, as every prose family is.
+    let mut cell = Metrics::new(None, scale(1));
+    page_fonts_of(&mut cell, &page);
+    assert_eq!(cell.advance(face, Style::Regular, 'm'), 8 * UNIT);
+    assert_eq!(cell.source(face, Style::Regular, 'm'), Source::Cell);
+    drop((faces, metrics, cell, page));
+    assert_eq!(budget.used(), base, "the last owner returns its bytes");
+}
+
+#[test]
+fn a_page_font_draws_its_glyphs_and_sans_the_rest() {
+    let surface = Surface::new(60, 40, scale(1)).unwrap();
+    let mut faces = faces();
+    let page = one_page(shared(page_font(500, 800)));
+    let face = style(TextFamily::Page(0));
+    let icon = painted_page(
+        surface,
+        &mut faces,
+        &page,
+        &[glyph(surface.bounds(), (3, 2), '\u{e000}', face)],
+    );
+    // 900 by 500 units at 16 px/em, 14.4 by 8 pixels on the baseline at
+    // 2 + 14: whole from column 3 through 16 and row 8 through 15.
+    for at in [(3, 8), (16, 15), (10, 12)] {
+        assert_eq!(pixel(&icon, surface, at), INK | 0xff000000, "{at:?}");
+    }
+    for at in [(18, 12), (10, 7), (10, 16), (2, 12)] {
+        assert!(untouched(&icon, surface, at), "{at:?}");
+    }
+    // At another size it is drawn from the pages of other sizes.
+    let large = painted_page(
+        surface,
+        &mut faces,
+        &page,
+        &[glyph(
+            surface.bounds(),
+            (3, 2),
+            '\u{e000}',
+            face.with_size(Size::new(32).unwrap()),
+        )],
+    );
+    assert_eq!(pixel(&large, surface, (30, 20)), INK | 0xff000000);
+    // A scalar it lacks draws as Sans draws it.
+    let lacking = painted_page(
+        surface,
+        &mut faces,
+        &page,
+        &[glyph(surface.bounds(), (3, 2), 'i', face)],
+    );
+    let in_sans = painted(
+        surface,
+        Some(&mut faces),
+        &[glyph(
+            surface.bounds(),
+            (3, 2),
+            'i',
+            style(TextFamily::Sans),
+        )],
+    );
+    assert_eq!(lacking, in_sans);
+    // A raster given no page fonts draws the icon from no face of it.
+    let without = painted(
+        surface,
+        Some(&mut Faces::new(four(sans()), four(serif())).unwrap()),
+        &[glyph(surface.bounds(), (3, 2), '\u{e000}', face)],
+    );
+    assert_ne!(without, icon);
+}
+
+#[test]
+fn new_page_fonts_replace_the_old_and_what_was_drawn_and_measured_of_them() {
+    let surface = Surface::new(60, 40, scale(1)).unwrap();
+    let mut faces = faces();
+    let wide = one_page(shared(page_font(700, 800)));
+    let narrow = one_page(shared(page_font(300, 800)));
+    let face = style(TextFamily::Page(0));
+    let draw = |faces: &mut Faces, page: &PageFaces, size: Size| {
+        painted_page(
+            surface,
+            faces,
+            page,
+            &[glyph(surface.bounds(), (3, 2), 'm', face.with_size(size))],
+        )
+    };
+    for size in [Size::DEFAULT, Size::new(32).unwrap()] {
+        let first = draw(&mut faces, &wide, size);
+        let second = draw(&mut faces, &narrow, size);
+        assert_ne!(first, second, "{size:?}");
+        let mut fresh = Faces::new(four(sans()), four(serif())).unwrap();
+        assert_eq!(
+            second,
+            draw(&mut fresh, &narrow, size),
+            "as fresh faces draw it"
+        );
+    }
+    assert!(narrow.clone().same(&narrow));
+    assert!(!narrow.same(&wide));
+    let mut metrics = page_metrics(&faces, &wide);
+    let m = |metrics: &mut Metrics| metrics.advance(TextFamily::Page(0), Style::Regular, 'm');
+    assert_eq!(m(&mut metrics), at(700, 16));
+    page_fonts_of(&mut metrics, &narrow);
+    assert_eq!(m(&mut metrics), at(300, 16), "its measures forgotten");
+}
+
+#[test]
+fn a_page_fonts_reach_widens_the_lines_ink() {
+    let faces = faces();
+    let before = Metrics::new(Some(&faces), scale(1)).reach_at(Size::DEFAULT);
+    let page = one_page(shared(page_font(500, 3000)));
+    let after = page_metrics(&faces, &page).reach_at(Size::DEFAULT);
+    // 3000 units at 16 px/em is 48 pixels, a pixel more for rounding,
+    // above the line's 14-pixel ascent.
+    assert_eq!(after.above, 49 - 14);
+    assert!(after.above > before.above);
+}
+
+#[test]
+fn fonts_replaced_let_their_bytes_go_from_the_faces() {
+    let surface = Surface::new(60, 40, scale(1)).unwrap();
+    let budget = td_alloc::Budget::new(1 << 20).unwrap();
+    let base = budget.used();
+    let mut faces = faces();
+    {
+        let page = one_page(charged(&budget, &page_font(500, 800)));
+        // Drawn at the prose size and another: a page of other sizes each.
+        for size in [Size::DEFAULT, Size::new(32).unwrap()] {
+            let face = style(TextFamily::Page(0)).with_size(size);
+            painted_page(
+                surface,
+                &mut faces,
+                &page,
+                &[glyph(surface.bounds(), (3, 2), '\u{e000}', face)],
+            );
+        }
+    }
+    assert!(faces.pages_held() > 0);
+    assert!(budget.used() > base, "held while the page's fonts are");
+    // The page left: the next paint gives the raster none.
+    let made = faces.pages_made();
+    painted_page(
+        surface,
+        &mut faces,
+        &PageFaces::default(),
+        &[glyph(
+            surface.bounds(),
+            (3, 2),
+            'm',
+            style(TextFamily::Sans).with_size(Size::new(32).unwrap()),
+        )],
+    );
+    assert_eq!(budget.used(), base, "its bytes go with it");
+    // Their storage is the next page's.
+    assert_eq!(faces.pages_made(), made + 1);
+    assert_eq!(faces.pages_held(), 1);
+}
+
+/// A page font whose cell passes `MAX_CELL_AXIS` at a size (an ascender
+/// of 32,000 units, 512 pixels at 16 px/em) takes no page there: with
+/// every place held, drawing it evicts none and makes none.
+#[test]
+fn a_page_font_refusing_a_size_takes_no_page() {
+    let surface = Surface::new(60, 40, scale(1)).unwrap();
+    let mut faces = faces();
+    let tall = one_page(shared(encoded_reaching(
+        &[('m', Glyph::Simple(vec![rectangle(0, 0, 500, 500)]), 500)],
+        32000,
+        -200,
+        (-200, 800),
+    )));
+    for pixels in 0..PAGES {
+        let size = Size::new(20 + 2 * pixels as u32).unwrap();
+        let face = style(TextFamily::Sans).with_size(size);
+        painted_page(
+            surface,
+            &mut faces,
+            &tall,
+            &[glyph(surface.bounds(), (3, 2), 'm', face)],
+        );
+    }
+    assert_eq!(faces.pages_held(), PAGES);
+    let made = faces.pages_made();
+    for _ in 0..3 {
+        let face = style(TextFamily::Page(0));
+        painted_page(
+            surface,
+            &mut faces,
+            &tall,
+            &[glyph(surface.bounds(), (3, 2), 'm', face)],
+        );
+    }
+    assert_eq!(faces.pages_held(), PAGES, "no page evicted");
+    assert_eq!(faces.pages_made(), made, "none made");
+}
+
+#[test]
+fn page_fonts_are_refused_by_their_bytes_and_their_count() {
+    let mut page = PageFaces::default();
+    assert!(page.get(0).is_none());
+    assert!(page.add(shared(b"not a font".to_vec())).is_err());
+    let font = shared(page_font(500, 800));
+    for place in 0..MAX_PAGE_FACES {
+        assert_eq!(usize::from(page.add(font.clone()).unwrap()), place);
+    }
+    assert!((0..16).all(|place| page.get(place).is_some()));
+    assert_eq!(page.add(font), Err(Error::Limit("page faces")));
+    assert!(page.maps(15, 'm'));
+    assert!(!page.maps(15, 'i'));
+    assert!(!page.maps(16, 'm'));
+    assert!(page.get(16).is_none());
 }

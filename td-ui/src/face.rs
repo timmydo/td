@@ -13,7 +13,7 @@ use crate::coverage::{Mask, Rasterizer, MAX_MASK_AXIS};
 use crate::sfnt::{Error, Font, Outline};
 use crate::style::stand_in;
 
-pub use crate::sfnt::{Cell, MAX_PIXELS_PER_EM, MIN_PIXELS_PER_EM};
+pub use crate::sfnt::{Cell, FaceBytes, MAX_PIXELS_PER_EM, MIN_PIXELS_PER_EM};
 
 pub const MAX_CELL_AXIS: usize = crate::sfnt::MAX_CELL_AXIS;
 
@@ -42,10 +42,10 @@ pub struct Face {
     /// Unique to each face made, and each `with_slant`, within the process;
     /// a clone keeps it, since it draws the same glyphs.
     id: u64,
-    regular: Arc<[u8]>,
+    regular: FaceBytes,
     /// The bold, italic and bold italic styles, each with its pixels per
     /// font unit, since units per em may differ between styles.
-    styles: [Option<(Arc<[u8]>, f32)>; 3],
+    styles: [Option<(FaceBytes, f32)>; 3],
     /// Pixels per font unit for the regular style.
     scale: f32,
     /// The size glyphs are covered at, unrounded.
@@ -83,7 +83,9 @@ impl Face {
     /// `new` over shared style bytes at `size` pixels per em, which may be
     /// fractional: the cell is the size's rounded metrics, as `new`'s.
     pub fn sized(regular: Arc<[u8]>, bold: Option<Arc<[u8]>>, size: f32) -> Result<Self, Error> {
-        Self::sized_on(Atlas::new(), regular, bold, size)
+        let regular = FaceBytes::from(regular);
+        let cell = Cell::sized(&regular, size)?;
+        Self::build(regular, bold.map(FaceBytes::from), size, cell, Atlas::new())
     }
 
     /// `sized` covering into `atlas`, emptied first, rather than a new
@@ -95,17 +97,20 @@ impl Face {
         size: f32,
     ) -> Result<Self, Error> {
         atlas.reset();
-        Self::sized_on(atlas, regular, bold, size)
+        let regular = FaceBytes::from(regular);
+        let cell = Cell::sized(&regular, size)?;
+        Self::build(regular, bold.map(FaceBytes::from), size, cell, atlas)
     }
 
-    fn sized_on(
-        atlas: Atlas,
-        regular: Arc<[u8]>,
-        bold: Option<Arc<[u8]>>,
-        size: f32,
-    ) -> Result<Self, Error> {
-        let cell = Cell::sized(&regular, size)?;
-        Self::build(regular, bold, size, cell, atlas)
+    /// A page's own font at `size` pixels per em, covering into `atlas`,
+    /// emptied first: one style, drawn from the pen on a prose line, so
+    /// its cell is not laid on (`Cell::page`: a font with neither `0` nor
+    /// `M`, as an icon font is, takes half an em as its width, and one
+    /// whose line box is empty an em as its height).
+    pub(crate) fn page_in(mut atlas: Atlas, regular: FaceBytes, size: f32) -> Result<Self, Error> {
+        atlas.reset();
+        let cell = Cell::page(&regular, size)?;
+        Self::build(regular, None, size, cell, atlas)
     }
 
     /// `fit` or `sized`, as `sizing` asks.
@@ -114,9 +119,20 @@ impl Face {
         bold: Option<Arc<[u8]>>,
         sizing: Sizing,
     ) -> Result<Self, Error> {
+        Self::with_sizing_bytes(regular.into(), bold.map(FaceBytes::from), sizing)
+    }
+
+    fn with_sizing_bytes(
+        regular: FaceBytes,
+        bold: Option<FaceBytes>,
+        sizing: Sizing,
+    ) -> Result<Self, Error> {
         match sizing {
-            Sizing::Cell { width, height } => Self::fit(regular, bold, width, height),
-            Sizing::PixelsPerEm(size) => Self::sized(regular, bold, size),
+            Sizing::Cell { width, height } => Self::fit_bytes(regular, bold, width, height),
+            Sizing::PixelsPerEm(size) => {
+                let cell = Cell::sized(&regular, size)?;
+                Self::build(regular, bold, size, cell, Atlas::new())
+            }
         }
     }
 
@@ -124,9 +140,9 @@ impl Face {
     pub fn resized(&self, sizing: Sizing) -> Result<Self, Error> {
         let [bold, italic, bold_italic] = &self.styles;
         let bytes =
-            |style: &Option<(Arc<[u8]>, f32)>| style.as_ref().map(|(bytes, _)| bytes.clone());
-        Self::with_sizing(self.regular.clone(), bytes(bold), sizing)?
-            .with_slant(bytes(italic), bytes(bold_italic))
+            |style: &Option<(FaceBytes, f32)>| style.as_ref().map(|(bytes, _)| bytes.clone());
+        Self::with_sizing_bytes(self.regular.clone(), bytes(bold), sizing)?
+            .with_slant_bytes(bytes(italic), bytes(bold_italic))
     }
 
     /// A face fitted to a fixed `width` by `height` grid cell, so text laid
@@ -141,6 +157,15 @@ impl Face {
     pub fn fit(
         regular: Arc<[u8]>,
         bold: Option<Arc<[u8]>>,
+        width: usize,
+        height: usize,
+    ) -> Result<Self, Error> {
+        Self::fit_bytes(regular.into(), bold.map(FaceBytes::from), width, height)
+    }
+
+    fn fit_bytes(
+        regular: FaceBytes,
+        bold: Option<FaceBytes>,
         width: usize,
         height: usize,
     ) -> Result<Self, Error> {
@@ -177,8 +202,8 @@ impl Face {
     }
 
     fn build(
-        regular: Arc<[u8]>,
-        bold: Option<Arc<[u8]>>,
+        regular: FaceBytes,
+        bold: Option<FaceBytes>,
         pixels_per_em: f32,
         cell: Cell,
         atlas: Atlas,
@@ -210,12 +235,23 @@ impl Face {
     /// on its cell, and its atlas emptied. Either may be absent; a slanted
     /// style the face lacks draws upright.
     pub fn with_slant(
-        mut self,
+        self,
         italic: Option<Arc<[u8]>>,
         bold_italic: Option<Arc<[u8]>>,
     ) -> Result<Self, Error> {
+        self.with_slant_bytes(
+            italic.map(FaceBytes::from),
+            bold_italic.map(FaceBytes::from),
+        )
+    }
+
+    fn with_slant_bytes(
+        mut self,
+        italic: Option<FaceBytes>,
+        bold_italic: Option<FaceBytes>,
+    ) -> Result<Self, Error> {
         let size = self.size;
-        let scaled = |bytes: Option<Arc<[u8]>>| {
+        let scaled = |bytes: Option<FaceBytes>| {
             bytes
                 .map(|bytes| scale_of(&bytes, size).map(|scale| (bytes, scale)))
                 .transpose()
@@ -269,7 +305,7 @@ impl Face {
     }
 
     /// A style's bytes and scale other than the regular one's.
-    fn source(&self, style: Style) -> Option<&(Arc<[u8]>, f32)> {
+    fn source(&self, style: Style) -> Option<&(FaceBytes, f32)> {
         let [bold, italic, bold_italic] = &self.styles;
         match style {
             Style::Regular => None,

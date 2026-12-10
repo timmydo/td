@@ -92,10 +92,10 @@ mod tests {
     /// The compositor mounts `sfnt.rs` beside std with td-std linked, in
     /// its host build and as a flat file in its target build, and the
     /// recipe evaluator names alloc as `td_std` (td-std/DESIGN.md): what
-    /// they share is `core` and alloc's `vec`. A mounted file carries no
-    /// crate attribute and reaches no module of its mounter's, and the
-    /// file is compiled whole by each, its tests too, so it has none: it
-    /// names nothing else, read by word over its code.
+    /// they share is `core` and alloc's `vec` and `sync`. A mounted file
+    /// carries no crate attribute and reaches no module of its mounter's,
+    /// and the file is compiled whole by each, its tests too, so it has
+    /// none: it names nothing else, read by word over its code.
     #[test]
     fn the_mounted_file_needs_only_what_every_mounter_has() {
         const REFUSED: &[&str] = &[
@@ -128,7 +128,7 @@ mod tests {
             .map(str::trim)
             .filter(|l| l.contains("td_std"))
             .collect();
-        assert_eq!(heap, ["use td_std::vec::Vec;"]);
+        assert_eq!(heap, ["use td_std::sync::Arc;", "use td_std::vec::Vec;"]);
     }
 
     /// The scanner keeps its place across the literal forms that could

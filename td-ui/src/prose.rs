@@ -19,15 +19,16 @@ use std::sync::Arc;
 pub use td_draw::prose::{Items, Line, Piece, Placed, Run};
 
 use crate::atlas::{Atlas, Slot, Style, PAGE_HEIGHT, PAGE_WIDTH};
-use crate::face::Face;
+use crate::face::{Face, FaceBytes};
 use crate::raster::{Scale, TextFamily};
-use crate::sfnt::Error;
+use crate::sfnt::{Cell, Error};
 use crate::typeface::Typeface;
 
 pub(crate) use td_font::prose::bitmap_scale;
 use td_font::prose::{default_pixels, Styles};
 pub use td_font::prose::{
-    shown, FontData, Refused, Size, Source, CELL_BASELINE, MAX_MEASURES, MAX_SIZE, MIN_SIZE, SIZE,
+    shown, FontData, PageFaces, Refused, Size, Source, CELL_BASELINE, MAX_MEASURES, MAX_PAGE_FACES,
+    MAX_SIZE, MIN_SIZE, SIZE,
 };
 /// The pages the prose faces hold for sizes other than a raster's own
 /// (`SIZE` at its scale): one family at one size each, the page drawn
@@ -61,6 +62,35 @@ fn face_in(styles: &Styles, atlas: Atlas, pixels: u16) -> Result<Face, Error> {
     let (regular, [bold, italic, bold_italic]) = styles.styles();
     Face::sized_in(atlas, regular.clone(), bold.clone(), f32::from(pixels))?
         .with_slant(italic.clone(), bold_italic.clone())
+}
+
+/// What a face of another size is made from: a family's styles, or a
+/// page's own font (td-ui/DESIGN.md, "Page faces").
+#[derive(Clone, Copy)]
+pub(crate) enum Bytes<'a> {
+    Family(&'a Styles),
+    Page(&'a FaceBytes),
+}
+
+impl Bytes<'_> {
+    /// The face at `pixels` per em, covering into `atlas`'s storage.
+    fn face_in(self, atlas: Atlas, pixels: u16) -> Result<Face, Error> {
+        match self {
+            Self::Family(styles) => face_in(styles, atlas, pixels),
+            Self::Page(bytes) => Face::page_in(atlas, bytes.clone(), f32::from(pixels)),
+        }
+    }
+
+    /// Whether `face_in` takes them at `pixels`, asked before an atlas is
+    /// given up for them: a page's own font, checked at no size before it
+    /// is held, may refuse a size's cell (`Cell::page`). A family's sizes
+    /// are checked by `Faces::new`.
+    fn sizes(self, pixels: u16) -> bool {
+        match self {
+            Self::Family(_) => true,
+            Self::Page(bytes) => Cell::page(bytes, f32::from(pixels)).is_ok(),
+        }
+    }
 }
 
 /// The prose faces: Sans and Serif in four styles each, and the monospace
@@ -174,6 +204,20 @@ impl AtSize {
         })
     }
 
+    /// The scale's faces drawing `page` from now on: unless its metrics
+    /// hold the very same, they forget their measures and the pages of
+    /// the old page fonts are let go (`Raster::set_page`).
+    pub(crate) fn set_page(&mut self, page: &PageFaces) {
+        let same = self
+            .metrics
+            .data()
+            .is_some_and(|bytes| bytes.page().same(page));
+        if !same {
+            self.metrics.0.set_page(page);
+            self.pages.forget_page_faces();
+        }
+    }
+
     /// `scalar`'s slot in `style` from the face `source` names for a
     /// glyph of `family` at `pixels` per em, with the atlas it is on: the
     /// scale's own face at its prose size, else one on the pages of other
@@ -185,6 +229,19 @@ impl AtSize {
         style: Style,
         scalar: char,
     ) -> Option<(Slot, &Atlas)> {
+        // A page's font is drawn from the pages of other sizes at every
+        // size; where it does not map the scalar, its glyph is Sans's.
+        let family = match (source, family) {
+            (Source::Page, TextFamily::Page(place)) => {
+                let bytes = self.metrics.data()?.page().get(place)?;
+                let bytes = Bytes::Page(bytes);
+                return self
+                    .pages
+                    .glyph(bytes, family, pixels, Style::Regular, scalar);
+            }
+            (_, TextFamily::Page(_)) => TextFamily::Sans,
+            (_, family) => family,
+        };
         if pixels == default_pixels(self.metrics.scale()) {
             let face = match (source, family) {
                 (Source::Family, TextFamily::Sans) => Some(&mut self.sans),
@@ -202,7 +259,8 @@ impl AtSize {
             (Source::Mono, _) => (TextFamily::Mono, bytes.mono()?),
             _ => return None,
         };
-        self.pages.glyph(styles, family, pixels, style, scalar)
+        self.pages
+            .glyph(Bytes::Family(styles), family, pixels, style, scalar)
     }
 }
 

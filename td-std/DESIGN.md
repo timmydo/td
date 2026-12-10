@@ -81,7 +81,8 @@ td-png's `no_std` build holds that td-util file to no std, and
 td-compositor and td-util depend on td-std. td-font is a fifth: the
 compositor mounts its `sfnt.rs` with td-std linked, and the evaluator
 names `alloc` as `td_std` for it, which holds while the file names
-nothing of td-std but `vec`, as td-font's test pins. td-coverage is a
+nothing of td-std but `vec` and `sync` (`Arc`, its `FaceBytes`), as
+td-font's test pins. td-coverage is a
 sixth, the same way: the compositor and the evaluator mount its
 `coverage.rs`, which names only td-std's `vec`, as its test pins.
 

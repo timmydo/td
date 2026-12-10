@@ -5062,6 +5062,58 @@ units, and the drawn face is covered from the same outlines at the same
 size. So faces made apart measure and draw identically at every size;
 a test holds two independently made `Faces` to that.
 
+### Page faces
+
+A document may bring fonts of its own: td-web's pages do, from their
+`@font-face` rules (td-css/DESIGN.md, "Font faces"). td-font holds and
+measures them (td-font/DESIGN.md, "Page fonts"): `prose::PageFaces`,
+re-exported here, up to `MAX_PAGE_FACES` (16) of them by place, each
+one style of TrueType outlines, their bytes an `sfnt::FaceBytes`
+(`face::FaceBytes` here) a caller may hold in storage charged to its
+budget; a glyph names one by its place, `TextFamily::Page(n)`, and
+`Metrics` measures it where it maps the scalar (`Source::Page`), as
+Sans elsewhere. A `Face` holds `FaceBytes`, so a page font's charge
+lasts until the last face drawn from it drops; its public constructors
+take `Arc<[u8]>`, the pinned faces' bytes.
+
+`Raster::set_page` (for the faces at the raster's scale) and td-font's
+`Metrics::set_page` (on the metrics a td-ui `Metrics` wraps, reached
+through its `BorrowMut`, or on those td-page's measure holds) take a
+page's fonts in place of those given before, unless they are the very
+same (`PageFaces::same`, by their bytes' identity). The metrics then
+forget what they measured, and the faces
+let go of every page of other sizes drawn from a page font: its face,
+and with it the font's bytes, goes, so a page left holds none of its
+fonts in a window's long-lived faces once a raster is given other
+fonts or none; its atlas storage stays, spare, the next place taken,
+so no page is allocated again and none of an old font's glyphs is
+drawn for a new one. A raster without prose faces ignores them. Page
+fonts reach a raster's faces through `Raster::set_page` alone, not
+td-font's `Metrics::set_page` on the metrics it lends.
+
+A raster draws `Source::Page` from the pages of other sizes at every
+size, the prose size too, one page a font and size, the font covered
+from the pen by `Face::page_in` on its `Cell::page`: one style, so a
+bold or italic glyph is drawn in it upright and regular, and a cell
+that a font with neither `0` nor `M` (an icon font) lacks is half an
+em wide, its empty line box an em high, neither laid on. A font whose
+cell at a size passes `MAX_CELL_AXIS` is refused there before a page is
+taken for it, so it evicts no page and gives up no atlas; its glyphs
+there draw from the bitmap face, as a refused outline's do. A
+`Page(n)` glyph the font does not map is drawn as Sans draws it.
+Without proportional faces (the cell) a page font is the cell's, as
+every prose family is.
+
+`tests/prose.rs` holds a page font measured and drawn from where it maps
+a scalar, at the prose size and another, Sans's advance and pixels
+where it does not or no font is at the place, the cell's without faces,
+an icon font of no `0` or `M` drawn, its bytes charged to a budget and
+returned with the last owner, new fonts replacing the old in what is
+measured and drawn at both sizes as fresh faces draw them, a tall font
+widening the reach, fonts replaced by none letting their bytes go from
+the faces, their pages' storage reused, a font refusing a size taking
+no page with every place held, and the refusals.
+
 ### Not yet
 
 Kerning (`GPOS` pair adjustment), ligatures and shaping, bidirectional

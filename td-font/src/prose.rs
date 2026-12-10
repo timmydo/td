@@ -3,8 +3,12 @@ use crate::family::{Advance, Family, FamilyLines, Measured, Monospace};
 use crate::metrics::{pixels, BitmapCell, LineBox, Reach, UNIT};
 use td_alloc::Budget;
 mod cache;
+mod page;
+use crate::metrics::InkBounds;
 use crate::sfnt::{Cell, Error, Font};
 use crate::style::Style;
+use cache::Glyph;
+pub use page::{PageFaces, MAX_PAGE_FACES};
 use td_std::sync::Arc;
 
 /// Which faces a glyph is drawn from. `Cell` is the grid every widget
@@ -20,6 +24,22 @@ pub enum TextFamily {
     Serif,
     /// The monospace face's outlines on a prose line, for code in prose.
     Mono,
+    /// A page's own font at its place among `PageFaces` (td-font's
+    /// DESIGN.md, "Page fonts"); Sans where it does not map a scalar.
+    Page(u8),
+}
+
+impl TextFamily {
+    /// A number for each family, distinct for each page font's place.
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Cell => 0,
+            Self::Sans => 1,
+            Self::Serif => 2,
+            Self::Mono => 3,
+            Self::Page(place) => 4 + u32::from(place),
+        }
+    }
 }
 
 /// The prose size in pixels per em at scale one; the device size is the
@@ -105,6 +125,10 @@ pub struct FontData {
     sans: Styles,
     serif: Styles,
     mono: Option<Styles>,
+    /// The page fonts a `Metrics` measures (`Metrics::set_page`). Data
+    /// built for faces holds none, so a scale's metrics made from it
+    /// start without any until given a page's.
+    page: PageFaces,
 }
 
 /// A family's style `Faces::new` refused, and why.
@@ -139,7 +163,13 @@ impl FontData {
             sans,
             serif,
             mono: None,
+            page: PageFaces::default(),
         }
+    }
+
+    /// The page fonts it measures.
+    pub fn page(&self) -> &PageFaces {
+        &self.page
     }
 
     pub fn sans(&self) -> &Styles {
@@ -284,6 +314,8 @@ pub enum Source {
     Family,
     Mono,
     Bitmap,
+    /// A page's own font (`TextFamily::Page`), which maps the scalar.
+    Page,
 }
 
 /// What a prose consumer measures with at one scale: each scalar's
@@ -300,10 +332,27 @@ pub struct Metrics {
     line: LineBox,
     /// The monospace face's one advance and its units per em.
     mono: Option<Advance>,
+    /// The page fonts' outline bounds, by place (`reach_at`).
+    page_ink: [Option<InkBounds>; MAX_PAGE_FACES],
     measures: cache::Cache,
 }
 
 impl Metrics {
+    /// Measures a page's own fonts from now on, in place of those given
+    /// before, forgetting what it measured unless they are the very same.
+    /// Without proportional faces it measures the cell still.
+    pub fn set_page(&mut self, page: &PageFaces) {
+        let Some(bytes) = &mut self.bytes else {
+            return;
+        };
+        if bytes.page.same(page) {
+            return;
+        }
+        bytes.page = page.clone();
+        self.page_ink = page_ink(page);
+        self.measures.clear();
+    }
+
     pub fn from_data_in(data: Option<&FontData>, scale: Scale, budget: &Budget) -> Self {
         Self::from_data(data, scale, cache::Cache::new(budget))
     }
@@ -338,12 +387,17 @@ impl Metrics {
         let mono = bytes
             .and_then(|bytes| bytes.mono())
             .and_then(|mono| mono.family().cell_advance());
+        let bytes = line.and(bytes).cloned();
+        let page_ink = bytes
+            .as_ref()
+            .map_or([None; MAX_PAGE_FACES], |bytes| page_ink(&bytes.page));
         Self {
             scale,
-            bytes: line.and(bytes).cloned(),
+            bytes,
             lines,
             line: line.unwrap_or(cell),
             mono,
+            page_ink,
             measures,
         }
     }
@@ -392,8 +446,13 @@ impl Metrics {
             return Reach::default();
         }
         let pixels = size.pixels(self.scale);
-        self.lines
-            .ink_reach(self.line_at(size), pixels, BITMAP.line_at(pixels))
+        let (line, bitmap) = (self.line_at(size), BITMAP.line_at(pixels));
+        let families = self.lines.ink_reach(line, pixels, bitmap);
+        let page = line.ink_reach(self.page_ink.iter().flatten().copied(), pixels, bitmap);
+        Reach {
+            above: families.above.max(page.above),
+            below: families.below.max(page.below),
+        }
     }
 
     /// `scalar`'s advance in `family` and `style`, in `UNIT`s of a pixel:
@@ -437,9 +496,10 @@ impl Metrics {
     pub fn source(&mut self, family: TextFamily, style: Style, scalar: char) -> Source {
         match self.measure(family, style, scalar).map(|(glyph, _)| glyph) {
             None => Source::Cell,
-            Some(Measured::Family { .. }) => Source::Family,
-            Some(Measured::Mono(_)) => Source::Mono,
-            Some(Measured::Bitmap) => Source::Bitmap,
+            Some(Glyph::Page(_)) => Source::Page,
+            Some(Glyph::Measured(Measured::Family { .. })) => Source::Family,
+            Some(Glyph::Measured(Measured::Mono(_))) => Source::Mono,
+            Some(Glyph::Measured(Measured::Bitmap)) => Source::Bitmap,
         }
     }
 
@@ -487,8 +547,22 @@ impl Metrics {
         key: cache::Key,
     ) -> cache::Value {
         let (family, style, scalar) = key;
+        let pixels = default_pixels(scale);
+        // A page's font where it maps the scalar; elsewhere Sans's.
+        if let TextFamily::Page(place) = family {
+            let in_page = bytes.page.get(place).and_then(|bytes| {
+                let font = Font::parse(bytes).ok()?;
+                Some(Advance {
+                    units: font.advance(font.glyph(scalar)?)?,
+                    units_per_em: font.units_per_em(),
+                })
+            });
+            if let Some(advance) = in_page {
+                return (Glyph::Page(advance), advance.at(pixels));
+            }
+        }
         let styles = match family {
-            TextFamily::Sans => Some(bytes.sans()),
+            TextFamily::Sans | TextFamily::Page(_) => Some(bytes.sans()),
             TextFamily::Serif => Some(bytes.serif()),
             TextFamily::Mono | TextFamily::Cell => None,
         };
@@ -501,9 +575,19 @@ impl Metrics {
             style,
             scalar,
         );
-        let pixels = default_pixels(scale);
-        (glyph, glyph.at(pixels, BITMAP.advance_at(pixels)))
+        (
+            Glyph::Measured(glyph),
+            glyph.at(pixels, BITMAP.advance_at(pixels)),
+        )
     }
+}
+
+/// Each page font's outline bounds, by place.
+fn page_ink(page: &PageFaces) -> [Option<InkBounds>; MAX_PAGE_FACES] {
+    core::array::from_fn(|place| {
+        let font = Font::parse(page.get(u8::try_from(place).ok()?)?).ok()?;
+        Some(InkBounds::from(&font))
+    })
 }
 
 /// The scalar prose shows for `scalar`: a tab is a space, another control

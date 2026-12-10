@@ -139,9 +139,22 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         self
     }
 
+    /// Draws a page's own fonts from now on (td-ui/DESIGN.md, "Page
+    /// faces"), in place of those given before, for the faces at this
+    /// raster's scale: unless they are the very same, what was drawn and
+    /// measured of the old ones is let go, their bytes with it. Without
+    /// prose faces a page font is the cell's and this does nothing.
+    pub fn set_page(&mut self, page: &crate::prose::PageFaces) {
+        if let Some(prose) = self.prose.as_deref_mut() {
+            prose.set_page(page);
+        }
+    }
+
     /// The measurements of the faces this raster draws prose with, at its
     /// scale, lent: the prose faces' own when it has them, whose cache
-    /// lives as long as those faces at this scale, else the cell's.
+    /// lives as long as those faces at this scale, else the cell's. Give
+    /// the faces page fonts through `set_page`, never td-font's `set_page`
+    /// on these: that would leave their pages of the old fonts drawn.
     pub fn metrics(&mut self) -> &mut Metrics {
         match self.prose.as_deref_mut() {
             Some(prose) => &mut prose.metrics,
@@ -271,6 +284,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         let chain: &[Source] = match source {
             Source::Family => &[Source::Family, Source::Mono],
             Source::Mono => &[Source::Mono],
+            Source::Page => &[Source::Page],
             Source::Bitmap | Source::Cell => &[],
         };
         for &source in chain {

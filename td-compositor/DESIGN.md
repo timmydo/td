@@ -1444,7 +1444,8 @@ td-coverage's `std_math` as `math`), and td-ui's `atlas`, `face` and
 `face_file` sources by path, as td-ui mounts this crate's `font` and
 `wire`, and the target recipe stages them flat like any module. They use
 only `std`, td-alloc and (`sfnt` and `coverage`, which are `no_std`)
-`core` and td-std's `vec`, carry no `unsafe` and name only each other,
+`core` and td-std's `vec` (and, for `sfnt`'s `FaceBytes`, td-std's
+`sync::Arc`), carry no `unsafe` and name only each other,
 this crate's `allocation` (its mount of td-alloc) and `math`. The bitmap
 and outline faces use td-font's `style::stand_in` for a missing symbol.
 A change to these modules selects the compositor's checks. The recipe's session-tests build also compiles

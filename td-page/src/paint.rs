@@ -16,7 +16,7 @@ use td_css::values::{ComputedValue, Property};
 use td_css::ComputedStyle;
 use td_draw::palette::{BORDER, INACTIVE_SELECTION, INK, KEYS, PAPER, SELECTED};
 use td_draw::{Draw, GlyphStyle, Primitive, Rect};
-use td_font::prose::{Scale, TextFamily};
+use td_font::prose::Scale;
 use td_html::document::{Namespace, NodeId};
 use td_layout::block::BoxGeometry;
 use td_layout::inline::{DisplayText, FontMetrics, Line, TextFragment, UNIT};
@@ -410,12 +410,8 @@ impl<'s, 'k> Painter<'s, 'k> {
                 style,
             },
         };
-        let family = match style.family {
-            TextFamily::Cell => 0,
-            TextFamily::Sans => 1,
-            TextFamily::Serif => 2,
-            TextFamily::Mono => 3,
-        };
+        // Each page font a family of its own, so its glyphs come together.
+        let family = u8::try_from(style.family.code()).unwrap_or(u8::MAX);
         let size = style.size.pixels(Scale::default());
         let waiting = Waiting {
             key: (family, size, u32::try_from(self.taken).unwrap_or(u32::MAX)),
@@ -2667,6 +2663,7 @@ mod tests {
     use super::*;
     use crate::page::tests::{laid, WANT};
     use crate::pipeline::tests::measure;
+    use td_font::prose::TextFamily;
 
     fn frame() -> Frame {
         Frame {
