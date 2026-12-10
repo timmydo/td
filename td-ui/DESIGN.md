@@ -370,7 +370,7 @@ of its own files may name each module.
   ceilings from `td-draw`, the `Composition`
   trait (its `picture` hands `paint` an `Image` draw's fitted picture;
   a composition that emits none keeps the default, none),
-  `Scrollbar`, `text_run`,
+  `Scrollbar` (thumb geometry and drag rounding from `td-draw`), `text_run`,
   `hint_run`, `Raster`, `Error`, the
   palette constants with the status inks `SUCCESS`, `WARNING` and
   `ACCENT` and the message list's `BUBBLE`, and `rgb` and `ppm`, a
