@@ -367,7 +367,7 @@ of its own files may name each module.
   `Image`, a fitted picture its composition names by id),
   `Draw`, `fill` (a `Fill` of a whole rectangle clipped to the damage,
   the one most widgets and clients stream), `Surface` and its axis and frame-byte
-  ceilings from `td-draw`, the `Composition`
+  ceilings from `td-draw`, its `Composition`
   trait (its `picture` hands `paint` an `Image` draw's fitted picture;
   a composition that emits none keeps the default, none),
   `Scrollbar` (thumb geometry and drag rounding from `td-draw`), `text_run`,

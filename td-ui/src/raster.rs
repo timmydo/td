@@ -27,8 +27,8 @@ pub use td_draw::palette::{
 pub use td_font::prose::{GeometryError as Error, Scale};
 
 pub use td_draw::{
-    fill, Draw, GlyphStyle, Primitive, Rect, Scrollbar, Surface, TextFamily, Weight, MAX_AXIS,
-    MAX_FRAME_BYTES,
+    fill, Composition, Draw, GlyphStyle, Primitive, Rect, Scrollbar, Surface, TextFamily, Weight,
+    MAX_AXIS, MAX_FRAME_BYTES,
 };
 
 fn fringe(style: GlyphStyle) -> u32 {
@@ -41,19 +41,6 @@ fn fringe(style: GlyphStyle) -> u32 {
         color |= ((ink + 2 * background) / 3) << shift;
     }
     color
-}
-
-/// What a raster paints: a composition that knows the surface it was laid
-/// out for and streams the draws inside a damage rectangle, in order, with
-/// no retained operation list.
-pub trait Composition {
-    fn surface(&self) -> Surface;
-    fn emit(&self, damage: Rect, sink: &mut dyn FnMut(Draw));
-    /// Hands `with` the fitted picture an `Image` draw it emitted names;
-    /// a composition that emits none has none.
-    fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
-        let _ = (id, with);
-    }
 }
 
 pub use td_draw::{hint_run, text_run};

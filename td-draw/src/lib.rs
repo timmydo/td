@@ -14,6 +14,7 @@ pub use surface::{Surface, MAX_AXIS, MAX_FRAME_BYTES};
 
 use td_font::prose::{Scale, Size};
 use td_font::style::Style;
+use td_pixels::Fitted;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Weight {
@@ -116,8 +117,7 @@ pub enum Primitive {
         scalar: char,
         ink: u32,
     },
-    /// The fitted picture its composition names `id` (`Composition::
-    /// picture`), its top left at `rect`'s and as large as it, blended
+    /// The fitted picture its composition names `id` ([`Composition::picture`]), its top left at `rect`'s and as large as it, blended
     /// over whatever the caller painted.
     Image {
         id: u64,
@@ -129,6 +129,19 @@ pub enum Primitive {
 pub struct Draw {
     pub clip: Rect,
     pub primitive: Primitive,
+}
+
+/// What a raster paints: a composition that knows the surface it was laid
+/// out for and streams the draws inside a damage rectangle, in order, with
+/// no retained operation list.
+pub trait Composition {
+    fn surface(&self) -> Surface;
+    fn emit(&self, damage: Rect, sink: &mut dyn FnMut(Draw));
+    /// Hands `with` the fitted picture an `Image` draw it emitted names;
+    /// a composition that emits none has none.
+    fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
+        let _ = (id, with);
+    }
 }
 
 /// Streams `rect` filled with `color`, clipped to `damage`; nothing when
