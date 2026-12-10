@@ -3242,6 +3242,76 @@ with one relayout, and 32 the same, the least of three runs alike;
 posting one drawing a poll took 6.71 s and 23 relayouts for 128, 1.90 s
 and 7 for 32.
 
+### Web fonts
+
+A page's `@font-face` rules (td-css/DESIGN.md, "Font faces") are kept
+with its styled document, those of its own sheets with a source td
+reads, at most `faces::MAX_RULES` (64) in cascade order
+(`Styled::font_rules`): a source of WOFF 1.0, TrueType or OpenType, or
+of no `format()`. A rule offering only WOFF 2.0, a collection, EOT or
+SVG is not kept. The rules' strings stay charged to the sheets term, as
+a computed style's shared strings do ("Memory"). td-web fetches no page
+font: a page's text is drawn in td's faces.
+
+**Matching** (td-page's `faces`), CSS Fonts 4 §5.2 as far as td's
+descriptors go: a computed family list is read in order, a family td
+draws itself (a generic, `Noto Sans`, `Noto Serif`; above, "Faces")
+ending it, and each of its first `CHAIN` (4) other names that names
+page fonts gives a group of them: of that family's fonts, those whose
+style is nearest (italic before oblique before normal for italic,
+oblique before italic before normal for oblique, normal before oblique
+before italic for normal), then whose weight is nearest (a weight in
+its range; from 400 to 500 heavier up to 500, then lighter, then
+heavier past 500; below 400 lighter, then heavier; above 500 heavier,
+then lighter; nearer first within each). Every font of the group with
+that very style and weight is in it, so a family split by
+`unicode-range` (Google Fonts' subsets) is one group. A scalar is drawn
+in the first font, group by group, whose `unicode-range` covers it and
+whose character map has it (td-font's `PageFaces::maps`); none has it,
+in the style's own family (above, "Faces"). There is no bold or italic
+synthesis: a font is drawn in its one style. A page's fonts are
+td-page's `PageFonts`: td-font's `PageFaces` and a copy of each rule,
+at most `MAX_PAGE_FACES` (16), immutable, a font more being a new set
+(`with`).
+
+**Measuring and drawing.** td-page's `Measure`, its wrapper of
+td-layout's measure over td-font's metrics, given a page's fonts
+(`set_fonts`) hands their faces to those metrics, remembers each style's chain of them
+(cleared with the styles and when the fonts change) and measures each
+scalar in its font (`family_of`), so td-layout lays the page in them,
+its geometry and glyph ink bounds among it, and every pipeline step
+takes that measure; a layout keeps the fonts it was measured with
+(`Laid::fonts`). Every replay of a layout's advances measures with
+the layout's fonts (`Measure::follow`, a no-op when the measure has
+them): a paint follows itself and draws each glyph in the font
+measured for it (`Measure::resolver`, the same choice), so a paint and
+its layout never disagree; placing, selecting and hit-testing replay
+through whatever `FontMetrics` they are given (td-layout's
+`source::extents_until`), so their caller follows before passing its
+page measure. Which fonts map a scalar is remembered in the measure,
+twice (`faces::Coverage`, 1024 places each, 16 KiB in all charged to
+the fonts' budget): one for its measuring, a paint's replay among it,
+one lent to each paint's resolver and given back, so neither forgets
+for the other. While the page's fonts stay, a window's measure asks a
+font's map about a (font, scalar) pair once, and not again while it
+remembers it; the places are direct-mapped, so a pair is asked again
+once another taking its place was, and a page whose text shown holds
+more than 1024 pairs asks some at every paint. New fonts forget both,
+a coverage given back for fonts since replaced is dropped, and one with
+no places (a resolver asked while another was out) does not replace
+the measure's. The window's raster draws the fonts once given their
+faces (td-ui's `Raster::set_page`; td-ui/DESIGN.md, "Page faces").
+
+**Which are wanted** (`faces::wanted`): for each text box, its style's
+groups, and for each block of 256 scalars its text holds (each plane
+past the basic one a block), the fonts of the first group with a
+`unicode-range` meeting the block, as CSS loads a font only for text in
+its range: Latin text in a family split by subset wants the Latin
+subset alone. A style is matched once while boxes of it follow one
+another. The walk spends at most `MAX_WANT_WORK` (4 Mi) units, a family
+compared, a scalar read and a range looked at each one; past it, what
+was found is wanted.
+
 ### Places, find, selection and links
 
 **Places.** A place in a page is a DOM position: a text node and a
@@ -4625,14 +4695,13 @@ td-layout's automatic one (increment 6); of generated content
 `q { quotes: none }` is not honoured; `::marker`, `::first-line` and
 `::first-letter`; and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
-attributes; web fonts
-(`@font-face` is skipped); an inline box's background picture and
-`background-attachment: fixed` (below, "Background pictures"), and
-leaving out the pictures of a box of `opacity: 0`, which paints
-nothing but whose pictures are still named, fetched and laid, counted
-against `MAX_BACKGROUNDS` and `MAX_TILES`; and
-transforms, which td-css does not compute;
-SVG and MathML,
+attributes; a page's own fonts (td-web fetches none; "Web fonts"); an
+inline box's background picture and `background-attachment: fixed`
+(below, "Background pictures"), and leaving out the pictures of a box
+of `opacity: 0`, which paints nothing but whose pictures are still
+named, fetched and laid, counted against `MAX_BACKGROUNDS` and
+`MAX_TILES`; and transforms, which td-css does not compute; SVG and
+MathML,
 outside td-dom's projection; frames, `object`, `embed`, `video` and
 `audio`; and `:visited`, which td-css never matches.
 

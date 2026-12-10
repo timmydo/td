@@ -213,7 +213,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
             ));
         }
         if name == "vt_render_spec.rs" {
-            assert!(compact.contains("#[path=\"../tests/fonts/mod.rs\"]modfonts;"));
+            assert!(compact.contains("#[path=\"../../td-font/tests/fonts/mod.rs\"]modfonts;"));
         }
         if TERMINAL_SPECS.contains(&name.as_str()) {
             assert!(

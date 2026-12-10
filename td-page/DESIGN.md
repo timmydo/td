@@ -23,11 +23,17 @@ A page made, laid out and painted, and the places over it:
   the refusal td-web's;
 - `pipeline`, `page`, `fonts`: parsed, cascaded and laid out by
   td-layout over td-font’s validated font data, using the same CSS font
-  adapter for measurement and paint. `Laid::new` takes td-layout's measure
-  over td-font metrics. The painter can lend it the same measure it draws with. Supplying UI metrics
-  transfers their font data and cache together to the page.
-  The pipeline takes that layout measure through parsing, refusal fallbacks,
-  text fitting and relayout for a new viewport, scale, face or styles;
+  adapter for measurement and paint. `Laid::new` takes `fonts`'
+  `Measure` over td-font metrics: it wraps td-layout's measure and
+  chooses a page's own font for each scalar itself, so geometry, glyph
+  ink bounds and the layout's advances all come through it. The
+  painter draws with the same measure. Supplying UI metrics transfers
+  their font data and cache together to the page. The pipeline takes
+  that measure through parsing, refusal fallbacks, text fitting and
+  relayout for a new viewport, scale, face or styles;
+- `faces`: a page's own fonts, matched to a computed style and a
+  scalar, measured and painted in, and those its text wants
+  (td-web/DESIGN.md, "Web fonts");
 - `inline`, `memory`: the inline picture types from td-picture over td-pixels, each at the density
   its `Set` gives it (`Shown::at`: a `srcset` candidate's in the
   layout's environment, else the picture's own, an entry no larger
@@ -136,10 +142,15 @@ caller brings:
   a painted SVG's charged pixels and blank state into the page and selects
   placement by its natural dimensions or its ratio alone;
 - a `page::Want` (viewport, scale, body face, styles, pictures) and
-  `td_layout::fonts::Measure` over the caller's prose metrics.
+  `fonts::Measure` over the caller's prose metrics, given the page's
+  own fonts, if any, with `set_fonts`.
 
 It gives back a `pipeline::Page` and its `page::Laid`, which the caller
-paints, searches and scrolls on whatever thread it chooses. A page's
+paints, searches and scrolls on whatever thread it chooses. Placing,
+selecting and hit-testing over a layout (`text`, `view`) take any
+`FontMetrics`; a caller passing its page measure first has it measure
+with the layout's own fonts (`Measure::follow`), as a paint does
+itself, so a place is found where its glyph was laid and drawn. A page's
 last drop is the caller's to place: td-web keeps it on its render
 thread. An `inline::Witnessed` rides on a page, each decoded picture and
 each fitted copy, and tells a witness, when one is given, what dropped
@@ -183,6 +194,9 @@ feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.
 Its storage is td-alloc's, budgeted, and its sources are guarded paths
 of the allocation guard (`builder/src/allocation_guard.rs`). It is
 staged beside each program that builds it; it has no recipe of its own.
+Its tests read no crate its production does not: the page-font tests
+encode their fonts with td-font's test encoder (td-font/DESIGN.md,
+"Tests"), mounted by path, and draw through td-draw's commands.
 
 ## 4. Callers
 

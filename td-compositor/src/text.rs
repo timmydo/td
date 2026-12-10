@@ -17,12 +17,12 @@ use crate::atlas::{Entry, Slot, Style, PAGE_WIDTH};
 use crate::face::Face;
 use crate::font::Font;
 
-/// td-ui's test encoder: real sfnt bytes, so no fetched font is an oracle.
+/// td-font's test encoder: real sfnt bytes, so no fetched font is an oracle.
 /// The target recipe stages it flat, as it stages td-authd's test files.
 #[cfg(test)]
 #[cfg_attr(
     not(feature = "target-recipe"),
-    path = "../../td-ui/tests/fonts/mod.rs"
+    path = "../../td-font/tests/fonts/mod.rs"
 )]
 #[cfg_attr(feature = "target-recipe", path = "tests/fonts.rs")]
 mod fonts;

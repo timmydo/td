@@ -7,13 +7,15 @@
 )]
 
 //! Glyph coverage pinned byte for byte: hashes of seeded outlines' masks
-//! and of the suites' `tests/fonts` glyphs at every size, captured from
+//! and of the glyphs the suites encode with td-font's `tests/fonts` at
+//! every size, captured from
 //! the rasterizer before it was banded and given paths. A change to any
 //! glyph's coverage, placement or refusal fails here.
 
 use td_ui::coverage::{Mask, Rasterizer};
 use td_ui::sfnt::{Font, Outline, Point};
 
+#[path = "../../td-font/tests/fonts/mod.rs"]
 mod fonts;
 
 const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
@@ -124,7 +126,7 @@ fn random_pins(groups: usize) -> Vec<u64> {
         .collect()
 }
 
-/// The glyphs the suites build with `tests/fonts`, and curves beside
+/// The glyphs the suites build with td-font's `tests/fonts`, and curves beside
 /// them: a disc of off-curve points, a ring with its hole, a bowl of
 /// quadratic arches, and a composite of two squares flagged as
 /// overlapping.

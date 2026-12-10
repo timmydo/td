@@ -1620,7 +1620,9 @@ pub type Extent = td_layout::source::Extent<Place>;
 
 /// Each scalar of a text fragment with its extent, replayed through
 /// `measure` with the style of the block that laid its line. A refusal can
-/// follow already visited scalars if the metrics differ from the layout's.
+/// follow already visited scalars if the metrics differ from the layout's:
+/// a page measure is given the layout's own fonts first
+/// (`fonts::Measure::follow`).
 pub fn extents(
     laid: &Laid,
     measure: &mut (impl FontMetrics + ?Sized),

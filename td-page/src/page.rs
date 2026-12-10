@@ -4,23 +4,24 @@
 //! indexes over it. Each is immutable once made and shared between the
 //! window thread and the render thread; a layout is replaced whole.
 
-use core::borrow::BorrowMut;
 use core::sync::atomic::{AtomicBool, Ordering};
 use td_math::f64 as math;
 
 use crate::backdrop;
+use crate::faces::PageFonts;
+use crate::fonts::Measure;
 use crate::inline::{Blank, FitCopy, Inline, Set};
 use crate::sheets::{Bases, Omitted, SheetBase};
 use crate::stack::keyword;
 use crate::tree::{Tree, NONE};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetVec};
+use td_css::fonts::FontFace;
 use td_css::selectors::PseudoElement;
 use td_css::values::{ComputedValue, Property};
 use td_css::{ComputedStyle, StyleSet};
-use td_font::prose::{Metrics, TextFamily};
+use td_font::prose::TextFamily;
 use td_html::document::NodeId;
 use td_layout::block::{layout_with_budget, BoxGeometry, IntrinsicSize, Layout, Rect, Request};
-use td_layout::fonts::Measure;
 use td_layout::inline::{FontMetrics, Line, UNIT};
 use td_layout::{BoxKind, BoxNode, Error, Limits, StyleId, StyledDocument, TableRole};
 use td_pixels::Fitted;
@@ -70,6 +71,10 @@ pub struct Styled {
     /// Each sheet of its style set's base, by index, for the URLs its
     /// background images name.
     bases: BudgetVec<SheetBase>,
+    /// The `@font-face` rules of its sheets with a source td reads, at
+    /// most `faces::MAX_RULES`, in cascade order; none without its own
+    /// styles.
+    rules: BudgetVec<FontFace>,
 }
 
 /// A style's `opacity` as an alpha: 255 opaque, 0 clear.
@@ -172,6 +177,17 @@ impl Styled {
             kept.try_push(bases.of(Some(at)))?;
         }
         let bases = kept;
+        let mut rules = BudgetVec::new(page)?;
+        if own {
+            let readable = set.font_faces().iter().filter(|face| {
+                face.sources()
+                    .iter()
+                    .any(|source| crate::faces::readable(source.format()))
+            });
+            for face in readable.take(crate::faces::MAX_RULES) {
+                rules.try_push(face.try_clone()?)?;
+            }
+        }
         let styled = StyledDocument::shared(tree.shared()?, set, input_bytes, limits, page)?;
         let mut node_box = BudgetVec::filled(page, tree.document().len(), NONE)?;
         let boxes = styled.boxes();
@@ -201,7 +217,13 @@ impl Styled {
             coloured,
             translucent,
             bases,
+            rules,
         })
+    }
+
+    /// The `@font-face` rules of its sheets with a source td reads.
+    pub fn font_rules(&self) -> &[FontFace] {
+        &self.rules
     }
 
     pub fn tree(&self) -> &Tree {
@@ -338,17 +360,12 @@ fn chunks<T>(
 }
 
 /// A line's box, where its fills fall, and its glyphs' ink.
-fn line_extent<M: BorrowMut<Metrics>>(
-    styled: &Styled,
-    measure: &mut Measure<M>,
-    scale: f64,
-    line: &Line,
-) -> Extent {
+fn line_extent(styled: &Styled, measure: &mut Measure, scale: f64, line: &Line) -> Extent {
     let (mut top, mut bottom) = (line.y, line.y + line.height);
     let baseline = line.y + line.baseline;
     for fragment in line.fragments.iter() {
         if let Some(style) = styled.style(fragment.style) {
-            let (above, below) = glyph_ink(measure, style, baseline, scale);
+            let (above, below) = measure.glyph_ink(style, baseline, scale);
             top = top.min(above);
             bottom = bottom.max(below);
         }
@@ -361,16 +378,16 @@ fn line_extent<M: BorrowMut<Metrics>>(
 }
 
 /// A marker's box and its glyphs' ink.
-fn marker_extent<M: BorrowMut<Metrics>>(
+fn marker_extent(
     styled: &Styled,
-    measure: &mut Measure<M>,
+    measure: &mut Measure,
     scale: f64,
     marker: &td_layout::list::MarkerFragment,
 ) -> Extent {
     let (from, to) = marker_box(marker);
     let (mut top, mut bottom) = (from, to);
     if let Some(style) = styled.style(marker.style) {
-        let (above, below) = glyph_ink(measure, style, marker.baseline, scale);
+        let (above, below) = measure.glyph_ink(style, marker.baseline, scale);
         top = top.min(above);
         bottom = bottom.max(below);
     }
@@ -381,8 +398,6 @@ fn marker_extent<M: BorrowMut<Metrics>>(
 pub fn marker_box(marker: &td_layout::list::MarkerFragment) -> (f64, f64) {
     (marker.y, marker.y + marker.height.max(1.0))
 }
-
-pub use td_layout::fonts::glyph_ink;
 
 /// The indexes of chunks of `spans` meeting `top..bottom`.
 pub fn meeting(spans: &[Span], top: f64, bottom: f64) -> impl Iterator<Item = usize> + '_ {
@@ -446,6 +461,9 @@ pub struct Laid {
     made: BudgetVec<backdrop::Made>,
     /// The box whose background the canvas takes, by computed values.
     canvas: Option<backdrop::Canvas>,
+    /// The page's own fonts it was measured with (td-web/DESIGN.md,
+    /// "Web fonts"), which a paint of it draws with.
+    fonts: Option<BudgetShared<PageFonts>>,
 }
 
 /// Where layer `layer` starts in `starts`, past the last its end.
@@ -468,10 +486,10 @@ struct Stacked {
 }
 
 impl Stacked {
-    fn new<M: BorrowMut<Metrics>>(
+    fn new(
         laid: &Laid,
         layers: crate::stack::Layers,
-        measure: &mut Measure<M>,
+        measure: &mut Measure,
         scale: f64,
         memory: &Budget,
     ) -> Result<Self, BudgetError> {
@@ -1125,9 +1143,9 @@ impl Laid {
     /// their size and fitted to their boxes, the copies `reuse` made of
     /// the same pictures at the same size shared.
     #[allow(clippy::too_many_arguments)]
-    pub fn new<M: BorrowMut<Metrics>>(
+    pub fn new(
         styled: BudgetShared<Styled>,
-        measure: &mut Measure<M>,
+        measure: &mut Measure,
         want: Want,
         retained: usize,
         cancel: &AtomicBool,
@@ -1328,6 +1346,7 @@ impl Laid {
             made,
             canvas,
             stacked: None,
+            fonts: measure.fonts().map(BudgetShared::try_clone).transpose()?,
         };
         if laid.styled.styled().has_nested_lines() {
             (laid.outer, laid.joins) = crate::text::nesting(&laid, memory)?;
@@ -1596,6 +1615,15 @@ impl Laid {
     #[cfg(test)]
     pub(crate) fn tile_copies(&self) -> usize {
         self.made.len()
+    }
+
+    /// The page's own fonts it was measured with, which a paint draws
+    /// with: a paint takes them into its measure itself
+    /// (`Measure::follow`); a caller placing or hit-testing through
+    /// `text` or `view` follows them first, and gives them its raster
+    /// (td-ui's `Raster::set_page`) before it draws a paint.
+    pub fn fonts(&self) -> Option<&BudgetShared<PageFonts>> {
+        self.fonts.as_ref()
     }
 
     pub fn styled(&self) -> &Styled {
@@ -2199,6 +2227,31 @@ pub(crate) mod tests {
         pictures: Option<&Set>,
         reuse: Option<&Laid>,
     ) -> Laid {
+        let scale = Scale::new(want.scale).unwrap();
+        let cache = Budget::new(1 << 20).unwrap();
+        let mut measure = Measure::from_data(None, scale, want.body, &cache);
+        laid_measured(
+            markup,
+            source,
+            want,
+            &mut measure,
+            |_, _| None,
+            pictures,
+            reuse,
+        )
+    }
+
+    /// `laid_with`, measured by `measure` with the page fonts `fonts`
+    /// makes of the styled page, if any.
+    pub(crate) fn laid_measured(
+        markup: &str,
+        source: Source,
+        want: Want,
+        measure: &mut Measure,
+        fonts: impl FnOnce(&Styled, &Budget) -> Option<crate::faces::PageFonts>,
+        pictures: Option<&Set>,
+        reuse: Option<&Laid>,
+    ) -> Laid {
         let page = Budget::new(256 << 20).unwrap();
         let tree = BudgetShared::new(&page, Tree::parse(markup, source, &page).unwrap()).unwrap();
         let environment = sheets::environment(want.width, want.height, u32::from(want.scale));
@@ -2221,12 +2274,13 @@ pub(crate) mod tests {
             &page,
         )
         .unwrap();
+        if let Some(fonts) = fonts(&styled, &page) {
+            measure.set_fonts(Some(BudgetShared::new(&page, fonts).unwrap()));
+        }
         let styled = BudgetShared::new(&page, styled).unwrap();
-        let scale = Scale::new(want.scale).unwrap();
-        let mut measure = Measure::from_data(None, scale, want.body, &page);
         Laid::new(
             styled,
-            &mut measure,
+            measure,
             want,
             0,
             &AtomicBool::new(false),

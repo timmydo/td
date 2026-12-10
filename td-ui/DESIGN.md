@@ -279,7 +279,7 @@ it, beside its own tree. td-portal, td-setup and td-agent stage further
 siblings of their own. In the other direction the compositor's flat
 recipe stages td-ui's three outline-face modules, td-coverage's
 `coverage.rs` and `std_math.rs` and td-font's `sfnt.rs` and `style.rs` beside its own,
-since its chrome mounts them, and `tests/fonts/mod.rs` as
+since its chrome mounts them, and td-font's `tests/fonts/mod.rs` as
 `tests/fonts.rs` for its session-tests build, so an edit to that test
 encoder changes the compositor recipe too. A toolkit edit changes each
 consumer's locally derived source identity and selects each consumer's
@@ -2015,7 +2015,7 @@ solid ones without holes, and all the same in tiles; a circle's cubic
 junctions over-reading at most an eighth; lines run on exactly into curves under a
 rotation within 12 levels of the oracle; the named regressions of closed
 and wide strokes; and the costliest strokes' charges a cycle. Its long
-batteries, timing and memory probes are `#[ignore]`. `tests/fonts` is
+batteries, timing and memory probes are `#[ignore]`. td-font's `tests/fonts` is
 the encoder those fonts come from, shared with `tests/face.rs`.
 `tests/atlas.rs` holds the page over hand-built masks: placement apart
 with its gutter, the coverage copied intact, shelf sharing, the dirty
@@ -2382,7 +2382,7 @@ the renderer to the exact PPM goldens under `spec/vt_render` and the
 structural rendition, palette, cursor, selection, bell and viewport
 oracles, writing an actual frame and a diff beneath the build's temporary
 output on a mismatch, and holds `render_with` to its outline oracles over
-fonts the tests encode (`tests/fonts`, mounted by path). `vt_keys.rs` pins
+fonts the tests encode (td-font's `tests/fonts`, mounted by path). `vt_keys.rs` pins
 the chord table and the viewport; and `vt_terminfo.rs` its capability
 order, binary layout, decoder refusals, key bytes and per-capability
 effects. td-pty's own tests cover the input queue and a real PTY.
@@ -4626,7 +4626,7 @@ td-recipe-eval mounts them as well, to draw the status bar text its
 `qemu-boot-live` screen oracle expects. td-term/DESIGN.md §3's rule that
 host tests and the target consume the same face bytes holds for Unifont.
 `vt_render_spec.rs`'s PPM oracles stay on `render` and the bitmap face;
-the outline painter's oracles use fonts the tests encode (`tests/fonts`,
+the outline painter's oracles use fonts the tests encode (td-font's `tests/fonts`,
 mounted by path), and the image check is what realizes the pinned face.
 
 ### The GPU path

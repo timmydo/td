@@ -239,7 +239,7 @@ const STAGED_FILES: &[(&str, &str)] = &[
     ),
     (
         "tests/fonts.rs",
-        include_str!("../../../td-ui/tests/fonts/mod.rs"),
+        include_str!("../../../td-font/tests/fonts/mod.rs"),
     ),
 ];
 

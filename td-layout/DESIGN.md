@@ -297,7 +297,15 @@ divides the returned device units, line height and baseline multiplied
 by 64, by the scale. td-web paints at the same sizes with the same
 metrics, so what it draws agrees with what was laid out. `glyph_ink`
 uses the baseline, line box and ink reach to bound a glyph's vertical
-extent in CSS pixels, allowing one device pixel for pen rounding.
+extent in CSS pixels, allowing one device pixel for pen rounding; the
+reach is td-font's at the size, which takes in a page's own fonts once
+the metrics are given them. `generic` and `named` say which family
+names td draws itself; td-page's wrapper of the measure reads them to
+end a family list before its page's own fonts, which it chooses per
+scalar (td-page/DESIGN.md, "What it is"). The wrapper is the caller's
+measure throughout: it is the `FontMetrics` td-layout lays, replays
+and hit-tests with, and it calls `glyph_ink` over the measure it
+wraps.
 
 After whitespace processing, breaking follows prose::wrap: a space is a
 break opportunity after that space; a word moves intact when it fits alone;

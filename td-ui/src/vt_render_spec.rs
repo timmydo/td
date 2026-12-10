@@ -1881,7 +1881,7 @@ fn the_selftest_finds_ink_only_in_the_first_cell() {
     clippy::panic,
     clippy::indexing_slicing
 )]
-#[path = "../tests/fonts/mod.rs"]
+#[path = "../../td-font/tests/fonts/mod.rs"]
 mod fonts;
 
 use crate::atlas::Style;

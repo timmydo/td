@@ -21,6 +21,7 @@
 //! ignored unless asked for, the same oracles over the pinned faces
 //! where `./install-fonts` or the image puts them.
 
+#[path = "../../td-font/tests/fonts/mod.rs"]
 mod fonts;
 // The shared temporary-tree guard (AGENTS.md "Parallel work"), compiled
 // in because td-ui, the leaf, names no dependency.
@@ -2349,6 +2350,15 @@ fn page_fonts_are_refused_by_their_bytes_and_their_count() {
     }
     assert!((0..16).all(|place| page.get(place).is_some()));
     assert_eq!(page.add(font), Err(Error::Limit("page faces")));
+    let none = PageFaces::default();
+    let one = none.with(shared(page_font(500, 800))).unwrap();
+    assert_eq!(
+        (none.get(0).is_some(), one.get(0).is_some()),
+        (false, true),
+        "with leaves its own"
+    );
+    assert!(none.with(shared(b"junk".to_vec())).is_err());
+    assert!(page.with(shared(page_font(500, 800))).is_err());
     assert!(page.maps(15, 'm'));
     assert!(!page.maps(15, 'i'));
     assert!(!page.maps(16, 'm'));

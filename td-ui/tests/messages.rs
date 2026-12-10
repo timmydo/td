@@ -12,6 +12,7 @@
 //! window's clipboard, the bounds, the geometry and draw-stream and pixel
 //! checks at scales one through four.
 
+#[path = "../../td-font/tests/fonts/mod.rs"]
 mod fonts;
 
 use std::sync::Arc;

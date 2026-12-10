@@ -1449,7 +1449,7 @@ only `std`, td-alloc and (`sfnt` and `coverage`, which are `no_std`)
 this crate's `allocation` (its mount of td-alloc) and `math`. The bitmap
 and outline faces use td-font's `style::stand_in` for a missing symbol.
 A change to these modules selects the compositor's checks. The recipe's session-tests build also compiles
-text.rs's tests, so it stages td-ui's test font encoder,
+text.rs's tests, so it stages td-font's test font encoder,
 `tests/fonts/mod.rs`, at `tests/fonts.rs`.
 
 td-recipe-eval mounts the same modules, with this crate's `font` and

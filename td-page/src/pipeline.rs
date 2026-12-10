@@ -3,9 +3,9 @@
 //! out, stepping down the cuts' ladder on a refusal; and laid out again
 //! for a new viewport, scale, face or `F9`.
 
-use core::borrow::BorrowMut;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::fonts::Measure;
 use crate::gather::Sheets;
 use crate::inline::{Set, Witnessed};
 use crate::memory;
@@ -13,9 +13,7 @@ use crate::page::{Laid, Styled, Want};
 use crate::sheets::{self, Omitted};
 use crate::tree::{self, Source, Tree, TEXT_PREFIX};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
-use td_font::prose::Metrics;
 use td_html::extract::{Extractor, Status};
-use td_layout::fonts::Measure;
 use td_layout::{Error, Limits, MAX_INPUT, MAX_PAGE_BYTES};
 
 /// The most lines a text page lays at its least width.
@@ -204,7 +202,7 @@ fn style(
 #[allow(clippy::too_many_arguments)]
 fn lay(
     styled: BudgetShared<Styled>,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     want: Want,
     retained: usize,
     cancel: &AtomicBool,
@@ -240,7 +238,7 @@ pub enum Parsed {
 pub fn parse(
     markup: BudgetShared<BudgetString>,
     want: Want,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Parsed, Refusal> {
@@ -262,7 +260,7 @@ pub fn parse(
 pub fn markup_page(
     markup: BudgetShared<BudgetString>,
     want: Want,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Page, Refusal> {
@@ -282,7 +280,7 @@ pub fn styled_page(
     markup: Option<BudgetShared<BudgetString>>,
     sheets: Option<BudgetShared<Sheets>>,
     want: Want,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Page, Refusal> {
@@ -337,7 +335,7 @@ pub fn user_agent(
     markup: Option<BudgetShared<BudgetString>>,
     notes: Notes,
     want: Want,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     cancel: &AtomicBool,
     page: &Budget,
     pictures: Option<&Set>,
@@ -406,7 +404,7 @@ fn extracted(
     markup: BudgetShared<BudgetString>,
     why: Refusal,
     want: Want,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Page, Refusal> {
@@ -442,7 +440,7 @@ fn lines_in(text: &str) -> usize {
 pub fn text_page(
     text: &str,
     want: Want,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Page, Refusal> {
@@ -489,7 +487,7 @@ fn fitted(
     tree: BudgetShared<Tree>,
     shown: Option<Shown>,
     want: Want,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<(BudgetShared<Tree>, Option<Shown>), Refusal> {
@@ -530,7 +528,7 @@ fn fitted(
 pub fn own_page(
     text: &str,
     want: Want,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Page, Refusal> {
@@ -558,7 +556,7 @@ pub fn own_page(
 pub fn own_markup_page(
     markup: &str,
     want: Want,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
+    measure: &mut Measure,
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Page, Refusal> {
@@ -657,11 +655,7 @@ fn beside(held: Held, narrower: f64, cascade: bool, headroom: usize) -> bool {
 /// A page laid out again for `again.want`. With the old layout kept, a
 /// refusal returns it (the window keeps showing it); with it let go
 /// first, the page steps down from rung 2.
-pub fn again(
-    again: Again,
-    measure: &mut Measure<impl BorrowMut<Metrics>>,
-    cancel: &AtomicBool,
-) -> Result<Page, Refusal> {
+pub fn again(again: Again, measure: &mut Measure, cancel: &AtomicBool) -> Result<Page, Refusal> {
     let Again {
         tree,
         markup,
@@ -795,11 +789,10 @@ pub fn again(
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 pub(crate) mod tests {
     use super::*;
-    use crate::fonts::Measure as PaintMeasure;
     use crate::page::tests::WANT;
     use std::cell::{Cell, RefCell};
     use std::sync::OnceLock;
-    use td_font::prose::Scale;
+    use td_font::prose::{Metrics, Scale};
 
     /// Whether a hook sets the flag as a step's check reads it or once the
     /// check has passed, so that the next step's own reads see it first.
@@ -853,8 +846,8 @@ pub(crate) mod tests {
         (out, PASSED.with(|passed| passed.take()))
     }
 
-    pub(crate) fn measure(want: Want) -> PaintMeasure {
-        PaintMeasure::new(
+    pub(crate) fn measure(want: Want) -> Measure {
+        Measure::new(
             Metrics::with_budget_provider(None, Scale::new(want.scale).unwrap(), Budget::new),
             want.body,
         )

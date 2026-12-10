@@ -11,6 +11,7 @@ mod backdrop;
 pub mod charset;
 pub mod controls;
 mod copy_oracle;
+pub mod faces;
 pub mod fonts;
 pub mod gather;
 pub mod inline;

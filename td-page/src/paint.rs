@@ -1587,37 +1587,38 @@ fn paint_text(
         .hits
         .partition_point(|hit| hit.end <= text::Place::new(laid, f.node, f.range.start));
     let mut run: Option<(i64, i64, Mark)> = None;
-    let mut glyphs = [(0i64, ' ', Mark::None); 64];
+    let mut glyphs = [(0i64, ' ', Mark::None, font); 64];
     let mut pending = 0usize;
     // Marked glyphs in the theme's pairs, which no page colour moves: the
     // selection's paper on `SELECTED`, a match's ink on
     // `INACTIVE_SELECTION`, legible whatever the page's own colours.
-    let flush = |p: &mut Painter, run: Option<(i64, i64, Mark)>, glyphs: &[(i64, char, Mark)]| {
-        if let Some((from, to, mark)) = run {
-            let color = match mark {
-                Mark::Selected => SELECTED,
-                Mark::Hit => INACTIVE_SELECTION,
-                Mark::None => 0,
-            };
-            if mark != Mark::None && to > from {
-                let rect = Rect {
-                    x: from,
-                    y: line_top,
-                    width: u32::try_from(to - from).unwrap_or(0),
-                    height: u32::try_from(line_bottom - line_top).unwrap_or(0),
+    let flush =
+        |p: &mut Painter, run: Option<(i64, i64, Mark)>, glyphs: &[(i64, char, Mark, Font)]| {
+            if let Some((from, to, mark)) = run {
+                let color = match mark {
+                    Mark::Selected => SELECTED,
+                    Mark::Hit => INACTIVE_SELECTION,
+                    Mark::None => 0,
                 };
-                p.fill(rect, color, clip);
+                if mark != Mark::None && to > from {
+                    let rect = Rect {
+                        x: from,
+                        y: line_top,
+                        width: u32::try_from(to - from).unwrap_or(0),
+                        height: u32::try_from(line_bottom - line_top).unwrap_or(0),
+                    };
+                    p.fill(rect, color, clip);
+                }
             }
-        }
-        for &(x, c, mark) in glyphs {
-            let (ink, ground) = match mark {
-                Mark::Selected => (PAPER, SELECTED),
-                Mark::Hit => (INK, INACTIVE_SELECTION),
-                Mark::None => (ink, shown_ground),
-            };
-            p.glyph(x, top, c, font.glyph(ink, ground), clip);
-        }
-    };
+            for &(x, c, mark, font) in glyphs {
+                let (ink, ground) = match mark {
+                    Mark::Selected => (PAPER, SELECTED),
+                    Mark::Hit => (INK, INACTIVE_SELECTION),
+                    Mark::None => (ink, shown_ground),
+                };
+                p.glyph(x, top, c, font.glyph(ink, ground), clip);
+            }
+        };
     // td-layout scans a tabbed fragment whole before it replays it.
     if f.display == DisplayText::Source {
         let tabbed = styled
@@ -1628,6 +1629,8 @@ fn paint_text(
             return;
         }
     }
+    // Taken past every return but the replay's end, so it goes back.
+    let mut resolver = measure.resolver(font);
     let ok = text::extents_until(laid, measure, line, f, |e| {
         if !p.work(1) {
             return ControlFlow::Break(());
@@ -1661,13 +1664,14 @@ fn paint_text(
         }
         if stack.admits(x) {
             if let Some(slot) = glyphs.get_mut(pending) {
-                *slot = (x, shown(e.shown), mark);
+                *slot = (x, shown(e.shown), mark, resolver.font(e.shown));
                 pending += 1;
             }
         }
         ControlFlow::Continue(())
     });
     flush(p, run, glyphs.get(..pending).unwrap_or(&[]));
+    measure.give_back(resolver);
     if !ok {
         return;
     }
@@ -1733,7 +1737,8 @@ fn paint_run(
         }
         let at = frame.x(pen);
         if stack.admits(at) {
-            p.glyph(at, top, shown(c), font.glyph(ink, ground), clip);
+            let drawn = font.in_family(measure.family_of(font, c));
+            p.glyph(at, top, shown(c), drawn.glyph(ink, ground), clip);
         }
         pen += crate::page::px(measure.advance_in(font, c));
     }
@@ -2461,6 +2466,7 @@ pub fn paint(
     scratch: &mut Scratch,
     sink: &mut dyn FnMut(Draw),
 ) -> Painted {
+    measure.follow(laid);
     let Some(damage) = damage.intersection(frame.pane) else {
         return Painted::default();
     };

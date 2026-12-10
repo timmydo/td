@@ -299,8 +299,11 @@ compiles beside it, holds it (td-ui/DESIGN.md, "Page faces").
 style of TrueType outlines, by place; `add` refuses bytes
 `sfnt::Font::parse` refuses, and a seventeenth (`Limit("page faces")`);
 `maps` says whether one has a scalar; `same` compares the bytes'
-identity. A glyph names one by its place, `TextFamily::Page(n)`. Unlike
-a family's, a page font is not sized at every size before it is taken.
+identity; `with` makes a new set of these and one more, at the first
+empty place, refused as `add` refuses it and these unchanged, so a set
+a measure holds is never changed under it. A glyph names one by its
+place, `TextFamily::Page(n)`. Unlike a family's, a page font is not
+sized at every size before it is taken.
 `FontData` carries the page fonts a `Metrics` measures, none as built:
 `Metrics::set_page` takes a page's in place of those given before,
 unless they are the very same, forgetting what it measured.
@@ -427,6 +430,16 @@ one of many leading zeros, CharStrings offsets backwards and ending
 before their data, each refusal by name, a sink that refuses, and two
 thousand mutated programs of each keying and of an OpenType program,
 named and encoded, read or refused without a panic.
+
+`tests/fonts/mod.rs` is the TrueType encoder the tests of td's text
+consumers share: real sfnt bytes with compact coordinates, flag runs,
+both `loca` formats and both character-map formats, so no fetched font
+takes part in an oracle. It is no test target of td-font's own; td-ui's
+tests and `vt_render_spec.rs`, td-page's page-font tests,
+td-compositor's `text.rs` tests (its recipe stages it flat as
+`tests/fonts.rs`) and td-recipe-eval's screen oracles mount it by path.
+It lives here because each of them already reads td-font, so mounting it
+adds no reader to any crate's graph.
 
 ## 4. Roadmap (not normative)
 

@@ -116,7 +116,7 @@ starts in. A finished cover leaves every cell it wrote zero, so the next
 reuses the scratch at any width without clearing it; only an unfinished
 one's (a refusal part way) are cleared again. td-ui's `tests/coverage_pins.rs`
 pins a glyph's coverage byte for byte: hashes of 4096 seeded outlines'
-masks and of td-ui's `tests/fonts` glyphs at every size from 6 to
+masks and of td-font's `tests/fonts` glyphs at every size from 6 to
 256 pixels per em, which a change to any glyph's coverage, placement or
 refusal fails.
 

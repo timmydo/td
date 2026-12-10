@@ -38,7 +38,8 @@ pub fn family(style: &ComputedStyle, body: TextFamily) -> TextFamily {
     body
 }
 
-fn generic(name: &str) -> Option<TextFamily> {
+/// The prose family a generic family name is, if td draws it.
+pub fn generic(name: &str) -> Option<TextFamily> {
     match name {
         "monospace" | "ui-monospace" => Some(TextFamily::Mono),
         "serif" | "ui-serif" => Some(TextFamily::Serif),
@@ -47,7 +48,9 @@ fn generic(name: &str) -> Option<TextFamily> {
     }
 }
 
-fn named(name: &str) -> Option<TextFamily> {
+/// The prose family a family name is, if td draws it itself: a
+/// generic, `Noto Sans` or `Noto Serif`.
+pub fn named(name: &str) -> Option<TextFamily> {
     if name.eq_ignore_ascii_case("noto sans") {
         Some(TextFamily::Sans)
     } else if name.eq_ignore_ascii_case("noto serif") {

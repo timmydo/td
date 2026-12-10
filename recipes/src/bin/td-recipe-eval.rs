@@ -150,9 +150,9 @@ mod psf2;
 mod sfnt;
 #[path = "../../../td-font/src/style.rs"]
 mod style;
-/// td-ui's test encoder: real sfnt bytes for the screen oracles' tests.
+/// td-font's test encoder: real sfnt bytes for the screen oracles' tests.
 #[cfg(test)]
-#[path = "../../../td-ui/tests/fonts/mod.rs"]
+#[path = "../../../td-font/tests/fonts/mod.rs"]
 mod test_fonts;
 use td_engine::allocation;
 // SHA-256 lives in the shared, std-only td-engine (one copy for td-recipe-eval +

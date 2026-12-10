@@ -13,6 +13,7 @@
 //! four, over a directory the test writes; and the search for that
 //! directory over trees the test writes.
 
+#[path = "../../td-font/tests/fonts/mod.rs"]
 mod fonts;
 // The shared temporary-tree guard (AGENTS.md "Parallel work"), compiled
 // in because td-ui, the leaf, names no dependency.

@@ -13,6 +13,7 @@
 //! from the handler's paint, the clipboard it copies to and pastes from
 //! for the handler, and the whole loop over a socket.
 
+#[path = "../../td-font/tests/fonts/mod.rs"]
 mod fonts;
 
 use std::fs::File;

@@ -14,6 +14,7 @@
 //! faces covering in one shared scratch, a face made in another's atlas
 //! storage, and an outline past the mask's axis covered smaller.
 
+#[path = "../../td-font/tests/fonts/mod.rs"]
 mod fonts;
 
 use fonts::{Builder, Glyph, Segment};

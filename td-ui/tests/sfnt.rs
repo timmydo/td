@@ -14,6 +14,7 @@
 use td_ui::coverage::{Mask, Rasterizer};
 use td_ui::sfnt::{Error, Font, Outline, Point, MAX_COMPONENTS, MAX_POINTS, MAX_TABLES};
 
+#[path = "../../td-font/tests/fonts/mod.rs"]
 mod fonts;
 
 use fonts::{assemble, encode, offset, square, Builder, Component, Glyph, Segment};

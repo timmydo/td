@@ -32,6 +32,14 @@ impl PageFaces {
         u8::try_from(place).map_err(|_| Error::Limit("page faces"))
     }
 
+    /// These fonts and one more, at the first empty place: refused as
+    /// `add` refuses it, these unchanged.
+    pub fn with(&self, bytes: FaceBytes) -> Result<Self, Error> {
+        let mut more = self.clone();
+        more.add(bytes)?;
+        Ok(more)
+    }
+
     /// The font at `place`.
     pub fn get(&self, place: u8) -> Option<&FaceBytes> {
         self.faces.get(usize::from(place))?.as_ref()
