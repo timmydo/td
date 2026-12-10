@@ -93,7 +93,7 @@ pub struct State {
 /// at the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Abort {
-    Call(u8, u16),
+    Call(u16, u16),
     End(u16),
 }
 
@@ -979,7 +979,7 @@ impl<'a> Model<'a> {
                 ..Env::default()
             };
             self.block(&mut env, run, &mut out)
-                .map_err(|c| Abort::Call(i as u8, c))?;
+                .map_err(|c| Abort::Call(i as u16, c))?;
         }
         if !self.foreign_keys_hold() {
             return Err(Abort::End(0));

@@ -17,7 +17,7 @@ use td_db::error::Error;
 use td_db_client::schema::Schema;
 use td_db_client::wire::{AbortReason, Answer, Calls, WireError};
 
-fn aborted(reason: AbortReason, call: u8) -> Answer<'static> {
+fn aborted(reason: AbortReason, call: u16) -> Answer<'static> {
     Answer::Aborted { reason, call }
 }
 

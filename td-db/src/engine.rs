@@ -170,7 +170,7 @@ pub struct TxnRequest<'a> {
     /// At most 24 h ahead of the store clock.
     pub expires_ms: u64,
     pub schema_version: u64,
-    /// The statements called, at most 64.
+    /// The statements called, one a call, at most 520.
     pub statements: &'a [u32],
     /// The canonical calls and parameters; the request digest is
     /// SHA-256 over the role, the epoch and these bytes.
@@ -220,16 +220,16 @@ pub enum Abort {
     Abandoned,
     /// The program aborted at call `call` with a constraint: the
     /// schema's declared abort `code`, or 0 for an undeclared one.
-    Constraint { call: u8, code: u16 },
+    Constraint { call: u16, code: u16 },
     /// A run-time bound (DESIGN.md §12) stopped call `call`.
-    Budget { call: u8 },
+    Budget { call: u16 },
     /// The program was compiled for another schema than the store's
     /// (DESIGN.md §15): an activation committed since its caller
     /// bound it.
     SchemaChanged,
     /// The transaction's deadline passed: in the queue (`call` 0, never
     /// run) or while call `call` ran.
-    Deadline { call: u8 },
+    Deadline { call: u16 },
 }
 
 /// The engine's answer to one request (DESIGN.md §12, "Outcomes").
@@ -435,7 +435,7 @@ fn request_size(req: &Request<'_>) -> Result<usize, Error> {
                 return Err(Error::Invalid("role 0"));
             }
             if t.statements.len() > MAX_STATEMENTS {
-                return Err(Error::Invalid("more than 64 statements"));
+                return Err(Error::Invalid("more than 520 statements"));
             }
             Ok(TXN_FIXED)
         }
@@ -507,7 +507,7 @@ struct RunState {
     /// The sequence the transaction commits at if it commits.
     commit_seq: u64,
     deadline_ns: u64,
-    call: u8,
+    call: u16,
     visits: u64,
     row_writes: u64,
     ops: u64,
@@ -4706,7 +4706,7 @@ impl<S: Storage + Copy, C: Clock> Access for Engine<'_, S, C> {
         self.store.superblock().store_epoch
     }
 
-    fn set_call(&mut self, call: u8) {
+    fn set_call(&mut self, call: u16) {
         self.run.call = call;
     }
 
@@ -8258,6 +8258,74 @@ mod tests {
             .map(|(_, _, h)| h)
     }
 
+    /// A store of format 1, whose receipts a build of format 2 may
+    /// write past what that build reads, is refused `Format` at open,
+    /// as format 1 refuses a store of 2 (DESIGN.md §3).
+    #[test]
+    fn a_store_of_the_previous_format_is_refused_at_open() {
+        let s = sim(51);
+        let clock = SimClock::new(1);
+        {
+            let db = new_db(&s, FRAMES, &clock);
+            let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+            let mut model = new_model();
+            commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+            e.checkpoint().unwrap();
+        }
+        let mut rewritten = 0;
+        for slot in 0..4u64 {
+            let mut buf = [0u8; superblock::LEN];
+            s.read_at(&mut buf, slot * BLOCK64).unwrap();
+            if Superblock::decode(&buf, slot as u32).unwrap().is_none() {
+                continue;
+            }
+            buf[24..28].copy_from_slice(&1u32.to_le_bytes());
+            let checksum = H128::of(&buf[16..]);
+            buf[..16].copy_from_slice(&checksum.0);
+            s.write_at(&buf, slot * BLOCK64).unwrap();
+            rewritten += 1;
+        }
+        assert_eq!(rewritten, 4);
+        let db = new_db(&s, FRAMES, &clock);
+        assert_eq!(
+            Engine::open(&db).err(),
+            Some(Error::Format("superblock format"))
+        );
+    }
+
+    /// A receipt lists each call's statement, a transaction's most
+    /// included: its head is one row of 2,141 bytes.
+    #[test]
+    fn a_receipt_lists_every_call_s_statement() {
+        let s = sim(50);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(4 << 20)).unwrap();
+        let mut model = new_model();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        let put = [Op::Put {
+            tree: 16,
+            key: b"a",
+            value: b"1",
+        }];
+        let ids: Vec<u32> = (1..=MAX_STATEMENTS as u32).collect();
+        let full = TxnRequest {
+            statements: &ids,
+            ..rtxn(&e, 1, rid(1), b"req", &put)
+        };
+        let Outcome::Committed(seq) = one(&mut e, Request::Txn(full)) else {
+            panic!()
+        };
+        let h = head_of(&e, 1, &rid(1)).unwrap();
+        assert_eq!((h.commit_seq, h.statements()), (seq, &ids[..]));
+        assert_eq!(receipt::HEAD_MAX, 2_141);
+        let held = |l: &[u32]| l == &ids[..];
+        let r = resolve_of(&full, &held);
+        assert_eq!(one(&mut e, Request::Resolve(r)), Outcome::Committed(seq));
+        assert_eq!(e.answer_result(0), Some(&b"r"[..]));
+        check_structure(&e);
+    }
+
     #[test]
     fn receipt_rules_hold() {
         let s = sim(50);
@@ -8350,7 +8418,7 @@ mod tests {
             tree: RECEIPT_EXPIRY,
             kind: 0,
         }];
-        let many = [1u32; 65];
+        let many = [1u32; MAX_STATEMENTS + 1];
         let huge = vec![0u8; MAX_RESULT + 1];
         for bad in [
             TxnRequest {
@@ -9623,7 +9691,7 @@ mod tests {
         };
         assert_eq!(
             request_size(&Request::Txn(many)),
-            Err(Error::Invalid("more than 64 statements"))
+            Err(Error::Invalid("more than 520 statements"))
         );
         let at = TxnRequest {
             statements: &ids[1..],
@@ -12062,7 +12130,7 @@ mod tests {
         }];
         let too_many = [7u32; MAX_STATEMENTS + 1];
         let exists = [Op::TreeNew { tree: 16, kind: 0 }];
-        let size = Outcome::Rejected(Error::Invalid("more than 64 statements"));
+        let size = Outcome::Rejected(Error::Invalid("more than 520 statements"));
         let tree_exists = Outcome::Rejected(Error::Invalid("tree exists"));
         let epoch = Outcome::Aborted(Abort::EpochChanged);
         let far = Outcome::Rejected(FAR_EXPIRY);

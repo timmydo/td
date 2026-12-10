@@ -248,7 +248,7 @@ pub enum Outcome<'a> {
     Committed { commit_seq: u64, result: &'a [u8] },
     /// The transaction ran and stopped at call `call`, or was refused
     /// by a receipt rule.
-    Aborted { reason: AbortReason, call: u8 },
+    Aborted { reason: AbortReason, call: u16 },
     /// Refused before it ran: `Busy`, `Denied`, `TooLarge`,
     /// `SchemaChanged`.
     Refused(Refusal),

@@ -60,7 +60,7 @@ use td_db::db::{Db, Snapshot};
 use td_db::engine::Engine;
 use td_db::io::{FileStorage, SystemClock};
 use td_db_client::schema::{Schema, SOURCE_MAX};
-use td_db_client::wire::{Answer, BUF, CALLS_MAX, CONTINUATION_MAX, HEAD};
+use td_db_client::wire::{Answer, BODY_MAX, BUF, CALLS_MAX, CONTINUATION_MAX, HEAD};
 use wake::Wake;
 
 pub(crate) type SDb<'d> = Db<&'d FileStorage, SystemClock>;
@@ -82,6 +82,12 @@ pub(crate) const SLOT_BYTES: usize = 2 * (BUF + 4096) + SCRATCH + HANDLES * 32;
 /// rows, while its executor is held; the scratch's length.
 pub(crate) const DONE_AT: usize = BUF + 4096;
 pub(crate) const SCRATCH: usize = DONE_AT + HEAD + 64 + CONTINUATION_MAX;
+// A `Txn`'s canonical bytes fit the scratch before `DONE_AT`: each
+// call's two-byte statement becomes a four-byte id and a four-byte
+// length.
+const _: () = assert!(BODY_MAX + 6 * CALLS_MAX <= DONE_AT);
+// A receipt lists each call's statement.
+const _: () = assert!(CALLS_MAX == td_db::receipt::MAX_STATEMENTS);
 
 /// What a generation's writer ended with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -27,8 +27,9 @@ pub const RECEIPT_EXPIRY: u32 = 6;
 pub const DAY_MS: u64 = 86_400_000;
 /// How long past its expiry a receipt is kept.
 pub const GRACE_MS: u64 = 3_600_000;
-/// Statement ids one receipt lists.
-pub const MAX_STATEMENTS: usize = 64;
+/// Statement ids one receipt lists: one a call, as a transaction
+/// carries at most 520 (DESIGN.md §12).
+pub const MAX_STATEMENTS: usize = 520;
 /// Receipts one maintenance step deletes.
 pub const MAINTENANCE_RECEIPTS: usize = 1024;
 /// Result bytes per part row.
@@ -39,6 +40,8 @@ pub const KEY: usize = 19;
 pub const EXPIRY_KEY: usize = 26;
 const HEAD_FIXED: usize = 1 + 32 + 8 + 8 + 8 + 2 + 2;
 pub const HEAD_MAX: usize = HEAD_FIXED + 4 * MAX_STATEMENTS;
+// The head is one row: 2,141 bytes at most and its key.
+const _: () = assert!(KEY + HEAD_MAX <= crate::page::INLINE_MAX);
 
 /// No receipt requested.
 pub const NO_OP_ID: [u8; 16] = [0; 16];
@@ -144,7 +147,7 @@ impl Head {
         result_len: usize,
     ) -> Result<Self, Error> {
         if statements.len() > MAX_STATEMENTS {
-            return Err(Error::Invalid("more than 64 statements"));
+            return Err(Error::Invalid("more than 520 statements"));
         }
         if result_len > MAX_RESULT {
             return Err(Error::Invalid("result too large"));
@@ -370,7 +373,37 @@ mod tests {
         assert!(key(1, &[9; 16], 5) < key(2, &[0; 16], 0));
         assert_eq!(HORIZON_KEY, key(0, &NO_OP_ID, 0));
         assert!(Head::decode(&[2; HEAD_FIXED]).is_err());
-        assert!(Head::new(Status::Committed, [0; 32], 0, 0, 0, &[0; 65], 0).is_err());
+        assert!(Head::new(
+            Status::Committed,
+            [0; 32],
+            0,
+            0,
+            0,
+            &[0; MAX_STATEMENTS + 1],
+            0
+        )
+        .is_err());
+        let most = [7; MAX_STATEMENTS];
+        let full = Head::new(Status::Committed, [0; 32], 0, 0, 0, &most, 0).unwrap();
+        let rows = Rows::new(4, &[1; 16], &full, &[]).unwrap();
+        let mut heads = 0;
+        rows.each(|op| {
+            if let Op::Put {
+                tree: RECEIPTS,
+                key,
+                value,
+            } = op
+            {
+                assert_eq!(
+                    (key.len() + value.len(), Head::decode(value).unwrap()),
+                    (KEY + HEAD_MAX, full)
+                );
+                heads += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(heads, 1);
         assert_ne!(digest(1, &[0; 16], 5, b"a"), digest(2, &[0; 16], 5, b"a"));
         assert_ne!(digest(1, &[0; 16], 5, b"a"), digest(1, &[1; 16], 5, b"a"));
         assert_ne!(digest(1, &[0; 16], 5, b"a"), digest(1, &[0; 16], 6, b"a"));

@@ -585,6 +585,36 @@ fn a_stream_rechained_after_an_edit_is_refused() {
 }
 
 #[test]
+fn a_backup_of_another_store_format_is_refused_as_such() {
+    let (s, clock) = (SimStorage::new(0, SIZE, 17).unwrap(), SimClock::new(1_000));
+    let db = new_db(&s, &clock);
+    let mut e = Engine::create(&db, &opts()).unwrap();
+    populate(&mut e, &db);
+    let (_hold, sb) = e.hold(60_000).unwrap();
+    let good = stream(&s, &sb, 1 << 20);
+    let size = sb.block_count * BLOCK64;
+    for format in [superblock::FORMAT - 1, superblock::FORMAT + 1] {
+        let mut fs = unchained(&good);
+        let f = fs
+            .iter_mut()
+            .find(|f| f.0 == backup::KIND_SUPERBLOCK)
+            .unwrap();
+        f.1[24..28].copy_from_slice(&format.to_le_bytes());
+        let checksum = crate::checksum::H128::of(&f.1[16..]);
+        f.1[..16].copy_from_slice(&checksum.0);
+        let bytes = with_trailer(fs, 0);
+        let want = StreamError::Malformed("a superblock of another store format");
+        assert_eq!(backup::read(&bytes[..], &mut |_| Ok(())).unwrap_err(), want);
+        let r = SimStorage::new(size, size, 18).unwrap();
+        assert_eq!(
+            backup::restore(&r, &bytes[..], [1; 16], None).unwrap_err(),
+            want
+        );
+        assert!(superblock::select(&&r).is_err());
+    }
+}
+
+#[test]
 fn a_size_under_the_source_is_refused_before_anything_is_written() {
     let (s, clock) = (SimStorage::new(0, SIZE, 13).unwrap(), SimClock::new(1_000));
     let db = new_db(&s, &clock);

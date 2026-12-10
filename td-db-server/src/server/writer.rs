@@ -39,7 +39,7 @@ use td_db::superblock::FLAG_BARRIER;
 use td_db::txn::{Program, Stop, Tx};
 use td_db_client::schema::{IndexKind, Schema};
 use td_db_client::wire::{
-    Admin, Answer, ArgRef, Args, Head, Kind, Request as WRequest, CALLS_MAX, HEAD,
+    Admin, Answer, ArgRef, Args, Calls, Head, Kind, Request as WRequest, CALLS_MAX, HEAD,
 };
 use td_db_plan::Plans;
 
@@ -217,7 +217,12 @@ struct Shared<'x, 's> {
     exec: &'x RefCell<&'x mut Executor<'s>>,
     hook: &'x RefCell<Option<&'x mut dyn Maintain>>,
     caller: &'x str,
-    calls: &'x [Call<'x>],
+    calls: &'x Calls<'x>,
+    uploads: &'x [Upload<'x>],
+    /// The group's one table of calls, which each member fills as it
+    /// runs: members run one at a time, and a table each would put
+    /// 64 × 520 calls, 5.8 MiB, on the writer's stack.
+    table: &'x RefCell<[Call<'x>; CALLS_MAX]>,
 }
 
 impl Program for Shared<'_, '_> {
@@ -225,9 +230,24 @@ impl Program for Shared<'_, '_> {
         let running = || Stop::Error(Error::Invalid("the executor is running"));
         let mut e = self.exec.try_borrow_mut().map_err(|_| running())?;
         let mut h = self.hook.try_borrow_mut().map_err(|_| running())?;
+        let mut table = self.table.try_borrow_mut().map_err(|_| running())?;
+        let mut n = 0;
+        for (d, c) in table.iter_mut().zip(self.calls.iter()) {
+            *d = Call {
+                statement: c.statement,
+                args: c.args,
+                uploads: self.uploads,
+            };
+            n += 1;
+        }
+        // The request decoded whole when it was read.
+        if n != self.calls.len() {
+            return Err(Stop::Error(Error::Invalid("a call that does not decode")));
+        }
+        let calls = table.get(..n).unwrap_or_default();
         match h.as_deref_mut() {
-            Some(hook) => e.command_building(self.caller, self.calls, hook).run(tx),
-            None => e.command(self.caller, self.calls).run(tx),
+            Some(hook) => e.command_building(self.caller, calls, hook).run(tx),
+            None => e.command(self.caller, calls).run(tx),
         }
     }
 }
@@ -1187,32 +1207,20 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                 args: Args::EMPTY,
                 uploads: &[],
             };
-            let mut calls = [[empty; CALLS_MAX]; GROUP];
-            let mut calls_len = [0usize; GROUP];
+            let table = RefCell::new([empty; CALLS_MAX]);
+            let mut calls: [Option<Calls<'_>>; GROUP] = [None; GROUP];
             let mut heads = [None; GROUP];
             let mut resolves = [None; GROUP];
             for (k, p) in parts.iter().enumerate() {
                 let Some(p) = p else { continue };
-                let up = ups
-                    .as_ref()
-                    .and_then(|u| u.get(k))
-                    .and_then(|u| u.get(..ups_len.get(k).copied().unwrap_or(0)))
-                    .unwrap_or_default();
                 match request(gen, p.inbuf) {
                     Some(WRequest::Txn { head, calls: cs }) => {
-                        let mut n = 0;
                         let mut used = 0u16;
-                        for (d, c) in calls.get_mut(k).into_iter().flatten().zip(cs.iter()) {
-                            *d = Call {
-                                statement: c.statement,
-                                args: c.args,
-                                uploads: up,
-                            };
-                            n += 1;
+                        for c in cs.iter() {
                             used |= ticket_bits(c.args, p.tickets);
                         }
-                        if let Some(x) = calls_len.get_mut(k) {
-                            *x = n;
+                        if let Some(x) = calls.get_mut(k) {
+                            *x = Some(cs);
                         }
                         if let Some(x) = masks.get_mut(k) {
                             *x = answer::notified(gen.s, &cs);
@@ -1261,11 +1269,14 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             if let Some(exec) = exec.as_ref() {
                 for (k, p) in parts.iter().enumerate() {
                     let Some(p) = p else { continue };
-                    let (Some(Some(_)), Some(cs), Some(&n)) =
-                        (heads.get(k), calls.get(k), calls_len.get(k))
-                    else {
+                    let (Some(Some(_)), Some(Some(cs))) = (heads.get(k), calls.get(k)) else {
                         continue;
                     };
+                    let up = ups
+                        .as_ref()
+                        .and_then(|u| u.get(k))
+                        .and_then(|u| u.get(..ups_len.get(k).copied().unwrap_or(0)))
+                        .unwrap_or_default();
                     let caller = hub
                         .cfg
                         .roles()
@@ -1276,7 +1287,9 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
                             exec,
                             hook: &hook,
                             caller,
-                            calls: cs.get(..n).unwrap_or_default(),
+                            calls: cs,
+                            uploads: up,
+                            table: &table,
                         });
                     }
                 }

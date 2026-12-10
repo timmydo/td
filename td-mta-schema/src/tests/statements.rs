@@ -972,6 +972,199 @@ fn flag_publication_writes_what_postgres_writes() {
     });
 }
 
+/// td-mta's largest flag batch, MAX_UPDATES 256 updates over
+/// MAX_MAILBOXES 256 affected mailboxes (postgres_email_set.rs:594-597),
+/// as one Txn with one sequence advance: each update moves its email
+/// from one of 256 mailboxes to the next, so that every mailbox loses
+/// an email and gains one, and sets or clears `$seen` or `$flagged`.
+/// That is publish_begin, emails_touch, four keyword calls, 256
+/// memberships_remove and 256 memberships_add calls, mailboxes_touch
+/// and flag_receipt_add: 520 calls, td-db's most. One call more is not
+/// a Txn a client sends.
+#[test]
+fn the_largest_flag_batch_is_one_txn() {
+    with_fixture(|m, db, e, _| {
+        const N: usize = 256;
+        let acct = || a(id(ACCOUNT));
+        let tagged = |tag: u8, i: usize| {
+            let mut v = vec![tag; 16];
+            v[1] = i as u8;
+            V::By(v)
+        };
+        let ring = |i: usize| tagged(0xB0, i % N);
+        let mail = |i: usize| tagged(0xE0, i);
+        let boxes: Vec<(&str, Vec<A>)> = (0..N)
+            .map(|i| {
+                let name = format!("Ring {i}");
+                let args = vec![acct(), a(ring(i)), s(&name), null(), null(), u(1)];
+                ("seed_mailbox", args)
+            })
+            .collect();
+        ok(m.txn(e, OWNER, &boxes));
+        let body = b"body";
+        for chunk in (0..N).collect::<Vec<_>>().chunks(64) {
+            let tk = upload(db, body);
+            let up = [Upload {
+                add: tk.add(),
+                trigrams: None,
+            }];
+            let blob = V::Blob(td_db::checksum::sha256(body));
+            let calls: Vec<(&str, Vec<A>)> = chunk
+                .iter()
+                .map(|&i| {
+                    let args = vec![
+                        acct(),
+                        a(mail(i)),
+                        a(id(60)),
+                        t(1_000),
+                        a(ring(i)),
+                        a(blob.clone()),
+                        u(9),
+                    ];
+                    ("seed_email", args)
+                })
+                .collect();
+            ok(m.txn_op(e, OWNER, [0; 16], &calls, &up));
+        }
+        let words: Vec<(&str, Vec<A>)> = (0..N)
+            .filter_map(|i| match i % 4 {
+                2 => Some((i, "$seen")),
+                3 => Some((i, "$flagged")),
+                _ => None,
+            })
+            .map(|(i, k)| ("seed_keyword", vec![acct(), a(mail(i)), s(k), u(9)]))
+            .collect();
+        ok(m.txn(e, OWNER, &words));
+
+        // The publication, as plan_flags builds it from the snapshot.
+        let old = m.query(e, FRONTEND, "account_state", &[acct()])[0][0].u();
+        let next = old + 1;
+        let sel = m.query(e, FRONTEND, "selection_state", &[]);
+        let emails = |r: usize| A::Arr((0..N).filter(|i| i % 4 == r).map(mail).collect());
+        let mut calls: Vec<(&'static str, Vec<A>)> = vec![
+            (
+                "publish_begin",
+                vec![
+                    acct(),
+                    u(old),
+                    a(V::B(true)),
+                    u(sel[0][0].u()),
+                    a(sel[0][1].clone()),
+                    a(id(DEVICE)),
+                ],
+            ),
+            (
+                "emails_touch",
+                vec![acct(), u(next), A::Arr((0..N).map(mail).collect())],
+            ),
+            (
+                "keywords_remove",
+                vec![acct(), u(next), s("$seen"), emails(2)],
+            ),
+            ("keywords_add", vec![acct(), u(next), s("$seen"), emails(0)]),
+            (
+                "keywords_remove",
+                vec![acct(), u(next), s("$flagged"), emails(3)],
+            ),
+            (
+                "keywords_add",
+                vec![acct(), u(next), s("$flagged"), emails(1)],
+            ),
+        ];
+        for i in 0..N {
+            calls.push((
+                "memberships_remove",
+                vec![acct(), u(next), a(ring(i)), A::Arr(vec![mail(i)])],
+            ));
+        }
+        for i in 0..N {
+            calls.push((
+                "memberships_add",
+                vec![acct(), u(next), a(ring(i + 1)), A::Arr(vec![mail(i)])],
+            ));
+        }
+        calls.push((
+            "mailboxes_touch",
+            vec![
+                acct(),
+                u(next),
+                u(N as u64),
+                A::Arr((0..N).map(ring).collect()),
+            ],
+        ));
+        calls.push((
+            "flag_receipt_add",
+            vec![
+                acct(),
+                u(next),
+                a(id(1)),
+                a(bytes(0xD1, 32)),
+                u(old),
+                a(V::By(vec![1; N])),
+            ],
+        ));
+        assert_eq!(calls.len(), td_db_client::wire::CALLS_MAX);
+
+        let before = dumps(m, e);
+        let mut over = calls.clone();
+        over.push(calls[1].clone());
+        assert_eq!(
+            m.txn(e, FRONTEND, &over),
+            End::Other("NotSent(Range(\"calls\"))".into())
+        );
+        assert_eq!(dumps(m, e), before);
+
+        assert_eq!(ok(m.txn(e, FRONTEND, &calls)), [vec![V::U(next)]]);
+        let acct1 = [acct()];
+        assert_eq!(
+            m.query(e, OWNER, "account_state", &acct1),
+            [vec![V::U(next), V::U(0)]]
+        );
+        let ringed = |r: &Vec<V>| r[0].by()[0] == 0xE0;
+        let members: Vec<Vec<V>> = m
+            .query(e, OWNER, "dump_memberships", &acct1)
+            .into_iter()
+            .filter(ringed)
+            .collect();
+        let moved: Vec<Vec<V>> = (0..N)
+            .map(|i| vec![mail(i), ring(i + 1), V::U(next)])
+            .collect();
+        assert_eq!(members, moved);
+        let words: Vec<Vec<V>> = m
+            .query(e, OWNER, "dump_keywords", &acct1)
+            .into_iter()
+            .filter(ringed)
+            .collect();
+        let set: Vec<Vec<V>> = (0..N)
+            .filter_map(|i| match i % 4 {
+                0 => Some(vec![mail(i), txt("$seen"), V::U(next)]),
+                1 => Some(vec![mail(i), txt("$flagged"), V::U(next)]),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(words, set);
+        // A change an email in update order, then one a mailbox in id
+        // order, all at `next`.
+        let mut want: Vec<Vec<V>> = (0..N)
+            .map(|i| vec![V::U(next), V::U(i as u64), V::U(3), V::U(2), mail(i)])
+            .collect();
+        want.extend((0..N).map(|i| {
+            let op = (N + i) as u64;
+            vec![V::U(next), V::U(op), V::U(1), V::U(2), ring(i)]
+        }));
+        assert_eq!(m.query(e, OWNER, "dump_changes", &acct1), want);
+        assert_eq!(
+            m.query(e, OWNER, "flag_receipt", &[acct(), a(id(1))]),
+            [vec![
+                bytes(0xD1, 32),
+                V::U(old),
+                V::U(next),
+                V::By(vec![1; N])
+            ]]
+        );
+    });
+}
+
 /// postgres_receipt_expiry::admit for flag receipts: at 1,024 live ones
 /// a publication is refused Capacity; past 60 s they go, and it commits.
 #[test]
@@ -992,7 +1185,7 @@ fn flag_receipts_are_admitted_as_postgres_admits_them() {
         ));
         let p = plan_flags(m, e, DEVICE, 1, BATCH);
         let before = dumps(m, e);
-        let last = (p.calls.len() - 1) as u8;
+        let last = (p.calls.len() - 1) as u16;
         assert_eq!(
             m.txn(e, FRONTEND, &p.calls),
             End::Refused(last, m.code("capacity"))
@@ -1087,7 +1280,7 @@ fn a_publication_s_guards_refuse_and_apply_nothing() {
             "keywords_remove",
             vec![a(id(ACCOUNT)), u(11), s("$seen"), ids(&[4])],
         ));
-        let at = (broken.len() - 1) as u8;
+        let at = (broken.len() - 1) as u16;
         assert_eq!(
             m.txn(e, FRONTEND, &broken),
             End::Refused(at, m.code("integrity"))

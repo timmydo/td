@@ -270,7 +270,7 @@ Only the first 4,096 bytes are used; the rest is zero.
 off  len  field
 0    16   checksum        H128 of bytes 16..4096
 16   8    magic           "TDDBSUP1"
-24   4    format          u32, 1
+24   4    format          u32, 2
 28   4    copy            u32, 0..3
 32   16   store_id        random at creation, never changes
 48   16   store_epoch     random; replaced by restore, import, promotion
@@ -313,6 +313,16 @@ replay check each addition besides. Where the archive ends in
 commits, chain and clock is the archive's own to say (section 17).
 The schema's version and digest are the catalog head's (section 15),
 not the superblock's.
+
+A build opens a store of its own format only, and any change to what a
+store may hold that an earlier build would misread bumps the format: the
+earlier build then refuses the store `Format` at open, before it reads
+anything else, rather than failing later on what it cannot read, and a
+rollback to a retained deployment (AGENTS.md, principle 6) is refused
+cleanly. Format 2 lets a receipt list a statement a call, up to 520
+(section 12), which format 1 reads as corrupt; a build of format 2
+refuses a format 1 store, and there is no upgrade in place: export and
+import carry a store across (section 17).
 
 Integers are little endian in every format here except inside keys.
 Open reads all four copies and takes the highest valid sequence, even
@@ -1301,7 +1311,10 @@ more, at most 4.5 MiB, until it ends. Plans keep at most 4 MiB, their
 scratch included while they are made.
 
 As built (section 16) a slot holds three 260 KiB frame buffers and 1,024
-blob handles, 821 KiB. Executors are not per slot but a pool:
+blob handles, 821 KiB. Beside them, outside the budget with the slot
+tables the service root admits, each slot keeps its `Txn`'s persistent
+statement ids, 520 of 4 bytes: 264 KiB over the default 130 slots,
+1.0 MiB at the most, 510. Executors are not per slot but a pool:
 `executors` of them (default the connections, at most 16) that the
 connections' queries share, each role within its share and a query
 finding none waiting for one at most 100 ms and then answered `Busy`
@@ -1367,7 +1380,9 @@ with the defaults and a small schema the budget holds 148 MB, 115 MB
 with one executor (2.2 MB each); the process is a few MB resident at
 start, a buffer's pages touched as it is used. A connection thread's
 stack is 1 MiB of address space, of which it touches what it uses,
-and the writer's 8 MiB, holding a group's 64 calls of 64. The slots'
+and the writer's 8 MiB, of which a group takes about 97 KiB: one
+table of 520 decoded calls of 184 bytes, which each member fills as
+it runs, its requests' calls decoded again in order. The slots'
 buffers are most of it and the first place to look for memory.
 
 ## 11. Blobs
@@ -1476,10 +1491,26 @@ snapshot is pinned.
 
 There are no interactive write transactions. A client sends one `Txn`
 message: an operation id, the store epoch, an expiry, a deadline, and
-1 to 64 calls of declared commands with their parameters. The writer
+1 to 520 calls of declared commands with their parameters. The writer
 runs the calls in order against the newest state and commits all or
 none. Write transactions are therefore strictly serializable, and the
 writer never waits on a client.
+
+The call count is sized for td-mta's largest Email/set flag batch, 256
+updates over 256 affected mailboxes, which must publish as one
+transaction with one sequence advance: a split batch would advance the
+sequence per part, show readers its parts' states and hold its
+`ifInState` for the first part only. A `for` walks one array (section
+13), so a call is what pairs a mailbox with its emails, one a mailbox
+gained and one a mailbox left beside eight other calls: 8 + 2 × 256 =
+520. A call's own cost is fixed and small: its frame's two-byte
+statement, the eight bytes of id and length it adds to the canonical
+bytes the digest covers, a four-byte statement id in its connection's
+slot and in the receipt and a decoded call in the writer's one table
+(section 10). Every bound on work (visits, row writes, tree operations,
+log payload, storage reads, foreign key checks, the result, the
+deadline) is the transaction's, whatever its calls; a call index is a
+`u16`.
 
 Read-modify-write is a snapshot read, client computation, then a
 transaction whose commands begin with `require` guards on what was
@@ -1682,7 +1713,9 @@ found only: it neither proves nor fences the asked one.
 Uncertainty is resolved by the engine, not by application tables. The
 receipts tree maps (role id `u16`, `op_id`) to the request digest,
 `commit_seq`, `expires_ms`, the schema version, the persistent ids of
-the statements called and the transaction's result (at most 16 KiB). The
+the statements called, one a call, and the transaction's result (at most
+16 KiB). Its head is one row of at most 2,141 bytes, a list format 1
+stores could not hold (section 3). The
 receipt is an ordinary put among the transaction's own operations, so it
 commits, replays and ships with them.
 
@@ -1706,7 +1739,7 @@ The engine takes role and statement ids from the server as opaque
 persistent ids and stores and compares them; grants are the server's.
 `run_group` takes transactions and `Resolve`s in one queue, so a fence
 commits in its group like a transaction. For a `Txn` it checks, in
-order: the request's own bounds (a role, at most 64 statements), the
+order: the request's own bounds (a role, at most 520 statements), the
 epoch, the 24-hour bound, the receipt, the expiry (past when below the
 group's clock), the deadline, room in the log for its fixed record, then
 runs the program (above); a `Resolve` needs room only for a fence. So a
@@ -3453,10 +3486,10 @@ withheld; `Corrupt` bit 0, a blob is named. Bodies:
 
 | Frame | Body |
 | --- | --- |
-| `Hello` | `protocol:u16` (1) `digest[32]` `name` |
+| `Hello` | `protocol:u16` (2) `digest[32]` `name` |
 | `Begin` | `max_age_ms:u32`, 1 to 300,000 |
 | `Query` | `statement:u16` arguments [continuation] |
-| `Txn` | `op_id[16] epoch[16] expires_ms:u64 deadline_ms:u32 n:u8` then `n` calls of `statement:u16` arguments |
+| `Txn` | `op_id[16] epoch[16] expires_ms:u64 deadline_ms:u32 n:u16` then `n` calls of `statement:u16` arguments |
 | `Resolve` | `op_id[16] epoch[16] expires_ms:u64` |
 | `BlobBegin` | `length:u64 sha256[32] timeout_ms:u32` |
 | `BlobData` | 1 to 65,536 bytes |
@@ -3467,7 +3500,7 @@ withheld; `Corrupt` bit 0, a blob is named. Bodies:
 | `Rows` | one or more rows |
 | `Done` | `rows:u32 work:u64` [continuation] |
 | `Committed` | `commit_seq:u64` result |
-| `Aborted` | `reason:u8 call:u8 code:u16` |
+| `Aborted` | `reason:u8 call:u16 code:u16` |
 | `Ticket` | `id[32]` |
 | `Bytes` | the bytes read |
 | `Woken` | `n:u8` then `n` of `counter:u64` |
@@ -3481,7 +3514,7 @@ withheld; `Corrupt` bit 0, a blob is named. Bodies:
 `Hello` name, the client's own for `Stats`, at most 64. `Ready`'s
 limits are `blob_max:u64` (at most 1 GiB), `snapshot_age_max_ms:u32`,
 `statement_deadline_ms:u32`, `txn_deadline_max_ms:u32` and
-`idle_ms:u32`. A `Txn` carries 1 to 64 calls and a deadline of 1 to
+`idle_ms:u32`. A `Txn` carries 1 to 520 calls and a deadline of 1 to
 10,000 ms from its receipt; a `Wait` 1 to 64 channels by declaration
 index, ascending, and at most 30,000 ms; an upload at most 1 GiB and
 3,600,000 ms; a read 1 to 262,140 bytes. A continuation is 1 to 9,052
@@ -4686,6 +4719,7 @@ before it was set keep their binding.
 | Roles / channels | 16 / 64 |
 | Role / statement ids | 1 – 65,534, 65,535 the admin's / 1 – 2^32 − 1 |
 | Row formats per table | 65,535 |
+| Store format | 2 (section 3) |
 | Catalog format | 1; source and map in 3,968-byte chunks |
 | Abort codes | 256, each 1 – 65,535 |
 | Parameters per statement | 32; array elements 1,024 |
@@ -4710,12 +4744,12 @@ before it was set keep their binding.
 | Storage reads | 4,096 per query, a cut past them; 256 per transaction |
 | Row visits per transaction | 65,536 (section 12), a command's head get one |
 | Cursors a transaction holds open | 16 |
-| Calls per transaction | 64 |
+| Calls per transaction | 520 |
 | Row writes / tree operations per transaction | 4,096 / 32,768 program calls; receipt and blob links outside |
 | Log payload per transaction / group | 4 MiB / 8 MiB |
 | Transactions per group | 64 |
 | Transaction result (receipt) | 16 KiB |
-| Statements per receipt | 64 |
+| Statements per receipt | 520, one a call |
 | Receipt expiry | at most 24 h ahead; kept 1 h past it |
 | Receipts per maintenance step | 1,024 |
 | Operation lifetime | 24 h |

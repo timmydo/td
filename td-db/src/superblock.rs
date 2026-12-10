@@ -8,7 +8,10 @@ use crate::io::Storage;
 use crate::layout::{Pointer, BLOCK64, SECTOR};
 
 pub const MAGIC: &[u8; 8] = b"TDDBSUP1";
-pub const FORMAT: u32 = 1;
+/// Bumped whenever the store may hold what an earlier build would
+/// misread (DESIGN.md §3): 2 lets a receipt list 520 statements, which
+/// a build of format 1 reads as corrupt.
+pub const FORMAT: u32 = 2;
 /// Bytes of a superblock copy that carry data; the rest of its block is
 /// zero and never read.
 pub const LEN: usize = SECTOR;
@@ -400,11 +403,13 @@ mod tests {
         // The format is judged before the slot, the slot before the rest.
         let misplaced = bytes_with(&sb, 2, |b| b[224] = 0xAB);
         assert_eq!(Superblock::decode(&misplaced, 0), Ok(None));
-        let foreign = bytes_with(&sb, 2, |b| b[24] = 2);
-        assert_eq!(
-            Superblock::decode(&foreign, 0),
-            Err(Error::Format("superblock format"))
-        );
+        for format in [FORMAT - 1, FORMAT + 1] {
+            let foreign = bytes_with(&sb, 2, |b| b[24..28].copy_from_slice(&format.to_le_bytes()));
+            assert_eq!(
+                Superblock::decode(&foreign, 0),
+                Err(Error::Format("superblock format"))
+            );
+        }
     }
 
     /// Without FLAG_ARCHIVE the archived LSN is zero: written zero
@@ -521,7 +526,7 @@ mod tests {
         }
         sb.flags = 0;
         sb.encode(1, &mut buf);
-        buf[24] = 2;
+        buf[24..28].copy_from_slice(&(FORMAT + 1).to_le_bytes());
         let checksum = H128::of(&buf[16..]);
         buf[..16].copy_from_slice(&checksum.0);
         assert_eq!(

@@ -22,7 +22,7 @@ use crate::schema::{Body, Param, Schema, Statement};
 use core::fmt;
 
 /// The protocol `Hello` presents.
-pub const PROTOCOL: u16 = 1;
+pub const PROTOCOL: u16 = 2;
 /// The largest length word: what follows it, kind, flags and zero
 /// included.
 pub const FRAME_MAX: usize = 256 << 10;
@@ -44,8 +44,12 @@ pub const RESULT_MAX: usize = 16 << 10;
 /// of 1,120 bytes, and a 16-byte tag (DESIGN.md §16). The executor's
 /// own sum is asserted equal at compile time.
 pub const CONTINUATION_MAX: usize = 4 + 8 * (1 + 4 + 2 + 2 + 1120) + 16;
-/// Calls in one `Txn`.
-pub const CALLS_MAX: usize = 64;
+/// Calls in one `Txn`: td-mta's largest flag batch, eight calls and
+/// one a mailbox gaining or losing emails, 256 mailboxes each way
+/// (DESIGN.md §12).
+pub const CALLS_MAX: usize = 520;
+// A `Txn`'s count and an abort's call are `u16`s.
+const _: () = assert!(CALLS_MAX <= u16::MAX as usize);
 /// Channels one `Wait` names.
 pub const WAIT_CHANNELS: usize = 64;
 /// A `Hello`'s client name, in bytes.
@@ -543,15 +547,15 @@ impl Admin {
     }
 }
 
-/// The calls of a `Txn` as they arrived, each decoded again from its
-/// offset when read; [`Request::decode`] checked them all.
+/// The calls of a `Txn` as they arrived, decoded again in order when
+/// read, so that no table of offsets grows with the call count;
+/// [`Request::decode`] checked them all.
 #[derive(Clone, Copy, Debug)]
 pub struct Calls<'a> {
     statements: &'a [Statement],
     params: &'a [Param],
     bytes: &'a [u8],
-    n: u8,
-    at: [u32; CALLS_MAX],
+    n: u16,
 }
 
 /// One call of a `Txn`: a command's declaration index and its
@@ -576,18 +580,25 @@ impl<'a> Calls<'a> {
         self.bytes
     }
 
+    /// Call `i`, decoding the calls before it.
     pub fn get(&self, i: usize) -> Option<Call<'a>> {
-        if i >= self.len() {
-            return None;
-        }
-        let at = *self.at.get(i)? as usize;
-        let mut r = Reader::new(self.bytes.get(at..)?);
-        call(&mut r, self.statements, self.params, false).ok()
+        self.iter().nth(i)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Call<'a>> + 'a {
-        let s = *self;
-        (0..s.len()).map_while(move |i| s.get(i))
+        let (statements, params) = (self.statements, self.params);
+        let mut r = Reader::new(self.bytes);
+        let mut left = self.len();
+        // Ended at the first call that does not decode: past it the
+        // bytes are misaligned.
+        core::iter::from_fn(move || {
+            left = left.checked_sub(1)?;
+            let c = call(&mut r, statements, params, false).ok();
+            if c.is_none() {
+                left = 0;
+            }
+            c
+        })
     }
 }
 
@@ -793,11 +804,9 @@ impl<'a> Request<'a> {
             }
             Kind::Txn => {
                 let head = txn_head(&mut r)?;
-                let n = range(r.u8()?, 1, CALLS_MAX as u8, "calls")?;
+                let n = range(r.u16()?, 1, CALLS_MAX as u16, "calls")?;
                 let start = r.at();
-                let mut at = [0u32; CALLS_MAX];
-                for slot in at.iter_mut().take(usize::from(n)) {
-                    *slot = u32::try_from(r.at() - start).map_err(|_| WireError::Long)?;
+                for _ in 0..n {
                     call(&mut r, schema.statements(), schema.params(), false)?;
                 }
                 Request::Txn {
@@ -807,7 +816,6 @@ impl<'a> Request<'a> {
                         params: schema.params(),
                         bytes: body.get(start..r.at()).ok_or(WireError::Short)?,
                         n,
-                        at,
                     },
                 }
             }
@@ -916,7 +924,7 @@ impl<'a> Request<'a> {
             }
             Request::Txn { head, calls } => {
                 put_txn_head(&mut w, &head)?;
-                w.u8(range(calls.n, 1, CALLS_MAX as u8, "calls")?)?;
+                w.u16(range(calls.n, 1, CALLS_MAX as u16, "calls")?)?;
                 w.bytes(calls.bytes)?;
             }
             Request::Resolve(r) => {
@@ -1016,7 +1024,7 @@ pub fn encode_txn(
     let n = range(calls.len(), 1, CALLS_MAX, "calls")?;
     let mut w = Writer::frame(buf, Kind::Txn, 0)?;
     put_txn_head(&mut w, head)?;
-    w.u8(n as u8)?;
+    w.u16(u16::try_from(n).map_err(|_| WireError::Range("calls"))?)?;
     for c in calls {
         let params = params_of(schema.statements(), schema.params(), c.statement, false)?;
         w.u16(c.statement)?;
@@ -1162,7 +1170,7 @@ pub enum Answer<'a> {
     },
     Aborted {
         reason: AbortReason,
-        call: u8,
+        call: u16,
     },
     Absent,
     Forgotten,
@@ -1256,7 +1264,7 @@ impl<'a> Answer<'a> {
             }
             Kind::Aborted => {
                 let reason = r.u8()?;
-                let call = r.u8()?;
+                let call = r.u16()?;
                 let code = r.u16()?;
                 let reason = match reason {
                     0 => AbortReason::Constraint(code),
@@ -1431,7 +1439,7 @@ impl<'a> Answer<'a> {
                     return Err(WireError::Range("abort call"));
                 }
                 w.u8(reason.byte())?;
-                w.u8(call)?;
+                w.u16(call)?;
                 w.u16(match reason {
                     AbortReason::Constraint(code) => code,
                     _ => 0,

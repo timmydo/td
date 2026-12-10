@@ -10,7 +10,7 @@ use td_db::engine::{Abort, Engine, Outcome, Request, TxnRequest};
 use td_db::sim::{SimClock, SimStorage};
 use td_db::store::CreateOptions;
 use td_db_client::schema::{Body, Schema, StepKind, Ty};
-use td_db_client::wire::{encode_args, Arg, Args, BUF};
+use td_db_client::wire::{encode_args, encode_txn, Arg, Args, CallIn, TxnHead, BUF};
 use td_db_plan::Plans;
 use td_db_server::catalog::{Activation, Catalog, Prepared, ADMIN_ROLE};
 use td_db_server::exec::{Call, Done, ExecError, Executor, Upload};
@@ -327,6 +327,27 @@ fn decode_result(types: &[Type], counted: bool, b: &mut &[u8], rows: &mut Vec<Ve
 /// A query page: its end, its rows and its continuation.
 pub type Page = (Done, Vec<Vec<V>>, Vec<u8>);
 
+/// Each array argument's values, for [`args`].
+fn arrays(a: &[A]) -> Vec<Vec<Value<'_>>> {
+    a.iter()
+        .map(|x| match x {
+            A::Arr(xs) => xs.iter().map(V::value).collect(),
+            A::V(_) => vec![],
+        })
+        .collect()
+}
+
+/// A call's arguments, its arrays' values from [`arrays`].
+fn args<'a>(a: &'a [A], arrays: &'a [Vec<Value<'a>>]) -> Vec<Arg<'a>> {
+    a.iter()
+        .zip(arrays)
+        .map(|(x, arr)| match x {
+            A::V(v) => Arg::Value(v.value()),
+            A::Arr(_) => Arg::Array(arr),
+        })
+        .collect()
+}
+
 /// The store, its schema and executor: what a td-mta connection holds.
 pub struct Mta<'s> {
     pub s: &'s Schema<'s>,
@@ -340,7 +361,7 @@ pub enum End {
     /// The returning calls' rows, in call order.
     Committed(Vec<Vec<V>>),
     /// A guard or constraint: the call and the code (0 undeclared).
-    Refused(u8, u16),
+    Refused(u16, u16),
     Other(String),
 }
 
@@ -376,25 +397,40 @@ impl<'s> Mta<'s> {
     }
 
     fn wire(&self, st: u16, a: &[A]) -> Vec<u8> {
-        let arrays: Vec<Vec<Value<'_>>> = a
-            .iter()
-            .map(|x| match x {
-                A::Arr(xs) => xs.iter().map(V::value).collect(),
-                A::V(_) => vec![],
-            })
-            .collect();
-        let args: Vec<Arg<'_>> = a
-            .iter()
-            .zip(&arrays)
-            .map(|(x, arr)| match x {
-                A::V(v) => Arg::Value(v.value()),
-                A::Arr(_) => Arg::Array(arr),
-            })
-            .collect();
+        let arrays = arrays(a);
+        let args = args(a, &arrays);
         let range = self.s.statements()[usize::from(st)].params.range();
         let mut buf = vec![0u8; BUF];
         let n = encode_args(&mut buf, &self.s.params()[range], &args).unwrap();
         buf[..n].to_vec()
+    }
+
+    /// Whether a client sends `calls` as one `Txn`: at most
+    /// `CALLS_MAX` of them, in one frame.
+    fn sendable(
+        &self,
+        head: &TxnHead,
+        sts: &[u16],
+        calls: &[(&str, Vec<A>)],
+    ) -> Result<(), String> {
+        let arrays: Vec<_> = calls.iter().map(|(_, a)| arrays(a)).collect();
+        let args: Vec<_> = calls
+            .iter()
+            .zip(&arrays)
+            .map(|((_, a), arr)| args(a, arr))
+            .collect();
+        let ins: Vec<CallIn<'_>> = sts
+            .iter()
+            .zip(&args)
+            .map(|(st, a)| CallIn {
+                statement: *st,
+                args: a,
+            })
+            .collect();
+        let mut frame = vec![0u8; BUF];
+        encode_txn(&mut frame, self.s, head, &ins)
+            .map(drop)
+            .map_err(|e| format!("NotSent({e:?})"))
     }
 
     fn args<'b>(&self, st: u16, bytes: &'b [u8]) -> Args<'b>
@@ -444,6 +480,15 @@ impl<'s> Mta<'s> {
         let request: Vec<u8> = bytes.concat();
         let role_id = self.cat.roles()[usize::from(self.s.role(role).unwrap())];
         let epoch = e.superblock().store_epoch;
+        let head = TxnHead {
+            op_id: op,
+            epoch,
+            expires_ms: NOW as u64 + 3_600_000,
+            deadline_ms: 10_000,
+        };
+        if let Err(e) = self.sendable(&head, &sts, calls) {
+            return End::Other(e);
+        }
         let decoded: Vec<(Vec<Type>, bool)> =
             sts.iter().map(|st| result_types(self.s, *st)).collect();
         let prog = self.ex.command(role, &cs);
@@ -451,7 +496,7 @@ impl<'s> Mta<'s> {
             role: role_id,
             op_id: op,
             epoch,
-            expires_ms: NOW as u64 + 3_600_000,
+            expires_ms: head.expires_ms,
             schema_version: self.s.version(),
             statements: &ids,
             request: &request,

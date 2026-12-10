@@ -307,6 +307,49 @@ fn params<'a>(s: &'a Schema<'_>, st: u16) -> &'a [crate::schema::Param] {
     &s.params()[r]
 }
 
+/// td-mta's largest flag batch is one `Txn`: eight calls and one a
+/// mailbox gaining or losing emails, 256 mailboxes each way (DESIGN.md
+/// §12). The tests below follow the constant; this pins it.
+#[test]
+fn a_txn_carries_td_mta_s_largest_flag_batch() {
+    assert_eq!(CALLS_MAX, 8 + 2 * 256);
+    assert_eq!(CALLS_MAX, 520);
+}
+
+/// A `Txn`'s calls end at the first that does not decode, whatever
+/// the misaligned bytes after it would decode as.
+#[test]
+fn calls_end_at_the_first_that_does_not_decode() {
+    let s = schema();
+    let nothing = s.statement("nothing").unwrap();
+    let every = s.statement("every").unwrap();
+    let mut args = [0u8; 64];
+    let n = encode_args(
+        &mut args,
+        params(&s, nothing),
+        &[Arg::Value(Value::Uint(1))],
+    )
+    .unwrap();
+    let mut one = nothing.to_le_bytes().to_vec();
+    one.extend(&args[..n]);
+    // A query's id is refused once its two bytes are read; a whole call
+    // follows it.
+    let mut bytes = one.clone();
+    bytes.extend(every.to_le_bytes());
+    bytes.extend(&one);
+    let calls = Calls {
+        statements: s.statements(),
+        params: s.params(),
+        bytes: &bytes,
+        n: 3,
+    };
+    let mut it = calls.iter();
+    assert_eq!(it.next().map(|c| c.statement), Some(nothing));
+    assert!(it.next().is_none());
+    assert!(it.next().is_none());
+    assert!(calls.get(2).is_none());
+}
+
 #[test]
 fn every_frame_round_trips() {
     let s = schema();
@@ -462,7 +505,11 @@ fn every_frame_round_trips() {
             },
             Answer::Aborted {
                 reason: AbortReason::Constraint(u16::MAX),
-                call: 63,
+                call: CALLS_MAX as u16 - 1,
+            },
+            Answer::Aborted {
+                reason: AbortReason::Budget,
+                call: 256,
             },
             Answer::Aborted {
                 reason: AbortReason::Constraint(0),
@@ -661,6 +708,18 @@ fn rows_and_results_round_trip_by_their_items() {
             (3, o(Value::Uint(3)), None),
         ]
     );
+    // Calls past 255 are named, to the most a `Txn` carries.
+    let mut most = vec![st("nothing"); CALLS_MAX];
+    most[CALLS_MAX - 1] = st("one");
+    let last = row(&one, &[Value::Uint(5), Value::Text("x")]);
+    let mut at = vec![];
+    results(&s, &most, &last, &mut |c, _| at.push(c)).unwrap();
+    assert_eq!(at, [CALLS_MAX as u16 - 1]);
+    most.push(st("nothing"));
+    assert_eq!(
+        results(&s, &most, &last, &mut |_, _| ()),
+        Err(WireError::Range("calls"))
+    );
     // Short, long, or a count past a let's rows.
     let f = |b: &[u8]| results(&s, &calls, b, &mut |_, _| ());
     assert_eq!(f(&result[..result.len() - 1]), Err(WireError::Short));
@@ -710,12 +769,12 @@ fn malformed_frames_are_refused_by_rule() {
         .encode(b)
     });
     let q0 = query_body(every, &[0, 7, 0, 0, 0]);
-    let txn_head = |deadline: u32, n: u8| {
+    let txn_head = |deadline: u32, n: u16| {
         let mut b = vec![1; 16];
         b.extend([2; 16]);
         b.extend(5u64.to_le_bytes());
         b.extend(deadline.to_le_bytes());
-        b.push(n);
+        b.extend(n.to_le_bytes());
         b
     };
     let mut good_txn = txn_head(1, 1);
@@ -778,8 +837,9 @@ fn malformed_frames_are_refused_by_rule() {
     committed_withheld.push(1);
     let mut committed_big = 0u64.to_le_bytes().to_vec();
     committed_big.extend(vec![0; RESULT_MAX + 1]);
-    let aborted = |reason: u8, call: u8, code: u16| {
-        let mut b = vec![reason, call];
+    let aborted = |reason: u8, call: u16, code: u16| {
+        let mut b = vec![reason];
+        b.extend(call.to_le_bytes());
         b.extend(code.to_le_bytes());
         raw(Kind::Aborted as u8, 0, &b)
     };
@@ -967,8 +1027,8 @@ fn malformed_frames_are_refused_by_rule() {
             WireError::Range("calls"),
         ),
         (
-            "a txn of 65 calls",
-            raw(Kind::Txn as u8, 0, &txn_head(1, 65)),
+            "a txn of 521 calls",
+            raw(Kind::Txn as u8, 0, &txn_head(1, CALLS_MAX as u16 + 1)),
             WireError::Range("calls"),
         ),
         (
@@ -1109,7 +1169,11 @@ fn malformed_frames_are_refused_by_rule() {
             aborted(5, 1, 0),
             WireError::Range("abort call"),
         ),
-        ("call 64", aborted(0, 64, 0), WireError::Range("abort call")),
+        (
+            "call 520",
+            aborted(0, CALLS_MAX as u16, 0),
+            WireError::Range("abort call"),
+        ),
         (
             "woken of none",
             raw(Kind::Woken as u8, 0, &[0]),

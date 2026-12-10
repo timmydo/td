@@ -569,10 +569,13 @@ pub fn read<R: Read>(
                 f(Item::Header(&hd)).map_err(StreamError::Store)?;
             }
             KIND_SUPERBLOCK => {
-                let s = Superblock::decode(&small, 0)
-                    .ok()
-                    .flatten()
-                    .ok_or(bad("a superblock that does not decode"))?;
+                let s = match Superblock::decode(&small, 0) {
+                    Ok(Some(s)) => s,
+                    Err(Error::Format("superblock format")) => {
+                        return Err(bad("a superblock of another store format"));
+                    }
+                    _ => return Err(bad("a superblock that does not decode")),
+                };
                 let hd = header.ok_or(bad("a superblock before the header"))?;
                 if (s.store_id, s.store_epoch, s.sequence, s.commit_seq)
                     != (hd.store_id, hd.store_epoch, hd.sequence, hd.commit_seq)

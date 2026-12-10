@@ -762,7 +762,7 @@ pub fn results(
     schema: &Schema<'_>,
     statements: &[u16],
     bytes: &[u8],
-    f: &mut dyn FnMut(u8, Row<'_>),
+    f: &mut dyn FnMut(u16, Row<'_>),
 ) -> Result<(), WireError> {
     walk(schema, statements, bytes, &mut |_, _| {})?;
     walk(schema, statements, bytes, f)
@@ -772,11 +772,14 @@ fn walk(
     schema: &Schema<'_>,
     statements: &[u16],
     bytes: &[u8],
-    f: &mut dyn FnMut(u8, Row<'_>),
+    f: &mut dyn FnMut(u16, Row<'_>),
 ) -> Result<(), WireError> {
     let mut r = Reader::new(bytes);
     for (call, &st) in statements.iter().enumerate() {
-        let call = u8::try_from(call).map_err(|_| WireError::Range("calls"))?;
+        let call = u16::try_from(call)
+            .ok()
+            .filter(|_| call < super::CALLS_MAX)
+            .ok_or(WireError::Range("calls"))?;
         let (shape, n) = match Returns::of(schema, st)? {
             Returns::Nothing => continue,
             Returns::Row(shape) => (shape, 1),

@@ -79,7 +79,7 @@ pub(crate) trait Access {
     fn now_ms(&self) -> u64;
     fn commit_seq(&self) -> u64;
     fn store_epoch(&self) -> [u8; 16];
-    fn set_call(&mut self, call: u8);
+    fn set_call(&mut self, call: u16);
     fn get(&mut self, tree: u32, key: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<bool, Stop>;
     fn open(
         &mut self,
@@ -126,7 +126,7 @@ impl Tx<'_> {
 
     /// The call the program is running, which the engine's own aborts
     /// (`Budget`, `Deadline`) name.
-    pub fn set_call(&mut self, call: u8) {
+    pub fn set_call(&mut self, call: u16) {
         self.access.set_call(call);
     }
 

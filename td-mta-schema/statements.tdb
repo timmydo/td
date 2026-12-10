@@ -274,7 +274,11 @@ command keywords_remove(account bytes(16), next u64, keyword text(255),
 
 -- `INSERT INTO td_mta.memberships(account,email_id,mailbox_id,changed)
 -- SELECT $1,id,target,$5 FROM unnest(..) WHERE insert_target`, one call
--- a target mailbox.
+-- a target mailbox. A call is what pairs a mailbox with its emails, as
+-- td-db cannot pair two arrays, so a flag publication takes one call a
+-- mailbox gained and one a mailbox left beside its eight others: at
+-- MAX_MAILBOXES 256 mailboxes each way, 520, a Txn's most (td-db
+-- DESIGN.md 12), and the whole batch publishes as one Txn.
 command memberships_add(account bytes(16), next u64, mailbox bytes(16),
                         emails [bytes(16); 256]) for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;

@@ -68,6 +68,7 @@ use td_db::row::{Field, ROW_MAX};
 use td_db::txn::{Program, Stop, Tx};
 use td_db::types::{Column, Type};
 use td_db_client::schema::{IndexKind, Run, Schema, TABLE_COLUMNS};
+use td_db_client::wire::CALLS_MAX;
 use td_db_plan::{
     Body, Plan, Plans, FRAME_BODY, PLACES, QUERY_READS, REGISTERS, TRIGRAM_PART, WORK_MAX,
 };
@@ -322,7 +323,7 @@ pub(crate) struct FkCheck {
     pub fk: u32,
     /// A parent check's child key, or a child check's path prefix.
     pub extra: (usize, usize),
-    pub call: u8,
+    pub call: u16,
 }
 
 /// What one statement spent, against its plan's bounds.
@@ -427,7 +428,7 @@ pub(crate) struct Ctx<'c> {
     pub args: &'c Args<'c>,
     pub uploads: &'c [Upload<'c>],
     pub caller: &'c str,
-    pub call: u8,
+    pub call: u16,
     pub plan: Plan,
     pub query: bool,
     /// A query's continuation, parsed into `State::res`.
@@ -1145,7 +1146,10 @@ impl Executor<'_> {
         // Nothing outlives a run: the queue starts empty every time.
         self.fk_reset(tx.now_ms());
         for (i, call) in calls.iter().enumerate() {
-            let n = u8::try_from(i).map_err(|_| Stop::Error(Error::Invalid("over 64 calls")))?;
+            let n = u16::try_from(i)
+                .ok()
+                .filter(|_| i < CALLS_MAX)
+                .ok_or(Stop::Error(Error::Invalid("over 520 calls")))?;
             tx.set_call(n);
             self.check_args(call).map_err(|e| match e {
                 ExecError::Invalid(m) => Stop::Error(Error::Invalid(m)),

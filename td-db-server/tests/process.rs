@@ -844,6 +844,100 @@ fn an_admin_migration_builds_while_clients_write_and_activates() {
     assert!(f.stop(child).success());
 }
 
+/// A `Txn` carries at most 520 calls (DESIGN.md §12): that many
+/// commit through the writer, their resend is answered from a receipt
+/// listing each, an abort names a call past 255, and one more is not
+/// sent.
+#[test]
+fn a_txn_of_its_most_calls_commits_and_names_each() {
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let epoch = c.hello(&digest(V1.as_bytes()), "t").unwrap().store_epoch;
+    let st = s.statement("put").unwrap();
+    let most = wire::CALLS_MAX as u32;
+    let args = |ids: &mut dyn Iterator<Item = u32>| -> Vec<[Arg<'static>; 2]> {
+        ids.map(|id| {
+            [
+                Arg::Value(Value::Uint(id.into())),
+                Arg::Value(Value::Uint(1)),
+            ]
+        })
+        .collect()
+    };
+    fn calls_of<'a>(st: u16, args: &'a [[Arg<'static>; 2]]) -> Vec<CallIn<'a>> {
+        args.iter()
+            .map(|a| CallIn {
+                statement: st,
+                args: a,
+            })
+            .collect()
+    }
+    let rows = args(&mut (0..most));
+    let h = head(&mut c, epoch, op_id(1));
+    let seq = match c.txn(&h, &calls_of(st, &rows)) {
+        Outcome::Committed { commit_seq, .. } => commit_seq,
+        o => panic!("{o:?}"),
+    };
+    match c.txn(&h, &calls_of(st, &rows)) {
+        Outcome::Committed { commit_seq, .. } => assert_eq!(commit_seq, seq),
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(all(&mut c).len(), wire::CALLS_MAX);
+    // The last call puts row 0 again: the conflict names it.
+    let last = args(&mut (most..2 * most - 1).chain([0]));
+    let h = head(&mut c, epoch, op_id(2));
+    assert_eq!(
+        c.txn(&h, &calls_of(st, &last)),
+        Outcome::Aborted {
+            reason: wire::AbortReason::Constraint(0),
+            call: most as u16 - 1,
+        }
+    );
+    let over = args(&mut (most..=2 * most));
+    let h = head(&mut c, epoch, op_id(3));
+    assert!(matches!(
+        c.txn(&h, &calls_of(st, &over)),
+        Outcome::NotSent(Error::Request(_))
+    ));
+    assert_eq!(all(&mut c).len(), wire::CALLS_MAX);
+    drop(c);
+    assert!(f.stop(child).success());
+}
+
+/// A `Hello` of protocol 1, whose `Txn` count and abort call were one
+/// byte each, is refused, so that no older client misreads a frame.
+#[test]
+fn a_hello_of_the_previous_protocol_is_denied() {
+    assert_eq!(wire::PROTOCOL, 2);
+    let f = Fixture::new(Some(V1), &config(""));
+    let child = f.start();
+    let dg = digest(V1.as_bytes());
+    let mut raw = UnixStream::connect(f.socket("app")).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut b = vec![0u8; BUF];
+    let n = wire::Request::Hello {
+        protocol: 1,
+        digest: &dg,
+        name: "old",
+    }
+    .encode(&mut b)
+    .unwrap();
+    raw.write_all(&b[..n]).unwrap();
+    raw.read_exact(&mut b[..HEAD]).unwrap();
+    let head = wire::Head::parse(&b[..HEAD]).unwrap();
+    let mut body = vec![0u8; head.body];
+    raw.read_exact(&mut body).unwrap();
+    assert_eq!(
+        wire::Answer::decode(head, &body),
+        Ok(wire::Answer::Denied("protocol"))
+    );
+    drop(raw);
+    assert!(f.stop(child).success());
+}
+
 #[test]
 fn a_stop_is_orderly_and_a_kill_recovers() {
     let f = Fixture::new(Some(V1), &config(""));

@@ -46,7 +46,7 @@ td-db trades generality for bounds. Compared with PostgreSQL:
   request path. A query that reaches its bound returns a partial page
   and a continuation instead of running on.
 - **One writer.** Writes are one-shot transactions: a message of up to
-  64 command calls, run in order by a single writer thread, all or
+  520 command calls, run in order by a single writer thread, all or
   none. There is no interactive `BEGIN ... COMMIT`; read-modify-write is
   a snapshot read followed by a command whose `require` guard checks
   what was read (§12 "Transactions").
@@ -758,7 +758,7 @@ A `command` is a sequence of steps run inside the writer:
 `notify CHANNEL` after the roles wakes clients waiting on that channel
 when the transaction commits. `now()` is the store's clock for the
 whole transaction, and `caller()` the calling role's name. A
-transaction may call up to 64 commands; they run in order and commit
+transaction may call up to 520 commands; they run in order and commit
 all or none.
 
 ### Checking a schema before you use it
@@ -937,7 +937,7 @@ query again: Ok(Done { partial: false, rows: 12, work: 13 })
 
 ### Transactions
 
-`txn(&head, &calls)` sends up to 64 `CallIn { statement, args }` as one
+`txn(&head, &calls)` sends up to 520 `CallIn { statement, args }` as one
 transaction. The `TxnHead` holds:
 
 - `op_id`: 16 bytes naming this operation. The server keeps a receipt
@@ -1974,6 +1974,8 @@ Messages are as the programs print them.
 | `a store's first version declares no migration command` (from `create`) | A store's first version declares its migration commands only in a later version. |
 | `refused: the catalog: ...` / `a catalog of unknown format N` (from `prepare`) | The server could not read the store's own catalog: a damaged store, or one a newer server wrote. Run `verify`. |
 | `refused: begin it first` / `refused: its builds are not done` | The prepared migration has builds: run `begin`, then wait for `migration ready` in `stats`. |
+| `unsupported store format: superblock format` (at open) | A td-db of another store format made the store (§3): a build opens only its own. Export it with the build that made it and import the export with this one. |
+| `a malformed backup: a superblock of another store format` (from `restore` or `verify-backup`) | The backup was taken by a td-db of another store format (§3), and is refused before anything is written. Restore it with the build that took it, export, and import the export with this one. |
 | `another process holds the store` | A server (or another command) has the store open. Stop it; `stop` returns once the store is free. |
 | `another process holds the archive` | `prune-archive` while the server runs. Stop it first. |
 | `a btrfs store must be no-copy-on-write (DESIGN.md §3)` | The file was copied with `cp` or similar onto btrfs and lost the flag. Use backup and restore, or export and import, to move a store. |
