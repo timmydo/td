@@ -1,0 +1,1012 @@
+-- A frozen snapshot of td-mta-schema/mail.tdb at 67cd82449, td-mta's 63
+-- tables (PostgreSQL schema 46), deliberately not kept in sync; the live
+-- schema is measured in td-mta-schema. scale.rs adds the statements.
+
+-- td-mta's tables as td-db holds them, mapped from PostgreSQL schema 46
+-- by src/map.rs. Tables follow the PostgreSQL migration order. Names
+-- match PostgreSQL's, indexes and unique constraints included, so the
+-- converter and the mapping tests can pair them by name. Statements
+-- and roles come later; this file declares tables only.
+--
+-- Shapes: an 8-byte big-endian sequence is u64; a timestamp is time
+-- (milliseconds); each bigint takes the narrowest type its PostgreSQL
+-- check allows; a length check is a declared bound. A check that only
+-- restates a bound the type holds is not repeated. Chunk tables are
+-- blob columns, and a value past the 64 KiB row is a blob or a child
+-- row. Where a foreign key's columns lead no PostgreSQL index, td-db
+-- requires one, named <table>_<columns>_fk.
+
+store mail version 1;
+
+-- td-mta's store epoch, which every PostgreSQL ledger row repeats: the
+-- stored configuration and device creation digests are bound to it.
+table store_identity {
+    singleton bool,
+    epoch bytes(16),
+    primary key (singleton),
+    check (singleton),
+}
+
+table config_materials {
+    id bytes(16),
+    kind u8,
+    length u32,
+    checksum bytes(32),
+    content blob,
+    primary key (id),
+    check (kind >= 1 and kind <= 6),
+    check (length <= 131072),
+    check (length > 0 or kind in (5, 6)),
+    check (length <= case when kind = 1 then 1026 when kind = 2 then 65536
+        when kind = 3 then 16384 when kind = 4 then 131072 else 16384 end),
+}
+
+table accounts {
+    id bytes(16),
+    sequence u64,
+    floor u64,
+    primary key (id),
+    check (floor <= sequence),
+}
+
+-- Reserved blob ids: an id outlives its manifest and is never reused.
+table blob_ids {
+    account bytes(16),
+    id bytes(16),
+    primary key (account, id),
+    foreign key (account) references accounts,
+}
+
+-- The manifest and its body; PostgreSQL's blob_chunks rows are `body`.
+table blobs {
+    account bytes(16),
+    id bytes(16),
+    length u32,
+    digest bytes(32),
+    created_at time,
+    changed u64,
+    body blob,
+    primary key (account, id),
+    foreign key (account, id) references blob_ids,
+    check (length <= 67108864),
+}
+
+table mailboxes {
+    account bytes(16),
+    id bytes(16),
+    name text(1024),
+    parent_id bytes(16)?,
+    role text(64)?,
+    sort_order u32,
+    subscribed bool,
+    changed u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    foreign key (account, parent_id) references mailboxes,
+    index mailboxes_parent (account, parent_id),
+    check (len(name) >= 1),
+    check (role is null or len(role) >= 1),
+    check (sort_order <= 2147483647),
+    check (parent_id is null or parent_id != id),
+}
+
+table threads {
+    account bytes(16),
+    id bytes(16),
+    changed u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+}
+
+table emails {
+    account bytes(16),
+    id bytes(16),
+    blob_id bytes(16),
+    thread_id bytes(16),
+    received_at time,
+    origin u8,
+    peer_family u8?,
+    peer_octets bytes(..16)?,
+    gateway text(64)?,
+    tls u8?,
+    ehlo text(255)?,
+    reverse_path text(254)?,
+    receipt_count u16?,
+    changed u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    foreign key (account, blob_id) references blobs,
+    foreign key (account, thread_id) references threads,
+    index emails_blob (account, blob_id),
+    index emails_thread (account, thread_id, id),
+    index emails_received_order (account, received_at desc, id),
+    check (origin >= 1 and origin <= 4),
+    check (gateway is null or len(gateway) >= 1),
+    check ((origin = 1 and peer_family is not null and peer_family in (4, 6)
+            and peer_octets is not null
+            and len(peer_octets) = case when peer_family = 4 then 4 else 16 end
+            and tls is not null and tls in (0, 1, 2)
+            and ehlo is not null and len(ehlo) >= 1
+            and reverse_path is not null
+            and receipt_count is not null and receipt_count >= 1
+            and receipt_count <= 1000)
+        or (origin != 1 and peer_family is null and peer_octets is null
+            and gateway is null and tls is null and ehlo is null
+            and reverse_path is null and receipt_count is null)),
+}
+
+table smtp_receipt_recipients {
+    account bytes(16),
+    email_id bytes(16),
+    ordinal u16,
+    address text(254),
+    primary key (account, email_id, ordinal),
+    foreign key (account, email_id) references emails on delete cascade(1000),
+    check (ordinal <= 999),
+    check (len(address) >= 1),
+}
+
+table memberships {
+    account bytes(16),
+    email_id bytes(16),
+    mailbox_id bytes(16),
+    changed u64,
+    primary key (account, email_id, mailbox_id),
+    foreign key (account) references accounts,
+    foreign key (account, email_id) references emails,
+    foreign key (account, mailbox_id) references mailboxes,
+    index memberships_mailbox (account, mailbox_id, email_id),
+}
+
+table keywords {
+    account bytes(16),
+    email_id bytes(16),
+    keyword text(255),
+    changed u64,
+    primary key (account, email_id, keyword),
+    foreign key (account) references accounts,
+    foreign key (account, email_id) references emails,
+    check (len(keyword) >= 1),
+}
+
+-- The widest key: 16 + 1,005 + 16 = 1,037 bytes, its index the same.
+table thread_anchors {
+    account bytes(16),
+    message_id text(1004),
+    email_id bytes(16),
+    changed u64,
+    primary key (account, message_id, email_id),
+    foreign key (account) references accounts,
+    foreign key (account, email_id) references emails,
+    index anchors_email (account, email_id),
+    check (len(message_id) >= 1),
+}
+
+table submissions {
+    account bytes(16),
+    id bytes(16),
+    email_id bytes(16),
+    thread_id bytes(16),
+    identity_id bytes(16),
+    transmitted_blob_id bytes(16),
+    reverse_path text(254),
+    send_at time,
+    expires_at time,
+    recipient_count u16,
+    completed_at time?,
+    notification u8,
+    notification_email_id bytes(16)?,
+    changed u64,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    foreign key (account, transmitted_blob_id) references blobs,
+    index submissions_blob (account, transmitted_blob_id),
+    check (expires_at >= send_at),
+    check (recipient_count >= 1 and recipient_count <= 1000),
+    check (notification <= 2),
+    check ((notification = 2) = (notification_email_id is not null)),
+}
+
+table recipients {
+    account bytes(16),
+    submission_id bytes(16),
+    ordinal u16,
+    address text(254),
+    state u8,
+    uncertain bool,
+    attempt_id bytes(16)?,
+    attempt_count u32,
+    last_attempt_at time?,
+    phase u8,
+    next_attempt_at time?,
+    rcpt_reply text(4096)?,
+    data_reply text(4096)?,
+    reason u8,
+    diagnostic text(512),
+    changed u64,
+    primary key (account, submission_id, ordinal),
+    foreign key (account) references accounts,
+    foreign key (account, submission_id) references submissions,
+    check (ordinal <= 999),
+    check (len(address) >= 1),
+    check (state >= 1 and state <= 7),
+    check (phase <= 4),
+    check (rcpt_reply is null or len(rcpt_reply) >= 1),
+    check (data_reply is null or len(data_reply) >= 1),
+    check (reason <= 10),
+    check ((attempt_count > 0) = (attempt_id is not null)
+        and (attempt_count > 0) = (last_attempt_at is not null)
+        and (attempt_count > 0) = (phase != 0)),
+    check (state != 7 or uncertain),
+    check (state != 6 or not uncertain),
+}
+
+table leases {
+    account bytes(16),
+    blob_id bytes(16),
+    device_id bytes(16),
+    expires_at time,
+    uses u8,
+    changed u64,
+    primary key (account, blob_id),
+    foreign key (account) references accounts,
+    foreign key (account, blob_id) references blobs,
+    check (uses in (1, 2, 3)),
+}
+
+-- Keyed by source_ref, the SHA-256 of the length-prefixed pair
+-- (source_account, source_object), which stays in the row: the pair
+-- reaches 1,998 key bytes, past the 1,120 a key may take.
+table imports {
+    account bytes(16),
+    source_instance bytes(16),
+    source_kind u8,
+    source_ref bytes(32),
+    source_account bytes(..998),
+    source_object bytes(..998),
+    local_object bytes(16),
+    historical_blob bytes(16)?,
+    source_digest bytes(32),
+    changed u64,
+    primary key (account, source_instance, source_kind, source_ref),
+    foreign key (account) references accounts,
+    check (source_kind in (1, 3)),
+    check (len(source_account) >= 1),
+    check (len(source_object) >= 1),
+    check (len(source_account) + len(source_object) <= 999),
+    check ((source_kind = 3) = (historical_blob is not null)),
+}
+
+table changes {
+    account bytes(16),
+    sequence u64,
+    operation u16,
+    kind u8,
+    action u8,
+    object bytes(16),
+    primary key (account, sequence, operation),
+    foreign key (account) references accounts,
+    index changes_kind (account, kind, sequence, operation),
+    unique index changes_object (account, sequence, kind, object),
+    index changes_identity (account, kind, object),
+    check (operation <= 4095),
+    check (kind in (1, 2, 3, 5)),
+    check (action >= 1 and action <= 3),
+}
+
+table devices {
+    account bytes(16),
+    id bytes(16),
+    salt bytes(32),
+    verifier bytes(32),
+    label text(128),
+    created_at time,
+    creation_digest bytes(32),
+    revoked_at time?,
+    revocation_id bytes(16)?,
+    revocation_digest bytes(32)?,
+    primary key (account, id),
+    foreign key (account) references accounts,
+    unique index devices_account_revocation_id_key (account, revocation_id),
+    check (len(label) >= 1),
+    check (created_at >= 0),
+    check (revoked_at >= 0),
+    check ((revoked_at is null) = (revocation_id is null)
+        and (revoked_at is null) = (revocation_digest is null)),
+}
+
+-- PostgreSQL's config_version_chunks rows are `content`.
+table config_versions {
+    id bytes(16),
+    length u32,
+    checksum bytes(32),
+    content blob,
+    primary key (id),
+    check (length >= 1 and length <= 2098176),
+}
+
+table account_bootstraps {
+    account bytes(16),
+    inbox bytes(16),
+    primary key (account),
+    foreign key (account) references accounts,
+}
+
+table config_selection {
+    singleton bool,
+    generation u64,
+    version_id bytes(16)?,
+    primary key (singleton),
+    foreign key (version_id) references config_versions,
+    index config_selection_version_id_fk (version_id),
+    check (singleton),
+    check ((generation = 0) = (version_id is null)),
+}
+
+table config_selection_receipts {
+    operation bytes(16),
+    request_digest bytes(32),
+    generation u64,
+    version_id bytes(16),
+    primary key (operation),
+    foreign key (version_id) references config_versions,
+    unique index config_selection_receipts_generation_key (generation),
+    index config_selection_receipts_version_id_fk (version_id),
+    check (generation != 0),
+}
+
+table flag_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    old_sequence u64,
+    new_sequence u64,
+    results bytes(..256),
+    created_at time,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (new_sequence >= old_sequence),
+}
+
+table account_usage {
+    account bytes(16),
+    body_bytes u64,
+    blob_count u64,
+    upload_bytes u64,
+    queue_bytes u64,
+    queue_submissions u64,
+    primary key (account),
+    foreign key (account) references accounts,
+    check (upload_bytes <= body_bytes),
+    check (queue_bytes <= body_bytes),
+}
+
+table upload_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    blob_id bytes(16),
+    length u32,
+    created_at time,
+    expires_at time,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (length <= 33554432),
+    check (expires_at >= created_at),
+    check (new_sequence > old_sequence),
+}
+
+table draft_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    email_id bytes(16),
+    blob_id bytes(16),
+    thread_id bytes(16),
+    mailbox_id bytes(16),
+    length u32,
+    created_at time,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (length <= 33554432),
+    check (new_sequence > old_sequence),
+}
+
+table mailbox_create_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    old_sequence u64,
+    new_sequence u64,
+    results bytes(..4352),
+    created_at time,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (new_sequence >= old_sequence),
+}
+
+table submission_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    submission_id bytes(16),
+    blob_id bytes(16),
+    length u32,
+    send_at time,
+    expires_at time,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (length <= 33554432),
+    check (expires_at >= send_at),
+    check (new_sequence > old_sequence),
+}
+
+table submission_routes {
+    account bytes(16),
+    submission_id bytes(16),
+    submitting_profile text(64),
+    route_name text(64),
+    destination bytes(32),
+    primary key (account, submission_id),
+    foreign key (account, submission_id) references submissions
+        on delete cascade(1),
+    index submission_routes_destination
+        (account, route_name, destination, submission_id),
+    check (len(submitting_profile) >= 1),
+    check (len(route_name) >= 1),
+}
+
+table route_owners {
+    account bytes(16),
+    route_name text(64),
+    destination bytes(32),
+    generation u64,
+    owner_boot bytes(16)?,
+    operation bytes(16)?,
+    last_clock time,
+    expires_at time?,
+    primary key (account, route_name),
+    foreign key (account) references accounts,
+    check (len(route_name) >= 1),
+    check (generation > 0),
+    check ((owner_boot is null) = (operation is null)
+        and (owner_boot is null) = (expires_at is null)),
+    check (expires_at is null or expires_at > last_clock),
+}
+
+table route_owner_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    generation u64,
+    claimed_at time,
+    expires_at time,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (generation > 0),
+    check (expires_at > claimed_at),
+}
+
+table submission_attempts {
+    account bytes(16),
+    attempt_id bytes(16),
+    request_digest bytes(32),
+    submission_id bytes(16),
+    route_name text(64),
+    destination bytes(32),
+    owner_boot bytes(16),
+    owner_operation bytes(16),
+    generation u64,
+    prepared_at time,
+    ordinals bytes(..400),
+    old_sequence u64,
+    new_sequence u64,
+    active bool,
+    primary key (account, attempt_id),
+    foreign key (account) references accounts,
+    unique index active_route_attempt (account, route_name) where active,
+    check (len(route_name) >= 1),
+    check (generation > 0),
+    check (len(ordinals) >= 4),
+    check (new_sequence > old_sequence),
+}
+
+table attempt_recovery_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    attempt_id bytes(16),
+    recipient_count u8,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (recipient_count >= 1 and recipient_count <= 100),
+    check (new_sequence > old_sequence),
+}
+
+table attempt_phase_receipts {
+    account bytes(16),
+    attempt_id bytes(16),
+    phase u8,
+    request_digest bytes(32),
+    recipient_count u8,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, attempt_id, phase),
+    foreign key (account) references accounts,
+    check (phase in (2, 3)),
+    check (recipient_count >= 1 and recipient_count <= 100),
+    check (new_sequence > old_sequence),
+}
+
+table attempt_acceptance_receipts {
+    account bytes(16),
+    attempt_id bytes(16),
+    phase u8,
+    request_digest bytes(32),
+    recipient_count u8,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, attempt_id, phase),
+    foreign key (account) references accounts,
+    check (phase = 4),
+    check (recipient_count >= 1 and recipient_count <= 100),
+    check (new_sequence > old_sequence),
+}
+
+table attempt_refusal_receipts {
+    account bytes(16),
+    attempt_id bytes(16),
+    phase u8,
+    request_digest bytes(32),
+    recipient_count u8,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, attempt_id, phase),
+    foreign key (account) references accounts,
+    check (phase = 5),
+    check (recipient_count >= 1 and recipient_count <= 100),
+    check (new_sequence > old_sequence),
+}
+
+table attempt_rcpt_receipts {
+    account bytes(16),
+    attempt_id bytes(16),
+    phase u8,
+    request_digest bytes(32),
+    recipient_count u8,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, attempt_id, phase),
+    foreign key (account) references accounts,
+    check (phase = 6),
+    check (recipient_count >= 1 and recipient_count <= 100),
+    check (new_sequence > old_sequence),
+}
+
+table attempt_command_receipts {
+    account bytes(16),
+    attempt_id bytes(16),
+    phase u8,
+    request_digest bytes(32),
+    recipient_count u8,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, attempt_id, phase),
+    foreign key (account) references accounts,
+    check (phase in (7, 8)),
+    check (recipient_count >= 1 and recipient_count <= 100),
+    check (new_sequence > old_sequence),
+}
+
+table submission_expiry_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    submission_id bytes(16),
+    recipient_count u8,
+    cutoff_at time,
+    published_at time,
+    old_sequence u64,
+    new_sequence u64,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (recipient_count >= 1 and recipient_count <= 100),
+    check (cutoff_at >= 0),
+    check (published_at >= cutoff_at),
+    check (new_sequence > old_sequence),
+}
+
+table queue_expiry_progress {
+    singleton bool,
+    published_at time?,
+    primary key (singleton),
+    check (singleton),
+    check (published_at >= 0),
+}
+
+table route_health {
+    account bytes(16),
+    route_name text(64),
+    destination bytes(32),
+    revision u64,
+    failure_count u32,
+    reason u8,
+    failed_at time?,
+    next_at time?,
+    repair_generation u64?,
+    primary key (account, route_name, destination),
+    foreign key (account) references accounts,
+    check (len(route_name) >= 1),
+    check (revision > 0),
+    check (reason in (0, 3, 4, 5, 8)),
+    check (failed_at >= 0),
+    check (repair_generation is null or repair_generation > 0),
+    check ((failure_count = 0) = (failed_at is null)
+        and (failure_count = 0) = (next_at is null)),
+    check (failure_count != 0 or (reason = 0 and repair_generation is null)),
+    check (failure_count = 0 or (next_at >= failed_at
+        and next_at - failed_at >= 1000 and next_at - failed_at <= 3600000)),
+    check (repair_generation is null or reason in (4, 5)),
+}
+
+table route_health_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    route_name text(64),
+    destination bytes(32),
+    action u8,
+    old_revision u64,
+    new_revision u64,
+    failure_count u32,
+    reason u8,
+    failed_at time?,
+    next_at time?,
+    repair_generation u64?,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (len(route_name) >= 1),
+    check (action >= 1 and action <= 3),
+    check (new_revision > old_revision),
+    check (reason in (0, 3, 4, 5, 8)),
+    check (failed_at >= 0),
+    check (repair_generation is null or repair_generation > 0),
+    check ((failure_count = 0) = (failed_at is null)
+        and (failure_count = 0) = (next_at is null)),
+    check (failure_count != 0 or (reason = 0 and repair_generation is null)),
+    check (failure_count = 0 or (next_at >= failed_at
+        and next_at - failed_at >= 1000 and next_at - failed_at <= 3600000)),
+    check (repair_generation is null or reason in (4, 5)),
+}
+
+table submission_cancel_receipts {
+    account bytes(16),
+    operation bytes(16),
+    request_digest bytes(32),
+    submission_id bytes(16),
+    recipient_count u16,
+    changed_count u16,
+    completed_at time,
+    old_sequence u64,
+    new_sequence u64,
+    created_at time,
+    primary key (account, operation),
+    foreign key (account) references accounts,
+    check (recipient_count >= 1 and recipient_count <= 1000),
+    check (changed_count <= recipient_count),
+    check (old_sequence > 0),
+    check (new_sequence >= old_sequence),
+    check ((changed_count = 0) = (new_sequence = old_sequence)),
+}
+
+table attempt_final_reservations {
+    account bytes(16),
+    attempt_id bytes(16),
+    ordinals bytes(..400),
+    primary key (account, attempt_id),
+    foreign key (account, attempt_id) references submission_attempts,
+    check (len(ordinals) >= 4),
+}
+
+table runtime_barrier {
+    singleton bool,
+    blocked bool,
+    primary key (singleton),
+    check (singleton),
+}
+
+table application_log_state {
+    singleton bool,
+    next_id u64,
+    window_ms time,
+    used u16,
+    suppressed u64,
+    evicted u64,
+    primary key (singleton),
+    check (singleton),
+    check (next_id > 0),
+    check (window_ms >= 0),
+    check (used <= 600),
+}
+
+table application_logs {
+    slot u16,
+    id u64,
+    recorded_ms time,
+    profile text(64),
+    event text(1024),
+    primary key (slot),
+    unique index application_logs_id_key (id),
+    index application_logs_age (recorded_ms, slot),
+    check (id > 0),
+    check (recorded_ms >= 0),
+    check (len(profile) >= 1),
+    check (len(event) >= 1),
+}
+
+-- The chain, up to 64 KiB, is a blob: inline beside the 32 KiB state it
+-- would pass the 64 KiB row. An empty PostgreSQL chain is null.
+table acme_profiles {
+    slot u8,
+    profile text(64),
+    settings_hash bytes(32),
+    revision u64,
+    owner bytes(16),
+    lease_until time,
+    state bytes(..32768),
+    active_generation u64 default 0,
+    chain blob?,
+    key bytes(..1024) default x'',
+    primary key (slot),
+    unique index acme_profiles_profile_key (profile),
+    check (slot <= 15),
+    check (len(profile) >= 1),
+    check (revision > 0),
+    check (len(state) >= 1),
+    check ((active_generation = 0 and chain is null and len(key) = 0)
+        or (active_generation > 0 and chain is not null and len(key) > 0)),
+}
+
+-- PostgreSQL's four-element `fields` array is four blob_summary_fields
+-- rows: inline, four 16 KiB fields pass the 64 KiB row by 51 bytes.
+table blob_summaries {
+    account bytes(16),
+    blob_id bytes(16),
+    version u32,
+    body_length u32,
+    body_digest bytes(32),
+    primary key (account, blob_id),
+    foreign key (account, blob_id) references blobs on delete cascade(1),
+    check (version > 0),
+    check (body_length <= 67108864),
+}
+
+table blob_summary_fields {
+    account bytes(16),
+    blob_id bytes(16),
+    ordinal u8,
+    field bytes(..16384),
+    primary key (account, blob_id, ordinal),
+    foreign key (account, blob_id) references blob_summaries
+        on delete cascade(4),
+    check (ordinal <= 3),
+    check (len(field) >= 1),
+}
+
+-- The part table, up to 56 KiB, is a blob: inline beside 32 KiB of chunk
+-- hashes it would pass the 64 KiB row.
+table blob_interpretations {
+    account bytes(16),
+    blob_id bytes(16),
+    version u32,
+    body_length u32,
+    body_digest bytes(32),
+    header_bytes u32,
+    part_table blob,
+    chunk_hashes bytes(..32768),
+    manifest_digest bytes(32),
+    primary key (account, blob_id),
+    foreign key (account, blob_id) references blobs on delete cascade(1),
+    check (version > 0),
+    check (body_length <= 67108864),
+    check (header_bytes <= 262144),
+}
+
+-- Both search texts, up to 8 MiB each, are blobs.
+table blob_search {
+    account bytes(16),
+    blob_id bytes(16),
+    version u32,
+    body_length u32,
+    body_digest bytes(32),
+    fields blob,
+    fields_digest bytes(32),
+    candidate_text blob?,
+    primary key (account, blob_id),
+    foreign key (account, blob_id) references blobs on delete cascade(1),
+    trigram index blob_search_candidates (account; candidate_text),
+    check (version > 0),
+    check (body_length <= 67108864),
+}
+
+table replica_source {
+    singleton bool,
+    origin text(4096),
+    source_epoch bytes(16),
+    protocol u8,
+    primary key (singleton),
+    check (singleton),
+    check (len(origin) >= 1),
+    check (protocol = 1),
+}
+
+table replica_accounts {
+    account bytes(16),
+    source bool default true,
+    seed_digest bytes(32),
+    body_limit u64,
+    blob_limit u64,
+    email_limit u64,
+    receipt_limit u64,
+    primary key (account),
+    foreign key (account) references accounts,
+    foreign key (source) references replica_source,
+    index replica_accounts_source_fk (source),
+    check (source),
+    check (body_limit > 0),
+    check (blob_limit > 0),
+    check (email_limit > 0),
+    check (receipt_limit > 0),
+}
+
+table replica_progress {
+    account bytes(16),
+    generation u64,
+    email_cursor u64,
+    mailbox_checkpoint u64,
+    inventory_base u64,
+    inventory_cursor text(153)?,
+    inventory_complete bool,
+    email_count u64,
+    receipt_count u64,
+    primary key (account),
+    foreign key (account) references replica_accounts,
+    check (generation > 0),
+    check (inventory_cursor is null or len(inventory_cursor) = 153),
+}
+
+table replica_pending {
+    account bytes(16),
+    generation u64,
+    page u64,
+    kind u8,
+    observed u64,
+    ids bytes(..16384),
+    done bytes(128),
+    next_cursor text(153)?,
+    next_state u64?,
+    more bool,
+    primary key (account),
+    foreign key (account) references replica_accounts,
+    check (generation > 0),
+    check (page > 0),
+    check (kind in (1, 2)),
+    check (next_cursor is null or len(next_cursor) = 153),
+    check ((kind = 1 and next_state is null and not more and len(ids) <= 4096)
+        or (kind = 2 and next_cursor is null and next_state is not null)),
+}
+
+table replica_mailbox_receipts {
+    account bytes(16),
+    id bytes(16),
+    observed u64,
+    present bool,
+    primary key (account, id),
+    foreign key (account) references replica_accounts,
+    index replica_mailbox_observation (account, observed desc),
+    index replica_mailbox_present (account, id) where present,
+}
+
+table replica_email_receipts {
+    account bytes(16),
+    id bytes(16),
+    generation u64,
+    observed u64,
+    digest bytes(32)?,
+    present bool,
+    identity bytes(40)?,
+    primary key (account, id),
+    foreign key (account) references replica_accounts,
+    index replica_absent_by_observation (account, observed, id)
+        where not present,
+    check (generation > 0),
+    check ((present and identity is not null and digest is not null)
+        or (not present and digest is null)),
+}
+
+table replica_blob_identities {
+    account bytes(16),
+    id bytes(16),
+    length u32,
+    digest bytes(32),
+    primary key (account, id),
+    foreign key (account) references replica_accounts,
+    foreign key (account, id) references blob_ids,
+    check (length <= 67108864),
+}
+
+table email_authentication {
+    account bytes(16),
+    email_id bytes(16),
+    spf_result text(9),
+    spf_domain text(253)?,
+    spf_helo bool,
+    dkim_complete bool,
+    dmarc_result text(9),
+    dmarc_author text(253)?,
+    dmarc_policy_domain text(253)?,
+    dmarc_policy text(10)?,
+    dmarc_strict_spf bool?,
+    dmarc_strict_dkim bool?,
+    dmarc_aligned text(4)?,
+    primary key (account, email_id),
+    foreign key (account, email_id) references emails on delete cascade(1),
+    check (spf_result in ('none', 'neutral', 'pass', 'fail', 'softfail',
+        'temperror', 'permerror')),
+    check (len(spf_domain) >= 1),
+    check (dmarc_result in ('none', 'pass', 'fail', 'temperror',
+        'permerror')),
+    check (len(dmarc_author) >= 1),
+    check (len(dmarc_policy_domain) >= 1),
+    check (dmarc_policy in ('none', 'quarantine', 'reject')),
+    check (dmarc_aligned in ('spf', 'dkim')),
+    check ((dmarc_policy is null) = (dmarc_strict_spf is null)
+        and (dmarc_policy is null) = (dmarc_strict_dkim is null)
+        and (dmarc_policy is null or dmarc_policy_domain is not null)),
+    check (dmarc_aligned is null
+        or (dmarc_result = 'pass' and dmarc_policy is not null)),
+}
+
+table email_dkim_signatures {
+    account bytes(16),
+    email_id bytes(16),
+    ordinal u8,
+    result text(9),
+    algorithm text(14)?,
+    domain text(253)?,
+    selector text(253)?,
+    key_bits u16?,
+    primary key (account, email_id, ordinal),
+    foreign key (account, email_id) references email_authentication
+        on delete cascade(4),
+    check (ordinal <= 3),
+    check (result in ('pass', 'fail', 'temperror', 'permerror')),
+    check (algorithm in ('rsa-sha256', 'ed25519-sha256')),
+    check (len(domain) >= 1),
+    check (len(selector) >= 1),
+    check (key_bits >= 1),
+}
+
+-- PostgreSQL's td_mta_service schema: a binding's login is the service
+-- login it grants to, at most 63 bytes as a PostgreSQL name.
+table material_bindings {
+    login text(64),
+    version_id bytes(16),
+    material_id bytes(16),
+    primary key (login, material_id),
+}
+
+table certificate_bindings {
+    login text(64),
+    version_id bytes(16),
+    profile text(64),
+    primary key (login, profile),
+}

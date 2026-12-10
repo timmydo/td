@@ -2,10 +2,12 @@
 //! store plan, with paths and bounds asserted and some worked by hand;
 //! every rule refuses a case of its own, located; programs run as
 //! compiled; planning allocates only at setup; seeded mutations of both
-//! sources never panic.
+//! sources never panic; td-mta's scale against the limits (`scale`).
 
 use super::*;
 use td_db_client::schema::{ErrorKind as SchemaError, Schema};
+
+mod scale;
 
 /// The fixtures td-db-client's schema tests hold, read where they are.
 const EXAMPLE: &str = include_str!("../../../td-db-client/src/schema/tests/example.tdb");
