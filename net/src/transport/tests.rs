@@ -459,7 +459,7 @@ fn a_body_is_sent_from_a_reader_in_bounded_pieces() {
                 method: "PUT",
                 url: &target,
                 fields: &[("x-amz-meta-sha256", "abc"), ("user-agent", "s3-test")],
-                body: Some((&mut reader, Some(length as u64))),
+                body: Some(Payload::Reader(&mut reader, Some(length as u64))),
             },
             Timing {
                 deadline: soon(),
@@ -491,7 +491,7 @@ fn a_short_reader_or_an_owned_field_fails_the_request() {
             method: "PUT",
             url: &target,
             fields: &[],
-            body: Some((&mut reader, Some(10))),
+            body: Some(Payload::Reader(&mut reader, Some(10))),
         },
         Timing {
             deadline: soon(),
@@ -604,7 +604,7 @@ fn reads_and_writes_are_each_bounded_within_the_deadline() {
             method: "PUT",
             url: &target,
             fields: &[],
-            body: Some((&mut endless, Some(1 << 30))),
+            body: Some(Payload::Reader(&mut endless, Some(1 << 30))),
         },
         Timing {
             deadline: Some(Instant::now() + Duration::from_secs(30)),
@@ -738,7 +738,7 @@ fn redirects_are_followed() {
                     ("Cookie", "id=1"),
                     ("x-kept", "yes"),
                 ],
-                body: Some((&mut reader, Some(9))),
+                body: Some(Payload::Reader(&mut reader, Some(9))),
             },
             Timing {
                 deadline: soon(),
@@ -866,7 +866,7 @@ fn redirects_that_are_not_followed() {
             method: "POST",
             url: &target,
             fields: &[],
-            body: Some((&mut reader, Some(4))),
+            body: Some(Payload::Reader(&mut reader, Some(4))),
         },
         Timing::default(),
         follow(4, true),
@@ -1088,7 +1088,7 @@ fn agents_families_chunked_bodies_and_delimiting() {
                 method: "POST",
                 url: &target,
                 fields: &[],
-                body: Some((&mut reader, None)),
+                body: Some(Payload::Reader(&mut reader, None)),
             },
             Timing {
                 deadline: soon(),
@@ -1297,7 +1297,7 @@ fn a_reader_past_its_room_fails_the_request() {
                 method: "POST",
                 url: &target,
                 fields: &[],
-                body: Some((&mut reader, length)),
+                body: Some(Payload::Reader(&mut reader, length)),
             },
             Timing {
                 deadline: soon(),
@@ -1931,7 +1931,7 @@ fn an_expecting_body_waits_for_the_origins_word() {
                 method: "POST",
                 url: &url(port, "/up"),
                 fields: &fields,
-                body: Some((&mut body, Some(large))),
+                body: Some(Payload::Reader(&mut body, Some(large))),
             },
             timing,
         )
@@ -1973,7 +1973,7 @@ fn an_expecting_body_waits_for_the_origins_word() {
                 method: "POST",
                 url: &url(port, "/up"),
                 fields: &fields,
-                body: Some((&mut body, Some(length as u64))),
+                body: Some(Payload::Reader(&mut body, Some(length as u64))),
             },
             timing,
         )
@@ -1992,7 +1992,7 @@ fn an_expecting_body_waits_for_the_origins_word() {
                 method: "POST",
                 url: &url(port, "/up"),
                 fields: &fields,
-                body: Some((&mut body, Some(length as u64))),
+                body: Some(Payload::Reader(&mut body, Some(length as u64))),
             },
             timing,
         )
@@ -2019,7 +2019,7 @@ fn an_expecting_bodys_wait_keeps_its_bounds() {
                 method: "POST",
                 url: &url(port, "/up"),
                 fields: &fields,
-                body: Some((&mut reader, Some(body.len() as u64))),
+                body: Some(Payload::Reader(&mut reader, Some(body.len() as u64))),
             },
             Timing {
                 deadline,
@@ -2319,4 +2319,56 @@ fn a_tls_close_read_with_the_answer_is_not_kept() {
         assert_eq!(body_of(response).unwrap(), b"ok");
     }
     assert_eq!(server.join().unwrap(), 2);
+}
+
+/// A client offering h2 offers it only on https straight to an origin:
+/// through a proxy's tunnel, to plain http and over a Unix socket (whose
+/// exchanges are plain http alone) it offers no ALPN and speaks HTTP/1.1,
+/// with a server that would choose h2 if offered.
+#[test]
+fn h2_is_offered_on_direct_https_alone() {
+    use super::h2::tests::{http1, roots, Server, Spoken, H2_FIRST};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let pool = Arc::new(h2::Pool::default());
+    let offering = |client: Client| client.with_h2(Arc::clone(&pool), b"a");
+
+    let server = Server::start(H2_FIRST, 1, |_, spoken| {
+        let Spoken::Http1(tls) = spoken else {
+            panic!("h2 offered through a proxy");
+        };
+        http1(tls, "tunnelled");
+    });
+    let (port, worker) = proxy(None);
+    let through = td_url::Proxy::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    let client = offering(Client::new(roots(), Duration::from_secs(5)).with_proxy(Some(through)));
+    let response = client.get(&server.url("/"), soon()).unwrap();
+    assert_eq!(body_of(response).unwrap(), b"tunnelled");
+    assert!(worker.join().unwrap().starts_with("CONNECT localhost:"));
+    server.join();
+
+    let origin = Origin::start(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nplain".to_vec(),
+        Duration::ZERO,
+    );
+    let response = offering(plain()).get(&origin.url("/"), soon()).unwrap();
+    assert_eq!(body_of(response).unwrap(), b"plain");
+    assert!(origin.head().starts_with("GET / HTTP/1.1\r\n"));
+
+    let root = td_fs::TempDir::new("transport-unix-h2").unwrap();
+    let path = root.path().join("socket");
+    let listener = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let local = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let head = String::from_utf8(read_head(&mut stream)).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nlocal")
+            .unwrap();
+        head
+    });
+    let client = offering(plain().with_unix(td_fs::SocketPath::new(&path).unwrap()));
+    let response = client.get("http://localhost/", soon()).unwrap();
+    assert_eq!(body_of(response).unwrap(), b"local");
+    assert!(local.join().unwrap().starts_with("GET / HTTP/1.1\r\n"));
 }

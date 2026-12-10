@@ -1290,7 +1290,8 @@ impl Client {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
         // The reader's borrow shortened to this exchange's.
-        let body = body.map(|(reader, length)| (reader as &mut dyn Read, length));
+        let body = body
+            .map(|(reader, length)| transport::Payload::Reader(reader as &mut dyn Read, length));
         agent
             .send(
                 transport::Request {

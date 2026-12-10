@@ -1,11 +1,14 @@
-// transport — td-net's own HTTP/1.1 client: td-url reads the URL, td-h1
+// transport — td-net's own HTTP client: td-url reads the URL, td-h1
 // writes the request head and frames the response, and rustls over
 // td-tls-provider carries TLS. An exchange is held to a whole-exchange
 // deadline from the call to the body's end: every raw read and write on
 // the socket, the TLS handshake's and those inside one TLS record
 // included, is armed again from what is left. Each exchange has a
 // connection of its own, closed after it, unless the client keeps one
-// idle connection for the next (`Client::with_pool`).
+// idle connection for the next (`Client::with_pool`). A client given an
+// HTTP/2 pool (`Client::with_h2`) offers h2 by ALPN on its https
+// connections and carries requests over HTTP/2 where the server chooses
+// it (`h2`, net/HTTP2.md).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -25,9 +28,10 @@ use rustls::ClientConfig;
 use td_h1::response::{Asked, Framing, Parsed};
 
 mod conn;
+pub(crate) mod h2;
 
 pub(crate) use conn::Family;
-use conn::{Conn, Deadline};
+use conn::{Conn, Deadline, Negotiated};
 
 /// The longest response head taken, status line through blank line.
 const MAX_HEAD: usize = 64 * 1024;
@@ -209,6 +213,18 @@ pub(crate) struct Client {
     unix: Option<td_fs::SocketPath>,
     /// The connection kept for the next exchange, when pooling.
     pool: Option<Slot>,
+    /// HTTP/2 connections this client may share, when it offers h2.
+    h2: Option<H2Use>,
+}
+
+/// How a client reaches HTTP/2: the pool of connections it shares, the
+/// key it shares them under beside each origin's reach, and its TLS
+/// configuration offering h2 and http/1.1 by ALPN.
+#[derive(Clone)]
+struct H2Use {
+    pool: Arc<h2::Pool>,
+    share: Arc<[u8]>,
+    tls: Arc<ClientConfig>,
 }
 
 impl Client {
@@ -225,6 +241,29 @@ impl Client {
             resolver: None,
             unix: None,
             pool: None,
+            h2: None,
+        }
+    }
+
+    /// This client offering h2 and http/1.1 by ALPN on each https
+    /// connection it makes straight to an origin (no proxy, no Unix
+    /// socket) for an exchange held to a whole deadline alone, its TLS
+    /// configuration otherwise unchanged, and carrying the exchange over
+    /// HTTP/2 when the server chooses h2. Such a connection goes into
+    /// `pool`, where exchanges of clients giving the same `share` key to
+    /// the same origin may take it (`h2::Pool`); `share` must name
+    /// everything else a connection was judged by: the roots it was
+    /// verified against and the address policy its addresses passed.
+    pub(crate) fn with_h2(self, pool: Arc<h2::Pool>, share: &[u8]) -> Client {
+        let mut tls = (*self.tls).clone();
+        tls.alpn_protocols = vec![conn::H2.to_vec(), b"http/1.1".to_vec()];
+        Client {
+            h2: Some(H2Use {
+                pool,
+                share: Arc::from(share),
+                tls: Arc::new(tls),
+            }),
+            ..self
         }
     }
 
@@ -447,15 +486,17 @@ impl Client {
                 head_fields.push((name.as_bytes(), value.as_bytes()));
             }
         }
+        let host = host.unwrap_or_else(|| authority(url));
+        let length = body.as_ref().and_then(Payload::length);
         let head = td_h1::request::Head {
             method: method.as_bytes(),
             target: url.path_and_query().as_bytes(),
-            host: host.unwrap_or_else(|| authority(url)).as_bytes(),
+            host: host.as_bytes(),
             fields: &head_fields,
-            body: match &body {
-                Some((_, Some(length))) => td_h1::request::Body::Length(*length),
-                Some((_, None)) => td_h1::request::Body::Chunked,
-                None => td_h1::request::Body::None,
+            body: match (&body, length) {
+                (Some(_), Some(length)) => td_h1::request::Body::Length(length),
+                (Some(_), None) => td_h1::request::Body::Chunked,
+                (None, _) => td_h1::request::Body::None,
             },
             close: self.pool.is_none(),
         };
@@ -464,9 +505,11 @@ impl Client {
                 "a Unix socket's exchanges go to http://localhost alone".into(),
             ));
         }
-        // Written before connecting, so a head td-h1 refuses costs nothing.
+        // Written before connecting, so a head td-h1 refuses costs nothing,
+        // whichever version carries the exchange.
         let mut out = vec![0u8; td_h1::request::bound(&head)];
         let written = td_h1::request::write(&head, &mut out).map_err(unwritten)?;
+        out.truncate(written);
         let reach = Reach {
             origin: url.origin().to_string(),
             proxy: self.proxy.clone(),
@@ -477,31 +520,58 @@ impl Client {
             read: timing.read,
             write: timing.write,
         };
-        let mut conn = match self.kept(&reach) {
-            Some(conn) => {
-                conn.set_bounds(bounds)?;
-                conn
-            }
-            None => self.open(url, deadline, timing)?,
-        };
         let asked = if method == "HEAD" {
             Asked::Head
         } else {
             Asked::Other
         };
-        let sending = |error| io_error(error, "sending the request");
-        conn.write_all(out.get(..written).unwrap_or_default())
-            .map_err(sending)?;
-        let mut heads = Heads::default();
         // An empty body has nothing to hold back; a chunked one may have.
-        let expecting = !matches!(body, None | Some((_, Some(0))))
+        let expecting = body.is_some()
+            && length != Some(0)
             && fields.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case("expect")
                     && value
                         .trim_matches([' ', '\t'])
                         .eq_ignore_ascii_case("100-continue")
             });
-        if expecting {
+        // The wait for a 100 is HTTP/1.1's; over HTTP/2 the body goes at
+        // once and a final answer before its end still ends it.
+        let expect = expecting.then_some(deadline);
+        // A kept connection spoke HTTP/1.1 for this origin.
+        if let Some(conn) = self.kept(&reach) {
+            conn.set_bounds(bounds)?;
+            return self.exchange(conn, &out, body, asked, expect, reach);
+        }
+        let (conn, body) = match self.h2_route(url, timing) {
+            Some(h2) => {
+                let head = h2::Head::new(method, host, url, &head_fields, length, body.is_some());
+                match self.send_h2(h2, &reach, url, &head, body, deadline)? {
+                    Via::H2(response) => return Ok(*response),
+                    Via::Http1(conn, body) => (conn, body),
+                }
+            }
+            None => (self.open(url, deadline, timing)?, body),
+        };
+        self.exchange(conn, &out, body, asked, expect, reach)
+    }
+
+    /// The HTTP/1.1 exchange on `conn`: the head written in `out`, the
+    /// body, then the response's head. With `expect` (the exchange's
+    /// deadline) the request asked `expect: 100-continue`, so the body
+    /// waits for the origin's word (`await_continue`).
+    fn exchange(
+        &self,
+        mut conn: Conn,
+        out: &[u8],
+        body: Option<Payload<'_>>,
+        asked: Asked,
+        expect: Option<Deadline>,
+        reach: Reach,
+    ) -> Result<Response, Error> {
+        let sending = |error| io_error(error, "sending the request");
+        conn.write_all(out).map_err(sending)?;
+        let mut heads = Heads::default();
+        if let Some(deadline) = expect {
             conn.flush().map_err(sending)?;
             if let Some(head) = await_continue(&mut conn, asked, deadline, &mut heads)? {
                 // The answer came before the body the head promised, which
@@ -510,8 +580,12 @@ impl Client {
             }
         }
         match body {
-            Some((reader, Some(length))) => send_body(&mut conn, reader, length)?,
-            Some((reader, None)) => send_chunked(&mut conn, reader)?,
+            Some(Payload::Reader(reader, Some(length))) => send_body(&mut conn, reader, length)?,
+            Some(Payload::Reader(reader, None)) => send_chunked(&mut conn, reader)?,
+            Some(Payload::Bytes(mut bytes)) => {
+                let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                send_body(&mut conn, &mut bytes, length)?;
+            }
             None => {}
         }
         conn.flush().map_err(sending)?;
@@ -521,6 +595,74 @@ impl Client {
         });
         let head = final_head(&mut conn, asked, &mut heads)?;
         Ok(respond(conn, head, heads.input, back))
+    }
+
+    /// How this client reaches HTTP/2 for `url`, when it may: it offers
+    /// h2, `url` is https, the connection goes straight to the origin and
+    /// the exchange is held to a whole deadline, with no bound of its own
+    /// on each read and write. Without a deadline it stays on HTTP/1.1:
+    /// HTTP/2's waits and its shared writes are bounded by deadlines alone.
+    fn h2_route(&self, url: &td_url::Url, timing: Timing) -> Option<&H2Use> {
+        let whole = timing.deadline.is_some() && timing.read.is_none() && timing.write.is_none();
+        let direct = self.proxy.is_none() && self.unix.is_none();
+        self.h2.as_ref().filter(|_| url.https && direct && whole)
+    }
+
+    /// The exchange over an HTTP/2 connection to `url`'s origin: one the
+    /// pool holds for `reach` and this client's share key, or a new one.
+    /// A new connection whose server did not choose h2 comes back, with
+    /// the body, for HTTP/1.1. A request the server says it did not
+    /// process (`h2::Failure::Unprocessed`) is sent once more, on a new
+    /// connection, when its body can be sent again: held whole, or none
+    /// of it taken yet.
+    fn send_h2<'b>(
+        &self,
+        h2: &H2Use,
+        reach: &Reach,
+        url: &td_url::Url,
+        head: &h2::Head,
+        mut body: Option<Payload<'b>>,
+        deadline: Deadline,
+    ) -> Result<Via<'b>, Error> {
+        let key = h2::Key {
+            reach: reach.clone(),
+            share: Arc::clone(&h2.share),
+        };
+        let mut again = false;
+        loop {
+            let pooled = if again {
+                None
+            } else {
+                h2.pool.take(&key, Instant::now())
+            };
+            let link = match pooled {
+                Some(link) => link,
+                None => {
+                    let conn = self.connect(url, deadline, Timing::default())?;
+                    match conn.tls_negotiated(Arc::clone(&h2.tls), &url.destination.host)? {
+                        Negotiated::Http1(conn) => {
+                            conn.set_until(deadline.0)?;
+                            return Ok(Via::Http1(conn, body));
+                        }
+                        Negotiated::H2(tls, socket) => h2.pool.start(key.clone(), tls, socket)?,
+                    }
+                }
+            };
+            match h2::exchange(&link, head, body.as_mut(), deadline.0) {
+                Ok(response) => return Ok(Via::H2(Box::new(response))),
+                Err(h2::Failure::Unprocessed { taken })
+                    if !again && (!taken || matches!(body, Some(Payload::Bytes(_)))) =>
+                {
+                    again = true;
+                }
+                Err(h2::Failure::Unprocessed { .. }) => {
+                    return Err(Error::Protocol(
+                        "the server did not process the request".into(),
+                    ))
+                }
+                Err(h2::Failure::Error(error)) => return Err(error),
+            }
+        }
     }
 
     /// The kept connection, when it reaches `reach`, has been idle less
@@ -544,6 +686,29 @@ impl Client {
         if let Some(path) = &self.unix {
             return self.open_unix(path, deadline, timing);
         }
+        let mut conn = self.connect(url, deadline, timing)?;
+        if let Some(proxy) = &self.proxy {
+            if proxy.https {
+                conn = conn.tls(Arc::clone(&self.tls), &proxy.destination.host)?;
+            }
+            self.tunnel(&mut conn, url, proxy)?;
+        }
+        if url.https {
+            conn = conn.tls(Arc::clone(&self.tls), &url.destination.host)?;
+        }
+        conn.set_until(deadline.0)?;
+        Ok(conn)
+    }
+
+    /// A TCP connection to the proxy, or to `url`'s origin without one,
+    /// every raw read and write held to the connect budget (`open`) until
+    /// the caller sets the deadline.
+    fn connect(
+        &self,
+        url: &td_url::Url,
+        deadline: Deadline,
+        timing: Timing,
+    ) -> Result<Conn, Error> {
         let reach = self
             .proxy
             .as_ref()
@@ -565,25 +730,14 @@ impl Client {
         };
         let setup_until = self.setup_until(deadline)?;
         let socket = conn::Socket::Tcp(conn::connect(&addresses, setup_until)?);
-        let mut conn = Conn::plain(
+        Ok(Conn::plain(
             socket,
             conn::Bounds {
                 until: Some(setup_until),
                 read: timing.read,
                 write: timing.write,
             },
-        );
-        if let Some(proxy) = &self.proxy {
-            if proxy.https {
-                conn = conn.tls(Arc::clone(&self.tls), &proxy.destination.host)?;
-            }
-            self.tunnel(&mut conn, url, proxy)?;
-        }
-        if url.https {
-            conn = conn.tls(Arc::clone(&self.tls), &url.destination.host)?;
-        }
-        conn.set_until(deadline.0)?;
-        Ok(conn)
+        ))
     }
 
     /// The end of the connect budget, from now and within the deadline.
@@ -779,21 +933,48 @@ fn send_chunked(conn: &mut Conn, reader: &mut dyn Read) -> Result<(), Error> {
 }
 
 /// One request: its method (a token; HEAD's response has no body), URL,
-/// fields, and a body read from the caller, of a known length or sent
-/// chunked. `fields` may not name `content-length`, `transfer-encoding`
-/// or `connection`, which td-h1 writes itself; a `host` among them, at
-/// most one, is sent as the head's host in place of the URL's authority;
-/// `user-agent` and `accept` default to `td-net/1` and `*/*`. With a
-/// nonempty body and `expect: 100-continue`, the head goes first and
-/// the body waits for a 100 or `AWAIT_CONTINUE`; a final answer before
-/// either is the response, the body never sent and the connection not
-/// kept.
+/// fields, and a body. `fields` may not name `content-length`,
+/// `transfer-encoding` or `connection`, which td-h1 writes itself; a
+/// `host` among them, at most one, is sent as the head's host in place of
+/// the URL's authority; `user-agent` and `accept` default to `td-net/1`
+/// and `*/*`. Over HTTP/1.1, with a nonempty body and `expect:
+/// 100-continue`, the head goes first and the body waits for a 100 or
+/// `AWAIT_CONTINUE`; a final answer before either is the response, the
+/// body never sent and the connection not kept. Over HTTP/2 the field is
+/// sent as it is and the body goes at once.
 pub(crate) struct Request<'a> {
     pub(crate) method: &'a str,
     pub(crate) url: &'a td_url::Url,
     pub(crate) fields: &'a [(&'a str, &'a str)],
-    /// The body and its length, or `None` for one sent chunked.
-    pub(crate) body: Option<(&'a mut dyn Read, Option<u64>)>,
+    pub(crate) body: Option<Payload<'a>>,
+}
+
+/// A request's body.
+pub(crate) enum Payload<'a> {
+    /// Read from the caller: of a known length, or, for `None`, sent
+    /// chunked over HTTP/1.1 and as it comes over HTTP/2.
+    Reader(&'a mut dyn Read, Option<u64>),
+    /// Held whole by the caller, so it can be sent again on another
+    /// connection when an HTTP/2 server did not process it.
+    Bytes(&'a [u8]),
+}
+
+impl Payload<'_> {
+    /// The body's length, when it is known before it is sent.
+    fn length(&self) -> Option<u64> {
+        match self {
+            Payload::Reader(_, length) => *length,
+            Payload::Bytes(bytes) => Some(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
+/// Which version carried an exchange that went towards HTTP/2: the
+/// response, or a new connection whose server chose HTTP/1.1, with the
+/// body still to send.
+enum Via<'b> {
+    H2(Box<Response>),
+    Http1(Conn, Option<Payload<'b>>),
 }
 
 /// How one exchange is timed: a deadline over the whole of it, and a bound
@@ -1024,6 +1205,8 @@ enum State {
     Length(u64),
     Chunked(td_h1::chunked::Decoder),
     UntilClose,
+    /// The body of an HTTP/2 stream, as its connection delivers it.
+    H2(h2::Reading),
     Done,
 }
 
@@ -1102,6 +1285,7 @@ impl Read for Body {
         }
         match self.state {
             State::Done => Ok(0),
+            State::H2(ref mut stream) => stream.read(buf),
             State::UntilClose => {
                 let n = self.raw(buf)?;
                 if n == 0 {

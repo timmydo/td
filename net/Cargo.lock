@@ -190,6 +190,10 @@ name = "td-h1"
 version = "0.1.0"
 
 [[package]]
+name = "td-h2"
+version = "0.1.0"
+
+[[package]]
 name = "td-inflate"
 version = "0.1.0"
 dependencies = [
@@ -206,6 +210,7 @@ dependencies = [
  "td-engine",
  "td-fs",
  "td-h1",
+ "td-h2",
  "td-inflate",
  "td-primitives",
  "td-tls-provider",

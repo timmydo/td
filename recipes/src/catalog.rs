@@ -705,6 +705,7 @@ mod tests {
                 "td-fs",
                 "td-gif",
                 "td-h1",
+                "td-h2",
                 "td-html",
                 "td-inflate",
                 "td-install",

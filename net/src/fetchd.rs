@@ -30,9 +30,13 @@
 // Not a proxy: the service refuses any scheme but http and https and any host
 // that names or resolves to a loopback, unspecified, link-local, broadcast or
 // multicast address, because td's own loopback listeners live inside the
-// shared stack and the grant must not reach them. It speaks HTTP/1.1 through
+// shared stack and the grant must not reach them. It speaks HTTP through
 // td-net's own transport (net/src/transport: td-url reads every URL, td-h1
-// frames every exchange, rustls over td-tls-provider carries TLS), and the
+// frames HTTP/1.1, td-h2 HTTP/2, rustls over td-tls-provider carries TLS):
+// a counted HTTPS request offers h2 by ALPN and goes over HTTP/2 where the
+// origin chooses it, on a connection shared with the counted requests to
+// the same origin judged alike (net/HTTP2.md), and over HTTP/1.1
+// otherwise; streams stay on HTTP/1.1. The
 // address policy is that transport's resolver, asked for every connection,
 // the redirected ones included, with the host and port td-url read, so the
 // destination checked is the destination connected to; no URL is parsed
@@ -976,7 +980,9 @@ fn parse_header(text: &str) -> Result<(String, String), Fault> {
     let (name, value) = text
         .split_once(':')
         .ok_or_else(|| Fault::Malformed(format!("header {text:?} has no colon")))?;
-    let value = value.strip_prefix(' ').unwrap_or(value);
+    // Whitespace around a value is not part of it (RFC 9110, "Field
+    // Values"); HTTP/2 refuses it where HTTP/1.1 would carry it.
+    let value = value.trim_matches([' ', '\t']);
     if name.is_empty()
         || !name
             .bytes()
@@ -1110,7 +1116,7 @@ fn perform_with_pool(
     check_scheme(&request.url)?;
     let timing = Timing::Whole(origin);
     let lease = pool.acquire(&request, policy, origin, Instant::now(), || {
-        build_agent(&request, policy, timing, unix_sockets)
+        build_agent(&request, policy, timing, unix_sockets, Some(&pool.h2))
     })?;
     let ((status, mut headers), response) = send_origin(request, lease.agent(), timing)?;
     let coding = content_coding(status, &headers)?;
@@ -1228,7 +1234,7 @@ type Response = transport::Response;
 /// and the head bounds; the body is left for the caller to read.
 fn open(request: Request, policy: Policy, timing: Timing) -> Result<(OriginHead, Response), Fault> {
     check_scheme(&request.url)?;
-    let agent = build_agent(&request, policy, timing, &[])?;
+    let agent = build_agent(&request, policy, timing, &[], None)?;
     send_origin(request, &agent, timing)
 }
 fn admit_unix(request: &Request, grants: &[td_fs::SocketPath]) -> Result<(), Fault> {
@@ -1255,18 +1261,21 @@ fn admit_unix(request: &Request, grants: &[td_fs::SocketPath]) -> Result<(), Fau
     }
     Ok(())
 }
-/// The transport client a request is sent with: td-net's own HTTP/1.1
-/// transport with no proxy from the environment, the address policy as
-/// its resolver, `http.rs`'s connect deadline, URLs (redirect targets
+/// The transport client a request is sent with: td-net's own transport
+/// with no proxy from the environment, the address policy as its
+/// resolver, `http.rs`'s connect deadline, URLs (redirect targets
 /// included) of at most the line bound, `td-fetchd/1` as the default user
 /// agent, the request's own roots or the public ones, the granted Unix
 /// socket in place of TCP, and one kept connection when the request may
 /// reuse one (`fetch_pool::can_reuse`) under a whole-exchange deadline.
+/// A counted request over TCP also offers h2 and shares the `h2` pool's
+/// connections with requests judged alike (`h2_share`).
 fn build_agent(
     request: &Request,
     policy: Policy,
     timing: Timing,
     unix_sockets: &[td_fs::SocketPath],
+    h2: Option<&Arc<transport::h2::Pool>>,
 ) -> Result<fetch_pool::Agent, Fault> {
     admit_unix(request, unix_sockets)?;
     check_scheme(&request.url)?;
@@ -1283,7 +1292,7 @@ fn build_agent(
     #[cfg(not(test))]
     let mut tls = None;
     #[cfg(test)]
-    let mut tls = tests::MAIL_TLS.get().cloned();
+    let mut tls = tests::MAIL_TLS.get().cloned().or_else(tests::test_roots);
     if let Some(pem) = request.tls_ca.as_deref() {
         // A URL td-url refuses is refused for itself, as the exchange
         // would refuse it, not as a plain-HTTP one.
@@ -1308,7 +1317,28 @@ fn build_agent(
     if matches!(timing, Timing::Whole(_)) && fetch_pool::can_reuse(request) {
         client = client.with_pool();
     }
+    if let (Some(h2), Timing::Whole(_), None, false) =
+        (h2, timing, request.unix_socket, request.stream)
+    {
+        client = client.with_h2(Arc::clone(h2), &h2_share(request, policy));
+    }
     Ok(fetch_pool::Agent { client })
+}
+
+/// What a request's HTTP/2 connection was judged by beside its origin:
+/// whether it is `public`, so public requests share connections only
+/// with public ones, whose addresses passed the egress relay's predicate
+/// when the connection was made, and account requests only with account
+/// ones; the loopback policy its addresses passed; and the roots its
+/// server was verified against, the request's own or the public ones.
+fn h2_share(request: &Request, policy: Policy) -> Vec<u8> {
+    let roots = request.tls_ca.as_deref();
+    let mut share = Vec::with_capacity(3 + roots.map_or(0, <[u8]>::len));
+    share.push(u8::from(request.public));
+    share.push(u8::from(policy.loopback_for(request.public)));
+    share.push(u8::from(roots.is_some()));
+    share.extend_from_slice(roots.unwrap_or_default());
+    share
 }
 
 /// A failed exchange as the reply's fault: the address policy's refusal
@@ -1341,8 +1371,6 @@ fn send_origin(
     let target = td_url::Url::parse_within(&url, MAX_LINE)
         .map_err(|why| origin_fault(&url, transport::Error::Url(why)))?;
     let fields = fields(&headers, stream);
-    let length = u64::try_from(request_body.len()).unwrap_or(u64::MAX);
-    let mut sent: &[u8] = &request_body;
     let response = owner.client.send_following(
         transport::Request {
             method: method.as_str(),
@@ -1350,7 +1378,7 @@ fn send_origin(
             fields: &fields,
             body: match method {
                 Method::Get => None,
-                Method::Post => Some((&mut sent, Some(length))),
+                Method::Post => Some(transport::Payload::Bytes(&request_body)),
             },
         },
         timing.exchange(Instant::now()),
@@ -2433,6 +2461,7 @@ mod tests {
                 LENIENT,
                 Timing::Whole(Duration::from_secs(5)),
                 &[],
+                None,
             )
             .err()
         };
@@ -4110,7 +4139,7 @@ mod tests {
         );
         assert!(parse(&handed).unwrap().public);
         // A header written without the space, at the line bound, stays
-        // within it; one whose value begins with a space keeps it.
+        // within it; the spaces around a value are not part of it.
         let long = format!(
             "method GET\nurl http://h/\nheader x:{}\nheader y:  z\nstream\n",
             "v".repeat(MAX_LINE - "header x:\n".len())
@@ -4119,7 +4148,7 @@ mod tests {
         let mut handed = Vec::new();
         hand_over(&mut handed, parse(&request_bytes(&long, b"")).unwrap());
         assert_eq!(parse(&handed).unwrap().headers, first.headers);
-        assert_eq!(first.headers.get(1), Some(&("y".into(), " z".into())));
+        assert_eq!(first.headers.get(1), Some(&("y".into(), "z".into())));
     }
 
     /// What the relay passes on of its origin process's output, and what it
@@ -4224,5 +4253,110 @@ mod tests {
         assert!(hung_up(&ours), "bytes out of turn end the stream");
         let held = held().unwrap();
         assert!(held > 1024 * 1024, "{held}");
+    }
+
+    thread_local! {
+        /// Public roots for this thread's requests in place of webpki-roots',
+        /// so a loopback server's test certificate passes as public.
+        static TEST_ROOTS: std::cell::RefCell<Option<Arc<rustls::ClientConfig>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn test_roots() -> Option<Arc<rustls::ClientConfig>> {
+        TEST_ROOTS.with(|roots| roots.borrow().clone())
+    }
+
+    fn h2_request(port: u16, path: &str, lines: &str) -> Request {
+        account_request(
+            &format!("method GET\nurl https://localhost:{port}{path}\nredirects 0\n{lines}"),
+            b"",
+        )
+        .unwrap()
+    }
+
+    /// Counted HTTPS requests go over HTTP/2 when the origin chooses it,
+    /// held to the service's own rules: the content-coding negotiation and
+    /// decoding, the default user agent, and the header rules (a value
+    /// that is not UTF-8 dropped, the decoded body's length named, a
+    /// request's value sent without the whitespace around it).
+    #[test]
+    fn counted_https_requests_go_over_h2_under_the_services_rules() {
+        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        let (seen, heard) = std::sync::mpsc::channel();
+        let server = Server::start(ONLY_H2, 1, move |_, spoken| {
+            let Spoken::H2(mut peer) = spoken else {
+                panic!("fetchd did not offer h2");
+            };
+            let asked = peer.request().unwrap();
+            peer.respond(
+                asked.stream,
+                200,
+                &[
+                    ("content-encoding", b"gzip"),
+                    ("x-bad", b"\xff\xfe"),
+                    ("x-ok", b"fine"),
+                ],
+                &compressed("gzip"),
+            );
+            seen.send(asked).unwrap();
+            peer.echo();
+        });
+        TEST_ROOTS.with(|roots| *roots.borrow_mut() = Some(transport::h2::tests::roots()));
+        let pool = fetch_pool::Pool::default();
+        let reply = perform_with_pool(
+            h2_request(server.port, "/gz", "header x-pad:   padded  \n"),
+            LENIENT,
+            Duration::from_secs(5),
+            &pool,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"hello hello hello hello\n");
+        let names: Vec<&str> = reply.headers.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["x-ok"]);
+        let asked = heard.recv().unwrap();
+        assert_eq!(asked.field("accept-encoding"), Some("gzip, deflate"));
+        assert_eq!(asked.field("user-agent"), Some(USER_AGENT));
+        // Whitespace around a value is not part of it, and HTTP/2 refuses it.
+        assert_eq!(asked.field("x-pad"), Some("padded"));
+        drop(pool);
+        server.join();
+    }
+
+    /// Public requests share an HTTP/2 connection only with public ones,
+    /// account requests only with account ones, and a request with its own
+    /// roots only with requests naming the same roots.
+    #[test]
+    fn public_and_account_requests_never_share_a_connection() {
+        use crate::transport::h2::tests::{Server, Spoken, ONLY_H2};
+        let server = Server::start(ONLY_H2, 3, |_, spoken| {
+            let Spoken::H2(mut peer) = spoken else {
+                panic!("fetchd did not offer h2");
+            };
+            peer.echo();
+        });
+        TEST_ROOTS.with(|roots| *roots.borrow_mut() = Some(transport::h2::tests::roots()));
+        let pool = fetch_pool::Pool::default();
+        let mut connections = Vec::new();
+        for (path, lines, own_roots) in [
+            ("/account", "", false),
+            ("/public", "public\n", false),
+            ("/account-again", "", false),
+            ("/public-again", "public\n", false),
+            ("/own-roots", "", true),
+        ] {
+            let mut request = h2_request(server.port, path, lines);
+            if own_roots {
+                request.tls_ca = Some(ACCOUNT_CA.to_vec());
+            }
+            let reply =
+                perform_with_pool(request, LENIENT, Duration::from_secs(5), &pool, &[]).unwrap();
+            assert_eq!(reply.body, path.as_bytes());
+            connections.push(server.accepted());
+        }
+        assert_eq!(connections, [1, 2, 2, 2, 3]);
+        drop(pool);
+        server.join();
     }
 }

@@ -310,9 +310,22 @@ pub(super) trait Io: Read + Write + Send {
     /// neither closed it nor sent anything since the last response, and
     /// no layer holds octets not yet read.
     fn idle(&mut self) -> bool;
+
+    /// The TCP socket under this layer, when it is the armed socket of a
+    /// TCP connection and nothing more.
+    fn into_tcp(self: Box<Self>) -> Option<TcpStream> {
+        None
+    }
 }
 
 impl Io for Armed {
+    fn into_tcp(self: Box<Self>) -> Option<TcpStream> {
+        match self.socket {
+            Socket::Tcp(socket) => Some(socket),
+            Socket::Unix(_) => None,
+        }
+    }
+
     /// One octet asked for without waiting: only "nothing yet" is idle.
     /// The peer's close, an octet out of turn and an error are not, and
     /// such a connection is not used again, so an octet read here goes
@@ -362,6 +375,49 @@ impl Io for Tls {
     }
 }
 
+/// The ALPN identifier of HTTP/2 over TLS (RFC 9113, "Starting HTTP/2").
+pub(super) const H2: &[u8] = b"h2";
+
+/// What a TLS connection that offered ALPN became.
+pub(super) enum Negotiated {
+    /// The server chose HTTP/1.1, or nothing: the connection as ever.
+    Http1(Conn),
+    /// The server chose h2: its TLS session and TCP socket.
+    H2(Box<ClientConnection>, TcpStream),
+}
+
+/// The TLS handshake with `host` (a name, or an address literal in its
+/// brackets) over `io`, every raw operation held to the bounds `io` is
+/// armed with.
+fn handshake(
+    io: Box<dyn Io>,
+    config: Arc<ClientConfig>,
+    host: &str,
+) -> Result<StreamOwned<ClientConnection, Box<dyn Io>>, Error> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let name = ServerName::try_from(bare.to_string())
+        .map_err(|_| Error::Tls(format!("{host} is not a name TLS can verify")))?;
+    let connection =
+        ClientConnection::new(config, name).map_err(|error| Error::Tls(error.to_string()))?;
+    let mut stream = StreamOwned::new(connection, io);
+    while stream.conn.is_handshaking() {
+        stream
+            .conn
+            .complete_io(&mut stream.sock)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    Error::Timeout("the TLS handshake")
+                }
+                io::ErrorKind::InvalidData => Error::Tls(error.to_string()),
+                _ => Error::Io(error),
+            })?;
+    }
+    Ok(stream)
+}
+
 /// One connection, in layers over one armed socket, whose every raw read
 /// and write is held to its bounds.
 pub(super) struct Conn {
@@ -386,31 +442,36 @@ impl Conn {
     /// this connection, the handshake's raw operations held to its bounds
     /// as they stand.
     pub(super) fn tls(self, config: Arc<ClientConfig>, host: &str) -> Result<Conn, Error> {
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|inner| inner.strip_suffix(']'))
-            .unwrap_or(host);
-        let name = ServerName::try_from(bare.to_string())
-            .map_err(|_| Error::Tls(format!("{host} is not a name TLS can verify")))?;
-        let connection =
-            ClientConnection::new(config, name).map_err(|error| Error::Tls(error.to_string()))?;
-        let mut stream = StreamOwned::new(connection, self.io);
-        while stream.conn.is_handshaking() {
-            stream
-                .conn
-                .complete_io(&mut stream.sock)
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-                        Error::Timeout("the TLS handshake")
-                    }
-                    io::ErrorKind::InvalidData => Error::Tls(error.to_string()),
-                    _ => Error::Io(error),
-                })?;
-        }
+        let bounds = self.bounds;
+        let stream = handshake(self.io, config, host)?;
         Ok(Conn {
             io: Box::new(Tls(stream)),
-            bounds: self.bounds,
+            bounds,
         })
+    }
+
+    /// TLS to `host` as `tls` makes it, over this connection's own TCP
+    /// socket, offering the protocols `config` names by ALPN: the TLS
+    /// session and its socket apart when the server chose `h2`, for an
+    /// HTTP/2 connection to drive; otherwise the connection, for HTTP/1.1.
+    pub(super) fn tls_negotiated(
+        self,
+        config: Arc<ClientConfig>,
+        host: &str,
+    ) -> Result<Negotiated, Error> {
+        let bounds = self.bounds;
+        let stream = handshake(self.io, config, host)?;
+        if stream.conn.alpn_protocol() != Some(H2) {
+            return Ok(Negotiated::Http1(Conn {
+                io: Box::new(Tls(stream)),
+                bounds,
+            }));
+        }
+        let (tls, io) = stream.into_parts();
+        let socket = io.into_tcp().ok_or_else(|| {
+            Error::Tls("h2 was negotiated over a connection that is not plain TCP".into())
+        })?;
+        Ok(Negotiated::H2(Box::new(tls), socket))
     }
 
     fn set(&self, change: impl FnOnce(&mut Bounds)) -> Result<(), Error> {

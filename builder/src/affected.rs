@@ -1188,10 +1188,10 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // td-net's HTTP/1.1 codec: its own suite cannot see a transport the
-    // codec breaks, so td-net's suite runs too, and as for td-tls-provider
-    // the chain targets that build td-net.
-    if p.starts_with("td-h1/") && !p.contains("..") {
+    // td-net's HTTP/1.1 and HTTP/2 codecs: their own suites cannot see a
+    // transport a codec breaks, so td-net's suite runs too, and as for
+    // td-tls-provider the chain targets that build td-net.
+    if (p.starts_with("td-h1/") || p.starts_with("td-h2/")) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_preflight("net-test");
         sel.add_target("check");
@@ -3338,6 +3338,12 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-h1/src/chunked.rs", "recipe-checks");
     assert_preflight!("td-h1/Cargo.toml", "net-test");
     assert_no_preflight!("td-h1/src/chunked.rs", "local-source-roster");
+    // So does its HTTP/2 codec.
+    assert_preflight!("td-h2/src/client.rs", "net-test");
+    assert_preflight!("td-h2/src/client.rs", "cargo-test");
+    assert_target!("td-h2/src/client.rs", "recipe-checks");
+    assert_preflight!("td-h2/Cargo.toml", "net-test");
+    assert_no_preflight!("td-h2/src/client.rs", "local-source-roster");
     assert_preflight!("td-url/src/lib.rs", "net-test");
     assert_preflight!("td-url/src/lib.rs", "cargo-test");
     assert_no_preflight!("td-url/DESIGN.md", "net-test");

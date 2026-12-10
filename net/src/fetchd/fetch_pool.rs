@@ -1,6 +1,7 @@
 //! Bounded reuse for fully consumed, counted HTTP exchanges: agents, each a
-//! transport client keeping one idle connection, leased one exchange at a
-//! time.
+//! transport client keeping one idle HTTP/1.1 connection, leased one
+//! exchange at a time, and the HTTP/2 connections counted HTTPS requests
+//! share (`crate::transport::h2::Pool`).
 use super::{Method, Policy, Request, WORKERS};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -29,10 +30,17 @@ struct Key {
 }
 impl Key {
     fn for_request(request: &Request, policy: Policy, budget: Duration) -> Option<Self> {
-        // Public requests must resample local networks. Streams retain their
+        // A public request keeps no HTTP/1.1 connection: it judges its
+        // addresses against this machine's networks afresh. Over HTTP/2 it
+        // may share a pooled connection, but only with public requests to
+        // the same origin under the same share key (`super::h2_share`), on
+        // a connection at most 60 s old, relying on the judgment made when
+        // that connection opened: TLS binds it to the origin it
+        // authenticated, its peer address is fixed, and nothing is looked
+        // up again, so no rebinding reaches it. Streams retain their
         // process-owned idle deadlines. The transport resends nothing on a
-        // kept connection; an empty POST, possibly a complete mutation,
-        // stays off one regardless.
+        // kept HTTP/1.1 connection; an empty POST, possibly a complete
+        // mutation, stays off one regardless.
         if !can_reuse(request) {
             return None;
         }
@@ -77,6 +85,9 @@ impl Cached {
 #[derive(Default)]
 pub(super) struct Pool {
     idle: Mutex<Vec<Cached>>,
+    /// The service's HTTP/2 connections, which counted HTTPS requests share
+    /// (`super::build_agent`).
+    pub h2: std::sync::Arc<crate::transport::h2::Pool>,
 }
 
 /// Exclusively owns an agent until its response has been completely consumed.

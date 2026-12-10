@@ -407,7 +407,7 @@ impl Client {
                         method: "PUT",
                         url: &url,
                         fields: &fields,
-                        body: Some((&mut reader, Some(*size))),
+                        body: Some(crate::transport::Payload::Reader(&mut reader, Some(*size))),
                     },
                     timing,
                 )

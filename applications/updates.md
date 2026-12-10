@@ -502,14 +502,14 @@ protocol engine stays rustls's for now, as a choice rather than a rule.
 AGENTS.md foresees the control-plane programs rebuilt as
 target recipes once the target toolchain exists, and the td-net tier is
 the one tier with an external closure; it already carries a bounded
-HTTPS client, `net/src/http.rs` over td-net's own transport (td-h1, td-url,
-rustls over `td-primitives`, webpki-roots), plus td-inflate for content
-decoding. So:
+HTTPS client, `net/src/http.rs` over td-net's own transport (td-h1,
+td-h2, td-url, rustls over `td-primitives`, webpki-roots), plus
+td-inflate for content decoding. So:
 
 1. `td-fetchd`, an applet of the td-net multicall, built as a target
-   recipe through the Cargo runner from the checkout's `net/`, `engine/`,
-   `td-fs/`, `td-calendar/` and `td-primitives/` trees and the committed
-   lock's vendor closure: the
+   recipe through the Cargo runner from the checkout's `net/` and the
+   sibling trees its recipe stages (`recipes/src/recipes/td-net.rs`)
+   and the committed lock's vendor closure: the
    first target-built control-plane program, and the one target network
    client. The human `[fetchd]` remains at `/run/user/1000/td-fetch/socket`.
    Mail and news have `[mail-fetch]` and `[news-fetch]` at
@@ -544,7 +544,8 @@ decoding. So:
    a later landing. Firefox keeps `shared=network`; it has its own TLS.
 3. One request per Unix connection, a text header block and then the body.
    The client writes `td-fetch 1`, `method GET` or `POST`, `url …`, zero
-   or more `header name: value` lines with the name in lower case,
+   or more `header name: value` lines with the name in lower case and
+   the spaces and tabs around the value not part of it, as in HTTP,
    `limit N` for the most response bytes it will take, `redirects N`
    for the most redirects it will have followed for it, `body N`, a
    blank line, and N bytes. The service replies `td-fetch 1`,
@@ -560,10 +561,16 @@ decoding. So:
    response over the client's limit or 64 MiB; a response header over
    the line bound; and `redirects` over five, whatever the method. A
    `POST` asking for one to five is malformed: a redirected body is a
-   different request. The service speaks HTTP/1.1 through td-net's own
+   different request. The service speaks HTTP through td-net's own
    transport (`net/src/transport`): td-url reads the URL, up to the
    line bound, and every redirect target, td-h1 writes each request
-   head and frames each response, and rustls carries TLS. The address
+   head and frames each response over HTTP/1.1, td-h2 frames HTTP/2,
+   and rustls carries TLS. A counted `https` request offers `h2` and
+   `http/1.1` by ALPN, with the same TLS configuration, versions and
+   roots otherwise, and goes over HTTP/2 where the origin chooses `h2`
+   and over HTTP/1.1 on the same connection where it does not; plain
+   `http`, granted Unix sockets and streamed requests speak HTTP/1.1
+   alone, and there is no HTTP/3 (`net/HTTP2.md`). The address
    policy is that transport's resolver: the transport asks it, with the
    host and port td-url read (an absolute name's trailing dot kept, so
    `build.` is looked up as written and is another origin than
@@ -677,15 +684,49 @@ decoding. So:
    A reused connection asks the resolver nothing: the address policy was
    applied when it was connected, for the same origin. Network HTTP,
    automatic redirects, empty POST, public-policy and streamed requests
-   do not reuse connections, and those exchanges send `connection:
-   close`. The transport never sends a request again: one that fails on
-   a kept connection fails, an empty mutation stays off one regardless,
-   and a nonempty POST is not replayed after its body is sent.
+   do not reuse HTTP/1.1 connections, and those exchanges send
+   `connection: close`. Over HTTP/1.1 the transport never sends a
+   request again: one that fails on a kept connection fails, an empty
+   mutation stays off one regardless, and a nonempty POST is not
+   replayed after its body is sent.
+
+   HTTP/2 connections are the service's, shared by every counted
+   `https` request whose origin chose `h2`, its redirect hops included:
+   one connection carries up to sixteen requests to one origin at once,
+   each in its own stream, and is kept for the next under that origin
+   and the request's kind. A `public` request shares a connection only
+   with `public` requests to the same origin, whose addresses passed the
+   egress relay's predicate when the connection was made; an account
+   request only with account requests naming the same roots, its own
+   `tls-ca` bundle byte for byte or the public ones; never one kind with
+   the other. A connection takes no new request once it is 60 s old,
+   after a GOAWAY, once it has stalled (3 s with nothing read from the
+   server while a request on it waits on the server alone, or did when
+   it went, or a write to it is held), or while the server allows it no
+   more streams; the service keeps eight, each closing after 4 s
+   carrying nothing. Empty
+   `POST`s and automatic redirects' `GET`s, which stay off kept
+   HTTP/1.1 connections, share HTTP/2 ones too: HTTP/2 says what the
+   server did not process, by GOAWAY's last stream and REFUSED_STREAM,
+   so a request on a connection the server was closing is sent again
+   rather than lost or sent twice. A
+   request on one keeps its worker and its whole-exchange deadline as
+   over HTTP/1.1: it never waits past the deadline (a response whose
+   body stops after its head lasts to it, as over HTTP/1.1), and its
+   stream is reset when it stops waiting, so the connection goes on for
+   the others. A request the server says it did not process (a GOAWAY
+   naming an earlier stream, or REFUSED_STREAM before the head) is sent
+   once more on a new connection, the body held whole with it; nothing
+   is sent again otherwise. `net/HTTP2.md` gives the threads, the bounds
+   and what one connection holds.
 
    Public roots are webpki-roots' store, from the package td-net pins
    exactly, over rustls with td's own provider, `td-tls-provider`, and
    TLS 1.2/1.3; each agent builds its rustls configuration once, so
-   session resumption is scoped to one agent. Custom roots replace
+   session resumption is scoped to one agent, and offers `h2` through a
+   copy of it differing only in ALPN, which rustls's core carries, so
+   the crypto admission (`builder/src/crypto_policy.rs`) is unchanged.
+   Custom roots replace
    public roots, each first held to rustls's trust-anchor parse, so a
    bundle with a root rustls cannot parse is refused whole. Streaming
    retains its separate process and idle-deadline policy below.
@@ -788,7 +829,19 @@ decoding. So:
    unit is to come.
    While decoding, each can hold a compressed body, decoded aggregate and
    one gzip member, each bounded at 64 MiB, plus allocation capacity and
-   decoder tables. It also holds eight streams' request bodies
+   decoder tables. There are at most eight HTTP/2 connections kept and,
+   beside them, those carrying requests no kept one could take, at most
+   one for each counted request in flight. Each holds about 90 KiB of
+   protocol state, TLS's buffers, about 96 KiB read ahead, 32 KiB of
+   plaintext and its driver's output buffer (one pass over the board,
+   its control output beside it small: heads opened
+   while it is below 256 KiB, so that and one head more, about 0.5 MiB
+   for 64 lines of 8 KiB, and 64 KiB of each of sixteen bodies; about
+   1.9 MiB at most, let go after a pass that grew it past 128 KiB), and
+   per request on it at most 64 KiB of its body ahead of the windows
+   and 256 KiB of its
+   response not yet read, with two threads. The service also holds eight
+   streams' request bodies
    of up to 32 MiB with their frames; the eight processes hold up to
    their bound each, and what one look lets past it. The client module
    carries `get_stream` and `post_stream`, whose `Stream` hands over a
@@ -810,7 +863,14 @@ decoding. So:
    once for the request, so a model's URL reaches no LAN host, no
    private, shared or translated address, and no listener on this
    machine's routable address, whatever it names; one refused address
-   refuses the request, as in item 6. Without the line nothing changes:
+   refuses the request, as in item 6. A public request that takes a
+   kept HTTP/2 connection (above) is not judged again: it relies on the
+   judgment made when that connection was opened, for a public request
+   to the same origin under the same share key, at most 60 s before.
+   That is safe because TLS binds the connection to the origin it
+   authenticated, its peer address is fixed for its life, and nothing is
+   looked up again, so a name rebound after the judgment never reaches
+   another address over it. Without the line nothing changes:
    the grant still reaches a LAN, as `shared=network` did. An older
    service refuses the line as an unknown head key, so a client asking
    for it never gets less. The client module's `get_public` sends it
@@ -828,7 +888,15 @@ decoding. So:
    which the `net-test` preflight runs, serve the applet against a std
    `TcpListener` on loopback under an explicit allow flag and pin the
    framing, the caps, the header rules and the redirects, a `deadline`
-   given up at what it asked and `--workers` places taken, and, running
+   given up at what it asked and `--workers` places taken; against a
+   loopback HTTP/2 server written over td-h2's frames, ALPN chosen and
+   declined, requests at once on one connection, an unread response
+   holding back its stream alone, the retry rule both ways and its one
+   retry, public and account requests kept apart, a stream past its
+   deadline reset with the connection going on, a connection gone silent
+   or no longer read passed over by the next request, redirects, the
+   connection's age, the pool's bound, and `h2` offered on direct
+   `https` alone; and, running
    the built binary as the service with test-only shortened bounds that
    only the allow flag admits, a streamed request's frames as they
    arrive, the idle deadline, the total and the memory bound each ending

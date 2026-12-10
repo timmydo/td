@@ -20,7 +20,7 @@ td-editor-source td-editor td-calendar,td-civil,td-remote,td-alloc,td-draw,td-ui
 td-install-qemu-test-source td-install-qemu-test
 td-mail-source td-mail td-charset,td-calendar,td-civil,td-civil-std,td-css,td-dom,td-encoding,td-fetch-client,td-fs,td-html,td-json,td-kv,td-layout,td-math,td-page,td-picture,td-svg,td-svg-paint,td-av1,td-avif,td-gif,td-jpeg,td-png,td-webp,engine,td-inflate,td-util,td-regex,td-toml,td-std,td-alloc,td-draw,td-ui,td-font,td-coverage,td-pixels,td-url,td-compositor,td-test-compositor
 td-mixer-source td-mixer td-alloc,td-pulse,td-draw,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor
-td-net-source net engine,td-alloc,td-inflate,td-std,td-fs,td-calendar,td-primitives,td-tls-provider,td-h1,td-url
+td-net-source net engine,td-alloc,td-inflate,td-std,td-fs,td-calendar,td-primitives,td-tls-provider,td-h1,td-h2,td-url
 td-news-source td-news td-calendar,td-civil,td-civil-std,td-fetch-client,td-fs,td-html,td-json,td-kv,td-toml,td-std,td-alloc,td-draw,td-ui,td-font,td-coverage,td-pixels,td-math,td-compositor
 td-open-source td-open td-busd,td-secret
 td-pass-source td-pass td-secret,td-alloc,td-draw,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor,td-authd,td-busd,td-firstboot,engine,td-tpm,td-fido,td-test-compositor,td-fs,td-calendar,td-time,td-disks
