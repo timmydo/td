@@ -368,7 +368,8 @@ of its own files may name each module.
   `Draw`, `fill` (a `Fill` of a whole rectangle clipped to the damage,
   the one most widgets and clients stream), `Surface` and its axis and frame-byte
   ceilings from `td-draw`, its `Composition`
-  trait (its `picture` hands `paint` an `Image` draw's fitted picture;
+  trait (its `picture_scaled` lends `paint` an `Image` draw's fitted picture
+  and integer magnification, defaulting to `picture` at its own size;
   a composition that emits none keeps the default, none),
   `Scrollbar` (thumb geometry and drag rounding from `td-draw`), `text_run`,
   `hint_run`, `Raster`, `Error`, the

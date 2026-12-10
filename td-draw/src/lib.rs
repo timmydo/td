@@ -119,8 +119,8 @@ pub enum Primitive {
         scalar: char,
         ink: u32,
     },
-    /// The fitted picture its composition names `id` ([`Composition::picture`]), its top left at `rect`'s and as large as it, blended
-    /// over whatever the caller painted.
+    /// The picture and magnification supplied by [`Composition::picture_scaled`]
+    /// for `id`, blended at the top left of `rect` and clipped to it.
     Image {
         id: u64,
         rect: Rect,
@@ -139,10 +139,16 @@ pub struct Draw {
 pub trait Composition {
     fn surface(&self) -> Surface;
     fn emit(&self, damage: Rect, sink: &mut dyn FnMut(Draw));
-    /// Hands `with` the fitted picture an `Image` draw it emitted names;
-    /// a composition that emits none has none.
+    /// The unscaled fallback for a composition that supplies fitted pictures
+    /// at their own size. A scene with no pictures keeps the default.
     fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
         let _ = (id, with);
+    }
+
+    /// Lends the picture and the integer magnification at which to paint it.
+    /// An ordinary fitted picture draws at its own size.
+    fn picture_scaled(&self, id: u64, with: &mut dyn FnMut(&Fitted, usize)) {
+        self.picture(id, &mut |fitted| with(fitted, 1));
     }
 }
 

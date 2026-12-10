@@ -53,7 +53,9 @@ impl<'a> XrgbBuffer<'a> {
             }
             Primitive::Mark { x, y, scalar, ink } => self.mark(draw.clip, (x, y), scalar, ink),
             Primitive::Image { id, rect } => {
-                scene.picture(id, &mut |picture| self.image(draw.clip, rect, picture));
+                scene.picture_scaled(id, &mut |picture, factor| {
+                    self.image_scaled(draw.clip, rect, picture, factor)
+                });
             }
         });
         Ok(())

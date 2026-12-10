@@ -839,8 +839,8 @@ fn headless_bitmap_scene_matches_ui_for_partial_and_full_repaints() {
             let rect = Rect {
                 x: 6,
                 y: 5,
-                width: 3,
-                height: 1,
+                width: 6,
+                height: 2,
             };
             for primitive in [
                 Primitive::Fill {
@@ -865,9 +865,9 @@ fn headless_bitmap_scene_matches_ui_for_partial_and_full_repaints() {
             }
         }
 
-        fn picture(&self, id: u64, with: &mut dyn FnMut(&Fitted)) {
+        fn picture_scaled(&self, id: u64, with: &mut dyn FnMut(&Fitted, usize)) {
             assert_eq!(id, 19);
-            with(&self.image);
+            with(&self.image, 2);
         }
     }
 
@@ -901,7 +901,7 @@ fn headless_bitmap_scene_matches_ui_for_partial_and_full_repaints() {
             .paint_bitmap(&scene as &dyn Composition, clip, rows)
             .unwrap();
         assert_eq!(actual, expected);
-        let last = 5 * stride + 8 * 4;
+        let last = 6 * stride + 11 * 4;
         assert_eq!(&actual[last..last + 4], &[1, 2, 3, 255]);
     }
     let before = actual.clone();

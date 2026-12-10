@@ -166,7 +166,9 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         }
         scene.emit(damage, &mut |draw| match draw.primitive {
             Primitive::Image { id, rect } => {
-                scene.picture(id, &mut |fitted| self.image(draw.clip, rect, fitted));
+                scene.picture_scaled(id, &mut |fitted, factor| {
+                    self.image_scaled(draw.clip, rect, fitted, factor)
+                });
             }
             _ => self.draw(draw),
         });
