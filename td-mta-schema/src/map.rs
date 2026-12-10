@@ -296,7 +296,7 @@ pub const TABLES: &[TableMap] = &[
         columns: &[
             c!("account", Same),
             c!("id", Same),
-            c!("length", U32),
+            c!("length", U64),
             c!("digest", Same),
             c!("created_at", Time),
             c!("changed", Seq),
@@ -351,7 +351,7 @@ pub const TABLES: &[TableMap] = &[
             c!("tls", U8),
             c!("ehlo", Same),
             c!("reverse_path", Same),
-            c!("receipt_count", U16),
+            c!("receipt_count", U32),
             c!("changed", Seq),
         ],
         omitted: &[],
@@ -887,7 +887,7 @@ pub const TABLES: &[TableMap] = &[
             c!("account", Same),
             c!("blob_id", Same),
             c!("version", U32),
-            c!("body_length", U32),
+            c!("body_length", U64),
             c!("body_digest", Same),
             c!("fields", ToBlob),
             c!("fields_digest", Same),
@@ -1051,14 +1051,17 @@ pub const TABLES: &[TableMap] = &[
 /// (the `_fk` three), and a td-db lookup reads only by a key's order:
 /// `emails_received_asc` serves the ascending email page in
 /// PostgreSQL's (received_at, id) order, which `emails_received_order`
-/// (received_at descending) cannot, and `imports_local` the lookups by
-/// local object that imports' hashed key no longer orders.
+/// (received_at descending) cannot, `imports_local` the lookups by
+/// local object that imports' hashed key no longer orders, and
+/// `recipients_due` the relay's due scan, which reads a submission's
+/// earliest due recipient where PostgreSQL aggregates min().
 pub const ADDED_INDEXES: &[&str] = &[
     "config_selection_version_id_fk",
     "config_selection_receipts_version_id_fk",
     "replica_accounts_source_fk",
     "emails_received_asc",
     "imports_local",
+    "recipients_due",
 ];
 
 /// Integer columns wider than their own check needs, because a
@@ -1074,7 +1077,27 @@ pub const WIDENED: &[(&str, &str, Width)] = &[
     ("td_mta.email_dkim_signatures", "ordinal", Width::U32),
     // submission_publish stores its recipients' `count(*)`, a u32.
     ("td_mta.submissions", "recipient_count", Width::U32),
+    // receive_deliver stores its recipients' len(), a u32.
+    ("td_mta.emails", "receipt_count", Width::U32),
+    // blobs_retire subtracts a blob's length from account_usage's u64
+    // byte counts, and a search compares blob_search's with it.
+    ("td_mta.blobs", "length", Width::U64),
+    ("td_mta.blob_search", "body_length", Width::U64),
+    // blob_summaries' and blob_interpretations' body_length stay u32,
+    // their own check's width: no statement compares them with
+    // blobs.length or computes with them (td-mta compares them in
+    // Rust), so nothing needs them wider.
 ];
+
+/// PostgreSQL `ON DELETE CASCADE` foreign keys td-db holds as plain
+/// ones, (child, parent). A cascade is planned at its bound for every
+/// parent row deleted, so smtp_receipt_recipients' 1,000 would cap an
+/// email destroy at two emails a call. Each statement that deletes the
+/// parent deletes these children first, within bounds it declares, and
+/// the foreign key's check at the transaction's end refuses one that
+/// left any.
+pub const EXPLICIT_CASCADES: &[(&str, &str)] =
+    &[("td_mta.smtp_receipt_recipients", "td_mta.emails")];
 
 const PATTERN_CHECKED: &str = "td-mta's config::values::profile_name, which every configured profile and route name passes before it is stored";
 const CHUNKS: &str = "the converter's Chunks transform";

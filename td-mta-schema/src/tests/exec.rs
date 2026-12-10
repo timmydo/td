@@ -527,6 +527,69 @@ impl<'s> Mta<'s> {
         self.txn_op(e, role, [0; 16], calls, &[])
     }
 
+    /// Merge every trigram index's pending rows into its postings, by
+    /// the merge steps the server's writer runs between groups: the
+    /// steps it would take past 256 pending rows, taken to none.
+    pub fn merge_trigrams(&mut self, e: &mut Eng<'_>) -> usize {
+        self.merge_trigrams_until(e, |_| false)
+    }
+
+    /// Merge steps as `merge_trigrams` takes them, each index's ending
+    /// early at a state `stop` accepts: the number of steps taken.
+    pub fn merge_trigrams_until(
+        &mut self,
+        e: &mut Eng<'_>,
+        stop: impl Fn(&td_db_server::exec::TrigramState) -> bool,
+    ) -> usize {
+        let trigram: Vec<u32> = (0..self.s.indexes().len())
+            .filter(|i| self.s.indexes()[*i].kind == td_db_client::schema::IndexKind::Trigram)
+            .map(|i| i as u32)
+            .collect();
+        let mut steps = 0;
+        for i in trigram {
+            loop {
+                let snap = e.snapshot().unwrap();
+                let st = self.ex.trigram_state(&snap, i).unwrap();
+                drop(snap);
+                if (st.pending == 0 && !st.merging) || stop(&st) {
+                    break;
+                }
+                let epoch = e.superblock().store_epoch;
+                let version = self.s.version();
+                let p = self.ex.trigram_merge(i, 64);
+                let r = TxnRequest {
+                    role: ADMIN_ROLE,
+                    op_id: [0; 16],
+                    epoch,
+                    expires_ms: NOW as u64 + 3_600_000,
+                    schema_version: version,
+                    statements: &[],
+                    request: &[],
+                    deadline_ns: u64::MAX,
+                    program: &p,
+                };
+                let o = e.run_group(&[Request::Txn(r)]).unwrap();
+                assert!(
+                    matches!(o.results(), [Outcome::Committed(_)]),
+                    "{:?}",
+                    o.results()
+                );
+                steps += 1;
+                assert!(steps < 100_000, "a merge that does not end");
+            }
+        }
+        steps
+    }
+
+    /// Each trigram index's state: its pending rows and posted numbers.
+    pub fn trigram_states(&self, e: &Eng<'_>) -> Vec<td_db_server::exec::TrigramState> {
+        let snap = e.snapshot().unwrap();
+        (0..self.s.indexes().len())
+            .filter(|i| self.s.indexes()[*i].kind == td_db_client::schema::IndexKind::Trigram)
+            .map(|i| self.ex.trigram_state(&snap, i as u32).unwrap())
+            .collect()
+    }
+
     /// Run a query page from `cont`: its end, rows and continuation.
     pub fn page(
         &mut self,

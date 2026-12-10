@@ -5,9 +5,12 @@
 //! cascades), and the validated td-db tree.
 
 mod exec;
+mod hard;
 mod statements;
 
-use super::map::{TableMap, Transform, Why, Width, ADDED_INDEXES, TABLES, UNCARRIED, WIDENED};
+use super::map::{
+    TableMap, Transform, Why, Width, ADDED_INDEXES, EXPLICIT_CASCADES, TABLES, UNCARRIED, WIDENED,
+};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use td_alloc::Budget;
@@ -1210,6 +1213,7 @@ fn every_foreign_key_and_cascade_is_carried_or_uncarried() {
     let s = parsed(&budget);
     let tdb = tdb_tables(&s);
     let mut carried = BTreeSet::new();
+    let mut explicit_used = 0;
     for m in TABLES {
         let Some(source) = pg.tables.get(m.pg()) else {
             continue;
@@ -1231,8 +1235,21 @@ fn every_foreign_key_and_cascade_is_carried_or_uncarried() {
             else {
                 panic!("{child}: foreign key {:?} references {parent}", fk.columns)
             };
-            assert_eq!(d.cascade > 0, fk.cascade, "{child} -> {parent}: cascade");
-            if fk.cascade {
+            let explicit = EXPLICIT_CASCADES
+                .iter()
+                .any(|(c, p)| *c == m.pg() && *p == fk.parent);
+            if explicit {
+                // Held as a plain foreign key; the deleting statements
+                // delete the children (statements.tdb).
+                assert!(
+                    fk.cascade && d.cascade == 0,
+                    "{child} -> {parent}: explicit"
+                );
+                explicit_used += 1;
+            } else {
+                assert_eq!(d.cascade > 0, fk.cascade, "{child} -> {parent}: cascade");
+            }
+            if fk.cascade && !explicit {
                 let want = cascade_bound(source, &tdb[*child], &fk.columns);
                 assert_eq!(d.cascade, want, "{child} -> {parent}: cascade bound");
             }
@@ -1259,7 +1276,8 @@ fn every_foreign_key_and_cascade_is_carried_or_uncarried() {
         .flat_map(|t| &t.foreign)
         .filter(|f| f.cascade > 0)
         .count();
-    assert_eq!(cascades, 8);
+    assert_eq!(cascades, 7);
+    assert_eq!(explicit_used, EXPLICIT_CASCADES.len());
 }
 
 #[test]
@@ -1705,6 +1723,12 @@ fn each_transform_fits_both_columns() {
                         (Some((_, _, wide)), _, Some(max)) => {
                             // Wider than the check needs, and the check kept.
                             assert!(*wide > narrowest(max), "{at}: widened");
+                            widened_used.insert((pg_table, first.name.clone()));
+                            *wide
+                        }
+                        (Some((_, _, wide)), Some((_, _, w)), None) => {
+                            // Bounded by a table check, which is kept.
+                            assert!(*wide > *w, "{at}: widened");
                             widened_used.insert((pg_table, first.name.clone()));
                             *wide
                         }

@@ -10,7 +10,7 @@ use td_db_server::exec::Upload;
 
 /// Seeding and inspection statements the tests add to the schema; the
 /// store's own schema is `SCHEMA` and these.
-const SEED: &str = "
+pub(super) const SEED: &str = "
 command seed_account(id bytes(16), sequence u64) for owner {
     insert accounts (id, sequence, floor) values ($id, $sequence, 0);
 }
@@ -194,54 +194,59 @@ fn source() -> String {
     format!("{}{SEED}", crate::SCHEMA)
 }
 
-const OWNER: &str = "owner";
-const FRONTEND: &str = "frontend";
-const RELAY: &str = "relay";
+pub(super) const OWNER: &str = "owner";
+pub(super) const FRONTEND: &str = "frontend";
+pub(super) const RELAY: &str = "relay";
 
-fn a(v: V) -> A {
+pub(super) fn a(v: V) -> A {
     A::V(v)
 }
 
-fn u(n: u64) -> A {
+pub(super) fn u(n: u64) -> A {
     A::V(V::U(n))
 }
 
-fn t(n: i64) -> A {
+pub(super) fn t(n: i64) -> A {
     A::V(V::T(n))
 }
 
-fn s(x: &str) -> A {
+pub(super) fn s(x: &str) -> A {
     A::V(txt(x))
 }
 
-fn null() -> A {
+pub(super) fn null() -> A {
     A::V(V::N)
 }
 
-fn bytes(n: u8, len: usize) -> V {
+pub(super) fn bytes(n: u8, len: usize) -> V {
     V::By(vec![n; len])
 }
 
-fn ok(end: End) -> Vec<Vec<V>> {
+pub(super) fn ok(end: End) -> Vec<Vec<V>> {
     match end {
         End::Committed(rows) => rows,
         e => panic!("{e:?}"),
     }
 }
 
-const ACCOUNT: u8 = 1;
-const VERSION: u8 = 0x70;
-const DEVICE: u8 = 30;
+pub(super) const ACCOUNT: u8 = 1;
+pub(super) const VERSION: u8 = 0x70;
+pub(super) const DEVICE: u8 = 30;
 const REVOKED: u8 = 31;
 // Mailboxes.
-const INBOX: u8 = 10;
-const ARCHIVE: u8 = 11;
-const DRAFTS: u8 = 12;
-const EMPTY: u8 = 13;
+pub(super) const INBOX: u8 = 10;
+pub(super) const ARCHIVE: u8 = 11;
+pub(super) const DRAFTS: u8 = 12;
+pub(super) const EMPTY: u8 = 13;
 
 /// One transaction of `seed_email` calls, each referencing one upload
 /// of `body`; the blob is shared, as td-db stores by content.
-fn seed_emails(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>, rows: &[(u8, V, u8, i64, u8, u64)]) {
+pub(super) fn seed_emails(
+    m: &mut Mta<'_>,
+    db: &SDb<'_>,
+    e: &mut Eng<'_>,
+    rows: &[(u8, V, u8, i64, u8, u64)],
+) {
     let body = b"body";
     for chunk in rows.chunks(64) {
         let tk = upload(db, body);
@@ -285,7 +290,7 @@ fn seed_emails(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>, rows: &[(u8, V, u
 /// | 4     | 51     | Archive        |                     |
 /// | 5     | 52     | Drafts         | $draft              |
 /// | 6     | 52     | Archive        | $flagged            |
-fn fixture(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) {
+pub(super) fn fixture(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) {
     ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(ACCOUNT)), u(10)])]));
     let content = b"configuration";
     let tk = upload(db, content);
@@ -522,7 +527,7 @@ fn tally(m: &mut Mta<'_>, e: &Eng<'_>, seq: u64) -> Tally {
 }
 
 /// The next 16-byte key, or `None` past the last.
-fn successor(b: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn successor(b: &[u8]) -> Option<Vec<u8>> {
     let mut v = b.to_vec();
     for byte in v.iter_mut().rev() {
         if *byte == 0xFF {
@@ -1629,7 +1634,6 @@ fn publish_call(
             a(id(blob)),
             a(V::Blob(td_db::checksum::sha256(body))),
             u(len),
-            u(len),
             a(bytes(0x77, 32)),
             s("me@example.org"),
             s("default"),
@@ -2481,6 +2485,37 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("email_keyword_prefixes", "frontend owner"),
     ("import_rows", "owner"),
     ("import_claims", "owner"),
+    ("search_candidate_blobs", "frontend owner"),
+    ("search_candidates", "frontend owner"),
+    ("search_candidates_in", "frontend owner"),
+    ("search_blob_emails", "frontend owner"),
+    ("search_blob_emails_in", "frontend owner"),
+    ("search_unprepared", "frontend owner"),
+    ("search_unprepared_in", "frontend owner"),
+    ("role_mailboxes", "frontend receive relay migadu owner"),
+    ("thread_anchor", "frontend receive owner"),
+    ("receive_deliver", "receive owner"),
+    ("receive_summaries", "frontend receive owner"),
+    ("receive_interpretations", "frontend receive owner"),
+    ("receive_authentication", "receive owner"),
+    ("receive_signature", "receive owner"),
+    ("submission_due", "frontend relay migadu owner"),
+    ("due_recipients", "frontend relay migadu owner"),
+    ("attempt_row", "relay migadu owner"),
+    ("attempt_claim", "relay migadu owner"),
+    ("destroy_rows", "frontend owner"),
+    ("email_keywords", "frontend owner"),
+    ("email_anchors", "frontend owner"),
+    ("thread_members", "frontend owner"),
+    ("email_destroy", "frontend owner"),
+    ("email_destroy_wide", "frontend owner"),
+    ("blobs_retire", "frontend relay migadu owner"),
+    ("threads_settle", "frontend owner"),
+    ("mailbox_destroy_state", "frontend owner"),
+    ("mailbox_destroy", "frontend owner"),
+    ("change_page", "frontend relay migadu owner"),
+    ("change_history", "frontend relay migadu owner"),
+    ("history_retire", "owner"),
 ];
 
 #[test]

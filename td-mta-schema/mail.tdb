@@ -7,12 +7,12 @@
 --
 -- Shapes: an 8-byte big-endian sequence is u64; a timestamp is time
 -- (milliseconds); each integer takes the narrowest type its PostgreSQL
--- check allows, or u32 where map.rs's WIDENED says a statement needs
--- it; a length check is a declared bound. A check that only
--- restates a bound the type holds is not repeated. Chunk tables are
--- blob columns, and a value past the 64 KiB row is a blob or a child
--- row. Where a foreign key's columns lead no PostgreSQL index, td-db
--- requires one, named <table>_<columns>_fk.
+-- check allows, or a wider type where map.rs's WIDENED says a
+-- statement needs it; a length check is a declared bound. A check
+-- that only restates a bound the type holds is not repeated. Chunk
+-- tables are blob columns, and a value past the 64 KiB row is a blob
+-- or a child row. Where a foreign key's columns lead no PostgreSQL
+-- index, td-db requires one, named <table>_<columns>_fk.
 
 store mail version 1;
 
@@ -59,7 +59,9 @@ table blob_ids {
 table blobs {
     account bytes(16),
     id bytes(16),
-    length u32,
+    -- u64: account_usage's byte counts are u64, and a retired blob's
+    -- length is subtracted from them (map.rs WIDENED).
+    length u64,
     digest bytes(32),
     created_at time,
     changed u64,
@@ -109,7 +111,8 @@ table emails {
     tls u8?,
     ehlo text(255)?,
     reverse_path text(254)?,
-    receipt_count u16?,
+    -- u32: receive_deliver stores its recipients' len() into it.
+    receipt_count u32?,
     changed u64,
     primary key (account, id),
     foreign key (account) references accounts,
@@ -141,7 +144,12 @@ table smtp_receipt_recipients {
     ordinal u32,
     address text(254),
     primary key (account, email_id, ordinal),
-    foreign key (account, email_id) references emails on delete cascade(1000),
+    -- PostgreSQL cascades from emails. Planned at 1,000 rows an
+    -- email, a cascade would cap a destroy at two emails a call; the
+    -- statements that delete an email delete these first, by bounds of
+    -- their own, and the foreign key's check refuses one that left any
+    -- (map.rs EXPLICIT_CASCADES).
+    foreign key (account, email_id) references emails,
     check (ordinal <= 999),
     check (len(address) >= 1),
 }
@@ -228,6 +236,10 @@ table recipients {
     primary key (account, submission_id, ordinal),
     foreign key (account) references accounts,
     foreign key (account, submission_id) references submissions,
+    -- A submission's recipients by due time: the relay's due scan
+    -- reads each submission's earliest due recipient from it (the
+    -- primary key suffix orders ties by ordinal).
+    index recipients_due (account, submission_id, next_attempt_at),
     check (ordinal <= 999),
     check (len(address) >= 1),
     check (state >= 1 and state <= 7),
@@ -828,7 +840,8 @@ table blob_search {
     account bytes(16),
     blob_id bytes(16),
     version u32,
-    body_length u32,
+    -- u64, as blobs.length, which a search compares it with.
+    body_length u64,
     body_digest bytes(32),
     fields blob,
     fields_digest bytes(32),
