@@ -37,6 +37,7 @@ use td_ui::CELL_WIDTH;
 use td_url::{Reference, Url};
 
 use crate::blocking::{self, Blocking, Lists, Screen, Tally};
+use crate::bookmarks;
 use crate::cookies::{self, Context, Cookies};
 use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer};
 use crate::fetch;
@@ -99,6 +100,8 @@ enum Focus {
     Find,
     /// The row choosing the encoding the page is decoded in.
     Encoding,
+    /// The row naming the folder the page's bookmark is filed in.
+    Folder,
 }
 
 /// A history entry: the page's URL, its fragment and the top's place;
@@ -251,6 +254,20 @@ struct Picking {
 }
 
 impl Drop for Picking {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A bookmarks file being chosen in td-portal's chooser (DESIGN.md §6,
+/// "Bookmarks"): its answer to come, and the flag that closes its
+/// dialog once the window lets it go.
+struct Importing {
+    answer: Receiver<Picked>,
+    gone: BudgetShared<AtomicBool>,
+}
+
+impl Drop for Importing {
     fn drop(&mut self) {
         self.gone.store(true, Ordering::SeqCst);
     }
@@ -844,6 +861,12 @@ pub struct App {
     suggestions: Option<td_alloc::BudgetVec<suggest::Suggestion>>,
     suggested: Option<usize>,
     typed: Option<td_alloc::BudgetString>,
+    /// The folder row's text, and the bookmark it files (DESIGN.md §6,
+    /// "Bookmarks").
+    folders: EntryModel,
+    filing: Option<u64>,
+    /// A bookmarks file being chosen to import.
+    importing: Option<Importing>,
     /// What the session's requests are blocked by, and the sites the
     /// person turned blocking off for (DESIGN.md, "Blocking").
     blocking: Blocking,
@@ -1269,6 +1292,9 @@ impl App {
             suggestions: None,
             suggested: None,
             typed: None,
+            folders: entry(bookmarks::MAX_FOLDER)?,
+            filing: None,
+            importing: None,
             blocking,
             window_budget: renderer.budget().try_clone().map_err(|_| String::new())?,
             renderer,
@@ -4052,6 +4078,7 @@ impl App {
             Focus::Address => self.address.selected_text().ok().flatten(),
             Focus::Find => self.query.selected_text().ok().flatten(),
             Focus::Encoding => self.encodings.selected_text().ok().flatten(),
+            Focus::Folder => self.folders.selected_text().ok().flatten(),
             Focus::Page => None,
         };
         let selected = entry
@@ -4295,6 +4322,299 @@ impl App {
         self.show_own(doc);
     }
 
+    /// The profile bookmarks are kept in, or the status row says why
+    /// there is none: a window started private, or with no profile.
+    fn bookmark_profile(&mut self) -> Option<BudgetShared<Profile>> {
+        match &self.profile {
+            Ok(profile) => match profile.try_clone() {
+                Ok(profile) => Some(profile),
+                Err(_) => {
+                    self.message = Some(Cow::Borrowed("no memory for the bookmarks"));
+                    None
+                }
+            },
+            Err(Unkept::Private) => {
+                self.message = Some(Cow::Borrowed("a window started private keeps no bookmarks"));
+                None
+            }
+            Err(_) => {
+                self.message = Some(Cow::Borrowed("no bookmarks are kept: there is no profile"));
+                None
+            }
+        }
+    }
+
+    /// The page shown's URL as a bookmark keeps it, into `out`.
+    fn page_address<'o>(&self, out: &'o mut [u8; td_url::MAX_URL]) -> Option<&'o str> {
+        let url = self.current.doc.url.as_ref()?;
+        td_alloc::format_into(
+            out,
+            format_args!("{}{}", url.origin(), url.path_and_query()),
+        )
+        .ok()
+    }
+
+    /// Keeps the page shown as a bookmark, in no folder, or lets its
+    /// bookmark go (`Ctrl+D`, DESIGN.md §6, "Bookmarks").
+    fn toggle_bookmark(&mut self) {
+        // The folder row files the bookmark this may let go: it closes.
+        if self.focus == Focus::Folder {
+            self.filing = None;
+            self.focus = Focus::Page;
+        }
+        let Some(profile) = self.bookmark_profile() else {
+            return;
+        };
+        let mut address = [0u8; td_url::MAX_URL];
+        let Some(url) = self.page_address(&mut address) else {
+            self.message = Some(Cow::Borrowed("no page to keep"));
+            return;
+        };
+        let title = self.current.doc.title.as_deref().unwrap_or_default();
+        self.message = Some(Cow::Borrowed(match bookmarks::find(&profile, url) {
+            Some(id) => match bookmarks::remove(&profile, id) {
+                Forgetting::Done => "the bookmark is let go",
+                Forgetting::Owed => {
+                    "the bookmark is let go, but it stays in the profile's file until a rewrite \
+                     the disk refused; tried again"
+                }
+                Forgetting::Refused => "the bookmark could not be let go: the profile refused",
+            },
+            None => match bookmarks::add(&profile, &self.window_budget, title, url) {
+                Ok(()) => "bookmarked; Ctrl+Shift+D files it in a folder",
+                Err(bookmarks::Refusal::Full) => "not bookmarked: the bookmarks are full",
+                Err(bookmarks::Refusal::Address) => "not bookmarked: not an http or https page",
+                Err(bookmarks::Refusal::Profile) => "not bookmarked: the profile refused",
+            },
+        }));
+    }
+
+    /// The folder row for the page shown's bookmark, made first if there
+    /// is none (`Ctrl+Shift+D`): its folder's name, selected.
+    fn open_folder(&mut self) {
+        let Some(profile) = self.bookmark_profile() else {
+            return;
+        };
+        let mut address = [0u8; td_url::MAX_URL];
+        let Some(url) = self.page_address(&mut address) else {
+            self.message = Some(Cow::Borrowed("no page to file"));
+            return;
+        };
+        let title = self.current.doc.title.as_deref().unwrap_or_default();
+        let id = match bookmarks::find(&profile, url) {
+            Some(id) => Some(id),
+            None => bookmarks::add(&profile, &self.window_budget, title, url)
+                .ok()
+                .and_then(|()| bookmarks::find(&profile, url)),
+        };
+        let Some(id) = id else {
+            self.message = Some(Cow::Borrowed("not bookmarked: the bookmarks are full"));
+            return;
+        };
+        let folder = bookmarks::folder_of(&profile, id, &self.window_budget);
+        let _ = self
+            .folders
+            .set_text(folder.as_ref().map_or("", |folder| folder.as_str()));
+        let _ = self.folders.act(Action::SelectAll);
+        // A message would stand in the row's place.
+        self.message = None;
+        self.filing = Some(id);
+        self.focus = Focus::Folder;
+    }
+
+    /// Files the bookmark in the folder the row names, none if empty.
+    fn file_bookmark(&mut self) {
+        self.focus = Focus::Page;
+        let Some(id) = self.filing.take() else {
+            return;
+        };
+        let Some(profile) = self.bookmark_profile() else {
+            return;
+        };
+        let folder = self.folders.text();
+        // As the row keeps it: a folder dropped is no folder named.
+        let kept = bookmarks::kept_folder(folder.trim());
+        self.message = Some(match bookmarks::file(&profile, id, folder) {
+            Ok(()) if kept.is_empty() => Cow::Borrowed("the bookmark is in no folder"),
+            Ok(()) => status_message(
+                &self.window_budget,
+                format_args!("the bookmark is in {kept}"),
+                "the bookmark is filed",
+            ),
+            Err(bookmarks::Refusal::Full) => {
+                Cow::Borrowed("the bookmark is not filed: the bookmarks are full")
+            }
+            Err(_) => Cow::Borrowed("the bookmark is not filed: the profile refused"),
+        });
+    }
+
+    /// Shows the bookmarks page (`Ctrl+Shift+O`).
+    fn show_bookmarks(&mut self) {
+        let Some(profile) = self.bookmark_profile() else {
+            return;
+        };
+        let Ok(markup) = pages::bookmarks(&profile, &self.window_budget) else {
+            self.message = Some(Cow::Borrowed("no memory for the bookmarks page"));
+            return;
+        };
+        let doc = self
+            .renderer
+            .own_markup("Bookmarks", markup.as_str(), self.want());
+        drop(markup);
+        self.show_own(doc);
+    }
+
+    /// Writes the bookmarks as a Netscape bookmarks file into Downloads
+    /// (`Ctrl+Shift+X`), as a save is written (DESIGN.md §5, "Saving").
+    fn export_bookmarks(&mut self) {
+        let Some(profile) = self.bookmark_profile() else {
+            return;
+        };
+        let budget = &self.window_budget;
+        let file = match pages::netscape(&profile, budget) {
+            Ok(Some(file)) => file,
+            Ok(None) | Err(_) => {
+                self.message = Some(Cow::Borrowed("not exported: no memory for the file"));
+                return;
+            }
+        };
+        let stored = save::downloads(budget, self.home.as_deref()).and_then(|directory| {
+            save::store(budget, &directory, "bookmarks.html", file.as_bytes())
+        });
+        self.message = Some(match stored {
+            Ok(stored) => status_message(
+                budget,
+                format_args!("exported the bookmarks into Downloads as {}", stored.name),
+                "exported the bookmarks into Downloads",
+            ),
+            Err(why) => status_message(
+                budget,
+                format_args!("not exported: {why}"),
+                "the bookmarks were not exported",
+            ),
+        });
+    }
+
+    /// Asks td-portal's file chooser for a bookmarks file to import
+    /// (`Ctrl+Shift+I`), as a form's file input does, on a thread of its
+    /// own; `settle_import` takes the answer.
+    fn import_bookmarks(&mut self) {
+        if self.bookmark_profile().is_none() {
+            return;
+        }
+        if self.importing.is_some() {
+            self.message = Some(Cow::Borrowed("a bookmarks file is being chosen already"));
+            return;
+        }
+        if self.choosers.load(Ordering::SeqCst) > 0 {
+            self.message = Some(Cow::Borrowed(STILL_ENDING));
+            return;
+        }
+        let budget = &self.window_budget;
+        let made = (|| {
+            let gone = BudgetShared::new(budget, AtomicBool::new(false))?;
+            let told = gone.try_clone()?;
+            let ask = pick::Ask {
+                multiple: false,
+                room: bookmarks::MAX_IMPORT,
+                site: td_alloc::BudgetString::copy(budget, "td-web's bookmarks")?,
+            };
+            Ok::<_, td_alloc::BudgetError>((
+                gone,
+                told,
+                ask,
+                budget.try_clone()?,
+                self.choosers.try_clone()?,
+            ))
+        })();
+        let Ok((gone, told, ask, budget, live)) = made else {
+            self.message = Some(Cow::Borrowed(crate::files::Refusal::Memory.says()));
+            return;
+        };
+        let (send, answer) = mpsc::channel();
+        let picker = self.picker;
+        self.choosers.fetch_add(1, Ordering::SeqCst);
+        let live = LiveChooser(live);
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _live = live;
+            let _ = send.send(picker.pick(&ask, &budget, &told));
+        });
+        match spawned {
+            Ok(_) => {
+                self.importing = Some(Importing { answer, gone });
+                self.message = Some(Cow::Borrowed(CHOOSING));
+            }
+            Err(_) => {
+                self.message = Some(Cow::Borrowed(
+                    "no file chosen: the chooser's thread could not start",
+                ))
+            }
+        }
+    }
+
+    /// Takes a bookmarks file chosen to import, once it came, and adds
+    /// its bookmarks: says how many, and how many it passed over.
+    fn settle_import(&mut self) {
+        let Some(importing) = &self.importing else {
+            return;
+        };
+        let picked = match importing.answer.try_recv() {
+            Ok(picked) => picked,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Picked::Refused("no file chosen: the chooser ended without an answer")
+            }
+        };
+        self.importing = None;
+        self.redraw = true;
+        let files = match picked {
+            Picked::Chosen(files) => files,
+            Picked::Cancelled => {
+                self.message = None;
+                return;
+            }
+            Picked::Refused(why) => {
+                self.message = Some(Cow::Borrowed(why));
+                return;
+            }
+        };
+        let Some(profile) = self.bookmark_profile() else {
+            return;
+        };
+        let Some(text) = files
+            .get(0)
+            .and_then(|file| core::str::from_utf8(file.bytes()).ok())
+        else {
+            self.message = Some(Cow::Borrowed("not imported: the file is not UTF-8 text"));
+            return;
+        };
+        let budget = &self.window_budget;
+        let mut read = Ok(0);
+        let added = bookmarks::add_all(&profile, budget, |put| {
+            read = bookmarks::read_netscape(text, budget, |folder, title, url| {
+                put(folder, title, url)
+            });
+        });
+        self.message = Some(match (added, read) {
+            (Ok(added), Ok(long)) => status_message(
+                budget,
+                format_args!(
+                    "imported {} bookmark{}, {} passed over{}",
+                    added.added,
+                    if added.added == 1 { "" } else { "s" },
+                    added.passed.saturating_add(long),
+                    if added.full {
+                        "; the bookmarks are full"
+                    } else {
+                        ""
+                    }
+                ),
+                "imported the bookmarks",
+            ),
+            _ => Cow::Borrowed("not imported: the profile or memory refused"),
+        });
+    }
+
     /// Shows `doc`, a page of td-web's own, as a navigation would: what
     /// loads is stopped, and the page shown is a step back.
     fn show_own(&mut self, doc: Document) {
@@ -4442,6 +4762,11 @@ impl App {
             "C-S-Delete" => return self.forget_cookies(td_alloc::Alloc::UNLIMITED),
             "C-S-Backspace" => return self.forget_history(td_alloc::Alloc::UNLIMITED),
             "C-h" => return self.show_history(),
+            "C-d" => return self.toggle_bookmark(),
+            "C-S-d" => return self.open_folder(),
+            "C-S-o" => return self.show_bookmarks(),
+            "C-S-i" => return self.import_bookmarks(),
+            "C-S-x" => return self.export_bookmarks(),
             "C-S-p" => return self.toggle_private(),
             "C-S-b" => return self.toggle_blocking(),
             "F8" => return self.toggle_body(),
@@ -4449,6 +4774,22 @@ impl App {
             _ => {}
         }
         match self.focus {
+            Focus::Folder => match chord {
+                "Return" => self.file_bookmark(),
+                "Escape" => {
+                    self.filing = None;
+                    self.focus = Focus::Page;
+                }
+                _ => {
+                    Self::edit(
+                        &mut self.folders,
+                        chord,
+                        clipboard,
+                        &self.window_budget,
+                        &mut self.message,
+                    );
+                }
+            },
             Focus::Encoding => match chord {
                 "Return" => self.choose_encoding(),
                 "Escape" => self.focus = Focus::Page,
@@ -4553,6 +4894,9 @@ impl App {
             }
             Focus::Encoding => {
                 let _ = self.encodings.paste(line);
+            }
+            Focus::Folder => {
+                let _ = self.folders.paste(line);
             }
             Focus::Page => {
                 self.focus = Focus::Address;
@@ -5051,6 +5395,13 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+E", "the encoding the page is decoded in"),
     ("Ctrl+Shift+Delete", "forget every cookie"),
     ("Ctrl+H", "the history"),
+    ("Ctrl+D", "bookmark the page, or let its bookmark go"),
+    ("Ctrl+Shift+D", "file the page's bookmark in a folder"),
+    ("Ctrl+Shift+O", "the bookmarks"),
+    (
+        "Ctrl+Shift+I, Ctrl+Shift+X",
+        "import a bookmarks file, export one into Downloads",
+    ),
     ("Ctrl+Shift+Backspace", "forget the history"),
     (
         "Ctrl+Shift+P",
@@ -5221,6 +5572,7 @@ impl Handler for App {
         self.serve_control();
         self.take_links();
         self.settle_pick();
+        self.settle_import();
         // A poll may have moved the focus or given the page the keys
         // (a relayout, a link from outside, the control seam): the
         // editor follows.
@@ -5410,6 +5762,14 @@ impl App {
                     true,
                     true,
                 );
+                entry.emit(field, bounds, &mut |draw| canvas.draw(draw));
+            }
+        } else if self.focus == Focus::Folder && self.message.is_none() {
+            if let Some(entry) = TextEntry::new(surface, status.rect()) {
+                self.folders.reveal(entry);
+                let field = self
+                    .folders
+                    .field("folder: a name, or empty for none", true, true);
                 entry.emit(field, bounds, &mut |draw| canvas.draw(draw));
             }
         } else {
@@ -9653,6 +10013,99 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `Ctrl+D` keeps the page and lets it go; `Ctrl+Shift+D` files it;
+    /// `Ctrl+Shift+O` lists the bookmarks by folder; `Ctrl+Shift+X`
+    /// exports them into Downloads and `Ctrl+Shift+I` imports a file
+    /// through the chooser, passing over what is kept already. A window
+    /// started private refuses.
+    #[test]
+    fn bookmarks_are_kept_filed_listed_exported_and_imported() {
+        let dir = td_fs::TempDir::new("td-web-bookmarks").unwrap();
+        let temp = home();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        app.home = Some(temp.to_path_buf());
+        typed(&mut app, "example.org/");
+        key(&mut app, "C-d");
+        assert_eq!(
+            app.status_text(),
+            "bookmarked; Ctrl+Shift+D files it in a folder"
+        );
+        key(&mut app, "C-d");
+        assert_eq!(app.status_text(), "the bookmark is let go");
+        key(&mut app, "C-S-d");
+        assert_eq!(app.focus, Focus::Folder);
+        for c in "Work".chars() {
+            key(&mut app, &c.to_string());
+        }
+        key(&mut app, "Return");
+        assert_eq!(app.status_text(), "the bookmark is in Work");
+        // A folder name holding a bidi control is not kept, nor named.
+        key(&mut app, "C-S-d");
+        let _ = app.folders.set_text("x\u{202E}y");
+        key(&mut app, "Return");
+        assert_eq!(app.status_text(), "the bookmark is in no folder");
+        key(&mut app, "C-S-d");
+        for c in "Work".chars() {
+            key(&mut app, &c.to_string());
+        }
+        key(&mut app, "Return");
+        // Ctrl+D with the folder row open lets the bookmark go and closes
+        // the row, so no Enter after files what is gone.
+        typed(&mut app, "example.org/next");
+        key(&mut app, "C-S-d");
+        assert_eq!(app.focus, Focus::Folder);
+        key(&mut app, "C-d");
+        assert_eq!(app.status_text(), "the bookmark is let go");
+        assert_eq!(app.focus, Focus::Page);
+        assert!(app.filing.is_none());
+        key(&mut app, "Return");
+        assert!(!app.status_text().starts_with("the bookmark is not filed"));
+        key(&mut app, "C-d");
+        key(&mut app, "C-S-o");
+        settle(&mut app);
+        assert_eq!(app.title, "Bookmarks - td-web");
+        let text = page_text(&app);
+        let unfiled = text.find("No folder").unwrap();
+        let work = text.find("Work").unwrap();
+        let home_at = text.find("Home").unwrap();
+        assert!(unfiled < work && work < home_at, "{text}");
+        key(&mut app, "C-S-x");
+        assert_eq!(
+            app.status_text(),
+            "exported the bookmarks into Downloads as bookmarks.html"
+        );
+        let exported = std::fs::read(temp.join("Downloads/bookmarks.html")).unwrap();
+        let exported = String::from_utf8(exported).unwrap();
+        assert!(exported.starts_with("<!DOCTYPE NETSCAPE-Bookmark-file-1>"));
+        assert!(exported.contains("<DT><H3>Work</H3>"), "{exported}");
+        let file = b"<DL><p><DT><H3>Elsewhere</H3><DL><p>\
+            <DT><A HREF=\"https://elsewhere.example/\">E</A>\
+            <DT><A HREF=\"https://example.org/\">Home again</A></DL><p></DL>"
+            .to_vec();
+        app.picker = Chooser::answering(vec![Answer::Files(vec![("bookmarks.html", file)])]);
+        key(&mut app, "C-S-i");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.importing.is_some() && Instant::now() < deadline {
+            app.poll(0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.status_text(), "imported 1 bookmark, 1 passed over");
+        let Ok(profile) = &app.profile else {
+            panic!("no profile");
+        };
+        assert!(bookmarks::find(profile, "https://elsewhere.example/").is_some());
+        let mut started = app_over(Arc::new(cookie_sites()));
+        started.private = true;
+        started.keep_profile(Err(Unkept::Private));
+        typed(&mut started, "example.org/");
+        key(&mut started, "C-d");
+        assert_eq!(
+            started.status_text(),
+            "a window started private keeps no bookmarks"
+        );
+        temp.cleanup().unwrap();
     }
 
     /// Waits for the chooser's answer and takes it.

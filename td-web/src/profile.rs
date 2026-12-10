@@ -69,10 +69,18 @@ pub const HISTORY: Table = Table {
     bytes: 512 << 10,
 };
 
+/// The pages the person keeps (DESIGN.md §6, "Bookmarks"), never let go
+/// to make room.
+pub const BOOKMARKS: Table = Table {
+    name: "bookmarks",
+    rows: 1000,
+    bytes: 252 << 10,
+};
+
 /// Every table but `meta`, whose shares fit `BUDGET` and `MAX_ROWS` with
 /// `meta`'s two entries beside them.
 #[cfg(test)]
-const TABLES: &[&Table] = &[&COOKIES, &HISTORY];
+const TABLES: &[&Table] = &[&COOKIES, &HISTORY, &BOOKMARKS];
 
 /// Why the profile is not kept this run: td-web runs on, keeping
 /// nothing between runs.
@@ -341,7 +349,7 @@ impl Profile {
 }
 
 /// What an entry of `table` with `key` and `value` costs of `BUDGET`.
-fn entry_bytes(table: &Table, key: &[u8], value: &[u8]) -> usize {
+pub fn entry_bytes(table: &Table, key: &[u8], value: &[u8]) -> usize {
     ENTRY_FRAMING
         .saturating_add(table.name.len())
         .saturating_add(key.len())
@@ -457,7 +465,7 @@ impl Writing<'_> {
     }
 
     /// `table`'s entries and bytes as the write leaves them.
-    fn usage(&self, table: &Table) -> (usize, usize) {
+    pub fn usage(&self, table: &Table) -> (usize, usize) {
         let (mut rows, mut bytes) = (self.added_rows, self.added_bytes);
         if let Some(found) = self.base.as_ref().and_then(|base| base.table(table.name)) {
             for (key, _) in found.iter() {

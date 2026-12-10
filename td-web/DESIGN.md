@@ -29,13 +29,14 @@ What td-web does not do, so a reader can say so: it runs no script,
 plugin or WebAssembly; it speaks to the session bus only to hold its
 link-intake name and take the calls by which the portal hands it a
 link (§7), and to ask the portal's FileChooser for the files the person
-picks for a form ("Form controls"), and calls no other portal and no
+picks for a form ("Form controls") or a bookmarks file to import (§6,
+"Bookmarks"), and calls no other portal and no
 audio service; it listens on no socket but td-ui's
 control socket, and that only when run on a host with one (§8,
 "Driving"); it keeps no cache on disk, and nothing between runs but
 its profile, one bounded store in its own account's data directory
 (§6, "The profile"); it
-writes no other file but one the person saves into
+writes no other file but one the person saves, or bookmarks exported, into
 a Downloads the human granted it (§5, "Saving"); it has no GPU path
 (td-ui renders in software, td-ui/DESIGN.md "The GPU path"); and it is
 not registered as `BROWSER`, nor the OpenURI target unless a caller asks
@@ -147,7 +148,8 @@ terminal.
 **Downloads.** The human's files reach td-web only through the workload
 grant table (WORKLOADS.md, "Grants"; td-authd/DESIGN.md, "Workload grant
 table"), as Firefox's Downloads does, and through the files the person
-picks for a form in td-portal's trusted file chooser, each a read-only
+picks for a form, or a bookmarks file to import (§6, "Bookmarks"), in
+td-portal's trusted file chooser, each a read-only
 descriptor of that file alone ("Form controls"); td-web asks for no
 other way and makes no prompt of its own. `web` is a declared application with an
 account of its own, so root admits a directory row for it; td-software's
@@ -159,10 +161,11 @@ publishes the row as a detached idmapped view, nosuid, nodev and noexec,
 listed in the account's manifest, and td-jail binds it at
 `/home/td/Downloads`; a running td-web keeps what it was launched with.
 That view is the one place td-web can reach of the human's: it saves
-there (§5, "Saving") and nowhere else, and reads nothing there. td-jail makes `Downloads` in the account's own home as the
-view's mountpoint and leaves it after a revoke, so td-web takes
-`/home/td/Downloads` for the human's only while its own mount table
-shows a mount there.
+there (§5, "Saving"), and exports its bookmarks there (§6,
+"Bookmarks"), and nowhere else, and reads nothing there. td-jail makes
+`Downloads` in the account's own home as the view's mountpoint and
+leaves it after a revoke, so td-web takes `/home/td/Downloads` for the
+human's only while its own mount table shows a mount there.
 
 **Memory.** The bounds hold td-web's own memory. A page, its tree,
 styled document and layout with the decoded markup it keeps, is held to
@@ -807,13 +810,13 @@ the jail is the account's own (§3). `profile.rs` holds it:
   account's home is td-web's alone (§3). td-kv's log is append-only: a
   removed entry stays in the file until td-kv rewrites the log, which
   it does once the log is past twice its live entries and 1 MiB, and
-  which td-web asks for when the person forgets what a table holds,
-  and when a site expires a cookie the profile held ("Cookies", "Kept
-  between runs"; "Rewrites owed", below). A rewrite renames a new file
-  into place; the disk blocks the old one held are freed, not
-  overwritten (btrfs copies on write), so what was removed stays on
-  the disk until reused, and only the disk layer's encryption keeps it
-  from a reader of the disk. A profile set aside as damaged is the
+  which td-web asks for when the person forgets what a table holds or
+  lets a bookmark go, and when a site expires a cookie the profile
+  held ("Cookies", "Kept between runs"; "Rewrites owed", below). A
+  rewrite renames a new file into place; the disk blocks the old one
+  held are freed, not overwritten (btrfs copies on write), so what was
+  removed stays on the disk until reused, and only the disk layer's
+  encryption keeps it from a reader of the disk. A profile set aside as damaged is the
   person's file, never read or written by td-web again, forgetting
   included: it may hold what was forgotten since, until the person
   removes it.
@@ -821,14 +824,14 @@ the jail is the account's own (§3). `profile.rs` holds it:
   the same commit (`meta`'s `rewrite`), so the removal and the mark
   are durable together. Each mark is a generation of its own, and a
   rewrite takes away only the mark it found before it began, so one a
-  commit put meanwhile stays owed. The person's forgetting rewrites at
-  once. A site's logout rewrites at most once in `REWRITE_INTERVAL`
-  (60 seconds) of the run, so no site can make each answer rewrite the
-  whole profile. A rewrite asked
-  sooner, or one the disk refused, stays owed: the first commit after
-  the interval makes it, and so does the next startup, so a crash
-  between a commit and its rewrite leaves what was removed in the file
-  no further than the next start.
+  commit put meanwhile stays owed. The person's forgetting, and a
+  bookmark let go, rewrites at once. A site's logout rewrites at most
+  once in `REWRITE_INTERVAL` (60 seconds) of the run, so no site can
+  make each answer rewrite the whole profile. A rewrite asked sooner,
+  or one the disk refused, stays owed: the first commit after the
+  interval makes it, and so does the next startup, so a crash between
+  a commit and its rewrite leaves what was removed in the file no
+  further than the next start.
 
 The control seam's `profile` field (§8, "Driving") is `kept` and the
 bytes the profile holds, or why none is kept: `none`, `no-directory`,
@@ -838,10 +841,11 @@ bytes the profile holds, or why none is kept: `none`, `no-directory`,
 Each table beside `meta` has its share of the bounds, the shares and
 `meta`'s two entries within `BUDGET` and `MAX_ROWS` (a test holds the sum),
 so a profile td-web wrote always opens again: `cookies`, 1,000 rows and
-768 KiB ("Cookies", "Kept between runs"), and `history`, 1,000 rows and
-512 KiB ("History"). A write to a table is one
+768 KiB ("Cookies", "Kept between runs"), `history`, 1,000 rows and
+512 KiB ("History"), and `bookmarks`, 1,000 rows and 252 KiB
+("Bookmarks"). A write to a table is one
 td-kv commit, fitted to its share before it is made, its oldest rows
-let go first.
+let go first, but for the bookmarks, which let nothing go.
 
 **Cookies.** td-web keeps a cookie jar, `cookies.rs`, as RFC 6265bis
 specifies one, with the four decisions the user took:
@@ -1073,6 +1077,81 @@ of the target's, and the person chose the address from it.
   its visits; entries past the 1 MiB are counted, `N more not shown`,
   the oldest left out. It says `Ctrl+Shift+Backspace` forgets them. In a
   window with no profile the status row says `no history is kept`.
+- **Bookmarks** (`Ctrl+Shift+O`, seam action `bookmarks`): by folder,
+  those in none first under `No folder`, then the folders by name, each
+  a heading and its links in the order added, named by their titles,
+  else their URLs; entries past the 1 MiB are counted, not listed. It
+  names the keys that keep, file, import and export them.
+
+**Bookmarks.** The profile's `bookmarks` table (`bookmarks.rs`) keeps
+the pages the person keeps: its key an id, eight bytes big endian, one
+past the greatest kept, so the order added; its value the folder's
+length (a byte) and name, at most `MAX_FOLDER` (64) bytes, cut at a
+character, the title's length (two bytes) and text, at most `MAX_TITLE`
+(256) bytes, a longer one cut at a character and ended with `…`, and
+the URL. A URL is kept as `Ctrl+D` keeps the page shown's: an `http` or
+`https` URL read as td-url reads an address typed (`td_url::address`),
+its origin, path and query without a fragment, within td-url's
+`MAX_URL`; so `HTTPS://Example.ORG/a#top` is kept as
+`https://example.org/a`, and one page is one string however it was
+written. A URL is kept once: adding one a bookmark keeps already, by
+that string exactly, passes it over. No bookmark holds a control
+character or one of Unicode's bidirectional formatting characters
+(U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), which
+could disguise what it names on a page or the status row: a URL holding
+one is passed over, and a title or folder name holding one is not
+kept, the bookmark named by its URL, or in the folder around it. The
+table holds at most 1,000 rows and 252 KiB (`profile::BOOKMARKS`), and,
+unlike the other tables, lets nothing go to make room: an adding past
+either ends there, and a filing past the bytes is refused, so the
+profile always opens again; the status row says the bookmarks are full.
+Only the window's thread writes the table.
+
+- `Ctrl+D` keeps the page shown (its URL without its fragment, its
+  title) in no folder, or, if a bookmark keeps it, lets it go, td-kv's
+  log rewritten so it leaves the file ("The profile", "Rewrites owed";
+  the status row says when the disk refused that rewrite). `Ctrl+Shift+D`
+  opens the folder row in the status row, its bookmark's folder
+  selected, the page kept first if it was not: `Enter` files it in the
+  folder typed, trimmed, none if empty, and `Escape` leaves it as it
+  was. `Ctrl+D` with the folder row open closes it.
+- `Ctrl+Shift+X` writes the bookmarks as a Netscape bookmarks file
+  (`<!DOCTYPE NETSCAPE-Bookmark-file-1>`, UTF-8), those in no folder at
+  the top and each folder an `<H3>` and its `<DL>`, text and attributes
+  escaped, into the Downloads the human granted td-web, as a save is
+  written (§5, "Saving"), under the first free one of
+  `bookmarks.html`'s names; the file is made in the window's budget,
+  at most `MAX_EXPORT` (2 MiB), which the table's bound keeps it
+  within. It is written, its `fsync` included, on the window's thread:
+  one file the person asked for, at most 2 MiB, so the window waits on
+  the disk once, as a visit's commit does ("History"); a thread of its
+  own would need a save's state of its own for no file larger.
+- `Ctrl+Shift+I` asks td-portal's file chooser for one bookmarks file,
+  as a form's file input does ("Form controls"), titled td-web's
+  bookmarks, at most `MAX_IMPORT` (4 MiB), read into the window's
+  budget, on a thread of its own. Its bookmarks are read as browsers
+  write the format: `<H3>` names the folder whose `<DL>` follows,
+  `<A HREF>` is a bookmark of the list it is in, `</DL>` ends a list,
+  folders within folders named by their path (`News / Local`), cut to
+  `MAX_FOLDER`, at most 16 lists deep; the five named character
+  references and numeric ones are decoded, in time linear in the file
+  (a reference's `;` is looked for within 10 bytes of its `&`). A URL
+  past `MAX_URL` once decoded is passed over, never cut; a title past
+  its bound is cut as above. Every bookmark is read, checked and made a
+  row in the window's budget, in one snapshot of the profile, before
+  td-kv's writer is taken, which is held only to put the rows: a fetch
+  keeping cookies meanwhile waits on no reading. A URL kept already is
+  found by its hash's place in a table of 4,096 places in the window's
+  budget, so a file of many duplicates costs no comparison with every
+  row. `td_url::address` makes std `String`s for each bookmark it
+  reads, outside td-alloc: a few of at most `MAX_URL` each at a time,
+  let go before the next. They are added in one write, those whose URL
+  is kept already or not one a bookmark keeps, or that are past
+  `MAX_URL`, passed over, and the status row says how many of each. A
+  file that is not UTF-8 is refused.
+- A window with no profile keeps no bookmarks, and one started private
+  says so (`a window started private keeps no bookmarks`); a window
+  made private later keeps them, as the person asks.
 
 ## 7. Other programs
 
@@ -1174,6 +1253,10 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+Shift+E` | the encoding row: a label typed and `Enter` decode the page in that encoding, an empty one in its own (§5, "Encodings") |
 | `Ctrl+Shift+Delete` | forget every cookie, the profile's and, in a private window, both jars' (§6, "Cookies", "Private windows") |
 | `Ctrl+H` | the history page (§6, "Pages of td-web's own") |
+| `Ctrl+D` | bookmark the page shown, or let its bookmark go (§6, "Bookmarks") |
+| `Ctrl+Shift+D` | the folder row: file the page's bookmark in a folder, `Enter` to file, `Escape` to leave it |
+| `Ctrl+Shift+O` | the bookmarks page (§6, "Pages of td-web's own") |
+| `Ctrl+Shift+I`, `Ctrl+Shift+X` | import a bookmarks file chosen in td-portal's chooser; export the bookmarks into Downloads |
 | `Ctrl+Shift+Backspace` | forget the history (§6, "History") |
 | `Ctrl+Shift+P` | make the window private, or not (§6, "Private windows") |
 | `Ctrl+Shift+B` | turn blocking off for the page's site for this session, or on again, and load the page again ("Blocking") |
@@ -1327,7 +1410,7 @@ prints the action table.
   `stop`, `next-link`, `previous-link`, `follow`, `find`, `encoding`,
   `page-down`,
   `page-up`, `top`, `bottom`, `select-all`, `copy`, `save`,
-  `forget-cookies`, `history`, `forget-history`, `private`, `blocking`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
+  `forget-cookies`, `history`, `forget-history`, `bookmark`, `file-bookmark`, `bookmarks`, `import-bookmarks`, `export-bookmarks`, `private`, `blocking`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
   so; a paste is not one of its inputs.
 - **Inputs.** A key, a press and a release go through the window's own
@@ -1349,7 +1432,7 @@ prints the action table.
   live window the display sets the surface, so its next paint undoes a
   `resize`.
 - **State.** `KEY=VALUE` fields, a value's controls each a space: `url`;
-  `title`, the window's; `focus`, `address`, `page`, `find` or
+  `title`, the window's; `focus`, `address`, `page`, `find`, `folder` or
   `encoding`;
   `address`, the row's text; `loading`, `none`, `page`, `styles` or
   `pictures`; `body`, `blank`, `page`, `picture` or `refused`;

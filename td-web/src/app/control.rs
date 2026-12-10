@@ -173,6 +173,36 @@ pub const BINDINGS: &[Binding] = &[
         help: "Show the history page: the pages visited, the latest first, each a link.",
     },
     Binding {
+        name: "bookmark",
+        chord: Some("C-d"),
+        arguments: "",
+        help: "Keep the page shown as a bookmark, or let its bookmark go.",
+    },
+    Binding {
+        name: "file-bookmark",
+        chord: Some("C-S-d"),
+        arguments: "",
+        help: "The folder row for the page shown's bookmark, made first if there is none.",
+    },
+    Binding {
+        name: "bookmarks",
+        chord: Some("C-S-o"),
+        arguments: "",
+        help: "Show the bookmarks page: the bookmarks by folder, each a link.",
+    },
+    Binding {
+        name: "import-bookmarks",
+        chord: Some("C-S-i"),
+        arguments: "",
+        help: "Choose a Netscape bookmarks file in td-portal's file chooser and import its bookmarks.",
+    },
+    Binding {
+        name: "export-bookmarks",
+        chord: Some("C-S-x"),
+        arguments: "",
+        help: "Export the bookmarks as a Netscape bookmarks file into the Downloads the human granted td-web.",
+    },
+    Binding {
         name: "forget-history",
         chord: Some("C-S-Backspace"),
         arguments: "",
@@ -441,6 +471,7 @@ fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error
         Focus::Page => "page",
         Focus::Find => "find",
         Focus::Encoding => "encoding",
+        Focus::Folder => "folder",
     };
     fields.field("focus", focus)?;
     fields.field("address", app.address.text())?;

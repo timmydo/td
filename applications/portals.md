@@ -438,6 +438,8 @@ negotiation to refuse it sooner. td-web's default sandbox policy already
 lets it call the portal and receive its directed signals, so its bus
 policy gains nothing. td-web asks with no filter and a title of its
 own naming the page's host alone (td-web/DESIGN.md, "Form controls"),
+or, for a bookmarks file to import, td-web's own fixed words (td-web's
+bookmarks, td-web/DESIGN.md §6, "Bookmarks"), one file at most 4 MiB,
 so no other word a page chose reaches the dialog: that guards against
 pages, not against a td-web no longer running td's code, whose words
 the dialog shows in its quoted caller fields, as it shows any

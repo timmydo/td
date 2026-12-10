@@ -8,6 +8,7 @@ use core::fmt;
 use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
 use td_page::tree::MAX_OWN_MARKUP;
 
+use crate::bookmarks;
 use crate::profile::{self, Profile};
 
 /// The room kept for what follows the last entry: the count of those
@@ -25,9 +26,14 @@ struct Full;
 
 impl Html {
     fn new(budget: &Budget) -> Result<Self, BudgetError> {
+        Self::within(budget, MAX_OWN_MARKUP)
+    }
+
+    /// Markup of at most `capacity` bytes, `TAIL` of them kept for its end.
+    fn within(budget: &Budget, capacity: usize) -> Result<Self, BudgetError> {
         Ok(Self {
-            text: td_alloc::BudgetString::with_capacity(budget, MAX_OWN_MARKUP)?,
-            limit: MAX_OWN_MARKUP.saturating_sub(TAIL),
+            text: td_alloc::BudgetString::with_capacity(budget, capacity)?,
+            limit: capacity.saturating_sub(TAIL),
         })
     }
 
@@ -71,7 +77,7 @@ impl Html {
 
     /// What follows the entries, within the room kept for it.
     fn tail(&mut self, text: &str) {
-        self.limit = MAX_OWN_MARKUP;
+        self.limit = self.text.capacity();
         let _ = self.raw(text);
     }
 }
@@ -134,6 +140,171 @@ pub fn history(profile: &Profile, budget: &Budget) -> Result<BudgetString, Budge
         Ok::<(), BudgetError>(())
     })?;
     Ok(html.text)
+}
+
+/// The folder whose list is open as bookmarks are written, its name on
+/// the stack: kept without allocating, so no refusal can leave a list
+/// unclosed. A name is at most 255 bytes, its length being a byte.
+struct Open {
+    name: [u8; 255],
+    len: usize,
+    open: bool,
+}
+
+impl Default for Open {
+    fn default() -> Self {
+        Self {
+            name: [0; 255],
+            len: 0,
+            open: false,
+        }
+    }
+}
+
+impl Open {
+    /// Whether `folder`'s list is the one open.
+    fn is(&self, folder: &str) -> bool {
+        self.open && self.name.get(..self.len) == Some(folder.as_bytes())
+    }
+
+    /// Whether a named folder's list is open, not the top's.
+    fn named(&self) -> bool {
+        self.open && self.len > 0
+    }
+
+    /// Opens `folder`'s list.
+    fn set(&mut self, folder: &str) {
+        let bytes = folder.as_bytes();
+        let len = bytes.len().min(self.name.len());
+        if let (Some(to), Some(from)) = (self.name.get_mut(..len), bytes.get(..len)) {
+            to.copy_from_slice(from);
+        }
+        self.len = len;
+        self.open = true;
+    }
+}
+
+/// The bookmarks page: by folder, none first, each folder a heading and
+/// a list of links named by their titles, else their URLs; those past
+/// the page's bound are counted, not listed.
+pub fn bookmarks(profile: &Profile, budget: &Budget) -> Result<BudgetString, BudgetError> {
+    let mut html = Html::new(budget)?;
+    let _ = html.raw(
+        "<!doctype html><title>Bookmarks</title><h1>Bookmarks</h1>\
+         <p>Ctrl+D keeps the page shown, or lets it go; Ctrl+Shift+D files it \
+         in a folder. Ctrl+Shift+I imports a bookmarks file, Ctrl+Shift+X \
+         exports one into Downloads.</p>",
+    );
+    let mut folder = Open::default();
+    let (mut shown, mut left, mut full) = (0usize, 0usize, false);
+    bookmarks::each_by_folder(profile, budget, |bookmark| {
+        if full {
+            left = left.saturating_add(1);
+            return;
+        }
+        let new_folder = !folder.is(bookmark.folder);
+        let written = html.entry(|html| {
+            if new_folder {
+                if folder.open {
+                    html.raw("</ul>")?;
+                }
+                html.raw("<h2>")?;
+                html.escaped(if bookmark.folder.is_empty() {
+                    "No folder"
+                } else {
+                    bookmark.folder
+                })?;
+                html.raw("</h2><ul>")?;
+            }
+            html.raw("<li><a href=\"")?;
+            html.escaped(bookmark.url)?;
+            html.raw("\">")?;
+            html.escaped(if bookmark.title.is_empty() {
+                bookmark.url
+            } else {
+                bookmark.title
+            })?;
+            html.raw("</a></li>")
+        });
+        match written {
+            Ok(()) => {
+                shown = shown.saturating_add(1);
+                if new_folder {
+                    folder.set(bookmark.folder);
+                }
+            }
+            Err(Full) => {
+                full = true;
+                left = left.saturating_add(1);
+            }
+        }
+    })?;
+    if folder.open {
+        html.tail("</ul>");
+    }
+    if left > 0 {
+        html.tail("<p>");
+        let _ = html.number(left);
+        html.tail(" more not shown.</p>");
+    } else if shown == 0 {
+        html.tail("<p>No bookmarks are kept.</p>");
+    }
+    Ok(html.text)
+}
+
+/// The most bytes of a bookmarks file td-web exports: every bookmark the
+/// table can hold, each of its characters escaped as long as `&quot;`,
+/// and their markup.
+pub const MAX_EXPORT: usize = 2 << 20;
+
+/// The bookmarks as a Netscape bookmarks file, as browsers import it:
+/// those in no folder at the top, each folder an `<H3>` and its list.
+/// None when it does not fit `MAX_EXPORT`, which the table's bound
+/// keeps it within.
+pub fn netscape(profile: &Profile, budget: &Budget) -> Result<Option<BudgetString>, BudgetError> {
+    let mut html = Html::within(budget, MAX_EXPORT)?;
+    let mut fits = html
+        .raw(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+             <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+             <TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
+        )
+        .is_ok();
+    let mut folder = Open::default();
+    bookmarks::each_by_folder(profile, budget, |bookmark| {
+        let new_folder = !folder.is(bookmark.folder);
+        let written = html.entry(|html| {
+            if new_folder && !bookmark.folder.is_empty() {
+                if folder.named() {
+                    html.raw("    </DL><p>\n")?;
+                }
+                html.raw("    <DT><H3>")?;
+                html.escaped(bookmark.folder)?;
+                html.raw("</H3>\n    <DL><p>\n")?;
+            }
+            let indent = if bookmark.folder.is_empty() {
+                "    "
+            } else {
+                "        "
+            };
+            html.raw(indent)?;
+            html.raw("<DT><A HREF=\"")?;
+            html.escaped(bookmark.url)?;
+            html.raw("\">")?;
+            html.escaped(bookmark.title)?;
+            html.raw("</A>\n")
+        });
+        if written.is_err() {
+            fits = false;
+        } else if new_folder {
+            folder.set(bookmark.folder);
+        }
+    })?;
+    if folder.named() {
+        html.tail("    </DL><p>\n");
+    }
+    html.tail("</DL><p>\n");
+    Ok(fits.then_some(html.text))
 }
 
 #[cfg(test)]
@@ -202,5 +373,43 @@ mod tests {
         assert!(page.contains(&format!("<p>{} more not shown.</p>", kept - listed)));
         assert!(page.contains("example.org/299/"), "the latest listed");
         assert!(page.ends_with(" more not shown.</p>"));
+    }
+
+    /// The exported file reads back as the bookmarks it was written from,
+    /// folders and escapes included.
+    #[test]
+    fn the_netscape_export_reads_back() {
+        let dir = TempDir::new("td-web-pages").unwrap();
+        let profile = profile_in(&dir);
+        let budget = Budget::new(8 << 20).unwrap();
+        bookmarks::add_all(&profile, &budget, |put| {
+            put("", "Plain", "https://plain.example/");
+            put("A & B", "<Q>", "https://q.example/?a=1&lt;b=\"2\"");
+            put("A & B", "Second", "https://second.example/");
+            put("Z", "", "https://z.example/");
+        })
+        .unwrap();
+        let file = netscape(&profile, &budget).unwrap().unwrap();
+        let mut read = Vec::new();
+        bookmarks::read_netscape(file.as_str(), &budget, |folder, title, url| {
+            read.push(format!("{folder}|{title}|{url}"))
+        })
+        .unwrap();
+        assert_eq!(
+            read,
+            [
+                "|Plain|https://plain.example/",
+                "A & B|<Q>|https://q.example/?a=1&lt;b=%222%22",
+                "A & B|Second|https://second.example/",
+                "Z||https://z.example/",
+            ]
+        );
+        let page = bookmarks(&profile, &budget).unwrap();
+        let page = page.as_str();
+        assert!(page.contains(
+            "<h2>No folder</h2><ul><li><a href=\"https://plain.example/\">Plain</a></li></ul>"
+        ));
+        assert!(page.contains("<h2>A &amp; B</h2>"));
+        assert!(page.contains("<a href=\"https://z.example/\">https://z.example/</a>"));
     }
 }

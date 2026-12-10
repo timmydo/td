@@ -5,6 +5,7 @@
 
 mod app;
 mod blocking;
+mod bookmarks;
 // The bus address and authentication line, and the codec every td bus
 // client shares, for the link intake (`links.rs`).
 #[path = "../../td-busd/src/bus_client.rs"]
