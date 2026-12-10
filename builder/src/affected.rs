@@ -6327,7 +6327,10 @@ const HOST_ONLY_ENGINE_SOURCES: &[&str] = &["builder/src/ready.rs"];
 /// `workspace_exemption_requires_no_distribution_recipe` holds, and a crate
 /// leaves the list in the landing that makes a recipe name it; a crate that
 /// gains a reader is no longer alone after reader closure, so it takes the
-/// whole list without the list changing. td-mta reads td-alloc, td-civil,
+/// whole list without the list changing, except where the first hop is
+/// precise: td-mta-schema reads only the migrations it names, so a change
+/// to td-mta's other existing `src` files leaves td-mta alone, and any other
+/// td-mta change takes td-mta-schema and the list. td-mta reads td-alloc, td-civil,
 /// td-crypto, td-header, td-html, td-json, td-mime, td-nfc and td-postgres
 /// directly, td-fs for fixtures, and td-mail through its native read
 /// fixture. td-agent left the
@@ -10972,6 +10975,7 @@ mod tests {
                 "td-mail",
                 "td-mixer",
                 "td-mta",
+                "td-mta-schema",
                 "td-news",
                 "td-open",
                 "td-pass",
@@ -11014,11 +11018,13 @@ mod tests {
         // td-mixer reads the toolkit for its panel, td-desktop for its viewer and
         // td-pdf-view for its window, with its native window case.
         // td-widgets mounts the launcher and report filters and contributes test and clippy.
+        // td-mta-schema, reading td-mta's migrations, adds two on a later
+        // hop, where the closure is crate-wide.
         let declared = names(&comp)
             .iter()
             .filter(|name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name).unwrap())
             .count();
-        assert_eq!(comp.len(), 88 + declared, "{comp:?}");
+        assert_eq!(comp.len(), 90 + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11041,6 +11047,7 @@ mod tests {
                 "td-mail",
                 "td-mixer",
                 "td-mta",
+                "td-mta-schema",
                 "td-news",
                 "td-open",
                 "td-pass",
@@ -11088,6 +11095,7 @@ mod tests {
                 "td-mail",
                 "td-mixer",
                 "td-mta",
+                "td-mta-schema",
                 "td-news",
                 "td-open",
                 "td-pass",
@@ -12233,12 +12241,9 @@ mod tests {
         if !roster.iter().any(|c| c.name == "td-mta") {
             return;
         }
-        for path in [
-            "td-mta/src/format/bindings.rs",
-            "td-mta/tests/rust_alloc_probe.rs",
-            "td-mta/Cargo.toml",
-            "td-mta/Cargo.lock",
-        ] {
+        // td-mta-schema reads only the migrations it names, so a source
+        // change elsewhere in td-mta is td-mta's alone.
+        for path in ["td-mta/src/format/mod.rs", "td-mta/src/lib.rs"] {
             let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
             assert_eq!(commands.len(), 3, "{path}: {commands:?}");
             assert!(commands.first().is_some_and(|c| is_format_check(c)));
@@ -12250,6 +12255,29 @@ mod tests {
             let output = path_output(&root, path);
             assert!(output.contains("--manifest-path td-mta/Cargo.toml"));
             assert!(!output.contains("--workspace"), "{output}");
+            assert!(!output.contains("td-builder check"), "{output}");
+            assert!(!output.contains("discovered crate"), "{output}");
+        }
+        // A change it may read, or one outside td-mta's sources, takes that
+        // reader and the workspace legs, as any read crate's does.
+        for path in [
+            "td-mta/src/postgres_schema.rs",
+            "td-mta/src/postgres_mail.sql",
+            "td-mta/tests/rust_alloc_probe.rs",
+            "td-mta/Cargo.toml",
+            "td-mta/Cargo.lock",
+        ] {
+            let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
+            let mut crates: Vec<&str> = commands
+                .iter()
+                .filter_map(|c| cmd_manifest_crate(c))
+                .collect();
+            crates.sort_unstable();
+            crates.dedup();
+            assert_eq!(crates, ["td-mta", "td-mta-schema"], "{path}");
+            assert!(commands.iter().any(|c| is_workspace_cmd(c)), "{path}");
+            assert_ne!(commands, gate_cmds(), "{path}");
+            let output = path_output(&root, path);
             assert!(!output.contains("td-builder check"), "{output}");
             assert!(!output.contains("discovered crate"), "{output}");
         }
