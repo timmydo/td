@@ -3631,6 +3631,25 @@ impl Runtime {
         self.repaint()
     }
 
+    /// A client's `xdg_toplevel.set_fullscreen` or `unset_fullscreen`.
+    /// Nothing changes behind an overlay, on the attention or lock screen,
+    /// or while a resume withholds input, and the layout itself refuses a
+    /// window that is not the one in use. A refused request is not an error:
+    /// the protocol lets a compositor decline. Answers whether the request
+    /// was honoured; an honoured one republishes the layout, which is its
+    /// configure, and the caller answers a declined one.
+    pub fn client_fullscreen(&mut self, key: SurfaceKey, wanted: bool) -> Result<bool, String> {
+        if self.scene.modal() || self.resume_withholds() {
+            return Ok(false);
+        }
+        if !self.scene.set_client_fullscreen(key, wanted) {
+            return Ok(false);
+        }
+        self.owed_damage = Damage::Whole;
+        self.settle(true)?;
+        Ok(true)
+    }
+
     pub fn command(&mut self, command: Command) -> Result<(), String> {
         self.scene.command(command);
         // A tiling command is what a user reaches for when the screen looks
@@ -10009,6 +10028,59 @@ mod tests {
         runtime.scene.lock();
         assert!(!runtime.close_focused());
         assert!(runtime.take_close_requests(7).is_empty());
+    }
+
+    /// `xdg_toplevel.set_fullscreen` from YouTube's fullscreen button: the
+    /// window in use takes the screen and its configure worker is woken; a
+    /// background window may not; only the fullscreen window can leave it;
+    /// and nothing changes behind the attention screen.
+    #[test]
+    fn a_client_may_fullscreen_only_the_window_in_use() {
+        let dir = crate::temp_dir::TempDir::new("td-runtime-client-fullscreen").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&dir.path().join("fb"), 320, 240, 320 * 4).unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        let (receiver, stop) = runtime.subscribe(7).unwrap().split();
+        receiver.try_recv().unwrap();
+        let key = |object| SurfaceKey { client: 7, object };
+        runtime.commit(key(1), surface([1, 2, 3, 0])).unwrap();
+        runtime.commit(key(2), surface([4, 5, 6, 0])).unwrap();
+        while receiver.try_recv().is_ok() {}
+        let in_use = runtime.scene.focused().unwrap();
+        let other = if in_use == key(1) { key(2) } else { key(1) };
+        let fullscreen = |runtime: &Runtime, key| {
+            runtime
+                .layout_snapshot()
+                .get(&key)
+                .is_some_and(|view| view.fullscreen)
+        };
+
+        assert!(!runtime.client_fullscreen(other, true).unwrap());
+        assert!(
+            !fullscreen(&runtime, other),
+            "a background window took the screen"
+        );
+        assert!(receiver.try_recv().is_err(), "a refusal republished");
+
+        assert!(runtime.client_fullscreen(in_use, true).unwrap());
+        assert!(fullscreen(&runtime, in_use));
+        receiver.try_recv().unwrap();
+
+        assert!(!runtime.client_fullscreen(other, false).unwrap());
+        assert!(fullscreen(&runtime, in_use), "another window ended it");
+        assert!(runtime.client_fullscreen(in_use, false).unwrap());
+        assert!(!fullscreen(&runtime, in_use));
+        receiver.try_recv().unwrap();
+
+        runtime.scene.set_attention(true);
+        assert!(!runtime.client_fullscreen(in_use, true).unwrap());
+        runtime.scene.set_attention(false);
+        assert!(
+            !fullscreen(&runtime, in_use),
+            "the arrangement changed behind the attention screen"
+        );
+        runtime.unsubscribe(7);
+        stop.stop();
     }
 
     /// A grabbing menu holds the keyboard but is not a window, so the close

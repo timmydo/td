@@ -3513,6 +3513,14 @@ impl Client {
     /// the one the tracker is accounting for.
     fn answer_decoration_mode(&mut self, decoration: u32, toplevel: u32) -> Result<(), String> {
         self.send_decoration_configure(decoration)?;
+        self.reconfigure_toplevel(toplevel)
+    }
+
+    /// Owe a toplevel one `xdg_surface.configure` although its layout may
+    /// not have moved, sent through the ordinary path so its serial is the
+    /// one the tracker accounts for. A request the protocol answers with a
+    /// configure, honoured or declined, is answered here.
+    fn reconfigure_toplevel(&mut self, toplevel: u32) -> Result<(), String> {
         let Some(Object::XdgToplevel { xdg_surface, .. }) = self.objects.get(&toplevel) else {
             return Ok(());
         };
@@ -3521,11 +3529,11 @@ impl Client {
         };
         configure
             .lock()
-            .map_err(|_| "XDG configure tracker lock poisoned".to_string())?
+            .map_err(poisoned("XDG configure tracker lock poisoned"))?
             .reconfigure();
         self.runtime
             .lock()
-            .map_err(|_| "runtime lock poisoned".to_string())?
+            .map_err(poisoned("runtime lock poisoned"))?
             .wake_layout(self.id);
         Ok(())
     }
@@ -3539,6 +3547,19 @@ impl Client {
             *decoration = None;
         }
         Ok(())
+    }
+
+    /// The wl_surface behind a toplevel's xdg_surface, keyed for the runtime.
+    fn toplevel_key(&self, toplevel: u32, xdg_surface: u32) -> Result<SurfaceKey, String> {
+        let Some(Object::XdgSurface { surface, .. }) = self.objects.get(&xdg_surface) else {
+            return Err(format!(
+                "xdg_toplevel {toplevel} lost xdg_surface {xdg_surface}"
+            ));
+        };
+        Ok(SurfaceKey {
+            client: self.id,
+            object: *surface,
+        })
     }
 
     /// `zxdg_decoration_manager_v1.get_toplevel_decoration`.
@@ -7248,54 +7269,50 @@ impl Client {
                 2 => {
                     let title = args.string()?;
                     args.finish()?;
-                    let Some(Object::XdgSurface { surface, .. }) =
-                        self.objects.get(&xdg_surface).cloned()
-                    else {
-                        return Err(format!(
-                            "xdg_toplevel {} lost xdg_surface {xdg_surface}",
-                            message.object
-                        ));
-                    };
+                    let key = self.toplevel_key(message.object, xdg_surface)?;
                     self.runtime
                         .lock()
-                        .map_err(|_| "runtime lock poisoned".to_string())?
-                        .set_title(
-                            SurfaceKey {
-                                client: self.id,
-                                object: surface,
-                            },
-                            title,
-                        )
+                        .map_err(poisoned("runtime lock poisoned"))?
+                        .set_title(key, title)
                 }
                 3 => {
                     let app_id = args.string()?;
                     args.finish()?;
-                    let Some(Object::XdgSurface { surface, .. }) =
-                        self.objects.get(&xdg_surface).cloned()
-                    else {
-                        return Err(format!(
-                            "xdg_toplevel {} lost xdg_surface {xdg_surface}",
-                            message.object
-                        ));
-                    };
+                    let key = self.toplevel_key(message.object, xdg_surface)?;
                     self.runtime
                         .lock()
-                        .map_err(|_| "runtime lock poisoned".to_string())?
-                        .set_application_id(
-                            SurfaceKey {
-                                client: self.id,
-                                object: surface,
-                            },
-                            &app_id,
-                        )
+                        .map_err(poisoned("runtime lock poisoned"))?
+                        .set_application_id(key, &app_id)
                 }
                 7 | 8 => {
                     args.i32()?;
                     args.i32()?;
                     args.finish()
                 }
-                9 | 10 | 12 | 13 => args.finish(),
-                4 | 5 | 6 | 11 => Err(format!(
+                9 | 10 | 13 => args.finish(),
+                // set_fullscreen and unset_fullscreen. The optional wl_output
+                // names a preference td need not follow: it drives one
+                // output. The layout decides whether the request is honoured,
+                // and either way the protocol owes a configure: an honoured
+                // request's is the layout change itself, so only a declined
+                // one is asked for, and the client gets one, not two.
+                11 | 12 => {
+                    if message.opcode == 11 {
+                        args.u32()?;
+                    }
+                    args.finish()?;
+                    let key = self.toplevel_key(message.object, xdg_surface)?;
+                    let honoured = self
+                        .runtime
+                        .lock()
+                        .map_err(poisoned("runtime lock poisoned"))?
+                        .client_fullscreen(key, message.opcode == 11)?;
+                    if honoured {
+                        return Ok(());
+                    }
+                    self.reconfigure_toplevel(message.object)
+                }
+                4 | 5 | 6 => Err(format!(
                     "interactive xdg_toplevel request {} is not supported",
                     message.opcode
                 )),
@@ -11328,6 +11345,169 @@ mod tests {
         worker.join().unwrap().unwrap();
         fs::remove_file(framebuffer_path).unwrap();
         fs::remove_file(pool_path).unwrap();
+    }
+
+    /// YouTube's fullscreen button sends `xdg_toplevel.set_fullscreen`: a
+    /// request the layout may honour or decline, as is `unset_fullscreen`,
+    /// and never a protocol error. Honoured or declined, xdg-shell owes a
+    /// mapped window a configure, which is what it waits on to finish the
+    /// transition.
+    #[test]
+    fn set_fullscreen_and_unset_fullscreen_are_answered_with_a_configure() {
+        const XDG_TOPLEVEL_STATE_FULLSCREEN: u32 = 2;
+        let dir = crate::temp_dir::TempDir::new("td-wayland-fullscreen").unwrap();
+        let framebuffer = Framebuffer::test_file(
+            &dir.path().join("fb"),
+            64,
+            crate::scene::least_output_height(2),
+            64 * 4,
+        )
+        .unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
+        runtime.lock().unwrap().repaint().unwrap();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let thread_runtime = Arc::clone(&runtime);
+        let keymap = test_keymap();
+        let worker = thread::spawn(move || serve_client(server, 7, thread_runtime, keymap));
+
+        let mut get_registry = wire::Builder::new();
+        get_registry.u32(2);
+        send(&mut client, 1, 1, get_registry);
+        let mut bind_compositor = wire::Builder::new();
+        bind_compositor.u32(GLOBAL_COMPOSITOR);
+        bind_compositor.string("wl_compositor").unwrap();
+        bind_compositor.u32(4);
+        bind_compositor.u32(3);
+        send(&mut client, 2, 0, bind_compositor);
+        let mut bind_shm = wire::Builder::new();
+        bind_shm.u32(GLOBAL_SHM);
+        bind_shm.string("wl_shm").unwrap();
+        bind_shm.u32(1);
+        bind_shm.u32(4);
+        send(&mut client, 2, 0, bind_shm);
+        let mut create_surface = wire::Builder::new();
+        create_surface.u32(5);
+        send(&mut client, 3, 0, create_surface);
+        let mut bind_xdg = wire::Builder::new();
+        bind_xdg.u32(GLOBAL_XDG_WM_BASE);
+        bind_xdg.string("xdg_wm_base").unwrap();
+        bind_xdg.u32(1);
+        bind_xdg.u32(8);
+        send(&mut client, 2, 0, bind_xdg);
+        let mut get_xdg_surface = wire::Builder::new();
+        get_xdg_surface.u32(9);
+        get_xdg_surface.u32(5);
+        send(&mut client, 8, 2, get_xdg_surface);
+        let mut get_toplevel = wire::Builder::new();
+        get_toplevel.u32(10);
+        send(&mut client, 9, 1, get_toplevel);
+        let mut initial_detach = wire::Builder::new();
+        initial_detach.u32(0);
+        initial_detach.i32(0);
+        initial_detach.i32(0);
+        send(&mut client, 5, 1, initial_detach);
+        send(&mut client, 5, 6, wire::Builder::new());
+
+        let mut received = Vec::new();
+        // The next xdg_surface.configure's serial and whether the
+        // xdg_toplevel.configure before it carried FULLSCREEN, refusing any
+        // wl_display.error on the way.
+        let mut next = |client: &mut UnixStream, step: &str| -> (u32, bool) {
+            let mut scratch = [0u8; 4096];
+            let mut fullscreen = false;
+            loop {
+                while let Some(message) = wire::take(&mut received).unwrap() {
+                    assert!(
+                        !(message.object == 1 && message.opcode == 0),
+                        "wl_display.error during {step}: {:?}",
+                        message.payload
+                    );
+                    if message.object == 10 && message.opcode == 0 {
+                        let mut args = wire::Cursor::new(&message.payload);
+                        args.i32().unwrap();
+                        args.i32().unwrap();
+                        let state_bytes = args.u32().unwrap();
+                        fullscreen = false;
+                        for _ in 0..state_bytes / 4 {
+                            fullscreen |= args.u32().unwrap() == XDG_TOPLEVEL_STATE_FULLSCREEN;
+                        }
+                    } else if message.object == 9 && message.opcode == 0 {
+                        let mut args = wire::Cursor::new(&message.payload);
+                        return (args.u32().unwrap(), fullscreen);
+                    }
+                }
+                let count = client
+                    .read(&mut scratch)
+                    .unwrap_or_else(|error| panic!("waiting for {step}: {error}"));
+                assert!(
+                    count > 0,
+                    "the compositor closed the connection during {step}"
+                );
+                received.extend_from_slice(scratch.get(..count).unwrap());
+            }
+        };
+        let ack = |client: &mut UnixStream, serial: u32| {
+            let mut ack = wire::Builder::new();
+            ack.u32(serial);
+            send(client, 9, 4, ack);
+        };
+        let (initial, _) = next(&mut client, "the initial configure");
+        ack(&mut client, initial);
+
+        // Map the window with one buffer, so it is the focused tile.
+        let pixels = [0x11u8, 0x22, 0x33, 0].repeat(16 * 16);
+        let pool_path = dir.path().join("pool");
+        fs::write(&pool_path, &pixels).unwrap();
+        let pool = File::open(&pool_path).unwrap();
+        let mut create_pool = wire::Builder::new();
+        create_pool.u32(6);
+        create_pool.i32(i32::try_from(pixels.len()).unwrap());
+        let create_pool = create_pool.message(4, 0).unwrap();
+        sys::send_with_fd(&client, &create_pool, pool.as_raw_fd()).unwrap();
+        let mut create_buffer = wire::Builder::new();
+        create_buffer.u32(7);
+        create_buffer.i32(0);
+        create_buffer.i32(16);
+        create_buffer.i32(16);
+        create_buffer.i32(16 * 4);
+        create_buffer.u32(SHM_XRGB8888);
+        send(&mut client, 6, 0, create_buffer);
+        let mut attach = wire::Builder::new();
+        attach.u32(7);
+        attach.i32(0);
+        attach.i32(0);
+        send(&mut client, 5, 1, attach);
+        send(&mut client, 5, 6, wire::Builder::new());
+        let (mapped, fullscreen) = next(&mut client, "the mapped configure");
+        assert!(!fullscreen);
+        ack(&mut client, mapped);
+
+        // Honoured: the window in use takes the screen.
+        let mut set_fullscreen = wire::Builder::new();
+        set_fullscreen.u32(0);
+        send(&mut client, 10, 11, set_fullscreen);
+        let (entered, fullscreen) = next(&mut client, "set_fullscreen's configure");
+        assert!(fullscreen, "the configure did not carry FULLSCREEN");
+        ack(&mut client, entered);
+
+        // Declined (it already is): still answered, still fullscreen.
+        let mut again = wire::Builder::new();
+        again.u32(0);
+        send(&mut client, 10, 11, again);
+        let (declined, fullscreen) = next(&mut client, "a declined set_fullscreen's configure");
+        assert!(declined > entered && fullscreen);
+        ack(&mut client, declined);
+
+        send(&mut client, 10, 12, wire::Builder::new());
+        let (left, fullscreen) = next(&mut client, "unset_fullscreen's configure");
+        assert!(left > declined && !fullscreen);
+        ack(&mut client, left);
+
+        drop(client);
+        worker.join().unwrap().unwrap();
     }
 
     #[test]

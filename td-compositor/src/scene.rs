@@ -2255,6 +2255,16 @@ impl Scene {
         self.hint = None;
     }
 
+    /// A client's fullscreen request for its own window; see
+    /// `Layout::set_client_fullscreen`. Answers whether anything changed.
+    pub fn set_client_fullscreen(&mut self, key: SurfaceKey, wanted: bool) -> bool {
+        let changed = self.layout.set_client_fullscreen(key, wanted);
+        if changed {
+            self.hint = None;
+        }
+        changed
+    }
+
     /// Which workspace a window is on, and whether it is one the arrangement
     /// can act on at all. Both for the control channel, which is the only
     /// caller that names a window it did not just receive an event about.

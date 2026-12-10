@@ -3649,8 +3649,9 @@ pub struct MappedRegion {
         ));
         // The runtime withholds a client's paint, focus and input while a
         // lock is owed, and nothing on a private screen; Print captures
-        // nothing then either, and `Super+q` closes nothing.
-        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 11);
+        // nothing then either, `Super+q` closes nothing, and a client's own
+        // fullscreen request changes nothing.
+        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 12);
         assert!(runtime.contains(
             "        !self.scene.private_screen() && self.resume.as_ref().is_some_and(|resume| resume.holds())\n"
         ));

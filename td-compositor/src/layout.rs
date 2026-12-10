@@ -783,6 +783,33 @@ impl Layout {
         self.homes.get(&key).copied()
     }
 
+    /// A client's own `set_fullscreen` or `unset_fullscreen` for `key`.
+    /// Entering is honoured only for the focused leaf of the workspace in
+    /// view, the window the person is using, so a window on a workspace
+    /// nobody is looking at is not found fullscreen later. Leaving is
+    /// honoured only for the window that is fullscreen, including one the
+    /// person made so. Answers whether the arrangement changed.
+    pub fn set_client_fullscreen(&mut self, key: SurfaceKey, wanted: bool) -> bool {
+        let Some(number) = self.workspace_of(key) else {
+            return false;
+        };
+        let active = self.active;
+        let Some(workspace) = self.workspaces.get_mut(&number) else {
+            return false;
+        };
+        match (wanted, workspace.fullscreen) {
+            (true, None) if number == active && workspace.focused == Some(key) => {
+                workspace.fullscreen = Some(key);
+                true
+            }
+            (false, Some(current)) if current == key => {
+                workspace.fullscreen = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this window is its workspace's fullscreen one, whether or not
     /// that workspace is in view.
     ///
@@ -4480,6 +4507,54 @@ mod tests {
         assert_eq!(layout.placements(80, 60, 9, 0).len(), 1);
         layout.apply(Command::ToggleFullscreen);
         assert_eq!(layout.placements(80, 60, 9, 0).len(), 2);
+        layout.check_invariants().unwrap();
+    }
+
+    /// A client's own fullscreen request: honoured only for the focused leaf
+    /// of the workspace in view; a background tile, a window on a hidden
+    /// workspace and an unmapped one are declined; only the fullscreen
+    /// window can leave, including a fullscreen the person chose.
+    #[test]
+    fn a_client_fullscreens_only_the_focused_window_in_view() {
+        let mut layout = Layout::new();
+        layout.map(key(1));
+        layout.map(key(2));
+        assert_eq!(layout.focused(), Some(key(2)));
+
+        assert!(
+            !layout.set_client_fullscreen(key(1), true),
+            "background tile"
+        );
+        assert!(
+            !layout.set_client_fullscreen(key(9), true),
+            "unmapped window"
+        );
+        assert!(!layout.is_fullscreen(key(1)));
+        layout.check_invariants().unwrap();
+
+        assert!(layout.set_client_fullscreen(key(2), true));
+        assert!(layout.is_fullscreen(key(2)));
+        assert!(!layout.set_client_fullscreen(key(2), true), "already");
+        assert!(!layout.set_client_fullscreen(key(1), false), "not its own");
+        layout.check_invariants().unwrap();
+        assert!(layout.set_client_fullscreen(key(2), false));
+        assert!(!layout.is_fullscreen(key(2)));
+        layout.check_invariants().unwrap();
+
+        // A focused window on a workspace nobody is looking at.
+        layout.apply(Command::SwitchWorkspace(2));
+        layout.map(key(3));
+        layout.apply(Command::SwitchWorkspace(1));
+        assert!(
+            !layout.set_client_fullscreen(key(3), true),
+            "hidden workspace"
+        );
+        assert!(!layout.is_fullscreen(key(3)));
+
+        // Leaving ends a fullscreen the person chose, from its own window.
+        layout.apply(Command::ToggleFullscreen);
+        assert!(layout.is_fullscreen(key(2)));
+        assert!(layout.set_client_fullscreen(key(2), false));
         layout.check_invariants().unwrap();
     }
 

@@ -3384,6 +3384,32 @@ inventing a name for it would put a word on screen no client chose. A click
 anywhere in a band therefore reaches no client — the hit test knows only the
 client area — which is the seam a drag handle needs.
 
+A client may ask for FULLSCREEN itself, with `xdg_toplevel.set_fullscreen`
+(a video player's fullscreen button), and leave it with `unset_fullscreen`.
+
+- **Who may enter.** Only the focused window of the workspace in view, the
+  one the person is using. A window on a hidden workspace is not found
+  fullscreen later.
+- **Who may leave.** Only the fullscreen window, including a fullscreen the
+  person chose with `Super+Shift+f`.
+- **When nothing changes.** Behind an overlay, on the attention or lock
+  screen, while a resume withholds input, and for a window not yet mapped:
+  a client that asks before its first buffer maps tiled.
+- **Every request is answered.** Honoured or declined, a mapped window
+  gets an `xdg_surface.configure`, as xdg-shell requires; a client
+  finishing a fullscreen transition waits on it. A declined request is not
+  a protocol error. The optional output is ignored, since td drives one.
+- **What it does not protect against.** This keeps benign background
+  requests from rearranging the screen. It is not a boundary against a
+  hostile client, which can map a new toplevel (mapping focuses it) and
+  then ask. What bounds such a client is that fullscreen never covers the
+  status bar's rows, the attention and lock screens refuse it, and
+  `Super+Shift+f` always leaves.
+
+The interactive requests, `show_window_menu`, `move` and `resize`, remain
+protocol errors: they would hand a client the pointer grab the tiling
+layout owns.
+
 FULLSCREEN is undecorated: a window with a band across the top of it is not
 fullscreen, so a fullscreen leaf's band has zero height and its client area is
 the whole arrangement. That is decided where the rect is overridden, which
