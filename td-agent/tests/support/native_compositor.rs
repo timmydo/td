@@ -110,6 +110,24 @@ impl AgentProcess {
         }
     }
 
+    fn wait_for_keyboard(&self, compositor: &Compositor) {
+        wait(
+            self,
+            "the window has keyboard focus and broker settings",
+            || {
+                // The broker sends the default model after the workspace policy.
+                // A mapped window may still have its initial template chooser.
+                (compositor.focused("td-agent")
+                    && self.state().split('\t').any(|field| {
+                        field
+                            .strip_prefix("default=")
+                            .is_some_and(|model| !model.is_empty())
+                    }))
+                .then_some(())
+            },
+        );
+    }
+
     fn said(&self) -> String {
         std::fs::read_to_string(&self.stderr).unwrap_or_default()
     }
@@ -301,9 +319,7 @@ fn a_window_over_ssh_works_on_the_far_side_and_comes_back_when_its_link_fails() 
         &["--remote", "box"],
     );
     agent.conversations = far.join("state/td-agent/conversations");
-    wait(&agent, "the far window maps with the keyboard", || {
-        compositor.focused("td-agent").then_some(())
-    });
+    agent.wait_for_keyboard(&compositor);
     compositor.chord(&[KEY_LEFTCTRL], KEY_N);
     wait(&agent, "Control-N starts a conversation there", || {
         (agent.conversations().len() == 1).then_some(())
@@ -633,9 +649,7 @@ fn messages_typed_into_the_window_land_in_each_conversations_log() {
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
     let client_directory = Directory::in_memory("td-agent-process");
     let agent = AgentProcess::launch(&client_directory, &compositor.display(), true, &[]);
-    wait(&agent, "the td-agent window maps with the keyboard", || {
-        compositor.focused("td-agent").then_some(())
-    });
+    agent.wait_for_keyboard(&compositor);
     let first = |users: &[&str]| {
         (
             "conversation".to_string(),
@@ -731,9 +745,7 @@ fn the_file_menu_opens_a_masked_key_dialog() {
     let mut compositor = Compositor::start(&compositor_directory.0, Controls::default());
     let client_directory = Directory::in_memory("td-agent-process");
     let agent = AgentProcess::launch(&client_directory, &compositor.display(), true, &[]);
-    wait(&agent, "the td-agent window maps with the keyboard", || {
-        compositor.focused("td-agent").then_some(())
-    });
+    agent.wait_for_keyboard(&compositor);
     wait(&agent, "the window says there is no key", || {
         agent.state().contains("no key: F10").then_some(())
     });
@@ -796,9 +808,7 @@ fn the_conversation_menu_chooses_a_model_the_conversation_logs() {
         .save(state.root())
         .unwrap();
     let agent = AgentProcess::launch(&client_directory, &compositor.display(), true, &[]);
-    wait(&agent, "the td-agent window maps with the keyboard", || {
-        compositor.focused("td-agent").then_some(())
-    });
+    agent.wait_for_keyboard(&compositor);
     compositor.chord(&[KEY_LEFTCTRL], KEY_N);
     wait(
         &agent,
@@ -908,9 +918,7 @@ mod fixture {
             .mode(0o700)
             .create(&config)
             .unwrap();
-        wait(&agent, "the td-agent window maps with the keyboard", || {
-            compositor.focused("td-agent").then_some(())
-        });
+        agent.wait_for_keyboard(&compositor);
         compositor.chord(&[KEY_LEFTCTRL], KEY_N);
         wait(&agent, "Control-N starts a conversation", || {
             (agent.conversations().len() == 1).then_some(())
