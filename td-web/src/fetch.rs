@@ -361,8 +361,9 @@ pub enum Failure {
 /// the page's site, each sends `cookies`' cookies for it, `Strict` ones
 /// too, and keeps its `set-cookie`s; from the first hop off it, none is
 /// sent or kept (DESIGN.md §6, "Cookies"), nor by one `foreign` (a
-/// sheet another site's sheet imports), nor once `stopped` says so. A
-/// hop `screen` blocks is not asked (DESIGN.md, "Blocking").
+/// sheet another site's sheet imports, or a picture a foreign sheet
+/// names), nor once `stopped` says so. A hop `screen` blocks is not
+/// asked (DESIGN.md, "Blocking").
 #[allow(clippy::too_many_arguments)]
 pub fn subresource(
     screen: &Screen<'_>,

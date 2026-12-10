@@ -926,11 +926,16 @@ page's site. A sheet so had from another site is foreign, and so is
 every sheet it imports, at any depth and through a `data:` sheet:
 those send and keep none either, of the page's site though they are,
 since another site chose them (the importer is a request's initiator,
-as Fetch has it). A `data:` URL asks nothing. Once a navigation, a save or
-a subresource is stopped, or overtaken, it asks no more hops and keeps
-no answer's cookies. A request sends `Strict` cookies
-when the person chose it or the target's own site led to it, a site
-being a scheme and a host, as HTML's same site is: an address typed,
+as Fetch has it). For the same reason a background picture any
+foreign sheet names, a `data:` sheet among those, is fetched as
+another site's, sending and keeping none, of the page's site though
+it is; one a `style` element or attribute, or a sheet of the page's
+own, names is the page's own ("Background pictures"). A `data:` URL
+asks nothing. Once a navigation, a save or a subresource is stopped,
+or overtaken, it asks no more hops and keeps no answer's cookies. A
+request sends `Strict` cookies when the person chose it or the
+target's own site led to it, a site being a scheme and a host, as
+HTML's same site is: an address typed,
 or given on the command line or the control seam (§8), a reload, a
 history step and a save are the person's choice, and a link or
 picture followed from a page of the target's site, and the page's own
@@ -2553,7 +2558,8 @@ whatever `src` it is written with.
 **Background pictures.** A picture a box's `background-image` names by
 URL is fetched, decoded and laid as an `img`'s is, after the page's
 `img`s are asked, within the same slots, `PICTURE_WAIT`, blocking (as
-kind `image`), cookies (its own site's alone) and `MAX_PICTURE_BODY`,
+kind `image`), cookies (its own site's alone, and none for one a
+foreign sheet names, "Cookies") and `MAX_PICTURE_BODY`,
 decoded within the pictures term, an SVG one painted at its natural
 size; those come lay the page again at the next settle, as pictures
 do, and the status row counts them among the page's pictures. Which
@@ -2587,8 +2593,17 @@ as a `data:` `img` is, one on its lane at a time, from its URL copied
 into the pictures term, at most `MAX_DATA_URL` (16 KiB, td-css's
 longest token, which a test holds them to); one of any other scheme
 draws nothing. A `data:` picture waiting for the lane holds back no
-`http` one after it. Each URL is fetched once whatever names it, at
-most `MAX_BACKGROUNDS` (64) a page, and the ways a page's styles name
+`http` one after it. Whether one is foreign is its sheet's (td-page's
+`Sheets::is_foreign`: had from another site, by any of its redirect
+hops, or imported at any depth by one that was); a `style` element's
+or attribute's is not, and a gathered sheet's with no gathered sheets
+at hand is. Each URL is fetched once whatever names it, but one of the
+page's site once for each way it is named, as its own or as another
+site's, so a foreign
+sheet's box never shows a picture fetched with the page's cookies nor
+holds back the page's own sheet's from them; a `data:` one, asking
+nothing, is kept once by its URL alone. They are at most
+`MAX_BACKGROUNDS` (64) a page, and the ways a page's styles name
 them, a sheet and a text each, at most `MAX_BACKGROUND_KEYS` (256);
 one past either draws nothing. Their texts are the pictures term's
 bookkeeping ("Memory"): each picture's URL, a `data:` one at most

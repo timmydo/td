@@ -666,9 +666,12 @@ impl Entry {
     }
 }
 
-/// A background picture of the page, by the URL it is fetched from.
+/// A background picture of the page, by the URL it is fetched from and
+/// whether it is of the page's site and a foreign sheet named it, which
+/// fetches it as another site's (DESIGN.md §6, "Cookies").
 struct Backdrop {
     url: BudgetString,
+    foreign: bool,
     state: State,
 }
 
@@ -1168,6 +1171,8 @@ impl Pictures {
                     density: chosen.density,
                     scale: self.environment.resolution_dppx,
                     site: self.site.copy(&self.term)?,
+                    // An `img` is the page's own, never foreign.
+                    foreign: false,
                     page: BudgetString::copy(&self.term, self.page.as_str())?,
                     blocking: asker.blocking.try_clone()?,
                     tally: asker.tally.map(Tally::try_clone).transpose()?,
@@ -1238,6 +1243,7 @@ impl Pictures {
                     density: 1.0,
                     scale: self.environment.resolution_dppx,
                     site: self.site.copy(&self.term)?,
+                    foreign: backdrop.foreign,
                     page: BudgetString::copy(&self.term, self.page.as_str())?,
                     blocking: asker.blocking.try_clone()?,
                     tally: asker.tally.map(Tally::try_clone).transpose()?,
@@ -1324,13 +1330,16 @@ impl Pictures {
     /// name and none named before, each URL resolved against its sheet's
     /// (`sheets`, the page's gathered sheets) or the page's `base`, those
     /// td-web fetches wanted: an `http` or `https` URL, at most
-    /// `MAX_BACKGROUNDS`, each once. A box laid but not shown
-    /// (`visibility: hidden`), or with no area, names none; one `display:
-    /// none` lays no box. The URL text read is held to `MAX_URL_WORK` a
-    /// layout (`named`). Refused memory, those left are named by the next
-    /// layout shown; past the work, the boxes after name none, and as
-    /// each layout is read from its first box, they stay unnamed while
-    /// the page's layouts name the same values in the same order.
+    /// `MAX_BACKGROUNDS`, each once, one of the page's site once for each
+    /// way it is named, as its own or as another site's, which a foreign
+    /// sheet's is (`Sheets::is_foreign`; DESIGN.md §6, "Cookies"). A box
+    /// laid but not shown (`visibility: hidden`), or with no area, names
+    /// none; one `display: none` lays no box. The URL text read is held
+    /// to `MAX_URL_WORK` a layout (`named`). Refused memory, those left
+    /// are named by the next layout shown; past the work, the boxes after
+    /// name none, and as each layout is read from its first box, they
+    /// stay unnamed while the page's layouts name the same values in the
+    /// same order.
     pub fn gather(&mut self, laid: &Laid, sheets: Option<&Sheets>, base: &Url) {
         if self.inbox.gone.load(Ordering::SeqCst) {
             return;
@@ -1348,10 +1357,19 @@ impl Pictures {
             if self.keys.len() >= MAX_BACKGROUND_KEYS {
                 return false;
             }
-            // A `data:` URL is its own, whatever its base, not joined.
+            // A `data:` URL is its own, whatever its base, not joined,
+            // and asks nothing.
             let at = if is_data(text) {
-                self.backdrop_of(text, &mut work)
+                self.backdrop_of(text, false, &mut work)
             } else {
+                // A foreign sheet's, another site's or imported by one,
+                // as its own imports are; with no sheets at hand, so too.
+                let foreign = match from {
+                    SheetBase::Document => false,
+                    SheetBase::Gathered(at) => {
+                        sheets.is_none_or(|sheets| sheets.is_foreign(at as usize))
+                    }
+                };
                 let joined = match from {
                     SheetBase::Document => td_url::resolve(base, text),
                     SheetBase::Gathered(at) => {
@@ -1367,7 +1385,12 @@ impl Pictures {
                     }
                 };
                 match joined {
-                    Ok(Reference::Fetch { url, .. }) => self.backdrop_of(&url.text(), &mut work),
+                    Ok(Reference::Fetch { url, .. }) => {
+                        // Another site's URL sends the page's cookies
+                        // neither way: fetched once.
+                        let foreign = foreign && self.site.holds(&url);
+                        self.backdrop_of(&url.text(), foreign, &mut work)
+                    }
                     Ok(Reference::Other { .. }) | Err(_) => Ok(None),
                 }
             };
@@ -1416,14 +1439,19 @@ impl Pictures {
         Some(Named::New(hash))
     }
 
-    /// The background picture fetched from `url`, or decoded from it, a
-    /// `data:` one, wanted if it is new; none past `MAX_BACKGROUNDS`, or
-    /// a URL past `MAX_URL`, or a `data:` one past `MAX_DATA_URL`. Each
-    /// URL of its length compared is taken from `work`, refused `Limit`
-    /// once it is spent.
-    fn backdrop_of(&mut self, url: &str, work: &mut usize) -> Result<Option<usize>, BudgetError> {
+    /// The background picture fetched from `url`, as another site's when
+    /// `foreign`, or decoded from it, a `data:` one, wanted if it is new;
+    /// none past `MAX_BACKGROUNDS`, or a URL past `MAX_URL`, or a `data:`
+    /// one past `MAX_DATA_URL`. Each URL of its length compared is taken
+    /// from `work`, refused `Limit` once it is spent.
+    fn backdrop_of(
+        &mut self,
+        url: &str,
+        foreign: bool,
+        work: &mut usize,
+    ) -> Result<Option<usize>, BudgetError> {
         for (at, b) in self.backdrops.iter().enumerate() {
-            if b.url.as_str().len() != url.len() {
+            if b.foreign != foreign || b.url.as_str().len() != url.len() {
                 continue;
             }
             if !spend(work, url.len()) {
@@ -1442,6 +1470,7 @@ impl Pictures {
         }
         self.backdrops.try_push(Backdrop {
             url: BudgetString::copy(&self.term, url)?,
+            foreign,
             state: State::Wanted,
         })?;
         Ok(Some(self.backdrops.len() - 1))
@@ -2538,6 +2567,9 @@ struct Asked {
     scale: f64,
     /// The page's site, and the jar its own site's pictures use.
     site: Site,
+    /// Named by a foreign sheet: fetched as another site's, with none
+    /// of the jar's cookies, of the page's site though it is.
+    foreign: bool,
     /// The page's URL, the window's blocking and the page's tally the
     /// picture is checked with.
     page: BudgetString,
@@ -2603,6 +2635,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 density,
                 scale,
                 site,
+                foreign,
                 page,
                 blocking,
                 tally,
@@ -2616,7 +2649,6 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 deadline: Some(deadline),
                 ..PICTURE
             };
-            // A picture is the page's own subresource, never an import.
             let gone = || owed.inbox.gone.load(Ordering::SeqCst);
             let screen = Screen::subresource(
                 &blocking,
@@ -2628,7 +2660,7 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
-                    fetch::subresource(&screen, fetcher, &cookies, &site, false, url, ask, &gone)
+                    fetch::subresource(&screen, fetcher, &cookies, &site, foreign, url, ask, &gone)
                 }
                 Err(_) => Err(Failure::Fetch),
             };
@@ -3429,6 +3461,7 @@ pub(crate) mod tests {
                 density: 1.0,
                 scale: 1.0,
                 site: Site::of(&url, fixture).unwrap(),
+                foreign: false,
                 page: BudgetString::copy(fixture, "https://example.org/").unwrap(),
                 blocking: Blocking::new(blocking::Lists::None, fixture).unwrap(),
                 tally: None,

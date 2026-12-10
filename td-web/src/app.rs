@@ -7061,6 +7061,99 @@ mod tests {
         assert_eq!(table.sent().last().unwrap().1, "s=1", "none of theirs kept");
     }
 
+    /// A background picture of the page's site a foreign sheet names has
+    /// none of the page's cookies, `Strict` or not: one another site's
+    /// linked sheet names, one a sheet redirected from another site to
+    /// the page's names, and one a `data:` sheet another site's sheet
+    /// imports names. One the page's own sheet or a `style` attribute
+    /// names has them; one of the page's site both name is fetched once
+    /// each way, whichever is named first; and another site's both name
+    /// is fetched once.
+    #[test]
+    fn a_foreign_sheets_background_pictures_have_none_of_the_pages_cookies() {
+        let theme = "@import 'data:text/css,.c{background:url(https://example.org/c.png)}';\
+                     .a{background:url(https://example.org/a.png)}\
+                     .e{background:url(https://example.org/e.png)}\
+                     .i{background:url(https://example.org/h.png)}\
+                     .k{background:url(s.png)}";
+        let page = "<link rel=stylesheet href=\"https://cdn.example/theme.css\">\
+                    <link rel=stylesheet href=\"https://cdn.example/hop.css\">\
+                    <link rel=stylesheet href=/own.css>\
+                    <style>div{width:4px;height:4px}</style><body style=margin:0>\
+                    <div class=a></div><div class=b></div><div class=c></div>\
+                    <div class=d></div><div class=e></div><div class=f></div>\
+                    <div style=background:url(g.png)></div>\
+                    <div class=h></div><div class=i></div>\
+                    <div class=j></div><div class=k></div>";
+        let pictures = [
+            "https://example.org/a.png",
+            "https://example.org/b.png",
+            "https://example.org/c.png",
+            "https://example.org/d.png",
+            "https://example.org/e.png",
+            "https://example.org/g.png",
+            "https://example.org/h.png",
+            "https://cdn.example/s.png",
+        ];
+        let mut table = Table::default()
+            .reply(
+                "https://example.org/",
+                200,
+                &[
+                    ("content-type", "text/html"),
+                    ("set-cookie", "s=1; SameSite=Strict"),
+                    ("set-cookie", "l=1"),
+                ],
+                page.as_bytes(),
+            )
+            .sheet("https://cdn.example/theme.css", theme)
+            .redirect("https://cdn.example/hop.css", "https://example.org/hop.css")
+            .sheet("https://example.org/hop.css", ".b{background:url(b.png)}")
+            .sheet(
+                "https://example.org/own.css",
+                ".d{background:url(d.png)} .f{background:url(e.png)}\
+                 .h{background:url(h.png)}\
+                 .j{background:url(https://cdn.example/s.png)}",
+            );
+        for url in pictures {
+            table = table.picture(url, &png(4, 4, [255, 0, 0]));
+        }
+        let table = Arc::new(table);
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/");
+        pictured(&mut app);
+        wait(&mut app, |app| {
+            app.slots.out() == 0 && app.workers.load(Ordering::SeqCst) == 0
+        });
+        let sent = table.sent();
+        // Each at once, so a fetch with the page's cookies shows them all.
+        let had: Vec<(&str, Vec<&str>)> = pictures
+            .iter()
+            .map(|&url| {
+                let mut cookies: Vec<&str> = sent
+                    .iter()
+                    .filter(|(at, _)| at == url)
+                    .map(|(_, cookie)| cookie.as_str())
+                    .collect();
+                cookies.sort_unstable();
+                (url, cookies)
+            })
+            .collect();
+        let own = "s=1; l=1";
+        let ways = [
+            vec![""],
+            vec![""],
+            vec![""],
+            vec![own],
+            vec!["", own],
+            vec![own],
+            vec!["", own],
+            vec![""],
+        ];
+        let want: Vec<(&str, Vec<&str>)> = pictures.into_iter().zip(ways).collect();
+        assert_eq!(had, want, "{sent:?}");
+    }
+
     /// A picture whose fetch is out when its page is left keeps none of
     /// its answer's cookies.
     #[test]
