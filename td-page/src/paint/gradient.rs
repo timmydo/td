@@ -11,6 +11,7 @@ use super::{Ground, Painter, Rect};
 use td_css::values::{
     Direction, Extent, Images, Layer, Offset, Shape, Stop, MAX_LAYERS, MAX_STOPS,
 };
+use td_math::f64 as math;
 
 /// The most a level steps any channel: two of 255, which no eye tells
 /// apart side by side.
@@ -193,7 +194,7 @@ impl Ramp {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0, f64::max);
             if let Some(levels) = ramp.levels.get_mut(s) {
-                *levels = ((most / STEP).ceil() as u32).clamp(1, 128);
+                *levels = (math::ceil(most / STEP) as u32).clamp(1, 128);
             }
         }
         Some(ramp)
@@ -241,7 +242,7 @@ impl Ramp {
         let (first, last) = (self.first(), self.last());
         let period = last - first;
         let (t, shift) = if self.repeating && period > 1e-9 {
-            let turns = ((t - first) / period).floor();
+            let turns = math::floor((t - first) / period);
             (t - turns * period, turns * period)
         } else {
             (t, 0.0)
@@ -272,7 +273,7 @@ impl Ramp {
         }
         let levels = f64::from(self.levels.get(s).copied().unwrap_or(1));
         let share = (t - from) / (to - from);
-        let step = (share * levels).floor().min(levels - 1.0);
+        let step = math::floor(share * levels).min(levels - 1.0);
         let lo = from + (to - from) * step / levels;
         let hi = from + (to - from) * (step + 1.0) / levels;
         let mut middle = (step + 0.5) / levels;
@@ -282,7 +283,7 @@ impl Ramp {
             } else if *hint >= 1.0 {
                 0.0
             } else {
-                middle.powf(0.5f64.ln() / hint.ln())
+                math::pow(middle, -core::f64::consts::LN_2 / math::ln(*hint))
             };
         }
         let (a, b) = (colour(s), colour(s + 1));
@@ -315,12 +316,13 @@ fn geometry(shape: &Shape, edges: Edges, scale: f64) -> (Geometry, f64) {
                     // A right angle's other component is none, not a
                     // rounding's trace of it.
                     let snap = |n: f64| if n.abs() < 1e-12 { 0.0 } else { n };
-                    (snap(radians.sin()), snap(-radians.cos()))
+                    let (sin, cos) = math::sin_cos(radians);
+                    (snap(sin), snap(-cos))
                 }
                 // Toward a corner, the line at right angles to the
                 // diagonal between the other two.
                 Direction::Corner { right, bottom } => {
-                    let norm = width.hypot(height).max(f64::MIN_POSITIVE);
+                    let norm = math::hypot(width, height).max(f64::MIN_POSITIVE);
                     let sx = if right { 1.0 } else { -1.0 };
                     let sy = if bottom { 1.0 } else { -1.0 };
                     (sx * height / norm, sy * width / norm)
@@ -362,8 +364,14 @@ fn geometry(shape: &Shape, edges: Edges, scale: f64) -> (Geometry, f64) {
                 }
                 (Extent::ClosestSide, true) => (near_x.min(near_y), near_x.min(near_y)),
                 (Extent::FarthestSide, true) => (far_x.max(far_y), far_x.max(far_y)),
-                (Extent::ClosestCorner, true) => (near_x.hypot(near_y), near_x.hypot(near_y)),
-                (Extent::FarthestCorner, true) => (far_x.hypot(far_y), far_x.hypot(far_y)),
+                (Extent::ClosestCorner, true) => {
+                    let radius = math::hypot(near_x, near_y);
+                    (radius, radius)
+                }
+                (Extent::FarthestCorner, true) => {
+                    let radius = math::hypot(far_x, far_y);
+                    (radius, radius)
+                }
                 (Extent::ClosestSide, false) => (near_x, near_y),
                 (Extent::FarthestSide, false) => (far_x, far_y),
                 (Extent::ClosestCorner, false) => (
@@ -405,31 +413,33 @@ fn run(ramp: &Ramp, geometry: &Geometry, x: i64, y: f64, end: i64) -> (i64, Prem
             // Pixels whose centres stay within the level: t rises with x
             // toward `hi`, or falls toward `lo`.
             let to = if across > 0.0 {
-                finish(((hi - origin - down * y) / across - 0.5).ceil())
+                finish(math::ceil((hi - origin - down * y) / across - 0.5))
             } else if across < 0.0 {
-                finish(((lo - origin - down * y) / across - 0.5).floor() + 1.0)
+                finish(math::floor((lo - origin - down * y) / across - 0.5) + 1.0)
             } else {
                 end
             };
             (to, colour)
         }
         Geometry::Radial { cx, cy, rx, ry } => {
-            let q = ((y - cy) / ry).powi(2);
-            let t = (((centre - cx) / rx).powi(2) + q).sqrt();
+            let dy = (y - cy) / ry;
+            let dx = (centre - cx) / rx;
+            let q = dy * dy;
+            let t = math::sqrt(dx * dx + q);
             let (colour, lo, hi) = ramp.level(t);
-            let reach = |level: f64| rx * (level * level - q).max(0.0).sqrt();
+            let reach = |level: f64| rx * math::sqrt((level * level - q).max(0.0));
             let to = if centre < cx {
                 // Falling toward the centre: within while t >= lo, up to
                 // the centre's pixel.
-                let middle = (cx - 0.5).ceil();
+                let middle = math::ceil(cx - 0.5);
                 let edge = if lo.is_finite() && lo * lo > q {
-                    (cx - reach(lo) - 0.5).floor() + 1.0
+                    math::floor(cx - reach(lo) - 0.5) + 1.0
                 } else {
                     middle
                 };
                 finish(edge.min(middle))
             } else {
-                finish((cx + reach(hi) - 0.5).ceil())
+                finish(math::ceil(cx + reach(hi) - 0.5))
             };
             (to, colour)
         }
@@ -509,7 +519,7 @@ fn composite(paints: &[Option<Paint>], x: i64, y: f64, end: i64) -> (i64, Premul
 /// in turn, none held.
 pub(super) fn middle(images: &Images, edges: Edges, scale: f64) -> Option<Premultiplied> {
     let [l, t, r, b] = edges;
-    let x = ((l + r) / 2.0).floor() as i64;
+    let x = math::floor((l + r) / 2.0) as i64;
     let mut colour = None;
     for layer in images.layers().iter().rev() {
         if let Some(paint) = layer_paint(images, layer, edges, scale) {
@@ -530,10 +540,10 @@ pub(super) fn paint(p: &mut Painter, images: &Images, area: &Area, ground: Groun
     let [l, t, r, b] = area.edges;
     let bottom = clip.y.saturating_add(i64::from(clip.height));
     let right = clip.x.saturating_add(i64::from(clip.width));
-    let shows = (t.floor() as i64) < bottom
-        && (b.ceil() as i64) > clip.y
-        && (l.floor() as i64) < right
-        && (r.ceil() as i64) > clip.x
+    let shows = (math::floor(t) as i64) < bottom
+        && (math::ceil(b) as i64) > clip.y
+        && (math::floor(l) as i64) < right
+        && (math::ceil(r) as i64) > clip.x
         && r > l
         && b > t;
     let gradients = images
@@ -570,10 +580,10 @@ fn runs_across(ramp: &Ramp, geometry: &Geometry, width: f64) -> i64 {
 
 fn rows(p: &mut Painter, paints: &[Option<Paint>], area: &Area, ground: Ground, clip: Rect) {
     let [l, t, r, b] = area.edges;
-    let first = (t.floor() as i64).max(clip.y);
-    let last = (b.ceil() as i64).min(clip.y.saturating_add(i64::from(clip.height)));
-    let from = (l.floor() as i64).max(clip.x);
-    let to = (r.ceil() as i64).min(clip.x.saturating_add(i64::from(clip.width)));
+    let first = (math::floor(t) as i64).max(clip.y);
+    let last = (math::ceil(b) as i64).min(clip.y.saturating_add(i64::from(clip.height)));
+    let from = (math::floor(l) as i64).max(clip.x);
+    let to = (math::ceil(r) as i64).min(clip.x.saturating_add(i64::from(clip.width)));
     if first >= last || from >= to {
         return;
     }
@@ -602,8 +612,8 @@ fn rows(p: &mut Painter, paints: &[Option<Paint>], area: &Area, ground: Ground, 
     let width = to - from;
     // Rows whose centres lie between the corners: the rest are taken a
     // row at a time, as the area's edge moves each.
-    let middle_from = ((corner_top - 0.5).ceil() as i64).clamp(first, last);
-    let middle_to = ((corner_bottom - 0.5).ceil() as i64).clamp(middle_from, last);
+    let middle_from = (math::ceil(corner_top - 0.5) as i64).clamp(first, last);
+    let middle_to = (math::ceil(corner_bottom - 0.5) as i64).clamp(middle_from, last);
     let cornered = rows - (middle_to - middle_from);
     let per_row: i64 = paints
         .iter()
@@ -651,7 +661,7 @@ fn rows(p: &mut Painter, paints: &[Option<Paint>], area: &Area, ground: Ground, 
         let centre = y as f64 + 0.5;
         let between = centre >= corner_top && centre < corner_bottom;
         let height = if flat && between {
-            ((corner_bottom.floor() as i64).min(last) - y).max(1)
+            ((math::floor(corner_bottom) as i64).min(last) - y).max(1)
         } else if flat || down || !between {
             1
         } else {
@@ -660,8 +670,8 @@ fn rows(p: &mut Painter, paints: &[Option<Paint>], area: &Area, ground: Ground, 
         let sample = y as f64 + height as f64 / 2.0;
         let (start, stop) = match span(area.edges, area.radii, sample) {
             Some((sl, sr)) => (
-                ((sl - 0.5).ceil() as i64).max(from),
-                ((sr - 0.5).ceil() as i64).min(to),
+                (math::ceil(sl - 0.5) as i64).max(from),
+                (math::ceil(sr - 0.5) as i64).min(to),
             ),
             None => (to, to),
         };

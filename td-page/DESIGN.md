@@ -131,7 +131,7 @@ on the thread that dropped it; none is given in production.
 
 A standalone `td-*` roster crate (AGENTS.md "Rust code"): `std` and
 td's own crates by path (td-alloc, td-charset, td-css, td-draw, td-font, td-html,
-td-layout, td-picture, td-pixels, td-svg-paint, td-url), no external dependency, and
+td-layout, td-math, td-picture, td-pixels, td-svg-paint, td-url), no external dependency, and
 `#![forbid(unsafe_code)]`. Its inputs are hostile: every parser it
 feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.
 Its storage is td-alloc's, budgeted, and its sources are guarded paths

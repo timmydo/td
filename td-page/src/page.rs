@@ -6,6 +6,7 @@
 
 use core::borrow::BorrowMut;
 use core::sync::atomic::{AtomicBool, Ordering};
+use td_math::f64 as math;
 
 use crate::inline::{Blank, FitCopy, Inline, Set};
 use crate::sheets::Omitted;
@@ -69,7 +70,7 @@ pub struct Styled {
 /// A style's `opacity` as an alpha: 255 opaque, 0 clear.
 pub(crate) fn opacity(style: &ComputedStyle) -> u8 {
     match style.get(Property::Opacity) {
-        Some(ComputedValue::Number(n)) => (n.clamp(0.0, 1.0) * 255.0).round() as u8,
+        Some(ComputedValue::Number(n)) => math::round(n.clamp(0.0, 1.0) * 255.0) as u8,
         _ => 255,
     }
 }
@@ -477,7 +478,7 @@ fn within(width: usize, height: usize, most: usize) -> usize {
     let most = most.clamp(1, MAX_PICTURE_PIXELS);
     // From the least each axis needs and below the least the pixels do
     // (rounding each side up only raises it), so few steps.
-    let area = (width as f64 * height as f64 / most as f64).sqrt() as usize;
+    let area = math::sqrt(width as f64 * height as f64 / most as f64) as usize;
     let mut k = width
         .div_ceil(MAX_PICTURE_AXIS)
         .max(height.div_ceil(MAX_PICTURE_AXIS))
@@ -492,8 +493,8 @@ fn within(width: usize, height: usize, most: usize) -> usize {
 /// A box's device pixels across, as a paint at `scale` places its edges:
 /// each edge rounded on its own.
 fn device(at: f64, size: f64, scale: f64) -> usize {
-    let from = (at * scale).round();
-    let to = ((at + size) * scale).round();
+    let from = math::round(at * scale);
+    let to = math::round((at + size) * scale);
     if to > from && to - from < usize::MAX as f64 {
         (to - from) as usize
     } else {

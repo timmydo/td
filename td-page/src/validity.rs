@@ -6,6 +6,7 @@
 //! reads one.
 
 use core::fmt;
+use td_math::f64 as math;
 
 use td_alloc::{Budget, BudgetError, BudgetVec};
 use td_html::document::{Element, Namespace, NodeId};
@@ -440,7 +441,7 @@ fn number<'a>(
         None => (None, 0.0),
     };
     let steps = (v - base) / step;
-    let off = (steps - steps.round()).abs();
+    let off = (steps - math::round(steps)).abs();
     (off > 1e-9 * steps.abs().max(1.0)).then_some(Invalid::Step {
         step: step_text,
         base: base_text,

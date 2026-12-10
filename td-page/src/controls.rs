@@ -8,6 +8,7 @@ use td_css::ComputedStyle;
 use td_html::document::{Document, Namespace, NodeId};
 use td_layout::block::IntrinsicSize;
 use td_layout::inline::{FontMetrics, UNIT};
+use td_math::f64 as math;
 
 use crate::tree::Tree;
 
@@ -449,7 +450,7 @@ pub fn area_rows(height: f64, line: u32) -> (usize, usize) {
     let inner = (height - 2.0 * inset).max(0.0) * f64::from(UNIT);
     let line = f64::from(line.max(1));
     let whole = ((inner / line) as usize).max(1);
-    (whole, ((inner / line).ceil() as usize).max(whole))
+    (whole, (math::ceil(inner / line) as usize).max(whole))
 }
 
 /// How a text area edited with its caret at `caret` is scrolled, `rows`

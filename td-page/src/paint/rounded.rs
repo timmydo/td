@@ -7,6 +7,7 @@
 //! rows that are alike is one fill.
 
 use super::{Painter, Rect};
+use td_math::f64 as math;
 use td_pixels::{over_opaque, Fitted};
 
 /// Rows a pixel's coverage is sampled at: its share of each sampled row
@@ -132,7 +133,7 @@ fn inset((rx, ry): (f64, f64), depth: f64) -> f64 {
         return 0.0;
     }
     let k = (depth / ry).min(1.0);
-    rx * (1.0 - (1.0 - k * k).max(0.0).sqrt())
+    rx * (1.0 - math::sqrt((1.0 - k * k).max(0.0)))
 }
 
 /// The shape's extent across at height `y`; none above or below it.
@@ -236,7 +237,7 @@ impl Row {
                 }
                 // An edge on a pixel boundary in every sample crosses
                 // none, but parts the row there.
-                let (from, to) = (low.floor() as i64, high.ceil() as i64);
+                let (from, to) = (math::floor(low) as i64, math::ceil(high) as i64);
                 if let Some(slot) = ranges.get_mut(count) {
                     *slot = (from, to);
                     count += 1;
@@ -270,7 +271,7 @@ fn mix(from: u32, to: u32, share: f64) -> u32 {
     for shift in [16u32, 8, 0] {
         let channel = |c: u32| f64::from((c >> shift) & 255);
         let value = channel(from) + (channel(to) - channel(from)) * share;
-        out |= (value.round().clamp(0.0, 255.0) as u32) << shift;
+        out |= (math::round(value).clamp(0.0, 255.0) as u32) << shift;
     }
     out
 }
@@ -330,7 +331,7 @@ fn drawn(shape: &Rounded<'_>, outer: f64, inner: f64, x: i64, y: i64) -> Option<
         let value = channel(ground) * (1.0 - outer)
             + channel(shape.background) * inner
             + channel(border) * ring;
-        out |= (value.round().clamp(0.0, 255.0) as u32) << shift;
+        out |= (math::round(value).clamp(0.0, 255.0) as u32) << shift;
     }
     Some(out)
 }
@@ -464,8 +465,8 @@ fn solid(
         runs.add(p, from, to, colour(shape, row, from, y));
         return true;
     }
-    let columns_left = (l + tl.0.max(bl.0)).max(il).ceil() as i64;
-    let columns_right = (r - tr.0.max(br.0)).min(ir).floor() as i64;
+    let columns_left = math::ceil((l + tl.0.max(bl.0)).max(il)) as i64;
+    let columns_right = math::floor((r - tr.0.max(br.0)).min(ir)) as i64;
     let mut x = from;
     while x < to {
         let beside = x < columns_left || x >= columns_right;
@@ -515,10 +516,10 @@ pub(super) fn paint(p: &mut Painter, shape: &Rounded<'_>, clip: Rect) {
     };
     let (row_cost, pixel_cost) = (row_cost(shape), 1 + usize::from(shape.beneath.is_some()));
     let [left, top, right, bottom] = shape.outer;
-    let first = (top.floor() as i64).max(clip.y);
-    let last = (bottom.ceil() as i64).min(clip.y.saturating_add(i64::from(clip.height)));
-    let from = (left.floor() as i64).max(clip.x);
-    let to = (right.ceil() as i64).min(clip.x.saturating_add(i64::from(clip.width)));
+    let first = (math::floor(top) as i64).max(clip.y);
+    let last = (math::ceil(bottom) as i64).min(clip.y.saturating_add(i64::from(clip.height)));
+    let from = (math::floor(left) as i64).max(clip.x);
+    let to = (math::ceil(right) as i64).min(clip.x.saturating_add(i64::from(clip.width)));
     // Rows below every top corner and above every bottom one, outer and
     // inner, are alike: their edges are straight and lie on whole pixels.
     let (outer_from, outer_to) = straight(shape.outer, shape.radii);
@@ -533,7 +534,7 @@ pub(super) fn paint(p: &mut Painter, shape: &Rounded<'_>, clip: Rect) {
             flat_to = flat_to.min(to);
         }
     }
-    let (flat_from, flat_to) = (flat_from.ceil() as i64, flat_to.floor() as i64);
+    let (flat_from, flat_to) = (math::ceil(flat_from) as i64, math::floor(flat_to) as i64);
     let mut y = first;
     while y < last {
         if p.cut || !p.work(row_cost) {

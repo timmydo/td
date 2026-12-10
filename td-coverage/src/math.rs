@@ -33,24 +33,8 @@ pub fn sqrt(value: f64) -> f64 {
     td_math::f64::sqrt(value)
 }
 
-/// `√(x² + y²)` as std's `hypot` gives it: scaled by the larger magnitude
-/// so neither square overflows nor underflows for any finite operands
-/// (a stroke's map may hold entries near binary64's ends); infinite if
-/// either is, whatever the other; NaN if one is and neither is infinite.
 pub fn hypot(x: f64, y: f64) -> f64 {
-    let (x, y) = (x.abs(), y.abs());
-    if x.is_infinite() || y.is_infinite() {
-        return f64::INFINITY;
-    }
-    if x.is_nan() || y.is_nan() {
-        return f64::NAN;
-    }
-    let (big, small) = if x >= y { (x, y) } else { (y, x) };
-    if big == 0.0 {
-        return 0.0;
-    }
-    let ratio = small / big;
-    big * td_math::f64::sqrt(1.0 + ratio * ratio)
+    td_math::f64::hypot(x, y)
 }
 
 /// The remainder of `value` by `by`, as std's `rem_euclid` has it: `%`,

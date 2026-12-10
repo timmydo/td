@@ -27,9 +27,9 @@ its roots and `rem_euclid` from `math.rs` too.
 
 `math.rs` gives each function as std's methods do. `floor32`, `ceil32`,
 `round32`, `floor` and `ceil` are exact, and `sqrt` and `sqrt32`
-correctly rounded, so they agree with std's to the bit. `hypot` is
-scaled by the larger magnitude, so no finite operand overflows or
-underflows and infinities and NaN come out as std's, but it rounds four
+correctly rounded, so they agree with std's to the bit. td-math's `hypot` is
+scaled by the larger magnitude and classifies overflow at the binary64
+rounding boundary. Infinities and NaN come out as std's. It rounds four
 times (a divide, a square and add, a root, a multiply) where libm's
 rounds once, so it lies within two units in the last place of std's
 rather than on it: td-coverage's own fills and strokes (td-ui's, the

@@ -10,6 +10,7 @@
 use super::rounded::{span, Edges, Radii, Runs};
 use super::{Ground, Painter, Rect};
 use td_css::values::Shadow;
+use td_math::f64 as math;
 
 /// The Gaussian's reach in deviations: past it a shadow is taken as
 /// none, and within its shape so far in as whole (0.13% either way).
@@ -50,7 +51,7 @@ fn erfc(x: f64) -> f64 {
         * (0.254_829_592
             + t * (-0.284_496_736
                 + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let tail = poly * (-z * z).exp();
+    let tail = poly * math::exp(-z * z);
     if x >= 0.0 {
         tail
     } else {
@@ -319,13 +320,13 @@ fn cast_all(p: &mut Painter, casts: &[Option<Cast>], caster: &Caster, ground: Gr
         let ([l, t, r, b], _) = Cast::grown(cast.shape, cast.radii, cast.reach);
         let [el, et, er, eb] = extent;
         extent = [el.min(l), et.min(t), er.max(r), eb.max(b)];
-        cell = cell.min(((cast.sigma / 4.0).floor() as i64).max(1));
+        cell = cell.min((math::floor(cast.sigma / 4.0) as i64).max(1));
     }
     let [el, et, er, eb] = extent;
-    let first = (et.floor() as i64).max(clip.y);
-    let last = (eb.ceil() as i64).min(clip.y.saturating_add(i64::from(clip.height)));
-    let from = (el.floor() as i64).max(clip.x);
-    let to = (er.ceil() as i64).min(clip.x.saturating_add(i64::from(clip.width)));
+    let first = (math::floor(et) as i64).max(clip.y);
+    let last = (math::ceil(eb) as i64).min(clip.y.saturating_add(i64::from(clip.height)));
+    let from = (math::floor(el) as i64).max(clip.x);
+    let to = (math::ceil(er) as i64).min(clip.x.saturating_add(i64::from(clip.width)));
     // A row's setup: the box's span and band, and each shadow's band and
     // its two spans.
     let setup = 2 + CAST_SETUP * casts.len();
@@ -348,9 +349,9 @@ fn cast_all(p: &mut Painter, casts: &[Option<Cast>], caster: &Caster, ground: Gr
         // leaves out changes.
         let box_end = boxed
             .filter(|end| end.is_finite())
-            .map_or(i64::MAX, |end| (end.ceil() as i64 - y).max(1));
+            .map_or(i64::MAX, |end| (math::ceil(end) as i64 - y).max(1));
         let height = match (alike, boxed) {
-            (Some(end), _) if end > at => ((end.floor() as i64).min(last) - y).max(1),
+            (Some(end), _) if end > at => ((math::floor(end) as i64).min(last) - y).max(1),
             (_, None) => 1,
             _ => cell.min(last - y).min(box_end),
         };
@@ -375,7 +376,7 @@ fn cast_all(p: &mut Painter, casts: &[Option<Cast>], caster: &Caster, ground: Gr
                 n += 1;
             }
         };
-        let pixel = |e: f64| (e - 0.5).ceil() as i64;
+        let pixel = |e: f64| math::ceil(e - 0.5) as i64;
         let boxed = span(caster.outer, caster.radii, sample).map(|(l, r)| (pixel(l), pixel(r)));
         if let Some((l, r)) = boxed {
             cut(l);
@@ -392,8 +393,8 @@ fn cast_all(p: &mut Painter, casts: &[Option<Cast>], caster: &Caster, ground: Gr
                 span(inner, inner_radii, sample),
             );
             for (l, r) in [part.0, part.1].into_iter().flatten() {
-                cut(l.floor() as i64);
-                cut(r.ceil() as i64);
+                cut(math::floor(l) as i64);
+                cut(math::ceil(r) as i64);
             }
         }
         let parts = parts.get(..casts.len()).unwrap_or(&[]);

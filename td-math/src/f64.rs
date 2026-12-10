@@ -53,3 +53,40 @@ pub fn round(value: f64) -> f64 {
 pub fn fract(value: f64) -> f64 {
     value - trunc(value)
 }
+
+/// The Euclidean length, scaled by the larger magnitude before squaring.
+/// Infinity takes precedence over NaN.
+pub fn hypot(x: f64, y: f64) -> f64 {
+    let (x, y) = (x.abs(), y.abs());
+    if x.is_infinite() || y.is_infinite() {
+        return f64::INFINITY;
+    }
+    if x.is_nan() || y.is_nan() {
+        return f64::NAN;
+    }
+    let (big, small) = if x >= y { (x, y) } else { (y, x) };
+    if big == 0.0 {
+        return 0.0;
+    }
+    let ratio = small / big;
+    let length = big * sqrt(1.0 + ratio * ratio);
+    if big.to_bits() >> 52 != 2046 {
+        return length;
+    }
+    // In units of 2^970 the overflow midpoint is the integer 2^54 - 1.
+    // Compare squared lengths there before rounding a near-maximum result.
+    const MID: u128 = (1 << 54) - 1;
+    let square = |bits: u64| {
+        let mantissa = (1 << 52) | (bits & ((1 << 52) - 1));
+        let units = u128::from(mantissa) * 2;
+        units * units
+    };
+    let bits = small.to_bits();
+    let shift = 2 * (2046 - (bits >> 52) as u32);
+    let small_square = square(bits).checked_shr(shift).unwrap_or(0);
+    if small_square >= MID * MID - square(big.to_bits()) {
+        f64::INFINITY
+    } else {
+        length.min(f64::MAX)
+    }
+}

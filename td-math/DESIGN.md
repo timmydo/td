@@ -11,6 +11,10 @@ Both preserve signed zero and positive infinity. Negative nonzero inputs
 and NaNs give a NaN with unspecified sign and payload. Results do not
 depend on the availability of a platform math library.
 
+Binary64 hypot scales both magnitudes before taking their square root.
+In the largest binade an exact squared comparison classifies overflow.
+An infinity dominates a NaN, and a pair of zeros gives positive zero.
+
 Binary64 floor, ceil and round preserve the sign of a zero result. Round
 takes a half-integer away from zero. The fractional part is the input
 minus its truncation toward zero, including for integral and infinite inputs.

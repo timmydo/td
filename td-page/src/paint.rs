@@ -21,6 +21,7 @@ use td_html::document::{Namespace, NodeId};
 use td_layout::block::BoxGeometry;
 use td_layout::inline::{DisplayText, FontMetrics, Line, TextFragment, UNIT};
 use td_layout::StyleId;
+use td_math::f64 as math;
 
 mod gradient;
 mod rounded;
@@ -583,7 +584,7 @@ impl Ground {
         let mut out = 0u32;
         for (((beta, gamma), c), shift) in self.beta.iter().zip(self.gamma).zip(c).zip([16, 8, 0]) {
             let channel = self.alpha * c + beta - gamma * a;
-            out |= (channel.round().clamp(0.0, 255.0) as u32) << shift;
+            out |= (math::round(channel).clamp(0.0, 255.0) as u32) << shift;
         }
         Some(out)
     }
@@ -595,7 +596,7 @@ impl Ground {
     /// The colour showing where nothing more is drawn.
     fn screen(&self) -> u32 {
         self.beta.iter().zip([16, 8, 0]).fold(0, |out, (b, shift)| {
-            out | (b.round().clamp(0.0, 255.0) as u32) << shift
+            out | (math::round(*b).clamp(0.0, 255.0) as u32) << shift
         })
     }
 }
@@ -785,7 +786,7 @@ fn gradient_middle(
         b.y + b.height - w.bottom,
     ]
     // Rounded to device pixels as paint rounds them.
-    .map(|e| (e * zoom).round());
+    .map(|e| math::round(e * zoom));
     Some((
         gradient::middle(images, edges, zoom),
         gradient::cost(images),

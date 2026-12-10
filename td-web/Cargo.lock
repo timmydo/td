@@ -156,6 +156,7 @@ dependencies = [
  "td-font",
  "td-html",
  "td-layout",
+ "td-math",
  "td-picture",
  "td-pixels",
  "td-svg-paint",

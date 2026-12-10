@@ -57,3 +57,24 @@ fn binary32_exponent_edges() {
         assert!(td_math::f32::sqrt(value).is_nan() && soft::sqrt32(value).is_nan());
     }
 }
+
+#[test]
+fn hypotenuse_crosses_the_overflow_boundary() {
+    let max = f64::MAX;
+    let below = f64::from_bits(0x7e40_0000_0000_0000); // 2^997
+    let above = below * 2.0;
+    for (x, y, infinite) in [
+        (max, 0.0, false),
+        (max, below, false),
+        (max, above, true),
+        (max.next_down(), above, false),
+        (max.next_down(), above * 2.0, true),
+        (max / 2.0, max / 2.0, false),
+        (max, max, true),
+    ] {
+        for (a, b) in [(x, y), (-y, x)] {
+            assert_eq!(td_math::f64::hypot(a, b).is_infinite(), infinite);
+            assert_eq!(a.hypot(b).is_infinite(), infinite);
+        }
+    }
+}

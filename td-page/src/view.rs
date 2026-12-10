@@ -10,6 +10,7 @@ use td_alloc::BudgetVec;
 use td_html::document::NodeId;
 use td_layout::inline::FontMetrics;
 use td_layout::viewport::Frame;
+use td_math::f64 as math;
 
 pub use td_layout::viewport::Pane;
 
@@ -123,7 +124,7 @@ impl View {
         self.scroll_to(pane, line.y, line.height);
         if let Some(x) = x {
             let s = pane.scale.max(1) as f64;
-            let x = (x * s).round() as i64;
+            let x = math::round(x * s) as i64;
             let margin = pane.line;
             if x < self.x {
                 self.x = (x - margin).max(0);
@@ -138,15 +139,15 @@ impl View {
     /// top and its left first where it is taller or wider.
     pub fn show_box(&mut self, laid: &Laid, pane: &Pane, b: td_layout::block::Rect) {
         let s = pane.scale.max(1) as f64;
-        let top = (b.y * s).floor() as i64;
-        let bottom = ((b.y + b.height) * s).ceil() as i64;
+        let top = math::floor(b.y * s) as i64;
+        let bottom = math::ceil((b.y + b.height) * s) as i64;
         if bottom - top > pane.height() {
             self.y = top;
         } else {
             self.scroll_to(pane, b.y, b.height);
         }
-        let left = (b.x * s).floor() as i64;
-        let right = ((b.x + b.width) * s).ceil() as i64;
+        let left = math::floor(b.x * s) as i64;
+        let right = math::ceil((b.x + b.width) * s) as i64;
         if left < self.x || right - left > pane.width() {
             self.x = left;
         } else if right > self.x + pane.width() {
@@ -157,8 +158,8 @@ impl View {
 
     fn scroll_to(&mut self, pane: &Pane, y: f64, height: f64) {
         let s = pane.scale.max(1) as f64;
-        let top = (y * s).floor() as i64;
-        let bottom = ((y + height) * s).ceil() as i64;
+        let top = math::floor(y * s) as i64;
+        let bottom = math::ceil((y + height) * s) as i64;
         if top < self.y {
             self.y = top;
         } else if bottom > self.y + pane.height() {
@@ -220,7 +221,7 @@ impl View {
     pub fn restore(&mut self, laid: &Laid, pane: &Pane, anchor: Anchor) {
         let at = text::line_of(laid, anchor.place);
         if let Some(line) = laid.lines().get(at) {
-            self.y = ((line.y + anchor.dy) * pane.scale as f64).round() as i64;
+            self.y = math::round((line.y + anchor.dy) * pane.scale as f64) as i64;
         }
         self.clamp(laid, pane);
     }
