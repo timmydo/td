@@ -76,3 +76,43 @@ fn a_missing_source_span_does_not_wrap_into_storage() {
     buffer.image(surface.bounds(), rect, &image);
     assert_eq!(bytes, [0xaa; 4]);
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn magnified_damage_matches_the_same_crop_of_an_exact_fit() {
+    let surface = Surface::new(7, 4, Default::default()).unwrap();
+    let image = Fitted {
+        width: 3,
+        height: 2,
+        bgra: vec![
+            1, 2, 3, 255, 10, 20, 30, 100, 0, 0, 0, 0, 0, 0, 0, 0, 4, 5, 6, 255, 32, 32, 32, 64,
+        ],
+    };
+    let rect = Rect {
+        x: -1,
+        y: -1,
+        width: 20,
+        height: 8,
+    };
+    let clip = Rect {
+        x: 1,
+        y: 0,
+        width: 5,
+        height: 3,
+    };
+    let allocation = td_alloc::Alloc::UNLIMITED;
+    for factor in [0usize, 1, 2, 3] {
+        let scale = factor.max(1);
+        let fitted = image.fit_exact(&allocation, 3 * scale, 2 * scale).unwrap();
+        let mut expected = [0x77; 136];
+        let mut actual = expected;
+        XrgbBuffer::new(&mut expected, surface, 32)
+            .unwrap()
+            .image(clip, rect, &fitted);
+        XrgbBuffer::new(&mut actual, surface, 32)
+            .unwrap()
+            .image_scaled(clip, rect, &image, factor);
+        assert_ne!(expected, [0x77; 136], "empty reference at factor {factor}");
+        assert_eq!(actual, expected, "factor {factor}");
+    }
+}

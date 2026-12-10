@@ -45,6 +45,18 @@ impl<'a> XrgbBuffer<'a> {
         clip.intersection(self.surface.bounds())?.intersection(rect)
     }
 
+    fn image_area(&self, clip: Rect, rect: Rect, fitted: &Fitted, factor: usize) -> Option<Rect> {
+        let extent = |n: usize| u32::try_from(n.saturating_mul(factor)).unwrap_or(u32::MAX);
+        self.area(
+            clip,
+            Rect {
+                width: rect.width.min(extent(fitted.width)),
+                height: rect.height.min(extent(fitted.height)),
+                ..rect
+            },
+        )
+    }
+
     fn span_mut(&mut self, y: i64, area: Rect) -> Option<&mut [[u8; 4]]> {
         let x = area.x as usize;
         self.row_mut(y as usize)?
@@ -67,16 +79,7 @@ impl<'a> XrgbBuffer<'a> {
     /// Blends `fitted` with its top left at `rect`'s, inside `clip`: each
     /// premultiplied pixel over the buffer's, which is opaque.
     pub fn image(&mut self, clip: Rect, rect: Rect, fitted: &Fitted) {
-        let rect = Rect {
-            width: rect
-                .width
-                .min(u32::try_from(fitted.width).unwrap_or(u32::MAX)),
-            height: rect
-                .height
-                .min(u32::try_from(fitted.height).unwrap_or(u32::MAX)),
-            ..rect
-        };
-        let Some(area) = self.area(clip, rect) else {
+        let Some(area) = self.image_area(clip, rect, fitted, 1) else {
             return;
         };
         // The area lies inside the surface and the picture, so its
@@ -92,6 +95,53 @@ impl<'a> XrgbBuffer<'a> {
             };
             for (out, top) in under.iter_mut().zip(top) {
                 td_pixels::over_opaque(out, top);
+            }
+        }
+    }
+
+    /// Blends `fitted` drawn `factor` times its size, each of its pixels
+    /// a square `factor` on a side, with its top left at `rect`'s, inside
+    /// `clip`: what `image` draws of `fitted.fit_exact` at that size,
+    /// with no copy made.
+    pub fn image_scaled(&mut self, clip: Rect, rect: Rect, fitted: &Fitted, factor: usize) {
+        if factor <= 1 {
+            return self.image(clip, rect, fitted);
+        }
+        let Some(area) = self.image_area(clip, rect, fitted, factor) else {
+            return;
+        };
+        // As `image`: the area lies inside the surface and the picture
+        // drawn, so its offsets are non-negative. A source row is taken
+        // once a destination row, each of its pixels a run `factor` long
+        // (the first cut by the clip): an opaque one filled, a clear one
+        // skipped, any other blended.
+        let left = (area.x - rect.x) as usize;
+        let (first, phase) = (left / factor, left % factor);
+        for y in area.y..area.y + i64::from(area.height) {
+            let source_y = (y - rect.y) as usize / factor;
+            let (Some(top), Some(mut rest)) = (
+                fitted_span(fitted, source_y, 0, fitted.width),
+                self.span_mut(y, area),
+            ) else {
+                continue;
+            };
+            let mut run = factor - phase;
+            for top in top.iter().skip(first) {
+                if rest.is_empty() {
+                    break;
+                }
+                let (span, after) = rest.split_at_mut(run.min(rest.len()));
+                match top[3] {
+                    255 => span.fill(*top),
+                    0 => {}
+                    _ => {
+                        for out in span.iter_mut() {
+                            td_pixels::over_opaque(out, top);
+                        }
+                    }
+                }
+                rest = after;
+                run = factor;
             }
         }
     }

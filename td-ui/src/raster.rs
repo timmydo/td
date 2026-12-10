@@ -210,59 +210,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
     /// `clip`: what `image` draws of `fitted.fit_exact` at that size,
     /// with no copy made.
     pub fn image_scaled(&mut self, clip: Rect, rect: Rect, fitted: &Fitted, factor: usize) {
-        if factor <= 1 {
-            return self.image(clip, rect, fitted);
-        }
-        let most = |n: usize| u32::try_from(n.saturating_mul(factor)).unwrap_or(u32::MAX);
-        let rect = Rect {
-            width: rect.width.min(most(fitted.width)),
-            height: rect.height.min(most(fitted.height)),
-            ..rect
-        };
-        let Some(area) = clip
-            .intersection(self.buffer.surface().bounds())
-            .and_then(|clip| clip.intersection(rect))
-        else {
-            return;
-        };
-        // As `image`: the area lies inside the surface and the picture
-        // drawn, so its offsets are non-negative. A source row is taken
-        // once a destination row, each of its pixels a run `factor` long
-        // (the first cut by the clip): an opaque one filled, a clear one
-        // skipped, any other blended.
-        let left = (area.x - rect.x) as usize;
-        let (first, phase) = (left / factor, left % factor);
-        for y in area.y..area.y + i64::from(area.height) {
-            let from = (y - rect.y) as usize / factor * fitted.width * 4;
-            let x = area.x as usize;
-            let (Some(top), Some(under)) = (
-                fitted.bgra.get(from..from + fitted.width * 4),
-                self.buffer
-                    .row_mut(y as usize)
-                    .and_then(|row| row.get_mut(x..x + area.width as usize)),
-            ) else {
-                continue;
-            };
-            let mut rest = under;
-            let mut run = factor - phase;
-            for top in top.as_chunks::<4>().0.iter().skip(first) {
-                if rest.is_empty() {
-                    break;
-                }
-                let (span, after) = rest.split_at_mut(run.min(rest.len()));
-                match top[3] {
-                    255 => span.fill(*top),
-                    0 => {}
-                    _ => {
-                        for out in span.iter_mut() {
-                            td_pixels::over_opaque(out, top);
-                        }
-                    }
-                }
-                rest = after;
-                run = factor;
-            }
-        }
+        self.buffer.image_scaled(clip, rect, fitted, factor);
     }
 
     pub fn draw(&mut self, draw: Draw) {
