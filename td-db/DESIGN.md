@@ -138,8 +138,10 @@ truncation typically hundreds. A midpoint split leaves each half at
 least 3 and deletes may thin nodes further, so height 8 is a limit, not
 a consequence: with maximal separators a tree reaches it at a few
 thousand leaves, and a write that would grow it past 8 is refused
-(section 8); with typical keys a 128 GiB grid stays far below it. A
-block is a whole number of 4 KiB device sectors. 4 KiB forces a key
+(section 8); a tree that filled a 1 TiB grid with leaves, 2^27 of
+them, stays within it at an average internal fan-out of 15 (15^7 =
+170,859,375), which a half-full node gives with separators of up to
+239 bytes. A block is a whole number of 4 KiB device sectors. 4 KiB forces a key
 limit near 500 bytes, below td-mta's thread-anchor key (a 16-byte
 account, a 1,004-byte message id and its terminator, a 16-byte email id:
 1,037 bytes, the same for its email index); 16 KiB or more multiplies
@@ -240,7 +242,7 @@ backup's superblock frame, before anything is copied. A served store
 grows online by the same two phases, between the writer's groups
 (section 16, "Growth"); the admin socket's `Grow` sets that growth's
 target. Shrinking is export and import. Sizes: 4 MiB to
-128 GiB, default 8 GiB; log area 1 MiB to 4 GiB, an even number of
+1 TiB, default 8 GiB; log area 1 MiB to 4 GiB, an even number of
 blocks and at most a quarter of the file at creation, default 256 MiB;
 the ring's capacity is half the area. The small minimums serve tests
 and tiny stores.
@@ -503,7 +505,8 @@ The persisted free set is the live bitmap as of the checkpoint, in
 bitmap pages of 65,152 bits. Index pages of level 0 name them, up to
 339 each, and one root page of level 1, which the superblock names,
 names the index pages, up to 339: 55.8 TiB in this format, of which
-128 GiB is allowed. Every store has the three levels. Only changed
+1 TiB is allowed, a policy (section 18) that 96 MiB of bitmaps,
+whole-bitmap passes of 16 MiB and the tree height set. Every store has the three levels. Only changed
 bitmap pages, the index pages over them and the root are rewritten.
 The bitmap marks the root and the index pages as it marks its own
 pages, and load requires it. `verify` rebuilds the bitmap by
@@ -533,11 +536,21 @@ owes, this operation's included, each a root-to-leaf path rewrite; and
 the operation's own 17. For a grid of `G` blocks the reserve beyond that
 floor is
 
-    R = max(floor(G / 50), min(1,024, floor(G / 16)), min(68, floor(G / 4)))
+    R = min(max(floor(G / 50), min(1,024, floor(G / 16)),
+                min(68, floor(G / 4))), 335,544)
 
 2% of the grid, at least 1,024 blocks, or a sixteenth in a grid too
-small for that, and never under 68 blocks unless that is over a quarter
-of the grid. `R` is that of the published block count: the engine
+small for that, never under 68 blocks unless that is over a quarter
+of the grid, and never over 335,544 blocks, 2.56 GiB: past 128 GiB a
+fixed reserve serves deletes and maintenance as well as 2% would. The
+cap is 2% of a grid of 16,777,200 blocks, which no 128 GiB store's
+grid reaches, so it binds only past 128 GiB; at 1 TiB it is a quarter
+of a percent, beside a floor `need` of 2,069 blocks. Rising by at
+most 1 block in 4 of the grid, and 1 in 50 from 51,200 blocks, and
+`need` by 1 in 65,152, what a
+request must find (twice the reserve at most, and the floor) rises
+slower than any growth adds, which the growth's target search relies
+on (section 16, "Growth"). `R` is that of the published block count: the engine
 derives it, and the uploads' floor, again after a checkpoint that
 raised the count. `need` does not change. The 68 is what a one-receipt
 maintenance step needs beyond
@@ -666,7 +679,8 @@ verify, which takes no hold, still runs.
 **Publishing a growth.** A checkpoint's superblock carries the
 storage's size in blocks, in place of the count before, when the size
 exceeds that count by at least `MIN_GROW`, `need` rounded up to whole
-slices (8 MiB at most maxima), and the release queue has room for
+slices (8 MiB up to a maximum of 507 GiB, 16 MiB to 1,014 GiB, 24 MiB
+at 1 TiB), and the release queue has room for
 `need` runs; the store decides under the free-set mutex. Otherwise it
 carries the count before and the growth waits for a later checkpoint;
 a queue that full is past the three quarters at which holds are
@@ -1268,7 +1282,9 @@ opens a store for its `max-size`, 64 GiB by default (its own size under
 store's size, and at each reopening to grow twice it, or the growth's
 target when larger (section 17). The
 six bitmaps come to 96 KiB a GiB of it: 768 KiB for an 8 GiB store,
-6 MiB for the server's default maximum.
+6 MiB for the server's default maximum, 12 MiB at 128 GiB, 96 MiB at
+the ceiling, 1 TiB. A verify, backup or export holds one bit a block
+more, 16 KiB a GiB of the maximum.
 Capacity past the store's size is reserved at open and untouched until
 growth uses it. Tests state a small maximum.
 
@@ -1299,13 +1315,21 @@ leaves a server that cannot start its pool. The budget's ceiling is
 + 3 × 1 MiB                      the admin's sources and the writer's
 + 2 × 32 MiB                     the active schema and a prepared one
 + (executors + 2) × 8 MiB        the pool, the writer's and a builder's
-+ 19,915 KiB                     a backup's, export's or verify's
++ 11,723 KiB                     an audit's executor and buffers
++ max(8 MiB, V(max_blocks))      its bitmap and pages, for the largest
+                                 size; V is `verify::budget_for`
 + 8,196 KiB                      the archiver's entry, with `archive`
 + sets × 352 KiB                 the uploads' trigram sets
 ```
 
-With the defaults (128 connections, 16 executors, no role) that is
-335 MiB, and 343 MiB with an archive, rounded up; each role adds its
+The audit's two terms come to 19,915 KiB up to 484 GiB (63,438,848
+blocks, which the 8 MiB covers) and 28,555 KiB at 1 TiB. The server
+makes its budget once the store is open, for the larger of `max-size`
+and the size its selected superblock counts, the engine's
+`max_blocks`; the offline commands' is for the ceiling, since
+`restore`, `recover` and `import` may make a store of it. With the
+defaults (128 connections, 16 executors, no role) that is 335 MiB, and
+343 MiB with an archive, 344 MiB under `max-size 1T`, rounded up; each role adds its
 `uploads`' sets, 1.4 MiB at its default four;
 `the_budget_is_the_documented_one` holds these figures to the code's
 (`server::budget_limit`). The service root also admits reservations for
@@ -3037,9 +3061,9 @@ write-timeout-ms 10000
 admin-idle-ms 600000
 backup-max-ms 3600000      # 1 to 86,400,000: a backup's hold
 archive DIR                # absolute, plain, one word, <= 512 bytes
-max-size 64G               # 0, or 4 MiB to 128 GiB; 0: never grows
-grow-step 1G               # 0, or 8 MiB to 128 GiB; 0: only by `Grow`
-grow-below 1G              # 0 to 128 GiB; default the step
+max-size 64G               # 0, or 4 MiB to 1 TiB; 0: never grows
+grow-step 1G               # 0, or 8 MiB to 1 TiB; 0: only by `Grow`
+grow-below 1G              # 0 to 1 TiB; default the step
 role NAME group GID [reserve N] [quota N] [idle-ms N] [uploads N]
      [executors N] [executor-reserve N]                  # one line
 ```
@@ -3061,7 +3085,8 @@ frame buffers (request, answer, rows) and 1,024 blob handles, the
 admin slots' 1 MiB sources, and per generation two schemas (the active
 one and a prepared migration's), the executor pool, the writer's
 executor and a builder's, and the one backup or verify that runs at
-a time (an executor and 11,723 KiB more, section 17), the archiver's
+a time (an executor and 11,723 KiB more, past 484 GiB of maximum
+16 KiB a GiB more, section 17), the archiver's
 entry buffer, and a trigram set's buffer for each upload or ticket the
 roles' shares admit at once, which uploads and tickets keep across
 generations as they do their extents (section 14). Nothing is allocated
@@ -4526,7 +4551,7 @@ fails it. Two passes:
   verify, and the bitmap marks exactly the blocks reached (superblocks
   and log, tree pages, blob extents, the free set's own pages) and
   counts the superblock's `blocks_used`. Memory from the caller's
-  budget: a reachability bitmap of a bit a block (2.6 MiB at the
+  budget: a reachability bitmap of a bit a block (16 MiB at the
   largest store), a block a tree level, the directory's entries and a
   few blocks. A damaged page is a finding and its subtree is skipped.
   Before every page, blob chunk, receipt lookup and bitmap page it
@@ -4574,9 +4599,9 @@ before it was set keep their binding.
 | Limit | Value |
 | --- | --- |
 | Block / log sector | 8,192 / 4,096 bytes |
-| Store file | 4 MiB – 128 GiB, default 8 GiB |
+| Store file | 4 MiB – 1 TiB, default 8 GiB; the free-set index allows 55.8 TiB |
 | Growth | to `max-size`, default 64 GiB, 0 for none; step default 1 GiB, at most the store's size, published by any checkpoint during its fill that can publish `MIN_GROW` and leave `MIN_GROW` to its end; slices of 8 MiB; an increment at least `need` in whole slices, 8 MiB by default; wait 1 s to 60 s, 60 s at a start that found an unfinished growth |
-| Checkpoint's floor | a block and a release slot for each free-set page at the maximum: 131 at 64 GiB, 260 at 128 GiB |
+| Checkpoint's floor | a block and a release slot for each free-set page at the maximum: 131 at 64 GiB, 2,069 at 1 TiB, whose `MIN_GROW` is 24 MiB |
 | Log area | 1 MiB – 4 GiB, even blocks, at most a quarter of the file; default 256 MiB |
 | Log ring capacity | half the area: two copies; the largest group needs 8 MiB + 4 KiB |
 | Tree height | 8 |
@@ -4640,7 +4665,7 @@ before it was set keep their binding.
 | Idle | 10 s inside a snapshot; a role's default 60 s, the admin's 600 s |
 | Snapshot age | default 30 s, ceiling 300 s |
 | Reader slots | 1 – 1,024; as served, two a connection slot and four more |
-| Space reserve | max(2%, min(1,024 blocks, 1/16), min(68 blocks, 1/4)) of the grid |
+| Space reserve | max(2%, min(1,024 blocks, 1/16), min(68 blocks, 1/4)) of the grid, 335,544 blocks (2.56 GiB) at most |
 | Statement / transaction deadline | default 5 s, ceiling 30 s / 10 s |
 | Cache frames | 1,024 minimum, default 8,192 |
 | Release queue | 65,536 runs |
@@ -4760,12 +4785,28 @@ answer.
   of a few MiB has several index pages. Persist and load round-trip at
   every page count around the fan-out and its square in the scaled
   layout, and in the real one at an index page's end and a block past
-  it; a growth across an index page's end persists and loads; verify
+  it and at the ceiling, 2^27 blocks under seven index pages, where
+  load reads each of the 2,069 pages once and nothing else; a growth
+  across an index page's end persists and loads; verify
   and backup read a store of several index pages; a root or index page
   of the wrong level, count or kind, the one-level layout's index page
   as a root among them, is `Corrupt`; the bitmap marks the root and
   every index page; and no source but the free set's decodes an index
   page.
+- **The ceiling**: on a sparse storage that holds only the blocks
+  written, a store of 1 TiB is created, served, reopened and verified:
+  its reserve is the cap, its floor 2,069 blocks, and its open reads
+  the free set's pages once, the log's sectors and a few more, nothing
+  of its size; a store within `MIN_GROW` (24 MiB there) of the ceiling
+  grows to it and no further; a size or maximum a block past it is
+  refused before anything is written. A free set for a 1 TiB maximum
+  reserves section 10's 96 MiB of bitmaps. These tests, and the free
+  set's at the real scale, allocate about 100 MiB a free set, about
+  200 MiB at once where one is loaded beside another, and run one at
+  a time behind one test-only lock, the only tests at that scale. The
+  server's: a configuration's `max-size` at and past 1 TiB, `Grow`
+  past it and under its `MIN_GROW`, `recover --max-size` and an
+  offline growth past it.
 - **Growth**: the soak grows stores offline between groups, to targets
   drawn up to a maximum, and online: the writer's pass calls the
   growth's step, with a step and a threshold drawn, the admin's target
@@ -5793,7 +5834,18 @@ tails for:
   pass's median; 8 MiB fills at 400 MiB/s, 210 paced, with the median
   pass unchanged and its p99 38 ms against 10 with no fill; 32 MiB
   gains 1.7 times the paced rate for a p99 of 113 ms. Each case beside
-  a fill runs at least 64 slices: 190 passes at 8 MiB, 627 at 32.
+  a fill runs at least 64 slices: 190 passes at 8 MiB, 627 at 32;
+- the checkpoint that publishes a growth, against the increment
+  (`MIN_GROW`, 128 MiB) and the maximum (64 GiB, 1 TiB);
+- the ceiling (`scale`): the free set of a 1 TiB store on a sparse
+  file, 2^27 blocks: persisting every page and syncing, loading it,
+  an upload's search from the top of a bitmap whose one free block is
+  at the bottom, page allocation on a nearly full bitmap, and a
+  reclaim that closes a bulk generation and frees it; the release
+  queue under one hold across checkpoints that change every bitmap
+  page; and an engine's open of a 16 MiB store for maxima up to 1 TiB,
+  with the process's data segment and resident memory while it is open
+  against section 10's bitmaps.
 
 Targets, each on its cases' median, as measured below and as
 `td-db-bench` checks them (its `TARGETS`, printed in each run's
@@ -5830,7 +5882,7 @@ td-db-server/target/release/td-db-bench node trigram --quick
 ```
 
 Groups are `node`, `checksum`, `trigram`, `commit`, `recovery`,
-`grow` and `mta`, or `all`; `--quick` runs each case once or a few times at small
+`grow`, `scale` and `mta`, or `all`; `--quick` runs each case once or a few times at small
 sizes. Each case prints its samples, median, p99 and, from 1,000
 samples, p99.9, then a note; a case with a target says `met` or
 `MISSED`, and a miss is never a failure. The header names the CPU, the
@@ -5934,6 +5986,34 @@ file system 92% full; it printed 4 met, 0 missed.
 | mta: the steady writer beside them | 689 | 11.5 ms | 24.2 ms | |
 | mta: backup / export | 3 | 153 / 369 ms | | 849 / 96 MiB/s |
 | mta: memory after the readers | | 357 MiB resident | | 251 MiB charged of a 442 MiB ceiling |
+
+The ceiling's rows are two runs, 2026-12-09, on base `327623b39` with
+the ceiling at 1 TiB, on the same host and clock source, btrfs, store
+files no-copy-on-write: the `grow` group's `grow/publish` rows, then
+the `scale` group. They keep the ceiling at 1 TiB: a whole-bitmap
+pass, at a reclaim that frees a bulk generation, is 2 ms; the worst
+upload search 2 ms under the free-set mutex; an open's share of the
+size 71 ms; and a hold queues no more than its own checkpoint's pages.
+An open of a small store costs the same for any maximum, within the
+noise of its recovery checkpoint's syncs. Over the open for the
+store's own size, its data segment grows by section 10's bitmaps to
+within 80 KiB, 96 MiB for 1 TiB, and its resident memory by none of
+them: capacity past the store's size is untouched. Each open is
+measured on its last rep, since the first open with large bitmaps
+shows the heap earlier cases left resident, which its drop trims.
+
+| Case | n | median | p99 | note |
+|---|---|---|---|---|
+| grow/publish +8 / +128 MiB, max 64 GiB | 3 | 18.8 / 18.8 ms | 18.9 / 19.1 ms | the publishing checkpoint |
+| grow/publish +24 / +128 MiB, max 1 TiB | 3 | 19.2 / 18.3 ms | 19.2 / 20.2 ms | `MIN_GROW` 24 MiB: the size of the maximum costs nothing |
+| freeset/1 TiB: persist every page | 10 | 41.0 ms | 46.4 ms | 2,069 pages, 394 MiB/s written and synced |
+| freeset/1 TiB: load | 10 | 71.7 ms | 72.6 ms | each page read once and counted |
+| freeset/1 TiB: reserve_high, nearly full | 100 | 2.11 ms | 2.15 ms | the search passes 16 MiB of bitmap to the one free block |
+| freeset/1 TiB: alloc_low, nearly full | 20000 | 1.47 µs | 1.96 µs | a free block every 4,096 |
+| freeset/1 TiB: reclaim's bulk pass | 10 | 2.40 ms | 2.68 ms | a generation closed, freed and cleared |
+| hold/queue, 1 TiB, every page changed | 24 | 23.9 ms | 27.1 ms | a checkpoint's persist and reclaim; under a hold the queue held at most 2,069 releases, `need`, of 65,536 |
+| open/free set, a 16 MiB store for 16 MiB / 64 GiB / 128 GiB | 20 | 37.6 / 46.2 / 46.2 ms | 38.2 / 64.2 / 130 ms | bitmaps 1 KiB / 6 / 12 MiB; data +0 / 6,148 / 12,296 KiB, resident +0 / 28 / 28 KiB over the first |
+| open/free set, a 16 MiB store for 512 GiB / 1 TiB | 20 | 42.1 / 42.0 ms | 46.3 / 42.6 ms | bitmaps 48 / 96 MiB; data +49,192 / 98,384 KiB, resident +28 / 36 KiB; floor 1,036 / 2,069 blocks |
 
 ### Against PostgreSQL
 

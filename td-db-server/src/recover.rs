@@ -96,8 +96,9 @@ pub fn max_size_ceiling() -> u64 {
 fn next_growth(size: u64, need: u64, most: u64) -> Option<(u64, u64)> {
     let least = |max| min_grow(Layout::REAL, max, SLICE_BLOCKS);
     let target = |least: u64| size.saturating_add((size / 8).max(need.saturating_add(least)));
-    // Raising the maximum can raise the least growth with it (by a
-    // slice, past maxima td-db reaches today): a few rounds settle it.
+    // Raising the maximum can raise the least growth with it, by a
+    // slice past about 507 GiB and again past 1,014 GiB: a few rounds
+    // settle it.
     let mut max = size.saturating_mul(2).min(most);
     for _ in 0..4 {
         let want = target(least(max));
@@ -623,6 +624,7 @@ mod tests {
     #[test]
     fn each_growth_sizes_the_maximum_and_the_target_within_the_cap() {
         let ceiling = max_size_ceiling() / BLOCK64;
+        assert_eq!(ceiling, 1 << 27);
         // 8 MiB: the least growth, 8 MiB, is more than an eighth.
         assert_eq!(least(2048), 1024);
         assert_eq!(next_growth(1024, 0, ceiling), Some((2048, 2048)));
@@ -643,7 +645,29 @@ mod tests {
         assert_eq!(next_growth(1024, 3072, 3000), Some((3000, 3000)));
         assert_eq!(next_growth(ceiling, 0, ceiling), None);
         assert_eq!(next_growth(1024, 0, 0), None);
-        let sizes = (512..=4100).chain((4101..=ceiling).step_by(4_194_301));
+        // The least growth rises at maxima past 66,389,888 and
+        // 132,910,080 blocks: stores twice whose size crosses them, and
+        // the ceiling's edge.
+        assert_eq!(least(66_389_888), 1024);
+        assert_eq!(least(66_389_889), 2048);
+        assert_eq!(least(132_910_080), 2048);
+        assert_eq!(least(132_910_081), 3072);
+        assert_eq!(least(ceiling), 3072);
+        let edges = [
+            33_194_943,
+            33_194_944,
+            33_194_945,
+            66_455_039,
+            66_455_040,
+            66_455_041,
+            ceiling / 2,
+            ceiling - 3073,
+            ceiling - 3072,
+            ceiling - 1,
+        ];
+        let sizes = (512..=4100)
+            .chain((4101..=ceiling).step_by(4_194_301))
+            .chain(edges);
         for size in sizes {
             for need in [0, 100, size, 5 * size] {
                 for most in [0, size, size + 1023, size + 1024, size * 2, ceiling] {

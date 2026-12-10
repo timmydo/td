@@ -85,7 +85,7 @@ pub const GROW_STEP_DEFAULT: u64 = 1 << 30;
 /// The least `grow-step` but 0: one slice.
 pub const GROW_STEP_MIN: u64 = SLICE_BLOCKS * BLOCK64;
 // The refusals below name the ceiling and the least sizes.
-const _: () = assert!(MAX_STORE == 128 << 30 && MIN_STORE == 4 << 20);
+const _: () = assert!(MAX_STORE == 1 << 40 && MIN_STORE == 4 << 20);
 const _: () = assert!(GROW_STEP_MIN == 8 << 20);
 
 /// `N`, or `N` with a `K`, `M`, `G` or `T` suffix, in bytes: the
@@ -375,23 +375,20 @@ impl Config {
                     c.archive = Some(v.and_then(Dir::of).ok_or(err(what))?);
                 }
                 "max-size" => {
-                    c.max_size = size_setting(
-                        v,
-                        MIN_STORE,
-                        "max-size: 0, or 4M to 128G, in whole 8K blocks",
-                    )
-                    .map_err(err)?
+                    c.max_size =
+                        size_setting(v, MIN_STORE, "max-size: 0, or 4M to 1T, in whole 8K blocks")
+                            .map_err(err)?
                 }
                 "grow-step" => {
                     c.grow_step = size_setting(
                         v,
                         GROW_STEP_MIN,
-                        "grow-step: 0, or 8M to 128G, in whole 8K blocks",
+                        "grow-step: 0, or 8M to 1T, in whole 8K blocks",
                     )
                     .map_err(err)?
                 }
                 "grow-below" => {
-                    c.grow_below = size_setting(v, 0, "grow-below: 0 to 128G, in whole 8K blocks")
+                    c.grow_below = size_setting(v, 0, "grow-below: 0 to 1T, in whole 8K blocks")
                         .map_err(err)?
                 }
                 _ => c.role_line(v, &mut words).map_err(err)?,
@@ -679,6 +676,12 @@ mod tests {
         assert_eq!((c.max_size, c.grow_step, c.grow_below), (0, 0, 0));
         let c = Config::parse("max-size 2T\n").unwrap_err();
         assert_eq!(c.line, 1);
+        // The ceiling, 1 TiB, for each key.
+        let c = Config::parse("max-size 1T\ngrow-step 1T\ngrow-below 1024G\n").unwrap();
+        assert_eq!(
+            (c.max_size, c.grow_step, c.grow_below),
+            (1 << 40, 1 << 40, 1 << 40)
+        );
         let c = Config::parse("max-size 16M\ngrow-step 8M\n").unwrap();
         assert_eq!(
             (c.max_size, c.grow_step, c.grow_below),
@@ -692,7 +695,7 @@ mod tests {
         // A default the maximum cuts is no refusal.
         let c = Config::parse("max-size 4M\n").unwrap();
         assert_eq!((c.max_size, c.grow_step), (4 << 20, 1 << 30));
-        let c = Config::parse("max-size 128G\ngrow-step 0\n").unwrap();
+        let c = Config::parse("max-size 1T\ngrow-step 0\n").unwrap();
         assert_eq!((c.grow_step, c.grow_below), (0, 0));
         assert_eq!(Config::parse("grow-below 0\n").unwrap().grow_below, 0);
         assert_eq!(
@@ -706,63 +709,63 @@ mod tests {
             (
                 "max-size",
                 1,
-                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+                "max-size: 0, or 4M to 1T, in whole 8K blocks",
             ),
             (
                 "max-size 4095K",
                 1,
-                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+                "max-size: 0, or 4M to 1T, in whole 8K blocks",
             ),
             (
-                "max-size 129G",
+                "max-size 1025G",
                 1,
-                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+                "max-size: 0, or 4M to 1T, in whole 8K blocks",
             ),
             (
                 "max-size 4194305",
                 1,
-                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+                "max-size: 0, or 4M to 1T, in whole 8K blocks",
             ),
             (
                 "max-size 4MB",
                 1,
-                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+                "max-size: 0, or 4M to 1T, in whole 8K blocks",
             ),
             (
                 "max-size -1",
                 1,
-                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+                "max-size: 0, or 4M to 1T, in whole 8K blocks",
             ),
             (
                 "max-size 99999999999999999999G",
                 1,
-                "max-size: 0, or 4M to 128G, in whole 8K blocks",
+                "max-size: 0, or 4M to 1T, in whole 8K blocks",
             ),
             ("max-size 8M 9M", 1, "words after the value"),
             (
                 "grow-step 4M",
                 1,
-                "grow-step: 0, or 8M to 128G, in whole 8K blocks",
+                "grow-step: 0, or 8M to 1T, in whole 8K blocks",
             ),
             (
                 "grow-step 8M1",
                 1,
-                "grow-step: 0, or 8M to 128G, in whole 8K blocks",
+                "grow-step: 0, or 8M to 1T, in whole 8K blocks",
             ),
             (
-                "grow-step 129G",
+                "grow-step 1099511635968",
                 1,
-                "grow-step: 0, or 8M to 128G, in whole 8K blocks",
+                "grow-step: 0, or 8M to 1T, in whole 8K blocks",
             ),
             (
                 "grow-below 1K",
                 1,
-                "grow-below: 0 to 128G, in whole 8K blocks",
+                "grow-below: 0 to 1T, in whole 8K blocks",
             ),
             (
-                "grow-below 1T",
+                "grow-below 2T",
                 1,
-                "grow-below: 0 to 128G, in whole 8K blocks",
+                "grow-below: 0 to 1T, in whole 8K blocks",
             ),
             (
                 "max-size 0\ngrow-step 8M",

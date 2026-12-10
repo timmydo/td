@@ -1556,6 +1556,16 @@ pub(crate) fn rewrite_page(
     Ok(ptr)
 }
 
+/// Hold while a test allocates at the ceiling's scale, about 100 MiB a
+/// free set and 200 MiB where one is loaded beside another: one such
+/// test at a time, under the suite's data limit (DESIGN.md §19).
+#[cfg(test)]
+pub(crate) fn at_the_ceiling() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Pointer `i` of an index page or the root.
 fn slot(block: &Block, i: u64) -> Result<Pointer, Error> {
     usize::try_from(i)
@@ -2711,22 +2721,71 @@ mod tests {
         assert_eq!(f.pending_releases(), 0);
     }
 
-    /// The real layout on sparse storage: a small store, and one index
+    /// The real layout on sparse storage: a small store, one index
     /// page's end and a block past it, where a second index page
-    /// begins. Its sizes run one after another, each tens of MiB.
+    /// begins, and the ceiling, 2^27 blocks under seven index pages.
+    /// Its sizes run one after another, behind the one lock of tests at
+    /// the ceiling's scale. Load reads each page once and nothing else:
+    /// an open's work is the store's free-set pages, 2,069 at 1 TiB.
     #[test]
     fn the_index_at_the_real_scale() {
+        let _one = at_the_ceiling();
         let end = BITS_PER_PAGE * INDEX_SLOTS as u64;
         assert_eq!(end, 22_086_528);
-        for blocks in [512, end, end + 1] {
+        let top = crate::store::ceiling(Layout::REAL);
+        assert_eq!(top, 134_217_728);
+        for (blocks, index) in [(512, 1), (end, 1), (end + 1, 2), (top, 7)] {
             let s = sparse(blocks);
             let mut f = FreeSet::new(&UNLIMITED, Layout::REAL, blocks, 10).unwrap();
             let (start, n) = f.reserve_high(3, u64::MAX).unwrap();
+            assert_eq!(start + u64::from(n), blocks);
             f.link(start, n).unwrap();
             f.persist(&s, 1, 1).unwrap();
-            assert_eq!(f.index.len(), if blocks > end { 2 } else { 1 });
+            assert_eq!(f.index.len(), index, "{blocks}");
             assert_eq!(f.used(), 10 + 3 + Layout::REAL.need(blocks));
-            reload(&s, &f, 1);
+            s.2.lock().unwrap().clear();
+            drop(reload(&s, &f, 1));
+            assert_eq!(
+                s.2.lock().unwrap().len() as u64,
+                Layout::REAL.need(blocks),
+                "{blocks}"
+            );
+        }
+    }
+
+    /// At the ceiling, a free set reserves section 2's figures: six
+    /// bitmaps of 16 MiB, 96 MiB, and page tables of 2,061 bitmap pages
+    /// and 7 index pages; the floor is 2,069 blocks and the least growth
+    /// 3,072, 24 MiB. Section 2's table, row by row.
+    #[test]
+    fn the_memory_at_the_ceiling_is_section_twos() {
+        let _one = at_the_ceiling();
+        let top = crate::store::ceiling(Layout::REAL);
+        let mut f = FreeSet::for_capacity(&UNLIMITED, Layout::REAL, 512, 10, top).unwrap();
+        let mut bytes = 0;
+        for bits in f.block_maps() {
+            assert_eq!(bits.capacity(), 1 << 21);
+            bytes += bits.capacity() * 8;
+        }
+        assert_eq!(bytes, 96 << 20);
+        assert_eq!((f.pages.capacity(), f.index.capacity()), (2061, 7));
+        drop(f);
+        let least = |m| crate::engine::min_grow(Layout::REAL, m, crate::db::SLICE_BLOCKS);
+        for (gib, pages, index, need, grow) in [
+            (8u64, 17, 1, 19, 1024),
+            (64, 129, 1, 131, 1024),
+            (128, 258, 1, 260, 1024),
+            (1024, 2061, 7, 2069, 3072),
+        ] {
+            let m = (gib << 30) / BLOCK64;
+            let l = Layout::REAL;
+            assert_eq!(
+                (l.pages(m), l.index_pages(m), l.need(m)),
+                (pages, index, need)
+            );
+            assert_eq!(least(m), grow, "{gib} GiB");
+            // A bitmap and a verify's: 16 KiB a GiB.
+            assert_eq!(m.div_ceil(64) * 8, gib << 14);
         }
     }
 

@@ -250,7 +250,10 @@ mod tests {
             (GROW_IDLE, 0),
             (GROW_FILLING, 2048),
             (GROW_WAITING, 0),
-            (GROW_WAITING, (128 << 30) / BLOCK64),
+            (
+                GROW_WAITING,
+                td_db::store::ceiling(td_db::freeset::Layout::REAL),
+            ),
             (GROW_AT_MAX, 0),
         ] {
             assert_eq!(

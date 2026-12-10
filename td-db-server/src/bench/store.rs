@@ -4,14 +4,15 @@
 //! checkpoint throughput, recovery time against log volume, and a
 //! growth's fill against its slice and the commits beside it.
 
-use super::{at, per_second, ps, Bench, Fail, Ps, Rng, Samples, Summary};
+use super::{at, per_second, ps, Bench, Capacity, Fail, Ps, Rng, Samples, Summary};
 use crate::file::{self, NewStore};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use td_db::cache::{Cache, DEFAULT_FRAMES, MIN_FRAMES};
 use td_db::db::{Db, DbConfig, SLICE_BLOCKS};
-use td_db::engine::{Engine, GroupOutcome, Grow, Outcome, Request, TxnRequest};
+use td_db::engine::{min_grow, Engine, GroupOutcome, Grow, Outcome, Request, TxnRequest};
+use td_db::freeset::Layout;
 use td_db::io::{Clock, FileStorage, IoError, Storage, SystemClock};
 use td_db::layout::BLOCK;
 use td_db::log::Op;
@@ -118,7 +119,7 @@ impl Storage for Metered {
 
 /// A new store file at `path`, made as `td-db-server create` makes one
 /// (no-copy-on-write on btrfs, zero-filled), opened.
-fn new_store(path: &Path, size: u64, log: u64) -> Result<Metered, Fail> {
+pub(crate) fn new_store(path: &Path, size: u64, log: u64) -> Result<Metered, Fail> {
     let new = NewStore {
         size,
         log_bytes: log,
@@ -138,7 +139,7 @@ fn new_store(path: &Path, size: u64, log: u64) -> Result<Metered, Fail> {
     })
 }
 
-type Eng<'d> = Engine<'d, &'d Metered, SystemClock>;
+pub(crate) type Eng<'d> = Engine<'d, &'d Metered, SystemClock>;
 
 fn db<'m>(
     budget: &td_alloc::Budget,
@@ -150,7 +151,7 @@ fn db<'m>(
 
 /// [`db`] for a store that may grow to `max` blocks in slices of
 /// `slice`.
-fn growing<'m>(
+pub(crate) fn growing<'m>(
     budget: &td_alloc::Budget,
     m: &'m Metered,
     frames: usize,
@@ -168,7 +169,7 @@ fn growing<'m>(
         .with_slice(slice))
 }
 
-fn open<'d>(db: &'d Db<&'d Metered, SystemClock>) -> Result<Eng<'d>, Fail> {
+pub(crate) fn open<'d>(db: &'d Db<&'d Metered, SystemClock>) -> Result<Eng<'d>, Fail> {
     recovered(db, "open").map(|(e, _)| e)
 }
 
@@ -466,7 +467,7 @@ fn h128_block(b: &Bench<'_>) -> Result<f64, Fail> {
     Ok(ps(t.elapsed()) as f64 / f64::from(n))
 }
 
-fn remove(path: &Path) {
+pub(crate) fn remove(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
@@ -855,7 +856,65 @@ pub(crate) fn grow(b: &mut Bench<'_>) -> Result<(), Fail> {
         drop(m);
         remove(path);
     }
-    beside(b, path)
+    beside(b, path)?;
+    publish(b, path)
+}
+
+/// The checkpoint that publishes a growth (DESIGN.md §6) against the
+/// increment and the maximum: the free set lengthened within the
+/// capacity admitted at open, and the pages it adds written.
+fn publish(b: &mut Bench<'_>, path: &Path) -> Result<(), Fail> {
+    let gib = |n: u64| (n << 30) / BLOCK as u64;
+    let reps = b.pick(3, 1);
+    for max in [gib(64), td_db::store::ceiling(Layout::REAL)] {
+        let least = min_grow(Layout::REAL, max, SLICE_BLOCKS);
+        for inc in [least, b.pick(128 * MIB_BLOCKS, least)] {
+            let m = new_store(path, 16 << 20, 1 << 20)?;
+            {
+                let db = growing(b.budget, &m, MIN_FRAMES, max, SLICE_BLOCKS)?;
+                let mut e = open(&db)?;
+                let mut s = Samples::new(b.budget, reps)?;
+                for _ in 0..reps {
+                    let target = e.superblock().block_count + inc;
+                    e.grow_to(target).map_err(|e| Fail::Store("grow_to", e))?;
+                    loop {
+                        match e.grow_step().map_err(|e| Fail::Store("a slice", e))? {
+                            Grow::Filled => break,
+                            Grow::NoSpace { .. } => {
+                                return Err(Fail::Msg("the filesystem is full"))
+                            }
+                            _ => until_due(&e),
+                        }
+                    }
+                    let t = Instant::now();
+                    e.checkpoint().map_err(|e| Fail::Store("checkpoint", e))?;
+                    s.ps(ps(t.elapsed()))?;
+                    if e.superblock().block_count != target {
+                        return Err(Fail::Wrong("a growth not published"));
+                    }
+                }
+                let r = s.summary();
+                b.report.row(
+                    format_args!(
+                        "grow/publish +{} MiB, max {}",
+                        inc / MIB_BLOCKS,
+                        Capacity(max * BLOCK as u64)
+                    ),
+                    &r,
+                    format_args!(
+                        "the publishing checkpoint; least growth {} MiB",
+                        least / MIB_BLOCKS
+                    ),
+                )?;
+            }
+            drop(m);
+            remove(path);
+            if inc == least && b.quick {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One writer pass after another, each the growth's step and a group

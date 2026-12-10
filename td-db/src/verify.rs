@@ -179,8 +179,13 @@ pub struct Report {
 }
 
 /// The bytes a run takes from its budget for a store of `blocks`.
-pub fn budget_for(blocks: u64) -> usize {
-    let words = usize::try_from(blocks.div_ceil(64)).unwrap_or(usize::MAX);
+pub const fn budget_for(blocks: u64) -> usize {
+    let words = blocks.div_ceil(64);
+    let words = if words > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        words as usize
+    };
     words
         .saturating_mul(8)
         .saturating_add((MAX_HEIGHT + 1 + READER_BUFS) * BLOCK)

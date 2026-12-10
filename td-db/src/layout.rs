@@ -17,7 +17,9 @@ pub const SUPERBLOCKS: u64 = 4;
 pub const LOG_FIRST: u64 = SUPERBLOCKS;
 
 pub const MIN_STORE: u64 = 4 << 20;
-pub const MAX_STORE: u64 = 128 << 30;
+/// The size policy's ceiling, 1 TiB = 2^27 blocks (DESIGN.md §3): the
+/// free set's format describes 55.8 TiB.
+pub const MAX_STORE: u64 = 1 << 40;
 pub const DEFAULT_STORE: u64 = 8 << 30;
 pub const MIN_LOG: u64 = 1 << 20;
 pub const MAX_LOG: u64 = 4 << 30;

@@ -12,7 +12,10 @@
 //! commit latency and throughput against group size, sealing, device
 //! sync, writer stall from cache misses, checkpoint throughput),
 //! `recovery` (recovery time against log volume), `grow` (a growth's
-//! fill against its slice, and commits beside a fill) and `mta` (td-mta's
+//! fill against its slice, commits beside a fill, and the publishing
+//! checkpoint), `scale` (the free set of a 1 TiB store on a sparse
+//! file, the release queue under a hold, and an engine's open for large
+//! maxima) and `mta` (td-mta's
 //! shapes driven through a `td-db-server` process over its sockets with
 //! td-db-client, its backup and export throughput and its resident
 //! memory); `all` is every group. `--quick` runs each case a few times
@@ -30,6 +33,7 @@
 
 mod micro;
 mod mta;
+mod scale;
 mod store;
 
 use crate::file::{self, FileError};
@@ -43,7 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use td_alloc::{Budget, BudgetError, BudgetVec};
 
 const USAGE: &str = "usage: td-db-bench [--quick] [--dir DIR] [--server PATH] GROUP...
-groups: node checksum trigram commit recovery grow mta all
+groups: node checksum trigram commit recovery grow scale mta all
   --quick   every case a few times at small sizes: a smoke run
   --dir     where the stores go, in a fresh directory removed at the
             end (default .); a full run needs about 600 MiB free there
@@ -55,7 +59,7 @@ about 630 MiB of data segment, inside run-capped's 1 GiB.
 
 /// The groups, in the order a run takes them.
 const GROUPS: &[&str] = &[
-    "node", "checksum", "trigram", "commit", "recovery", "grow", "mta",
+    "node", "checksum", "trigram", "commit", "recovery", "grow", "scale", "mta",
 ];
 
 /// The memory the harness's own storage may take.
@@ -195,6 +199,7 @@ fn run(args: &Args) -> Result<(), Fail> {
             "commit" => store::commit(&mut b)?,
             "recovery" => store::recovery(&mut b)?,
             "grow" => store::grow(&mut b)?,
+            "scale" => scale::run(&mut b)?,
             _ => mta::run(&mut b)?,
         }
         b.report
@@ -315,7 +320,11 @@ fn sha_ni() -> bool {
 
 /// The first line of the file at `path` starting with `prefix`, read
 /// into `buf` (a file's head only).
-fn first_line_with<'a>(path: &Path, prefix: &[u8], buf: &'a mut [u8]) -> Option<&'a str> {
+pub(crate) fn first_line_with<'a>(
+    path: &Path,
+    prefix: &[u8],
+    buf: &'a mut [u8],
+) -> Option<&'a str> {
     use std::io::Read as _;
     let mut f = std::fs::File::open(path).ok()?;
     let mut n = 0;
@@ -334,7 +343,7 @@ fn first_line_with<'a>(path: &Path, prefix: &[u8], buf: &'a mut [u8]) -> Option<
 }
 
 /// A `key : value` line's value.
-fn field(line: Option<&str>) -> Option<&str> {
+pub(crate) fn field(line: Option<&str>) -> Option<&str> {
     line?.split_once(':').map(|(_, v)| v.trim())
 }
 
@@ -400,6 +409,22 @@ impl fmt::Write for Line {
             self.len += n;
         }
         Ok(())
+    }
+}
+
+/// A size in bytes, in the largest of TiB, GiB and MiB it is a whole
+/// number of, so that case names read as the docs name them.
+#[derive(Clone, Copy)]
+pub(crate) struct Capacity(pub(crate) u64);
+
+impl fmt::Display for Capacity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let b = self.0;
+        match b {
+            _ if b >= 1 << 40 && b.is_multiple_of(1 << 40) => write!(f, "{} TiB", b >> 40),
+            _ if b >= 1 << 30 && b.is_multiple_of(1 << 30) => write!(f, "{} GiB", b >> 30),
+            _ => write!(f, "{} MiB", b >> 20),
+        }
     }
 }
 

@@ -146,12 +146,13 @@ pub(crate) fn upload_sets(cfg: &Config) -> usize {
     roles.min(conns)
 }
 
-/// The bytes the server's budget admits (DESIGN.md §10): every slot's
-/// buffers, the admin's sources and the writer's, two schemas, the
-/// pool's executors, the writer's and a builder's, a backup's or
-/// verify's, the archiver's (DESIGN.md §17), and the uploads' trigram
-/// sets.
-pub(crate) fn budget_limit(cfg: &Config) -> usize {
+/// The bytes the server's budget admits for a store of `blocks` blocks
+/// (DESIGN.md §10): every slot's buffers, the admin's sources and the
+/// writer's, two schemas, the pool's executors, the writer's and a
+/// builder's, a backup's or verify's for the largest size the store may
+/// reach, the larger of `max-size` and its own, the archiver's
+/// (DESIGN.md §17), and the uploads' trigram sets.
+pub(crate) fn budget_limit(cfg: &Config, blocks: u64) -> usize {
     let archiver = if cfg.archive.is_some() {
         ARCHIVER_BYTES
     } else {
@@ -162,15 +163,32 @@ pub(crate) fn budget_limit(cfg: &Config) -> usize {
         .saturating_add(3 * SOURCE_MAX)
         .saturating_add(2 * SCHEMA_BYTES)
         .saturating_add((cfg.executors as usize + 2).saturating_mul(EXEC_BYTES))
-        .saturating_add(AUDIT_BYTES)
+        .saturating_add(audit_bytes((cfg.max_size / BLOCK64).max(blocks)))
         .saturating_add(archiver)
         .saturating_add(upload_sets(cfg).saturating_mul(SET_BYTES))
 }
 
-/// What a backup, an export or a verify may take: an executor, its blob
-/// batch, an export's frame and row buffers, and a store's reachability
-/// bitmap and pages (DESIGN.md §17).
-pub(crate) const AUDIT_BYTES: usize = EXEC_BYTES + AUDIT_EXTRA + EXPORT_EXTRA + (8 << 20);
+/// What a backup, an export or a verify may take of a store that may
+/// reach `max_blocks`: an executor, its blob batch, an export's frame
+/// and row buffers, and the store's reachability bitmap and pages, at
+/// least 8 MiB (DESIGN.md §10, §17).
+pub(crate) const fn audit_bytes(max_blocks: u64) -> usize {
+    (EXEC_BYTES + AUDIT_EXTRA + EXPORT_EXTRA).saturating_add(audit_store(max_blocks))
+}
+
+/// An audit's reachability bitmap and pages for a store that may reach
+/// `max_blocks`: `verify::budget_for`, and 8 MiB at least, which a
+/// store of up to 484 GiB fits.
+pub(crate) const fn audit_store(max_blocks: u64) -> usize {
+    let bitmap = td_db::verify::budget_for(max_blocks);
+    if bitmap > AUDIT_LEAST {
+        bitmap
+    } else {
+        AUDIT_LEAST
+    }
+}
+
+const AUDIT_LEAST: usize = 8 << 20;
 
 /// Whether schema role `r` holds a command with a `blob` parameter, so
 /// may upload.
@@ -522,11 +540,19 @@ fn checkpointer(hub: &Hub<'_>) {
 /// Serve the store `opts.store` until an orderly stop or a failure.
 /// An error is one before the first request is served.
 pub fn serve(opts: &Options<'_>) -> Result<Exit, Fail> {
-    let budget = Budget::new(budget_limit(&opts.config)).map_err(|_| MEMORY)?;
-    serve_with_budget(opts, budget)
+    serve_in(opts, None)
 }
 
+/// [`serve`] within `budget`, made by the caller.
+#[cfg(test)]
 pub(crate) fn serve_with_budget(opts: &Options<'_>, budget: Budget) -> Result<Exit, Fail> {
+    serve_in(opts, Some(budget))
+}
+
+/// [`serve`] within the caller's budget, `given`, or with none, within
+/// one made once the store is open, for the size its selected
+/// superblock counts (DESIGN.md §10).
+fn serve_in(opts: &Options<'_>, given: Option<Budget>) -> Result<Exit, Fail> {
     // Declared first, so dropped last: after the store's file and its
     // lock, and after the archive's lock, which `serve_recovered` drops.
     let stoppers = Stoppers::default();
@@ -538,13 +564,16 @@ pub(crate) fn serve_with_budget(opts: &Options<'_>, budget: Budget) -> Result<Ex
     // The engine selects the superblock again: one other than the file
     // layer's, after a copy read for one and not the other, is selected
     // and opened again (DESIGN.md §3).
-    let mut budget = Some(budget);
+    let mut memory = Memory {
+        given,
+        taken: false,
+    };
     let mut tries = 0;
     loop {
-        match serve_opened(opts, &mut budget, &stoppers) {
+        match serve_opened(opts, &mut memory, &stoppers) {
             Err(Fail::Store(_, e))
                 if file::reselect(&e)
-                    && budget.is_some()
+                    && !memory.taken
                     && tries < td_db::engine::RECOVERY_RETRIES =>
             {
                 tries += 1;
@@ -554,16 +583,30 @@ pub(crate) fn serve_with_budget(opts: &Options<'_>, budget: Budget) -> Result<Ex
     }
 }
 
+/// The server's budget until the recovered store takes it: the
+/// caller's, if any, and whether it is taken.
+struct Memory {
+    given: Option<Budget>,
+    taken: bool,
+}
+
 /// Open the store as storage of its selected superblock's size,
-/// recover it, and serve it, taking `budget` once recovered.
+/// recover it, and serve it, taking its budget once recovered.
 fn serve_opened(
     opts: &Options<'_>,
-    budget: &mut Option<Budget>,
+    memory: &mut Memory,
     stoppers: &Stoppers,
 ) -> Result<Exit, Fail> {
     let cfg = opts.config;
+    if memory.taken {
+        return Err(MEMORY);
+    }
     let opened = file::open_store(opts.store).map_err(Fail::File)?;
-    let b = budget.as_ref().ok_or(MEMORY)?;
+    let made = match memory.given {
+        Some(_) => None,
+        None => Some(Budget::new(budget_limit(&cfg, opened.blocks)).map_err(|_| MEMORY)?),
+    };
+    let b = memory.given.as_ref().or(made.as_ref()).ok_or(MEMORY)?;
     let cache = Cache::new(b, &opened.storage, cfg.cache_frames as usize)
         .map_err(|e| Fail::Store("the cache", e))?;
     // The configuration's sizes are whole blocks; `max-size 0` leaves
@@ -583,7 +626,8 @@ fn serve_opened(
     // Before the slots, whose uploads and tickets hold its buffers.
     let sets = Sets::new(b, upload_sets(&cfg))
         .ok_or_else(|| Fail::Io("memory", io::Error::other("the uploads' sets")))?;
-    let budget = budget.take().ok_or(MEMORY)?;
+    memory.taken = true;
+    let budget = memory.given.take().or(made).ok_or(MEMORY)?;
     serve_recovered(opts, engine, report, opened.tail, budget, &sets, stoppers)
 }
 
@@ -934,7 +978,8 @@ fn generation<'d>(
         None => None,
     };
     let wexec = new_exec()?;
-    let ab = budget.child(AUDIT_BYTES).map_err(|_| MEMORY)?;
+    let audit_bytes = audit_bytes(engine.max_blocks());
+    let ab = budget.child(audit_bytes).map_err(|_| MEMORY)?;
     let audit_exec = match (plans.as_ref(), catalog.as_ref()) {
         (Some(p), Some(cat)) => {
             let b = ab.child(EXEC_BYTES).map_err(|_| MEMORY)?;
@@ -947,7 +992,9 @@ fn generation<'d>(
     };
     let audit = Mutex::new(Audit {
         exec: audit_exec,
-        budget: ab.child(AUDIT_BYTES - EXEC_BYTES).map_err(|_| MEMORY)?,
+        budget: ab
+            .child(audit_bytes.saturating_sub(EXEC_BYTES))
+            .map_err(|_| MEMORY)?,
     });
     let gen = Gen {
         s: &s,

@@ -414,9 +414,10 @@ pub fn grow(path: &Path, size: u64) -> Result<(), FileError> {
 }
 
 /// Whether a store of `count` blocks may grow to `blocks`: past it, by
-/// the least growth at least (DESIGN.md §6), as the engine judges.
+/// the least growth at least (DESIGN.md §6), as the engine judges, and
+/// not past the ceiling.
 fn growth(count: u64, blocks: u64) -> Result<(), FileError> {
-    if blocks <= count {
+    if blocks <= count || blocks > td_db::store::ceiling(Layout::REAL) {
         return Err(FileError::Store(Error::Invalid("store size")));
     }
     if blocks < count.saturating_add(min_grow(Layout::REAL, blocks, SLICE_BLOCKS)) {
@@ -578,9 +579,12 @@ fn with_store_checked<R>(
     }
 }
 
-/// Memory for one verify's schema, executor and checks.
-pub(crate) const VERIFY_BUDGET: usize =
-    SCHEMA_BUDGET + crate::server::EXEC_BYTES + AUDIT_EXTRA + (8 << 20);
+/// Memory for one verify's schema, executor and checks, of a store up
+/// to the ceiling, which restore, recover and import may make one.
+pub(crate) const VERIFY_BUDGET: usize = SCHEMA_BUDGET
+    + crate::server::EXEC_BYTES
+    + AUDIT_EXTRA
+    + crate::server::audit_store(td_db::store::ceiling(Layout::REAL));
 
 /// Run `f` with an executor of the schema `snap`'s catalog holds, or
 /// none if it holds none.

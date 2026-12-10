@@ -107,8 +107,13 @@ fn blocks_of(bytes: u64, what: &'static str) -> Result<u64, Error> {
 
 /// The largest block count a store of `layout` may reach: the free
 /// set's format and the size policy (DESIGN.md §3).
-pub fn ceiling(layout: Layout) -> u64 {
-    layout.max_blocks().min(MAX_STORE / BLOCK64)
+pub const fn ceiling(layout: Layout) -> u64 {
+    let (format, policy) = (layout.max_blocks(), MAX_STORE / BLOCK64);
+    if format < policy {
+        format
+    } else {
+        policy
+    }
 }
 
 /// The block count a store's memory is admitted for (DESIGN.md §10):

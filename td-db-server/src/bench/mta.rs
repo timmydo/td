@@ -794,7 +794,8 @@ fn memory(b: &mut Bench<'_>, server: &Server, when: &str) -> Result<(), Fail> {
     let charged = server.stat(b.budget, "memory_bytes")?;
     let (rss, peak, data) = server.memory().unwrap_or((0, 0, 0));
     let mib = |v: u64| v as f64 / f64::from(1u32 << 20);
-    let ceiling = budget_limit(&server.config) as u64;
+    let size = server.stat(b.budget, "size_bytes")?;
+    let ceiling = budget_limit(&server.config, size / td_db::layout::BLOCK64) as u64;
     b.report.say(format_args!(
         "memory {when}: resident {:.0} MiB, peak {:.0} MiB, data {:.0} MiB; budget \
          charged {:.0} MiB of the section 10 ceiling {:.0} MiB ({} connections, \

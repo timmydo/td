@@ -50,6 +50,9 @@ fn grow_store_grows_through_the_engine() {
         (SIZE, "store size"),
         (SIZE + 100, "store size"),
         (SIZE + BLOCK64, "a growth of less than the least increment"),
+        // Past the ceiling, a block or a tebibyte.
+        (td_db::layout::MAX_STORE + BLOCK64, "store size"),
+        (2 * td_db::layout::MAX_STORE, "store size"),
     ] {
         assert!(
             matches!(file::grow(&path, size), Err(FileError::Store(Error::Invalid(w))) if w == why),

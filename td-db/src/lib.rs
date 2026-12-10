@@ -20,6 +20,10 @@ pub mod blob;
 pub mod btree;
 mod bytes;
 pub mod cache;
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[path = "tests/ceiling.rs"]
+mod ceiling_tests;
 pub mod checksum;
 pub mod db;
 pub mod digest;

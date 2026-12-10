@@ -30,9 +30,9 @@ pub(crate) use archiver::FAIL_SEGMENT_SYNC;
 pub(crate) use archiver::{ARCHIVER_BYTES, PAUSE};
 #[cfg(test)]
 pub(crate) use conn::{EXPIRE_READ, PAUSED_FLAGS, PAUSE_FLAGS};
-pub(crate) use serve::budget_limit;
 #[cfg(test)]
-pub(crate) use serve::{effective_uid, serve_with_budget, upload_sets, AS_ROOT, AUDIT_BYTES};
+pub(crate) use serve::{audit_bytes, effective_uid, serve_with_budget, upload_sets, AS_ROOT};
+pub(crate) use serve::{audit_store, budget_limit};
 pub use serve::{serve, Exit, Fail, Options, Where};
 #[cfg(test)]
 pub(crate) use tset::SET_BYTES;

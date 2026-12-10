@@ -300,7 +300,7 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
         ))
         .unwrap(),
     };
-    let limit = crate::server::budget_limit(&opts.config);
+    let limit = crate::server::budget_limit(&opts.config, 0);
     let root = |attempts| Budget::with_reservation_limit(limit, attempts).unwrap();
     // Measure the engine's startup cost on this store, then exercise both
     // sides of the handoff to the service with a single finite root.
@@ -1001,13 +1001,27 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
 #[test]
 fn the_budget_is_the_documented_one() {
     use crate::server::{
-        budget_limit, upload_sets, ARCHIVER_BYTES, AUDIT_BYTES, EXEC_BYTES, SET_BYTES, SLOT_BYTES,
+        audit_bytes, budget_limit, upload_sets, ARCHIVER_BYTES, EXEC_BYTES, SET_BYTES, SLOT_BYTES,
     };
     let kib = |b: usize| b.div_ceil(1 << 10);
+    let gib = |n: u64| (n << 30) / td_db::layout::BLOCK64;
     assert_eq!(kib(SLOT_BYTES), 821);
-    assert_eq!(kib(AUDIT_BYTES), 19_915);
+    // An audit's: the same up to 484 GiB, 63,438,848 blocks, which its
+    // bitmap's 8 MiB floor covers; past it 16 KiB a GiB more.
+    for max in [0, gib(8), gib(64), gib(128), 63_438_848] {
+        assert_eq!(kib(audit_bytes(max)), 19_915, "{max}");
+    }
+    assert!(audit_bytes(63_438_849) > audit_bytes(0));
+    assert_eq!(kib(audit_bytes(gib(1024))), 28_555);
     // Section 16's "an executor and 11,723 KiB more".
-    assert_eq!(kib(AUDIT_BYTES - EXEC_BYTES), 11_723);
+    assert_eq!(kib(audit_bytes(0) - EXEC_BYTES), 11_723);
+    // The offline commands' verify is for the ceiling, as is the
+    // audit's part of a server under max-size 1T.
+    let top = td_db::store::ceiling(td_db::freeset::Layout::REAL);
+    assert_eq!(
+        crate::file::VERIFY_BUDGET + crate::exec::EXPORT_EXTRA,
+        crate::file::SCHEMA_BUDGET + audit_bytes(top)
+    );
     assert_eq!(kib(ARCHIVER_BYTES), 8_196);
     assert_eq!(kib(SET_BYTES), 352);
     for (text, slots, mib) in [("", 130, 335), ("archive /a\n", 130, 343)] {
@@ -1015,11 +1029,17 @@ fn the_budget_is_the_documented_one() {
         assert_eq!((cfg.connections, cfg.executors), (128, 16));
         assert_eq!(cfg.slots(), slots, "{text:?}");
         assert_eq!(upload_sets(&cfg), 0, "{text:?}");
-        assert_eq!(budget_limit(&cfg).div_ceil(1 << 20), mib, "{text:?}");
+        assert_eq!(budget_limit(&cfg, 0).div_ceil(1 << 20), mib, "{text:?}");
     }
+    // The audit's part is for the larger of max-size and the store.
+    let at_most = Config::parse("max-size 1T\n").unwrap();
+    assert_eq!(budget_limit(&at_most, 0).div_ceil(1 << 20), 344);
+    let base = Config::parse("").unwrap();
+    assert_eq!(budget_limit(&base, gib(1024)), budget_limit(&at_most, 0));
+    assert_eq!(budget_limit(&base, gib(64)), budget_limit(&base, 0));
     // A trigram set for each upload the roles may hold, four a role by
     // default, and no more than the connections may: 1.4 MiB a role.
-    let base = budget_limit(&Config::parse("").unwrap());
+    let base = budget_limit(&Config::parse("").unwrap(), 0);
     for (text, sets) in [
         ("role a group 1\n", 4),
         ("role a group 1\nrole b group 1 uploads 16\n", 20),
@@ -1032,7 +1052,7 @@ fn the_budget_is_the_documented_one() {
         let cfg = Config::parse(text).unwrap();
         assert_eq!(upload_sets(&cfg), sets, "{text:?}");
         if cfg.connections == 128 {
-            assert_eq!(budget_limit(&cfg) - base, sets * SET_BYTES, "{text:?}");
+            assert_eq!(budget_limit(&cfg, 0) - base, sets * SET_BYTES, "{text:?}");
         }
     }
 }

@@ -5730,6 +5730,90 @@ fn a_store_served_without_max_size_may_grow_to_64_gib() {
     assert!(!f.log_text().contains("max-size"), "{}", f.log_text());
 }
 
+/// A server's `max-size` may be the ceiling, 1 TiB, and no more. Its
+/// store is served for it: `Stats` names it, the least growth is that of
+/// its floor, 2,069 blocks in whole slices, 24 MiB, and `Grow` past it
+/// is refused. A small store under that floor grows by itself at once.
+/// A `max-size` past the ceiling refuses to start, exit 2.
+#[test]
+fn a_store_served_for_the_ceiling_grows_by_its_floor() {
+    let g = gid();
+    let tib = 1u64 << 40;
+    let roles = format!("connections 4\nrole app group {g}\n");
+    let f = Fixture::with_args(
+        Some(GROWS),
+        &format!("{roles}max-size 1T\ngrow-step 0\n"),
+        &["--size", "8M"],
+    );
+    let child = f.start();
+    let v = space(&f);
+    assert_eq!(
+        (state(&v), v["size_bytes"], v["size_max_bytes"]),
+        ("idle", 8 * MIB, tib)
+    );
+    for (to, why) in [
+        (
+            "1099511635968",
+            "refused: past the maximum, 1099511627776 bytes",
+        ),
+        ("2T", "refused: past the maximum, 1099511627776 bytes"),
+        (
+            "16M",
+            "refused: less than the least growth: at least 33554432 bytes",
+        ),
+    ] {
+        let (st, _, err) = grow_run(&f, &["--to", to]);
+        assert_eq!(st.code(), Some(1), "{to}");
+        assert!(err.contains(why), "{to}: {err}");
+    }
+    let (st, out, err) = grow_run(&f, &["--to", "32M", "--wait"]);
+    assert!(st.success(), "{out}{err}");
+    let v = space_when(&f, "grown", |v| v["grows"] >= 1);
+    assert_eq!((v["size_bytes"], v["size_max_bytes"]), (32 * MIB, tib));
+    let b = budget();
+    let s = Schema::parse(GROWS.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let e = c.hello(&digest(GROWS.as_bytes()), "c").unwrap().store_epoch;
+    let id = upload_retrying(&mut c, &distinct(MIB, 1)).unwrap();
+    link_row(&mut c, e, 1, &id);
+    drop(c);
+    assert!(f.stop(child).success());
+
+    // With growth by itself, an 8 MiB store, under the 16 MiB floor of a
+    // 1 TiB maximum, grows at once by the least growth at least.
+    let small = Fixture::with_args(
+        Some(GROWS),
+        &format!("{roles}max-size 1T\n"),
+        &["--size", "8M"],
+    );
+    let child = small.start();
+    let v = space_when(&small, "grown by itself", |v| v["grows"] >= 1);
+    assert!(v["size_bytes"] >= 32 * MIB, "{v:?}");
+    assert!(small.stop(child).success());
+    assert!(
+        small.log_text().contains("growing from 8388608 to "),
+        "{}",
+        small.log_text()
+    );
+
+    std::fs::write(&f.config, format!("{roles}max-size 1025G\n")).unwrap();
+    let o = Command::new(bin())
+        .args(["serve", "--store"])
+        .arg(&f.store)
+        .arg("--run")
+        .arg(&f.run)
+        .arg("--config")
+        .arg(&f.config)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("max-size: 0, or 4M to 1T, in whole 8K blocks"),
+        "{err}"
+    );
+}
+
 /// Fill a store's rows with half-MiB blobs until its growth has started.
 fn fill_until_growing(f: &Fixture) {
     let b = budget();
@@ -6121,11 +6205,11 @@ fn a_backup_from_before_a_growth_recovers_by_growing() {
     for (args, why) in [
         (
             &["--max-size", "8396801"][..],
-            "--max-size 8396801: in whole 8 KiB blocks, at most 137438953472 bytes",
+            "--max-size 8396801: in whole 8 KiB blocks, at most 1099511627776 bytes",
         ),
         (
-            &["--max-size", "256G"][..],
-            "--max-size 274877906944: in whole 8 KiB blocks, at most 137438953472 bytes",
+            &["--max-size", "1099511635968"][..],
+            "--max-size 1099511635968: in whole 8 KiB blocks, at most 1099511627776 bytes",
         ),
         (
             &["--size", "16M", "--max-size", "8M"][..],

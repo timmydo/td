@@ -474,14 +474,20 @@ const MAINTENANCE_TREES: u64 = 2;
 /// and before it the step has copied a path in each.
 pub const RESERVE_MIN: u64 = 2 * MAINTENANCE_TREES * OP_BLOCKS;
 
+/// The largest space reserve (DESIGN.md §6): 2% of a grid of
+/// 16,777,200 blocks, 2.56 GiB, which no store of 128 GiB reaches.
+pub const RESERVE_MAX: u64 = 335_544;
+
 /// Blocks withheld from ordinary transactions in a grid of `grid`
 /// blocks (DESIGN.md §6): 2% of it, but at least 1,024 blocks or, in a
-/// grid too small for that to leave room, a sixteenth of it; and never
-/// under [`RESERVE_MIN`] unless that is over a quarter of the grid.
+/// grid too small for that to leave room, a sixteenth of it; never
+/// under [`RESERVE_MIN`] unless that is over a quarter of the grid; and
+/// never over [`RESERVE_MAX`].
 pub fn space_reserve(grid: u64) -> u64 {
     (grid / 50)
         .max((grid / 16).min(1024))
         .max(RESERVE_MIN.min(grid / 4))
+        .min(RESERVE_MAX)
 }
 
 /// Whether a transaction reclaims space: it changes something, and only
@@ -7868,8 +7874,47 @@ mod tests {
             (51_200, 1_024),
             (51_250, 1_025),
             (1_000_000, 20_000),
+            // The cap: 2% up to a grid of 16,777,200 blocks, then fixed.
+            (16_777_149, 335_542),
+            (16_777_199, 335_543),
+            (16_777_200, RESERVE_MAX),
+            (16_777_249, RESERVE_MAX),
+            (16_777_250, RESERVE_MAX),
+            (100_000_000, RESERVE_MAX),
+            (u64::MAX, RESERVE_MAX),
         ] {
             assert_eq!(space_reserve(grid), reserve, "grid {grid}");
+        }
+        assert_eq!(RESERVE_MAX * BLOCK64, 2_748_776_448);
+        // No store of 128 GiB reaches the cap, even with the least log:
+        // its reserve is 2% as before. A 1 TiB store's is the cap.
+        let prefix = crate::layout::LOG_FIRST + crate::layout::MIN_LOG / BLOCK64;
+        let grid = |bytes: u64| bytes / BLOCK64 - prefix;
+        assert_eq!(space_reserve(grid(128 << 30)), grid(128 << 30) / 50);
+        assert!(space_reserve(grid(128 << 30)) < RESERVE_MAX);
+        assert_eq!(space_reserve(grid(crate::layout::MAX_STORE)), RESERVE_MAX);
+    }
+
+    /// The growth's target search bisects on the premise that a slice
+    /// adds more blocks than what a request must find rises by: the
+    /// reserve, twice it at most, and the free set's pages, from the
+    /// smallest grid to the ceiling's, the cap's edge among them.
+    #[test]
+    fn what_a_request_needs_rises_slower_than_a_slice() {
+        let layout = Layout::REAL;
+        let top = crate::store::ceiling(layout);
+        let needs = |t: u64| 2 * space_reserve(t) + layout.need(t);
+        for slice in [crate::db::SLICE_BLOCKS, 3 * crate::db::SLICE_BLOCKS] {
+            let mut t = 0;
+            while t < top {
+                let next = (t + slice).min(top);
+                assert!(needs(next) - needs(t) < next - t, "{t} {slice}");
+                t = next;
+            }
+        }
+        let edge = 16_777_200;
+        for t in edge - 2048..edge + 2048 {
+            assert!(needs(t + 64) - needs(t) < 64, "{t}");
         }
     }
 
