@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use td_alloc::{Budget, BudgetShared};
 use td_html::document::NodeId;
-use td_ui::chrome::{Status, TextEntry, ROW};
+use td_ui::chrome::{Status, Strip, TabHit, TextEntry, ROW};
 use td_ui::clipboard::{OwnedText, TextError};
 use td_ui::control_socket::Socket;
 use td_ui::control_worker::Worker as Control;
@@ -50,6 +50,7 @@ use crate::profile::{self, Forgetting, Profile, Unkept};
 use crate::save;
 use crate::subresource::{self, Slots};
 use crate::suggest;
+use crate::tabs::{Tabs, MAX_TABS};
 use td_page::controls::State as _;
 use td_page::fonts::Measure;
 use td_page::page::{Laid, Want};
@@ -116,6 +117,10 @@ struct Entry {
     /// The encoding the person chose for its page, kept as it is gone back
     /// to (DESIGN.md §5, "Encodings").
     encoding: Option<td_charset::Encoding>,
+    /// How fetching it again stands to its site: the person's choice for
+    /// a page shown, but, for one a navigation was cut short going to, as
+    /// that navigation stood ("Cookies" under State).
+    context: Context,
 }
 
 /// A form's POST kept for its history entry: its body in its encoding,
@@ -178,9 +183,80 @@ impl Entry {
                 None => None,
             },
             encoding: self.encoding,
+            context: self.context,
         })
     }
+
+    /// The bytes it holds beside itself: its URL's text and its fragment
+    /// (a form's body is charged where it is made).
+    fn held_bytes(&self) -> usize {
+        self.url.origin().len()
+            + self.url.path_and_query().len()
+            + self.url.destination.host.len()
+            + self.fragment.as_ref().map_or(0, String::len)
+    }
 }
+
+/// The bytes a history list holds: its places and its entries' text.
+fn list_bytes(list: &[Entry], capacity: usize) -> usize {
+    capacity * std::mem::size_of::<Entry>() + list.iter().map(Entry::held_bytes).sum::<usize>()
+}
+
+/// A tab not shown (DESIGN.md §8, "Tabs"): its history and the entry of
+/// the page it showed or was going to, but no page; shown again, it loads
+/// that entry as a reload does.
+struct Parked {
+    back: Vec<Entry>,
+    forward: Vec<Entry>,
+    /// None for a tab that never had a page. It is fetched, when the tab
+    /// is shown, in its own context: a link opened behind, or a
+    /// navigation cut short, as it stood to its site; a page shown as the
+    /// person's choice, as a reload is.
+    here: Option<Entry>,
+    /// What the tab strip names it by.
+    label: td_alloc::BudgetString,
+    /// What its history and entry hold, charged to the window's budget
+    /// while it is parked.
+    _held: td_alloc::Charge,
+}
+
+/// The most bytes of a tab's name the strip is given.
+const MAX_TAB_LABEL: usize = 96;
+
+/// The name of a tab not shown: `title` cut at a character to
+/// `MAX_TAB_LABEL` bytes.
+fn tab_label(title: &str) -> &str {
+    let mut end = title.len().min(MAX_TAB_LABEL);
+    while !title.is_char_boundary(end) {
+        end -= 1;
+    }
+    title.get(..end).unwrap_or_default()
+}
+
+/// The mark a loading tab's name carries in the strip.
+const LOADING_MARK: &str = "… ";
+
+/// `label` after `mark`, in `buffer`, cut at a character to fit it.
+fn marked<'b>(buffer: &'b mut [u8], mark: &str, label: &str) -> &'b str {
+    let mut len = 0;
+    for c in mark.chars().chain(label.chars()) {
+        let Some(to) = buffer.get_mut(len..len + c.len_utf8()) else {
+            break;
+        };
+        c.encode_utf8(to);
+        len += c.len_utf8();
+    }
+    buffer
+        .get(..len)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .unwrap_or_default()
+}
+
+/// What the status row says when a tab would pass `MAX_TABS`.
+const TABS_FULL: &str = "at most 32 tabs are open; Ctrl+W closes one";
+const _: () = assert!(MAX_TABS == 32, "TABS_FULL names the bound");
+/// What it says when the window's budget refuses to keep a tab.
+const NO_ROOM_FOR_TAB: &str = "no memory to keep the tab; it stays shown";
 
 /// The prompt a form carrying a password over plain http waits under.
 const PASSWORD_PROMPT: &str =
@@ -351,6 +427,9 @@ struct Loading {
     posted: Option<Posted>,
     /// The encoding the person chose for the page, kept for its entry.
     encoding: Option<td_charset::Encoding>,
+    /// How its first hop stands to its site, kept in its entry when it
+    /// is cut short.
+    context: Context,
     /// Told once the page waits for its sheets.
     styles: Receiver<()>,
     styling: bool,
@@ -434,6 +513,9 @@ struct Press {
     link: Option<usize>,
     /// An image with no link under the press, which a click opens.
     image: Option<td_html::document::NodeId>,
+    /// Control held at the press: a link or image clicked opens in a tab
+    /// behind the one shown.
+    behind: bool,
     count: u8,
     selecting: bool,
     moved: bool,
@@ -925,6 +1007,9 @@ pub struct App {
     current: Current,
     back: Vec<Entry>,
     forward: Vec<Entry>,
+    /// The window's tabs: the one shown is the state above, each other
+    /// parked (DESIGN.md §8, "Tabs").
+    tabs: Tabs<Parked>,
     loading: Option<Loading>,
     message: Option<Cow<'static, str>>,
     saving: Option<Saving>,
@@ -1298,6 +1383,9 @@ impl App {
         let blocking = Blocking::new(lists, renderer.budget()).map_err(|_| {
             td_alloc::string_in(renderer.budget(), "no memory for blocking").unwrap_or_default()
         })?;
+        let tabs = Tabs::new(renderer.budget()).map_err(|_| {
+            td_alloc::string_in(renderer.budget(), "no memory for the tabs").unwrap_or_default()
+        })?;
         Ok(Self {
             fetcher,
             cookies,
@@ -1334,6 +1422,7 @@ impl App {
             current: Current::new(Document::blank(), None),
             back: Vec::new(),
             forward: Vec::new(),
+            tabs,
             loading: None,
             message: None,
             saving: None,
@@ -1408,8 +1497,21 @@ impl App {
         Status::new(self.surface)
     }
 
+    /// The tab strip under the address row, while more than one tab is
+    /// open.
+    fn strip(&self) -> Option<Strip> {
+        if self.tabs.len() < 2 {
+            return None;
+        }
+        let y = i64::from(self.address_rect().height);
+        Strip::new(self.surface, y, self.tabs.active(), self.tabs.len())
+    }
+
     fn page_rect(&self) -> Rect {
-        let top = i64::from(self.address_rect().height);
+        let top = match self.strip() {
+            Some(strip) => strip.rect().y + i64::from(strip.rect().height),
+            None => i64::from(self.address_rect().height),
+        };
         let bottom = self.status().rect().y.max(top);
         Rect {
             x: 0,
@@ -1500,14 +1602,7 @@ impl App {
                     self.show_address();
                     self.focus = Focus::Page;
                 } else {
-                    // A page of td-web's own is no site of the target's.
-                    let led_by_its_site = by == Chooser::Page
-                        && shown.is_some_and(|page| cookies::same_site(page, &url));
-                    let context = if by == Chooser::Person || led_by_its_site {
-                        Context::SameSite
-                    } else {
-                        Context::CrossSiteNavigation
-                    };
+                    let context = self.context_for(&url, by);
                     self.load(url, fragment, Motion::New, None, context);
                 }
             }
@@ -1522,6 +1617,404 @@ impl App {
                 ));
             }
         }
+    }
+
+    /// How a navigation to `url` that `by` chose stands to its site.
+    fn context_for(&self, url: &Url, by: Chooser) -> Context {
+        // A page of td-web's own is no site of the target's.
+        let shown = self.current.doc.url.as_ref();
+        let led_by_its_site =
+            by == Chooser::Page && shown.is_some_and(|page| cookies::same_site(page, url));
+        if by == Chooser::Person || led_by_its_site {
+            Context::SameSite
+        } else {
+            Context::CrossSiteNavigation
+        }
+    }
+
+    // Tabs (DESIGN.md §8, "Tabs").
+
+    /// The tab shown let go: its navigation out stopped, its page and
+    /// what waited on the person let go; its history and the entry of
+    /// the page it shows or was going to given back.
+    fn leave_tab(&mut self) -> (Vec<Entry>, Vec<Entry>, Option<Entry>) {
+        self.let_pending_go();
+        // A navigation out: the page it goes to is the tab's, a new
+        // page's as it would have arrived, the page shown going back.
+        let going = self.loading.take().and_then(|loading| {
+            let Loading {
+                url,
+                fragment,
+                top,
+                answer,
+                stopped,
+                motion,
+                restores,
+                posted,
+                encoding,
+                context,
+                ..
+            } = loading;
+            stopped.0.store(true, Ordering::SeqCst);
+            if let Some(answer) = answer {
+                self.renderer.let_go(Dropped::Arrival(answer));
+            }
+            let entry = Entry {
+                url,
+                fragment,
+                top,
+                // A body that carried files' bytes is let go, as its answer
+                // would have let it go: never sent again.
+                posted: posted.map(Posted::kept),
+                encoding,
+                context,
+            };
+            (motion == Motion::New || restores).then_some((motion == Motion::New, entry))
+        });
+        let shown = match self.current.held.take() {
+            Some(held) => Some(held),
+            None => self.leaving(),
+        };
+        let here = match going {
+            Some((true, entry)) => {
+                if let Some(shown) = shown {
+                    push_bounded(&mut self.back, shown);
+                }
+                self.forward.clear();
+                Some(entry)
+            }
+            Some((false, entry)) => Some(entry),
+            None => shown,
+        };
+        let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
+        self.let_go_current(old);
+        self.press = None;
+        self.click = None;
+        self.hover = None;
+        self.hover_image = None;
+        self.drag_scrolled = None;
+        // The address row's suggestions and the folder row are the page
+        // shown's, and so are the encoding row and the page's keys: the
+        // next tab sets the focus, but a navigation it cannot start
+        // leaves it where it was.
+        self.let_suggestions_go();
+        self.filing = None;
+        if matches!(self.focus, Focus::Folder | Focus::Encoding) {
+            self.focus = Focus::Page;
+        }
+        (
+            std::mem::take(&mut self.back),
+            std::mem::take(&mut self.forward),
+            here,
+        )
+    }
+
+    /// What the tab shown is named by: its page's title, else its
+    /// address, as the window's title has them.
+    fn tab_name(&self) -> &str {
+        self.title.strip_suffix(self.suffix()).unwrap_or("New tab")
+    }
+
+    /// What ends the window's title after a page's name: ` - td-web`, and
+    /// ` (private)` while the window is private, as show_title has it.
+    fn suffix(&self) -> &'static str {
+        if self.private {
+            " - td-web (private)"
+        } else {
+            " - td-web"
+        }
+    }
+
+    /// The window's title with no page shown.
+    fn blank_title(&self) -> String {
+        td_alloc::string_in(&self.window_budget, self.suffix().trim_start_matches(" - "))
+            .unwrap_or_default()
+    }
+
+    /// The tab shown parked, as `leave_tab` leaves it, what it keeps
+    /// charged to the window's budget; none, and nothing changed, when
+    /// that budget refuses it.
+    fn park(&mut self) -> Option<Parked> {
+        let budget = &self.window_budget;
+        let label = td_alloc::BudgetString::copy(budget, tab_label(self.tab_name())).ok()?;
+        // A new page's navigation out puts the page shown on Back.
+        let going_new = self
+            .loading
+            .as_ref()
+            .is_some_and(|loading| loading.motion == Motion::New);
+        if going_new {
+            td_alloc::reserve_vec(budget, &mut self.back, 1).ok()?;
+        }
+        let shown = match &self.current.held {
+            Some(held) => held.held_bytes(),
+            None => {
+                self.current.doc.url.as_ref().map_or(0, |url| {
+                    url.origin().len() + url.path_and_query().len() + url.destination.host.len()
+                }) + self.current.fragment.as_ref().map_or(0, String::len)
+            }
+        };
+        let going = self.loading.as_ref().map_or(0, |loading| {
+            loading.url.origin().len()
+                + loading.url.path_and_query().len()
+                + loading.url.destination.host.len()
+                + loading.fragment.as_ref().map_or(0, String::len)
+        });
+        let bytes = list_bytes(&self.back, self.back.capacity())
+            + list_bytes(&self.forward, self.forward.capacity())
+            + shown
+            + going;
+        let held = self.window_budget.charge(bytes).ok()?;
+        let (back, forward, here) = self.leave_tab();
+        Some(Parked {
+            back,
+            forward,
+            here,
+            label,
+            _held: held,
+        })
+    }
+
+    /// `parked` shown: its history the window's, its entry loaded as a
+    /// reload loads it, a form's answer sent again only once the person
+    /// says so; a tab with no page has the address row.
+    fn unpark(&mut self, parked: Parked) {
+        match self.restore(parked) {
+            // A form's answer whose files were not kept is never fetched:
+            // its paper holds the entry, as its reload says.
+            Some(entry) if entry.posted.as_ref().is_some_and(|p| p.body.is_none()) => {
+                self.current.held = Some(entry);
+                self.show_address();
+                self.focus = Focus::Page;
+                self.message = Some(Cow::Borrowed(FILES_NOT_KEPT));
+            }
+            Some(entry) if entry.posted.is_some() => {
+                self.current.held = Some(entry);
+                self.ask_resend(Motion::Reload);
+            }
+            Some(entry) => {
+                let context = entry.context;
+                self.load_restoring(entry, Motion::Reload, true, context);
+            }
+            None => self.focus = Focus::Address,
+        }
+    }
+
+    /// `parked`'s history and title made the window's; its entry given
+    /// back.
+    fn restore(&mut self, parked: Parked) -> Option<Entry> {
+        let Parked {
+            back,
+            forward,
+            here,
+            label,
+            ..
+        } = parked;
+        self.back = back;
+        self.forward = forward;
+        let suffix = self.suffix();
+        self.title = match &here {
+            Some(_) => td_alloc::format_in(
+                &self.window_budget,
+                format_args!("{}{suffix}", label.as_str()),
+            )
+            .unwrap_or_default(),
+            None => self.blank_title(),
+        };
+        self.show_address();
+        self.redraw = true;
+        here
+    }
+
+    /// `parked`, refused its place in the table, given back as it was
+    /// left: its entry held on the paper, which `Ctrl+R` fetches.
+    fn put_back(&mut self, parked: Parked) {
+        self.current.held = self.restore(parked);
+        self.show_address();
+    }
+
+    /// The page laid again when the strip came or went, the pane's height
+    /// with it.
+    fn tabs_counted(&mut self, before: usize) {
+        if (before > 1) != (self.tabs.len() > 1) {
+            self.relayout();
+        }
+    }
+
+    /// A tab opened and shown with no page, last, or (`beside`) after the
+    /// tab shown and those opened from it, the tab shown parked; false
+    /// when it cannot be.
+    fn new_tab(&mut self, beside: bool) -> bool {
+        if !self.tabs.room() {
+            self.message = Some(Cow::Borrowed(TABS_FULL));
+            return false;
+        }
+        let Some(parked) = self.park() else {
+            self.message = Some(Cow::Borrowed(NO_ROOM_FOR_TAB));
+            return false;
+        };
+        match self.tabs.open_shown(beside, parked) {
+            Ok(()) => {
+                self.title = self.blank_title();
+                self.show_address();
+                self.focus = Focus::Address;
+                let _ = self.address.act(Action::SelectAll);
+                true
+            }
+            // Not reached: room was looked for.
+            Err(parked) => {
+                self.put_back(parked);
+                false
+            }
+        }
+    }
+
+    /// `reference` opened in a tab after the one shown: behind it, loaded
+    /// once it is first shown, or (`shown`) at once, as a link whose
+    /// `target` is `_blank` opens; its first fetch goes as the page that
+    /// led to it stands to its site, or as the person's choice (`by`) from
+    /// a list of td-web's own.
+    fn open_tab(&mut self, reference: Reference, shown: bool, by: Chooser) {
+        let Reference::Fetch { url, fragment } = reference else {
+            // Another scheme: named, as following it names it.
+            return self.follow(reference, by);
+        };
+        let context = self.context_for(&url, by);
+        if shown {
+            if self.new_tab(true) {
+                self.load(url, fragment, Motion::New, None, context);
+            }
+            return;
+        }
+        if !self.tabs.room() {
+            self.message = Some(Cow::Borrowed(TABS_FULL));
+            return;
+        }
+        let entry = Entry {
+            url,
+            fragment,
+            top: None,
+            posted: None,
+            encoding: None,
+            context,
+        };
+        let budget = &self.window_budget;
+        let mut name = [0u8; MAX_TAB_LABEL];
+        let host = &entry.url.destination.host;
+        let name = marked(&mut name, host, entry.url.path_and_query());
+        let kept = td_alloc::BudgetString::copy(budget, name)
+            .ok()
+            .zip(budget.charge(entry.held_bytes()).ok());
+        let Some((label, held)) = kept else {
+            self.message = Some(Cow::Borrowed(NO_ROOM_FOR_TAB));
+            return;
+        };
+        let before = self.tabs.len();
+        let parked = Parked {
+            back: Vec::new(),
+            forward: Vec::new(),
+            here: Some(entry),
+            label,
+            _held: held,
+        };
+        self.message = Some(Cow::Borrowed(match self.tabs.open_behind(parked) {
+            Ok(()) => "opened in a tab behind; Ctrl+Tab shows it",
+            Err(_) => TABS_FULL,
+        }));
+        self.tabs_counted(before);
+    }
+
+    /// Tab `to` shown, the one shown parked.
+    fn show_tab(&mut self, to: usize) {
+        if to == self.tabs.active() || to >= self.tabs.len() {
+            return;
+        }
+        let Some(parked) = self.park() else {
+            self.message = Some(Cow::Borrowed(NO_ROOM_FOR_TAB));
+            return;
+        };
+        match self.tabs.show(to, parked) {
+            Ok(tab) => self.unpark(tab),
+            // Not reached: the tab and its room were looked for.
+            Err(tab) => self.put_back(tab),
+        }
+    }
+
+    /// The tab shown closed, kept to open again where the budget keeps
+    /// it, and the next shown; the window with its last tab.
+    fn close_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            self.quit = true;
+            return;
+        }
+        let kept = self.park();
+        if kept.is_none() {
+            drop(self.leave_tab());
+        }
+        let before = self.tabs.len();
+        if let Some(next) = self.tabs.close(kept) {
+            self.unpark(next);
+        }
+        self.tabs_counted(before);
+    }
+
+    /// Tab `at` closed: the one shown as `Ctrl+W` closes it, another
+    /// behind it.
+    fn close_tab_at(&mut self, at: usize) {
+        if at == self.tabs.active() {
+            return self.close_tab();
+        }
+        let before = self.tabs.len();
+        self.tabs.close_behind(at);
+        self.tabs_counted(before);
+    }
+
+    /// The last tab closed opened again in its place and shown.
+    fn reopen_tab(&mut self) {
+        if !self.tabs.can_reopen() {
+            self.message = Some(Cow::Borrowed(if self.tabs.room() {
+                "no closed tab to open again"
+            } else {
+                TABS_FULL
+            }));
+            return;
+        }
+        let Some(parked) = self.park() else {
+            self.message = Some(Cow::Borrowed(NO_ROOM_FOR_TAB));
+            return;
+        };
+        match self.tabs.reopen(parked) {
+            Ok(tab) => self.unpark(tab),
+            // Not reached: a closed tab and room were looked for.
+            Err(tab) => self.put_back(tab),
+        }
+    }
+
+    /// A tab key: `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab`,
+    /// `Ctrl+1` to `Ctrl+8`, `Ctrl+9` (the last) and `Ctrl+Shift+T`.
+    /// False for any other chord.
+    fn tab_key(&mut self, chord: &str) -> bool {
+        let (count, active) = (self.tabs.len(), self.tabs.active());
+        match chord {
+            "C-t" => {
+                self.new_tab(false);
+            }
+            "C-w" => self.close_tab(),
+            "C-Tab" => self.show_tab((active + 1) % count.max(1)),
+            "C-S-Tab" => self.show_tab((active + count.max(1) - 1) % count.max(1)),
+            "C-9" => self.show_tab(count.saturating_sub(1)),
+            "C-S-t" => self.reopen_tab(),
+            _ => {
+                let Some(digit) = chord
+                    .strip_prefix("C-")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|n| (1..=8).contains(n) && chord.len() == 3)
+                else {
+                    return false;
+                };
+                self.show_tab(digit - 1);
+            }
+        }
+        true
     }
 
     /// Scrolls to the element the fragment names, else the top.
@@ -1571,6 +2064,7 @@ impl App {
             top,
             posted: None,
             encoding: None,
+            context,
         };
         self.load_restoring(entry, motion, false, context);
     }
@@ -1587,6 +2081,7 @@ impl App {
             top,
             posted,
             encoding,
+            context: _,
         } = entry;
         let refused = |app: &mut Self, url: Url, fragment: Option<String>, top, posted| {
             if restores {
@@ -1596,6 +2091,7 @@ impl App {
                     top,
                     posted,
                     encoding,
+                    context,
                 });
             }
         };
@@ -1692,6 +2188,7 @@ impl App {
             styling: false,
             posted,
             encoding,
+            context,
             tally,
         });
         // The navigation's page is made before the page shown is laid
@@ -2048,6 +2545,8 @@ impl App {
                 .or_else(|| self.current.relayout.as_ref().and_then(|r| r.top)),
             posted: None,
             encoding: self.current.encoding,
+            // Fetched again, a page shown is the person's choice.
+            context: Context::SameSite,
         })
     }
 
@@ -2153,7 +2652,9 @@ impl App {
             return self.ask_resend(Motion::Reload);
         }
         if let Some(held) = self.current.held.take() {
-            self.load_restoring(held, Motion::Reload, true, same);
+            // A navigation cut short goes again as it stood to its site.
+            let context = held.context;
+            self.load_restoring(held, Motion::Reload, true, context);
         } else if let Some(entry) = self.entry() {
             // In the encoding the person chose for it, if they did.
             self.load_restoring(entry, Motion::Reload, false, same);
@@ -2286,6 +2787,7 @@ impl App {
             restores,
             posted,
             encoding,
+            context,
             ..
         } = loading;
         stopped.0.store(true, Ordering::SeqCst);
@@ -2299,6 +2801,7 @@ impl App {
                 top,
                 posted,
                 encoding,
+                context,
             });
         }
         true
@@ -2988,7 +3491,10 @@ impl App {
         self.refresh_hover();
     }
 
-    fn follow_link(&mut self, link: usize) {
+    /// Follows laid link `link`: in a tab behind the one shown when
+    /// `behind`, in a new tab shown when its `target` is `_blank`, else in
+    /// the tab shown.
+    fn follow_link(&mut self, link: usize, behind: bool) {
         // A link on a list td-web wrote is the person's choice of an
         // address the profile kept, as one typed is.
         let by = if self.current.doc.own_list {
@@ -2997,6 +3503,8 @@ impl App {
             Chooser::Page
         };
         match self.link_target(link) {
+            Some(Ok(reference)) if behind => self.open_tab(reference, false, by),
+            Some(Ok(reference)) if self.targets_blank(link) => self.open_tab(reference, true, by),
             Some(Ok(reference)) => self.follow(reference, by),
             Some(Err(why)) => {
                 self.message = Some(status_message(
@@ -3020,6 +3528,23 @@ impl App {
             .and_then(|page| page.tree.base())
             .and_then(|href| url.join(href).ok());
         Some(base.unwrap_or_else(|| url.clone()))
+    }
+
+    /// Whether laid link `link` names a new browsing context: its
+    /// `target` is `_blank`, ASCII case-insensitively.
+    fn targets_blank(&self, link: usize) -> bool {
+        let Some(laid) = self.current.laid() else {
+            return false;
+        };
+        let Some(&(node, _)) = self.current.view.ring(laid).get(link) else {
+            return false;
+        };
+        laid.tree()
+            .document()
+            .node(node)
+            .and_then(|node| node.element())
+            .and_then(|element| element.attribute("target"))
+            .is_some_and(|target| target.eq_ignore_ascii_case("_blank"))
     }
 
     /// Where laid link `link` goes.
@@ -3047,14 +3572,16 @@ impl App {
     }
 
     /// Opens an image's address, its chosen candidate or its `src`, as a
-    /// click on an image with no link does.
-    fn follow_src(&mut self, image: td_html::document::NodeId) {
+    /// click on an image with no link does: in a tab behind the one
+    /// shown when `behind`.
+    fn follow_src(&mut self, image: td_html::document::NodeId, behind: bool) {
         let target = (|| {
             let src = self.image_address(image)?;
             let base = self.base()?;
             Some(td_url::resolve(&base, src.trim()))
         })();
         match target {
+            Some(Ok(reference)) if behind => self.open_tab(reference, false, Chooser::Page),
             Some(Ok(reference)) => self.follow(reference, Chooser::Page),
             Some(Err(why)) => {
                 self.message = Some(status_message(
@@ -3825,6 +4352,7 @@ impl App {
                         resent,
                     }),
                     encoding: None,
+                    context,
                 };
                 self.load_restoring(entry, Motion::New, false, context);
             }
@@ -3935,9 +4463,9 @@ impl App {
             "S-Left" | "S-Right" | "C-S-Left" | "C-S-Right" | "S-Up" | "S-Down" => {
                 return self.extend_by(chord);
             }
-            "Return" => {
+            "Return" | "C-Return" => {
                 if let Some(link) = self.current.view.focus {
-                    self.follow_link(link);
+                    self.follow_link(link, chord == "C-Return");
                 }
                 return;
             }
@@ -4713,7 +5241,8 @@ impl App {
         // Nothing of the mode left crosses into the other: the navigation
         // out is stopped and its answer dropped, the page shown let go with
         // its pictures still to come, its held entry and form body, and the
-        // steps back and forward.
+        // steps back and forward; every other tab, and every tab closed,
+        // with its history, entry and form bodies (DESIGN.md, "Tabs").
         self.end_loading();
         self.let_pending_go();
         let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
@@ -4724,6 +5253,9 @@ impl App {
         self.hover_image = None;
         self.back.clear();
         self.forward.clear();
+        let before = self.tabs.len();
+        self.tabs.close_others(drop);
+        self.tabs_counted(before);
         self.let_suggestions_go();
         self.show_title();
         self.show_address();
@@ -4759,6 +5291,9 @@ impl App {
         if self.focus == Focus::Page && self.field_key(chord, clipboard) {
             return;
         }
+        if self.tab_key(chord) {
+            return;
+        }
         match chord {
             "C-l" | "F6" => {
                 self.focus = Focus::Address;
@@ -4768,7 +5303,7 @@ impl App {
             "C-r" | "F5" => return self.reload(),
             "M-Left" => return self.step(Motion::Back),
             "M-Right" => return self.step(Motion::Forward),
-            "C-q" | "C-w" => {
+            "C-q" => {
                 self.quit = true;
                 return;
             }
@@ -4924,18 +5459,19 @@ impl App {
         }
     }
 
-    fn pointer(&mut self, phase: PointerPhase, x: i64, y: i64, extend: bool) {
+    fn pointer(&mut self, phase: PointerPhase, x: i64, y: i64, extend: bool, behind: bool) {
         match phase {
-            PointerPhase::Press => self.press(x, y, extend),
+            PointerPhase::Press => self.press(x, y, extend, behind),
             PointerPhase::Move => self.drag(x, y),
             PointerPhase::Release => self.release(x, y),
         }
     }
 
-    /// A press: in the address row, its caret; on the page, a click, a
-    /// drag or a double or triple click begins, Shift extending the
-    /// selection from its anchor.
-    fn press(&mut self, x: i64, y: i64, extend: bool) {
+    /// A press: in the address row, its caret; on the tab strip, a tab
+    /// shown or closed; on the page, a click, a drag or a double or
+    /// triple click begins, Shift extending the selection from its
+    /// anchor, Control (`behind`) opening a link clicked in a tab behind.
+    fn press(&mut self, x: i64, y: i64, extend: bool, behind: bool) {
         self.press = None;
         self.drag_scrolled = None;
         let click = self.click.take();
@@ -4944,6 +5480,14 @@ impl App {
             self.focus = Focus::Address;
             if let Some(entry) = TextEntry::new(self.surface, address) {
                 self.address.place(entry, x, y, false);
+            }
+            return;
+        }
+        if let Some(strip) = self.strip().filter(|strip| strip.rect().contains(x, y)) {
+            match strip.hit(x, y) {
+                Some(TabHit::Select(at)) => self.show_tab(at),
+                Some(TabHit::Close(at)) => self.close_tab_at(at),
+                None => {}
             }
             return;
         }
@@ -5012,6 +5556,7 @@ impl App {
             anchor,
             link,
             image,
+            behind,
             count,
             selecting: extend,
             moved: false,
@@ -5104,7 +5649,7 @@ impl App {
                     // so a field focused before leaves it.
                     None => {
                         self.current.view.focus = Some(link);
-                        self.follow_link(link);
+                        self.follow_link(link, press.behind);
                     }
                 }
             }
@@ -5113,7 +5658,7 @@ impl App {
             // masked again.
             (None, Some(image)) => {
                 self.current.view.focus = None;
-                self.follow_src(image);
+                self.follow_src(image, press.behind);
             }
             (None, None) => {
                 self.current.view.focus = None;
@@ -5431,7 +5976,16 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ),
     ("F8", "body text in Sans or Serif"),
     ("F9", "the page without its own styles, or with them"),
-    ("Ctrl+Q, Ctrl+W", "close"),
+    ("Ctrl+T", "a new tab"),
+    ("Ctrl+Tab, Ctrl+Shift+Tab", "next or previous tab"),
+    ("Ctrl+1..Ctrl+8, Ctrl+9", "that tab, or the last"),
+    (
+        "Ctrl+click, Ctrl+Return",
+        "open a link in a tab behind, loaded when shown",
+    ),
+    ("Ctrl+W", "close the tab; the window with its last"),
+    ("Ctrl+Shift+T", "open the last tab closed again"),
+    ("Ctrl+Q", "close the window"),
 ];
 
 impl Handler for App {
@@ -5504,12 +6058,12 @@ impl Handler for App {
                 x,
                 y,
                 extend,
-                ..
+                follow,
             } => {
                 if phase == PointerPhase::Press {
                     self.message = None;
                 }
-                self.pointer(phase, x, y, extend);
+                self.pointer(phase, x, y, extend, follow);
             }
             Input::CancelPointer => {
                 self.press = None;
@@ -5689,6 +6243,23 @@ impl App {
                 .address
                 .field("an address, or Ctrl+L", focused, focused);
             entry.emit(field, bounds, &mut |draw| canvas.draw(draw));
+        }
+        if let Some(strip) = self.strip() {
+            // The tab shown by its page's title, marked while it loads;
+            // each other by the name it was parked with.
+            let mark = if self.loading.is_some() {
+                LOADING_MARK
+            } else {
+                ""
+            };
+            let name = self.tab_name();
+            let mut buffer = [0u8; MAX_TAB_LABEL + LOADING_MARK.len()];
+            let shown = marked(&mut buffer, mark, tab_label(name));
+            let labels = self.tabs.iter().map(|tab| match tab {
+                Some(parked) => (parked.label.as_str(), false),
+                None => (shown, false),
+            });
+            strip.emit(labels, bounds, &mut |draw| canvas.draw(draw));
         }
         let page = self.page_rect();
         match &self.current.doc.body {
@@ -6293,6 +6864,403 @@ mod tests {
         assert_eq!(app.back.len(), 1, "a reload is no step");
     }
 
+    /// The URLs `table` was asked for since `from`.
+    fn asked_since(table: &Table, from: usize) -> Vec<String> {
+        table.urls().get(from..).unwrap_or_default().to_vec()
+    }
+
+    /// A press and release at `at` with Control held.
+    fn control_click(app: &mut App, (x, y): (i64, i64)) {
+        for phase in [PointerPhase::Press, PointerPhase::Release] {
+            let pointer = Input::Pointer {
+                phase,
+                x,
+                y,
+                extend: false,
+                follow: true,
+            };
+            app.input(pointer, &mut Board::default());
+        }
+    }
+
+    /// A tab keeps its history and its place but not its page: left, its
+    /// page goes; shown again, its page is fetched again as a reload
+    /// fetches it and opens at the text it was left at. `Ctrl+T` opens a
+    /// tab with no page, the address row focused; `Ctrl+Tab`,
+    /// `Ctrl+Shift+Tab`, `Ctrl+1` to `Ctrl+8` and `Ctrl+9` choose one.
+    #[test]
+    fn tabs_keep_their_history_and_place_and_load_their_page_when_shown() {
+        let long = format!("<title>Long</title>{}", numbered(200));
+        let table = Arc::new(site().page("https://example.org/long", "text/html", &long));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org");
+        typed(&mut app, "example.org/long");
+        key(&mut app, "PageDown");
+        key(&mut app, "PageDown");
+        let left_at = line_text(&app, top_line(&app));
+        assert_ne!(left_at, "line 0");
+        key(&mut app, "C-t");
+        assert_eq!((app.tabs.len(), app.tabs.active()), (2, 1));
+        assert_eq!(app.focus, Focus::Address);
+        assert_eq!(app.address.text(), "");
+        assert_eq!(app.title(), "td-web");
+        assert!(
+            matches!(app.current.doc.body, Body::Blank),
+            "its page let go"
+        );
+        assert_eq!(history(&app), (vec![], vec![]));
+        typed(&mut app, "example.org/b");
+        assert_eq!(app.title(), "B - td-web");
+        let from = table.urls().len();
+        key(&mut app, "C-S-Tab");
+        assert_eq!(app.tabs.active(), 0);
+        settle(&mut app);
+        assert_eq!(asked_since(&table, from), ["https://example.org/long"]);
+        assert_eq!(app.title(), "Long - td-web");
+        assert_eq!(history(&app).0, ["https://example.org/"]);
+        assert_eq!(
+            line_text(&app, top_line(&app)),
+            left_at,
+            "the text it was left at"
+        );
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        assert_eq!(app.title(), "B - td-web");
+        assert_eq!(history(&app), (vec![], vec![]));
+        // Round from the last to the first, and by place.
+        key(&mut app, "C-Tab");
+        assert_eq!(app.tabs.active(), 0);
+        settle(&mut app);
+        key(&mut app, "C-9");
+        assert_eq!(app.tabs.active(), 1);
+        settle(&mut app);
+        key(&mut app, "C-1");
+        assert_eq!(app.tabs.active(), 0);
+        settle(&mut app);
+        let from = table.urls().len();
+        key(&mut app, "C-1");
+        key(&mut app, "C-3");
+        assert_eq!(app.tabs.active(), 0, "the tab shown, or none");
+        assert!(app.loading.is_none());
+        assert_eq!(asked_since(&table, from), Vec::<String>::new());
+        idle(&app);
+    }
+
+    /// A tab left while its navigation is out keeps the page it was going
+    /// to, the page shown on its Back as that navigation would have put
+    /// it; shown again, the page it was going to is fetched.
+    #[test]
+    fn a_tab_left_while_it_loads_goes_on_to_its_page_when_shown() {
+        let table = Arc::new(site());
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org");
+        type_address(&mut app, "example.org/a");
+        assert!(app.loading.is_some());
+        key(&mut app, "C-t");
+        assert!(app.loading.is_none(), "its navigation stopped");
+        key(&mut app, "C-1");
+        settle(&mut app);
+        assert_eq!(app.title(), "A - td-web");
+        assert_eq!(history(&app).0, ["https://example.org/"]);
+        idle(&app);
+    }
+
+    /// `Ctrl+click`, or `Ctrl+Return` on the focused link, opens the link
+    /// in a tab behind the one shown, fetching nothing until it is shown,
+    /// the strip coming and the page laid again in the shorter pane; a
+    /// link from another site's page sends no Strict cookie when its tab
+    /// first loads it, as the link followed would not.
+    #[test]
+    fn a_link_opens_in_a_tab_behind_loaded_when_it_is_shown() {
+        let table = Arc::new(cookie_sites());
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/");
+        let pane = app.page_rect();
+        let from = table.urls().len();
+        let link = point(&app, 0, 1);
+        control_click(&mut app, link);
+        assert_eq!((app.tabs.len(), app.tabs.active()), (2, 0));
+        assert_eq!(app.title(), "Home - td-web", "the page shown stays");
+        assert_eq!(
+            asked_since(&table, from),
+            Vec::<String>::new(),
+            "nothing fetched"
+        );
+        assert_eq!(app.page_rect().y, pane.y + (ROW as i64));
+        relaid(&mut app);
+        assert_eq!(laid(&app).want.height, f64::from(app.page_rect().height));
+        // Shown, it is fetched as the site's own link: Strict and all.
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        let next = (
+            "https://example.org/next".to_string(),
+            "s=1; l=1".to_string(),
+        );
+        assert_eq!(table.sent().last(), Some(&next));
+        assert_eq!(app.address.text(), "https://example.org/next");
+        // From another site's page, by Ctrl+Return: no Strict one.
+        typed(&mut app, "other.example/");
+        key(&mut app, "Tab");
+        key(&mut app, "C-Return");
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.title(), "Other - td-web");
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        let next = ("https://example.org/next".to_string(), "l=1".to_string());
+        assert_eq!(table.sent().last(), Some(&next));
+        idle(&app);
+    }
+
+    /// A navigation cut short by a change of tab keeps how it stood to its
+    /// site: a link from another site's page, opened behind and left
+    /// before it answers, stopped on its paper and loaded by `Ctrl+R`, or
+    /// followed in the tab shown and left, sends no Strict cookie when it
+    /// goes again.
+    #[test]
+    fn a_navigation_cut_short_by_a_change_of_tab_keeps_its_site() {
+        let table = Arc::new(cookie_sites());
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/");
+        typed(&mut app, "other.example/");
+        let lax = ("https://example.org/next".to_string(), "l=1".to_string());
+        // Opened behind, shown, and left before it answers.
+        let link = point(&app, 0, 1);
+        control_click(&mut app, link);
+        key(&mut app, "C-Tab");
+        assert!(app.loading.is_some());
+        key(&mut app, "C-1");
+        idle(&app);
+        settle(&mut app);
+        key(&mut app, "C-2");
+        settle(&mut app);
+        assert_eq!(table.sent().last(), Some(&lax));
+        // Stopped on its paper, then loaded again.
+        key(&mut app, "C-w");
+        settle(&mut app);
+        let link = point(&app, 0, 1);
+        control_click(&mut app, link);
+        key(&mut app, "C-Tab");
+        key(&mut app, "Escape");
+        assert!(app.current.held.is_some(), "the paper holds it");
+        idle(&app);
+        key(&mut app, "C-r");
+        settle(&mut app);
+        assert_eq!(table.sent().last(), Some(&lax));
+        // Followed in the tab shown, and left before it answers.
+        key(&mut app, "C-w");
+        settle(&mut app);
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        assert!(app.loading.is_some());
+        key(&mut app, "C-t");
+        idle(&app);
+        key(&mut app, "C-1");
+        settle(&mut app);
+        assert_eq!(app.address.text(), "https://example.org/next");
+        assert_eq!(table.sent().last(), Some(&lax));
+        idle(&app);
+    }
+
+    /// An image in no link clicked with Control held opens its address in
+    /// a tab behind, which sends its cookies as the page led to it.
+    #[test]
+    fn an_unlinked_image_clicked_with_control_opens_behind() {
+        let table = Arc::new(cookie_sites());
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/");
+        typed(&mut app, "other.example/i");
+        wait(&mut app, |app| app.slots.out() == 0);
+        let image = point(&app, 0, 1);
+        control_click(&mut app, image);
+        assert_eq!((app.tabs.len(), app.tabs.active()), (2, 0));
+        let parked = app.tabs.iter().flatten().next().unwrap();
+        let here = parked.here.as_ref().unwrap();
+        assert_eq!(here.url.text(), "https://example.org/pic");
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        assert_eq!(app.address.text(), "https://example.org/pic");
+        let lax = ("https://example.org/pic".to_string(), "l=1".to_string());
+        assert_eq!(table.sent().last(), Some(&lax));
+        idle(&app);
+    }
+
+    /// A link whose `target` is `_blank` opens in a new tab shown at once,
+    /// beside the one it was on, which keeps its page's history.
+    #[test]
+    fn a_link_targeting_blank_opens_in_a_new_tab() {
+        let table = Table::default()
+            .page(
+                "https://example.org/",
+                "text/html",
+                "<title>Home</title><p><a href=/a target=_BLANK>to a</a>",
+            )
+            .page("https://example.org/a", "text/html", "<title>A</title>a");
+        let mut app = app(table);
+        typed(&mut app, "example.org");
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        assert_eq!((app.tabs.len(), app.tabs.active()), (2, 1));
+        settle(&mut app);
+        assert_eq!(app.title(), "A - td-web");
+        assert_eq!(history(&app), (vec![], vec![]));
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        assert_eq!(app.title(), "Home - td-web");
+        idle(&app);
+    }
+
+    /// `Ctrl+W` closes the tab shown and shows the one after it, else the
+    /// one before; `Ctrl+Shift+T` opens the last closed again, its history
+    /// with it; `Ctrl+W` on the last tab closes the window.
+    #[test]
+    fn closing_a_tab_shows_the_next_and_ctrl_shift_t_opens_it_again() {
+        let mut app = app(site());
+        typed(&mut app, "example.org");
+        typed(&mut app, "example.org/a");
+        key(&mut app, "C-t");
+        typed(&mut app, "example.org/b");
+        key(&mut app, "C-t");
+        typed(&mut app, "example.org/c");
+        key(&mut app, "C-2");
+        settle(&mut app);
+        key(&mut app, "C-w");
+        assert_eq!((app.tabs.len(), app.tabs.active()), (2, 1));
+        settle(&mut app);
+        assert_eq!(app.title(), "C - td-web", "the one after");
+        key(&mut app, "C-w");
+        assert_eq!((app.tabs.len(), app.tabs.active()), (1, 0));
+        settle(&mut app);
+        assert_eq!(app.title(), "A - td-web", "the one before");
+        assert!(app.strip().is_none());
+        key(&mut app, "C-S-t");
+        assert_eq!((app.tabs.len(), app.tabs.active()), (2, 1));
+        settle(&mut app);
+        assert_eq!(app.title(), "C - td-web");
+        key(&mut app, "C-S-t");
+        assert_eq!((app.tabs.len(), app.tabs.active()), (3, 1), "at its place");
+        settle(&mut app);
+        assert_eq!(app.title(), "B - td-web");
+        key(&mut app, "C-S-t");
+        assert_eq!(app.status_text(), "no closed tab to open again");
+        key(&mut app, "C-1");
+        settle(&mut app);
+        assert_eq!(history(&app).0, ["https://example.org/"]);
+        for _ in 0..2 {
+            key(&mut app, "C-w");
+            assert!(!app.quit);
+        }
+        key(&mut app, "C-w");
+        assert!(app.quit, "the last tab closes the window");
+        idle(&app);
+    }
+
+    /// The strip names each tab, the one shown by its page's title marked
+    /// while it loads; a click shows a tab, and its close mark closes it.
+    #[test]
+    fn the_tab_strip_names_the_tabs_and_takes_clicks() {
+        let mut app = app(site());
+        typed(&mut app, "example.org");
+        assert!(
+            !framed_text(&mut app).contains("Home"),
+            "no strip for one tab"
+        );
+        key(&mut app, "C-t");
+        type_address(&mut app, "example.org/a");
+        let text = framed_text(&mut app);
+        assert!(text.contains("Home"), "{text}");
+        assert!(text.contains("… New tab"), "{text}");
+        settle(&mut app);
+        let text = framed_text(&mut app);
+        assert!(text.contains("A") && !text.contains("…"), "{text}");
+        let strip = app.strip().unwrap();
+        let first = strip.tab(0).unwrap();
+        app.mouse(PointerPhase::Press, (first.x + 4, first.y + 4), false);
+        app.mouse(PointerPhase::Release, (first.x + 4, first.y + 4), false);
+        assert_eq!(app.tabs.active(), 0);
+        settle(&mut app);
+        assert_eq!(app.title(), "Home - td-web");
+        let close = strip.close(1).unwrap();
+        app.mouse(PointerPhase::Press, (close.x + 4, close.y + 4), false);
+        assert_eq!((app.tabs.len(), app.tabs.active()), (1, 0));
+        assert_eq!(app.title(), "Home - td-web", "the tab shown stays");
+        idle(&app);
+    }
+
+    /// A tab left on a form's answer keeps the form's body: shown again,
+    /// it sends the form again only once the person says so, and as the
+    /// form was first sent; any other key leaves the paper, its entry
+    /// held for a reload.
+    #[test]
+    fn a_tab_on_a_forms_answer_asks_before_sending_it_again() {
+        let form = "<title>F</title><form method=post action=https://bank.example/t>\
+                    <input name=to value=x><input type=submit id=go></form>";
+        let table = Arc::new(
+            site()
+                .page("https://evil.example/f", "text/html", form)
+                .reply(
+                    "POST https://bank.example/t",
+                    200,
+                    &[("content-type", "text/html")],
+                    b"<title>T</title>",
+                ),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "evil.example/f");
+        let at = on_control(&app, by_id(&app, "go"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert_eq!(app.title(), "T - td-web");
+        key(&mut app, "C-t");
+        let from = table.urls().len();
+        let posts = || table.posts.lock().unwrap().clone();
+        let posted = posts();
+        assert_eq!(posted.len(), 1);
+        key(&mut app, "C-1");
+        assert_eq!(app.status_text(), RESEND_PROMPT);
+        assert!(app.loading.is_none(), "nothing sent unasked");
+        key(&mut app, "x");
+        assert_eq!(asked_since(&table, from), Vec::<String>::new());
+        assert_eq!(app.address.text(), "https://bank.example/t");
+        key(&mut app, "C-r");
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(app.title(), "T - td-web");
+        assert_eq!(asked_since(&table, from), ["https://bank.example/t"]);
+        assert_eq!(posts(), [posted.clone(), posted].concat(), "the same form");
+        idle(&app);
+    }
+
+    /// A parked tab's history and entry are charged to the window's
+    /// budget while it is parked and given back when it is shown; a
+    /// budget that refuses them leaves the tab shown and says so.
+    #[test]
+    fn a_parked_tab_is_charged_to_the_window_and_refused_without_room() {
+        let mut app = app(site());
+        typed(&mut app, "example.org");
+        typed(&mut app, "example.org/a");
+        key(&mut app, "C-t");
+        let parked = app.tabs.iter().flatten().next().unwrap();
+        let held = list_bytes(&parked.back, parked.back.capacity())
+            + parked.here.as_ref().map_or(0, Entry::held_bytes);
+        assert!(held > list_bytes(&[], parked.back.capacity()));
+        assert_eq!(parked._held.bytes(), held, "its history and entry");
+        assert!(parked._held.budget().ptr_eq(&app.window_budget));
+        assert!(parked.label.budget().ptr_eq(&app.window_budget));
+        key(&mut app, "C-1");
+        settle(&mut app);
+        let parent = app.window_budget.try_clone().unwrap();
+        app.window_budget = parent.child(Budget::metadata_bytes() + 16).unwrap();
+        key(&mut app, "C-t");
+        assert_eq!(app.tabs.len(), 2, "no tab opened");
+        assert_eq!(app.tabs.active(), 0);
+        assert_eq!(app.status_text(), NO_ROOM_FOR_TAB);
+        assert_eq!(app.title(), "A - td-web", "the page shown stays");
+        assert!(matches!(app.current.doc.body, Body::Page(_)));
+        app.window_budget = parent;
+        idle(&app);
+    }
+
     #[test]
     fn a_stopped_step_leaves_the_history_as_it_was() {
         let pages = [
@@ -6418,6 +7386,7 @@ mod tests {
                 }),
                 posted: None,
                 encoding: None,
+                context: Context::SameSite,
             };
             // The page's tally, and the host, origin, path and fragment,
             // each need one buffer.
@@ -6494,24 +7463,24 @@ mod tests {
         pictured(&mut app);
         idle(&app);
         let image = laid(&app).tree().pictures()[0];
-        app.follow_src(image);
+        app.follow_src(image, false);
         assert!(app.status_text().starts_with("the picture is not opened: "));
-        app.follow_link(0);
+        app.follow_link(0, false);
         assert!(app.status_text().starts_with("the link is not followed: "));
-        app.follow_link(1);
+        app.follow_link(1, false);
         assert_eq!(app.status_text(), "td-web does not open mailto addresses");
         while td_alloc::Reservations::admit_allocation(&root).is_ok() {}
-        app.follow_src(image);
+        app.follow_src(image, false);
         assert!(matches!(
             app.message,
             Some(Cow::Borrowed("the picture is not opened"))
         ));
-        app.follow_link(0);
+        app.follow_link(0, false);
         assert!(matches!(
             app.message,
             Some(Cow::Borrowed("the link is not followed"))
         ));
-        app.follow_link(1);
+        app.follow_link(1, false);
         assert!(matches!(
             app.message,
             Some(Cow::Borrowed("td-web does not open this address scheme"))
@@ -7530,6 +8499,176 @@ mod tests {
         );
     }
 
+    /// The private toggle closes every other tab and lets the tabs closed
+    /// go, so no tab, history step or closed tab of one mode is shown,
+    /// stepped to or opened again in the other, and every tab of a mode
+    /// sends that mode's cookies.
+    #[test]
+    fn no_tab_crosses_the_private_toggle() {
+        let dir = td_fs::TempDir::new("td-web-private").unwrap();
+        let kept_one = [("content-type", "text/plain"), ("set-cookie", "p=1")];
+        let table = Arc::new(cookie_sites().reply("https://example.org/p", 200, &kept_one, b"p"));
+        let mut app = app_with_profile(table.clone(), &dir);
+        typed(&mut app, "example.org/");
+        // A tab behind, a tab with a history, and a tab closed, the tab
+        // shown after it loading.
+        key(&mut app, "Tab");
+        key(&mut app, "C-Return");
+        key(&mut app, "C-t");
+        typed(&mut app, "example.org/next");
+        typed(&mut app, "other.example/");
+        key(&mut app, "C-t");
+        typed(&mut app, "other.example/i");
+        key(&mut app, "C-w");
+        type_address(&mut app, "example.org/next");
+        assert!(app.loading.is_some());
+        assert_eq!(app.tabs.len(), 3);
+        assert!(app.tabs.can_reopen());
+        key(&mut app, "C-S-p");
+        settle(&mut app);
+        assert!(app.private);
+        assert_eq!(app.tabs.len(), 1, "every other tab closed");
+        assert!(!app.tabs.can_reopen(), "no closed tab kept");
+        assert!(app.back.is_empty() && app.current.doc.url.is_none());
+        key(&mut app, "C-S-t");
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.status_text(), "no closed tab to open again");
+        // Its tabs share its jar, and are named as its title has them.
+        typed(&mut app, "example.org/p");
+        typed(&mut app, "example.org/");
+        key(&mut app, "C-t");
+        assert_eq!(app.title, "td-web (private)");
+        let names: Vec<&str> = app
+            .tabs
+            .iter()
+            .flatten()
+            .map(|t| t.label.as_str())
+            .collect();
+        assert_eq!(names, ["Home"]);
+        typed(&mut app, "example.org/next");
+        let sent = table.sent().last().unwrap().1.clone();
+        assert_eq!(sent, "p=1; s=1; l=1", "the private jar");
+        key(&mut app, "C-1");
+        assert_eq!(app.title, "Home - td-web (private)");
+        settle(&mut app);
+        key(&mut app, "C-t");
+        typed(&mut app, "other.example/");
+        key(&mut app, "C-w");
+        settle(&mut app);
+        assert_eq!(app.tabs.len(), 2);
+        key(&mut app, "C-S-p");
+        settle(&mut app);
+        assert!(!app.private);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(!app.tabs.can_reopen());
+        assert!(app.back.is_empty() && app.current.doc.url.is_none());
+        key(&mut app, "C-t");
+        typed(&mut app, "example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "s=1; l=1", "the window's");
+        let rows = history_rows(&app);
+        assert!(!rows.iter().any(|row| row.contains("/p ")), "{rows:?}");
+    }
+
+    /// A tab opened behind is no visit until it is shown and fetched;
+    /// shown again and fetched again, it is one more; a private window's
+    /// tabs record none.
+    #[test]
+    fn a_tab_records_its_page_when_it_fetches_it() {
+        let dir = td_fs::TempDir::new("td-web-history").unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        typed(&mut app, "example.org/");
+        key(&mut app, "Tab");
+        key(&mut app, "C-Return");
+        assert_eq!(history_rows(&app), ["https://example.org/ Home 1"]);
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        let both = ["https://example.org/ Home 1", "https://example.org/next  1"];
+        assert_eq!(history_rows(&app), both);
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        assert_eq!(app.title, "Home - td-web");
+        let again = ["https://example.org/ Home 2", "https://example.org/next  1"];
+        assert_eq!(history_rows(&app), again);
+        key(&mut app, "C-S-p");
+        typed(&mut app, "example.org/");
+        key(&mut app, "Tab");
+        key(&mut app, "C-Return");
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        assert!(app.private);
+        assert_eq!(
+            app.current.doc.url.as_ref().unwrap().text(),
+            "https://example.org/next"
+        );
+        assert_eq!(history_rows(&app), again, "private");
+    }
+
+    /// The address row's suggestions and the folder row are the page
+    /// shown's: a change of tab lets them go.
+    #[test]
+    fn a_change_of_tab_lets_the_suggestions_and_the_folder_row_go() {
+        let dir = td_fs::TempDir::new("td-web-tabs").unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        typed(&mut app, "example.org/");
+        key(&mut app, "C-t");
+        key(&mut app, "C-t");
+        for c in "exa".chars() {
+            key(&mut app, &c.to_string());
+        }
+        assert!(app.suggestions.is_some());
+        // To a tab with no page, the address row keeping the focus.
+        key(&mut app, "C-S-Tab");
+        assert_eq!(app.focus, Focus::Address);
+        assert!(app.suggestions.is_none());
+        key(&mut app, "C-1");
+        settle(&mut app);
+        key(&mut app, "C-S-d");
+        assert_eq!(app.focus, Focus::Folder);
+        assert!(app.filing.is_some());
+        key(&mut app, "C-Tab");
+        assert!(app.filing.is_none());
+        assert_ne!(app.focus, Focus::Folder);
+        // A tab whose page cannot be fetched, every worker busy, takes
+        // neither row with it.
+        typed(&mut app, "example.org/next");
+        key(&mut app, "C-1");
+        settle(&mut app);
+        app.workers.fetch_add(MAX_WORKERS, Ordering::SeqCst);
+        for (row, focus) in [("C-S-d", Focus::Folder), ("C-S-e", Focus::Encoding)] {
+            key(&mut app, row);
+            assert_eq!(app.focus, focus);
+            key(&mut app, "C-Tab");
+            assert_eq!(app.focus, Focus::Page, "{row}");
+            key(&mut app, "C-1");
+        }
+        app.workers.fetch_sub(MAX_WORKERS, Ordering::SeqCst);
+    }
+
+    /// A link on the history page opened in a tab behind goes, once that
+    /// tab is shown, as the person's choice, as one followed there does.
+    #[test]
+    fn a_link_on_the_history_page_opens_behind_as_the_persons_choice() {
+        let dir = td_fs::TempDir::new("td-web-history").unwrap();
+        let table = Arc::new(cookie_sites());
+        let mut app = app_with_profile(table.clone(), &dir);
+        typed(&mut app, "example.org/");
+        typed(&mut app, "example.org/next");
+        key(&mut app, "C-h");
+        settle(&mut app);
+        key(&mut app, "Tab");
+        key(&mut app, "C-Return");
+        assert_eq!(app.tabs.len(), 2);
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        let (url, cookie) = table.sent().last().unwrap().clone();
+        assert!(url.starts_with("https://example.org/"), "{url}");
+        assert_eq!(cookie, "s=1; l=1", "as one typed");
+        // The list is no step: its tab, shown again, is blank.
+        key(&mut app, "C-Tab");
+        assert!(app.current.doc.url.is_none() && !app.current.doc.own_list);
+        assert_eq!(app.back.len(), 2);
+    }
+
     /// `Ctrl+Shift+Delete` in a private window forgets both jars.
     #[test]
     fn a_private_window_forgets_both_jars() {
@@ -8391,6 +9530,7 @@ mod tests {
                 styling: false,
                 posted: None,
                 encoding: None,
+                context: Context::SameSite,
                 tally: Tally::new(&app.window_budget).unwrap(),
             });
             given
@@ -10453,6 +11593,23 @@ mod tests {
         key(&mut app, "C-r");
         assert!(!app.prompted());
         assert_eq!(app.status_text(), FILES_NOT_KEPT);
+        // Its tab left and shown again: never fetched, no prompt; its
+        // paper's reload says so too.
+        let from = table.urls().len();
+        key(&mut app, "C-t");
+        key(&mut app, "C-1");
+        assert!(!app.prompted() && app.loading.is_none());
+        assert_eq!(app.status_text(), FILES_NOT_KEPT);
+        key(&mut app, "Return");
+        key(&mut app, "C-r");
+        assert_eq!(app.status_text(), FILES_NOT_KEPT);
+        assert_eq!(asked_since(&table, from), Vec::<String>::new());
+        assert_eq!(table.posts.lock().unwrap().len(), 1);
+        key(&mut app, "C-2");
+        key(&mut app, "C-w");
+        assert_eq!(app.tabs.len(), 1);
+        key(&mut app, "Return");
+        assert_eq!(table.posts.lock().unwrap().len(), 1);
         // History past the answer stays reachable both ways: a step to it
         // shows td-web's own page in its place, sends nothing, and the
         // next step goes on.
@@ -10524,6 +11681,58 @@ mod tests {
             6,
             "asked once it ended"
         );
+    }
+
+    /// A tab left while its form's chosen files are sent keeps no body
+    /// for them: shown again, or closed and opened again, it asks nothing
+    /// and sends nothing, its address shown and the status row saying the
+    /// files are to be chosen again.
+    #[test]
+    fn a_tab_left_while_its_files_are_sent_keeps_no_body() {
+        let form = "<title>F</title><form method=post enctype=multipart/form-data action=/p>\
+                    <input type=file name=up id=up><input type=submit id=go></form>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/f", "text/html", form)
+                .page(
+                    "POST https://example.org/p",
+                    "text/html",
+                    "<title>P</title>",
+                ),
+        );
+        let mut app = app_over(table.clone());
+        app.picker = Chooser::answering(vec![Answer::Files(vec![("a.txt", b"hi".to_vec())])]);
+        typed(&mut app, "example.org/f");
+        key(&mut app, "Tab");
+        key(&mut app, "space");
+        picked(&mut app);
+        key(&mut app, "Tab");
+        key(&mut app, "Return");
+        assert!(app.loading.is_some(), "the files sent");
+        key(&mut app, "C-t");
+        idle(&app);
+        let posts = || table.posts.lock().unwrap().len();
+        let sent = posts();
+        assert!(sent <= 1);
+        let from = table.urls().len();
+        for shown in ["C-1", "C-S-t"] {
+            key(&mut app, shown);
+            assert!(!app.prompted() && app.loading.is_none(), "{shown}");
+            assert_eq!(app.status_text(), FILES_NOT_KEPT);
+            assert_eq!(app.address.text(), "https://example.org/p");
+            assert_eq!(app.focus, Focus::Page);
+            key(&mut app, "Return");
+            key(&mut app, "C-r");
+            assert_eq!(app.status_text(), FILES_NOT_KEPT);
+            key(&mut app, "Return");
+            idle(&app);
+            assert_eq!(asked_since(&table, from), Vec::<String>::new(), "{shown}");
+            assert_eq!(posts(), sent, "{shown}");
+            if shown == "C-1" {
+                key(&mut app, "C-w");
+                assert_eq!(app.tabs.len(), 1);
+            }
+        }
     }
 
     /// A POST is sent again only as it was first sent: a cross-site one,

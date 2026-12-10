@@ -233,6 +233,36 @@ pub const BINDINGS: &[Binding] = &[
         help: "The page without its own styles, or with them.",
     },
     Binding {
+        name: "new-tab",
+        chord: Some("C-t"),
+        arguments: "",
+        help: "Open a new tab with no page and show it, the address row focused.",
+    },
+    Binding {
+        name: "next-tab",
+        chord: Some("C-Tab"),
+        arguments: "",
+        help: "Show the next tab, round from the last to the first; the tab left keeps its history and place, not its page.",
+    },
+    Binding {
+        name: "previous-tab",
+        chord: Some("C-S-Tab"),
+        arguments: "",
+        help: "Show the previous tab, round from the first to the last.",
+    },
+    Binding {
+        name: "close-tab",
+        chord: Some("C-w"),
+        arguments: "",
+        help: "Close the tab shown, kept to open again; with the last tab, the window.",
+    },
+    Binding {
+        name: "reopen-tab",
+        chord: Some("C-S-t"),
+        arguments: "",
+        help: "Open the last tab closed again, in its place, and show it.",
+    },
+    Binding {
         name: "close",
         chord: Some("C-q"),
         arguments: "",
@@ -492,6 +522,8 @@ fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error
     fields.field("status", doc.status)?;
     fields.field("back", app.back.len())?;
     fields.field("forward", app.forward.len())?;
+    fields.field("tabs", app.tabs.len())?;
+    fields.field("tab", app.tabs.active() + 1)?;
     let view = &app.current.view;
     match view.focus.and_then(|link| app.link_shown(link)) {
         Some(address) => fields.field("link", address)?,
@@ -913,6 +945,35 @@ mod tests {
             ),
             "{facts:?}"
         );
+    }
+
+    /// The tab actions are the tab keys, and the state counts the tabs
+    /// and names the one shown, from 1.
+    #[test]
+    fn the_tab_actions_are_the_keys_and_the_state_counts_the_tabs() {
+        let mut app = app(site());
+        open(&mut app, "example.org");
+        let facts = state(&mut app);
+        assert!(has(&facts, "tabs=1") && has(&facts, "tab=1"), "{facts:?}");
+        assert_eq!(body(&ask(&mut app, "1\t4\taction\tnew-tab")), "changed");
+        let facts = state(&mut app);
+        assert!(has(&facts, "tabs=2") && has(&facts, "tab=2"), "{facts:?}");
+        assert!(has(&facts, "focus=address"), "{facts:?}");
+        ask(&mut app, "1\t5\taction\tnext-tab");
+        settle(&mut app);
+        let facts = state(&mut app);
+        assert!(has(&facts, "tab=1"), "{facts:?}");
+        assert!(has(&facts, "title=Home - td-web"), "{facts:?}");
+        ask(&mut app, "1\t6\taction\tprevious-tab");
+        assert!(has(&state(&mut app), "tab=2"));
+        ask(&mut app, "1\t7\taction\tclose-tab");
+        settle(&mut app);
+        assert!(has(&state(&mut app), "tabs=1"));
+        ask(&mut app, "1\t8\taction\treopen-tab");
+        assert!(has(&state(&mut app), "tabs=2"));
+        ask(&mut app, "1\t9\taction\tclose-tab");
+        settle(&mut app);
+        assert_eq!(body(&ask(&mut app, "1\t10\taction\tclose-tab")), "quit");
     }
 
     #[test]

@@ -572,7 +572,7 @@ its slot until its fetch returns. A save writing its file, which a kept
 body does from the start, is not stopped, and `Escape` then clears as
 it would with no save out; a save that has answered but not yet been
 shown is shown first, so a failure reads as itself, not as stopped.
-Closing the window (`Ctrl+Q`, `Ctrl+W`, the compositor's close)
+Closing the window (`Ctrl+Q`, `Ctrl+W` on its last tab, the compositor's close)
 likewise drops a save still fetching and waits for one writing: for the
 write and both syncs, with no time bound, so a host Downloads on a
 network filesystem that stalls holds the close.
@@ -756,12 +756,14 @@ on the cell. Text is unkerned and unshaped (td-ui/DESIGN.md,
 
 ## 6. State
 
-A td-web window keeps, in memory only: its back and forward history
-(each entry a URL and the place its top was left at, and the answer to
-a form's POST that form's body, in the window's budget, and how the POST
-that answered went, its cookies' context and its reach), the current
-document and its layout, its cookies (below), and the sites blocking is
-off for ("Blocking"). Closing the window forgets all of it. What
+A td-web window keeps, in memory only: its tabs (Window and keys,
+"Tabs"), each with its back and forward history (each entry a URL and
+the place its top was left at, and the answer to a form's POST that
+form's body, in the window's budget, and how the POST that answered
+went, its cookies' context and its reach), the tab shown with its
+current document and its layout, its cookies (below), and the sites
+blocking is off for ("Blocking"). Closing the window forgets all of
+it. What
 td-web keeps between runs is its profile, below, written under the
 account's own home and never in the login user's; the only other file
 it writes is one the person saves into Downloads (§5, "Saving"), which
@@ -1051,9 +1053,12 @@ holds shares it with the next, and entering is refused, said so, while
 the term has no room. Entering and leaving stop the
 navigation out, its answer dropped, and let the page shown go with
 its pictures still to come, its held entry and its form's body, and the
-back and forward steps: the window shows the blank page, so nothing of
-one mode is shown, stepped back to, sent again or recorded in the
-other. `Ctrl+Shift+Delete` in a private window forgets both jars, the
+back and forward steps; and they close every other tab and let the tabs
+closed go, each with its history, its entry and its forms' bodies (§8,
+"Tabs"): the window shows one tab, on the blank page, and `Ctrl+Shift+T`
+has none to open again, so nothing of one mode is shown, stepped back
+to, sent again or recorded in the other, and every tab's fetches take
+the jar of the mode it was opened in. `Ctrl+Shift+Delete` in a private window forgets both jars, the
 private one and the window's own kept aside, and the profile's cookies
 with them. The window's title ends ` - td-web (private)` while it is. A
 window started private opens no profile at all, reads nothing of it and
@@ -1212,7 +1217,8 @@ so `OpenFile` stays Firefox's.
 
 ## 8. Window and keys
 
-One td-ui window: an address row on top, the page below, a status row
+One td-ui window: an address row on top, the tab strip under it while
+more than one tab is open ("Tabs" below), the page below, a status row
 at the bottom. The status row says, first that applies: what the last
 input made happen (a link not followed, a refusal, a copy), until the
 next key, click, wheel turn or paste, and what a save did, once it
@@ -1239,6 +1245,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Down`, `Up` (address) | step through the history's suggestions for what is typed ("Suggestions"); with none, `Down` goes to the page, as `Tab` does |
 | `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
 | `Enter` (page) | follow the focused link; press a focused button, a submit button submitting its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line; on a file input, as `Space` |
+| `Ctrl+Enter` (page) | open the focused link in a tab behind the one shown ("Tabs") |
 | `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused button; on a file input, choose its files in td-portal's file chooser |
 | typing (text field or area) | edit the focused text field or text area in place (an area's `Up`, `Down`, `Home` and `End` by the rows it shows, or its lines when not wrapped): letters, `Space` and `/` its text, the arrows, `Home`, `End`, `Backspace`, `Delete`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` on it (§10, "Form controls") |
 | `Ctrl+Shift+H` (password) | show or mask the focused password's characters; masked again when the focus leaves |
@@ -1267,10 +1274,16 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+Shift+B` | turn blocking off for the page's site for this session, or on again, and load the page again ("Blocking") |
 | `F8` | body text in Noto Sans or Noto Serif, for this run |
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
-| `Ctrl+Q`, `Ctrl+W` | close |
+| `Ctrl+T` | a new tab with no page, shown, the address row focused ("Tabs") |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab` | show the next or the previous tab, round |
+| `Ctrl+1` … `Ctrl+8`, `Ctrl+9` | show the tab at that place, or the last |
+| `Ctrl+W` | close the tab shown; on the last tab, the window |
+| `Ctrl+Shift+T` | open the last tab closed again, at its place, and show it |
+| `Ctrl+Q` | close the window |
 | `?`, `F1` | the key list (`F1` is the window's own) |
 
-A click on a link follows it at the button's release (below); the
+A click on a link follows it at the button's release (below), with
+Control held opens it in a tab behind ("Tabs"); the
 pointer over one says where it goes and marks it as the focused link
 is marked. The wheel scrolls up and down, a line for each row it turns,
 and across, four cells for each column it turns, as `Left` and `Right`
@@ -1319,6 +1332,101 @@ suggests nothing, and a private window, started private or made so,
 shows no suggestion at all, so nothing of the history it keeps aside
 appears in it; making a window private or not lets the suggestions
 shown go.
+
+**Tabs.** A window holds at most `MAX_TABS` (32) tabs, in order
+(`tabs.rs`). The tab shown is the window's state as this section
+describes it; each other tab is parked: its back and forward history,
+the entry of the page it showed or was going to (its URL and fragment,
+the top's place, a form's body and the encoding the person chose, as a
+history entry keeps them, under State) and its name, but no page.
+Leaving a tab stops its navigation out as `Escape` does, keeping the
+page that navigation was going to (for a new page, the page shown put
+on Back as its arrival would have put it) and how its first hop stood
+to its site; lets its page, its pictures and what the person changed in
+its forms go on the render thread (Styled documents, "Handover"); and
+parks the rest. Showing a parked tab fetches its entry as a reload
+does, opening at the text its top was left at (Styled documents, "The
+top's place"): a page that was shown as the person's choice, a
+navigation cut short as it stood to its site, so a link from another
+site's page never gains its target's Strict cookies by a change of tab
+(State, "Cookies"). A form's answer is sent again only once the person
+says so, under the reload's prompt (Styled documents, "Form controls");
+stopped or declined, the pane is paper holding the entry, as for a page
+let go for a picture's room (Styled documents, "Memory"), and `Ctrl+R`
+fetches it in the same context. An answer whose form's chosen files
+were not kept, or whose form was still being sent with chosen files
+when its tab was left (the body let go, as its answer lets it go), is
+never sent again: the pane is paper holding its entry at once, its
+address shown and the page given the keys, with no prompt, and the
+status row, as its reload's, says the files are to be chosen again.
+
+So only the tab shown holds a page. A parked tab holds its history
+alone, declared at the bytes its entries' URLs and fragments and its
+lists' places hold and charged, with its name, to the window's budget
+while it is parked, out of `PAGES` as the history's form bodies are
+(Styled documents, "Memory"); those bodies stay charged to that budget
+while their tab is parked, so every tab's together are bounded by it,
+however many tabs keep them. A budget that refuses a parked tab's
+charge leaves the tab shown, and the status row says so. The tabs'
+table, its 32 places and the 16 closed tabs' (below), is taken from
+that budget once, as the window starts. So tabs add no term to the jail's sum (Styled
+documents, "The jail"). Keeping a parked tab's page, so it showed
+without a fetch and kept the text typed into its forms, would hold up
+to td-layout's `MAX_PAGE_BYTES` a tab beside the page shown and the
+one being made, which `PAGES` cannot hold without cutting the page
+shown down (Styled documents, "Cuts"); it is not kept (Roadmap).
+
+`Ctrl+T` opens a tab with no page, last, and shows it, the address row
+focused. A link clicked with Control held, or the focused link's
+`Ctrl+Enter`, opens in a tab behind the one shown, after it and the
+tabs opened from it since it was shown, as an image with no link
+clicked with Control held opens its address; that tab fetches nothing
+until it is first shown, and then sends its cookies as the link followed
+from its page would have (State, "Cookies"), never as the person's own
+choice, but a link on a list of td-web's own, which is the person's
+choice there as in the tab shown (State, "Pages of td-web's own"). A
+link whose `target` is `_blank`, ASCII case-insensitively,
+opens in a new tab after the one it is on, shown at once, its history
+empty. td-ui's window delivers no middle button ("No primary selection"
+below), so a middle click opens nothing; a `target` naming another
+browsing context, and a `<base target>`, are not read, and such a link
+opens in the tab shown.
+
+`Ctrl+Tab` and `Ctrl+Shift+Tab` show the next and the previous tab,
+round; `Ctrl+1` to `Ctrl+8` the tab at that place and `Ctrl+9` the last,
+as browsers bind them; a click on a tab in the strip shows it. `Ctrl+W`,
+or a click on a tab's close mark, closes it, the tab shown giving way to
+the one after it, else the one before; the last tab's `Ctrl+W` closes
+the window. `Ctrl+Shift+T` opens the last tab closed again at the place
+it had and shows it: at most `MAX_CLOSED` (16) are kept, each parked and
+charged as a tab is, the oldest let go first.
+
+The strip is td-ui's `chrome::Strip` (td-ui/DESIGN.md, "Public
+surface"), a row under the address row while more than one tab is
+open, so a window of one tab is laid as without tabs; its coming or
+going lays the page again for the pane's new height (Styled
+documents, "Relayout").
+Each tab is named by its page's title, else its address, as the
+window's title names it, at most 96 bytes; a tab opened behind, never
+shown, by its host and path; the tab shown is marked `… ` while it
+loads, which only the tab shown does. The window's saves, viewers,
+cookies, blocking and find row are the window's, not a tab's: a save
+runs on through a change of tab.
+
+A tab's pages are recorded in the history as the tab shown's are, when
+they arrive fetched (State, "History"): a tab opened behind is no visit
+until it is shown and its page fetched, and each fetch of a tab shown
+again is one more visit, as a reload is. A tab left on a page of
+td-web's own keeps no entry for it, such a list being no history step:
+shown again, it shows the blank page, its back and forward steps as
+they were. The address row's suggestions and the folder and
+encoding rows are the
+tab shown's and go when it is left; `Ctrl+D` and `Ctrl+Shift+D` keep
+and file the tab shown's page. Every tab of a window is of the
+window's mode: making it private or not closes every other tab and
+lets the tabs closed go (State, "Private windows"), so a private
+window's tabs all take its jar and record nothing, and no tab of one
+mode is shown, stepped back to or opened again in the other.
 
 **Selection.** Text in the page is selected as two places (§10,
 "Places"): where it was begun and where it is now, in either order. So
@@ -1415,7 +1523,11 @@ prints the action table.
   `stop`, `next-link`, `previous-link`, `follow`, `find`, `encoding`,
   `page-down`,
   `page-up`, `top`, `bottom`, `select-all`, `copy`, `save`,
-  `forget-cookies`, `history`, `forget-history`, `bookmark`, `file-bookmark`, `bookmarks`, `import-bookmarks`, `export-bookmarks`, `private`, `blocking`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
+  `forget-cookies`, `history`, `forget-history`, `bookmark`,
+  `file-bookmark`, `bookmarks`, `import-bookmarks`, `export-bookmarks`,
+  `private`, `blocking`, `body-face`, `page-styles`, `new-tab`,
+  `next-tab`, `previous-tab`, `close-tab`, `reopen-tab` and `close`. The
+  seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
   so; a paste is not one of its inputs.
 - **Inputs.** A key, a press and a release go through the window's own
@@ -1442,7 +1554,8 @@ prints the action table.
   `address`, the row's text; `loading`, `none`, `page`, `styles` or
   `pictures`; `body`, `blank`, `page`, `picture` or `refused`;
   `status`, the response's; `back` and `forward`, the history's
-  counts; `link`, the focused link's address, and `hover`, the one
+  counts; `tabs`, how many are open, and `tab`, the place of the one
+  shown, from 1; `link`, the focused link's address, and `hover`, the one
   under the pointer; `selection`, `some` or `none`; `query` and
   `matches`, find's; `encoding`, the encoding row's text (§5,
   "Encodings"); `styles`, `page` or `none`; `face`, `sans` or
@@ -1774,15 +1887,18 @@ handle, each relayout's cancel flag and answer slot, the paint order's
 scratch (4.5 MiB taken at the first paint, grown to at most 18 MiB by
 a paint that fills it, "Painting" below) and the window's measure
 caches, a few MiB in all and about 20 once that scratch is grown, the
-history's POST bodies, at most 1 MiB each for 101 entries (§6), the
-page's chosen files, at most 24 MiB (the table's row, outside the three
-terms), and a multipart body's room while it is written and sent (1 MiB
-and the page's chosen files' bytes, so at most 25 MiB, kept by no
-history entry once it holds files), which come out of `PAGES`; and,
-only while td-ui's seam reads the
-window on a host (§8, "Driving"), its recording of one paint, 64
-bytes a draw, at most 20 MiB and 36 MiB while it doubles the last
-time, so a page made meanwhile can be refused for it. The sheets child
+history's POST bodies, at most 1 MiB each for 101 entries a tab
+(State), every tab's together held within the window's budget they
+are charged to, the page's chosen files, at most 24 MiB (the table's
+row, outside the three terms), a multipart body's room while it is
+written and sent (1 MiB and the page's chosen files' bytes, so at most
+25 MiB, kept by no history entry once it holds files), the tabs' table
+and each parked tab's history and name (Window and keys, "Tabs"),
+which come out of `PAGES`; and, only while td-ui's seam reads the
+window on a host (Window and keys, "Driving"), its recording of one
+paint, 64 bytes a draw, at most 20 MiB and 36 MiB while it doubles the
+last time, so a page made meanwhile can be refused for it. The sheets
+child
 bounds simultaneously live compilation layouts,
 including scratch and replacement overlap. Source-size limits alone do
 not guarantee admission: a sufficiently complex sheet can exhaust 48 MiB
@@ -4869,6 +4985,12 @@ order; each is its own design amendment when it starts:
 - **Primary selection**: the page's selection offered as the primary
   selection, and a middle click pasting it into the address row, once
   td-ui's widget window binds it and delivers the middle button.
+- **More of tabs** (Window and keys, "Tabs"): a middle click on a link opening it
+  behind, once td-ui delivers the middle button; a `target` naming a
+  browsing context, and `<base target>`; a parked tab's page kept while
+  the root has room for it, let go first when a page needs the room,
+  so a recent tab shows without a fetch and keeps its typed form text;
+  tabs reordered by dragging.
 - **Environment changes**: td-css saying whether a changed width or
   scale alters which of a set's rules apply, so a resize that crosses
   no breakpoint lays a page out again without cascading it (§10).
