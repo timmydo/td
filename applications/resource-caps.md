@@ -29,8 +29,12 @@ actually made writable, `RLIMIT_AS` tracks every mapping including
 reservations that will never be touched, and Firefox reserves liberally.
 An `RLIMIT_AS` cap tight enough to matter kills it for reasons unrelated
 to memory used. `td-jail` instead sets both halves of `RLIMIT_DATA` to the
-authenticated `memory-max` value exactly. It is a per-process backstop to the
-aggregate cgroup ceiling, not a separately tuned policy number.
+authenticated policy's resolved `memory-max` value exactly. It is a
+per-process backstop to the aggregate cgroup ceiling, not a separately
+tuned policy number. Because stage 2 cannot raise a hard limit, a launch
+from a context whose hard `RLIMIT_DATA` is below the resolved
+`memory-max` fails with `EPERM`; no td session component sets one, and a
+scaled value can exceed one that a fixed value fitted under.
 
 Private writable thread stacks count at their reserved size, not at the pages
 they have faulted in. A runtime using glibc's usual 8 MiB pthread stack can
@@ -124,6 +128,10 @@ deferring them. The shape:
   then moves stage 2 into it *before* spawning the app, so every descendant is
   inside by construction. Permission format 2 carries the explicit CPU quota
   and period; format 1 inherits the reviewed `100000 100000` baseline.
+  Format 3 lets either memory value be a floor plus a whole percent of
+  physical memory, which td-jail resolves at launch from `MemTotal` in
+  `/proc/meminfo` (`applications/packages.md#what-a-package-is`); every
+  write, readback and diagnostic carries the resolved bytes.
   The bounds mirror the pinned kernel and there is no `max` spelling.
 - Before creating the leaf, stage 1 starts a cleanup bootstrap with cwd `/` and
   retains a close-on-exec keepalive pipe. The bootstrap enters and proves a new
@@ -145,7 +153,10 @@ deferring them. The shape:
   while the machine's memory went on filling, the kernel's own default
   being `max`. With the bound, an application may swap as much as its
   memory ceiling and no more; past that, reclaim fails and the group OOM
-  kill below ends it.
+  kill below ends it. A ceiling that scales with the machine scales this
+  bound with it: Firefox may swap pages amounting to 35% of the machine's
+  memory into the uncharged zram pool, about 11.2 GiB before compression
+  on a 32 GiB machine.
 - `memory.high` before `memory.max` matters: `high` throttles and
   reclaims, `max` invokes the OOM killer inside the cgroup. A browser
   that gets slow near its ceiling is better behaviour than one that

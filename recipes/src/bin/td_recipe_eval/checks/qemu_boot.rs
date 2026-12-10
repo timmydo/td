@@ -429,9 +429,12 @@ const KEXEC_STAGE2_MARKER: &str = td_recipe::shared::KEXEC_STAGE2_MARKER;
 const DEFAULT_BOOT_TIMEOUT_SECS: u64 = td_recipe::shared::DEFAULT_BOOT_TIMEOUT_SECS;
 const GUEST_WAIT_MARGIN_SECS: u64 = td_recipe::shared::QEMU_GUEST_WAIT_MARGIN_SECS;
 // The dynamic Firefox jail may use 1.75 GiB while the compositor, terminal and
-// next kexec kernel remain live. Keep the guest above that enforced application
-// ceiling rather than making host memory pressure look like a browser failure;
-// its 1 GiB memory-high throttles it well before the narrower margin matters.
+// next kexec kernel remain live: its memory-max is the larger of that floor and
+// 35% of the machine, and 35% of this guest is under the floor. Keep the guest
+// above that enforced application ceiling rather than making host memory
+// pressure look like a browser failure; its 1 GiB memory-high (the larger of
+// that and a quarter of the guest) throttles it well before the narrower margin
+// matters.
 pub(crate) const SYSTEM_GUEST_MEMORY_MIB: &str = "2048";
 pub(crate) const QEMU_USER_NETDEV: &str = "user,id=net0";
 pub(crate) const QEMU_USER_NET_DEVICE: &str = "virtio-net-pci,netdev=net0";
@@ -10088,6 +10091,29 @@ mod tests {
     static TEST_ADMISSION: Alloc = Alloc::UNLIMITED;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
+
+    /// Firefox's memory scales with the machine, but on these guests both
+    /// shares stay under their floors, so the boot's soak runs against 1 GiB
+    /// and 1.75 GiB and the hard cap stays below the guest's RAM.
+    #[test]
+    fn firefox_memory_resolves_to_its_floors_below_the_guests_ram() {
+        let resources = td_recipe::catalog::lookup("firefox")
+            .unwrap()
+            .application_permissions
+            .unwrap()
+            .resources()
+            .complete_or_default()
+            .unwrap();
+        for guest_mib in [
+            SYSTEM_GUEST_MEMORY_MIB,
+            install::INSTALLED_SYSTEM_MEMORY_MIB,
+        ] {
+            let guest = guest_mib.parse::<u64>().unwrap() * 1024 * 1024;
+            let (high, max) = resources.resolve_memory(Some(guest)).unwrap();
+            assert_eq!((high, max), (1 << 30, 1792 << 20), "{guest_mib} MiB");
+            assert!(max < guest, "{guest_mib} MiB");
+        }
+    }
 
     // The first three spliced lines are as Linux 7.3.1 guests printed them, and
     // the next joins a marker to a record those boots printed.

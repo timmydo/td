@@ -177,8 +177,9 @@ requires all five capability rows to be zero.
 
 `prlimit64(2)` is reached only through `set_and_require_data_limit`. Both
 calls fix pid to self (`0`) and resource to `RLIMIT_DATA`=2. The first sets
-the soft and hard limits to the same authenticated `memory-max` byte count;
-the second supplies no new limit and reads the exact two-u64 structure back.
+the soft and hard limits to the same byte count, the authenticated policy's
+resolved `memory-max`; the second supplies no new limit and reads the exact
+two-u64 structure back.
 Stage 2 performs both before it creates its watcher thread or application
 child. No caller selects a pid, resource, unequal soft/hard pair, or old-limit
 destination.

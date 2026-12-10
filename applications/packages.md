@@ -211,11 +211,12 @@ content and changes only when the package does, while a permission grant
 is a decision an operator revisits without rebuilding anything.
 
 `td_engine::permissions` owns the typed permission keyfile's parser,
-canonical writer and construction API. Version 1 remains accepted;
-version 2 adds the CPU bandwidth key shown here:
+canonical writer and construction API. Versions 1 and 2 remain
+accepted; version 2 adds the CPU bandwidth key, and version 3 the
+memory share shown here:
 
 ```ini
-format=2
+format=3
 
 [Context]
 shared=network
@@ -233,20 +234,24 @@ org.freedesktop.FileManager1=talk
 org.mozilla.firefox=own
 
 [Resources]
-memory-high=1073741824
-memory-max=1342177280
+memory-high=1073741824 25%
+memory-max=1879048192 35%
 pids-max=1024
 cpu-max=100000 100000
 ```
 
 The authored file and its canonical rendering are each at most 16 KiB, UTF-8
-with a trailing LF and no CR or NUL. `format=1` or `format=2` is required
-before the first section. Version 2 requires `cpu-max`; version 1 cannot spell
-it. Full-line `#` comments, blank lines and ASCII space/tab layout are
-accepted and canonicalized away; sections, keys and list members may not
-repeat, unknown intent is refused, and the writer fixes section/key/list order.
-Empty sections disappear. A compact boundary input whose normalized rendering
-would cross the same cap is refused rather than producing an oversized policy.
+with a trailing LF and no CR or NUL. `format=1`, `format=2` or `format=3` is
+required before the first section. Each version admits what the one before
+it does and requires what it adds, so the entries alone fix the version and
+the writer emits the lowest that spells them: version 2 requires `cpu-max`,
+which version 1 cannot spell; version 3 requires `cpu-max` and at least one
+memory share, which versions 1 and 2 cannot spell. Full-line `#` comments,
+blank lines and ASCII space/tab layout are accepted and canonicalized away;
+sections, keys and list members may not repeat, unknown intent is refused,
+and the writer fixes section/key/list order. Empty sections disappear. A
+compact boundary input whose normalized rendering would cross the same cap
+is refused rather than producing an oversized policy.
 
 `shared` admits only `network`; `sockets` admits `wayland` and `pulseaudio`;
 and `features` admits only `allow-devel`. `devices=tty` grants the
@@ -306,17 +311,41 @@ quota is 1,000 through 17,592,186,044,415 and the period is 1,000 through
 no literal `max` spelling; its upper bound is kernel representability, not a
 practical CPU allotment. `memory-high` must be below `memory-max` when both
 appear.
+
+In format 3 a memory value may instead be a floor and a share,
+`BYTES PERCENT%`, separated by one space: the floor is a memory byte count as
+above and the share a canonical whole percent, 1 through 100, of the
+machine's physical memory. td-jail resolves the pair at launch to the larger
+of the floor and the share rounded down to the 4096-byte page, reading the
+physical size from `MemTotal` in `/proc/meminfo` only when a share is
+present; it refuses the launch when that line is missing, repeated, not a
+canonical nonzero `kB` count, or would overflow, rather than falling back to
+the floor. A host-mode launch reads no machine state
+(`applications/host-mode.md`), so there a share resolves to its floor. The
+floors must be ordered as literal values are; a `memory-high`
+share requires a `memory-max` share above it, so a policy valid on one
+machine cannot invert on a larger one. Rounding can still bring the two
+resolved values together on a small machine, so `memory-high` below
+`memory-max` is checked again after resolution, and a resolved value above
+the byte cap refuses rather than clamping. The resolved bytes, not the
+authored pair, are what the cgroup controls, `memory.swap.max`, stage 2's
+`RLIMIT_DATA` and the resource probes carry. A probe resolves again against
+`MemTotal` when it runs, so after memory hotplug or a balloon has changed
+that figure it reports a launched leaf's limits as a mismatch rather than
+accepting them.
+
 The spec compiler embeds the immutable authored policy. At launch, omission
 selects the reviewed non-unlimited baseline: `memory-high=1073741824`,
 `memory-max=1342177280`, `pids-max=1024`, and `cpu-max=100000 100000` — one
 fair-scheduler CPU. An explicit format-1 resource section is atomic over its
-three keys and inherits that CPU baseline; format 2 requires those three plus
-`cpu-max`. Both memory values must be aligned to the target's 4096-byte page
-size so kernel readback is exact rather than a silently rounded value. The
-compiled application spec stays format 1 and embeds the permission sections
-without a second root key; the presence of `cpu-max` selects the embedded
-version-2 permission grammar. Mutable operator overrides remain a later
-lifecycle landing.
+three keys and inherits that CPU baseline; formats 2 and 3 require those
+three plus `cpu-max`. Both memory floors must be aligned to the target's
+4096-byte page size so kernel readback is exact rather than a silently
+rounded value. The compiled application spec stays format 1 and embeds the
+permission sections without a second root key; the embedded permission
+grammar is the version the writer would choose for the same entries: a memory
+share selects version 3, otherwise `cpu-max` selects version 2. Mutable
+operator overrides remain a later lifecycle landing.
 
 **The runtime/application split is the one piece of flatpak's
 architecture worth adopting wholesale.** A runtime is just another
@@ -614,9 +643,11 @@ of the instance and reaps that survivor, so the replacement cannot
 become the supervised application. Disabling only that automatic restart
 keeps the direct process as lifecycle authority; an explicit safe-mode
 launch remains available. The repeated-volume QEMU sequence below is the
-regression. Firefox's resource section keeps the baseline's 1 GiB high
-and 1,024 tasks, and raises max to 1.75 GiB and the CPU bandwidth to
-four CPUs (`cpu-max=400000 100000`). The CPU raise rests on measured
+regression. Firefox's resource section keeps the baseline's 1,024 tasks,
+scales its memory with the machine (`memory-high=1073741824 25%`,
+`memory-max=1879048192 35%`: a quarter and 35% of physical memory,
+floored at 1 GiB and 1.75 GiB) and raises the CPU bandwidth to four
+CPUs (`cpu-max=400000 100000`). The CPU raise rests on measured
 throttling: with no GPU in the jail, video decode and Software
 WebRender together exceed one CPU, and playback under the baseline
 stuttered while the leaf recorded throttled periods. Four is a chosen
@@ -624,8 +655,9 @@ margin above that, not a measured demand. Firefox's leaf therefore has
 no CPU ceiling on a machine with four or fewer threads. There, under
 contention, the application delegation competes with the session's at
 the default equal `cpu.weight`, and that is the remaining bound. td-jail
-sets each process's `RLIMIT_DATA` to `memory-max`
-(`applications/resource-caps.md`). Under the baseline's
+sets each process's `RLIMIT_DATA` to the resolved `memory-max`
+(`applications/resource-caps.md`), which is why the max has its floor.
+Under the baseline's
 1.25 GiB, the system boot's navigation soak failed: a mapping by one
 Firefox process's DOM Worker thread was refused at 1,439,047,680 and
 then 1,441,292,288 bytes of private writable mappings, and Firefox then
@@ -634,12 +666,20 @@ a floor on that process's demand rather than its peak. The cgroup charge
 in the same boots, read before the soak, was under 0.5 GiB, and their
 consoles report no OOM kill around the failure, so the max is raised for
 the per-process reservation ceiling, not for a larger working set,
-though the cgroup's hard ceiling rises with it; reclaim pressure still
-starts at the 1 GiB high. With 1.75 GiB the soak passes. The 1.75 GiB
-max stays below the 2 GiB system test and stock VM guests, so the hard
-cap there still bounds the browser below the guest's RAM. Further tuning
-likewise requires measured evidence rather than an unreviewed package
-guess.
+though the cgroup's hard ceiling rises with it. With 1.75 GiB the soak
+passes. The shares, the maintainer's choice, rest on measured reclaim:
+on a 32 GB laptop with the fixed 1 GiB high and 1.75 GiB max, about a
+minute of video playback ended in the site's playback error while the
+leaf recorded 2,123 `memory.high` events, 148 throttled-socket events,
+no `memory.max` event or OOM kill, a 1.03 GB charge at the high and
+194 MB swapped. Reclaim at the high, which pushed the browser to swap
+and throttled its sockets, stalled the stream; nothing was killed. On
+that machine the shares resolve to about 8 GiB high and 11.2 GiB max.
+On the 2 GiB system test and stock VM guests both shares fall below
+their floors, so the 1.75 GiB hard cap there still bounds the browser
+below the guest's RAM and the navigation soak runs against the floors.
+Further tuning likewise requires measured evidence rather than an
+unreviewed package guess.
 
 The dynamic validator, a recipe's terminal `validateDynamicApplication`
 step on a store runtime (no shipped recipe has one)

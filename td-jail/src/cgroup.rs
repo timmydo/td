@@ -389,8 +389,13 @@ pub(crate) fn probe_active(
     gid: u32,
 ) -> io::Result<String> {
     let (instance, _, report) = active_instance(application, limits, uid, gid)?;
+    // The limits resolved for this probe and read back against the leaf.
+    // A scaled policy resolves against MemTotal now, so a leaf launched
+    // before memory hotplug or a balloon changed it reads as a mismatch.
     Ok(format!(
-        "TD-JAIL-RESOURCE-CAPS-OK instance={instance} {}",
+        "TD-JAIL-RESOURCE-CAPS-OK instance={instance} memory.high={} memory.max={} {}",
+        limits.memory_high_bytes,
+        limits.memory_max_bytes,
         report.diagnostic()
     ))
 }

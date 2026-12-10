@@ -58,6 +58,7 @@ const MIN_CPU_BANDWIDTH_USEC: u64 = 1000;
 const MAX_CPU_PERIOD_USEC: u64 = 1_000_000;
 // Linux 7.3.1's MAX_BW with BW_SHIFT=20.
 const MAX_CPU_QUOTA_USEC: u64 = (1_u64 << (64 - 20)) - 1;
+const MAX_MEMORY_SHARE_PERCENT: u64 = 100;
 pub const DEFAULT_MEMORY_HIGH_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_MEMORY_MAX_BYTES: u64 = 1280 * 1024 * 1024;
 pub const DEFAULT_PIDS_MAX: u32 = 1024;
@@ -279,21 +280,107 @@ impl CpuMax {
     }
 }
 
+/// A memory limit: a byte floor, optionally raised at launch to a whole
+/// percent of the machine's physical memory (`FLOOR SHARE%`, format 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryLimit {
+    floor_bytes: u64,
+    share_percent: Option<u8>,
+}
+
+impl MemoryLimit {
+    const fn bytes(floor_bytes: u64) -> MemoryLimit {
+        MemoryLimit {
+            floor_bytes,
+            share_percent: None,
+        }
+    }
+
+    const fn share(floor_bytes: u64, percent: u8) -> MemoryLimit {
+        MemoryLimit {
+            floor_bytes,
+            share_percent: Some(percent),
+        }
+    }
+
+    pub fn floor_bytes(self) -> u64 {
+        self.floor_bytes
+    }
+
+    pub fn share_percent(self) -> Option<u8> {
+        self.share_percent
+    }
+
+    /// The larger of the floor and the share of `physical_bytes`, the share
+    /// rounded down to the page. A share without a physical size refuses
+    /// rather than falling back to the floor.
+    pub fn resolve(self, physical_bytes: Option<u64>) -> Result<u64, &'static str> {
+        let Some(percent) = self.share_percent else {
+            return Ok(self.floor_bytes);
+        };
+        let Some(physical_bytes) = physical_bytes else {
+            return Err("a memory share needs the machine's physical memory size");
+        };
+        let share = u128::from(physical_bytes) * u128::from(percent) / 100;
+        let share = share / u128::from(PAGE_SIZE_BYTES) * u128::from(PAGE_SIZE_BYTES);
+        let resolved = u128::from(self.floor_bytes).max(share);
+        match u64::try_from(resolved) {
+            Ok(bytes) if bytes <= MAX_MEMORY_BYTES => Ok(bytes),
+            _ => Err("a resolved memory share exceeds the maximum admitted byte count"),
+        }
+    }
+}
+
+impl std::fmt::Display for MemoryLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.floor_bytes)?;
+        if let Some(percent) = self.share_percent {
+            write!(formatter, " {percent}%")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResourceLimits {
-    memory_high_bytes: Option<u64>,
-    memory_max_bytes: Option<u64>,
+    memory_high: Option<MemoryLimit>,
+    memory_max: Option<MemoryLimit>,
     pids_max: Option<u32>,
     cpu_max: Option<CpuMax>,
 }
 
 impl ResourceLimits {
-    pub fn memory_high_bytes(self) -> Option<u64> {
-        self.memory_high_bytes
+    pub fn memory_high(self) -> Option<MemoryLimit> {
+        self.memory_high
     }
 
-    pub fn memory_max_bytes(self) -> Option<u64> {
-        self.memory_max_bytes
+    pub fn memory_max(self) -> Option<MemoryLimit> {
+        self.memory_max
+    }
+
+    /// Whether either memory limit takes a share of physical memory, so
+    /// resolving it needs the machine's size.
+    pub fn scales_with_memory(self) -> bool {
+        [self.memory_high, self.memory_max]
+            .iter()
+            .flatten()
+            .any(|limit| limit.share_percent.is_some())
+    }
+
+    /// The launch's memory-high and memory-max bytes on a machine with
+    /// `physical_bytes` of memory, from a policy `complete_or_default`
+    /// returned. The resolved pair is checked again, since rounding can
+    /// close the gap the shares leave.
+    pub fn resolve_memory(self, physical_bytes: Option<u64>) -> Result<(u64, u64), &'static str> {
+        let (Some(high), Some(max)) = (self.memory_high, self.memory_max) else {
+            return Err("memory-high and memory-max must be set before resolution");
+        };
+        let high = high.resolve(physical_bytes)?;
+        let max = max.resolve(physical_bytes)?;
+        if high >= max {
+            return Err("memory-high resolves to no less than memory-max on this machine");
+        }
+        Ok((high, max))
     }
 
     pub fn pids_max(self) -> Option<u32> {
@@ -309,24 +396,27 @@ impl ResourceLimits {
     /// edit cannot silently mix operator intent with unrelated defaults.
     pub fn complete_or_default(self) -> Result<ResourceLimits, String> {
         let ResourceLimits {
-            memory_high_bytes,
-            memory_max_bytes,
+            memory_high,
+            memory_max,
             pids_max,
             cpu_max,
         } = self;
-        let completed = match (memory_high_bytes, memory_max_bytes, pids_max, cpu_max) {
+        if self.scales_with_memory() && cpu_max.is_none() {
+            return Err("a memory share requires cpu-max".into());
+        }
+        let completed = match (memory_high, memory_max, pids_max, cpu_max) {
             (None, None, None, None) => ResourceLimits {
-                memory_high_bytes: Some(DEFAULT_MEMORY_HIGH_BYTES),
-                memory_max_bytes: Some(DEFAULT_MEMORY_MAX_BYTES),
+                memory_high: Some(MemoryLimit::bytes(DEFAULT_MEMORY_HIGH_BYTES)),
+                memory_max: Some(MemoryLimit::bytes(DEFAULT_MEMORY_MAX_BYTES)),
                 pids_max: Some(DEFAULT_PIDS_MAX),
                 cpu_max: Some(CpuMax {
                     quota_usec: DEFAULT_CPU_QUOTA_USEC,
                     period_usec: DEFAULT_CPU_PERIOD_USEC,
                 }),
             },
-            (Some(memory_high_bytes), Some(memory_max_bytes), Some(pids_max), cpu_max) => ResourceLimits {
-                memory_high_bytes: Some(memory_high_bytes),
-                memory_max_bytes: Some(memory_max_bytes),
+            (Some(memory_high), Some(memory_max), Some(pids_max), cpu_max) => ResourceLimits {
+                memory_high: Some(memory_high),
+                memory_max: Some(memory_max),
                 pids_max: Some(pids_max),
                 cpu_max: Some(cpu_max.unwrap_or(CpuMax {
                     quota_usec: DEFAULT_CPU_QUOTA_USEC,
@@ -342,10 +432,10 @@ impl ResourceLimits {
         };
         completed.validate()?;
         for (name, value) in [
-            ("memory-high", completed.memory_high_bytes),
-            ("memory-max", completed.memory_max_bytes),
+            ("memory-high", completed.memory_high),
+            ("memory-max", completed.memory_max),
         ] {
-            if value.is_some_and(|bytes| !bytes.is_multiple_of(PAGE_SIZE_BYTES)) {
+            if value.is_some_and(|limit| !limit.floor_bytes.is_multiple_of(PAGE_SIZE_BYTES)) {
                 return Err(format!(
                     "{name} must be aligned to the {PAGE_SIZE_BYTES}-byte target page size"
                 ));
@@ -355,28 +445,93 @@ impl ResourceLimits {
     }
 
     fn is_empty(self) -> bool {
-        self.memory_high_bytes.is_none()
-            && self.memory_max_bytes.is_none()
+        self.memory_high.is_none()
+            && self.memory_max.is_none()
             && self.pids_max.is_none()
             && self.cpu_max.is_none()
     }
 
+    /// Floors are ordered as literal values are. A memory-high share needs a
+    /// larger memory-max share, so a policy valid on a small machine cannot
+    /// cross over on a larger one; rounding is caught at resolution.
     fn validate(self) -> Result<(), String> {
-        if let (Some(high), Some(max)) = (self.memory_high_bytes, self.memory_max_bytes) {
-            if high >= max {
+        if let (Some(high), Some(max)) = (self.memory_high, self.memory_max) {
+            let (high_floor, max_floor) = (high.floor_bytes, max.floor_bytes);
+            if high_floor >= max_floor {
                 return Err(format!(
-                    "memory-high must be below memory-max, not {high} >= {max}"
+                    "memory-high must be below memory-max, not {high_floor} >= {max_floor}"
                 ));
+            }
+            match (high.share_percent, max.share_percent) {
+                (Some(_), None) => {
+                    return Err("a memory-high share requires a memory-max share".into());
+                }
+                (Some(high), Some(max)) if high >= max => {
+                    return Err("the memory-high share must be below the memory-max share".into());
+                }
+                _ => {}
             }
         }
         Ok(())
     }
 }
 
+/// Each version admits what the one before it does and requires what it
+/// adds, so the entries alone fix the version: 2 adds `cpu-max`, 3 adds a
+/// memory share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PermissionFormat {
     One,
     Two,
+    Three,
+}
+
+impl PermissionFormat {
+    fn of(cpu_max: bool, memory_share: bool) -> PermissionFormat {
+        if memory_share {
+            PermissionFormat::Three
+        } else if cpu_max {
+            PermissionFormat::Two
+        } else {
+            PermissionFormat::One
+        }
+    }
+
+    fn number(self) -> &'static str {
+        match self {
+            PermissionFormat::One => "1",
+            PermissionFormat::Two => "2",
+            PermissionFormat::Three => "3",
+        }
+    }
+}
+
+/// The version of a policy embedded in a compiled application spec, which
+/// carries the sections without their root key: the one `to_keyfile` writes
+/// for the same entries, gathered one `[Resources]` entry at a time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmbeddedFormat {
+    cpu_max: bool,
+    memory_share: bool,
+}
+
+impl EmbeddedFormat {
+    pub fn observe_resource(&mut self, key: &str, value: &str) {
+        match key {
+            "cpu-max" => self.cpu_max = true,
+            "memory-high" | "memory-max" if value.contains(' ') => self.memory_share = true,
+            _ => {}
+        }
+    }
+
+    /// The root line, `format=N` and its LF, to put before the sections.
+    pub fn line(self) -> &'static str {
+        match PermissionFormat::of(self.cpu_max, self.memory_share) {
+            PermissionFormat::One => "format=1\n",
+            PermissionFormat::Two => "format=2\n",
+            PermissionFormat::Three => "format=3\n",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -478,24 +633,38 @@ impl PermissionPolicy {
         Ok(self)
     }
 
-    pub fn with_memory_high(mut self, bytes: u64) -> Result<PermissionPolicy, String> {
-        if self.resources.memory_high_bytes.is_some() {
-            return Err("duplicate memory-high resource limit".into());
-        }
-        validate_memory("memory-high", bytes)?;
-        self.resources.memory_high_bytes = Some(bytes);
-        self.resources.validate()?;
-        self.ensure_size()?;
-        Ok(self)
+    pub fn with_memory_high(self, bytes: u64) -> Result<PermissionPolicy, String> {
+        self.with_memory(MemoryKey::High, MemoryLimit::bytes(bytes))
     }
 
-    pub fn with_memory_max(mut self, bytes: u64) -> Result<PermissionPolicy, String> {
-        if self.resources.memory_max_bytes.is_some() {
-            return Err("duplicate memory-max resource limit".into());
-        }
-        validate_memory("memory-max", bytes)?;
-        self.resources.memory_max_bytes = Some(bytes);
-        self.resources.validate()?;
+    pub fn with_memory_max(self, bytes: u64) -> Result<PermissionPolicy, String> {
+        self.with_memory(MemoryKey::Max, MemoryLimit::bytes(bytes))
+    }
+
+    /// `memory-high=FLOOR PERCENT%`: the floor, or that percent of the
+    /// machine's physical memory when larger, resolved at launch.
+    pub fn with_memory_high_share(
+        self,
+        floor_bytes: u64,
+        percent: u8,
+    ) -> Result<PermissionPolicy, String> {
+        self.with_memory(MemoryKey::High, MemoryLimit::share(floor_bytes, percent))
+    }
+
+    pub fn with_memory_max_share(
+        self,
+        floor_bytes: u64,
+        percent: u8,
+    ) -> Result<PermissionPolicy, String> {
+        self.with_memory(MemoryKey::Max, MemoryLimit::share(floor_bytes, percent))
+    }
+
+    fn with_memory(
+        mut self,
+        key: MemoryKey,
+        limit: MemoryLimit,
+    ) -> Result<PermissionPolicy, String> {
+        set_memory(&mut self.resources, key, limit)?;
         self.ensure_size()?;
         Ok(self)
     }
@@ -623,11 +792,11 @@ impl PermissionPolicy {
 
     /// Canonical bytes for either immutable defaults or an operator override.
     pub fn to_keyfile(&self) -> String {
-        let format = if self.resources.cpu_max.is_some() {
-            "2"
-        } else {
-            "1"
-        };
+        let format = PermissionFormat::of(
+            self.resources.cpu_max.is_some(),
+            self.resources.scales_with_memory(),
+        )
+        .number();
         let mut out = format!("format={format}\n");
         if self.network || !self.sockets.is_empty() || self.allow_devel || self.terminal {
             out.push_str("\n[Context]\n");
@@ -660,10 +829,10 @@ impl PermissionPolicy {
         }
         if !self.resources.is_empty() {
             out.push_str("\n[Resources]\n");
-            if let Some(value) = self.resources.memory_high_bytes {
+            if let Some(value) = self.resources.memory_high {
                 push_key(&mut out, "memory-high", &value.to_string());
             }
-            if let Some(value) = self.resources.memory_max_bytes {
+            if let Some(value) = self.resources.memory_max {
                 push_key(&mut out, "memory-max", &value.to_string());
             }
             if let Some(value) = self.resources.pids_max {
@@ -754,12 +923,23 @@ fn parse_permission_policy(text: &str) -> Result<PermissionPolicy, String> {
     let format = state
         .format
         .ok_or_else(|| "application permission file is missing `format'".to_string())?;
-    match (format, state.policy.resources.cpu_max) {
-        (PermissionFormat::One, Some(_)) => {
+    let resources = state.policy.resources;
+    let (cpu_max, memory_share) = (resources.cpu_max.is_some(), resources.scales_with_memory());
+    match format {
+        PermissionFormat::One if cpu_max => {
             return Err("cpu-max requires application permission format=2".into());
         }
-        (PermissionFormat::Two, None) => {
+        PermissionFormat::One | PermissionFormat::Two if memory_share => {
+            return Err("a memory share requires application permission format=3".into());
+        }
+        PermissionFormat::Two if !cpu_max => {
             return Err("application permission format=2 requires cpu-max".into());
+        }
+        PermissionFormat::Three if !cpu_max => {
+            return Err("application permission format=3 requires cpu-max".into());
+        }
+        PermissionFormat::Three if !memory_share => {
+            return Err("application permission format=3 requires a memory share".into());
         }
         _ => {}
     }
@@ -809,9 +989,10 @@ fn apply_root(state: &mut ParseState, key: &str, value: &str) -> Result<(), Stri
     state.format = Some(match value {
         "1" => PermissionFormat::One,
         "2" => PermissionFormat::Two,
+        "3" => PermissionFormat::Three,
         _ => {
             return Err(format!(
-                "unsupported application permission format {value:?}; expected `1' or `2'"
+                "unsupported application permission format {value:?}; expected `1', `2' or `3'"
             ));
         }
     });
@@ -901,28 +1082,12 @@ fn apply_session_bus(state: &mut ParseState, key: &str, value: &str) -> Result<(
 fn apply_resource(state: &mut ParseState, key: &str, value: &str) -> Result<(), String> {
     match key {
         "memory-high" => {
-            if state.policy.resources.memory_high_bytes.is_some() {
-                return Err("duplicate resource key `memory-high'".into());
-            }
-            let bytes = parse_bounded_positive_u64(
-                "memory-high",
-                value,
-                MAX_MEMORY_BYTES,
-                "the maximum admitted byte count",
-            )?;
-            state.policy.resources.memory_high_bytes = Some(bytes);
+            let limit = parse_memory("memory-high", value)?;
+            set_memory(&mut state.policy.resources, MemoryKey::High, limit)?;
         }
         "memory-max" => {
-            if state.policy.resources.memory_max_bytes.is_some() {
-                return Err("duplicate resource key `memory-max'".into());
-            }
-            let bytes = parse_bounded_positive_u64(
-                "memory-max",
-                value,
-                MAX_MEMORY_BYTES,
-                "the maximum admitted byte count",
-            )?;
-            state.policy.resources.memory_max_bytes = Some(bytes);
+            let limit = parse_memory("memory-max", value)?;
+            set_memory(&mut state.policy.resources, MemoryKey::Max, limit)?;
         }
         "pids-max" => {
             if state.policy.resources.pids_max.is_some() {
@@ -1150,6 +1315,78 @@ fn validate_bus_access(name: &str, access: BusAccess) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum MemoryKey {
+    High,
+    Max,
+}
+
+/// The one place either memory key is set, for the parser and the
+/// constructors alike.
+fn set_memory(
+    resources: &mut ResourceLimits,
+    key: MemoryKey,
+    limit: MemoryLimit,
+) -> Result<(), String> {
+    let (slot, label, duplicate) = match key {
+        MemoryKey::High => (
+            &mut resources.memory_high,
+            "memory-high",
+            "duplicate resource key `memory-high'",
+        ),
+        MemoryKey::Max => (
+            &mut resources.memory_max,
+            "memory-max",
+            "duplicate resource key `memory-max'",
+        ),
+    };
+    if slot.is_some() {
+        return Err(duplicate.into());
+    }
+    validate_memory(label, limit.floor_bytes)?;
+    if let Some(percent) = limit.share_percent {
+        validate_share(percent)?;
+    }
+    *slot = Some(limit);
+    resources.validate()
+}
+
+/// `BYTES` or `BYTES PERCENT%`, one ASCII space between, both canonical
+/// decimal.
+fn parse_memory(label: &str, value: &str) -> Result<MemoryLimit, String> {
+    let (bytes, share) = match value.split_once(' ') {
+        Some((bytes, share)) => (bytes, Some(share)),
+        None => (value, None),
+    };
+    let floor_bytes = parse_bounded_positive_u64(
+        label,
+        bytes,
+        MAX_MEMORY_BYTES,
+        "the maximum admitted byte count",
+    )?;
+    let Some(share) = share else {
+        return Ok(MemoryLimit::bytes(floor_bytes));
+    };
+    let Some(percent) = share.strip_suffix('%') else {
+        return Err("a memory share is a whole percent written `N%'".into());
+    };
+    let percent = parse_bounded_positive_u64(
+        "memory share",
+        percent,
+        MAX_MEMORY_SHARE_PERCENT,
+        "the percent limit",
+    )?;
+    let percent = u8::try_from(percent).map_err(|_| "a memory share exceeds 100 percent")?;
+    Ok(MemoryLimit::share(floor_bytes, percent))
+}
+
+fn validate_share(percent: u8) -> Result<(), String> {
+    if percent == 0 || u64::from(percent) > MAX_MEMORY_SHARE_PERCENT {
+        return Err("a memory share must be 1 through 100 percent".into());
+    }
+    Ok(())
+}
+
 fn validate_memory(label: &str, bytes: u64) -> Result<(), String> {
     if bytes == 0 {
         return Err(format!("{label} must be greater than zero"));
@@ -1337,8 +1574,14 @@ mod tests {
             Some(FilesystemAccess::Deny)
         );
         assert_eq!(parsed.session_bus().count(), 2);
-        assert_eq!(parsed.resources().memory_high_bytes(), Some(1_073_741_824));
-        assert_eq!(parsed.resources().memory_max_bytes(), Some(1_342_177_280));
+        assert_eq!(
+            parsed.resources().memory_high(),
+            Some(MemoryLimit::bytes(1_073_741_824))
+        );
+        assert_eq!(
+            parsed.resources().memory_max(),
+            Some(MemoryLimit::bytes(1_342_177_280))
+        );
         assert_eq!(parsed.resources().pids_max(), Some(1024));
         assert_eq!(parsed.to_keyfile(), VALID);
         assert_eq!(
@@ -1509,7 +1752,7 @@ mod tests {
             ("format=1\r\n", "carriage return"),
             ("format=1\0\n", "NUL"),
             ("# absent\n", "missing `format'"),
-            ("format=3\n", "unsupported"),
+            ("format=4\n", "unsupported"),
             ("format=2\n", "requires cpu-max"),
             ("format=1\nformat=1\n", "duplicate"),
             ("unknown=1\n", "unknown permission root key"),
@@ -1833,10 +2076,13 @@ mod tests {
             .complete_or_default()
             .unwrap();
         assert_eq!(
-            defaults.memory_high_bytes(),
-            Some(DEFAULT_MEMORY_HIGH_BYTES)
+            defaults.memory_high(),
+            Some(MemoryLimit::bytes(DEFAULT_MEMORY_HIGH_BYTES))
         );
-        assert_eq!(defaults.memory_max_bytes(), Some(DEFAULT_MEMORY_MAX_BYTES));
+        assert_eq!(
+            defaults.memory_max(),
+            Some(MemoryLimit::bytes(DEFAULT_MEMORY_MAX_BYTES))
+        );
         assert_eq!(defaults.pids_max(), Some(DEFAULT_PIDS_MAX));
         let default_cpu = defaults.cpu_max().unwrap();
         assert_eq!(default_cpu.quota_usec(), DEFAULT_CPU_QUOTA_USEC);
@@ -1890,6 +2136,272 @@ mod tests {
             .complete_or_default()
             .unwrap_err();
         assert!(unaligned.contains("4096-byte target page size"));
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const SCALED: &str = "format=3\n\n[Resources]\nmemory-high=1073741824 25%\nmemory-max=1879048192 35%\npids-max=1024\ncpu-max=400000 100000\n";
+
+    fn scaled(high: &str, max: &str) -> String {
+        format!(
+            "format=3\n[Resources]\nmemory-high={high}\nmemory-max={max}\npids-max=1024\ncpu-max=400000 100000\n"
+        )
+    }
+
+    #[test]
+    fn a_memory_share_is_format_3_and_bounded() {
+        let parsed = PermissionPolicy::parse(SCALED).unwrap();
+        assert_eq!(parsed.to_keyfile(), SCALED);
+        let high = parsed.resources().memory_high().unwrap();
+        assert_eq!((high.floor_bytes(), high.share_percent()), (GIB, Some(25)));
+        let constructed = PermissionPolicy::new()
+            .with_memory_high_share(GIB, 25)
+            .unwrap()
+            .with_memory_max_share(1792 * 1024 * 1024, 35)
+            .unwrap()
+            .with_pids_max(1024)
+            .unwrap()
+            .with_cpu_max(400_000, 100_000)
+            .unwrap();
+        assert_eq!(constructed, parsed);
+        assert_eq!(constructed.to_keyfile(), SCALED);
+        // Layout around the pair is canonicalized away; inside it is not.
+        assert_eq!(
+            PermissionPolicy::parse(&scaled(" 1073741824 25%\t", "1879048192 35%"))
+                .unwrap()
+                .to_keyfile(),
+            SCALED
+        );
+        // A share on memory-max alone is enough.
+        PermissionPolicy::parse(&scaled("1073741824", "1879048192 100%")).unwrap();
+        PermissionPolicy::parse(&scaled("1073741824 1%", "1879048192 2%")).unwrap();
+
+        for (high, max, reason) in [
+            ("1073741824 0%", "1879048192 35%", "greater than zero"),
+            ("1073741824 25%", "1879048192 101%", "percent limit 100"),
+            (
+                "1073741824 25%",
+                "1879048192 99999999999999999999%",
+                "percent limit 100",
+            ),
+            ("1073741824 025%", "1879048192 35%", "canonical positive"),
+            ("1073741824 +25%", "1879048192 35%", "canonical positive"),
+            ("1073741824 -25%", "1879048192 35%", "unsigned decimal"),
+            ("1073741824 2.5%", "1879048192 35%", "unsigned decimal"),
+            ("1073741824 25", "1879048192 35%", "whole percent"),
+            ("1073741824 25%%", "1879048192 35%", "unsigned decimal"),
+            ("1073741824 25 %", "1879048192 35%", "unsigned decimal"),
+            ("1073741824  25%", "1879048192 35%", "unsigned decimal"),
+            ("1073741824 25% 5%", "1879048192 35%", "unsigned decimal"),
+            ("1073741824\t25%", "1879048192 35%", "unsigned decimal"),
+            ("25%", "1879048192 35%", "unsigned decimal"),
+            ("0 25%", "1879048192 35%", "greater than zero"),
+            (
+                "1073741824 25%",
+                "1879048192",
+                "requires a memory-max share",
+            ),
+            (
+                "1073741824 35%",
+                "1879048192 35%",
+                "below the memory-max share",
+            ),
+            (
+                "1073741824 36%",
+                "1879048192 35%",
+                "below the memory-max share",
+            ),
+            (
+                "1879048192 25%",
+                "1879048192 35%",
+                "memory-high must be below",
+            ),
+        ] {
+            let got = error(&scaled(high, max));
+            assert!(got.contains(reason), "{high:?} {max:?}: {got}");
+        }
+
+        for (text, reason) in [
+            (
+                SCALED.replace("format=3", "format=2"),
+                "a memory share requires application permission format=3",
+            ),
+            (
+                "format=1\n[Resources]\nmemory-high=4096\nmemory-max=8192 50%\npids-max=8\n"
+                    .to_string(),
+                "a memory share requires application permission format=3",
+            ),
+            (
+                SCALED.replace("cpu-max=400000 100000\n", ""),
+                "format=3 requires cpu-max",
+            ),
+            (
+                SCALED.replace(" 25%", "").replace(" 35%", ""),
+                "format=3 requires a memory share",
+            ),
+            ("format=3\n".to_string(), "format=3 requires cpu-max"),
+            ("format=4\n".to_string(), "expected `1', `2' or `3'"),
+        ] {
+            let got = error(&text);
+            assert!(got.contains(reason), "{text:?}: {got}");
+        }
+
+        for percent in [0, 101, u8::MAX] {
+            assert!(PermissionPolicy::new()
+                .with_memory_max_share(GIB, percent)
+                .unwrap_err()
+                .contains("1 through 100 percent"));
+        }
+        assert!(PermissionPolicy::new()
+            .with_memory_high_share(GIB, 25)
+            .unwrap()
+            .with_memory_high(GIB)
+            .unwrap_err()
+            .contains("duplicate resource key `memory-high'"));
+        let without_cpu = PermissionPolicy::new()
+            .with_memory_high(GIB)
+            .unwrap()
+            .with_memory_max_share(2 * GIB, 35)
+            .unwrap()
+            .with_pids_max(1024)
+            .unwrap();
+        assert!(without_cpu
+            .resources()
+            .complete_or_default()
+            .unwrap_err()
+            .contains("a memory share requires cpu-max"));
+        let with_cpu = without_cpu.clone().with_cpu_max(100_000, 100_000).unwrap();
+        with_cpu.resources().complete_or_default().unwrap();
+        let unaligned_floor = PermissionPolicy::new()
+            .with_memory_high(GIB)
+            .unwrap()
+            .with_memory_max_share(2 * GIB + 1, 35)
+            .unwrap()
+            .with_pids_max(1024)
+            .unwrap()
+            .with_cpu_max(100_000, 100_000)
+            .unwrap();
+        assert!(unaligned_floor
+            .resources()
+            .complete_or_default()
+            .unwrap_err()
+            .contains("memory-max must be aligned"));
+    }
+
+    fn resolve(text: &str, physical_bytes: Option<u64>) -> Result<(u64, u64), &'static str> {
+        PermissionPolicy::parse(text)
+            .unwrap()
+            .resources()
+            .complete_or_default()
+            .unwrap()
+            .resolve_memory(physical_bytes)
+    }
+
+    #[test]
+    fn a_memory_share_resolves_against_physical_memory() {
+        let floors = (GIB, 1792 * 1024 * 1024);
+        // The 2 GiB test guests, and anything smaller, keep the floors.
+        assert_eq!(resolve(SCALED, Some(2 * GIB)), Ok(floors));
+        assert_eq!(resolve(SCALED, Some(0)), Ok(floors));
+        // 2 GiB less what firmware and the kernel keep: still the floors.
+        assert_eq!(resolve(SCALED, Some(1_999_999 * 1024)), Ok(floors));
+        assert_eq!(
+            resolve(SCALED, Some(32 * GIB)),
+            Ok((8 * GIB, 12_025_905_152))
+        );
+        assert_eq!(
+            resolve(SCALED, Some(128 * GIB)),
+            Ok((32 * GIB, 48_103_632_896))
+        );
+        // An odd MemTotal (kB) rounds each share down to the page.
+        assert_eq!(
+            resolve(SCALED, Some(32_537_623 * 1024)),
+            Ok((8_329_629_696, 11_661_484_032))
+        );
+        assert_eq!(
+            resolve(SCALED, Some(10_000_000_007)),
+            Ok((2_499_997_696, 3_499_999_232))
+        );
+        for physical in [
+            2 * GIB,
+            32 * GIB,
+            128 * GIB,
+            32_537_623 * 1024,
+            10_000_000_007,
+        ] {
+            let (high, max) = resolve(SCALED, Some(physical)).unwrap();
+            assert!(high < max);
+            assert_eq!(high % PAGE_SIZE_BYTES, 0);
+            assert_eq!(max % PAGE_SIZE_BYTES, 0);
+        }
+
+        // A share refuses rather than guessing; a literal needs nothing.
+        assert!(resolve(SCALED, None)
+            .unwrap_err()
+            .contains("physical memory size"));
+        assert_eq!(resolve(VALID, None), Ok((GIB, 1_342_177_280)));
+        assert_eq!(resolve(VALID, Some(128 * GIB)), Ok((GIB, 1_342_177_280)));
+        assert_eq!(
+            PermissionPolicy::new()
+                .resources()
+                .complete_or_default()
+                .unwrap()
+                .resolve_memory(None),
+            Ok((DEFAULT_MEMORY_HIGH_BYTES, DEFAULT_MEMORY_MAX_BYTES))
+        );
+
+        // Distinct shares can still round to one page: refused at launch.
+        let close = scaled("4096 10%", "8192 11%");
+        assert_eq!(resolve(&close, Some(819_200)), Ok((81_920, 90_112)));
+        assert!(resolve(&close, Some(81_920))
+            .unwrap_err()
+            .contains("no less than memory-max"));
+        // A share past the admitted byte count refuses rather than clamping.
+        let whole = scaled("4096 99%", "8192 100%");
+        assert_eq!(
+            resolve(&whole, Some(MAX_MEMORY_BYTES)),
+            Ok((
+                (u128::from(MAX_MEMORY_BYTES) * 99 / 100) as u64 / PAGE_SIZE_BYTES
+                    * PAGE_SIZE_BYTES,
+                MAX_MEMORY_BYTES
+            ))
+        );
+        assert!(resolve(&whole, Some(u64::MAX))
+            .unwrap_err()
+            .contains("exceeds the maximum admitted byte count"));
+    }
+
+    #[test]
+    fn an_embedded_policy_implies_the_writers_format() {
+        let line = |entries: &[(&str, &str)]| {
+            let mut format = EmbeddedFormat::default();
+            for (key, value) in entries {
+                format.observe_resource(key, value);
+            }
+            format.line()
+        };
+        assert_eq!(line(&[]), "format=1\n");
+        assert_eq!(line(&[("memory-high", "4096")]), "format=1\n");
+        assert_eq!(line(&[("cpu-max", "50000 100000")]), "format=2\n");
+        assert_eq!(
+            line(&[("cpu-max", "50000 100000"), ("memory-max", "8192 50%")]),
+            "format=3\n"
+        );
+        assert_eq!(line(&[("memory-high", "4096 25%")]), "format=3\n");
+        assert_eq!(line(&[("pids-max", "8 9")]), "format=1\n");
+        for text in [VALID, SCALED] {
+            let policy = PermissionPolicy::parse(text).unwrap();
+            let keyfile = policy.to_keyfile();
+            let mut format = EmbeddedFormat::default();
+            let mut resources = false;
+            for entry in keyfile.lines() {
+                if entry.starts_with('[') {
+                    resources = entry == "[Resources]";
+                } else if let (true, Some((key, value))) = (resources, entry.split_once('=')) {
+                    format.observe_resource(key, value);
+                }
+            }
+            assert!(keyfile.starts_with(format.line()), "{keyfile}");
+        }
     }
 
     #[test]

@@ -51,10 +51,11 @@ pub fn recipe() -> Recipe {
         // The remote-control name appends an encoding of the profile; the
         // portal's OpenURI hands links to it (applications/portals.md).
         .and_then(|value| value.with_session_bus("org.mozilla.firefox.*", BusAccess::Own))
-        // memory-max is also each process's RLIMIT_DATA; why 1.75 GiB is in
+        // A quarter and 35% of the machine's memory, floored at 1 GiB and
+        // 1.75 GiB; memory-max is also each process's RLIMIT_DATA. Why is in
         // applications/packages.md#the-firefox-deploy-tree-proof.
-        .and_then(|value| value.with_memory_high(DEFAULT_MEMORY_HIGH_BYTES))
-        .and_then(|value| value.with_memory_max(1792 * 1024 * 1024))
+        .and_then(|value| value.with_memory_high_share(DEFAULT_MEMORY_HIGH_BYTES, 25))
+        .and_then(|value| value.with_memory_max_share(1792 * 1024 * 1024, 35))
         .and_then(|value| value.with_pids_max(DEFAULT_PIDS_MAX))
         // Four CPUs of bandwidth; why is in
         // applications/packages.md#the-firefox-deploy-tree-proof.
@@ -109,14 +110,35 @@ mod tests {
     }
 
     #[test]
-    fn policy_is_wayland_pulse_network_handoff_bus_names_1_75_gib_and_four_cpus() {
+    fn policy_is_wayland_pulse_network_handoff_bus_names_scaled_memory_and_four_cpus() {
         let policy = recipe()
             .application_permissions
             .expect("permission policy")
             .to_keyfile();
         assert_eq!(
             policy,
-            "format=2\n\n[Context]\nshared=network\nsockets=wayland;pulseaudio\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.mozilla.firefox=own\norg.mozilla.firefox.*=own\n\n[Resources]\nmemory-high=1073741824\nmemory-max=1879048192\npids-max=1024\ncpu-max=400000 100000\n"
+            "format=3\n\n[Context]\nshared=network\nsockets=wayland;pulseaudio\n\n[Filesystem]\n~/Opened=ro\n\n[Session Bus Policy]\norg.mozilla.firefox=own\norg.mozilla.firefox.*=own\n\n[Resources]\nmemory-high=1073741824 25%\nmemory-max=1879048192 35%\npids-max=1024\ncpu-max=400000 100000\n"
+        );
+    }
+
+    /// The 2 GiB system test guest keeps the floors, so the hard cap stays
+    /// below its RAM; a 32 GiB laptop gets a quarter and 35%.
+    #[test]
+    fn memory_resolves_to_the_floors_on_the_test_guest_and_scales_above() {
+        const MIB: u64 = 1024 * 1024;
+        let resources = recipe()
+            .application_permissions
+            .expect("permission policy")
+            .resources()
+            .complete_or_default()
+            .expect("complete policy");
+        let guest = 2048 * MIB;
+        let (high, max) = resources.resolve_memory(Some(guest)).expect("guest");
+        assert_eq!((high, max), (1024 * MIB, 1792 * MIB));
+        assert!(max < guest);
+        assert_eq!(
+            resources.resolve_memory(Some(32 * 1024 * MIB)),
+            Ok((8 * 1024 * MIB, 12_025_905_152))
         );
     }
 }

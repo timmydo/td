@@ -9,7 +9,7 @@ use crate::application::{
     validate_environment_value, ApplicationManifest,
 };
 use crate::flathub_app;
-use crate::permissions::PermissionPolicy;
+use crate::permissions::{EmbeddedFormat, PermissionPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_APPLICATION_SPEC_BYTES: usize = 48 * 1024;
@@ -255,7 +255,7 @@ impl ApplicationSpec {
         let mut environment_seen = false;
         let mut permission_sections = BTreeSet::new();
         let mut permission_text = String::new();
-        let mut permission_has_cpu_max = false;
+        let mut permission_format = EmbeddedFormat::default();
         let mut section: Option<&str> = None;
 
         for (index, raw) in text.lines().enumerate() {
@@ -339,8 +339,8 @@ impl ApplicationSpec {
                             &format!("unknown application spec section [{permission_section}]"),
                         ));
                     }
-                    if permission_section == "Resources" && key == "cpu-max" {
-                        permission_has_cpu_max = true;
+                    if permission_section == "Resources" {
+                        permission_format.observe_resource(key, value);
                     }
                     permission_text.push_str(raw);
                     permission_text.push('\n');
@@ -354,14 +354,7 @@ impl ApplicationSpec {
         let name = name.ok_or("application spec is missing `name'")?;
         let runtime = runtime.ok_or("application spec is missing `runtime'")?;
         let entry = entry.ok_or("application spec is missing `entry'")?;
-        permission_text.insert_str(
-            0,
-            if permission_has_cpu_max {
-                "format=2\n"
-            } else {
-                "format=1\n"
-            },
-        );
+        permission_text.insert_str(0, permission_format.line());
         let permissions = PermissionPolicy::parse(&permission_text)
             .map_err(|reason| format!("application spec permissions: {reason}"))?;
         let spec = ApplicationSpec {
@@ -394,10 +387,9 @@ impl ApplicationSpec {
             }
         }
         let permissions = self.permissions.to_keyfile();
-        if let Some(tail) = permissions
-            .strip_prefix("format=1\n")
-            .or_else(|| permissions.strip_prefix("format=2\n"))
-        {
+        // The sections follow without their root `format` line, which the
+        // parser recovers from the entries (`EmbeddedFormat`).
+        if let Some((_, tail)) = permissions.split_once('\n') {
             out.push_str(tail);
         }
         out
@@ -709,6 +701,53 @@ mod tests {
             ApplicationSpec::parse(&text).unwrap().permissions(),
             &policy
         );
+    }
+
+    #[test]
+    fn a_memory_share_selects_the_embedded_format_3_grammar() {
+        let policy = PermissionPolicy::new()
+            .with_socket(PermissionSocket::Wayland)
+            .unwrap()
+            .with_memory_high_share(48 * 1024 * 1024, 25)
+            .unwrap()
+            .with_memory_max_share(64 * 1024 * 1024, 35)
+            .unwrap()
+            .with_pids_max(32)
+            .unwrap()
+            .with_cpu_max(50_000, 100_000)
+            .unwrap();
+        let spec = ApplicationSpec::compile(
+            &manifest(),
+            "/td/store/0123456789abcdfghijklmnpqrsvwxyz-empty-runtime-1",
+            policy.clone(),
+        )
+        .unwrap();
+        let text = spec.to_keyfile();
+        assert_eq!(text.matches("format=").count(), 1);
+        assert!(text.contains(
+            "[Resources]\nmemory-high=50331648 25%\nmemory-max=67108864 35%\npids-max=32\n"
+        ));
+        assert_eq!(
+            ApplicationSpec::parse(&text).unwrap().permissions(),
+            &policy
+        );
+        // Without cpu-max the share has no grammar to embed in.
+        let without_cpu = PermissionPolicy::new()
+            .with_socket(PermissionSocket::Wayland)
+            .unwrap()
+            .with_memory_high(48 * 1024 * 1024)
+            .unwrap()
+            .with_memory_max_share(64 * 1024 * 1024, 35)
+            .unwrap()
+            .with_pids_max(32)
+            .unwrap();
+        assert!(ApplicationSpec::compile(
+            &manifest(),
+            "/td/store/0123456789abcdfghijklmnpqrsvwxyz-empty-runtime-1",
+            without_cpu,
+        )
+        .unwrap_err()
+        .contains("a memory share requires cpu-max"));
     }
 
     #[test]

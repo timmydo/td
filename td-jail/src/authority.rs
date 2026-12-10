@@ -1,7 +1,7 @@
 use crate::flathub_app::{self, FlathubSource};
 use crate::permissions::{
-    BusAccess, FilesystemAccess, PermissionPolicy, PermissionSocket, ResourceLimits,
-    MAX_FILESYSTEM_ENTRIES, RESERVED_FILESYSTEM_TREES,
+    BusAccess, EmbeddedFormat, FilesystemAccess, PermissionPolicy, PermissionSocket,
+    ResourceLimits, MAX_FILESYSTEM_ENTRIES, RESERVED_FILESYSTEM_TREES,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -258,16 +258,38 @@ pub(crate) struct ResolvedResourceLimits {
 }
 
 impl ResolvedResourceLimits {
+    /// The launch's limits on this machine: a memory share reads its
+    /// physical size from `/proc/meminfo`, and a policy without one reads
+    /// nothing.
     fn from_policy(resources: ResourceLimits) -> io::Result<Self> {
-        let resources = resources
-            .complete_or_default()
-            .map_err(|error| invalid(format!("application resource policy: {error}")))?;
-        let (Some(memory_high_bytes), Some(memory_max_bytes), Some(pids_max), Some(cpu_max)) = (
-            resources.memory_high_bytes(),
-            resources.memory_max_bytes(),
-            resources.pids_max(),
-            resources.cpu_max(),
-        ) else {
+        Self::from_policy_on(resources, physical_memory_bytes)
+    }
+
+    /// A host-mode launch reads no machine state, as it reads no zone or
+    /// terminal database, so a share resolves against nothing: the floors.
+    /// Its inputs stay the fixture's, and a build's per-process data cap
+    /// does not depend on the size of the host running it.
+    fn for_launch(resources: ResourceLimits, host_mode: bool) -> io::Result<Self> {
+        if host_mode {
+            Self::from_policy_on(resources, || Ok(0))
+        } else {
+            Self::from_policy(resources)
+        }
+    }
+
+    fn from_policy_on(
+        resources: ResourceLimits,
+        physical_memory: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<Self> {
+        let resources = complete_resources(resources)?;
+        let physical_bytes = if resources.scales_with_memory() {
+            Some(physical_memory()?)
+        } else {
+            None
+        };
+        let (memory_high_bytes, memory_max_bytes) =
+            resources.resolve_memory(physical_bytes).map_err(invalid)?;
+        let (Some(pids_max), Some(cpu_max)) = (resources.pids_max(), resources.cpu_max()) else {
             return Err(invalid("application resource baseline is incomplete"));
         };
         Ok(Self {
@@ -292,8 +314,81 @@ impl ResolvedResourceLimits {
             .and_then(|policy| policy.with_pids_max(pids_max))
             .and_then(|policy| policy.with_cpu_max(cpu_quota_usec, cpu_period_usec))
             .map_err(|error| invalid(format!("invalid stage-2 resource limits: {error}")))?;
-        Self::from_policy(policy.resources())
+        Self::from_policy_on(policy.resources(), || {
+            Err(invalid("stage-2 resource limits are already resolved"))
+        })
     }
+}
+
+/// The static rules of a resource policy, which hold on every machine.
+fn complete_resources(resources: ResourceLimits) -> io::Result<ResourceLimits> {
+    resources
+        .complete_or_default()
+        .map_err(|error| invalid(format!("application resource policy: {error}")))
+}
+
+const PROC_MEMINFO: &str = "/proc/meminfo";
+/// Linux's meminfo is under 2 KiB; a larger file is not one to guess from.
+const MAX_MEMINFO_BYTES: usize = 16 * 1024;
+
+/// The machine's physical memory, from `MemTotal` in `/proc/meminfo`.
+fn physical_memory_bytes() -> io::Result<u64> {
+    let mut buffer = [0_u8; MAX_MEMINFO_BYTES];
+    let mut file = File::open(PROC_MEMINFO)
+        .map_err(|error| io::Error::new(error.kind(), "open /proc/meminfo for MemTotal"))?;
+    let mut length = 0;
+    loop {
+        let Some(free) = buffer.get_mut(length..) else {
+            return Err(invalid("/proc/meminfo read past its buffer"));
+        };
+        if free.is_empty() {
+            return Err(invalid("/proc/meminfo exceeds its 16 KiB bound"));
+        }
+        match file.read(free) {
+            Ok(0) => break,
+            Ok(read) => length += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let text = buffer
+        .get(..length)
+        .ok_or_else(|| invalid("/proc/meminfo read past its buffer"))?;
+    mem_total_bytes(text)
+}
+
+/// `MemTotal:`, spaces, a canonical decimal count, ` kB`: exactly one such
+/// line, nonzero, whose byte count fits.
+fn mem_total_bytes(meminfo: &[u8]) -> io::Result<u64> {
+    let mut found = None;
+    for line in meminfo.split(|byte| *byte == b'\n') {
+        let Some(rest) = line.strip_prefix(b"MemTotal:") else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(invalid("/proc/meminfo repeats MemTotal"));
+        }
+        let digits = rest.trim_ascii_start();
+        let Some(digits) = digits.strip_suffix(b" kB") else {
+            return Err(invalid("/proc/meminfo MemTotal is not in kB"));
+        };
+        if digits.is_empty()
+            || !digits.iter().all(u8::is_ascii_digit)
+            || (digits.len() > 1 && digits.first() == Some(&b'0'))
+        {
+            return Err(invalid("/proc/meminfo MemTotal is not a decimal count"));
+        }
+        let kib = std::str::from_utf8(digits)
+            .ok()
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .filter(|kib| *kib > 0)
+            .ok_or_else(|| invalid("/proc/meminfo MemTotal is out of range"))?;
+        found = Some(
+            kib.checked_mul(1024)
+                .ok_or_else(|| invalid("/proc/meminfo MemTotal is out of range"))?,
+        );
+    }
+    found.ok_or_else(|| invalid("/proc/meminfo has no MemTotal"))
 }
 
 #[derive(Debug)]
@@ -719,7 +814,8 @@ where
         &bus_socket,
         &runtime_root.join(FETCH_RUNTIME_NAME),
     )?;
-    let resources = ResolvedResourceLimits::from_policy(spec.permissions.resources())?;
+    let resources =
+        ResolvedResourceLimits::for_launch(spec.permissions.resources(), config.host_mode)?;
     let isolate_network = !spec.permissions.network();
     let resolv_conf = if isolate_network {
         None
@@ -1360,30 +1456,23 @@ fn parse_spec(text: &str) -> io::Result<ParsedSpec> {
         environment.insert(key.to_string(), value.to_string());
     }
     let mut permission_text = String::new();
-    let mut permission_has_cpu_max = false;
+    let mut permission_format = EmbeddedFormat::default();
     let mut permission_section = None;
-    let mut first = true;
+    // Each line after a LF, so the text opens with the blank line that
+    // separates the root `format` line from the first section.
     for line in lines {
-        if !first {
-            permission_text.push('\n');
-        }
-        first = false;
+        permission_text.push('\n');
         if line.starts_with('[') {
             permission_section = Some(line);
-        } else if permission_section == Some("[Resources]") && line.starts_with("cpu-max=") {
-            permission_has_cpu_max = true;
+        } else if permission_section == Some("[Resources]") {
+            if let Some((key, value)) = line.split_once('=') {
+                permission_format.observe_resource(key, value);
+            }
         }
         permission_text.push_str(line);
     }
     permission_text.push('\n');
-    permission_text.insert_str(
-        0,
-        if permission_has_cpu_max {
-            "format=2\n\n"
-        } else {
-            "format=1\n\n"
-        },
-    );
+    permission_text.insert_str(0, permission_format.line());
     let permissions = PermissionPolicy::parse(&permission_text)
         .map_err(|error| invalid(format!("application spec permissions: {error}")))?;
     if permissions.to_keyfile() != permission_text {
@@ -1395,7 +1484,8 @@ fn parse_spec(text: &str) -> io::Result<ParsedSpec> {
              not implement"
         )));
     }
-    ResolvedResourceLimits::from_policy(permissions.resources())?;
+    // Static rules only: a share resolves against this machine at launch.
+    complete_resources(permissions.resources())?;
     let runtime_aliases = dynamic_runtime(&runtime, flathub)?;
     let loader_library_path =
         reviewed_loader_library_path(&name, &runtime, flathub)?.map(str::to_string);
@@ -6963,5 +7053,122 @@ mod tests {
             .is_err(),
             "the shim must reach the VALUE check and not stop at the grammar"
         );
+    }
+
+    const SCALED_SPEC: &str = "format=1\nname=fixture\nruntime=/td/store/0123456789abcdfghijklmnpqrsvwxyz-empty-runtime-1\nentry=/app/bin/fixture\n\n[Environment]\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\nHOME=/home/td\nWAYLAND_DISPLAY=wayland-0\nXDG_RUNTIME_DIR=/run/user/1000\n\n[Context]\nsockets=wayland\n\n[Resources]\nmemory-high=1073741824 25%\nmemory-max=1879048192 35%\npids-max=1024\ncpu-max=400000 100000\n";
+
+    #[test]
+    fn a_memory_share_resolves_against_the_machine_at_launch() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let spec = parse_spec(SCALED_SPEC).unwrap();
+        let resources = spec.permissions.resources();
+        let on = |physical: u64| {
+            let limits =
+                ResolvedResourceLimits::from_policy_on(resources, || Ok(physical)).unwrap();
+            assert_eq!(
+                (
+                    limits.pids_max,
+                    limits.cpu_quota_usec,
+                    limits.cpu_period_usec
+                ),
+                (1024, 400_000, 100_000)
+            );
+            (limits.memory_high_bytes, limits.memory_max_bytes)
+        };
+        assert_eq!(on(2 * GIB), (GIB, 1_879_048_192));
+        assert_eq!(on(32 * GIB), (8 * GIB, 12_025_905_152));
+        assert_eq!(on(128 * GIB), (32 * GIB, 48_103_632_896));
+        // Host mode reads no machine state: whatever the host, the floors.
+        let host = ResolvedResourceLimits::for_launch(resources, true).unwrap();
+        assert_eq!(
+            (host.memory_high_bytes, host.memory_max_bytes),
+            (GIB, 1_879_048_192)
+        );
+        // An unreadable machine size refuses the launch; it is not guessed.
+        let refused = ResolvedResourceLimits::from_policy_on(resources, || {
+            Err(invalid("/proc/meminfo has no MemTotal"))
+        })
+        .unwrap_err();
+        assert!(refused.to_string().contains("no MemTotal"), "{refused}");
+        // Rounding that closes the gap refuses too.
+        let close = SCALED_SPEC
+            .replace("1073741824 25%", "4096 10%")
+            .replace("1879048192 35%", "8192 11%");
+        let close = parse_spec(&close).unwrap().permissions.resources();
+        assert!(ResolvedResourceLimits::from_policy_on(close, || Ok(81_920))
+            .unwrap_err()
+            .to_string()
+            .contains("no less than memory-max"));
+        // A literal policy reads nothing.
+        let literal = parse_spec(&SCALED_SPEC.replace(" 25%", "").replace(" 35%", "")).unwrap();
+        let limits =
+            ResolvedResourceLimits::from_policy_on(literal.permissions.resources(), || {
+                Err(invalid("read"))
+            })
+            .unwrap();
+        assert_eq!(
+            (limits.memory_high_bytes, limits.memory_max_bytes),
+            (GIB, 1_879_048_192)
+        );
+        // Stage 2 receives resolved bytes and never resolves again.
+        assert_eq!(
+            ResolvedResourceLimits::from_stage2(8 * GIB, 12_025_905_152, 1024, 400_000, 100_000)
+                .unwrap()
+                .memory_max_bytes,
+            12_025_905_152
+        );
+        // The spec grammar refuses a share outside format 3's rules.
+        for (from, to) in [
+            ("1879048192 35%", "1879048192"),
+            ("cpu-max=400000 100000\n", ""),
+            ("1073741824 25%", "1073741824 0%"),
+        ] {
+            assert!(
+                parse_spec(&SCALED_SPEC.replace(from, to)).is_err(),
+                "{to:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mem_total_is_one_strict_kb_line() {
+        const LINUX: &[u8] = b"MemTotal:       32537624 kB\nMemFree:         1046520 kB\nMemAvailable:   20000000 kB\nHugePages_Total:       0\n";
+        assert_eq!(mem_total_bytes(LINUX).unwrap(), 32_537_624 * 1024);
+        assert_eq!(
+            mem_total_bytes(b"MemFree: 1 kB\nMemTotal: 2097152 kB").unwrap(),
+            2 * 1024 * 1024 * 1024
+        );
+        for (text, reason) in [
+            (&b""[..], "no MemTotal"),
+            (b"MemFree: 1 kB\n", "no MemTotal"),
+            (b" MemTotal: 1 kB\n", "no MemTotal"),
+            (b"MemTotal: 1 kB\nMemTotal: 1 kB\n", "repeats MemTotal"),
+            (b"MemTotal: 1024\n", "not in kB"),
+            (b"MemTotal: 1024 KB\n", "not in kB"),
+            (b"MemTotal: 1024 kB \n", "not in kB"),
+            (b"MemTotal: 1024 MB\n", "not in kB"),
+            (b"MemTotal:  kB\n", "not in kB"),
+            (b"MemTotal: kB\n", "not in kB"),
+            (b"MemTotal: 0 kB\n", "out of range"),
+            (b"MemTotal: 01024 kB\n", "not a decimal count"),
+            (b"MemTotal: +1024 kB\n", "not a decimal count"),
+            (b"MemTotal: -1024 kB\n", "not a decimal count"),
+            (b"MemTotal: 10 24 kB\n", "not a decimal count"),
+            (b"MemTotal: 1.5 kB\n", "not a decimal count"),
+            (b"MemTotal: 0x400 kB\n", "not a decimal count"),
+            (b"MemTotal: 18014398509481984 kB\n", "out of range"),
+            (b"MemTotal: 99999999999999999999999 kB\n", "out of range"),
+            (b"MemTotal: \xff kB\n", "not a decimal count"),
+        ] {
+            let error = mem_total_bytes(text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{text:?}: {error}");
+        }
+        // The largest count whose bytes fit.
+        assert_eq!(
+            mem_total_bytes(b"MemTotal: 18014398509481983 kB\n").unwrap(),
+            18_014_398_509_481_983 * 1024
+        );
+        // This host's own file parses.
+        assert!(physical_memory_bytes().unwrap() > 0);
     }
 }

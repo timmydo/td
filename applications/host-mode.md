@@ -89,7 +89,12 @@ file is an optional direct, bounded regular file used only by a
 same pinned `ca-certificates` output the image uses and materializes the latter
 as fixture data; an application launch never borrows the host's ambient
 `/etc`, and the `workspace` kind's allowlisted borrowing is
-`applications/host-mode.md#the-workspace-kind-on-a-host`'s.
+`applications/host-mode.md#the-workspace-kind-on-a-host`'s. Nor does it
+read the host's memory size: a permission policy's memory share resolves
+to its floor (`applications/packages.md#what-a-package-is`), so the
+per-process `RLIMIT_DATA` a fixture launch sets does not depend on the
+machine running it and does not scale past a build sandbox's own data
+cap.
 
 ## What is missing on a host
 
