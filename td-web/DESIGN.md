@@ -832,12 +832,14 @@ the jail is the account's own (§3). `profile.rs` holds it:
 
 The control seam's `profile` field (§8, "Driving") is `kept` and the
 bytes the profile holds, or why none is kept: `none`, `no-directory`,
-`locked`, `too-large`, `version`, `unreadable` or `no-memory`.
+`locked`, `too-large`, `version`, `unreadable`, `no-memory` or
+`private` (a window started private).
 
 Each table beside `meta` has its share of the bounds, the shares and
 `meta`'s two entries within `BUDGET` and `MAX_ROWS` (a test holds the sum),
 so a profile td-web wrote always opens again: `cookies`, 1,000 rows and
-768 KiB ("Cookies", "Kept between runs"). A write to a table is one
+768 KiB ("Cookies", "Kept between runs"), and `history`, 1,000 rows and
+512 KiB ("History"). A write to a table is one
 td-kv commit, fitted to its share before it is made, its oldest rows
 let go first.
 
@@ -1005,6 +1007,51 @@ bytes td-web writes are zeroed on its stack once
 written, behind `black_box` so the stores stand; td-kv's own copies are
 not.
 
+**History.** The profile's `history` table (`history.rs`) keeps each
+page visited: its URL (origin, path and query, no fragment, at most
+td-url's `MAX_URL`, 2,048 bytes) as the key, and its last visit in
+seconds since the epoch (eight bytes), how many visits (four) and its
+title, cut at a character within `MAX_TITLE` (256 bytes), as the value.
+The query is kept as it was sent: a search's terms, or a token a site
+put in a link, are in the history as in the address row. A visit is
+recorded when a page arrives, by any navigation, reload or history
+step, whose answer a site gave with a 2xx status: an error page of
+td-web's own, a failed fetch and a 4xx or 5xx answer are not recorded.
+A visit again counts one more and takes the latest title and time. The
+window's thread makes the commit, its `fdatasync` included, as the page
+arrives: a few milliseconds on a local disk, once a page. The table
+holds at most 1,000 rows and 512 KiB (`profile::HISTORY`); past either,
+the least recently visited go first. `Ctrl+Shift+Backspace` forgets the
+whole history at once, td-kv's log rewritten so its URLs and titles
+leave the file ("The profile", "At rest"), and the status row says how
+many pages went, that the profile refused, or that it forgot them but
+the disk refused the rewrite, which stays owed ("The profile",
+"Rewrites owed"). A refused write of a
+visit keeps nothing new and shows nothing. The back and forward steps
+of §8 are the window's, in memory, and are not this history.
+
+**Private windows.** `Ctrl+Shift+P` makes the window private, and again
+not; `td-web --private` starts it private. A private window records no
+history, and its cookies are a jar of its own, empty when it begins,
+with no profile behind it, so it neither sends the window's cookies nor
+keeps any into them, and none of its own, persistent or not, is ever
+written; leaving it drops that jar and its cookies with it, and gives
+the window its own jar back as it was. Each private jar takes the
+window's one private term (§10, "The jail"): one a fetch still ending
+holds shares it with the next, and entering is refused, said so, while
+the term has no room. Entering and leaving stop the
+navigation out, its answer dropped, and let the page shown go with
+its pictures still to come, its held entry and its form's body, and the
+back and forward steps: the window shows the blank page, so nothing of
+one mode is shown, stepped back to, sent again or recorded in the
+other. `Ctrl+Shift+Delete` in a private window forgets both jars, the
+private one and the window's own kept aside, and the profile's cookies
+with them. The window's title ends ` - td-web (private)` while it is. A
+window started private opens no profile at all, reads nothing of it and
+takes none of its lock, and stays private: `Ctrl+Shift+P` there says
+so. A save into Downloads (§5, "Saving") is the person's own file and
+is made as in any window.
+
 ## 7. Other programs
 
 Firefox remains `BROWSER` for td's applications and the OpenURI
@@ -1075,7 +1122,8 @@ encoding its text was decoded from when not UTF-8 (§5), and any cut.
 The place is `N of M lines`: the last line shown whole, of the
 layout's lines at this width (§10, "The status row"). Its app id is
 `td-web`; its title is the document's `<title>` (§10, "Links"), else
-its URL, then ` - td-web`.
+its URL, then ` - td-web`, and ` (private)` in a private window (§6,
+"Private windows").
 
 | Key | Does |
 |---|---|
@@ -1101,7 +1149,9 @@ its URL, then ` - td-web`.
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
 | `Ctrl+Shift+E` | the encoding row: a label typed and `Enter` decode the page in that encoding, an empty one in its own (§5, "Encodings") |
-| `Ctrl+Shift+Delete` | forget every cookie (§6, "Cookies") |
+| `Ctrl+Shift+Delete` | forget every cookie, the profile's and, in a private window, both jars' (§6, "Cookies", "Private windows") |
+| `Ctrl+Shift+Backspace` | forget the history (§6, "History") |
+| `Ctrl+Shift+P` | make the window private, or not (§6, "Private windows") |
 | `Ctrl+Shift+B` | turn blocking off for the page's site for this session, or on again, and load the page again ("Blocking") |
 | `F8` | body text in Noto Sans or Noto Serif, for this run |
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
@@ -1233,7 +1283,7 @@ prints the action table.
   `stop`, `next-link`, `previous-link`, `follow`, `find`, `encoding`,
   `page-down`,
   `page-up`, `top`, `bottom`, `select-all`, `copy`, `save`,
-  `forget-cookies`, `blocking`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
+  `forget-cookies`, `forget-history`, `private`, `blocking`, `body-face`, `page-styles` and `close`. The seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
   so; a paste is not one of its inputs.
 - **Inputs.** A key, a press and a release go through the window's own
@@ -1264,7 +1314,8 @@ prints the action table.
   under the pointer; `selection`, `some` or `none`; `query` and
   `matches`, find's; `encoding`, the encoding row's text (§5,
   "Encodings"); `styles`, `page` or `none`; `face`, `sans` or
-  `serif`; `saving`, `1` while a save runs, else `0`; `profile`, as
+  `serif`; `saving`, `1` while a save runs, else `0`; `private`, `1`
+  in a private window, else `0`; `profile`, as
   §6's "The profile" lists; and `line`, the
   status row's text, which find's row or the encoding row replaces
   while it has the focus and no message is shown (its text is then
@@ -1753,8 +1804,12 @@ relayout does not fit beside it and lets the old layout go first.
   `MAX_SUBRESOURCE`, below, "Subresources"), a sheet's at most 1 MiB
   and a picture's 4 MiB (`MAX_PICTURE_BODY`), each held by its fetch
   thread, and so by its slot, until the render thread has decoded it;
-- the cookie jar, 2.2 MB: its 2 MiB `TERM` and its headers' 96 KiB
-  `HEADERS` (§6, "Cookies");
+- the cookie jars, 4.4 MB: each its 2 MiB `TERM` and its headers' 96 KiB
+  `HEADERS` (§6, "Cookies"), two while the window is private, its own
+  kept aside beside the private one (§6, "Private windows"); every
+  private jar of the window is made from one pair of those terms, so a
+  private jar a fetch still holds after the window left private shares
+  them with the next, never a third;
 - the profile's td-kv tables, 10.5 MB (§6, "The profile"): twice its
   `BUDGET` of entries with each of its `MAX_ROWS` entries' key and
   value allocations and map slot reckoned at 128 bytes, since a commit
@@ -1773,7 +1828,7 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 33.6 + 2.2 + 10.5 + 6.8 + 67.1 + 335.5 = 681.3 MB, 23 MB
+13.5 + 67.1 + 33.6 + 4.4 + 10.5 + 6.8 + 67.1 + 335.5 = 683.5 MB, 21 MB
 under `memory-high` (704 MB), with `memory-max` 800 MiB, §3's keyfile. A
 test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under

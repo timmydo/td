@@ -28,6 +28,7 @@ mod document;
 mod fetch;
 mod files;
 mod forms;
+mod history;
 mod links;
 #[cfg(test)]
 mod made;
@@ -96,14 +97,15 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: td-web [--control-socket PATH] [URL]
+const USAGE: &str = "usage: td-web [--private] [--control-socket PATH] [URL]
        td-web --help actions
 
 td's document browser: HTML, text, PNG, JPEG, GIF, WebP and AVIF over http and https,
 fetched through td's fetch service. No script runs. An address without
 a scheme is taken as https. --control-socket serves td-ui's driven seam
 on a private socket at PATH, an absolute path in a directory of mode 0700;
---help actions lists its actions.
+--private starts a private window, which reads and keeps nothing of
+the profile; --help actions lists its actions.
 ";
 
 /// What the command line asks.
@@ -111,6 +113,7 @@ enum Command {
     Run {
         start: Option<String>,
         control: Option<PathBuf>,
+        private: bool,
     },
     Help,
     Actions,
@@ -126,9 +129,12 @@ fn parse(args: Vec<OsString>) -> Option<Command> {
     }
     let mut start = None;
     let mut control = None;
+    let mut private = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg == "--control-socket" && control.is_none() {
+        if arg == "--private" && !private {
+            private = true;
+        } else if arg == "--control-socket" && control.is_none() {
             control = Some(PathBuf::from(args.next()?));
         } else if start.is_none() && !arg.to_str()?.starts_with('-') {
             start = Some(arg.into_string().ok()?);
@@ -136,13 +142,21 @@ fn parse(args: Vec<OsString>) -> Option<Command> {
             return None;
         }
     }
-    Some(Command::Run { start, control })
+    Some(Command::Run {
+        start,
+        control,
+        private,
+    })
 }
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let (start, control) = match parse(args) {
-        Some(Command::Run { start, control }) => (start, control),
+    let (start, control, private) = match parse(args) {
+        Some(Command::Run {
+            start,
+            control,
+            private,
+        }) => (start, control, private),
         Some(Command::Help) => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -160,7 +174,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match app::run(start, control) {
+    match app::run(start, control, private) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("td-web: {why}");
@@ -181,7 +195,11 @@ mod tests {
 
     fn run(list: &[&str]) -> Option<(Option<String>, Option<PathBuf>)> {
         match parse(args(list))? {
-            Command::Run { start, control } => Some((start, control)),
+            Command::Run {
+                start,
+                control,
+                private: false,
+            } => Some((start, control)),
             _ => panic!("not a run: {list:?}"),
         }
     }
@@ -206,6 +224,22 @@ mod tests {
             parse(args(&["--version"])),
             Some(Command::Version)
         ));
+    }
+
+    /// `--private` asks a private window, once, anywhere on the line.
+    #[test]
+    fn the_command_line_asks_a_private_window() {
+        for list in [
+            &["--private"][..],
+            &["--private", "example.org"],
+            &["example.org", "--private", "--control-socket", "/run/s"],
+        ] {
+            assert!(
+                matches!(parse(args(list)), Some(Command::Run { private: true, .. })),
+                "{list:?}"
+            );
+        }
+        assert!(parse(args(&["--private", "--private"])).is_none());
     }
 
     #[test]

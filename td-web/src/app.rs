@@ -18,7 +18,7 @@ use std::sync::{Arc, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use td_alloc::BudgetShared;
+use td_alloc::{Budget, BudgetShared};
 use td_html::document::NodeId;
 use td_ui::chrome::{Status, TextEntry, ROW};
 use td_ui::clipboard::{OwnedText, TextError};
@@ -41,6 +41,7 @@ use crate::cookies::{self, Context, Cookies};
 use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer};
 use crate::fetch;
 use crate::forms::Forms;
+use crate::history;
 use crate::pick::{self, Picked, Picker};
 use crate::pictures::{self, Pictures};
 use crate::profile::{self, Forgetting, Profile, Unkept};
@@ -822,6 +823,19 @@ pub struct App {
     /// What td-web keeps between runs (DESIGN.md §6, "The profile"), or
     /// why it keeps nothing this run.
     profile: Result<BudgetShared<Profile>, Unkept>,
+    /// Whether the window is private (DESIGN.md §6, "Private windows"):
+    /// it keeps no history, and its cookies are a jar of its own that the
+    /// profile never sees.
+    private: bool,
+    /// The window's own jar while it is private, given back when it
+    /// leaves; none for a window started private.
+    cookies_aside: Option<cookies::Shared>,
+    /// The terms every private jar of the window is made from, a
+    /// `cookies::TERM` and a `cookies::HEADERS`: a jar a fetch still
+    /// holds after the window left private shares them with the next,
+    /// so the window's jars hold two terms at most (DESIGN.md §10, "The
+    /// jail").
+    private_terms: (Budget, Budget),
     /// What the session's requests are blocked by, and the sites the
     /// person turned blocking off for (DESIGN.md, "Blocking").
     blocking: Blocking,
@@ -1217,6 +1231,17 @@ impl App {
             td_alloc::string_in(renderer.budget(), "no memory for the cookie jar")
                 .unwrap_or_default()
         })?;
+        let private_terms = Budget::with_reservation_limit(cookies::TERM, usize::MAX)
+            .and_then(|term| {
+                Ok((
+                    term,
+                    Budget::with_reservation_limit(cookies::HEADERS, usize::MAX)?,
+                ))
+            })
+            .map_err(|_| {
+                td_alloc::string_in(renderer.budget(), "no memory for the cookie jar")
+                    .unwrap_or_default()
+            })?;
         // In-process tests block nothing unless they give their lists.
         let lists = if cfg!(test) {
             Lists::None
@@ -1230,6 +1255,9 @@ impl App {
             fetcher,
             cookies,
             profile: Err(Unkept::Absent),
+            private: false,
+            cookies_aside: None,
+            private_terms,
             blocking,
             window_budget: renderer.budget().try_clone().map_err(|_| String::new())?,
             renderer,
@@ -1691,6 +1719,7 @@ impl App {
         }
         let posted = loading.posted;
         self.install(doc, fragment, loading.top);
+        self.remember_visit();
         // The encoding the person chose stays with the page it decoded.
         self.current.encoding = loading.encoding;
         self.current.tally = Some(loading.tally);
@@ -1756,12 +1785,20 @@ impl App {
         let _ = loading.released.send(shown);
     }
 
-    fn install(&mut self, doc: Document, fragment: Option<String>, top: Option<Anchor>) {
+    /// The window's title: the document's `<title>`, else its URL, then
+    /// ` - td-web`, and ` (private)` while the window is private.
+    fn show_title(&mut self) {
+        let private = if self.private { " (private)" } else { "" };
+        let doc = &self.current.doc;
         self.title = match (&doc.title, &doc.url) {
-            (Some(title), _) => format!("{title} - td-web"),
-            (None, Some(url)) => format!("{} - td-web", url.text()),
+            (Some(title), _) => format!("{title} - td-web{private}"),
+            (None, Some(url)) => format!("{} - td-web{private}", url.text()),
+            (None, None) if self.private => "td-web (private)".into(),
             (None, None) => "td-web".into(),
         };
+    }
+
+    fn install(&mut self, doc: Document, fragment: Option<String>, top: Option<Anchor>) {
         // A press on the page before it is not on this one.
         self.press = None;
         self.click = None;
@@ -1771,6 +1808,7 @@ impl App {
         let old = std::mem::replace(&mut self.current, Current::new(doc, fragment));
         // The page let go is dropped on the render thread.
         self.let_go_current(old);
+        self.show_title();
         let pane = self.pane();
         // The anchor is used only where the same bytes gave the same tree.
         let revived = match (top, self.current.laid()) {
@@ -4117,10 +4155,107 @@ impl App {
         self.message = Some(message);
     }
 
+    /// Records the page shown in the history (DESIGN.md §6, "History"):
+    /// one a site answered with success, unless the window is private.
+    fn remember_visit(&mut self) {
+        let doc = &self.current.doc;
+        let (Some(url), Ok(profile)) = (&doc.url, &self.profile) else {
+            return;
+        };
+        if self.private || !(200..300).contains(&doc.status) {
+            return;
+        }
+        history::record(profile, url, doc.title.as_deref(), cookies::now());
+    }
+
+    /// Forgets the whole history (`Ctrl+Shift+Backspace`), and says how
+    /// many pages went.
+    fn forget_history(&mut self, admission: td_alloc::Alloc) {
+        let Ok(profile) = &self.profile else {
+            self.message = Some(Cow::Borrowed("no history is kept"));
+            return;
+        };
+        self.message = match history::forget(profile) {
+            (_, Forgetting::Refused) => Some(Cow::Borrowed(
+                "the history could not be forgotten: the profile refused",
+            )),
+            (_, Forgetting::Owed) => Some(Cow::Borrowed(
+                "the history is forgotten, but its pages stay in the profile's file until a \
+                 rewrite the disk refused; tried again",
+            )),
+            (0, Forgetting::Done) => Some(Cow::Borrowed("no history to forget")),
+            (1, Forgetting::Done) => Some(Cow::Borrowed("forgot 1 page of the history")),
+            (many, Forgetting::Done) => Some(status_message(
+                &admission,
+                format_args!("forgot {many} pages of the history"),
+                "forgot the history",
+            )),
+        };
+    }
+
+    /// Makes the window private, or not (`Ctrl+Shift+P`, DESIGN.md §6,
+    /// "Private windows"): its cookies a jar of its own, empty, and its
+    /// history steps let go either way, so the two are never mixed. A
+    /// window started private stays so.
+    fn toggle_private(&mut self) {
+        if self.private {
+            let Some(own) = self.cookies_aside.take() else {
+                self.message = Some(Cow::Borrowed("this window was started private"));
+                return;
+            };
+            // The private jar's cookies end here.
+            self.cookies = own;
+            self.private = false;
+            self.message = Some(Cow::Borrowed(
+                "private browsing ended: its cookies are forgotten",
+            ));
+        } else {
+            let (term, headers) = &self.private_terms;
+            let Ok(fresh) = Cookies::shared(term, headers) else {
+                // Its term full, perhaps with the last private jar a
+                // fetch still holds.
+                self.message = Some(Cow::Borrowed(
+                    "not private: no room for a private jar while the last one's fetches end; \
+                     try again",
+                ));
+                return;
+            };
+            self.cookies_aside = Some(std::mem::replace(&mut self.cookies, fresh));
+            self.private = true;
+            self.message = Some(Cow::Borrowed(
+                "private: a jar of its own, and no history or cookie kept",
+            ));
+        }
+        // Nothing of the mode left crosses into the other: the navigation
+        // out is stopped and its answer dropped, the page shown let go with
+        // its pictures still to come, its held entry and form body, and the
+        // steps back and forward.
+        self.end_loading();
+        self.let_pending_go();
+        let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
+        self.let_go_current(old);
+        self.press = None;
+        self.click = None;
+        self.hover = None;
+        self.hover_image = None;
+        self.back.clear();
+        self.forward.clear();
+        self.show_title();
+        self.show_address();
+        self.focus = Focus::Address;
+        self.redraw = true;
+    }
+
     /// Forgets every cookie the session keeps (DESIGN.md §6, "Cookies"),
     /// and says how many went.
     fn forget_cookies(&mut self, admission: td_alloc::Alloc) {
-        let forgot = self.cookies.forget();
+        let mut forgot = self.cookies.forget();
+        // In a private window, the window's own jar and its profile too.
+        if let Some(own) = &self.cookies_aside {
+            let also = own.forget();
+            forgot.cookies = forgot.cookies.saturating_add(also.cookies);
+            forgot.profile = forgot.profile.and(also.profile);
+        }
         self.message = match forgot.cookies {
             _ if forgot.profile == Forgetting::Refused => Some(Cow::Borrowed(FORGOT_IN_MEMORY)),
             _ if forgot.profile == Forgetting::Owed => Some(Cow::Borrowed(FORGOT_NOT_REWRITTEN)),
@@ -4158,6 +4293,8 @@ impl App {
             "C-s" => return self.save(td_alloc::Alloc::UNLIMITED),
             "C-o" => return self.open_pdf(),
             "C-S-Delete" => return self.forget_cookies(td_alloc::Alloc::UNLIMITED),
+            "C-S-Backspace" => return self.forget_history(td_alloc::Alloc::UNLIMITED),
+            "C-S-p" => return self.toggle_private(),
             "C-S-b" => return self.toggle_blocking(),
             "F8" => return self.toggle_body(),
             "F9" => return self.toggle_styles(),
@@ -4755,6 +4892,11 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+O", "open a PDF td-web does not show in td-pdf-view"),
     ("Ctrl+Shift+E", "the encoding the page is decoded in"),
     ("Ctrl+Shift+Delete", "forget every cookie"),
+    ("Ctrl+Shift+Backspace", "forget the history"),
+    (
+        "Ctrl+Shift+P",
+        "a private window: no history, a jar of its own, or not",
+    ),
     (
         "Ctrl+Shift+B",
         "blocking off for the page's site, or on again",
@@ -5203,7 +5345,7 @@ impl fmt::Display for RunError {
 /// The window on the display, on `start` if given, serving td-ui's seam on
 /// a private socket at `control` if given. The socket is bound before the
 /// display is connected, so a bad path fails before a window appears.
-pub fn run(start: Option<String>, control: Option<PathBuf>) -> Result<(), RunError> {
+pub fn run(start: Option<String>, control: Option<PathBuf>, private: bool) -> Result<(), RunError> {
     let control = control
         .map(|path| {
             Socket::bind(&path)
@@ -5211,10 +5353,14 @@ pub fn run(start: Option<String>, control: Option<PathBuf>) -> Result<(), RunErr
                 .map_err(|cause| RunError::Control { path, cause })
         })
         .transpose()?;
-    run_window(start, control).map_err(RunError::Window)
+    run_window(start, control, private).map_err(RunError::Window)
 }
 
-fn run_window(start: Option<String>, control: Option<Control<Payload>>) -> Result<(), String> {
+fn run_window(
+    start: Option<String>,
+    control: Option<Control<Payload>>,
+    private: bool,
+) -> Result<(), String> {
     let endpoint = td_ui::wayland::endpoint(
         std::env::var_os("WAYLAND_SOCKET"),
         std::env::var_os("WAYLAND_DISPLAY"),
@@ -5234,10 +5380,19 @@ fn run_window(start: Option<String>, control: Option<Control<Payload>>) -> Resul
         prose.as_ref().map(Faces::data).cloned(),
     )?;
     app.home = std::env::var_os("HOME").map(PathBuf::from);
-    app.keep_profile(crate::profile::open(
-        std::env::var_os(td_ui::xdg::Base::Data.variable()).as_deref(),
-        app.home.as_deref().map(std::path::Path::as_os_str),
-    ));
+    // A window started private opens no profile: it reads and writes
+    // nothing of it.
+    let opened = if private {
+        Err(Unkept::Private)
+    } else {
+        crate::profile::open(
+            std::env::var_os(td_ui::xdg::Base::Data.variable()).as_deref(),
+            app.home.as_deref().map(std::path::Path::as_os_str),
+        )
+    };
+    app.private = private;
+    app.keep_profile(opened);
+    app.show_title();
     app.control = control;
     let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
     app.links = crate::links::start(
@@ -5833,7 +5988,7 @@ mod tests {
 
     #[test]
     fn browser_diagnostic_for_a_control_socket_keeps_its_path_and_cause() {
-        let error = run(None, Some("relative".into())).unwrap_err();
+        let error = run(None, Some("relative".into()), false).unwrap_err();
         assert!(error
             .to_string()
             .starts_with("control socket relative: control socket needs an absolute"));
@@ -6471,6 +6626,206 @@ mod tests {
         std::fs::create_dir(dir.path().join("td-web/profile.tdkv.compact")).unwrap();
         key(&mut app, "C-S-Delete");
         assert_eq!(app.status_text(), FORGOT_NOT_REWRITTEN);
+    }
+
+    /// A window over `table` keeping its profile in `dir`.
+    fn app_with_profile(table: Arc<Table>, dir: &td_fs::TempDir) -> App {
+        let mut app = app_over(table);
+        let file = dir.path().join("td-web/profile.tdkv");
+        let aside = dir.path().join("td-web/profile.tdkv.damaged");
+        app.keep_profile(crate::profile::open_at(&file, &aside));
+        assert!(app.profile.is_ok());
+        app
+    }
+
+    /// The history's rows, as `url title visits`.
+    fn history_rows(app: &App) -> Vec<String> {
+        let mut rows = Vec::new();
+        if let Ok(profile) = &app.profile {
+            profile.each(&crate::profile::HISTORY, |key, value| {
+                let title = std::str::from_utf8(&value[12..]).unwrap();
+                let visits = u32::from_be_bytes(value[8..12].try_into().unwrap());
+                rows.push(format!(
+                    "{} {title} {visits}",
+                    std::str::from_utf8(key).unwrap()
+                ));
+            });
+        }
+        rows
+    }
+
+    /// A page a site answered with success is recorded with its title, a
+    /// visit again counted; an error page and a failed answer are not;
+    /// `Ctrl+Shift+Backspace` forgets them all.
+    #[test]
+    fn the_history_records_pages_and_forgets_them() {
+        let dir = td_fs::TempDir::new("td-web-history").unwrap();
+        let table = Arc::new(cookie_sites().reply(
+            "https://example.org/gone",
+            404,
+            &[("content-type", "text/plain")],
+            b"no",
+        ));
+        let mut app = app_with_profile(table, &dir);
+        typed(&mut app, "example.org/");
+        typed(&mut app, "example.org/next");
+        typed(&mut app, "example.org/");
+        typed(&mut app, "example.org/gone");
+        typed(&mut app, "nowhere.example/");
+        assert_eq!(
+            history_rows(&app),
+            ["https://example.org/ Home 2", "https://example.org/next  1"]
+        );
+        key(&mut app, "C-S-Backspace");
+        assert_eq!(app.status_text(), "forgot 2 pages of the history");
+        assert!(history_rows(&app).is_empty());
+        key(&mut app, "C-S-Backspace");
+        assert_eq!(app.status_text(), "no history to forget");
+        // A rewrite the disk refuses is said, the history gone all the
+        // same; td-kv writes its rewrite where this directory stands.
+        typed(&mut app, "example.org/next");
+        std::fs::create_dir(dir.path().join("td-web/profile.tdkv.compact")).unwrap();
+        key(&mut app, "C-S-Backspace");
+        assert!(
+            app.status_text()
+                .starts_with("the history is forgotten, but its pages stay"),
+            "{}",
+            app.status_text()
+        );
+        assert!(history_rows(&app).is_empty());
+        let mut bare = app_over(Arc::new(cookie_sites()));
+        key(&mut bare, "C-S-Backspace");
+        assert_eq!(bare.status_text(), "no history is kept");
+    }
+
+    /// The window's jars hold at most two terms: a private jar a fetch
+    /// still holds after the window left private shares its term with
+    /// the next, never a third.
+    #[test]
+    fn private_jars_share_one_term() {
+        let dir = td_fs::TempDir::new("td-web-private").unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        let term = app.private_terms.0.try_clone().unwrap();
+        let none = term.used();
+        key(&mut app, "C-S-p");
+        assert!(app.private);
+        let one = term.used() - none;
+        assert!(one > 0);
+        // As a fetch out when the window leaves would hold it.
+        let held = app.cookies.try_clone().unwrap();
+        key(&mut app, "C-S-p");
+        assert!(!app.private);
+        assert_eq!(term.used() - none, one, "held");
+        key(&mut app, "C-S-p");
+        assert!(app.private);
+        assert_eq!(term.used() - none, 2 * one, "the same term");
+        drop(held);
+        assert_eq!(term.used() - none, one);
+        assert_eq!(term.limit(), cookies::TERM);
+    }
+
+    /// A navigation out as the window turns private, or back, is stopped
+    /// and never shown or recorded, and the page shown goes, so no step
+    /// crosses between the two.
+    #[test]
+    fn nothing_crosses_the_private_toggle() {
+        let dir = td_fs::TempDir::new("td-web-private").unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        typed(&mut app, "example.org/");
+        type_address(&mut app, "example.org/next");
+        key(&mut app, "C-S-p");
+        settle(&mut app);
+        assert!(app.current.doc.url.is_none(), "the blank page");
+        assert!(app.back.is_empty());
+        typed(&mut app, "other.example/");
+        assert!(app.back.is_empty(), "the window's page is no step");
+        type_address(&mut app, "example.org/next");
+        key(&mut app, "C-S-p");
+        settle(&mut app);
+        assert!(!app.private);
+        assert!(app.current.doc.url.is_none(), "the blank page");
+        typed(&mut app, "example.org/");
+        assert!(app.back.is_empty(), "the private page is no step");
+        let rows = history_rows(&app);
+        assert!(!rows.iter().any(|row| row.contains("/next")), "{rows:?}");
+        assert!(
+            !rows.iter().any(|row| row.contains("other.example")),
+            "{rows:?}"
+        );
+    }
+
+    /// `Ctrl+Shift+Delete` in a private window forgets both jars.
+    #[test]
+    fn a_private_window_forgets_both_jars() {
+        let dir = td_fs::TempDir::new("td-web-private").unwrap();
+        let kept_one = [("content-type", "text/plain"), ("set-cookie", "p=1")];
+        let table = Arc::new(cookie_sites().reply("https://example.org/p", 200, &kept_one, b"p"));
+        let mut app = app_with_profile(table.clone(), &dir);
+        typed(&mut app, "example.org/");
+        key(&mut app, "C-S-p");
+        typed(&mut app, "example.org/p");
+        key(&mut app, "C-S-Delete");
+        assert_eq!(app.status_text(), "forgot 3 cookies");
+        key(&mut app, "C-S-p");
+        typed(&mut app, "example.org/next");
+        assert_eq!(
+            table.sent().last().unwrap().1,
+            "",
+            "the window's own forgotten"
+        );
+    }
+
+    /// A private window keeps no history and its own jar, which neither
+    /// sends the window's cookies nor keeps into them; leaving it forgets
+    /// its cookies, and either way the back and forward steps go.
+    #[test]
+    fn a_private_window_keeps_nothing_and_its_own_jar() {
+        let dir = td_fs::TempDir::new("td-web-private").unwrap();
+        let kept_one = [
+            ("content-type", "text/plain"),
+            ("set-cookie", "p=1; Max-Age=60"),
+        ];
+        let table = Arc::new(cookie_sites().reply("https://example.org/p", 200, &kept_one, b"p"));
+        let mut app = app_with_profile(table.clone(), &dir);
+        typed(&mut app, "example.org/");
+        typed(&mut app, "example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "s=1; l=1");
+        let kept = history_rows(&app);
+        let bytes = app.profile.as_ref().unwrap().bytes();
+        key(&mut app, "C-S-p");
+        assert!(app.private);
+        assert!(app.back.is_empty() && app.forward.is_empty());
+        assert_eq!(app.title, "td-web (private)");
+        typed(&mut app, "example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "", "not the window's");
+        typed(&mut app, "example.org/p");
+        typed(&mut app, "example.org/next");
+        assert_eq!(table.sent().last().unwrap().1, "p=1", "its own");
+        assert_eq!(app.back.len(), 2);
+        assert!(app.title.ends_with(" - td-web (private)"), "{}", app.title);
+        assert_eq!(
+            app.profile.as_ref().unwrap().bytes(),
+            bytes,
+            "nothing written"
+        );
+        assert_eq!(history_rows(&app), kept, "no visit recorded");
+        key(&mut app, "C-S-p");
+        assert!(!app.private);
+        assert!(app.back.is_empty());
+        assert_eq!(app.title, "td-web");
+        typed(&mut app, "example.org/next");
+        assert_eq!(
+            table.sent().last().unwrap().1,
+            "s=1; l=1",
+            "the window's again"
+        );
+        // A window started private stays so.
+        let mut started = app_over(Arc::new(cookie_sites()));
+        started.private = true;
+        started.keep_profile(Err(Unkept::Private));
+        key(&mut started, "C-S-p");
+        assert!(started.private);
+        assert_eq!(started.status_text(), "this window was started private");
     }
 
     /// Answers from a table, stopping the save `state` once asked.

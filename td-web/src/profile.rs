@@ -62,10 +62,17 @@ pub const COOKIES: Table = Table {
     bytes: 768 << 10,
 };
 
+/// The pages visited (DESIGN.md §6, "History").
+pub const HISTORY: Table = Table {
+    name: "history",
+    rows: 1000,
+    bytes: 512 << 10,
+};
+
 /// Every table but `meta`, whose shares fit `BUDGET` and `MAX_ROWS` with
 /// `meta`'s two entries beside them.
 #[cfg(test)]
-const TABLES: &[&Table] = &[&COOKIES];
+const TABLES: &[&Table] = &[&COOKIES, &HISTORY];
 
 /// Why the profile is not kept this run: td-web runs on, keeping
 /// nothing between runs.
@@ -84,6 +91,8 @@ pub enum Unkept {
     Version,
     /// The file system refused it.
     Io,
+    /// A window started private, which opens none.
+    Private,
     /// No memory to share it between the window and its fetches.
     Memory,
 }
@@ -99,6 +108,7 @@ impl Unkept {
             Self::Version => "version",
             Self::Io => "unreadable",
             Self::Memory => "no-memory",
+            Self::Private => "private",
         }
     }
 
@@ -114,6 +124,7 @@ impl Unkept {
             }
             Self::Io => "nothing is kept between runs: the profile could not be read",
             Self::Memory => "nothing is kept between runs: no memory for the profile",
+            Self::Private => "a private window: nothing is read or kept between runs",
         }
     }
 }
@@ -157,6 +168,18 @@ pub enum Forgetting {
     Owed,
     /// The profile refused the write: it holds them still.
     Refused,
+}
+
+impl Forgetting {
+    /// What two forgettings did together: refused if either was, else
+    /// owed if either was.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Refused, _) | (_, Self::Refused) => Self::Refused,
+            (Self::Owed, _) | (_, Self::Owed) => Self::Owed,
+            (Self::Done, Self::Done) => Self::Done,
+        }
+    }
 }
 
 /// A profile opened, and whether a damaged one was set aside for it.
@@ -379,6 +402,14 @@ impl Writing<'_> {
         self.leaving(table, key);
         self.txn.remove(table.name, key);
         true
+    }
+
+    /// How many entries `table` held as the write found it.
+    pub fn rows(&self, table: &Table) -> usize {
+        self.base
+            .as_ref()
+            .and_then(|base| base.table(table.name))
+            .map_or(0, |found| found.len())
     }
 
     /// Removes every entry of `table` the write found; made before any
@@ -790,6 +821,17 @@ mod tests {
         writing.clear(&SMALL);
         writing.commit().unwrap();
         assert!(small_rows(&profile).is_empty());
+    }
+
+    /// Two forgettings together are as the worse of them.
+    #[test]
+    fn forgettings_combine_to_the_worse() {
+        use Forgetting::{Done, Owed, Refused};
+        assert_eq!(Done.and(Done), Done);
+        assert_eq!(Done.and(Owed), Owed);
+        assert_eq!(Owed.and(Done), Owed);
+        assert_eq!(Owed.and(Refused), Refused);
+        assert_eq!(Refused.and(Done), Refused);
     }
 
     fn file_holds(dir: &TempDir, needle: &[u8]) -> bool {

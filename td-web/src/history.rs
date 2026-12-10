@@ -1,0 +1,196 @@
+//! The history (DESIGN.md §6, "History"): each page visited, by its URL,
+//! with its title, its last visit and how many visits, kept in the
+//! profile's `history` table and bounded by its share, the least
+//! recently visited let go first. A private window keeps none.
+
+use td_url::Url;
+
+use crate::profile::{self, Forgetting, Profile};
+
+/// The most bytes of a title kept; a longer one is cut at a character.
+pub const MAX_TITLE: usize = 256;
+/// What precedes a row's title: its last visit, eight bytes, and its
+/// visits, four.
+const HEAD: usize = 12;
+
+/// `title`'s longest prefix within `MAX_TITLE` bytes that ends at a
+/// character.
+fn cut(title: &str) -> &str {
+    let mut end = title.len().min(MAX_TITLE);
+    while !title.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    title.get(..end).unwrap_or_default()
+}
+
+/// The visits a row's value counts: its four bytes after the last visit.
+fn visits_of(value: &[u8]) -> Option<u32> {
+    Some(u32::from_be_bytes(value.get(8..HEAD)?.try_into().ok()?))
+}
+
+/// The last visit a row's value holds, by which the oldest is let go.
+fn last_of(value: &[u8]) -> u64 {
+    value
+        .get(..8)
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map_or(0, u64::from_be_bytes)
+}
+
+/// Records a visit to `url`, titled `title`, at `now`: its visits one
+/// more, its last visit `now`. Not kept when the profile refuses it.
+pub fn record(profile: &Profile, url: &Url, title: Option<&str>, now: u64) {
+    let mut key = [0u8; td_url::MAX_URL];
+    let Ok(key) = td_alloc::format_into(
+        &mut key,
+        format_args!("{}{}", url.origin(), url.path_and_query()),
+    ) else {
+        return;
+    };
+    let key = key.as_bytes();
+    let title = cut(title.unwrap_or_default());
+    let mut writing = profile.writing();
+    let visits = writing
+        .get(&profile::HISTORY, key)
+        .and_then(visits_of)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut value = [0u8; HEAD + MAX_TITLE];
+    let Some(head) = value.get_mut(..HEAD) else {
+        return;
+    };
+    let (last, count) = head.split_at_mut(8);
+    last.copy_from_slice(&now.to_be_bytes());
+    count.copy_from_slice(&visits.to_be_bytes());
+    let end = HEAD.saturating_add(title.len());
+    let Some(text) = value.get_mut(HEAD..end) else {
+        return;
+    };
+    text.copy_from_slice(title.as_bytes());
+    let Some(value) = value.get(..end) else {
+        return;
+    };
+    writing.put(&profile::HISTORY, key, value);
+    if writing.fit(&profile::HISTORY, last_of) {
+        let _ = writing.commit();
+    }
+}
+
+/// Forgets the whole history, its log rewritten so its URLs and titles
+/// leave the file: how many pages it held, and what the profile did.
+pub fn forget(profile: &Profile) -> (usize, Forgetting) {
+    let mut writing = profile.writing();
+    let rows = writing.rows(&profile::HISTORY);
+    writing.clear(&profile::HISTORY);
+    (rows, writing.commit_and_rewrite())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use td_fs::TempDir;
+
+    struct Visit<'a> {
+        url: &'a str,
+        title: &'a str,
+        last: u64,
+        visits: u32,
+    }
+
+    fn each(profile: &Profile, mut visit: impl FnMut(Visit<'_>)) {
+        profile.each(&profile::HISTORY, |key, value| {
+            visit(Visit {
+                url: core::str::from_utf8(key).unwrap(),
+                title: core::str::from_utf8(&value[HEAD..]).unwrap(),
+                last: last_of(value),
+                visits: visits_of(value).unwrap(),
+            })
+        });
+    }
+
+    fn profile_in(dir: &TempDir) -> Profile {
+        let file = dir.path().join("td-web/profile.tdkv");
+        let aside = dir.path().join("td-web/profile.tdkv.damaged");
+        profile::open_at(&file, &aside).unwrap().profile
+    }
+
+    fn url(text: &str) -> Url {
+        Url::parse(text).unwrap()
+    }
+
+    fn all(profile: &Profile) -> Vec<(String, String, u64, u32)> {
+        let mut found = Vec::new();
+        each(profile, |visit| {
+            found.push((
+                visit.url.to_string(),
+                visit.title.to_string(),
+                visit.last,
+                visit.visits,
+            ))
+        });
+        found
+    }
+
+    /// A visit is kept by its URL with its title and time, a second
+    /// counted and its title and time the latest; the whole history is
+    /// forgotten at once, and it outlives the run.
+    #[test]
+    fn visits_are_counted_kept_and_forgotten() {
+        let dir = TempDir::new("td-web-history").unwrap();
+        let profile = profile_in(&dir);
+        record(&profile, &url("https://example.org/a?q=1"), Some("A"), 10);
+        record(&profile, &url("https://example.org/b"), None, 20);
+        record(
+            &profile,
+            &url("https://example.org/a?q=1"),
+            Some("A again"),
+            30,
+        );
+        drop(profile);
+        let profile = profile_in(&dir);
+        assert_eq!(
+            all(&profile),
+            [
+                ("https://example.org/a?q=1".into(), "A again".into(), 30, 2),
+                ("https://example.org/b".into(), String::new(), 20, 1),
+            ]
+        );
+        assert_eq!(forget(&profile), (2, Forgetting::Done));
+        assert!(all(&profile).is_empty());
+        // Out of the file, not just out of the live rows.
+        let file = std::fs::read(dir.path().join("td-web/profile.tdkv")).unwrap();
+        assert!(!file.windows(11).any(|window| window == b"example.org"));
+        assert!(!file.windows(7).any(|window| window == b"A again"));
+        assert_eq!(forget(&profile), (0, Forgetting::Done));
+    }
+
+    /// A title past `MAX_TITLE` is cut at a character within it.
+    #[test]
+    fn a_long_title_is_cut_at_a_character() {
+        let dir = TempDir::new("td-web-history").unwrap();
+        let profile = profile_in(&dir);
+        let title = format!("{}é", "t".repeat(MAX_TITLE - 1));
+        record(&profile, &url("https://example.org/"), Some(&title), 1);
+        let kept = all(&profile);
+        assert_eq!(kept[0].1, "t".repeat(MAX_TITLE - 1));
+    }
+
+    /// Past its share the history lets its least recently visited go.
+    #[test]
+    fn the_least_recently_visited_go_first() {
+        let dir = TempDir::new("td-web-history").unwrap();
+        let profile = profile_in(&dir);
+        for page in 0..profile::HISTORY.rows + 5 {
+            let at = url(&format!("https://example.org/{page}"));
+            record(&profile, &at, None, 100 + page as u64);
+        }
+        // The first page visited again is recent once more.
+        record(&profile, &url("https://example.org/0"), None, 10_000);
+        let kept = all(&profile);
+        assert_eq!(kept.len(), profile::HISTORY.rows);
+        let has = |page: &str| kept.iter().any(|visit| visit.0.ends_with(page));
+        assert!(has("/0"));
+        assert!(!has("/1") && !has("/5"));
+        assert!(has("/6") && has(&format!("/{}", profile::HISTORY.rows + 4)));
+    }
+}

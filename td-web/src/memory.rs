@@ -48,7 +48,9 @@ mod tests {
             crate::app::MAX_WORKERS + crate::subresource::MAX_SUBRESOURCES
                 <= crate::cookies::FETCHES
         );
-        let cookies = crate::cookies::TERM + crate::cookies::HEADERS;
+        // Two jars while the window is private: its own, kept aside, and
+        // the private one (DESIGN.md §6, "Private windows").
+        let cookies = 2 * (crate::cookies::TERM + crate::cookies::HEADERS);
         // The profile's td-kv tables, outside td-alloc (DESIGN.md §6, "The
         // profile"): its entries' bytes and, each, its key's and value's
         // allocations and its map slot, reckoned at 128 bytes; twice, as a

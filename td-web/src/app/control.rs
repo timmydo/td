@@ -167,6 +167,18 @@ pub const BINDINGS: &[Binding] = &[
         help: "Forget every cookie the session keeps; the status row says how many.",
     },
     Binding {
+        name: "forget-history",
+        chord: Some("C-S-Backspace"),
+        arguments: "",
+        help: "Forget the whole history the profile keeps; the status row says how many pages.",
+    },
+    Binding {
+        name: "private",
+        chord: Some("C-S-p"),
+        arguments: "",
+        help: "Make the window private, with no history and a jar of its own, or not; either lets the back and forward steps go.",
+    },
+    Binding {
         name: "blocking",
         chord: Some("C-S-b"),
         arguments: "",
@@ -464,6 +476,7 @@ fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error
         Ok(profile) => fields.field("profile", format_args!("kept {}", profile.bytes()))?,
         Err(unkept) => fields.field("profile", unkept)?,
     }
+    fields.field("private", if app.private { "1" } else { "0" })?;
     fields.field(
         "line",
         app.try_status_text(budget).map_err(|_| td_alloc::Error)?,
