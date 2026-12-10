@@ -206,8 +206,8 @@ fn list_bytes(list: &[Entry], capacity: usize) -> usize {
 }
 
 /// A tab not shown (DESIGN.md, "Tabs"): its history and the entry of
-/// the page it showed or was going to, but no page; shown again, it loads
-/// that entry as a reload does.
+/// the page it showed or was going to, and the page itself while it is
+/// kept; shown again, that page, else the entry loaded as a reload does.
 struct Parked {
     back: Vec<Entry>,
     forward: Vec<Entry>,
@@ -218,9 +218,47 @@ struct Parked {
     here: Option<Entry>,
     /// What the tab strip names it by.
     label: td_alloc::BudgetString,
+    /// Its page, kept whole while the root has room for it.
+    kept: Option<Kept>,
     /// What its history and entry hold, charged to the window's budget
     /// while it is parked.
     _held: td_alloc::Charge,
+}
+
+/// What a tab left gives back: its history, the entry of the page it
+/// showed or was going to, and the page itself where it was kept.
+struct Left {
+    back: Vec<Entry>,
+    forward: Vec<Entry>,
+    here: Option<Entry>,
+    page: Option<Current>,
+}
+
+/// A parked tab's page kept whole (DESIGN.md, "Tabs"): shown again, it is
+/// shown as it was left, nothing fetched.
+struct Kept {
+    page: Current,
+    title: String,
+    /// When its tab was left, by the window's count of tabs left: the
+    /// least is let go first.
+    left: u64,
+}
+
+/// The most parked tabs that keep their page.
+const MAX_KEPT: usize = 4;
+
+/// The headroom the page root keeps for the tab shown before any parked
+/// tab's page: td-page's page and sheets terms, the ceilings a page made
+/// beside the page shown takes its tree, layout and sheets within.
+const KEEP_RESERVE: usize = td_page::memory::PAGE + td_page::memory::SHEETS;
+
+/// The bytes a page holds in the root: its budget's, its terms' among it.
+fn held_by(page: &Current) -> usize {
+    match &page.doc.body {
+        Body::Page(page) => page.budget.used(),
+        Body::Picture(picture) => picture.budget().used(),
+        Body::Blank | Body::Resources => 0,
+    }
 }
 
 /// The most bytes of a tab's name the strip is given.
@@ -1023,6 +1061,11 @@ pub struct App {
     /// The window's tabs: the one shown is the state above, each other
     /// parked (DESIGN.md, "Tabs").
     tabs: Tabs<Parked>,
+    /// How many tabs have been left, which dates a page kept.
+    left: u64,
+    /// The headroom kept for the tab shown before a parked tab's page
+    /// (`KEEP_RESERVE`).
+    keep_reserve: usize,
     /// The page and its title, kept while its reader view is shown in
     /// its place (DESIGN.md, "Reader view").
     reading: Option<(Current, String)>,
@@ -1065,7 +1108,9 @@ impl Drop for App {
     /// joins it, so closing does not wait for a page no one will see.
     fn drop(&mut self) {
         self.end_loading();
-        // A page kept beside its reader view goes on the render thread.
+        // Parked tabs' pages go on the render thread, as does a page
+        // kept beside its reader view.
+        self.evict_kept(usize::MAX);
         if let Some((page, _)) = self.reading.take() {
             self.let_go_current(page);
         }
@@ -1467,6 +1512,8 @@ impl App {
             back: Vec::new(),
             forward: Vec::new(),
             tabs,
+            left: 0,
+            keep_reserve: KEEP_RESERVE,
             reading: None,
             loading: None,
             message: None,
@@ -1679,11 +1726,21 @@ impl App {
 
     // Tabs (DESIGN.md, "Tabs").
 
-    /// The tab shown let go: its navigation out stopped, its page and
-    /// what waited on the person let go; its history and the entry of
-    /// the page it shows or was going to given back.
-    fn leave_tab(&mut self) -> (Vec<Entry>, Vec<Entry>, Option<Entry>) {
+    /// The tab shown left: its navigation out stopped, what waited on the
+    /// person let go, and its page let go too, or (`keep`) given back
+    /// whole where it is a laid page or a picture shown with no
+    /// navigation out, a relayout of it cancelled; its history and the
+    /// entry of the page it shows or was going to given back.
+    fn leave_tab(&mut self, keep: bool) -> Left {
         self.leave_reader();
+        // A page whose relayout let its layout go is paper until that
+        // comes: its entry keeps the relayout's top.
+        let shown = match &self.current.doc.body {
+            Body::Page(page) => page.laid.is_some(),
+            Body::Picture(_) => true,
+            Body::Blank | Body::Resources => false,
+        };
+        let keep = keep && shown && self.loading.is_none() && self.current.held.is_none();
         self.let_pending_go();
         // A navigation out: the page it goes to is the tab's, a new
         // page's as it would have arrived, the page shown going back.
@@ -1734,8 +1791,21 @@ impl App {
             Some((false, entry)) => Some(entry),
             None => shown,
         };
-        let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
-        self.let_go_current(old);
+        let mut old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
+        let page = if keep {
+            // The render thread lays no parked page; shown again, it is
+            // laid again for what that relayout was asked for.
+            if let Some(relayout) = old.relayout.take() {
+                self.cancel_relayout(relayout);
+            }
+            // A choice of files out is let go, its chooser told, as when
+            // the page goes: a parked page takes no answer.
+            old.picking = None;
+            Some(old)
+        } else {
+            self.let_go_current(old);
+            None
+        };
         self.press = None;
         self.click = None;
         self.hover = None;
@@ -1750,11 +1820,12 @@ impl App {
         if matches!(self.focus, Focus::Folder | Focus::Encoding) {
             self.focus = Focus::Page;
         }
-        (
-            std::mem::take(&mut self.back),
-            std::mem::take(&mut self.forward),
+        Left {
+            back: std::mem::take(&mut self.back),
+            forward: std::mem::take(&mut self.forward),
             here,
-        )
+            page,
+        }
     }
 
     /// What the tab shown is named by: its page's title, else its
@@ -1779,13 +1850,22 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The tab shown parked, as `leave_tab` leaves it, what it keeps
-    /// charged to the window's budget, a reader view left for its page
+    /// The tab shown parked, as `leave_tab` leaves it, its page kept
+    /// (`keep`) where it may be, its history charged to the window's
+    /// budget, a reader view shown or being made left for its page
     /// first; none when that budget refuses it, the tab then shown as it
-    /// was but for its reader view, left all the same.
-    fn park(&mut self) -> Option<Parked> {
-        // A tab keeps its page's entry, not its reader view's.
+    /// was but for its reader view, left or stopped all the same.
+    fn park(&mut self, keep: bool) -> Option<Parked> {
+        // A tab keeps its page's entry, not its reader view's, and the
+        // page itself where a reader view of it was only being made.
         self.leave_reader();
+        if self
+            .loading
+            .as_ref()
+            .is_some_and(|loading| loading.motion == Motion::Reader)
+        {
+            self.end_loading();
+        }
         let budget = &self.window_budget;
         let label = td_alloc::BudgetString::copy(budget, tab_label(self.tab_name())).ok()?;
         // A new page's navigation out puts the page shown on Back.
@@ -1815,20 +1895,47 @@ impl App {
             + shown
             + going;
         let held = self.window_budget.charge(bytes).ok()?;
-        let (back, forward, here) = self.leave_tab();
+        let Left {
+            back,
+            forward,
+            here,
+            page,
+        } = self.leave_tab(keep);
+        self.left += 1;
+        let kept = page.map(|page| Kept {
+            page,
+            title: std::mem::take(&mut self.title),
+            left: self.left,
+        });
         Some(Parked {
             back,
             forward,
             here,
             label,
             _held: held,
+            kept,
         })
     }
 
-    /// `parked` shown: its history the window's, its entry loaded as a
-    /// reload loads it, a form's answer sent again only once the person
-    /// says so; a tab with no page has the address row.
-    fn unpark(&mut self, parked: Parked) {
+    /// `parked` shown: its page as it was left, where it was kept, laid
+    /// again if the window changed meanwhile; else its history the
+    /// window's, its entry loaded as a reload loads it, a form's answer
+    /// sent again only once the person says so; a tab with no page has
+    /// the address row.
+    fn unpark(&mut self, mut parked: Parked) {
+        if let Some(kept) = parked.kept.take() {
+            let here = self.restore(parked);
+            let old = std::mem::replace(&mut self.current, kept.page);
+            self.let_go_current(old);
+            // A form's answer keeps its body for its entry.
+            self.current.posted = here.and_then(|here| here.posted);
+            self.title = kept.title;
+            self.focus = Focus::Page;
+            self.relayout();
+            self.show_address();
+            self.refresh_hover();
+            return;
+        }
         match self.restore(parked) {
             // A form's answer whose files were not kept is never fetched:
             // its paper holds the entry, as its reload says.
@@ -1879,8 +1986,58 @@ impl App {
     /// `parked`, refused its place in the table, given back as it was
     /// left: its entry held on the paper, which `Ctrl+R` fetches.
     fn put_back(&mut self, parked: Parked) {
+        if parked.kept.is_some() {
+            // Its page kept is shown again, fetched by nothing.
+            return self.unpark(parked);
+        }
         self.current.held = self.restore(parked);
         self.show_address();
+    }
+
+    /// Parked tabs' kept pages let go on the render thread, the least
+    /// recently left first: while more than `MAX_KEPT` keep one, or the
+    /// root's headroom, counting what is let go, is under `reserve`;
+    /// whether any was let go.
+    fn evict_kept(&mut self, reserve: usize) -> bool {
+        let root = self.renderer.budget();
+        let mut headroom = root.limit().saturating_sub(root.used());
+        let mut evicted = false;
+        loop {
+            let (mut count, mut least) = (0, None);
+            for parked in self.tabs.parked_mut() {
+                if let Some(kept) = &parked.kept {
+                    count += 1;
+                    least = Some(least.map_or(kept.left, |at: u64| at.min(kept.left)));
+                }
+            }
+            let Some(least) = least else {
+                return evicted;
+            };
+            if count <= MAX_KEPT && headroom >= reserve {
+                return evicted;
+            }
+            let taken = self
+                .tabs
+                .parked_mut()
+                .find_map(|parked| parked.kept.take_if(|kept| kept.left == least));
+            let Some(kept) = taken else {
+                return evicted;
+            };
+            headroom = headroom.saturating_add(held_by(&kept.page));
+            self.let_go_current(kept.page);
+            evicted = true;
+        }
+    }
+
+    /// The closed tabs' pages let go: a tab opened again is fetched.
+    fn let_go_closed(&mut self) {
+        loop {
+            let kept = self.tabs.closed_mut().find_map(|tab| tab.kept.take());
+            let Some(kept) = kept else {
+                return;
+            };
+            self.let_go_current(kept.page);
+        }
     }
 
     /// The page laid again when the strip came or went, the pane's height
@@ -1899,12 +2056,13 @@ impl App {
             self.message = Some(Cow::Borrowed(TABS_FULL));
             return false;
         }
-        let Some(parked) = self.park() else {
+        let Some(parked) = self.park(true) else {
             self.message = Some(Cow::Borrowed(NO_ROOM_FOR_TAB));
             return false;
         };
         match self.tabs.open_shown(beside, parked) {
             Ok(()) => {
+                self.evict_kept(self.keep_reserve);
                 self.title = self.blank_title();
                 self.show_address();
                 self.focus = Focus::Address;
@@ -1967,6 +2125,7 @@ impl App {
             here: Some(entry),
             label,
             _held: held,
+            kept: None,
         };
         self.message = Some(Cow::Borrowed(match self.tabs.open_behind(parked) {
             Ok(()) => "opened in a tab behind; Ctrl+Tab shows it",
@@ -1980,7 +2139,7 @@ impl App {
         if to == self.tabs.active() || to >= self.tabs.len() {
             return;
         }
-        let Some(parked) = self.park() else {
+        let Some(parked) = self.park(true) else {
             self.message = Some(Cow::Borrowed(NO_ROOM_FOR_TAB));
             return;
         };
@@ -1989,6 +2148,7 @@ impl App {
             // Not reached: the tab and its room were looked for.
             Err(tab) => self.put_back(tab),
         }
+        self.evict_kept(self.keep_reserve);
     }
 
     /// The tab shown closed, kept to open again where the budget keeps
@@ -1998,9 +2158,9 @@ impl App {
             self.quit = true;
             return;
         }
-        let kept = self.park();
+        let kept = self.park(false);
         if kept.is_none() {
-            drop(self.leave_tab());
+            drop(self.leave_tab(false));
         }
         let before = self.tabs.len();
         if let Some(next) = self.tabs.close(kept) {
@@ -2017,6 +2177,8 @@ impl App {
         }
         let before = self.tabs.len();
         self.tabs.close_behind(at);
+        // A closed tab keeps no page.
+        self.let_go_closed();
         self.tabs_counted(before);
     }
 
@@ -2030,7 +2192,7 @@ impl App {
             }));
             return;
         }
-        let Some(parked) = self.park() else {
+        let Some(parked) = self.park(true) else {
             self.message = Some(Cow::Borrowed(NO_ROOM_FOR_TAB));
             return;
         };
@@ -2039,6 +2201,7 @@ impl App {
             // Not reached: a closed tab and room were looked for.
             Err(tab) => self.put_back(tab),
         }
+        self.evict_kept(self.keep_reserve);
     }
 
     /// A tab key: `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab`,
@@ -2309,6 +2472,8 @@ impl App {
         context: Context,
         held: Option<(Vec<u8>, u16)>,
     ) {
+        // The page it makes may want the room a parked tab's page holds.
+        self.evict_kept(self.keep_reserve);
         // A navigation leaves a reader view for its page, so its entry is
         // the page's.
         if motion != Motion::Reader {
@@ -2559,6 +2724,8 @@ impl App {
     /// let go on the render thread, the pane showing paper, before the
     /// fetch is told to try the picture once more.
     fn make_room(&mut self) {
+        // The parked tabs' pages go, all of them, with the page shown.
+        let evicted = self.evict_kept(usize::MAX);
         let shown = matches!(self.current.doc.body, Body::Page(_) | Body::Picture(_));
         if shown {
             let here = self.leaving();
@@ -2573,7 +2740,7 @@ impl App {
             self.redraw = true;
         }
         if let Some(loading) = &mut self.loading {
-            loading.owed = Some(shown);
+            loading.owed = Some(shown || evicted);
         }
         self.answer_room();
     }
@@ -3119,21 +3286,27 @@ impl App {
             self.renderer.let_go(Dropped::Pictures(pictures));
         }
         if let Some(relayout) = relayout {
-            // Cancelled and taken under the slot's lock, which the render
-            // thread writes under: what it makes after is dropped there.
-            let answered = {
-                let mut slot = relayout
-                    .answer
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                relayout.cancel.store(true, Ordering::SeqCst);
-                slot.take()
-            };
-            if let Some(Ok(page)) = answered {
-                self.renderer.let_go(Dropped::Page(page));
-            }
+            self.cancel_relayout(relayout);
         }
         self.renderer.let_go(Dropped::Document(doc));
+    }
+
+    /// `relayout` cancelled, what it already made let go on the render
+    /// thread.
+    fn cancel_relayout(&self, relayout: Relayout) {
+        // Cancelled and taken under the slot's lock, which the render
+        // thread writes under: what it makes after is dropped there.
+        let answered = {
+            let mut slot = relayout
+                .answer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            relayout.cancel.store(true, Ordering::SeqCst);
+            slot.take()
+        };
+        if let Some(Ok(page)) = answered {
+            self.renderer.let_go(Dropped::Page(page));
+        }
     }
 
     fn stop(&mut self) -> bool {
@@ -3460,6 +3633,7 @@ impl App {
     /// `relayout` keeping `top` at the top: the top's place shown, or the
     /// one a relayout that let the layout go took with it.
     fn relayout_from(&mut self, top: Option<Anchor>) {
+        self.evict_kept(self.keep_reserve);
         if self.current.relay_after {
             // Set only by a navigation that cancelled a relayout kept
             // beside the layout shown, which stays shown meanwhile.
@@ -5522,6 +5696,18 @@ impl App {
                 "forgot the history",
             )),
         };
+        // A list of td-web's own a parked tab kept may show what was
+        // forgotten: each goes, its tab blank when shown again.
+        loop {
+            let list = self
+                .tabs
+                .parked_mut()
+                .find_map(|parked| parked.kept.take_if(|kept| kept.page.doc.own_list));
+            let Some(list) = list else {
+                return;
+            };
+            self.let_go_current(list.page);
+        }
     }
 
     /// Makes the window private, or not (`Ctrl+Shift+P`, DESIGN.md §6,
@@ -5576,6 +5762,9 @@ impl App {
         self.hover_image = None;
         self.back.clear();
         self.forward.clear();
+        // Their kept pages, the closed tabs' among them, go on the render
+        // thread first.
+        self.evict_kept(usize::MAX);
         let before = self.tabs.len();
         self.tabs.close_others(drop);
         self.tabs_counted(before);
@@ -6431,6 +6620,9 @@ impl Handler for App {
     }
 
     fn poll(&mut self, now: u64) -> Flow {
+        // What the tab shown made or laid since the last turn may want
+        // the room a parked tab's page holds.
+        self.evict_kept(self.keep_reserve);
         self.renderer.release();
         if self.loading.is_some() {
             self.settle();
@@ -7240,9 +7432,9 @@ mod tests {
         }
     }
 
-    /// A tab keeps its history and its place but not its page: left, its
-    /// page goes; shown again, its page is fetched again as a reload
-    /// fetches it and opens at the text it was left at. `Ctrl+T` opens a
+    /// A tab whose page was let go keeps its history and its place: shown
+    /// again, its page is fetched again as a reload fetches it and opens
+    /// at the text it was left at. `Ctrl+T` opens a
     /// tab with no page, the address row focused; `Ctrl+Tab`,
     /// `Ctrl+Shift+Tab`, `Ctrl+1` to `Ctrl+8` and `Ctrl+9` choose one.
     #[test]
@@ -7250,6 +7442,8 @@ mod tests {
         let long = format!("<title>Long</title>{}", numbered(200));
         let table = Arc::new(site().page("https://example.org/long", "text/html", &long));
         let mut app = app_over(table.clone());
+        // No page kept: each tab goes back to its entry.
+        app.keep_reserve = usize::MAX;
         typed(&mut app, "example.org");
         typed(&mut app, "example.org/long");
         key(&mut app, "PageDown");
@@ -7620,6 +7814,8 @@ mod tests {
                 ),
         );
         let mut app = app_over(table.clone());
+        // No page kept: the tab goes back to its entry.
+        app.keep_reserve = usize::MAX;
         typed(&mut app, "evil.example/f");
         let at = on_control(&app, by_id(&app, "go"));
         app.mouse(PointerPhase::Press, at, false);
@@ -8077,6 +8273,190 @@ mod tests {
         assert_eq!(app.status_text(), "stopped");
         assert!(app.reading.is_none());
         assert!(page_text(&app).contains("menu entry"), "the page stays");
+        idle(&app);
+    }
+
+    /// A page with a field and lines to scroll through.
+    fn field_page() -> Arc<Table> {
+        let long = format!("<title>Long</title><p><input id=f>{}", numbered(200));
+        Arc::new(latin_page().page("https://example.org/long", "text/html", &long))
+    }
+
+    /// The parked tabs, in order, and whether each keeps its page.
+    fn kept(app: &mut App) -> Vec<bool> {
+        let open = app.tabs.len() - 1;
+        app.tabs
+            .parked_mut()
+            .take(open)
+            .map(|parked| parked.kept.is_some())
+            .collect()
+    }
+
+    /// A tab left keeps its page whole while the root has room: shown
+    /// again, it is the page as it was left, its layout, its place and
+    /// the text typed into its form, nothing fetched. A form's answer
+    /// kept so shows with no prompt, and a reload of it still asks.
+    #[test]
+    fn a_tab_left_keeps_its_page_and_shows_it_unfetched() {
+        let table = field_page();
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/long");
+        let field = by_id(&app, "f");
+        let at = on_control(&app, field);
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        key(&mut app, "h");
+        key(&mut app, "i");
+        key(&mut app, "Escape");
+        key(&mut app, "PageDown");
+        key(&mut app, "PageDown");
+        let (left_at, shown) = (top(&app), laid(&app) as *const Laid);
+        let from = table.urls().len();
+        key(&mut app, "C-t");
+        assert_eq!(kept(&mut app), [true]);
+        key(&mut app, "C-1");
+        assert!(app.loading.is_none(), "nothing fetched");
+        assert_eq!(asked_since(&table, from), Vec::<String>::new());
+        assert!(std::ptr::eq(laid(&app), shown), "the same layout");
+        assert_eq!(top(&app), left_at);
+        assert_eq!(app.current.forms.typed(field), Some("hi"));
+        assert_eq!(app.title(), "Long - td-web");
+        assert_eq!(kept(&mut app), [false], "the blank tab keeps none");
+        // Shown after the window changed, it is laid again for it.
+        key(&mut app, "C-2");
+        resize(&mut app, 600);
+        key(&mut app, "C-1");
+        relaid(&mut app);
+        assert_eq!(laid(&app).want, app.want());
+        assert_eq!(app.current.forms.typed(field), Some("hi"));
+        // A form's answer.
+        typed(&mut app, "example.org/f");
+        let at = on_control(&app, by_id(&app, "go"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        key(&mut app, "C-2");
+        key(&mut app, "C-1");
+        assert_eq!(app.title(), "Answer - td-web");
+        assert!(app.current.pending.is_none(), "shown, not sent again");
+        key(&mut app, "C-r");
+        assert_eq!(app.status_text(), RESEND_PROMPT);
+        idle(&app);
+    }
+
+    /// A page kept is laid by nothing while parked: its relayout under way
+    /// is cancelled as its tab is left, and asked again once it is shown.
+    /// A page whose relayout let its layout go is not kept. A reader view
+    /// being made is stopped, and its page kept.
+    #[test]
+    fn a_tab_left_cancels_its_relayout_and_its_reader_view_being_made() {
+        let table = field_page();
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/long");
+        app.input(Input::Resize(surface(600)), &mut Board::default());
+        let running = app.current.relayout.as_ref().unwrap();
+        assert!(!running.let_go);
+        let cancel = running.cancel.try_clone().unwrap();
+        key(&mut app, "C-t");
+        assert_eq!(kept(&mut app), [true]);
+        let parked = app.tabs.parked_mut().next().unwrap();
+        assert!(parked.kept.as_ref().unwrap().page.relayout.is_none());
+        assert!(cancel.load(Ordering::SeqCst), "cancelled");
+        key(&mut app, "C-1");
+        relaid(&mut app);
+        assert_eq!(laid(&app).want, app.want());
+        // A reader view being made: stopped, the page kept and shown again
+        // as it was, nothing fetched.
+        let shown = laid(&app) as *const Laid;
+        key(&mut app, "C-M-r");
+        assert!(app.loading.is_some());
+        let from = table.urls().len();
+        key(&mut app, "C-2");
+        assert_eq!(kept(&mut app), [true]);
+        key(&mut app, "C-1");
+        assert!(app.loading.is_none() && app.reading.is_none());
+        assert!(std::ptr::eq(laid(&app), shown), "the same layout");
+        assert_eq!(app.title(), "Long - td-web");
+        assert_eq!(asked_since(&table, from), Vec::<String>::new());
+        idle(&app);
+        drop(app);
+        // A root with no room for two layouts: the relayout lets the
+        // layout go, and the page is not kept, though the reserve would
+        // keep it.
+        let words: String = (0..400).map(|i| format!("<p>words {i} more</p>")).collect();
+        let under = |limit: usize| {
+            let root = Budget::new(limit).unwrap();
+            let mut app = self::app(site().page("https://example.org/p", "text/html", &words));
+            app.renderer = Renderer::with_budget(&root, None).unwrap();
+            typed(&mut app, "example.org/p");
+            (app, root)
+        };
+        let (app, root) = under(memory::PAGES);
+        let used = root.used();
+        idle(&app);
+        drop(app);
+        let (mut app, _root) = under(used + (64 << 10));
+        app.keep_reserve = 0;
+        app.input(Input::Resize(surface(600)), &mut Board::default());
+        assert!(app.current.relayout.as_ref().unwrap().let_go);
+        key(&mut app, "C-t");
+        assert_eq!(kept(&mut app), [false]);
+        idle(&app);
+    }
+
+    /// Pages kept are let go to their entries, the least recently left
+    /// first: past `MAX_KEPT` of them, and while the page root's headroom
+    /// is under its reserve, as each turn looks; a page let go so is
+    /// fetched again when its tab is shown. A closed tab keeps none.
+    #[test]
+    fn kept_pages_are_let_go_least_recently_left_first() {
+        let table = field_page();
+        let mut app = app_over(table.clone());
+        for page in ["example.org/a", "example.org/b", "example.org/c"] {
+            typed(&mut app, page);
+            key(&mut app, "C-t");
+        }
+        typed(&mut app, "example.org/");
+        key(&mut app, "C-t");
+        typed(&mut app, "example.org/long");
+        key(&mut app, "C-t");
+        assert_eq!(kept(&mut app), [false, true, true, true, true]);
+        // The root's headroom one byte short: the least recent goes. What
+        // was let go is dropped first, so the root is still.
+        idle(&app);
+        app.renderer.release();
+        app.renderer.idle();
+        let root = app.renderer.budget();
+        app.keep_reserve = root.limit() - root.used() + 1;
+        app.poll(0);
+        assert_eq!(kept(&mut app), [false, false, true, true, true]);
+        app.keep_reserve = KEEP_RESERVE;
+        let from = table.urls().len();
+        key(&mut app, "C-2");
+        settle(&mut app);
+        assert_eq!(asked_since(&table, from), ["https://example.org/b"]);
+        // A tab closed behind the one shown keeps no page to open again.
+        app.close_tab_at(4);
+        assert_eq!(app.tabs.len(), 5);
+        assert!(app.tabs.closed_mut().all(|closed| closed.kept.is_none()));
+        let from = table.urls().len();
+        key(&mut app, "C-S-t");
+        settle(&mut app);
+        assert_eq!(asked_since(&table, from), ["https://example.org/long"]);
+        // A navigation begun, and a relayout asked, let pages go before
+        // any turn, so the page they make finds the room.
+        assert!(kept(&mut app).contains(&true));
+        app.keep_reserve = usize::MAX;
+        type_address(&mut app, "example.org/c");
+        assert!(!kept(&mut app).contains(&true), "at the navigation");
+        settle(&mut app);
+        app.keep_reserve = KEEP_RESERVE;
+        key(&mut app, "C-1");
+        key(&mut app, "C-2");
+        assert!(kept(&mut app).contains(&true));
+        app.keep_reserve = usize::MAX;
+        app.input(Input::Resize(surface(700)), &mut Board::default());
+        assert!(!kept(&mut app).contains(&true), "at the relayout");
         idle(&app);
     }
 
@@ -9360,8 +9740,8 @@ mod tests {
         let table = Arc::new(cookie_sites().reply("https://example.org/p", 200, &kept_one, b"p"));
         let mut app = app_with_profile(table.clone(), &dir);
         typed(&mut app, "example.org/");
-        // A tab behind, a tab with a history, and a tab closed, the tab
-        // shown after it loading.
+        // A tab behind, a tab keeping its page, a tab with a history,
+        // and a tab closed, the tab shown after it loading.
         key(&mut app, "Tab");
         key(&mut app, "C-Return");
         key(&mut app, "C-t");
@@ -9374,8 +9754,14 @@ mod tests {
         assert!(app.loading.is_some());
         assert_eq!(app.tabs.len(), 3);
         assert!(app.tabs.can_reopen());
+        // The first tab's page is kept: it goes on the render thread.
+        let (told, dropped) = mpsc::channel();
+        let kept = app.tabs.parked_mut().find_map(|tab| tab.kept.as_mut());
+        kept.unwrap().page.doc.recorder = Some(told);
         key(&mut app, "C-S-p");
         settle(&mut app);
+        let thread = dropped.recv_timeout(WAIT).unwrap();
+        assert_ne!(thread, std::thread::current().id());
         assert!(app.private);
         assert_eq!(app.tabs.len(), 1, "every other tab closed");
         assert!(!app.tabs.can_reopen(), "no closed tab kept");
@@ -9420,8 +9806,9 @@ mod tests {
     }
 
     /// A tab opened behind is no visit until it is shown and fetched;
-    /// shown again and fetched again, it is one more; a private window's
-    /// tabs record none.
+    /// shown again from its kept page, nothing fetched, it is none, and
+    /// shown again and fetched again, one more; a private window's tabs
+    /// record none.
     #[test]
     fn a_tab_records_its_page_when_it_fetches_it() {
         let dir = td_fs::TempDir::new("td-web-history").unwrap();
@@ -9433,6 +9820,16 @@ mod tests {
         key(&mut app, "C-Tab");
         settle(&mut app);
         let both = ["https://example.org/ Home 1", "https://example.org/next  1"];
+        assert_eq!(history_rows(&app), both);
+        key(&mut app, "C-Tab");
+        settle(&mut app);
+        assert_eq!(app.title, "Home - td-web");
+        assert_eq!(history_rows(&app), both, "kept, nothing fetched");
+        // With no page kept as a tab is left, it is fetched when shown
+        // again: the second tab still shows the page it kept.
+        app.keep_reserve = usize::MAX;
+        key(&mut app, "C-Tab");
+        settle(&mut app);
         assert_eq!(history_rows(&app), both);
         key(&mut app, "C-Tab");
         settle(&mut app);
@@ -9513,10 +9910,42 @@ mod tests {
         let (url, cookie) = table.sent().last().unwrap().clone();
         assert!(url.starts_with("https://example.org/"), "{url}");
         assert_eq!(cookie, "s=1; l=1", "as one typed");
-        // The list is no step: its tab, shown again, is blank.
+        // Its tab, shown again, shows the list it kept.
+        key(&mut app, "C-Tab");
+        assert!(app.current.doc.own_list);
+        assert_eq!(app.title, "History - td-web");
+        // The list is no step: with no page kept, its tab is blank.
+        app.keep_reserve = usize::MAX;
+        key(&mut app, "C-Tab");
+        settle(&mut app);
         key(&mut app, "C-Tab");
         assert!(app.current.doc.url.is_none() && !app.current.doc.own_list);
         assert_eq!(app.back.len(), 2);
+    }
+
+    /// Forgetting the history lets a list of td-web's own a parked tab
+    /// kept go, so what was forgotten is not shown again.
+    #[test]
+    fn forgetting_the_history_lets_a_kept_list_go() {
+        let dir = td_fs::TempDir::new("td-web-history").unwrap();
+        let mut app = app_with_profile(Arc::new(cookie_sites()), &dir);
+        typed(&mut app, "example.org/");
+        key(&mut app, "C-h");
+        settle(&mut app);
+        key(&mut app, "C-t");
+        let lists = |app: &mut App| {
+            app.tabs
+                .parked_mut()
+                .filter(|tab| tab.kept.as_ref().is_some_and(|kept| kept.page.doc.own_list))
+                .count()
+        };
+        assert_eq!(lists(&mut app), 1);
+        key(&mut app, "C-S-Backspace");
+        assert_eq!(app.status_text(), "forgot 1 page of the history");
+        assert_eq!(lists(&mut app), 0);
+        key(&mut app, "C-1");
+        assert!(!app.current.doc.own_list && app.current.doc.url.is_none());
+        idle(&app);
     }
 
     /// A page's source is no visit: shown from the page held, or fetched
@@ -10174,6 +10603,20 @@ mod tests {
         key(&mut app, "M-Left");
         settle(&mut app);
         assert!(app.current.doc.page().is_some(), "Back returns to the page");
+
+        // A parked tab's page kept goes too: in a new tab, where no page
+        // is shown, letting it go makes the room.
+        let (mut app, _root) = under(alone + memory::PICTURE_WORK + page / 2);
+        app.keep_reserve = 0;
+        typed(&mut app, "example.org/p");
+        key(&mut app, "C-t");
+        assert_eq!(kept(&mut app), [true]);
+        typed(&mut app, "example.org/g.gif");
+        assert!(
+            matches!(app.current.doc.body, Body::Picture(_)),
+            "shown once the kept page was let go"
+        );
+        assert_eq!(kept(&mut app), [false]);
 
         // Nothing shown to let go: refused at once.
         let (mut app, _root) = under(alone + memory::PICTURE_WORK / 2);
@@ -12419,6 +12862,7 @@ mod tests {
             Answer::WaitGone,
             Answer::Hold(&HELD),
             Answer::Cancel,
+            Answer::WaitGone,
         ]);
         app.picker = chooser;
         typed(&mut app, "example.org/f");
@@ -12473,10 +12917,17 @@ mod tests {
         key(&mut app, "C-r");
         assert!(!app.prompted());
         assert_eq!(app.status_text(), FILES_NOT_KEPT);
-        // Its tab left and shown again: never fetched, no prompt; its
-        // paper's reload says so too.
+        // Its tab left and shown again: never fetched, no prompt, its page
+        // kept or, with none kept, its paper; their reload says so too.
         let from = table.urls().len();
         key(&mut app, "C-t");
+        key(&mut app, "C-1");
+        assert!(!app.prompted() && app.loading.is_none());
+        assert_eq!(app.title(), "P - td-web", "kept");
+        key(&mut app, "C-r");
+        assert_eq!(app.status_text(), FILES_NOT_KEPT);
+        app.keep_reserve = usize::MAX;
+        key(&mut app, "C-2");
         key(&mut app, "C-1");
         assert!(!app.prompted() && app.loading.is_none());
         assert_eq!(app.status_text(), FILES_NOT_KEPT);
@@ -12490,6 +12941,7 @@ mod tests {
         assert_eq!(app.tabs.len(), 1);
         key(&mut app, "Return");
         assert_eq!(table.posts.lock().unwrap().len(), 1);
+        app.keep_reserve = KEEP_RESERVE;
         // History past the answer stays reachable both ways: a step to it
         // shows td-web's own page in its place, sends nothing, and the
         // next step goes on.
@@ -12566,6 +13018,14 @@ mod tests {
             6,
             "asked once it ended"
         );
+        // A choice out as its tab is left: told, its page kept without it.
+        key(&mut app, "space");
+        assert!(app.current.picking.is_some());
+        key(&mut app, "C-t");
+        assert_eq!(kept(&mut app), [true]);
+        let parked = app.tabs.parked_mut().next().unwrap();
+        assert!(parked.kept.as_ref().unwrap().page.picking.is_none());
+        assert!(told(chooser));
     }
 
     /// A tab left while its form's chosen files are sent keeps no body

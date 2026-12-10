@@ -761,7 +761,8 @@ A td-web window keeps, in memory only: its tabs (Window and keys,
 the place its top was left at, and the answer to a form's POST that
 form's body, in the window's budget, and how the POST that answered
 went, its cookies' context and its reach), the tab shown with its
-current document and its layout, its cookies (below), and the sites
+current document and its layout, and recently left tabs theirs while
+the page root has room; and the window's cookies (below) and the sites
 blocking is off for ("Blocking"). Closing the window forgets all of
 it. What
 td-web keeps between runs is its profile, below, written under the
@@ -1055,7 +1056,8 @@ the term has no room. Entering and leaving stop the
 navigation out, its answer dropped, and let the page shown go with
 its pictures still to come, its held entry and its form's body, and the
 back and forward steps; and they close every other tab and let the tabs
-closed go, each with its history, its entry and its forms' bodies (§8,
+closed go, each with its history, its entry, its forms' bodies and a
+page it kept (§8,
 "Tabs"): the window shows one tab, on the blank page, and `Ctrl+Shift+T`
 has none to open again, so nothing of one mode is shown, stepped back
 to, sent again or recorded in the other, and every tab's fetches take
@@ -1341,15 +1343,27 @@ shown go.
 describes it; each other tab is parked: its back and forward history,
 the entry of the page it showed or was going to (its URL and fragment,
 the top's place, a form's body and the encoding the person chose, as a
-history entry keeps them, under State) and its name, but no page.
-Leaving a tab stops its navigation out as `Escape` does, keeping the
-page that navigation was going to (for a new page, the page shown put
-on Back as its arrival would have put it) and how its first hop stood
-to its site; lets its page, its pictures and what the person changed in
-its forms go on the render thread (Styled documents, "Handover"); and
-parks the rest. Showing a parked tab fetches its entry as a reload
-does, opening at the text its top was left at (Styled documents, "The
-top's place"): a page that was shown as the person's choice, a
+history entry keeps them, under State) and its name, and its page
+while the page root has room for it (below). Leaving a tab stops its
+navigation out as `Escape` does, keeping the page that navigation was
+going to (for a new page, the page shown put on Back as its arrival
+would have put it) and how its first hop stood to its site, and parks
+the rest; a reader view being made is stopped, and one shown gives its
+page back first ("Reader view"). A page shown with no navigation out,
+a page or a picture, is kept whole: its layout, its place, its
+selection, its pictures come and to come, and what the person changed
+in its forms, the files chosen for them among it. A relayout of it
+under way is cancelled, so the render thread lays no parked page, and
+a choice of files out is let go, its chooser told, as when a page
+goes; a page whose relayout had let its layout go, paper until that
+relayout came, is not kept. Showing a tab whose
+page was kept shows it as it was left, nothing fetched, laid again if
+the window, or what its cancelled relayout was for, changed, a form's
+answer among it shown without its prompt. A page not kept, or
+let go since, goes on the render thread (Styled documents,
+"Handover"), and showing its tab fetches its entry as a reload does,
+opening at the text its top was left at (Styled documents, "The top's
+place"): a page that was shown as the person's choice, a
 navigation cut short as it stood to its site, so a link from another
 site's page never gains its target's Strict cookies by a change of tab
 (State, "Cookies"). A form's answer is sent again only once the person
@@ -1363,21 +1377,43 @@ never sent again: the pane is paper holding its entry at once, its
 address shown and the page given the keys, with no prompt, and the
 status row, as its reload's, says the files are to be chosen again.
 
-So only the tab shown holds a page. A parked tab holds its history
-alone, declared at the bytes its entries' URLs and fragments and its
-lists' places hold and charged, with its name, to the window's budget
-while it is parked, out of `PAGES` as the history's form bodies are
-(Styled documents, "Memory"); those bodies stay charged to that budget
-while their tab is parked, so every tab's together are bounded by it,
-however many tabs keep them. A budget that refuses a parked tab's
-charge leaves the tab shown, and the status row says so. The tabs'
-table, its 32 places and the 16 closed tabs' (below), is taken from
-that budget once, as the window starts. So tabs add no term to the jail's sum (Styled
-documents, "The jail"). Keeping a parked tab's page, so it showed
-without a fetch and kept the text typed into its forms, would hold up
-to td-layout's `MAX_PAGE_BYTES` a tab beside the page shown and the
-one being made, which `PAGES` cannot hold without cutting the page
-shown down (Styled documents, "Cuts"); it is not kept (Roadmap).
+A parked tab's history is declared at the bytes its entries' URLs and
+fragments and its lists' places hold and charged, with its name, to
+the window's budget while it is parked, out of `PAGES` as the
+history's form bodies are (Styled documents, "Memory"); those bodies
+stay charged to that budget while their tab is parked, so every tab's
+together are bounded by it, however many tabs keep them. A budget that
+refuses a parked tab's charge leaves the tab shown, and the status row
+says so. The tabs' table, its 32 places and the 16 closed tabs'
+(below), is taken from that budget once, as the window starts. A page
+kept stays in its own page budget under the root, as when it was
+shown, so it too is within `PAGES`, and tabs add no term to the jail's
+sum (Styled documents, "The jail").
+
+A page kept must never cost the tab shown a page it would have had, so
+kept pages give way, each let go to its entry on the render thread, the
+least recently left first, as the person decided: at most `MAX_KEPT`
+(4) parked tabs keep their page, the oldest let go when a fifth is left;
+and none is kept while the root's headroom is under `KEEP_RESERVE`,
+td-page's page and sheets terms' ceilings together (272 MiB), so a page
+made beside the page shown finds its tree, layout and sheets as much
+room as without tabs wherever the page shown leaves it. The headroom
+is looked at as the tab shown begins a navigation, asks a relayout or
+changes, and at every turn of the window, so what a page made or a
+picture taken since used is answered within a turn; a navigated
+picture the root has no room for lets every kept page go with the
+page shown before it is tried once more (Styled documents, "Memory").
+A page kept is not laid again while parked, its relayout under way
+cancelled as its tab is left, but the pictures it had asked for then
+still come, decoded on the render thread into its pictures term, at
+most that term's 48 MiB, so it can grow after the headroom was looked
+at until the next turn answers it. A page made
+while the tab shown has a page and kept pages hold the rest of `PAGES`
+can so still find less room for its pictures than without them, its
+pictures then counted not shown (Styled documents, "Subresources"),
+until the next turn lets a kept page go and a reload asks again. A tab
+closed, and the tab shown when it is let go for `Ctrl+W`, keep no
+page: a tab opened again is fetched.
 
 `Ctrl+T` opens a tab with no page, last, and shows it, the address row
 focused. A link clicked with Control held, or the focused link's
@@ -1420,18 +1456,23 @@ runs on through a change of tab.
 
 A tab's pages are recorded in the history as the tab shown's are, when
 they arrive fetched (State, "History"): a tab opened behind is no visit
-until it is shown and its page fetched, and each fetch of a tab shown
-again is one more visit, as a reload is. A tab left on a page of
-td-web's own keeps no entry for it, such a list being no history step:
-shown again, it shows the blank page, its back and forward steps as
-they were. The address row's suggestions and the folder and
-encoding rows are the
-tab shown's and go when it is left; `Ctrl+D` and `Ctrl+Shift+D` keep
-and file the tab shown's page. Every tab of a window is of the
-window's mode: making it private or not closes every other tab and
-lets the tabs closed go (State, "Private windows"), so a private
-window's tabs all take its jar and record nothing, and no tab of one
-mode is shown, stepped back to or opened again in the other.
+until it is shown and its page fetched; a tab shown again from the page
+it kept, nothing fetched, is none; and each fetch of a tab shown again
+is one more visit, as a reload is. A tab left on a page of td-web's
+own keeps that page while it keeps any, but forgetting the history
+(`Ctrl+Shift+Backspace`) lets every such list a tab kept go, since it
+may show what was forgotten; once let go, the tab keeps no
+entry for it, such a list being no history step, and shown again it
+shows the blank page, its back and forward steps as they were. The
+address row's suggestions and the folder and encoding rows are the tab
+shown's and
+go when it is left; `Ctrl+D` and `Ctrl+Shift+D` keep and file the tab
+shown's page. Every tab of a window is of the window's mode: making it
+private or not closes every other tab and lets the tabs closed go, each
+kept page on the render thread as any (State, "Private windows"), so a
+private window's tabs all take its jar and record nothing, and no tab
+of one mode, nor a page it kept, is shown, stepped back to or opened
+again in the other.
 
 **Source.** `Ctrl+U` shows the page's source in a new tab after the
 tab shown, and shows that tab (the tab left parked as any is, "Tabs"):
@@ -1988,12 +2029,13 @@ are charged to, the page's chosen files, at most 24 MiB (the table's
 row, outside the three terms), a multipart body's room while it is
 written and sent (1 MiB and the page's chosen files' bytes, so at most
 25 MiB, kept by no history entry once it holds files), the tabs' table
-and each parked tab's history and name (Window and keys, "Tabs"),
-which come out of `PAGES`; and, only while td-ui's seam reads the
-window on a host (Window and keys, "Driving"), its recording of one
-paint, 64 bytes a draw, at most 20 MiB and 36 MiB while it doubles the
-last time, so a page made meanwhile can be refused for it. The sheets
-child
+and each parked tab's history and name, and the pages parked tabs
+keep, with their chosen files, giving way to the tab shown (Window and
+keys, "Tabs"), which come out of `PAGES`; and, only while td-ui's seam
+reads the window on a host (Window and keys, "Driving"), its recording
+of one paint, 64 bytes a draw, at most 20 MiB and 36 MiB while it
+doubles the last time, so a page made meanwhile can be refused for it.
+The sheets child
 bounds simultaneously live compilation layouts,
 including scratch and replacement overlap. Source-size limits alone do
 not guarantee admission: a sufficiently complex sheet can exhaust 48 MiB
@@ -5081,10 +5123,10 @@ order; each is its own design amendment when it starts:
   selection, and a middle click off a link pasting it into the address
   row, once td-ui's widget window binds it.
 - **More of tabs** (Window and keys, "Tabs"): a `target` naming a
-  browsing context, and `<base target>`; a parked tab's page kept while
-  the root has room for it, let go first when a page needs the room,
-  so a recent tab shows without a fetch and keeps its typed form text;
-  tabs reordered by dragging.
+  browsing context, and `<base target>`; a page made in the tab shown
+  that a kept page crowds, its pictures among it, tried again once the
+  kept page is let go, rather than at the next reload; tabs reordered
+  by dragging.
 - **More of the reader view and the source** (Window and keys,
   "Reader view", "Source"): leaving out of the reader view what the
   page's sheets hide (`display: none`), which it writes out; joining the main

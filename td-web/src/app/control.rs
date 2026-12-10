@@ -254,7 +254,7 @@ pub const BINDINGS: &[Binding] = &[
         name: "next-tab",
         chord: Some("C-Tab"),
         arguments: "",
-        help: "Show the next tab, round from the last to the first; the tab left keeps its history and place, not its page.",
+        help: "Show the next tab, round from the last to the first; the tab left keeps its history and place, and its page while there is room.",
     },
     Binding {
         name: "previous-tab",

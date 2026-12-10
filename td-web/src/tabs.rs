@@ -50,6 +50,18 @@ impl<T> Tabs<T> {
         self.slots.iter().map(Option::as_ref)
     }
 
+    /// Each tab parked, in order, then each closed tab kept, the last
+    /// closed last.
+    pub fn parked_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        let closed = self.closed.iter_mut().map(|(_, tab)| tab);
+        self.slots.iter_mut().flatten().chain(closed)
+    }
+
+    /// Each closed tab kept, the last closed last.
+    pub fn closed_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.closed.iter_mut().map(|(_, tab)| tab)
+    }
+
     /// Whether another tab fits.
     pub fn room(&self) -> bool {
         self.len() < MAX_TABS && self.len() < self.slots.capacity()
