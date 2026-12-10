@@ -366,11 +366,12 @@ of its own files may name each module.
   (`Fill`, `Glyph`, `Mark`, a scalar of the hint face in one ink, and
   `Image`, a fitted picture its composition names by id),
   `Draw`, `fill` (a `Fill` of a whole rectangle clipped to the damage,
-  the one most widgets and clients stream), `Surface`, the `Composition`
+  the one most widgets and clients stream), `Surface` and its axis and frame-byte
+  ceilings from `td-draw`, the `Composition`
   trait (its `picture` hands `paint` an `Image` draw's fitted picture;
   a composition that emits none keeps the default, none),
   `Scrollbar`, `text_run`,
-  `hint_run`, `Raster`, `Error`, the axis and frame-byte ceilings, the
+  `hint_run`, `Raster`, `Error`, the
   palette constants with the status inks `SUCCESS`, `WARNING` and
   `ACCENT` and the message list's `BUBBLE`, and `rgb` and `ppm`, a
   painted frame as tight RGB rows

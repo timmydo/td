@@ -6,7 +6,9 @@ pub mod hint;
 pub mod palette;
 pub mod prose;
 mod runs;
+mod surface;
 pub use runs::{hint_run, text_run};
+pub use surface::{Surface, MAX_AXIS, MAX_FRAME_BYTES};
 
 use td_font::prose::{Scale, Size};
 use td_font::style::Style;

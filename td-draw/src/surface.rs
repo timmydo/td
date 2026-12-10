@@ -1,0 +1,52 @@
+use crate::Rect;
+use td_font::prose::{GeometryError as Error, Scale};
+
+pub const MAX_AXIS: usize = 8192;
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+/// The surface a composition is laid out for and a raster paints: pixel
+/// axes and one integer scale. `new` holds the axes to the ceilings below;
+/// `Raster::new` holds them again, so a literal is admitted on the same
+/// terms as a constructed value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Surface {
+    pub width: usize,
+    pub height: usize,
+    pub scale: Scale,
+}
+
+impl Surface {
+    pub fn new(width: usize, height: usize, scale: Scale) -> Result<Self, Error> {
+        let surface = Self {
+            width,
+            height,
+            scale,
+        };
+        surface.check()?;
+        Ok(surface)
+    }
+    /// Nonzero axes through `MAX_AXIS`, and at most `MAX_FRAME_BYTES` of
+    /// tight four-byte pixels.
+    pub fn check(self) -> Result<(), Error> {
+        if self.width == 0 || self.height == 0 || self.width > MAX_AXIS || self.height > MAX_AXIS {
+            return Err(Error::InvalidArgument);
+        }
+        if self
+            .width
+            .checked_mul(self.height)
+            .and_then(|n| n.checked_mul(4))
+            .is_none_or(|n| n > MAX_FRAME_BYTES)
+        {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+    pub fn bounds(self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: u32::try_from(self.width).unwrap_or(u32::MAX),
+            height: u32::try_from(self.height).unwrap_or(u32::MAX),
+        }
+    }
+}
