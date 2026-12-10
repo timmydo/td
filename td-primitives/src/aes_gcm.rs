@@ -178,7 +178,7 @@ impl AesGcm {
         }
     }
 
-    fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
+    pub(crate) fn encrypt_block(&self, block: &[u8; 16]) -> [u8; 16] {
         let round_keys = match &self.engine {
             Engine::Software { round_keys, .. } => round_keys,
             #[cfg(target_arch = "x86_64")]

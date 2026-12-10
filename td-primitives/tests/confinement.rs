@@ -85,6 +85,7 @@ impl ShaNi {
 const LIB: &str = r#"
 #[cfg(target_arch = "x86_64")]
 mod accel;
+pub mod aes128_cfb;
 pub mod aes256_ctr;
 pub mod aes_gcm;
 #[cfg(target_arch = "x86_64")]

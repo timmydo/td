@@ -17,12 +17,16 @@ instructions a runtime check found.
   decisions belong to the caller. The crate only says whether a check held.
 - **Refusals carry no reason.** `Refused` is one value, so it is not an oracle.
 - **Nothing is released before it is authenticated.** `open` compares the tag
-  before it decrypts and leaves a refused input as ciphertext. There are two
+  before it decrypts and leaves a refused input as ciphertext. There are three
   exceptions. `OpenSshAead::decrypt_length`: that protocol's reader cannot know how
   much packet to authenticate until it has the length, and the caller bounds what it
   gets. `aes256_ctr` has no tag at all, so a flipped bit comes back flipped: OpenSSH's
   key files define it so, and the format's checks, which the caller reads, authenticate
-  nothing.
+  nothing. `aes128_cfb` has no tag either: TPM 2.0 defines the mode without one.
+  Any integrity comes from the session, whose HMAC, where it carries one, covers the
+  ciphertext and is checked first by the consumer. A policy session without
+  PolicyAuthValue and an unsalted, unbound session with an empty authorization
+  authenticate nothing.
 - **A primitive needs a known answer it did not write,** from a source other
   than this crate (below), and each corpus states its row count, so a truncated
   file reds rather than passing on less.
@@ -40,6 +44,7 @@ instructions a runtime check found.
 | `chacha20_poly1305` | ChaCha20-Poly1305 (RFC 8439) | TLS records. Poly1305 is reachable only through this AEAD and the next |
 | `chacha20_poly1305` | `OpenSshAead`: `chacha20-poly1305@openssh.com` (OpenSSH's PROTOCOL.chacha20poly1305) | td-ssh's packets, its one cipher |
 | `aes256_ctr` | AES-256-CTR with a 128-bit big-endian counter, on `aes_gcm`'s AES | td-ssh's reading and writing of `aes256-ctr` key files |
+| `aes128_cfb` | AES-128 in full-block CFB (SP 800-38A 6.3, s = 128), a final partial block taking a prefix of its keystream, on `aes_gcm`'s AES | td-vtpm's session parameter encryption (TPM 2.0 Part 1, "CFB mode"). td's cryptography has two homes on purpose: td-fido's for the boot and login crates, td-tpm's client among them, which has its own CFB in `fido_aes`, and this crate for the rest. td-vtpm is here because it needs this crate's P-256 signing and constant-time private-key paths, so its CFB is too; the two agree on td-tpm's session vectors |
 | `bcrypt_pbkdf` | OpenBSD's `bcrypt_pbkdf` over Blowfish, up to 1024 bytes of output | td-ssh's passphrases on key files. It has no cap on rounds, as a key file asks for those: the caller reading the file sets one |
 | `mldsa87` | ML-DSA-87 (FIPS 204), seed-based public key derivation, deterministic signing and verification with context | td-ssh composite host and user keys and SSHSIG |
 | `mlkem768` | ML-KEM-768 (FIPS 203): key generation, encapsulation, decapsulation, each deterministic in the random bytes the caller passes | td-ssh's `mlkem768x25519-sha256` exchange |
@@ -74,15 +79,18 @@ chroot with no device nodes and reads them from a descriptor it already holds.
 
 | Module | Replaces, when the CPU has it | Instructions | Asked |
 |---|---|---|---|
-| `aes_ni` | Bitsliced AES and integer GHASH, for AES-GCM and `aes256_ctr` | AES-NI and PCLMULQDQ, with SSSE3 and SSE4.1 | Once per key |
+| `aes_ni` | Bitsliced AES and integer GHASH, for AES-GCM, `aes256_ctr` and `aes128_cfb` | AES-NI and PCLMULQDQ, with SSSE3 and SSE4.1 | Once per key |
 | `chacha_avx2` | One ChaCha20 block at a time, for both AEADs' bulk | AVX2 | Once per message |
 | `sha_ni` | SHA-256's compression | The SHA extensions, with SSSE3 and SSE4.1 | Once per block |
 
 `accel.rs` holds all of the crate's `unsafe`. Key expansion stays software on every
 path, so AES has one schedule to check, and the hardware path loads the result.
 `aes256_ctr` and `OpenSshAead` add no call to it: AES-256-CTR goes through the same
-`ctr`, a stretch at a time, and OpenSSH's cipher through the same `chacha20`. A
-packet's two single blocks, for its length and its Poly1305 key, are plain Rust.
+`ctr`, a stretch at a time, and OpenSSH's cipher through the same `chacha20`.
+`aes128_cfb` adds none either: it encrypts one block at a time through the
+single-block call GCM's tag already uses, since each block's input is the
+ciphertext before it. A packet's two single blocks, for its length and its
+Poly1305 key, are plain Rust.
 Each software path stays, because a CPU or hypervisor may not offer the
 instructions, and neither it nor its corpora may lapse. VAES, wide PCLMULQDQ and
 AVX-512 are absent: they are more code for a speed well past the links td uses.
@@ -124,6 +132,8 @@ finite-field premaster with its zeros stripped; td negotiates no such group.
   counter's low 32 bits wrap, and so depends on the IV, which CTR treats as public.
   OpenSSH derives that IV beside the key, by way of `bcrypt_pbkdf`, which is not claimed
   below; a file the size of a key meets that branch once in 2^28 or so IVs.
+- `aes128_cfb` is the AES above and XORs, with no branch of its own but on the
+  public length and the public choice of encrypting or decrypting.
 - SHA-1 and SHA-2 are fixed sequences for a given input length, by the SHA
   extensions or not. So is Keccak's permutation, with no table.
 - ML-DSA-87 uses fixed butterfly schedules and coefficient-width reductions.
@@ -470,13 +480,14 @@ inventory and the vendor's instruction documentation.
 | `tests/bignum_vectors.txt` | Python big integers in `bignum_vectors.py`: `bignum`'s Montgomery multiplication, addition, subtraction, entry, exit, inversion and exponentiation, as raw limbs, modulo P-256's, P-384's and P-521's field primes and orders at 4, 6 and 9 limbs, over 0, 1, 2, m - 1, m - 2, the halves of m, a value a limb below m and two drawn values, every pair for the binary operations, and entry of m, m + 1 and all ones. 2,298 rows; the curves' own moduli are checked equal to the file's | `python3 -I bignum_vectors.py > bignum_vectors.txt`, from `tests/` |
 | `tests/wycheproof/mldsa87.txt` | Selected deterministic ML-DSA-87 seed vectors from the pinned Wycheproof corpus. The 14 cases cover contexts, nonce retries and rejection boundaries. | `mldsa_87_sign_seed_test.json`, retaining the test ID, message, context and SHA-256 of the signature or the invalid verdict |
 | `tests/ecdsa_retry.txt` | Python's `hmac` and big integers in `ecdsa_retry.py`: P-256 signatures after the first nonce candidates are replaced by ones out of range, zero, or making s zero, so the signature comes from RFC 6979's later blocks. The script first reproduces RFC 6979 A.2.5's k and r | `python3 -I ecdsa_retry.py > ecdsa_retry.txt`, from `tests/` |
-| Inline | FIPS 180, FIPS 197, RFC 4231, RFC 5903, RFC 6979, RFC 7748, RFC 7914 11's PBKDF2-HMAC-SHA256 pair, RFC 8032, RFC 8439 including A.3's reduction edges, a few values from Python big integers, and PBKDF2 outputs from Python's `hashlib.pbkdf2_hmac` ending inside a block and at one, empty passwords and salts among them, each marked where it stands | none |
+| Inline | FIPS 180, FIPS 197, SP 800-38A F.3.13 and F.3.14 (CFB128-AES128), td-tpm's two CFB session vectors (`td-tpm/tests/session_vectors.txt`, from its standard-library `session_vectors.py`), RFC 4231, RFC 5903, RFC 6979, RFC 7748, RFC 7914 11's PBKDF2-HMAC-SHA256 pair, RFC 8032, RFC 8439 including A.3's reduction edges, a few values from Python big integers, and PBKDF2 outputs from Python's `hashlib.pbkdf2_hmac` ending inside a block and at one, empty passwords and salts among them, each marked where it stands | none |
 
 `tests/vectors.rs` and `tests/ssh_vectors.rs` go through the public API, so on a
 given CPU they reach only one backend. Unit tests beside each backend therefore run
 the corpora on every one this machine has, the software path always: the AES-GCM and
 ChaCha20-Poly1305 Wycheproof files and `aead_long.txt`, `digest_vectors.txt`'s
-SHA-256 rows, `ssh/aes256ctr.txt` and `ssh/chachapoly.txt`. AES-GCM's backends also agree on a list of lengths around their
+SHA-256 rows, `ssh/aes256ctr.txt`, `ssh/chachapoly.txt`, and SP 800-38A's and
+td-tpm's CFB rows. AES-GCM's backends also agree on a list of lengths around their
 batch sizes, with each of those below 300 as AAD, open each other's records, and
 continue GHASH across a split at each of those up to 576. Both ciphers' counters
 are checked against one block at a time through a 32-bit wrap inside a batch.

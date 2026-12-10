@@ -69,12 +69,14 @@ prerequisites" onward):
   `SecretScalar::agree` public for td-tpm's session salt; `fido_aes`:
   AES-256-CBC for the PIN protocols, and AES-128 in CFB mode, over the
   same round function, for td-tpm's parameter encryption, pinned to
-  FIPS 197 and SP 800-38A; and AES-128 key unwrap (RFC 3394) over the
-  inverse cipher, for td-netd's WPA2 group keys, pinned to RFC 3394's
-  vectors, bounded to 16 to 1024 bytes and zeroing its output when the
-  integrity check fails. Its AES-256-XTS (IEEE 1619, SP 800-38E), over
-  the same round function, is for td-luks's LUKS2 keyslot areas
-  (td-luks/DESIGN.md "Cryptography"):
+  FIPS 197 and SP 800-38A (td-vtpm, the TPM side, takes its CFB from
+  td-primitives with its P-256, and the two agree on td-tpm's session
+  vectors: td-primitives/DESIGN.md, `aes128_cfb`); and AES-128 key
+  unwrap (RFC 3394) over the inverse cipher, for td-netd's WPA2 group
+  keys, pinned to RFC 3394's vectors, bounded to 16 to 1024 bytes and
+  zeroing its output when the integrity check fails. Its AES-256-XTS
+  (IEEE 1619, SP 800-38E), over the same round function, is for
+  td-luks's LUKS2 keyslot areas (td-luks/DESIGN.md "Cryptography"):
   - each data unit's tweak is its number little-endian, as dm-crypt's
     plain64 IV gives it, and one call numbers consecutive units;
   - a unit is 1 to 256 whole blocks and an input at most
