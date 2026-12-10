@@ -4670,13 +4670,14 @@ in td-web's process, so its allowlist (§3) is derived as before and
 does not change. td-css follows no URL: a `url()` reaches td-web from
 `@import` and `<link>`, above, and from a background image's layer,
 which td-css computes with the index of the sheet that names it and
-td-web fetches as a picture ("Background pictures"); td-css skips the
-other properties that would hold one (an `@font-face` source, a
-cursor, a list-style image); a custom property keeps a `url()` among
-its tokens, and nothing fetches it but a background image it is
-substituted into. Every subresource request is `public` (§4) and of
-the kinds above alone; a `data:` URL makes none. No executable memory
-(§2).
+td-web fetches as a picture ("Background pictures"); td-css lists an
+`@font-face` source's URL with its face (td-css/DESIGN.md, "Font
+faces"), which td-web does not fetch; it skips the other properties
+that would hold one (a cursor, a list-style image); a custom property
+keeps a `url()` among its tokens, and nothing fetches it but a
+background image it is substituted into. Every subresource request is
+`public` (§4) and of the kinds above alone; a `data:` URL makes none.
+No executable memory (§2).
 
 ### Increments
 

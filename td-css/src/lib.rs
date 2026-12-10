@@ -36,6 +36,7 @@
 pub mod calc;
 pub mod cascade;
 pub mod conditions;
+pub mod fonts;
 pub mod selectors;
 pub mod sharing;
 pub mod syntax;

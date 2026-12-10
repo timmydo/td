@@ -1,5 +1,6 @@
 //! Ordered origin/importance cascade over immutable compiled stylesheets.
 use crate::conditions::{self, Environment};
+use crate::fonts;
 use crate::selectors::{Element, MatchBudget, PseudoElement, SelectorList, Specificity};
 use crate::syntax;
 use crate::values::{
@@ -137,6 +138,9 @@ pub struct StyleSet {
     rare: BudgetShared<values::Rare>,
     /// The environment's viewport, which viewport units compute against.
     viewport: values::Viewport,
+    /// The `@font-face` rules of active groups, in cascade order, at most
+    /// MAX_FONT_FACES.
+    faces: BudgetVec<fonts::FontFace>,
 }
 
 /// Per-call counters, including partial work when computation is refused.
@@ -233,10 +237,18 @@ impl StyleSet {
         )
     }
 
+    /// The `@font-face` rules of the set's active groups and sheets that
+    /// have a family and a source, in cascade order (DESIGN.md, "Font
+    /// faces"); at most `fonts::MAX_FONT_FACES`.
+    pub fn font_faces(&self) -> &[fonts::FontFace] {
+        &self.faces
+    }
+
     /// Capacity a rollback can leave unused in the set's own arrays.
     #[cfg(test)]
     pub(crate) fn spare_bytes(&self) -> usize {
         (self.rules.capacity() - self.rules.len()) * core::mem::size_of::<Rule>()
+            + (self.faces.capacity() - self.faces.len()) * core::mem::size_of::<fonts::FontFace>()
             + self.index.spare_bytes()
     }
 
@@ -762,6 +774,7 @@ struct Mark {
     index: index::Mark,
     declarations: usize,
     walked: usize,
+    faces: usize,
 }
 
 struct Compiler<'a> {
@@ -786,6 +799,7 @@ impl<'a> Compiler<'a> {
                     width: environment.width,
                     height: environment.height,
                 },
+                faces: BudgetVec::new(memory)?,
             },
             declarations: 0,
             walked: 0,
@@ -806,12 +820,14 @@ impl<'a> Compiler<'a> {
             index: self.output.index.mark(),
             declarations: self.declarations,
             walked: self.walked,
+            faces: self.output.faces.len(),
         }
     }
     /// Forget a refused sheet: everything it added, nothing before it.
     fn rollback(&mut self, mark: Mark) {
         self.output.rules.truncate(mark.rules);
         self.output.index.rollback(mark.index);
+        self.output.faces.truncate(mark.faces);
         self.declarations = mark.declarations;
         self.walked = mark.walked;
         self.total = false;
@@ -848,6 +864,21 @@ impl<'a> Compiler<'a> {
         )
     }
 
+    /// An active `@font-face` rule, listed while there is room; one past
+    /// it is not read.
+    fn face(&mut self, rule: &syntax::Rule, memory: &Budget) -> Result<(), Error> {
+        let Some(block) = &rule.block else {
+            return Ok(());
+        };
+        if self.output.faces.len() == fonts::MAX_FONT_FACES {
+            return Ok(());
+        }
+        if let Some(face) = fonts::face(&rule.prelude, block, memory)? {
+            self.output.faces.try_push(face)?;
+        }
+        Ok(())
+    }
+
     fn add(
         &mut self,
         rules: BudgetVec<syntax::Rule>,
@@ -867,6 +898,9 @@ impl<'a> Compiler<'a> {
                 } else if name.eq_ignore_ascii_case("supports") {
                     conditions::supports(&rule.prelude, &memory)?
                 } else {
+                    if active && name.eq_ignore_ascii_case("font-face") {
+                        self.face(&rule, &memory)?;
+                    }
                     continue;
                 };
                 if let Some(block) = rule.block {

@@ -51,11 +51,14 @@ retaining attacker-controlled error strings.
 At-rules retain their name, prelude and optional block as syntax, including
 unknown rules. Declaration-list at-rules are consumed and ignored. Style
 compilation evaluates nested `@media` and `@supports` groups as described
-below. Other at-rules, including `@import`, `@font-face`, `@page`,
-`@namespace`, `@container` and `@layer`, are skipped whole; their contents
-never leak into the surrounding cascade. No URL is fetched: a caller
-that fetches, as td-web does, reads a sheet's imports itself and gives
-the sheets they name to the set (`StyleSet::from_sheets`, below). Custom properties and `var()` follow the bounded
+below, and reads each `@font-face` of an active group into the set's
+list of faces ("Font faces", below), which adds nothing to the cascade.
+Other at-rules, including `@import`, `@page`, `@namespace`,
+`@container` and `@layer`, are skipped whole; their contents never leak
+into the surrounding cascade. No URL is fetched: a caller that fetches,
+as td-web does, reads a sheet's imports itself and gives the sheets
+they name to the set (`StyleSet::from_sheets`, below), and fetches a
+face's sources itself if it draws them. Custom properties and `var()` follow the bounded
 [CSS Variables Level 1 subset](https://www.w3.org/TR/2022/CR-css-variables-1-20220616/)
 in §3. Length arithmetic uses the bounded calc() subset in §4; animations,
 transitions and counters are outside this contract. Generated content
@@ -395,6 +398,68 @@ import under its own URL, depth and byte policy, then supply its sheets
 at the import's source position, with the chain's media lists, outermost
 first, as the sheet's conditions. The ordered-sheet API is not an import
 resolver and carries no import layer or supports() condition.
+
+### Font faces
+
+[CSS Fonts 4 §4](https://www.w3.org/TR/css-fonts-4/#font-face-rule)
+supplies the `@font-face` rule. Compiling a set reads each one standing
+at the top of a sheet whose conditions match, or in an active `@media`
+or `@supports` group, into the set's list of faces in cascade order:
+`StyleSet::font_faces`, each a `fonts::FontFace`. An inactive group's
+are passed over unread, as its style rules are. A sheet `from_sheets`
+leaves out takes its faces with it. The list holds at most
+MAX_FONT_FACES; the rules past it are not read. A face is charged to
+the set's budget and dropped with the set; a caller that keeps faces
+past it copies them (`try_clone`).
+
+A rule with a prelude, no `font-family` or no source kept is no face.
+Each descriptor is read alone: one whose value does not parse, or
+marked `!important`, is ignored, the last valid one of a name wins, and
+others (`font-stretch`, `size-adjust`, `ascent-override` and the rest)
+are not read:
+
+- `font-family`: a `<family-name>`, one string, not empty, or one
+  sequence of identifiers joined by single spaces, never a generic
+  family or a list (`Font Awesome 5 Free` unquoted is three identifiers
+  and a number, so invalid);
+- `src`: its comma-separated sources in order, each a `url()`, quoted
+  or not, then an optional `format()` and an optional `tech()`, at most
+  MAX_FACE_SOURCES kept, as written and unjoined. `local()` is passed
+  over: td reads no font installed on the host for a page. So is a
+  source whose URL is empty or blank, whose `format()` names none of
+  `woff2`, `woff`, `truetype`, `opentype`, `collection`,
+  `embedded-opentype` and `svg` (as a string or an identifier, ASCII
+  case-insensitively; the legacy `woff2-variations`,
+  `woff-variations`, `truetype-variations` and `opentype-variations`
+  name their format with variations), whose `tech()` lists a
+  technology td does not draw by (any but `features-opentype`, whose
+  features td does not apply, and `variations`, drawn at the default
+  instance) or none, or that does not parse. A source keeps its
+  format, `fonts::Format`, or none; which formats a reader takes is
+  the caller's. A `src` that keeps no source is ignored;
+- `font-weight`: `auto`, or one or two of `normal` (400), `bold` (700)
+  and numbers 1 to 1000, rounded halves up; two are put in order. `auto`
+  and the initial value are 400;
+- `font-style`: `auto` or `normal` (normal), `italic`, or `oblique`
+  with up to two angles from -90 to 90 degrees (`deg`, `grad`, `rad` or
+  `turn`), which are not kept;
+- `unicode-range`, as [CSS Fonts 4's
+  descriptor](https://www.w3.org/TR/css-fonts-4/#unicode-range-desc)
+  has it: comma-separated `<urange>`s, their tokens' representations
+  written out and read as CSS Syntax 3 §7.1 reads them, `U+`, one to
+  six hex digits, then trailing `?`s (six digits and marks at most) or
+  a `-` and one to six digits. One that does not parse (white space
+  inside it, a trailing comma), that ends past U+10FFFF (six `?`s
+  among them) or that ends before it starts makes the whole descriptor
+  invalid, so ignored as any invalid descriptor is: a face whose only
+  `unicode-range` is `U+0-7F, U+110000` covers every scalar, and one
+  after a valid `unicode-range` leaves that one standing (the last
+  valid wins). The first MAX_UNICODE_RANGES are kept.
+  Without the descriptor a face covers U+0 to U+10FFFF
+  (`FontFace::covers`).
+
+`font-display` is not read: what a page draws while its fonts load is
+its caller's policy.
 
 ## 4. Computed property set
 
@@ -1122,6 +1187,9 @@ the bound (91.0% without them); Bootstrap 5.3's cheatsheet to 6,030,
 | MAX_SUBSTITUTION_COMPONENTS | 262,144 charged component/reference/graph visits per compute |
 | MAX_SUBSTITUTION_BYTES | 4 MiB cumulative charged payload/name bytes per compute |
 | MAX_FAMILIES | 32 names in a font-family value |
+| MAX_FONT_FACES | 256 `@font-face` rules listed per style set; those past it are not read |
+| MAX_FACE_SOURCES | 8 sources kept per face; later ones are passed over |
+| MAX_UNICODE_RANGES | 256 ranges kept per face; later ones are passed over |
 | MAX_GRID_TRACKS | 1,000 explicit tracks per track list, integer `repeat()`s expanded and an automatic repeat's tracks counted once; 1,000 line names per list as written; 1,000 rows and 1,000 columns per `grid-template-areas`; past it the declaration is invalid, not a refusal |
 | MAX_GRID_AREAS | 1,000 named areas per `grid-template-areas`; past it the declaration is invalid |
 | MAX_SHADOWS | 32 shadows per `box-shadow`; past it the declaration is invalid |
@@ -1221,6 +1289,9 @@ changes which of a set's rules apply (td-web/DESIGN.md §11), which
 td-css does not give yet. `conditions::source_size` and
 `media_matches_with_budget` (§3, "Conditional rules") answer an image's
 `sizes` and `<source media>` attributes for td-page and td-web.
+`StyleSet::font_faces` lists a set's faces ("Font
+faces", above): `fonts::FontFace` gives its `family`, `sources` (each a `url`
+and a `format`), `weight`, `style`, `ranges` and `covers`.
 
 `cascade` exports `StyleSet`, `Sheet`, `Refused`, `Refusal`, `Origin`,
 `ComputeStats` and `HTML_UA_CSS`; these and

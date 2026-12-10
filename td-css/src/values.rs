@@ -1663,7 +1663,7 @@ fn decoration(values: &[Component]) -> Option<Decoration> {
     any.then_some(result)
 }
 
-fn parse_families(
+pub(crate) fn parse_families(
     values: &[Component],
     memory: &Budget,
 ) -> Result<Option<BudgetShared<BudgetVec<Family>>>, Error> {

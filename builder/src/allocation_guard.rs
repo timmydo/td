@@ -349,6 +349,7 @@ const CSS_STORAGE_SOURCES: &[&str] = &[
     "td-css/src/cascade.rs",
     "td-css/src/cascade/index.rs",
     "td-css/src/conditions.rs",
+    "td-css/src/fonts.rs",
     "td-css/src/values.rs",
     "td-css/src/values/layout.rs",
     "td-css/src/values/grid.rs",
