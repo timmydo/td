@@ -8,7 +8,10 @@
 //! `Status`, or a refusal when the hold passed
 //! `backup-max-ms`, the server stops, or the generation ends; a reader
 //! that stops reading loses the connection within the write limit,
-//! which drops the hold. The memory is the generation's `Audit`.
+//! which drops the hold. The memory is the generation's `Audit`. The
+//! hold and the `Audit` are released before the `Status` is sent, so a
+//! request its reader sends once it has read it is never refused for
+//! this one.
 
 use super::admin::{self as adm, Body};
 use super::{encode, Gen, Hold, HoldKind, Hub, St, DONE_AT};
@@ -42,15 +45,21 @@ fn send(st: &mut St<'_>, a: &Answer<'_>) -> bool {
     write(st, n)
 }
 
-fn refuse(st: &mut St<'_>, message: &str) -> bool {
-    let mut b = [0u8; 260];
-    let n = adm::refused(&mut b, message);
-    send(st, &Answer::Status(b.get(..n).unwrap_or_default()))
+/// A `Status` body's room: a refusal's, the largest.
+const END: usize = 260;
+
+/// A stream's last answer: the length of the `Status` body written to
+/// its end buffer, sent once the hold and the `Audit` are released, or
+/// `None` for a connection lost, which closes it.
+type Last = Option<usize>;
+
+fn refuse(end: &mut [u8; END], message: &str) -> Last {
+    Some(adm::refused(end, message))
 }
 
 /// Refuse a `what` (backup or verify) whose hold the writer revoked for
 /// space (DESIGN.md §17), saying how little is free: grow the store.
-fn revoked(hub: &Hub<'_>, st: &mut St<'_>, what: &str) -> bool {
+fn revoked(hub: &Hub<'_>, end: &mut [u8; END], what: &str) -> Last {
     let mut m = [0u8; 160];
     let mut w = Line::new(&mut m);
     let _ = match hub.db.available() {
@@ -62,7 +71,7 @@ fn revoked(hub: &Hub<'_>, st: &mut St<'_>, what: &str) -> bool {
     };
     let n = w.len;
     refuse(
-        st,
+        end,
         std::str::from_utf8(m.get(..n).unwrap_or_default()).unwrap_or("revoked: space"),
     )
 }
@@ -98,18 +107,50 @@ pub(crate) fn serve<'s>(
     st: &mut St<'_>,
     audit: Option<MutexGuard<'_, super::Audit<'s>>>,
 ) -> bool {
-    let Some(hold) = st.hold.take() else {
-        return refuse(st, "no hold");
+    let mut end = [0u8; END];
+    let last = match (st.hold.take(), audit) {
+        (Some(hold), Some(mut audit)) => {
+            let super::Audit { exec, budget } = &mut *audit;
+            match hold.kind {
+                HoldKind::Backup => backup(hub, st, &hold, budget, &mut end),
+                HoldKind::Export => export(hub, st, &hold, exec.as_mut(), budget, &mut end),
+                HoldKind::Verify => verify(hub, st, &hold, exec.as_mut(), budget, &mut end),
+            }
+            // The hold and the `Audit` dropped here, before the `Status`.
+        }
+        (None, _) => refuse(&mut end, "no hold"),
+        (Some(_), None) => refuse(&mut end, "a backup, export or verify is running"),
     };
-    let Some(mut audit) = audit else {
-        return refuse(st, "a backup, export or verify is running");
+    let Some(n) = last else {
+        return false;
     };
+    let sent = send(st, &Answer::Status(end.get(..n).unwrap_or_default()));
+    #[cfg(test)]
+    after_status(hub);
+    sent
+}
 
-    let super::Audit { exec, budget } = &mut *audit;
-    match hold.kind {
-        HoldKind::Backup => backup(hub, st, &hold, budget),
-        HoldKind::Export => export(hub, st, &hold, exec.as_mut(), budget),
-        HoldKind::Verify => verify(hub, st, &hold, exec.as_mut(), budget),
+/// Set by a test: the thread of the next backup, export or verify, in a
+/// server of the archive the test watches, waits once its `Status` is
+/// sent, saying so in `PAUSED_STATUS`, until the test clears that (at
+/// most 20 s), as one preempted there would.
+#[cfg(test)]
+pub(crate) static PAUSE_STATUS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static PAUSED_STATUS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn after_status(hub: &Hub<'_>) {
+    use std::sync::atomic::Ordering;
+    if !hub.watched() || !PAUSE_STATUS.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    PAUSED_STATUS.store(true, Ordering::SeqCst);
+    let until = Instant::now() + std::time::Duration::from_secs(20);
+    while PAUSED_STATUS.load(Ordering::SeqCst) && Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -141,14 +182,15 @@ fn cut(hub: &Hub<'_>, hold: &Hold<'_>) -> Option<Cut> {
 /// Stream the export of the hold (DESIGN.md §17): its bytes gather in
 /// the scratch, a frame's body at a time, each sent only once the hold
 /// is seen valid after its reads; then `Status` ok `commit_seq:u64
-/// frames:u64 bytes:u64 state[32] sha256[32]`.
+/// frames:u64 bytes:u64 state[32] sha256[32]`, written to `end`.
 fn export(
     hub: &Hub<'_>,
     st: &mut St<'_>,
     hold: &Hold<'_>,
     exec: Option<&mut crate::exec::Executor<'_>>,
     budget: &td_alloc::Budget,
-) -> bool {
+    end: &mut [u8; END],
+) -> Last {
     let mut used = 0usize;
     let mut why: Option<Cut> = None;
     // The sink and `alive` share the connection: never at once.
@@ -210,10 +252,10 @@ fn export(
         .or(gone.get().then_some(Cut::Gone))
         .or_else(|| cut(hub, hold));
     match why {
-        Some(Cut::Gone) => return false,
-        Some(Cut::Stopping) => return refuse(st, "the server is stopping"),
-        Some(Cut::Revoked) => return revoked(hub, st, "export"),
-        Some(Cut::Expired) => return refuse(st, "the export passed backup-max-ms"),
+        Some(Cut::Gone) => return None,
+        Some(Cut::Stopping) => return refuse(end, "the server is stopping"),
+        Some(Cut::Revoked) => return revoked(hub, end, "export"),
+        Some(Cut::Expired) => return refuse(end, "the export passed backup-max-ms"),
         None => {}
     }
     let x = match r {
@@ -224,26 +266,32 @@ fn export(
             let _ = write!(w, "the export: {e:?}");
             let n = w.len;
             return refuse(
-                st,
+                end,
                 std::str::from_utf8(m.get(..n).unwrap_or_default()).unwrap_or("failed"),
             );
         }
     };
     if used > 0 && !stream(st, used) {
-        return false;
+        return None;
     }
-    let mut b = [0u8; 96];
-    let mut w = Body::ok(&mut b);
+    let mut w = Body::ok(end);
     w.u64(x.header.commit_seq)
         .u64(x.frames)
         .u64(x.bytes)
         .bytes(&x.header.state)
         .bytes(&x.sha256);
-    let n = w.len();
-    send(st, &Answer::Status(b.get(..n).unwrap_or_default()))
+    Some(w.len())
 }
 
-fn backup(hub: &Hub<'_>, st: &mut St<'_>, hold: &Hold<'_>, budget: &td_alloc::Budget) -> bool {
+/// Stream the backup of the hold (DESIGN.md §17); then `Status` ok
+/// `commit_seq:u64 frames:u64 blocks:u64`, written to `end`.
+fn backup(
+    hub: &Hub<'_>,
+    st: &mut St<'_>,
+    hold: &Hold<'_>,
+    budget: &td_alloc::Budget,
+    end: &mut [u8; END],
+) -> Last {
     let storage = *hub.db.cache().storage();
     let mut p = match Producer::new(storage, &hold.sb, budget) {
         Ok(p) => p,
@@ -253,14 +301,14 @@ fn backup(hub: &Hub<'_>, st: &mut St<'_>, hold: &Hold<'_>, budget: &td_alloc::Bu
             let _ = write!(w, "the backup: {e}");
             let n = w.len;
             return refuse(
-                st,
+                end,
                 std::str::from_utf8(m.get(..n).unwrap_or_default()).unwrap_or(""),
             );
         }
     };
     loop {
         if hub.ending() || !hub.running() {
-            return refuse(st, "the server is stopping");
+            return refuse(end, "the server is stopping");
         }
         let n = {
             let room = st.scratch.get_mut(..BODY_MAX).unwrap_or_default();
@@ -272,26 +320,24 @@ fn backup(hub: &Hub<'_>, st: &mut St<'_>, hold: &Hold<'_>, budget: &td_alloc::Bu
         // the revocation, so an invalid hold revoked for space shows it.
         if !hold.snap.valid() {
             if hold.snap.revoked_for_space() {
-                return revoked(hub, st, "backup");
+                return revoked(hub, end, "backup");
             }
-            return refuse(st, "the backup passed backup-max-ms");
+            return refuse(end, "the backup passed backup-max-ms");
         }
         let Ok(n) = n else {
-            return refuse(st, "the backup's read failed");
+            return refuse(end, "the backup's read failed");
         };
         if n == 0 {
             break;
         }
         if !stream(st, n) {
-            return false;
+            return None;
         }
     }
     let (frames, _, blocks) = p.counts();
-    let mut b = [0u8; 32];
-    let mut w = Body::ok(&mut b);
+    let mut w = Body::ok(end);
     w.u64(hold.sb.commit_seq).u64(frames).u64(blocks);
-    let n = w.len();
-    send(st, &Answer::Status(b.get(..n).unwrap_or_default()))
+    Some(w.len())
 }
 
 /// A fixed buffer `write!` fills, cut at its end.
@@ -316,13 +362,17 @@ impl std::fmt::Write for Line<'_> {
     }
 }
 
+/// Send the verify of the hold, its report a line at a time; then
+/// `Status` ok `findings:u64 commit_seq:u64 state[32] receipts[32]`,
+/// written to `end`.
 fn verify(
     hub: &Hub<'_>,
     st: &mut St<'_>,
     hold: &Hold<'_>,
     exec: Option<&mut crate::exec::Executor<'_>>,
     budget: &td_alloc::Budget,
-) -> bool {
+    end: &mut [u8; END],
+) -> Last {
     let storage = *hub.db.cache().storage();
     // Lines gather in the scratch, below `DONE_AT`, a frame at a time.
     let cap = BODY_MAX.min(DONE_AT);
@@ -353,35 +403,33 @@ fn verify(
         )
     };
     if hub.ending() || !hub.running() || matches!(r, Err(VerifyError::Stopped)) {
-        return refuse(st, "the server is stopping");
+        return refuse(end, "the server is stopping");
     }
     if !alive {
-        return false;
+        return None;
     }
     if used > 0 && !stream(st, used) {
-        return false;
+        return None;
     }
     match r {
         Ok(v) => {
-            let mut b = [0u8; 96];
-            let mut w = Body::ok(&mut b);
+            let mut w = Body::ok(end);
             w.u64(v.findings)
                 .u64(v.commit_seq)
                 .bytes(&v.state)
                 .bytes(&v.receipts);
-            let n = w.len();
-            send(st, &Answer::Status(b.get(..n).unwrap_or_default()))
+            Some(w.len())
         }
-        Err(VerifyError::Gone) => false,
-        Err(VerifyError::Expired) => refuse(st, "the verify passed backup-max-ms"),
-        Err(VerifyError::Revoked) => revoked(hub, st, "verify"),
+        Err(VerifyError::Gone) => None,
+        Err(VerifyError::Expired) => refuse(end, "the verify passed backup-max-ms"),
+        Err(VerifyError::Revoked) => revoked(hub, end, "verify"),
         Err(e) => {
             let mut m = [0u8; 200];
             let mut w = Line::new(&mut m);
             let _ = write!(w, "{e}");
             let n = w.len;
             refuse(
-                st,
+                end,
                 std::str::from_utf8(m.get(..n).unwrap_or_default()).unwrap_or("failed"),
             )
         }

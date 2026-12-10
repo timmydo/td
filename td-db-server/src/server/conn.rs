@@ -74,7 +74,8 @@ enum Next {
     /// The writer's request: queue it and wait.
     Queue,
     /// A backup's, export's or verify's: the same, the generation's
-    /// `Audit` taken first and held until its stream ends.
+    /// `Audit` taken first and held until its last `Stream` frame, then
+    /// released before its `Status`.
     QueueAudit,
 }
 
@@ -432,7 +433,8 @@ fn serve<'d>(hub: &Hub<'d>, gen: &Gen<'_>, i: usize, slot: &Mutex<Slot<'_, 'd>>)
 
 /// The writer's request in the slot's buffer: queue it, wait for its
 /// answer with the slot unlocked, and send it; a hold the writer left,
-/// served with `audit`, which every path drops.
+/// served with `audit`, which every path drops before its last frame
+/// is sent, so that a request sent once it is read finds it free.
 fn writer(
     hub: &Hub<'_>,
     i: usize,
@@ -454,6 +456,7 @@ fn writer(
     let (own, posted) = match waited {
         Ok(w) => w,
         Err(own) => {
+            drop(audit);
             let mut g = lock(slot);
             if let Some(o) = own {
                 // Not queued: the stream goes back unwritten.
@@ -476,6 +479,7 @@ fn writer(
         // left before it went is dropped with the request, not kept
         // pinning its checkpoint for as long as the connection stays.
         g.conn.st.hold = None;
+        drop(audit);
         let a = if stopping() {
             Answer::Busy("the server is stopping")
         } else {
@@ -492,6 +496,8 @@ fn writer(
             Next::Close
         };
     }
+    // No hold: an audit the writer refused gives the `Audit` up first.
+    drop(audit);
     write_out(&mut g.conn.st)
 }
 

@@ -31,6 +31,8 @@ pub(crate) use archiver::{ARCHIVER_BYTES, PAUSE};
 #[cfg(test)]
 pub(crate) use conn::{EXPIRE_READ, PAUSED_FLAGS, PAUSE_FLAGS};
 #[cfg(test)]
+pub(crate) use hold::{PAUSED_STATUS, PAUSE_STATUS};
+#[cfg(test)]
 pub(crate) use serve::{audit_bytes, effective_uid, serve_with_budget, upload_sets, AS_ROOT};
 pub(crate) use serve::{audit_store, budget_limit};
 pub use serve::{serve, Exit, Fail, Options, Where};

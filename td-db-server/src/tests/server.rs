@@ -1235,6 +1235,79 @@ fn a_snapshot_expired_mid_blob_read_ends_with_its_busy() {
     });
 }
 
+/// A backup's `Status` is sent with its hold and the generation's
+/// `Audit` released: an export asked for once it is read, on another
+/// admin connection, is served, though the backup's thread has yet to
+/// go on, as one preempted there would.
+#[test]
+fn an_export_asked_once_a_backup_has_answered_is_served() {
+    let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdbx").unwrap();
+    let (store, run) = (dir.path().join("s"), dir.path().join("r"));
+    let parent = dir.path().join("a");
+    std::fs::create_dir(&run).unwrap();
+    td_fs::private_dir(&parent).unwrap();
+    file::create(
+        &store,
+        &NewStore {
+            size: 16 << 20,
+            log_bytes: 1 << 20,
+            schema: Some(V1.as_bytes()),
+        },
+    )
+    .unwrap();
+    let on = crate::archive::enable(&store, &parent).unwrap();
+    let g = std::fs::metadata("/proc/self").unwrap().gid();
+    let config = Config::parse(&format!(
+        "connections 4\nmax-size {}\nrole app group {g}\narchive {}\n",
+        32 << 20,
+        parent.display()
+    ))
+    .unwrap();
+    let opts = Options {
+        store: &store,
+        run: &run,
+        config,
+    };
+    let _serial = super::hooks();
+    // The hooks act on this server's archive alone.
+    let _watch = Watch::on(on.dir);
+    let _pause = Hook::armed(&crate::server::PAUSE_STATUS);
+    let paused = Hook::unarmed(&crate::server::PAUSED_STATUS);
+    let (exit, ()) = serving(&opts, || {
+        let mut a = admin(&run);
+        assert!(put(&run, 1));
+        call(&mut a, Admin::Backup, &[]).unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while !crate::server::PAUSED_STATUS.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "the backup's thread never paused");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let export = call(&mut admin(&run), Admin::Export, &[]);
+        drop(paused);
+        export.unwrap();
+        drop(a);
+        // Both admin slots may still be held as their threads see the
+        // connections close: a stop refused for them is sent again.
+        let mut buf = vec![0u8; BUF];
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut a = admin(&run);
+            match adm::call(
+                &mut a,
+                Admin::Checkpoint,
+                &[adm::STOP],
+                &mut buf,
+                &mut |_| {},
+            ) {
+                Ok(Reply::Status(n)) if adm::status(&buf[..n]).is_ok() => break,
+                r => assert!(Instant::now() < until, "{r:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    assert_eq!(exit, Exit::Stopped);
+}
+
 /// A server running as root is refused before it opens the store or
 /// makes anything: every client refuses a socket root owns.
 #[test]

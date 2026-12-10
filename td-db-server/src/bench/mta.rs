@@ -1557,13 +1557,23 @@ fn stream(b: &mut Bench<'_>, server: &Server) -> Result<(), Fail> {
             })
             .map_err(|_| Fail::Msg("a backup or export"))?;
             s.time(t.elapsed(), 1)?;
-            let ok = match r {
-                Reply::Status(n) => adm::status(buf.get(..n).unwrap_or_default()).is_ok(),
-                Reply::Other(..) => false,
+            let (kind, message) = match r {
+                Reply::Status(n) => match adm::status(buf.get(..n).unwrap_or_default()) {
+                    Ok(_) => continue,
+                    Err(m) => (wire::Kind::Status, m),
+                },
+                Reply::Other(k, n) => (
+                    k,
+                    std::str::from_utf8(buf.get(..n).unwrap_or_default()).unwrap_or("?"),
+                ),
             };
-            if !ok {
-                return Err(Fail::Msg("a backup or export refused"));
-            }
+            // Which answer and why, beside the failure it returns: a
+            // `Fail` carries only static text.
+            let _ = writeln!(
+                std::io::stderr(),
+                "td-db-bench: the {name} was answered {kind:?}: {message}"
+            );
+            return Err(Fail::Msg("a backup or export refused"));
         }
         let sm = s.summary();
         let mib = bytes as f64 / f64::from(1u32 << 20);

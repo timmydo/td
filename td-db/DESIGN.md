@@ -3371,7 +3371,8 @@ does not fit its 8 MiB, both charged to the server's budget (section
 that checkpoint (section 17), then the connection's thread streams from
 the hold while the writer goes on; one of them runs at a time: the
 connection takes the generation's audit memory before it queues the
-request and holds it until the stream ends, and another is refused while
+request and holds it until the last `Stream` frame is sent, releasing
+it before the final `Status` (section 17), and another is refused while
 it does.
 `SetBarrier`
 checkpoints with the barrier bit set or cleared, then serves
@@ -3813,7 +3814,11 @@ the store file straight into the slot's scratch, at most a wire frame
 piece only after it has seen the hold still valid after reading it, so
 a piece read after the hold's revocation is never sent. The admin's
 `Backup` answer is those pieces as `Stream` bodies, whose concatenation
-is the stream, then `Status`. A generation's end or a stop fails the
+is the stream, then `Status`. One backup, export or verify runs at a
+time: a second is refused while the first holds the generation's audit
+memory, which it releases, with its hold, before its `Status` (or its
+refusal) is sent, so a request sent once that is read is never refused
+for it. A generation's end or a stop fails the
 stream; a reader that stops reading loses the connection at the write
 limit, which drops the hold. Memory: three blocks, the free set's
 root, an index page and a bitmap page, beside the slot's buffers.
