@@ -407,15 +407,20 @@ fn unchanged(
     expected: Option<&str>,
 ) -> Result<(), String> {
     let failure = |args: std::fmt::Arguments<'_>| crate::workspace_slot::error_in(admission, args);
-    match expected {
-        None => Err(failure(format_args!(
+    let Some(expected) = expected else {
+        return Err(failure(format_args!(
             "{shown} exists and this conversation has not read it; read it with read_file before replacing or editing it"
-        ))),
-        Some(expected) if expected.len()!=64 || !expected.as_bytes().as_chunks::<2>().0.iter().zip(now).all(|(pair, byte)| pair.iter().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(b)) && std::str::from_utf8(pair).ok().and_then(|s|u8::from_str_radix(s,16).ok())==Some(*byte)) => Err(failure(format_args!(
-            "{shown} changed since this conversation last read it; read it again with read_file"
-        ))),
-        Some(_) => Ok(()),
+        )));
+    };
+    let mut digest = [0; 32];
+    if td_encoding::from_hex_into(expected.as_bytes(), &mut digest) == Some(now.len())
+        && &digest == now
+    {
+        return Ok(());
     }
+    Err(failure(format_args!(
+        "{shown} changed since this conversation last read it; read it again with read_file"
+    )))
 }
 
 fn shown_path<'a>(
@@ -1599,6 +1604,24 @@ mod tests {
             (before.uid(), before.gid(), before.mode())
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_replacement_requires_all_32_digest_bytes_in_lowercase() {
+        let mut digest = [0; 32];
+        digest[0] = 0xab;
+        let canonical = td_encoding::hex(&digest);
+        unchanged(&td_alloc::Alloc::new(0), "file", &digest, Some(&canonical)).unwrap();
+        for bad in [
+            canonical[..62].to_owned(),
+            canonical.to_uppercase(),
+            format!("{canonical}00"),
+            format!("{}0z", &canonical[..62]),
+            format!("{}01", &canonical[..62]),
+        ] {
+            let error = unchanged(&UNLIMITED, "file", &digest, Some(&bad)).unwrap_err();
+            assert!(error.contains("changed since"), "{bad}: {error}");
+        }
     }
 
     #[test]
