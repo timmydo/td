@@ -442,13 +442,7 @@ fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn hash_text(admission: &td_alloc::Alloc, bytes: &[u8]) -> Result<String, String> {
-    use std::fmt::Write as _;
-    let mut text = String::new();
-    td_alloc::reserve_string_in(admission, &mut text, 64).map_err(|_| String::new())?;
-    for byte in hash_bytes(bytes) {
-        write!(&mut text, "{byte:02x}").map_err(|_| String::new())?;
-    }
-    Ok(text)
+    crate::store::hex_in(admission, &hash_bytes(bytes)).map_err(|_| String::new())
 }
 
 fn present_hash(admission: &td_alloc::Alloc, path: &Path, shown: &str) -> Result<[u8; 32], String> {

@@ -146,14 +146,11 @@ pub(crate) fn hex_in(
     admission: &impl td_alloc::Reservations,
     bytes: &[u8],
 ) -> std::io::Result<String> {
-    let mut text = String::new();
-    td_alloc::reserve_string_in(admission, &mut text, bytes.len().saturating_mul(2))
-        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
-    for byte in bytes {
-        td_alloc::write_fmt_in(admission, &mut text, format_args!("{byte:02x}"))
-            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
-    }
-    Ok(text)
+    use std::io::ErrorKind;
+    let len = bytes.len().checked_mul(2).ok_or(ErrorKind::OutOfMemory)?;
+    let mut text = td_alloc::filled_vec(admission, len, 0).map_err(|_| ErrorKind::OutOfMemory)?;
+    td_encoding::hex_into(bytes, &mut text).ok_or(ErrorKind::InvalidData)?;
+    String::from_utf8(text).map_err(|_| ErrorKind::InvalidData.into())
 }
 
 /// Seconds since the epoch, for the records' times.
@@ -3768,6 +3765,21 @@ pub mod tests {
         let state = StateDir::from_env(Some("rel".into()), Some("/h".into())).unwrap();
         assert_eq!(state.root(), Path::new("/h/.local/state/td-agent"));
         assert!(StateDir::from_env(None, None).is_err());
+    }
+
+    #[test]
+    fn hex_output_charges_once_for_nonempty_storage() {
+        let none = td_alloc::Alloc::new(0);
+        assert_eq!(hex_in(&none, b"").unwrap(), "");
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(
+            hex_in(&none, &all).unwrap_err().kind(),
+            std::io::ErrorKind::OutOfMemory
+        );
+        assert_eq!(
+            hex_in(&td_alloc::Alloc::new(1), &all).unwrap(),
+            td_encoding::hex(&all)
+        );
     }
 
     #[test]
