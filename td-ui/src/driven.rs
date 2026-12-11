@@ -15,7 +15,7 @@ use crate::control::{
 };
 use crate::font::Font;
 use crate::keyboard::Held;
-use crate::raster::{self, CellFont, Composition, Primitive, Rect, Scale, Surface, TextFamily};
+use crate::raster::{self, Composition, Primitive, Rect, Scale, Surface, TextFamily};
 use crate::{CELL_HEIGHT, CELL_WIDTH};
 use std::sync::OnceLock;
 use td_draw::XrgbBuffer;
@@ -802,7 +802,7 @@ impl Frame {
 
 /// The embedded face, parsed once per process, for every frame the seam
 /// paints.
-fn face() -> Result<CellFont<'static>, raster::Error> {
+fn face() -> Result<td_font::cell::CellFont<'static, Vec<u32>>, raster::Error> {
     static FACE: OnceLock<Option<Font>> = OnceLock::new();
     let font = FACE
         .get_or_init(|| crate::font::pinned().ok())
@@ -811,7 +811,7 @@ fn face() -> Result<CellFont<'static>, raster::Error> {
         // parse cannot paint at all, which is the seam's limit, not a fault
         // of the request.
         .ok_or(raster::Error::Limit)?;
-    CellFont::new(font)
+    raster::cell_font(font)
 }
 
 /// Paints the composition into a fresh buffer through the pinned face.

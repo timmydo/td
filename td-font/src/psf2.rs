@@ -300,6 +300,7 @@ impl<'a> Face<'a> {
         }
         Ok(Index {
             storage,
+            layout: self.layout,
             fallback: self.fallback(),
             directory: self.directory,
         })
@@ -327,11 +328,17 @@ impl<'a> Face<'a> {
 #[derive(Debug)]
 pub struct Index<S> {
     storage: S,
+    layout: Layout,
     fallback: usize,
     directory: usize,
 }
 
 impl<S: AsRef<[u32]>> Index<S> {
+    /// Bitmap geometry of the face that supplied this index.
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
     /// The directly mapped glyph, its stand-in, or this face's fallback.
     pub fn resolve(&self, scalar: char) -> usize {
         self.get(scalar)

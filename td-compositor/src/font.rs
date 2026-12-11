@@ -3,7 +3,7 @@
 //! renderer's inner loop can index a glyph without arithmetic that could fail.
 
 use crate::allocation::{self, Alloc, Reservations};
-use crate::psf2::{Face, Index, Layout};
+use crate::psf2::{Face, Index};
 
 #[allow(unused_imports, reason = "also exported through td-ui's font module")]
 pub use crate::style::stand_in;
@@ -31,7 +31,6 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
 
 #[derive(Debug)]
 pub struct Font {
-    layout: Layout,
     glyphs: Vec<u8>,
     map: Index<Vec<u32>>,
 }
@@ -46,31 +45,33 @@ impl Font {
         let diagnostic =
             |error| allocation::format_in(admission, format_args!("{error}")).unwrap_or_default();
         let face = Face::parse(bytes).map_err(diagnostic)?;
-        let (layout, glyphs) = face.bitmaps();
+        let (_, glyphs) = face.bitmaps();
         let words =
             allocation::filled_vec(admission, face.index_words(), 0).map_err(|_| String::new())?;
         let map = face.index_in(words).map_err(diagnostic)?;
         let glyphs = allocation::copy_vec(admission, glyphs).map_err(|_| String::new())?;
-        Ok(Font {
-            layout,
-            glyphs,
-            map,
-        })
+        Ok(Font { glyphs, map })
+    }
+
+    /// The matching index and bitmap section for borrowed cell rendering.
+    #[allow(dead_code, reason = "td-ui lends these to the no_std cell renderer")]
+    pub fn indexed_bitmaps(&self) -> (&Index<Vec<u32>>, &[u8]) {
+        (&self.map, &self.glyphs)
     }
 
     pub fn width(&self) -> usize {
-        self.layout.width()
+        self.map.layout().width()
     }
 
     pub fn height(&self) -> usize {
-        self.layout.height()
+        self.map.layout().height()
     }
 
     /// Coverage questions the renderer never asks — it falls back instead —
     /// but the pinned-face and missing-glyph cases do.
     #[allow(dead_code)]
     pub fn glyph_count(&self) -> usize {
-        self.layout.glyph_count()
+        self.map.layout().glyph_count()
     }
 
     #[allow(dead_code)]
@@ -85,22 +86,22 @@ impl Font {
     }
 
     /// All rows of one glyph, in PSF2 order.
-    #[allow(dead_code, reason = "td-ui raster reads whole glyphs")]
+    #[allow(dead_code, reason = "td-ui exposes whole glyphs to bitmap callers")]
     pub fn bitmap(&self, index: usize) -> Option<&[u8]> {
-        self.layout.bitmap(&self.glyphs, index)
+        self.map.layout().bitmap(&self.glyphs, index)
     }
 
     /// One row of a glyph's bitmap, already bounded. `row` beyond the cell
     /// yields nothing rather than the next glyph's pixels.
     #[allow(dead_code, reason = "td-ui terminal rendering reads individual rows")]
     pub fn row(&self, index: usize, row: usize) -> Option<&[u8]> {
-        self.layout.row(&self.glyphs, index, row)
+        self.map.layout().row(&self.glyphs, index, row)
     }
 
     /// Whether the pixel at (`column`, `row`) of a glyph is set. Columns are
     /// most-significant-bit first, as PSF2 stores them.
     pub fn pixel(&self, index: usize, column: usize, row: usize) -> bool {
-        self.layout.pixel(&self.glyphs, index, column, row)
+        self.map.layout().pixel(&self.glyphs, index, column, row)
     }
 }
 

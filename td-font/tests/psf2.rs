@@ -152,3 +152,24 @@ fn glyph_resolution_prefers_direct_then_stand_in_then_fallback() {
         assert_eq!(index.resolve(' '), 0);
     }
 }
+
+#[test]
+fn fixed_cells_borrow_whole_glyphs_and_refuse_other_geometry() {
+    use td_font::cell::CellFont;
+    let mut glyphs = [0u8; 32];
+    glyphs[16..].fill(0xa5);
+    let data = face([32, 1, 2, 16, 16, 8], &glyphs, b" \xffA\xff");
+    let parsed = Face::parse(&data).unwrap();
+    let index = parsed.index_in(vec![0; parsed.index_words()]).unwrap();
+    let bits = parsed.bitmaps().1;
+    let font = CellFont::new(&index, bits).unwrap();
+    assert_eq!(font.rows('A'), &[0xa5; 16]);
+    assert_eq!(font.rows('Z'), &[0; 16]);
+    assert_eq!(font.rows('A').as_slice().as_ptr(), bits[16..].as_ptr());
+    assert!(CellFont::new(&index, &bits[..16]).is_err());
+    assert!(CellFont::new(&index, &data).is_err());
+    let data = face([32, 1, 2, 16, 8, 16], &glyphs, b" \xffA\xff");
+    let parsed = Face::parse(&data).unwrap();
+    let index = parsed.index_in(vec![0; parsed.index_words()]).unwrap();
+    assert!(CellFont::new(&index, parsed.bitmaps().1).is_err());
+}

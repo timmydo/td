@@ -34,6 +34,10 @@ stand-in and the parsed face's fallback in that order. The
 compositor uses this same index and admits its storage and bitmap copy
 through td-alloc.
 
+For an 8x16 face, `cell::CellFont` borrows its scalar index and the
+matching bitmap section. It checks the cell dimensions and complete
+bitmap length once, then lends a 16-byte glyph for each requested scalar.
+
 ## 1. The sfnt reader
 
 `sfnt` is a bounded reader, and it is pure. It accepts a TrueType

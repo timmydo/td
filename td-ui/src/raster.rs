@@ -58,30 +58,14 @@ pub fn ppm(surface: Surface, rgb: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A PSF2 face with the cell dimensions used by bitmap compositions.
-#[derive(Clone, Copy)]
-pub(crate) struct CellFont<'a>(&'a Font);
-
-impl<'a> CellFont<'a> {
-    pub(crate) fn new(font: &'a Font) -> Result<Self, Error> {
-        if (font.width(), font.height()) == (CELL_WIDTH, CELL_HEIGHT) {
-            Ok(Self(font))
-        } else {
-            Err(Error::InvalidArgument)
-        }
-    }
-
-    pub(crate) fn rows(self, scalar: char) -> &'a [u8; CELL_HEIGHT] {
-        self.0
-            .bitmap(self.0.index(scalar))
-            .and_then(|glyph| glyph.try_into().ok())
-            .unwrap_or(&[0; CELL_HEIGHT])
-    }
+pub(crate) fn cell_font(font: &Font) -> Result<td_font::cell::CellFont<'_, Vec<u32>>, Error> {
+    let (index, glyphs) = font.indexed_bitmaps();
+    td_font::cell::CellFont::new(index, glyphs)
 }
 
 pub struct Raster<'pixels, 'font> {
     buffer: XrgbBuffer<'pixels>,
-    font: CellFont<'font>,
+    font: td_font::cell::CellFont<'font, Vec<u32>>,
     face: Option<&'font mut Face>,
     /// The prose faces at this raster's scale, when it was given them.
     prose: Option<&'font mut AtSize>,
@@ -99,7 +83,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         stride: usize,
     ) -> Result<Self, Error> {
         surface.check()?;
-        let font = CellFont::new(font)?;
+        let font = cell_font(font)?;
         Ok(Self {
             buffer: XrgbBuffer::new(pixels, surface, stride)?,
             font,

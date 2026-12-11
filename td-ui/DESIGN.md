@@ -381,7 +381,8 @@ of its own files may name each module.
   inside a damage rectangle. The raster stores its caller-owned pixels in
   `td_draw::XrgbBuffer`, whose rows exclude padding and excess storage.
   It paints clipped fills, hint marks, fixed-cell glyphs from borrowed
-  bitmap rows, and fitted pictures. Its headless `paint_bitmap` paints the
+  bitmap rows, and fitted pictures. The raster borrows checked 8x16 rows
+  through `td_font::cell::CellFont`. Its headless `paint_bitmap` paints the
   same draw stream in its supplied colors, borrowing each cell from the
   caller and each picture from the composition. At an integer
   magnification it blends each visible source pixel across its span in place.

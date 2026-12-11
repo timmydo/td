@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod cell;
 pub mod cff;
 pub mod family;
 pub mod metrics;
@@ -194,6 +195,7 @@ mod tests {
         assert_eq!(
             files,
             [
+                "cell.rs",
                 "cff.rs",
                 "family.rs",
                 "lib.rs",
