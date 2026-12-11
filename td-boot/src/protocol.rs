@@ -103,6 +103,8 @@ pub const MEDIA_DEPLOYMENT_FILES: &[(&str, &str)] = &[
 #[allow(dead_code)]
 pub const MEDIA_PROVISION_NAME: &str = "PROVISION";
 #[allow(dead_code)]
+pub const MEDIA_ADMIN_KEY_NAME: &str = "ADMIN.PUB";
+#[allow(dead_code)]
 pub const PROVISION_FORMAT: &str = "td-provision-v1\n";
 #[allow(dead_code)]
 pub const PROVISION_USER_PREFIX: &str = "user ";

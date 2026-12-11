@@ -12,7 +12,9 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -138,6 +140,21 @@ impl Service {
         std::fs::symlink_metadata(intake)
             .map_err(|error| format!("{}: {error}", intake.display()))?;
         let intake = intake.to_path_buf();
+        Self::start(move || {
+            UnixStream::connect(&intake)
+                .map_err(|error| format!("connect {}: {error}", intake.display()))
+        })
+    }
+
+    pub(crate) fn inherited() -> std::io::Result<Self> {
+        use std::os::fd::AsFd;
+        let stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+        Self::start(move || Ok(stream)).map_err(std::io::Error::other)
+    }
+
+    fn start(
+        open: impl FnOnce() -> Result<UnixStream, String> + Send + 'static,
+    ) -> Result<Self, String> {
         let (requests, inbox) = mpsc::channel();
         let (outbox, answers) = mpsc::channel();
         let link = Arc::new(Mutex::new(Link::default()));
@@ -145,7 +162,8 @@ impl Service {
         std::thread::Builder::new()
             .name("td-setup-service".into())
             .spawn(move || {
-                if let Err(why) = serve(&intake, &shared, &inbox, &outbox) {
+                if let Err(why) = open().and_then(|stream| serve(stream, &shared, &inbox, &outbox))
+                {
                     let _ = outbox.send(Err(why));
                 }
             })
@@ -228,6 +246,19 @@ impl Service {
         self.send(Request::AcknowledgeRecovery(ReviewNonce::new(nonce)?))
     }
 
+    pub(crate) fn wait(&mut self) -> std::io::Result<Answer> {
+        self.pending = false;
+        match self
+            .answers
+            .recv()
+            .map_err(std::io::Error::other)?
+            .map_err(std::io::Error::other)?
+        {
+            Answer::Stale(why) | Answer::Unheld(why) => Err(std::io::Error::other(why)),
+            answer => Ok(answer),
+        }
+    }
+
     /// Whether a request awaits its answer.
     pub fn pending(&self) -> bool {
         self.pending
@@ -274,13 +305,11 @@ impl Drop for Service {
 }
 
 fn serve(
-    intake: &PathBuf,
+    mut stream: UnixStream,
     shared: &Mutex<Link>,
     requests: &Receiver<Request>,
     answers: &Sender<Result<Answer, String>>,
 ) -> Result<(), String> {
-    let mut stream = UnixStream::connect(intake)
-        .map_err(|error| format!("connect {}: {error}", intake.display()))?;
     stream
         .set_write_timeout(Some(PEER_TIME))
         .map_err(|error| error.to_string())?;

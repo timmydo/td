@@ -14,6 +14,48 @@ prompt reads the kernel's US keymap whatever layout is chosen
 (ENCRYPTION.md "Keyboard console"). Every home-path consumer
 now follows the installed account ("Media, boot and persistence").
 
+## Installing TD Server
+
+Build an ISO with a primary login key and a separate administration key.
+
+```sh
+./build-server-image --iso --out td-server.iso --user operator \
+  --authorized-keys operator.pub --admin-key admin.pub
+```
+
+Boot the ISO on the destination machine and use the local boot console
+(serial at 115200 baud on the stock server). Enter the kernel name of
+an eligible disk and choose a hostname and time zone. Review the disk
+identity and capacity, deployment ID, storage mode and SSH fingerprints.
+Typing `ERASE`, the displayed disk name and the fresh review code authorizes
+a fresh whole-disk installation. Return or a different answer cancels.
+The service excludes the boot medium and rechecks its retained destination
+before writing. When device-bound storage is offered, `UNENCRYPTED` asks for a new review
+without encryption and `ENCRYPTED` switches back. For encrypted storage,
+keep the recovery key somewhere private before acknowledging it. Console capture can
+retain its digits.
+
+After installation, type `POWEROFF`. Remove the ISO once the machine has
+powered off and boot the installed disk. With `REBOOT`, remove the ISO
+when the firmware startup screen returns. The
+installed system boots the reviewed server deployment with a persistent
+Btrfs `@var`. Ordinary SSH access uses the primary key. The optional
+administration key authorizes fixed update, rollback and reboot requests
+on the installed system. Omitting this key leaves remote administration
+unenrolled. To stage an upgrade, follow it, and activate it:
+
+```sh
+ssh -i admin td-admin@HOST update-from-source --no-reboot
+ssh -i admin td-admin@HOST status
+ssh -i admin td-admin@HOST reboot
+```
+
+Wait for successful installation in the status response before rebooting.
+`ssh -i admin td-admin@HOST rollback` selects the retained previous
+deployment and reboots. Both deployments share the writable state.
+[Remote administration](../td-update/ADMIN.md) describes the build worker,
+fixed upstream main and status records.
+
 ## Version 1
 
 Produce one hybrid ISO that boots through x86-64 UEFI both as optical media

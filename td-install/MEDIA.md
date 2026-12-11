@@ -413,6 +413,12 @@ that must not already exist: `td/boot/current` naming the deployment, its
 files 0644. A medium whose manifest does not hash to the id is refused
 before anything is staged.
 
+A server ISO built with `--admin-key` also carries `ADMIN.PUB`, one plain
+Ed25519 public key. The local installer and installation service read it
+from the mounted medium, independently validate it and the ordinary keys,
+and display the grants before erasure. Only the installed disk receives the
+admin authorization. The live SSH daemon reads its ordinary provision.
+
 A server medium (td-svc/DESIGN.md §10, "Profiles") may also carry
 `PROVISION`, the account the server admits. The file is the line
 `td-provision-v1`, then `user NAME`, then one or more `ssh-ed25519` key

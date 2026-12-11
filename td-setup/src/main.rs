@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 const HELP: &str = concat!(
     "td-setup [--preview | --render-check | --font-license | --help]\n",
-    "The offline graphical installer front end (INSTALLER.md).\n",
+    "The offline installer front end (INSTALLER.md).\n",
+    "--server-console is the live server wizard started by td-authd.\n",
     "With no argument it opens the installer window on the Wayland display\n",
     "named by WAYLAND_SOCKET, or WAYLAND_DISPLAY under XDG_RUNTIME_DIR.\n",
     "Choose Reinstall to keep files or Fresh install to erase the disk.\n",
@@ -59,6 +60,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [] => td_setup::window::run_window(),
+        [arg] if arg == "--server-console" => td_setup::server_console::run(),
         [arg] if arg == "--preview" => preview(&mut io::stdout().lock()),
         [arg] if arg == "--render-check" => td_setup::render_check().map_err(io::Error::other),
         [arg] if arg == "--font-license" => {

@@ -1046,10 +1046,14 @@ fn the_production_source_and_raw_boundary_are_closed() {
         .next()
         .unwrap();
     assert_eq!(fingerprint(disk), DISK_INSTALL_FINGERPRINT);
-    assert_eq!(disk.matches("Command::new(").count(), 1);
+    assert_eq!(disk.matches("Command::new(").count(), 2);
+    assert!(disk.contains("Command::new(\"/bin/td-login\")"));
+    assert!(disk.contains("\"exec-service-as\",\n            \"tdi1000\",\n            \"--\",\n            \"/bin/td-setup\",\n            \"--server-console\","));
+    assert!(disk.contains("if !live_boot()? {\n        return Ok(());"));
+    assert!(disk.contains(".open(\"/dev/console\")"));
     assert!(disk.contains("Command::new(\"/bin/td-install\")"));
     assert!(disk.contains(
-        "\"serve\",\n                \"/bin/td-boot\",\n                \"/run/td-media\",\n                \"/\",\n                \"/bin/td-firstboot\","
+        "if server { \"serve-server\" } else { \"serve\" },\n                \"/bin/td-boot\",\n                \"/run/td-media\",\n                \"/\",\n                \"/bin/td-firstboot\","
     ));
     assert!(disk.contains("sys::peer_uid(peer).is_ok_and(|uid| uid == self.installer)"));
     assert!(disk.contains("if self.admits(&installer) {"));
@@ -1961,7 +1965,7 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 const CACHE_FINGERPRINT: u64 = 0x7a89543a2b70237c;
 const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
 const LAUNCH_FINGERPRINT: u64 = 0x07d37fc369aaaa6c;
-const MAIN_FINGERPRINT: u64 = 0x732f80995752d76d;
+const MAIN_FINGERPRINT: u64 = 0xa59ae134f9e404f7;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x7e248d866bef1ad4;
 
@@ -1979,5 +1983,5 @@ const BACKOFF_FINGERPRINT: u64 = 0x44907b8671cafe6b;
 const SHARED_SAVED_FINGERPRINT: u64 = 0x181983faf45559fa;
 const REVOCATION_FINGERPRINT: u64 = 0x65addeaec2b8d9eb;
 const SHARED_CUTOVER_FINGERPRINT: u64 = 0xe6f67d09736859f4;
-const DISK_INSTALL_FINGERPRINT: u64 = 0x45e5e48767f17d03;
+const DISK_INSTALL_FINGERPRINT: u64 = 0x6ee8b576c9138d4d;
 const CONSENT_CODEC_FINGERPRINT: u64 = 0x855c6ad96aa12772;

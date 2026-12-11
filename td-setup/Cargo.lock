@@ -55,6 +55,7 @@ dependencies = [
 name = "td-install"
 version = "0.1.0"
 dependencies = [
+ "td-encoding",
  "td-fat",
  "td-fido",
  "td-luks",

@@ -25,9 +25,10 @@ repository, revision, build command, deployment pathname or privileged shell.
 
 ## Initial key enrollment
 
-For a server raw disk or VHD, supply one Ed25519 public key explicitly
-with `./build-server-image --admin-key FILE`. The image builder writes
-it as guest root to `/var/lib/td-admin/authorized_keys`. The primary
+For server installation media, raw disks and VHDs, supply one Ed25519 public key explicitly
+with `./build-server-image --admin-key FILE`. The ISO carries this key
+for review and enrollment by its local disk installer. The raw and VHD
+image builder writes it as guest root to `/var/lib/td-admin/authorized_keys`. The primary
 account's provision and instance metadata authorize ordinary login only.
 Use `ssh td-admin@HOST update-from-source --no-reboot` to stage a new
 server deployment, `status` to follow it and `reboot` to activate it.

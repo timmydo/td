@@ -81,11 +81,11 @@ struct Service {
 }
 
 impl Service {
-    fn start(installer: UnixStream) -> Result<Self, String> {
+    fn start(installer: UnixStream, server: bool) -> Result<Self, String> {
         let (ours, theirs) = UnixStream::pair().map_err(error)?;
         let child = Command::new("/bin/td-install")
             .args([
-                "serve",
+                if server { "serve-server" } else { "serve" },
                 "/bin/td-boot",
                 "/run/td-media",
                 "/",
@@ -323,7 +323,7 @@ impl Intake {
         if let Ok((installer, _)) = self.listener.accept() {
             // Busy, done or not the wizard: the peer sees its channel close.
             if self.admits(&installer) {
-                match Service::start(installer) {
+                match Service::start(installer, false) {
                     Ok(service) => self.service = Some(service),
                     Err(why) => {
                         let _ = writeln!(io::stderr(), "td-authd: {why}");
@@ -372,6 +372,55 @@ impl Intake {
 impl Drop for Intake {
     fn drop(&mut self) {
         crate::deployment::unlink_intake(SOCKET, self.identity);
+    }
+}
+
+/// The server's live wizard has one private service connection. The local
+/// console is opened here before dropping the wizard's credentials.
+pub(crate) fn server_console() -> Result<(), String> {
+    if !live_boot()? {
+        return Ok(());
+    }
+    let console = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/console")
+        .map_err(error)?;
+    let (ui, writer) = UnixStream::pair().map_err(error)?;
+    let mut service = Service::start(writer, true)?;
+    let mut wizard = Command::new("/bin/td-login")
+        .args([
+            "exec-service-as",
+            "tdi1000",
+            "--",
+            "/bin/td-setup",
+            "--server-console",
+        ])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::from(OwnedFd::from(ui)))
+        .stdout(Stdio::from(console.try_clone().map_err(error)?))
+        .stderr(Stdio::from(console))
+        .spawn()
+        .map_err(error)?;
+    let mut fates = Vec::new();
+    loop {
+        fates.clear();
+        if let Err(why) = service.exchange(&mut fates) {
+            let _ = wizard.kill();
+            let _ = wizard.wait();
+            return Err(why);
+        }
+        if service.exited() {
+            // The wizard may still be reading the completion response.
+            return wizard
+                .wait()
+                .map_err(error)?
+                .success()
+                .then_some(())
+                .ok_or_else(|| "server setup ended".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 

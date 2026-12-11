@@ -15,6 +15,8 @@
 #[path = "../../td-boot/src/protocol.rs"]
 #[allow(dead_code)]
 mod protocol;
+#[path = "server_access.rs"]
+mod server_access;
 // The real-regular-bounded file rule, td-fs's and shared rather than
 // reimplemented here — DESIGN §10 item 10b. A rule spelled in both crates is
 // one they can come to disagree about, and this one did, three ways, on the
@@ -156,6 +158,7 @@ enum Mode {
     },
     /// The installation service core, for one installer on the stdin socket.
     Serve(LiveHost),
+    ServeServer(LiveHost),
     PrepareSelector {
         template: PathBuf,
         uuid: VolumeUuid,
@@ -755,7 +758,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> io::Result<Mode> {
             td_boot: PathBuf::from(td_boot),
             source: PathBuf::from(source),
         }),
-        (Some("serve"), [td_boot, source, root, firstboot]) => {
+        (Some("serve" | "serve-server"), [td_boot, source, root, firstboot]) => {
             let host = LiveHost {
                 td_boot: td_boot.clone(),
                 source: source.clone(),
@@ -773,7 +776,11 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> io::Result<Mode> {
             {
                 return Err(invalid("serve operands must be absolute paths".into()));
             }
-            Ok(Mode::Serve(host))
+            Ok(if verb == "serve-server" {
+                Mode::ServeServer(host)
+            } else {
+                Mode::Serve(host)
+            })
         }
         (Some("new-volume-uuid"), []) => Ok(Mode::NewVolumeUuid),
         (Some("prepare-selector"), [template, uuid, output]) => Ok(Mode::PrepareSelector {
@@ -1760,6 +1767,7 @@ fn settle_power(
 /// consented installation"). Every path is serve's caller's or derived from
 /// the plan; the installer supplies none.
 struct LiveExecution {
+    server: Option<server_access::Access>,
     td_boot: PathBuf,
     source: PathBuf,
     root: PathBuf,
@@ -1822,6 +1830,7 @@ fn before_writing(failure: installation_protocol::Failure) -> impl Fn(io::Error)
 impl LiveExecution {
     fn for_host(host: &LiveHost) -> Self {
         Self {
+            server: None,
             td_boot: host.td_boot.clone(),
             source: host.source.clone(),
             root: host.root.clone(),
@@ -1902,6 +1911,7 @@ impl LiveExecution {
             hostname: Some(&hostname),
             username: Some(&username),
             wifi: wifi.as_ref(),
+            server: self.server.as_ref(),
         };
         let prepared = prepare_volume(
             settings,
@@ -2450,7 +2460,7 @@ fn unix_stream_in(table: impl io::BufRead, inode: u64) -> io::Result<bool> {
     Ok(listed)
 }
 
-fn run_serve(mut host: LiveHost) -> io::Result<()> {
+fn run_serve(mut host: LiveHost, server: bool) -> io::Result<()> {
     use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
@@ -2525,7 +2535,10 @@ fn run_serve(mut host: LiveHost) -> io::Result<()> {
         }
     };
     host.basis = installation_plan::Basis::new(tpm, console);
-    let execution = LiveExecution::for_host(&host);
+    let mut execution = LiveExecution::for_host(&host);
+    if server {
+        execution.server = Some(server_access::Access::read()?);
+    }
     installation_service::serve(
         stream,
         installation_service::Service::with_execution(host, execution),
@@ -3820,7 +3833,10 @@ fn seed_timezone(subvol: &Path, timezone: &timezones::Selection) -> io::Result<(
 }
 
 fn seed_setting(subvol: &Path, relative: &str, value: &str) -> io::Result<()> {
-    for directory in ["lib", "lib/td"] {
+    let (parent, _) = relative
+        .rsplit_once('/')
+        .ok_or_else(|| io::Error::other("setting path lacks a parent"))?;
+    for directory in ["lib", parent] {
         let path = subvol.join(directory);
         paths::create_dir_all(&path)?;
         paths::set_mode(&path, 0o755)?;
@@ -3942,6 +3958,7 @@ struct VolumeSettings<'a> {
     hostname: Option<&'a hostname::Hostname>,
     username: Option<&'a PrimarySelection>,
     wifi: Option<&'a WifiNetworks>,
+    server: Option<&'a server_access::Access>,
 }
 
 fn run_volume(
@@ -4814,6 +4831,18 @@ fn stage_tree(
     if let Some(selection) = settings.username {
         seed_setting(&subvol, USERNAME_STATE_RELATIVE, &selection.name)?;
     }
+    if let Some(access) = settings.server {
+        let (username, keys) = access.records()?;
+        if !settings.username.is_some_and(|user| user.name == username) {
+            return Err(io::Error::other(
+                "server provision and selected account differ",
+            ));
+        }
+        seed_setting(&subvol, "lib/td/authorized-keys", keys)?;
+        if let Some(key) = &access.admin {
+            seed_setting(&subvol, "lib/td-admin/authorized_keys", key)?;
+        }
+    }
     if let Some(networks) = settings.wifi {
         seed_wifi(&subvol, networks)?;
     }
@@ -5074,7 +5103,8 @@ fn main() -> ExitCode {
             let mut output = io::BufWriter::new(stdout.lock());
             observe_source_plan(&mut io::stdin().lock(), &mut output, &td_boot, &source)
         }
-        Mode::Serve(host) => run_serve(host),
+        Mode::Serve(host) => run_serve(host, false),
+        Mode::ServeServer(host) => run_serve(host, true),
         Mode::Inventory => {
             let stdout = io::stdout();
             let mut output = io::BufWriter::new(stdout.lock());
@@ -5112,6 +5142,7 @@ fn main() -> ExitCode {
                     hostname: hostname.as_ref(),
                     username: username.as_deref(),
                     wifi: None,
+                    server: None,
                 };
                 if let Some(boot) = boot {
                     let prepared =
@@ -8337,6 +8368,11 @@ mod tests {
         ),
         ("reinstall.rs", include_str!("reinstall.rs"), [].as_slice()),
         ("scratch.rs", include_str!("scratch.rs"), [].as_slice()),
+        (
+            "server_access.rs",
+            include_str!("server_access.rs"),
+            [].as_slice(),
+        ),
         ("inventory.rs", include_str!("inventory.rs"), [].as_slice()),
         (
             "installation_plan.rs",
@@ -11561,6 +11597,7 @@ mod tests {
             let run = dir.0.join("run");
             std::fs::create_dir(&run).unwrap();
             let execution = LiveExecution {
+                server: None,
                 td_boot,
                 source,
                 root,

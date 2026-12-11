@@ -3405,6 +3405,15 @@ next inside its window, and approves with Enter.
 
 ## Whole-disk installation intake
 
+The server profile launches `td-authd server-setup` after rootcheck.
+Only a live boot opens the console. The broker creates a private Unix
+socket pair for a single fixed `td-install serve-server` and a single
+`td-login exec-service-as tdi1000 -- /bin/td-setup --server-console`.
+The wizard inherits its service socket and an open console. It confirms
+the service's review locally. The broker uses the same distinct consent
+channel, message order and child supervision as the desktop intake.
+There is no listening setup endpoint on the server.
+
 On a live boot td-authd installs disks and never updates itself. Prepare
 reads `/proc/cmdline` (a longer one than 4096 bytes fails Prepare): exactly
 one `td.live=` token, `td.live=1`, marks a live boot; none marks an

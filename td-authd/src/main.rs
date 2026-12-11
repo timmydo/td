@@ -186,6 +186,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if arguments == ["release-grant-views"] {
         return grant_views::release_all();
     }
+    if arguments == ["server-setup"] {
+        return disk_install::server_console();
+    }
     if arguments == ["workspace-serve"] {
         return workspace::serve();
     }

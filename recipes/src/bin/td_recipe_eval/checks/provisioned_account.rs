@@ -129,6 +129,10 @@ impl ProvisionedAccount {
         self.keys.len()
     }
 
+    pub(crate) fn admin_key(&self) -> Option<&str> {
+        self.admin_key.as_deref()
+    }
+
     /// The account as a server medium carries it for td-boot's live seed
     /// (td-install/MEDIA.md "Live boot"): the format line, `user NAME`, then
     /// one line per key.

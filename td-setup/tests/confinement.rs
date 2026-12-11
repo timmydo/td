@@ -41,6 +41,7 @@ fn source_inventory_and_toolkit_access_are_closed() {
         "qr.rs",
         "recovery.rs",
         "review.rs",
+        "server_console.rs",
         "service.rs",
         "settings.rs",
         "welcome.rs",
@@ -85,7 +86,11 @@ fn source_inventory_and_toolkit_access_are_closed() {
         [
             "#![forbid(unsafe_code)]",
             "pub mod installation_plan;",
-            "pub mod installation_protocol;"
+            "pub mod installation_protocol;",
+            "pub mod server_access;",
+            "#[path = \"../../td-fs/src/real_file.rs\"]",
+            "#[allow(dead_code)]",
+            "mod td_fs;"
         ],
         "installer library source or API grew"
     );
@@ -100,6 +105,7 @@ fn source_inventory_and_toolkit_access_are_closed() {
         "qr.rs",
         "recovery.rs",
         "review.rs",
+        "server_console.rs",
         "service.rs",
         "settings.rs",
         "welcome.rs",
@@ -108,6 +114,9 @@ fn source_inventory_and_toolkit_access_are_closed() {
         let text = std::fs::read_to_string(root.join("src").join(name)).unwrap();
         let allowed = if matches!(name, "destination.rs" | "review.rs" | "window.rs") {
             text.replace("td_install::installation_plan::", "")
+        } else if name == "server_console.rs" {
+            text.replace("td_install::installation_plan::", "")
+                .replace("use td_install::server_access::Access;", "")
         } else if name == "service.rs" {
             text.replace("td_install::installation_plan::", "")
                 .replace("td_install::installation_protocol::", "")
@@ -235,6 +244,13 @@ fn client_violations(name: &str, text: &str) -> Vec<String> {
         }
         &["pub use", "UnixListener", "UnixDatagram", "std::process"]
     } else {
+        if name == "server_console.rs" {
+            code = code.replacen(
+                "std::thread::sleep(std::time::Duration::from_millis(250))",
+                "",
+                1,
+            );
+        }
         if name == "window.rs" {
             for allowed in [
                 "use std::os::unix::net::UnixStream;",
@@ -336,6 +352,11 @@ fn only_the_evidence_reads_the_command_line() {
             assert_eq!(code.matches("File::open(").count(), 1, "{name}");
             assert!(!code.contains("std::io::stderr"), "{name} writes");
         } else {
+            let code = if name == "server_console.rs" {
+                code.replacen("use std::fs::File;", "", 1)
+            } else {
+                code.into()
+            };
             for token in ["/proc/", "File::open(", "std::fs::File", "use std::fs"] {
                 assert!(!code.contains(token), "{name} names {token}");
             }

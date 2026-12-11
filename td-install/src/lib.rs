@@ -4,3 +4,7 @@
 
 pub mod installation_plan;
 pub mod installation_protocol;
+pub mod server_access;
+#[path = "../../td-fs/src/real_file.rs"]
+#[allow(dead_code)]
+mod td_fs;

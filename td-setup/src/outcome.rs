@@ -35,7 +35,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::PreparingDisk => "Preparing the destination disk",
             Self::WritingFilesystems => "Writing the filesystems",
@@ -70,7 +70,7 @@ impl Failure {
         }
     }
 
-    fn explanation(self) -> &'static str {
+    pub(crate) fn explanation(self) -> &'static str {
         match self {
             Self::DestinationChanged => "The selected disk changed or became unavailable.",
             Self::InsufficientSpace => "The disk or installation scratch space was too small.",

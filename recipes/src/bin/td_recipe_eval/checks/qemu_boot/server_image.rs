@@ -64,7 +64,7 @@ pub(crate) fn usage() -> String {
     format!(
         "usage: server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... \
          [--admin-key FILE] [--size GIB] [--vhd | --iso]\n       \
-         --admin-key FILE        enroll one Ed25519 public key for disk administration\n       \
+         --admin-key FILE        enroll one Ed25519 public key on the installed disk\n       \
          --out FILE              where to write the image (default {DEFAULT_RAW_OUT},\n       \
          \x20                       {DEFAULT_VHD_OUT} with --vhd or {DEFAULT_ISO_OUT}\n       \
          \x20                       with --iso); an existing file is refused\n       \
@@ -75,8 +75,8 @@ pub(crate) fn usage() -> String {
          --size GIB              the disk's size (default {DEFAULT_DISK_GIB})\n       \
          --vhd                   append a fixed-VHD footer, the disk format Azure\n       \
          \x20                       takes and AWS imports (at most {MAX_VHD_GIB} GiB)\n       \
-         --iso                   write a live medium instead, which boots the server\n       \
-         \x20                       from optical or USB media with its state in RAM"
+         --iso                   boot the server installer from optical or USB media\n       \
+         \x20                       and install its deployment on a separate disk"
     )
 }
 
@@ -143,9 +143,6 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         }
     }
     let format = format.unwrap_or(Format::Raw);
-    if format == Format::Iso && admin_key.is_some() {
-        return Err("admin key enrollment requires a persistent disk image".into());
-    }
     if format == Format::Iso && disk_gib.is_some() {
         return Err("--size sizes a disk; an ISO is sized by what it carries".into());
     }
@@ -362,8 +359,8 @@ pub(crate) fn run(
     let (what, boot) = match options.format {
         Format::Iso => (
             "a live medium".to_string(),
-            "Boot it under UEFI firmware from optical or USB media, with 4 GiB of RAM;\n            \
-             its state is lost at power-off.",
+            "Boot this medium under UEFI with 4 GiB of RAM. The local console installer\n            \
+             writes the server and its SSH grants to the disk you confirm.",
         ),
         _ => (
             format!("{} GiB", options.disk_gib),
@@ -436,6 +433,22 @@ pub(crate) fn compose_iso(
     fs::write(&provision, account.provision())
         .map_err(|error| format!("write {}: {error}", provision.display()))?;
     payloads.push((protocol::MEDIA_PROVISION_NAME, provision));
+    if let Some(key) = account.admin_key() {
+        let path = super::fixture_path(admission, scratch, "admin.pub")?;
+        fs::write(&path, key).map_err(|e| {
+            td_engine::allocation::format_in(
+                admission,
+                format_args!("write {}: {e}", path.display()),
+            )
+            .unwrap_or_default()
+        })?;
+        td_engine::allocation::push_in(
+            admission,
+            &mut payloads,
+            (protocol::MEDIA_ADMIN_KEY_NAME, path),
+        )
+        .map_err(|_| String::new())?;
+    }
     // The writer refuses an existing name; settled here, a failure after
     // this can only be one the writer reached by creating `out` itself.
     match fs::symlink_metadata(out) {

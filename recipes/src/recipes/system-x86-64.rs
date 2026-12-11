@@ -723,6 +723,18 @@ const ADMIN_BUILD_ACCOUNT: User = User {
     service_only: true,
 };
 
+const INSTALLER_ACCOUNT: User = User {
+    name: INSTALLER_USER,
+    uid: INSTALLER_UID,
+    gid: INSTALLER_UID,
+    gecos: "Live Installer",
+    home: INSTALLER_HOME,
+    shell: "/bin/false",
+    groups: &[],
+    passwordless: false,
+    service_only: true,
+};
+
 const PRIMARY_ACCOUNT: User = User {
     name: "tester",
     uid: 1000,
@@ -813,17 +825,7 @@ const SYSTEM: SystemDef = SystemDef {
             passwordless: false,
             service_only: true,
         },
-        User {
-            name: INSTALLER_USER,
-            uid: INSTALLER_UID,
-            gid: INSTALLER_UID,
-            gecos: "Live Installer",
-            home: INSTALLER_HOME,
-            shell: "/bin/false",
-            groups: &[],
-            passwordless: false,
-            service_only: true,
-        },
+        INSTALLER_ACCOUNT,
         PRIMARY_ACCOUNT,
     ],
     applications: SHIPPED_APPLICATIONS,
@@ -846,6 +848,7 @@ const SERVER: SystemDef = SystemDef {
         ADMIN_BUILD_ACCOUNT,
         PROFILER_ACCOUNT,
         NETD_ACCOUNT,
+        INSTALLER_ACCOUNT,
         PRIMARY_ACCOUNT,
     ],
     applications: &[],
@@ -1754,6 +1757,7 @@ const TD_SVC_UNITS: &[&str] = &[
 
 /// The server's `TD_SVC_UNITS`: every unit `build_server_td_svc_conf` declares.
 const SERVER_TD_SVC_UNITS: &[&str] = &[
+    "server-setup",
     "metadata",
     "hostname",
     "td-firstboot",
@@ -1946,9 +1950,9 @@ fn build_td_svc_conf(sys: &SystemDef) -> String {
 ///   every graphical, bus, portal, fetch and application unit, with their
 ///     evidence units: nothing that serves them is packed;
 ///   release-source and vm-guest/vm-power: in-guest self-update and the
-///     development VM bridge, neither of which an immutable server has;
+///     development VM bridge; remote server updates use td-admin;
 ///   greeter: no console logs anyone in on a server, so ttyS0 carries boot
-///     output and nothing reads from it;
+///     output, with local console input only for live server setup;
 ///   bootfail: it parks a failed candidate through the greeter's handshake.
 ///     healthwatch takes its place: it reboots a boot whose health did not
 ///     record success, and that reboot moves a candidate to its next attempt.
@@ -1967,6 +1971,13 @@ fn build_server_td_svc_conf() -> String {
          # PID 1 (/etc/inittab) mounts /dev, /proc and /sys, then respawns td-svc with\n\
          # this table. Ordering lives here as a graph; `td-svc check` validates it at\n\
          # image-build time.\n\
+         \n\
+         [server-setup]\n\
+         type=daemon\n\
+         exec=/bin/td-authd server-setup\n\
+         requires=rootcheck\n\
+         after=rootcheck\n\
+         restart=never\n\
          \n\
          [metadata]\n\
          type=oneshot\n\
@@ -5749,9 +5760,8 @@ fn collect_root_steps(
         from: "{in:td-ssh}".into(),
         dest: "{root}/real-root{in:td-ssh}".into(),
     })?;
-    // The session and elevation authority: a server has no session to serve
-    // and grants no elevation.
-    if sys.desktop() {
+    // Both live installers use the disk installation authority.
+    {
         add(Step::CopyTree {
             from: "{in:td-authd}".into(),
             dest: "{root}/real-root{in:td-authd}".into(),
@@ -5946,7 +5956,7 @@ fn collect_root_steps(
             link: link.into(),
         })?;
     }
-    if sys.desktop() {
+    {
         // The installer core a live boot serves from, started by td-authd for
         // the installer wizard below.
         add(Step::CopyTree {
@@ -5967,6 +5977,8 @@ fn collect_root_steps(
             target: "{in:td-setup}/bin/td-setup".into(),
             link: "{root}/real-root/bin/td-setup".into(),
         })?;
+    }
+    if sys.desktop() {
         // The software UI is static and owns no dynamic runtime closure.
         add(Step::CopyTree {
             from: "{in:td-vm-guest}".into(),
@@ -7068,7 +7080,6 @@ const DESKTOP_INPUTS: &[&str] = &[
     "device-firmware",
     "jetbrains-mono-nerd-font",
     "noto-fonts",
-    "td-authd",
     "td-taskmgr",
     "td-time",
     "td-disks",
@@ -7085,8 +7096,6 @@ const DESKTOP_INPUTS: &[&str] = &[
     "td-mixer",
     "td-seatd",
     "td-vm-guest",
-    "td-install",
-    "td-setup",
     "td-audio",
     "td-compositor",
     "td-busd",
@@ -19171,6 +19180,13 @@ mod server_tests {
         for (name, keys) in &server {
             // The server's own units: instance metadata, which the saved
             // hostname waits for, and the reboot a greeter's park would own.
+            if name == "server-setup" {
+                assert_eq!(value(keys, "exec"), Some("/bin/td-authd server-setup"));
+                assert_eq!(value(keys, "restart"), Some("never"));
+                assert_eq!(value(keys, "requires"), Some("rootcheck"));
+                assert!(!desktop.iter().any(|(unit, _)| unit == name));
+                continue;
+            }
             if name == "metadata" {
                 assert_eq!(value(keys, "type"), Some("oneshot"));
                 assert_eq!(value(keys, "exec"), Some("/bin/td-firstboot metadata"));
@@ -19345,10 +19361,12 @@ mod server_tests {
                 "glibc-x86-64",
                 "linux-x86-64",
                 "ripgrep",
+                "td-authd",
                 "td-boot",
                 "td-btrfs",
                 "td-firstboot",
                 "td-init",
+                "td-install",
                 "td-jail",
                 "td-kexec",
                 "td-link-runtime",
@@ -19358,6 +19376,7 @@ mod server_tests {
                 "td-netd",
                 "td-profiler",
                 "td-secret",
+                "td-setup",
                 "td-sh",
                 "td-ssh",
                 "td-svc",
@@ -19383,9 +19402,6 @@ mod server_tests {
             "td-ctl",
             "td-busd",
             "td-portal",
-            "td-authd",
-            "td-install",
-            "td-setup",
             "td-vm-guest",
             "td-term",
             "td-taskmgr",
@@ -19521,7 +19537,6 @@ mod server_tests {
             BROKER_USER,
             PORTAL_USER,
             AUDIO_USER,
-            INSTALLER_USER,
             NOTEBOOK_USER,
         ] {
             assert!(!passwd.contains(&format!("{user}:")), "{user}");

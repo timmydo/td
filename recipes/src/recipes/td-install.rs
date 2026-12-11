@@ -556,6 +556,11 @@ pub fn recipe() -> Recipe {
             exec: false,
         },
         Step::WriteFile {
+            path: "{src}/td-install/src/server_access.rs".into(),
+            content: include_str!("../../../td-install/src/server_access.rs").into(),
+            exec: false,
+        },
+        Step::WriteFile {
             path: "{src}/engine/src/fat.rs".into(),
             content: FAT_RS.into(),
             exec: false,
@@ -579,6 +584,11 @@ pub fn recipe() -> Recipe {
             &["--extern", "td_fido={root}/libtd_fido.rlib"],
         ),
         ("td_std", "{src}/td-std/src/lib.rs", &[]),
+        (
+            "td_encoding",
+            "{src}/td-encoding/src/encoding.rs",
+            &["--extern", "td_std={root}/libtd_std.rlib"],
+        ),
         (
             "td_alloc",
             "{src}/td-alloc/src/owned.rs",
@@ -668,6 +678,8 @@ pub fn recipe() -> Recipe {
                 "panic=abort",
                 "--extern",
                 "td_fat={root}/libtd_fat.rlib",
+                "--extern",
+                "td_encoding={root}/libtd_encoding.rlib",
                 "--extern",
                 "td_fido={root}/libtd_fido.rlib",
                 "--extern",

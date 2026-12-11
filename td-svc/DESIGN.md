@@ -1745,8 +1745,8 @@ desktop (`system-x86-64`) is everything above. The server
 inittab but for `run`'s Ctrl-Alt-Del option, which it leaves at the
 ordered reboot (§9). Its
 accounts include the desktop's root, primary (UID 1000), profiler,
-td-sshd privilege-separation, td-admin and td-admin-build accounts.
-It omits the compositor, broker, portal, audio, installer and notebook
+td-sshd privilege-separation, installer, td-admin and td-admin-build accounts.
+It omits the compositor, broker, portal, audio and notebook
 accounts. Its principal table still
 reserves the primary session's identities, which the account preflight
 requires; no account holds them. It has no notebook row: the preflight
@@ -1755,7 +1755,7 @@ requires an active notebook's account
 the server ships none. Its table is the desktop's units
 restricted to what a headless machine needs: hostname, td-firstboot,
 rootcheck, the profiler and its evidence, netup, network, td-admin, sshd and
-bootsuccess, plus the server's own metadata, cloud-metadata and
+bootsuccess, plus the server's own server-setup, metadata, cloud-metadata and
 healthwatch. The desktop's `zram` oneshot, which turns on compressed swap
 in RAM (`unsafe/td-init.md`, `swapon(2)`), is not among them: a server has no
 swap. It shares the kernel, which has zram built in, and `/bin/zram-swap`,
@@ -1771,7 +1771,8 @@ and waits for cloud-metadata, which may change the hostname it checks
 ("Cloud metadata").
 
 The server has no greeter. No unit holds `tty=`, no console logs anyone
-in, and ttyS0 carries only boot output. The primary account observes the
+in. On live media server-setup opens the local console for the installer.
+Installed boots leave the serial port available for boot output. The primary account observes the
 services instead: it is the one member of `svc-log`, which reads
 td-svc's status socket and `/var/log/svc` and nothing else (§8,
 "Observation"). Without a greeter there is no failed-candidate park, so
@@ -1868,7 +1869,9 @@ is published under its name only once complete. `--iso` writes the same
 server as a live medium instead: build-iso's medium of the server
 deployment, carrying the account as a provision, which the live seed stages.
 It boots from optical or USB media with its volume in RAM, so a live
-server's host key and every write are lost at power-off. The volume is half
+server's host key and live state are lost at power-off. Its text wizard can
+install the same deployment onto a separate disk. The disk receives the
+reviewed primary and optional admin keys and generates its own host key. The volume is half
 of RAM: td-boot refuses a machine with less than 1 GiB, and the native server oracle boots it with 2 GiB.
 `native-boot-server` composes a disk and a live medium with distinct
 accounts and keys. Both cold-boot under pinned OVMF with no host command

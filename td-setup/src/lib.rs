@@ -24,6 +24,7 @@ pub mod outcome;
 pub mod qr;
 pub mod recovery;
 pub mod review;
+pub mod server_console;
 pub mod service;
 pub mod settings;
 pub mod welcome;

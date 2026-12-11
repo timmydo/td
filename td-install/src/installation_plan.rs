@@ -524,6 +524,11 @@ impl Plan {
     pub fn basis(&self) -> Basis {
         self.basis
     }
+    /// Reuse the exact disk and settings when reviewing a different storage choice.
+    pub fn into_proposal(self) -> (Destination, Settings) {
+        (self.destination, self.settings)
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
