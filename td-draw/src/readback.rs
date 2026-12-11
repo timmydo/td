@@ -49,7 +49,11 @@ impl Grid {
 
     pub fn text(self, cells: &[char]) -> Result<Text<'_>, GeometryError> {
         let cells = cells.get(..self.slots()).ok_or(GeometryError::Limit)?;
-        Ok(Text { cells, grid: self })
+        Ok(Text {
+            cells,
+            grid: self,
+            line_width: self.row_slots(),
+        })
     }
 }
 
@@ -57,6 +61,7 @@ impl Grid {
 pub struct Text<'a> {
     cells: &'a [char],
     grid: Grid,
+    line_width: usize,
 }
 
 impl Text<'_> {
@@ -69,6 +74,7 @@ impl Text<'_> {
             .chunks(self.grid.row_slots().max(1))
             .enumerate()
             .filter_map(|(i, row)| {
+                let row = row.get(..self.line_width)?;
                 let end = row.iter().rposition(|c| !c.is_whitespace())?;
                 Some((i, row.get(..=end)?))
             })
@@ -171,6 +177,7 @@ impl Grid {
         Text {
             cells: grid,
             grid: self,
+            line_width: self.row_slots(),
         }
     }
 }
@@ -325,6 +332,7 @@ fn read_line(
 impl Grid {
     /// Start a fresh draw stream in caller storage. Validate both prefixes
     /// before clearing either one, leaving excess slots intact.
+    #[inline]
     pub fn reader<'a, 'p>(
         self,
         cells: &'a mut [char],
@@ -371,20 +379,25 @@ impl<'a> Reader<'a, '_> {
         result
     }
 
+    #[inline]
     pub fn draw(&mut self, draw: Draw) -> Option<ProseGlyph> {
         self.order = self.order.saturating_add(1);
         let layout = self.layout;
-        let clip = layout.surface.bounds().intersection(draw.clip)?;
         match draw.primitive {
             Primitive::Fill { rect, .. } | Primitive::Image { rect, .. } => {
-                let covered = clip.intersection(rect)?;
+                let covered = draw.clip.intersection(rect)?;
                 let span =
                     covered_cells(covered.x, covered.width, layout.cell_width, layout.columns);
+                if span.is_empty() {
+                    return None;
+                }
                 for row in covered_cells(covered.y, covered.height, layout.cell_height, layout.rows)
                 {
-                    for column in span.start..span.end {
-                        self.set(row, column, ' ', false);
-                    }
+                    let base = row * layout.row_slots();
+                    let start = base + span.start;
+                    let end = base + span.end;
+                    self.cells.get_mut(start..end)?.fill(' ');
+                    self.paint.get_mut(start..end)?.fill((self.order, false));
                 }
             }
             Primitive::Glyph {
@@ -393,12 +406,19 @@ impl<'a> Reader<'a, '_> {
                 scalar,
                 style,
             } => {
-                clip.intersection(Rect {
-                    x,
-                    y,
-                    width: layout.cell_width as u32,
-                    height: layout.cell_height as u32,
-                })?;
+                let left = usize::try_from(x).ok()?;
+                let top = usize::try_from(y).ok()?;
+                if left >= layout.surface.width || top >= layout.surface.height {
+                    return None;
+                }
+                if !draw.clip.contains(x, y) {
+                    draw.clip.intersection(Rect {
+                        x,
+                        y,
+                        width: (layout.surface.width - left).min(layout.cell_width) as u32,
+                        height: (layout.surface.height - top).min(layout.cell_height) as u32,
+                    })?;
+                }
                 if style.family != TextFamily::Cell {
                     return layout.prose_glyph(
                         x,
@@ -408,8 +428,8 @@ impl<'a> Reader<'a, '_> {
                         scalar,
                     );
                 }
-                let column = usize::try_from(x).ok()? / layout.cell_width;
-                let row = usize::try_from(y).ok()? / layout.cell_height;
+                let column = left / layout.cell_width;
+                let row = top / layout.cell_height;
                 if column < layout.columns && row < layout.rows {
                     self.set(row, column, scalar, true);
                 }
@@ -428,6 +448,14 @@ impl<'a> Reader<'a, '_> {
     }
 
     pub fn finish(self, prose: &mut [ProseGlyph]) -> Text<'a> {
+        if prose.is_empty() {
+            // Fixed-cell draws never write into the extra proportional columns.
+            return Text {
+                cells: self.cells,
+                grid: self.layout,
+                line_width: self.layout.columns,
+            };
+        }
         self.layout.resolve(prose, self.cells, self.paint)
     }
 }

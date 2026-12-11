@@ -143,7 +143,12 @@ fn proportional_ink_must_meet_the_actual_surface_before_using_the_extended_row()
         },
     };
     assert!(reader.draw(draw(25)).is_none());
-    let partial = reader.draw(draw(24)).unwrap();
+    let mut edge = draw(24);
+    edge.clip.x = 25;
+    assert!(reader.draw(edge).is_none());
+    edge.clip.x = 24;
+    edge.clip.width = 1;
+    let partial = reader.draw(edge).unwrap();
     assert_eq!(
         reader
             .finish(&mut [partial])
