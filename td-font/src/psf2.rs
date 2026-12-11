@@ -300,6 +300,7 @@ impl<'a> Face<'a> {
         }
         Ok(Index {
             storage,
+            fallback: self.fallback(),
             directory: self.directory,
         })
     }
@@ -326,10 +327,18 @@ impl<'a> Face<'a> {
 #[derive(Debug)]
 pub struct Index<S> {
     storage: S,
+    fallback: usize,
     directory: usize,
 }
 
 impl<S: AsRef<[u32]>> Index<S> {
+    /// The directly mapped glyph, its stand-in, or this face's fallback.
+    pub fn resolve(&self, scalar: char) -> usize {
+        self.get(scalar)
+            .or_else(|| crate::style::stand_in(scalar).and_then(|drawn| self.get(drawn)))
+            .unwrap_or(self.fallback)
+    }
+
     /// First standalone glyph for this scalar.
     pub fn get(&self, scalar: char) -> Option<usize> {
         let code = scalar as usize;

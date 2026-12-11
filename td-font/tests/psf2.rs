@@ -135,3 +135,20 @@ fn index_uses_caller_words_for_mapped_pages_and_keeps_first_matches() {
     }
     assert_eq!(storage.last(), Some(&u32::MAX));
 }
+
+#[test]
+fn glyph_resolution_prefers_direct_then_stand_in_then_fallback() {
+    for (table, expected) in [(" � ▸ ⏵", 3), (" � ▸ X", 2), (" � A X", 1), (" B A X", 0)]
+    {
+        let mut entries = vec![b' ', 0xff];
+        for word in table.split_whitespace() {
+            entries.extend_from_slice(word.as_bytes());
+            entries.push(0xff);
+        }
+        let data = face([32, 1, 4, 1, 1, 8], &[0; 4], &entries);
+        let font = Face::parse(&data).unwrap();
+        let index = font.index_in(vec![0; font.index_words()]).unwrap();
+        assert_eq!(index.resolve('⏵'), expected);
+        assert_eq!(index.resolve(' '), 0);
+    }
+}

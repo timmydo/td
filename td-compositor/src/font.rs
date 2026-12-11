@@ -5,6 +5,7 @@
 use crate::allocation::{self, Alloc, Reservations};
 use crate::psf2::{Face, Index, Layout};
 
+#[allow(unused_imports, reason = "also exported through td-ui's font module")]
 pub use crate::style::stand_in;
 
 /// The committed face, decoded from the generated hex module. Hex text rather
@@ -33,7 +34,6 @@ pub struct Font {
     layout: Layout,
     glyphs: Vec<u8>,
     map: Index<Vec<u32>>,
-    fallback: usize,
 }
 
 impl Font {
@@ -55,7 +55,6 @@ impl Font {
             layout,
             glyphs,
             map,
-            fallback: face.fallback(),
         })
     }
 
@@ -82,10 +81,7 @@ impl Font {
     /// Glyph index for a scalar, else its stand-in's, falling back rather
     /// than failing so the renderer has no error path in its cell loop.
     pub fn index(&self, scalar: char) -> usize {
-        self.map
-            .get(scalar)
-            .or_else(|| stand_in(scalar).and_then(|drawn| self.map.get(drawn)))
-            .unwrap_or(self.fallback)
+        self.map.resolve(scalar)
     }
 
     /// All rows of one glyph, in PSF2 order.

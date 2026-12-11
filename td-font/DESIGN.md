@@ -29,7 +29,8 @@ A caller that needs repeated lookup lends or transfers `index_words()`
 u32 words to `Face::index_in`. The directory contains one offset per
 256-scalar page through the highest mapped scalar. Only occupied pages
 need a 256-word leaf. Repeated aliases cost no extra space. A lookup
-returns the first glyph for a scalar, including glyph zero. The
+returns the first glyph for a scalar, including glyph zero. `Index::resolve` tries the scalar, its display
+stand-in and the parsed face's fallback in that order. The
 compositor uses this same index and admits its storage and bitmap copy
 through td-alloc.
 
