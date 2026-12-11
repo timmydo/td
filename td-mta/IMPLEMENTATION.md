@@ -357,8 +357,8 @@ Split at these concrete boundaries before dependent milestones start:
   these loaders is implemented by the schema document.
   - **M04b2c3a1:** implemented common scalar values in `config/values.rs`:
     profile/DNS/certificate-name/path checks, component-wise root overlap and
-    a shared mailbox key preserving sender local case. Routing alone retains
-    its postmaster folding. Fixed diagnostics attach parser source locations.
+    a shared mailbox key preserving sender local case. Inbound alias keys fold
+    the decoded local part. Fixed diagnostics attach parser source locations.
     No URI/network-value parser or owning snapshot is implemented here.
   - **M04b2c3a2:** implemented `config/endpoint.rs`: numeric sockets/CIDRs,
     bounded HTTPS URIs/origins, preserved URI spelling and atomic canonical
@@ -2408,7 +2408,7 @@ and return final acceptance only after store success. Deduplicate multiple
 aliases to the same account within one SMTP transaction.
 
 **Acceptance:** transcript fixtures split at every framing boundary; exercise
-invalid sequencing, RSET, null sender, 8-bit content, unknown/nonlocal recipients, case-sensitive ordinary aliases, domainless and mixed-case
+invalid sequencing, RSET, null sender, 8-bit content, unknown/nonlocal recipients, case-insensitive ordinary aliases, domainless and mixed-case
 Postmaster, non-enumerating VRFY, oversize mail, dot-stuffing, bare-LF smuggling and resource exhaustion. The
 acceptance transcript's 250 maps to recovered durable mail. No general relay,
 public AUTH, DSN advertisement, or port binding in this task.

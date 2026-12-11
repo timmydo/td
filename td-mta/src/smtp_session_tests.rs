@@ -145,7 +145,7 @@ fn sequence_routes_aliases_and_reset() {
         command(&mut s, "MAIL FROM:<other@example.test>\r\n", "503 ");
         assert!(s.take_spf_envelope().is_none());
         for (address, code) in [
-            ("alice@example.test", "550 "),
+            ("ALICE@EXAMPLE.TEST", "250 "),
             ("alias@other.test", "550 "),
             ("Alice@EXAMPLE.TEST", "250 "),
             ("alias@example.test", "250 "),
@@ -160,10 +160,11 @@ fn sequence_routes_aliases_and_reset() {
             .recipients
             .iter()
             .all(|recipient| recipient.account == ACCOUNT));
-        assert_eq!(e.recipients.len(), 5);
+        assert_eq!(e.recipients.len(), 6);
+        assert_eq!(e.recipients[0].address, "ALICE@EXAMPLE.TEST");
         assert!(e.reverse_path.is_empty());
         command(&mut s, "EHLO bad_domain\r\n", "501 ");
-        assert_eq!(s.envelope().unwrap().recipients.len(), 5);
+        assert_eq!(s.envelope().unwrap().recipients.len(), 6);
         command(&mut s, "RSET\r\n", "250 ");
         assert!(s.envelope().is_none());
         command(&mut s, "DATA\r\n", "503 ");

@@ -140,19 +140,17 @@ impl DomainSlot {
 fn domain_valid(input: &str) -> bool {
     super::values::dns_name(input).is_ok()
 }
-/// Inbound routing alone folds the reserved postmaster local part.
-fn address_key<'a>(input: &str, output: &'a mut [u8; MAX_ADDRESS]) -> Result<&'a [u8], Code> {
-    let key = super::values::mailbox_key(input, output).map_err(|_| Code::InvalidAddress)?;
-    let length = key.len();
-    let separator = key
-        .iter()
-        .position(|b| *b == 0)
-        .ok_or(Code::InvalidAddress)?;
-    let local = output.get_mut(..separator).ok_or(Code::InvalidAddress)?;
-    if local.eq_ignore_ascii_case(b"postmaster") {
-        local.make_ascii_lowercase();
-    }
-    output.get(..length).ok_or(Code::InvalidAddress)
+/// Case-insensitive key for local delivery and inbound alias administration.
+pub(crate) fn address_key<'a>(
+    input: &str,
+    output: &'a mut [u8; MAX_ADDRESS],
+) -> Result<&'a [u8], Code> {
+    let length = super::values::mailbox_key(input, output)
+        .map_err(|_| Code::InvalidAddress)?
+        .len();
+    let key = output.get_mut(..length).ok_or(Code::InvalidAddress)?;
+    key.make_ascii_lowercase();
+    Ok(key)
 }
 
 fn key_parts(key: &[u8]) -> Result<(&[u8], &[u8]), Error> {
@@ -666,7 +664,8 @@ mod tests {
         assert_eq!(routes.alias_count(), 4);
         for address in [
             "User@example.test",
-            r#""U\ser"@Example.Test"#,
+            "user@example.test",
+            r#""U\SEr"@Example.Test"#,
             r#""a@b"@example.test"#,
             r#""a\\\"b"@OTHER.test"#,
             "literal+tag@example.test",
@@ -677,7 +676,6 @@ mod tests {
             assert_eq!(routes.resolve(address), Ok(Some(ACCOUNT)), "{address}");
         }
         for address in [
-            "user@example.test",
             "User+tag@example.test",
             "literal@example.test",
             "nobody@example.test",
@@ -699,6 +697,7 @@ mod tests {
     fn duplicates_are_canonical_and_keep_original_locations() {
         for (first, second, duplicate_line) in [
             ("User@example.test", r#""User"@EXAMPLE.TEST"#, 4),
+            ("User@example.test", "USER@EXAMPLE.TEST", 4),
             ("postmaster@example.test", "POSTMASTER@EXAMPLE.TEST", 4),
             ("User@example.test", r#""User"@EXAMPLE.TEST"#, 3),
         ] {

@@ -171,7 +171,7 @@ fn put(output: &mut [u8], length: &mut usize, byte: u8) -> Result<(), Code> {
 }
 /// Internal canonical key: decoded local part, NUL separator, folded domain.
 /// This is not a message-header or complete SMTP path parser. Local case is
-/// preserved, including postmaster; inbound routing owns that exception.
+/// preserved for sender identity checks. Inbound alias keys fold it separately.
 /// Only the returned prefix is valid. Error may leave partial source bytes in
 /// output; neither error nor success scrubs caller storage. No allocation.
 pub fn mailbox_key<'a>(input: &str, output: &'a mut [u8; MAX_ADDRESS]) -> Result<&'a [u8], Code> {

@@ -1,6 +1,7 @@
 //! Bounded operator edits of immutable configuration sources, before validation.
 use crate::{
     config::{
+        routing,
         syntax::{self, Statement, Value},
         values,
     },
@@ -126,12 +127,12 @@ fn section(out: &mut Vec<u8>, kind: &[u8], label: &str) -> Result<(), Error> {
     quoted(out, label)?;
     append(out, b"]\n")
 }
-fn same_address(a: &str, b: &str) -> Result<bool, Error> {
+fn same_alias(a: &str, b: &str) -> Result<bool, Error> {
     let mut left = [0; crate::format::row::MAX_ADDRESS];
     let mut right = [0; crate::format::row::MAX_ADDRESS];
     Ok(
-        values::mailbox_key(a, &mut left).map_err(|_| Error::Invalid)?
-            == values::mailbox_key(b, &mut right).map_err(|_| Error::Invalid)?,
+        routing::address_key(a, &mut left).map_err(|_| Error::Invalid)?
+            == routing::address_key(b, &mut right).map_err(|_| Error::Invalid)?,
     )
 }
 
@@ -200,7 +201,7 @@ pub fn edit(source: &[u8], edit: &Edit<'_>) -> Result<Vec<u8>, Error> {
             {
                 if name == "alias"
                     && label
-                        .map(|label| same_address(label, address))
+                        .map(|label| same_alias(label, address))
                         .transpose()?
                         .unwrap_or(false)
                 {
@@ -283,7 +284,8 @@ pub fn edit(source: &[u8], edit: &Edit<'_>) -> Result<Vec<u8>, Error> {
             username,
             ..
         } => {
-            same_address(address, address)?;
+            routing::address_key(address, &mut [0; crate::format::row::MAX_ADDRESS])
+                .map_err(|_| Error::Invalid)?;
             section(&mut out, b"account", &account_text)?;
             field(&mut out, b"username", username)?;
             field(&mut out, b"name", name)?;
@@ -299,7 +301,8 @@ pub fn edit(source: &[u8], edit: &Edit<'_>) -> Result<Vec<u8>, Error> {
             remove: false,
             ..
         } => {
-            same_address(address, address)?;
+            routing::address_key(address, &mut [0; crate::format::row::MAX_ADDRESS])
+                .map_err(|_| Error::Invalid)?;
             section(&mut out, b"alias", address)?;
             field(&mut out, b"account", &account_text)?;
         }
@@ -473,12 +476,12 @@ mod tests {
         );
     }
     #[test]
-    fn alias_removal_matches_domain_case_but_checks_ownership() {
+    fn alias_edits_match_case_variants() {
         let removed = edit(
             source().as_bytes(),
             &Edit::Alias {
                 account: A,
-                address: "old@example.test",
+                address: "OLD@example.test",
                 remove: true,
             },
         )
@@ -489,7 +492,7 @@ mod tests {
                 source().as_bytes(),
                 &Edit::Alias {
                     account: A,
-                    address: "Old@example.test",
+                    address: "other@example.test",
                     remove: true
                 }
             ),
@@ -500,7 +503,7 @@ mod tests {
                 source().as_bytes(),
                 &Edit::Alias {
                     account: A,
-                    address: "old@example.test",
+                    address: "Old@example.test",
                     remove: false
                 }
             ),

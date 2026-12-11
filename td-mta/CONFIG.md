@@ -434,19 +434,16 @@ One to 16 accounts and at least one served domain are required before a
 routing view exists. Account declaration may follow aliases. Every alias must
 reference a declared account and domain. Conflicting or redundant
 canonical domain/alias declarations are errors, including duplicate aliases
-targeting the same account. Ordinary local-part case remains significant;
-domain case does not. No routing decision uses a display name or filesystem
+targeting the same account. Aliases differing only in ASCII case collide,
+even across accounts. No routing decision uses a display name or filesystem
 path. Alias acceptance does not authorize outbound sending.
 
 ### Address spelling and canonical keys
 
 Configured aliases use ASCII SMTP mailbox spelling with a DNS domain, without
 angle brackets, source routes, comments or header display-name syntax. Quoted
-local parts are decoded before comparison; equivalent spellings within the
-length bounds share a key. Local parts retain case except reserved postmaster.
-This follows the comparison rules in
-[RFC 5321 §4.1.2](https://datatracker.ietf.org/doc/html/rfc5321#section-4.1.2);
-this helper is not a complete SMTP command/path parser.
+local parts are decoded before comparison. Routing and alias administration
+fold ASCII letters in the decoded local part and domain to lowercase.
 
 The td-mta limits are 254 bytes for the full supplied address and 64 bytes for
 its serialized local part, including any quotes/escapes. The decoded local
@@ -463,13 +460,11 @@ to lowercase. The served-domain ceiling is 243 bytes so its mandatory
 `postmaster@DOMAIN` address fits the existing 254-byte envelope bound. These
 are local configuration constraints, not DNS resolution or ownership proof.
 
-The temporary lookup key is decoded local bytes, one NUL separator and the
+The temporary lookup key is the folded local part, one NUL separator and the
 folded domain. Persistent cells store the local bytes and a domain index. Input local parts cannot contain NUL, so the separator is
 unambiguous even when a quoted local part contains `@`. This byte key is
 private metadata, not an SMTP address or a string to display verbatim.
-Reserved postmaster local parts are folded before duplicate detection too.
-Keep the original accepted SMTP envelope separately when receipt is implemented;
-the routing key does not replace that inspection record.
+The receipt retains the original accepted SMTP envelope spelling.
 
 ### Postmaster and refusal behavior
 
@@ -586,8 +581,8 @@ mailbox, including identities, reply-to/BCC entries and ACME contacts. It
 reuses the routing mailbox grammar and writes into a caller's
 254-byte array. The returned prefix is decoded local bytes, a NUL separator,
 and the lowercase ASCII domain. Local case is preserved, including postmaster.
-Only inbound routing applies its reserved case-insensitive postmaster rule;
-from-address authorization must not inherit that exception. This key is not an
+Inbound alias lookup folds the local part after parsing this key.
+From-address authorization compares its original decoded bytes. This key is not an
 SMTP command/path parser, a header address parser, or permission to send. A
 syntactically valid star local part remains representable here; the identity
 builder separately rejects wildcard sending identities as SCHEMA.md requires.

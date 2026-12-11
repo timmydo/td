@@ -2031,8 +2031,8 @@ Implement a bounded SMTP state machine with EHLO/HELO, MAIL, RCPT, DATA, RSET,
 NOOP, QUIT, SIZE, 8BITMIME, STARTTLS, and enhanced status codes. Advertise
 PIPELINING only after its ordered parsing and error paths are tested.
 Do not advertise SMTPUTF8, CHUNKING, BINARYMIME, DSN, or AUTH in v1 reception.
-Local configured addresses use ASCII domains/local-parts; domains compare
-case-insensitively, while ordinary local-parts match aliases case-sensitively.
+Local delivery matches both the ASCII domain and the decoded ASCII local part
+of each configured alias case-insensitively.
 Reserve case-insensitive `postmaster` at every served domain and the SMTP
 domainless Postmaster form, routing both to the configured postmaster account.
 Configuration defaults that account only for a singleton account registry;

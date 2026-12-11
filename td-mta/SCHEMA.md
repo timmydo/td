@@ -283,7 +283,7 @@ Materialize every visible property, including null/empty distinctions and
 finalization stage. Preserve configured visible strings; comparisons for
 From/envelope authorization use mailbox semantics separately. Sender
 authorization preserves decoded local-part case and folds only the domain; the
-inbound routing-only postmaster exception does not widen sending authority.
+case-insensitive inbound alias lookup grants no sending authority.
 Canonical identity order is ascending raw ID. Duplicate IDs and unknown
 account/identity targets refuse the candidate. The total preimage and all
 non-routing text must independently fit their existing bounds: identity
