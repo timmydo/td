@@ -16,8 +16,8 @@ use crate::control::{
 use crate::font::Font;
 use crate::keyboard::Held;
 use crate::raster::{self, Composition, Primitive, Rect, Scale, Surface, TextFamily};
-use crate::{CELL_HEIGHT, CELL_WIDTH};
 use std::sync::OnceLock;
+use td_draw::readback::Grid;
 use td_draw::XrgbBuffer;
 
 /// A key chord on the wire: bytes after hex decoding.
@@ -474,19 +474,14 @@ pub fn text_in(
     composition: &dyn Composition,
 ) -> Result<(usize, usize, String), raster::Error> {
     let surface = composition.surface();
-    surface.check()?;
-    let scale = surface.scale.value();
-    let cell_width = CELL_WIDTH.saturating_mul(scale);
-    let cell_height = CELL_HEIGHT.saturating_mul(scale);
-    let columns = surface.width / cell_width;
-    let rows = surface.height / cell_height;
-    // A row's cells, and as many again a prose line may read into.
-    let wide = columns.saturating_mul(2);
+    let layout = Grid::new(surface)?;
+    let (cell_width, cell_height) = (layout.cell_width(), layout.cell_height());
+    let (columns, rows, wide) = (layout.columns(), layout.rows(), layout.row_slots());
     let (Ok(width), Ok(height)) = (u32::try_from(cell_width), u32::try_from(cell_height)) else {
         return Err(raster::Error::Limit);
     };
     let refused = |_| raster::Error::Limit;
-    let cells = rows.saturating_mul(wide);
+    let cells = layout.slots();
     let mut grid = td_alloc::filled_vec(admission, cells, ' ').map_err(refused)?;
     // Each cell's place in the stream of the last cell glyph or fill there,
     // and whether that was a glyph: text, not only paint.
@@ -578,30 +573,12 @@ pub fn text_in(
         cell_height,
     };
     read_prose(&mut prose, &mut grid, &last, cells);
-    let lines = || {
-        grid.chunks(wide.max(1)).enumerate().filter_map(|(i, row)| {
-            let end = row.iter().rposition(|c| !c.is_whitespace())?;
-            Some((i, row.get(..=end)?))
-        })
-    };
-    // Each retained row needs its scalar bytes. The last row index is the
-    // number of separating newlines, including any blank rows before it.
-    let (bytes, breaks) = lines().fold((0, 0), |(bytes, _), (i, row)| {
-        (bytes + row.iter().map(|c| c.len_utf8()).sum::<usize>(), i)
-    });
+    let visible = layout.text(&grid)?;
     let mut text = String::new();
-    td_alloc::reserve_string_in(admission, &mut text, bytes + breaks).map_err(refused)?;
-    let mut previous = 0;
-    for (index, row) in lines() {
-        let breaks = index - previous;
-        for _ in 0..breaks {
-            td_alloc::push_str_in(admission, &mut text, "\n").map_err(refused)?;
-        }
-        for scalar in row {
-            td_alloc::push_str_in(admission, &mut text, scalar.encode_utf8(&mut [0; 4]))
-                .map_err(refused)?;
-        }
-        previous = index;
+    td_alloc::reserve_string_in(admission, &mut text, visible.utf8_len()).map_err(refused)?;
+    for scalar in visible.chars() {
+        td_alloc::push_str_in(admission, &mut text, scalar.encode_utf8(&mut [0; 4]))
+            .map_err(refused)?;
     }
     Ok((rows, columns, text))
 }

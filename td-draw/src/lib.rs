@@ -6,6 +6,7 @@ mod buffer;
 pub mod hint;
 pub mod palette;
 pub mod prose;
+pub mod readback;
 mod runs;
 mod scrollbar;
 mod surface;
