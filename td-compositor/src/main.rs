@@ -31,6 +31,8 @@ mod face_file;
     path = "../../td-coverage/src/std_math.rs"
 )]
 mod math;
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/psf2.rs")]
+mod psf2;
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/sfnt.rs")]
 mod sfnt;
@@ -1304,6 +1306,7 @@ mod confinement {
         "gzip.rs",
         "math.rs",
         "png_encode.rs",
+        "psf2.rs",
         "scm.rs",
         "secret_memory.rs",
         "sfnt.rs",
@@ -1382,6 +1385,7 @@ mod confinement {
         ("server.rs", include_str!("server.rs")),
         ("session.rs", include_str!("session.rs")),
         ("scm.rs", SCM),
+        ("psf2.rs", include_str!("../../td-font/src/psf2.rs")),
         ("sfnt.rs", include_str!("../../td-font/src/sfnt.rs")),
         ("socket.rs", include_str!("socket.rs")),
         ("style.rs", include_str!("../../td-font/src/style.rs")),

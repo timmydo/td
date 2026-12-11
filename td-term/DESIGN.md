@@ -342,7 +342,7 @@ The first implementation pins one licensed PSF2 bitmap font with a Unicode
 table: GNU Unifont 16.0.04, single-width, 8x16, 20673 glyphs. It is the one
 bitmap face every td-owned program draws with: it is committed as generated
 Rust source in `td-compositor/src/font_data.rs`, read by
-`td-compositor/src/font.rs`, and mounted by td-ui as `td_ui::font`; its
+`td-compositor/src/font.rs` with td-font's checked bitmap geometry, and mounted by td-ui as `td_ui::font`; its
 license texts and upstream provenance are under `td-compositor/assets`, the
 archive hash in `PROVENANCE`.
 

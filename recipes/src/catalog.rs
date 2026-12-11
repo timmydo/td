@@ -1191,6 +1191,7 @@ mod named_dirs_tests {
             "crate::coverage",
             "crate::face",
             "crate::font",
+            "crate::psf2",
             "crate::sfnt",
             "crate::style",
         ];
@@ -1296,7 +1297,7 @@ mod named_dirs_tests {
             "the test modules' own embeds prove the spans: {in_tests}"
         );
         assert_eq!(
-            mounted, 13,
+            mounted, 14,
             "the fingerprinted face, its arithmetic, Unifont, server-account and fixture mounts"
         );
     }

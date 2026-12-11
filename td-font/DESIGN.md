@@ -8,6 +8,16 @@ It is shared, so one reader serves every consumer: td-ui's faces, the
 compositor's chrome text, the recipe evaluator's screen oracles, and
 td-pdf (td-pdf/DESIGN.md §8.2).
 
+## PSF2 bitmap geometry
+
+`psf2::Layout` reads a version-zero, 32-byte header with the Unicode
+table flag set. Cells have 1 to 64 rows and columns, with at most
+1,048,576 glyphs. Each glyph uses exactly height times ceil(width/8)
+bytes. The layout splits the input into borrowed bitmap and table bytes.
+Rows expose the stored bytes of one glyph. Pixel lookup excludes padding bits
+past the logical width. The compositor and the recipe evaluator mount this
+module directly. td-ui uses the same module through its td-font dependency.
+
 ## 1. The sfnt reader
 
 `sfnt` is a bounded reader, and it is pure. It accepts a TrueType

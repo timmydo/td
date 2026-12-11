@@ -9,6 +9,7 @@ pub mod cff;
 pub mod family;
 pub mod metrics;
 pub mod prose;
+pub mod psf2;
 pub mod sfnt;
 pub mod style;
 
@@ -199,6 +200,7 @@ mod tests {
                 "metrics.rs",
                 "prose",
                 "prose.rs",
+                "psf2.rs",
                 "sfnt.rs",
                 "style.rs"
             ]

@@ -160,6 +160,7 @@ const MODULES: &[(&str, &str)] = &[
         "session",
         include_str!("../../../td-compositor/src/session.rs"),
     ),
+    ("psf2", include_str!("../../../td-font/src/psf2.rs")),
     ("sfnt", include_str!("../../../td-font/src/sfnt.rs")),
     ("style", include_str!("../../../td-font/src/style.rs")),
     (

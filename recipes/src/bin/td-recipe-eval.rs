@@ -143,6 +143,8 @@ mod font_data;
 #[allow(dead_code, reason = "shared td-coverage arithmetic")]
 #[path = "../../../td-coverage/src/std_math.rs"]
 mod math;
+#[path = "../../../td-font/src/psf2.rs"]
+mod psf2;
 #[allow(dead_code, reason = "shared td-ui outline face")]
 #[path = "../../../td-font/src/sfnt.rs"]
 mod sfnt;
