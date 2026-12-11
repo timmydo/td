@@ -1,6 +1,6 @@
 //! Visible scene text on the surface's fixed-cell grid.
 
-use crate::{Draw, Primitive, Rect, Surface, TextFamily};
+use crate::{Composition, Draw, Primitive, Rect, Surface, TextFamily};
 use td_font::prose::{GeometryError, CELL_HEIGHT, CELL_WIDTH};
 
 #[derive(Clone, Copy, Debug)]
@@ -49,23 +49,24 @@ impl Grid {
 
     pub fn text(self, cells: &[char]) -> Result<Text<'_>, GeometryError> {
         let cells = cells.get(..self.slots()).ok_or(GeometryError::Limit)?;
-        Ok(Text {
-            cells,
-            stride: self.row_slots(),
-        })
+        Ok(Text { cells, grid: self })
     }
 }
 
 /// Rows with trailing whitespace removed, up to the last nonblank row.
 pub struct Text<'a> {
     cells: &'a [char],
-    stride: usize,
+    grid: Grid,
 }
 
 impl Text<'_> {
+    pub fn grid(&self) -> Grid {
+        self.grid
+    }
+
     fn lines(&self) -> impl Iterator<Item = (usize, &[char])> {
         self.cells
-            .chunks(self.stride.max(1))
+            .chunks(self.grid.row_slots().max(1))
             .enumerate()
             .filter_map(|(i, row)| {
                 let end = row.iter().rposition(|c| !c.is_whitespace())?;
@@ -169,7 +170,7 @@ impl Grid {
         read_prose(prose, grid, last, self);
         Text {
             cells: grid,
-            stride: self.row_slots(),
+            grid: self,
         }
     }
 }
@@ -324,11 +325,11 @@ fn read_line(
 impl Grid {
     /// Start a fresh draw stream in caller storage. Validate both prefixes
     /// before clearing either one, leaving excess slots intact.
-    pub fn reader<'a>(
+    pub fn reader<'a, 'p>(
         self,
         cells: &'a mut [char],
-        paint: &'a mut [(usize, bool)],
-    ) -> Result<Reader<'a>, GeometryError> {
+        paint: &'p mut [(usize, bool)],
+    ) -> Result<Reader<'a, 'p>, GeometryError> {
         let cells = cells.get_mut(..self.slots()).ok_or(GeometryError::Limit)?;
         let paint = paint.get_mut(..self.slots()).ok_or(GeometryError::Limit)?;
         cells.fill(' ');
@@ -344,14 +345,32 @@ impl Grid {
 
 /// Records fixed cells and paint in draw order. Retain each proportional
 /// glyph returned by `draw` and lend them to `finish` after the last draw.
-pub struct Reader<'a> {
+pub struct Reader<'a, 'p> {
     layout: Grid,
     cells: &'a mut [char],
-    paint: &'a mut [(usize, bool)],
+    paint: &'p mut [(usize, bool)],
     order: usize,
 }
 
-impl<'a> Reader<'a> {
+impl<'a> Reader<'a, '_> {
+    /// Invoke the emitter once at the grid bounds. If storing a proportional
+    /// glyph fails, ignore subsequent draws and propagate the first error.
+    pub fn record(
+        &mut self,
+        emit: impl FnOnce(Rect, &mut dyn FnMut(Draw)),
+        mut store: impl FnMut(ProseGlyph) -> Result<(), GeometryError>,
+    ) -> Result<(), GeometryError> {
+        let mut result = Ok(());
+        emit(self.layout.surface.bounds(), &mut |draw| {
+            if result.is_ok() {
+                if let Some(glyph) = self.draw(draw) {
+                    result = store(glyph);
+                }
+            }
+        });
+        result
+    }
+
     pub fn draw(&mut self, draw: Draw) -> Option<ProseGlyph> {
         self.order = self.order.saturating_add(1);
         let layout = self.layout;
@@ -422,4 +441,28 @@ fn covered_cells(start: i64, length: u32, cell: usize, count: usize) -> core::op
     let first = usize::try_from(first).unwrap_or(usize::MAX).min(count);
     let last = usize::try_from(end / cell).unwrap_or(usize::MAX).min(count);
     first..last.max(first)
+}
+
+/// Read a complete composition without allocating. Each grid buffer needs
+/// `Grid::slots()` entries. Prose scratch needs one entry per collected
+/// proportional glyph. On prose overflow, discard the partial scratch and
+/// retry with more space. Only the cell buffer backs the returned text.
+pub fn read_into<'a>(
+    scene: &(impl Composition + ?Sized),
+    cells: &'a mut [char],
+    paint: &mut [(usize, bool)],
+    prose: &mut [ProseGlyph],
+) -> Result<Text<'a>, GeometryError> {
+    let grid = Grid::new(scene.surface())?;
+    let mut reader = grid.reader(cells, paint)?;
+    let mut used = 0;
+    reader.record(
+        |bounds, sink| scene.emit(bounds, sink),
+        |glyph| {
+            *prose.get_mut(used).ok_or(GeometryError::Limit)? = glyph;
+            used += 1;
+            Ok(())
+        },
+    )?;
+    Ok(reader.finish(prose.get_mut(..used).ok_or(GeometryError::Limit)?))
 }

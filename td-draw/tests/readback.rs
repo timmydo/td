@@ -152,3 +152,49 @@ fn proportional_ink_must_meet_the_actual_surface_before_using_the_extended_row()
         "   x"
     );
 }
+
+#[test]
+fn bounded_composition_capture_reuses_scratch_and_emits_once_per_read() {
+    use core::cell::Cell;
+    use td_draw::readback::{read_into, ProseGlyph};
+    use td_draw::{Composition, Draw, GlyphStyle, Primitive, Rect, TextFamily};
+
+    struct Scene(Cell<usize>);
+    impl Composition for Scene {
+        fn surface(&self) -> Surface {
+            Surface::new(16, 16, Default::default()).unwrap()
+        }
+        fn emit(&self, clip: Rect, sink: &mut dyn FnMut(Draw)) {
+            self.0.set(self.0.get() + 1);
+            for (x, scalar, family) in [
+                (0, 'A', TextFamily::Cell),
+                (8, '猫', TextFamily::Sans),
+                (0, 'B', TextFamily::Cell),
+            ] {
+                sink(Draw {
+                    clip,
+                    primitive: Primitive::Glyph {
+                        x,
+                        y: 0,
+                        scalar,
+                        style: GlyphStyle::regular(1, 0).with_family(family),
+                    },
+                });
+            }
+        }
+    }
+    let scene = Scene(Cell::new(0));
+    let mut cells = ['x'; 5];
+    let mut paint = [(99, true); 4];
+    assert!(read_into(&scene, &mut cells[..3], &mut paint, &mut []).is_err());
+    assert_eq!(scene.0.get(), 0);
+    assert!(read_into(&scene, &mut cells, &mut paint, &mut []).is_err());
+    assert_eq!(scene.0.get(), 1);
+    assert_eq!(cells[0], 'A', "ignore the B after the refused glyph");
+    let text = read_into(&scene, &mut cells, &mut paint, &mut [ProseGlyph::default()]).unwrap();
+    paint.fill((123, true));
+    assert_eq!((text.grid().rows(), text.grid().columns()), (1, 2));
+    assert_eq!(text.encode_into(&mut [0; 4]).unwrap(), "B猫");
+    assert_eq!(cells[4], 'x');
+    assert_eq!(scene.0.get(), 2);
+}

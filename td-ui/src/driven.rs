@@ -480,15 +480,10 @@ pub fn text_in(
     let mut paint = td_alloc::filled_vec(admission, layout.slots(), (0, false)).map_err(refused)?;
     let mut reader = layout.reader(&mut cells, &mut paint)?;
     let mut prose = Vec::new();
-    let mut result = Ok(());
-    composition.emit(surface.bounds(), &mut |draw| {
-        if result.is_ok() {
-            if let Some(glyph) = reader.draw(draw) {
-                result = td_alloc::push_in(admission, &mut prose, glyph).map_err(refused);
-            }
-        }
-    });
-    result?;
+    reader.record(
+        |bounds, sink| composition.emit(bounds, sink),
+        |glyph| td_alloc::push_in(admission, &mut prose, glyph).map_err(refused),
+    )?;
     let visible = reader.finish(&mut prose);
     let mut text = String::new();
     td_alloc::reserve_string_in(admission, &mut text, visible.utf8_len()).map_err(refused)?;

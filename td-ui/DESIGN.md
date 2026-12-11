@@ -1397,6 +1397,9 @@ are trimmed on the right and trailing blank rows dropped, so the text has at
 most ROWS lines. The no_std `td_draw::readback::Grid` sets the geometry
 and lends the trimmed text, including exact-size UTF-8 output to caller storage.
 Its reader clears the active caller buffers and records clipped draws in stream order.
+Headless callers can pass the composition, both grids and proportional-glyph
+scratch to `readback::read_into`. It emits the scene once and returns text
+borrowing only the cell grid. Short prose storage returns `limit`.
 The controller supplies the reservation policy for the two
 grid buffers, the proportional glyphs and the returned UTF-8 string through
 `compose_with_reservations`. The default allows unlimited attempts. A refused
