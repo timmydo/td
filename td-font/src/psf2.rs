@@ -5,6 +5,8 @@ use core::fmt;
 const MAGIC: [u8; 4] = [0x72, 0xb5, 0x4a, 0x86];
 const HEADER: usize = 32;
 const MAX_DIMENSION: usize = 64;
+const PAGE: usize = 256;
+const UNICODE_PAGES: usize = char::MAX as usize / PAGE + 1;
 const MAX_GLYPHS: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,11 +35,13 @@ pub enum Error {
     InvalidUtf8(usize),
     EmptyMap,
     NoFallback,
+    IndexStorage,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::IndexStorage => f.write_str("psf2 index storage is too small"),
             Self::Magic => f.write_str("not a PSF2 face"),
             Self::ShortHeader(at) => write!(f, "psf2 header is short at {at}"),
             Self::Version => f.write_str("psf2 version is not 0"),
@@ -193,6 +197,8 @@ pub struct Face<'a> {
     bitmaps: &'a [u8],
     table: &'a [u8],
     fallback: usize,
+    directory: usize,
+    index_words: usize,
 }
 
 impl<'a> Face<'a> {
@@ -200,7 +206,8 @@ impl<'a> Face<'a> {
         let layout = Layout::read(bytes)?;
         let (bitmaps, table) = layout.split(bytes)?;
         let mut count = 0;
-        let mut mapped = false;
+        let mut pages = [0u64; UNICODE_PAGES.div_ceil(64)];
+        let mut directory = 0;
         let (mut replacement, mut space) = (None, None);
         for entry in table.split_inclusive(|&byte| byte == SEPARATOR) {
             let Some(entry) = entry.strip_suffix(&[SEPARATOR]) else {
@@ -215,8 +222,11 @@ impl<'a> Face<'a> {
             for (run, bytes) in entry.split(|&byte| byte == SEQUENCE).enumerate() {
                 let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8(count))?;
                 if run == 0 {
-                    mapped |= !text.is_empty();
                     for scalar in text.chars() {
+                        let page = scalar as usize / PAGE;
+                        let word = pages.get_mut(page / 64).ok_or(Error::Size)?;
+                        *word |= 1 << (page % 64);
+                        directory = directory.max(page + 1);
                         match scalar {
                             '\u{fffd}' if replacement.is_none() => replacement = Some(count),
                             ' ' if space.is_none() => space = Some(count),
@@ -233,15 +243,18 @@ impl<'a> Face<'a> {
                 declared: layout.count,
             });
         }
-        if !mapped {
+        if directory == 0 {
             return Err(Error::EmptyMap);
         }
+        let leaves: usize = pages.iter().map(|word| word.count_ones() as usize).sum();
         let fallback = replacement.or(space).ok_or(Error::NoFallback)?;
         Ok(Self {
             layout,
             bitmaps,
             table,
             fallback,
+            directory,
+            index_words: directory + leaves * PAGE,
         })
     }
 
@@ -253,6 +266,42 @@ impl<'a> Face<'a> {
     /// The first replacement glyph, or the first space when the face has none.
     pub fn fallback(self) -> usize {
         self.fallback
+    }
+
+    /// Number of u32 words required by index_in.
+    pub fn index_words(self) -> usize {
+        self.index_words
+    }
+
+    /// Build a lookup in caller storage. A short buffer is left untouched.
+    pub fn index_in<S: AsMut<[u32]> + AsRef<[u32]>>(
+        self,
+        mut storage: S,
+    ) -> Result<Index<S>, Error> {
+        let words = storage
+            .as_mut()
+            .get_mut(..self.index_words)
+            .ok_or(Error::IndexStorage)?;
+        words.fill(0);
+        let mut next = self.directory;
+        for (scalar, glyph) in self.mappings() {
+            let code = scalar as usize;
+            let offset = words.get_mut(code / PAGE).ok_or(Error::Size)?;
+            if *offset == 0 {
+                *offset = next as u32;
+                next += PAGE;
+            }
+            let at = *offset as usize + code % PAGE;
+            let slot = words.get_mut(at).ok_or(Error::Size)?;
+            if *slot == 0 {
+                // Zero marks a missing glyph. MAX_GLYPHS fits in u32.
+                *slot = glyph as u32 + 1;
+            }
+        }
+        Ok(Index {
+            storage,
+            directory: self.directory,
+        })
     }
 
     /// Standalone scalars and their glyph indices in file order. For duplicate
@@ -271,5 +320,26 @@ impl<'a> Face<'a> {
                     .chars()
                     .map(move |scalar| (scalar, index))
             })
+    }
+}
+
+#[derive(Debug)]
+pub struct Index<S> {
+    storage: S,
+    directory: usize,
+}
+
+impl<S: AsRef<[u32]>> Index<S> {
+    /// First standalone glyph for this scalar.
+    pub fn get(&self, scalar: char) -> Option<usize> {
+        let code = scalar as usize;
+        let words = self.storage.as_ref();
+        let directory = words.get(..self.directory)?;
+        let &offset = directory.get(code / PAGE)?;
+        if offset == 0 {
+            return None;
+        }
+        let at = (offset as usize).checked_add(code % PAGE)?;
+        Some(words.get(at)?.checked_sub(1)? as usize)
     }
 }

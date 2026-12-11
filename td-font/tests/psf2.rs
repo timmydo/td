@@ -111,3 +111,27 @@ fn the_whole_unicode_table_is_validated_before_exposing_mappings() {
         assert!(Face::parse(&data).is_err(), "{table:?}");
     }
 }
+
+#[test]
+fn index_uses_caller_words_for_mapped_pages_and_keeps_first_matches() {
+    let data = face(
+        [32, 1, 3, 1, 1, 8],
+        &[0, 1, 2],
+        b" AA\xffA\xc4\x80\xfeX\xff\xf4\x8f\xbf\xbf\xff",
+    );
+    let face = Face::parse(&data).unwrap();
+    // Pages 0, 1 and 0x10ff each have one leaf.
+    let words = face.index_words();
+    assert_eq!(words, 0x1100 + 3 * 256);
+    let mut storage = vec![u32::MAX; words + 1];
+    assert!(face.index_in(&mut storage[..words - 1]).is_err());
+    assert!(storage.iter().all(|word| *word == u32::MAX));
+    let index = face.index_in(storage.as_mut_slice()).unwrap();
+    for (scalar, glyph) in [(' ', 0), ('A', 0), ('\u{100}', 1), (char::MAX, 2)] {
+        assert_eq!(index.get(scalar), Some(glyph));
+    }
+    for absent in ['X', '\u{ff}', '\u{101}', '\u{200}'] {
+        assert_eq!(index.get(absent), None);
+    }
+    assert_eq!(storage.last(), Some(&u32::MAX));
+}

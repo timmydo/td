@@ -2,8 +2,8 @@
 //! table entry, and every pixel offset is checked once at parse time, so the
 //! renderer's inner loop can index a glyph without arithmetic that could fail.
 
-use crate::psf2::{Face, Layout};
-use std::collections::BTreeMap;
+use crate::allocation::{self, Alloc, Reservations};
+use crate::psf2::{Face, Index, Layout};
 
 pub use crate::style::stand_in;
 
@@ -32,21 +32,28 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
 pub struct Font {
     layout: Layout,
     glyphs: Vec<u8>,
-    map: BTreeMap<char, usize>,
+    map: Index<Vec<u32>>,
     fallback: usize,
 }
 
 impl Font {
     pub fn parse(bytes: &[u8]) -> Result<Font, String> {
-        let face = Face::parse(bytes).map_err(|e| e.to_string())?;
+        let admission = Alloc::UNLIMITED;
+        Self::parse_in(bytes, &admission)
+    }
+
+    pub fn parse_in(bytes: &[u8], admission: &impl Reservations) -> Result<Font, String> {
+        let diagnostic =
+            |error| allocation::format_in(admission, format_args!("{error}")).unwrap_or_default();
+        let face = Face::parse(bytes).map_err(diagnostic)?;
         let (layout, glyphs) = face.bitmaps();
-        let mut map = BTreeMap::new();
-        for (scalar, index) in face.mappings() {
-            map.entry(scalar).or_insert(index);
-        }
+        let words =
+            allocation::filled_vec(admission, face.index_words(), 0).map_err(|_| String::new())?;
+        let map = face.index_in(words).map_err(diagnostic)?;
+        let glyphs = allocation::copy_vec(admission, glyphs).map_err(|_| String::new())?;
         Ok(Font {
             layout,
-            glyphs: glyphs.to_vec(),
+            glyphs,
             map,
             fallback: face.fallback(),
         })
@@ -69,16 +76,15 @@ impl Font {
 
     #[allow(dead_code)]
     pub fn covers(&self, scalar: char) -> bool {
-        self.map.contains_key(&scalar)
+        self.map.get(scalar).is_some()
     }
 
     /// Glyph index for a scalar, else its stand-in's, falling back rather
     /// than failing so the renderer has no error path in its cell loop.
     pub fn index(&self, scalar: char) -> usize {
         self.map
-            .get(&scalar)
-            .or_else(|| stand_in(scalar).and_then(|drawn| self.map.get(&drawn)))
-            .copied()
+            .get(scalar)
+            .or_else(|| stand_in(scalar).and_then(|drawn| self.map.get(drawn)))
             .unwrap_or(self.fallback)
     }
 
@@ -192,6 +198,19 @@ mod tests {
         out.extend_from_slice(glyphs);
         out.extend_from_slice(table);
         out
+    }
+
+    #[test]
+    fn owned_face_admits_the_index_and_bitmap_separately() {
+        let data = face(&[32, 1, 1, 1, 1, 8], &[0x80], b" A\xff");
+        for available in [0, 1] {
+            assert!(Font::parse_in(&data, &Alloc::new(available))
+                .unwrap_err()
+                .is_empty());
+        }
+        let font = Font::parse_in(&data, &Alloc::new(2)).unwrap();
+        assert!(font.pixel(font.index('A'), 0, 0));
+        assert_eq!(font.index('Z'), font.index(' '));
     }
 
     #[test]
