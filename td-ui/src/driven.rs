@@ -798,6 +798,33 @@ impl Frame {
     pub fn ppm(&self) -> Vec<u8> {
         raster::ppm(self.surface, &self.rgb)
     }
+
+    /// Consumes the RGB frame, reusing its storage for the P6 header and body.
+    pub fn into_ppm(self) -> Result<Vec<u8>, raster::Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.into_ppm_in(&admission)
+    }
+
+    pub fn into_ppm_in(
+        mut self,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Vec<u8>, raster::Error> {
+        self.surface.check()?;
+        let len = self.rgb.len();
+        if len != self.surface.width * self.surface.height * 3 {
+            return Err(raster::Error::InvalidArgument);
+        }
+        let mut scratch = [0; Surface::PPM_HEADER_BYTES];
+        let header = self.surface.ppm_header_in(&mut scratch)?;
+        td_alloc::resize_in(admission, &mut self.rgb, len + header.len(), 0)
+            .map_err(|_| raster::Error::Limit)?;
+        self.rgb.copy_within(..len, header.len());
+        self.rgb
+            .get_mut(..header.len())
+            .ok_or(raster::Error::Limit)?
+            .copy_from_slice(header);
+        Ok(self.rgb)
+    }
 }
 
 /// The embedded face, parsed once per process, for every frame the seam

@@ -1697,7 +1697,7 @@ td-dua/src/treemap.rs	unchecked-growth-or-clone	11
 td-dua/src/view.rs	allocating-conversion	5
 td-dua/src/view.rs	allocation-macro	7
 td-dua/src/view.rs	unchecked-growth-or-clone	11
-td-dua/src/window.rs	allocating-conversion	4
+td-dua/src/window.rs	allocating-conversion	3
 td-dua/src/worker.rs	allocating-conversion	5
 td-dua/src/worker.rs	allocation-macro	1
 td-dua/src/worker.rs	heap-owner	1
@@ -3755,7 +3755,7 @@ td-software/src/main.rs	allocating-conversion	4
 td-software/src/registry.rs	allocating-conversion	3
 td-software/src/snapshot.rs	allocating-conversion	2
 td-software/src/snapshot.rs	allocation-macro	1
-td-software/src/window.rs	allocating-conversion	2
+td-software/src/window.rs	allocating-conversion	1
 td-software/src/window.rs	allocation-macro	2
 td-software/src/worker.rs	allocating-conversion	4
 td-software/src/worker.rs	allocation-macro	10

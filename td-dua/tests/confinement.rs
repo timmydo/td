@@ -157,7 +157,7 @@ fn pure_files_take_only_the_calendar_from_td_civil() {
 }
 
 #[test]
-fn the_manifest_names_the_calendar_the_json_writer_and_the_toolkit() {
+fn the_manifest_names_allocation_calendar_json_and_the_toolkit() {
     let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
     let deps: Vec<&str> = manifest
         .split("[dependencies]")
@@ -170,6 +170,7 @@ fn the_manifest_names_the_calendar_the_json_writer_and_the_toolkit() {
     assert_eq!(
         deps,
         [
+            "td-alloc = { path = \"../td-alloc\" }",
             "td-civil = { path = \"../td-civil\" }",
             "td-json = { path = \"../td-json\" }",
             "td-ui = { path = \"../td-ui\" }"

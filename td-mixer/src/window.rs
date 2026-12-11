@@ -136,8 +136,10 @@ pub fn preview(width: usize, height: usize) -> Result<Vec<u8>, String> {
     let admission = td_alloc::Alloc::UNLIMITED;
     let initial = surface(&admission, width, height)?;
     let app = App::with_admission(admission, initial);
-    let frame = td_ui::driven::paint(&app.frame()).map_err(|error| {
-        td_alloc::format_in(app.admission(), format_args!("{error}")).unwrap_or_default()
-    })?;
-    Ok(frame.ppm())
+    let scene = app.frame();
+    td_ui::driven::paint_in(app.admission(), &scene)
+        .and_then(|frame| frame.into_ppm_in(app.admission()))
+        .map_err(|error| {
+            td_alloc::format_in(app.admission(), format_args!("{error}")).unwrap_or_default()
+        })
 }

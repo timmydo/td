@@ -165,8 +165,13 @@ pub fn preview(
         }
     }
     app.prepare();
-    let frame = td_ui::driven::paint(&app.frame()).map_err(|error| error.to_string())?;
-    Ok(frame.ppm())
+    let scene = app.frame();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    td_ui::driven::paint_in(&admission, &scene)
+        .and_then(|frame| frame.into_ppm_in(&admission))
+        .map_err(|error| {
+            td_alloc::format_in(&admission, format_args!("{error}")).unwrap_or_default()
+        })
 }
 
 /// The node at a path relative to the scanned root.

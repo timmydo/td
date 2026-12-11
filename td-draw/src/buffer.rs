@@ -99,14 +99,13 @@ impl<'a> XrgbBuffer<'a> {
         mut self,
         scratch: &'h mut [u8],
     ) -> Result<(&'h [u8], &'a [u8]), GeometryError> {
-        let header = td_alloc::format_into(scratch, format_args!("{}", self.surface.ppm_header()))
-            .map_err(|_| GeometryError::Limit)?;
+        let header = self.surface.ppm_header_in(scratch)?;
         let len = self.pack_rgb_prefix();
         let rgb = self
             .pixels
             .get(..len)
             .ok_or(GeometryError::InvalidArgument)?;
-        Ok((header.as_bytes(), rgb))
+        Ok((header, rgb))
     }
 
     fn pack_rgb_prefix(&mut self) -> usize {

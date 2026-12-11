@@ -1439,7 +1439,10 @@ is retyped for the agent. `paint_in` takes the controller's reservation
 allowance for one XRGB pixel buffer. `XrgbBuffer::capture_rgb` borrows
 the pinned face's cell rows, parsed once per process, and packs the result
 into the same allocation as tight RGB. The `Frame` owns those rows and its surface; its `ppm`
-writes the binary image. `paint` supplies the default allowance.
+copies the binary image. `into_ppm_in` consumes a frame and uses its spare
+capacity for the P6 header, reserving through the caller only when needed.
+The disk usage, software and mixer previews consume their frames. `paint`
+supplies the default allowance.
 td-setup's `preview_ppm` uses `raster::rgb`
 and `raster::ppm` on its XRGB frame. The editor, photo and task manager
 previews use `XrgbBuffer::ppm_parts`. Each application writes the P6 header from stack scratch

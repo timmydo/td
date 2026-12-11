@@ -913,3 +913,26 @@ fn a_payload_is_judged_on_the_worker_thread_and_answered_on_the_turn() {
     worker.close().unwrap();
     assert!(!path.exists());
 }
+
+#[test]
+fn owned_ppm_reuses_spare_capacity_and_admits_tiny_frames() {
+    let surface = Surface::new(1, 1, Scale::default()).unwrap();
+    let frame = |rgb| driven::Frame { surface, rgb };
+    let mut rgb = Vec::with_capacity(14);
+    rgb.extend_from_slice(&[4, 5, 6]);
+    let base = rgb.as_ptr();
+    let no = td_alloc::Alloc::new(0);
+    let output = frame(rgb).into_ppm_in(&no).unwrap();
+    assert_eq!(output, b"P6\n1 1\n255\n\x04\x05\x06");
+    assert_eq!(base, output.as_ptr());
+    assert!(frame(vec![4, 5, 6]).into_ppm_in(&no).is_err());
+    assert_eq!(
+        frame(vec![4, 5, 6])
+            .into_ppm_in(&td_alloc::Alloc::new(1))
+            .unwrap(),
+        output
+    );
+    for bad in [vec![4], vec![4, 5, 6, 7]] {
+        assert!(frame(bad).into_ppm().is_err());
+    }
+}

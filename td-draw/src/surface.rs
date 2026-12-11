@@ -24,6 +24,12 @@ impl Surface {
         core::fmt::from_fn(move |f| write!(f, "P6\n{} {}\n255\n", self.width, self.height))
     }
 
+    pub fn ppm_header_in(self, scratch: &mut [u8]) -> Result<&[u8], Error> {
+        td_alloc::format_into(scratch, format_args!("{}", self.ppm_header()))
+            .map(str::as_bytes)
+            .map_err(|_| Error::Limit)
+    }
+
     pub fn new(width: usize, height: usize, scale: Scale) -> Result<Self, Error> {
         let surface = Self {
             width,

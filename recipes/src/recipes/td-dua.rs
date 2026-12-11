@@ -2,7 +2,7 @@ use crate::types::Recipe;
 
 /// td-dua, the disk usage analyzer (td-dua/DESIGN.md), built as a TARGET
 /// recipe from the checkout's own trees. Its closure is td-photo's with
-/// td-json and td-std added: the crate depends on td-civil, td-json (the
+/// td-json and td-std added: the crate depends on td-alloc, td-civil, td-json (the
 /// report's writer, over td-std's heap types) and the shared UI toolkit
 /// `td-ui` by path, and td-ui mounts the compositor's font reader, its
 /// pinned Unifont face and its Wayland wire codec by relative `#[path]` and

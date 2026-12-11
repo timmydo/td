@@ -44,6 +44,7 @@ dependencies = [
 name = "td-dua"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-civil",
  "td-json",
  "td-ui",

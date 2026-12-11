@@ -516,6 +516,10 @@ impl App {
         }
     }
 
+    pub fn admission(&self) -> &td_alloc::Alloc {
+        &self.admission
+    }
+
     pub fn title(&self) -> &str {
         "Software"
     }

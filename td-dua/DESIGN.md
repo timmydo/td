@@ -315,7 +315,7 @@ report's tag reader is `scan::cachedir_tagged`. Only `delete.rs`
 removes, and nothing writes, renames or changes permissions; `scan.rs`
 opens one file with `OpenOptions`, only to read it. Deletion reads the
 mount table and never calls `remove_dir_all`. The manifest's
-dependencies are td-civil (the modified date), td-json (the report) and
+dependencies are td-alloc (preview storage), td-civil (the modified date), td-json (the report) and
 td-ui.
 
 ## Tests
