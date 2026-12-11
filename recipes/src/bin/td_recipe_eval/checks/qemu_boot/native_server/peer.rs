@@ -88,6 +88,22 @@ if [ -f /root/session-payload ]; then
     session 192.0.2.2 'umask 077 && /bin/mkdir -p .ssh && /bin/cat >> .ssh/authorized_keys' < /run/stranger.pub
     who=$(ssh /run/stranger)
     [ "$who" = "$account" ]
+    if [ -f /root/admin ]; then
+        refused "$identity" td-admin
+        refused /root/admin "$account"
+        if [ -f /root/installed ]; then
+            response=$(client -i /root/admin td-admin@192.0.2.2 status)
+            [ "$response" = "No update has been requested." ]
+            queued=$(client -i /root/admin td-admin@192.0.2.2 update-from-source --no-reboot)
+            [ "$queued" = "$(/bin/td-util printf 'job 1: queued source-update\nreboot false')" ]
+            report=$(client -i /root/admin td-admin@192.0.2.2 status 1)
+            case "$report" in "job 1:"*) ;; *) exit 1 ;; esac
+            admin_marker=TD-PEER-INSTALLED-ADMIN-OK
+        else
+            refused /root/admin td-admin
+            admin_marker=TD-PEER-LIVE-ADMIN-REFUSED
+        fi
+    fi
     echo TD-PEER-ACCOUNT-KEY-OK
     pty=$(session -tt 192.0.2.2 '/bin/td-util readlink /proc/self/fd/0' </dev/null)
     case "$pty" in /dev/pts/[0-9]*) ;; *) exit 1 ;; esac
@@ -112,6 +128,7 @@ if [ -f /root/session-payload ]; then
     else
         echo TD-PEER-REKEY-COPY-OK
     fi
+    if [ -n "${admin_marker:-}" ]; then echo "$admin_marker"; fi
 fi
 /bin/td-init reboot -f
 "#;
@@ -157,6 +174,7 @@ pub(super) struct Peer {
     kernel: PathBuf,
     initrd: PathBuf,
     session_marker: Option<&'static str>,
+    admin_marker: Option<&'static str>,
 }
 
 pub(in super::super) use super::super::fixture_path as child;
@@ -299,6 +317,7 @@ impl Peer {
             kernel,
             initrd,
             session_marker: None,
+            admin_marker: None,
         })
     }
 
@@ -355,6 +374,60 @@ impl Peer {
             peer.session_marker = Some("TD-PEER-OPENSSH-REKEY-COPY-OK");
         }
         Ok(peer)
+    }
+
+    pub(super) fn provision_admin(
+        &mut self,
+        runner: &RecipeCheckRunner,
+        root: &Path,
+    ) -> Result<(String, [String; 2]), String> {
+        let admission = runner.admission;
+        let private = child(admission, root, "installer-admin")?;
+        let keygen = child(admission, &output(runner, "td-ssh")?, "bin/td-ssh-keygen")?;
+        let key = keypair(admission, &keygen, &private)?;
+        let secret =
+            fs::read(private).map_err(|e| error(admission, "read private admin fixture", e))?;
+        self.append_archive(
+            admission,
+            &super::super::fixture_archive(admission, &[file("root/admin", 0o600, &secret)])?,
+        )?;
+        self.admin_marker = Some("TD-PEER-LIVE-ADMIN-REFUSED");
+        let grant = |account: &str, name| {
+            let output = Command::new(&keygen)
+                .args(["-l", "-f"])
+                .arg(child(admission, root, name)?)
+                .output()
+                .map_err(|e| error(admission, "fingerprint fixture grant", e))?;
+            let fingerprint = std::str::from_utf8(&output.stdout)
+                .ok()
+                .and_then(|s| s.split_ascii_whitespace().nth(1))
+                .filter(|s| {
+                    output.status.success()
+                        && s.starts_with("SHA256:")
+                        && s.len() == super::super::SHA256_FINGERPRINT_LEN
+                })
+                .ok_or("fixture keygen did not identify the public key")?;
+            line(admission, format_args!("{account}  {fingerprint}"))
+        };
+        Ok((
+            key,
+            [
+                grant("hedy", "metadata.pub")?,
+                grant(
+                    "td-admin (updates, rollback and reboot)",
+                    "installer-admin.pub",
+                )?,
+            ],
+        ))
+    }
+
+    pub(super) fn expect_installed_admin(&mut self, admission: &Alloc) -> Result<(), String> {
+        self.append_archive(
+            admission,
+            &super::super::fixture_archive(admission, &[file("root/installed", 0o400, b"")])?,
+        )?;
+        self.admin_marker = Some("TD-PEER-INSTALLED-ADMIN-OK");
+        Ok(())
     }
 
     fn append_archive(&self, admission: &Alloc, archive: &[u8]) -> Result<(), String> {
@@ -454,12 +527,18 @@ impl Peer {
             "TD-PEER-ACCOUNT-KEY-OK",
             "TD-PEER-PTY-OK",
             self.session_marker.unwrap_or_default(),
+            self.admin_marker.unwrap_or_default(),
         ];
         observe(
             admission,
             &mut serial,
-            if self.session_marker.is_some() {
+            if self.admin_marker.is_some() {
                 &published
+            } else if self.session_marker.is_some() {
+                published
+                    .split_last()
+                    .ok_or("missing SSH session markers")?
+                    .1
             } else {
                 &basic
             },

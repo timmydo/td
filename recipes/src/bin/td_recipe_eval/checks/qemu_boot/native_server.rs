@@ -13,6 +13,7 @@ use super::{
     TD_FIRSTBOOT_STABLE_MARKER,
 };
 use td_engine::allocation::Alloc;
+mod install;
 mod peer;
 pub(super) use peer::{child, keypair, output};
 use std::io::{self, Read};
@@ -272,8 +273,11 @@ fn published(
     let iso_dir = TempDir::new_in(scratch.path(), "optical")
         .map_err(|e| error(runner.admission, "create optical fixture", e))?;
     let root = iso_dir.path();
-    let peer = peer::Peer::published(runner, root, "hedy", None)?;
-    let account = ProvisionedAccount::new(super::server::STEM, "hedy", peer.public_key.trim_end())?;
+    let mut peer = peer::Peer::published(runner, root, "hedy", None)?;
+    let mut account =
+        ProvisionedAccount::new(super::server::STEM, "hedy", peer.public_key.trim_end())?;
+    let (admin, grants) = peer.provision_admin(runner, root)?;
+    account.enroll_admin(&admin, false)?;
     let iso = peer::child(runner.admission, root, "server.iso")?;
     let id = super::server_image::compose_iso(runner.admission, inputs, &account, root, &iso)?;
     let deployment = line(
@@ -304,6 +308,46 @@ fn published(
             KEXEC,
             "td-boot: live provision for hedy (1 key(s))",
             RAM_VOLUME,
+            "TD-PRIMARY-PROFILE-READY hedy",
+            TD_FIRSTBOOT_NEW_MARKER,
+            SYSTEM_ROOT_RO_MARKER,
+            SYSTEM_STATE_WRITABLE_MARKER,
+            SYSTEM_BOOT_SUCCESS_MARKER,
+            SERVER_HEALTH_STEADY_MARKER,
+        ],
+        End::Cut,
+    )?;
+    let installed = child(runner.admission, root, "installed.img")?;
+    install::from_iso(
+        runner.admission,
+        vmm,
+        &code,
+        &vars,
+        &iso,
+        &installed,
+        &id,
+        &grants,
+    )?;
+    peer.expect_installed_admin(runner.admission)?;
+    let selected = line(
+        runner.admission,
+        format_args!("{} {id}", protocol::SELECTED_CURRENT_MARKER),
+    )?;
+    Machine {
+        source: Source::Ovmf {
+            code: &code,
+            vars: &vars,
+            optical: false,
+        },
+        volume: &installed,
+        peer: Some(&peer),
+        ..machine
+    }
+    .boot(
+        "",
+        &[
+            &selected,
+            KEXEC,
             "TD-PRIMARY-PROFILE-READY hedy",
             TD_FIRSTBOOT_NEW_MARKER,
             SYSTEM_ROOT_RO_MARKER,

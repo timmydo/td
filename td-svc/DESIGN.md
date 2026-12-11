@@ -1876,6 +1876,11 @@ of RAM: td-boot refuses a machine with less than 1 GiB, and the native server or
 `native-boot-server` composes a disk and a live medium with distinct
 accounts and keys. Both cold-boot under pinned OVMF with no host command
 line, reach steady health and accept the baked key from a td-ssh peer.
+The installer oracle also connects a disposable disk to the ISO,
+confirms the displayed installation challenge on the serial console,
+powers off and boots that disk alone. Its SSH peer checks separation of
+the primary and administrator grants and submits a no-reboot source job.
+The private test network has no upstream Git service.
 
 ### Cloud images
 
