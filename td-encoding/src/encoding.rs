@@ -41,14 +41,31 @@ pub fn hex_into(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
 /// length or any character outside `0-9a-f`: uppercase, whitespace and
 /// signs included, so one value has one spelling.
 pub fn from_hex(text: &str) -> Option<Vec<u8>> {
-    let (pairs, odd) = text.as_bytes().as_chunks::<2>();
-    if !odd.is_empty() {
-        return None;
-    }
-    pairs
+    hex_pairs(text.as_bytes())?
         .iter()
-        .map(|[high, low]| Some((nibble(*high)? << 4) | nibble(*low)?))
+        .map(decode_pair)
         .collect()
+}
+
+/// Decode lowercase hexadecimal into the output prefix. Odd input lengths
+/// and short buffers leave it untouched. An invalid digit can leave decoded
+/// bytes before the error in the buffer.
+pub fn from_hex_into(text: &[u8], out: &mut [u8]) -> Option<usize> {
+    let pairs = hex_pairs(text)?;
+    let output = out.get_mut(..pairs.len())?;
+    for (slot, pair) in output.iter_mut().zip(pairs) {
+        *slot = decode_pair(pair)?;
+    }
+    Some(output.len())
+}
+
+fn hex_pairs(text: &[u8]) -> Option<&[[u8; 2]]> {
+    let (pairs, odd) = text.as_chunks::<2>();
+    odd.is_empty().then_some(pairs)
+}
+
+fn decode_pair(&[high, low]: &[u8; 2]) -> Option<u8> {
+    Some((nibble(high)? << 4) | nibble(low)?)
 }
 
 fn nibble(byte: u8) -> Option<u8> {

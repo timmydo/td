@@ -14,7 +14,9 @@
 
 mod encoding;
 
-pub use encoding::{base64, base64_into, from_base64, from_base64_into, from_hex, hex, hex_into};
+pub use encoding::{
+    base64, base64_into, from_base64, from_base64_into, from_hex, from_hex_into, hex, hex_into,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -48,11 +50,29 @@ mod tests {
     }
 
     #[test]
+    fn bounded_hex_decoding_writes_only_the_decoded_length() {
+        let expected: Vec<u8> = (0..=255).collect();
+        let text = hex(&expected);
+        let mut out = [0xa5; 257];
+        assert_eq!(from_hex_into(text.as_bytes(), &mut out[..255]), None);
+        assert_eq!(out, [0xa5; 257]);
+        assert_eq!(from_hex_into(text.as_bytes(), &mut out[..256]), Some(256));
+        assert_eq!(&out[..256], &expected);
+        out.fill(0xa5);
+        assert_eq!(from_hex_into(text.as_bytes(), &mut out), Some(256));
+        assert_eq!(&out[..256], &expected);
+        assert_eq!(out[256], 0xa5);
+        assert_eq!(from_hex_into(b"", &mut []), Some(0));
+        assert_eq!(from_hex_into(b"00\xff\xff", &mut out), None);
+    }
+
+    #[test]
     fn hex_decoding_refuses_every_other_spelling() {
         for bad in [
             "0", "abc", "AB", "aB", " ab", "ab ", "+f", "-f", "0x", "gg", "é1",
         ] {
             assert_eq!(from_hex(bad), None, "{bad:?}");
+            assert_eq!(from_hex_into(bad.as_bytes(), &mut [0; 8]), None);
         }
     }
 
