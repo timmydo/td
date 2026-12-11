@@ -1349,7 +1349,8 @@ denote literal Tabs):
   `protocol`; the consumer's `action` judges the fields; the reply is the
   outcome word, `changed`, `ignored` or `quit`.
 - `1 ID key HEX_CHORD`: the chord, 1 to 32 bytes of UTF-8 without control
-  characters, through `input`; the outcome word.
+  characters. The router decodes it into a 32-byte stack buffer and lends
+  the chord to `input`, which returns the outcome word.
 - `1 ID held PREFIX`: the roles held as `Held::prefix` writes them
   (`C-M-S-` in that order, `-` for none), through `input`; the outcome
   word. It is what the keyboard reports on a modifier change with no key

@@ -11,7 +11,7 @@
 //! dispatch.
 
 use crate::control::{
-    self, decimal, envelope, hex, ok, size, unhex, Envelope, ErrorCode, Parse, Refusal,
+    self, decimal, envelope, hex, ok, size, unhex_into, Envelope, ErrorCode, Parse, Refusal,
 };
 use crate::font::Font;
 use crate::keyboard::Held;
@@ -303,19 +303,13 @@ fn dispatch<'a, C: Controller>(
             controller.action(action, rest)?.word().into()
         }
         ("key", [chord]) => {
-            // The bound is checked on the hex too, so a bad chord decodes
-            // at most 32 bytes rather than half a frame.
-            if chord.len() > KEY_BYTES * 2 {
+            let mut storage = [0; KEY_BYTES];
+            let chord =
+                core::str::from_utf8(unhex_into(chord, &mut storage)?).map_err(|_| Protocol)?;
+            if chord.is_empty() || chord.chars().any(char::is_control) {
                 return Err(Protocol.into());
             }
-            let chord = String::from_utf8(unhex(chord)?).map_err(|_| Protocol)?;
-            if chord.is_empty() || chord.len() > KEY_BYTES || chord.chars().any(char::is_control) {
-                return Err(Protocol.into());
-            }
-            controller
-                .input(Input::Key { chord: &chord })?
-                .word()
-                .into()
+            controller.input(Input::Key { chord })?.word().into()
         }
         ("held", [held]) => controller
             .input(Input::Held(Held::parse(held).ok_or(Protocol)?))?

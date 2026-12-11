@@ -378,8 +378,15 @@ fn every_generic_verb_routes_through_the_controller_and_refuses_in_the_envelope(
         ask(&mut c, &format!("1\t11\tkey\t{}", hex(b"x"))),
         "1\t11\tok\tignored"
     );
+    let full = "🌿".repeat(driven::KEY_BYTES / 4);
+    assert_eq!(
+        ask(&mut c, &format!("1\t11\tkey\t{}", hex(full.as_bytes()))),
+        "1\t11\tok\tignored"
+    );
     for bad in [
         "-",
+        &hex(format!("{full}x").as_bytes()),
+        &hex("x\u{85}".as_bytes()),
         &hex(b"a\nb"),
         &hex(&[b'k'; 33]),
         &hex(&[0xff]),
