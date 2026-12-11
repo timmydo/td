@@ -1401,6 +1401,7 @@ grid buffers, the proportional glyphs and the returned UTF-8 string through
 `compose_with_reservations`. The default allows unlimited attempts. A refused
 growth returns `limit` for the whole request.
 
+The no_std reader places proportional runs after the stream ends.
 A proportional glyph (a `GlyphStyle` family other than `Cell`) stands
 at a pixel, not a cell, so it is read once the stream ends, each grid
 cell keeping the stream place of the last cell glyph or paint there:
