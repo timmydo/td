@@ -86,6 +86,7 @@ struct Counter {
     pointer: Option<(u32, u32)>,
     ticks: u64,
     busy: bool,
+    marker: &'static str,
     cover: Option<Rect>,
 }
 
@@ -100,6 +101,7 @@ impl Counter {
             pointer: None,
             ticks: 0,
             busy: false,
+            marker: "*",
             cover: None,
         }
     }
@@ -158,7 +160,7 @@ impl Composition for Counter {
         // focus word is overpainted with a marker.
         let word = if self.focused { "focused" } else { "blurred" };
         self.glyphs(damage, 2, 1, word, sink);
-        self.glyphs(damage, 2, 1, "*", sink);
+        self.glyphs(damage, 2, 1, self.marker, sink);
         // An opaque panel over the text, when a test places one.
         if let Some(rect) = self.cover {
             sink(Draw {
@@ -618,6 +620,35 @@ fn text_readback_refuses_each_buffer_and_preserves_unicode_and_blank_rows() {
     }
     let read = driven::text_in(&td_alloc::Alloc::new(4), &scene);
     assert_eq!(read, Ok(expected));
+}
+
+#[test]
+fn text_reply_charges_the_complete_line_and_preserves_utf8() {
+    let mut counter = Counter::new();
+    let query = "1\t18446744073709551615\ttext";
+    counter.marker = "🌿猫é";
+    for attempts in 0..3 {
+        counter.admission = td_alloc::Alloc::new(attempts);
+        assert_eq!(ask(&mut counter, query), refusal(u64::MAX, "limit"));
+    }
+    counter.admission = td_alloc::Alloc::new(3);
+    assert_eq!(
+        ask(&mut counter, query),
+        format!(
+            "1\t{}\tok\t3\t20\t{}",
+            u64::MAX,
+            hex("count=0\n\n 🌿猫érred".as_bytes())
+        )
+    );
+
+    counter.surface = Surface::new(4, 16, Default::default()).unwrap();
+    counter.admission = td_alloc::Alloc::new(0);
+    assert_eq!(ask(&mut counter, query), refusal(u64::MAX, "limit"));
+    counter.admission = td_alloc::Alloc::new(1);
+    assert_eq!(
+        ask(&mut counter, query),
+        "1\t18446744073709551615\tok\t1\t0\t-"
+    );
 }
 
 #[test]

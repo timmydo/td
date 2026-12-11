@@ -1403,8 +1403,9 @@ Headless callers can pass the composition, both grids and proportional-glyph
 scratch to `readback::read_into`. It emits the scene once and returns text
 borrowing only the cell grid. Short prose storage returns `limit`.
 The controller supplies the reservation policy for the two
-grid buffers, the proportional glyphs and the returned UTF-8 string through
-`compose_with_reservations`. The default allows unlimited attempts. A refused
+grid buffers, proportional glyphs and result through `compose_with_reservations`.
+The hosted text API returns UTF-8. The wire verb writes each scalar as hex
+into one complete reply allocation. The default allows unlimited attempts. A refused
 growth returns `limit` for the whole request.
 
 The no_std reader places proportional runs after the stream ends.

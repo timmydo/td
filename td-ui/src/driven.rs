@@ -17,7 +17,7 @@ use crate::font::Font;
 use crate::keyboard::Held;
 use crate::raster::{self, Composition, Scale, Surface};
 use std::sync::OnceLock;
-use td_draw::readback::Grid;
+use td_draw::readback::{Grid, Text};
 use td_draw::XrgbBuffer;
 
 /// A key chord on the wire: bytes after hex decoding.
@@ -363,10 +363,9 @@ fn dispatch<C: Controller>(
             .into(),
         ("tick", [now]) => controller.input(Input::Tick(decimal(now)?))?.word().into(),
         ("text", []) => {
-            let (rows, columns, text) = controller
-                .compose_with_reservations(text_in)?
-                .map_err(wire)?;
-            format!("{rows}\t{columns}\t{}", hex(text.as_bytes()))
+            return controller
+                .compose_with_reservations(|admission, scene| text_reply(admission, scene, id))?
+                .map_err(Into::into);
         }
         ("frame", []) => {
             let frame = controller
@@ -401,7 +400,8 @@ fn dispatch<C: Controller>(
                             "{}\t{}\t{offset}",
                             frame.surface.width, frame.surface.height
                         ),
-                        page,
+                        page.len(),
+                        |field| td_encoding::hex_into(page, field),
                     )
                 })?
                 .map_err(Into::into);
@@ -417,7 +417,8 @@ fn hex_reply(
     admission: &dyn td_alloc::Reservations,
     id: u64,
     fields: core::fmt::Arguments<'_>,
-    bytes: &[u8],
+    byte_count: usize,
+    encode: impl FnOnce(&mut [u8]) -> Option<usize>,
 ) -> control::Result<String> {
     use control::Error::Limit;
     // The ID and at most three usize fields, separators included.
@@ -426,15 +427,15 @@ fn hex_reply(
         + 3 * (usize::MAX.ilog10() as usize + 1)];
     let prefix = td_alloc::format_into(&mut scratch, format_args!("1\t{id}\tok\t{fields}\t"))
         .map_err(|_| Limit)?;
-    let encoded = bytes.len().checked_mul(2).ok_or(Limit)?.max(1);
+    let encoded = byte_count.checked_mul(2).ok_or(Limit)?.max(1);
     let length = prefix.len().checked_add(encoded).ok_or(Limit)?;
     let mut reply = td_alloc::filled_vec(admission, length, 0).map_err(|_| Limit)?;
     let (header, field) = reply.split_at_mut_checked(prefix.len()).ok_or(Limit)?;
     header.copy_from_slice(prefix.as_bytes());
-    if bytes.is_empty() {
+    if byte_count == 0 {
         field.fill(b'-');
-    } else {
-        td_encoding::hex_into(bytes, field).ok_or(Limit)?;
+    } else if encode(field) != Some(encoded) {
+        return Err(Limit);
     }
     String::from_utf8(reply).map_err(|_| control::Error::Protocol)
 }
@@ -507,6 +508,48 @@ pub fn text_in(
     admission: &dyn td_alloc::Reservations,
     composition: &dyn Composition,
 ) -> Result<(usize, usize, String), raster::Error> {
+    with_text(admission, composition, |visible| {
+        let mut text = String::new();
+        let refused = |_| raster::Error::Limit;
+        td_alloc::reserve_string_in(admission, &mut text, visible.utf8_len()).map_err(refused)?;
+        for scalar in visible.chars() {
+            td_alloc::push_str_in(admission, &mut text, scalar.encode_utf8(&mut [0; 4]))
+                .map_err(refused)?;
+        }
+        Ok((visible.grid().rows(), visible.grid().columns(), text))
+    })?
+}
+
+fn text_reply(
+    admission: &dyn td_alloc::Reservations,
+    composition: &dyn Composition,
+    id: u64,
+) -> control::Result<String> {
+    with_text(admission, composition, |visible| {
+        let grid = visible.grid();
+        hex_reply(
+            admission,
+            id,
+            format_args!("{}\t{}", grid.rows(), grid.columns()),
+            visible.utf8_len(),
+            |field| {
+                visible.chars().try_fold(0, |used, scalar| {
+                    let mut scratch = [0; 4];
+                    let bytes = scalar.encode_utf8(&mut scratch).as_bytes();
+                    let written = td_encoding::hex_into(bytes, field.get_mut(used..)?)?;
+                    Some(used + written)
+                })
+            },
+        )
+    })
+    .map_err(wire)?
+}
+
+fn with_text<R>(
+    admission: &dyn td_alloc::Reservations,
+    composition: &dyn Composition,
+    read: impl FnOnce(Text<'_>) -> R,
+) -> Result<R, raster::Error> {
     let surface = composition.surface();
     let layout = Grid::new(surface)?;
     let refused = |_| raster::Error::Limit;
@@ -518,14 +561,7 @@ pub fn text_in(
         |bounds, sink| composition.emit(bounds, sink),
         |glyph| td_alloc::push_in(admission, &mut prose, glyph).map_err(refused),
     )?;
-    let visible = reader.finish(&mut prose);
-    let mut text = String::new();
-    td_alloc::reserve_string_in(admission, &mut text, visible.utf8_len()).map_err(refused)?;
-    for scalar in visible.chars() {
-        td_alloc::push_str_in(admission, &mut text, scalar.encode_utf8(&mut [0; 4]))
-            .map_err(refused)?;
-    }
-    Ok((layout.rows(), layout.columns(), text))
+    Ok(read(reader.finish(&mut prose)))
 }
 
 /// One painted frame: its surface and its pixels as tight RGB rows.
