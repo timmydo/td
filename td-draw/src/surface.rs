@@ -16,6 +16,14 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Enough scratch for a binary PPM header and two decimal usize values.
+    pub const PPM_HEADER_BYTES: usize =
+        b"P6\n \n255\n".len() + 2 * (usize::MAX.ilog10() as usize + 1);
+
+    pub fn ppm_header(self) -> impl core::fmt::Display {
+        core::fmt::from_fn(move |f| write!(f, "P6\n{} {}\n255\n", self.width, self.height))
+    }
+
     pub fn new(width: usize, height: usize, scale: Scale) -> Result<Self, Error> {
         let surface = Self {
             width,

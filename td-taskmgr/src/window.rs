@@ -11,7 +11,7 @@ use td_ui::client::{App, Client, Handled, KeyboardEvent, Tag};
 use td_ui::font::Font;
 use td_ui::keys::{self, Overlay, Step};
 use td_ui::pointer::{self, Wheel};
-use td_ui::raster::{Raster, Scale, Surface};
+use td_ui::raster::{Raster, Scale, Surface, XrgbBuffer};
 use td_ui::wire::Message;
 type Result<T> = std::result::Result<T, String>;
 fn error(e: impl std::fmt::Display) -> String {
@@ -520,8 +520,11 @@ pub fn preview(width: usize, height: usize) -> io::Result<()> {
     let mut raster =
         Raster::new(&mut pixels, &font, surface, surface.width * 4).map_err(io::Error::other)?;
     state.emit(surface.bounds(), &mut |draw| raster.draw(draw));
-    let rgb = td_ui::raster::rgb(&pixels, surface, surface.width * 4).map_err(io::Error::other)?;
-    io::stdout()
-        .lock()
-        .write_all(&td_ui::raster::ppm(surface, &rgb))
+    let mut scratch = [0; Surface::PPM_HEADER_BYTES];
+    let (header, body) = XrgbBuffer::new(&mut pixels, surface, surface.width * 4)
+        .and_then(|buffer| buffer.ppm_parts(&mut scratch))
+        .map_err(io::Error::other)?;
+    let mut output = io::stdout().lock();
+    output.write_all(header)?;
+    output.write_all(body)
 }

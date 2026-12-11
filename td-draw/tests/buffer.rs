@@ -139,3 +139,27 @@ fn packed_rgb_overlaps_its_source_and_skips_padding_and_tail() {
         assert_eq!(bytes.get(len..), before.get(len..));
     }
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn ppm_parts_check_header_space_before_packing_the_pixels() {
+    let surface = Surface::new(1, 2, Default::default()).unwrap();
+    let mut pixels = [3, 2, 1, 0, 9, 9, 9, 9, 6, 5, 4, 0, 8, 8, 8, 8];
+    let original = pixels;
+    let mut short = [0; 10];
+    assert!(XrgbBuffer::new(&mut pixels, surface, 8)
+        .unwrap()
+        .ppm_parts(&mut short)
+        .is_err());
+    assert_eq!(pixels, original);
+    let mut scratch = [0; 11];
+    let base = pixels.as_ptr();
+    let (header, rgb) = XrgbBuffer::new(&mut pixels, surface, 8)
+        .unwrap()
+        .ppm_parts(&mut scratch)
+        .unwrap();
+    assert_eq!(header, b"P6\n1 2\n255\n");
+    assert_eq!(rgb, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(rgb.as_ptr(), base);
+    assert_eq!(pixels.get(6..), original.get(6..));
+}

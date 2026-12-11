@@ -6,12 +6,12 @@ use crate::Result;
 use td_ui::editor_keys::Profile;
 use td_ui::editor_model::{Command, Editor, Selection};
 use td_ui::editor_render::{Geometry, Label, Scene, View};
-use td_ui::raster::{Raster, Scale};
+use td_ui::raster::{Raster, Scale, Surface, XrgbBuffer};
 
 /// Writes the preview to `output`.
 pub fn write(output: &mut impl std::io::Write) -> std::io::Result<()> {
     let font = crate::font::pinned().map_err(std::io::Error::other)?;
-    let fixture = || -> Result<Vec<u8>> {
+    let fixture = || -> Result<(Vec<u8>, Surface)> {
         let mut editor = Editor::default();
         let notes = editor.new_tab()?;
         editor.dispatch(notes, 0, Command::Insert(
@@ -48,10 +48,13 @@ pub fn write(output: &mut impl std::io::Write) -> std::io::Result<()> {
         let mut pixels = vec![0; 800 * 600 * 4];
         Raster::new(&mut pixels, &font, geometry.surface(), 800 * 4)?
             .paint(&scene, geometry.bounds())?;
-        let rgb = td_ui::raster::rgb(&pixels, geometry.surface(), 800 * 4)?;
-        Ok(td_ui::raster::ppm(geometry.surface(), &rgb))
+        Ok((pixels, geometry.surface()))
     };
-    let ppm = fixture().map_err(std::io::Error::other)?;
-    output.write_all(&ppm)?;
-    Ok(())
+    let (mut pixels, surface) = fixture().map_err(std::io::Error::other)?;
+    let mut scratch = [0; Surface::PPM_HEADER_BYTES];
+    let (header, body) = XrgbBuffer::new(&mut pixels, surface, surface.width * 4)
+        .and_then(|buffer| buffer.ppm_parts(&mut scratch))
+        .map_err(std::io::Error::other)?;
+    output.write_all(header)?;
+    output.write_all(body)
 }

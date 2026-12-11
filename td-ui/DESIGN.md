@@ -1440,8 +1440,10 @@ allowance for one XRGB pixel buffer. `XrgbBuffer::capture_rgb` borrows
 the pinned face's cell rows, parsed once per process, and packs the result
 into the same allocation as tight RGB. The `Frame` owns those rows and its surface; its `ppm`
 writes the binary image. `paint` supplies the default allowance.
-td-setup's `preview_ppm` and td-editor's `--preview` use `raster::rgb`
-and `raster::ppm` on existing XRGB frames; td-photo writes RGB thumbnails.
+td-setup's `preview_ppm` uses `raster::rgb`
+and `raster::ppm` on its XRGB frame. The editor, photo and task manager
+previews use `XrgbBuffer::ppm_parts`. Each application writes the P6 header from stack scratch
+and the packed RGB body from the original XRGB storage.
 
 ## Invariants
 

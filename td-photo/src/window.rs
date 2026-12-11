@@ -29,7 +29,7 @@ use td_ui::font::Font;
 use td_ui::keyboard::Held;
 use td_ui::keys;
 use td_ui::pointer::{self, Wheel};
-use td_ui::raster::{Raster, Scale, Surface, MAX_FRAME_BYTES};
+use td_ui::raster::{Raster, Scale, Surface, XrgbBuffer, MAX_FRAME_BYTES};
 use td_ui::theme_file::Kept;
 use td_ui::wayland::{connect, endpoint, Endpoint};
 use td_ui::wire::Message;
@@ -243,10 +243,14 @@ pub fn preview(rest: &[OsString]) -> Result<()> {
             .paint(&session.ui.badges(), area)
             .map_err(error)?;
     }
-    let rgb = td_ui::raster::rgb(&pixels, surface, stride).map_err(error)?;
-    io::stdout()
-        .lock()
-        .write_all(&td_ui::raster::ppm(surface, &rgb))
+    let mut scratch = [0; Surface::PPM_HEADER_BYTES];
+    let (header, body) = XrgbBuffer::new(&mut pixels, surface, stride)
+        .and_then(|buffer| buffer.ppm_parts(&mut scratch))
+        .map_err(error)?;
+    let mut output = io::stdout().lock();
+    output
+        .write_all(header)
+        .and_then(|()| output.write_all(body))
         .map_err(error)
 }
 

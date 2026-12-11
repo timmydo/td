@@ -89,7 +89,27 @@ impl<'a> XrgbBuffer<'a> {
 
     /// Replaces the beginning of the backing storage with tight RGB rows
     /// and returns their length. Bytes past that prefix stay as they were.
-    pub fn pack_rgb(self) -> usize {
+    pub fn pack_rgb(mut self) -> usize {
+        self.pack_rgb_prefix()
+    }
+
+    /// Formats the P6 header in caller scratch before packing the body in
+    /// place. A short header buffer leaves the frame untouched.
+    pub fn ppm_parts<'h>(
+        mut self,
+        scratch: &'h mut [u8],
+    ) -> Result<(&'h [u8], &'a [u8]), GeometryError> {
+        let header = td_alloc::format_into(scratch, format_args!("{}", self.surface.ppm_header()))
+            .map_err(|_| GeometryError::Limit)?;
+        let len = self.pack_rgb_prefix();
+        let rgb = self
+            .pixels
+            .get(..len)
+            .ok_or(GeometryError::InvalidArgument)?;
+        Ok((header.as_bytes(), rgb))
+    }
+
+    fn pack_rgb_prefix(&mut self) -> usize {
         let cells = Cell::from_mut(self.pixels).as_slice_of_cells();
         let source = cells
             .chunks_exact(self.stride)

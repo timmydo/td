@@ -17,7 +17,6 @@ use crate::prose::{bitmap_scale, AtSize, Faces, Metrics, Source, CELL_BASELINE};
 use crate::theme::{Theme, SAND};
 use crate::typeface::Typeface;
 use crate::{CELL_HEIGHT, CELL_WIDTH};
-use td_draw::XrgbBuffer;
 
 pub use td_draw::palette::{
     ACCENT, BORDER, BUBBLE, CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER,
@@ -28,7 +27,7 @@ pub use td_font::prose::{GeometryError as Error, Scale};
 
 pub use td_draw::{
     fill, Composition, Draw, GlyphStyle, Primitive, Rect, Scrollbar, Surface, TextFamily, Weight,
-    MAX_AXIS, MAX_FRAME_BYTES,
+    XrgbBuffer, MAX_AXIS, MAX_FRAME_BYTES,
 };
 
 pub use td_draw::{hint_run, text_run};
@@ -51,7 +50,7 @@ pub fn rgb(pixels: &[u8], surface: Surface, stride: usize) -> Result<Vec<u8>, Er
 
 /// A binary PPM (`P6`, 255 maximum) over rows `rgb` produced.
 pub fn ppm(surface: Surface, rgb: &[u8]) -> Vec<u8> {
-    let header = format!("P6\n{} {}\n255\n", surface.width, surface.height);
+    let header = format!("{}", surface.ppm_header());
     let mut out = Vec::with_capacity(header.len() + rgb.len());
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(rgb);
