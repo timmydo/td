@@ -621,15 +621,21 @@ fn text_readback_refuses_each_buffer_and_preserves_unicode_and_blank_rows() {
 }
 
 #[test]
-fn frame_and_frame_page_use_one_pixel_buffer_reservation() {
+fn frame_and_page_charge_the_pixel_buffer_and_the_page_reply() {
     let mut counter = Counter::new();
-    for query in ["1\t9\tframe", "1\t9\tframe-page\t1\t7"] {
+    for (query, needed) in [
+        ("1\t9\tframe", 1),
+        ("1\t9\tframe-page\t1\t7", 2),
+        ("1\t9\tframe-page\t23040\t1", 2),
+    ] {
         counter.admission = td_alloc::Alloc::UNLIMITED;
         let expected = ask(&mut counter, query);
         assert!(expected.starts_with("1\t9\tok\t"));
-        counter.admission = td_alloc::Alloc::new(0);
-        assert_eq!(ask(&mut counter, query), refusal(9, "limit"));
-        counter.admission = td_alloc::Alloc::new(1);
+        for attempts in 0..needed {
+            counter.admission = td_alloc::Alloc::new(attempts);
+            assert_eq!(ask(&mut counter, query), refusal(9, "limit"));
+        }
+        counter.admission = td_alloc::Alloc::new(needed);
         assert_eq!(ask(&mut counter, query), expected);
     }
 }

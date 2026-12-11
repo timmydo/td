@@ -1367,6 +1367,8 @@ denote literal Tabs):
   in hex.
 - `1 ID frame-page OFFSET LIMIT`: `W H OFFSET HEX_BYTES` of the RGB rows,
   LIMIT 1 to 256 KiB (`PAGE_BYTES`), an offset past the end `protocol`.
+  The controller admits the pixel buffer and one complete page reply. An empty
+  page at the end carries the same dash as other empty byte fields.
 - A generic verb (`VERBS`) with fields it does not take: `protocol`,
   at the router. Anything else: the consumer's `request`.
 

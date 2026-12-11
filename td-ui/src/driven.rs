@@ -245,10 +245,10 @@ pub fn request<C: Controller>(controller: &mut C, input: &[u8]) -> String {
     let result = if arguments.len() > ARGUMENTS {
         Err(control::Error::Protocol.into())
     } else {
-        dispatch(controller, name, &arguments)
+        dispatch(controller, id, name, &arguments)
     };
     match result {
-        Ok(body) => ok(id, &body),
+        Ok(reply) => reply,
         Err(error) => Refusal { id, error }.response(),
     }
 }
@@ -288,11 +288,12 @@ impl Parse for Payload {
 
 fn dispatch<C: Controller>(
     controller: &mut C,
+    id: u64,
     name: &str,
     arguments: &[&str],
 ) -> Result<String, C::Error> {
     use control::Error::Protocol;
-    Ok(match (name, arguments) {
+    let body = match (name, arguments) {
         ("state", []) => controller.state()?,
         ("actions", []) => actions(controller.bindings()),
         ("action", [action, rest @ ..]) => {
@@ -388,21 +389,54 @@ fn dispatch<C: Controller>(
             if limit > PAGE_BYTES {
                 return Err(control::Error::Limit.into());
             }
-            let frame = controller
-                .compose_with_reservations(paint_in)?
-                .map_err(wire)?;
-            let end = offset.saturating_add(limit).min(frame.rgb.len());
-            let page = frame.rgb.get(offset..end).ok_or(Protocol)?;
-            format!(
-                "{}\t{}\t{offset}\t{}",
-                frame.surface.width,
-                frame.surface.height,
-                hex(page)
-            )
+            return controller
+                .compose_with_reservations(|admission, scene| {
+                    let frame = paint_in(admission, scene).map_err(wire)?;
+                    let end = offset.saturating_add(limit).min(frame.rgb.len());
+                    let page = frame.rgb.get(offset..end).ok_or(Protocol)?;
+                    hex_reply(
+                        admission,
+                        id,
+                        format_args!(
+                            "{}\t{}\t{offset}",
+                            frame.surface.width, frame.surface.height
+                        ),
+                        page,
+                    )
+                })?
+                .map_err(Into::into);
         }
         (verb, _) if VERBS.contains(&verb) => return Err(Protocol.into()),
         _ => controller.request(name, arguments)?,
-    })
+    };
+    Ok(ok(id, &body))
+}
+
+/// Build a success line with a final hex field in one admitted allocation.
+fn hex_reply(
+    admission: &dyn td_alloc::Reservations,
+    id: u64,
+    fields: core::fmt::Arguments<'_>,
+    bytes: &[u8],
+) -> control::Result<String> {
+    use control::Error::Limit;
+    // The ID and at most three usize fields, separators included.
+    let mut scratch = [0; b"1\t\tok\t\t\t\t".len()
+        + (u64::MAX.ilog10() as usize + 1)
+        + 3 * (usize::MAX.ilog10() as usize + 1)];
+    let prefix = td_alloc::format_into(&mut scratch, format_args!("1\t{id}\tok\t{fields}\t"))
+        .map_err(|_| Limit)?;
+    let encoded = bytes.len().checked_mul(2).ok_or(Limit)?.max(1);
+    let length = prefix.len().checked_add(encoded).ok_or(Limit)?;
+    let mut reply = td_alloc::filled_vec(admission, length, 0).map_err(|_| Limit)?;
+    let (header, field) = reply.split_at_mut_checked(prefix.len()).ok_or(Limit)?;
+    header.copy_from_slice(prefix.as_bytes());
+    if bytes.is_empty() {
+        field.fill(b'-');
+    } else {
+        td_encoding::hex_into(bytes, field).ok_or(Limit)?;
+    }
+    String::from_utf8(reply).map_err(|_| control::Error::Protocol)
 }
 
 /// `N` then, per action, its name and, each in hex with `-` for none, its
