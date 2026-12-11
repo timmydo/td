@@ -2,7 +2,7 @@ use crate::types::Recipe;
 
 /// Build the native installer front end with the target Rust toolchain. The
 /// pure installer plan, the disk protector, whose recovery-key codec checks
-/// the completion page's key, and the toolkit are Cargo siblings. The
+/// the completion page's key, the reservation helpers and the toolkit are Cargo siblings. The
 /// toolkit's font, notices and Wayland codec reach the compositor tree by
 /// relative source paths. The protector's own dependencies, the TPM client,
 /// td-luks and td-json, are in its lock with their td-fido. td-luks mounts
@@ -91,6 +91,7 @@ mod tests {
         assert_eq!(
             siblings,
             [
+                "td-alloc = { path = \"../td-alloc\" }",
                 "td-install = { path = \"../td-install\" }",
                 "td-protector = { path = \"../td-protector\" }",
                 "td-ui = { path = \"../td-ui\" }",

@@ -266,28 +266,53 @@ fn all_installer_pages_paint_with_the_pinned_font() -> Result<(), String> {
 /// shows it. The surface must be large enough to hold the page (see
 /// `Welcome::new`).
 pub fn preview(width: usize, height: usize, scale: u8) -> Result<Vec<u8>, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    preview_pixels(&admission, width, height, scale).map(|(_, pixels)| pixels)
+}
+
+fn preview_pixels(
+    admission: &dyn td_alloc::Reservations,
+    width: usize,
+    height: usize,
+    scale: u8,
+) -> Result<(Surface, Vec<u8>), String> {
+    let diagnostic =
+        |error| td_alloc::format_in(admission, format_args!("{error:?}")).unwrap_or_default();
+    let scale = Scale::new(scale).map_err(diagnostic)?;
+    let surface = Surface::new(width, height, scale).map_err(diagnostic)?;
+    let page = Welcome::new(surface).ok_or_else(|| {
+        td_alloc::string_in(admission, "surface too small for the welcome page").unwrap_or_default()
+    })?;
+    let nav = nav::Nav::new(surface, nav::WELCOME).ok_or_else(|| {
+        td_alloc::string_in(admission, "no room for the step button").unwrap_or_default()
+    })?;
+    let mut pixels =
+        td_alloc::filled_vec(admission, width * height * 4, 0u8).map_err(|_| String::new())?;
     let font = td_ui::font::pinned()?;
-    let scale = Scale::new(scale).map_err(|error| format!("{error:?}"))?;
-    let surface = Surface::new(width, height, scale).map_err(|error| format!("{error:?}"))?;
-    let page = Welcome::new(surface).ok_or("surface too small for the welcome page")?;
-    let nav = nav::Nav::new(surface, nav::WELCOME).ok_or("no room for the step button")?;
-    let mut pixels = vec![0u8; width * height * 4];
-    let mut raster = Raster::new(&mut pixels, &font, surface, width * 4)
-        .map_err(|error| format!("{error:?}"))?;
-    raster
-        .paint(&page, surface.bounds())
-        .map_err(|error| format!("{error:?}"))?;
+    let mut raster = Raster::new(&mut pixels, &font, surface, width * 4).map_err(diagnostic)?;
+    raster.paint(&page, surface.bounds()).map_err(diagnostic)?;
     nav.emit(surface.bounds(), &mut |draw| raster.draw(draw));
-    Ok(pixels)
+    Ok((surface, pixels))
 }
 
 /// Renders the welcome page to a binary PPM (P6) image, `width` by `height`
 /// at `scale`, for a still-frame preview a caller can write out or inspect.
 pub fn preview_ppm(width: usize, height: usize, scale: u8) -> Result<Vec<u8>, String> {
-    let pixels = preview(width, height, scale)?;
-    let scale = Scale::new(scale).map_err(|error| format!("{error:?}"))?;
-    let surface = Surface::new(width, height, scale).map_err(|error| format!("{error:?}"))?;
-    let rgb =
-        td_ui::raster::rgb(&pixels, surface, width * 4).map_err(|error| format!("{error:?}"))?;
-    Ok(td_ui::raster::ppm(surface, &rgb))
+    let admission = td_alloc::Alloc::UNLIMITED;
+    preview_ppm_in(&admission, width, height, scale)
+}
+
+/// Uses the supplied reservation policy for preview pixel storage and encoding.
+pub fn preview_ppm_in(
+    admission: &dyn td_alloc::Reservations,
+    width: usize,
+    height: usize,
+    scale: u8,
+) -> Result<Vec<u8>, String> {
+    let (surface, pixels) = preview_pixels(admission, width, height, scale)?;
+    td_ui::driven::Frame::from_xrgb(surface, width * 4, pixels)
+        .and_then(|frame| frame.into_ppm_in(admission))
+        .map_err(|error| {
+            td_alloc::format_in(admission, format_args!("{error:?}")).unwrap_or_default()
+        })
 }

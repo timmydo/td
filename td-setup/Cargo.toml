@@ -15,6 +15,7 @@ license = "MIT"
 # The disk protector's recovery-key codec checks the key the completion page
 # shows; only its `recovery` module is named.
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-install = { path = "../td-install" }
 td-protector = { path = "../td-protector" }
 td-ui = { path = "../td-ui" }

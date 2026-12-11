@@ -368,3 +368,13 @@ fn preview_ppm_has_a_valid_p6_header_and_body_length() {
     // The first pixel is the chrome ground: RGB of CHROME (0xe1dbcf).
     assert_eq!(&ppm[header.len()..header.len() + 3], &[0xe1, 0xdb, 0xcf]);
 }
+
+#[test]
+fn welcome_ppm_needs_one_pixel_reservation() {
+    assert!(td_setup::preview_ppm_in(&td_alloc::Alloc::new(0), 800, 600, 1).is_err());
+    let ppm = td_setup::preview_ppm_in(&td_alloc::Alloc::new(1), 800, 600, 1).unwrap();
+    let xrgb = td_setup::preview(800, 600, 1).unwrap();
+    let surface = Surface::new(800, 600, Scale::default()).unwrap();
+    let rgb = td_ui::raster::rgb(&xrgb, surface, 800 * 4).unwrap();
+    assert_eq!(ppm, td_ui::raster::ppm(surface, &rgb));
+}

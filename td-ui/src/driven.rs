@@ -794,6 +794,20 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Adopt a painted XRGB buffer, dropping padding and retaining its capacity.
+    pub fn from_xrgb(
+        surface: Surface,
+        stride: usize,
+        mut pixels: Vec<u8>,
+    ) -> Result<Self, raster::Error> {
+        let len = XrgbBuffer::new(&mut pixels, surface, stride)?.pack_rgb();
+        pixels.truncate(len);
+        Ok(Self {
+            surface,
+            rgb: pixels,
+        })
+    }
+
     /// The frame as a binary PPM.
     pub fn ppm(&self) -> Vec<u8> {
         raster::ppm(self.surface, &self.rgb)

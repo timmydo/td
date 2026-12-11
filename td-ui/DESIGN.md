@@ -1443,8 +1443,8 @@ copies the binary image. `into_ppm_in` consumes a frame and uses its spare
 capacity for the P6 header, reserving through the caller only when needed.
 The disk usage, software and mixer previews consume their frames. `paint`
 supplies the default allowance.
-td-setup's `preview_ppm` uses `raster::rgb`
-and `raster::ppm` on its XRGB frame. The editor, photo and task manager
+td-setup adopts its painted XRGB allocation with `Frame::from_xrgb`
+and converts it to an owned PPM in place. The editor, photo and task manager
 previews use `XrgbBuffer::ppm_parts`. Each application writes the P6 header from stack scratch
 and the packed RGB body from the original XRGB storage.
 

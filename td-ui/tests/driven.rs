@@ -936,3 +936,15 @@ fn owned_ppm_reuses_spare_capacity_and_admits_tiny_frames() {
         assert!(frame(bad).into_ppm().is_err());
     }
 }
+
+#[test]
+fn adopting_an_xrgb_frame_keeps_its_allocation_and_skips_row_padding() {
+    let surface = Surface::new(1, 2, Scale::default()).unwrap();
+    let pixels = vec![3, 2, 1, 0, 9, 9, 9, 9, 6, 5, 4, 0, 8, 8, 8, 8, 7];
+    let base = pixels.as_ptr();
+    let frame = driven::Frame::from_xrgb(surface, 8, pixels).unwrap();
+    assert_eq!(frame.surface, surface);
+    assert_eq!(frame.rgb.as_ptr(), base);
+    assert_eq!(frame.rgb, [1, 2, 3, 4, 5, 6]);
+    assert!(driven::Frame::from_xrgb(surface, 8, vec![0; 15]).is_err());
+}

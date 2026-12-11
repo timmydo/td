@@ -3654,7 +3654,7 @@ td-setup/src/evidence.rs	allocating-constructor	1
 td-setup/src/evidence.rs	allocation-macro	4
 td-setup/src/evidence.rs	unchecked-growth-or-clone	5
 td-setup/src/lib.rs	allocating-conversion	2
-td-setup/src/lib.rs	allocation-macro	16
+td-setup/src/lib.rs	allocation-macro	8
 td-setup/src/lib.rs	unchecked-growth-or-clone	3
 td-setup/src/main.rs	allocating-conversion	1
 td-setup/src/nav.rs	allocation-macro	1
