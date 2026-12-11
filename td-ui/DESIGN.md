@@ -1436,7 +1436,7 @@ Columns of prose do not line up with the pixels it stands at.
 That is the accessibility question answered at the seam the
 toolkit already has: every widget emits its text as Unicode scalars, so nothing
 is retyped for the agent. `paint_in` takes the controller's reservation
-allowance for one XRGB pixel buffer. The no_std bitmap painter borrows
+allowance for one XRGB pixel buffer. `XrgbBuffer::capture_rgb` borrows
 the pinned face's cell rows, parsed once per process, and packs the result
 into the same allocation as tight RGB. The `Frame` owns those rows and its surface; its `ppm`
 writes the binary image. `paint` supplies the default allowance.

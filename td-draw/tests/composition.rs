@@ -54,3 +54,62 @@ fn headless_scene_streams_damage_and_lends_the_named_picture() {
     });
     assert_eq!(pixels, [Some([3, 2, 1, 255])]);
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn borrowed_psf_capture_packs_the_painted_frame_in_caller_storage() {
+    use td_draw::{GlyphStyle, XrgbBuffer};
+    use td_font::cell::CellFont;
+    use td_font::psf2::Face;
+
+    struct Letter(Surface);
+    impl Composition for Letter {
+        fn surface(&self) -> Surface {
+            self.0
+        }
+        fn emit(&self, clip: Rect, sink: &mut dyn FnMut(Draw)) {
+            sink(Draw {
+                clip,
+                primitive: Primitive::Glyph {
+                    x: 0,
+                    y: 0,
+                    scalar: 'A',
+                    style: GlyphStyle::regular(0x010203, 0),
+                },
+            });
+        }
+    }
+
+    let mut file = vec![0x72, 0xb5, 0x4a, 0x86];
+    for word in [0u32, 32, 1, 2, 16, 16, 8] {
+        file.extend_from_slice(&word.to_le_bytes());
+    }
+    file.extend_from_slice(&[0; 16]);
+    file.extend_from_slice(&[0x80; 16]);
+    file.extend_from_slice(b" \xffA\xff");
+    let face = Face::parse(&file).unwrap();
+    let mut words = [0; 257];
+    let index = face.index_in(&mut words[..]).unwrap();
+    let cells = CellFont::new(&index, face.bitmaps().1).unwrap();
+    let surface = Surface::new(2, 1, Default::default()).unwrap();
+    let mut pixels = [0x78; 16];
+    let bad = Letter(Surface {
+        width: 1,
+        ..surface
+    });
+    assert!(XrgbBuffer::new(&mut pixels, surface, 12)
+        .unwrap()
+        .capture_rgb(&bad, &cells)
+        .is_err());
+    assert_eq!(pixels, [0x78; 16]);
+    let len = XrgbBuffer::new(&mut pixels, surface, 12)
+        .unwrap()
+        .capture_rgb(&Letter(surface), &cells)
+        .unwrap();
+    assert_eq!(len, 6);
+    assert_eq!(
+        pixels.get(..len),
+        Some([1, 2, 3, 0x78, 0x78, 0x78].as_slice())
+    );
+    assert_eq!(pixels.get(8..), Some([0x78; 8].as_slice()));
+}

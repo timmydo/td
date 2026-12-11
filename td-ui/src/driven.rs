@@ -832,9 +832,7 @@ pub fn paint_in(
     let stride = surface.width * 4;
     let mut pixels = td_alloc::filled_vec(admission, stride * surface.height, 0)
         .map_err(|_| raster::Error::Limit)?;
-    let mut buffer = XrgbBuffer::new(&mut pixels, surface, stride)?;
-    buffer.paint_bitmap(composition, surface.bounds(), |scalar| font.rows(scalar))?;
-    let len = buffer.pack_rgb();
+    let len = XrgbBuffer::new(&mut pixels, surface, stride)?.capture_rgb(composition, &font)?;
     pixels.truncate(len);
     Ok(Frame {
         surface,

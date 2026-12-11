@@ -62,6 +62,17 @@ impl<'a> XrgbBuffer<'a> {
         Ok(())
     }
 
+    /// Paint the full scene over the existing pixels through a borrowed PSF2
+    /// cell face. Return the length of the packed RGB prefix.
+    pub fn capture_rgb<S: AsRef<[u32]>>(
+        mut self,
+        scene: &(impl Composition + ?Sized),
+        font: &td_font::cell::CellFont<'_, S>,
+    ) -> Result<usize, GeometryError> {
+        self.paint_bitmap(scene, self.surface.bounds(), |scalar| font.rows(scalar))?;
+        Ok(self.pack_rgb())
+    }
+
     /// Visible pixels only, excluding row padding and trailing storage.
     pub fn row_mut(&mut self, y: usize) -> Option<&mut [[u8; 4]]> {
         if y >= self.surface.height {
