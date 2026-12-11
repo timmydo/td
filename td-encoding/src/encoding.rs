@@ -15,11 +15,26 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 /// `bytes` as lowercase hexadecimal, two digits a byte.
 pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        out.push(digit(HEX, byte >> 4));
-        out.push(digit(HEX, byte & 0x0f));
+    for &byte in bytes {
+        for digit in hex_pair(byte) {
+            out.push(char::from(digit));
+        }
     }
     out
+}
+
+fn hex_pair(byte: u8) -> [u8; 2] {
+    [symbol(HEX, byte >> 4), symbol(HEX, byte & 15)]
+}
+
+/// Write lowercase hexadecimal into the output prefix. Short storage is untouched.
+pub fn hex_into(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
+    let length = bytes.len().checked_mul(2)?;
+    let output = out.get_mut(..length)?;
+    for (pair, &byte) in output.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        *pair = hex_pair(byte);
+    }
+    Some(length)
 }
 
 /// The bytes lowercase hexadecimal `text` spells, or `None` for an odd
@@ -152,12 +167,6 @@ fn sextet(byte: u8) -> Option<u8> {
         b'/' => Some(63),
         _ => None,
     }
-}
-
-/// The alphabet symbol for a masked value; out of range would be a bug,
-/// answered with `?` rather than a panic.
-fn digit(alphabet: &[u8], value: u8) -> char {
-    char::from(symbol(alphabet, value))
 }
 
 fn symbol(alphabet: &[u8], value: u8) -> u8 {

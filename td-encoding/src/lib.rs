@@ -1,6 +1,6 @@
 //! Byte encodings td's crates each kept a copy of: lowercase hexadecimal
 //! both ways, and base64 (RFC 4648 §4, the standard alphabet with `=`
-//! padding) both ways. Base64's `_into` forms write to a caller's buffer
+//! padding) both ways. The `_into` forms write to a caller's buffer
 //! and allocate nothing, for callers whose growth goes through td-alloc.
 //!
 //! `no_std` over td-std. The code is `encoding.rs`, which crates built
@@ -14,7 +14,7 @@
 
 mod encoding;
 
-pub use encoding::{base64, base64_into, from_base64, from_base64_into, from_hex, hex};
+pub use encoding::{base64, base64_into, from_base64, from_base64_into, from_hex, hex, hex_into};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -30,6 +30,21 @@ mod tests {
         assert_eq!(from_hex(&text).unwrap(), all);
         assert_eq!(hex(b""), "");
         assert_eq!(from_hex(""), Some(Vec::new()));
+    }
+
+    #[test]
+    fn bounded_hex_uses_only_the_complete_prefix() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let expected = hex(&bytes);
+        let mut output = [b'!'; 513];
+        assert_eq!(hex_into(&bytes, &mut output[..511]), None);
+        assert_eq!(output, [b'!'; 513]);
+        assert_eq!(hex_into(&bytes, &mut output[..512]), Some(512));
+        assert_eq!(&output[..512], expected.as_bytes());
+        assert_eq!(hex_into(&bytes, &mut output), Some(512));
+        assert_eq!(output[512], b'!');
+        assert_eq!(hex_into(&[], &mut output), Some(0));
+        assert_eq!(&output[..512], expected.as_bytes());
     }
 
     #[test]

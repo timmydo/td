@@ -1761,7 +1761,7 @@ td-editor/src/wayland.rs	heap-owner	1
 td-editor/src/wayland.rs	unchecked-growth-or-clone	50
 td-encoding/src/encoding.rs	allocating-constructor	3
 td-encoding/src/encoding.rs	allocating-conversion	1
-td-encoding/src/encoding.rs	unchecked-growth-or-clone	4
+td-encoding/src/encoding.rs	unchecked-growth-or-clone	3
 td-fat/src/lib.rs	allocating-conversion	5
 td-fat/src/lib.rs	allocation-macro	10
 td-fat/src/lib.rs	unchecked-growth-or-clone	13
