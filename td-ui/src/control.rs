@@ -235,13 +235,25 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn unhex(value: &str) -> Result<Vec<u8>> {
-    if value == "-" {
-        return Ok(Vec::new());
+    td_encoding::from_hex(hex_field(value)?).ok_or(Error::Protocol)
+}
+
+/// Borrow the bytes of one hex field in caller storage. A field outside the
+/// wire grammar or larger than the supplied buffer is a protocol error.
+/// After an invalid digit, storage may contain a decoded prefix.
+pub fn unhex_into<'a>(value: &str, out: &'a mut [u8]) -> Result<&'a [u8]> {
+    let len =
+        td_encoding::from_hex_into(hex_field(value)?.as_bytes(), out).ok_or(Error::Protocol)?;
+    out.get(..len).ok_or(Error::Protocol)
+}
+
+fn hex_field(value: &str) -> Result<&str> {
+    match value {
+        "-" => Ok(""),
+        "" => Err(Error::Protocol),
+        _ if value.len() > MAX_FRAME => Err(Error::Protocol),
+        _ => Ok(value),
     }
-    if value.is_empty() || value.len() > MAX_FRAME || !value.len().is_multiple_of(2) {
-        return Err(Error::Protocol);
-    }
-    td_encoding::from_hex(value).ok_or(Error::Protocol)
 }
 
 #[cfg(test)]
@@ -398,6 +410,23 @@ mod tests {
             })
         );
         assert_eq!(envelope::<Own>(b"1\t9\tx").map(|e| e.id), Ok(9));
+    }
+
+    #[test]
+    fn bounded_hex_fields_keep_the_wire_grammar() {
+        let mut out = [0x55; 3];
+        assert_eq!(unhex_into("-", &mut out).unwrap(), b"");
+        assert_eq!(out, [0x55; 3]);
+        assert_eq!(unhex_into("00ff", &mut out).unwrap(), &[0, 255]);
+        assert_eq!(out[2], 0x55);
+        assert_eq!(unhex_into("00ff", &mut out[..1]), Err(Error::Protocol));
+        for bad in ["", "--", "0", "AB", " 0", "00zz"] {
+            assert_eq!(unhex_into(bad, &mut out), Err(Error::Protocol));
+        }
+        let max = "ab".repeat(MAX_FRAME / 2);
+        let mut bytes = vec![0; MAX_FRAME / 2 + 1];
+        assert_eq!(unhex_into(&max, &mut bytes).unwrap().len(), MAX_FRAME / 2);
+        assert_eq!(unhex_into(&(max + "ab"), &mut bytes), Err(Error::Protocol));
     }
 
     #[test]
