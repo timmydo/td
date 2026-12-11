@@ -11,6 +11,7 @@ pub fn recipe() -> Recipe {
             "td-fs",
             "td-remote",
             "td-draw",
+            "td-encoding",
             "td-ui",
             "td-font",
             "td-coverage",

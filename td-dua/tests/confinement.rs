@@ -191,6 +191,7 @@ fn the_manifest_names_allocation_calendar_json_and_the_toolkit() {
             "td-coverage",
             "td-draw",
             "td-dua",
+            "td-encoding",
             "td-font",
             "td-json",
             "td-math",

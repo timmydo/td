@@ -292,6 +292,7 @@ dependencies = [
  "td-alloc",
  "td-coverage",
  "td-draw",
+ "td-encoding",
  "td-font",
  "td-pixels",
 ]

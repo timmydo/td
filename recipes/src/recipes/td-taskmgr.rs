@@ -6,6 +6,7 @@ pub fn recipe() -> Recipe {
         .local_source_trees(&[
             "td-alloc",
             "td-draw",
+            "td-encoding",
             "td-ui",
             "td-font",
             "td-coverage",
@@ -37,6 +38,7 @@ mod tests {
             Some(vec![
                 "td-alloc".into(),
                 "td-draw".into(),
+                "td-encoding".into(),
                 "td-ui".into(),
                 "td-font".into(),
                 "td-coverage".into(),

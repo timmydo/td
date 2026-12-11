@@ -256,15 +256,15 @@ it, as a Cargo path dependency resolved offline from the checkout. It is not
 a runtime library, a plugin host or a general Wayland toolkit, and it does
 not claim third-party toolkit compatibility. Its themes are palettes
 compiled in, chosen by name; a user cannot define one. It carries
-no foreign payload and no external crate; its manifest names five td
-siblings, td-alloc, td-coverage, td-draw, td-font and td-pixels, and its lock lists exactly
-its own package, those five and their td-math and td-std, which its
+no foreign payload and no external crate; its manifest names six td
+siblings, td-alloc, td-coverage, td-draw, td-encoding, td-font and td-pixels, and its lock lists exactly
+its own package, those six and their td-math and td-std, which its
 confinement tests pin.
 
 A consumer names it as `td-ui = { path = "../td-ui" }`. That is the one
 sibling-dependency spelling `builder/src/affected.rs` admits, and the
 consumer's lock then lists exactly its own package, td-ui and td-ui's
-own siblings (td-alloc, td-coverage, td-draw, td-font, td-math, td-pixels, td-std), and any
+own siblings (td-alloc, td-coverage, td-draw, td-encoding, td-font, td-math, td-pixels, td-std), and any
 other td crate it names the same way (td-news, td-mail and td-agent also
 name td's shared library crates, td-json, td-toml and td-fetch-client
 among them). A program that depends on td-ui is built by a cargo recipe
@@ -272,7 +272,7 @@ that stages sibling source trees (`local_source_trees`, the td-net
 shape); a flat-staged direct-rustc recipe cannot link a second crate.
 td-portal, td-taskmgr, td-editor, td-news, td-mail, td-review, td-agent,
 td-setup, td-mixer and td-term are built that way: each stages `td-ui`, `td-draw` (its drawing commands, fixed-cell and hint runs, and palette roles),
-`td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
+`td-encoding` (the control protocol’s hexadecimal codec), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
 reader, rasterizer and stroker, their arithmetic and its heap facade),
 and `td-compositor` because td-ui mounts the font and wire modules from
 it, beside its own tree. td-portal, td-setup and td-agent stage further

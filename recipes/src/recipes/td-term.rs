@@ -11,7 +11,7 @@ use crate::types::Recipe;
 /// td-term: the td-photo shape. td-fs, whose atomic replace installs the
 /// runtime terminfo entry and whose bounded read takes the status and
 /// passwd files, is staged too. Its lock lists only itself, td-alloc,
-/// td-fs, td-pty and td-ui with td-ui's td-draw, td-coverage, td-pixels, td-font, td-math and
+/// td-fs, td-pty and td-ui with td-ui's td-draw, td-encoding, td-coverage, td-pixels, td-font, td-math and
 /// td-std, so the
 /// closure is std and the vendor set is
 /// empty; the binary
@@ -26,6 +26,7 @@ pub fn recipe() -> Recipe {
             "td-alloc",
             "td-pty",
             "td-draw",
+            "td-encoding",
             "td-ui",
             "td-font",
             "td-coverage",
@@ -59,6 +60,7 @@ mod tests {
                 "td-alloc".into(),
                 "td-pty".into(),
                 "td-draw".into(),
+                "td-encoding".into(),
                 "td-ui".into(),
                 "td-font".into(),
                 "td-coverage".into(),

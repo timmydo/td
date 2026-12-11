@@ -231,16 +231,7 @@ pub fn hex(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "-".into();
     }
-    const DIGITS: &[u8] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        for index in [usize::from(byte >> 4), usize::from(byte & 15)] {
-            if let Some(&digit) = DIGITS.get(index) {
-                out.push(char::from(digit));
-            }
-        }
-    }
-    out
+    td_encoding::hex(bytes)
 }
 
 pub fn unhex(value: &str) -> Result<Vec<u8>> {
@@ -250,24 +241,7 @@ pub fn unhex(value: &str) -> Result<Vec<u8>> {
     if value.is_empty() || value.len() > MAX_FRAME || !value.len().is_multiple_of(2) {
         return Err(Error::Protocol);
     }
-    let digit = |b: u8| -> Result<u8> {
-        match b {
-            b'0'..=b'9' => Ok(b - b'0'),
-            b'a'..=b'f' => Ok(b - b'a' + 10),
-            _ => Err(Error::Protocol),
-        }
-    };
-    value
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let high = digit(*pair.first().ok_or(Error::Protocol)?)?;
-            let low = digit(*pair.get(1).ok_or(Error::Protocol)?)?;
-            Ok(high * 16 + low)
-        })
-        .collect()
+    td_encoding::from_hex(value).ok_or(Error::Protocol)
 }
 
 #[cfg(test)]
