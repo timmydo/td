@@ -1252,7 +1252,7 @@ fn wanted_policy_lines(
             keys.push_str(&format!(" {}", ssh_policy::SSHD_USER_AUTHORIZED_KEYS));
         }
         keys
-    } else if user == "td-admin" && desktop {
+    } else if user == "td-admin" {
         "/var/lib/td-admin/authorized_keys".to_string()
     } else {
         ssh_policy::SSHD_AUTHORIZED_KEYS.to_string()
@@ -1262,15 +1262,13 @@ fn wanted_policy_lines(
         "permitrootlogin no".to_string(),
         format!("authorizedkeysfile {keys}"),
     ];
-    match (form, desktop) {
-        (Form::Ordinary, false) => lines.push("allowusers none".to_string()),
-        (_, true) => {
-            lines.push(format!("allowusers {POLICY_PRIMARY}"));
-            lines.push("allowusers td-admin".to_string());
-        }
-        (Form::Enforced, false) => lines.push(format!("allowusers {POLICY_PRIMARY}")),
+    if desktop || form == Form::Enforced {
+        lines.push(format!("allowusers {POLICY_PRIMARY}"));
+        lines.push("allowusers td-admin".to_string());
+    } else {
+        lines.push("allowusers none".to_string());
     }
-    if user == "td-admin" && desktop {
+    if user == "td-admin" {
         lines.push("forcecommand /bin/td-admin ssh".to_string());
         lines.push("permittty no".to_string());
         lines.push("maxsessions 1".to_string());

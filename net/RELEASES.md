@@ -14,7 +14,7 @@ the publisher applied security fixes. It is a td protocol, not TUF.
 
 The operator provisions a root document and profile out of band with
 `td-net release init STATE ROOT PROFILE`. Supported profiles are
-`system-x86-64` and `server-x86-64`; only the desktop ships td-admin.
+`system-x86-64` and `server-x86-64`. Both ship td-admin.
 Protect client state: copying or deleting it loses replay protection.
 There is no network trust-on-first-use, automatic source fallback or automatic
 key recovery. Explicit local recovery is specified in `td-update/ADMIN.md`.

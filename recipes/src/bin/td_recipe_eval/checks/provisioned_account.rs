@@ -29,6 +29,7 @@ use encoding::from_base64;
 /// from its provision.
 const USERNAME: &str = td_recipe::td_boot_protocol::PROVISIONED_NAME_PATH;
 const AUTHORIZED_KEYS: &str = td_recipe::td_boot_protocol::PROVISIONED_KEYS_PATH;
+const ADMIN_KEYS: &str = "@var/lib/td-admin/authorized_keys";
 pub(crate) const KEY_TYPE: &str = "ssh-ed25519";
 const MAX_KEYS: usize = 64;
 const MAX_COMMENT: usize = 256;
@@ -48,6 +49,7 @@ const RESERVED_ACCOUNT_PREFIXES: &[&str] = &[
 pub(crate) struct ProvisionedAccount {
     name: String,
     keys: Vec<String>,
+    admin_key: Option<String>,
 }
 
 impl ProvisionedAccount {
@@ -56,6 +58,16 @@ impl ProvisionedAccount {
     /// skipped and a repeated key is kept once. At least one key is required:
     /// a server's only login is SSH.
     pub(crate) fn new(stem: &str, name: &str, public_keys: &str) -> Result<Self, String> {
+        Self::with_admin(stem, name, public_keys, None, false)
+    }
+
+    pub(crate) fn with_admin(
+        stem: &str,
+        name: &str,
+        public_keys: &str,
+        admin: Option<&str>,
+        discovered: bool,
+    ) -> Result<Self, String> {
         check_name(stem, name).map_err(|error| format!("account name {name:?}: {error}"))?;
         let mut keys: Vec<String> = Vec::new();
         for (number, line) in public_keys.lines().enumerate() {
@@ -73,16 +85,40 @@ impl ProvisionedAccount {
         if keys.is_empty() {
             return Err("a server account needs at least one ssh-ed25519 public key".into());
         }
-        if keys.len() > MAX_KEYS {
-            return Err(format!(
-                "{} public keys exceed the {MAX_KEYS}-key bound",
-                keys.len()
-            ));
-        }
-        Ok(Self {
+        let mut account = Self {
             name: name.to_owned(),
             keys,
-        })
+            admin_key: None,
+        };
+        if let Some(admin) = admin {
+            account.enroll_admin(admin, discovered)?;
+        }
+        if account.keys.len() > MAX_KEYS {
+            return Err(format!(
+                "{} public keys exceed the {MAX_KEYS}-key bound",
+                account.keys.len()
+            ));
+        }
+        Ok(account)
+    }
+
+    pub(crate) fn enroll_admin(&mut self, text: &str, discovered: bool) -> Result<(), String> {
+        let mut lines = text.lines();
+        let line = lines.next().ok_or("empty admin public key")?;
+        if lines.next().is_some() {
+            return Err("expected one admin public key line".into());
+        }
+        let key = parse_key(line)?;
+        let blob = key.split(' ').nth(1);
+        let is_login_key = |login: &String| login.split(' ').nth(1) == blob;
+        if self.keys.iter().any(is_login_key) {
+            if !discovered || self.keys.len() == 1 {
+                return Err("supply a separate primary login key with --authorized-keys".into());
+            }
+            self.keys.retain(|login| !is_login_key(login));
+        }
+        self.admin_key = Some(key);
+        Ok(())
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -114,18 +150,14 @@ impl ProvisionedAccount {
     /// 0755: `mkfs.btrfs --rootdir` copies modes verbatim, and the guest
     /// requires exactly these.
     pub(crate) fn stage(&self, seed: &Path) -> Result<(), String> {
-        for directory in ["@var/lib", "@var/lib/td"] {
+        let admin_dir = self.admin_key.as_ref().map(|_| "@var/lib/td-admin");
+        for directory in ["@var/lib", "@var/lib/td"].into_iter().chain(admin_dir) {
             let path = seed.join(directory);
             fs::create_dir_all(&path)
                 .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o755)))
                 .map_err(|error| format!("create {}: {error}", path.display()))?;
         }
-        let mut keys = self.keys.join("\n");
-        keys.push('\n');
-        for (relative, contents) in [
-            (USERNAME, format!("{}\n", self.name)),
-            (AUTHORIZED_KEYS, keys),
-        ] {
+        let write_line = |relative: &str, contents: &str| {
             let path = seed.join(relative);
             OpenOptions::new()
                 .write(true)
@@ -133,10 +165,15 @@ impl ProvisionedAccount {
                 .mode(0o644)
                 .open(&path)
                 .and_then(|mut file| {
-                    file.write_all(contents.as_bytes())?;
+                    writeln!(file, "{contents}")?;
                     file.set_permissions(fs::Permissions::from_mode(0o644))
                 })
-                .map_err(|error| format!("write {}: {error}", path.display()))?;
+                .map_err(|error| format!("write {}: {error}", path.display()))
+        };
+        write_line(USERNAME, &self.name)?;
+        write_line(AUTHORIZED_KEYS, &self.keys.join("\n"))?;
+        if let Some(key) = &self.admin_key {
+            write_line(ADMIN_KEYS, key)?;
         }
         Ok(())
     }
@@ -361,6 +398,13 @@ mod tests {
             })
             .collect();
         assert!(ProvisionedAccount::new(STEM, "ada", &many).is_err());
+        let admin = many.lines().next().unwrap();
+        assert_eq!(
+            ProvisionedAccount::with_admin(STEM, "ada", &many, Some(admin), true)
+                .unwrap()
+                .key_count(),
+            MAX_KEYS
+        );
         let bounded: String = many
             .lines()
             .skip(1)
@@ -380,8 +424,13 @@ mod tests {
         let seed = crate::test_temp::TempDir::new("td-provisioned-account").unwrap();
         fs::create_dir(seed.path().join("@var")).unwrap();
         let key = blob(KEY_TYPE, &[7; 32]);
-        let account =
+        let mut account =
             ProvisionedAccount::new(STEM, "ada", &format!("{KEY_TYPE} {key} c\n")).unwrap();
+        let admin = format!("{KEY_TYPE} {} admin", blob(KEY_TYPE, &[9; 32]));
+        assert!(account
+            .enroll_admin(&format!("{admin}\n{admin}"), false)
+            .is_err());
+        account.enroll_admin(&admin, false).unwrap();
         account.stage(seed.path()).unwrap();
         let mode = |relative: &str| {
             fs::symlink_metadata(seed.path().join(relative))
@@ -397,9 +446,15 @@ mod tests {
             fs::read_to_string(seed.path().join(AUTHORIZED_KEYS)).unwrap(),
             format!("{KEY_TYPE} {key} c\n")
         );
+        assert_eq!(
+            fs::read_to_string(seed.path().join(ADMIN_KEYS)).unwrap(),
+            format!("{admin}\n")
+        );
         for (relative, expected) in [
             ("@var/lib", 0o755),
             ("@var/lib/td", 0o755),
+            ("@var/lib/td-admin", 0o755),
+            (ADMIN_KEYS, 0o644),
             (USERNAME, 0o644),
             (AUTHORIZED_KEYS, 0o644),
         ] {
@@ -407,6 +462,19 @@ mod tests {
         }
         // A second stage would overwrite what an earlier writer left: refused.
         assert!(account.stage(seed.path()).is_err());
+    }
+
+    #[test]
+    fn admin_key_is_excluded_from_primary_discovery_by_blob() {
+        let admin = format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[9; 32]));
+        let login = format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[1; 32]));
+        let mut account = ProvisionedAccount::new(STEM, "ada", &admin).unwrap();
+        assert!(account.enroll_admin(&admin, true).is_err());
+        let mut account =
+            ProvisionedAccount::new(STEM, "ada", &format!("{admin} copy\n{login}")).unwrap();
+        assert!(account.enroll_admin(&admin, false).is_err());
+        account.enroll_admin(&admin, true).unwrap();
+        assert_eq!(account.keys, [login]);
     }
 
     /// The guest names the same paths: its sshd policy and the saved name.

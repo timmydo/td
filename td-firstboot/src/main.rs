@@ -3070,7 +3070,9 @@ mod ssh_forms {
                 assert!(!desktop.contains(ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS));
                 assert!(!desktop.contains(ssh_policy::SSHD_METADATA_AUTHORIZED_KEYS));
                 let server = ssh_policy::config(name, form, Provisioned::Server);
-                assert!(!server.contains("td-admin"));
+                let admin = server.split_once("Match User td-admin\n").unwrap().1;
+                let admin = admin.split_once("Match User ").unwrap().0;
+                assert_eq!(admin, "\tAuthorizedKeysFile /var/lib/td-admin/authorized_keys\n\tForceCommand /bin/td-admin ssh\n\tPermitTTY no\n\tMaxSessions 1\n");
                 assert_eq!(
                     server.contains(".ssh/authorized_keys"),
                     form == Form::Ordinary

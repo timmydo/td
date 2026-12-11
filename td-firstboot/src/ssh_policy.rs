@@ -50,12 +50,9 @@ pub fn config(primary_name: &str, form: Form, provisioned: Provisioned) -> Strin
     let allow = match (provisioned, form) {
         (Provisioned::No, _) => format!("AllowUsers {primary_name} td-admin\n"),
         (Provisioned::Server, Form::Ordinary) => String::new(),
-        (Provisioned::Server, Form::Enforced) => format!("AllowUsers {primary_name}\n"),
+        (Provisioned::Server, Form::Enforced) => format!("AllowUsers {primary_name} td-admin\n"),
     };
-    let admin = match provisioned {
-        Provisioned::No => "Match User td-admin\n\tAuthorizedKeysFile /var/lib/td-admin/authorized_keys\n\tForceCommand /bin/td-admin ssh\n\tPermitTTY no\n\tMaxSessions 1\n",
-        Provisioned::Server => "",
-    };
+    let admin = "Match User td-admin\n\tAuthorizedKeysFile /var/lib/td-admin/authorized_keys\n\tForceCommand /bin/td-admin ssh\n\tPermitTTY no\n\tMaxSessions 1\n";
     let remote_keys = match (provisioned, form) {
         (Provisioned::No, _) | (Provisioned::Server, Form::Ordinary) => {
             format!(" {SSHD_USER_AUTHORIZED_KEYS}")

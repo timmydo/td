@@ -839,9 +839,11 @@ const SERVER: SystemDef = SystemDef {
     hostname: "td-server",
     motd: "\n  td server - a source-built, Rust-first Linux.\n  \
            td-svc supervises the system units and td-sshd; nothing graphical runs.\n  \
-           The system is immutable: rebuild the image and replace the machine to change it.\n\n",
+           A provisioned td-admin SSH key can update the installed deployment.\n\n",
     users: &[
         ROOT_ACCOUNT,
+        ADMIN_ACCOUNT,
+        ADMIN_BUILD_ACCOUNT,
         PROFILER_ACCOUNT,
         NETD_ACCOUNT,
         PRIMARY_ACCOUNT,
@@ -1763,6 +1765,7 @@ const SERVER_TD_SVC_UNITS: &[&str] = &[
     "cloud-metadata",
     "bootsuccess",
     "healthwatch",
+    "td-admin",
     "sshd",
 ];
 
@@ -2042,6 +2045,14 @@ fn build_server_td_svc_conf() -> String {
          exec=/etc/{HEALTHWATCH_ETC_NAME}\n\
          after=bootsuccess\n\
          timeout={healthwatch}\n\
+         \n\
+         [td-admin]\n\
+         type=daemon\n\
+         exec=/bin/td-admin serve\n\
+         after={sysinit}\n\
+         restart=always\n\
+         stop=leaf\n\
+         log=/var/log/svc/td-admin.log\n\
          \n\
          [sshd]\n\
          type=daemon\n\
@@ -5922,22 +5933,20 @@ fn collect_root_steps(
         from: "{in:td-jail}".into(),
         dest: "{root}/real-root{in:td-jail}".into(),
     })?;
-    // In-guest update, installation, the installer wizard, the development
-    // VM bridge and the graphical session substrate: an immutable server is
-    // replaced, not updated or installed from, and has no seat or session.
+    add(Step::CopyTree {
+        from: "{in:td-update}".into(),
+        dest: "{root}/real-root{in:td-update}".into(),
+    })?;
+    for link in [
+        "{root}/real-root/bin/td-update",
+        "{root}/real-root/bin/td-admin",
+    ] {
+        add(Step::Symlink {
+            target: "{in:td-update}/bin/td-update".into(),
+            link: link.into(),
+        })?;
+    }
     if sys.desktop() {
-        add(Step::CopyTree {
-            from: "{in:td-update}".into(),
-            dest: "{root}/real-root{in:td-update}".into(),
-        })?;
-        add(Step::Symlink {
-            target: "{in:td-update}/bin/td-update".into(),
-            link: "{root}/real-root/bin/td-update".into(),
-        })?;
-        add(Step::Symlink {
-            target: "{in:td-update}/bin/td-update".into(),
-            link: "{root}/real-root/bin/td-admin".into(),
-        })?;
         // The installer core a live boot serves from, started by td-authd for
         // the installer wizard below.
         add(Step::CopyTree {
@@ -7076,7 +7085,6 @@ const DESKTOP_INPUTS: &[&str] = &[
     "td-mixer",
     "td-seatd",
     "td-vm-guest",
-    "td-update",
     "td-install",
     "td-setup",
     "td-audio",
@@ -19355,6 +19363,7 @@ mod server_tests {
                 "td-svc",
                 "td-term-terminfo",
                 "td-txt",
+                "td-update",
                 "td-util",
                 "tzdata",
                 "uutils",
@@ -19375,7 +19384,6 @@ mod server_tests {
             "td-busd",
             "td-portal",
             "td-authd",
-            "td-update",
             "td-install",
             "td-setup",
             "td-vm-guest",
@@ -19600,9 +19608,11 @@ mod server_tests {
             assert!(valid_account_name(user.name), "{}", user.name);
             assert!(valid_home(user.uid, user.home), "{}", user.name);
             assert!(
-                user.shell
-                    .strip_prefix("/bin/")
-                    .is_some_and(|a| TD_SH_APPLETS.contains(&a) || UUTILS_APPLETS.contains(&a)),
+                (user.uid == ADMIN_ACCOUNT.uid && user.shell == "/bin/td-admin")
+                    || user
+                        .shell
+                        .strip_prefix("/bin/")
+                        .is_some_and(|a| TD_SH_APPLETS.contains(&a) || UUTILS_APPLETS.contains(&a)),
                 "{}",
                 user.name
             );

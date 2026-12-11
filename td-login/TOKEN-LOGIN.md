@@ -825,8 +825,10 @@ over it. A deployment that does not lock root reads it as root's
 "The rollback window"), which is why firstboot warns while it holds a
 key.
 
-On the server profile alone, the enforced form restricts `AllowUsers`
-to the primary and omits its home key file. Stage 1 publishes the
+On the server profile, the enforced form restricts `AllowUsers` to the
+primary and td-admin and omits the primary's home key file. Both forms
+confine td-admin to its forced command and its administrator key file.
+Stage 1 publishes the
 validated profile's SSH configuration atomically before starting sshd.
 The console cutover record written alongside it identifies local login
 state and is independent of the desktop SSH configuration.

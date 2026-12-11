@@ -1744,9 +1744,9 @@ desktop (`system-x86-64`) is everything above. The server
 (`server-x86-64`) runs the same supervisor and boot path, and the same
 inittab but for `run`'s Ctrl-Alt-Del option, which it leaves at the
 ordered reboot (§9). Its
-accounts are the desktop's root, primary (UID 1000), profiler and
-td-sshd privilege-separation accounts, without the td-admin,
-td-admin-build, compositor, broker, portal, audio, installer or notebook
+accounts include the desktop's root, primary (UID 1000), profiler,
+td-sshd privilege-separation, td-admin and td-admin-build accounts.
+It omits the compositor, broker, portal, audio, installer and notebook
 accounts. Its principal table still
 reserves the primary session's identities, which the account preflight
 requires; no account holds them. It has no notebook row: the preflight
@@ -1754,7 +1754,7 @@ requires an active notebook's account
 (`applications/privilege-separation.md`, the personal notebook), and
 the server ships none. Its table is the desktop's units
 restricted to what a headless machine needs: hostname, td-firstboot,
-rootcheck, the profiler and its evidence, netup, network, sshd and
+rootcheck, the profiler and its evidence, netup, network, td-admin, sshd and
 bootsuccess, plus the server's own metadata, cloud-metadata and
 healthwatch. The desktop's `zram` oneshot, which turns on compressed swap
 in RAM (`unsafe/td-init.md`, `swapon(2)`), is not among them: a server has no
@@ -1784,10 +1784,8 @@ machine stays up. Otherwise it prints `TD-SERVER-HEALTH-REBOOT` and asks
 td-svc to reboot. A candidate therefore spends its attempts unattended
 and td-boot's countdown falls back to the previous deployment (td-boot
 owns that contract). A machine with no console would otherwise hold an
-unreachable candidate until someone power-cycled it. No shipped path
-delivers a candidate to a server yet: it carries no updater, and an
-operator replaces the machine instead. The countdown governs the first
-such path to land, and today the oracle's installed fixture.
+unreachable candidate until someone power-cycled it. A disk image
+provisioned with an admin key can receive a candidate through td-admin.
 
 An acknowledged deployment that fails health reboots too, so a fault
 that persists across boots repeats as a reboot loop, unbounded; a
@@ -1857,8 +1855,11 @@ comments are kept. The image is td-install/DESIGN.md §4's layout at a
 deployment's EFI-stub kernel as the removable-media loader and a selector
 carrying the volume's UUID. The volume carries the deployment as `current`
 and the provisioned pair, all owned by guest root. It carries no test
-scaffolding. The image is immutable: no shipped path delivers it a
-candidate, and a newer image replaces the machine. `--vhd` appends a
+scaffolding. For a raw disk or VHD, `--admin-key FILE` grants the fixed
+td-admin SSH operations to one explicitly supplied Ed25519 public key.
+The administrator can install a new server deployment on demand.
+Persistent state in `@var` survives activation and rollback.
+`--vhd` appends a
 fixed-disk VHD footer, the disk format Azure takes and AWS imports, at most
 2040 GiB. Its size field is the disk and its CHS geometry the largest, which
 every reader takes to mean the size field. "Cloud images" below says what

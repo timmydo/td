@@ -493,8 +493,8 @@ recipes/src/bin/td_recipe_eval/checks/bundle.rs	allocation-macro	73
 recipes/src/bin/td_recipe_eval/checks/bundle.rs	unchecked-growth-or-clone	4
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocating-constructor	1
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocating-conversion	9
-recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocation-macro	17
-recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	unchecked-growth-or-clone	8
+recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocation-macro	16
+recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	unchecked-growth-or-clone	7
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-constructor	10
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-conversion	228
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocation-macro	335
@@ -3767,9 +3767,9 @@ td-source-scan/src/lib.rs	allocation-macro	2
 td-source-scan/src/lib.rs	unchecked-growth-or-clone	21
 td-ssh-interop/src/main.rs	allocating-constructor	1
 td-ssh-interop/src/main.rs	allocating-conversion	133
-td-ssh-interop/src/main.rs	allocation-macro	101
+td-ssh-interop/src/main.rs	allocation-macro	100
 td-ssh-interop/src/main.rs	heap-owner	2
-td-ssh-interop/src/main.rs	unchecked-growth-or-clone	32
+td-ssh-interop/src/main.rs	unchecked-growth-or-clone	31
 td-ssh/src/bin/td-ssh-keygen.rs	allocating-conversion	2
 td-ssh/src/bin/td-ssh.rs	allocating-conversion	2
 td-ssh/src/bin/td-sshd.rs	allocating-conversion	3

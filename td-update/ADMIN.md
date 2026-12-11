@@ -25,6 +25,13 @@ repository, revision, build command, deployment pathname or privileged shell.
 
 ## Initial key enrollment
 
+For a server raw disk or VHD, supply one Ed25519 public key explicitly
+with `./build-server-image --admin-key FILE`. The image builder writes
+it as guest root to `/var/lib/td-admin/authorized_keys`. The primary
+account's provision and instance metadata authorize ordinary login only.
+Use `ssh td-admin@HOST update-from-source --no-reboot` to stage a new
+server deployment, `status` to follow it and `reboot` to activate it.
+
 On the installed primary account, run `td-admin enroll-key KEY.pub` with
 one plain Ed25519 public key. This queues a settings request through the
 existing UID-1000 intake. Press Ctrl+Alt+Escape, then H, verify the full
@@ -281,11 +288,8 @@ there is no claim of global commit ordering across that operator choice.
 ## Source and build boundary
 
 The source builder warms and builds the running image's profile and
-requires its build receipt to name that same profile. The stock `server-x86-64` profile
-ships neither td-admin nor its service or administrator accounts. Server
-profile support in the release transport and host-side boot oracle does
-not provide installed-server remote updates: servers retain the replacement
-and reprovisioning workflow in `td-svc/DESIGN.md` §10.
+requires its build receipt to name that same profile. The server ships
+the same administration service and dedicated build identity as the desktop.
 
 The explicit `update-from-source` path owns `/var/lib/td-admin/repository.git`. It fetches exactly
 `refs/heads/main` from the compiled HTTPS URL, records its full commit ID,

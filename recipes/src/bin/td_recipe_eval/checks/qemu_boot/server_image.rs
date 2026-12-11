@@ -54,6 +54,7 @@ pub(crate) struct ServerImageOptions {
     pub(crate) user: Option<String>,
     /// Public key files; the Ed25519 `~/.ssh/*.pub` when none are given.
     pub(crate) keys: Vec<PathBuf>,
+    pub(crate) admin_key: Option<PathBuf>,
     /// The disk's size; an ISO has none of its own.
     pub(crate) disk_gib: u64,
     pub(crate) format: Format,
@@ -62,7 +63,8 @@ pub(crate) struct ServerImageOptions {
 pub(crate) fn usage() -> String {
     format!(
         "usage: server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... \
-         [--size GIB] [--vhd | --iso]\n       \
+         [--admin-key FILE] [--size GIB] [--vhd | --iso]\n       \
+         --admin-key FILE        enroll one Ed25519 public key for disk administration\n       \
          --out FILE              where to write the image (default {DEFAULT_RAW_OUT},\n       \
          \x20                       {DEFAULT_VHD_OUT} with --vhd or {DEFAULT_ISO_OUT}\n       \
          \x20                       with --iso); an existing file is refused\n       \
@@ -81,6 +83,7 @@ pub(crate) fn usage() -> String {
 pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> {
     let mut out = None;
     let mut user = None;
+    let mut admin_key = None;
     let mut keys = Vec::new();
     let mut disk_gib = None;
     let mut format = None;
@@ -117,6 +120,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
                 }
             }
             "--authorized-keys" => keys.push(PathBuf::from(value("a file")?)),
+            "--admin-key" => {
+                if admin_key.is_some() {
+                    return Err(twice());
+                }
+                admin_key = Some(PathBuf::from(value("a file")?));
+            }
             "--size" => {
                 let text = value("a size in GiB")?;
                 let gib = text
@@ -134,6 +143,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         }
     }
     let format = format.unwrap_or(Format::Raw);
+    if format == Format::Iso && admin_key.is_some() {
+        return Err("admin key enrollment requires a persistent disk image".into());
+    }
     if format == Format::Iso && disk_gib.is_some() {
         return Err("--size sizes a disk; an ISO is sized by what it carries".into());
     }
@@ -152,6 +164,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         out: out.unwrap_or_else(|| PathBuf::from(default_out)),
         user,
         keys,
+        admin_key,
         disk_gib,
         format,
     })
@@ -196,7 +209,18 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
         }
         keys
     };
-    ProvisionedAccount::new(STEM, &name, &keys)
+    let admin = options
+        .admin_key
+        .as_deref()
+        .map(read_key_file)
+        .transpose()?;
+    ProvisionedAccount::with_admin(
+        STEM,
+        &name,
+        &keys,
+        admin.as_deref(),
+        options.keys.is_empty(),
+    )
 }
 
 struct DefaultKeys {
@@ -850,6 +874,7 @@ mod tests {
                 out: PathBuf::from(DEFAULT_RAW_OUT),
                 user: None,
                 keys: Vec::new(),
+                admin_key: None,
                 disk_gib: DEFAULT_DISK_GIB,
                 format: Format::Raw,
             }
@@ -863,6 +888,8 @@ mod tests {
                 "a.pub",
                 "--authorized-keys",
                 "b.pub",
+                "--admin-key",
+                "admin.pub",
                 "--size",
                 "16",
             ]))
@@ -871,6 +898,7 @@ mod tests {
                 out: PathBuf::from(DEFAULT_VHD_OUT),
                 user: Some("ada".into()),
                 keys: vec![PathBuf::from("a.pub"), PathBuf::from("b.pub")],
+                admin_key: Some(PathBuf::from("admin.pub")),
                 disk_gib: 16,
                 format: Format::Vhd,
             }
