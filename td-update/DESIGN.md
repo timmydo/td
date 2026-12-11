@@ -141,7 +141,10 @@ compatibility execution and confined rejection. The build host needs IA32
 emulation too, because td-jail-test runs that probe there (TESTING.md,
 "Host kernel").
 
-The new evaluator warms declared fixed-output inputs for `system-x86-64`,
+The installed updater reads the recipe stem from the running image's
+read-only `/etc/os-release`. It requires one `VARIANT_ID` naming
+`system-x86-64` or `server-x86-64`. The new evaluator warms that
+profile's declared fixed-output inputs,
 then invokes `build-run` through the existing sandbox and recipe
 graph. It receives the exact builder just compiled through
 `TD_BUILDER_SELF`. `build-run` alone runs under that builder's
@@ -162,7 +165,7 @@ downloads, each from td's source mirror where it holds the pin's bytes and
 otherwise from the pin's upstream URL (`net/MIRROR.md`). No command pulls
 Git implicitly. `build` does not activate
 the result. The evaluator's successful build must emit a complete bounded
-`TD_RECIPE_RUN_OUT system-x86-64` receipt with an absolute output path;
+`TD_RECIPE_RUN_OUT PROFILE` receipt for that profile with an absolute output path;
 logs stream to the terminal with a 64 KiB line ceiling. Missing or malformed
 receipts, duplicate receipts and a failed process refuse installation.
 Before each build phase, the updater names the work beginning on stderr:

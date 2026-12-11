@@ -345,7 +345,24 @@ fn success(command: &mut Command, action: &str) -> Result<()> {
     }
 }
 
+fn installed_profile() -> Result<&'static str> {
+    let release = admin::read(Path::new("/etc/os-release"), 4096)?;
+    profile_from_os_release(&release)
+}
+
+fn profile_from_os_release(release: &str) -> Result<&'static str> {
+    let mut variants = release
+        .lines()
+        .filter_map(|line| line.strip_prefix("VARIANT_ID="));
+    match (variants.next(), variants.next()) {
+        (Some("system-x86-64"), None) => Ok("system-x86-64"),
+        (Some("server-x86-64"), None) => Ok("server-x86-64"),
+        _ => Err("expected one supported VARIANT_ID in /etc/os-release".into()),
+    }
+}
+
 fn build(root: &Path, home: &Path) -> Result<PathBuf> {
+    let profile = installed_profile()?;
     let source = boot_info_source::capture(root)?;
     let target = root
         .join(".td-build-cache/update-tools")
@@ -360,6 +377,7 @@ fn build(root: &Path, home: &Path) -> Result<PathBuf> {
         Path::new("/bin/cargo"),
         Path::new("/bin/td-feed"),
         &target,
+        profile,
     )?;
     let info = boot_info_source::finish(root, &source)?;
     let parent = root.join(".td-build-cache/update-deployments");
@@ -376,6 +394,7 @@ fn build_with_tools(
     cargo: &Path,
     feed: &Path,
     target: &Path,
+    profile: &str,
 ) -> Result<PathBuf> {
     for path in [
         "builder/Cargo.toml",
@@ -423,7 +442,7 @@ fn build_with_tools(
     eprintln!("td-update: preparing system sources and the fetch tool");
     success(
         command(&bin.join("td-recipe-eval"), root, home)
-            .args(["warm", "system-x86-64"])
+            .args(["warm", profile])
             .env("TD_BUILDER_SELF", bin.join("td-builder")),
         "warm system",
     )?;
@@ -434,7 +453,7 @@ fn build_with_tools(
         command(&builder, root, home)
             .arg("build-with-budget")
             .arg(bin.join("td-recipe-eval"))
-            .args(["build-run", "system-x86-64"])
+            .args(["build-run", profile])
             .env("TD_BUILDER_SELF", &builder)
             .stdout(Stdio::piped())
             .spawn(),
@@ -444,7 +463,13 @@ fn build_with_tools(
         .stdout
         .take()
         .ok_or("missing build output".into())
-        .and_then(|stdout| build_output(BufReader::new(stdout), &mut std::io::stdout().lock()));
+        .and_then(|stdout| {
+            build_output(
+                BufReader::new(stdout),
+                &mut std::io::stdout().lock(),
+                profile,
+            )
+        });
     if result.is_err() {
         let _ = child.kill();
     }
@@ -456,8 +481,11 @@ fn build_with_tools(
     Ok(output.join("deployment"))
 }
 
-fn build_output(mut input: impl BufRead, output: &mut impl Write) -> Result<PathBuf> {
-    const PREFIX: &[u8] = b"TD_RECIPE_RUN_OUT system-x86-64 ";
+fn build_output(
+    mut input: impl BufRead,
+    output: &mut impl Write,
+    profile: &str,
+) -> Result<PathBuf> {
     let mut deployment = None;
     let mut line = Vec::new();
     loop {
@@ -473,7 +501,11 @@ fn build_output(mut input: impl BufRead, output: &mut impl Write) -> Result<Path
             return Err("system build emitted an oversized output line".into());
         }
         io(output.write_all(&line), "display build output")?;
-        if let Some(path) = line.strip_prefix(PREFIX) {
+        if let Some(receipt) = line.strip_prefix(b"TD_RECIPE_RUN_OUT ") {
+            let path = receipt
+                .strip_prefix(profile.as_bytes())
+                .and_then(|suffix| suffix.strip_prefix(b" "))
+                .ok_or("system build returned a receipt for an unexpected profile")?;
             if deployment.is_some() {
                 return Err("system build returned duplicate output receipts".into());
             }
@@ -735,7 +767,7 @@ fn main() {
             &args[..]
         };
         assert_eq!(args.len(), 2);
-        assert_eq!(args[1], "system-x86-64");
+        assert_eq!(args[1], fs::read_to_string(root.join("profile")).unwrap());
         assert!(matches!(args[0].as_str(), "warm" | "build-run"), "unknown evaluator verb");
         assert_eq!(args[0] == "build-run", wrapped, "only the image build holds a compiler grant");
         assert_eq!(PathBuf::from(env::var_os("TD_BUILDER_SELF").unwrap()), bin.join("td-builder"));
@@ -747,7 +779,7 @@ fn main() {
     if fs::read_to_string(root.join("fail-phase")).unwrap_or_default() == phase {
         std::process::exit(7);
     }
-    if phase == "build-run" { println!("TD_RECIPE_RUN_OUT system-x86-64 {}", root.join("result").display()); }
+    if phase == "build-run" { println!("TD_RECIPE_RUN_OUT {} {}", args.last().unwrap(), root.join("result").display()); }
 }
 "#).unwrap();
         let cargo = fixture.0.join("cargo");
@@ -761,13 +793,19 @@ fn main() {
             .success());
         let feed = fixture.0.join("td-feed");
         fs::copy(&cargo, &feed).unwrap();
-        for (failure, calls) in [
-            ("cargo", "cargo\n"),
-            ("vendor", "cargo\nvendor\n"),
-            ("warm", "cargo\nvendor\nwarm\n"),
-            ("build-run", "cargo\nvendor\nwarm\nbuild-run\n"),
-            ("", "cargo\nvendor\nwarm\nbuild-run\n"),
+        for (profile, failure, calls) in [
+            ("system-x86-64", "cargo", "cargo\n"),
+            ("system-x86-64", "vendor", "cargo\nvendor\n"),
+            ("system-x86-64", "warm", "cargo\nvendor\nwarm\n"),
+            (
+                "system-x86-64",
+                "build-run",
+                "cargo\nvendor\nwarm\nbuild-run\n",
+            ),
+            ("system-x86-64", "", "cargo\nvendor\nwarm\nbuild-run\n"),
+            ("server-x86-64", "", "cargo\nvendor\nwarm\nbuild-run\n"),
         ] {
+            fs::write(fixture.0.join("profile"), profile).unwrap();
             fs::write(fixture.0.join("calls"), "").unwrap();
             fs::write(fixture.0.join("fail-phase"), failure).unwrap();
             let result = build_with_tools(
@@ -776,6 +814,7 @@ fn main() {
                 &cargo,
                 &feed,
                 &fixture.0.join(".td-build-cache/update-tools"),
+                profile,
             );
             assert_eq!(result.is_ok(), failure.is_empty(), "{result:?}");
             if failure == "build-run" {
@@ -830,16 +869,43 @@ fn main() {
             b"TD_RECIPE_RUN_OUT system-x86-64 /output",
             b"TD_RECIPE_RUN_OUT system-x86-64 /one\nTD_RECIPE_RUN_OUT system-x86-64 /two\n",
         ] {
-            assert!(build_output(std::io::Cursor::new(bytes), &mut Vec::new()).is_err());
+            assert!(build_output(
+                std::io::Cursor::new(bytes),
+                &mut Vec::new(),
+                "system-x86-64"
+            )
+            .is_err());
         }
-        assert!(build_output(std::io::Cursor::new(vec![b'x'; 65537]), &mut Vec::new()).is_err());
+        assert!(build_output(
+            std::io::Cursor::new(vec![b'x'; 65537]),
+            &mut Vec::new(),
+            "system-x86-64"
+        )
+        .is_err());
         let input = b"working\nTD_RECIPE_RUN_OUT system-x86-64 /output with spaces\n";
         let mut output = Vec::new();
         assert_eq!(
-            build_output(std::io::Cursor::new(input), &mut output).unwrap(),
+            build_output(std::io::Cursor::new(input), &mut output, "system-x86-64").unwrap(),
             PathBuf::from("/output with spaces")
         );
         assert_eq!(output, input);
+        assert!(build_output(input.as_slice(), &mut Vec::new(), "server-x86-64").is_err());
+        let server = b"TD_RECIPE_RUN_OUT server-x86-64 /server\n";
+        assert_eq!(
+            build_output(server.as_slice(), &mut Vec::new(), "server-x86-64").unwrap(),
+            Path::new("/server")
+        );
+    }
+
+    #[test]
+    fn installed_variant_is_unique_and_known() {
+        for variant in ["system-x86-64", "server-x86-64"] {
+            let text = format!("ID=td\nVARIANT_ID={variant}\nBUILD_ID=abc\n");
+            assert_eq!(profile_from_os_release(&text).unwrap(), variant);
+            assert!(profile_from_os_release(&format!("{text}VARIANT_ID={variant}\n")).is_err());
+        }
+        assert!(profile_from_os_release("ID=td\n").is_err());
+        assert!(profile_from_os_release("VARIANT_ID=other\n").is_err());
     }
 
     #[test]

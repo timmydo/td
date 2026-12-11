@@ -190,7 +190,8 @@ second, could start this job.
 The desktop image bundles the official public root (epoch 2, no expiry,
 SHA-256 `08f59be2c8edcc7b0d2e91305b726784cd326a41e663c2ec47984d95b40d801e`)
 and `https://releases.tdlinux.org`. At service startup, after draining old
-workers, td-admin initializes `system-x86-64` policy only if the entire
+workers, td-admin initializes policy for the running image's
+`VARIANT_ID` only if the entire
 `/var/lib/td-admin/releases` path is absent. It verifies the bundled root
 through the installed td-release, without a network request. Trust comes
 from the installed image, not from a key downloaded beside an update.
@@ -279,8 +280,8 @@ there is no claim of global commit ordering across that operator choice.
 
 ## Source and build boundary
 
-The existing source builder targets `system-x86-64`; it is not a
-profile-preserving fallback for a server. The stock `server-x86-64` profile
+The source builder warms and builds the running image's profile and
+requires its build receipt to name that same profile. The stock `server-x86-64` profile
 ships neither td-admin nor its service or administrator accounts. Server
 profile support in the release transport and host-side boot oracle does
 not provide installed-server remote updates: servers retain the replacement

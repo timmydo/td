@@ -117,7 +117,7 @@ fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn read(path: &Path, limit: u64) -> Result<String> {
+pub(super) fn read(path: &Path, limit: u64) -> Result<String> {
     let file = io(
         OpenOptions::new()
             .read(true)
@@ -534,7 +534,12 @@ fn initialize_official_release() -> Result<()> {
     let _lease = enrollment_lease(state)?;
     recovery::finish(state)?;
     if !crate::present(Path::new(RELEASE_POLICY))? {
-        initialize_release(state, OFFICIAL_ENDPOINT, OFFICIAL_ROOT, "system-x86-64")?;
+        initialize_release(
+            state,
+            OFFICIAL_ENDPOINT,
+            OFFICIAL_ROOT,
+            crate::installed_profile()?,
+        )?;
         eprintln!("td-admin: initialized bundled publisher policy for {OFFICIAL_ENDPOINT}");
     }
     Ok(())

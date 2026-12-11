@@ -4766,8 +4766,9 @@ fn build_netup() -> String {
 
 fn build_os_release(sys: &SystemDef) -> String {
     format!(
-        "NAME=\"{name}\"\nID={name}\nPRETTY_NAME=\"{name}\"\n",
-        name = sys.os_name
+        "NAME=\"{name}\"\nID={name}\nPRETTY_NAME=\"{name}\"\nVARIANT_ID={profile}\n",
+        name = sys.os_name,
+        profile = sys.stem,
     )
 }
 
@@ -14052,6 +14053,10 @@ mod tests {
         // The image's own file keeps naming no build.
         assert!(!build_os_release(&SYSTEM).contains("BUILD_ID"));
         assert!(!build_os_release(&SYSTEM).contains("VERSION"));
+        for sys in [&SYSTEM, &SERVER] {
+            let variant = format!("VARIANT_ID={}", sys.stem);
+            assert!(build_os_release(sys).lines().any(|line| line == variant));
+        }
     }
 
     #[test]
