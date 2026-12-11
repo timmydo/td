@@ -5536,7 +5536,7 @@ td-term is its own program over the td-ui client toolkit, which carries the
 terminal model, renderer, keyboard encoder, terminfo compiler and PTY;
 [td-term/DESIGN.md](../td-term/DESIGN.md) records what of its contract is
 landed. The compositor keeps the pinned Unifont face, its importer and the
-Unifont index over td-font's PSF2 bitmap geometry for its chrome's fallback and its attention request, the devpts
+Unifont index over td-font's validated PSF2 face for its chrome's fallback and its attention request, the devpts
 instance the image mounts at sysinit, and the launcher entry and
 terminal-authority probe that run `/bin/td-term`. The selected Firefox
 application occupies the launcher application entry; the demo has no `/bin`

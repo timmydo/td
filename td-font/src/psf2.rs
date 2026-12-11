@@ -24,6 +24,15 @@ pub enum Error {
         height: usize,
     },
     ShortBitmaps(usize),
+    TableCount {
+        found: usize,
+        declared: usize,
+    },
+    ExcessGlyphs(usize),
+    TrailingBytes(usize),
+    InvalidUtf8(usize),
+    EmptyMap,
+    NoFallback,
 }
 
 impl fmt::Display for Error {
@@ -46,6 +55,15 @@ impl fmt::Display for Error {
                 f,
                 "psf2 charsize {declared} is not the {needed} bytes a {width}x{height} cell needs"
             ),
+            Self::TableCount { found, declared } => write!(
+                f,
+                "psf2 table describes {found} glyphs, header declares {declared}"
+            ),
+            Self::ExcessGlyphs(n) => write!(f, "psf2 table describes more than {n} glyphs"),
+            Self::TrailingBytes(n) => write!(f, "psf2 table has {n} bytes after its last entry"),
+            Self::InvalidUtf8(index) => write!(f, "psf2 table entry {index} is not UTF-8"),
+            Self::EmptyMap => f.write_str("psf2 table maps no scalars"),
+            Self::NoFallback => f.write_str("psf2 face has neither U+FFFD nor a space"),
             Self::ShortBitmaps(n) => write!(f, "psf2 bitmaps need {n} bytes"),
         }
     }
@@ -162,5 +180,96 @@ impl Layout {
                 .row(bitmaps, index, row)
                 .and_then(|bytes| bytes.get(column / 8))
                 .is_some_and(|byte| byte & (0x80 >> (column % 8)) != 0)
+    }
+}
+
+const SEPARATOR: u8 = 0xff;
+const SEQUENCE: u8 = 0xfe;
+
+/// A fully validated PSF2 face borrowing its bitmap and Unicode sections.
+#[derive(Clone, Copy, Debug)]
+pub struct Face<'a> {
+    layout: Layout,
+    bitmaps: &'a [u8],
+    table: &'a [u8],
+    fallback: usize,
+}
+
+impl<'a> Face<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        let layout = Layout::read(bytes)?;
+        let (bitmaps, table) = layout.split(bytes)?;
+        let mut count = 0;
+        let mut mapped = false;
+        let (mut replacement, mut space) = (None, None);
+        for entry in table.split_inclusive(|&byte| byte == SEPARATOR) {
+            let Some(entry) = entry.strip_suffix(&[SEPARATOR]) else {
+                if count == layout.count {
+                    return Err(Error::TrailingBytes(entry.len()));
+                }
+                break;
+            };
+            if count >= layout.count {
+                return Err(Error::ExcessGlyphs(layout.count));
+            }
+            for (run, bytes) in entry.split(|&byte| byte == SEQUENCE).enumerate() {
+                let text = core::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8(count))?;
+                if run == 0 {
+                    mapped |= !text.is_empty();
+                    for scalar in text.chars() {
+                        match scalar {
+                            '\u{fffd}' if replacement.is_none() => replacement = Some(count),
+                            ' ' if space.is_none() => space = Some(count),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            count += 1;
+        }
+        if count != layout.count {
+            return Err(Error::TableCount {
+                found: count,
+                declared: layout.count,
+            });
+        }
+        if !mapped {
+            return Err(Error::EmptyMap);
+        }
+        let fallback = replacement.or(space).ok_or(Error::NoFallback)?;
+        Ok(Self {
+            layout,
+            bitmaps,
+            table,
+            fallback,
+        })
+    }
+
+    /// The checked layout and the exact bytes it addresses.
+    pub fn bitmaps(self) -> (Layout, &'a [u8]) {
+        (self.layout, self.bitmaps)
+    }
+
+    /// The first replacement glyph, or the first space when the face has none.
+    pub fn fallback(self) -> usize {
+        self.fallback
+    }
+
+    /// Standalone scalars and their glyph indices in file order. For duplicate
+    /// scalars a first-match index retains the earliest glyph.
+    pub fn mappings(self) -> impl Iterator<Item = (char, usize)> + 'a {
+        self.table
+            .split(|&byte| byte == SEPARATOR)
+            .enumerate()
+            .flat_map(|(index, entry)| {
+                let singles = entry
+                    .split(|&byte| byte == SEQUENCE)
+                    .next()
+                    .unwrap_or_default();
+                core::str::from_utf8(singles)
+                    .unwrap_or_default()
+                    .chars()
+                    .map(move |scalar| (scalar, index))
+            })
     }
 }

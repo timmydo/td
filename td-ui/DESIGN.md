@@ -293,7 +293,7 @@ of its own files may name each module.
 
 - `CELL_WIDTH`, `CELL_HEIGHT`: the 8x16 bitmap cell. `font::pinned` is held
   to them by a test.
-- `font`: the compositor's pinned Unifont face and index over td-font's PSF2 bitmap geometry.
+- `font`: the compositor's pinned Unifont face and index over td-font's validated PSF2 face.
   Provenance and licences stay in `td-compositor/assets`.
 - `wire`: the compositor's Wayland framing codec, unchanged.
 - `reportable`: the compositor's report-text predicate, mounted from

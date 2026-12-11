@@ -8,7 +8,7 @@ It is shared, so one reader serves every consumer: td-ui's faces, the
 compositor's chrome text, the recipe evaluator's screen oracles, and
 td-pdf (td-pdf/DESIGN.md §8.2).
 
-## PSF2 bitmap geometry
+## PSF2 bitmap faces
 
 `psf2::Layout` reads a version-zero, 32-byte header with the Unicode
 table flag set. Cells have 1 to 64 rows and columns, with at most
@@ -17,6 +17,13 @@ bytes. The layout splits the input into borrowed bitmap and table bytes.
 Rows expose the stored bytes of one glyph. Pixel lookup excludes padding bits
 past the logical width. The compositor and the recipe evaluator mount this
 module directly. td-ui uses the same module through its td-font dependency.
+
+`psf2::Face` validates the Unicode table and borrows its bitmap and table
+bytes. Each glyph has exactly one 0xff-terminated entry. Every run must
+be UTF-8, including multi-scalar sequences after 0xfe. Only standalone
+scalar mappings are exposed, in file order. The compositor indexes the
+first glyph for each scalar. The fallback is the first U+FFFD glyph, or
+the first space if U+FFFD is absent. A face lacking both is rejected.
 
 ## 1. The sfnt reader
 

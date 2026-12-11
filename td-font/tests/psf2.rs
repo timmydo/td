@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use td_font::psf2::{Error, Layout};
+use td_font::psf2::{Error, Face, Layout};
 
 fn face(header: [u32; 6], glyphs: &[u8], table: &[u8]) -> Vec<u8> {
     let mut data = vec![0x72, 0xb5, 0x4a, 0x86, 0, 0, 0, 0];
@@ -66,5 +66,48 @@ fn invalid_headers_fail_before_bitmap_access() {
         let mut bad = header;
         *bad.get_mut(field).unwrap() = value;
         assert!(Layout::read(&face(bad, &[], &[])).is_err());
+    }
+}
+
+#[test]
+fn mappings_borrow_glyphs_in_file_order_and_skip_sequences() {
+    let data = face(
+        [32, 1, 3, 1, 1, 8],
+        &[0x10, 0x20, 0x40],
+        b" A\xfeXY\xfeX\xffA\xef\xbf\xbd\xff\xff",
+    );
+    let font = Face::parse(&data).unwrap();
+    assert_eq!(
+        font.mappings().collect::<Vec<_>>(),
+        [(' ', 0), ('A', 0), ('A', 1), ('\u{fffd}', 1)]
+    );
+    assert_eq!(font.fallback(), 1);
+    let index = font
+        .mappings()
+        .find(|(scalar, _)| *scalar == 'A')
+        .unwrap()
+        .1;
+    let (layout, glyphs) = font.bitmaps();
+    assert_eq!(layout.bitmap(glyphs, index), data.get(32..33));
+    assert_eq!(layout.bitmap(glyphs, font.fallback()), data.get(33..34));
+    let only_space = face([32, 1, 1, 1, 1, 8], &[0], b" \xff");
+    assert_eq!(Face::parse(&only_space).unwrap().fallback(), 0);
+}
+
+#[test]
+fn the_whole_unicode_table_is_validated_before_exposing_mappings() {
+    for table in [
+        b"".as_slice(),
+        b" ",
+        b" \xfftail",
+        b" \xffB\xff",
+        b"\xff",
+        b"B\xff",
+        b"\xc3\xff",
+        b" \xfe\xc3\xff",
+        b"\xfe \xff",
+    ] {
+        let data = face([32, 1, 1, 1, 1, 8], &[0], table);
+        assert!(Face::parse(&data).is_err(), "{table:?}");
     }
 }

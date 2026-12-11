@@ -2,7 +2,7 @@
 //! table entry, and every pixel offset is checked once at parse time, so the
 //! renderer's inner loop can index a glyph without arithmetic that could fail.
 
-use crate::psf2::Layout;
+use crate::psf2::{Face, Layout};
 use std::collections::BTreeMap;
 
 pub use crate::style::stand_in;
@@ -28,15 +28,6 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-const SEPARATOR: u8 = 0xff;
-const SEQUENCE_START: u8 = 0xfe;
-
-/// Drawn when the model holds a scalar the face has no glyph or stand-in
-/// for. U+FFFD if the face carries it, else space: a terminal that
-/// silently drew nothing would misreport its own contents.
-const REPLACEMENT: char = '\u{fffd}';
-const BLANK: char = ' ';
-
 #[derive(Debug)]
 pub struct Font {
     layout: Layout,
@@ -47,19 +38,17 @@ pub struct Font {
 
 impl Font {
     pub fn parse(bytes: &[u8]) -> Result<Font, String> {
-        let layout = Layout::read(bytes).map_err(|e| e.to_string())?;
-        let (glyphs, table) = layout.split(bytes).map_err(|e| e.to_string())?;
-        let map = parse_table(table, layout.glyph_count())?;
-        let fallback = map
-            .get(&REPLACEMENT)
-            .or_else(|| map.get(&BLANK))
-            .copied()
-            .ok_or_else(|| "psf2 face has neither U+FFFD nor a space".to_string())?;
+        let face = Face::parse(bytes).map_err(|e| e.to_string())?;
+        let (layout, glyphs) = face.bitmaps();
+        let mut map = BTreeMap::new();
+        for (scalar, index) in face.mappings() {
+            map.entry(scalar).or_insert(index);
+        }
         Ok(Font {
             layout,
             glyphs: glyphs.to_vec(),
             map,
-            fallback,
+            fallback: face.fallback(),
         })
     }
 
@@ -111,66 +100,6 @@ impl Font {
     pub fn pixel(&self, index: usize, column: usize, row: usize) -> bool {
         self.layout.pixel(&self.glyphs, index, column, row)
     }
-}
-
-/// PSF2's table is one entry per glyph, each a run of UTF-8 scalars ended by
-/// 0xFF. 0xFE introduces a multi-scalar sequence, which this profile does not
-/// claim: the sequence is skipped, so a face carrying one still loads and its
-/// single scalars still resolve.
-fn parse_table(table: &[u8], count: usize) -> Result<BTreeMap<char, usize>, String> {
-    let mut map = BTreeMap::new();
-    let mut index = 0usize;
-    let mut at = 0usize;
-    let mut start = 0usize;
-    let mut in_sequence = false;
-    while at < table.len() {
-        let Some(byte) = table.get(at).copied() else {
-            break;
-        };
-        if byte == SEPARATOR || byte == SEQUENCE_START {
-            let run = table
-                .get(start..at)
-                .ok_or_else(|| "psf2 table run is out of bounds".to_string())?;
-            if index >= count {
-                return Err(format!("psf2 table describes more than {count} glyphs"));
-            }
-            // Sequence runs are not mapped, but they are still validated: the
-            // claim is that every table byte was checked, not merely the bytes
-            // this profile happens to use.
-            let text = std::str::from_utf8(run)
-                .map_err(|_| format!("psf2 table entry {index} is not UTF-8"))?;
-            if !in_sequence {
-                for scalar in text.chars() {
-                    map.entry(scalar).or_insert(index);
-                }
-            }
-            if byte == SEPARATOR {
-                index = index.saturating_add(1);
-                in_sequence = false;
-            } else {
-                in_sequence = true;
-            }
-            start = at.saturating_add(1);
-        }
-        at = at.saturating_add(1);
-    }
-    if index != count {
-        return Err(format!(
-            "psf2 table describes {index} glyphs, header declares {count}"
-        ));
-    }
-    // Bytes after the last separator belong to no entry. Ignoring them would
-    // accept a face whose table is longer than the glyphs it describes.
-    if start != table.len() {
-        return Err(format!(
-            "psf2 table has {} bytes after its last entry",
-            table.len().saturating_sub(start)
-        ));
-    }
-    if map.is_empty() {
-        return Err("psf2 table maps no scalars".to_string());
-    }
-    Ok(map)
 }
 
 #[cfg(test)]
