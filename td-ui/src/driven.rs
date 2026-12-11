@@ -15,9 +15,9 @@ use crate::control::{
 };
 use crate::font::Font;
 use crate::keyboard::Held;
-use crate::raster::{self, Composition, Primitive, Rect, Scale, Surface, TextFamily};
+use crate::raster::{self, Composition, Scale, Surface};
 use std::sync::OnceLock;
-use td_draw::readback::{Grid, ProseGlyph};
+use td_draw::readback::Grid;
 use td_draw::XrgbBuffer;
 
 /// A key chord on the wire: bytes after hex decoding.
@@ -475,110 +475,28 @@ pub fn text_in(
 ) -> Result<(usize, usize, String), raster::Error> {
     let surface = composition.surface();
     let layout = Grid::new(surface)?;
-    let (cell_width, cell_height) = (layout.cell_width(), layout.cell_height());
-    let (columns, rows, wide) = (layout.columns(), layout.rows(), layout.row_slots());
-    let (Ok(width), Ok(height)) = (u32::try_from(cell_width), u32::try_from(cell_height)) else {
-        return Err(raster::Error::Limit);
-    };
     let refused = |_| raster::Error::Limit;
-    let cells = layout.slots();
-    let mut grid = td_alloc::filled_vec(admission, cells, ' ').map_err(refused)?;
-    // Each cell's place in the stream of the last cell glyph or fill there,
-    // and whether that was a glyph: text, not only paint.
-    let mut last = td_alloc::filled_vec(admission, cells, (0usize, false)).map_err(refused)?;
-    let mut prose: Vec<ProseGlyph> = Vec::new();
-    let mut place = 0usize;
-    let mut failed = false;
+    let mut cells = td_alloc::filled_vec(admission, layout.slots(), ' ').map_err(refused)?;
+    let mut paint = td_alloc::filled_vec(admission, layout.slots(), (0, false)).map_err(refused)?;
+    let mut reader = layout.reader(&mut cells, &mut paint)?;
+    let mut prose = Vec::new();
+    let mut result = Ok(());
     composition.emit(surface.bounds(), &mut |draw| {
-        if failed {
-            return;
-        }
-        place = place.saturating_add(1);
-        let (x, y, scalar, style) = match draw.primitive {
-            Primitive::Glyph {
-                x,
-                y,
-                scalar,
-                style,
-            } => (x, y, scalar, style),
-            // A mark is a hint's pixel, not text the window shows.
-            Primitive::Mark { .. } => return,
-            // A picture covers its cells as paint does.
-            Primitive::Fill { rect, .. } | Primitive::Image { rect, .. } => {
-                // Opaque paint: whatever it wholly covers is no longer shown.
-                let Some(covered) = draw.clip.intersection(rect) else {
-                    return;
-                };
-                let span = covered_cells(covered.x, covered.width, cell_width, columns);
-                for row in covered_cells(covered.y, covered.height, cell_height, rows) {
-                    for column in span.clone() {
-                        let index = row.saturating_mul(wide).saturating_add(column);
-                        if let Some(slot) = grid.get_mut(index) {
-                            *slot = ' ';
-                        }
-                        if let Some(slot) = last.get_mut(index) {
-                            *slot = (place, false);
-                        }
-                    }
-                }
-                return;
-            }
-        };
-        let cell = Rect {
-            x,
-            y,
-            width,
-            height,
-        };
-        if draw.clip.intersection(cell).is_none() {
-            return;
-        }
-        let (Ok(column), Ok(row)) = (usize::try_from(x), usize::try_from(y)) else {
-            return;
-        };
-        let (column, row) = (column / cell_width, row / cell_height);
-        if style.family != TextFamily::Cell {
-            if let Some(glyph) =
-                layout.prose_glyph(x, y, style.size.pixels(surface.scale), place, scalar)
-            {
-                if td_alloc::push_in(admission, &mut prose, glyph).is_err() {
-                    failed = true;
-                }
-            }
-            return;
-        }
-        if column < columns && row < rows {
-            let index = row.saturating_mul(wide).saturating_add(column);
-            if let Some(slot) = grid.get_mut(index) {
-                *slot = scalar;
-            }
-            if let Some(slot) = last.get_mut(index) {
-                *slot = (place, true);
+        if result.is_ok() {
+            if let Some(glyph) = reader.draw(draw) {
+                result = td_alloc::push_in(admission, &mut prose, glyph).map_err(refused);
             }
         }
     });
-    if failed {
-        return Err(raster::Error::Limit);
-    }
-    let visible = layout.place_prose(&mut prose, &mut grid, &last)?;
+    result?;
+    let visible = reader.finish(&mut prose);
     let mut text = String::new();
     td_alloc::reserve_string_in(admission, &mut text, visible.utf8_len()).map_err(refused)?;
     for scalar in visible.chars() {
         td_alloc::push_str_in(admission, &mut text, scalar.encode_utf8(&mut [0; 4]))
             .map_err(refused)?;
     }
-    Ok((rows, columns, text))
-}
-
-/// The cells along one axis that a span from `start` for `length` pixels
-/// wholly covers, on a grid of `count` cells each `cell` pixels long.
-fn covered_cells(start: i64, length: u32, cell: usize, count: usize) -> std::ops::Range<usize> {
-    let cell = i64::try_from(cell).unwrap_or(i64::MAX).max(1);
-    let end = start.saturating_add(i64::from(length)).max(0);
-    let first = start.max(0).saturating_add(cell - 1) / cell;
-    let first = usize::try_from(first).unwrap_or(usize::MAX).min(count);
-    let last = usize::try_from(end / cell).unwrap_or(usize::MAX).min(count);
-    first..last.max(first)
+    Ok((layout.rows(), layout.columns(), text))
 }
 
 /// One painted frame: its surface and its pixels as tight RGB rows.

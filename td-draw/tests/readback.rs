@@ -63,3 +63,92 @@ fn proportional_runs_use_stream_order_and_skip_later_cell_paint() {
     assert_eq!(text.encode_into(&mut [0; 16]).unwrap(), "ATβ\n雪");
     assert_eq!(cells[16], 'Z');
 }
+
+#[test]
+fn recording_draws_clears_only_whole_cells_in_the_active_buffers() {
+    use td_draw::{Draw, GlyphStyle, Primitive, Rect};
+
+    let surface = Surface::new(24, 16, Default::default()).unwrap();
+    let layout = Grid::new(surface).unwrap();
+    let bounds = surface.bounds();
+    let mut cells = ['!'; 8];
+    let mut paint = [(99, true); 8];
+    assert!(layout.reader(&mut cells, &mut paint[..5]).is_err());
+    assert_eq!(cells, ['!'; 8]);
+    let mut reader = layout.reader(&mut cells, &mut paint).unwrap();
+    let glyph = |x, scalar| Primitive::Glyph {
+        x,
+        y: 0,
+        scalar,
+        style: GlyphStyle::regular(1, 0),
+    };
+    for (clip, primitive) in [
+        (bounds, glyph(0, 'A')),
+        (bounds, glyph(8, 'B')),
+        (bounds, glyph(16, 'C')),
+        (
+            bounds,
+            Primitive::Image {
+                rect: Rect {
+                    x: 4,
+                    y: 0,
+                    width: 16,
+                    height: 16,
+                },
+                id: 0,
+            },
+        ),
+        (bounds, glyph(-1, 'x')),
+        (Rect { x: 16, ..bounds }, glyph(0, 'y')),
+        (
+            bounds,
+            Primitive::Mark {
+                x: 0,
+                y: 0,
+                scalar: 'z',
+                ink: 1,
+            },
+        ),
+    ] {
+        assert!(reader.draw(Draw { clip, primitive }).is_none());
+    }
+    assert_eq!(
+        reader.finish(&mut []).encode_into(&mut [0; 3]).unwrap(),
+        "A C"
+    );
+    assert_eq!(cells.get(6..).unwrap(), ['!', '!']);
+    assert_eq!(paint.get(6..).unwrap(), [(99, true); 2]);
+}
+
+#[test]
+fn proportional_ink_must_meet_the_actual_surface_before_using_the_extended_row() {
+    use td_draw::{Draw, GlyphStyle, Primitive, Rect, TextFamily};
+    let surface = Surface::new(25, 16, Default::default()).unwrap();
+    let layout = Grid::new(surface).unwrap();
+    let mut cells = [' '; 6];
+    let mut paint = [(0, false); 6];
+    let mut reader = layout.reader(&mut cells, &mut paint).unwrap();
+    let draw = |x| Draw {
+        clip: Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 16,
+        },
+        primitive: Primitive::Glyph {
+            x,
+            y: 0,
+            scalar: 'x',
+            style: GlyphStyle::regular(1, 0).with_family(TextFamily::Sans),
+        },
+    };
+    assert!(reader.draw(draw(25)).is_none());
+    let partial = reader.draw(draw(24)).unwrap();
+    assert_eq!(
+        reader
+            .finish(&mut [partial])
+            .encode_into(&mut [0; 4])
+            .unwrap(),
+        "   x"
+    );
+}

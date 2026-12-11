@@ -1,10 +1,11 @@
 //! Visible scene text on the surface's fixed-cell grid.
 
-use crate::Surface;
+use crate::{Draw, Primitive, Rect, Surface, TextFamily};
 use td_font::prose::{GeometryError, CELL_HEIGHT, CELL_WIDTH};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Grid {
+    surface: Surface,
     rows: usize,
     columns: usize,
     cell_width: usize,
@@ -17,6 +18,7 @@ impl Grid {
         let cell_width = CELL_WIDTH * surface.scale.value();
         let cell_height = CELL_HEIGHT * surface.scale.value();
         Ok(Self {
+            surface,
             rows: surface.height / cell_height,
             columns: surface.width / cell_width,
             cell_width,
@@ -155,8 +157,20 @@ impl Grid {
     ) -> Result<Text<'a>, GeometryError> {
         let grid = grid.get_mut(..self.slots()).ok_or(GeometryError::Limit)?;
         let last = last.get(..self.slots()).ok_or(GeometryError::Limit)?;
+        Ok(self.resolve(prose, grid, last))
+    }
+
+    fn resolve<'a>(
+        self,
+        prose: &mut [ProseGlyph],
+        grid: &'a mut [char],
+        last: &[(usize, bool)],
+    ) -> Text<'a> {
         read_prose(prose, grid, last, self);
-        self.text(grid)
+        Text {
+            cells: grid,
+            stride: self.row_slots(),
+        }
     }
 }
 
@@ -305,4 +319,107 @@ fn read_line(
         }
         start = end;
     }
+}
+
+impl Grid {
+    /// Start a fresh draw stream in caller storage. Validate both prefixes
+    /// before clearing either one, leaving excess slots intact.
+    pub fn reader<'a>(
+        self,
+        cells: &'a mut [char],
+        paint: &'a mut [(usize, bool)],
+    ) -> Result<Reader<'a>, GeometryError> {
+        let cells = cells.get_mut(..self.slots()).ok_or(GeometryError::Limit)?;
+        let paint = paint.get_mut(..self.slots()).ok_or(GeometryError::Limit)?;
+        cells.fill(' ');
+        paint.fill((0, false));
+        Ok(Reader {
+            layout: self,
+            cells,
+            paint,
+            order: 0,
+        })
+    }
+}
+
+/// Records fixed cells and paint in draw order. Retain each proportional
+/// glyph returned by `draw` and lend them to `finish` after the last draw.
+pub struct Reader<'a> {
+    layout: Grid,
+    cells: &'a mut [char],
+    paint: &'a mut [(usize, bool)],
+    order: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn draw(&mut self, draw: Draw) -> Option<ProseGlyph> {
+        self.order = self.order.saturating_add(1);
+        let layout = self.layout;
+        let clip = layout.surface.bounds().intersection(draw.clip)?;
+        match draw.primitive {
+            Primitive::Fill { rect, .. } | Primitive::Image { rect, .. } => {
+                let covered = clip.intersection(rect)?;
+                let span =
+                    covered_cells(covered.x, covered.width, layout.cell_width, layout.columns);
+                for row in covered_cells(covered.y, covered.height, layout.cell_height, layout.rows)
+                {
+                    for column in span.start..span.end {
+                        self.set(row, column, ' ', false);
+                    }
+                }
+            }
+            Primitive::Glyph {
+                x,
+                y,
+                scalar,
+                style,
+            } => {
+                clip.intersection(Rect {
+                    x,
+                    y,
+                    width: layout.cell_width as u32,
+                    height: layout.cell_height as u32,
+                })?;
+                if style.family != TextFamily::Cell {
+                    return layout.prose_glyph(
+                        x,
+                        y,
+                        style.size.pixels(layout.surface.scale),
+                        self.order,
+                        scalar,
+                    );
+                }
+                let column = usize::try_from(x).ok()? / layout.cell_width;
+                let row = usize::try_from(y).ok()? / layout.cell_height;
+                if column < layout.columns && row < layout.rows {
+                    self.set(row, column, scalar, true);
+                }
+            }
+            Primitive::Mark { .. } => {}
+        }
+        None
+    }
+
+    fn set(&mut self, row: usize, column: usize, scalar: char, glyph: bool) {
+        let index = row * self.layout.row_slots() + column;
+        if let (Some(cell), Some(paint)) = (self.cells.get_mut(index), self.paint.get_mut(index)) {
+            *cell = scalar;
+            *paint = (self.order, glyph);
+        }
+    }
+
+    pub fn finish(self, prose: &mut [ProseGlyph]) -> Text<'a> {
+        self.layout.resolve(prose, self.cells, self.paint)
+    }
+}
+
+/// The cells along one axis that a span from `start` for `length` pixels
+/// wholly covers, on a grid of `count` cells each `cell` pixels long.
+fn covered_cells(start: i64, length: u32, cell: usize, count: usize) -> core::ops::Range<usize> {
+    let cell = i64::try_from(cell).unwrap_or(i64::MAX).max(1);
+    let end = start.saturating_add(i64::from(length)).max(0);
+    let first = start.max(0).saturating_add(cell - 1) / cell;
+    let first = usize::try_from(first).unwrap_or(usize::MAX).min(count);
+    let last = usize::try_from(end / cell).unwrap_or(usize::MAX).min(count);
+    first..last.max(first)
 }
