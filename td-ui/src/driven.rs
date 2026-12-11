@@ -240,14 +240,7 @@ pub fn request<C: Controller>(controller: &mut C, input: &[u8]) -> String {
         Ok(envelope) => envelope,
         Err(refusal) => return refusal.response(),
     };
-    // Never collect an unbounded number of fields from an untrusted frame.
-    let arguments: Vec<&str> = args.take(ARGUMENTS + 1).collect();
-    let result = if arguments.len() > ARGUMENTS {
-        Err(control::Error::Protocol.into())
-    } else {
-        dispatch(controller, id, name, &arguments)
-    };
-    match result {
+    match dispatch(controller, id, name, args) {
         Ok(reply) => reply,
         Err(error) => Refusal { id, error }.response(),
     }
@@ -286,13 +279,20 @@ impl Parse for Payload {
     }
 }
 
-fn dispatch<C: Controller>(
+fn dispatch<'a, C: Controller>(
     controller: &mut C,
     id: u64,
     name: &str,
-    arguments: &[&str],
+    args: impl Iterator<Item = &'a str>,
 ) -> Result<String, C::Error> {
     use control::Error::Protocol;
+    let mut fields = [""; ARGUMENTS];
+    let mut used = 0;
+    for argument in args {
+        *fields.get_mut(used).ok_or(Protocol)? = argument;
+        used += 1;
+    }
+    let arguments = fields.get(..used).ok_or(Protocol)?;
     let body = match (name, arguments) {
         ("state", []) => controller.state()?,
         ("actions", []) => actions(controller.bindings()),
