@@ -659,19 +659,21 @@ fn text_reply_charges_the_complete_line_and_preserves_utf8() {
 }
 
 #[test]
-fn frame_and_page_charge_the_pixel_buffer_and_the_page_reply() {
+fn frame_and_page_charge_the_pixel_buffer_and_each_complete_reply() {
     let mut counter = Counter::new();
     for (query, needed) in [
-        ("1\t9\tframe", 1),
+        ("1\t9\tframe", 2),
+        ("1\t18446744073709551615\tframe", 2),
         ("1\t9\tframe-page\t1\t7", 2),
         ("1\t9\tframe-page\t23040\t1", 2),
     ] {
         counter.admission = td_alloc::Alloc::UNLIMITED;
         let expected = ask(&mut counter, query);
-        assert!(expected.starts_with("1\t9\tok\t"));
+        let id = query.split('\t').nth(1).unwrap().parse::<u64>().unwrap();
+        assert!(expected.starts_with(&format!("1\t{id}\tok\t")));
         for attempts in 0..needed {
             counter.admission = td_alloc::Alloc::new(attempts);
-            assert_eq!(ask(&mut counter, query), refusal(9, "limit"));
+            assert_eq!(ask(&mut counter, query), refusal(id, "limit"));
         }
         counter.admission = td_alloc::Alloc::new(needed);
         assert_eq!(ask(&mut counter, query), expected);

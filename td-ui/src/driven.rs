@@ -366,16 +366,25 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
                 .map_err(Into::into);
         }
         ("frame", []) => {
-            let frame = controller
-                .compose_with_reservations(paint_in)?
-                .map_err(wire)?;
-            format!(
-                "{}\t{}\t{}\t{:016x}",
-                frame.surface.width,
-                frame.surface.height,
-                frame.surface.scale.value(),
-                fnv1a64(&frame.rgb)
-            )
+            return controller
+                .compose_with_reservations(|admission, scene| {
+                    let frame = paint_in(admission, scene).map_err(wire)?;
+                    // Four decimal fields, status, separators and the 16-digit digest.
+                    let mut scratch = [0; 128];
+                    let line = control::ok_into(
+                        id,
+                        format_args!(
+                            "{}\t{}\t{}\t{:016x}",
+                            frame.surface.width,
+                            frame.surface.height,
+                            frame.surface.scale.value(),
+                            fnv1a64(&frame.rgb)
+                        ),
+                        &mut scratch,
+                    )?;
+                    td_alloc::string_in(admission, line).map_err(|_| control::Error::Limit)
+                })?
+                .map_err(Into::into);
         }
         ("frame-page", [offset, limit]) => {
             let offset = size(offset)?;

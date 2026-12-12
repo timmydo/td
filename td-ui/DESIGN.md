@@ -1403,7 +1403,8 @@ spaces below denote literal Tabs.
   twice COLUMNS scalars; a reply past the frame closes the connection
   unanswered, as any oversized reply does.
 - `1 ID frame`: `W H SCALE DIGEST`, the FNV-1a 64 of the frame's RGB rows
-  in hex.
+  in hex. The controller admits the pixel buffer and one complete reply.
+  The formatter uses stack storage for the line before the final copy.
 - `1 ID frame-page OFFSET LIMIT`: `W H OFFSET HEX_BYTES` of the RGB rows,
   LIMIT 1 to 256 KiB (`PAGE_BYTES`), an offset past the end `protocol`.
   The controller admits the pixel buffer and one complete page reply. An empty
