@@ -634,6 +634,57 @@ fn text_readback_refuses_each_buffer_and_preserves_unicode_and_blank_rows() {
 }
 
 #[test]
+fn outcome_storage_is_reserved_after_validation_and_before_input_or_action() {
+    let mut c = Counter::new();
+    c.admission = td_alloc::Alloc::new(0);
+    for verb in [
+        "action\tincrement",
+        "key\t5570",
+        "held\tC-",
+        "pointer\tpress\t7\t9",
+        "wheel\t3\t-2",
+        "resize\t80\t16\t1",
+        "focus\t1",
+        "tick\t31",
+    ] {
+        assert_eq!(
+            ask(&mut c, &format!("1\t41\t{verb}")),
+            refusal(41, "limit"),
+            "{verb}"
+        );
+    }
+    assert_eq!(c.count, 0);
+    assert_eq!(c.held, Held::default());
+    assert_eq!(c.pointer, None);
+    assert_eq!(c.surface.width, 160);
+    assert!(!c.focused);
+    assert_eq!(c.ticks, 0);
+    c.admission = td_alloc::Alloc::new(1);
+    for bad in [
+        "action\tmissing",
+        "key\tff",
+        "focus\t01",
+        "wheel\t+1\t0",
+        "resize\t1\t1\t0",
+    ] {
+        assert_eq!(
+            ask(&mut c, &format!("1\t42\t{bad}")),
+            refusal(42, "protocol"),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        ask(&mut c, "1\t18446744073709551615\taction\tincrement"),
+        "1\t18446744073709551615\tok\tchanged"
+    );
+    assert_eq!(
+        ask(&mut c, "1\t44\taction\tincrement"),
+        refusal(44, "limit")
+    );
+    assert_eq!(c.count, 1);
+}
+
+#[test]
 fn actions_charge_one_complete_reply_and_keep_the_id_on_refusal() {
     let mut counter = Counter::new();
     let query = "1\t18446744073709551615\tactions";

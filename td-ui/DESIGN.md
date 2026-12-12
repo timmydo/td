@@ -1096,7 +1096,12 @@ hyphens (`valid_code`), since it stands unquoted in the tab-separated
 line. The no_std formatter serves both paths. `Refusal::response_into`
 checks the code before writing into caller storage. The worker uses
 this path with `MAX_REFUSAL` bytes. The owned `response` renders any
-code, so consumers pin the grammar in their own tests. The toolkit
+code, so consumers pin the grammar in their own tests. `append_response`
+reports failed growth without changing earlier text. If the owned API
+cannot allocate even the diagnostic, it returns an empty string. The
+transport refuses to frame it and closes without a reply. Replay returns
+`ErrorKind::Other` without boxing a diagnostic for an empty reply.
+The toolkit
 renders these two lines; a consumer may answer with a further status
 word in the same position for its own protocol, as td-editor answers a
 queued job with `1 ID pending JOB`, which its own reference specifies.
@@ -1415,9 +1420,13 @@ spaces below denote literal Tabs.
 - A generic verb (`VERBS`) with fields it does not take: `protocol`,
   at the router. Anything else: the consumer's `request`.
 
-The reading verbs borrow the controller; `action`, `key`, `held`, `pointer`,
-`wheel`, `resize`, `focus` and `tick` go through the consumer's own
-admission, which is where reading and acting are told apart
+The reading verbs borrow the controller. For `action`, `key`, `held`,
+`pointer`, `wheel`, `resize`, `focus` and `tick`, the router checks the
+wire fields and reserves a complete outcome line through
+`reply_reservations` before calling the consumer. Admission refusal
+selects `limit` without dispatch. As with other owned refusals, delivery
+requires storage for the diagnostic. Action-specific arguments and state
+admission remain the consumer's responsibility
 (`applications/accessibility.md`). The digest is an equality witness for
 tests and agents, not a hash for anything adversarial; a frame of any
 size crosses the wire in pages under the frame ceiling, and `paint`

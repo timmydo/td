@@ -302,8 +302,13 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
     let (id, name) = (line.id, line.name);
     let mut fields = [""; ARGUMENTS];
     let arguments = line.arguments_into(&mut fields)?;
-    let body = match (name, arguments) {
-        ("state", []) => controller.state()?,
+    enum Command<'a> {
+        Action(&'a str, &'a [&'a str]),
+        Input(Input<'a>),
+    }
+    let mut storage = [0; KEY_BYTES];
+    let command = match (name, arguments) {
+        ("state", []) => return Ok(ok(id, &controller.state()?)),
         ("actions", []) => {
             let mut reply = String::new();
             actions(
@@ -318,21 +323,17 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
             if !controller.bindings().iter().any(|b| b.name == *action) {
                 return Err(Protocol.into());
             }
-            controller.action(action, rest)?.word().into()
+            Command::Action(action, rest)
         }
         ("key", [chord]) => {
-            let mut storage = [0; KEY_BYTES];
             let chord =
                 core::str::from_utf8(unhex_into(chord, &mut storage)?).map_err(|_| Protocol)?;
             if chord.is_empty() || chord.chars().any(char::is_control) {
                 return Err(Protocol.into());
             }
-            controller.input(Input::Key { chord })?.word().into()
+            Command::Input(Input::Key { chord })
         }
-        ("held", [held]) => controller
-            .input(Input::Held(Held::parse(held).ok_or(Protocol)?))?
-            .word()
-            .into(),
+        ("held", [held]) => Command::Input(Input::Held(Held::parse(held).ok_or(Protocol)?)),
         ("pointer", [phase, x, y]) => {
             let phase = match *phase {
                 "press" => PointerPhase::Press,
@@ -342,38 +343,26 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
             };
             let x = u32::try_from(decimal(x)?).map_err(|_| Protocol)?;
             let y = u32::try_from(decimal(y)?).map_err(|_| Protocol)?;
-            controller
-                .input(Input::Pointer { phase, x, y })?
-                .word()
-                .into()
+            Command::Input(Input::Pointer { phase, x, y })
         }
-        ("wheel", [rows, columns]) => controller
-            .input(Input::Wheel {
-                rows: td_encoding::control::signed(rows, WHEEL_LIMIT)?,
-                columns: td_encoding::control::signed(columns, WHEEL_LIMIT)?,
-            })?
-            .word()
-            .into(),
+        ("wheel", [rows, columns]) => Command::Input(Input::Wheel {
+            rows: td_encoding::control::signed(rows, WHEEL_LIMIT)?,
+            columns: td_encoding::control::signed(columns, WHEEL_LIMIT)?,
+        }),
         ("resize", [width, height, scale]) => {
             let width = size(width)?;
             let height = size(height)?;
             let scale = u8::try_from(decimal(scale)?).map_err(|_| Protocol)?;
             // The raster's ceilings, before the consumer lays anything out.
             Surface::new(width, height, Scale::new(scale).map_err(wire)?).map_err(wire)?;
-            controller
-                .input(Input::Resize {
-                    width,
-                    height,
-                    scale,
-                })?
-                .word()
-                .into()
+            Command::Input(Input::Resize {
+                width,
+                height,
+                scale,
+            })
         }
-        ("focus", [focused]) => controller
-            .input(Input::Focus(control::boolean(focused)?))?
-            .word()
-            .into(),
-        ("tick", [now]) => controller.input(Input::Tick(decimal(now)?))?.word().into(),
+        ("focus", [focused]) => Command::Input(Input::Focus(control::boolean(focused)?)),
+        ("tick", [now]) => Command::Input(Input::Tick(decimal(now)?)),
         ("text", []) => {
             return controller
                 .compose_with_reservations(|admission, scene| text_reply(admission, scene, id))?
@@ -428,9 +417,24 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
                 .map_err(Into::into);
         }
         (verb, _) if VERBS.contains(&verb) => return Err(Protocol.into()),
-        _ => controller.request(name, arguments)?,
+        _ => return Ok(ok(id, &controller.request(name, arguments)?)),
     };
-    Ok(ok(id, &body))
+    // Reserve for any outcome before the consumer can change state.
+    let longest = [Outcome::Changed, Outcome::Ignored, Outcome::Quit]
+        .into_iter()
+        .map(|o| o.word().len())
+        .max()
+        .unwrap_or(0);
+    let capacity = b"1\t\tok\t".len() + 20 + longest;
+    let mut reply = td_alloc::filled_vec(controller.reply_reservations(), capacity, 0)
+        .map_err(|_| control::Error::Limit)?;
+    let outcome = match command {
+        Command::Action(action, rest) => controller.action(action, rest)?,
+        Command::Input(input) => controller.input(input)?,
+    };
+    let used = control::ok_into(id, outcome.word(), &mut reply)?.len();
+    reply.truncate(used);
+    String::from_utf8(reply).map_err(|_| Protocol.into())
 }
 
 /// Build a success line with a final hex field in one admitted allocation.

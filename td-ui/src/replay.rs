@@ -51,6 +51,10 @@ pub fn run_in(
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         input.read_exact(scratch)?;
         let reply = handle(scratch);
+        // The owned refusal path can have exhausted even diagnostic storage.
+        if reply.is_empty() {
+            return Err(io::ErrorKind::Other.into());
+        }
         let header = frame::header(reply.len(), MAX_FRAME)
             .map_err(|error| io::Error::other(Error::from(error)))?;
         output.write_all(&header)?;
@@ -187,7 +191,9 @@ mod tests {
         let mut sink = Sink::default();
         let request = frame(b"x").unwrap();
         run(&mut request.as_slice(), &mut sink, |_| "abc".into()).unwrap();
-        assert!(run(&mut request.as_slice(), &mut sink, |_| String::new()).is_err());
+        let error = run(&mut request.as_slice(), &mut sink, |_| String::new()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.get_ref().is_none());
         assert_eq!(sink.0, frame(b"abc").unwrap());
         assert_eq!(sink.1, 1);
     }

@@ -20,14 +20,32 @@ pub struct Refusal<E = Error> {
 
 impl<E: ErrorCode> Refusal<E> {
     /// `1 ID error CODE HEX`, the diagnostic being the code's own bytes.
+    /// If even the error line cannot grow, the empty result fails framing.
     pub fn response(&self) -> String {
-        format!(
-            "{}",
-            td_encoding::control::RefusalLine {
-                id: self.id,
-                code: self.error.code()
-            }
-        )
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut out = String::new();
+        if self.append_response(&admission, &mut out).is_err() {
+            return String::new();
+        }
+        out
+    }
+
+    /// Append the owned API's line, preserving existing text on refusal.
+    pub fn append_response(
+        &self,
+        admission: &dyn td_alloc::Reservations,
+        out: &mut String,
+    ) -> Result<()> {
+        let code = self.error.code();
+        let line = td_encoding::control::RefusalLine { id: self.id, code };
+        if valid_code(code) {
+            let mut scratch = [0; MAX_REFUSAL];
+            let text = td_alloc::format_into(&mut scratch, format_args!("{line}"))
+                .map_err(|_| Error::Limit)?;
+            td_alloc::push_str_in(admission, out, text).map_err(|_| Error::Limit)
+        } else {
+            td_alloc::write_fmt_in(admission, out, format_args!("{line}")).map_err(|_| Error::Limit)
+        }
     }
 
     /// Validate the code before writing. Short storage can contain a prefix.
@@ -525,5 +543,23 @@ mod tests {
             Err(Error::Limit)
         );
         assert_eq!(ok_into(0, "", &mut out), Ok("1\t0\tok\t"));
+    }
+
+    #[test]
+    fn refusal_growth_preserves_prefix_and_fails_closed_without_storage() {
+        let refusal = Refusal {
+            id: 1234,
+            error: Error::Limit,
+        };
+        let none = td_alloc::Alloc::new(0);
+        let mut out = String::new();
+        assert_eq!(refusal.append_response(&none, &mut out), Err(Error::Limit));
+        assert!(out.is_empty());
+        let mut out = String::from("prefix");
+        assert_eq!(refusal.append_response(&none, &mut out), Err(Error::Limit));
+        assert_eq!(out, "prefix");
+        out.reserve(MAX_REFUSAL);
+        refusal.append_response(&none, &mut out).unwrap();
+        assert_eq!(out, format!("prefix{}", refusal.response()));
     }
 }
