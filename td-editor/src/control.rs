@@ -502,6 +502,34 @@ impl td_ui::control::Parse for Request {
     }
 }
 
+pub(crate) enum ControlAnswer {
+    Done,
+    Dialog(u64),
+    Job(u64),
+}
+
+// A full refusal also covers the longest success (dialog and two IDs).
+const COMMAND_BYTES: usize = td_ui::control::MAX_REFUSAL;
+const _: () = assert!(COMMAND_BYTES >= td_ui::control::MAX_PENDING);
+const _: () = assert!(COMMAND_BYTES >= b"1\t\tok\tdialog\t".len() + 2 * 20);
+
+fn command_into(
+    id: u64,
+    out: &mut Reply<'_>,
+    perform: impl FnOnce() -> Result<ControlAnswer>,
+) -> Result<()> {
+    out.reserved(COMMAND_BYTES, |out| {
+        match perform()? {
+            ControlAnswer::Job(job) => write!(out, "{}", td_ui::control::Pending { id, job })?,
+            ControlAnswer::Done => out.success(id, |_| Ok::<(), Error>(()))?,
+            ControlAnswer::Dialog(dialog) => {
+                out.success(id, |out| write!(out, "dialog\t{dialog}"))?
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Find's admitted no-match is a code without an `Error` variant: it is
 /// never a parse or admission refusal, only a search outcome.
 struct NoMatch;
@@ -805,6 +833,18 @@ impl Request {
                     | Operation::Pointer { .. }
                     | Operation::Wheel { .. }
             )
+    }
+
+    pub(crate) fn mutation(
+        &self,
+        mut storage: String,
+        perform: impl FnOnce() -> Result<ControlAnswer>,
+    ) -> String {
+        storage.clear();
+        match command_into(self.id, &mut Reply::new(&mut storage), perform) {
+            Ok(()) => storage,
+            Err(error) => Refusal { id: self.id, error }.response_in(storage),
+        }
     }
 
     /// Consume one caller buffer. Only complete replies leave this method.
@@ -2991,5 +3031,58 @@ mod tests {
                 hex(joined.as_os_str().as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn command_space_is_checked_before_any_effect() {
+        let mut ui = Controller::default();
+        let before = state(&ui);
+        let mut out = String::with_capacity(MAX_FRAME);
+        out.push_str(&"a".repeat(MAX_FRAME - COMMAND_BYTES + 1));
+        let prior = out.len();
+        assert_eq!(
+            command_into(1, &mut Reply::new(&mut out), || {
+                ui.dispatch(Event::New)?;
+                Ok(ControlAnswer::Done)
+            }),
+            Err(Error::Limit)
+        );
+        assert_eq!(out.len(), prior);
+        assert_eq!(state(&ui), before);
+        out.pop();
+        let ptr = out.as_ptr();
+        command_into(u64::MAX, &mut Reply::new(&mut out), || {
+            Ok(ControlAnswer::Job(u64::MAX))
+        })
+        .unwrap();
+        assert!(out.ends_with("1\t18446744073709551615\tpending\t18446744073709551615"));
+        assert_eq!(ptr, out.as_ptr());
+    }
+
+    #[test]
+    fn dialog_results_share_storage_and_keep_the_complete_envelope() {
+        let request = Request {
+            id: u64::MAX,
+            operation: Operation::Quit,
+        };
+        let mut line = String::with_capacity(COMMAND_BYTES);
+        let ptr = line.as_ptr();
+        line = request.mutation(line, || Ok(ControlAnswer::Dialog(u64::MAX)));
+        assert_eq!(
+            line,
+            "1\t18446744073709551615\tok\tdialog\t18446744073709551615"
+        );
+        line = request.mutation(line, || Ok(ControlAnswer::Done));
+        assert_eq!(line, "1\t18446744073709551615\tok\t");
+        line = request.mutation(line, || Err(Error::StaleRevision));
+        assert_eq!(
+            line,
+            Refusal {
+                id: u64::MAX,
+                error: Error::StaleRevision
+            }
+            .response()
+        );
+        assert_eq!(ptr, line.as_ptr());
     }
 }

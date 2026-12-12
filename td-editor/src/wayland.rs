@@ -1,5 +1,6 @@
 //! Wayland presentation and input, with an optional asynchronous file session.
 
+use crate::control::ControlAnswer;
 use crate::control_jobs::ReloadOutcome;
 use crate::font::Font;
 use crate::wire::Message;
@@ -124,12 +125,6 @@ enum ControlFile {
     Reload(u64),
     Dictionary(u64),
     Rename(u64),
-}
-
-enum ControlAnswer {
-    Done,
-    Dialog(u64),
-    Job(u64),
 }
 
 enum PathAction {
@@ -1531,7 +1526,7 @@ impl Window {
                     id: request.id,
                     error: crate::Error::Unavailable,
                 }
-                .response();
+                .response_in(response);
             }
         }
         response
@@ -1621,25 +1616,16 @@ impl Window {
             answer,
         } = &request.operation
         {
-            return match self.control_dialog_answer(
-                *dialog,
-                Target {
-                    tab: *tab,
-                    revision: *revision,
-                },
-                answer,
-            ) {
-                Ok(ControlAnswer::Done) => td_ui::control::ok(request.id, ""),
-                Ok(ControlAnswer::Dialog(id)) => {
-                    td_ui::control::ok(request.id, &format!("dialog\t{id}"))
-                }
-                Ok(ControlAnswer::Job(id)) => format!("1\t{}\tpending\t{id}", request.id),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            return request.mutation(String::new(), || {
+                self.control_dialog_answer(
+                    *dialog,
+                    Target {
+                        tab: *tab,
+                        revision: *revision,
+                    },
+                    answer,
+                )
+            });
         }
         if request.is_mutating()
             && (self.client.closed() || self.pointer_modal() || self.menu.is_some())

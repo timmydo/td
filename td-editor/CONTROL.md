@@ -93,6 +93,11 @@ A native state read writes the controller and native fields together.
 All share the frame limit. A failure in either part discards the full
 success line and reuses the buffer for the refusal.
 
+Before dispatching `dialog-answer`, the adapter reserves room for a
+complete success, pending job or error line. If reply storage is refused,
+it leaves the dialog and job history untouched. A later transport failure
+can still lose an accepted answer.
+
 An error response is `1 ID error CODE HEX_DIAGNOSTIC`. A recoverable request
 ID is echoed even if the command name is missing or later arguments are
 invalid. Failures before a valid ID is parsed use zero: frame-size, ASCII
