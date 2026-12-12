@@ -89,6 +89,22 @@ pub enum Class {
         keys: BudgetVec<Value>,
         next: u32,
     },
+    /// A bound function (§10.4.1): its target, the `this` and the leading
+    /// arguments it calls the target with. `alloc_class` pins the target
+    /// and `this`; the arguments are the maker's to root until then.
+    Bound {
+        target: Value,
+        this: Value,
+        args: BudgetVec<Value>,
+    },
+    /// A primitive's wrapper object: its [[BooleanData]], [[NumberData]],
+    /// [[StringData]] or [[SymbolData]]; a string's wrapper is a String
+    /// exotic object (§10.4.3).
+    Primitive(Value),
+    /// An object with [[ErrorData]], as an error constructor makes.
+    Error,
+    /// An unmapped arguments object (§10.4.4.6).
+    Arguments,
 }
 
 pub(crate) struct Entry {
@@ -121,6 +137,10 @@ pub struct Object {
     pub(crate) inline: [Value; INLINE_SLOTS],
     /// Slots past the inline ones; its length is `len - INLINE_SLOTS`.
     pub(crate) overflow: Option<BudgetVec<Value>>,
+    /// [[Extensible]] (§10.1.3): whether properties may be added.
+    pub(crate) extensible: bool,
+    /// An array whose `length` is not writable.
+    pub(crate) fixed_length: bool,
 }
 
 pub struct Shape {
@@ -312,7 +332,29 @@ impl Heap {
             len: 0,
             inline: [Value::UNDEFINED; INLINE_SLOTS],
             overflow: None,
+            extensible: true,
+            fixed_length: false,
         }
+    }
+
+    pub(crate) fn is_extensible(&self, r: ObjRef) -> Result<bool, Termination> {
+        Ok(self.obj(r)?.extensible)
+    }
+
+    /// [[PreventExtensions]] (§10.1.4).
+    pub(crate) fn prevent_extensions(&mut self, r: ObjRef) -> Result<(), Termination> {
+        self.obj_mut(r)?.extensible = false;
+        Ok(())
+    }
+
+    pub(crate) fn has_fixed_length(&self, r: ObjRef) -> Result<bool, Termination> {
+        Ok(self.obj(r)?.fixed_length)
+    }
+
+    /// Makes an array's `length` non-writable.
+    pub(crate) fn fix_length(&mut self, r: ObjRef) -> Result<(), Termination> {
+        self.obj_mut(r)?.fixed_length = true;
+        Ok(())
     }
 
     /// A new ordinary object with no properties.
@@ -379,6 +421,11 @@ impl Heap {
                 pins[2] = Edge::Value(*set);
             }
             Class::ForIn { target, .. } => pins[1] = Edge::Value(*target),
+            Class::Bound { target, this, .. } => {
+                pins[1] = Edge::Value(*target);
+                pins[2] = Edge::Value(*this);
+            }
+            Class::Primitive(v) => pins[1] = Edge::Value(*v),
             _ => {}
         }
         self.pinned(&pins, |h| {

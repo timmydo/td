@@ -29,7 +29,7 @@ pub(crate) enum Key {
 }
 
 /// An own property as found.
-enum Own {
+pub(crate) enum Own {
     None,
     Data(Value, Attrs),
     Accessor(Value, Value, Attrs),
@@ -148,9 +148,10 @@ impl Engine {
         })
     }
 
-    fn own(&mut self, o: ObjRef, key: Key) -> X<Own> {
-        if let Class::Array { elements, length } = self.heap.class(o)? {
-            match key {
+    /// [[GetOwnProperty]] (§10.1.5.1, §10.4.2, §10.4.3.1).
+    pub(crate) fn own(&mut self, o: ObjRef, key: Key) -> X<Own> {
+        match self.heap.class(o)? {
+            Class::Array { elements, length } => match key {
                 Key::Index(i) => {
                     if let Some(&v) = elements.get(i as usize) {
                         if v != Value::HOLE {
@@ -164,10 +165,31 @@ impl Engine {
                 }
                 _ if self.is_length(key)? => {
                     let len = Value::number(f64::from(*length));
-                    return Ok(Own::Data(len, Attrs::new(Attrs::WRITABLE)));
+                    let attrs = if self.heap.has_fixed_length(o)? {
+                        Attrs::new(0)
+                    } else {
+                        Attrs::new(Attrs::WRITABLE)
+                    };
+                    return Ok(Own::Data(len, attrs));
                 }
                 _ => {}
+            },
+            Class::Primitive(v) => {
+                if let Some(s) = v.string() {
+                    let len = self.heap.string_len(s)?;
+                    match key {
+                        Key::Index(i) if (i as usize) < len => {
+                            let unit = self.unit_string(s, i as usize)?;
+                            return Ok(Own::Data(unit, Attrs::new(Attrs::ENUMERABLE)));
+                        }
+                        _ if self.is_length(key)? => {
+                            return Ok(Own::Data(Value::number(len as f64), Attrs::new(0)));
+                        }
+                        _ => {}
+                    }
+                }
             }
+            _ => {}
         }
         let Some(k) = self.ordinary_key(key, false)? else {
             return Ok(Own::None);
@@ -185,10 +207,27 @@ impl Engine {
         })
     }
 
-    /// Where a primitive's properties are looked up; the wrapper
-    /// prototypes come with the built-ins.
-    fn proto_of_primitive(&self) -> X<ObjRef> {
-        self.intr_obj(I::ObjectProto)
+    /// The one-unit string at `i` of `s`.
+    pub(crate) fn unit_string(&mut self, s: StrRef, i: usize) -> X<Value> {
+        self.heap.flatten(s)?;
+        let unit = match self.heap.string(s)? {
+            StrView::Latin1(b) => b.get(i).map(|&b| u16::from(b)),
+            StrView::Utf16(u) => u.get(i).copied(),
+        }
+        .ok_or_else(fault)?;
+        Ok(self.heap.alloc_string(StrView::Utf16(&[unit]))?.into())
+    }
+
+    /// Where a primitive's properties are looked up: its wrapper's
+    /// prototype.
+    pub(crate) fn proto_of_primitive(&self, v: Value) -> X<ObjRef> {
+        self.intr_obj(match v.kind() {
+            ValueKind::Boolean => I::BooleanProto,
+            ValueKind::Number => I::NumberProto,
+            ValueKind::String => I::StringProto,
+            ValueKind::Symbol => I::SymbolProto,
+            _ => I::ObjectProto,
+        })
     }
 
     pub(crate) fn read_error(&mut self, base: Value, key: Value) -> super::Abrupt {
@@ -217,7 +256,7 @@ impl Engine {
         )
     }
 
-    fn key_value(key: Key) -> Value {
+    pub(crate) fn key_value(key: Key) -> Value {
         match key {
             Key::Index(i) => Value::number(f64::from(i)),
             Key::Prop(k) => k.value(),
@@ -235,24 +274,18 @@ impl Engine {
                 let len = self.heap.string_len(s)?;
                 if let Key::Index(i) = key {
                     if (i as usize) < len {
-                        self.heap.flatten(s)?;
-                        let unit = match self.heap.string(s)? {
-                            StrView::Latin1(b) => b.get(i as usize).map(|&b| u16::from(b)),
-                            StrView::Utf16(u) => u.get(i as usize).copied(),
-                        }
-                        .ok_or_else(fault)?;
-                        return Ok(self.heap.alloc_string(StrView::Utf16(&[unit]))?.into());
+                        return self.unit_string(s, i as usize);
                     }
                 }
                 if self.is_length(key)? {
                     return Ok(Value::number(len as f64));
                 }
-                self.proto_of_primitive()?
+                self.proto_of_primitive(base)?
             }
             ValueKind::Undefined | ValueKind::Null => {
                 return Err(self.read_error(base, Self::key_value(key)))
             }
-            _ => self.proto_of_primitive()?,
+            _ => self.proto_of_primitive(base)?,
         };
         let limit = self.heap.counts().objects;
         for _ in 0..=limit {
@@ -299,43 +332,70 @@ impl Engine {
         v: Value,
         strict: bool,
     ) -> X<()> {
-        let Some(o) = base.object() else {
-            if base.is_undefined() || base.is_null() {
-                return Err(self.write_error(base, Self::key_value(key)));
-            }
-            if strict {
-                return Err(self.throw(
-                    ErrorKind::Type,
-                    &[
-                        Piece::S("Cannot create property '"),
-                        Piece::V(Self::key_value(key)),
-                        Piece::S("' on "),
-                        Piece::V(base),
-                    ],
-                ));
-            }
+        if self.set_value(host, base, key, v)? || !strict {
             return Ok(());
+        }
+        if base.object().is_none() {
+            return Err(self.throw(
+                ErrorKind::Type,
+                &[
+                    Piece::S("Cannot create property '"),
+                    Piece::V(Self::key_value(key)),
+                    Piece::S("' on "),
+                    Piece::V(base),
+                ],
+            ));
+        }
+        Err(self.throw(
+            ErrorKind::Type,
+            &[
+                Piece::S("Cannot assign to read only property '"),
+                Piece::V(Self::key_value(key)),
+                Piece::S("' of "),
+                Piece::V(base),
+            ],
+        ))
+    }
+
+    /// OrdinarySet (§10.1.9.2) through the prototype chain: whether the
+    /// write took. A primitive receiver takes no data property.
+    pub(crate) fn set_value(
+        &mut self,
+        host: &mut dyn Host,
+        base: Value,
+        key: Key,
+        v: Value,
+    ) -> X<bool> {
+        let mut at = match base.object() {
+            Some(o) => o,
+            None => {
+                if base.is_undefined() || base.is_null() {
+                    return Err(self.write_error(base, Self::key_value(key)));
+                }
+                if let Some(s) = base.string() {
+                    let len = self.heap.string_len(s)?;
+                    if matches!(key, Key::Index(i) if (i as usize) < len) || self.is_length(key)? {
+                        return Ok(false);
+                    }
+                }
+                self.proto_of_primitive(base)?
+            }
         };
-        let mut at = o;
         let limit = self.heap.counts().objects;
-        let mut failed = false;
         for _ in 0..=limit {
             match self.own(at, key)? {
                 Own::Data(_, attrs) => {
                     if !attrs.has(Attrs::WRITABLE) {
-                        failed = true;
-                    } else if at == o {
-                        return self.write_own(host, o, key, v);
+                        return Ok(false);
                     }
                     break;
                 }
                 Own::Accessor(_, setter, _) => {
                     if setter.is_undefined() {
-                        failed = true;
-                        break;
+                        return Ok(false);
                     }
                     self.call(host, setter, base, &[v])?;
-                    return Ok(());
+                    return Ok(true);
                 }
                 Own::None => match self.heap.proto(at)? {
                     Some(p) => at = p,
@@ -343,24 +403,22 @@ impl Engine {
                 },
             }
         }
-        if failed {
-            if strict {
-                return Err(self.throw(
-                    ErrorKind::Type,
-                    &[
-                        Piece::S("Cannot assign to read only property '"),
-                        Piece::V(Self::key_value(key)),
-                        Piece::S("' of object"),
-                    ],
-                ));
-            }
-            return Ok(());
+        let Some(o) = base.object() else {
+            return Ok(false);
+        };
+        // The receiver's own property, found again: an accessor met on
+        // the way may have changed it.
+        match self.own(o, key)? {
+            Own::Accessor(..) => Ok(false),
+            Own::Data(_, attrs) if !attrs.has(Attrs::WRITABLE) => Ok(false),
+            Own::Data(..) => self.write_own(host, o, key, v),
+            Own::None => self.write_own(host, o, key, v),
         }
-        self.write_own(host, o, key, v)
     }
 
-    /// Writes an own data property, adding it when absent.
-    fn write_own(&mut self, host: &mut dyn Host, o: ObjRef, key: Key, v: Value) -> X<()> {
+    /// Writes an own data property, adding it when absent and the object
+    /// is extensible; whether it took.
+    fn write_own(&mut self, host: &mut dyn Host, o: ObjRef, key: Key, v: Value) -> X<bool> {
         if matches!(self.heap.class(o)?, Class::Array { .. }) {
             if let Key::Index(i) = key {
                 return self.array_put(o, i, v);
@@ -370,23 +428,42 @@ impl Engine {
             }
         }
         let k = self.ordinary_key(key, true)?.ok_or_else(fault)?;
-        if !self.heap.set_own(o, k, v)? {
-            self.heap.define_own(o, k, v, Attrs::DEFAULT)?;
+        if self.heap.set_own(o, k, v)? {
+            return Ok(true);
         }
-        Ok(())
+        if !self.heap.is_extensible(o)? {
+            return Ok(false);
+        }
+        self.heap.define_own(o, k, v, Attrs::DEFAULT)?;
+        Ok(true)
     }
 
-    /// CreateDataProperty (§7.3.5), an object literal's field.
-    pub(crate) fn define_data(&mut self, o: Value, key: Key, v: Value) -> X<()> {
+    /// CreateDataProperty (§7.3.5): an object literal's field, a built-in's
+    /// result; whether it took.
+    pub(crate) fn define_data(
+        &mut self,
+        host: &mut dyn Host,
+        o: Value,
+        key: Key,
+        v: Value,
+    ) -> X<bool> {
         let o = o.object().ok_or_else(fault)?;
         if matches!(self.heap.class(o)?, Class::Array { .. }) {
             if let Key::Index(i) = key {
-                return self.array_put(o, i, v);
+                let dense = matches!(self.own(o, key)?, Own::None | Own::Data(_, Attrs::DEFAULT));
+                if dense {
+                    return self.array_put(o, i, v);
+                }
             }
         }
-        let k = self.ordinary_key(key, true)?.ok_or_else(fault)?;
-        self.heap.define_own(o, k, v, Attrs::DEFAULT)?;
-        Ok(())
+        let desc = Desc {
+            value: Some(v),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(true),
+            ..Desc::default()
+        };
+        self.define_property(host, o, key, desc)
     }
 
     /// An object literal's getter or setter (§13.2.5.5, §15.4.5).
@@ -467,7 +544,19 @@ impl Engine {
                 }
             }
         }
-        let kept = if matches!(self.heap.class(o)?, Class::Array { .. }) && self.is_length(key)? {
+        let fixed_unit = match self.heap.class(o)? {
+            Class::Primitive(p) => match p.string() {
+                Some(s) => {
+                    let len = self.heap.string_len(s)?;
+                    matches!(key, Key::Index(i) if (i as usize) < len) || self.is_length(key)?
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        let kept = if fixed_unit
+            || (matches!(self.heap.class(o)?, Class::Array { .. }) && self.is_length(key)?)
+        {
             true
         } else {
             match self.ordinary_key(key, false)? {
@@ -531,38 +620,51 @@ impl Engine {
 
     /// Writes element `i`, dense when near the end, else as an ordinary
     /// property; `length` follows (§10.4.2.1).
-    fn array_put(&mut self, arr: ObjRef, i: u32, v: Value) -> X<()> {
-        let dense = match self.heap.class(arr)? {
-            Class::Array { elements, .. } => elements.len() as u32,
+    pub(crate) fn array_put(&mut self, arr: ObjRef, i: u32, v: Value) -> X<bool> {
+        let (dense, length) = match self.heap.class(arr)? {
+            Class::Array { elements, length } => (elements.len() as u32, *length),
             _ => return Err(fault()),
         };
         if i < dense {
+            // A hole is no element: filling one adds a property.
+            let hole = match self.heap.class(arr)? {
+                Class::Array { elements, .. } => elements.get(i as usize) == Some(&Value::HOLE),
+                _ => false,
+            };
+            if hole && !self.heap.is_extensible(arr)? {
+                return Ok(false);
+            }
             if let Class::Array { elements, .. } = self.heap.class_mut(arr)? {
                 *elements.get_mut(i as usize).ok_or_else(fault)? = v;
             }
-            return Ok(());
+            return Ok(true);
+        }
+        let key = self.index_atom(i, false)?.map(PropertyKey::String);
+        let existing = match key {
+            Some(k) => self.heap.get_own(arr, k)?.is_some(),
+            None => false,
+        };
+        if !existing
+            && (!self.heap.is_extensible(arr)?
+                || (i >= length && self.heap.has_fixed_length(arr)?))
+        {
+            return Ok(false);
         }
         let gap = i - dense;
-        if gap <= DENSE_GAP {
-            // Sparse entries at those indices would be shadowed: move none
-            // in, so take the dense path only past every sparse index.
-            let sparse = match self.heap.class(arr)? {
-                Class::Array { length, .. } => *length > dense,
-                _ => false,
-            };
-            if !sparse {
-                self.heap.reserve_elements(arr, gap as usize + 1)?;
-                if let Class::Array { elements, length } = self.heap.class_mut(arr)? {
-                    for _ in 0..gap {
-                        elements
-                            .push_within_capacity(Value::HOLE)
-                            .map_err(|_| fault())?;
-                    }
-                    elements.push_within_capacity(v).map_err(|_| fault())?;
-                    *length = (*length).max(i + 1);
+        // Sparse entries at those indices would be shadowed: move none in,
+        // so take the dense path only past every sparse index.
+        if gap <= DENSE_GAP && length <= dense {
+            self.heap.reserve_elements(arr, gap as usize + 1)?;
+            if let Class::Array { elements, length } = self.heap.class_mut(arr)? {
+                for _ in 0..gap {
+                    elements
+                        .push_within_capacity(Value::HOLE)
+                        .map_err(|_| fault())?;
                 }
-                return Ok(());
+                elements.push_within_capacity(v).map_err(|_| fault())?;
+                *length = (*length).max(i + 1);
             }
+            return Ok(true);
         }
         let key = self.index_atom(i, true)?.ok_or_else(fault)?;
         let k = PropertyKey::String(key);
@@ -572,25 +674,44 @@ impl Engine {
         if let Class::Array { length, .. } = self.heap.class_mut(arr)? {
             *length = (*length).max(i + 1);
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// ArraySetLength (§10.4.2.4).
-    fn set_length(&mut self, host: &mut dyn Host, arr: ObjRef, v: Value) -> X<()> {
-        // ToUint32, then ToNumber again, as §10.4.2.4 steps 3 and 4 have it.
+    /// ArraySetLength (§10.4.2.4) from a value; whether it took.
+    fn set_length(&mut self, host: &mut dyn Host, arr: ObjRef, v: Value) -> X<bool> {
+        let len = self.array_length_of(host, v)?;
+        self.set_length_to(host, arr, len)
+    }
+
+    /// ToUint32, then ToNumber again, as §10.4.2.4 steps 3 and 4 have it:
+    /// a RangeError unless they agree.
+    pub(crate) fn array_length_of(&mut self, host: &mut dyn Host, v: Value) -> X<u32> {
         let len = super::numconv::to_uint32(self.number_of(host, v)?);
         let n = self.number_of(host, v)?;
         if f64::from(len) != n {
             return Err(self.throw(ErrorKind::Range, &[Piece::S("Invalid array length")]));
         }
+        Ok(len)
+    }
+
+    /// Sets an array's length, deleting the elements past it from the
+    /// last down, stopping above a non-configurable one; whether every
+    /// one went.
+    pub(crate) fn set_length_to(&mut self, host: &mut dyn Host, arr: ObjRef, len: u32) -> X<bool> {
         let (dense, old) = match self.heap.class(arr)? {
             Class::Array { elements, length } => (elements.len() as u32, *length),
             _ => return Err(fault()),
         };
+        if len == old {
+            return Ok(true);
+        }
+        if self.heap.has_fixed_length(arr)? {
+            return Ok(false);
+        }
+        let mut new_len = len;
         if old > dense && len < old {
-            // Sparse elements at or past the new length go; the keys are
-            // gathered, after a collection if refused, before anything
-            // changes.
+            // Sparse elements at or past the new length go, but none at or
+            // below the highest non-configurable one.
             let mut keys: BudgetVec<PropertyKey> =
                 self.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
             // Only a refusal collects and gathers again; a fault ends here.
@@ -598,19 +719,64 @@ impl Engine {
                 keys.clear();
                 h.own_keys(arr, &mut keys)
             })?;
+            // Charged before any element goes.
+            self.charge(host, u32::try_from(keys.len()).unwrap_or(u32::MAX))?;
             for &k in keys.iter() {
                 if let PropertyKey::String(s) = k {
-                    if index_of(self.heap.string(s)?).is_some_and(|i| i >= len) {
+                    if let Some(i) = index_of(self.heap.string(s)?) {
+                        let fixed = matches!(
+                            self.heap.get_own(arr, k)?,
+                            Some((_, a)) if !a.has(Attrs::CONFIGURABLE)
+                        );
+                        if fixed && i >= new_len {
+                            new_len = i + 1;
+                        }
+                    }
+                }
+            }
+            for &k in keys.iter() {
+                if let PropertyKey::String(s) = k {
+                    if index_of(self.heap.string(s)?).is_some_and(|i| i >= new_len) {
                         self.heap.delete_own(arr, k)?;
                     }
                 }
             }
         }
         if let Class::Array { elements, length } = self.heap.class_mut(arr)? {
-            if (len as usize) < elements.len() {
-                elements.truncate(len as usize);
+            if (new_len as usize) < elements.len() {
+                elements.truncate(new_len as usize);
             }
-            *length = len;
+            *length = new_len;
+        }
+        Ok(new_len == len)
+    }
+
+    /// Moves an array's dense elements to ordinary properties, so each can
+    /// take attributes of its own.
+    pub(crate) fn array_to_sparse(&mut self, host: &mut dyn Host, arr: ObjRef) -> X<()> {
+        let dense = match self.heap.class(arr)? {
+            Class::Array { elements, .. } => elements.len() as u32,
+            _ => return Err(fault()),
+        };
+        // Charged whole before anything moves: a deadline met half way
+        // would leave elements both dense and ordinary.
+        self.charge(host, dense)?;
+        for i in 0..dense {
+            let v = match self.heap.class(arr)? {
+                Class::Array { elements, .. } => {
+                    elements.get(i as usize).copied().ok_or_else(fault)?
+                }
+                _ => return Err(fault()),
+            };
+            if v == Value::HOLE {
+                continue;
+            }
+            let key = self.index_atom(i, true)?.ok_or_else(fault)?;
+            self.heap
+                .define_own(arr, PropertyKey::String(key), v, Attrs::DEFAULT)?;
+        }
+        if let Class::Array { elements, .. } = self.heap.class_mut(arr)? {
+            elements.truncate(0);
         }
         Ok(())
     }
@@ -620,6 +786,19 @@ impl Engine {
     /// An object's own enumerable string keys in property order: indices
     /// ascending, then strings as added; every own key goes to `seen`.
     fn enum_keys(&mut self, o: ObjRef, out: &mut BudgetVec<Value>, seen: &mut KeySet) -> X<()> {
+        if let Class::Primitive(v) = self.heap.class(o)? {
+            if let Some(s) = v.string() {
+                let len = self.heap.string_len(s)?;
+                out.try_reserve(len)
+                    .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
+                for i in 0..len {
+                    let k = Value::int(i32::try_from(i).map_err(|_| fault())?);
+                    if seen.add(k)? {
+                        out.push_within_capacity(k).map_err(|_| fault())?;
+                    }
+                }
+            }
+        }
         if let Class::Array { elements, .. } = self.heap.class(o)? {
             let n = elements.len();
             out.try_reserve(n)
@@ -733,9 +912,9 @@ impl Engine {
                     seen.add(k)?;
                     out.push_within_capacity(k).map_err(|_| fault())?;
                 }
-                Some(self.proto_of_primitive()?)
+                Some(self.proto_of_primitive(target)?)
             }
-            _ => Some(self.proto_of_primitive()?),
+            _ => Some(self.proto_of_primitive(target)?),
         };
         let limit = self.heap.counts().objects;
         for _ in 0..=limit {
@@ -804,7 +983,7 @@ impl Engine {
                     if own_index {
                         true
                     } else {
-                        let proto = self.proto_of_primitive()?;
+                        let proto = self.proto_of_primitive(target)?;
                         self.still_enumerable(host, proto, k)?
                     }
                 }
@@ -817,6 +996,431 @@ impl Engine {
                 None => key,
             }));
         }
+    }
+}
+
+/// A Property Descriptor (§6.2.6): each field present or absent. Its
+/// values must be rooted by whoever holds it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Desc {
+    pub(crate) value: Option<Value>,
+    pub(crate) writable: Option<bool>,
+    pub(crate) get: Option<Value>,
+    pub(crate) set: Option<Value>,
+    pub(crate) enumerable: Option<bool>,
+    pub(crate) configurable: Option<bool>,
+}
+
+impl Desc {
+    pub(crate) fn is_accessor(&self) -> bool {
+        self.get.is_some() || self.set.is_some()
+    }
+
+    pub(crate) fn is_data(&self) -> bool {
+        self.value.is_some() || self.writable.is_some()
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.is_accessor()
+            && !self.is_data()
+            && self.enumerable.is_none()
+            && self.configurable.is_none()
+    }
+}
+
+fn attrs_of(enumerable: bool, configurable: bool, writable: bool, accessor: bool) -> Attrs {
+    let mut bits = 0;
+    if enumerable {
+        bits |= Attrs::ENUMERABLE;
+    }
+    if configurable {
+        bits |= Attrs::CONFIGURABLE;
+    }
+    if accessor {
+        bits |= Attrs::ACCESSOR;
+    } else if writable {
+        bits |= Attrs::WRITABLE;
+    }
+    Attrs::new(bits)
+}
+
+/// Which own keys `own_keys_list` gathers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keys {
+    Strings,
+    Symbols,
+    All,
+}
+
+impl Engine {
+    /// SameValue (§7.2.10). Each must be rooted.
+    pub(crate) fn same_value(&mut self, a: Value, b: Value) -> X<bool> {
+        if let (Some(x), Some(y)) = (a.as_number(), b.as_number()) {
+            return Ok((x.is_nan() && y.is_nan())
+                || (x == y && x.is_sign_negative() == y.is_sign_negative()));
+        }
+        self.strict_equals(a, b)
+    }
+
+    /// [[DefineOwnProperty]] (§10.1.6, ValidateAndApplyPropertyDescriptor
+    /// §10.1.6.3, and §10.4.2.1 for arrays): whether it took. `o` and the
+    /// descriptor's values must be rooted.
+    pub(crate) fn define_property(
+        &mut self,
+        host: &mut dyn Host,
+        o: ObjRef,
+        key: Key,
+        d: Desc,
+    ) -> X<bool> {
+        self.rooted(|e| e.define_property_rooted(host, o, key, d))
+    }
+
+    fn define_property_rooted(
+        &mut self,
+        host: &mut dyn Host,
+        o: ObjRef,
+        key: Key,
+        d: Desc,
+    ) -> X<bool> {
+        let is_array = matches!(self.heap.class(o)?, Class::Array { .. });
+        if is_array && self.is_length(key)? {
+            return self.define_array_length(host, o, d);
+        }
+        let dense = match self.heap.class(o)? {
+            Class::Array { elements, .. } => elements.len() as u32,
+            _ => 0,
+        };
+        let in_dense = matches!(key, Key::Index(i) if i < dense);
+        let current = self.own(o, key)?;
+        // A string wrapper's unit is a new string: rooted while compared.
+        if let Own::Data(v, _) = current {
+            self.tpush(v)?;
+        }
+        let (value, get, set, attrs) = match current {
+            Own::None => {
+                if !self.heap.is_extensible(o)? {
+                    return Ok(false);
+                }
+                if let (true, Key::Index(i)) = (is_array, key) {
+                    let length = match self.heap.class(o)? {
+                        Class::Array { length, .. } => *length,
+                        _ => 0,
+                    };
+                    if i >= length && self.heap.has_fixed_length(o)? {
+                        return Ok(false);
+                    }
+                }
+                let enumerable = d.enumerable.unwrap_or(false);
+                let configurable = d.configurable.unwrap_or(false);
+                if d.is_accessor() {
+                    (
+                        Value::UNDEFINED,
+                        d.get.unwrap_or(Value::UNDEFINED),
+                        d.set.unwrap_or(Value::UNDEFINED),
+                        attrs_of(enumerable, configurable, false, true),
+                    )
+                } else {
+                    let writable = d.writable.unwrap_or(false);
+                    (
+                        d.value.unwrap_or(Value::UNDEFINED),
+                        Value::UNDEFINED,
+                        Value::UNDEFINED,
+                        attrs_of(enumerable, configurable, writable, false),
+                    )
+                }
+            }
+            Own::Data(..) | Own::Accessor(..) if d.is_empty() => return Ok(true),
+            Own::Data(cur_value, cur) => {
+                let cur_enum = cur.has(Attrs::ENUMERABLE);
+                let cur_conf = cur.has(Attrs::CONFIGURABLE);
+                let cur_writable = cur.has(Attrs::WRITABLE);
+                if !cur_conf {
+                    if d.configurable == Some(true)
+                        || d.enumerable.is_some_and(|e| e != cur_enum)
+                        || d.is_accessor()
+                    {
+                        return Ok(false);
+                    }
+                    if !cur_writable {
+                        if d.writable == Some(true) {
+                            return Ok(false);
+                        }
+                        if let Some(v) = d.value {
+                            if !self.same_value(v, cur_value)? {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
+                }
+                let enumerable = d.enumerable.unwrap_or(cur_enum);
+                let configurable = d.configurable.unwrap_or(cur_conf);
+                if d.is_accessor() {
+                    (
+                        Value::UNDEFINED,
+                        d.get.unwrap_or(Value::UNDEFINED),
+                        d.set.unwrap_or(Value::UNDEFINED),
+                        attrs_of(enumerable, configurable, false, true),
+                    )
+                } else {
+                    (
+                        d.value.unwrap_or(cur_value),
+                        Value::UNDEFINED,
+                        Value::UNDEFINED,
+                        attrs_of(
+                            enumerable,
+                            configurable,
+                            d.writable.unwrap_or(cur_writable),
+                            false,
+                        ),
+                    )
+                }
+            }
+            Own::Accessor(cur_get, cur_set, cur) => {
+                let cur_enum = cur.has(Attrs::ENUMERABLE);
+                let cur_conf = cur.has(Attrs::CONFIGURABLE);
+                if !cur_conf {
+                    if d.configurable == Some(true)
+                        || d.enumerable.is_some_and(|e| e != cur_enum)
+                        || d.is_data()
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(g) = d.get {
+                        if !self.same_value(g, cur_get)? {
+                            return Ok(false);
+                        }
+                    }
+                    if let Some(s) = d.set {
+                        if !self.same_value(s, cur_set)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                let enumerable = d.enumerable.unwrap_or(cur_enum);
+                let configurable = d.configurable.unwrap_or(cur_conf);
+                if d.is_data() {
+                    (
+                        d.value.unwrap_or(Value::UNDEFINED),
+                        Value::UNDEFINED,
+                        Value::UNDEFINED,
+                        attrs_of(enumerable, configurable, d.writable.unwrap_or(false), false),
+                    )
+                } else {
+                    (
+                        Value::UNDEFINED,
+                        d.get.unwrap_or(cur_get),
+                        d.set.unwrap_or(cur_set),
+                        attrs_of(enumerable, configurable, false, true),
+                    )
+                }
+            }
+        };
+        // A string wrapper's indices and length validated above are fixed:
+        // a redefinition that passed changes nothing.
+        if let Class::Primitive(p) = self.heap.class(o)? {
+            if let Some(s) = p.string() {
+                let len = self.heap.string_len(s)?;
+                if matches!(key, Key::Index(i) if (i as usize) < len) || self.is_length(key)? {
+                    return Ok(true);
+                }
+            }
+        }
+        if let (true, Key::Index(i)) = (is_array, key) {
+            if attrs == Attrs::DEFAULT && (in_dense || matches!(current, Own::None)) {
+                if self.array_put(o, i, value)? {
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            if in_dense {
+                self.array_to_sparse(host, o)?;
+            }
+        }
+        let k = self.ordinary_key(key, true)?.ok_or_else(fault)?;
+        let mark = self.tpush(k.value())?;
+        let r = (|| -> X<()> {
+            if attrs.has(Attrs::ACCESSOR) {
+                let pair = self.heap.alloc_class(None, Class::Accessor { get, set })?;
+                self.heap.define_own(o, k, pair.into(), attrs)?;
+            } else {
+                self.heap.define_own(o, k, value, attrs)?;
+            }
+            if let Key::Index(i) = key {
+                if let Class::Array { length, .. } = self.heap.class_mut(o)? {
+                    *length = (*length).max(i + 1);
+                }
+            }
+            Ok(())
+        })();
+        self.trunc(mark);
+        r?;
+        Ok(true)
+    }
+
+    /// ArraySetLength (§10.4.2.4) from a descriptor.
+    fn define_array_length(&mut self, host: &mut dyn Host, o: ObjRef, d: Desc) -> X<bool> {
+        // The new length is converted before the attributes are judged.
+        let new_len = match d.value {
+            Some(v) => Some(self.array_length_of(host, v)?),
+            None => None,
+        };
+        if d.configurable == Some(true) || d.enumerable == Some(true) || d.is_accessor() {
+            return Ok(false);
+        }
+        let fixed = self.heap.has_fixed_length(o)?;
+        let ok = match new_len {
+            None => {
+                if d.writable == Some(true) && fixed {
+                    return Ok(false);
+                }
+                true
+            }
+            Some(len) => {
+                if fixed {
+                    let old = match self.heap.class(o)? {
+                        Class::Array { length, .. } => *length,
+                        _ => return Err(fault()),
+                    };
+                    return Ok(len == old && d.writable != Some(true));
+                }
+                self.set_length_to(host, o, len)?
+            }
+        };
+        if d.writable == Some(false) {
+            self.heap.fix_length(o)?;
+        }
+        Ok(ok)
+    }
+
+    /// [[OwnPropertyKeys]] (§10.1.11.1): integer indices ascending, then
+    /// strings, then symbols, each as added; as a new array of key values,
+    /// an index as its number. Every key is the object's, so a collection
+    /// while gathering keeps them, and they are rooted by the array before
+    /// any script can run.
+    pub(crate) fn own_keys_list(
+        &mut self,
+        host: &mut dyn Host,
+        o: ObjRef,
+        which: Keys,
+    ) -> X<ObjRef> {
+        // Every key visited is charged, before anything is made.
+        let leading = match self.heap.class(o)? {
+            Class::Array { elements, .. } => u32::try_from(elements.len()).unwrap_or(u32::MAX),
+            Class::Primitive(v) => match v.string() {
+                Some(s) => u32::try_from(self.heap.string_len(s)?).unwrap_or(u32::MAX),
+                None => 0,
+            },
+            _ => 0,
+        };
+        let visits = self.heap.property_count(o)?.saturating_add(leading);
+        self.charge(host, visits)?;
+        let arr = self.new_array()?;
+        let mark = self.tpush(arr.into())?;
+        let r = match self.gather_keys(o, which) {
+            Err(super::Abrupt::Term(crate::Termination::OutOfMemory)) => {
+                self.heap.collect()?;
+                self.gather_keys(o, which)
+            }
+            done => done,
+        }
+        .and_then(|keys| match self.heap.class_mut(arr)? {
+            Class::Array { elements, length } => {
+                *length = u32::try_from(keys.len()).map_err(|_| fault())?;
+                *elements = keys;
+                Ok(())
+            }
+            _ => Err(fault()),
+        });
+        self.trunc(mark);
+        r?;
+        Ok(arr)
+    }
+
+    fn gather_keys(&mut self, o: ObjRef, which: Keys) -> X<BudgetVec<Value>> {
+        let oom = |_| super::Abrupt::from(crate::Termination::OutOfMemory);
+        let mut out: BudgetVec<Value> = BudgetVec::new(&self.heap.budget).map_err(oom)?;
+        let mut keys: BudgetVec<PropertyKey> = BudgetVec::new(&self.heap.budget).map_err(oom)?;
+        self.heap.own_keys(o, &mut keys)?;
+        if which != Keys::Symbols {
+            let leading = match self.heap.class(o)? {
+                Class::Array { elements, .. } => elements.len(),
+                Class::Primitive(v) => match v.string() {
+                    Some(s) => self.heap.string_len(s)?,
+                    None => 0,
+                },
+                _ => 0,
+            };
+            out.try_reserve(leading).map_err(oom)?;
+            for i in 0..leading {
+                let present = match self.heap.class(o)? {
+                    Class::Array { elements, .. } => {
+                        elements.get(i).is_some_and(|&v| v != Value::HOLE)
+                    }
+                    _ => true,
+                };
+                if present {
+                    out.push_within_capacity(Value::number(i as f64))
+                        .map_err(|_| fault())?;
+                }
+            }
+            let mut indices: BudgetVec<u32> = BudgetVec::new(&self.heap.budget).map_err(oom)?;
+            for &k in keys.iter() {
+                if let PropertyKey::String(s) = k {
+                    if let Some(i) = index_of(self.heap.string(s)?) {
+                        indices.try_push(i).map_err(oom)?;
+                    }
+                }
+            }
+            indices.sort_unstable();
+            out.try_reserve(indices.len()).map_err(oom)?;
+            for &i in indices.iter() {
+                out.push_within_capacity(Value::number(f64::from(i)))
+                    .map_err(|_| fault())?;
+            }
+            // An array's and a string wrapper's `length`, an own property
+            // made before any other string key.
+            let has_length = match self.heap.class(o)? {
+                Class::Array { .. } => true,
+                Class::Primitive(v) => v.string().is_some(),
+                _ => false,
+            };
+            if has_length {
+                out.try_push(self.intr(I::Length)?).map_err(oom)?;
+            }
+            out.try_reserve(keys.len()).map_err(oom)?;
+            for &k in keys.iter() {
+                if let PropertyKey::String(s) = k {
+                    if index_of(self.heap.string(s)?).is_none() {
+                        out.push_within_capacity(s.into()).map_err(|_| fault())?;
+                    }
+                }
+            }
+        }
+        if which != Keys::Strings {
+            out.try_reserve(keys.len()).map_err(oom)?;
+            for &k in keys.iter() {
+                if let PropertyKey::Symbol(s) = k {
+                    out.push_within_capacity(s.into()).map_err(|_| fault())?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// A key value `own_keys_list` gave, as a key.
+    pub(crate) fn key_from_list(v: Value) -> X<Key> {
+        if let Some(n) = v.as_number() {
+            return Ok(Key::Index(n as u32));
+        }
+        if let Some(s) = v.string() {
+            return Ok(Key::Prop(PropertyKey::String(s)));
+        }
+        if let Some(s) = v.symbol() {
+            return Ok(Key::Prop(PropertyKey::Symbol(s)));
+        }
+        Err(fault())
     }
 }
 

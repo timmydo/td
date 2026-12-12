@@ -12,10 +12,12 @@
 //! loop over the same stack, at most `MAX_NATIVE_DEPTH` deep; a slice
 //! only ends with no such loop below it.
 
+mod builtins;
 mod natives;
 mod numconv;
 mod ops;
 mod props;
+mod realm;
 
 use crate::ast::Ast;
 use crate::bytecode::{
@@ -37,6 +39,10 @@ pub(crate) use natives::Native;
 pub const MAX_FRAMES: usize = 10_000;
 /// How deeply built-ins calling back into script may nest.
 pub const MAX_NATIVE_DEPTH: u32 = 64;
+/// The most arguments one call passes; past it the call throws RangeError.
+pub const MAX_ARGUMENTS: usize = 1 << 16;
+/// The most arguments a built-in passes to a callback it calls.
+pub(crate) const MAX_CALL_ARGS: usize = 4;
 /// How many instructions run between reads of the deadline and the
 /// cancel flag.
 pub const CHECK_EVERY: u32 = 4_096;
@@ -138,7 +144,8 @@ pub(crate) fn off(base: u32, n: u32) -> X<u32> {
     base.checked_add(n).ok_or_else(fault)
 }
 
-/// The realm's values, kept in one hidden array the engine roots.
+/// The realm's values, kept in one hidden array the engine roots: its
+/// objects, the well-known symbols and the atoms the engine names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum I {
@@ -155,6 +162,31 @@ pub(crate) enum I {
     ReferenceErrorProto,
     RangeErrorProto,
     SyntaxErrorProto,
+    EvalErrorProto,
+    UriErrorProto,
+    BooleanProto,
+    NumberProto,
+    StringProto,
+    SymbolProto,
+    /// %ThrowTypeError% (§10.2.4.1).
+    ThrowTypeError,
+    /// The GlobalSymbolRegistry (§20.4.2.2), as two hidden objects: by
+    /// key, and by symbol.
+    SymbolRegistry,
+    SymbolKeys,
+    SymAsyncIterator,
+    SymHasInstance,
+    SymIsConcatSpreadable,
+    SymIterator,
+    SymMatch,
+    SymMatchAll,
+    SymReplace,
+    SymSearch,
+    SymSpecies,
+    SymSplit,
+    SymToPrimitive,
+    SymToStringTag,
+    SymUnscopables,
     Length,
     Prototype,
     Constructor,
@@ -182,6 +214,16 @@ pub(crate) enum I {
     Infinity,
     GlobalThis,
     Print,
+    Get,
+    Set,
+    Value,
+    Writable,
+    Enumerable,
+    Configurable,
+    Cause,
+    Callee,
+    Default,
+    Join,
     Count,
 }
 
@@ -213,6 +255,33 @@ const ATOMS: &[(I, &str)] = &[
     (I::Infinity, "Infinity"),
     (I::GlobalThis, "globalThis"),
     (I::Print, "print"),
+    (I::Get, "get"),
+    (I::Set, "set"),
+    (I::Value, "value"),
+    (I::Writable, "writable"),
+    (I::Enumerable, "enumerable"),
+    (I::Configurable, "configurable"),
+    (I::Cause, "cause"),
+    (I::Callee, "callee"),
+    (I::Default, "default"),
+    (I::Join, "join"),
+];
+
+/// The well-known symbols (§6.1.5.1) and their descriptions.
+const WELL_KNOWN: &[(I, &str)] = &[
+    (I::SymAsyncIterator, "asyncIterator"),
+    (I::SymHasInstance, "hasInstance"),
+    (I::SymIsConcatSpreadable, "isConcatSpreadable"),
+    (I::SymIterator, "iterator"),
+    (I::SymMatch, "match"),
+    (I::SymMatchAll, "matchAll"),
+    (I::SymReplace, "replace"),
+    (I::SymSearch, "search"),
+    (I::SymSpecies, "species"),
+    (I::SymSplit, "split"),
+    (I::SymToPrimitive, "toPrimitive"),
+    (I::SymToStringTag, "toStringTag"),
+    (I::SymUnscopables, "unscopables"),
 ];
 
 /// The errors the engine throws itself.
@@ -331,93 +400,6 @@ impl Engine {
             }
             _ => Err(fault()),
         }
-    }
-
-    fn make_realm(&mut self) -> X<()> {
-        for &(i, name) in ATOMS {
-            let a = self.heap.intern_str(name)?;
-            self.set_intr(i, a.into())?;
-        }
-        let object_proto = self.heap.alloc_object(None)?;
-        self.set_intr(I::ObjectProto, object_proto.into())?;
-        let function_proto = self
-            .heap
-            .alloc_class(Some(object_proto), Class::Native(Native::Noop as u32))?;
-        self.set_intr(I::FunctionProto, function_proto.into())?;
-        let elements = self.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
-        let array_proto = self.heap.alloc_class(
-            Some(object_proto),
-            Class::Array {
-                elements,
-                length: 0,
-            },
-        )?;
-        self.set_intr(I::ArrayProto, array_proto.into())?;
-        let hidden = Attrs::new(Attrs::WRITABLE | Attrs::CONFIGURABLE);
-        let error_proto = self.heap.alloc_object(Some(object_proto))?;
-        self.set_intr(I::ErrorProto, error_proto.into())?;
-        for (slot, name) in [
-            (I::ErrorProto, I::Error),
-            (I::TypeErrorProto, I::TypeError),
-            (I::ReferenceErrorProto, I::ReferenceError),
-            (I::RangeErrorProto, I::RangeError),
-            (I::SyntaxErrorProto, I::SyntaxError),
-        ] {
-            let proto = if slot == I::ErrorProto {
-                error_proto
-            } else {
-                let p = self.heap.alloc_object(Some(error_proto))?;
-                self.set_intr(slot, p.into())?;
-                p
-            };
-            let name_key = PropertyKey::String(self.intr_atom(I::Name)?);
-            let name_value = self.intr(name)?;
-            self.heap.define_own(proto, name_key, name_value, hidden)?;
-            let message_key = PropertyKey::String(self.intr_atom(I::Message)?);
-            let empty = self.intr(I::Empty)?;
-            self.heap.define_own(proto, message_key, empty, hidden)?;
-        }
-        let global = self.heap.alloc_object(Some(object_proto))?;
-        self.set_intr(I::Global, global.into())?;
-        let global_lex = self.heap.alloc_object(None)?;
-        self.set_intr(I::GlobalLex, global_lex.into())?;
-        let var_names = self.heap.alloc_object(None)?;
-        self.set_intr(I::GlobalVarNames, var_names.into())?;
-        let fixed = Attrs::new(0);
-        for (name, value) in [
-            (I::Undefined, Value::UNDEFINED),
-            (I::NaN, Value::NAN),
-            (I::Infinity, Value::number(f64::INFINITY)),
-        ] {
-            let key = PropertyKey::String(self.intr_atom(name)?);
-            self.heap.define_own(global, key, value, fixed)?;
-        }
-        let key = PropertyKey::String(self.intr_atom(I::GlobalThis)?);
-        self.heap.define_own(global, key, global.into(), hidden)?;
-        let methods = [
-            (object_proto, I::ToString, Native::ObjectToString),
-            (object_proto, I::ValueOf, Native::ObjectValueOf),
-            (array_proto, I::ToString, Native::ArrayToString),
-            (error_proto, I::ToString, Native::ErrorToString),
-        ];
-        for (target, name, native) in methods {
-            self.define_native(target, name, native)?;
-        }
-        if self.options.print {
-            self.define_native(global, I::Print, Native::Print)?;
-        }
-        Ok(())
-    }
-
-    fn define_native(&mut self, target: ObjRef, name: I, native: Native) -> X<()> {
-        let proto = self.intr_obj(I::FunctionProto)?;
-        let f = self
-            .heap
-            .alloc_class(Some(proto), Class::Native(native as u32))?;
-        let key = PropertyKey::String(self.intr_atom(name)?);
-        let attrs = Attrs::new(Attrs::WRITABLE | Attrs::CONFIGURABLE);
-        self.heap.define_own(target, key, f.into(), attrs)?;
-        Ok(())
     }
 
     /// The heap, for a host's handles and reads.
@@ -727,7 +709,7 @@ impl Engine {
         let base = self.heap.registers_len();
         let global = self.intr(I::Global)?;
         self.grow_registers(base, code.nregs)?;
-        self.set_abs(base + REG_THIS, global)?;
+        self.set_abs(off(base, REG_THIS)?, global)?;
         self.push_frame(Frame {
             code_obj,
             code,
@@ -960,57 +942,151 @@ impl Engine {
 
     // Calls.
 
-    fn callable(&self, v: Value) -> X<bool> {
+    /// IsCallable (§7.2.3).
+    pub(crate) fn callable(&self, v: Value) -> X<bool> {
         let Some(o) = v.object() else {
             return Ok(false);
         };
         Ok(matches!(
             self.heap.class(o)?,
-            Class::Closure { code: Some(_), .. } | Class::Native(_)
+            Class::Closure { code: Some(_), .. } | Class::Native(_) | Class::Bound { .. }
         ))
     }
 
     /// Enters a function whose callee, `this`, new.target slot and
-    /// arguments are in registers from `base`.
+    /// arguments are in registers from `base`. A built-in runs at once and
+    /// gives its value; `Function.prototype.call` and `apply` and a bound
+    /// function are unwrapped here, in place in the registers, so a call
+    /// through them adds no Rust frame.
     fn enter(
         &mut self,
         host: &mut dyn Host,
         base: u32,
-        argc: u32,
+        mut argc: u32,
         ret: u32,
         construct: bool,
-    ) -> X<Flow> {
-        let callee = self.abs(base)?;
-        let target = match callee.object() {
-            Some(o) => match self.heap.class(o)? {
-                Class::Closure {
-                    code: Some(code),
-                    env,
-                } => Some((*code, *env)),
-                Class::Native(id) => {
-                    let id = *id;
-                    if construct {
+    ) -> X<Entered> {
+        let mut new_target = if construct {
+            self.abs(base)?
+        } else {
+            Value::UNDEFINED
+        };
+        let mut steps = 0usize;
+        let (code_obj, env, callee) = loop {
+            steps += 1;
+            if steps > MAX_FRAMES {
+                return Err(self.throw(ErrorKind::Range, &[Piece::S("too much recursion")]));
+            }
+            if steps > 1 {
+                self.fuel = self.fuel.saturating_sub(FUEL_CALL);
+                self.tick(host)?;
+            }
+            let callee = self.abs(base)?;
+            let class = match callee.object() {
+                Some(o) => match self.heap.class(o)? {
+                    Class::Closure {
+                        code: Some(code),
+                        env,
+                    } => Callee::Closure(*code, *env),
+                    Class::Native(id) => Callee::Native(*id),
+                    Class::Bound { target, this, args } => {
+                        Callee::Bound(*target, *this, args.len())
+                    }
+                    _ => Callee::None,
+                },
+                None => Callee::None,
+            };
+            match class {
+                Callee::Closure(code, env) => break (code, env, callee),
+                Callee::None => {
+                    return Err(self.throw(
+                        ErrorKind::Type,
+                        &[Piece::V(callee), Piece::S(" is not a function")],
+                    ));
+                }
+                Callee::Native(id) => {
+                    let n = natives::native(id)?;
+                    if !construct && n == Native::FunctionCall {
+                        // call(thisArg, ...args): the target is `this`.
+                        let target = self.abs(off(base, REG_THIS)?)?;
+                        let this = if argc > 0 {
+                            self.abs(off(base, REG_PARAMS)?)?
+                        } else {
+                            Value::UNDEFINED
+                        };
+                        self.set_abs(base, target)?;
+                        self.set_abs(off(base, REG_THIS)?, this)?;
+                        for i in 1..argc {
+                            let v = self.abs(off(off(base, REG_PARAMS)?, i)?)?;
+                            self.set_abs(off(off(base, REG_PARAMS)?, i - 1)?, v)?;
+                        }
+                        self.charge(host, argc)?;
+                        argc = argc.saturating_sub(1);
+                        continue;
+                    }
+                    if !construct && n == Native::FunctionApply {
+                        argc = self.spread_apply(host, base, argc)?;
+                        continue;
+                    }
+                    if construct && !natives::is_constructor(id) {
                         return Err(self.throw(
                             ErrorKind::Type,
                             &[Piece::V(callee), Piece::S(" is not a constructor")],
                         ));
                     }
-                    let this = self.abs(base + 1)?;
-                    let v = self.call_native(host, id, this, base + REG_PARAMS, argc)?;
-                    if ret != NO_REG {
-                        self.set_abs(ret, v)?;
-                    }
-                    return Ok(Flow::Next);
+                    let this = if construct {
+                        self.set_abs(off(base, REG_NEW_TARGET)?, new_target)?;
+                        Value::UNDEFINED
+                    } else {
+                        self.abs(off(base, REG_THIS)?)?
+                    };
+                    let a = natives::Args {
+                        this,
+                        at: off(base, REG_PARAMS)?,
+                        argc,
+                        new_target,
+                        callee,
+                    };
+                    let v = self.call_native(host, id, a)?;
+                    return Ok(Entered::Value(v));
                 }
-                _ => None,
-            },
-            None => None,
-        };
-        let Some((code_obj, env)) = target else {
-            return Err(self.throw(
-                ErrorKind::Type,
-                &[Piece::V(callee), Piece::S(" is not a function")],
-            ));
+                Callee::Bound(target, this, k) => {
+                    if construct && new_target == callee {
+                        new_target = target;
+                    }
+                    let k = u32::try_from(k).map_err(|_| fault())?;
+                    let total = argc.checked_add(k).ok_or_else(fault)?;
+                    if total as usize > MAX_ARGUMENTS {
+                        return Err(self.throw(
+                            ErrorKind::Range,
+                            &[Piece::S("too many arguments in function call")],
+                        ));
+                    }
+                    let args_at = base.checked_add(REG_PARAMS).ok_or_else(fault)?;
+                    if k > 0 {
+                        // Each argument moves: charged as a built-in's work.
+                        self.charge(host, total)?;
+                        self.grow_registers(base, REG_PARAMS + total)?;
+                        for i in (0..argc).rev() {
+                            let v = self.abs(off(args_at, i)?)?;
+                            self.set_abs(off(off(args_at, k)?, i)?, v)?;
+                        }
+                    }
+                    let o = callee.object().ok_or_else(fault)?;
+                    for i in 0..k {
+                        let v = match self.heap.class(o)? {
+                            Class::Bound { args, .. } => {
+                                args.get(i as usize).copied().ok_or_else(fault)?
+                            }
+                            _ => return Err(fault()),
+                        };
+                        self.set_abs(off(args_at, i)?, v)?;
+                    }
+                    self.set_abs(base, target)?;
+                    self.set_abs(off(base, REG_THIS)?, this)?;
+                    argc = total;
+                }
+            }
         };
         let code = match self.heap.class(code_obj)? {
             Class::Code(c) => c.try_clone().map_err(oom)?,
@@ -1028,28 +1104,28 @@ impl Engine {
         let this_at = off(base, REG_THIS)?;
         let new_target_at = off(base, REG_NEW_TARGET)?;
         if construct {
-            let proto_key = self.intr_key(I::Prototype)?;
-            let proto = self.get(host, callee, proto_key)?;
-            let proto = match proto.object() {
-                Some(p) => p,
-                None => self.intr_obj(I::ObjectProto)?,
-            };
+            let proto = self.proto_from_ctor(host, new_target, I::ObjectProto)?;
             let this = self.heap.alloc_object(Some(proto))?;
             self.set_abs(this_at, this.into())?;
-            self.set_abs(new_target_at, callee)?;
+            self.set_abs(new_target_at, new_target)?;
         } else {
             self.set_abs(new_target_at, Value::UNDEFINED)?;
             if !code.strict && code.kind != CodeKind::Arrow {
+                // OrdinaryCallBindThis (§10.2.1.2): sloppy code's `this` is
+                // the global object for undefined and null, else an object.
                 let this = self.abs(this_at)?;
                 if this.is_undefined() || this.is_null() {
                     let global = self.intr(I::Global)?;
                     self.set_abs(this_at, global)?;
+                } else if this.object().is_none() {
+                    let boxed = self.object_of(this)?;
+                    self.set_abs(this_at, boxed.into())?;
                 }
             }
         }
         self.grow_registers(base, code.nregs)?;
         let arguments = if code.arguments_reg != NO_REG {
-            Some(self.make_arguments(off(base, REG_PARAMS)?, argc)?)
+            Some(self.make_arguments(off(base, REG_PARAMS)?, argc, callee, code.strict)?)
         } else {
             None
         };
@@ -1059,6 +1135,15 @@ impl Engine {
         }
         if let Some(a) = arguments {
             self.set_abs(off(base, code.arguments_reg)?, a.into())?;
+        }
+        // Past the frame's registers lie only arguments beyond its
+        // parameters, which `arguments` already holds if it is made (apply
+        // and a bound function grow the stack for them), and the caller's
+        // dead temporaries above the call: let go here rather than held
+        // until the frame returns, which gives them back as `undefined`.
+        let end = off(base, code.nregs)?;
+        if self.heap.registers_len() > end {
+            self.heap.truncate_registers(end);
         }
         self.push_frame(Frame {
             code_obj,
@@ -1070,14 +1155,85 @@ impl Engine {
             ret,
             construct,
         })?;
-        Ok(Flow::Frame)
+        Ok(Entered::Frame)
+    }
+
+    /// `Function.prototype.apply(thisArg, argArray)` (§20.2.3.1) in the
+    /// registers from `base`: the target, `this` and the arguments
+    /// CreateListFromArrayLike (§7.3.18) makes of `argArray`. Gives the
+    /// new argument count.
+    fn spread_apply(&mut self, host: &mut dyn Host, base: u32, argc: u32) -> X<u32> {
+        let args = base.checked_add(REG_PARAMS).ok_or_else(fault)?;
+        let target = self.abs(base.checked_add(REG_THIS).ok_or_else(fault)?)?;
+        let this = if argc > 0 {
+            self.abs(args)?
+        } else {
+            Value::UNDEFINED
+        };
+        let list = if argc > 1 {
+            self.abs(args.checked_add(1).ok_or_else(fault)?)?
+        } else {
+            Value::UNDEFINED
+        };
+        if !self.callable(target)? {
+            return Err(self.throw(
+                ErrorKind::Type,
+                &[Piece::V(target), Piece::S(" is not a function")],
+            ));
+        }
+        self.set_abs(base, target)?;
+        self.set_abs(base.checked_add(REG_THIS).ok_or_else(fault)?, this)?;
+        if list.is_undefined() || list.is_null() {
+            return Ok(0);
+        }
+        if list.object().is_none() {
+            return Err(self.throw(
+                ErrorKind::Type,
+                &[Piece::S("CreateListFromArrayLike called on non-object")],
+            ));
+        }
+        // The list stays rooted where it is read from; its elements are
+        // gathered above every live register, then moved down.
+        let top = self.heap.registers_len();
+        let r = (|| -> X<u32> {
+            self.tpush(list)?;
+            let len = self.length_of(host, list)?;
+            if len > MAX_ARGUMENTS as f64 {
+                return Err(self.throw(
+                    ErrorKind::Range,
+                    &[Piece::S("too many arguments in function call")],
+                ));
+            }
+            let len = len as u32;
+            let from = top.checked_add(1).ok_or_else(fault)?;
+            self.grow_registers(from, len)?;
+            for i in 0..len {
+                self.charge(host, 1)?;
+                let v = self.get(host, list, Key::Index(i))?;
+                self.set_abs(from.checked_add(i).ok_or_else(fault)?, v)?;
+            }
+            self.grow_registers(args, len)?;
+            for i in 0..len {
+                let v = self.abs(from.checked_add(i).ok_or_else(fault)?)?;
+                self.set_abs(args.checked_add(i).ok_or_else(fault)?, v)?;
+            }
+            Ok(len)
+        })();
+        let end = match r {
+            // Grown already to `base + REG_PARAMS + len`, which did not wrap.
+            Ok(len) => base.saturating_add(REG_PARAMS).saturating_add(len).max(top),
+            Err(_) => top,
+        };
+        self.trunc(end);
+        r
     }
 
     /// An unmapped arguments object (§10.4.4.6) of the `argc` values in
-    /// registers from `at`.
-    fn make_arguments(&mut self, at: u32, argc: u32) -> X<ObjRef> {
+    /// registers from `at`, its `callee` the function in sloppy code and
+    /// %ThrowTypeError% in strict.
+    fn make_arguments(&mut self, at: u32, argc: u32, callee: Value, strict: bool) -> X<ObjRef> {
         let proto = self.intr_obj(I::ObjectProto)?;
-        let obj = self.heap.alloc_object(Some(proto))?;
+        let obj = self.heap.alloc_class(Some(proto), Class::Arguments)?;
         let mark = self.tpush(obj.into())?;
         let r = (|| -> X<()> {
             for i in 0..argc {
@@ -1090,6 +1246,21 @@ impl Engine {
             let attrs = Attrs::new(Attrs::WRITABLE | Attrs::CONFIGURABLE);
             self.heap
                 .define_own(obj, key, Value::number(f64::from(argc)), attrs)?;
+            let key = PropertyKey::String(self.intr_atom(I::Callee)?);
+            if strict {
+                let thrower = self.intr(I::ThrowTypeError)?;
+                let pair = self.heap.alloc_class(
+                    None,
+                    Class::Accessor {
+                        get: thrower,
+                        set: thrower,
+                    },
+                )?;
+                self.heap
+                    .define_own(obj, key, pair.into(), Attrs::new(Attrs::ACCESSOR))?;
+            } else {
+                self.heap.define_own(obj, key, callee, attrs)?;
+            }
             Ok(())
         })();
         self.trunc(mark);
@@ -1098,8 +1269,8 @@ impl Engine {
     }
 
     /// Calls `callee` from Rust, re-entering the interpreter: a built-in's
-    /// callback (td-js/DESIGN.md, "Frames"). The values must be at most
-    /// four: they are pinned until they reach registers.
+    /// callback (td-js/DESIGN.md, "Frames"). At most `MAX_CALL_ARGS`
+    /// arguments, pinned until they reach registers.
     pub(crate) fn call(
         &mut self,
         host: &mut dyn Host,
@@ -1110,24 +1281,24 @@ impl Engine {
         if self.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.throw(ErrorKind::Range, &[Piece::S("too much recursion")]));
         }
-        let argc = u32::try_from(args.len()).map_err(|_| fault())?;
-        if args.len() > 2 {
+        if args.len() > MAX_CALL_ARGS {
             return Err(fault());
         }
+        let argc = u32::try_from(args.len()).map_err(|_| fault())?;
         let base = self.heap.registers_len();
-        let mut values = [Value::UNDEFINED; 5];
+        let mut values = [Value::UNDEFINED; 3 + MAX_CALL_ARGS];
         values[0] = callee;
         values[1] = this;
         for (slot, &a) in values.iter_mut().skip(3).zip(args) {
             *slot = a;
         }
         let n = 3 + args.len();
-        let edges = [
-            crate::heap::Edge::Value(callee),
-            crate::heap::Edge::Value(this),
-            crate::heap::Edge::Value(args.first().copied().unwrap_or(Value::UNDEFINED)),
-            crate::heap::Edge::Value(args.get(1).copied().unwrap_or(Value::UNDEFINED)),
-        ];
+        let mut edges = [crate::heap::Edge::Value(Value::UNDEFINED); 2 + MAX_CALL_ARGS];
+        edges[0] = crate::heap::Edge::Value(callee);
+        edges[1] = crate::heap::Edge::Value(this);
+        for (slot, &a) in edges.iter_mut().skip(2).zip(args) {
+            *slot = crate::heap::Edge::Value(a);
+        }
         self.heap.pinned(&edges, |h| {
             h.safepoint()?;
             h.retry(|h| Ok(h.registers.try_reserve(n)?))
@@ -1139,23 +1310,13 @@ impl Engine {
                 .map_err(|_| fault())?;
         }
         self.native_depth += 1;
-        let native = match callee.object() {
-            Some(o) => match self.heap.class(o)? {
-                Class::Native(id) => Some(*id),
-                _ => None,
-            },
-            None => None,
-        };
         let r = (|| -> X<Value> {
-            if let Some(id) = native {
-                return self.call_native(host, id, this, base + REG_PARAMS, argc);
-            }
             match self.enter(host, base, argc, NO_REG, false)? {
-                Flow::Frame => {
+                Entered::Value(v) => Ok(v),
+                Entered::Frame => {
                     let stop = self.heap.frames.len().checked_sub(1).ok_or_else(fault)?;
                     self.execute(host, stop)
                 }
-                _ => Err(fault()),
             }
         })();
         self.native_depth -= 1;
@@ -1199,7 +1360,7 @@ impl Engine {
             ErrorKind::Range => I::RangeErrorProto,
             ErrorKind::Syntax => I::SyntaxErrorProto,
         })?;
-        let e = self.heap.alloc_object(Some(proto))?;
+        let e = self.heap.alloc_class(Some(proto), Class::Error)?;
         // The error is rooted as the exception while its message is made.
         self.heap.thrown = e.into();
         let text = units.get(..len).ok_or_else(fault)?;
@@ -1269,6 +1430,20 @@ pub(crate) enum Flow {
     Frame,
     /// The frame at `stop` returned this.
     Exit(Value),
+}
+
+/// What entering a callee did: pushed its frame, or ran a built-in.
+pub(crate) enum Entered {
+    Frame,
+    Value(Value),
+}
+
+/// A callee as `enter` unwraps it.
+enum Callee {
+    Closure(ObjRef, Option<EnvRef>),
+    Native(u32),
+    Bound(Value, Value, usize),
+    None,
 }
 
 impl Engine {
@@ -1417,6 +1592,7 @@ impl Engine {
             | Op::DeleteGlobal
             | Op::CheckLex
             | Op::CheckVar
+            | Op::CheckDeclVar
             | Op::DeclVar
             | Op::DeclFunc
             | Op::DeclLex
@@ -1507,14 +1683,14 @@ impl Engine {
                 let key = code.consts.get(a(1)? as usize).copied().ok_or_else(fault)?;
                 let v = self.reg(base, a(2)?)?;
                 let key = self.key_of(host, key, true)?;
-                self.define_data(o, key, v)?;
+                self.define_data(host, o, key, v)?;
             }
             Op::DefineElem => {
                 let o = self.reg(base, a(0)?)?;
                 let key = self.reg(base, a(1)?)?;
                 let key = self.key_of(host, key, true)?;
                 let v = self.reg(base, a(2)?)?;
-                self.define_data(o, key, v)?;
+                self.define_data(host, o, key, v)?;
             }
             Op::DefineGetter | Op::DefineSetter => {
                 let o = self.reg(base, a(0)?)?;
@@ -1588,7 +1764,19 @@ impl Engine {
             Op::Call | Op::New => {
                 let ret = base.checked_add(a(0)?).ok_or_else(fault)?;
                 let call = base.checked_add(a(1)?).ok_or_else(fault)?;
-                return self.enter(host, call, a(2)?, ret, op == Op::New);
+                return Ok(match self.enter(host, call, a(2)?, ret, op == Op::New)? {
+                    Entered::Frame => Flow::Frame,
+                    Entered::Value(v) => {
+                        // A built-in reached through `apply` or a bound
+                        // function ran on registers grown past this
+                        // frame's; they root nothing once it returns.
+                        // Fitting allocates nothing, so `v` stays.
+                        let end = base.checked_add(code.nregs).ok_or_else(fault)?;
+                        self.fit_registers(end)?;
+                        self.set_abs(ret, v)?;
+                        Flow::Next
+                    }
+                });
             }
             Op::MakeClosure => {
                 let child = code
@@ -1630,7 +1818,7 @@ impl Engine {
     fn leave(&mut self, v: Value, stop: usize) -> X<Flow> {
         let frame = self.heap.frames.pop().ok_or_else(fault)?;
         let v = if frame.construct && v.object().is_none() {
-            self.abs(frame.base + REG_THIS)?
+            self.abs(off(frame.base, REG_THIS)?)?
         } else {
             v
         };
@@ -1755,6 +1943,20 @@ impl Engine {
                 ],
             )
         };
+        // CanDeclareGlobalVar and CanDeclareGlobalFunction (§9.1.1.4.15,
+        // §9.1.1.4.16): a non-extensible global takes no new binding.
+        let undeclarable = |e: &mut Self, what: &str| {
+            e.throw(
+                ErrorKind::Type,
+                &[
+                    Piece::S("Cannot declare global "),
+                    Piece::S(what),
+                    Piece::S(" '"),
+                    Piece::V(name.into()),
+                    Piece::S("'"),
+                ],
+            )
+        };
         let gkey = Key::Prop(key);
         match op {
             Op::GetGlobal | Op::TypeofGlobal => {
@@ -1832,6 +2034,11 @@ impl Engine {
                     return Err(redeclared(self));
                 }
             }
+            Op::CheckDeclVar => {
+                if self.heap.get_own(global, key)?.is_none() && !self.heap.is_extensible(global)? {
+                    return Err(undeclarable(self, "variable"));
+                }
+            }
             Op::DeclVar => {
                 if self.heap.get_own(global, key)?.is_none() {
                     let attrs = Attrs::new(Attrs::WRITABLE | Attrs::ENUMERABLE);
@@ -1843,7 +2050,11 @@ impl Engine {
                 if lexical.is_some() {
                     return Err(redeclared(self));
                 }
-                if let Some((_, attrs)) = self.heap.get_own(global, key)? {
+                let existing = self.heap.get_own(global, key)?;
+                if existing.is_none() && !self.heap.is_extensible(global)? {
+                    return Err(undeclarable(self, "function"));
+                }
+                if let Some((_, attrs)) = existing {
                     let plain = attrs.has(Attrs::WRITABLE)
                         && attrs.has(Attrs::ENUMERABLE)
                         && !attrs.has(Attrs::ACCESSOR);
@@ -1861,8 +2072,9 @@ impl Engine {
             Op::DeclAnnex => {
                 // B.3.2.2: CreateGlobalVarBinding wherever
                 // CanDeclareGlobalVar holds, an own property kept as it is.
-                if lexical.is_none() {
-                    if self.heap.get_own(global, key)?.is_none() {
+                let own = self.heap.get_own(global, key)?.is_some();
+                if lexical.is_none() && (own || self.heap.is_extensible(global)?) {
+                    if !own {
                         let attrs = Attrs::new(Attrs::WRITABLE | Attrs::ENUMERABLE);
                         self.heap.define_own(global, key, Value::UNDEFINED, attrs)?;
                     }
@@ -1870,7 +2082,12 @@ impl Engine {
                 }
             }
             Op::SetAnnex => {
-                if lexical.is_none() {
+                // B.3.2.2's store runs where instantiation found the name
+                // definable: an own binding, or a global still extensible
+                // (one made non-extensible never takes a binding again).
+                let definable =
+                    self.heap.get_own(global, key)?.is_some() || self.heap.is_extensible(global)?;
+                if lexical.is_none() && definable {
                     let v = self.reg(base, a(0)?)?;
                     self.set(host, global.into(), gkey, v, false)?;
                 }

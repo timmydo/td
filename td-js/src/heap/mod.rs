@@ -31,7 +31,7 @@ pub(crate) use string::Str;
 pub const MIN_HEADROOM: usize = 256 << 10;
 
 /// How many references one operation pins at most.
-const PINS: usize = 4;
+const PINS: usize = 8;
 
 /// An engine fault (td-js/DESIGN.md, "Bounded work", "Engine faults"):
 /// an invariant the engine relies on found broken. It ends the page's

@@ -219,7 +219,9 @@ impl Heap {
     fn trace_class(&mut self, index: u32) -> Result<(), Termination> {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
-            Class::Ordinary | Class::Native(_) => return Ok(()),
+            Class::Ordinary | Class::Native(_) | Class::Error | Class::Arguments => return Ok(()),
+            Class::Primitive(v) => ([*v, Value::UNDEFINED], 0),
+            Class::Bound { target, this, args } => ([*target, *this], args.len()),
             Class::Closure { env, code } => {
                 let (env, code) = (*env, *code);
                 if let Some(e) = env {
@@ -243,6 +245,7 @@ impl Heap {
                 Class::ForIn { keys, .. } => keys.get(i).copied(),
                 Class::Array { elements, .. } => elements.get(i).copied(),
                 Class::Code(code) => code.consts.get(i).copied(),
+                Class::Bound { args, .. } => args.get(i).copied(),
                 _ => None,
             };
             self.mark_value(value.ok_or(Fault::Corrupt)?)?;

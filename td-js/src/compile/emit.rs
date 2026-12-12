@@ -1002,11 +1002,11 @@ impl Emitter<'_> {
         // §16.1.7's order: the lexical names' SyntaxError checks, then the
         // var names'; CanDeclareGlobalFunction's TypeErrors, the functions
         // last declared first (step 8 walks the declarations backward);
-        // then B.3.2.2's vars, the functions, the vars and the lexical
-        // bindings, each in declaration order, so the global object's
-        // properties are made in that order.
-        for pass in 0..7 {
-            if pass == 2 || pass == 4 {
+        // CanDeclareGlobalVar's; then B.3.2.2's vars, the functions, the
+        // vars and the lexical bindings, each in declaration order, so
+        // the global object's properties are made in that order.
+        for pass in 0..8 {
+            if pass == 2 || pass == 5 {
                 let n = funcs.len();
                 for i in 0..n {
                     let at = if pass == 2 {
@@ -1052,15 +1052,19 @@ impl Emitter<'_> {
                         let c = self.atom(atom)?;
                         self.op(Op::CheckVar, &[c])?;
                     }
-                    (3, BindKind::Global) if annex => {
+                    (3, BindKind::Global) if plain_var => {
+                        let c = self.atom(atom)?;
+                        self.op(Op::CheckDeclVar, &[c])?;
+                    }
+                    (4, BindKind::Global) if annex => {
                         let c = self.atom(atom)?;
                         self.op(Op::DeclAnnex, &[c])?;
                     }
-                    (5, BindKind::Global) if plain_var => {
+                    (6, BindKind::Global) if plain_var => {
                         let c = self.atom(atom)?;
                         self.op(Op::DeclVar, &[c])?;
                     }
-                    (6, BindKind::GlobalLex) => {
+                    (7, BindKind::GlobalLex) => {
                         let konst = self.global_const(at)?;
                         let c = self.atom(atom)?;
                         self.op(Op::DeclLex, &[c, u32::from(konst)])?;

@@ -292,3 +292,93 @@ pub(crate) fn to_uint32(x: f64) -> u32 {
 pub(crate) fn to_int32(x: f64) -> i32 {
     to_uint32(x) as i32
 }
+
+/// Room for any number in any radix: 1,024 integer digits and 1,074
+/// fraction digits at most, a sign and a point.
+pub(crate) const RADIX_TEXT: usize = 2200;
+
+/// Number::toString(x, radix) (§6.1.6.1.20) for a radix other than 10:
+/// the integer digits by repeated division (exact below 2^53 and in a
+/// power-of-two radix, past that zeros where the double holds no more),
+/// the fraction's only as far as the double's precision reaches, rounded
+/// half to even: the spec's implementation-approximated form, as the major
+/// engines lay it out. `x` is finite. Gives where the text begins and ends.
+pub(crate) fn number_to_radix(x: f64, radix: u32, out: &mut [u8; RADIX_TEXT]) -> (usize, usize) {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let digit_char = |d: u32| DIGITS.get(d as usize).copied().unwrap_or(b'0');
+    let digit_of = |c: u8| -> u32 {
+        if c > b'9' {
+            u32::from(c.wrapping_sub(b'a')) + 10
+        } else {
+            u32::from(c.wrapping_sub(b'0'))
+        }
+    };
+    let put = |at: usize, b: u8, out: &mut [u8; RADIX_TEXT]| {
+        if let Some(slot) = out.get_mut(at) {
+            *slot = b;
+        }
+    };
+    let r = f64::from(radix);
+    let mid = RADIX_TEXT / 2;
+    let mut start = mid;
+    let mut end = mid;
+    let negative = x < 0.0;
+    let value = x.abs();
+    let mut integer = td_math::f64::floor(value);
+    let mut fraction = value - integer;
+    let next = f64::from_bits(value.to_bits().saturating_add(1));
+    let mut delta = (0.5 * (next - value)).max(f64::from_bits(1));
+    if fraction >= delta {
+        put(end, b'.', out);
+        end += 1;
+        loop {
+            fraction *= r;
+            delta *= r;
+            let digit = fraction as u32;
+            put(end, digit_char(digit), out);
+            end += 1;
+            fraction -= f64::from(digit);
+            if (fraction > 0.5 || (fraction == 0.5 && digit & 1 == 1)) && fraction + delta > 1.0 {
+                // Round up, carrying back through the digits written.
+                loop {
+                    end -= 1;
+                    if end == mid {
+                        integer += 1.0;
+                        break;
+                    }
+                    let d = out.get(end).map_or(0, |&c| digit_of(c));
+                    if d + 1 < radix {
+                        put(end, digit_char(d + 1), out);
+                        end += 1;
+                        break;
+                    }
+                }
+                break;
+            }
+            if fraction < delta || end >= RADIX_TEXT - 1 {
+                break;
+            }
+        }
+    }
+    // Digits below the double's precision are zeros.
+    let exponent = |v: f64| ((v.to_bits() >> 52) & 0x7FF) as i32 - 0x3FF - 52;
+    while exponent(integer / r) > 0 && start > 2 {
+        integer /= r;
+        start -= 1;
+        put(start, b'0', out);
+    }
+    loop {
+        let remainder = integer % r;
+        start -= 1;
+        put(start, digit_char(remainder as u32), out);
+        integer = (integer - remainder) / r;
+        if integer <= 0.0 || start <= 2 {
+            break;
+        }
+    }
+    if negative {
+        start -= 1;
+        put(start, b'-', out);
+    }
+    (start, end)
+}

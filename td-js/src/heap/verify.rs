@@ -256,7 +256,23 @@ impl Heap {
 
     fn verify_class(&self, class: &Class, index: u32) -> Result<(), Corrupt> {
         match class {
-            Class::Ordinary | Class::Native(_) => {}
+            Class::Ordinary | Class::Native(_) | Class::Error | Class::Arguments => {}
+            Class::Primitive(v) => {
+                if v.object().is_some() {
+                    return fail("wrapper of an object", index);
+                }
+                self.live_value(*v, "wrapped primitive", index)?;
+            }
+            Class::Bound { target, this, args } => {
+                if target.object().is_none() {
+                    return fail("bound target", index);
+                }
+                self.live_value(*target, "bound target", index)?;
+                self.live_value(*this, "bound this", index)?;
+                for &value in args.iter() {
+                    self.live_value(value, "bound argument", index)?;
+                }
+            }
             Class::Closure { env, code } => {
                 if let Some(e) = env {
                     self.live_edge(Edge::Env(*e), "closure environment", index)?;

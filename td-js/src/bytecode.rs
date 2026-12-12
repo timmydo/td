@@ -115,6 +115,8 @@ opcodes! {
     InitLex = [Reg, Name],
     /// CanDeclareGlobalFunction's check, before any binding is made.
     CheckFunc = [Name],
+    /// CanDeclareGlobalVar's check, after the functions'.
+    CheckDeclVar = [Name],
     /// B.3.2.2: a block function's global `var`, unless a lexical binding
     /// has its name; and its store, skipped then.
     DeclAnnex = [Name],

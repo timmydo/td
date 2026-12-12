@@ -281,6 +281,27 @@ const BINARY: &[&str] = &[
     "<<", ">>", ">>>", "&&", "||", "??",
 ];
 const UNARY: &[&str] = &["-", "+", "!", "~", "typeof ", "void "];
+/// Calls of the built-ins, `#` an operand.
+const BUILTIN_CALLS: &[&str] = &[
+    "Object.keys(Object(#)).length",
+    "Object.getOwnPropertyNames(Object(#)).length",
+    "Object.entries({a: #})[0][1]",
+    "Object.assign({}, {k: #}).k",
+    "Object.freeze({x: #}).x",
+    "Object.is(#, v0)",
+    "Object.prototype.toString.call(#)",
+    "Object.getPrototypeOf(Object(#)) === Object.prototype",
+    "String(#)",
+    "Number(#)",
+    "Boolean(#)",
+    "(#).toString(16)",
+    "f0.call(o, #, 1)",
+    "f0.apply(null, [#, v1])",
+    "f0.bind(null, #)(2)",
+    "new Error(#).message",
+    "Symbol(#).toString()",
+    "Object.defineProperty({}, 'p', {value: #, enumerable: true}).p",
+];
 
 struct Gen {
     rng: Rng,
@@ -298,7 +319,7 @@ impl Gen {
                 _ => format!("arr[{}]", self.rng.below(4)),
             };
         }
-        match self.rng.below(10) {
+        match self.rng.below(12) {
             0..=3 => format!(
                 "({} {} {})",
                 self.expr(depth - 1),
@@ -320,6 +341,10 @@ impl Gen {
             ),
             7 => format!("cl({})", self.expr(depth - 1)),
             8 => format!("`<${{{}}}>`", self.expr(depth - 1)),
+            9 | 10 => self
+                .rng
+                .pick(BUILTIN_CALLS)
+                .replace('#', &self.expr(depth - 1)),
             _ => format!(
                 "[{}, {}].length",
                 self.expr(depth - 1),
@@ -923,7 +948,7 @@ fn validator_byte_flips() {
     ];
     let mut rng = Rng(0xF11F);
     let (mut refused, mut ran) = (0, 0);
-    for round in 0..1500 {
+    for round in 0..2000 {
         let src = sources[round % sources.len()];
         let (_b, mut e, mut p) = fresh(src);
         let flips = 1 + rng.below(3);
@@ -955,7 +980,7 @@ fn validator_byte_flips() {
             }
         }
     }
-    assert!(refused > 500 && ran > 50, "refused {refused}, ran {ran}");
+    assert!(refused > 650 && ran > 50, "refused {refused}, ran {ran}");
 }
 
 /// `SLICE_FUEL`'s measurement, by hand in release: how long a slice of

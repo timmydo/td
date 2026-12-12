@@ -3,7 +3,7 @@ name = "td-js"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "td's own JavaScript engine for its browser; today its ECMAScript 2024 lexer, core-subset parser, values, heap and collector, and its bytecode compiler, validator and interpreter"
+description = "td's own JavaScript engine for its browser; today its ECMAScript 2024 lexer, core-subset parser, values, heap and collector, its bytecode compiler, validator and interpreter, and its core built-ins"
 
 # Own workspace root, so cargo behaves the same from the main checkout as
 # from a worktree nested under it. The lexer allocates nothing; the parser

@@ -38,12 +38,27 @@ impl Engine {
         })
     }
 
-    /// ToPrimitive (§7.1.1) through OrdinaryToPrimitive: `valueOf` and
-    /// `toString` in the hint's order. `@@toPrimitive` comes with the
-    /// well-known symbols.
+    /// ToPrimitive (§7.1.1): `@@toPrimitive` with the hint's name, else
+    /// OrdinaryToPrimitive, `valueOf` and `toString` in the hint's order.
     pub(crate) fn primitive_of(&mut self, host: &mut dyn Host, v: Value, hint: Hint) -> X<Value> {
         if v.object().is_none() {
             return Ok(v);
+        }
+        let key = self.sym_key(I::SymToPrimitive)?;
+        if let Some(f) = self.get_method(host, v, key)? {
+            let name = self.intr(match hint {
+                Hint::Default => I::Default,
+                Hint::Number => I::Number,
+                Hint::String => I::String,
+            })?;
+            let r = self.call(host, f, v, &[name])?;
+            if r.object().is_some() {
+                return Err(self.throw(
+                    ErrorKind::Type,
+                    &[Piece::S("Cannot convert object to primitive value")],
+                ));
+            }
+            return Ok(r);
         }
         let order = if hint == Hint::String {
             [I::ToString, I::ValueOf]
@@ -430,39 +445,6 @@ impl Engine {
         })();
         self.trunc(mark);
         result
-    }
-
-    /// InstanceofOperator (§13.10.2) and OrdinaryHasInstance (§7.3.21);
-    /// `@@hasInstance` comes with the well-known symbols.
-    fn instance_of(&mut self, host: &mut dyn Host, v: Value, target: Value) -> X<bool> {
-        if target.object().is_none() || !self.callable(target)? {
-            return Err(self.throw(
-                ErrorKind::Type,
-                &[Piece::S("Right-hand side of 'instanceof' is not callable")],
-            ));
-        }
-        let Some(mut o) = v.object() else {
-            return Ok(false);
-        };
-        let key = self.intr_key(I::Prototype)?;
-        let proto = self.get(host, target, key)?;
-        let Some(p) = proto.object() else {
-            return Err(self.throw(
-                ErrorKind::Type,
-                &[Piece::S(
-                    "Function has non-object prototype in instanceof check",
-                )],
-            ));
-        };
-        let limit = self.heap.counts().objects;
-        for _ in 0..=limit {
-            match self.heap.proto(o)? {
-                Some(next) if next == p => return Ok(true),
-                Some(next) => o = next,
-                None => return Ok(false),
-            }
-        }
-        Err(fault())
     }
 
     pub(crate) fn is_array(&self, v: Value) -> X<bool> {

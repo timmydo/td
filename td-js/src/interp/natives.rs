@@ -1,86 +1,262 @@
-//! The few built-in functions the interpreter itself needs: the defaults
-//! ToPrimitive and string concatenation reach (`Object.prototype`'s
-//! `toString` and `valueOf`, `Array.prototype.toString`,
-//! `Error.prototype.toString`), `Function.prototype` itself, and the test
-//! runner's `print`. The built-in library proper is the next stage's.
+//! Built-in functions (td-js/DESIGN.md, "Interpreter", "Built-ins"): one
+//! table naming each, with the `name` and `length` its function object
+//! carries and whether it is a constructor, and the dispatch from a
+//! function object's number to the Rust that runs it. A built-in gets its
+//! `this`, its arguments in registers and `new.target`; what it holds
+//! across an allocation or a call into script it roots on the register
+//! stack past the frames (`Engine::tpush`) until it returns.
 
-use super::{fault, Engine, Host, I, X};
+use super::{fault, Engine, Host, X};
 use crate::heap::object::Class;
-use crate::value::{StrRef, Value};
+use crate::heap::{Attrs, PropertyKey};
+use crate::value::{ObjRef, Value};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub(crate) enum Native {
-    Noop,
-    Print,
-    ObjectToString,
-    ObjectValueOf,
-    ArrayToString,
-    ErrorToString,
+macro_rules! natives {
+    ($($variant:ident = $name:literal, $length:literal, $ctor:literal;)*) => {
+        /// A built-in function, by its number in `TABLE`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u32)]
+        pub(crate) enum Native {
+            $($variant,)*
+        }
+
+        /// Each built-in's function `name`, `length` and whether it has
+        /// [[Construct]], in `Native`'s order.
+        pub(crate) const TABLE: &[(Native, &str, u8, bool)] = &[
+            $((Native::$variant, $name, $length, $ctor),)*
+        ];
+    };
 }
 
-const ALL: &[Native] = &[
-    Native::Noop,
-    Native::Print,
-    Native::ObjectToString,
-    Native::ObjectValueOf,
-    Native::ArrayToString,
-    Native::ErrorToString,
-];
+natives! {
+    Noop = "", 0, false;
+    Print = "print", 0, false;
+    ThrowTypeError = "", 0, false;
+    // Object (§20.1).
+    ObjectCtor = "Object", 1, true;
+    ObjectAssign = "assign", 2, false;
+    ObjectCreate = "create", 2, false;
+    ObjectDefineProperty = "defineProperty", 3, false;
+    ObjectDefineProperties = "defineProperties", 2, false;
+    ObjectEntries = "entries", 1, false;
+    ObjectFreeze = "freeze", 1, false;
+    ObjectGetOwnPropertyDescriptor = "getOwnPropertyDescriptor", 2, false;
+    ObjectGetOwnPropertyDescriptors = "getOwnPropertyDescriptors", 1, false;
+    ObjectGetOwnPropertyNames = "getOwnPropertyNames", 1, false;
+    ObjectGetOwnPropertySymbols = "getOwnPropertySymbols", 1, false;
+    ObjectGetPrototypeOf = "getPrototypeOf", 1, false;
+    ObjectHasOwn = "hasOwn", 2, false;
+    ObjectIs = "is", 2, false;
+    ObjectIsExtensible = "isExtensible", 1, false;
+    ObjectIsFrozen = "isFrozen", 1, false;
+    ObjectIsSealed = "isSealed", 1, false;
+    ObjectKeys = "keys", 1, false;
+    ObjectPreventExtensions = "preventExtensions", 1, false;
+    ObjectSeal = "seal", 1, false;
+    ObjectSetPrototypeOf = "setPrototypeOf", 2, false;
+    ObjectValues = "values", 1, false;
+    ObjectHasOwnProperty = "hasOwnProperty", 1, false;
+    ObjectIsPrototypeOf = "isPrototypeOf", 1, false;
+    ObjectPropertyIsEnumerable = "propertyIsEnumerable", 1, false;
+    ObjectToLocaleString = "toLocaleString", 0, false;
+    ObjectToString = "toString", 0, false;
+    ObjectValueOf = "valueOf", 0, false;
+    ObjectProtoGet = "get __proto__", 0, false;
+    ObjectProtoSet = "set __proto__", 1, false;
+    ObjectDefineGetter = "__defineGetter__", 2, false;
+    ObjectDefineSetter = "__defineSetter__", 2, false;
+    ObjectLookupGetter = "__lookupGetter__", 1, false;
+    ObjectLookupSetter = "__lookupSetter__", 1, false;
+    // Function (§20.2).
+    FunctionCtor = "Function", 1, true;
+    FunctionApply = "apply", 2, false;
+    FunctionBind = "bind", 1, false;
+    FunctionCall = "call", 1, false;
+    FunctionToString = "toString", 0, false;
+    FunctionHasInstance = "[Symbol.hasInstance]", 1, false;
+    // Boolean (§20.3).
+    BooleanCtor = "Boolean", 1, true;
+    BooleanToString = "toString", 0, false;
+    BooleanValueOf = "valueOf", 0, false;
+    // Number (§21.1) and String (§22.1): the constructors and the
+    // wrappers' own conversions.
+    NumberCtor = "Number", 1, true;
+    NumberToString = "toString", 1, false;
+    NumberValueOf = "valueOf", 0, false;
+    StringCtor = "String", 1, true;
+    StringToString = "toString", 0, false;
+    StringValueOf = "valueOf", 0, false;
+    // Symbol (§20.4).
+    SymbolCtor = "Symbol", 0, true;
+    SymbolFor = "for", 1, false;
+    SymbolKeyFor = "keyFor", 1, false;
+    SymbolToString = "toString", 0, false;
+    SymbolValueOf = "valueOf", 0, false;
+    SymbolDescription = "get description", 0, false;
+    SymbolToPrimitive = "[Symbol.toPrimitive]", 1, false;
+    // Error (§20.5).
+    ErrorCtor = "Error", 1, true;
+    EvalErrorCtor = "EvalError", 1, true;
+    RangeErrorCtor = "RangeError", 1, true;
+    ReferenceErrorCtor = "ReferenceError", 1, true;
+    SyntaxErrorCtor = "SyntaxError", 1, true;
+    TypeErrorCtor = "TypeError", 1, true;
+    UriErrorCtor = "URIError", 1, true;
+    ErrorToString = "toString", 0, false;
+    // Array (§23.1), as far as the interpreter itself reaches.
+    ArrayToString = "toString", 0, false;
+}
+
+/// What a built-in is called with: `this`, where its arguments begin in
+/// the registers and how many there are, and `new.target`, `undefined`
+/// for a call. Every value is in a register, so rooted.
+#[derive(Clone, Copy)]
+pub(crate) struct Args {
+    pub(crate) callee: Value,
+    pub(crate) this: Value,
+    pub(crate) at: u32,
+    pub(crate) argc: u32,
+    pub(crate) new_target: Value,
+}
+
+pub(crate) fn native(id: u32) -> X<Native> {
+    TABLE.get(id as usize).map(|&(n, ..)| n).ok_or_else(fault)
+}
+
+pub(crate) fn is_constructor(id: u32) -> bool {
+    TABLE.get(id as usize).is_some_and(|&(.., c)| c)
+}
 
 impl Engine {
-    /// Runs built-in `id` with `this` and the `argc` arguments in
-    /// registers from `args`.
-    pub(crate) fn call_native(
-        &mut self,
-        host: &mut dyn Host,
-        id: u32,
-        this: Value,
-        args: u32,
-        argc: u32,
-    ) -> X<Value> {
-        let native = ALL.get(id as usize).copied().ok_or_else(fault)?;
-        match native {
-            Native::Noop => Ok(Value::UNDEFINED),
-            Native::Print => self.print(host, args, argc),
-            Native::ObjectToString => self.object_to_string(this),
-            Native::ObjectValueOf => {
-                // ToObject (§7.1.18); wrapping a primitive comes with the
-                // wrapper objects.
-                if this.is_undefined() || this.is_null() {
-                    return Err(self.throw(
-                        super::ErrorKind::Type,
-                        &[super::Piece::S(
-                            "Cannot convert undefined or null to object",
-                        )],
-                    ));
-                }
-                Ok(this)
-            }
-            Native::ArrayToString => {
-                if self.is_array(this)? {
-                    self.array_join(host, this)
-                } else {
-                    self.object_to_string(this)
-                }
-            }
-            Native::ErrorToString => self.error_to_string(host, this),
+    /// Argument `i`, `undefined` past those given.
+    pub(crate) fn arg(&self, a: &Args, i: u32) -> X<Value> {
+        if i < a.argc {
+            self.abs(a.at.checked_add(i).ok_or_else(fault)?)
+        } else {
+            Ok(Value::UNDEFINED)
         }
+    }
+
+    /// Runs built-in `id`.
+    pub(crate) fn call_native(&mut self, host: &mut dyn Host, id: u32, a: Args) -> X<Value> {
+        use Native as N;
+        let n = native(id)?;
+        match n {
+            N::Noop => Ok(Value::UNDEFINED),
+            N::Print => self.print(host, &a),
+            N::ThrowTypeError => Err(self.type_error(
+                "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
+            )),
+            N::ObjectCtor
+            | N::ObjectAssign
+            | N::ObjectCreate
+            | N::ObjectDefineProperty
+            | N::ObjectDefineProperties
+            | N::ObjectEntries
+            | N::ObjectFreeze
+            | N::ObjectGetOwnPropertyDescriptor
+            | N::ObjectGetOwnPropertyDescriptors
+            | N::ObjectGetOwnPropertyNames
+            | N::ObjectGetOwnPropertySymbols
+            | N::ObjectGetPrototypeOf
+            | N::ObjectHasOwn
+            | N::ObjectIs
+            | N::ObjectIsExtensible
+            | N::ObjectIsFrozen
+            | N::ObjectIsSealed
+            | N::ObjectKeys
+            | N::ObjectPreventExtensions
+            | N::ObjectSeal
+            | N::ObjectSetPrototypeOf
+            | N::ObjectValues
+            | N::ObjectHasOwnProperty
+            | N::ObjectIsPrototypeOf
+            | N::ObjectPropertyIsEnumerable
+            | N::ObjectToLocaleString
+            | N::ObjectToString
+            | N::ObjectValueOf
+            | N::ObjectProtoGet
+            | N::ObjectProtoSet
+            | N::ObjectDefineGetter
+            | N::ObjectDefineSetter
+            | N::ObjectLookupGetter
+            | N::ObjectLookupSetter => self.object_builtin(host, n, &a),
+            N::FunctionCtor
+            | N::FunctionApply
+            | N::FunctionBind
+            | N::FunctionCall
+            | N::FunctionToString
+            | N::FunctionHasInstance => self.function_builtin(host, n, &a),
+            N::BooleanCtor
+            | N::BooleanToString
+            | N::BooleanValueOf
+            | N::SymbolCtor
+            | N::SymbolFor
+            | N::SymbolKeyFor
+            | N::SymbolToString
+            | N::SymbolValueOf
+            | N::SymbolDescription
+            | N::SymbolToPrimitive
+            | N::NumberCtor
+            | N::NumberToString
+            | N::NumberValueOf
+            | N::StringCtor
+            | N::StringToString
+            | N::StringValueOf => self.primitive_builtin(host, n, &a),
+            N::ErrorCtor
+            | N::EvalErrorCtor
+            | N::RangeErrorCtor
+            | N::ReferenceErrorCtor
+            | N::SyntaxErrorCtor
+            | N::TypeErrorCtor
+            | N::UriErrorCtor
+            | N::ErrorToString => self.error_builtin(host, n, &a),
+            N::ArrayToString => self.array_to_string(host, &a),
+        }
+    }
+
+    /// A new function object for built-in `native`, its `length` and
+    /// `name` defined as §10.3.4 CreateBuiltinFunction has them.
+    pub(crate) fn new_native(&mut self, native: Native) -> X<ObjRef> {
+        let proto = self.intr_obj(super::I::FunctionProto)?;
+        let f = self
+            .heap
+            .alloc_class(Some(proto), Class::Native(native as u32))?;
+        let mark = self.tpush(f.into())?;
+        let r = self.name_native(f, native);
+        self.trunc(mark);
+        r?;
+        Ok(f)
+    }
+
+    pub(crate) fn name_native(&mut self, f: ObjRef, native: Native) -> X<()> {
+        let &(_, name, length, _) = TABLE.get(native as usize).ok_or_else(fault)?;
+        let fixed = Attrs::new(Attrs::CONFIGURABLE);
+        let key = PropertyKey::String(self.intr_atom(super::I::Length)?);
+        self.heap
+            .define_own(f, key, Value::int(i32::from(length)), fixed)?;
+        let name = self.heap.intern_str(name)?;
+        let key = PropertyKey::String(self.intr_atom(super::I::Name)?);
+        self.heap.define_own(f, key, name.into(), fixed)?;
+        Ok(())
     }
 
     /// `print(...args)`: each argument's string, separated by spaces, as
     /// one line to the host.
-    fn print(&mut self, host: &mut dyn Host, args: u32, argc: u32) -> X<Value> {
+    fn print(&mut self, host: &mut dyn Host, a: &Args) -> X<Value> {
         let mark = self.heap.registers_len();
         let r = (|| -> X<()> {
-            let mut line: StrRef = self.intr_atom(I::Empty)?;
+            let mut line = self.intr_atom(super::I::Empty)?;
             let at = self.tpush(line.into())?;
             let space = self.heap.intern_str(" ")?;
             self.tpush(space.into())?;
-            for i in 0..argc {
-                let v = self.abs(args + i)?;
+            for i in 0..a.argc {
+                let v = self.arg(a, i)?;
                 let s = self.string_of(host, v)?;
                 let piece = self.tpush(s.into())?;
+                // One for the argument itself, so an empty string costs too.
+                let units = u32::try_from(self.heap.string_len(s)?).unwrap_or(u32::MAX);
+                self.charge(host, units.saturating_add(1))?;
                 if i > 0 {
                     line = self.concat(line, space)?;
                     self.set_abs(at, line.into())?;
@@ -96,114 +272,5 @@ impl Engine {
         self.trunc(mark);
         r?;
         Ok(Value::UNDEFINED)
-    }
-
-    /// Object.prototype.toString (§20.1.3.6) for the classes there are.
-    fn object_to_string(&mut self, this: Value) -> X<Value> {
-        let tag = match this.object() {
-            None if this.is_undefined() => "[object Undefined]",
-            None if this.is_null() => "[object Null]",
-            None => match this.kind() {
-                crate::ValueKind::Number => "[object Number]",
-                crate::ValueKind::String => "[object String]",
-                crate::ValueKind::Boolean => "[object Boolean]",
-                _ => "[object Symbol]",
-            },
-            Some(o) => match self.heap.class(o)? {
-                Class::Array { .. } => "[object Array]",
-                Class::Closure { code: Some(_), .. } | Class::Native(_) => "[object Function]",
-                _ => "[object Object]",
-            },
-        };
-        Ok(self.heap.alloc_str(tag)?.into())
-    }
-
-    /// Array.prototype.toString as `join(",")` (§23.1.3.18): holes,
-    /// `undefined` and `null` as empty strings.
-    fn array_join(&mut self, host: &mut dyn Host, this: Value) -> X<Value> {
-        let arr = this.object().ok_or_else(fault)?;
-        let length = match self.heap.class(arr)? {
-            Class::Array { length, .. } => *length,
-            _ => return Err(fault()),
-        };
-        let mark = self.heap.registers_len();
-        let r = (|| -> X<Value> {
-            let mut out = self.intr_atom(I::Empty)?;
-            let at = self.tpush(out.into())?;
-            let comma = self.heap.intern_str(",")?;
-            self.tpush(comma.into())?;
-            for i in 0..length {
-                if i % 4096 == 4095 {
-                    self.check_host(host)?;
-                }
-                if i > 0 {
-                    out = self.concat(out, comma)?;
-                    self.set_abs(at, out.into())?;
-                }
-                let v = self.get(host, this, super::props::Key::Index(i))?;
-                if v.is_undefined() || v.is_null() {
-                    continue;
-                }
-                let piece = self.tpush(v)?;
-                let s = self.string_of(host, v)?;
-                self.set_abs(piece, s.into())?;
-                out = self.concat(out, s)?;
-                self.set_abs(at, out.into())?;
-                self.trunc(piece);
-            }
-            Ok(out.into())
-        })();
-        self.trunc(mark);
-        r
-    }
-
-    /// Error.prototype.toString (§20.5.3.4).
-    fn error_to_string(&mut self, host: &mut dyn Host, this: Value) -> X<Value> {
-        if this.object().is_none() {
-            return Err(self.throw(
-                super::ErrorKind::Type,
-                &[super::Piece::S(
-                    "Error.prototype.toString called on a non-object",
-                )],
-            ));
-        }
-        let mark = self.heap.registers_len();
-        let r = (|| -> X<Value> {
-            let key = self.intr_key(I::Name)?;
-            let name = self.get(host, this, key)?;
-            let name = if name.is_undefined() {
-                self.intr_atom(I::Error)?
-            } else {
-                let at = self.tpush(name)?;
-                let s = self.string_of(host, name)?;
-                self.set_abs(at, s.into())?;
-                s
-            };
-            self.tpush(name.into())?;
-            let key = self.intr_key(I::Message)?;
-            let message = self.get(host, this, key)?;
-            let message = if message.is_undefined() {
-                self.intr_atom(I::Empty)?
-            } else {
-                let at = self.tpush(message)?;
-                let s = self.string_of(host, message)?;
-                self.set_abs(at, s.into())?;
-                s
-            };
-            self.tpush(message.into())?;
-            if self.heap.string_len(name)? == 0 {
-                return Ok(message.into());
-            }
-            if self.heap.string_len(message)? == 0 {
-                return Ok(name.into());
-            }
-            let sep = self.heap.intern_str(": ")?;
-            self.tpush(sep.into())?;
-            let head = self.concat(name, sep)?;
-            self.tpush(head.into())?;
-            Ok(self.concat(head, message)?.into())
-        })();
-        self.trunc(mark);
-        r
     }
 }

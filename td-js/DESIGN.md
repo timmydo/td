@@ -4,7 +4,8 @@
 for the core subset ("Parser"), the values, heap and collector
 ("Values and the heap", "Collection", "Strings"), and the compiler,
 validator and interpreter for the core subset ("Compiler",
-"Interpreter", "Bounded work", "The host") are built, each passage
+"Interpreter", "Bounded work", "The host") and the core built-ins
+("Built-ins") are built, each passage
 saying what is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
@@ -616,7 +617,11 @@ the first of its registers, the next instruction and where its caller
 takes its result. Calls and returns push and pop frames; nothing in a
 JavaScript call is a Rust call. A callee's registers begin at its
 call's in the caller's, so a return gives the register stack back to
-the caller's length, its dead temporaries past the call `undefined`. A
+the caller's length, its dead temporaries past the call `undefined`;
+entering a script function lets go of every register past its own, the
+arguments beyond its parameters (which its `arguments` object holds
+where it has one) and those dead temporaries alike, so arguments that
+apply or a bound function spread are not held while it runs. A
 throw unwinds to the innermost handler covering the instruction,
 popping environments to the handler's scope, frames as it leaves them.
 
@@ -631,29 +636,118 @@ TypeError in strict code) and §10.4.2 for arrays. Functions get
 `length`, `name` (inferred where §8.4.5 names an anonymous one) and, as
 constructors, `prototype`; `new` makes the object from the callee's
 `prototype`. A sloppy function's `this` is the global object for
-`undefined` and `null`. An `arguments` object is unmapped (§10.4.4.6),
+`undefined` and `null`, a primitive's wrapper for a primitive. An
+`arguments` object is unmapped (§10.4.4.6),
 in sloppy code too until the rest of the language maps it to the
 parameters there (§10.4.4.7).
 
-The few built-ins the interpreter itself reaches are there: the
-defaults ToPrimitive finds (`Object.prototype.toString` and `valueOf`,
-`Array.prototype.toString` as `join(",")`, `Error.prototype.toString`),
-`Function.prototype`, the global `undefined`, `NaN`, `Infinity` and
-`globalThis`, and `print` when the host asks for it. The errors the
-interpreter throws are objects of the error prototypes with their
-`message`. Everything else of the built-in library (the constructors,
-`Object`, `Function`, `Array`, `String`, `Number`, `Boolean`, `Symbol`,
-`Math`, `JSON`, the `Error` constructors and the wrapper prototypes) is
-the next stage's; until then a primitive's properties are looked up on
-`Object.prototype`, a sloppy function's `this` keeps a primitive
-unboxed, and `@@toPrimitive` and `@@hasInstance` are not consulted.
-The library also brings what its objects carry: `[object Error]` and
-`[object Arguments]` from `Object.prototype.toString`, the built-ins'
-`name` and `length`, sloppy `arguments.callee`, and names for
-functions defined under computed keys (§8.4.5 with a runtime key).
-A callback a built-in runs (an accessor, a `valueOf`) never ends a
-slice (it runs below a built-in), so a host bounds it by the cancel
-flag ("Bounded work"), which td-web's window thread sets atomically.
+The errors the interpreter throws are objects of the error prototypes,
+with [[ErrorData]], and their `message`. A callback a built-in runs (an
+accessor, a `valueOf`, a comparator) never ends a slice (it runs below a
+built-in), so a host bounds it by the cancel flag ("Bounded work"),
+which td-web's window thread sets atomically.
+
+## Built-ins
+
+The realm's intrinsics are made with the engine, each built-in function
+an object of `Function.prototype` carrying its own `length` and then
+`name` (§10.3.4; a getter's `get description`, a symbol-keyed method's
+`[Symbol.hasInstance]`), the prototypes' methods writable and
+configurable but not enumerable (§18). A built-in gets `this` unboxed
+(built-ins are strict), its arguments in registers and `new.target`;
+it roots what it holds across an allocation or a call into script on
+the register stack past the frames (the handle scope of "Collection"
+for a built-in), and every heap operation retries a refused allocation
+in place after a collection, so a built-in never needs running again
+whole. A built-in visiting elements, keys or code units one by one
+(moving them, reading them through [[Get]], defining them) charges one
+fuel for each and reads the deadline and the cancel flag at least every
+`CHECK_EVERY` of them ("Bounded work"), as does each step unwrapping a
+bound function or `call`, each key an object's own keys are gathered
+from and each element a length cut deletes, charged before anything
+changes so a deadline met there leaves no half-done change. A
+prototype walk is not charged: it is bounded by the objects there are,
+as the interpreter's own property lookups are. None recurses in Rust on
+anything script controls: a built-in calling back into script re-enters
+the interpreter below `MAX_NATIVE_DEPTH`; `Function.prototype.call` and
+`apply` and a bound function are unwrapped where the interpreter enters
+a callee, in place in the registers, so a call through them adds no
+Rust frame (an unwrapping that never reaches a function, `apply`
+applying itself to an array holding itself, is "too much recursion"
+past `MAX_FRAMES` steps); one call passes at most `MAX_ARGUMENTS`
+(65,536) arguments.
+
+As built:
+
+- **Object** (§20.1): the constructor; `assign`, `create`,
+  `defineProperty`, `defineProperties`, `entries`, `freeze`,
+  `getOwnPropertyDescriptor(s)`, `getOwnPropertyNames`,
+  `getOwnPropertySymbols`, `getPrototypeOf`, `hasOwn`, `is`,
+  `isExtensible`, `isFrozen`, `isSealed`, `keys`, `preventExtensions`,
+  `seal`, `setPrototypeOf`, `values`; `Object.prototype`'s
+  `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`,
+  `toLocaleString`, `toString` (with `@@toStringTag`), `valueOf`, and
+  Annex B's `__proto__` accessor and `__defineGetter__`,
+  `__defineSetter__`, `__lookupGetter__`, `__lookupSetter__`.
+  [[DefineOwnProperty]] is ValidateAndApplyPropertyDescriptor
+  (§10.1.6.3) with arrays' (§10.4.2.1, ArraySetLength §10.4.2.4, which
+  stops above a non-configurable element) and string wrappers' fixed
+  indices and `length` (§10.4.3); objects have [[Extensible]], and an
+  array's `length` can be made non-writable. An array element given
+  attributes of its own moves the array's dense elements to ordinary
+  properties first. `Object.prototype` has an immutable prototype
+  (§10.4.7). [[OwnPropertyKeys]] gives indices ascending, then strings
+  (an array's and a string wrapper's `length` first), then symbols, as
+  added; the keys are gathered into a new array before any script can
+  run, so a getter deleting a property cannot free a key still to come.
+- **Function** (§20.2): `Function.prototype` itself (a function giving
+  `undefined`), `apply`, `bind` (bound functions, §10.4.1, their
+  `length` and `bound` name), `call`, `toString`, `@@hasInstance`.
+- **Boolean** (§20.3), **Symbol** (§20.4: the constructor, `for`,
+  `keyFor` over the GlobalSymbolRegistry, `toString`, `valueOf`,
+  `description`, `@@toPrimitive`, `@@toStringTag`, and the thirteen
+  well-known symbols), **Error** and the six NativeErrors (§20.5:
+  `message`, `cause` through InstallErrorCause, `toString`; a NativeError
+  constructor's prototype is `Error`); **Number** and **String** as far
+  as their constructors and their wrappers' own `toString` and
+  `valueOf`: `Number.prototype.toString` in any radix, its integer part
+  by repeated division and its fraction to the double's precision,
+  rounded half to even, as the major engines lay it out (the
+  specification leaves the form to the implementation).
+  `Array.prototype.toString` calls `join`, and until `join` is built
+  joins an array by commas itself.
+- Primitive wrapper objects and ToObject (§7.1.18): a primitive's
+  properties are looked up on its wrapper's prototype, with the
+  primitive as the receiver (a setter there runs with it as `this`); a
+  sloppy function's `this` is the primitive's wrapper (§10.2.1.2).
+  ToPrimitive consults `@@toPrimitive`, InstanceofOperator
+  `@@hasInstance`, the intrinsic `Function.prototype[@@hasInstance]`
+  followed inline so a chain of bound functions is a loop.
+- An arguments object is of its own class (`[object Arguments]`), its
+  `callee` the function in sloppy code and %ThrowTypeError% in strict.
+
+To come, each with its stage: the `Function` constructor and `eval`
+(with `eval` in the core subset; until then `Function(...)` throws a
+SyntaxError saying so); a closure's source text from
+`Function.prototype.toString`, which until then gives the built-in form
+with the closure's name; Array's and String's prototype methods,
+`String.fromCharCode` and `fromCodePoint`; Number's statics and
+`toFixed`, `toPrecision` and `toExponential`; the global `parseInt`,
+`parseFloat`, `isNaN` and `isFinite`; Math, with td-math's gaps filled
+under td-math/DESIGN.md; JSON; `Object.fromEntries` and `groupBy`, and
+the iterators (`keys`, `values`, `entries` and `@@iterator` on arrays,
+strings and arguments), which come with the rest of the language's
+iterators; mapped arguments (§10.4.4.7) with the rest of the language;
+an error's `stack`; `Function.prototype`'s `caller` and `arguments`
+accessors (§10.2.4, AddRestrictedFunctionProperties).
+
+To come, open from this stage's last review:
+
+- Loops over a call's arguments charge no fuel and check neither the
+  deadline nor the cancel flag: `Object.assign`'s sources, the
+  arguments object of a function entered through `apply` or a bound
+  function (up to `MAX_ARGUMENTS`), and the arguments `bind` copies.
+  Each is to be charged as `Function.prototype.call`'s are.
 
 ## Bounded work
 
@@ -665,7 +759,8 @@ As built: `FUEL_PLAIN` (1), a property or global access, `in` or
 `instanceof` `FUEL_PROPERTY` (2), an instruction that allocates an
 object, closure or environment `FUEL_ALLOC` (4), a call or `new`
 `FUEL_CALL` (16), and a backward jump `FUEL_BACK_EDGE` (4) more;
-charging built-ins by what they visit comes with the built-in library.
+a built-in charges one for each element, key or code unit it visits
+("Built-ins").
 The interpreter checks fuel at every backward jump and every call,
 before charging it, and at every exception handler entered at or
 before the instruction that threw, a back edge too, after the handler
@@ -1522,9 +1617,9 @@ fails; `localStorage` lasts the run alone at first; `alert`, `confirm`
 and `prompt` show nothing at first; no CSP report is sent, and a
 report-only policy is not read; identifiers outside ASCII are refused
 until td-unicode lands, and the syntax "Parser" lists as to come until
-the rest of the language does; until the built-ins land, a primitive's
-properties are `Object.prototype`'s and a sloppy function's `this`
-keeps a primitive unboxed, and until the rest of the language a sloppy
+the rest of the language does; until `eval` lands, the `Function`
+constructor throws, and a closure's `Function.prototype.toString` is
+the built-in form with its name; and until the rest of the language a sloppy
 function's `arguments` is not mapped to its parameters. The bounds
 above (`MAX_SOURCE`,
 `MAX_STRING`, `MAX_FRAMES` and the rest) are the implementation limits

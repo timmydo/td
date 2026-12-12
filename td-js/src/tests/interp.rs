@@ -690,6 +690,11 @@ fn objects_and_arrays() {
          for (var k in o) { delete o.b; print(k) }",
         "a\nb\n",
     );
+    // An array's own `length`, not enumerable, shadows an inherited one.
+    prints(
+        "Object.prototype.length = 1; var s = ''; for (var k in [5, 6]) s += k + ','; delete Object.prototype.length; print(s)",
+        "0,1,\n",
+    );
     prints(
         "for (var k in null) print(k); for (var k in undefined) print(k); print('done')",
         "done\n",
@@ -946,6 +951,23 @@ fn strict_assignments() {
     throws(
         "/re/",
         "SyntaxError: regular expressions are not supported yet",
+    );
+}
+
+/// §14.7.5.6 and §14.7.5.9: `for`-`in` over a primitive enumerates its
+/// wrapper, so a key deleted from the prototype before it is reached is
+/// skipped, as for an object; a string's own indices stay.
+#[test]
+fn for_in_over_primitives_skips_deleted_keys() {
+    prints(
+        "Object.prototype.a = 1; Object.prototype.b = 2; var s = '';
+         for (var k in 5) { s += k; delete Object.prototype.b } print(s)",
+        "a\n",
+    );
+    prints(
+        "Object.prototype.z = 1; var s = '';
+         for (var k in 'ab') { s += k; delete Object.prototype.z } print(s)",
+        "01\n",
     );
 }
 

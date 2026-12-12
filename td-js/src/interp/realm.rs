@@ -1,0 +1,452 @@
+//! The realm (§9.3): its intrinsics, made once when the engine is, and
+//! the global object's properties (§19). Each object made here is put in
+//! the intrinsics table or on an object already reachable before the next
+//! allocation, or rooted on the register stack until it is.
+
+use super::natives::Native;
+use super::{Engine, I, X};
+use super::{ATOMS, WELL_KNOWN};
+use crate::heap::object::Class;
+use crate::heap::{Attrs, PropertyKey, StrView};
+use crate::value::{ObjRef, Value};
+use td_alloc::BudgetVec;
+
+/// Writable and configurable, not enumerable: a built-in method's or a
+/// constructor's place (§18).
+const METHOD: u8 = Attrs::WRITABLE | Attrs::CONFIGURABLE;
+
+/// Where a key comes from: an atom of the table, a string, or a
+/// well-known symbol.
+#[derive(Clone, Copy)]
+enum K {
+    Str(&'static str),
+    Sym(I),
+}
+
+/// Each constructor: its built-in, its prototype in the table (made
+/// before), and its global name.
+const CONSTRUCTORS: &[(Native, I, &str)] = &[
+    (Native::ObjectCtor, I::ObjectProto, "Object"),
+    (Native::FunctionCtor, I::FunctionProto, "Function"),
+    (Native::BooleanCtor, I::BooleanProto, "Boolean"),
+    (Native::NumberCtor, I::NumberProto, "Number"),
+    (Native::StringCtor, I::StringProto, "String"),
+    (Native::SymbolCtor, I::SymbolProto, "Symbol"),
+    (Native::ErrorCtor, I::ErrorProto, "Error"),
+    (Native::EvalErrorCtor, I::EvalErrorProto, "EvalError"),
+    (Native::RangeErrorCtor, I::RangeErrorProto, "RangeError"),
+    (
+        Native::ReferenceErrorCtor,
+        I::ReferenceErrorProto,
+        "ReferenceError",
+    ),
+    (Native::SyntaxErrorCtor, I::SyntaxErrorProto, "SyntaxError"),
+    (Native::TypeErrorCtor, I::TypeErrorProto, "TypeError"),
+    (Native::UriErrorCtor, I::UriErrorProto, "URIError"),
+];
+
+/// Methods on prototypes (by the table) or on constructors (by global
+/// name): where, the key, and the built-in.
+const PROTO_METHODS: &[(I, K, Native)] = &[
+    (
+        I::ObjectProto,
+        K::Str("hasOwnProperty"),
+        Native::ObjectHasOwnProperty,
+    ),
+    (
+        I::ObjectProto,
+        K::Str("isPrototypeOf"),
+        Native::ObjectIsPrototypeOf,
+    ),
+    (
+        I::ObjectProto,
+        K::Str("propertyIsEnumerable"),
+        Native::ObjectPropertyIsEnumerable,
+    ),
+    (
+        I::ObjectProto,
+        K::Str("toLocaleString"),
+        Native::ObjectToLocaleString,
+    ),
+    (I::ObjectProto, K::Str("toString"), Native::ObjectToString),
+    (I::ObjectProto, K::Str("valueOf"), Native::ObjectValueOf),
+    (
+        I::ObjectProto,
+        K::Str("__defineGetter__"),
+        Native::ObjectDefineGetter,
+    ),
+    (
+        I::ObjectProto,
+        K::Str("__defineSetter__"),
+        Native::ObjectDefineSetter,
+    ),
+    (
+        I::ObjectProto,
+        K::Str("__lookupGetter__"),
+        Native::ObjectLookupGetter,
+    ),
+    (
+        I::ObjectProto,
+        K::Str("__lookupSetter__"),
+        Native::ObjectLookupSetter,
+    ),
+    (I::FunctionProto, K::Str("apply"), Native::FunctionApply),
+    (I::FunctionProto, K::Str("bind"), Native::FunctionBind),
+    (I::FunctionProto, K::Str("call"), Native::FunctionCall),
+    (
+        I::FunctionProto,
+        K::Str("toString"),
+        Native::FunctionToString,
+    ),
+    (I::BooleanProto, K::Str("toString"), Native::BooleanToString),
+    (I::BooleanProto, K::Str("valueOf"), Native::BooleanValueOf),
+    (I::NumberProto, K::Str("toString"), Native::NumberToString),
+    (I::NumberProto, K::Str("valueOf"), Native::NumberValueOf),
+    (I::StringProto, K::Str("toString"), Native::StringToString),
+    (I::StringProto, K::Str("valueOf"), Native::StringValueOf),
+    (I::SymbolProto, K::Str("toString"), Native::SymbolToString),
+    (I::SymbolProto, K::Str("valueOf"), Native::SymbolValueOf),
+    (I::ErrorProto, K::Str("toString"), Native::ErrorToString),
+    (I::ArrayProto, K::Str("toString"), Native::ArrayToString),
+];
+
+const STATIC_METHODS: &[(&str, &str, Native)] = &[
+    ("Object", "assign", Native::ObjectAssign),
+    ("Object", "create", Native::ObjectCreate),
+    ("Object", "defineProperty", Native::ObjectDefineProperty),
+    ("Object", "defineProperties", Native::ObjectDefineProperties),
+    ("Object", "entries", Native::ObjectEntries),
+    ("Object", "freeze", Native::ObjectFreeze),
+    (
+        "Object",
+        "getOwnPropertyDescriptor",
+        Native::ObjectGetOwnPropertyDescriptor,
+    ),
+    (
+        "Object",
+        "getOwnPropertyDescriptors",
+        Native::ObjectGetOwnPropertyDescriptors,
+    ),
+    (
+        "Object",
+        "getOwnPropertyNames",
+        Native::ObjectGetOwnPropertyNames,
+    ),
+    (
+        "Object",
+        "getOwnPropertySymbols",
+        Native::ObjectGetOwnPropertySymbols,
+    ),
+    ("Object", "getPrototypeOf", Native::ObjectGetPrototypeOf),
+    ("Object", "hasOwn", Native::ObjectHasOwn),
+    ("Object", "is", Native::ObjectIs),
+    ("Object", "isExtensible", Native::ObjectIsExtensible),
+    ("Object", "isFrozen", Native::ObjectIsFrozen),
+    ("Object", "isSealed", Native::ObjectIsSealed),
+    ("Object", "keys", Native::ObjectKeys),
+    (
+        "Object",
+        "preventExtensions",
+        Native::ObjectPreventExtensions,
+    ),
+    ("Object", "seal", Native::ObjectSeal),
+    ("Object", "setPrototypeOf", Native::ObjectSetPrototypeOf),
+    ("Object", "values", Native::ObjectValues),
+    ("Symbol", "for", Native::SymbolFor),
+    ("Symbol", "keyFor", Native::SymbolKeyFor),
+];
+
+impl Engine {
+    pub(super) fn make_realm(&mut self) -> X<()> {
+        for &(i, name) in ATOMS {
+            let a = self.heap.intern_str(name)?;
+            self.set_intr(i, a.into())?;
+        }
+        let object_proto = self.heap.alloc_object(None)?;
+        self.set_intr(I::ObjectProto, object_proto.into())?;
+        let function_proto = self
+            .heap
+            .alloc_class(Some(object_proto), Class::Native(Native::Noop as u32))?;
+        self.set_intr(I::FunctionProto, function_proto.into())?;
+        self.name_native(function_proto, Native::Noop)?;
+        for &(i, name) in WELL_KNOWN {
+            let mut text = [0u8; 32];
+            let n = describe_symbol(name, &mut text);
+            let description = self
+                .heap
+                .alloc_string(StrView::Latin1(text.get(..n).unwrap_or(&[])))?;
+            let s = self.heap.alloc_symbol(Some(description))?;
+            self.set_intr(i, s.into())?;
+        }
+        let elements = self.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
+        let array_proto = self.heap.alloc_class(
+            Some(object_proto),
+            Class::Array {
+                elements,
+                length: 0,
+            },
+        )?;
+        self.set_intr(I::ArrayProto, array_proto.into())?;
+        let error_proto = self.heap.alloc_object(Some(object_proto))?;
+        self.set_intr(I::ErrorProto, error_proto.into())?;
+        let empty = self.intr(I::Empty)?;
+        for (slot, class) in [
+            (I::BooleanProto, Class::Primitive(Value::FALSE)),
+            (I::NumberProto, Class::Primitive(Value::int(0))),
+            (I::StringProto, Class::Primitive(empty)),
+            (I::SymbolProto, Class::Ordinary),
+        ] {
+            let p = self.heap.alloc_class(Some(object_proto), class)?;
+            self.set_intr(slot, p.into())?;
+        }
+        let global = self.heap.alloc_object(Some(object_proto))?;
+        self.set_intr(I::Global, global.into())?;
+        let global_lex = self.heap.alloc_object(None)?;
+        self.set_intr(I::GlobalLex, global_lex.into())?;
+        for slot in [I::GlobalVarNames, I::SymbolRegistry, I::SymbolKeys] {
+            let o = self.heap.alloc_object(None)?;
+            self.set_intr(slot, o.into())?;
+        }
+        let thrower = self.new_native(Native::ThrowTypeError)?;
+        self.set_intr(I::ThrowTypeError, thrower.into())?;
+        for name in [I::Length, I::Name] {
+            let key = PropertyKey::String(self.intr_atom(name)?);
+            let v = self
+                .heap
+                .get_own(thrower, key)?
+                .map_or(Value::UNDEFINED, |p| p.0);
+            self.heap.define_own(thrower, key, v, Attrs::new(0))?;
+        }
+        self.heap.prevent_extensions(thrower)?;
+        self.make_errors()?;
+        self.make_globals()?;
+        Ok(())
+    }
+
+    /// The error prototypes (§20.5.3, §20.5.6.3): their `name` and
+    /// `message`.
+    fn make_errors(&mut self) -> X<()> {
+        let error_proto = self.intr_obj(I::ErrorProto)?;
+        for (slot, name) in [
+            (I::ErrorProto, "Error"),
+            (I::EvalErrorProto, "EvalError"),
+            (I::RangeErrorProto, "RangeError"),
+            (I::ReferenceErrorProto, "ReferenceError"),
+            (I::SyntaxErrorProto, "SyntaxError"),
+            (I::TypeErrorProto, "TypeError"),
+            (I::UriErrorProto, "URIError"),
+        ] {
+            let proto = if slot == I::ErrorProto {
+                error_proto
+            } else {
+                let p = self.heap.alloc_class(Some(error_proto), Class::Ordinary)?;
+                self.set_intr(slot, p.into())?;
+                p
+            };
+            let name_value = self.heap.intern_str(name)?;
+            let name_key = PropertyKey::String(self.intr_atom(I::Name)?);
+            self.heap
+                .define_own(proto, name_key, name_value.into(), Attrs::new(METHOD))?;
+            let message_key = PropertyKey::String(self.intr_atom(I::Message)?);
+            let empty = self.intr(I::Empty)?;
+            self.heap
+                .define_own(proto, message_key, empty, Attrs::new(METHOD))?;
+        }
+        Ok(())
+    }
+
+    fn make_globals(&mut self) -> X<()> {
+        let global = self.intr_obj(I::Global)?;
+        let fixed = Attrs::new(0);
+        for (name, value) in [
+            (I::Undefined, Value::UNDEFINED),
+            (I::NaN, Value::NAN),
+            (I::Infinity, Value::number(f64::INFINITY)),
+        ] {
+            let key = PropertyKey::String(self.intr_atom(name)?);
+            self.heap.define_own(global, key, value, fixed)?;
+        }
+        let key = PropertyKey::String(self.intr_atom(I::GlobalThis)?);
+        self.heap
+            .define_own(global, key, global.into(), Attrs::new(METHOD))?;
+        for &(native, proto, name) in CONSTRUCTORS {
+            let key = self.key(K::Str(name))?;
+            let f = self.put_native(global, key, native, METHOD)?;
+            let proto = self.intr_obj(proto)?;
+            let key = PropertyKey::String(self.intr_atom(I::Prototype)?);
+            self.heap.define_own(f, key, proto.into(), fixed)?;
+            let key = PropertyKey::String(self.intr_atom(I::Constructor)?);
+            self.heap
+                .define_own(proto, key, f.into(), Attrs::new(METHOD))?;
+        }
+        // NativeError constructors' [[Prototype]] is %Error% (§20.5.6.2).
+        let error_key = self.key(K::Str("Error"))?;
+        let error_ctor = self
+            .heap
+            .get_own(global, error_key)?
+            .and_then(|p| p.0.object());
+        for &(native, _, name) in CONSTRUCTORS {
+            let is_native_error = matches!(
+                native,
+                Native::EvalErrorCtor
+                    | Native::RangeErrorCtor
+                    | Native::ReferenceErrorCtor
+                    | Native::SyntaxErrorCtor
+                    | Native::TypeErrorCtor
+                    | Native::UriErrorCtor
+            );
+            if !is_native_error {
+                continue;
+            }
+            let key = self.key(K::Str(name))?;
+            if let Some(f) = self.heap.get_own(global, key)?.and_then(|p| p.0.object()) {
+                self.heap.set_proto(f, error_ctor)?;
+            }
+        }
+        for &(target, key, native) in PROTO_METHODS {
+            let target = self.intr_obj(target)?;
+            let key = self.key(key)?;
+            self.put_native(target, key, native, METHOD)?;
+        }
+        for &(owner, name, native) in STATIC_METHODS {
+            let owner_key = self.key(K::Str(owner))?;
+            let target = self
+                .heap
+                .get_own(global, owner_key)?
+                .and_then(|p| p.0.object())
+                .ok_or_else(super::fault)?;
+            let key = self.key(K::Str(name))?;
+            self.put_native(target, key, native, METHOD)?;
+        }
+        if self.options.print {
+            let key = self.key(K::Str("print"))?;
+            self.put_native(global, key, Native::Print, METHOD)?;
+        }
+        self.make_symbol_statics()?;
+        let object_proto = self.intr_obj(I::ObjectProto)?;
+        let key = self.key(K::Str("__proto__"))?;
+        self.put_accessor(
+            object_proto,
+            key,
+            Some(Native::ObjectProtoGet),
+            Some(Native::ObjectProtoSet),
+        )?;
+        let symbol_proto = self.intr_obj(I::SymbolProto)?;
+        let key = self.key(K::Str("description"))?;
+        self.put_accessor(symbol_proto, key, Some(Native::SymbolDescription), None)?;
+        let key = self.key(K::Sym(I::SymToPrimitive))?;
+        self.put_native(
+            symbol_proto,
+            key,
+            Native::SymbolToPrimitive,
+            Attrs::CONFIGURABLE,
+        )?;
+        let key = self.key(K::Sym(I::SymToStringTag))?;
+        let tag = self.heap.intern_str("Symbol")?;
+        self.heap.define_own(
+            symbol_proto,
+            key,
+            tag.into(),
+            Attrs::new(Attrs::CONFIGURABLE),
+        )?;
+        let function_proto = self.intr_obj(I::FunctionProto)?;
+        let key = self.key(K::Sym(I::SymHasInstance))?;
+        self.put_native(function_proto, key, Native::FunctionHasInstance, 0)?;
+        Ok(())
+    }
+
+    /// `Symbol.iterator` and the other well-known symbols (§20.4.2).
+    fn make_symbol_statics(&mut self) -> X<()> {
+        let global = self.intr_obj(I::Global)?;
+        let key = self.key(K::Str("Symbol"))?;
+        let symbol = self
+            .heap
+            .get_own(global, key)?
+            .and_then(|p| p.0.object())
+            .ok_or_else(super::fault)?;
+        for &(i, name) in WELL_KNOWN {
+            let key = self.key(K::Str(name))?;
+            let s = self.intr(i)?;
+            self.heap.define_own(symbol, key, s, Attrs::new(0))?;
+        }
+        Ok(())
+    }
+
+    /// A key as a property key: an atom, interned here, is kept alive by
+    /// the property the caller defines with it next, before which the
+    /// caller allocates nothing but through `put_native`, which roots it.
+    fn key(&mut self, k: K) -> X<PropertyKey> {
+        Ok(match k {
+            K::Str(s) => PropertyKey::String(self.heap.intern_str(s)?),
+            K::Sym(i) => PropertyKey::Symbol(self.intr(i)?.symbol().ok_or_else(super::fault)?),
+        })
+    }
+
+    /// Defines a new function for `native` on `target` under `key`.
+    fn put_native(
+        &mut self,
+        target: ObjRef,
+        key: PropertyKey,
+        native: Native,
+        attrs: u8,
+    ) -> X<ObjRef> {
+        let mark = self.tpush(key.value())?;
+        let r = (|| -> X<ObjRef> {
+            let f = self.new_native(native)?;
+            self.tpush(f.into())?;
+            self.heap
+                .define_own(target, key, f.into(), Attrs::new(attrs))?;
+            Ok(f)
+        })();
+        self.trunc(mark);
+        r
+    }
+
+    /// Defines an accessor property of built-in getter and setter,
+    /// configurable and not enumerable.
+    fn put_accessor(
+        &mut self,
+        target: ObjRef,
+        key: PropertyKey,
+        get: Option<Native>,
+        set: Option<Native>,
+    ) -> X<()> {
+        let mark = self.tpush(key.value())?;
+        let r = (|| -> X<()> {
+            let get = match get {
+                Some(n) => {
+                    let f = self.new_native(n)?;
+                    self.tpush(f.into())?;
+                    f.into()
+                }
+                None => Value::UNDEFINED,
+            };
+            let set = match set {
+                Some(n) => {
+                    let f = self.new_native(n)?;
+                    self.tpush(f.into())?;
+                    f.into()
+                }
+                None => Value::UNDEFINED,
+            };
+            let pair = self.heap.alloc_class(None, Class::Accessor { get, set })?;
+            let attrs = Attrs::new(Attrs::ACCESSOR | Attrs::CONFIGURABLE);
+            self.heap.define_own(target, key, pair.into(), attrs)?;
+            Ok(())
+        })();
+        self.trunc(mark);
+        r
+    }
+}
+
+/// `Symbol.` and a well-known symbol's name, as its description.
+fn describe_symbol(name: &str, out: &mut [u8; 32]) -> usize {
+    let mut n = 0;
+    for &b in b"Symbol.".iter().chain(name.as_bytes()) {
+        if let Some(slot) = out.get_mut(n) {
+            *slot = b;
+            n += 1;
+        }
+    }
+    n
+}

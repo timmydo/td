@@ -1,0 +1,669 @@
+//! The built-in library's tests (td-js/DESIGN.md, "Built-ins"), each case
+//! citing the section it holds: a script, and what it prints. Every case
+//! also runs collecting at every safepoint with the heap verified, and
+//! in slices of a few fuel, to the same output.
+
+use super::run::{engine, run, run_opts, Opts, TestHost};
+use crate::Outcome;
+
+const STRESS: Opts = Opts {
+    stress: true,
+    verify: true,
+    fuel: u64::MAX / 4,
+    budget: 256 << 20,
+};
+
+#[track_caller]
+fn cases(list: &[(&str, &str)]) {
+    for &(src, want) in list {
+        let r = run(src);
+        assert_eq!(
+            (r.out.as_str(), r.outcome),
+            (want, Outcome::Normal),
+            "{src}\nresult: {}",
+            r.result
+        );
+        let s = run_opts(src, STRESS);
+        assert_eq!(s.out, r.out, "stressed: {src}");
+    }
+}
+
+#[track_caller]
+fn throws(list: &[(&str, &str)]) {
+    for &(src, want) in list {
+        let r = run(src);
+        assert_eq!(
+            (r.result.as_str(), r.outcome),
+            (want, Outcome::Threw),
+            "{src}\nout: {}",
+            r.out
+        );
+        let s = run_opts(src, STRESS);
+        assert_eq!(
+            (s.result, s.outcome),
+            (r.result, r.outcome),
+            "stressed: {src}"
+        );
+    }
+}
+
+/// §20.1.1, §20.1.2: the constructor and its statics.
+#[test]
+fn object_constructor_and_statics() {
+    cases(&[
+        ("print(typeof Object(), Object(null) instanceof Object, typeof Object(1), Object('s') instanceof String)", "object true object true\n"),
+        ("var o = {}; print(Object(o) === o, new Object(o) === o)", "true true\n"),
+        ("print(Object.keys({b: 1, a: 2, 2: 3, 1: 4}), Object.values({x: 1, y: 'z'}))", "1,2,b,a 1,z\n"),
+        ("print(JSON_like(Object.entries({a: 1, b: [2]}))); function JSON_like(e) { return e.map ? 'map' : e.length + ':' + e[0][0] + e[0][1] + e[1][0] + e[1][1]; }", "2:a1b2\n"),
+        ("print(Object.keys('ab'), Object.getOwnPropertyNames('ab'))", "0,1 0,1,length\n"),
+        ("var t = Object.assign({a: 1}, null, {b: 2}, 'xy', undefined); print(t.a, t.b, t[0], t[1])", "1 2 x y\n"),
+        ("var log = ''; var src = {get a() { log += 'a'; return 1 }, get b() { log += 'b'; return 2 }}; Object.assign({}, src); print(log)", "ab\n"),
+        ("var p = {x: 1}; var o = Object.create(p, {y: {value: 2, enumerable: true}}); print(o.x, o.y, Object.getPrototypeOf(o) === p, Object.keys(o))", "1 2 true y\n"),
+        ("var o = Object.create(null); print(Object.getPrototypeOf(o), typeof o.toString)", "null undefined\n"),
+        ("print(Object.getPrototypeOf(1) === Number.prototype || Object.getPrototypeOf(1) === Object.getPrototypeOf(new Object(1)))", "true\n"),
+        ("print(Object.is(NaN, NaN), Object.is(0, -0), Object.is('a', 'a'), Object.is({}, {}))", "true false true false\n"),
+        ("print(Object.hasOwn({a: 1}, 'a'), Object.hasOwn({a: 1}, 'b'), Object.hasOwn([1], 0))", "true false true\n"),
+        ("var o = {a: 1}; var s = Symbol('k'); o[s] = 2; print(Object.getOwnPropertySymbols(o).length, Object.getOwnPropertySymbols(o)[0] === s, Object.keys(o))", "1 true a\n"),
+        ("var a = Object.setPrototypeOf({}, null); print(Object.getPrototypeOf(a)); print(Object.setPrototypeOf(1, null))", "null\n1\n"),
+    ]);
+    throws(&[
+        (
+            "Object.create(1)",
+            "TypeError: Object prototype may only be an Object or null: 1",
+        ),
+        (
+            "Object.defineProperty(1, 'a', {})",
+            "TypeError: Object.defineProperty called on non-object",
+        ),
+        (
+            "Object.keys(null)",
+            "TypeError: Cannot convert undefined or null to object",
+        ),
+        (
+            "var a = {}; var b = Object.create(a); Object.setPrototypeOf(a, b)",
+            "TypeError: Cannot set the prototype of this object",
+        ),
+        (
+            "Object.setPrototypeOf(Object.prototype, Object.create(null))",
+            "TypeError: Cannot set the prototype of this object",
+        ),
+        (
+            "Object.setPrototypeOf(Object.preventExtensions({}), {})",
+            "TypeError: Cannot set the prototype of this object",
+        ),
+    ]);
+}
+
+/// §10.1.6.3 ValidateAndApplyPropertyDescriptor, §6.2.6 descriptors.
+#[test]
+fn property_descriptors_and_attributes() {
+    cases(&[
+        ("var o = {}; Object.defineProperty(o, 'x', {value: 1}); var d = Object.getOwnPropertyDescriptor(o, 'x'); print(d.value, d.writable, d.enumerable, d.configurable, Object.keys(d))", "1 false false false value,writable,enumerable,configurable\n"),
+        ("var o = {}; Object.defineProperty(o, 'x', {value: 1}); o.x = 2; print(o.x, delete o.x, o.x)", "1 false 1\n"),
+        ("'use strict'; var o = Object.defineProperty({}, 'x', {value: 1}); try { o.x = 2 } catch (e) { print(e.name) }", "TypeError\n"),
+        ("var o = {}; Object.defineProperty(o, 'g', {get: function () { return 7 }, configurable: true}); var d = Object.getOwnPropertyDescriptor(o, 'g'); print(o.g, typeof d.get, d.set, d.enumerable, d.configurable, Object.keys(d))", "7 function undefined false true get,set,enumerable,configurable\n"),
+        ("var o = {}; Object.defineProperty(o, 'v', {value: 1, writable: true, configurable: true}); Object.defineProperty(o, 'v', {get() { return 2 }}); print(o.v, Object.getOwnPropertyDescriptor(o, 'v').configurable)", "2 true\n"),
+        ("var o = Object.defineProperty({}, 'k', {value: NaN}); Object.defineProperty(o, 'k', {value: NaN}); print('same NaN redefines')", "same NaN redefines\n"),
+        ("var o = Object.defineProperties({}, {a: {value: 1, enumerable: true}, b: {value: 2}}); print(Object.keys(o), o.b)", "a 2\n"),
+        ("var d = Object.getOwnPropertyDescriptors({a: 1, get b() { return 2 }}); print(d.a.value, typeof d.b.get)", "1 function\n"),
+        ("print(Object.getOwnPropertyDescriptor({}, 'nope'))", "undefined\n"),
+        ("var a = [1, 2, 3]; Object.defineProperty(a, 1, {value: 9, writable: false}); a[1] = 5; print(a, a.length, Object.getOwnPropertyDescriptor(a, 1).writable)", "1,9,3 3 false\n"),
+        ("var a = [1, 2, 3]; Object.defineProperty(a, 'length', {value: 1}); print(a, a.length)", "1 1\n"),
+        ("var a = [1, 2]; Object.defineProperty(a, 'length', {writable: false}); a[5] = 1; a.length = 0; print(a.length, a[5])", "2 undefined\n"),
+        ("var a = []; Object.defineProperty(a, 5, {get() { return 'g' }, configurable: true}); print(a.length, a[5])", "6 g\n"),
+        ("var s = new String('ab'); var d = Object.getOwnPropertyDescriptor(s, 0); print(d.value, d.writable, d.enumerable, d.configurable, s.length)", "a false true false 2\n"),
+        ("var o = {}; o.__defineGetter__('x', function () { return 3 }); print(o.x, typeof o.__lookupGetter__('x'), o.__lookupSetter__('x'))", "3 function undefined\n"),
+    ]);
+    throws(&[
+        ("var o = Object.defineProperty({}, 'x', {value: 1}); Object.defineProperty(o, 'x', {value: 2})", "TypeError: Cannot redefine property: x"),
+        ("Object.defineProperty({}, 'x', {get: 1})", "TypeError: Getter or setter must be a function: 1"),
+        ("Object.defineProperty({}, 'x', {get() {}, value: 1})", "TypeError: Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"),
+        ("Object.defineProperty({}, 'x', 1)", "TypeError: Property description must be an object: 1"),
+        ("var a = [1]; Object.defineProperty(a, 'length', {value: -1})", "RangeError: Invalid array length"),
+    ]);
+}
+
+/// §7.3.15 SetIntegrityLevel, §7.3.16 TestIntegrityLevel, §10.1.4.
+#[test]
+fn frozen_sealed_and_non_extensible() {
+    cases(&[
+        ("var o = Object.freeze({a: 1, b: {c: 2}}); o.a = 9; o.z = 1; delete o.a; o.b.c = 3; print(o.a, o.z, o.b.c, Object.isFrozen(o), Object.isSealed(o), Object.isExtensible(o))", "1 undefined 3 true true false\n"),
+        ("var o = Object.seal({a: 1}); o.a = 2; o.b = 3; delete o.a; print(o.a, o.b, Object.isSealed(o), Object.isFrozen(o))", "2 undefined true false\n"),
+        ("var o = Object.preventExtensions({a: 1}); o.b = 1; print(o.b, Object.isExtensible(o), Object.isSealed(o)); delete o.a; print(Object.isSealed(o), Object.isFrozen(o))", "undefined false false\ntrue true\n"),
+        ("var a = Object.freeze([1, 2, 3]); a[0] = 9; a[3] = 4; a.length = 0; print(a, a.length, Object.isFrozen(a))", "1,2,3 3 true\n"),
+        ("'use strict'; var a = Object.freeze([1]); try { a[0] = 2 } catch (e) { print(e.name) } try { a.length = 0 } catch (e) { print(e.name) }", "TypeError\nTypeError\n"),
+        ("'use strict'; var o = Object.preventExtensions({}); try { o.x = 1 } catch (e) { print(e.name) }", "TypeError\n"),
+        ("print(Object.freeze(1), Object.isFrozen(1), Object.isSealed('s'), Object.isExtensible(1))", "1 true true false\n"),
+        ("print(Object.isFrozen(Object.preventExtensions({})))", "true\n"),
+        ("var a = Object.seal([1, 2]); a.length = 0; print(a.length, a[1])", "2 2\n"),
+    ]);
+}
+
+/// §20.1.3: `Object.prototype` and Annex B's `__proto__` (§B.2.2.1).
+#[test]
+fn object_prototype() {
+    cases(&[
+        ("print({}.toString(), [].toString(), Object.prototype.toString.call([]), Object.prototype.toString.call(null), Object.prototype.toString.call(undefined))", "[object Object]  [object Array] [object Null] [object Undefined]\n"),
+        ("var t = Object.prototype.toString; print(t.call(1), t.call('s'), t.call(true), t.call(function () {}), t.call(new Error('x')), t.call(Symbol()))", "[object Number] [object String] [object Boolean] [object Function] [object Error] [object Symbol]\n"),
+        ("print((function () { return Object.prototype.toString.call(arguments) })())", "[object Arguments]\n"),
+        ("var o = {}; o[Symbol.toStringTag] = 'Tag'; print(String(o), Object.prototype.toString.call(o))", "[object Tag] [object Tag]\n"),
+        ("var o = {a: 1}; print(o.hasOwnProperty('a'), o.hasOwnProperty('toString'), 'x'.hasOwnProperty('length'), [1].hasOwnProperty(0))", "true false true true\n"),
+        ("var p = {}; var o = Object.create(p); print(p.isPrototypeOf(o), o.isPrototypeOf(p), Object.prototype.isPrototypeOf(o), p.isPrototypeOf(1))", "true false true false\n"),
+        ("var o = Object.defineProperty({a: 1}, 'b', {value: 2}); print(o.propertyIsEnumerable('a'), o.propertyIsEnumerable('b'), [1].propertyIsEnumerable('length'))", "true false false\n"),
+        ("var o = {toString() { return 'ts' }}; print(o.toLocaleString(), (1).valueOf(), typeof Object.prototype.valueOf.call(1))", "ts 1 object\n"),
+        ("var p = {q: 1}; var o = {}; o.__proto__ = p; print(o.q, o.__proto__ === p, ({__proto__: null}).__proto__)", "1 true undefined\n"),
+        ("var o = {}; o.__proto__ = 5; print(Object.getPrototypeOf(o) === Object.prototype)", "true\n"),
+    ]);
+    throws(&[
+        (
+            "Object.prototype.hasOwnProperty.call(null, 'a')",
+            "TypeError: Cannot convert undefined or null to object",
+        ),
+        (
+            "var a = {}; var b = Object.create(a); a.__proto__ = b",
+            "TypeError: Cannot set the prototype of this object",
+        ),
+    ]);
+}
+
+/// §20.2.3: `call`, `apply`, `bind` (§10.4.1), `toString`, and
+/// `name`/`length` on every function, built-ins included (§10.3.4).
+#[test]
+fn function_prototype() {
+    cases(&[
+        ("function f(a, b) { return this.v + a + b } print(f.call({v: 1}, 2, 3), f.apply({v: 'x'}, ['y', 'z']), f.apply({v: 0}), f.call({v: 4}, 1))", "6 xyz NaN NaN\n"),
+        ("function f() { return arguments.length } print(f.apply(null, {length: 3}), f.apply(null, null), f.apply(null, [1, , 3]))", "3 0 3\n"),
+        ("function f() { 'use strict'; return this } print(f.call(5), f.call(undefined), typeof (function () { return this }).call(5))", "5 undefined object\n"),
+        ("var g = function (a, b, c) { return this.k + a + b + c }.bind({k: 'k'}, 'a'); print(g('b', 'c'), g.length, g.name)", "kabc 2 bound \n"),
+        ("function named(a, b) {} var b = named.bind(null, 1, 2, 3); print(b.name, b.length, named.bind().length)", "bound named 0 2\n"),
+        ("function P(x) { this.x = x } var B = P.bind(null, 7); var o = new B(); print(o.x, o instanceof P, o instanceof B)", "7 true true\n"),
+        ("var b = Math_max.bind(null, 1); function Math_max(a, b) { return a > b ? a : b } var bb = b.bind(null, 5); print(bb(), bb.name)", "5 bound bound Math_max\n"),
+        ("print(Object.prototype.hasOwnProperty.name, Object.prototype.hasOwnProperty.length, Object.defineProperty.length, Function.prototype.name === '', Function.prototype.length)", "hasOwnProperty 1 3 true 0\n"),
+        ("var d = Object.getOwnPropertyDescriptor(Object.keys, 'name'); print(d.value, d.writable, d.enumerable, d.configurable)", "keys false false true\n"),
+        ("print(Object.keys.toString(), (function nm() {}).toString())", "function keys() { [native code] } function nm() { [native code] }\n"),
+        ("print(Object.getOwnPropertyDescriptor(Object.prototype, '__proto__').get.name, Object.getOwnPropertyDescriptor(Symbol.prototype, 'description').get.name)", "get __proto__ get description\n"),
+        ("function f(n) { return n ? f.call(null, n - 1) + 1 : 0 } print(f(500))", "500\n"),
+        ("function f(n) { return n ? f.apply(null, [n - 1]) + 1 : 0 } print(f(500))", "500\n"),
+        ("var c = Function.prototype.call; print(c.call(function (a) { return a + this }, 1, 2))", "3\n"),
+        ("print(typeof Function.prototype, Function.prototype(), Function.prototype instanceof Object)", "function undefined true\n"),
+    ]);
+    throws(&[
+        ("Function.prototype.bind.call(1)", "TypeError: Bind must be called on a function"),
+        ("Function.prototype.toString.call({})", "TypeError: Function.prototype.toString requires that 'this' be a Function"),
+        ("(function () {}).apply(null, 1)", "TypeError: CreateListFromArrayLike called on non-object"),
+        ("Function.prototype.call.call(1)", "TypeError: 1 is not a function"),
+        ("new Object.keys()", "TypeError: function is not a constructor"),
+        ("new (function () {}.call)()", "TypeError: function is not a constructor"),
+        ("Function('return 1')", "SyntaxError: the Function constructor is not supported yet"),
+        ("var a = [Function.prototype.apply]; a[1] = a; Function.prototype.apply.apply(Function.prototype.apply, a)", "RangeError: too much recursion"),
+    ]);
+}
+
+/// §20.5: Error and the NativeErrors, `message`, `cause`, `toString`.
+#[test]
+fn errors() {
+    cases(&[
+        ("var e = new Error('m'); print(e.message, e.name, e instanceof Error, String(e), Object.keys(e).length)", "m Error true Error: m 0\n"),
+        ("var e = TypeError('t'); print(e instanceof TypeError, e instanceof Error, e.name, e.constructor === TypeError)", "true true TypeError true\n"),
+        ("var e = new RangeError(); print(e.hasOwnProperty('message'), e.message === '', String(e))", "false true RangeError\n"),
+        ("var e = new Error('x', {cause: 0}); print(e.cause, e.hasOwnProperty('cause'), new Error('x', {}).hasOwnProperty('cause'))", "0 true false\n"),
+        ("print(Object.getPrototypeOf(SyntaxError) === Error, Object.getPrototypeOf(URIError.prototype) === Error.prototype, EvalError.name, URIError.length)", "true true EvalError 1\n"),
+        ("try { null.x } catch (e) { print(e instanceof TypeError, Object.prototype.toString.call(e)) }", "true [object Error]\n"),
+        ("var o = {name: 'N', message: 'M'}; print(Error.prototype.toString.call(o)); o.name = ''; print(Error.prototype.toString.call(o))", "N: M\nM\n"),
+        ("function E() {} E.prototype = Object.create(Error.prototype); print(new E() instanceof Error, String(new E()), String(new TypeError()))", "true Error TypeError\n"),
+    ]);
+}
+
+/// §20.3, §20.4: Boolean and Symbol, boxing (§7.1.18) and sloppy `this`
+/// (§10.2.1.2).
+#[test]
+fn booleans_symbols_and_wrappers() {
+    cases(&[
+        ("print(Boolean(''), Boolean('0'), Boolean(0), Boolean({}), typeof new Boolean(false), !!new Boolean(false))", "false true false true object true\n"),
+        ("print(true.toString(), new Boolean(true).valueOf(), Boolean.prototype.valueOf())", "true true false\n"),
+        ("var s = Symbol('d'); print(typeof s, s.toString(), s.description, Symbol().description, Symbol().toString())", "symbol Symbol(d) d undefined Symbol()\n"),
+        ("print(Symbol.for('k') === Symbol.for('k'), Symbol.keyFor(Symbol.for('k')), Symbol.keyFor(Symbol('k')), Symbol.for('k').description)", "true k undefined k\n"),
+        ("print(typeof Symbol.iterator, Symbol.iterator.toString(), Symbol.hasInstance.description)", "symbol Symbol(Symbol.iterator) Symbol.hasInstance\n"),
+        ("var o = Object(Symbol('w')); print(typeof o, o.description, o.valueOf() === o.valueOf(), Object.prototype.toString.call(o))", "object w true [object Symbol]\n"),
+        ("Boolean.prototype.me = function () { return typeof this }; String.prototype.me2 = function () { 'use strict'; return typeof this }; print(true.me(), 'x'.me2())", "object string\n"),
+        ("Object.defineProperty(String.prototype, 'twice', {get() { return this + this }, configurable: true}); print('ab'.twice)", "abab\n"),
+        ("'use strict'; Object.defineProperty(Number.prototype, 'w', {set(v) { print('set', typeof this, v) }, configurable: true}); (5).w = 1", "set number 1\n"),
+        ("var n = 0; for (var k in new String('abc')) n++; print(n, 'abc'.length, new String('abc').length)", "3 3 3\n"),
+    ]);
+    throws(&[
+        ("new Symbol()", "TypeError: Symbol is not a constructor"),
+        (
+            "Symbol() + ''",
+            "TypeError: Cannot convert a Symbol value to a string",
+        ),
+        ("Symbol.keyFor('x')", "TypeError: x is not a symbol"),
+        (
+            "Boolean.prototype.toString.call(1)",
+            "TypeError: Boolean.prototype method called on an incompatible receiver",
+        ),
+        (
+            "'use strict'; 'abc'[0] = 'x'",
+            "TypeError: Cannot create property '0' on abc",
+        ),
+    ]);
+}
+
+/// §7.1.1 ToPrimitive's `@@toPrimitive`, §13.10.2's `@@hasInstance`.
+#[test]
+fn well_known_symbols_are_honoured() {
+    cases(&[
+        ("var o = {[Symbol.toPrimitive](h) { return h }}; print(o + '', `${o}`, +{[Symbol.toPrimitive]() { return 4 }}, o == 'default')", "default string 4 true\n"),
+        ("var o = {[Symbol.toPrimitive]: undefined, valueOf() { return 2 }}; print(o * 3)", "6\n"),
+        ("var Even = {[Symbol.hasInstance](n) { return n % 2 === 0 }}; print(2 instanceof Even, 3 instanceof Even)", "true false\n"),
+        ("print(Function.prototype[Symbol.hasInstance].call(Object, {}), Object[Symbol.hasInstance]([]))", "true true\n"),
+        ("var s = Object(Symbol('p')); print(typeof s[Symbol.toPrimitive]('number'))", "symbol\n"),
+    ]);
+    throws(&[
+        (
+            "var o = {[Symbol.toPrimitive]() { return {} }}; o + 1",
+            "TypeError: Cannot convert object to primitive value",
+        ),
+        (
+            "var o = {[Symbol.toPrimitive]: 1}; o + 1",
+            "TypeError: 1 is not a function",
+        ),
+        (
+            "1 instanceof {}",
+            "TypeError: Right-hand side of 'instanceof' is not callable",
+        ),
+    ]);
+}
+
+/// §10.4.4: an arguments object's class and `callee`.
+#[test]
+fn arguments_callee() {
+    cases(&[
+        ("function f() { return arguments.callee === f } print(f())", "true\n"),
+        ("function f() { 'use strict'; try { return arguments.callee } catch (e) { return e.name } } print(f())", "TypeError\n"),
+        ("function f() { return Object.keys(arguments) } print(f(1, 2))", "0,1\n"),
+    ]);
+}
+
+/// Seeded programs that lean on the built-ins: the same output whole,
+/// collecting at every safepoint with verification, and in slices.
+#[test]
+fn builtin_heavy_programs_self_differential() {
+    let programs = [
+        "var o = {}; for (var i = 0; i < 200; i++) Object.defineProperty(o, 'k' + i, {value: i, enumerable: i % 2 == 0, configurable: true}); print(Object.keys(o).length, Object.getOwnPropertyNames(o).length); Object.freeze(o); print(Object.isFrozen(o))",
+        "var f = function (a, b) { return a + b + this.c }; var s = 0; for (var i = 0; i < 100; i++) { s += f.call({c: i}, 1, 2) + f.apply({c: 1}, [i, i]) + f.bind({c: 2}, i)(3) } print(s)",
+        "var es = []; for (var i = 0; i < 50; i++) { try { if (i % 3) throw new TypeError('t' + i); throw new RangeError('r' + i, {cause: i}) } catch (e) { es[es.length] = String(e) + (e.cause === undefined ? '' : e.cause) } } print(es.length, es[0], es[1], es[49])",
+        "var s = Symbol.for('a'); var o = {[s]: 1, [Symbol('b')]: 2}; var n = 0; for (var i = 0; i < 100; i++) n += Object.getOwnPropertySymbols(o).length + (Symbol.for('a') === s); print(n)",
+        "var a = []; for (var i = 0; i < 300; i++) a[i] = Object.assign({}, {i: i}, {s: 'x' + i}); var t = 0; for (var i = 0; i < 300; i++) t += a[i].i; print(t, Object.entries(a[299]))",
+        "var w = []; for (var i = 0; i < 100; i++) w[i] = new String('s' + i).length + new Boolean(i % 2).valueOf() + Object(i).valueOf(); print(w[99], Object.prototype.toString.call(Object(1)))",
+    ];
+    for src in programs {
+        let whole = run(src);
+        assert_eq!(whole.outcome, Outcome::Normal, "{src}: {}", whole.result);
+        let stressed = run_opts(src, STRESS);
+        assert_eq!(
+            (stressed.out.as_str(), stressed.outcome),
+            (whole.out.as_str(), whole.outcome),
+            "{src}"
+        );
+        let (_b, mut e) = engine(Opts::default());
+        let mut host = TestHost::default();
+        let mut outcome = e.run_script(&mut host, src.as_bytes(), 23).unwrap();
+        let mut slices = 0;
+        while outcome == Outcome::Suspended {
+            slices += 1;
+            assert!(slices < 10_000_000, "never ends");
+            outcome = e.resume(&mut host, 23).unwrap();
+        }
+        assert_eq!(
+            (host.out.as_str(), outcome),
+            (whole.out.as_str(), whole.outcome),
+            "sliced: {src}"
+        );
+        assert!(slices > 10, "{src}: {slices}");
+    }
+}
+
+/// "Bounded work": a built-in visiting elements charges fuel and reads
+/// the deadline inside its loop, so a long one is seen there.
+#[test]
+fn builtins_charge_their_work() {
+    let (_b, mut e) = engine(Opts::default());
+    let mut host = TestHost {
+        deadline: Some(1_000),
+        ..TestHost::default()
+    };
+    let src =
+        "var o = {}; for (var i = 0; i < 20000; i++) o['k' + i] = i; while (true) Object.keys(o);";
+    let r = e.run_script(&mut host, src.as_bytes(), u64::MAX / 4);
+    assert_eq!(r, Err(crate::Termination::Deadline));
+}
+
+/// §21.1.1, §22.1.1 and Number::toString in a radix (§6.1.6.1.20), with
+/// outputs the major engines give.
+#[test]
+fn number_and_string_wrappers() {
+    cases(&[
+        ("print(Number(), Number('0x10'), Number(' 12 '), Number(null), Number(undefined), typeof new Number(1))", "0 16 12 0 NaN object\n"),
+        ("print(String(), String(1.5), String(null), String(Symbol('s')), typeof new String('x'), new String('x').valueOf())", " 1.5 null Symbol(s) object x\n"),
+        ("print((255).toString(16), (255).toString(2), (-255).toString(36), (0).toString(7))", "ff 11111111 -73 0\n"),
+        ("print((0.5).toString(2), (0.1).toString(2), (3.75).toString(16), (-0.25).toString(4))", "0.1 0.0001100110011001100110011001100110011001100110011001101 3.c -0.1\n"),
+        ("print((2 ** 60).toString(2).length, (1.7976931348623157e308).toString(16).length, (NaN).toString(2), (-Infinity).toString(16))", "61 256 NaN -Infinity\n"),
+        ("print((1.5).toString(), (1.5).toString(10), Number.prototype.toString.call(new Number(4), 4))", "1.5 1.5 10\n"),
+    ]);
+    throws(&[
+        (
+            "(1).toString(1)",
+            "RangeError: toString() radix must be between 2 and 36",
+        ),
+        (
+            "(1).toString(37)",
+            "RangeError: toString() radix must be between 2 and 36",
+        ),
+        (
+            "Number.prototype.valueOf.call('1')",
+            "TypeError: Number.prototype method called on an incompatible receiver",
+        ),
+        (
+            "String.prototype.toString.call(1)",
+            "TypeError: String.prototype method called on an incompatible receiver",
+        ),
+    ]);
+}
+
+/// td-alloc/DESIGN.md, "Reservation admission and failure tests": every
+/// refusal from the first attempt on, through the realm's making and the
+/// built-ins' own allocations, ends in out of memory, never a panic or a
+/// fault, until enough is admitted.
+#[test]
+fn budget_stepping_through_builtins() {
+    let src = "var o = Object.defineProperties({}, {a: {value: 1, enumerable: true}, b: {get() { return 2 }, enumerable: true}}); var e = Object.entries(Object.freeze(o)); var b = function (x, y) { return x + y }.bind(null, 'p'); print(e, b.call(null, 'q'), String(new TypeError('t', {cause: 1})), Symbol.for('s').description, Object.getOwnPropertyNames('ab'))";
+    let expected = run(src).out;
+    assert_eq!(expected, "a,1,b,2 pq TypeError: t s 0,1,length\n");
+    let mut refusals = 0;
+    for attempts in 0.. {
+        let budget = td_alloc::Budget::with_reservation_limit(64 << 20, attempts).unwrap();
+        let mut e = match crate::Engine::new(&budget, super::run::options(Opts::default())) {
+            Ok(e) => e,
+            Err(t) => {
+                assert_eq!(t, crate::Termination::OutOfMemory, "attempts {attempts}");
+                refusals += 1;
+                continue;
+            }
+        };
+        let mut host = TestHost::default();
+        match e.run_script(&mut host, src.as_bytes(), u64::MAX / 4) {
+            Err(t) => {
+                assert_eq!(t, crate::Termination::OutOfMemory, "attempts {attempts}");
+                refusals += 1;
+            }
+            Ok(o) => {
+                assert_eq!((o, host.out.as_str()), (Outcome::Normal, expected.as_str()));
+                break;
+            }
+        }
+    }
+    assert!(refusals > 100, "{refusals}");
+}
+
+/// What review found: holes of a non-extensible array (§10.4.2.1), a
+/// non-extensible global's declarations (§9.1.1.4.15, §9.1.1.4.16), a
+/// string wrapper's fixed properties under `delete` (§10.4.3), the
+/// order of ArraySetLength's conversion (§10.4.2.4) and of
+/// ToPropertyDescriptor's checks (§6.2.6.5), and `Array.prototype.
+/// toString`'s `join` (§23.1.3.36).
+#[test]
+fn review_cases() {
+    cases(&[
+        ("var a = [1, , 3]; Object.preventExtensions(a); a[1] = 2; print(a[1], 1 in a)", "undefined false\n"),
+        ("var a = [, ]; Object.freeze(a); a[0] = 1; print(a[0], Object.isFrozen(a), a.length)", "undefined true 1\n"),
+        ("Object.preventExtensions(globalThis); var known = 1; print(typeof undefined)", "undefined\n"),
+        ("var s = new String('ab'); print(delete s[0], delete s.length, delete s[5], s[0], s.length)", "false false true a 2\n"),
+        ("var n = 0; try { Object.defineProperty([], 'length', {value: {valueOf() { n++; return -1 }}, configurable: true}) } catch (e) { print(e.name, n) }", "RangeError 2\n"),
+        ("var log = ''; try { Object.defineProperty({}, 'x', {get: 1, get set() { log += 'set'; return undefined }}) } catch (e) { print(e.name, log === '') }", "TypeError true\n"),
+        ("print([].toString.call({join() { return 'joined' }}), [].toString.call({}), String([1, [2, 3]]))", "joined [object Object] 1,2,3\n"),
+        ("var f = function (a, b, c) { return '' + this + a + b + c }; var g = f.bind(1, 2).bind(3, 4); print(g(5), g.apply(null, {length: 1, get 0() { return {toString() { return 'x' + [1, 2] } } }}))", "1245 124x1,2\n"),
+        ("function sloppy() { return typeof this } print(sloppy.bind('p')(), sloppy.call(1), sloppy.apply(true))", "object object object\n"),
+    ]);
+    throws(&[
+        ("'use strict'; var s = new String('ab'); delete s[0]", "TypeError: Cannot delete property '0' of object"),
+        ("var d = {get value() { Object.defineProperties({}, {p: d}); return 1 }, enumerable: true}; Object.defineProperties({}, {p: d})", "RangeError: too much recursion"),
+    ]);
+}
+
+/// GlobalDeclarationInstantiation (§16.1.7) against a global object a
+/// first script made non-extensible: a new `var` or function is a
+/// TypeError, an existing one is kept.
+#[test]
+fn non_extensible_global_refuses_new_declarations() {
+    for (first, second, want) in [
+        (
+            "var old = 1; Object.preventExtensions(globalThis)",
+            "var newcomer;",
+            "TypeError: Cannot declare global variable 'newcomer'",
+        ),
+        (
+            "Object.freeze(globalThis)",
+            "function g() {}",
+            "TypeError: Cannot declare global function 'g'",
+        ),
+        (
+            "var old = 1; Object.preventExtensions(globalThis)",
+            "var old; old",
+            "1",
+        ),
+        (
+            "Object.preventExtensions(globalThis)",
+            "{ function blockFn() {} } typeof blockFn",
+            "undefined",
+        ),
+    ] {
+        let (_b, mut e) = engine(Opts::default());
+        let mut host = TestHost::default();
+        assert_eq!(
+            e.run_script(&mut host, first.as_bytes(), u64::MAX / 4)
+                .unwrap(),
+            Outcome::Normal
+        );
+        e.run_script(&mut host, second.as_bytes(), u64::MAX / 4)
+            .unwrap();
+        assert_eq!(
+            super::run::display(&e, e.result().unwrap()),
+            want,
+            "{second}"
+        );
+    }
+}
+
+/// The confirmation's cases: §16.1.7 throws its SyntaxErrors before
+/// CanDeclareGlobalVar's TypeError; B.3.2.2's store does nothing for a
+/// function the global could not take; `Array.prototype.toString` with
+/// a `join` that is no function (§23.1.3.36 step 3); and a deadline met
+/// while an array's elements turn ordinary leaves it whole.
+#[test]
+fn confirmation_cases() {
+    for (first, second, want) in [
+        ("let x; Object.preventExtensions(globalThis)", "var newcomer; var x;", "SyntaxError: Identifier 'x' has already been declared"),
+        (
+            "Object.preventExtensions(globalThis); var hits = 0; Object.defineProperty(Object.prototype, 'blk', {set(v) { hits++ }, configurable: true})",
+            "{ function blk() {} } hits",
+            "0",
+        ),
+        (
+            "globalThis.redone = 1",
+            "delete globalThis.redone; { function redone() {} } typeof redone",
+            "function",
+        ),
+    ] {
+        let (_b, mut e) = engine(Opts::default());
+        let mut host = TestHost::default();
+        assert_eq!(e.run_script(&mut host, first.as_bytes(), u64::MAX / 4).unwrap(), Outcome::Normal);
+        e.run_script(&mut host, second.as_bytes(), u64::MAX / 4).unwrap();
+        assert_eq!(super::run::display(&e, e.result().unwrap()), want, "{second}");
+    }
+    cases(&[(
+        "var a = [1]; a.join = 0; print(String(a))",
+        "[object Array]\n",
+    )]);
+    let (_b, mut e) = engine(Opts::default());
+    let mut host = TestHost::default();
+    let make = "var a = []; for (var i = 0; i < 50000; i++) a[i] = i;";
+    assert_eq!(
+        e.run_script(&mut host, make.as_bytes(), u64::MAX / 4)
+            .unwrap(),
+        Outcome::Normal
+    );
+    host.deadline = Some(host.clock + 1);
+    let cut = e.run_script(
+        &mut host,
+        b"Object.defineProperty(a, 0, {writable: false})",
+        u64::MAX / 4,
+    );
+    assert_eq!(cut, Err(crate::Termination::Deadline));
+    host.deadline = None;
+    e.run_script(
+        &mut host,
+        b"print(Object.keys(a).length, a[0], a[49999], a.length)",
+        u64::MAX / 4,
+    )
+    .unwrap();
+    assert_eq!(host.out, "50000 0 49999 50000\n");
+}
+
+/// Values a built-in holds stay rooted across the collections it meets
+/// ("Collection"), each case also run collecting at every safepoint
+/// with the heap verified: a symbol's rope description (§20.4.1.1) and
+/// the `join` a getter makes fresh for `Array.prototype.toString`
+/// (§23.1.3.36), on a wrapper made for a primitive receiver too.
+#[test]
+fn builtins_keep_what_they_hold_rooted() {
+    cases(&[
+        (
+            "var s = Symbol(('a' + 1 + 'aaaaaaaaaaaaaaaaaaaaaa') + ('b' + 2 + 'bbbbbbbbbbbbbbbbbbbbbb')); var o = {x: 1, y: [2]}; print(s.description.length, s.toString())",
+            "48 Symbol(a1aaaaaaaaaaaaaaaaaaaaaab2bbbbbbbbbbbbbbbbbbbbbb)\n",
+        ),
+        (
+            "print([].toString.call({get join() { return function () { return 'ok' + this.k; }; }, k: 1}))",
+            "ok1\n",
+        ),
+        (
+            "Number.prototype.join = function () { return typeof this + this.valueOf(); }; print([].toString.call(7), [].toString.call(true))",
+            "object7 [object Boolean]\n",
+        ),
+        // LengthOfArrayLike (§7.3.19): a `length` getter's fresh object,
+        // converted through its own valueOf.
+        (
+            "function f(a, b) { return a + b } print(f.apply(null, {get length() { return {valueOf: function () { return 2 }} }, 0: 'a', 1: 'b'}))",
+            "ab\n",
+        ),
+    ]);
+}
+
+/// "Bounded work": each bound function `instanceof` unwraps (§13.10.2,
+/// §10.4.1) charges fuel, so a long chain spends a slice's fuel.
+#[test]
+fn instanceof_charges_each_bound_function() {
+    let (_b, mut e) = engine(Opts::default());
+    let mut host = TestHost::default();
+    let make =
+        "var b = function () {}; for (var i = 0; i < 5000; i++) b = b.bind(null); var o = {};";
+    assert_eq!(
+        e.run_script(&mut host, make.as_bytes(), u64::MAX / 4),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(
+        e.run_script(
+            &mut host,
+            b"for (var j = 0; j < 2; j++) var r = o instanceof b; r",
+            1000
+        ),
+        Ok(Outcome::Suspended)
+    );
+    assert_eq!(e.resume(&mut host, u64::MAX / 4), Ok(Outcome::Normal));
+    assert_eq!(super::run::display(&e, e.result().unwrap()), "false");
+}
+
+/// A built-in reached through `apply` (§20.2.3.1) or a bound function
+/// (§10.4.1.1) runs on registers grown past its caller's frame; they
+/// are let go when it returns, so they root nothing for the rest of the
+/// caller's run ("Values and the heap": the register stack is a root).
+#[test]
+fn natives_called_through_apply_give_their_registers_back() {
+    for src in [
+        "Boolean.apply(null, {length: 3000}); for (;;) {}",
+        "var f = Boolean.bind(null, 1, 2); f.apply(null, {length: 3000}); for (;;) {}",
+        "function g() { Boolean.apply(null, {length: 3000}); for (;;) {} } g()",
+    ] {
+        let (_b, mut e) = engine(Opts::default());
+        let mut host = TestHost::default();
+        assert_eq!(
+            e.run_script(&mut host, src.as_bytes(), 20_000),
+            Ok(Outcome::Suspended),
+            "{src}"
+        );
+        let len = e.heap().registers_len();
+        assert!(len < 100, "{src}: {len} registers held");
+    }
+}
+
+/// A script function entered through apply or a bound function lets the
+/// arguments past its registers go as it starts, `arguments` holding
+/// them where it is made; nothing roots them while it runs ("Values and
+/// the heap": the register stack is a root, traced whole).
+#[test]
+fn closures_entered_through_apply_hold_only_their_registers() {
+    for (src, want) in [
+        ("function g(a) { for (;;) {} } g.apply(null, {length: 3000})", ""),
+        (
+            "function g(a) { for (;;) {} } var h = g.bind(null, 1, 2); h.apply(null, {length: 3000})",
+            "",
+        ),
+        (
+            "function g() { print(arguments.length, arguments[2999]); for (;;) {} } g.apply(null, {length: 3000, 2999: 'last'})",
+            "3000 last\n",
+        ),
+        (
+            "function g(a, b) { print(a, b); for (;;) {} } g.bind(null, 1)(2, 3, 4, 5)",
+            "1 2\n",
+        ),
+    ] {
+        let (_b, mut e) = engine(Opts::default());
+        let mut host = TestHost::default();
+        assert_eq!(
+            e.run_script(&mut host, src.as_bytes(), 20_000),
+            Ok(Outcome::Suspended),
+            "{src}"
+        );
+        assert_eq!(host.out, want, "{src}");
+        let len = e.heap().registers_len();
+        assert!(len < 100, "{src}: {len} registers held");
+    }
+}
+
+/// §14.7.5.9 with §10.4.3: a String wrapper's own `length`, not
+/// enumerable, shadows an enumerable one up its chain; §10.2.4.1:
+/// %ThrowTypeError% has an own frozen `name`, the empty string (test262
+/// built-ins/ThrowTypeError/name.js); §B.2.2.3: `__defineSetter__`
+/// names itself refusing a non-callable setter.
+#[test]
+fn wrapper_length_thrower_name_and_define_setter() {
+    cases(&[
+        (
+            "var s = new String('ab'); Object.setPrototypeOf(s, {length: 99, x: 1}); var r = ''; for (var k in s) r += k + ','; print(r)",
+            "0,1,x,\n",
+        ),
+        (
+            "var t = Object.getOwnPropertyDescriptor(function () { 'use strict'; return arguments; }(), 'callee').get; var d = Object.getOwnPropertyDescriptor(t, 'name'); print(JSON_(d)); function JSON_(d) { return (d.value === '') + ',' + d.writable + ',' + d.enumerable + ',' + d.configurable; }",
+            "true,false,false,false\n",
+        ),
+    ]);
+    throws(&[
+        (
+            "({}).__defineSetter__('x', 1)",
+            "TypeError: Object.prototype.__defineSetter__: Expecting function",
+        ),
+        (
+            "({}).__defineGetter__('x', 1)",
+            "TypeError: Object.prototype.__defineGetter__: Expecting function",
+        ),
+    ]);
+}
