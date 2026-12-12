@@ -1479,7 +1479,9 @@ body. Field spaces below denote literal Tabs.
 - `1 ID frame`: `W H SCALE DIGEST`, the FNV-1a 64 of the frame's RGB rows
   in hex. The controller admits the pixel buffer and one complete reply.
   The no_std codec supplies the digest and the `FrameDigest` spelling.
-  The UI uses stack storage for the line before the final copy.
+  The UI supplies one `RgbFrame` for either frame verb. The no_std
+  `FrameRequest` checks the packed length before hashing or slicing,
+  and appends the digest through the stack-backed success writer.
 - `1 ID frame-page OFFSET LIMIT`: `W H OFFSET HEX_BYTES` of the RGB rows,
   LIMIT 1 to 256 KiB (`PAGE_BYTES`), an offset past the end `protocol`.
   The controller admits the pixel buffer and one complete page reply. An empty

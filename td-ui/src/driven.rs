@@ -14,7 +14,7 @@ use crate::control::{self, envelope, Envelope, ErrorCode, Refusal};
 use crate::raster::{self, Composition, Scale, Surface};
 use td_draw::readback::{Grid, ProseGlyph, Text};
 use td_draw::XrgbBuffer;
-use td_encoding::control::driven::Readback;
+use td_encoding::control::driven::{Readback, RgbFrame};
 
 pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
 
@@ -157,37 +157,21 @@ fn dispatch<C: Controller>(
                 })?
                 .map_err(Into::into);
         }
-        Request::Frame => {
+        Request::Frame(request) => {
             return controller
                 .compose_with_reservations(|admission, scene| {
                     let (surface, rgb) = scratch.frame.capture(admission, scene).map_err(wire)?;
-                    control::append_display_ok(
+                    request.append_in(
                         admission,
                         out,
                         id,
-                        td_encoding::control::driven::FrameDigest {
+                        RgbFrame {
                             width: surface.width,
                             height: surface.height,
                             scale: surface.scale.value(),
-                            digest: fnv1a64(rgb),
+                            rgb,
                         },
                     )
-                })?
-                .map_err(Into::into);
-        }
-        Request::FramePage { offset, limit } => {
-            return controller
-                .compose_with_reservations(|admission, scene| {
-                    let (surface, rgb) = scratch.frame.capture(admission, scene).map_err(wire)?;
-                    let end = offset.saturating_add(limit).min(rgb.len());
-                    let page = rgb.get(offset..end).ok_or(Protocol)?;
-                    let reply = Readback::FramePage {
-                        width: surface.width,
-                        height: surface.height,
-                        offset,
-                    }
-                    .reply(id, page.len())?;
-                    reply.append_bytes(admission, out, page)
                 })?
                 .map_err(Into::into);
         }

@@ -510,6 +510,69 @@ pub enum Input<'a> {
     Tick(u64),
 }
 
+/// A frame digest or a page with a validated limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameRequest {
+    page: Option<(usize, usize)>,
+}
+
+/// A caller's tight RGB rows and the geometry used to paint them.
+pub struct RgbFrame<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub scale: usize,
+    pub rgb: &'a [u8],
+}
+
+impl FrameRequest {
+    /// Append the requested digest or page. The renderer owns raster limits.
+    pub fn append_in(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        out: &mut String,
+        id: u64,
+        frame: RgbFrame<'_>,
+    ) -> control::Result<()> {
+        use control::Error::{Limit, Protocol};
+        let RgbFrame {
+            width,
+            height,
+            scale,
+            rgb,
+        } = frame;
+        let len = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or(Limit)?;
+        if width == 0 || height == 0 || scale == 0 || rgb.len() != len {
+            return Err(Protocol);
+        }
+        if let Some((offset, limit)) = self.page {
+            let rest = rgb.get(offset..).ok_or(Protocol)?;
+            let page = rest.get(..limit).unwrap_or(rest);
+            Readback::FramePage {
+                width,
+                height,
+                offset,
+            }
+            .reply(id, page.len())?
+            .append_bytes(admission, out, page)
+        } else {
+            control::append_display_ok(
+                admission,
+                out,
+                id,
+                FrameDigest {
+                    width,
+                    height,
+                    scale,
+                    digest: fnv1a64(rgb),
+                },
+            )
+        }
+    }
+}
+
 /// A syntactically valid request. The consumer still checks action names,
 /// action arguments, and the raster's surface and scale limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -519,8 +582,7 @@ pub enum Request<'a> {
     Action(&'a str, &'a [&'a str]),
     Input(Input<'a>),
     Text,
-    Frame,
-    FramePage { offset: usize, limit: usize },
+    Frame(FrameRequest),
     Custom(&'a str, &'a [&'a str]),
 }
 
@@ -579,7 +641,7 @@ pub fn parse<'a>(
         ("focus", [focused]) => Request::Input(Input::Focus(super::boolean(focused)?)),
         ("tick", [now]) => Request::Input(Input::Tick(decimal(now)?)),
         ("text", []) => Request::Text,
-        ("frame", []) => Request::Frame,
+        ("frame", []) => Request::Frame(FrameRequest { page: None }),
         ("frame-page", [offset, limit]) => {
             let offset = size(offset)?;
             let limit = size(limit)?;
@@ -589,7 +651,9 @@ pub fn parse<'a>(
             if limit > PAGE_BYTES {
                 return Err(Limit);
             }
-            Request::FramePage { offset, limit }
+            Request::Frame(FrameRequest {
+                page: Some((offset, limit)),
+            })
         }
         (verb, _) if VERBS.contains(&verb) => return Err(Protocol),
         _ => Request::Custom(name, arguments),
@@ -870,6 +934,50 @@ mod tests {
         reply.append_bytes(&none, &mut out, b"abc")?;
         assert_eq!(out, "é1\t77\tok\t1\t2\t616263");
         assert_eq!(ptr, out.as_ptr());
+        Ok(())
+    }
+
+    #[test]
+    fn frame_requests_select_packed_bytes_and_validate_before_growth() -> control::Result<()> {
+        use control::Error::{Limit, Protocol};
+        let mut key = [0; KEY_BYTES];
+        let frame = || RgbFrame {
+            width: 2,
+            height: 1,
+            scale: 1,
+            rgb: b"foobar",
+        };
+        let mut out = String::new();
+        let once = td_alloc::Alloc::new(1);
+        for (verb, fields, expected) in [
+            ("frame-page", &["7", "1"][..], Err(Protocol)),
+            ("frame", &[][..], Ok("1\t9\tok\t2\t1\t1\t85944171f73967e8")),
+            ("frame-page", &["4", "3"][..], Ok("1\t9\tok\t2\t1\t4\t6172")),
+            ("frame-page", &["6", "1"][..], Ok("1\t9\tok\t2\t1\t6\t-")),
+        ] {
+            let Request::Frame(request) = parse(verb, fields, &mut key)? else {
+                return Err(Protocol);
+            };
+            out.clear();
+            let result = request.append_in(&once, &mut out, 9, frame());
+            assert_eq!(result.map(|_| out.as_str()), expected);
+        }
+        let Request::Frame(request) = parse("frame", &[], &mut key)? else {
+            return Err(Protocol);
+        };
+        let mut prefix = String::from("keep");
+        for (width, error) in [(1, Protocol), (usize::MAX, Limit)] {
+            assert_eq!(
+                request.append_in(
+                    &td_alloc::Alloc::new(0),
+                    &mut prefix,
+                    9,
+                    RgbFrame { width, ..frame() }
+                ),
+                Err(error)
+            );
+            assert_eq!(prefix, "keep");
+        }
         Ok(())
     }
 }
