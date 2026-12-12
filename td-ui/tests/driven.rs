@@ -277,11 +277,18 @@ impl Controller for Counter {
         Ok(view(&self.admission, self))
     }
 
-    fn request(&mut self, name: &str, arguments: &[&str]) -> Result<String, Error> {
+    fn request(
+        &mut self,
+        name: &str,
+        arguments: &[&str],
+        reply: driven::CustomReply<'_>,
+    ) -> Result<(), Error> {
         match (name, arguments) {
             ("double", []) => {
-                self.count *= 2;
-                Ok(self.count.to_string())
+                let next = self.count.checked_mul(2).ok_or(Error::Range)?;
+                reply.send(self.reply_reservations(), next)?;
+                self.count = next;
+                Ok(())
             }
             _ => Err(Error::Unknown),
         }
@@ -955,6 +962,24 @@ fn streamed_state_refusal_restores_the_prefix_and_reuse_needs_no_growth() {
         .stream_in(&none, |writer| write!(writer, "a=1\tb={large}"))
         .unwrap();
     assert_eq!(out, format!("猫1\t17\tok\ta=1\tb={large}"));
+}
+
+#[test]
+fn custom_replies_admit_storage_before_committing_effects() {
+    let mut c = Counter::new();
+    c.count = 3;
+    c.admission = td_alloc::Alloc::new(0);
+    let mut out = String::new();
+    driven::request_into(&mut c, b"1\t9\tdouble", &mut out);
+    assert_eq!(out, refusal(9, "limit"));
+    assert_eq!(c.count, 3);
+    let ptr = out.as_ptr();
+    driven::request_into(&mut c, b"1\t9\tdouble", &mut out);
+    assert_eq!(out, "1\t9\tok\t6");
+    assert_eq!(out.as_ptr(), ptr);
+    assert_eq!(c.count, 6);
+    assert_eq!(ask(&mut c, "1\t9\tdouble\tbad"), refusal(9, "unknown"));
+    assert_eq!(c.count, 6);
 }
 
 #[test]

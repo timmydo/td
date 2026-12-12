@@ -1473,10 +1473,11 @@ below denote literal Tabs.
   The controller admits the pixel buffer and one complete page reply. An empty
   page at the end carries the same dash as other empty byte fields.
 - A generic verb (`VERBS`) with fields it does not take: `protocol`,
-  at the router. Anything else: the consumer's `request`. These verbs
-  own their admission and can already have changed state when they
-  return a body. The router wraps it like `ok`, with unlimited attempts
-  and an empty result on exhaustion so framing fails.
+  at the router. Anything else reaches the consumer's `request` with
+  a `CustomReply`. The consumer validates its arguments, then sends
+  its repeatable result under its own reservation allowance. A verb
+  with effects must admit the reply before committing them. Refused
+  growth leaves the prior text intact and returns `limit`.
 
 The reading verbs borrow the controller. For `action`, `key`, `held`,
 `pointer`, `wheel`, `resize`, `focus` and `tick`, the router checks the

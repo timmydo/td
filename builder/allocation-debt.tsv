@@ -3220,7 +3220,7 @@ td-photo/src/library.rs	unchecked-growth-or-clone	18
 td-photo/src/look.rs	allocating-conversion	7
 td-photo/src/look.rs	unchecked-growth-or-clone	3
 td-photo/src/main.rs	allocating-constructor	3
-td-photo/src/main.rs	allocating-conversion	187
+td-photo/src/main.rs	allocating-conversion	186
 td-photo/src/main.rs	allocation-macro	188
 td-photo/src/main.rs	heap-owner	2
 td-photo/src/main.rs	unchecked-growth-or-clone	58

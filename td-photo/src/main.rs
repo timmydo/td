@@ -4525,18 +4525,26 @@ impl driven::Controller for Session {
     /// `busy` as the adapter set it, for `MS` up to `MAX_WAIT_MS`; the
     /// window holds the request until one is true, the replay answers at
     /// once.
-    fn request(&mut self, name: &str, arguments: &[&str]) -> Result<String, ui::Error> {
+    fn request(
+        &mut self,
+        name: &str,
+        arguments: &[&str],
+        reply: driven::CustomReply<'_>,
+    ) -> Result<(), ui::Error> {
         match (name, arguments) {
             ("photo", [position]) => {
                 let position = usize::try_from(td_ui::control::decimal(position)?)
                     .map_err(|_| ui::Error::BadArgument)?;
-                self.ui.photo(position)
+                Ok(reply.send(self.reply_reservations(), self.ui.photo(position)?)?)
             }
             ("wait-idle", [ms]) => {
                 if td_ui::control::decimal(ms)? > ui::MAX_WAIT_MS {
                     return Err(ui::Error::BadArgument);
                 }
-                Ok(if self.idle { "idle" } else { "busy" }.to_string())
+                Ok(reply.send(
+                    self.reply_reservations(),
+                    if self.idle { "idle" } else { "busy" },
+                )?)
             }
             _ => Err(td_ui::control::Error::Protocol.into()),
         }

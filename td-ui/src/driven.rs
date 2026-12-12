@@ -94,6 +94,24 @@ impl StateWriter<'_> {
     }
 }
 
+/// The caller's output for one consumer-specific verb. A mutable
+/// controller lends its allowance when sending the reply.
+pub struct CustomReply<'a> {
+    id: u64,
+    out: &'a mut String,
+}
+
+impl CustomReply<'_> {
+    /// Send a repeatable result before committing any effects.
+    pub fn send(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        body: impl core::fmt::Display,
+    ) -> control::Result<()> {
+        control::append_display_ok(admission, self.out, self.id, body)
+    }
+}
+
 /// A consumer's driven surface. The reading verbs borrow; `action` and
 /// `input` are the consumer's own admission, the same its keyboard uses.
 pub trait Controller {
@@ -125,8 +143,13 @@ pub trait Controller {
         self.compose(|scene| view(&admission, scene))
     }
     /// A verb outside the generic set; unknown verbs are `protocol`.
-    fn request(&mut self, name: &str, arguments: &[&str]) -> Result<String, Self::Error> {
-        let _ = (name, arguments);
+    fn request(
+        &mut self,
+        name: &str,
+        arguments: &[&str],
+        reply: CustomReply<'_>,
+    ) -> Result<(), Self::Error> {
+        let _ = (name, arguments, reply);
         Err(control::Error::Protocol.into())
     }
 }
@@ -288,13 +311,7 @@ fn dispatch<C: Controller>(
                 .map_err(Into::into);
         }
         Request::Custom(name, arguments) => {
-            // Custom verbs own their effects and may already have committed.
-            let body = controller.request(name, arguments)?;
-            let admission = td_alloc::Alloc::UNLIMITED;
-            if control::append_ok(&admission, out, id, &body).is_err() {
-                out.clear();
-            }
-            return Ok(());
+            return controller.request(name, arguments, CustomReply { id, out });
         }
     };
     // Reserve for any outcome before the consumer can change state.
