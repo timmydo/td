@@ -506,16 +506,26 @@ pub(crate) enum ControlAnswer {
     Done,
     Closed,
     Number(u64),
+    Prefix,
+    Request {
+        name: &'static str,
+        tab: TabId,
+        revision: u64,
+    },
     Dialog(u64),
     Job(u64),
 }
 
-// A full refusal also covers the longest success (dialog and two IDs).
+// A full refusal also covers replay's request name and three numbers.
 const COMMAND_BYTES: usize = td_ui::control::MAX_REFUSAL;
 const _: () = assert!(COMMAND_BYTES >= td_ui::control::MAX_PENDING);
 const _: () = assert!(COMMAND_BYTES >= b"1\t\tok\tdialog\t".len() + 2 * 20);
 
-fn command_into(
+const _: () = assert!(
+    COMMAND_BYTES >= b"1\t\tok\trequest\t\t\t".len() + 3 * 20 + td_ui::editor::REQUEST_NAME_BYTES
+);
+
+pub(crate) fn command_into(
     id: u64,
     out: &mut Reply<'_>,
     perform: impl FnOnce() -> Result<ControlAnswer>,
@@ -524,6 +534,12 @@ fn command_into(
         match perform()? {
             ControlAnswer::Job(job) => write!(out, "{}", td_ui::control::Pending { id, job })?,
             ControlAnswer::Number(value) => out.success(id, |out| write!(out, "{value}"))?,
+            ControlAnswer::Prefix => out.success(id, |out| write!(out, "prefix"))?,
+            ControlAnswer::Request {
+                name,
+                tab,
+                revision,
+            } => out.success(id, |out| write!(out, "request\t{name}\t{tab}\t{revision}"))?,
             ControlAnswer::Closed => out.success(id, |out| write!(out, "closed"))?,
             ControlAnswer::Done => out.success(id, |_| Ok::<(), Error>(()))?,
             ControlAnswer::Dialog(dialog) => {
@@ -3092,6 +3108,30 @@ mod tests {
                 error: Error::StaleRevision
             }
             .response()
+        );
+        assert_eq!(ptr, line.as_ptr());
+    }
+
+    #[test]
+    fn maximum_replay_request_fits_the_reserved_group() {
+        let name = "0123456789abcdef0123456789abcdef";
+        assert_eq!(name.len(), td_ui::editor::REQUEST_NAME_BYTES);
+        let mut line = String::with_capacity(COMMAND_BYTES);
+        let ptr = line.as_ptr();
+        command_into(u64::MAX, &mut Reply::new(&mut line), || {
+            Ok(ControlAnswer::Request {
+                name,
+                tab: u64::MAX,
+                revision: u64::MAX,
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "1\t{0}\tok\trequest\t0123456789abcdef0123456789abcdef\t{0}\t{0}",
+                u64::MAX
+            )
         );
         assert_eq!(ptr, line.as_ptr());
     }

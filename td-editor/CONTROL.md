@@ -53,6 +53,9 @@ Envelope validation, error-ID recovery and the field codecs are td-ui's
 replay, while the two adapters retain distinct command allowlists.
 Replay borrows at most six argument fields in fixed slots. Empty fields
 count toward the bound and a seventh field refuses before dispatch.
+Replay reserves a complete command reply before dispatch, including
+room for a controller request name, tab and revision. A reservation
+failure skips the command and attempts a `limit` refusal.
 
 In the examples below, field spaces denote literal Tab separators.
 

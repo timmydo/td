@@ -377,3 +377,23 @@ fn replay_field_ceiling_counts_empty_fields_before_dispatch() {
         "1\t18\tok\t"
     );
 }
+
+#[test]
+fn replay_preserves_empty_numeric_prefix_and_named_receipts() {
+    let mut session = replay::Session::default();
+    for (cmd, body) in [
+        ("new", "1"),
+        ("key\t1\t0\t432d6f", "request\topen\t1\t0"),
+        ("set-key-profile\temacs", ""),
+        ("key\t1\t0\t432d78", "prefix"),
+        ("key\t1\t0\t432d73", "request\tsave\t1\t0"),
+        ("insert\t1\t0\t61", "1"),
+        ("undo\t1\t1", "2"),
+    ] {
+        let request = format!("1\t{}\t{cmd}", u64::MAX);
+        assert_eq!(
+            session.request(request.as_bytes()),
+            format!("1\t{}\tok\t{body}", u64::MAX)
+        );
+    }
+}

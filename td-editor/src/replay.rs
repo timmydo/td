@@ -7,7 +7,7 @@ use td_ui::editor::{Controller, Event, Outcome, PointerPhase};
 use td_ui::editor_keys::Profile;
 use td_ui::editor_model::{Command, Selection};
 
-use crate::control::{boolean, decimal as number, size};
+use crate::control::{boolean, command_into, decimal as number, size, ControlAnswer, Reply};
 pub use crate::control::{hex, unhex, MAX_FRAME, PAGE_BYTES};
 
 fn string(value: &str) -> Result<String> {
@@ -35,47 +35,52 @@ impl Session {
         }
         let (request, name) = (envelope.id, envelope.name);
         let mut fields = [""; 6];
+        let mut storage = String::new();
         let result = envelope
             .arguments_into(&mut fields)
             .map_err(Error::from)
-            .and_then(|args| self.command(name, args));
+            .and_then(|args| {
+                command_into(request, &mut Reply::new(&mut storage), || {
+                    self.command(name, args)
+                })
+            });
         match result {
-            Ok(body) => td_ui::control::ok(request, &body),
-            Err(error) => crate::control::Refusal { id: request, error }.response(),
+            Ok(()) => storage,
+            Err(error) => crate::control::Refusal { id: request, error }.response_in(storage),
         }
     }
 
-    fn command(&mut self, name: &str, args: &[&str]) -> Result<String> {
+    fn command(&mut self, name: &str, args: &[&str]) -> Result<ControlAnswer> {
         match (name, args) {
-            ("new", []) => reply(self.ui.dispatch(Event::New)?),
-            ("load", [bytes]) => reply(self.ui.dispatch(Event::Load(&unhex(bytes)?))?),
-            ("select-tab", [tab]) => reply(self.ui.dispatch(Event::SelectTab(number(tab)?))?),
+            ("new", []) => self.dispatch(Event::New),
+            ("load", [bytes]) => self.dispatch(Event::Load(&unhex(bytes)?)),
+            ("select-tab", [tab]) => self.dispatch(Event::SelectTab(number(tab)?)),
             ("set-key-profile", [profile]) => {
                 let profile = match *profile {
                     "windows" => Profile::Windows,
                     "emacs" => Profile::Emacs,
                     _ => return Err(Error::InvalidArgument),
                 };
-                reply(self.ui.dispatch(Event::Profile(profile))?)
+                self.dispatch(Event::Profile(profile))
             }
-            ("close-tab", [tab, rev]) => reply(self.ui.dispatch(Event::Close {
+            ("close-tab", [tab, rev]) => self.dispatch(Event::Close {
                 tab: number(tab)?,
                 revision: number(rev)?,
-            })?),
+            }),
             ("key", [tab, rev, key]) => {
                 let chord = string(key)?;
-                reply(self.ui.dispatch(Event::Key {
+                self.dispatch(Event::Key {
                     tab: number(tab)?,
                     revision: number(rev)?,
                     chord: &chord,
-                })?)
+                })
             }
-            ("resize", [width, height, scale]) => reply(self.ui.dispatch(Event::Resize {
+            ("resize", [width, height, scale]) => self.dispatch(Event::Resize {
                 width: size(width)?,
                 height: size(height)?,
                 scale: u8::try_from(number(scale)?).map_err(|_| Error::InvalidArgument)?,
-            })?),
-            ("focus", [value]) => reply(self.ui.dispatch(Event::Focus(boolean(value)?))?),
+            }),
+            ("focus", [value]) => self.dispatch(Event::Focus(boolean(value)?)),
             ("set-line-numbers", [tab, rev, value]) => {
                 let tab = number(tab)?;
                 if self.ui.editor().document(tab)?.revision() != number(rev)? {
@@ -84,14 +89,14 @@ impl Session {
                 if self.ui.editor().active() != Some(tab) {
                     return Err(Error::InvalidArgument);
                 }
-                reply(self.ui.dispatch(Event::LineNumbers(boolean(value)?))?)
+                self.dispatch(Event::LineNumbers(boolean(value)?))
             }
-            ("tick", [now]) => reply(self.ui.dispatch(Event::Tick(number(now)?))?),
-            ("set-soft-wrap", [tab, rev, value]) => reply(self.ui.dispatch(Event::Wrap {
+            ("tick", [now]) => self.dispatch(Event::Tick(number(now)?)),
+            ("set-soft-wrap", [tab, rev, value]) => self.dispatch(Event::Wrap {
                 tab: number(tab)?,
                 revision: number(rev)?,
                 enabled: boolean(value)?,
-            })?),
+            }),
             ("scroll", [tab, rev, axis, direction, amount]) => {
                 let amount =
                     isize::try_from(number(amount)?).map_err(|_| Error::InvalidArgument)?;
@@ -105,12 +110,12 @@ impl Session {
                     "columns" => (0, delta),
                     _ => return Err(Error::InvalidArgument),
                 };
-                reply(self.ui.dispatch(Event::Scroll {
+                self.dispatch(Event::Scroll {
                     tab: number(tab)?,
                     revision: number(rev)?,
                     rows,
                     columns,
-                })?)
+                })
             }
             ("pointer", [tab, rev, phase, x, y, extend]) => {
                 let phase = match *phase {
@@ -123,7 +128,7 @@ impl Session {
                 // adapter may supply signed out-of-surface motion directly.
                 let x = i64::try_from(number(x)?).map_err(|_| Error::InvalidArgument)?;
                 let y = i64::try_from(number(y)?).map_err(|_| Error::InvalidArgument)?;
-                reply(self.ui.dispatch(Event::Pointer {
+                self.dispatch(Event::Pointer {
                     tab: number(tab)?,
                     revision: number(rev)?,
                     phase,
@@ -131,7 +136,7 @@ impl Session {
                     cell_x: x,
                     y,
                     extend: boolean(extend)?,
-                })?)
+                })
             }
             (_, [tab, revision, rest @ ..]) => {
                 let command = match (name, rest) {
@@ -165,24 +170,30 @@ impl Session {
                     revision: number(revision)?,
                     command,
                 })?;
-                Ok(self.ui.editor().document(id)?.revision().to_string())
+                Ok(ControlAnswer::Number(
+                    self.ui.editor().document(id)?.revision(),
+                ))
             }
             _ => Err(Error::Protocol),
         }
     }
-}
 
-fn reply(outcome: Outcome) -> Result<String> {
-    Ok(match outcome {
-        Outcome::Created(id) => id.to_string(),
-        Outcome::Prefix => "prefix".into(),
-        Outcome::Request {
-            name,
-            tab,
-            revision,
-        } => format!("request\t{name}\t{tab}\t{revision}"),
-        Outcome::Changed | Outcome::Ignored => String::new(),
-    })
+    fn dispatch(&mut self, event: Event<'_>) -> Result<ControlAnswer> {
+        Ok(match self.ui.dispatch(event)? {
+            Outcome::Created(id) => ControlAnswer::Number(id),
+            Outcome::Prefix => ControlAnswer::Prefix,
+            Outcome::Request {
+                name,
+                tab,
+                revision,
+            } => ControlAnswer::Request {
+                name,
+                tab,
+                revision,
+            },
+            Outcome::Changed | Outcome::Ignored => ControlAnswer::Done,
+        })
+    }
 }
 
 pub fn run(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
