@@ -124,6 +124,9 @@ pub enum Event<'a> {
     Tick(u64),
 }
 
+/// Maximum byte length of a request name returned by Controller::dispatch.
+pub const REQUEST_NAME_BYTES: usize = 32;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Changed,
@@ -136,6 +139,19 @@ pub enum Outcome {
         revision: u64,
     },
     Ignored,
+}
+
+impl Outcome {
+    fn request(name: &'static str, tab: TabId, revision: u64) -> Result<Self> {
+        if name.len() > REQUEST_NAME_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(Self::Request {
+            name,
+            tab,
+            revision,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1002,11 +1018,7 @@ impl Controller {
                     )?;
                     Outcome::Changed
                 }
-                _ => Outcome::Request {
-                    name,
-                    tab,
-                    revision,
-                },
+                _ => Outcome::request(name, tab, revision)?,
             },
         };
         self.keys = keys;
@@ -1106,13 +1118,13 @@ impl Controller {
                 return Ok(Outcome::Ignored);
             }
             if let Some((id, revision, close)) = hit {
+                let request = close
+                    .contains(x, y)
+                    .then(|| Outcome::request("close-tab", id, revision))
+                    .transpose()?;
                 self.reset_input();
-                if close.contains(x, y) {
-                    return Ok(Outcome::Request {
-                        name: "close-tab",
-                        tab: id,
-                        revision,
-                    });
+                if let Some(request) = request {
+                    return Ok(request);
                 }
                 self.editor.select_tab(id)?;
                 self.refresh(None)?;
@@ -1503,5 +1515,23 @@ mod tests {
         assert_eq!(ui.dispatch(Event::Cut(snapshot)), Err(Error::Exhausted));
         assert_eq!(format!("{:?}", ui.editor()), before);
         assert_eq!(ui.generation, u64::MAX);
+    }
+
+    #[test]
+    fn request_name_size_is_known_before_a_controller_receipt() {
+        let full = "0123456789abcdef0123456789abcdef";
+        assert_eq!(full.len(), REQUEST_NAME_BYTES);
+        assert_eq!(
+            Outcome::request(full, 7, 9),
+            Ok(Outcome::Request {
+                name: full,
+                tab: 7,
+                revision: 9
+            })
+        );
+        assert_eq!(
+            Outcome::request("0123456789abcdef0123456789abcdefx", 7, 9),
+            Err(Error::Limit)
+        );
     }
 }

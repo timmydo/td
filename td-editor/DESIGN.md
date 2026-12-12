@@ -178,6 +178,9 @@ clock ticks all use this path. File, clipboard, spelling and prompt actions
 still return typed requests with the target tab and revision; they are not
 completed I/O or visible dialogs. Direct Close refuses dirty documents. No
 discard or save acknowledgement is added to replay by this controller.
+The controller emits request names of at most 32 bytes
+(`td_ui::editor::REQUEST_NAME_BYTES`). This lets an adapter reserve the
+whole outcome before delivering a key or pointer event.
 
 Each tab retains its viewport, soft-wrap flag, affinity, desired vertical
 column, and metrics cache. Metrics are refreshed when its text revision, wrap
