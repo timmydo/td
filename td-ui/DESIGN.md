@@ -272,7 +272,7 @@ that stages sibling source trees (`local_source_trees`, the td-net
 shape); a flat-staged direct-rustc recipe cannot link a second crate.
 td-portal, td-taskmgr, td-editor, td-news, td-mail, td-review, td-agent,
 td-setup, td-mixer and td-term are built that way: each stages `td-ui`, `td-draw` (its drawing commands, fixed-cell and hint runs, and palette roles),
-`td-encoding` (the control protocol’s hexadecimal codec), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
+`td-encoding` (the control protocol’s hex and framing codecs), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
 reader, rasterizer and stroker, their arithmetic and its heap facade),
 and `td-compositor` because td-ui mounts the font and wire modules from
 it, beside its own tree. td-portal, td-setup and td-agent stage further
@@ -871,17 +871,20 @@ of its own files may name each module.
   so its codes can travel, and `valid_code`, the grammar of a code;
   `Refusal<E>` (`id`, `error`) with `response`, the error line, and `ok`,
   the success line; `Parse`, the request type a worker parses off the
-  wire; `Decoder` (`push`, `payload`, `finish`) and `frame`; `Envelope`
+  wire; `Decoder` (`push`, `push_with`, `payload`, `finish`), `frame`,
+  `frame_into` and `append_frame`; `Envelope`
   (`id`, `name`, `args`) and `envelope`, generic over the consumer's error
   so its parser can `?` through; and the codecs `decimal`, `size`,
   `boolean`, `hex` and `unhex`.
 - `control_socket`: `Socket` with `bind`, `accept` and `close`, the
   private listener publication under "Private socket publication" below.
-- `control_worker`: `CONNECTIONS`; `Worker<R>` (`start` for an `R: Parse`,
+- `control_worker`: `CONNECTIONS`; `Worker<R>` (`start` and
+  `start_with_storage` for an `R: Parse`,
   `try_request`, `close`) and `Job<R>` (`request`, `is_live`,
   `respond_with`, `respond`), the bounded transport under "Bounded
   worker" below.
-- `replay`: `run`, the consecutive-frame runner over a consumer's handler.
+- `replay`: `run` and `run_in`, the consecutive-frame runner over a
+  consumer's handler.
 - `driven`: `KEY_BYTES`, `ARGUMENTS`, `PAGE_BYTES` and `WHEEL_LIMIT`;
   `PointerPhase`, `Input` (a key, the held roles, a pointer phase, wheel
   travel, a resize, focus, a tick) and `Outcome` with its `word`; `Binding`, one
@@ -1041,8 +1044,7 @@ The no_std `td-encoding::frame` codec validates the header in both
 directions. `frame_into` writes one complete frame into caller storage.
 `append_frame` checks the bound before growing a caller's vector and
 returns `limit` on storage refusal. `frame` uses the default allowance.
-`Decoder`
-accumulates one frame, accepts arbitrary header/body fragmentation, and
+`Decoder` accumulates one frame, accepts arbitrary fragmentation, and
 exposes its payload only after all declared bytes arrive. A zero length
 is `protocol`; a length over the ceiling is `limit`. Incomplete `finish`
 is `protocol`.
@@ -1286,14 +1288,22 @@ never reserves a consumer snapshot. This transport API does not replace
 the consumer's live admission of a request against its state.
 
 Request payload allocation is at most one MiB per reading connection.
+`start_with_storage` accepts a nonblocking buffer provider independent
+of consumer state. It runs once per valid header on the worker thread.
+The vector must have exactly the declared length and capacity at most
+one MiB. Missing or unsuitable storage yields a `limit` refusal with ID
+zero before parsing. `start` supplies fallibly allocated buffers.
+The worker formats refusals inline in at most 130 framed bytes, enough
+for a decimal u64 ID, a 32-byte code and its hex diagnostic. This path
+requires no heap storage even when request allocation fails.
 What a parsed `R` retains is the consumer's contract (td-editor's holds a
 fixed-size descriptor plus at most 256 KiB of decoded text). The worker
 passes the completed buffer to `Parse::parse_owned`. Its default borrows
 it for `parse` and drops it before queuing the job. Driven `Payload`
 checks the same envelope and argument count and moves the bytes into
 the job without copying. Each response channel/connection owns at most
-one framed reply of
-one MiB plus four bytes. A reply may briefly coexist with its original
+one framed reply of one MiB plus four bytes. A reply may briefly
+coexist with its original
 request allocation during handoff; there are at most eight such
 connections and eight queued jobs. One reusable 16-KiB scratch buffer
 serves the thread. These bounds exclude consumer-owned response inputs
@@ -2289,7 +2299,8 @@ supplied archive tree.
 
 `tests/confinement.rs` pins the source inventory (including each pure
 module under `prose/`, the only nested source directory), the exact six shared
-source mounts, the absence of ambient I/O in pure modules, that `notices` is
+crate-root source mounts, the worker's test-only `td-fs` temporary
+directory guard, the absence of ambient I/O in pure modules, that `notices` is
 three embedded texts and the outline face's literal and nothing else, the
 absence of `include!`, `cfg_attr` and any dependency declaration, that the
 shared sources bind no input interface, that `face_file` opens one file

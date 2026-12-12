@@ -2,7 +2,9 @@
 //! consumer state: it parses each request as the consumer's `Parse` type on
 //! its own thread and hands typed jobs to the consumer's turn loop.
 
-use crate::control::{frame, Decoder, Error, ErrorCode, Parse, Refusal};
+use crate::control::{
+    frame, frame_into, valid_code, Decoder, Error, ErrorCode, Parse, Refusal, MAX_FRAME,
+};
 use crate::control_socket::Socket;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -13,6 +15,8 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 pub const CONNECTIONS: usize = 8;
+// Header, version, decimal u64, error field, code and hex diagnostic.
+const REFUSAL_BYTES: usize = 4 + 2 + 20 + 7 + 32 + 1 + 64;
 const IO_BYTES: usize = 16 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
@@ -91,12 +95,24 @@ pub struct Worker<R> {
 impl<R: Parse> Worker<R> {
     /// Takes ownership of an already published private nonblocking listener.
     pub fn start(socket: Socket) -> io::Result<Self> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::start_with_storage(socket, move |size| {
+            td_alloc::filled_vec(&admission, size, 0).ok()
+        })
+    }
+
+    /// The worker calls this nonblocking provider once per valid header.
+    /// Return an exact-length vector with capacity at most MAX_FRAME.
+    pub fn start_with_storage(
+        socket: Socket,
+        provide: impl FnMut(usize) -> Option<Vec<u8>> + Send + 'static,
+    ) -> io::Result<Self> {
         let (sender, requests) = mpsc::sync_channel(CONNECTIONS);
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("td-ui-control".into())
-            .spawn(move || run(socket, sender, &stopping))?;
+            .spawn(move || run(socket, sender, &stopping, provide))?;
         Ok(Self {
             requests,
             stop,
@@ -150,7 +166,15 @@ impl<R> Drop for Worker<R> {
 enum Phase {
     Reading(Decoder),
     Waiting(Receiver<Vec<u8>>),
-    Writing { bytes: Vec<u8>, sent: usize },
+    Writing {
+        bytes: Vec<u8>,
+        sent: usize,
+    },
+    Refusing {
+        bytes: [u8; REFUSAL_BYTES],
+        len: usize,
+        sent: usize,
+    },
     Closed,
 }
 
@@ -175,11 +199,12 @@ impl Connection {
         })
     }
 
-    fn step<R: Parse>(
+    fn step_with<R: Parse>(
         &mut self,
         now: Instant,
         scratch: &mut [u8],
         requests: &SyncSender<Job<R>>,
+        provide: &mut impl FnMut(usize) -> Option<Vec<u8>>,
     ) -> bool {
         if !self.live.at(now) {
             return false;
@@ -194,7 +219,9 @@ impl Connection {
                     let Some(bytes) = scratch.get(..count) else {
                         return false;
                     };
-                    if let Err(error) = decoder.push(bytes) {
+                    if let Err(error) = decoder.push_with(bytes, |size| {
+                        provide(size).filter(|bytes| bytes.capacity() <= MAX_FRAME)
+                    }) {
                         return self.refuse(Refusal { id: 0, error });
                     }
                     if decoder.payload().is_none() {
@@ -231,42 +258,68 @@ impl Connection {
                 Err(TryRecvError::Empty) => true,
                 Err(TryRecvError::Disconnected) => false,
             },
-            Phase::Writing { .. } => self.write(),
+            Phase::Writing { .. } | Phase::Refusing { .. } => self.write(),
             // A failed refusal frame leaves this defensive terminal state.
             Phase::Closed => false,
         }
     }
 
     fn write(&mut self) -> bool {
-        match &mut self.phase {
-            Phase::Writing { bytes, sent } => {
-                let end = sent.saturating_add(IO_BYTES).min(bytes.len());
-                let Some(part) = bytes.get(*sent..end) else {
+        let (bytes, sent) = match &mut self.phase {
+            Phase::Writing { bytes, sent } => (bytes.as_slice(), sent),
+            Phase::Refusing { bytes, len, sent } => {
+                let Some(frame) = bytes.get(..*len) else {
                     return false;
                 };
-                match self.stream.write(part) {
-                    Ok(0) => false,
-                    Ok(count) => {
-                        *sent = sent.saturating_add(count);
-                        *sent < bytes.len()
-                    }
-                    Err(error) => transient(&error),
-                }
+                (frame, sent)
             }
-            _ => false,
+            _ => return false,
+        };
+        let end = sent.saturating_add(IO_BYTES).min(bytes.len());
+        let Some(part) = bytes.get(*sent..end) else {
+            return false;
+        };
+        match self.stream.write(part) {
+            Ok(0) => false,
+            Ok(count) => {
+                *sent = sent.saturating_add(count);
+                *sent < bytes.len()
+            }
+            Err(error) => transient(&error),
         }
     }
 
     fn refuse<E: ErrorCode>(&mut self, refusal: Refusal<E>) -> bool {
         // Drop a partially allocated request before constructing the response.
         self.phase = Phase::Closed;
-        match frame(refusal.response().as_bytes()) {
-            Ok(bytes) => {
-                self.phase = Phase::Writing { bytes, sent: 0 };
-                true
-            }
-            Err(_) => false,
+        let code = refusal.error.code();
+        if !valid_code(code) {
+            return false;
         }
+        let mut hex = [0; 64];
+        let Some(diagnostic) = td_encoding::hex_into(code.as_bytes(), &mut hex)
+            .and_then(|n| hex.get(..n))
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
+            return false;
+        };
+        let mut line = [0; REFUSAL_BYTES - 4];
+        let Ok(payload) = td_alloc::format_into(
+            &mut line,
+            format_args!("1\t{}\terror\t{code}\t{diagnostic}", refusal.id),
+        ) else {
+            return false;
+        };
+        let mut bytes = [0; REFUSAL_BYTES];
+        let Ok(len) = frame_into(payload.as_bytes(), &mut bytes).map(|frame| frame.len()) else {
+            return false;
+        };
+        self.phase = Phase::Refusing {
+            bytes,
+            len,
+            sent: 0,
+        };
+        true
     }
 }
 
@@ -300,6 +353,7 @@ fn run<R: Parse>(
     socket: Socket,
     requests: SyncSender<Job<R>>,
     stop: &AtomicBool,
+    mut provide: impl FnMut(usize) -> Option<Vec<u8>>,
 ) -> io::Result<()> {
     let mut connections = Vec::with_capacity(CONNECTIONS);
     let mut scratch = [0; IO_BYTES];
@@ -311,8 +365,9 @@ fn run<R: Parse>(
                 Err(error) => return Err(error),
             }
         }
-        connections
-            .retain_mut(|connection| connection.step(Instant::now(), &mut scratch, &requests));
+        connections.retain_mut(|connection| {
+            connection.step_with(Instant::now(), &mut scratch, &requests, &mut provide)
+        });
         thread::park_timeout(poll_interval(connections.is_empty()));
     }
     drop(connections);
@@ -320,14 +375,16 @@ fn run<R: Parse>(
 }
 
 #[cfg(test)]
+#[path = "../../td-fs/src/temp_dir.rs"]
+mod temp_dir;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::control::{envelope, Envelope, MAX_FRAME};
+    use crate::control::{envelope, Envelope};
     use std::fs;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    use std::path::PathBuf;
-    use std::sync::atomic::AtomicU64;
+    use std::os::unix::fs::PermissionsExt;
 
     /// A consumer's request in miniature: three verbs, `insert` carrying one
     /// decoded field, every other verb taking none.
@@ -360,6 +417,17 @@ mod tests {
                 Ok(Self { id, verb, text })
             })();
             result.map_err(|error| Refusal { id, error })
+        }
+    }
+
+    impl Connection {
+        fn step<R: Parse>(
+            &mut self,
+            now: Instant,
+            scratch: &mut [u8],
+            requests: &SyncSender<Job<R>>,
+        ) -> bool {
+            self.step_with(now, scratch, requests, &mut |size| Some(vec![0; size]))
         }
     }
 
@@ -577,24 +645,10 @@ mod tests {
         );
     }
 
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    struct Directory(PathBuf);
-    impl Directory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "tduc-worker-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn directory() -> temp_dir::TempDir {
+        let dir = temp_dir::TempDir::new("tduc-w").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        dir
     }
 
     fn next_job(worker: &Worker<Toy>) -> Job<Toy> {
@@ -609,9 +663,91 @@ mod tests {
     }
 
     #[test]
+    fn storage_refusal_skips_dispatch_and_the_next_client_can_proceed() {
+        let dir = directory();
+        let path = dir.path().join("control");
+        let mut storage = Some(vec![0; b"1\t2\tstate".len()]);
+        let worker = Worker::<Toy>::start_with_storage(Socket::bind(&path).unwrap(), move |size| {
+            if storage.as_ref()?.len() == size {
+                storage.take()
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        let mut peer = UnixStream::connect(&path).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.write_all(&frame(b"1\t10\tstate").unwrap()).unwrap();
+        let mut output = Vec::new();
+        peer.read_to_end(&mut output).unwrap();
+        let refusal = Refusal {
+            id: 0,
+            error: Error::Limit,
+        };
+        assert_eq!(output, frame(refusal.response().as_bytes()).unwrap());
+        assert!(worker.try_request().unwrap().is_none());
+
+        let mut peer = UnixStream::connect(&path).unwrap();
+        peer.write_all(&frame(b"1\t2\tstate").unwrap()).unwrap();
+        assert_eq!(next_job(&worker).request().id, 2);
+        worker.close().unwrap();
+        dir.cleanup().unwrap();
+    }
+
+    #[test]
+    fn excess_capacity_is_refused_before_dispatch() {
+        let now = Instant::now();
+        let (mut connection, mut peer) = connection(now);
+        let (tx, rx) = mpsc::sync_channel::<Job<Toy>>(CONNECTIONS);
+        peer.write_all(&frame(b"1\t1\tstate").unwrap()).unwrap();
+        let mut provide = |size| {
+            let mut bytes = Vec::with_capacity(MAX_FRAME + 1);
+            bytes.resize(size, 0);
+            Some(bytes)
+        };
+        assert!(connection.step_with(now, &mut [0; IO_BYTES], &tx, &mut provide));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(!connection.write());
+        let expected = frame(
+            Refusal {
+                id: 0,
+                error: Error::Limit,
+            }
+            .response()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut output = vec![0; expected.len()];
+        peer.read_exact(&mut output).unwrap();
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn longest_refusal_fits_the_inline_frame() {
+        struct Long;
+        impl ErrorCode for Long {
+            fn code(&self) -> &'static str {
+                "01234567890123456789012345678901"
+            }
+        }
+        let refusal = Refusal {
+            id: u64::MAX,
+            error: Long,
+        };
+        let expected = frame(refusal.response().as_bytes()).unwrap();
+        assert_eq!(expected.len(), REFUSAL_BYTES);
+        let (mut connection, mut peer) = connection(Instant::now());
+        assert!(connection.refuse(refusal));
+        assert!(!connection.write());
+        let mut bytes = [0; REFUSAL_BYTES];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes.as_slice(), expected);
+    }
+
+    #[test]
     fn real_worker_round_trip_shutdown_cancels_jobs_and_removes_owned_endpoint() {
-        let dir = Directory::new();
-        let path = dir.0.join("control");
+        let dir = directory();
+        let path = dir.path().join("control");
         let worker = Worker::<Toy>::start(Socket::bind(&path).unwrap()).unwrap();
         let mut peer = UnixStream::connect(&path).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -634,8 +770,8 @@ mod tests {
 
     #[test]
     fn real_worker_limits_admitted_connections_while_existing_clients_progress() {
-        let dir = Directory::new();
-        let path = dir.0.join("control");
+        let dir = directory();
+        let path = dir.path().join("control");
         let worker = Worker::<Toy>::start(Socket::bind(&path).unwrap()).unwrap();
         let mut peers = Vec::new();
         let mut jobs = Vec::new();

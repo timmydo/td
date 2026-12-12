@@ -193,6 +193,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
             compact.matches("#[path=").count(),
             match name.as_str() {
                 "lib.rs" => 6,
+                "control_worker.rs" => 1,
                 // The two specifications, the engine's SHA-256 the model's
                 // specification checks the libvterm import with, and the
                 // fonts the renderer's outline oracles encode.
@@ -201,6 +202,11 @@ fn source_inventory_and_shared_mounts_are_closed() {
             },
             "source paths in {name}"
         );
+        if name == "control_worker.rs" {
+            assert!(
+                compact.contains("#[cfg(test)]#[path=\"../../td-fs/src/temp_dir.rs\"]modtemp_dir;")
+            );
+        }
         if name == "vt_spec.rs" {
             assert!(compact.contains(
                 "#[allow(dead_code)]#[path=\"../../engine/src/sha256.rs\"]modmigration_sha256;"
