@@ -345,13 +345,14 @@ fn the_table_is_held_to_its_grammar_and_printed_aligned() {
         driven::help(&[
             row("a", Some("\u{2192}"), "", "x"),
             row("bb", Some("Up"), "", "y")
-        ]),
+        ])
+        .to_string(),
         "a   \u{2192}   -  x\nbb  Up  -  y\n"
     );
     assert_eq!(driven::bound(BINDINGS, "Up").unwrap().name, "increment");
     assert!(driven::bound(BINDINGS, "Left").is_none());
     assert_eq!(
-        driven::help(BINDINGS),
+        driven::help(BINDINGS).to_string(),
         concat!(
             "increment  Up    -  Count one up.\n",
             "decrement  Down  -  Count one down.\n",

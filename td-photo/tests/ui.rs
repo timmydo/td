@@ -398,7 +398,7 @@ fn the_action_table_is_closed_aligned_and_reachable() {
     assert_eq!(Action::parse("look-10"), None);
     assert_eq!(Action::LookAt(0).name(), "look-0");
     assert_eq!(Action::LookAt(10).name(), "look-0");
-    let help = driven::help(BINDINGS);
+    let help = driven::help(BINDINGS).to_string();
     for binding in BINDINGS {
         assert!(help.contains(binding.name) && help.contains(binding.help));
     }
@@ -2699,7 +2699,7 @@ fn the_binary_replays_the_cull_over_a_roll_and_writes_through_the_sidecar() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        driven::help(BINDINGS)
+        driven::help(BINDINGS).to_string()
     );
     // `--replay --help` is the help, as after every verb.
     let help = Command::new(env!("CARGO_BIN_EXE_td-photo"))

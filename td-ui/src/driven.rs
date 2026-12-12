@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use td_draw::readback::{Grid, Text};
 use td_draw::XrgbBuffer;
 
-pub use td_encoding::control::actions::{bound, check, Binding, BindingError, KEY_BYTES};
+pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
 
 pub use td_encoding::control::driven::{
     Input, PointerPhase, ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
@@ -129,43 +129,6 @@ pub trait Controller {
         let _ = (name, arguments);
         Err(control::Error::Protocol.into())
     }
-}
-
-/// The table as `--help actions` prints it: one aligned row per action.
-pub fn help(bindings: &[Binding]) -> String {
-    let name_width = bindings.iter().map(|b| b.name.len()).max().unwrap_or(0);
-    let chord_width = bindings
-        .iter()
-        .map(|b| b.chord.unwrap_or("-").chars().count())
-        .max()
-        .unwrap_or(0);
-    let argument_width = bindings
-        .iter()
-        .map(|b| {
-            if b.arguments.is_empty() {
-                1
-            } else {
-                b.arguments.len()
-            }
-        })
-        .max()
-        .unwrap_or(0);
-    let mut out = String::new();
-    for binding in bindings {
-        let arguments = if binding.arguments.is_empty() {
-            "-"
-        } else {
-            binding.arguments
-        };
-        out.push_str(&format!(
-            "{:name_width$}  {:chord_width$}  {:argument_width$}  {}\n",
-            binding.name,
-            binding.chord.unwrap_or("-"),
-            arguments,
-            binding.help
-        ));
-    }
-    out
 }
 
 /// One request over the generic verbs, answered as `control` frames it.

@@ -1416,9 +1416,9 @@ unique, chords unique and within the key bound, shapes and help printable
 ASCII, help present). A consumer pins its table with it. The no_std
 `td_encoding::control::actions` module owns the rows, the chord rules
 shared with key input, the first `BindingError` and the `bound` lookup.
-`driven` reexports the table API. `help` prints the table aligned,
-which a consumer's `--help actions` shows so an agent reads the table
-instead of guessing.
+`driven` reexports the table API, including `help`. Its borrowed
+`Display` writes aligned rows directly to the consumer's
+`--help actions` output, padding by Unicode scalar count.
 
 `request` and the socket worker both use `Envelope::arguments_into`
 with eight borrowed field slots. Empty fields count toward that bound.

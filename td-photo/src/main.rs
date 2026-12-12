@@ -4586,10 +4586,7 @@ fn replay(rest: &[OsString]) -> Result<(), String> {
 
 /// `--help actions`: the table an agent reads instead of guessing.
 fn help_actions() -> Result<(), String> {
-    io::stdout()
-        .lock()
-        .write_all(driven::help(ui::BINDINGS).as_bytes())
-        .map_err(|e| e.to_string())
+    write!(io::stdout().lock(), "{}", driven::help(ui::BINDINGS)).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

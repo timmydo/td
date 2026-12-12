@@ -92,6 +92,45 @@ pub fn bound<'a>(bindings: &'a [Binding], chord: &str) -> Option<&'a Binding> {
     bindings.iter().find(|binding| binding.chord == Some(chord))
 }
 
+/// The aligned table printed by `--help actions`. Widths count Unicode scalars.
+pub fn help(bindings: &[Binding]) -> impl fmt::Display + '_ {
+    fn columns(row: &Binding) -> [&str; 3] {
+        [
+            row.name,
+            row.chord.unwrap_or("-"),
+            if row.arguments.is_empty() {
+                "-"
+            } else {
+                row.arguments
+            },
+        ]
+    }
+    fmt::from_fn(move |f| {
+        let mut widths = [0; 3];
+        for row in bindings {
+            for (width, text) in widths.iter_mut().zip(columns(row)) {
+                *width = (*width).max(text.chars().count());
+            }
+        }
+        for row in bindings {
+            for (width, text) in widths.into_iter().zip(columns(row)) {
+                f.write_str(text)?;
+                // A dynamic formatting width above u16::MAX would panic.
+                let mut padding = width.saturating_sub(text.chars().count());
+                const SPACES: &str = "                                ";
+                while padding >= SPACES.len() {
+                    f.write_str(SPACES)?;
+                    padding -= SPACES.len();
+                }
+                f.write_str(SPACES.get(..padding).ok_or(fmt::Error)?)?;
+                f.write_str("  ")?;
+            }
+            writeln!(f, "{}", row.help)?;
+        }
+        Ok(())
+    })
+}
+
 /// The body of an `actions` reply. Validate the table with `check` first.
 pub struct Listing<'a>(pub &'a [Binding]);
 
@@ -169,5 +208,55 @@ mod tests {
         assert_eq!(Listing(&[row]).to_string(), "1\tshow\te78cab\t-\t78");
         let absent = Binding { chord: None, ..row };
         assert_eq!(Listing(&[absent]).to_string(), "1\tshow\t-\t-\t78");
+    }
+
+    #[test]
+    fn aligned_help_streams_to_the_supplied_writer() {
+        let rows = [
+            Binding {
+                name: "go",
+                chord: Some("→"),
+                arguments: "",
+                help: "Go.",
+            },
+            Binding {
+                name: "next",
+                chord: None,
+                arguments: "N",
+                help: "Skip.",
+            },
+        ];
+        assert_eq!(help(&[]).to_string(), "");
+        assert_eq!(
+            help(&rows).to_string(),
+            "go    →  -  Go.\nnext  -  N  Skip.\n"
+        );
+        struct Full;
+        impl fmt::Write for Full {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+        assert!(fmt::write(&mut Full, format_args!("{}", help(&rows))).is_err());
+    }
+
+    #[test]
+    fn help_handles_columns_wider_than_format_widths() {
+        let row = Binding {
+            name: "one",
+            chord: None,
+            arguments: "",
+            help: "One.",
+        };
+        let wide = Binding {
+            name: "two",
+            arguments: core::str::from_utf8(&[b'x'; 65536]).unwrap_or_default(),
+            ..row
+        };
+        let output = help(&[row, wide]).to_string();
+        assert_eq!(
+            output.lines().map(str::len).collect::<Vec<_>>(),
+            [65550, 65550]
+        );
     }
 }

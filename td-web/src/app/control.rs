@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn the_action_table_holds_to_the_grammar() {
         driven::check(BINDINGS).unwrap();
-        let help = driven::help(BINDINGS);
+        let help = driven::help(BINDINGS).to_string();
         for binding in BINDINGS {
             assert!(help.contains(binding.name), "{}", binding.name);
         }
