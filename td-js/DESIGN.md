@@ -1,9 +1,11 @@
 # td-js
 
 **Status: normative design; of it, the lexer ("Lexer"), the parser
-for the core subset ("Parser"), and the values, heap and collector
-("Values and the heap", "Collection", "Strings", each saying what is
-still to come) are built.**
+for the core subset ("Parser"), the values, heap and collector
+("Values and the heap", "Collection", "Strings"), and the compiler,
+validator and interpreter for the core subset ("Compiler",
+"Interpreter", "Bounded work", "The host") are built, each passage
+saying what is still to come.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
 order the parts land in and how large each is. A document that cites a
@@ -87,7 +89,8 @@ their production sources, which allocate through td-alloc alone.
 A dependency joins td-js's manifest with the stage that first needs it:
 the lexer needs only `core`; the parser's tree and stacks are
 td-alloc's budgeted vectors, and td-js names no heap type of its own,
-so td-std comes in through td-alloc alone.
+so td-std comes in through td-alloc alone; td-math joined with the
+interpreter, whose `**` is its `pow`.
 
 ## Lexer
 
@@ -274,10 +277,15 @@ slot), so a reference kept past its object's life never names the
 object that reuses the slot: it fails its check. A failed check is an
 engine fault ("Bounded work"), which ends the page's script, never a
 read of another object. The arenas are typed, so a reference names
-its kind and is checked against it: objects (ordinary ones and
-functions, a function's object holding its environment, and its code
-once the compiler lands), strings, symbols, shapes and environments;
-bytecode and `BigInt` digits join with the stages that make them. Each
+its kind and is checked against it: objects, strings, symbols, shapes
+and environments; `BigInt` digits join with the stage that makes them.
+The object arena holds ordinary objects, functions (a closure holding
+its environment and its code; a built-in, its number), arrays, and the
+engine's hidden objects no script value ever names: a function's
+compiled code, immutable once made and shared by its closures; an
+accessor property's getter and setter; a `for`-`in` enumeration's
+state. Keeping code there rather than in an arena of its own lets a
+handle scope root it while it is installed. Each
 arena is a vector of slots under the heap's budget, each slot live,
 free (on a free list, reused last-freed first) or retired.
 
@@ -287,7 +295,10 @@ and any payload, canonicalized to `0x7FF8_0000_0000_0000` so no payload
 crosses; anything else lies in the payload of a negative quiet NaN,
 which no stored double is, as a 3-bit tag over 48 bits: an arena index
 and generation (strings, symbols, objects), or an immediate
-(`undefined`, `null`, a boolean, an `i32`). A number that is integral,
+(`undefined`, `null`, a boolean, an `i32`, and the engine's own hole:
+the marker of a lexical binding in its TDZ and of an array's missing
+element, which the interpreter never lets a script hold). A number
+that is integral,
 in `i32` range and not -0 is always the integer immediate, so each
 value has one encoding: equal bits are always SameValue, and SameValue
 is equal bits for every kind but strings, which compare by contents
@@ -322,8 +333,13 @@ from another live one:
   done by closing the inner one under its user. Closing a scope closes
   every scope still open inside it, so one a built-in left open on an
   error path is released with its caller's.
-- **The register stack**, which the interpreter's frames will use, a
-  root traced whole up to its length.
+- **The register stack**, the interpreter's frames' registers, a root
+  traced whole up to its length. Past the top frame's registers the
+  interpreter also roots, for the length of one instruction, the values
+  a conversion made and still holds (a primitive `valueOf` gave, a
+  string being joined).
+- **The frame stack**: each frame's code and environment.
+- **The exception in flight**, from its throw to the handler's `Catch`.
 - **Pins**: each heap operation pins the references it was given for
   its length, so its own collections keep them. A caller roots only
   what it holds across two operations.
@@ -343,8 +359,14 @@ keyed per heap ("Determinism"), deleted entries squeezed out in place
 once they are at least eight and as many as the live ones. An object holds
 `INLINE_SLOTS` (4) property values inline and the rest in an overflow
 vector. Property keys are atoms or symbols, compared by identity.
-Arrays' elements, accessors and the inline caches that read shapes
-come with the interpreter and "Performance and hardening".
+An accessor property's slot holds its hidden getter-and-setter object,
+its attributes marked as an accessor's. An array keeps its elements
+dense, a hole for each one missing, and its `length`, at least as many:
+a write at most `DENSE_GAP` (1,024) past the dense ones extends them
+with holes, one further, or below a length already past them, is an
+ordinary property keyed by the index's atom, so `a[4294967294] = x`
+costs one property, not four billion slots. The inline caches that
+read shapes come with "Performance and hardening".
 
 A page's heap is held to a script child of the page's td-alloc budget
 (td-web/DESIGN.md §10, "Memory"; below, "Memory"): every arena, string,
@@ -363,12 +385,14 @@ and bounded by the heap's size. `WeakMap` and `WeakSet` mark as
 ephemerons; `WeakRef` and `FinalizationRegistry` are cleared, and their
 callbacks queued as host jobs, after a collection.
 
-As built, the roots are the root table, the open handle scopes, the
-register stack, the current operation's pins and the root shape; the
-realm, the job and timer queues and the DOM join with the stages that
-make them, as do the weak collections. A string or a symbol is marked
-where it is reached, having no edge but a symbol's to its description;
-objects, shapes and environments go through the stack. Every object,
+As built, the roots are the root table (the realm's intrinsics among
+its entries), the open handle scopes, the register stack, the frame
+stack, the exception in flight, the current operation's pins and the
+root shape; the job and timer queues and the DOM join with the stages
+that make them, as do the weak collections. A string or a symbol is
+marked where it is reached, a rope's pieces over a stack as deep as a
+rope may be, a symbol's description with it; objects, shapes and
+environments go through the stack. Every object,
 shape or environment slot is made with room reserved for it on the
 mark stack, so marking never needs the stack to grow, even in the
 collection a refusal forces; the room is counted by live slots, which
@@ -449,8 +473,17 @@ open-addressed table, at most half full, hashed by SipHash-1-3 over the
 string's UTF-16LE units under the heap's key ("Determinism"): a string
 with no atom yet becomes its contents' atom, never copied. The table is
 weak: an atom nothing else holds is freed by the sweep, and the table
-rebuilt in place at its size. Ropes are to come with concatenation, in
-the interpreter.
+rebuilt in place at its size.
+
+A concatenation shorter than `ROPE_MIN` (32 units) is copied flat; a
+longer one is a rope of its two pieces, at most `MAX_ROPE_DEPTH` (64)
+deep: one that would go deeper flattens its deeper piece first. A rope
+is flattened in place, over an explicit stack of that depth, before
+anything reads its units (an index, a comparison, a number's parse, an
+atom), and its flat form is Latin-1 exactly when both pieces were. A
+string built a piece at a time in a loop therefore costs a copy every
+64 pieces; a growable flat form is a later part of "Performance and
+hardening".
 
 At the DOM boundary text is UTF-8, as td-html holds it: a string script
 writes into the tree is encoded, and a lone surrogate in it becomes
@@ -488,14 +521,155 @@ parsed, through its host ("The host"); with none, local time is UTC.
 `Date.now` and `new Date()` read the host's wall clock, coarsened
 ("Timing").
 
+## Compiler
+
+The compiler takes the parser's tree and gives one unit of register
+bytecode per function, the script first. Bytecode is bytes: an opcode,
+then its operands, each a little-endian `u32` whose kind the opcode's
+table names (a register, a constant, a name, a jump target, an inner
+function, an environment scope, a depth and slot, an immediate). Beside
+the bytes a unit carries its constants, its inner functions, the
+environment scopes it pushes (each with its parent scope and size), the
+sizes of the environments its closures capture, and its exception
+handlers (a range of instructions, a target and the scope to restore).
+
+It never recurses: scope analysis and emission each run over an
+explicit stack of work items, so a long chain of operators or a deep
+nest of statements costs heap, never Rust stack. Analysis is two walks:
+the first declares every binding where ECMA-262 puts it (`var`s and
+top-level functions in their function, §10.2.11; lexical names in their
+block, `for` head, `switch` or `catch`; a named function expression's
+own name in a scope of its own, §15.2.5; the implicit `arguments`
+binding), the second resolves each reference through a table from name
+to its innermost binding, saved and restored as scopes open and close,
+and marks a binding captured when a function other than its own refers
+to it. A captured binding lives in an environment; the rest live in
+registers. `this` and `new.target` are bindings of their non-arrow
+function, captured when an arrow refers to them. A script's top-level
+`var`s and functions are the global object's properties and its `let`s
+and `const`s the realm's declarative record, both reached by name at
+run time, with GlobalDeclarationInstantiation's checks (§16.1.7) first
+and its bindings made in its order (functions by their last
+declaration, then `var`s as declared);
+the names `var`s bound are the global record's [[VarNames]], a hidden
+object's keys, so a later script's `let` of one is refused even where
+the property stayed configurable.
+Sloppy block functions also set a function-level `var` where B.3.2.1
+admits one; a script's such `var`, unless a real `var` shares its name,
+is declared and set only when no other script's lexical binding has
+its name (B.3.2.2), which only the run can tell.
+
+Registers are allocated as a stack: a frame's first three are the
+callee, `this` and `new.target`, then the parameters, the function
+scope's bindings, and per block its bindings and temporaries. A call
+puts the callee, `this`, a slot for `new.target` and the arguments in
+consecutive registers at the top, where the callee's frame begins.
+
+A lexical binding is the hole until initialized; a read or write of
+one checks it (§9.1.1.1). A `for` loop's `let` bindings, when captured,
+are copied to a new environment each iteration (§14.7.4.4); a
+`for`-`in` head's binding is in its TDZ while the object is evaluated,
+and each iteration copies that environment before binding the key, so
+a closure the head made keeps the TDZ one. A script's completion value (§14,
+UpdateEmpty) is kept in one register: `if`, loops, `switch` and `try`
+set it to `undefined` as they begin and as a `catch` begins, expression
+statements write it, and a `finally` block writes one of its own,
+copied out only when the block ends by `break` or `continue`. A
+`finally` block is entered with a completion kind and value in two
+registers (normal, throw, return, or one of the jumps leaving through
+it) and dispatches on them when it ends; a `break`, `continue` or
+`return` leaving through several is routed through each in turn.
+
+To come, refused until then as a SyntaxError "not supported yet":
+regular expression and BigInt literals with the library stage, tagged
+templates with the built-ins (their strings arrays are frozen). One
+function's bytecode is at most `MAX_BYTECODE` (16 MiB), its registers
+`MAX_REGISTERS` (65,536), its constants `MAX_CONSTANTS` (2²⁰), an
+environment `MAX_ENV_SLOTS` (65,536) bindings, and each table 2²⁰
+entries; past one the script is refused with a SyntaxError.
+
+To come, open from this stage's last review:
+
+- Global bindings are not all made in §16.1.7's order: a `var` with
+  several declarators makes them last first (`var a, b` makes `b`,
+  then `a`), and Annex B's block function names are made before the
+  functions and `var`s, where B.3.2.2 adds them after.
+
+## Interpreter
+
+An engine holds one heap and its realm, the intrinsics in one hidden
+array the root table holds: the global object, the realm's declarative
+record, `Object.prototype`, `Function.prototype`, `Array.prototype`,
+the error prototypes, and the atoms the interpreter names. A script is
+parsed, compiled and validated, each unit's code then installed as a
+heap object, inner functions first, under a handle scope until the
+script's frame roots it. Parsing, compiling, validating, building a
+unit's code and gathering a `for`-`in`'s keys change nothing in the
+heap until they finish, so a refusal of the budget there collects and
+runs the step again once before it is out of memory.
+
+A frame holds its code, its current environment and how many it pushed,
+the first of its registers, the next instruction and where its caller
+takes its result. Calls and returns push and pop frames; nothing in a
+JavaScript call is a Rust call. A callee's registers begin at its
+call's in the caller's, so a return gives the register stack back to
+the caller's length, its dead temporaries past the call `undefined`. A
+throw unwinds to the innermost handler covering the instruction,
+popping environments to the handler's scope, frames as it leaves them.
+
+The operators follow ECMA-262 §7.1, §7.2 and §13 over the heap's
+values: ToPrimitive through OrdinaryToPrimitive, ToNumber with
+StringToNumber's grammar, ToString with Number::toString, abstract and
+strict equality, IsLessThan with its left-first order, string
+concatenation into ropes, and IEEE 754 arithmetic, `**` through
+td-math's `pow` with the language's own cases. Properties follow §10.1
+for ordinary objects (data and accessor properties, a failed write a
+TypeError in strict code) and §10.4.2 for arrays. Functions get
+`length`, `name` (inferred where §8.4.5 names an anonymous one) and, as
+constructors, `prototype`; `new` makes the object from the callee's
+`prototype`. A sloppy function's `this` is the global object for
+`undefined` and `null`. An `arguments` object is unmapped (§10.4.4.6),
+in sloppy code too until the rest of the language maps it to the
+parameters there (§10.4.4.7).
+
+The few built-ins the interpreter itself reaches are there: the
+defaults ToPrimitive finds (`Object.prototype.toString` and `valueOf`,
+`Array.prototype.toString` as `join(",")`, `Error.prototype.toString`),
+`Function.prototype`, the global `undefined`, `NaN`, `Infinity` and
+`globalThis`, and `print` when the host asks for it. The errors the
+interpreter throws are objects of the error prototypes with their
+`message`. Everything else of the built-in library (the constructors,
+`Object`, `Function`, `Array`, `String`, `Number`, `Boolean`, `Symbol`,
+`Math`, `JSON`, the `Error` constructors and the wrapper prototypes) is
+the next stage's; until then a primitive's properties are looked up on
+`Object.prototype`, a sloppy function's `this` keeps a primitive
+unboxed, and `@@toPrimitive` and `@@hasInstance` are not consulted.
+The library also brings what its objects carry: `[object Error]` and
+`[object Arguments]` from `Object.prototype.toString`, the built-ins'
+`name` and `length`, sloppy `arguments.callee`, and names for
+functions defined under computed keys (§8.4.5 with a runtime key).
+A callback a built-in runs (an accessor, a `valueOf`) never ends a
+slice (it runs below a built-in), so a host bounds it by the cancel
+flag ("Bounded work"), which td-web's window thread sets atomically.
+
 ## Bounded work
 
 Every instruction is charged fuel by its class: a plain operation one,
 a call or a property miss more, an allocation by its size, and a
 built-in by the elements, code units or limbs it visits, so a
 `sort` of a long array or a long string's `replace` costs what it does.
-The interpreter checks fuel at every backward jump and every call, and
-a built-in checks fuel, the deadline and the cancel flag inside its own
+As built: `FUEL_PLAIN` (1), a property or global access, `in` or
+`instanceof` `FUEL_PROPERTY` (2), an instruction that allocates an
+object, closure or environment `FUEL_ALLOC` (4), a call or `new`
+`FUEL_CALL` (16), and a backward jump `FUEL_BACK_EDGE` (4) more;
+charging built-ins by what they visit comes with the built-in library.
+The interpreter checks fuel at every backward jump and every call,
+before charging it, and at every exception handler entered at or
+before the instruction that threw, a back edge too, after the handler
+is entered (the task resumes there, the exception in flight), so a
+slice always runs at least one instruction, and the
+deadline and the cancel flag every `CHECK_EVERY` instructions; a
+built-in checks fuel, the deadline and the cancel flag inside its own
 loops, at least every `CHECK_EVERY` elements, code units or limbs
 (4,096, initial), so `join` over an array-like of length 2³² − 1 is
 seen as soon as any loop is. Running out of fuel ends the slice at the
@@ -522,12 +696,25 @@ to the task that forced it, counting toward its slices and
   its code units, initial), a script's body, an `eval`'s or a
   `Function`'s text alike; one function's bytecode, registers and
   constants are bounded by `MAX_BYTECODE`, `MAX_REGISTERS` and
-  `MAX_CONSTANTS`, set where the core stage measures them.
+  `MAX_CONSTANTS` ("Compiler"). The compiler, too, never recurses.
 - **Validation.** Bytecode is checked before it runs, by a validator
-  separate from the compiler: every register within its frame, every
-  jump to an instruction boundary in its function, every constant and
-  handler in its tables. A function that fails it never runs, and its
-  script ends with an engine fault.
+  separate from the compiler: every opcode known and whole, no
+  instruction falling off the end, every register within its frame (a
+  call's whole run of registers included), every jump and handler to an
+  instruction boundary in its function, every constant, name, inner
+  function and scope in its tables, every inner function after its
+  parent (installation goes last first), and the `arguments` register
+  past the callee, `this` and `new.target`. It gives each reachable
+  instruction one static scope state, the same however it is reached:
+  a push must name a scope whose parent is the state, a pop must have
+  one to pop, each environment depth and slot must name a binding the
+  chain at that state holds, each closure must be made where the chain
+  matches the one its code was compiled against, and each handler must
+  restore a scope around every instruction it covers. Its work is the
+  code's length times the nesting of environments. A script any of
+  whose functions fails it never runs: its run ends with an engine
+  fault. The interpreter still reads through checked accesses, turning
+  any failure into an engine fault, which validation makes unreachable.
 - **Engine faults.** An invariant the engine relies on found broken (a
   stale handle, a validated bound exceeded, a counter overflowing) ends
   the page's script, uncatchably, with "engine fault" in the status row,
@@ -539,9 +726,9 @@ to the task that forced it, counting toward its slices and
   on nothing else. A property map's hash is keyed per heap from the
   host's random bits, so a page cannot flood one.
 
-**Suspension.** A task runs in slices of `SLICE_FUEL`, set by the core
-stage's measurement so a slice takes about 10 ms on the development
-host. A slice ends at a
+**Suspension.** A task runs in slices of `SLICE_FUEL` (1,400,000,
+measured: a loop of property writes, calls and arithmetic took 9.5 ms
+a slice in a release build on the development host). A slice ends at a
 fuel check with no built-in's frame below it in the interpreter, so
 the task can be resumed exactly there; one that runs out inside a
 built-in, or a built-in's callback, ends at the next such check, while
@@ -614,6 +801,19 @@ td-js asks nothing of the system; its host trait supplies:
 
 td-js-web is that host for a page, and td-web, in turn, is td-js-web's
 ("Web bindings"); td-js's own test runner is another ("Testing").
+
+As built, the trait has the print sink, the monotonic clock, the
+deadline on it and the cancel flag; an engine takes its hash key when
+it is made, from the host's random bits. A task is a script run with
+some fuel: it ends normally (its completion value the engine's result),
+by an exception that escaped (the result the value thrown, a script
+that never parsed or compiled throwing its SyntaxError), suspended
+(`resume` continues it with more fuel, and no other script runs
+meanwhile), or terminated: out of memory, an engine fault, past the
+deadline or cancelled. After out of memory or a fault the engine
+refuses every later task; after a deadline or a cancel it runs the
+next. The wall clock, the random generator, the job queues and module
+loading join with the stages that use them.
 
 ## Regular expressions
 
@@ -1238,7 +1438,12 @@ do (td-html/DESIGN.md, "Test contract and work order").
   scratch.
 - **Self-differential**: the same programs give the same output with
   inline caches on and off, with a collection at every safepoint, and
-  compiled lazily and eagerly.
+  compiled lazily and eagerly. As built, seeded random programs of the
+  core subset run whole, in slices of a few fuel resumed to the end,
+  and collecting at every safepoint with the heap verified, to one
+  output; and corrupted bytecode (random bytes and table entries) is
+  refused by the validator or, accepted, runs to some end under a fuel
+  bound, never a panic.
 - **Goldens** for what test262 does not cover (Annex B corners, an
   error's `stack`, the bindings' behaviour) are committed outputs a
   human recorded from browsers; no foreign engine runs in a check.
@@ -1257,7 +1462,8 @@ of Rust with their tests; the mutable tree runs beside the first three:
   its expectations. Its parts land in this order: the lexer, the
   parser, the values and heap with the collector (what the compiler's
   constants and the interpreter's registers are made of), then the
-  compiler and validator, the interpreter, and the built-ins.
+  compiler, validator and interpreter together (each needs the others
+  to be tested), and the built-ins.
 - **The rest of the language**, 20 to 30 thousand: classes, generators,
   async functions and promises, destructuring and spread, symbols and
   iterators, Proxy and Reflect, modules, strict mode's remainder and
@@ -1313,6 +1519,10 @@ fails; `localStorage` lasts the run alone at first; `alert`, `confirm`
 and `prompt` show nothing at first; no CSP report is sent, and a
 report-only policy is not read; identifiers outside ASCII are refused
 until td-unicode lands, and the syntax "Parser" lists as to come until
-the rest of the language does. The bounds above (`MAX_SOURCE`,
+the rest of the language does; until the built-ins land, a primitive's
+properties are `Object.prototype`'s and a sloppy function's `this`
+keeps a primitive unboxed, and until the rest of the language a sloppy
+function's `arguments` is not mapped to its parameters. The bounds
+above (`MAX_SOURCE`,
 `MAX_STRING`, `MAX_FRAMES` and the rest) are the implementation limits
 the specifications leave to an engine.

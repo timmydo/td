@@ -12,9 +12,27 @@ use td_alloc::{Budget, BudgetError, BudgetVec};
 /// the heap, it is a fault.
 pub const MAX_STRING: usize = 1 << 26;
 
+/// How deep a rope may be; a concatenation that would go deeper flattens
+/// a piece first, so marking and flattening walk a stack this deep.
+pub const MAX_ROPE_DEPTH: usize = 64;
+
+/// A concatenation shorter than this is copied flat, not made a rope.
+pub const ROPE_MIN: usize = 32;
+
 pub(crate) enum Units {
     Latin1(BudgetVec<u8>),
     Utf16(BudgetVec<u16>),
+    /// A concatenation not yet flattened.
+    Rope(Rope),
+}
+
+pub(crate) struct Rope {
+    pub(crate) left: StrRef,
+    pub(crate) right: StrRef,
+    pub(crate) len: u32,
+    pub(crate) depth: u8,
+    /// Whether every unit fits Latin-1, so its flat form is Latin-1.
+    pub(crate) latin1: bool,
 }
 
 pub(crate) struct Str {
@@ -58,10 +76,36 @@ impl<'a> StrView<'a> {
 }
 
 impl Str {
-    pub(crate) fn view(&self) -> StrView<'_> {
+    /// The string's units, unless it is a rope, which `Heap::flatten`
+    /// makes flat first.
+    pub(crate) fn view(&self) -> Option<StrView<'_>> {
         match &self.units {
-            Units::Latin1(b) => StrView::Latin1(b),
-            Units::Utf16(u) => StrView::Utf16(u),
+            Units::Latin1(b) => Some(StrView::Latin1(b)),
+            Units::Utf16(u) => Some(StrView::Utf16(u)),
+            Units::Rope(_) => None,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match &self.units {
+            Units::Latin1(b) => b.len(),
+            Units::Utf16(u) => u.len(),
+            Units::Rope(r) => r.len as usize,
+        }
+    }
+
+    pub(crate) fn depth(&self) -> u8 {
+        match &self.units {
+            Units::Rope(r) => r.depth,
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn latin1(&self) -> bool {
+        match &self.units {
+            Units::Latin1(_) => true,
+            Units::Utf16(_) => false,
+            Units::Rope(r) => r.latin1,
         }
     }
 }
@@ -122,8 +166,139 @@ impl Heap {
         Ok(StrRef(r))
     }
 
+    /// A flat string's units; a rope is a fault, flattened first.
     pub fn string(&self, r: StrRef) -> Result<StrView<'_>, Termination> {
-        Ok(self.str_ref(r)?.view())
+        self.str_ref(r)?.view().ok_or(Fault::Corrupt.into())
+    }
+
+    /// A string's length in code units, a rope's too.
+    pub fn string_len(&self, r: StrRef) -> Result<usize, Termination> {
+        Ok(self.str_ref(r)?.len())
+    }
+
+    /// The concatenation of `a` and `b` (§13.15.3 ApplyStringOrNumericBinaryOperator):
+    /// a rope unless short; at most `MAX_STRING` units, which the caller
+    /// checks first, since past it is the language's `RangeError`.
+    pub(crate) fn concatenate(&mut self, a: StrRef, b: StrRef) -> Result<StrRef, Termination> {
+        self.pinned(&[Edge::Value(a.into()), Edge::Value(b.into())], |h| {
+            let (la, lb) = (h.str_ref(a)?.len(), h.str_ref(b)?.len());
+            if la == 0 {
+                return Ok(b);
+            }
+            if lb == 0 {
+                return Ok(a);
+            }
+            let len = la.checked_add(lb).ok_or(Fault::Bound)?;
+            if len > MAX_STRING {
+                return Err(Fault::Bound.into());
+            }
+            h.safepoint()?;
+            if len < ROPE_MIN {
+                h.flatten(a)?;
+                h.flatten(b)?;
+                let units = h.retry(|h| {
+                    let va = h.string(a)?;
+                    let vb = h.string(b)?;
+                    copy_units(&h.budget, len, va.units().chain(vb.units()))
+                })?;
+                return h.occupy_string(units);
+            }
+            // Flatten the deeper piece while the rope would pass its bound.
+            for _ in 0..2 {
+                let (da, db) = (h.str_ref(a)?.depth(), h.str_ref(b)?.depth());
+                if usize::from(da.max(db)) < MAX_ROPE_DEPTH {
+                    break;
+                }
+                h.flatten(if da >= db { a } else { b })?;
+            }
+            let (sa, sb) = (h.str_ref(a)?, h.str_ref(b)?);
+            let depth = sa.depth().max(sb.depth()).saturating_add(1);
+            if usize::from(depth) > MAX_ROPE_DEPTH {
+                return Err(Fault::Corrupt.into());
+            }
+            let rope = Rope {
+                left: a,
+                right: b,
+                len: u32::try_from(len).map_err(|_| Fault::Bound)?,
+                depth,
+                latin1: sa.latin1() && sb.latin1(),
+            };
+            h.occupy_string(Units::Rope(rope))
+        })
+    }
+
+    fn occupy_string(&mut self, units: Units) -> Result<StrRef, Termination> {
+        let s = Str {
+            units,
+            atom: false,
+            hash: 0,
+        };
+        // Room after the units: a refusal here collects with `s` held
+        // only by this frame, whose referents (a rope's pieces) the
+        // caller pinned.
+        self.retry(|h| Ok(h.strings.make_room()?))?;
+        let r = self.strings.occupy(s).map_err(|_| Fault::Corrupt)?;
+        Ok(StrRef(r))
+    }
+
+    /// Makes a rope flat in place, its units copied over an explicit
+    /// stack as deep as a rope may be; a flat string is left alone.
+    pub fn flatten(&mut self, r: StrRef) -> Result<(), Termination> {
+        let (len, latin1) = match &self.str_ref(r)?.units {
+            Units::Rope(rope) => (rope.len as usize, rope.latin1),
+            _ => return Ok(()),
+        };
+        self.pinned(&[Edge::Value(r.into())], |h| {
+            h.safepoint()?;
+            let mut units = h.retry(|h| {
+                Ok(if latin1 {
+                    Units::Latin1(td_alloc::BudgetVec::with_capacity(&h.budget, len)?)
+                } else {
+                    Units::Utf16(td_alloc::BudgetVec::with_capacity(&h.budget, len)?)
+                })
+            })?;
+            let mut stack = [r; MAX_ROPE_DEPTH + 1];
+            let mut depth = 1usize;
+            while let Some(top) = depth.checked_sub(1) {
+                depth = top;
+                let at = *stack.get(top).ok_or(Fault::Corrupt)?;
+                let s = h.str_ref(at)?;
+                match (&s.units, &mut units) {
+                    (Units::Rope(rope), _) => {
+                        for piece in [rope.right, rope.left] {
+                            *stack.get_mut(depth).ok_or(Fault::Corrupt)? = piece;
+                            depth = depth.saturating_add(1);
+                        }
+                    }
+                    (Units::Latin1(from), Units::Latin1(to)) => {
+                        for &unit in from.iter() {
+                            to.push_within_capacity(unit).map_err(|_| Fault::Corrupt)?;
+                        }
+                    }
+                    (from, Units::Utf16(to)) => {
+                        let view = match from {
+                            Units::Latin1(b) => StrView::Latin1(b),
+                            Units::Utf16(u) => StrView::Utf16(u),
+                            Units::Rope(_) => return Err(Fault::Corrupt.into()),
+                        };
+                        for unit in view.units() {
+                            to.push_within_capacity(unit).map_err(|_| Fault::Corrupt)?;
+                        }
+                    }
+                    _ => return Err(Fault::Corrupt.into()),
+                }
+            }
+            let done = match &units {
+                Units::Latin1(b) => b.len(),
+                Units::Utf16(u) => u.len(),
+                Units::Rope(_) => 0,
+            };
+            if done != len {
+                return Err(Fault::Corrupt.into());
+            }
+            h.strings.get_mut(r.0).ok_or(Fault::StaleHandle)?.units = units;
+            Ok(())
+        })
     }
 
     pub(crate) fn str_ref(&self, r: StrRef) -> Result<&Str, Termination> {
@@ -156,8 +331,8 @@ impl Heap {
         for _ in 0..self.atoms.len() {
             let entry = (*self.atoms.get(slot)?)?;
             if let Some(s) = self.strings.get(entry.0) {
-                let view = s.view();
-                if s.hash == hash && view.len() == len && view.units().eq(Clone::clone(&units)) {
+                let same = |v: StrView<'_>| v.len() == len && v.units().eq(Clone::clone(&units));
+                if s.hash == hash && s.view().is_some_and(same) {
                     return Some(entry);
                 }
             }
@@ -221,9 +396,10 @@ impl Heap {
             if h.str_ref(r)?.atom {
                 return Ok(r);
             }
-            let s = h.str_ref(r)?;
-            let hash = h.atom_hash(s.view().units());
-            if let Some(atom) = h.find_atom(hash, s.view()) {
+            h.flatten(r)?;
+            let view = h.string(r)?;
+            let hash = h.atom_hash(view.units());
+            if let Some(atom) = h.find_atom(hash, view) {
                 return Ok(atom);
             }
             // Grown only for a new atom; a collection frees atoms and
@@ -249,6 +425,17 @@ impl Heap {
         s.atom = true;
         s.hash = hash;
         Ok(r)
+    }
+
+    /// The atom with `view`'s contents, found without allocating: none
+    /// means no property anywhere has that key.
+    pub fn lookup_atom(&self, view: StrView<'_>) -> Option<StrRef> {
+        self.find_atom(self.atom_hash(view.units()), view)
+    }
+
+    /// The atom for `units`, made only when there is none yet.
+    pub fn intern_units(&mut self, units: &[u16]) -> Result<StrRef, Termination> {
+        self.intern_iter(units.len(), units.iter().copied())
     }
 
     /// The atom for `text`, made only when there is none yet.

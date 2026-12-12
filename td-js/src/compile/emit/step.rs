@@ -1,0 +1,1517 @@
+//! One work item at a time: statements (§14) and expressions (§13) as
+//! the items that emit them, control transfers through the `finally`
+//! blocks they leave (§14.15.3), and the function's end.
+
+use super::{
+    anonymous_function, bare, get, len32, push, Ctl, CtlKind, Emitter, FinJump, NameSrc, FIN_JUMPS,
+    FIN_NORMAL, FIN_RETURN, FIN_THROW, R, W,
+};
+use crate::ast::{AssignOp, BinaryOp, DeclKind, Kind, NodeId, PropertyKind, UnaryOp, UpdateOp};
+use crate::bytecode::{Handler, Op, NO_REG, REG_NEW_TARGET, REG_THIS};
+use crate::compile::analyze::{kind, BindKind};
+use crate::compile::emit::Const;
+use crate::compile::{CompileError, NONE};
+
+fn binary_op(op: BinaryOp) -> Option<Op> {
+    Some(match op {
+        BinaryOp::BitOr => Op::BitOr,
+        BinaryOp::BitXor => Op::BitXor,
+        BinaryOp::BitAnd => Op::BitAnd,
+        BinaryOp::Eq => Op::Eq,
+        BinaryOp::NotEq => Op::Ne,
+        BinaryOp::StrictEq => Op::StrictEq,
+        BinaryOp::StrictNotEq => Op::StrictNe,
+        BinaryOp::Lt => Op::Lt,
+        BinaryOp::Gt => Op::Gt,
+        BinaryOp::LtEq => Op::Le,
+        BinaryOp::GtEq => Op::Ge,
+        BinaryOp::Instanceof => Op::Instanceof,
+        BinaryOp::In => Op::In,
+        BinaryOp::Shl => Op::Shl,
+        BinaryOp::Shr => Op::Shr,
+        BinaryOp::UShr => Op::UShr,
+        BinaryOp::Add => Op::Add,
+        BinaryOp::Sub => Op::Sub,
+        BinaryOp::Mul => Op::Mul,
+        BinaryOp::Div => Op::Div,
+        BinaryOp::Rem => Op::Rem,
+        BinaryOp::Exp => Op::Exp,
+        BinaryOp::Coalesce | BinaryOp::Or | BinaryOp::And => return None,
+    })
+}
+
+fn assign_op(op: AssignOp) -> Option<Op> {
+    Some(match op {
+        AssignOp::Add => Op::Add,
+        AssignOp::Sub => Op::Sub,
+        AssignOp::Mul => Op::Mul,
+        AssignOp::Div => Op::Div,
+        AssignOp::Rem => Op::Rem,
+        AssignOp::Exp => Op::Exp,
+        AssignOp::Shl => Op::Shl,
+        AssignOp::Shr => Op::Shr,
+        AssignOp::UShr => Op::UShr,
+        AssignOp::BitAnd => Op::BitAnd,
+        AssignOp::BitOr => Op::BitOr,
+        AssignOp::BitXor => Op::BitXor,
+        AssignOp::Assign | AssignOp::And | AssignOp::Or | AssignOp::Coalesce => return None,
+    })
+}
+
+/// The jump that skips a logical assignment's right side.
+fn logical_jump(op: AssignOp) -> Option<Op> {
+    match op {
+        AssignOp::And => Some(Op::JumpIfFalse),
+        AssignOp::Or => Some(Op::JumpIfTrue),
+        AssignOp::Coalesce => Some(Op::JumpIfNotNullish),
+        _ => None,
+    }
+}
+
+const UNSUPPORTED_REGEXP: &str = "regular expressions are not supported yet";
+const UNSUPPORTED_BIGINT: &str = "BigInt is not supported yet";
+const UNSUPPORTED_TAGGED: &str = "tagged templates are not supported yet";
+
+impl Emitter<'_> {
+    fn add(&mut self, item: W) -> R<()> {
+        push(&mut self.pending, item)
+    }
+
+    fn add_op(&mut self, op: Op, args: &[u32]) -> R<()> {
+        self.add(Self::op3(op, args))
+    }
+
+    /// Pushes the pending items, the first to run first.
+    fn flush(&mut self) -> R<()> {
+        while let Some(item) = self.pending.pop() {
+            push(&mut self.work, item)?;
+        }
+        Ok(())
+    }
+
+    fn bind_now(&mut self, label: u32) -> R<()> {
+        let at = len32(&self.ops)?;
+        *self
+            .labels
+            .get_mut(label as usize)
+            .ok_or(CompileError::Internal)? = at;
+        Ok(())
+    }
+
+    fn short(&self) -> R<u32> {
+        self.chain.last().copied().ok_or(CompileError::Internal)
+    }
+
+    fn node_ref(&self, node: NodeId) -> R<u32> {
+        get(&self.an.node_ref, node.0)
+    }
+
+    fn binding_kind(&self, b: u32) -> R<Option<BindKind>> {
+        if b == NONE {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.an
+                .bindings
+                .get(b as usize)
+                .ok_or(CompileError::Internal)?
+                .kind,
+        ))
+    }
+
+    /// Names an anonymous function by where it is defined (§8.4.5
+    /// NamedEvaluation).
+    fn hint(&mut self, value: NodeId, prefix: u8, src: NameSrc) -> R<()> {
+        if !anonymous_function(self.ast, value)? {
+            return Ok(());
+        }
+        let f = get(&self.an.node_scope, bare(self.ast, value)?.0)?;
+        *self
+            .func_name
+            .get_mut(f as usize)
+            .ok_or(CompileError::Internal)? = (prefix, src);
+        Ok(())
+    }
+
+    pub(super) fn step(&mut self, item: W) -> R<()> {
+        match item {
+            W::Stmt(n) => self.stmt(n, (0, 0))?,
+            W::Expr(n, dst) => self.expr(n, dst)?,
+            W::Discard(n) => {
+                let base = self.next_reg;
+                let t = self.temp()?;
+                self.add(W::Expr(n, t))?;
+                self.add(W::FreeTo(base))?;
+            }
+            W::Op(op, a) => self.emit_w(op, a)?,
+            W::Bind(l) => self.bind_now(l)?,
+            W::FreeTo(r) => self.next_reg = r,
+            W::Enter(s) => self.enter(s)?,
+            W::Exit(s) => self.exit(s)?,
+            W::PushCtl(c) => push(&mut self.ctl, c)?,
+            W::PopCtl => {
+                self.ctl.pop().ok_or(CompileError::Internal)?;
+            }
+            W::PushChain(l) => push(&mut self.chain, l)?,
+            W::PopChain => {
+                self.chain.pop().ok_or(CompileError::Internal)?;
+            }
+            W::Cond(n, label, when) => {
+                let base = self.next_reg;
+                let t = self.temp()?;
+                let jump = if when {
+                    Op::JumpIfTrue
+                } else {
+                    Op::JumpIfFalse
+                };
+                self.add(W::Expr(n, t))?;
+                self.add_op(jump, &[t, label])?;
+                self.add(W::FreeTo(base))?;
+            }
+            W::Store { b, atom, src, init } => self.store(b, atom, src, init)?,
+            W::StoreTarget { target, src } => self.store_target(target, src)?,
+            W::Handler {
+                start,
+                end,
+                target,
+                scope,
+            } => push(
+                &mut self.handlers,
+                Handler {
+                    start,
+                    end,
+                    target,
+                    scope,
+                },
+            )?,
+            W::SetCompletion(r) => self.completion = r,
+            W::FinallyDispatch { kind, val, fin } => self.dispatch(kind, val, fin)?,
+            W::CaseTest { test, disc, label } => {
+                let base = self.next_reg;
+                let t = self.temp()?;
+                self.add(W::Expr(test, t))?;
+                self.add_op(Op::StrictEq, &[t, disc, t])?;
+                self.add_op(Op::JumpIfTrue, &[t, label])?;
+                self.add(W::FreeTo(base))?;
+            }
+            W::TemplatePart { expr, quasi, dst } => {
+                let base = self.next_reg;
+                let t = self.temp()?;
+                self.add(W::Expr(expr, t))?;
+                self.add_op(Op::ToStr, &[t, t])?;
+                self.add_op(Op::Add, &[dst, dst, t])?;
+                if let Kind::TemplateElement {
+                    cooked: Some(text), ..
+                } = kind(self.ast, quasi)?
+                {
+                    if text.len > 0 {
+                        let c = self.constant(Const::Text(text))?;
+                        self.add_op(Op::LoadConst, &[t, c])?;
+                        self.add_op(Op::Add, &[dst, dst, t])?;
+                    }
+                }
+                self.add(W::FreeTo(base))?;
+            }
+            W::ArrayElem { expr, dst } => {
+                let base = self.next_reg;
+                let t = self.temp()?;
+                self.add(W::Expr(expr, t))?;
+                self.add_op(Op::ArrayPush, &[dst, t])?;
+                self.add(W::FreeTo(base))?;
+            }
+            W::Prop { prop, dst } => self.property(prop, dst)?,
+            W::Declare(d, dk) => self.declarator(d, dk)?,
+            W::CatchParam { handler, src } => {
+                let b = self.node_ref(handler)?;
+                self.store(b, NONE, src, true)?;
+            }
+            W::DeleteIn(n, dst) => self.delete(n, dst)?,
+            W::Ret(t) => self.emit_return(t, self.ctl.len())?,
+            W::End => {
+                if self.completion != NO_REG {
+                    self.op(Op::Return, &[self.completion])?;
+                } else {
+                    let t = self.temp()?;
+                    self.op(Op::LoadUndef, &[t])?;
+                    self.op(Op::Return, &[t])?;
+                }
+            }
+        }
+        self.flush()
+    }
+
+    // Statements.
+
+    #[allow(clippy::too_many_lines)]
+    fn stmt(&mut self, node: NodeId, labels: (u32, u32)) -> R<()> {
+        let ast = self.ast;
+        match kind(ast, node)? {
+            Kind::Expression(e) => {
+                if self.completion == NO_REG {
+                    self.add(W::Discard(e))?;
+                } else {
+                    let base = self.next_reg;
+                    let t = self.temp()?;
+                    self.add(W::Expr(e, t))?;
+                    self.add_op(Op::Move, &[self.completion, t])?;
+                    self.add(W::FreeTo(base))?;
+                }
+            }
+            Kind::Declaration {
+                kind: dk,
+                declarators,
+            } => {
+                for &d in ast.list(declarators) {
+                    self.add(W::Declare(d, dk))?;
+                }
+            }
+            Kind::Function(_) => {
+                // B.3.2.1: the block function's value reaches its `var`
+                // where the declaration stands.
+                let b = self.node_ref(node)?;
+                if b != NONE {
+                    let annexb = self
+                        .an
+                        .bindings
+                        .get(b as usize)
+                        .ok_or(CompileError::Internal)?
+                        .annexb;
+                    if annexb != NONE {
+                        let var = self
+                            .an
+                            .bindings
+                            .get(annexb as usize)
+                            .ok_or(CompileError::Internal)?;
+                        let (annex, atom) = (var.annex, var.atom);
+                        let t = self.temp()?;
+                        self.load(b, NONE, t)?;
+                        if annex {
+                            let c = self.atom(atom)?;
+                            self.op(Op::SetAnnex, &[t, c])?;
+                        } else {
+                            self.store(annexb, NONE, t, false)?;
+                        }
+                        self.next_reg = t;
+                    }
+                }
+            }
+            Kind::Empty | Kind::Debugger => {}
+            Kind::Block(list) => {
+                let s = get(&self.an.node_scope, node.0)?;
+                self.add(W::Enter(s))?;
+                for &n in ast.list(list) {
+                    self.add(W::Stmt(n))?;
+                }
+                self.add(W::Exit(s))?;
+                self.add(W::FreeTo(self.next_reg))?;
+            }
+            Kind::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.undef_completion()?;
+                let (els, end) = (self.label()?, self.label()?);
+                self.add(W::Cond(test, els, false))?;
+                self.add(W::Stmt(consequent))?;
+                self.add_op(Op::Jump, &[end])?;
+                self.add(W::Bind(els))?;
+                if let Some(a) = alternate {
+                    self.add(W::Stmt(a))?;
+                }
+                self.add(W::Bind(end))?;
+            }
+            Kind::While { test, body } => {
+                self.undef_completion()?;
+                let (brk, cont) = (self.label()?, self.label()?);
+                self.add(W::PushCtl(Ctl {
+                    kind: CtlKind::Loop { brk, cont },
+                    labels,
+                }))?;
+                self.add(W::Bind(cont))?;
+                self.add(W::Cond(test, brk, false))?;
+                self.add(W::Stmt(body))?;
+                self.add_op(Op::Jump, &[cont])?;
+                self.add(W::PopCtl)?;
+                self.add(W::Bind(brk))?;
+            }
+            Kind::DoWhile { body, test } => {
+                self.undef_completion()?;
+                let (top, brk, cont) = (self.label()?, self.label()?, self.label()?);
+                self.add(W::PushCtl(Ctl {
+                    kind: CtlKind::Loop { brk, cont },
+                    labels,
+                }))?;
+                self.add(W::Bind(top))?;
+                self.add(W::Stmt(body))?;
+                self.add(W::PopCtl)?;
+                self.add(W::Bind(cont))?;
+                self.add(W::Cond(test, top, true))?;
+                self.add(W::Bind(brk))?;
+            }
+            Kind::For {
+                init,
+                test,
+                update,
+                body,
+            } => self.for_stmt(node, init, test, update, body, labels)?,
+            Kind::ForIn { left, right, body } => self.for_in(node, left, right, body, labels)?,
+            Kind::Labeled { .. } => {
+                let start = len32(&self.label_atoms)?;
+                let mut at = node;
+                while let Kind::Labeled { label, body } = kind(ast, at)? {
+                    push(&mut self.label_atoms, label.0)?;
+                    at = body;
+                }
+                let labels = (start, len32(&self.label_atoms)? - start);
+                match kind(ast, at)? {
+                    Kind::While { .. }
+                    | Kind::DoWhile { .. }
+                    | Kind::For { .. }
+                    | Kind::ForIn { .. }
+                    | Kind::Switch { .. } => self.stmt(at, labels)?,
+                    _ => {
+                        let brk = self.label()?;
+                        self.add(W::PushCtl(Ctl {
+                            kind: CtlKind::Label { brk },
+                            labels,
+                        }))?;
+                        self.add(W::Stmt(at))?;
+                        self.add(W::PopCtl)?;
+                        self.add(W::Bind(brk))?;
+                    }
+                }
+            }
+            Kind::Break(label) => self.jump(label.map(|a| a.0), false)?,
+            Kind::Continue(label) => self.jump(label.map(|a| a.0), true)?,
+            Kind::Return(e) => {
+                let base = self.next_reg;
+                let t = self.temp()?;
+                match e {
+                    Some(e) => self.add(W::Expr(e, t))?,
+                    None => self.add_op(Op::LoadUndef, &[t])?,
+                }
+                self.add(W::Ret(t))?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::Throw(e) => {
+                let base = self.next_reg;
+                let t = self.temp()?;
+                self.add(W::Expr(e, t))?;
+                self.add_op(Op::Throw, &[t])?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::Try {
+                block,
+                handler,
+                finalizer,
+            } => self.try_stmt(block, handler, finalizer)?,
+            Kind::Switch {
+                discriminant,
+                cases,
+            } => {
+                self.undef_completion()?;
+                let base = self.next_reg;
+                let d = self.temp()?;
+                let s = get(&self.an.node_scope, node.0)?;
+                let brk = self.label()?;
+                self.add(W::Expr(discriminant, d))?;
+                self.add(W::PushCtl(Ctl {
+                    kind: CtlKind::Breakable { brk },
+                    labels,
+                }))?;
+                self.add(W::Enter(s))?;
+                // No case matched and no default: out through the
+                // scope's exit, as a break leaves it.
+                let done = self.label()?;
+                let first = len32(&self.labels)?;
+                let mut default = done;
+                for &case in ast.list(cases) {
+                    let l = self.label()?;
+                    let Kind::Case { test, .. } = kind(ast, case)? else {
+                        return Err(CompileError::Internal);
+                    };
+                    match test {
+                        Some(test) => self.add(W::CaseTest {
+                            test,
+                            disc: d,
+                            label: l,
+                        })?,
+                        None => default = l,
+                    }
+                }
+                self.add_op(Op::Jump, &[default])?;
+                for (i, &case) in ast.list(cases).iter().enumerate() {
+                    let Kind::Case { body, .. } = kind(ast, case)? else {
+                        return Err(CompileError::Internal);
+                    };
+                    let l = first + u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
+                    self.add(W::Bind(l))?;
+                    for &n in ast.list(body) {
+                        self.add(W::Stmt(n))?;
+                    }
+                }
+                self.add(W::Bind(done))?;
+                self.add(W::Exit(s))?;
+                self.add(W::PopCtl)?;
+                self.add(W::Bind(brk))?;
+                self.add(W::FreeTo(base))?;
+            }
+            _ => return Err(CompileError::Internal),
+        }
+        Ok(())
+    }
+
+    fn completion_reset(&mut self) -> R<()> {
+        if self.completion != NO_REG {
+            self.add_op(Op::LoadUndef, &[self.completion])?;
+        }
+        Ok(())
+    }
+
+    fn for_stmt(
+        &mut self,
+        node: NodeId,
+        init: Option<NodeId>,
+        test: Option<NodeId>,
+        update: Option<NodeId>,
+        body: NodeId,
+        labels: (u32, u32),
+    ) -> R<()> {
+        let s = get(&self.an.node_scope, node.0)?;
+        let mut copy = false;
+        if s != NONE {
+            self.add(W::Enter(s))?;
+            // §14.7.4.4: `let` bindings, not `const`, copied per iteration.
+            if let Some(Kind::Declaration {
+                kind: DeclKind::Let,
+                ..
+            }) = init.map(|i| kind(self.ast, i)).transpose()?
+            {
+                copy = self.scope_has_env(s)?;
+            }
+        }
+        if let Some(i) = init {
+            match kind(self.ast, i)? {
+                Kind::Declaration { .. } => self.add(W::Stmt(i))?,
+                _ => self.add(W::Discard(i))?,
+            }
+        }
+        self.completion_reset()?;
+        if copy {
+            self.add_op(Op::CopyEnv, &[])?;
+        }
+        let (top, brk, cont) = (self.label()?, self.label()?, self.label()?);
+        self.add(W::PushCtl(Ctl {
+            kind: CtlKind::Loop { brk, cont },
+            labels,
+        }))?;
+        self.add(W::Bind(top))?;
+        if let Some(t) = test {
+            self.add(W::Cond(t, brk, false))?;
+        }
+        self.add(W::Stmt(body))?;
+        self.add(W::PopCtl)?;
+        self.add(W::Bind(cont))?;
+        if copy {
+            self.add_op(Op::CopyEnv, &[])?;
+        }
+        if let Some(u) = update {
+            self.add(W::Discard(u))?;
+        }
+        self.add_op(Op::Jump, &[top])?;
+        self.add(W::Bind(brk))?;
+        if s != NONE {
+            self.add(W::Exit(s))?;
+            self.add(W::FreeTo(self.next_reg))?;
+        }
+        Ok(())
+    }
+
+    fn for_in(
+        &mut self,
+        node: NodeId,
+        left: NodeId,
+        right: NodeId,
+        body: NodeId,
+        labels: (u32, u32),
+    ) -> R<()> {
+        self.undef_completion()?;
+        let s = get(&self.an.node_scope, node.0)?;
+        let base = self.next_reg;
+        let obj = self.temp()?;
+        let it = self.temp()?;
+        let key = self.temp()?;
+        // The head's TDZ scope (§14.7.5.6 ForIn/OfHeadEvaluation) is
+        // entered once; each iteration copies its environment, so a
+        // closure the head made keeps the TDZ one and each body its own.
+        let copy = s != NONE && self.scope_has_env(s)?;
+        if s != NONE {
+            self.add(W::Enter(s))?;
+        }
+        self.add(W::Expr(right, obj))?;
+        self.add_op(Op::ForInStart, &[it, obj])?;
+        let (brk, next) = (self.label()?, self.label()?);
+        self.add(W::PushCtl(Ctl {
+            kind: CtlKind::Loop { brk, cont: next },
+            labels,
+        }))?;
+        self.add(W::Bind(next))?;
+        self.add_op(Op::ForInNext, &[key, it, brk])?;
+        if copy {
+            self.add_op(Op::CopyEnv, &[])?;
+        }
+        match kind(self.ast, left)? {
+            Kind::Declaration {
+                kind: dk,
+                declarators,
+            } => {
+                let &[d] = self.ast.list(declarators) else {
+                    return Err(CompileError::Internal);
+                };
+                let b = self.node_ref(d)?;
+                self.add(W::Store {
+                    b,
+                    atom: NONE,
+                    src: key,
+                    init: dk != DeclKind::Var,
+                })?;
+            }
+            _ => self.add(W::StoreTarget {
+                target: left,
+                src: key,
+            })?,
+        }
+        self.add(W::Stmt(body))?;
+        self.add_op(Op::Jump, &[next])?;
+        self.add(W::PopCtl)?;
+        self.add(W::Bind(brk))?;
+        if s != NONE {
+            self.add(W::Exit(s))?;
+        }
+        self.add(W::FreeTo(base))?;
+        Ok(())
+    }
+
+    fn try_stmt(
+        &mut self,
+        block: NodeId,
+        handler: Option<NodeId>,
+        finalizer: Option<NodeId>,
+    ) -> R<()> {
+        self.undef_completion()?;
+        let scope = self.state;
+        let base = self.next_reg;
+        let (start, end, after) = (self.label()?, self.label()?, self.label()?);
+        let mut fin = None;
+        if finalizer.is_some() {
+            let kind = self.temp()?;
+            let val = self.temp()?;
+            let entry = self.label()?;
+            let id = len32(&self.fin_return)?;
+            push(&mut self.fin_return, false)?;
+            fin = Some((kind, val, entry, id));
+            self.add(W::PushCtl(Ctl {
+                kind: CtlKind::Finally {
+                    kind,
+                    val,
+                    entry,
+                    fin: id,
+                },
+                labels: (0, 0),
+            }))?;
+        }
+        let normal = if fin.is_some() { self.label()? } else { after };
+        self.add(W::Bind(start))?;
+        self.add(W::Stmt(block))?;
+        self.add(W::Bind(end))?;
+        self.add_op(Op::Jump, &[normal])?;
+        let mut covered = end;
+        if let Some(h) = handler {
+            let Kind::Catch { param, body } = kind(self.ast, h)? else {
+                return Err(CompileError::Internal);
+            };
+            let (catch, cend) = (self.label()?, self.label()?);
+            let t = self.temp()?;
+            let s = get(&self.an.node_scope, h.0)?;
+            self.add(W::Handler {
+                start,
+                end,
+                target: catch,
+                scope,
+            })?;
+            self.add(W::Bind(catch))?;
+            self.add_op(Op::Catch, &[t])?;
+            self.add(W::Enter(s))?;
+            if param.is_some() {
+                self.add(W::CatchParam { handler: h, src: t })?;
+            }
+            self.completion_reset()?;
+            self.add(W::Stmt(body))?;
+            self.add(W::Exit(s))?;
+            self.add(W::Bind(cend))?;
+            self.add_op(Op::Jump, &[normal])?;
+            covered = cend;
+        }
+        if let (Some((kind, val, entry, id)), Some(f)) = (fin, finalizer) {
+            let thrown = self.label()?;
+            let inner = if self.completion == NO_REG {
+                NO_REG
+            } else {
+                self.temp()?
+            };
+            self.add(W::Handler {
+                start,
+                end: covered,
+                target: thrown,
+                scope,
+            })?;
+            self.add(W::Bind(thrown))?;
+            self.add_op(Op::Catch, &[val])?;
+            self.add_op(Op::LoadInt, &[kind, FIN_THROW])?;
+            self.add_op(Op::Jump, &[entry])?;
+            self.add(W::Bind(normal))?;
+            self.add_op(Op::LoadInt, &[kind, FIN_NORMAL])?;
+            self.add(W::Bind(entry))?;
+            self.add(W::PopCtl)?;
+            self.add(W::PushCtl(Ctl {
+                kind: CtlKind::FinallyBody {
+                    inner,
+                    outer: self.completion,
+                },
+                labels: (0, 0),
+            }))?;
+            if inner != NO_REG {
+                self.add_op(Op::LoadUndef, &[inner])?;
+                self.add(W::SetCompletion(inner))?;
+            }
+            self.add(W::Stmt(f))?;
+            if inner != NO_REG {
+                self.add(W::SetCompletion(self.completion))?;
+            }
+            self.add(W::PopCtl)?;
+            self.add(W::FinallyDispatch { kind, val, fin: id })?;
+        }
+        self.add(W::Bind(after))?;
+        self.add(W::FreeTo(base))?;
+        Ok(())
+    }
+
+    /// After a `finally` block: on to what entered it.
+    fn dispatch(&mut self, kind: u32, val: u32, fin: u32) -> R<()> {
+        let from = self.ctl.len();
+        let done = self.label()?;
+        self.op(Op::JumpIfInt, &[kind, FIN_NORMAL, done])?;
+        let first = len32(&self.labels)?;
+        let mut jumps = 0u32;
+        for i in 0..self.fin_jumps.len() {
+            let j = *self.fin_jumps.get(i).ok_or(CompileError::Internal)?;
+            if j.fin == fin {
+                let l = self.label()?;
+                self.op(Op::JumpIfInt, &[kind, j.code, l])?;
+                jumps += 1;
+            }
+        }
+        let ret = get(&self.fin_return, fin)?;
+        let ret_label = if ret {
+            let l = self.label()?;
+            self.op(Op::JumpIfInt, &[kind, FIN_RETURN, l])?;
+            Some(l)
+        } else {
+            None
+        };
+        self.op(Op::Throw, &[val])?;
+        let mut n = 0u32;
+        for i in 0..self.fin_jumps.len() {
+            let j = *self.fin_jumps.get(i).ok_or(CompileError::Internal)?;
+            if j.fin == fin {
+                self.bind_now(first + n)?;
+                n += 1;
+                self.jump_out(j.target as usize, j.cont, from)?;
+            }
+        }
+        if n != jumps {
+            return Err(CompileError::Internal);
+        }
+        if let Some(l) = ret_label {
+            self.bind_now(l)?;
+            self.emit_return(val, from)?;
+        }
+        self.bind_now(done)
+    }
+
+    fn labelled(&self, i: usize, label: u32) -> R<bool> {
+        let c = self.ctl.get(i).ok_or(CompileError::Internal)?;
+        let (start, len) = c.labels;
+        for at in start..start.saturating_add(len) {
+            if get(&self.label_atoms, at)? == label {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn jump(&mut self, label: Option<u32>, cont: bool) -> R<()> {
+        for i in (0..self.ctl.len()).rev() {
+            let c = *self.ctl.get(i).ok_or(CompileError::Internal)?;
+            let found = match (c.kind, label) {
+                (CtlKind::Loop { .. }, None) => true,
+                (CtlKind::Breakable { .. }, None) => !cont,
+                (CtlKind::Loop { .. }, Some(l)) => self.labelled(i, l)?,
+                (CtlKind::Breakable { .. } | CtlKind::Label { .. }, Some(l)) => {
+                    !cont && self.labelled(i, l)?
+                }
+                _ => false,
+            };
+            if found {
+                return self.jump_out(i, cont, self.ctl.len());
+            }
+        }
+        Err(CompileError::Internal)
+    }
+
+    /// A `break` or `continue` to the control at `target`, leaving the
+    /// environments and through the `finally` blocks between.
+    fn jump_out(&mut self, target: usize, cont: bool, from: usize) -> R<()> {
+        for i in (target.saturating_add(1)..from).rev() {
+            let c = *self.ctl.get(i).ok_or(CompileError::Internal)?;
+            match c.kind {
+                CtlKind::Scope => self.op(Op::PopEnv, &[])?,
+                CtlKind::Finally {
+                    kind, entry, fin, ..
+                } => {
+                    let count = self.fin_jumps.iter().filter(|j| j.fin == fin).count();
+                    let code = FIN_JUMPS
+                        .checked_add(u32::try_from(count).map_err(|_| CompileError::TooLarge)?)
+                        .ok_or(CompileError::TooLarge)?;
+                    push(
+                        &mut self.fin_jumps,
+                        FinJump {
+                            fin,
+                            code,
+                            target: u32::try_from(target).map_err(|_| CompileError::TooLarge)?,
+                            cont,
+                        },
+                    )?;
+                    self.op(Op::LoadInt, &[kind, code])?;
+                    return self.op(Op::Jump, &[entry]);
+                }
+                CtlKind::FinallyBody { inner, outer } if inner != NO_REG => {
+                    self.op(Op::Move, &[outer, inner])?;
+                }
+                _ => {}
+            }
+        }
+        let c = *self.ctl.get(target).ok_or(CompileError::Internal)?;
+        let label = match (c.kind, cont) {
+            (CtlKind::Loop { cont: l, .. }, true) => l,
+            (CtlKind::Loop { brk, .. }, false)
+            | (CtlKind::Breakable { brk }, false)
+            | (CtlKind::Label { brk }, false) => brk,
+            _ => return Err(CompileError::Internal),
+        };
+        self.op(Op::Jump, &[label])
+    }
+
+    fn emit_return(&mut self, val: u32, from: usize) -> R<()> {
+        let mut fin_at = None;
+        for i in (0..from).rev() {
+            if let Some(Ctl {
+                kind: CtlKind::Finally { .. },
+                ..
+            }) = self.ctl.get(i)
+            {
+                fin_at = Some(i);
+                break;
+            }
+        }
+        let Some(fi) = fin_at else {
+            return self.op(Op::Return, &[val]);
+        };
+        for i in (fi + 1..from).rev() {
+            if let Some(Ctl {
+                kind: CtlKind::Scope,
+                ..
+            }) = self.ctl.get(i)
+            {
+                self.op(Op::PopEnv, &[])?;
+            }
+        }
+        let Some(Ctl {
+            kind:
+                CtlKind::Finally {
+                    kind,
+                    val: v,
+                    entry,
+                    fin,
+                },
+            ..
+        }) = self.ctl.get(fi).copied()
+        else {
+            return Err(CompileError::Internal);
+        };
+        *self
+            .fin_return
+            .get_mut(fin as usize)
+            .ok_or(CompileError::Internal)? = true;
+        if v != val {
+            self.op(Op::Move, &[v, val])?;
+        }
+        self.op(Op::LoadInt, &[kind, FIN_RETURN])?;
+        self.op(Op::Jump, &[entry])
+    }
+
+    fn declarator(&mut self, d: NodeId, dk: DeclKind) -> R<()> {
+        let Kind::Declarator { name, init } = kind(self.ast, d)? else {
+            return Err(CompileError::Internal);
+        };
+        let b = self.node_ref(d)?;
+        let lexical = dk != DeclKind::Var;
+        let base = self.next_reg;
+        match init {
+            Some(i) => {
+                self.hint(i, 0, NameSrc::Atom(name.0))?;
+                let t = self.temp()?;
+                self.add(W::Expr(i, t))?;
+                self.add(W::Store {
+                    b,
+                    atom: name.0,
+                    src: t,
+                    init: lexical,
+                })?;
+                self.add(W::FreeTo(base))?;
+            }
+            None if lexical => {
+                let t = self.temp()?;
+                self.op(Op::LoadUndef, &[t])?;
+                self.store(b, name.0, t, true)?;
+                self.next_reg = base;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    // Assignment targets.
+
+    fn store_target(&mut self, target: NodeId, src: u32) -> R<()> {
+        let t = bare(self.ast, target)?;
+        let base = self.next_reg;
+        match kind(self.ast, t)? {
+            Kind::Identifier(atom) => {
+                let b = self.node_ref(t)?;
+                self.store(b, atom.0, src, false)?;
+            }
+            Kind::Member {
+                object, property, ..
+            } => {
+                let o = self.temp()?;
+                let c = self.atom(property.0)?;
+                self.add(W::Expr(object, o))?;
+                self.add_op(Op::SetProp, &[o, c, src])?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::Index { object, index, .. } => {
+                let o = self.temp()?;
+                let k = self.temp()?;
+                self.add(W::Expr(object, o))?;
+                self.add(W::Expr(index, k))?;
+                self.add_op(Op::SetElem, &[o, k, src])?;
+                self.add(W::FreeTo(base))?;
+            }
+            _ => return Err(CompileError::Internal),
+        }
+        Ok(())
+    }
+
+    // Expressions.
+
+    #[allow(clippy::too_many_lines)]
+    fn expr(&mut self, node: NodeId, dst: u32) -> R<()> {
+        let ast = self.ast;
+        let base = self.next_reg;
+        match kind(ast, node)? {
+            Kind::Paren(e) => self.add(W::Expr(e, dst))?,
+            Kind::Number(n) => self.load_number(dst, n)?,
+            Kind::String(text) => {
+                let c = self.constant(Const::Text(text))?;
+                self.op(Op::LoadConst, &[dst, c])?;
+            }
+            Kind::Boolean(true) => self.op(Op::LoadTrue, &[dst])?,
+            Kind::Boolean(false) => self.op(Op::LoadFalse, &[dst])?,
+            Kind::Null => self.op(Op::LoadNull, &[dst])?,
+            Kind::Identifier(atom) => {
+                let b = self.node_ref(node)?;
+                self.load(b, atom.0, dst)?;
+            }
+            Kind::This | Kind::NewTarget => {
+                let b = self.node_ref(node)?;
+                let binding = self
+                    .an
+                    .bindings
+                    .get(b as usize)
+                    .ok_or(CompileError::Internal)?;
+                let owner = self
+                    .an
+                    .scopes
+                    .get(binding.scope as usize)
+                    .ok_or(CompileError::Internal)?
+                    .func;
+                if owner == self.func {
+                    let r = if binding.kind == BindKind::This {
+                        REG_THIS
+                    } else {
+                        REG_NEW_TARGET
+                    };
+                    self.op(Op::Move, &[dst, r])?;
+                } else {
+                    self.load(b, NONE, dst)?;
+                }
+            }
+            Kind::Template {
+                quasis,
+                expressions,
+            } => {
+                let qs = ast.list(quasis);
+                let first = *qs.first().ok_or(CompileError::Internal)?;
+                let Kind::TemplateElement {
+                    cooked: Some(text), ..
+                } = kind(ast, first)?
+                else {
+                    return Err(CompileError::Internal);
+                };
+                let c = self.constant(Const::Text(text))?;
+                self.op(Op::LoadConst, &[dst, c])?;
+                for (i, &e) in ast.list(expressions).iter().enumerate() {
+                    let quasi = *qs.get(i + 1).ok_or(CompileError::Internal)?;
+                    self.add(W::TemplatePart {
+                        expr: e,
+                        quasi,
+                        dst,
+                    })?;
+                }
+            }
+            Kind::Array(list) => {
+                self.op(Op::NewArray, &[dst])?;
+                for &e in ast.list(list) {
+                    if matches!(kind(ast, e)?, Kind::Hole) {
+                        self.add_op(Op::ArrayHole, &[dst])?;
+                    } else {
+                        self.add(W::ArrayElem { expr: e, dst })?;
+                    }
+                }
+            }
+            Kind::Object(list) => {
+                self.op(Op::NewObject, &[dst])?;
+                for &p in ast.list(list) {
+                    self.add(W::Prop { prop: p, dst })?;
+                }
+            }
+            Kind::Function(_) => {
+                let k = self.child(node)?;
+                self.op(Op::MakeClosure, &[dst, k])?;
+            }
+            Kind::Unary { op, argument } => match op {
+                UnaryOp::Typeof => {
+                    let a = bare(ast, argument)?;
+                    let global = match kind(ast, a)? {
+                        Kind::Identifier(atom) => {
+                            let b = self.node_ref(a)?;
+                            match self.binding_kind(b)? {
+                                None | Some(BindKind::Global | BindKind::GlobalLex) => Some(atom.0),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(atom) = global {
+                        let c = self.atom(atom)?;
+                        self.op(Op::TypeofGlobal, &[dst, c])?;
+                    } else {
+                        self.add(W::Expr(argument, dst))?;
+                        self.add_op(Op::Typeof, &[dst, dst])?;
+                    }
+                }
+                UnaryOp::Delete => self.add(W::DeleteIn(argument, dst))?,
+                UnaryOp::Void => {
+                    self.add(W::Discard(argument))?;
+                    self.add_op(Op::LoadUndef, &[dst])?;
+                }
+                _ => {
+                    let o = match op {
+                        UnaryOp::Plus => Op::Pos,
+                        UnaryOp::Minus => Op::Neg,
+                        UnaryOp::BitNot => Op::BitNot,
+                        _ => Op::Not,
+                    };
+                    self.add(W::Expr(argument, dst))?;
+                    self.add_op(o, &[dst, dst])?;
+                }
+            },
+            Kind::Update {
+                op,
+                prefix,
+                argument,
+            } => self.update(op, prefix, argument, dst)?,
+            Kind::Binary { op, left, right } => match binary_op(op) {
+                Some(o) => {
+                    let t = self.temp()?;
+                    self.add(W::Expr(left, dst))?;
+                    self.add(W::Expr(right, t))?;
+                    self.add_op(o, &[dst, dst, t])?;
+                    self.add(W::FreeTo(base))?;
+                }
+                None => {
+                    let end = self.label()?;
+                    let jump = match op {
+                        BinaryOp::And => Op::JumpIfFalse,
+                        BinaryOp::Or => Op::JumpIfTrue,
+                        _ => Op::JumpIfNotNullish,
+                    };
+                    self.add(W::Expr(left, dst))?;
+                    self.add_op(jump, &[dst, end])?;
+                    self.add(W::Expr(right, dst))?;
+                    self.add(W::Bind(end))?;
+                }
+            },
+            Kind::Assign { op, target, value } => self.assign(op, target, value, dst)?,
+            Kind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                let (els, end) = (self.label()?, self.label()?);
+                self.add(W::Cond(test, els, false))?;
+                self.add(W::Expr(consequent, dst))?;
+                self.add_op(Op::Jump, &[end])?;
+                self.add(W::Bind(els))?;
+                self.add(W::Expr(alternate, dst))?;
+                self.add(W::Bind(end))?;
+            }
+            Kind::Sequence(list) => {
+                for &e in ast.list(list) {
+                    self.add(W::Expr(e, dst))?;
+                }
+            }
+            Kind::Call {
+                callee,
+                arguments,
+                optional,
+            } => {
+                let args = ast.list(arguments);
+                let argc = u32::try_from(args.len()).map_err(|_| CompileError::TooLarge)?;
+                let call = self.temps(argc.checked_add(3).ok_or(CompileError::TooLarge)?)?;
+                let c = bare(ast, callee)?;
+                match kind(ast, c)? {
+                    Kind::Member {
+                        object,
+                        property,
+                        optional: o,
+                    } => {
+                        self.add(W::Expr(object, call + 1))?;
+                        if o {
+                            let short = self.short()?;
+                            self.add_op(Op::JumpIfNullish, &[call + 1, short])?;
+                        }
+                        let k = self.atom(property.0)?;
+                        self.add_op(Op::GetProp, &[call, call + 1, k])?;
+                    }
+                    Kind::Index {
+                        object,
+                        index,
+                        optional: o,
+                    } => {
+                        self.add(W::Expr(object, call + 1))?;
+                        if o {
+                            let short = self.short()?;
+                            self.add_op(Op::JumpIfNullish, &[call + 1, short])?;
+                        }
+                        let k = self.temp()?;
+                        self.add(W::Expr(index, k))?;
+                        self.add_op(Op::GetElem, &[call, call + 1, k])?;
+                    }
+                    _ => {
+                        self.add(W::Expr(callee, call))?;
+                        self.add_op(Op::LoadUndef, &[call + 1])?;
+                    }
+                }
+                if optional {
+                    let short = self.short()?;
+                    self.add_op(Op::JumpIfNullish, &[call, short])?;
+                }
+                for (i, &a) in args.iter().enumerate() {
+                    let r = call + 3 + u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
+                    self.add(W::Expr(a, r))?;
+                }
+                self.add_op(Op::Call, &[dst, call, argc])?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::New { callee, arguments } => {
+                let args = ast.list(arguments);
+                let argc = u32::try_from(args.len()).map_err(|_| CompileError::TooLarge)?;
+                let call = self.temps(argc.checked_add(3).ok_or(CompileError::TooLarge)?)?;
+                self.add(W::Expr(callee, call))?;
+                for (i, &a) in args.iter().enumerate() {
+                    let r = call + 3 + u32::try_from(i).map_err(|_| CompileError::TooLarge)?;
+                    self.add(W::Expr(a, r))?;
+                }
+                self.add_op(Op::New, &[dst, call, argc])?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::Member {
+                object,
+                property,
+                optional,
+            } => {
+                self.add(W::Expr(object, dst))?;
+                if optional {
+                    let short = self.short()?;
+                    self.add_op(Op::JumpIfNullish, &[dst, short])?;
+                }
+                let k = self.atom(property.0)?;
+                self.add_op(Op::GetProp, &[dst, dst, k])?;
+            }
+            Kind::Index {
+                object,
+                index,
+                optional,
+            } => {
+                let t = self.temp()?;
+                self.add(W::Expr(object, dst))?;
+                if optional {
+                    let short = self.short()?;
+                    self.add_op(Op::JumpIfNullish, &[dst, short])?;
+                }
+                self.add(W::Expr(index, t))?;
+                self.add_op(Op::GetElem, &[dst, dst, t])?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::Chain(e) => {
+                let (short, end) = (self.label()?, self.label()?);
+                self.add(W::PushChain(short))?;
+                self.add(W::Expr(e, dst))?;
+                self.add(W::PopChain)?;
+                self.add_op(Op::Jump, &[end])?;
+                self.add(W::Bind(short))?;
+                self.add_op(Op::LoadUndef, &[dst])?;
+                self.add(W::Bind(end))?;
+            }
+            Kind::RegExp { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_REGEXP)),
+            Kind::BigInt { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_BIGINT)),
+            Kind::TaggedTemplate { .. } => {
+                return Err(CompileError::Unsupported(UNSUPPORTED_TAGGED))
+            }
+            _ => return Err(CompileError::Internal),
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, arg: NodeId, dst: u32) -> R<()> {
+        let ast = self.ast;
+        let base = self.next_reg;
+        let a = bare(ast, arg)?;
+        match kind(ast, a)? {
+            Kind::Chain(inner) => {
+                let (short, end) = (self.label()?, self.label()?);
+                self.add(W::PushChain(short))?;
+                self.add(W::DeleteIn(inner, dst))?;
+                self.add(W::PopChain)?;
+                self.add_op(Op::Jump, &[end])?;
+                self.add(W::Bind(short))?;
+                self.add_op(Op::LoadTrue, &[dst])?;
+                self.add(W::Bind(end))?;
+            }
+            Kind::Member {
+                object,
+                property,
+                optional,
+            } => {
+                let o = self.temp()?;
+                self.add(W::Expr(object, o))?;
+                if optional {
+                    let short = self.short()?;
+                    self.add_op(Op::JumpIfNullish, &[o, short])?;
+                }
+                let k = self.atom(property.0)?;
+                self.add_op(Op::DeleteProp, &[dst, o, k])?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::Index {
+                object,
+                index,
+                optional,
+            } => {
+                let o = self.temp()?;
+                let k = self.temp()?;
+                self.add(W::Expr(object, o))?;
+                if optional {
+                    let short = self.short()?;
+                    self.add_op(Op::JumpIfNullish, &[o, short])?;
+                }
+                self.add(W::Expr(index, k))?;
+                self.add_op(Op::DeleteElem, &[dst, o, k])?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::Identifier(atom) => {
+                let b = self.node_ref(a)?;
+                match self.binding_kind(b)? {
+                    None | Some(BindKind::Global) => {
+                        let c = self.atom(atom.0)?;
+                        self.op(Op::DeleteGlobal, &[dst, c])?;
+                    }
+                    _ => self.op(Op::LoadFalse, &[dst])?,
+                }
+            }
+            _ => {
+                self.add(W::Discard(arg))?;
+                self.add_op(Op::LoadTrue, &[dst])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, op: UpdateOp, prefix: bool, argument: NodeId, dst: u32) -> R<()> {
+        let ast = self.ast;
+        let base = self.next_reg;
+        let step = if op == UpdateOp::Increment {
+            Op::Inc
+        } else {
+            Op::Dec
+        };
+        let t = bare(ast, argument)?;
+        match kind(ast, t)? {
+            Kind::Identifier(atom) => {
+                let b = self.node_ref(t)?;
+                let old = self.temp()?;
+                let new = self.temp()?;
+                self.load(b, atom.0, old)?;
+                self.op(Op::ToNumeric, &[old, old])?;
+                self.op(step, &[new, old])?;
+                self.store(b, atom.0, new, false)?;
+                self.op(Op::Move, &[dst, if prefix { new } else { old }])?;
+                self.next_reg = base;
+            }
+            Kind::Member {
+                object, property, ..
+            } => {
+                let (o, old, new) = (self.temp()?, self.temp()?, self.temp()?);
+                let c = self.atom(property.0)?;
+                self.add(W::Expr(object, o))?;
+                self.add_op(Op::GetProp, &[old, o, c])?;
+                self.add_op(Op::ToNumeric, &[old, old])?;
+                self.add_op(step, &[new, old])?;
+                self.add_op(Op::SetProp, &[o, c, new])?;
+                self.add_op(Op::Move, &[dst, if prefix { new } else { old }])?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::Index { object, index, .. } => {
+                let (o, k, old, new) = (self.temp()?, self.temp()?, self.temp()?, self.temp()?);
+                self.add(W::Expr(object, o))?;
+                self.add(W::Expr(index, k))?;
+                self.element_key_once(o, k)?;
+                self.add_op(Op::GetElem, &[old, o, k])?;
+                self.add_op(Op::ToNumeric, &[old, old])?;
+                self.add_op(step, &[new, old])?;
+                self.add_op(Op::SetElem, &[o, k, new])?;
+                self.add_op(Op::Move, &[dst, if prefix { new } else { old }])?;
+                self.add(W::FreeTo(base))?;
+            }
+            _ => return Err(CompileError::Internal),
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, op: AssignOp, target: NodeId, value: NodeId, dst: u32) -> R<()> {
+        let ast = self.ast;
+        let base = self.next_reg;
+        let t = bare(ast, target)?;
+        let arith = assign_op(op);
+        let logical = logical_jump(op);
+        match kind(ast, t)? {
+            Kind::Identifier(atom) => {
+                let b = self.node_ref(t)?;
+                // §13.15.2: named only by an IdentifierRef, which a
+                // parenthesized target is not.
+                if (op == AssignOp::Assign || logical.is_some()) && t == target {
+                    self.hint(value, 0, NameSrc::Atom(atom.0))?;
+                }
+                let store = W::Store {
+                    b,
+                    atom: atom.0,
+                    src: dst,
+                    init: false,
+                };
+                if let Some(jump) = logical {
+                    let end = self.label()?;
+                    self.load(b, atom.0, dst)?;
+                    self.add_op(jump, &[dst, end])?;
+                    self.add(W::Expr(value, dst))?;
+                    self.add(store)?;
+                    self.add(W::Bind(end))?;
+                } else if let Some(o) = arith {
+                    self.load(b, atom.0, dst)?;
+                    let v = self.temp()?;
+                    self.add(W::Expr(value, v))?;
+                    self.add_op(o, &[dst, dst, v])?;
+                    self.add(store)?;
+                    self.add(W::FreeTo(base))?;
+                } else {
+                    self.add(W::Expr(value, dst))?;
+                    self.add(store)?;
+                }
+            }
+            Kind::Member {
+                object, property, ..
+            } => {
+                let o = self.temp()?;
+                let c = self.atom(property.0)?;
+                self.add(W::Expr(object, o))?;
+                self.member_assign(op, value, dst, (Op::GetProp, Op::SetProp), o, c)?;
+                self.add(W::FreeTo(base))?;
+            }
+            Kind::Index { object, index, .. } => {
+                let o = self.temp()?;
+                let k = self.temp()?;
+                self.add(W::Expr(object, o))?;
+                self.add(W::Expr(index, k))?;
+                if op != AssignOp::Assign {
+                    self.element_key_once(o, k)?;
+                }
+                self.member_assign(op, value, dst, (Op::GetElem, Op::SetElem), o, k)?;
+                self.add(W::FreeTo(base))?;
+            }
+            _ => return Err(CompileError::Internal),
+        }
+        Ok(())
+    }
+
+    /// Converts `o[k]`'s key once, for a compound assignment or an update
+    /// that reads and writes it, after a nullish base has thrown: GetValue
+    /// (§6.2.5.5) takes ToObject of the base before ToPropertyKey of the
+    /// key, as a plain read does. The read here is reached only for a
+    /// nullish base, and throws there before touching the key.
+    fn element_key_once(&mut self, o: u32, k: u32) -> R<()> {
+        let ok = self.label()?;
+        self.add_op(Op::JumpIfNotNullish, &[o, ok])?;
+        self.add_op(Op::GetElem, &[k, o, k])?;
+        self.add(W::Bind(ok))?;
+        self.add_op(Op::ToKey, &[k, k])
+    }
+
+    /// The rest of an assignment to `o[key]` or `o.key`, the key a name
+    /// constant or a register as the ops take it.
+    fn member_assign(
+        &mut self,
+        op: AssignOp,
+        value: NodeId,
+        dst: u32,
+        (get_op, set_op): (Op, Op),
+        o: u32,
+        key: u32,
+    ) -> R<()> {
+        if let Some(jump) = logical_jump(op) {
+            let end = self.label()?;
+            self.add_op(get_op, &[dst, o, key])?;
+            self.add_op(jump, &[dst, end])?;
+            self.add(W::Expr(value, dst))?;
+            self.add_op(set_op, &[o, key, dst])?;
+            self.add(W::Bind(end))?;
+        } else if let Some(arith) = assign_op(op) {
+            let v = self.temp()?;
+            self.add_op(get_op, &[dst, o, key])?;
+            self.add(W::Expr(value, v))?;
+            self.add_op(arith, &[dst, dst, v])?;
+            self.add_op(set_op, &[o, key, dst])?;
+        } else {
+            self.add(W::Expr(value, dst))?;
+            self.add_op(set_op, &[o, key, dst])?;
+        }
+        Ok(())
+    }
+
+    fn property(&mut self, prop: NodeId, dst: u32) -> R<()> {
+        let ast = self.ast;
+        let Kind::Property {
+            kind: pk,
+            key,
+            value,
+            computed,
+        } = kind(ast, prop)?
+        else {
+            return Err(CompileError::Internal);
+        };
+        let base = self.next_reg;
+        let (key_const, src) = if computed {
+            (None, NameSrc::None)
+        } else {
+            match kind(ast, key)? {
+                Kind::Name(a) => (Some(Const::Atom(a.0)), NameSrc::Atom(a.0)),
+                Kind::String(t) => (Some(Const::Text(t)), NameSrc::Text(t)),
+                Kind::Number(n) => (Some(Const::NumKey(n)), NameSrc::Number(n)),
+                Kind::BigInt { .. } => return Err(CompileError::Unsupported(UNSUPPORTED_BIGINT)),
+                _ => return Err(CompileError::Internal),
+            }
+        };
+        let proto_key = match kind(ast, key)? {
+            Kind::Name(a) if !computed => {
+                ast.atom(a).iter().copied().eq("__proto__".encode_utf16())
+            }
+            Kind::String(t) if !computed => {
+                ast.text(t).iter().copied().eq("__proto__".encode_utf16())
+            }
+            _ => false,
+        };
+        match pk {
+            PropertyKind::Init if proto_key => {
+                let t = self.temp()?;
+                self.add(W::Expr(value, t))?;
+                self.add_op(Op::SetProtoLiteral, &[dst, t])?;
+            }
+            PropertyKind::Init | PropertyKind::Shorthand | PropertyKind::Method => {
+                if pk != PropertyKind::Shorthand {
+                    self.hint(value, 0, src)?;
+                }
+                let t = self.temp()?;
+                match key_const {
+                    Some(c) => {
+                        let c = self.constant(c)?;
+                        self.add(W::Expr(value, t))?;
+                        self.add_op(Op::DefineField, &[dst, c, t])?;
+                    }
+                    None => {
+                        let k = self.temp()?;
+                        self.add(W::Expr(key, k))?;
+                        self.add_op(Op::ToKey, &[k, k])?;
+                        self.add(W::Expr(value, t))?;
+                        self.add_op(Op::DefineElem, &[dst, k, t])?;
+                    }
+                }
+            }
+            PropertyKind::Get | PropertyKind::Set => {
+                let getter = pk == PropertyKind::Get;
+                self.hint(value, if getter { 1 } else { 2 }, src)?;
+                let k = self.temp()?;
+                let f = self.temp()?;
+                match key_const {
+                    Some(c) => {
+                        let c = self.constant(c)?;
+                        self.add_op(Op::LoadConst, &[k, c])?;
+                    }
+                    None => {
+                        self.add(W::Expr(key, k))?;
+                        self.add_op(Op::ToKey, &[k, k])?;
+                    }
+                }
+                self.add(W::Expr(value, f))?;
+                let op = if getter {
+                    Op::DefineGetter
+                } else {
+                    Op::DefineSetter
+                };
+                self.add_op(op, &[dst, k, f])?;
+            }
+        }
+        self.add(W::FreeTo(base))?;
+        Ok(())
+    }
+}

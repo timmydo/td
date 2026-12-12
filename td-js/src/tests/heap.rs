@@ -80,7 +80,7 @@ pub(crate) fn reachable(heap: &Heap) -> Counts {
                 if let Some(p) = o.proto {
                     stack.push(Edge::Value(p.into()));
                 }
-                if let Class::Closure { env } = o.class {
+                if let Class::Closure { env: Some(env), .. } = o.class {
                     stack.push(Edge::Env(env));
                 }
                 for slot in 0..o.len {
@@ -1204,6 +1204,54 @@ fn corruption_is_found_not_read_past() {
         heap.verify().unwrap_err().what,
         "more transitions than a shape records"
     );
+}
+
+/// A symbol's description may be a rope; its pieces are marked with it
+/// ("Collection": a rope's pieces over a stack, a symbol's description
+/// with it).
+#[test]
+fn a_symbol_keeps_its_rope_description_whole() {
+    let b = budget();
+    let mut heap = heap_with(&b, true);
+    let left = heap.alloc_str("a description long enough").unwrap();
+    let rl = heap.root(left.into()).unwrap();
+    let right = heap.alloc_str(" to be made a rope").unwrap();
+    let rope = heap.concatenate(left, right).unwrap();
+    heap.unroot(rl).unwrap();
+    assert!(heap.string(rope).is_err(), "a rope");
+    let sym = heap.alloc_symbol(Some(rope)).unwrap();
+    let rs = heap.root(sym.into()).unwrap();
+    heap.collect().unwrap();
+    let d = heap.symbol_description(sym).unwrap().unwrap();
+    heap.flatten(d).unwrap();
+    let text: String = char::decode_utf16(heap.string(d).unwrap().units())
+        .map(|c| c.unwrap())
+        .collect();
+    assert_eq!(text, "a description long enough to be made a rope");
+    heap.unroot(rs).unwrap();
+    assert_exact(&mut heap);
+}
+
+/// `intern_units` is a safepoint on every path too, an atom found
+/// included, and makes no string for one ("Collection").
+#[test]
+fn interning_units_is_a_safepoint_on_every_path() {
+    let b = budget();
+    let mut heap = heap_with(&b, true);
+    let a = heap.intern_str("units").unwrap();
+    let ra = heap.root(a.into()).unwrap();
+    let units: Vec<u16> = "units".encode_utf16().collect();
+    let (before, strings) = (heap.stats().collections, heap.counts().strings);
+    assert_eq!(heap.intern_units(&units), Ok(a));
+    assert!(heap.stats().collections > before);
+    assert_eq!(heap.counts().strings, strings);
+    heap.faulted = true;
+    assert_eq!(
+        heap.intern_units(&units),
+        Err(Termination::Fault(Fault::Corrupt))
+    );
+    heap.faulted = false;
+    heap.unroot(ra).unwrap();
 }
 
 /// The mark stack's room is counted by live slots: a heap whose objects

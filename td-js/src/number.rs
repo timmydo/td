@@ -23,14 +23,19 @@ const TEXT: usize = KEPT + 16;
 /// optional integer part, an optional `.` and fraction, and an optional
 /// exponent. The lexer has already checked the grammar.
 pub fn decimal(text: &[u8]) -> Option<f64> {
+    decimal_bytes(text.iter().copied())
+}
+
+/// `decimal` over bytes as an iterator, for text not held as one slice.
+pub fn decimal_bytes(text: impl Iterator<Item = u8>) -> Option<f64> {
     let mut digits = [0u8; TEXT];
     let mut kept = 0usize;
     let mut sticky = false;
     // value = digits × 10^exponent
     let mut exponent: i64 = 0;
     let mut fraction = false;
-    let mut rest = text.iter();
-    for &b in rest.by_ref() {
+    let mut rest = text;
+    for b in rest.by_ref() {
         match b {
             b'0'..=b'9' => {
                 if kept == 0 && b == b'0' {
@@ -59,7 +64,7 @@ pub fn decimal(text: &[u8]) -> Option<f64> {
     }
     let mut negative = false;
     let mut written: i64 = 0;
-    for &b in rest {
+    for b in rest {
         match b {
             b'-' => negative = true,
             b'0'..=b'9' => {

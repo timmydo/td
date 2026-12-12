@@ -6,7 +6,7 @@
 
 use super::arena::{Arena, State, NONE};
 use super::object::{Class, Props, INLINE_SLOTS, MAX_SHAPE_PROPERTIES, MAX_TRANSITIONS};
-use super::string::{Units, MAX_STRING};
+use super::string::{Units, MAX_ROPE_DEPTH, MAX_STRING};
 use super::{Edge, Heap};
 use crate::value::{Ref, StrRef, Value};
 
@@ -156,6 +156,16 @@ impl Heap {
         for (i, &value) in self.registers.iter().enumerate() {
             self.live_value(value, "register", u32::try_from(i).unwrap_or(NONE))?;
         }
+        for (i, frame) in self.frames.iter().enumerate() {
+            let index = u32::try_from(i).unwrap_or(NONE);
+            if !self.is_code(frame.code_obj) {
+                return fail("frame code", index);
+            }
+            if let Some(e) = frame.env {
+                self.live_edge(Edge::Env(e), "frame environment", index)?;
+            }
+        }
+        self.live_value(self.thrown, "thrown value", 0)?;
         Ok(())
     }
 
@@ -177,9 +187,7 @@ impl Heap {
             if let Some(p) = object.proto {
                 self.live_value(p.into(), "prototype", index)?;
             }
-            if let Class::Closure { env } = object.class {
-                self.live_edge(Edge::Env(env), "closure environment", index)?;
-            }
+            self.verify_class(&object.class, index)?;
             match &object.props {
                 Props::Shaped(s) => {
                     self.live_edge(Edge::Shape(*s), "object shape", index)?;
@@ -233,6 +241,62 @@ impl Heap {
                     {
                         return fail("dictionary counts", index);
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_code(&self, r: crate::value::ObjRef) -> bool {
+        matches!(
+            self.objects.get(r.0).map(|o| &o.class),
+            Some(Class::Code(_))
+        )
+    }
+
+    fn verify_class(&self, class: &Class, index: u32) -> Result<(), Corrupt> {
+        match class {
+            Class::Ordinary | Class::Native(_) => {}
+            Class::Closure { env, code } => {
+                if let Some(e) = env {
+                    self.live_edge(Edge::Env(*e), "closure environment", index)?;
+                }
+                if let Some(c) = code {
+                    if !self.is_code(*c) {
+                        return fail("closure code", index);
+                    }
+                }
+            }
+            Class::Code(code) => {
+                self.live_value(code.name, "code name", index)?;
+                for &value in code.consts.iter() {
+                    self.live_value(value, "code constant", index)?;
+                }
+                for &child in code.children.iter() {
+                    if !self.is_code(child) {
+                        return fail("inner code", index);
+                    }
+                }
+            }
+            Class::Array { elements, length } => {
+                if elements.len() > *length as usize {
+                    return fail("array elements past its length", index);
+                }
+                for &value in elements.iter() {
+                    self.live_value(value, "array element", index)?;
+                }
+            }
+            Class::Accessor { get, set } => {
+                self.live_value(*get, "getter", index)?;
+                self.live_value(*set, "setter", index)?;
+            }
+            Class::ForIn { target, keys, next } => {
+                self.live_value(*target, "enumerated object", index)?;
+                if *next as usize > keys.len() {
+                    return fail("enumeration past its keys", index);
+                }
+                for &value in keys.iter() {
+                    self.live_value(value, "enumerated key", index)?;
                 }
             }
         }
@@ -298,10 +362,29 @@ impl Heap {
             let Some(s) = self.strings.live_at(index) else {
                 continue;
             };
-            let view = s.view();
-            if view.len() > MAX_STRING {
+            if s.len() > MAX_STRING {
                 return fail("string past MAX_STRING", index);
             }
+            let Some(view) = s.view() else {
+                let Units::Rope(rope) = &s.units else {
+                    return fail("string without units", index);
+                };
+                let (Some(l), Some(r)) = (
+                    self.strings.get(rope.left.0),
+                    self.strings.get(rope.right.0),
+                ) else {
+                    return fail("rope piece freed", index);
+                };
+                if l.len().checked_add(r.len()) != Some(rope.len as usize)
+                    || l.depth().max(r.depth()) >= rope.depth
+                    || usize::from(rope.depth) > MAX_ROPE_DEPTH
+                    || rope.latin1 != (l.latin1() && r.latin1())
+                    || s.atom
+                {
+                    return fail("rope", index);
+                }
+                continue;
+            };
             if let Units::Utf16(units) = &s.units {
                 if units.iter().all(|&u| u <= 0xFF) {
                     return fail("UTF-16 string that fits Latin-1", index);

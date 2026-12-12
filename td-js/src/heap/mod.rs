@@ -51,6 +51,8 @@ pub enum Fault {
     Bound,
     /// A counter that would overflow.
     CounterOverflow,
+    /// Bytecode the validator refused, or a bound it proved found broken.
+    Bytecode,
     /// The heap's own invariants found broken.
     Corrupt,
 }
@@ -61,6 +63,10 @@ pub enum Termination {
     /// A refusal after a full collection.
     OutOfMemory,
     Fault(Fault),
+    /// The task ran past the deadline its host set.
+    Deadline,
+    /// The host cancelled the task.
+    Cancelled,
 }
 
 impl Termination {
@@ -68,6 +74,8 @@ impl Termination {
         match self {
             Termination::OutOfMemory => "out of memory",
             Termination::Fault(_) => "engine fault",
+            Termination::Deadline => "script deadline passed",
+            Termination::Cancelled => "script stopped",
         }
     }
 }
@@ -202,6 +210,10 @@ pub struct Heap {
     next_serial: u64,
     /// The interpreter's registers: traced whole, up to their length.
     pub(crate) registers: BudgetVec<Value>,
+    /// The interpreter's frames: each one's code and environment traced.
+    pub(crate) frames: BudgetVec<crate::interp::Frame>,
+    /// The exception being thrown, between its throw and its handler.
+    pub(crate) thrown: Value,
     pub(crate) pins: [Edge; PINS],
     pub(crate) pinned: usize,
     /// Interned atoms, open-addressed by each atom's keyed hash; weak.
@@ -245,6 +257,8 @@ impl Heap {
             scopes: BudgetVec::new(&budget)?,
             next_serial: 1,
             registers: BudgetVec::new(&budget)?,
+            frames: BudgetVec::new(&budget)?,
+            thrown: Value::UNDEFINED,
             pins: [Edge::Value(Value::UNDEFINED); PINS],
             pinned: 0,
             atoms: BudgetVec::new(&budget)?,

@@ -14,7 +14,12 @@ name = "td-js"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-math",
 ]
+
+[[package]]
+name = "td-math"
+version = "0.1.0"
 
 [[package]]
 name = "td-std"

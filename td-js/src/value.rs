@@ -21,6 +21,7 @@ const UNDEFINED: u64 = 0;
 const NULL: u64 = 1;
 const FALSE: u64 = 2;
 const TRUE: u64 = 3;
+const HOLE: u64 = 4;
 
 const fn boxed(tag: u64, payload: u64) -> u64 {
     BOXED | (tag << TAG_SHIFT) | (payload & PAYLOAD)
@@ -113,6 +114,9 @@ impl Value {
     pub const FALSE: Value = Value(boxed(TAG_SPECIAL, FALSE));
     pub const TRUE: Value = Value(boxed(TAG_SPECIAL, TRUE));
     pub const NAN: Value = Value(CANONICAL_NAN);
+    /// The engine's marker for a lexical binding in its TDZ and an array's
+    /// hole: never a value script holds. Its kind reads as `undefined`.
+    pub(crate) const HOLE: Value = Value(boxed(TAG_SPECIAL, HOLE));
 
     pub const fn bool(b: bool) -> Value {
         if b {

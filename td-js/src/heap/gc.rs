@@ -5,8 +5,9 @@
 //! referents until a pass pushes nothing it could not hold.
 
 use super::object::{Class, Props, MAX_TRANSITIONS};
+use super::string::{Units, MAX_ROPE_DEPTH};
 use super::{Edge, Fault, Heap, Termination};
-use crate::value::{EnvRef, Ref, ShapeRef, Value, ValueKind};
+use crate::value::{EnvRef, Ref, ShapeRef, StrRef, Value, ValueKind};
 use td_alloc::BudgetVec;
 
 impl Heap {
@@ -54,6 +55,15 @@ impl Heap {
             let value = *self.registers.get(i).ok_or(Fault::Corrupt)?;
             self.mark_value(value)?;
         }
+        for i in 0..self.frames.len() {
+            let frame = self.frames.get(i).ok_or(Fault::Corrupt)?;
+            let (code, env) = (frame.code_obj, frame.env);
+            self.mark_value(code.into())?;
+            if let Some(e) = env {
+                self.mark_env(e)?;
+            }
+        }
+        self.mark_value(self.thrown)?;
         Ok(())
     }
 
@@ -91,15 +101,20 @@ impl Heap {
         match value.kind() {
             ValueKind::String => {
                 let r = value.string().ok_or(Fault::Corrupt)?;
-                self.strings.mark(r.0).map_err(|_| Fault::Corrupt)?;
+                if self.strings.mark(r.0).map_err(|_| Fault::Corrupt)? {
+                    self.mark_rope(r)?;
+                }
             }
             ValueKind::Symbol => {
                 let r = value.symbol().ok_or(Fault::Corrupt)?;
                 if self.symbols.mark(r.0).map_err(|_| Fault::Corrupt)? {
-                    // A symbol's one edge is to a string, which has none.
+                    // A symbol's one edge is to a string, a rope's pieces
+                    // marked with it.
                     let description = self.symbols.get(r.0).and_then(|s| s.description);
                     if let Some(d) = description {
-                        self.strings.mark(d.0).map_err(|_| Fault::Corrupt)?;
+                        if self.strings.mark(d.0).map_err(|_| Fault::Corrupt)? {
+                            self.mark_rope(d)?;
+                        }
                     }
                 }
             }
@@ -110,6 +125,28 @@ impl Heap {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Marks a rope's pieces, newly marked: depth first over a stack as
+    /// deep as a rope may be, never recursing.
+    fn mark_rope(&mut self, r: StrRef) -> Result<(), Termination> {
+        let mut stack = [r; MAX_ROPE_DEPTH + 1];
+        let mut len = 1usize;
+        while let Some(top) = len.checked_sub(1) {
+            len = top;
+            let at = *stack.get(top).ok_or(Fault::Corrupt)?;
+            let Some(Units::Rope(rope)) = self.strings.get(at.0).map(|s| &s.units) else {
+                continue;
+            };
+            let (left, right) = (rope.left, rope.right);
+            for piece in [right, left] {
+                if self.strings.mark(piece.0).map_err(|_| Fault::Corrupt)? {
+                    *stack.get_mut(len).ok_or(Fault::Corrupt)? = piece;
+                    len = len.saturating_add(1);
+                }
+            }
         }
         Ok(())
     }
@@ -151,10 +188,6 @@ impl Heap {
         let object = self.objects.live_at(index).ok_or(Fault::Corrupt)?;
         let len = object.len;
         let proto = object.proto;
-        let env = match object.class {
-            Class::Closure { env } => Some(env),
-            Class::Ordinary => None,
-        };
         let shape = match &object.props {
             Props::Shaped(s) => Some(*s),
             Props::Dict(_) => None,
@@ -165,9 +198,7 @@ impl Heap {
         if let Some(p) = proto {
             self.mark_value(p.into())?;
         }
-        if let Some(e) = env {
-            self.mark_env(e)?;
-        }
+        self.trace_class(index)?;
         for slot in 0..len {
             let object = self.objects.live_at(index).ok_or(Fault::Corrupt)?;
             let value = object.slot(slot).ok_or(Fault::Corrupt)?;
@@ -179,6 +210,54 @@ impl Heap {
             if let Some(key) = key {
                 self.mark_value(key.value())?;
             }
+        }
+        Ok(())
+    }
+
+    /// Marks what an object's class holds: a closure's environment and
+    /// code, a code's constants, inner functions and name, an array's
+    /// elements, an accessor's pair, an enumeration's object and keys.
+    fn trace_class(&mut self, index: u32) -> Result<(), Termination> {
+        let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
+        let (pair, len) = match class {
+            Class::Ordinary | Class::Native(_) => return Ok(()),
+            Class::Closure { env, code } => {
+                let (env, code) = (*env, *code);
+                if let Some(e) = env {
+                    self.mark_env(e)?;
+                }
+                if let Some(c) = code {
+                    self.mark_value(c.into())?;
+                }
+                return Ok(());
+            }
+            Class::Accessor { get, set } => ([*get, *set], 0),
+            Class::ForIn { target, keys, .. } => ([*target, Value::UNDEFINED], keys.len()),
+            Class::Array { elements, .. } => ([Value::UNDEFINED; 2], elements.len()),
+            Class::Code(code) => ([code.name, Value::UNDEFINED], code.consts.len()),
+        };
+        for value in pair {
+            self.mark_value(value)?;
+        }
+        for i in 0..len {
+            let value = match &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class {
+                Class::ForIn { keys, .. } => keys.get(i).copied(),
+                Class::Array { elements, .. } => elements.get(i).copied(),
+                Class::Code(code) => code.consts.get(i).copied(),
+                _ => None,
+            };
+            self.mark_value(value.ok_or(Fault::Corrupt)?)?;
+        }
+        let children = match &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class {
+            Class::Code(code) => code.children.len(),
+            _ => 0,
+        };
+        for i in 0..children {
+            let child = match &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class {
+                Class::Code(code) => code.children.get(i).copied(),
+                _ => None,
+            };
+            self.mark_value(child.ok_or(Fault::Corrupt)?.into())?;
         }
         Ok(())
     }

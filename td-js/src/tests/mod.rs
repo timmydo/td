@@ -3,10 +3,13 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 mod early;
+mod exec;
 mod generate;
 mod grammar;
 mod heap;
+mod interp;
 mod mutator;
+mod run;
 mod tree;
 mod value;
 

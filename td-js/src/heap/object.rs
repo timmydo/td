@@ -5,8 +5,9 @@
 //! then it keeps its own dictionary.
 
 use super::{Edge, Fault, Heap, Termination};
+use crate::bytecode::Code;
 use crate::value::{EnvRef, ObjRef, ShapeRef, StrRef, SymRef, Value};
-use td_alloc::{Budget, BudgetVec};
+use td_alloc::{Budget, BudgetShared, BudgetVec};
 
 /// Property slots an object holds inline; the rest overflow.
 pub const INLINE_SLOTS: usize = 4;
@@ -24,13 +25,19 @@ impl Attrs {
     pub const WRITABLE: u8 = 1;
     pub const ENUMERABLE: u8 = 2;
     pub const CONFIGURABLE: u8 = 4;
+    /// An accessor property: its slot holds the hidden pair of its getter
+    /// and setter, and `WRITABLE` means nothing.
+    pub const ACCESSOR: u8 = 8;
     /// Writable, enumerable and configurable, as an assignment makes.
     pub const DEFAULT: Attrs = Attrs(7);
     pub fn new(bits: u8) -> Attrs {
-        Attrs(bits & 7)
+        Attrs(bits & 15)
     }
     pub fn bits(self) -> u8 {
         self.0
+    }
+    pub fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
     }
 }
 
@@ -52,9 +59,35 @@ impl PropertyKey {
 
 pub enum Class {
     Ordinary,
-    /// A function's object; its code joins with the compiler.
+    /// A function's object: the environment it closes over and its code,
+    /// a `Class::Code` object. One without code is no function.
     Closure {
-        env: EnvRef,
+        env: Option<EnvRef>,
+        code: Option<ObjRef>,
+    },
+    /// A function's compiled code, never a value script holds.
+    Code(BudgetShared<Code>),
+    /// A built-in function, by its number.
+    Native(u32),
+    /// An Array exotic object (§10.4.2): its dense elements, holes the TDZ
+    /// marker, and its `length`, at least as many; indices past the dense
+    /// ones live as ordinary properties.
+    Array {
+        elements: BudgetVec<Value>,
+        length: u32,
+    },
+    /// An accessor property's getter and setter, each a function or
+    /// `undefined`; never a value script holds.
+    Accessor {
+        get: Value,
+        set: Value,
+    },
+    /// A `for`-`in` enumeration (§14.7.5.9): the object, the keys still to
+    /// visit and how many it has visited; never a value script holds.
+    ForIn {
+        target: Value,
+        keys: BudgetVec<Value>,
+        next: u32,
     },
 }
 
@@ -304,15 +337,84 @@ impl Heap {
         ];
         self.pinned(&pins, |h| {
             h.safepoint()?;
-            let object = h.new_object(proto, Class::Closure { env });
+            let object = h.new_object(
+                proto,
+                Class::Closure {
+                    env: Some(env),
+                    code: None,
+                },
+            );
             h.insert_object(object)
         })
     }
 
     pub fn closure_env(&self, r: ObjRef) -> Result<Option<EnvRef>, Termination> {
         Ok(match self.obj(r)?.class {
-            Class::Closure { env } => Some(env),
-            Class::Ordinary => None,
+            Class::Closure { env, .. } => env,
+            _ => None,
+        })
+    }
+
+    /// A new object of `class`. Its referents must be reachable already
+    /// or among the pins: `proto`, a closure's environment and code, an
+    /// accessor's pair are pinned here; what else a class holds (a code's
+    /// constants, an enumeration's keys) the caller roots.
+    pub(crate) fn alloc_class(
+        &mut self,
+        proto: Option<ObjRef>,
+        class: Class,
+    ) -> Result<ObjRef, Termination> {
+        let mut pins = [Edge::Value(proto.map_or(Value::NULL, Value::from)); 3];
+        match &class {
+            Class::Closure { env, code } => {
+                if let Some(e) = env {
+                    pins[1] = Edge::Env(*e);
+                }
+                if let Some(c) = code {
+                    pins[2] = Edge::Value((*c).into());
+                }
+            }
+            Class::Accessor { get, set } => {
+                pins[1] = Edge::Value(*get);
+                pins[2] = Edge::Value(*set);
+            }
+            Class::ForIn { target, .. } => pins[1] = Edge::Value(*target),
+            _ => {}
+        }
+        self.pinned(&pins, |h| {
+            h.safepoint()?;
+            let object = h.new_object(proto, class);
+            h.insert_object(object)
+        })
+    }
+
+    pub(crate) fn class(&self, r: ObjRef) -> Result<&Class, Termination> {
+        Ok(&self.obj(r)?.class)
+    }
+
+    pub(crate) fn class_mut(&mut self, r: ObjRef) -> Result<&mut Class, Termination> {
+        Ok(&mut self.obj_mut(r)?.class)
+    }
+
+    /// Makes room for `additional` more elements in array `r`, collecting
+    /// when refused and trying once more.
+    pub(crate) fn reserve_elements(
+        &mut self,
+        r: ObjRef,
+        additional: usize,
+    ) -> Result<(), Termination> {
+        self.pinned(&[Edge::Value(r.into())], |h| {
+            h.safepoint()?;
+            h.retry(|h| {
+                let object = h.objects.get_mut(r.0).ok_or(Fault::StaleHandle)?;
+                let Class::Array { elements, .. } = &mut object.class else {
+                    return Err(Fault::Corrupt.into());
+                };
+                if elements.capacity() < elements.len().saturating_add(additional) {
+                    BudgetVec::try_reserve(elements, additional)?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -774,6 +876,42 @@ impl Heap {
 
     /// A new environment of `len` bindings, each `undefined`.
     pub fn alloc_env(&mut self, parent: Option<EnvRef>, len: u32) -> Result<EnvRef, Termination> {
+        self.alloc_env_filled(parent, len, Value::UNDEFINED)
+    }
+
+    /// A copy of environment `r`, beside it under the same parent: a
+    /// loop's next iteration (§14.7.4.4 CreatePerIterationEnvironment).
+    pub(crate) fn copy_env(&mut self, r: EnvRef) -> Result<EnvRef, Termination> {
+        self.pinned(&[Edge::Env(r)], |h| {
+            let (parent, len) = {
+                let env = h.env(r)?;
+                (env.parent, env.slots.len())
+            };
+            let copy = h.alloc_env_filled(
+                parent,
+                u32::try_from(len).map_err(|_| Fault::Bound)?,
+                Value::UNDEFINED,
+            )?;
+            for i in 0..len {
+                let value = *h.env(r)?.slots.get(i).ok_or(Fault::Corrupt)?;
+                *h.envs
+                    .get_mut(copy.0)
+                    .ok_or(Fault::Corrupt)?
+                    .slots
+                    .get_mut(i)
+                    .ok_or(Fault::Corrupt)? = value;
+            }
+            Ok(copy)
+        })
+    }
+
+    /// A new environment of `len` bindings, each `fill`.
+    pub(crate) fn alloc_env_filled(
+        &mut self,
+        parent: Option<EnvRef>,
+        len: u32,
+        fill: Value,
+    ) -> Result<EnvRef, Termination> {
         let mut pins = [Edge::Value(Value::UNDEFINED)];
         if let Some(p) = parent {
             pins = [Edge::Env(p)];
@@ -784,11 +922,7 @@ impl Heap {
             let slots = h.retry(|h| {
                 h.reserve_gray()?;
                 h.envs.make_room()?;
-                Ok(BudgetVec::filled(
-                    &h.budget,
-                    len as usize,
-                    Value::UNDEFINED,
-                )?)
+                Ok(BudgetVec::filled(&h.budget, len as usize, fill)?)
             })?;
             let r = h
                 .envs
