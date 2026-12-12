@@ -89,6 +89,9 @@ change selection, views, history or generation. It returns `unavailable`
 for creation, file jobs, closing, dialog, editing, spelling and frame requests.
 `Request::execute` admits edits; the native adapter dispatches creation,
 file jobs and close/dialog actions and supplies its job/spelling/frame state.
+A native state read writes the controller and native fields together.
+All share the frame limit. A failure in either part discards the full
+success line and reuses the buffer for the refusal.
 
 An error response is `1 ID error CODE HEX_DIAGNOSTIC`. A recoverable request
 ID is echoed even if the command name is missing or later arguments are

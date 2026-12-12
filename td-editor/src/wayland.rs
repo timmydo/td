@@ -1815,18 +1815,10 @@ impl Window {
                 Err(error) => request.admitted_edit_refusal(error),
             };
         }
-        let response = request.response(&self.ui);
         if request.operation == crate::control::Operation::State {
-            self.native_state(response).unwrap_or_else(|error| {
-                crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response()
-            })
-        } else {
-            response
+            return request.answer(String::new(), |out| self.native_state(out));
         }
+        request.response(&self.ui)
     }
 
     fn control_input_health(&self) -> Result<()> {
@@ -2871,47 +2863,46 @@ impl Window {
         Ok(())
     }
 
-    fn native_state(&self, mut response: String) -> crate::Result<String> {
-        if response.split('\t').nth(2) == Some("ok") {
-            use crate::control::{EntryPath, HexField, Optional, Reply, Target};
-            let mut out = Reply::new(&mut response);
-            if let Some(files) = &self.files {
-                for (tab, _) in self.ui.editor().tabs() {
-                    if let Some(directory) = files.directory(tab) {
+    fn native_state(&self, out: &mut crate::control::Reply<'_>) -> crate::Result<()> {
+        use crate::control::{EntryPath, HexField, Optional, Target};
+        crate::control::write_state(&self.ui, out)?;
+        if let Some(files) = &self.files {
+            for (tab, _) in self.ui.editor().tabs() {
+                if let Some(directory) = files.directory(tab) {
+                    write!(
+                        out,
+                        "\tdirectory={tab},{},{}",
+                        directory.len(),
+                        HexField(directory.path.as_os_str().as_encoded_bytes())
+                    )?;
+                    write!(
+                        out,
+                        "\tdirectory-sort={tab},{},{}",
+                        directory.sort.label(),
+                        u8::from(directory.reverse)
+                    )?;
+                    write!(out, "\tdirectory-marks={tab},{}", directory.marked())?;
+                    if let Some(name) = (self.ui.editor().active() == Some(tab))
+                        .then(|| {
+                            self.directory_row(tab)
+                                .and_then(|row| directory.entry_name(row))
+                        })
+                        .flatten()
+                    {
                         write!(
                             out,
-                            "\tdirectory={tab},{},{}",
-                            directory.len(),
-                            HexField(directory.path.as_os_str().as_encoded_bytes())
+                            "\tdirectory-entry={tab},{}",
+                            EntryPath(
+                                directory.path.as_os_str().as_encoded_bytes(),
+                                name.as_encoded_bytes()
+                            )
                         )?;
-                        write!(
-                            out,
-                            "\tdirectory-sort={tab},{},{}",
-                            directory.sort.label(),
-                            u8::from(directory.reverse)
-                        )?;
-                        write!(out, "\tdirectory-marks={tab},{}", directory.marked())?;
-                        if let Some(name) = (self.ui.editor().active() == Some(tab))
-                            .then(|| {
-                                self.directory_row(tab)
-                                    .and_then(|row| directory.entry_name(row))
-                            })
-                            .flatten()
-                        {
-                            write!(
-                                out,
-                                "\tdirectory-entry={tab},{}",
-                                EntryPath(
-                                    directory.path.as_os_str().as_encoded_bytes(),
-                                    name.as_encoded_bytes()
-                                )
-                            )?;
-                        }
                     }
                 }
             }
-            let flag = u8::from;
-            write!(out,
+        }
+        let flag = u8::from;
+        write!(out,
                 concat!(
                     "\tadapter=native-prompt-answer\tkey-ready={}\tpointer-ready={}\twheel-ready={}\tpointer-drag={}\tnative={},{},{},{}",
                     "\tmodal={},{},{},{},{},{},{},{},{}\tspelling={},{}",
@@ -2940,14 +2931,13 @@ impl Window {
                 Optional(self.spelling.dictionary_entries()),
                 flag(self.spelling.running()),
             )?;
-            write!(out, "\t")?;
-            self.control_jobs.write_fields(&mut out)?;
-            write!(out, "\t")?;
-            self.write_control_dialog(&mut out)?;
-            write!(out, "\t")?;
-            self.frames.write_fields(&mut out)?;
-        }
-        Ok(response)
+        write!(out, "\t")?;
+        self.control_jobs.write_fields(out)?;
+        write!(out, "\t")?;
+        self.write_control_dialog(out)?;
+        write!(out, "\t")?;
+        self.frames.write_fields(out)?;
+        Ok(())
     }
 
     fn stop_control(&mut self) {
@@ -9685,10 +9675,20 @@ mod tests {
         assert_eq!(query.response(&w.ui), before);
         w.chord("Escape", false).unwrap();
         assert!(w.search.is_none());
-        let refused = crate::control::Request::parse(b"1\t77\tnew\textra")
-            .unwrap_err()
-            .response();
-        assert_eq!(w.native_state(refused.clone()), Ok(refused));
+        // Poison the last group after the controller and native fields fit.
+        w.frames.exhaust_for_test();
+        let storage = String::with_capacity(response.len() + 1024);
+        let ptr = storage.as_ptr();
+        let refused = query.answer(storage, |out| w.native_state(out));
+        assert_eq!(refused.as_ptr(), ptr);
+        assert_eq!(
+            refused,
+            crate::control::Refusal {
+                id: 77,
+                error: crate::Error::Exhausted
+            }
+            .response()
+        );
     }
 
     #[test]

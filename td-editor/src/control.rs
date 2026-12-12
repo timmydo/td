@@ -1077,7 +1077,7 @@ impl<T: std::fmt::Display> std::fmt::Display for Optional<T> {
     }
 }
 
-fn write_state(ui: &Controller, out: &mut Reply<'_>) -> Result<()> {
+pub(crate) fn write_state(ui: &Controller, out: &mut Reply<'_>) -> Result<()> {
     write!(
         out,
         "active={}\tkeys={}\tprefix={}",

@@ -693,7 +693,6 @@ fn native_control_is_opt_in_and_liveness_checked_with_bounded_outer_turns() {
     }
     assert!(production.contains("control: None"));
     assert!(production.contains("fn control_response(&mut self,"));
-    assert!(production.contains("let response = request.response(&self.ui);"));
     let dispatch = production
         .split("fn control_response_inner(")
         .nth(1)
@@ -709,6 +708,16 @@ fn native_control_is_opt_in_and_liveness_checked_with_bounded_outer_turns() {
     assert!(
         dispatch.find("request.is_mutating()").unwrap()
             < dispatch.find("Operation::CloseTab").unwrap()
+    );
+    assert!(dispatch.contains("request.response(&self.ui)"));
+    assert!(dispatch.contains("self.native_state(out)"));
+    let state = production.split("fn native_state(&self,").nth(1).unwrap();
+    let state = state.split("\n    fn ").next().unwrap();
+    assert!(
+        state
+            .find("crate::control::write_state(&self.ui, out)?")
+            .unwrap()
+            < state.find("self.control_jobs.write_fields(out)?").unwrap()
     );
     assert!(dispatch.contains("request.execute(&mut self.ui)"));
     assert!(dispatch.contains("request.spelling_response(&self.ui, &self.spelling)"));
