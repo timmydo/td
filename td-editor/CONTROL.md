@@ -93,18 +93,19 @@ A native state read writes the controller and native fields together.
 All share the frame limit. A failure in either part discards the full
 success line and reuses the buffer for the refusal.
 
-Before dispatching `dialog-answer`, the adapter reserves room for a
-complete success, pending job or error line. If reply storage is refused,
-it leaves the dialog and job history untouched. A later transport failure
-can still lose an accepted answer.
+Before dispatching a dialog or prompt answer, key, pointer or wheel
+command, the adapter reserves room for a complete success, pending job
+or error line. A reservation failure prevents command dispatch. If even
+the refusal cannot be sent, the transport may report a notice. A later
+transport failure can still lose an accepted answer.
 
 An error response is `1 ID error CODE HEX_DIAGNOSTIC`. A recoverable request
 ID is echoed even if the command name is missing or later arguments are
 invalid. Failures before a valid ID is parsed use zero: frame-size, ASCII
 and version checks precede ID parsing. Replay uses this same envelope helper,
-and both response lines are rendered by td-ui's `ok`, `Reply` and
-`Refusal::response`: the editor's `Refusal` is the toolkit's
-`Refusal<Error>`, and the transport's own `protocol` and `limit` map onto
+and the adapters use td-ui's success, pending and refusal formatters.
+The editor's `Refusal` is the toolkit's `Refusal<Error>`, and the
+transport's own `protocol` and `limit` map onto
 the editor's codes of the same name.
 Zero is also a valid caller ID; it carries no authorization meaning.
 Currently the diagnostic is the stable code's own ASCII bytes encoded as

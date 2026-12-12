@@ -1557,34 +1557,22 @@ impl Window {
             request.operation,
             crate::control::Operation::PromptAnswer { .. }
         ) {
-            return match self.control_prompt_answer(&request.operation) {
-                Ok(()) => td_ui::control::ok(request.id, ""),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            return request.mutation(String::new(), || {
+                self.control_prompt_answer(&request.operation)?;
+                Ok(ControlAnswer::Done)
+            });
         }
         if matches!(request.operation, crate::control::Operation::Pointer { .. }) {
-            return match self.control_pointer_event(&request.operation) {
-                Ok(()) => td_ui::control::ok(request.id, ""),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            return request.mutation(String::new(), || {
+                self.control_pointer_event(&request.operation)?;
+                Ok(ControlAnswer::Done)
+            });
         }
         if matches!(request.operation, crate::control::Operation::Wheel { .. }) {
-            return match self.control_wheel(&request.operation) {
-                Ok(()) => td_ui::control::ok(request.id, ""),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            return request.mutation(String::new(), || {
+                self.control_wheel(&request.operation)?;
+                Ok(ControlAnswer::Done)
+            });
         }
         if let crate::control::Operation::Key {
             tab,
@@ -1593,21 +1581,17 @@ impl Window {
             chord,
         } = &request.operation
         {
-            return match self.control_key(
-                Target {
-                    tab: *tab,
-                    revision: *revision,
-                },
-                *generation,
-                chord,
-            ) {
-                Ok(()) => td_ui::control::ok(request.id, ""),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            return request.mutation(String::new(), || {
+                self.control_key(
+                    Target {
+                        tab: *tab,
+                        revision: *revision,
+                    },
+                    *generation,
+                    chord,
+                )?;
+                Ok(ControlAnswer::Done)
+            });
         }
         if let crate::control::Operation::DialogAnswer {
             dialog,
