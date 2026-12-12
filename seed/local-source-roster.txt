@@ -11,6 +11,7 @@
 # removes, or renames a `local_source'/`local_source_trees' declaration —
 # an ordinary edit inside a staged tree does not move a row.
 td-agent-source td-agent td-calendar,td-civil,td-civil-std,td-editor,td-encoding,td-fetch-client,td-fs,td-html,td-jpeg,td-json,td-markdown,td-std,td-png,td-pty,td-remote,td-sandbox,td-toml,td-alloc,td-alloc-std,td-draw,td-ui,td-font,td-coverage,td-pixels,td-math,td-url,td-util,td-compositor,engine,td-inflate,td-test-compositor
+td-awk-source td-awk td-alloc,td-regex,td-std
 td-cloud-fixture-source td-cloud-fixture
 td-desktop-peer-source td-desktop-peer td-alloc,td-std,td-fs
 td-desktop-source td-desktop td-alloc,td-desktop-protocol,td-fs,td-remote,td-draw,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor

@@ -1368,7 +1368,7 @@ executable), and `/lib` and `/lib64` are links to `/usr/lib` and
 recreates td's `/bin` symlinks with `sh` pointing to `/usr/bin/bash` and
 `curl` to `/usr/bin/curl`. Stage 2 checks both links and requires
 ordinary executable files in the held runtime’s own `bin` directory.
-It omits td's `find`, `fold` and `stat` links so workspace scripts keep
+It omits td's `awk`, `find`, `fold` and `stat` links so workspace scripts keep
 resolving those names through the runtime's `/usr/bin`.
 `/sbin` stays the host's. A host `/run` or `/etc` link that names or
 resolves into `/usr`, `/lib` or `/lib64` is then not recreated, since

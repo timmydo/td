@@ -937,15 +937,10 @@ const TD_TXT_APPLETS: &[&str] = &["grep", "sed"];
 /// `shape_check` asserts the staged root packs no such `/bin` entry, and
 /// `dropped_applets_stay_dropped` makes putting one back a deliberate deletion here.
 ///
-/// `less` LEFT this list: it was dropped only because `more` was the pager, and `more` is
-/// what the busybox binary was being carried for once the shell and getty are discounted.
-/// td-util serves `less` now, so the pager name that survives is the one people type, and
-/// `more`/`awk` join the drops — `awk` because no generated script may name it anyway
-/// (`no_generated_script_invokes_awk`), `more` because there is no reason to ship two
-/// pagers. Neither has a call site to break.
+/// td-util serves less as the pager.
 /// The check for xargs stays in Rust because the recipe command guard
 /// rejects findutils names in build scripts.
-const DROPPED_APPLETS: &[&str] = &["vi", "more", "awk"];
+const DROPPED_APPLETS: &[&str] = &["vi", "more"];
 /// The credential switch, served by the static td-login multicall — the busybox applet
 /// that changes WHO A PROCESS IS. It is its own binary, with its own entry in UNSAFE.md,
 /// because a credential-ordering bug in it is privilege escalation rather than a
@@ -6173,6 +6168,7 @@ fn collect_root_steps(
         })?;
     }
     for (name, target) in [
+        ("awk", "{in:td-awk}/bin/td-awk"),
         ("rg", "{in:ripgrep}/bin/rg"),
         ("fd", "{in:fd}/bin/fd"),
         ("git", "{in:git-x86-64}/bin/git"),
@@ -6373,6 +6369,10 @@ fn collect_root_steps(
             link: format!("{{root}}/real-root/bin/{app}"),
         })?;
     }
+    add(Step::CopyTree {
+        from: allocation::string_in(admission, "{in:td-awk}")?,
+        dest: allocation::string_in(admission, "{root}/real-root{in:td-awk}")?,
+    })?;
     // /bin/td-txt is the multicall's own entry (`td-txt <applet>`, and `--list`); the loop
     // below is the argv[0] farm `grep` and `sed` resolve through — the two names that left
     // busybox once the conformance corpus covered the image's own invocation shapes.
@@ -7440,6 +7440,7 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
                 "linux-x86-64",
                 "td-btrfs",
                 "td-luks",
+                "td-awk",
                 "ripgrep",
                 "fd",
                 "git-x86-64",
@@ -13081,29 +13082,28 @@ mod tests {
         }
     }
 
-    /// `awk` is DROPPED now, and this is what keeps it dropped: no generated script
-    /// invokes it, and re-introducing a call would put a boot-path text decision back on
-    /// a farm the td-txt corpus does not cover. The ban matters more since the applet
-    /// left — a script naming `awk` used to run busybox's, and would now simply fail at
-    /// run time, on the boot path, with nothing red at build time.
-    ///
-    /// The assertion is the whole SUBSTRING, not a scan of call spellings, because
-    /// deciding "is this `awk` in command position" needs a shell grammar and every
-    /// approximation of one leaves a spelling that escapes: `/bin/awk` (being in the farm
-    /// is what makes that symlink real, and `/bin/<applet>` is the spelling d95578ce
-    /// endorsed for grep/sed), `/bin/busybox  awk` on the whitespace, and a bare `awk`
-    /// found through the PATH td-init exports. No generated script contains the three
-    /// letters at all, so banning them outright costs nothing and cannot be evaded. A
-    /// script that some day needs them for an unrelated word reds here and gets a
-    /// deliberate decision instead of silently reopening the hole.
+    #[test]
+    fn both_images_link_the_standalone_awk() {
+        for sys in [&SYSTEM, &SERVER] {
+            let steps = real_root_steps(&TEST_ALLOC, sys).unwrap();
+            assert!(steps
+                .iter()
+                .any(|step| matches!(step,Step::CopyTree {from,dest}
+            if from == "{in:td-awk}" && dest == "{root}/real-root{in:td-awk}")));
+            assert!(steps
+                .iter()
+                .any(|step| matches!(step,Step::Symlink {link,target}
+            if link == "{root}/real-root/bin/awk" && target == "{in:td-awk}/bin/td-awk")));
+        }
+    }
+
+    /// Development scripts use awk. Boot predicates stay on td-txt's tested subset.
     #[test]
     fn no_generated_script_invokes_awk() {
         for (name, text, _) in script_sources() {
             assert!(
                 !text.contains("awk"),
-                "{name} contains `awk`. The image's text predicates run on td-txt, whose \
-                 conformance corpus is what makes a wrong answer a red build; awk has no \
-                 such corpus. Express it with grep/sed, or land an awk corpus first"
+                "{name} contains `awk`. Keep boot predicates on grep and sed."
             );
         }
     }
@@ -19317,6 +19317,7 @@ mod server_tests {
                 "linux-x86-64",
                 "ripgrep",
                 "td-authd",
+                "td-awk",
                 "td-boot",
                 "td-btrfs",
                 "td-firstboot",

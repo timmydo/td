@@ -539,6 +539,7 @@ mod tests {
                 "fd",
                 "ripgrep",
                 "td-agent",
+                "td-awk",
                 "td-desktop",
                 "td-desktop-peer",
                 "td-disks",
@@ -680,6 +681,7 @@ mod tests {
                 "td-authd",
                 "td-av1",
                 "td-avif",
+                "td-awk",
                 "td-btrfs",
                 "td-busd",
                 "td-calendar",
@@ -850,12 +852,8 @@ mod tests {
             checked += 1;
             for step in steps {
                 if let crate::types::Step::Run { argv, .. } = step {
-                    // The image's shape check names awk among the applets
-                    // it proves absent; nothing else may.
                     assert!(
-                        !argv
-                            .iter()
-                            .any(|arg| arg.replace("in vi more awk;", "").contains("awk")),
+                        !argv.iter().any(|arg| arg.contains("awk")),
                         "{stem} runs awk with a farm that has none: {argv:?}"
                     );
                 }

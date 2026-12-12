@@ -29,7 +29,8 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // The checks run in the Debian build root and read the root's readelf output
 // with its GNU grep, PATH the root's /usr/bin alone: no grep on it is td-txt,
 // and a grep that mis-matched could pass its own check. The smoke step
-// reaches td-txt only by its own path.
+// reaches td-txt and td-awk only by their own paths. The latter also
+// exercises the shared regex engine on a tab-delimited record.
 pub fn recipe() -> Recipe {
     let bin = "{in:td-txt}/bin/td-txt";
     let readelf = "/usr/bin/readelf";
@@ -99,7 +100,9 @@ pub fn recipe() -> Recipe {
                      got=$({{root}}/smoke/bin/grep -c '^[bg]' {{root}}/smoke/in.txt) || {{ echo 'td-txt grep (argv[0] dispatch) failed' >&2; exit 1; }}; \
                      test \"$got\" = 2 || {{ echo \"td-txt grep counted $got, want 2\" >&2; exit 1; }}; \
                      got=$('{bin}' sed -n '2{{s/e/E/;p}}' {{root}}/smoke/in.txt) || {{ echo 'td-txt sed failed' >&2; exit 1; }}; \
-                     test \"$got\" = bEta || {{ echo \"td-txt sed printed $got, want bEta\" >&2; exit 1; }}"
+                     test \"$got\" = bEta || {{ echo \"td-txt sed printed $got, want bEta\" >&2; exit 1; }}; \
+                     got=$(printf 'asset\\tAb09\\n' | '{{in:td-awk}}/bin/td-awk' -F '\\t' -v key=asset '$1 == key && $2 !~ /[^0-9a-fA-F]/ {{print tolower($2)}}') || exit 1; \
+                     test \"$got\" = ab09 || {{ echo 'td-awk record selection failed' >&2; exit 1; }}"
                 ),
             ],
         )
@@ -121,7 +124,7 @@ pub fn recipe() -> Recipe {
 
     Recipe::mesboot("td-txt-test", "1.0")
         .build_root()
-        .native_inputs(&["td-txt"])
+        .native_inputs(&["td-txt", "td-awk"])
         .steps(steps)
         .checks(vec![RecipeCheck::new(
             r#"
@@ -139,6 +142,7 @@ mod tests {
     /// never by its own: no grep on PATH is td-txt.
     #[test]
     fn td_txt_is_graded_only_by_the_roots_grep_and_tools() {
-        crate::shared::assert_build_root_test(&super::recipe(), &["td-txt"], &["td-txt"]);
+        let tools = &["td-txt", "td-awk"];
+        crate::shared::assert_build_root_test(&super::recipe(), tools, tools);
     }
 }

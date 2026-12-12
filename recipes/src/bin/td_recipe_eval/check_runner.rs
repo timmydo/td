@@ -8348,6 +8348,7 @@ mod tests {
                 "td-agent",
                 "td-audio",
                 "td-authd",
+                "td-awk",
                 "td-boot",
                 "td-btrfs",
                 "td-busd",

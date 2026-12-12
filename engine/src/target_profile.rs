@@ -98,6 +98,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-agent",
     "td-audio",
     "td-authd",
+    "td-awk",
     "td-boot",
     "td-btrfs",
     "td-busd",
