@@ -1099,7 +1099,11 @@ fields and argument grammar are the consumer's `protocol` refusals.
 
 A success is `1 ID ok BODY`. The no_std formatter writes the body
 directly after the prefix. Its `success_len` counts the whole line in
-bytes. `append_ok` reserves that size once and preserves prior text on
+bytes. For a repeatable formatted body, `append_display_ok` uses
+`Success::measure` to keep short lines in caller scratch and count
+longer ones for a second pass without further growth. Both paths leave
+the transport to enforce the frame limit.
+`append_ok` reserves the exact size once and preserves prior text on
 refusal. `ok` returns the owned line or an empty result that fails
 framing if storage runs out. `ok_into` borrows caller storage.
 Formatting failure can leave a prefix there.

@@ -217,6 +217,35 @@ impl<B: core::fmt::Display> core::fmt::Display for Success<B> {
     }
 }
 
+impl<B: core::fmt::Display> Success<B> {
+    /// Count bytes while saving the line to scratch. If the returned size
+    /// exceeds scratch, discard its contents and render the same body into
+    /// larger storage. The body must be repeatable and own its own costs.
+    pub fn measure(&self, scratch: &mut [u8]) -> Result<usize> {
+        struct Measure<'a> {
+            scratch: &'a mut [u8],
+            bytes: Option<usize>,
+        }
+        impl core::fmt::Write for Measure<'_> {
+            fn write_str(&mut self, value: &str) -> core::fmt::Result {
+                let start = self.bytes.ok_or(core::fmt::Error)?;
+                self.bytes = start.checked_add(value.len());
+                let end = self.bytes.ok_or(core::fmt::Error)?;
+                if let Some(slot) = self.scratch.get_mut(start..end) {
+                    slot.copy_from_slice(value.as_bytes());
+                }
+                Ok(())
+            }
+        }
+        let mut measure = Measure {
+            scratch,
+            bytes: Some(0),
+        };
+        core::fmt::write(&mut measure, format_args!("{self}")).map_err(|_| Error::Limit)?;
+        measure.bytes.ok_or(Error::Limit)
+    }
+}
+
 /// The version and status fields plus two decimal u64s.
 pub const MAX_PENDING: usize = b"1\t\tpending\t".len() + 2 * 20;
 
@@ -460,5 +489,30 @@ mod tests {
         assert_eq!(TabsAndNewlines(value).to_string(), " 猫  \r\u{85}🙂 ");
         assert_eq!(Controls("").to_string(), "");
         assert_eq!(Controls("\n\t").to_string(), "  ");
+    }
+
+    #[test]
+    fn measuring_a_success_keeps_the_line_when_it_fits() {
+        let line = Success {
+            id: u64::MAX,
+            body: "ab\t猫",
+        };
+        let expected = line.to_string();
+        for room in 0..=expected.len() + 1 {
+            let mut out = vec![b'!'; room];
+            let count = line.measure(&mut out).unwrap();
+            assert_eq!(count, expected.len());
+            if let Some(bytes) = out.get(..count) {
+                assert_eq!(bytes, expected.as_bytes());
+            }
+        }
+        let bad = core::fmt::from_fn(|f| {
+            f.write_str("partial")?;
+            Err(core::fmt::Error)
+        });
+        assert_eq!(
+            Success { id: 0, body: bad }.measure(&mut []),
+            Err(Error::Limit)
+        );
     }
 }

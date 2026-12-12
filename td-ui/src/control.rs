@@ -88,6 +88,26 @@ pub fn append_ok(
     td_alloc::write_fmt_in(admission, out, format_args!("{line}")).map_err(|_| Error::Limit)
 }
 
+/// Append a repeatable formatted success with at most one growth.
+/// Small lines fit in stack scratch on the sizing pass.
+pub fn append_display_ok(
+    admission: &dyn td_alloc::Reservations,
+    out: &mut String,
+    id: u64,
+    body: impl core::fmt::Display,
+) -> Result<()> {
+    let line = td_encoding::control::Success { id, body };
+    let mut scratch = [0; 512];
+    let bytes = line.measure(&mut scratch)?;
+    if let Some(saved) = scratch.get(..bytes) {
+        let text = core::str::from_utf8(saved).map_err(|_| Error::Protocol)?;
+        return td_alloc::push_str_in(admission, out, text).map_err(|_| Error::Limit);
+    }
+    td_alloc::reserve_string_in(admission, out, bytes).map_err(|_| Error::Limit)?;
+    let fixed = td_alloc::Alloc::new(0);
+    td_alloc::write_fmt_in(&fixed, out, format_args!("{line}")).map_err(|_| Error::Limit)
+}
+
 /// Write a success line to caller storage. The body owns its formatting
 /// costs. A formatting or space failure can leave a prefix in the output.
 pub fn ok_into(id: u64, body: impl core::fmt::Display, out: &mut [u8]) -> Result<&str> {
@@ -839,5 +859,41 @@ mod tests {
         append_ok(&none, &mut out, 0, "").unwrap();
         assert_eq!(out, "1\t0\tok\t");
         assert_eq!(ok(u64::MAX, &body), format!("1\t{}\tok\t{body}", u64::MAX));
+    }
+
+    #[test]
+    fn formatted_success_admits_one_line_or_keeps_the_prefix() {
+        let none = td_alloc::Alloc::new(0);
+        for len in [30, 512, 4096, MAX_FRAME] {
+            let body = "x".repeat(len);
+            let mut out = String::from("猫");
+            assert_eq!(
+                append_display_ok(&none, &mut out, u64::MAX, &body),
+                Err(Error::Limit)
+            );
+            assert_eq!(out, "猫");
+            let expected = format!("猫1\t{}\tok\t{body}", u64::MAX);
+            append_display_ok(&td_alloc::Alloc::new(1), &mut out, u64::MAX, &body).unwrap();
+            assert_eq!(out, expected);
+            out.truncate("猫".len());
+            append_display_ok(&none, &mut out, u64::MAX, &body).unwrap();
+            assert_eq!(out, expected);
+        }
+        let mut out = String::from("prefix");
+        let calls = core::cell::Cell::new(0);
+        let large = "x".repeat(4096);
+        let bad = core::fmt::from_fn(|f| {
+            f.write_str(&large)?;
+            if calls.replace(1) == 0 {
+                Ok(())
+            } else {
+                Err(core::fmt::Error)
+            }
+        });
+        assert_eq!(
+            append_display_ok(&td_alloc::Alloc::new(1), &mut out, 4, bad),
+            Err(Error::Limit)
+        );
+        assert_eq!(out, "prefix");
     }
 }
