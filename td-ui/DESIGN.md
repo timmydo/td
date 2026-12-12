@@ -1079,6 +1079,9 @@ byte, the empty string spelled `-`. The no_std field encoder `hex_into`
 checks the field ceiling and output length before writing. A literal
 hyphen is `2d`. `unhex_into` decodes the same field
 into caller storage and returns `protocol` if the bytes do not fit.
+Owned `unhex` and `append_unhex` use the no_std `unhex_len` check to
+reject malformed fields before reserving storage. Refused growth
+returns `limit` and preserves any earlier bytes.
 `td-encoding::control::envelope` validates the version, the ID and the
 presence of a name. The UI maps its errors into the consumer’s error
 type. The consumer receives the borrowed name with the

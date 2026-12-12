@@ -2,7 +2,8 @@
 //! crate-level attribute and names its heap types as `td_std::string` and
 //! `td_std::vec`, so a crate built by a direct rustc can mount it as a
 //! module by `#[path]` (td-luks, td-firstboot) when that crate has a
-//! `td_std` (td-std/DESIGN.md, "Shape of a consumer").
+//! `td_std` (td-std/DESIGN.md, "Shape of a consumer"). The installer
+//! also compiles this file as a crate root.
 
 #![forbid(unsafe_code)]
 
@@ -41,10 +42,11 @@ pub fn hex_into(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
 /// length or any character outside `0-9a-f`: uppercase, whitespace and
 /// signs included, so one value has one spelling.
 pub fn from_hex(text: &str) -> Option<Vec<u8>> {
-    hex_pairs(text.as_bytes())?
-        .iter()
-        .map(decode_pair)
-        .collect()
+    decoded_hex(text)?.collect()
+}
+
+pub(crate) fn decoded_hex(text: &str) -> Option<impl ExactSizeIterator<Item = Option<u8>> + '_> {
+    Some(hex_pairs(text.as_bytes())?.iter().map(decode_pair))
 }
 
 /// Decode lowercase hexadecimal into the output prefix. Odd input lengths

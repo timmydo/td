@@ -165,6 +165,16 @@ pub fn hex_into<'a>(bytes: &[u8], out: &'a mut [u8]) -> Result<&'a str> {
     core::str::from_utf8(field).map_err(|_| Error::Protocol)
 }
 
+/// Validate before reserving storage for an owned byte field.
+pub fn unhex_len(value: &str) -> Result<usize> {
+    let mut bytes = crate::encoding::decoded_hex(hex_field(value)?).ok_or(Error::Protocol)?;
+    let len = bytes.len();
+    if !bytes.all(|byte| byte.is_some()) {
+        return Err(Error::Protocol);
+    }
+    Ok(len)
+}
+
 /// Borrow the bytes of one hex field in caller storage. A field outside the
 /// wire grammar or larger than the supplied buffer is a protocol error.
 /// After an invalid digit, storage may contain a decoded prefix.
@@ -362,5 +372,17 @@ mod tests {
         );
         assert_eq!(longest.len(), MAX_PENDING);
         assert_eq!(Pending { id: 0, job: 1 }.to_string(), "1\t0\tpending\t1");
+    }
+
+    #[test]
+    fn validated_field_size_matches_fixed_decoding() {
+        for value in ["-", "", "00", "ff", "0001", "01a", "0G", "22FF", "é", "2d"] {
+            assert_eq!(
+                unhex_len(value),
+                unhex_into(value, &mut [0; 8]).map(<[u8]>::len)
+            );
+        }
+        assert_eq!(unhex_len(&"a".repeat(MAX_FRAME)), Ok(MAX_FRAME / 2));
+        assert_eq!(unhex_len(&"a".repeat(MAX_FRAME + 2)), Err(Error::Protocol));
     }
 }

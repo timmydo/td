@@ -287,7 +287,27 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn unhex(value: &str) -> Result<Vec<u8>> {
-    td_encoding::from_hex(td_encoding::control::hex_field(value)?).ok_or(Error::Protocol)
+    let mut out = Vec::new();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    append_unhex(&admission, &mut out, value)?;
+    Ok(out)
+}
+
+/// Append one decoded field, preserving all prior bytes on refusal.
+pub fn append_unhex(
+    admission: &dyn td_alloc::Reservations,
+    out: &mut Vec<u8>,
+    value: &str,
+) -> Result<()> {
+    let len = td_encoding::control::unhex_len(value)?;
+    let start = out.len();
+    let end = start.checked_add(len).ok_or(Error::Limit)?;
+    td_alloc::resize_in(admission, out, end, 0).map_err(|_| Error::Limit)?;
+    let result = out
+        .get_mut(start..)
+        .ok_or(Error::Limit)
+        .and_then(|bytes| unhex_into(value, bytes).map(|_| ()));
+    result.inspect_err(|_| out.truncate(start))
 }
 
 pub use td_encoding::control::{hex_into, unhex_into};
@@ -760,5 +780,31 @@ mod tests {
             Err(Error::Limit)
         );
         assert_eq!(out, "seed");
+    }
+
+    #[test]
+    fn owned_hex_fields_validate_before_admission_and_reuse_storage() {
+        let none = td_alloc::Alloc::new(0);
+        let mut bytes = Vec::new();
+        for invalid in ["", "00a", "002F", "cczz", "--"] {
+            assert_eq!(
+                append_unhex(&none, &mut bytes, invalid),
+                Err(Error::Protocol)
+            );
+        }
+        append_unhex(&none, &mut bytes, "-").unwrap();
+        assert_eq!(append_unhex(&none, &mut bytes, "00"), Err(Error::Limit));
+        assert!(bytes.is_empty());
+        let once = td_alloc::Alloc::new(1);
+        append_unhex(&once, &mut bytes, "61ff").unwrap();
+        assert_eq!(bytes, [97, 255]);
+        assert_eq!(
+            append_unhex(&once, &mut bytes, "00xz"),
+            Err(Error::Protocol)
+        );
+        assert_eq!(bytes, [97, 255]);
+        bytes.reserve(2);
+        append_unhex(&none, &mut bytes, "0001").unwrap();
+        assert_eq!(bytes, [97, 255, 0, 1]);
     }
 }
