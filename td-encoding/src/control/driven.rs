@@ -2,6 +2,47 @@
 
 use crate::control;
 use td_std::string::String;
+use td_std::vec::Vec;
+
+/// Request bytes checked for a valid envelope and bounded field count.
+/// The consumer checks the verb and its arguments during dispatch.
+pub struct Payload {
+    bytes: Vec<u8>,
+}
+
+impl Payload {
+    /// The validated request line.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn validate(payload: &[u8]) -> Result<u64, control::Refusal<control::Error>> {
+        let line = control::envelope_as::<control::Error>(payload)?;
+        let id = line.id;
+        line.arguments_into(&mut [""; ARGUMENTS])
+            .map_err(|error| control::Refusal { id, error })?;
+        Ok(id)
+    }
+}
+
+impl control::Parse for Payload {
+    type Error = control::Error;
+
+    fn parse(payload: &[u8]) -> Result<Self, control::Refusal<control::Error>> {
+        let id = Self::validate(payload)?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let bytes = td_alloc::copy_vec(&admission, payload).map_err(|_| control::Refusal {
+            id,
+            error: control::Error::Limit,
+        })?;
+        Ok(Self { bytes })
+    }
+
+    fn parse_owned(bytes: Vec<u8>) -> Result<Self, control::Refusal<control::Error>> {
+        Self::validate(&bytes)?;
+        Ok(Self { bytes })
+    }
+}
 
 /// One state success in caller storage. The transport checks the final size.
 pub struct StateReply<'a> {
@@ -360,6 +401,29 @@ impl Outcome {
     }
 }
 
+/// Space for any successful outcome, reserved before dispatch.
+pub struct OutcomeReply<'a> {
+    id: u64,
+    out: &'a mut String,
+}
+
+impl<'a> OutcomeReply<'a> {
+    /// Only the destination stays borrowed while the consumer acts.
+    pub fn reserve(
+        admission: &dyn td_alloc::Reservations,
+        out: &'a mut String,
+        id: u64,
+    ) -> control::Result<Self> {
+        td_alloc::reserve_string_in(admission, out, Outcome::reply_capacity(id)?)
+            .map_err(|_| control::Error::Limit)?;
+        Ok(Self { id, out })
+    }
+
+    pub fn send(self, outcome: Outcome) -> control::Result<()> {
+        control::append_ok(&td_alloc::Alloc::new(0), self.out, self.id, outcome.word())
+    }
+}
+
 /// One semantic input, as the keyboard, pointer, compositor or clock would
 /// deliver it; the consumer's own key table turns a chord into an action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -667,5 +731,46 @@ mod tests {
             assert_eq!(out, expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn outcome_storage_survives_the_allowance_and_appends_once() -> control::Result<()> {
+        let mut out = String::from("猫");
+        let none = td_alloc::Alloc::new(0);
+        assert!(matches!(
+            OutcomeReply::reserve(&none, &mut out, 7),
+            Err(control::Error::Limit)
+        ));
+        assert_eq!(out, "猫");
+        for outcome in [Outcome::Changed, Outcome::Ignored, Outcome::Quit] {
+            out.truncate("猫".len());
+            let reply = {
+                let admission = td_alloc::Alloc::new(usize::from(outcome == Outcome::Changed));
+                OutcomeReply::reserve(&admission, &mut out, u64::MAX)?
+            };
+            reply.send(outcome)?;
+            assert_eq!(out, format!("猫1\t{}\tok\t{}", u64::MAX, outcome.word()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn payload_accepts_exactly_eight_empty_arguments_and_preserves_storage() {
+        use control::Parse;
+        let input = format!("1\t7\tcustom{}", "\t".repeat(ARGUMENTS));
+        let bytes = input.clone().into_bytes();
+        let ptr = bytes.as_ptr();
+        let owned = Payload::parse_owned(bytes).ok();
+        assert_eq!(owned.as_ref().map(|p| p.bytes().as_ptr()), Some(ptr));
+        let excess = format!("{input}\t").into_bytes();
+        let refusal = Payload::parse(&excess).err();
+        assert_eq!(
+            refusal,
+            Some(control::Refusal {
+                id: 7,
+                error: control::Error::Protocol
+            })
+        );
+        assert_eq!(Payload::parse_owned(excess).err(), refusal);
     }
 }

@@ -10,7 +10,7 @@
 //! reading verbs and passes acting ones through the consumer's own
 //! dispatch.
 
-use crate::control::{self, envelope, Envelope, ErrorCode, Parse, Refusal};
+use crate::control::{self, envelope, Envelope, ErrorCode, Refusal};
 use crate::raster::{self, Composition, Scale, Surface};
 use td_draw::readback::{Grid, ProseGlyph, Text};
 use td_draw::XrgbBuffer;
@@ -19,7 +19,7 @@ use td_encoding::control::driven::Readback;
 pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
 
 pub use td_encoding::control::driven::{
-    fnv1a64, CustomReply, Fnv1a64, Input, Outcome, PointerPhase, StateReply, StateWriter,
+    fnv1a64, CustomReply, Fnv1a64, Input, Outcome, Payload, PointerPhase, StateReply, StateWriter,
     ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
 };
 
@@ -104,50 +104,6 @@ impl Scratch {
     }
 }
 
-/// A request as the bounded worker hands it to a consumer's turn. The
-/// envelope and the field count are judged on the worker's thread, so a
-/// malformed frame is refused there without the consumer, as the
-/// transport promises; the bytes reach the turn, where `request` judges
-/// the verb and its fields against the consumer. `Worker<Payload>` is the
-/// socket wiring of a driven consumer.
-pub struct Payload {
-    bytes: Vec<u8>,
-}
-
-impl Payload {
-    /// The validated request line, for `request`.
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    fn validate(payload: &[u8]) -> Result<u64, Refusal<control::Error>> {
-        let line = envelope::<control::Error>(payload)?;
-        let id = line.id;
-        line.arguments_into(&mut [""; ARGUMENTS])
-            .map_err(|error| Refusal { id, error })?;
-        Ok(id)
-    }
-}
-
-impl Parse for Payload {
-    type Error = control::Error;
-
-    fn parse(payload: &[u8]) -> Result<Self, Refusal<control::Error>> {
-        let id = Self::validate(payload)?;
-        let admission = td_alloc::Alloc::UNLIMITED;
-        let bytes = td_alloc::copy_vec(&admission, payload).map_err(|_| Refusal {
-            id,
-            error: control::Error::Limit,
-        })?;
-        Ok(Self { bytes })
-    }
-
-    fn parse_owned(bytes: Vec<u8>) -> Result<Self, Refusal<control::Error>> {
-        Self::validate(&bytes)?;
-        Ok(Self { bytes })
-    }
-}
-
 fn dispatch<C: Controller>(
     scratch: &mut Scratch,
     controller: &mut C,
@@ -155,7 +111,7 @@ fn dispatch<C: Controller>(
     out: &mut String,
 ) -> Result<(), C::Error> {
     use control::Error::Protocol;
-    use td_encoding::control::driven::{parse, Request};
+    use td_encoding::control::driven::{parse, OutcomeReply, Request};
     let (id, name) = (line.id, line.name);
     let mut fields = [""; ARGUMENTS];
     let arguments = line.arguments_into(&mut fields)?;
@@ -243,20 +199,12 @@ fn dispatch<C: Controller>(
             return controller.request(name, arguments, CustomReply::new(id, out));
         }
     };
-    // Reserve for any outcome before the consumer can change state.
-    let capacity = Outcome::reply_capacity(id)?;
-    td_alloc::reserve_string_in(controller.reply_reservations(), out, capacity)
-        .map_err(|_| control::Error::Limit)?;
+    let reply = OutcomeReply::reserve(controller.reply_reservations(), out, id)?;
     let outcome = match command {
         Command::Action(action, rest) => controller.action(action, rest)?,
         Command::Input(input) => controller.input(input)?,
     };
-    Ok(control::append_ok(
-        controller.reply_reservations(),
-        out,
-        id,
-        outcome.word(),
-    )?)
+    Ok(reply.send(outcome)?)
 }
 
 /// Build a success line with a final hex field in one admitted allocation.

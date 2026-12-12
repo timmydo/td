@@ -1500,9 +1500,10 @@ body. Field spaces below denote literal Tabs.
 
 The reading verbs borrow the controller. For `action`, `key`, `held`,
 `pointer`, `wheel`, `resize`, `focus` and `tick`, the router checks the
-wire fields and uses the no_std `Outcome::reply_capacity` to reserve
-a complete outcome line through
-`reply_reservations` before calling the consumer. Admission refusal
+wire fields and uses the no_std `OutcomeReply::reserve` to admit
+a complete outcome line through `reply_reservations` before calling
+the consumer. The reservation borrows only the destination. Sending
+the outcome permits no further growth. Admission refusal
 selects `limit` without dispatch. As with other owned refusals, delivery
 requires storage for the diagnostic. Action-specific arguments and state
 admission remain the consumer's responsibility
@@ -1512,7 +1513,8 @@ size crosses the wire in pages under the frame ceiling, and `paint`
 repaints per request, so the pages of one frame are consistent only
 while the consumer's state is.
 
-A socket consumer runs `Worker<Payload>`: `Payload`'s `Parse` validates the
+A socket consumer runs `Worker<Payload>`. The no_std codec's `Payload`
+adopts the received vector through `Parse::parse_owned`. It validates the
 envelope and the field count on the worker's thread, so a malformed frame is
 refused there as the transport promises, and the turn answers each job with
 `request` over the payload's bytes, where the verb and its fields are judged
