@@ -711,6 +711,13 @@ pub mod p256 {
             Ok(out)
         }
 
+        /// The two 32-byte integers of an ECDSA signature over a SHA-256
+        /// digest the caller computed, with RFC 6979's deterministic nonce:
+        /// `sign_sha256` without the hash and the DER, for a TPM's Sign.
+        pub fn sign_digest(&self, digest: &[u8; 32]) -> Result<([u8; 32], [u8; 32]), Refused> {
+            sign_digest::<4, 32, Sha256>(p256_curve(), &self.scalar, digest, |_, block| block)
+        }
+
         /// A DER ECDSA signature over SHA-256 of `message`, with RFC 6979's
         /// deterministic nonce, so a failed RNG cannot repeat one.
         pub fn sign_sha256(&self, message: &[u8]) -> Result<Vec<u8>, Refused> {
@@ -1172,6 +1179,9 @@ mod tests {
         );
         p256::verify(&public, &digest, &signature).unwrap();
         assert!(p256::verify(&public, &Sha256::digest(b"other"), &signature).is_err());
+        // Over the same digest, `sign_digest` gives the same two integers.
+        let (r_digest, s_digest) = key.sign_digest(&digest).unwrap();
+        assert_eq!((r_digest.as_slice(), s_digest.as_slice()), (r, s));
     }
 
     #[test]

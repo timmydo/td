@@ -10,22 +10,22 @@ pub(crate) const FAILURE: u32 = 0x101;
 pub(crate) const DISABLED: u32 = 0x120;
 pub(crate) const AUTH_TYPE: u32 = 0x124;
 pub(crate) const AUTH_MISSING: u32 = 0x125;
+pub(crate) const PCR_CHANGED: u32 = 0x128;
+pub(crate) const AUTH_UNAVAILABLE: u32 = 0x12f;
 pub(crate) const COMMAND_SIZE: u32 = 0x142;
 pub(crate) const COMMAND_CODE: u32 = 0x143;
 pub(crate) const AUTHSIZE: u32 = 0x144;
 pub(crate) const AUTH_CONTEXT: u32 = 0x145;
-pub(crate) const PCR_CHANGED: u32 = 0x128;
-pub(crate) const AUTH_UNAVAILABLE: u32 = 0x12f;
-pub(crate) const LOCALITY: u32 = 0x907;
-pub(crate) const LOCKOUT: u32 = 0x921;
 
 // Format zero warnings.
 pub(crate) const OBJECT_MEMORY: u32 = 0x902;
 pub(crate) const SESSION_MEMORY: u32 = 0x903;
+pub(crate) const LOCALITY: u32 = 0x907;
 /// A handle not loaded, plus its position from zero.
 pub(crate) const REFERENCE_H0: u32 = 0x910;
 /// A session not loaded, plus its position from zero.
 pub(crate) const REFERENCE_S0: u32 = 0x918;
+pub(crate) const LOCKOUT: u32 = 0x921;
 
 // Format one, before a position is added.
 pub(crate) const ATTRIBUTES: u32 = 0x082;
@@ -40,10 +40,13 @@ pub(crate) const NONCE: u32 = 0x08f;
 pub(crate) const SCHEME: u32 = 0x092;
 pub(crate) const SIZE: u32 = 0x095;
 pub(crate) const SYMMETRIC: u32 = 0x096;
+pub(crate) const TAG: u32 = 0x097;
 pub(crate) const INSUFFICIENT: u32 = 0x09a;
+pub(crate) const SIGNATURE: u32 = 0x09b;
 pub(crate) const KEY: u32 = 0x09c;
 pub(crate) const POLICY_FAIL: u32 = 0x09d;
 pub(crate) const INTEGRITY: u32 = 0x09f;
+pub(crate) const TICKET: u32 = 0x0a1;
 pub(crate) const BAD_AUTH: u32 = 0x0a2;
 pub(crate) const POLICY_CC: u32 = 0x0a4;
 pub(crate) const CURVE: u32 = 0x0a6;

@@ -5,12 +5,12 @@ td cannot build: swtpm and libtpms need OpenSSL, GLib, json-glib and
 GnuTLS, none of which td builds, so every swtpm test runs on a host
 tool from outside td's graph. Today td-vtpm implements the commands
 firmware and a guest kernel send at boot and td's objects, sessions,
-policies and lockout hierarchy (below), and td-vmm presents it to UEFI
-guests (`td-vmm/DESIGN.md`, "UEFI boot"). td's TPM tests running
-against it in process in place of swtpm follow with its remaining
-commands. It implements only the part of TPM 2.0 (TCG TPM 2.0 Library,
-Parts 1 to 3) that td, its firmware and its kernel use, and answers
-anything else as unimplemented.
+policies, lockout hierarchy and signatures (below), and td-vmm presents
+it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"). td's TPM tests
+running against it in process in place of swtpm follow with its
+remaining commands. It implements only the part of TPM 2.0 (TCG TPM 2.0
+Library, Parts 1 to 3) that td, its firmware and its kernel use, and
+answers anything else as unimplemented.
 
 It is `std`, because td-primitives, its cryptography, is; it forbids
 `unsafe` and adds no syscall surface to `UNSAFE.md`. Its one
@@ -118,20 +118,20 @@ Resume keeps, the PCR update counter, the platform authorization, the
 | 0x12e | SetPrimaryPolicy | The lockout hierarchy's authPolicy: a SHA-256 digest, or empty with `TPM_ALG_NULL` |
 | 0x139 | DictionaryAttackLockReset | The failure count to zero |
 | 0x13a | DictionaryAttackParameters | Keeps the failure count, as the reference implementation does after its errata |
+| 0x15d | Sign | ECDSA with SHA-256 by an unrestricted key, over the digest sent |
+| 0x167 | LoadExternal | A P-256 signing key's public area alone, into the null hierarchy |
+| 0x177 | VerifySignature | ECDSA with SHA-256 |
 
 This is the set firmware and a Linux kernel without
 `CONFIG_TCG_TPM2_HMAC` issue at boot, td-boot's PCR 11 and
 td-protector's PCR 12 extensions, td-tpm's PCR-policy and
-PIN-authorized seals, and the lockout hierarchy td-tpm takes. The rest
-of td's use (the FIDO guest tests' signer and the kernel's resource
-manager) is specified here and not yet implemented; until each is, it
-answers like any unknown command:
+PIN-authorized seals, the lockout hierarchy td-tpm takes, and the
+FIDO guest tests' signer and td-secret's ES256 verifier. The rest of
+td's use, the kernel's resource manager, is specified here and not yet
+implemented; until it is, it answers like any unknown command:
 
 | Code | Command | td's use |
 |---|---|---|
-| 0x167 | LoadExternal | ECC P-256 ECDSA public key in the null hierarchy |
-| 0x177 | VerifySignature | ECDSA with SHA-256 |
-| 0x15d | Sign | ECDSA with SHA-256, for the FIDO guest tests |
 | 0x162, 0x161 | ContextSave, ContextLoad | The kernel's resource manager swaps every object and session through these |
 
 Every other command code answers `TPM_RC_COMMAND_CODE` (0x143). An
@@ -296,6 +296,29 @@ at its limit. libtpms, which td's swtpm oracles in td-tpm,
 td-protector and td-secret ran on, is the reference implementation, so
 those oracles' expectations carry over.
 
+**Signatures.** `LoadExternal` takes an empty private area, a P-256
+signing key's public area with its point, and `TPM_RH_NULL`; another
+hierarchy answers `TPM_RC_HIERARCHY` for it (0x3c5), a key that does
+not sign `TPM_RC_KEY` for the public area (0x2dc), and a point off the
+curve `TPM_RC_ECC_POINT` for it (0x2e7), as libtpms's
+`CryptValidateKeys` refuses it at load. `VerifySignature` takes a
+32-byte digest and an ECDSA signature with SHA-256 by a loaded key
+that signs, or answers `TPM_RC_ATTRIBUTES` for the handle (0x182); one
+that does not verify answers `TPM_RC_SIGNATURE` for the signature
+(0x2db). Its ticket is `TPM_ST_VERIFIED` with the key's hierarchy and,
+for the null hierarchy, no digest; otherwise an HMAC-SHA256 over the
+tag, the digest and the key's Name, keyed with the hierarchy's proof.
+`Sign` signs a 32-byte digest with a loaded private key that signs (a
+public-only one answers `TPM_RC_KEY`, 0x19c), under its ECDSA scheme
+when the command names none (`TPM_RC_SCHEME`, 0x2d2, when the key has
+none either), with RFC 6979's deterministic nonce (td-primitives'
+`sign_digest`), so a digest always signs to the same two integers. Its
+hash-check ticket must carry `TPM_ST_HASHCHECK` (`TPM_RC_TAG`, 0x3d7)
+and a hierarchy; an unrestricted key needs no ticket, but one with a
+digest must be the HMAC of the tag and the digest under that
+hierarchy's proof (`TPM_RC_TICKET`, 0x3e1), as in libtpms. No command
+here issues one.
+
 **Lockout hierarchy.** The lockout authorization admits the
 dictionary-attack commands and, with the platform's, `Clear` and
 `ClearControl`. Its authPolicy, which `SetPrimaryPolicy` sets and
@@ -396,3 +419,14 @@ restarted policy answers 0x99d; `SetPrimaryPolicy` refuses another
 hierarchy (0x184), a wrong size (0x1d5) and another hash (0x2c3); and
 `DictionaryAttackParameters` keeps the count, which
 `DictionaryAttackLockReset` clears.
+
+A null-hierarchy signer's `Sign` output verifies and repeats for the
+same digest, and its public area through `LoadExternal` verifies that
+signature and refuses a changed one (`src/tests/signatures.rs`).
+Through the client, `Sign` refuses a key with no scheme under
+`TPM_ALG_NULL` (0x2d2), a wrong ticket tag (0x3d7), a ticket naming no
+hierarchy (0x3c4), a forged ticket digest (0x3e1) and a public-only
+key (0x19c), and accepts a ticket the null proof keyed;
+`LoadExternal` refuses another hierarchy (0x3c5), a storage key
+(0x2dc) and a point off the curve (0x2e7); and `VerifySignature` by a
+storage key answers 0x182.

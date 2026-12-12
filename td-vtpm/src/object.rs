@@ -52,6 +52,7 @@ pub(crate) struct Public {
     pub(crate) unique_at: usize,
     /// An ECC key's point, when its `unique` holds one.
     pub(crate) point: Option<([u8; DIGEST], [u8; DIGEST])>,
+    pub(crate) ecdsa: bool,
 }
 
 /// Parses a TPMT_PUBLIC this TPM supports. An error is a format-one code
@@ -83,6 +84,7 @@ pub(crate) fn parse_public(bytes: &[u8]) -> Result<Public, u32> {
     let restricted = attributes & RESTRICTED != 0;
     let decrypt = attributes & DECRYPT != 0;
     let sign = attributes & SIGN != 0;
+    let mut ecdsa = false;
     match kind {
         Kind::Ecc => {
             let symmetric = match input.u16().ok_or(short)? {
@@ -95,7 +97,7 @@ pub(crate) fn parse_public(bytes: &[u8]) -> Result<Public, u32> {
                 }
                 _ => return Err(rc::SYMMETRIC),
             };
-            let ecdsa = match input.u16().ok_or(short)? {
+            ecdsa = match input.u16().ok_or(short)? {
                 ALG_NULL => false,
                 ALG_ECDSA => {
                     if input.u16().ok_or(short)? != SHA256 {
@@ -157,13 +159,19 @@ pub(crate) fn parse_public(bytes: &[u8]) -> Result<Public, u32> {
         policy_len: policy_bytes.len(),
         unique_at,
         point,
+        ecdsa,
     })
 }
 
 /// What an object holds besides its public area.
 pub(crate) enum Secret {
+    /// A public key loaded alone, to verify signatures.
+    None,
     Ecc([u8; DIGEST]),
-    Sealed { data: [u8; SEALED_MAX], len: usize },
+    Sealed {
+        data: [u8; SEALED_MAX],
+        len: usize,
+    },
 }
 
 /// A loaded object.
@@ -178,6 +186,8 @@ pub(crate) struct Object {
     pub(crate) policy: [u8; DIGEST],
     pub(crate) policy_len: usize,
     pub(crate) point: Option<([u8; DIGEST], [u8; DIGEST])>,
+    /// A signing key names ECDSA with SHA-256 as its scheme.
+    pub(crate) ecdsa: bool,
     pub(crate) auth: Auth,
     pub(crate) secret: Secret,
     /// A parent's protection seed, or a sealed object's seedValue.
@@ -207,6 +217,7 @@ impl Object {
             policy: parsed.policy,
             policy_len: parsed.policy_len,
             point: parsed.point,
+            ecdsa: parsed.ecdsa,
             auth,
             secret,
             seed,
@@ -244,6 +255,7 @@ impl Drop for Object {
     fn drop(&mut self) {
         ct::zero(&mut self.seed);
         match &mut self.secret {
+            Secret::None => {}
             Secret::Ecc(scalar) => ct::zero(scalar),
             Secret::Sealed { data, .. } => ct::zero(data),
         }

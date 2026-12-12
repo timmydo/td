@@ -212,3 +212,52 @@ pub(crate) fn agree(
         .agree(&uncompressed(x, y))
         .ok()
 }
+
+/// An ECDSA signature by `scalar` over a SHA-256 digest: (r, s).
+pub(crate) fn sign(
+    scalar: &[u8; DIGEST],
+    digest: &[u8; DIGEST],
+) -> Option<([u8; DIGEST], [u8; DIGEST])> {
+    SecretKey::from_bytes(scalar).ok()?.sign_digest(digest).ok()
+}
+
+/// The DER ECDSA signature of two integers of at most 32 bytes, into
+/// `out`; `None` for a zero or longer integer.
+fn der_signature<'a>(r: &[u8], s: &[u8], out: &'a mut [u8; 72]) -> Option<&'a [u8]> {
+    let mut len = 2;
+    for value in [r, s] {
+        let first = value.iter().position(|byte| *byte != 0)?;
+        let value = value.get(first..)?;
+        if value.len() > DIGEST {
+            return None;
+        }
+        let pad = usize::from(*value.first()? & 0x80 != 0);
+        *out.get_mut(len)? = 2;
+        *out.get_mut(len + 1)? = u8::try_from(value.len() + pad).ok()?;
+        len += 2;
+        if pad != 0 {
+            *out.get_mut(len)? = 0;
+            len += 1;
+        }
+        out.get_mut(len..len + value.len())?.copy_from_slice(value);
+        len += value.len();
+    }
+    *out.get_mut(0)? = 0x30;
+    *out.get_mut(1)? = u8::try_from(len - 2).ok()?;
+    out.get(..len)
+}
+
+/// Whether (r, s) is a P-256 ECDSA signature by (x, y) over `digest`.
+pub(crate) fn verify(
+    x: &[u8; DIGEST],
+    y: &[u8; DIGEST],
+    digest: &[u8],
+    r: &[u8],
+    s: &[u8],
+) -> bool {
+    let mut der = [0; 72];
+    match der_signature(r, s, &mut der) {
+        Some(der) => td_primitives::ec::p256::verify(&uncompressed(x, y), digest, der).is_ok(),
+        None => false,
+    }
+}

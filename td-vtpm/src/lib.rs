@@ -18,6 +18,9 @@ mod pcr;
 mod rc;
 mod session;
 mod sessions;
+#[cfg(test)]
+#[path = "tests/signatures.rs"]
+mod signatures;
 mod state;
 #[cfg(test)]
 #[path = "tests/vectors.rs"]
@@ -1019,8 +1022,16 @@ pub(crate) const COMMANDS: &[Command] = &[
         RHANDLE | DECRYPTS | ENCRYPTS,
         objects::load,
     ),
+    authorized(0x15d, OBJECT, 0, DECRYPTS, objects::sign),
     authorized(0x15e, OBJECT, 0, ENCRYPTS, objects::unseal),
     open(0x165, NONE, 0, 0, objects::flush_context),
+    open(
+        0x167,
+        NONE,
+        0,
+        RHANDLE | DECRYPTS | ENCRYPTS,
+        objects::load_external,
+    ),
     open(0x16b, POLICY, 0, 0, sessions::policy_auth_value),
     open(0x16c, POLICY, 0, 0, sessions::policy_command_code),
     open(
@@ -1030,6 +1041,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         RHANDLE | DECRYPTS | ENCRYPTS,
         sessions::start_auth_session,
     ),
+    open(0x177, OBJECT, 0, DECRYPTS, objects::verify_signature),
     open(0x17a, NONE, 0, 0, get_capability),
     open(0x17b, NONE, 0, ENCRYPTS, get_random),
     open(0x17c, NONE, 0, 0, get_test_result),
