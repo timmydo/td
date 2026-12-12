@@ -25,6 +25,34 @@ pub fn run_in(
     admission: &dyn td_alloc::Reservations,
     mut handle: impl FnMut(&[u8]) -> String,
 ) -> io::Result<()> {
+    read_frames(input, scratch, admission, |bytes| {
+        send(output, &handle(bytes))
+    })
+}
+
+/// Reuse caller input and response capacity across complete frames. The
+/// handler receives an empty response and owns its growth policy.
+pub fn run_reusing(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    scratch: &mut Vec<u8>,
+    reply: &mut String,
+    mut handle: impl FnMut(&[u8], &mut String),
+) -> io::Result<()> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    read_frames(input, scratch, &admission, |bytes| {
+        reply.clear();
+        handle(bytes, reply);
+        send(output, reply)
+    })
+}
+
+fn read_frames(
+    input: &mut impl Read,
+    scratch: &mut Vec<u8>,
+    admission: &dyn td_alloc::Reservations,
+    mut respond: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
     loop {
         let mut header = [0u8; 4];
         // EOF between frames is normal. A partial header is an error.
@@ -50,17 +78,20 @@ pub fn run_in(
         td_alloc::resize_in(admission, scratch, length, 0)
             .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         input.read_exact(scratch)?;
-        let reply = handle(scratch);
-        // The owned refusal path can have exhausted even diagnostic storage.
-        if reply.is_empty() {
-            return Err(io::ErrorKind::Other.into());
-        }
-        let header = frame::header(reply.len(), MAX_FRAME)
-            .map_err(|error| io::Error::other(Error::from(error)))?;
-        output.write_all(&header)?;
-        output.write_all(reply.as_bytes())?;
-        output.flush()?;
+        respond(scratch)?;
     }
+}
+
+fn send(output: &mut impl Write, reply: &str) -> io::Result<()> {
+    // The owned refusal path can have exhausted even diagnostic storage.
+    if reply.is_empty() {
+        return Err(io::ErrorKind::Other.into());
+    }
+    let header = frame::header(reply.len(), MAX_FRAME)
+        .map_err(|error| io::Error::other(Error::from(error)))?;
+    output.write_all(&header)?;
+    output.write_all(reply.as_bytes())?;
+    output.flush()
 }
 
 #[cfg(test)]
@@ -227,5 +258,33 @@ mod tests {
         assert!(run(&mut request.as_slice(), &mut Vec::new(), |_| "x"
             .repeat(MAX_FRAME))
         .is_ok());
+    }
+
+    #[test]
+    fn reusable_output_starts_empty_even_after_an_earlier_success() {
+        let mut stream = frame(b"one").unwrap();
+        stream.extend(frame(b"two").unwrap());
+        let mut output = Vec::new();
+        let mut scratch = Vec::with_capacity(3);
+        let mut reply = String::with_capacity(16);
+        reply.push_str("stale");
+        let ptr = reply.as_ptr();
+        let error = run_reusing(
+            &mut Bytewise(&stream),
+            &mut output,
+            &mut scratch,
+            &mut reply,
+            |bytes, out| {
+                assert!(out.is_empty());
+                assert_eq!(out.as_ptr(), ptr);
+                if bytes == b"one" {
+                    out.push_str("first");
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(replies(&output), ["first"]);
+        assert!(reply.is_empty());
     }
 }

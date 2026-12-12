@@ -869,13 +869,18 @@ of its own files may name each module.
 - `control`: `MAX_FRAME`; `Error` (`Protocol`, `Limit`) with its `code`,
   and `Result`; `ErrorCode`, the one method a consumer's error type gives
   so its codes can travel, and `valid_code`, the grammar of a code;
-  `Refusal<E>` (`id`, `error`) with `response`, the error line, and `ok`,
-  the success line; `Parse`, the request type a worker parses off the
+  `Refusal<E>` (`id`, `error`) with `response`, `response_in`,
+  `response_into` and `append_response` for the error line, `ok` and
+  `ok_into` for success, `Pending` for job admission, and `Reply` for
+  bounded writes including `reserved` and `success` groups. `MAX_REFUSAL`
+  and `MAX_PENDING` bound the error and pending lines.
+  `Parse`, the request type a worker parses off the
   wire; `Decoder` (`push`, `push_with`, `payload`, `finish`), `frame`,
   `frame_into` and `append_frame`; `Envelope`
   (`id`, `name`, `args`) and `envelope`, generic over the consumer's error
   so its parser can `?` through; and the codecs `decimal`, `size`,
-  `boolean`, `hex` and `unhex`.
+  `boolean`, `HexField`, `hex`, `hex_into`, `unhex`, `unhex_into` and
+  `append_unhex`.
 - `control_socket`: `Socket` with `bind`, `accept` and `close`, the
   private listener publication under "Private socket publication" below.
 - `control_worker`: `CONNECTIONS`; `Worker<R>` (`start` and
@@ -883,8 +888,9 @@ of its own files may name each module.
   `try_request`, `close`) and `Job<R>` (`request`, `is_live`,
   `respond_with`, `respond`), the bounded transport under "Bounded
   worker" below.
-- `replay`: `run` and `run_in`, the consecutive-frame runner over a
-  consumer's handler.
+- `replay` provides the consecutive-frame runner over a consumer's
+  handler. `run` owns the input scratch, `run_in` borrows it with an
+  admission policy and `run_reusing` borrows input and reply storage.
 - `driven`: `KEY_BYTES`, `ARGUMENTS`, `PAGE_BYTES` and `WHEEL_LIMIT`;
   `PointerPhase`, `Input` (a key, the held roles, a pointer phase, wheel
   travel, a resize, focus, a tick) and `Outcome` with its `word`; `Binding`, one
@@ -1362,8 +1368,11 @@ promise about filesystem operations or host scheduling.
 one framed reply per frame, produced by the consumer's handler, to a
 writer, flushing after each. `run_in` reuses caller scratch and checks
 admission before each growth. On refusal the body is unread and the
-handler is skipped. `run` supplies one vector per session. Both check
-the reply length before writing the header and body separately.
+handler is skipped. `run` supplies one vector per session.
+`run_reusing` takes both input scratch and a caller reply string.
+It clears the reply before each callback. The handler controls reply
+growth. All paths check the reply length before writing the header
+and body separately.
 EOF between frames ends the session
 normally; a partial header, a zero or over-ceiling length, a short body
 or a reply the frame encoder refuses is an error that ends it. The runner
