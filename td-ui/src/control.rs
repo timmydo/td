@@ -6,9 +6,10 @@
 //! maps `Error` into its own error type, whose codes travel in a `Refusal`.
 
 pub use td_encoding::control::{
-    append_display_ok, append_ok, boolean, decimal, envelope_as as envelope, ok_into, size,
-    valid_code, Envelope, Error, ErrorCode, Field, Fields, HexField, Parse, Pending, Refusal,
-    Reply, Result, TextField, MAX_FRAME, MAX_PENDING, MAX_REFUSAL,
+    append_display_ok, append_frame, append_ok, append_unhex, boolean, decimal,
+    envelope_as as envelope, frame_into, hex_into, ok_into, size, unhex_into, valid_code, Decoder,
+    Envelope, Error, ErrorCode, Field, Fields, HexField, Parse, Pending, Refusal, Reply, Result,
+    TextField, MAX_FRAME, MAX_PENDING, MAX_REFUSAL,
 };
 
 /// `1 ID ok BODY`, the success line every consumer answers with.
@@ -19,55 +20,6 @@ pub fn ok(id: u64, body: &str) -> String {
         out.clear();
     }
     out
-}
-
-/// One length-prefixed frame. Any refusal poisons it and drops partial text.
-#[derive(Default)]
-pub struct Decoder(td_encoding::frame::Decoder<Vec<u8>, MAX_FRAME>);
-
-impl Decoder {
-    pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
-        let admission = td_alloc::Alloc::UNLIMITED;
-        self.push_with(bytes, |size| td_alloc::filled_vec(&admission, size, 0).ok())
-    }
-
-    /// Supply an exact payload buffer only when a valid header completes.
-    pub fn push_with(
-        &mut self,
-        bytes: &[u8],
-        provide: impl FnOnce(usize) -> Option<Vec<u8>>,
-    ) -> Result<()> {
-        Ok(self.0.feed(bytes, provide)?)
-    }
-
-    pub fn payload(&self) -> Option<&[u8]> {
-        self.0.payload()
-    }
-
-    pub fn finish(self) -> Result<Vec<u8>> {
-        Ok(self.0.finish()?)
-    }
-}
-
-pub fn frame_into<'a>(payload: &[u8], out: &'a mut [u8]) -> Result<&'a [u8]> {
-    Ok(td_encoding::frame::encode_into(payload, out, MAX_FRAME)?)
-}
-
-/// Append a whole frame, leaving earlier bytes untouched on refusal.
-pub fn append_frame(
-    admission: &dyn td_alloc::Reservations,
-    out: &mut Vec<u8>,
-    payload: &[u8],
-) -> Result<()> {
-    let header = td_encoding::frame::header(payload.len(), MAX_FRAME)?;
-    let start = out.len();
-    let end = start
-        .checked_add(header.len())
-        .and_then(|n| n.checked_add(payload.len()))
-        .ok_or(Error::Limit)?;
-    td_alloc::resize_in(admission, out, end, 0).map_err(|_| Error::Limit)?;
-    frame_into(payload, out.get_mut(start..).ok_or(Error::Limit)?)?;
-    Ok(())
 }
 
 pub fn frame(payload: &[u8]) -> Result<Vec<u8>> {
@@ -91,25 +43,6 @@ pub fn unhex(value: &str) -> Result<Vec<u8>> {
     append_unhex(&admission, &mut out, value)?;
     Ok(out)
 }
-
-/// Append one decoded field, preserving all prior bytes on refusal.
-pub fn append_unhex(
-    admission: &dyn td_alloc::Reservations,
-    out: &mut Vec<u8>,
-    value: &str,
-) -> Result<()> {
-    let len = td_encoding::control::unhex_len(value)?;
-    let start = out.len();
-    let end = start.checked_add(len).ok_or(Error::Limit)?;
-    td_alloc::resize_in(admission, out, end, 0).map_err(|_| Error::Limit)?;
-    let result = out
-        .get_mut(start..)
-        .ok_or(Error::Limit)
-        .and_then(|bytes| unhex_into(value, bytes).map(|_| ()));
-    result.inspect_err(|_| out.truncate(start))
-}
-
-pub use td_encoding::control::{hex_into, unhex_into};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -149,49 +82,6 @@ mod tests {
                 vec!["1".into(), "0".into(), "0".into(), "4".into()]
             )
         );
-    }
-
-    #[test]
-    fn only_completing_a_valid_header_needs_payload_storage() {
-        let mut decoder = Decoder::default();
-        decoder.push_with(b"\0\0\0", |_| None).unwrap();
-        assert_eq!(decoder.push_with(b"\x03abc", |_| None), Err(Error::Limit));
-        assert_eq!(decoder.push(b"abc"), Err(Error::Protocol));
-        assert_eq!(decoder.finish(), Err(Error::Protocol));
-
-        let mut storage = vec![0; 3];
-        let ptr = storage.as_ptr();
-        let mut decoder = Decoder::default();
-        decoder
-            .push_with(b"\0\0\0\x03a", |_| Some(std::mem::take(&mut storage)))
-            .unwrap();
-        decoder.push_with(b"bc", |_| None).unwrap();
-        let payload = decoder.finish().unwrap();
-        assert_eq!(payload.as_ptr(), ptr);
-        assert_eq!(payload, b"abc");
-    }
-
-    #[test]
-    fn framing_checks_the_length_before_admission() {
-        let one = td_alloc::Alloc::new(1);
-        let mut framed = Vec::new();
-        assert_eq!(append_frame(&one, &mut framed, b""), Err(Error::Protocol));
-        assert_eq!(
-            append_frame(&one, &mut framed, &vec![0; MAX_FRAME + 1]),
-            Err(Error::Limit)
-        );
-        let mut out = [0; 7];
-        append_frame(&one, &mut framed, b"abc").unwrap();
-        assert_eq!(framed, frame_into(b"abc", &mut out).unwrap());
-        assert_eq!(
-            append_frame(&one, &mut framed, &vec![0; MAX_FRAME]),
-            Err(Error::Limit)
-        );
-        assert_eq!(framed, out);
-        framed.clear();
-        append_frame(&one, &mut framed, b"abc").unwrap();
-        assert_eq!(framed, out);
-        assert_eq!(frame_into(b"abcd", &mut out), Err(Error::Limit));
     }
 
     #[test]
@@ -463,31 +353,5 @@ mod tests {
         assert_eq!(ok_into(0, "", &mut out), Ok("1\t0\tok\t"));
         let body = "x".repeat(MAX_FRAME);
         assert_eq!(ok(u64::MAX, &body), format!("1\t{}\tok\t{body}", u64::MAX));
-    }
-
-    #[test]
-    fn owned_hex_fields_validate_before_admission_and_reuse_storage() {
-        let none = td_alloc::Alloc::new(0);
-        let mut bytes = Vec::new();
-        for invalid in ["", "00a", "002F", "cczz", "--"] {
-            assert_eq!(
-                append_unhex(&none, &mut bytes, invalid),
-                Err(Error::Protocol)
-            );
-        }
-        append_unhex(&none, &mut bytes, "-").unwrap();
-        assert_eq!(append_unhex(&none, &mut bytes, "00"), Err(Error::Limit));
-        assert!(bytes.is_empty());
-        let once = td_alloc::Alloc::new(1);
-        append_unhex(&once, &mut bytes, "61ff").unwrap();
-        assert_eq!(bytes, [97, 255]);
-        assert_eq!(
-            append_unhex(&once, &mut bytes, "00xz"),
-            Err(Error::Protocol)
-        );
-        assert_eq!(bytes, [97, 255]);
-        bytes.reserve(2);
-        append_unhex(&none, &mut bytes, "0001").unwrap();
-        assert_eq!(bytes, [97, 255, 0, 1]);
     }
 }

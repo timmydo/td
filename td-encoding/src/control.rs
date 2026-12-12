@@ -1,9 +1,11 @@
 //! Wire grammar of td's tab-separated driving protocol.
 
 pub mod actions;
+mod buffer;
 pub mod driven;
 mod refusal;
 mod reply;
+pub use buffer::{append_frame, append_unhex, frame_into, Decoder};
 pub use refusal::{envelope_as, Parse, Refusal};
 pub use reply::{append_display_ok, append_ok, ok_into, Reply};
 

@@ -1067,7 +1067,9 @@ no read or EOF check. Empty input chunks make no progress. The decoder
 allocates at most one MiB of payload storage, only after validating the
 length. The no_std decoder asks its caller for exactly the declared
 storage once, on header completion. It accepts a borrowed slice or an
-owned buffer. The UI adapter's `push_with` takes a caller-provided
+owned buffer. The UI reexports the no_std control codec's `Decoder`,
+`frame_into`, `append_frame` and `append_unhex`. Both append operations
+restore the original length on error. `push_with` takes a caller-provided
 vector and refuses with `limit` if unavailable or the wrong length.
 `push` uses a fallible reservation. The full storage is acquired
 before body bytes arrive, so the worker budgets each admitted connection
