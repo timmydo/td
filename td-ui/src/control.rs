@@ -6,64 +6,10 @@
 //! maps `Error` into its own error type, whose codes travel in a `Refusal`.
 
 pub use td_encoding::control::{
-    boolean, decimal, size, valid_code, Error, ErrorCode, Field, Fields, HexField, Pending, Reply,
-    Result, TextField, MAX_FRAME, MAX_PENDING, MAX_REFUSAL,
+    append_display_ok, append_ok, boolean, decimal, envelope_as as envelope, ok_into, size,
+    valid_code, Envelope, Error, ErrorCode, Field, Fields, HexField, Parse, Pending, Refusal,
+    Reply, Result, TextField, MAX_FRAME, MAX_PENDING, MAX_REFUSAL,
 };
-
-/// A request refused before or after parsing: the recovered ID (zero when
-/// the failure came before one was read) and the error whose code the
-/// response line carries.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Refusal<E = Error> {
-    pub id: u64,
-    pub error: E,
-}
-
-impl<E: ErrorCode> Refusal<E> {
-    /// `1 ID error CODE HEX`, the diagnostic being the code's own bytes.
-    /// If even the error line cannot grow, the empty result fails framing.
-    pub fn response(&self) -> String {
-        self.response_in(String::new())
-    }
-
-    /// Replace the contents of a caller buffer with a refusal or an empty line.
-    pub fn response_in(&self, mut out: String) -> String {
-        let admission = td_alloc::Alloc::UNLIMITED;
-        out.clear();
-        if self.append_response(&admission, &mut out).is_err() {
-            out.clear();
-        }
-        out
-    }
-
-    /// Append the owned API's line, preserving existing text on refusal.
-    pub fn append_response(
-        &self,
-        admission: &dyn td_alloc::Reservations,
-        out: &mut String,
-    ) -> Result<()> {
-        let code = self.error.code();
-        let line = td_encoding::control::RefusalLine { id: self.id, code };
-        if valid_code(code) {
-            let mut scratch = [0; MAX_REFUSAL];
-            let text = td_alloc::format_into(&mut scratch, format_args!("{line}"))
-                .map_err(|_| Error::Limit)?;
-            td_alloc::push_str_in(admission, out, text).map_err(|_| Error::Limit)
-        } else {
-            td_alloc::write_fmt_in(admission, out, format_args!("{line}")).map_err(|_| Error::Limit)
-        }
-    }
-
-    /// Validate the code before writing. Short storage can contain a prefix.
-    pub fn response_into<'a>(&self, out: &'a mut [u8]) -> Result<&'a str> {
-        let code = self.error.code();
-        if !valid_code(code) {
-            return Err(Error::Protocol);
-        }
-        let line = td_encoding::control::RefusalLine { id: self.id, code };
-        td_alloc::format_into(out, format_args!("{line}")).map_err(|_| Error::Limit)
-    }
-}
 
 /// `1 ID ok BODY`, the success line every consumer answers with.
 pub fn ok(id: u64, body: &str) -> String {
@@ -73,59 +19,6 @@ pub fn ok(id: u64, body: &str) -> String {
         out.clear();
     }
     out
-}
-
-/// Append one complete success line. The frame encoder checks its size.
-pub fn append_ok(
-    admission: &dyn td_alloc::Reservations,
-    out: &mut String,
-    id: u64,
-    body: &str,
-) -> Result<()> {
-    let bytes = td_encoding::control::success_len(id, body.len())?;
-    td_alloc::reserve_string_in(admission, out, bytes).map_err(|_| Error::Limit)?;
-    let line = td_encoding::control::Success { id, body };
-    td_alloc::write_fmt_in(admission, out, format_args!("{line}")).map_err(|_| Error::Limit)
-}
-
-/// Append a repeatable formatted success with at most one growth.
-/// Small lines fit in stack scratch on the sizing pass.
-pub fn append_display_ok(
-    admission: &dyn td_alloc::Reservations,
-    out: &mut String,
-    id: u64,
-    body: impl core::fmt::Display,
-) -> Result<()> {
-    let line = td_encoding::control::Success { id, body };
-    let mut scratch = [0; 512];
-    let bytes = line.measure(&mut scratch)?;
-    if let Some(saved) = scratch.get(..bytes) {
-        let text = core::str::from_utf8(saved).map_err(|_| Error::Protocol)?;
-        return td_alloc::push_str_in(admission, out, text).map_err(|_| Error::Limit);
-    }
-    td_alloc::reserve_string_in(admission, out, bytes).map_err(|_| Error::Limit)?;
-    let fixed = td_alloc::Alloc::new(0);
-    td_alloc::write_fmt_in(&fixed, out, format_args!("{line}")).map_err(|_| Error::Limit)
-}
-
-/// Write a success line to caller storage. The body owns its formatting
-/// costs. A formatting or space failure can leave a prefix in the output.
-pub fn ok_into(id: u64, body: impl core::fmt::Display, out: &mut [u8]) -> Result<&str> {
-    let line = td_encoding::control::Success { id, body };
-    td_alloc::format_into(out, format_args!("{line}")).map_err(|_| Error::Limit)
-}
-
-/// A request type the worker parses on its own thread, before any consumer
-/// state is touched. The refusal is complete: its response line is written
-/// back without consulting the consumer.
-pub trait Parse: Sized + Send + 'static {
-    type Error: ErrorCode;
-    fn parse(payload: &[u8]) -> std::result::Result<Self, Refusal<Self::Error>>;
-
-    /// Apply the same checks as `parse`, optionally retaining the wire buffer.
-    fn parse_owned(payload: Vec<u8>) -> std::result::Result<Self, Refusal<Self::Error>> {
-        Self::parse(&payload)
-    }
 }
 
 /// One length-prefixed frame. Any refusal poisons it and drops partial text.
@@ -182,16 +75,6 @@ pub fn frame(payload: &[u8]) -> Result<Vec<u8>> {
     let admission = td_alloc::Alloc::UNLIMITED;
     append_frame(&admission, &mut out, payload)?;
     Ok(out)
-}
-
-pub use td_encoding::control::Envelope;
-
-/// Lift the shared grammar's refusal into the consumer's error type.
-pub fn envelope<E: From<Error>>(input: &[u8]) -> std::result::Result<Envelope<'_>, Refusal<E>> {
-    td_encoding::control::envelope(input).map_err(|(id, error)| Refusal {
-        id,
-        error: error.into(),
-    })
 }
 
 /// Lowercase hex, two digits per byte; the empty string is `-`.
@@ -529,36 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn refusal_storage_covers_the_longest_line_and_checks_the_code() {
-        struct Code(&'static str);
-        impl ErrorCode for Code {
-            fn code(&self) -> &'static str {
-                self.0
-            }
-        }
-        let mut out = [0; MAX_REFUSAL];
-        let refusal = Refusal {
-            id: u64::MAX,
-            error: Code("0123456789abcdef0123456789abcdef"),
-        };
-        assert_eq!(refusal.response_into(&mut out).unwrap(), refusal.response());
-        assert_eq!(refusal.response().len(), MAX_REFUSAL);
-        assert_eq!(
-            refusal.response_into(out.get_mut(..MAX_REFUSAL - 1).unwrap()),
-            Err(Error::Limit)
-        );
-        let invalid = Refusal {
-            id: 1,
-            error: Code("not valid"),
-        };
-        assert_eq!(invalid.response_into(&mut out), Err(Error::Protocol));
-        assert_eq!(
-            invalid.response(),
-            "1\t1\terror\tnot valid\t6e6f742076616c6964"
-        );
-    }
-
-    #[test]
     fn arbitrary_bytes_have_closed_error_paths_as_headers_and_as_payloads() {
         let mut completed = 0;
         for seed in 0u64..1000 {
@@ -596,6 +449,7 @@ mod tests {
         let body = "one\t猫";
         let mut out = [b'!'; 64];
         let expected = ok(u64::MAX, body);
+        assert_eq!(expected, format!("1\t{}\tok\t{body}", u64::MAX));
         assert_eq!(ok_into(u64::MAX, body, &mut out).unwrap(), expected);
         assert_eq!(out.get(expected.len()), Some(&b'!'));
         assert_eq!(
@@ -607,24 +461,8 @@ mod tests {
             Err(Error::Limit)
         );
         assert_eq!(ok_into(0, "", &mut out), Ok("1\t0\tok\t"));
-    }
-
-    #[test]
-    fn refusal_growth_preserves_prefix_and_fails_closed_without_storage() {
-        let refusal = Refusal {
-            id: 1234,
-            error: Error::Limit,
-        };
-        let none = td_alloc::Alloc::new(0);
-        let mut out = String::new();
-        assert_eq!(refusal.append_response(&none, &mut out), Err(Error::Limit));
-        assert!(out.is_empty());
-        let mut out = String::from("prefix");
-        assert_eq!(refusal.append_response(&none, &mut out), Err(Error::Limit));
-        assert_eq!(out, "prefix");
-        out.reserve(MAX_REFUSAL);
-        refusal.append_response(&none, &mut out).unwrap();
-        assert_eq!(out, format!("prefix{}", refusal.response()));
+        let body = "x".repeat(MAX_FRAME);
+        assert_eq!(ok(u64::MAX, &body), format!("1\t{}\tok\t{body}", u64::MAX));
     }
 
     #[test]
@@ -651,56 +489,5 @@ mod tests {
         bytes.reserve(2);
         append_unhex(&none, &mut bytes, "0001").unwrap();
         assert_eq!(bytes, [97, 255, 0, 1]);
-    }
-
-    #[test]
-    fn success_append_admits_a_whole_line_and_reuses_capacity() {
-        let none = td_alloc::Alloc::new(0);
-        let mut out = String::from("猫");
-        let body = "x".repeat(MAX_FRAME);
-        assert_eq!(append_ok(&none, &mut out, 1, &body), Err(Error::Limit));
-        assert_eq!(out, "猫");
-        append_ok(&td_alloc::Alloc::new(1), &mut out, u64::MAX, &body).unwrap();
-        assert_eq!(out, format!("猫1\t{}\tok\t{body}", u64::MAX));
-        out.clear();
-        append_ok(&none, &mut out, 0, "").unwrap();
-        assert_eq!(out, "1\t0\tok\t");
-        assert_eq!(ok(u64::MAX, &body), format!("1\t{}\tok\t{body}", u64::MAX));
-    }
-
-    #[test]
-    fn formatted_success_admits_one_line_or_keeps_the_prefix() {
-        let none = td_alloc::Alloc::new(0);
-        for len in [30, 512, 4096, MAX_FRAME] {
-            let body = "x".repeat(len);
-            let mut out = String::from("猫");
-            assert_eq!(
-                append_display_ok(&none, &mut out, u64::MAX, &body),
-                Err(Error::Limit)
-            );
-            assert_eq!(out, "猫");
-            let expected = format!("猫1\t{}\tok\t{body}", u64::MAX);
-            append_display_ok(&td_alloc::Alloc::new(1), &mut out, u64::MAX, &body).unwrap();
-            assert_eq!(out, expected);
-            out.truncate("猫".len());
-            append_display_ok(&none, &mut out, u64::MAX, &body).unwrap();
-            assert_eq!(out, expected);
-        }
-        let mut out = String::from("prefix");
-        let calls = core::cell::Cell::new(0);
-        let large = "x".repeat(4096);
-        let bad = core::fmt::from_fn(|f| {
-            f.write_str(&large)?;
-            if calls.replace(1) == 0 {
-                Ok(())
-            } else {
-                Err(core::fmt::Error)
-            }
-        });
-        assert_eq!(
-            append_display_ok(&td_alloc::Alloc::new(1), &mut out, 4, bad),
-            Err(Error::Limit)
-        );
-        assert_eq!(out, "prefix");
     }
 }

@@ -2,8 +2,10 @@
 
 pub mod actions;
 pub mod driven;
+mod refusal;
 mod reply;
-pub use reply::Reply;
+pub use refusal::{envelope_as, Parse, Refusal};
+pub use reply::{append_display_ok, append_ok, ok_into, Reply};
 
 pub const MAX_FRAME: usize = 1024 * 1024;
 

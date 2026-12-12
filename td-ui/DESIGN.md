@@ -1091,13 +1091,16 @@ Owned `unhex` and `append_unhex` use the no_std `unhex_len` check to
 reject malformed fields before reserving storage. Refused growth
 returns `limit` and preserves any earlier bytes.
 `td-encoding::control::envelope` validates the version, the ID and the
-presence of a name. The UI maps its errors into the consumer’s error
-type. The consumer receives the borrowed name with the
+presence of a name. Its `envelope_as` maps errors into the consumer’s
+type and keeps the recovered ID. The UI reexports it as `envelope`,
+along with the no_std `Parse` trait and `Refusal`. The consumer
+receives the borrowed name with the
 remaining fields as a bounded iterator, never a vector proportional to
 the Tab bytes in an untrusted payload; unknown names, missing or extra
 fields and argument grammar are the consumer's `protocol` refusals.
 
-A success is `1 ID ok BODY`. The no_std formatter writes the body
+A success is `1 ID ok BODY`. The no_std codec owns fixed and growable
+success writers, reexported by the UI. The formatter writes the body
 directly after the prefix. Its `success_len` counts the whole line in
 bytes. For a repeatable formatted body, `append_display_ok` uses
 `Success::measure` to keep short lines in caller scratch and count
