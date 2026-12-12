@@ -1093,7 +1093,12 @@ The frame encoder checks the final size. `Reply` appends formatted
 fields to caller storage under a reservation allowance and a byte
 ceiling of at most `MAX_FRAME`, counting any prior bytes. `success`
 restores the original length on a returned error. Reserved capacity
-remains reusable. `HexField` streams bytes through the no_std formatter.
+remains reusable. `reserved` checks the byte ceiling and reserves a
+whole group before calling its body. That writer cannot grow storage or
+exceed the group size. Failure discards the group's bytes. A caller
+that changes state must cover all possible replies in the reservation,
+since rollback applies only to the bytes. `HexField` streams bytes
+through the no_std formatter.
 A consumer with asynchronous jobs can reply `1 ID pending JOB` on
 admission. The no_std `Pending` formatter takes the request and job IDs
 as unsigned 64-bit integers. `MAX_PENDING` covers both at full width.

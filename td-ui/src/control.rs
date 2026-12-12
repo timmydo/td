@@ -152,6 +152,29 @@ impl<'a> Reply<'a> {
         Ok(())
     }
 
+    /// Reserve one complete group before invoking the callback. Writes
+    /// through its writer cannot grow storage. Choose a bound covering
+    /// every outcome before performing effects that cannot be rolled back.
+    pub fn reserved<E: From<Error>>(
+        &mut self,
+        bytes: usize,
+        body: impl FnOnce(&mut Reply<'_>) -> core::result::Result<(), E>,
+    ) -> core::result::Result<(), E> {
+        self.reserve_bytes(bytes)?;
+        let end = self.out.len().checked_add(bytes).ok_or(Error::Limit)?;
+        self.group(end, body)
+    }
+
+    fn group<E>(
+        &mut self,
+        limit: usize,
+        body: impl FnOnce(&mut Reply<'_>) -> core::result::Result<(), E>,
+    ) -> core::result::Result<(), E> {
+        let start = self.out.len();
+        let mut fields = Reply::bounded(self.out, limit, self.admission);
+        body(&mut fields).inspect_err(|_| self.out.truncate(start))
+    }
+
     /// Append a success prefix and its body together. A body error keeps
     /// its type and discards all bytes appended for this reply.
     /// The body cannot swap in a different writer as the rollback target.
@@ -169,10 +192,10 @@ impl<'a> Reply<'a> {
         id: u64,
         body: impl FnOnce(&mut Reply<'_>) -> core::result::Result<(), E>,
     ) -> core::result::Result<(), E> {
-        let start = self.out.len();
-        write!(self, "{}", td_encoding::control::Success { id, body: "" })?;
-        let mut fields = Reply::bounded(self.out, self.limit, self.admission);
-        body(&mut fields).inspect_err(|_| self.out.truncate(start))
+        self.group(self.limit, |out| {
+            write!(out, "{}", td_encoding::control::Success { id, body: "" })?;
+            body(out)
+        })
     }
 }
 
@@ -696,5 +719,46 @@ mod tests {
         line.success(3, |line| write!(line, "{}", HexField(b"-")))
             .unwrap();
         assert_eq!(out, "seed1\t3\tok\t2d");
+    }
+
+    #[test]
+    fn reserved_group_admits_before_effects_and_enforces_its_own_bound() {
+        let mut out = String::from("seed");
+        let none = td_alloc::Alloc::new(0);
+        let mut called = false;
+        let mut line = Reply::bounded(&mut out, MAX_FRAME, &none);
+        let result: Result<()> = line.reserved(100, |_| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(result, Err(Error::Limit));
+        assert!(!called);
+        assert_eq!(out, "seed");
+
+        let once = td_alloc::Alloc::new(1);
+        let mut line = Reply::bounded(&mut out, 104, &once);
+        let result: Result<()> = line.reserved(101, |_| {
+            called = true;
+            Ok(())
+        });
+        assert_eq!(result, Err(Error::Limit));
+        assert!(!called);
+        let result: Result<()> = line.reserved(100, |fields| {
+            called = true;
+            write!(fields, "{}", "a".repeat(100))
+        });
+        assert_eq!(result, Ok(()));
+        assert!(called);
+        assert_eq!(out.len(), 104);
+        out.truncate(4);
+        let mut line = Reply::bounded(&mut out, MAX_FRAME, &none);
+        assert_eq!(
+            line.reserved(4, |fields| {
+                write!(fields, "abc")?;
+                write!(fields, "de")
+            }),
+            Err(Error::Limit)
+        );
+        assert_eq!(out, "seed");
     }
 }
