@@ -1556,14 +1556,7 @@ impl Window {
             return request.answer(String::new(), |out| self.control_prompt_state(out));
         }
         if matches!(request.operation, crate::control::Operation::ClipboardState) {
-            return match self.control_clipboard_state() {
-                Ok(body) => td_ui::control::ok(request.id, &body),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            return request.answer(String::new(), |out| self.control_clipboard_state(out));
         }
         if matches!(
             request.operation,
@@ -2753,7 +2746,7 @@ impl Window {
         self.frames.invalidate(true);
     }
 
-    fn control_clipboard_state(&self) -> crate::Result<String> {
+    fn control_clipboard_state(&self, out: &mut crate::control::Reply<'_>) -> crate::Result<()> {
         let selection = match self.client.selection() {
             None => "none",
             Some(_) => match self.client.selection_mime() {
@@ -2762,19 +2755,16 @@ impl Window {
                 _ => "unsupported",
             },
         };
-        let source = self
-            .clipboard
-            .text
-            .as_ref()
-            .map_or_else(|| "-".to_string(), |text| text.len().to_string());
-        Ok(format!(
+        let source = crate::control::Optional(self.clipboard.text.as_ref().map(|text| text.len()));
+        write!(out,
             "input-generation={}\tdevice={}\tfocus={}\tselection={selection}\tsource-bytes={source}\tincoming={}\toutgoing={}",
             self.frames.input_generation()?,
             u8::from(self.client.clipboard()),
             u8::from(self.client.input().focused),
             u8::from(self.clipboard.incoming.is_some()),
             u8::from(self.clipboard.outgoing.is_some()),
-        ))
+        )?;
+        Ok(())
     }
 
     fn control_prompt_state(&self, fields: &mut crate::control::Reply<'_>) -> crate::Result<()> {
