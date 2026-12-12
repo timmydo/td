@@ -1,12 +1,13 @@
 //! The driving protocol's pure half, shared by every driven consumer: one
 //! length-prefixed frame, the tab-separated ASCII envelope, the scalar and
-//! byte codecs and the two response lines. No listener, thread, clock or
+//! byte codecs and the response lines. No listener, thread, clock or
 //! filesystem; the socket and worker adapters and a consumer's replay feed
 //! it explicit bytes. A consumer parses its own verbs behind `Parse` and
 //! maps `Error` into its own error type, whose codes travel in a `Refusal`.
 
 pub use td_encoding::control::{
-    boolean, decimal, size, valid_code, Error, ErrorCode, HexField, Result, MAX_FRAME, MAX_REFUSAL,
+    boolean, decimal, size, valid_code, Error, ErrorCode, HexField, Pending, Result, MAX_FRAME,
+    MAX_PENDING, MAX_REFUSAL,
 };
 
 /// A request refused before or after parsing: the recovered ID (zero when

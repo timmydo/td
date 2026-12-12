@@ -79,7 +79,7 @@ td-setup's the second; each of those owns no Wayland objects of its own.
 Moved (increment 8(a)): the transport of td-editor's driven UI, the layer
 an agent or a test operates a program through. `control` carries the
 length-prefixed frame, the tab-separated ASCII envelope, the scalar and
-byte codecs and the two response lines; `control_socket` publishes the
+byte codecs and the response formatters. `control_socket` publishes the
 private Unix listener under td-editor's path and ownership contract;
 `control_worker` is that transport's bounded thread, now generic over the
 consumer's request type behind `Parse`; and `replay::run` is the
@@ -1023,7 +1023,7 @@ its own verbs and their admission rules; this section is normative for
 what moved here.
 
 The split is fixed. The toolkit owns the wire (frame, envelope, codecs,
-the two response lines and the transport's two error codes), the private
+response formats and the transport's two error codes), the private
 socket publication, the bounded worker and the replay runner. The
 consumer owns its request type, parsed behind `Parse` on the worker's
 thread; the meaning of every verb; the body of its `state`; and the
@@ -1094,6 +1094,9 @@ fields to caller storage under a reservation allowance and a byte
 ceiling of at most `MAX_FRAME`, counting any prior bytes. `success`
 restores the original length on a returned error. Reserved capacity
 remains reusable. `HexField` streams bytes through the no_std formatter.
+A consumer with asynchronous jobs can reply `1 ID pending JOB` on
+admission. The no_std `Pending` formatter takes the request and job IDs
+as unsigned 64-bit integers. `MAX_PENDING` covers both at full width.
 An error is `1 ID error CODE HEX`
 (`Refusal::response`), the diagnostic being the code's own ASCII bytes
 in hex. A code is one to 32 bytes of lowercase ASCII letters, digits and
@@ -1107,10 +1110,9 @@ reuses a caller's buffer, replacing its contents. If the owned API
 cannot allocate even the diagnostic, it returns an empty string. The
 transport refuses to frame it and closes without a reply. Replay returns
 `ErrorKind::Other` without boxing a diagnostic for an empty reply.
-The toolkit
-renders these two lines; a consumer may answer with a further status
-word in the same position for its own protocol, as td-editor answers a
-queued job with `1 ID pending JOB`, which its own reference specifies.
+The toolkit renders success, error and optional pending lines. Each
+consumer decides whether it offers asynchronous jobs and may define
+further status words in the same position.
 A recoverable request ID is echoed even if the name is missing or
 later arguments are invalid; failures before a valid ID is parsed use
 zero, so frame-size, ASCII and version checks precede ID parsing. Zero is

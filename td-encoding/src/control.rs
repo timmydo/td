@@ -196,6 +196,21 @@ impl<B: core::fmt::Display> core::fmt::Display for Success<B> {
     }
 }
 
+/// The version and status fields plus two decimal u64s.
+pub const MAX_PENDING: usize = b"1\t\tpending\t".len() + 2 * 20;
+
+/// Acknowledge admission of a job, before its result is known.
+pub struct Pending {
+    pub id: u64,
+    pub job: u64,
+}
+
+impl core::fmt::Display for Pending {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "1\t{}\tpending\t{}", self.id, self.job)
+    }
+}
+
 /// The line formatter also serves legacy callers whose codes are unchecked.
 /// Enforce valid_code before relying on MAX_REFUSAL.
 pub struct RefusalLine<'a> {
@@ -332,5 +347,20 @@ mod tests {
                 format!("1\t7\terror\t{code}\t{diagnostic}")
             );
         }
+    }
+
+    #[test]
+    fn pending_line_covers_both_decimal_extremes() {
+        let longest = Pending {
+            id: u64::MAX,
+            job: u64::MAX,
+        }
+        .to_string();
+        assert_eq!(
+            longest,
+            "1\t18446744073709551615\tpending\t18446744073709551615"
+        );
+        assert_eq!(longest.len(), MAX_PENDING);
+        assert_eq!(Pending { id: 0, job: 1 }.to_string(), "1\t0\tpending\t1");
     }
 }
