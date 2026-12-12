@@ -909,13 +909,8 @@ xfail redirect.test.sh::can't mention big file descriptor
 xfail redirect.test.sh::echo foo >&100 (OSH regression: does not fail with invalid fd 100)
 xfail redirect.test.sh::echo foo >&N where N is first unused fd
 xfail redirect.test.sh::noclobber can still write to non-regular files like /dev/null
-xfail regex.test.sh::BASH_REMATCH
-xfail regex.test.sh::Escaped {
-xfail regex.test.sh::Escaped { stored in variable first
 xfail regex.test.sh::Fatal error inside [[ =~ ]]
-xfail regex.test.sh::Multiple adjacent () groups
 xfail regex.test.sh::Quotes '' "" $'' $"" in pattern
-xfail regex.test.sh::make a lisp example
 xfail serialize.test.sh::set
 xfail serialize.test.sh::xtrace
 xfail sh-options-bash.test.sh::If shopt --set xtrace is allowed, it should update SHELLOPTS, not BASHOPTS

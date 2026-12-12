@@ -28,7 +28,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // The walk runs in the Debian build root under its GNU bash, never td-sh: a
 // shell that mis-read a pipeline's status could pass its own check. Its
 // readelf and grep are the root's too, with PATH the root's /usr/bin alone,
-// and td-sh is reached only by its store path.
+// and test subjects run by store path or explicit links to those paths.
 pub fn recipe() -> Recipe {
     let bin = "{in:td-sh}/bin/td-sh";
     let readelf = "/usr/bin/readelf";
@@ -44,34 +44,10 @@ pub fn recipe() -> Recipe {
                     "h=$('{readelf}' -h '{bin}' 2>/dev/null) || {{ echo 'readelf -h failed on td-sh' >&2; exit 1; }}; \
                      printf '%s\\n' \"$h\" | grep -i 'class:'   | grep -qi 'ELF64'  || {{ echo 'td-sh is not ELF64' >&2; exit 1; }}; \
                      printf '%s\\n' \"$h\" | grep -i 'machine:' | grep -qi 'x86-64' || {{ echo 'td-sh is not x86-64' >&2; exit 1; }}; \
-                     printf '%s\\n' \"$h\" | grep -qE 'Type:[[:space:]]+EXEC([[:space:]]|$)' || {{ echo 'td-sh is not a static ET_EXEC — a DYN/PIE (Type: DYN, whose parenthetical also says Executable) would need runtime relocation' >&2; exit 1; }}"
-                ),
-            ],
-        )
-        .env("PATH", PATH),
-    );
-    steps.push(
-        Step::run(
-            "{root}",
-            &[
-                SH,
-                "-c",
-                &format!(
-                    "lout=$('{readelf}' -l '{bin}' 2>/dev/null) || {{ echo 'readelf -l failed on td-sh (cannot verify absence of PT_INTERP)' >&2; exit 1; }}; \
-                     if printf '%s\\n' \"$lout\" | grep -qi 'INTERP'; then echo 'td-sh carries a PT_INTERP program header — it is not static' >&2; exit 1; fi"
-                ),
-            ],
-        )
-        .env("PATH", PATH),
-    );
-    steps.push(
-        Step::run(
-            "{root}",
-            &[
-                SH,
-                "-c",
-                &format!(
-                    "dout=$('{readelf}' -d '{bin}' 2>/dev/null) || {{ echo 'readelf -d failed on td-sh (cannot verify absence of dynamic NEEDED)' >&2; exit 1; }}; \
+                     printf '%s\\n' \"$h\" | grep -qE 'Type:[[:space:]]+EXEC([[:space:]]|$)' || {{ echo 'td-sh is not a static ET_EXEC — a DYN/PIE (Type: DYN, whose parenthetical also says Executable) would need runtime relocation' >&2; exit 1; }}; \
+                     lout=$('{readelf}' -l '{bin}' 2>/dev/null) || {{ echo 'readelf -l failed on td-sh (cannot verify absence of PT_INTERP)' >&2; exit 1; }}; \
+                     if printf '%s\\n' \"$lout\" | grep -qi 'INTERP'; then echo 'td-sh carries a PT_INTERP program header — it is not static' >&2; exit 1; fi; \
+                     dout=$('{readelf}' -d '{bin}' 2>/dev/null) || {{ echo 'readelf -d failed on td-sh (cannot verify absence of dynamic NEEDED)' >&2; exit 1; }}; \
                      if printf '%s\\n' \"$dout\" | grep -qi 'NEEDED'; then echo 'td-sh has a dynamic NEEDED entry — its runtime closure is not empty' >&2; exit 1; fi"
                 ),
             ],
@@ -99,6 +75,58 @@ pub fn recipe() -> Recipe {
         .env("PATH", PATH),
     );
 
+    // Exercise both installer paths offline. The root's tools create the
+    // inputs and verify what the target shell and applets produced.
+    for (name, target) in [
+        ("bash", bin),
+        ("sha256sum", "{in:td-util}/bin/td-util"),
+        ("sha512sum", "{in:td-util}/bin/td-util"),
+        ("tar", "{in:td-util}/bin/td-util"),
+    ] {
+        steps.push(Step::Symlink {
+            target: target.into(),
+            link: format!("{{root}}/{name}"),
+        });
+    }
+    steps.push(
+        Step::run(
+            "{root}",
+            &[
+                SH,
+                "-ec",
+                r#"printf abc > antigravity
+                   printf skip > extra
+                   mkdir staging
+                   tar -czf payload.tar.gz extra antigravity
+                   export expected=$(sha512sum payload.tar.gz | cut -d' ' -f1)
+                   ./bash <<'AGY'
+set -euo pipefail
+actual=$(./sha512sum payload.tar.gz | cut -d' ' -f1 || true)
+[ -n "$actual" ] && [ "$actual" = "$expected" ] || exit 1
+./tar -xzf payload.tar.gz -C staging antigravity
+AGY
+                   test "$(cat staging/antigravity)" = abc
+                   test ! -e staging/extra
+                   ./bash <<'CLAUDE'
+set -e
+platform=linux-x64
+json='{"linux-x64":{"checksum":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":3}}'
+checksum() {
+    [[ $json =~ \"$platform\"[[:space:]]*:[[:space:]]*[{][^{}]*\"checksum\"[[:space:]]*:[[:space:]]*\"([a-f0-9]{64})\" ]] || return 1
+    echo "${BASH_REMATCH[1]}"
+}
+expected_hash=$(checksum)
+actual=$(./sha256sum antigravity | cut -d' ' -f1)
+[ "$expected_hash" = "$actual" ]
+[[ $json =~ \"size\"[[:space:]]*:[[:space:]]*([0-9]+) ]]
+echo "${BASH_REMATCH[1]}" > size
+CLAUDE
+                   test "$(cat size)" = 3"#,
+            ],
+        )
+        .env("PATH", PATH),
+    );
+
     steps.push(Step::MkDir {
         path: "{out}".into(),
     });
@@ -114,7 +142,7 @@ pub fn recipe() -> Recipe {
 
     Recipe::mesboot("td-sh-test", "1.0")
         .build_root()
-        .native_inputs(&["td-sh"])
+        .native_inputs(&["td-sh", "td-util"])
         .steps(steps)
         .checks(vec![RecipeCheck::new(
             r#"
@@ -132,6 +160,10 @@ mod tests {
     /// by its own: the root's bash is the independent shell.
     #[test]
     fn td_sh_is_graded_only_by_the_roots_bash_and_tools() {
-        crate::shared::assert_build_root_test(&super::recipe(), &["td-sh"], &["td-sh"]);
+        crate::shared::assert_build_root_test(
+            &super::recipe(),
+            &["td-sh", "td-util"],
+            &["td-sh", "td-util"],
+        );
     }
 }

@@ -763,7 +763,7 @@ recipes/src/recipes/td-secret-vm-test.rs	unchecked-growth-or-clone	11
 recipes/src/recipes/td-secret.rs	allocation-macro	7
 recipes/src/recipes/td-secret.rs	unchecked-growth-or-clone	22
 recipes/src/recipes/td-setup-test.rs	allocation-macro	4
-recipes/src/recipes/td-sh-test.rs	allocation-macro	5
+recipes/src/recipes/td-sh-test.rs	allocation-macro	4
 recipes/src/recipes/td-sh-test.rs	unchecked-growth-or-clone	7
 recipes/src/recipes/td-sh.rs	allocation-macro	2
 recipes/src/recipes/td-sh.rs	unchecked-growth-or-clone	6
@@ -3690,7 +3690,7 @@ td-sh/src/complete.rs	allocation-macro	2
 td-sh/src/complete.rs	unchecked-growth-or-clone	18
 td-sh/src/exec.rs	allocating-constructor	3
 td-sh/src/exec.rs	allocating-conversion	24
-td-sh/src/exec.rs	allocation-macro	7
+td-sh/src/exec.rs	allocation-macro	6
 td-sh/src/exec.rs	unchecked-growth-or-clone	42
 td-sh/src/expand.rs	allocating-constructor	1
 td-sh/src/expand.rs	allocating-conversion	21
@@ -3730,11 +3730,10 @@ td-sh/src/process.rs	allocating-conversion	19
 td-sh/src/process.rs	allocation-macro	15
 td-sh/src/process.rs	heap-owner	11
 td-sh/src/process.rs	unchecked-growth-or-clone	38
-td-sh/src/regex.rs	allocating-constructor	4
-td-sh/src/regex.rs	allocating-conversion	18
-td-sh/src/regex.rs	allocation-macro	9
+td-sh/src/regex.rs	allocating-conversion	17
+td-sh/src/regex.rs	allocation-macro	7
 td-sh/src/regex.rs	heap-owner	2
-td-sh/src/regex.rs	unchecked-growth-or-clone	29
+td-sh/src/regex.rs	unchecked-growth-or-clone	7
 td-sh/src/sys.rs	allocation-macro	9
 td-sh/src/term.rs	allocating-conversion	3
 td-software/src/app.rs	allocating-conversion	16

@@ -259,13 +259,19 @@ such program by naming td's store loader. What it does not supply is a
 library td does not build, `libstdc++` among them, or a `/usr`.
 `native` stays the plain choice, without these links.
 
+In native workspaces `bash`, `sh` and `ash` all run td-sh. Its extended
+conditionals set the indexed `BASH_REMATCH` array. The `bash` name lets
+installers request that subset without implying full Bash compatibility.
+The native tools include `sha256sum`, `sha512sum` and named-member
+extraction with `tar -xzf`.
+
 The jail binds the runtime store's `current` tree read-only at `/usr`,
 with `/lib` and `/lib64` links into it, and takes the runtime's
 `ld.so.cache`, `ld.so.conf` and `ld.so.conf.d` into `/etc` in place of the
 host's. The workspace's `/bin` precedes `/usr/bin` and reproduces td's
-links except for `sh` and `curl`, which select the runtime's Bash in sh
-mode and its curl. The jail also omits the native links for
-`awk`, `find`, `fold`, `sha512sum` and `stat` so the runtime supplies those tools. No
+links except for `sh` and `bash`, which select the runtime's Bash, and
+`curl`, which selects its curl. The jail omits the native links for
+`awk`, `find`, `fold`, `sha512sum` and `stat` so the runtime supplies them. No
 `LD_LIBRARY_PATH` is set, so the runtime's loader cache serves the
 runtime's programs. td's own programs are static or linked against td's
 imported Debian glibc, and nothing requires one to carry a `RUNPATH`

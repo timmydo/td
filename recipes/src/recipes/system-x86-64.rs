@@ -138,7 +138,7 @@ const BOOT_FAIL_PARKED: &str = "td-boot-parked-v1";
 // Userland strategy (v0): the static Rust td-init multicall provides the boot
 // glue — PID 1, the pivot, and every mount/umount on the machine — the static
 // Rust td-login serves the credential switch (/bin/{login,td-login}), td-util the
-// diagnostics, td-sh the shell (/bin/{sh,ash}), td-txt the text tools uutils
+// diagnostics, td-sh the shell (/bin/{sh,ash,bash}), td-txt the text tools uutils
 // lacks, and — since the getty applet landed — the tty setup that was busybox's
 // last job here; source-built Rust uutils provides the interactive core
 // file/text userland with its declared glibc runtime closure. NO third-party
@@ -893,22 +893,15 @@ const TD_PORTAL_SETTINGS: &str = include_str!("../../../td-portal/default-settin
 /// ripgrep, fd and the SSH daemon.
 /// td-util also serves find and xargs. Only find gets a public link.
 
-/// The shell, served by the static td-sh binary — the `sh` and `ash` busybox used to
-/// own. NOT a multicall: td-sh is one program and both names run it, so unlike the
-/// three farms above there is no `--list` to probe. What `shape_check` probes instead
-/// is BEHAVIOUR, because a shell that dispatches is not the question — a shell that
-/// runs the image's own scripts is, and every one of them is interpreted by this
-/// binary from the first line of `/init` onward.
-///
-/// `ash` is here because it is the name busybox answered to and scripts may still
-/// spell; it runs the same binary, which is what makes the two indistinguishable
-/// rather than merely both present.
+/// All shell names run td-sh. `ash` preserves the busybox spelling and
+/// `bash` supports installer scripts that use td-sh's extended conditionals
+/// and indexed arrays. The name does not promise full Bash compatibility.
 ///
 /// `sh` was the last THIRD-PARTY program either initramfs ran, so nothing in either
 /// archive is a program td did not build. That used to be a claim about the ARCHIVES
 /// alone, because the real root still served `getty` from the multicall; with getty on
 /// td-init it holds for the whole image.
-const TD_SH_APPLETS: &[&str] = &["sh", "ash"];
+const TD_SH_APPLETS: &[&str] = &["sh", "ash", "bash"];
 
 /// The text userland, served by the static td-txt multicall — the `grep` and `sed` busybox
 /// used to own, because uutils ships neither. Like every other farm here it dispatches on
@@ -6154,9 +6147,7 @@ fn collect_root_steps(
         registry: format!("{{root}}/real-root{APPLICATION_REGISTRY}"),
         launcher: format!("{{root}}/real-root{APPLICATION_LAUNCHER_TABLE}"),
     })?;
-    // The shell. Two names, ONE static binary — td-sh is not a multicall and does not
-    // dispatch on argv[0]; `ash` runs the same program `sh` does, which is what makes a
-    // script that spells either one get the same shell.
+    // All shell names use the same interpreter.
     for app in TD_SH_APPLETS {
         add(Step::Symlink {
             target: "{in:td-sh}/bin/td-sh".into(),
@@ -12436,10 +12427,7 @@ mod tests {
              machine reaches a login prompt, and it is td's own since the TCGETS/TCSETS \
              amendment"
         );
-        // The shell is td-sh's since the flip, and is BOTH names busybox answered
-        // to: a script spelling `ash` must reach the same binary `sh` does, or the
-        // two are a difference nothing tests.
-        for a in ["sh", "ash"] {
+        for a in ["sh", "ash", "bash"] {
             assert!(
                 TD_SH_APPLETS.contains(&a),
                 "shell name '{a}' missing from the td-sh farm"
@@ -15528,7 +15516,7 @@ mod tests {
         "}", "!",
     ];
 
-    /// Shells a probe could hand a script to: td-sh's farm (`sh`, `ash`) and
+    /// Shells a probe could hand a script to: td-sh's farm (`sh`, `ash`, `bash`) and
     /// its own name, and the common others should one ever ship.
     const PROBE_SHELLS: &[&str] = &["sh", "td-sh", "ash", "dash", "bash", "ksh", "zsh"];
 

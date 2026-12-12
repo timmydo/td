@@ -275,6 +275,9 @@ pub struct Shell {
     /// order. `call_function` swaps in a fresh list per call, so each invocation
     /// unwinds only its own — including a recursive one's.
     pub locals: Vec<Local>,
+    /// A match while a function shadows the global array. Publish on
+    /// leaving the outermost shadow, even when a nested call matched.
+    pub(crate) pending_rematch: Option<Var>,
     /// Bindings a terminating unwind left standing, newest first, so an EXIT trap
     /// still sees the frame the shell died in. Drained by `unwind_pending` at the
     /// points where the shell recovers instead.
@@ -519,6 +522,7 @@ impl Shell {
             fds: Fds::new(),
             localvar_depth: 0,
             locals: Vec::new(),
+            pending_rematch: None,
             pending_unwind: Vec::new(),
             pending_floor: 0,
             opaque_env,
@@ -651,6 +655,7 @@ impl Shell {
             fds: Fds::new(),
             localvar_depth: 0,
             locals: Vec::new(),
+            pending_rematch: None,
             pending_unwind: Vec::new(),
             pending_floor: 0,
             opaque_env: Vec::new(),
@@ -1138,6 +1143,27 @@ impl Shell {
         let mut rest = Vec::new();
         store_sorted(&self.allowance, &mut rest, at, value).map_err(oom)?;
         self.array_entry(name)?.array = Some(rest);
+        Ok(())
+    }
+
+    fn publish_rematch(&mut self, mut captures: Vec<(usize, String)>) -> R<()> {
+        if !self.is_local("BASH_REMATCH") {
+            return self.set_elements("BASH_REMATCH", captures);
+        }
+        let value = if captures.is_empty() {
+            None
+        } else {
+            captures.rotate_left(1);
+            captures.pop().map(|(_, value)| value)
+        };
+        self.pending_rematch = Some(Var {
+            value,
+            array: Some(captures),
+            dynamic: None,
+            exported: false,
+            readonly: false,
+            localised: false,
+        });
         Ok(())
     }
 
@@ -1848,9 +1874,17 @@ fn eval_cond(sh: &mut Shell, expr: &CondExpr) -> R<Result<bool, CondError>> {
                 // every subject, which is indistinguishable from a real miss.
                 CondOp::Regex => {
                     let chars = expand::expand_pattern(sh, rhs)?;
-                    match crate::regex::compile(&chars) {
-                        Ok(re) => Ok(re.is_match(&left)),
-                        Err(msg) => return Err(sh.fatal(&format!("[[: {msg}"), 2)),
+                    match crate::regex::compile_in(&sh.allowance, &chars) {
+                        Ok(re) => {
+                            let captures = re.captures(&sh.allowance, &left).map_err(oom)?;
+                            let matched = !captures.is_empty();
+                            sh.publish_rematch(captures)?;
+                            Ok(matched)
+                        }
+                        Err(crate::regex::CompileError::Allocation) => return Err(Sig::Allocation),
+                        Err(crate::regex::CompileError::Syntax(msg)) => {
+                            return Err(fatal_args(sh, format_args!("[[: {msg}"), 2))
+                        }
                     }
                 }
                 CondOp::Before => Ok(left < expand::expand_single(sh, rhs)?),
@@ -2214,6 +2248,16 @@ fn bind_scalar(sh: &mut Shell, name: &str, value: &str) -> R<()> {
     Ok(())
 }
 
+/// Use only after saving a binding that undo_binding will restore.
+/// A persistent prefix (including exec --) has no such frame.
+fn bind_temporary(sh: &mut Shell, name: &str, value: &str) -> R<()> {
+    bind_scalar(sh, name, value)?;
+    if name == "BASH_REMATCH" {
+        sh.mark_local(name);
+    }
+    Ok(())
+}
+
 /// Store a declaration builtin's compound operands.
 fn store_decls(sh: &mut Shell, list: Vec<expand::Compound>) -> R<()> {
     for c in list {
@@ -2346,7 +2390,7 @@ fn dispatch_simple(
                 for a in assigns {
                     let value = transient_value(sh, a)?;
                     saved_vars.push((a.name.clone(), sh.vars.get(&a.name).cloned()));
-                    bind_scalar(sh, &a.name, &value)?;
+                    bind_temporary(sh, &a.name, &value)?;
                 }
                 process::exec_external(sh, argv, None, None)
             })();
@@ -2462,7 +2506,7 @@ fn run_builtin(
                     }
                     let value = transient_value(sh, a)?;
                     saved_vars.push((a.name.clone(), sh.vars.get(&a.name).cloned()));
-                    bind_scalar(sh, &a.name, &value)?;
+                    bind_temporary(sh, &a.name, &value)?;
                 }
                 Ok(())
             })()
@@ -2531,6 +2575,14 @@ pub fn terminating(sig: &Sig) -> bool {
 /// write goes into the map rather than through `set_var`: a name made `readonly`
 /// inside the frame must not block the restore of what preceded it.
 fn undo_binding(sh: &mut Shell, entry: Local) {
+    if let Local::Var(name, saved) = &entry {
+        if name == "BASH_REMATCH" && !saved.as_ref().is_some_and(|v| v.localised) {
+            if let (Some(slot), Some(global)) = (sh.vars.get_mut(name), sh.pending_rematch.take()) {
+                *slot = global;
+                return;
+            }
+        }
+    }
     match entry {
         Local::Var(name, Some(var)) => {
             // Bypassing `set_var` still owes the hook, which dash runs on the
@@ -2670,7 +2722,7 @@ fn call_function(
             let value = transient_value(sh, a)?;
             sh.locals
                 .push(Local::Var(a.name.clone(), sh.vars.get(&a.name).cloned()));
-            bind_scalar(sh, &a.name, &value)?;
+            bind_temporary(sh, &a.name, &value)?;
         }
         Ok(())
     })();
@@ -3725,6 +3777,61 @@ mod tests {
             0,
             "`a*` matches the empty prefix"
         );
+    }
+
+    #[test]
+    fn rematch_is_global_even_when_shadowed_in_nested_functions() {
+        let (code, out, err) = run(r#"
+            [[ old =~ (old) ]]
+            inner() { local BASH_REMATCH=inner; [[ abc =~ a(b)c ]]; echo "$BASH_REMATCH"; }
+            outer() { local BASH_REMATCH=outer; inner; echo "$BASH_REMATCH"; }
+            outer
+            echo "$BASH_REMATCH:${BASH_REMATCH[1]}"
+            prefixed() { local BASH_REMATCH; [[ new =~ (new) ]]; }
+            BASH_REMATCH=temp prefixed
+            echo "${BASH_REMATCH[1]}"
+            miss() { local BASH_REMATCH; [[ a =~ b ]] || :; }
+            miss
+            echo "${#BASH_REMATCH[@]}"
+            BASH_REMATCH=temp command eval '[[ builtin =~ (builtin) ]]'
+            echo "${BASH_REMATCH[1]}"
+            BASH_REMATCH=temp exec --
+            [[ abc =~ (b) ]]
+            echo "${BASH_REMATCH[1]}"
+        "#);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "inner\nouter\nabc:b\nnew\n0\nbuiltin\nb\n");
+    }
+
+    #[test]
+    fn rematch_tracks_the_winning_path_and_clears_on_a_miss() {
+        let (code, out, err) = run(r#"
+            set -eu
+            re='(a|ab)(c)?'
+            [[ "éab" =~ $re ]]
+            echo "${BASH_REMATCH[0]}:${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+            [[ 123 =~ ([0-9])+ ]]
+            echo "$BASH_REMATCH:${BASH_REMATCH[1]}:${#BASH_REMATCH[@]}"
+            [[ xyz =~ ([0-9]+) ]] || echo "${#BASH_REMATCH[@]}"
+        "#);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "ab:ab:\n123:3:2\n0\n");
+    }
+
+    #[test]
+    fn manifest_regex_preserves_quoted_platform_and_capture() {
+        let (code, out, err) = run(r#"
+            set -eu
+            platform=linux-x64
+            json='{"linux-x64":{"checksum": "abc123", "size": 12345}}'
+            if [[ $json =~ \"$platform\"[[:space:]]*:[[:space:]]*[{][^{}]*\"checksum\"[[:space:]]*:[[:space:]]*\"([a-f0-9]{6})\" ]]; then
+                echo "${BASH_REMATCH[1]}"
+            fi
+            [[ $json =~ \"size\"[[:space:]]*:[[:space:]]*([0-9]+) ]]
+            echo "${BASH_REMATCH[1]}"
+        "#);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "abc123\n12345\n");
     }
 
     /// A regex that does not COMPILE ends the shell, where a false comparison

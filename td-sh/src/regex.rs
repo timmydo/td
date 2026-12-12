@@ -5,14 +5,10 @@
 //! preference: a backtracking matcher runs in exponential time on patterns as
 //! ordinary as `(a+)+b`, and this engine's input is a REGEX A SCRIPT SUPPLIED,
 //! usually from a variable. A shell that can be hung by `[[ $x =~ $re ]]` has
-//! handed the caller of a script control over whether it terminates. The state
-//! set makes the cost O(text * program) with no input able to change that.
-//!
-//! Only the boolean is answered here. bash records the match and its groups in
-//! `BASH_REMATCH`, which is an ARRAY, and td-sh has none -- so submatch capture
-//! is deliberately absent rather than half-built (see the `=~` paragraph in the
-//! landing commit).
+//! handed the caller of a script control over whether it terminates.
+//! The product of program size and capture width is bounded at compile time.
 
+use crate::allocation::{self, Error, Reservations};
 use crate::expand::QChar;
 use crate::pattern::ClassItem;
 
@@ -29,6 +25,10 @@ const MAX_DEPTH: u32 = 256;
 /// is the same denial the NFA exists to prevent, arriving one stage earlier;
 /// measured before the fix, `[[ x =~ (){4000000000} ]]` did not return.
 const MAX_EMIT: usize = 100_000;
+
+/// Nested groups can each capture the entire subject. Limit the total text
+/// a match may retain, independently of the live state limit.
+const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The zero-width assertions glibc adds to ERE and bash inherits. Each is a
 /// question about the two characters STRADDLING a position, which is why they
@@ -83,7 +83,7 @@ enum Node {
     /// not its content for one purpose: `^*` has no preceding expression to
     /// repeat and is refused, while `(^)*` repeats a GROUP and bash accepts it.
     /// Flattening made the two indistinguishable and refused both.
-    Group(Box<Node>),
+    Group(usize, Box<Node>),
 }
 
 #[derive(Clone, Debug)]
@@ -96,8 +96,9 @@ enum Inst {
     /// aborted the process on the allocation. An index is one word however
     /// often it is repeated.
     Class(usize),
-    /// Try `a` first, then `b`. Both are explored -- there is no preference,
-    /// because only "does it match" is asked.
+    /// Record a byte offset on this path.
+    Save(usize),
+    /// Visit the preferred branch first, retaining both possible suffixes.
     Split(usize, usize),
     Jmp(usize),
     AssertStart,
@@ -107,9 +108,22 @@ enum Inst {
 }
 
 pub struct Regex {
+    groups: usize,
     prog: Vec<Inst>,
     /// Bracket expressions, referenced by index from `Inst::Class`.
     classes: Vec<(bool, Vec<ClassItem>)>,
+}
+
+#[derive(Debug)]
+pub enum CompileError {
+    Syntax(String),
+    Allocation,
+}
+
+impl From<Error> for CompileError {
+    fn from(_: Error) -> Self {
+        Self::Allocation
+    }
 }
 
 /// Compile an ERE. The pattern arrives as expanded CHARACTERS rather than text
@@ -118,26 +132,32 @@ pub struct Regex {
 /// documented idiom -- treats the variable's contents as a regex. A flattened
 /// string cannot carry that distinction, which is the same reason `case`'s
 /// patterns are `QChar`s.
-pub fn compile(pat: &[QChar]) -> Result<Regex, String> {
+pub fn compile_in(a: &impl Reservations, pat: &[QChar]) -> Result<Regex, CompileError> {
     let mut p = Parser {
         pat,
         i: 0,
         depth: 0,
+        groups: 0,
         classes: Vec::new(),
     };
-    let node = p.alt()?;
+    let node = p.alt().map_err(CompileError::Syntax)?;
     // A backstop rather than a reachable path: every character is consumable
     // somewhere at the top level, `)` included, so `alt` should always arrive
     // at the end. Kept because "the parser stopped early" must never be
     // silently read as a successful compile.
     if p.i < pat.len() {
-        return Err("unmatched `)`".to_string());
+        return Err(CompileError::Syntax("unmatched `)`".to_string()));
     }
     let mut prog = Vec::new();
     let mut fuel = MAX_EMIT;
-    emit(&node, &mut prog, &mut fuel)?;
-    prog.push(Inst::Match);
+    emit(a, &node, &mut prog, &mut fuel)?;
+    allocation::push_in(a, &mut prog, Inst::Match)?;
+    // At most two million offsets per live set (16 MiB on x86-64).
+    if prog.len() > 1_000_000 / (p.groups + 1) {
+        return Err(too_large());
+    }
     Ok(Regex {
+        groups: p.groups,
         prog,
         classes: p.classes,
     })
@@ -147,6 +167,7 @@ struct Parser<'a> {
     pat: &'a [QChar],
     i: usize,
     depth: u32,
+    groups: usize,
     /// Every bracket expression in the pattern, in the order met. `Node::Class`
     /// indexes this, and `Regex` takes it whole.
     classes: Vec<(bool, Vec<ClassItem>)>,
@@ -316,6 +337,8 @@ impl Parser<'_> {
                     return Err("regular expression nests too deeply".to_string());
                 }
                 self.i += 1;
+                self.groups += 1;
+                let group = self.groups;
                 let inner = self.alt();
                 self.depth -= 1;
                 let inner = inner?;
@@ -323,7 +346,7 @@ impl Parser<'_> {
                     return Err("unmatched `(`".to_string());
                 }
                 self.i += 1;
-                Ok(Node::Group(Box::new(inner)))
+                Ok(Node::Group(group, Box::new(inner)))
             }
             '[' => self.bracket(),
             '.' => {
@@ -464,50 +487,64 @@ impl Parser<'_> {
     }
 }
 
+fn too_large() -> CompileError {
+    CompileError::Syntax("regular expression is too large".to_string())
+}
+
 /// Append `node`'s program. Counted repetition is expanded by COPYING the body,
 /// so the budget is spent HERE, one unit per call -- `{100}{100}{100}` is
 /// twelve characters and a million copies, and a body that appends nothing
 /// would never be caught by a bound on the program's length.
-fn emit(node: &Node, prog: &mut Vec<Inst>, fuel: &mut usize) -> Result<(), String> {
+fn emit(
+    a: &impl Reservations,
+    node: &Node,
+    prog: &mut Vec<Inst>,
+    fuel: &mut usize,
+) -> Result<(), CompileError> {
     match fuel.checked_sub(1) {
         Some(left) => *fuel = left,
-        None => return Err("regular expression is too large".to_string()),
+        None => return Err(too_large()),
     }
     match node {
         Node::Empty => Ok(()),
         Node::Lit(c) => {
-            prog.push(Inst::Char(*c));
+            allocation::push_in(a, prog, Inst::Char(*c))?;
             Ok(())
         }
         Node::Any => {
-            prog.push(Inst::Any);
+            allocation::push_in(a, prog, Inst::Any)?;
             Ok(())
         }
         Node::Class(at) => {
-            prog.push(Inst::Class(*at));
+            allocation::push_in(a, prog, Inst::Class(*at))?;
             Ok(())
         }
         Node::Start => {
-            prog.push(Inst::AssertStart);
+            allocation::push_in(a, prog, Inst::AssertStart)?;
             Ok(())
         }
         Node::End => {
-            prog.push(Inst::AssertEnd);
+            allocation::push_in(a, prog, Inst::AssertEnd)?;
             Ok(())
         }
         Node::Assert(b) => {
-            prog.push(Inst::AssertBoundary(*b));
+            allocation::push_in(a, prog, Inst::AssertBoundary(*b))?;
             Ok(())
         }
-        Node::Group(inner) => emit(inner, prog, fuel),
+        Node::Group(group, inner) => {
+            allocation::push_in(a, prog, Inst::Save(2 * group))?;
+            emit(a, inner, prog, fuel)?;
+            allocation::push_in(a, prog, Inst::Save(2 * group + 1))?;
+            Ok(())
+        }
         Node::Cat(items) => {
             for item in items {
-                emit(item, prog, fuel)?;
+                emit(a, item, prog, fuel)?;
             }
             Ok(())
         }
-        Node::Alt(branches) => emit_alt(branches, prog, fuel),
-        Node::Rep { node, min, max } => emit_rep(node, *min, *max, prog, fuel),
+        Node::Alt(branches) => emit_alt(a, branches, prog, fuel),
+        Node::Rep { node, min, max } => emit_rep(a, node, *min, *max, prog, fuel),
     }
 }
 
@@ -515,23 +552,28 @@ fn emit(node: &Node, prog: &mut Vec<Inst>, fuel: &mut usize) -> Result<(), Strin
 /// 200k-term `a|a|a|…` overflow the stack and abort -- a flat expression, so no
 /// nesting bound would have caught it. Each branch is emitted with a `Split`
 /// before it and a `Jmp` after, and both are patched once the end is known.
-fn emit_alt(branches: &[Node], prog: &mut Vec<Inst>, fuel: &mut usize) -> Result<(), String> {
+fn emit_alt(
+    a: &impl Reservations,
+    branches: &[Node],
+    prog: &mut Vec<Inst>,
+    fuel: &mut usize,
+) -> Result<(), CompileError> {
     let Some((last, leading)) = branches.split_last() else {
         return Ok(());
     };
-    let mut jumps: Vec<usize> = Vec::with_capacity(leading.len());
+    let mut jumps: Vec<usize> = allocation::with_capacity_in(a, leading.len())?;
     for branch in leading {
         let split_at = prog.len();
-        prog.push(Inst::Jmp(0)); // patched to Split once this branch's length is known
-        emit(branch, prog, fuel)?;
-        jumps.push(prog.len());
-        prog.push(Inst::Jmp(0)); // patched to the end below
+        allocation::push_in(a, prog, Inst::Jmp(0))?; // patched to Split once this branch's length is known
+        emit(a, branch, prog, fuel)?;
+        allocation::push_in(a, &mut jumps, prog.len())?;
+        allocation::push_in(a, prog, Inst::Jmp(0))?; // patched to the end below
         let next_at = prog.len();
         if let Some(slot) = prog.get_mut(split_at) {
             *slot = Inst::Split(split_at + 1, next_at);
         }
     }
-    emit(last, prog, fuel)?;
+    emit(a, last, prog, fuel)?;
     let end = prog.len();
     for jump_at in jumps {
         if let Some(slot) = prog.get_mut(jump_at) {
@@ -542,24 +584,25 @@ fn emit_alt(branches: &[Node], prog: &mut Vec<Inst>, fuel: &mut usize) -> Result
 }
 
 fn emit_rep(
+    a: &impl Reservations,
     node: &Node,
     min: u32,
     max: Option<u32>,
     prog: &mut Vec<Inst>,
     fuel: &mut usize,
-) -> Result<(), String> {
+) -> Result<(), CompileError> {
     // The mandatory copies first. Each costs fuel whether or not it appends,
     // which is what bounds a body that compiles to nothing.
     for _ in 0..min {
-        emit(node, prog, fuel)?;
+        emit(a, node, prog, fuel)?;
     }
     match max {
         None => {
             // `x*` as a loop: split into the body or past it, and jump back.
             let split_at = prog.len();
-            prog.push(Inst::Jmp(0));
-            emit(node, prog, fuel)?;
-            prog.push(Inst::Jmp(split_at));
+            allocation::push_in(a, prog, Inst::Jmp(0))?;
+            emit(a, node, prog, fuel)?;
+            allocation::push_in(a, prog, Inst::Jmp(split_at))?;
             let end = prog.len();
             if let Some(slot) = prog.get_mut(split_at) {
                 *slot = Inst::Split(split_at + 1, end);
@@ -572,9 +615,9 @@ fn emit_rep(
             let mut splits = Vec::new();
             for _ in 0..optional {
                 let split_at = prog.len();
-                prog.push(Inst::Jmp(0));
-                splits.push(split_at);
-                emit(node, prog, fuel)?;
+                allocation::push_in(a, prog, Inst::Jmp(0))?;
+                allocation::push_in(a, &mut splits, split_at)?;
+                emit(a, node, prog, fuel)?;
             }
             let end = prog.len();
             for split_at in splits {
@@ -587,122 +630,225 @@ fn emit_rep(
     }
 }
 
-impl Regex {
-    /// True when the pattern matches ANYWHERE in `text` -- `=~` is a search,
-    /// not a whole-string test, which is why `[[ abc =~ b ]]` holds.
-    pub fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        let len = chars.len();
-        let mut current: Vec<usize> = Vec::with_capacity(self.prog.len());
-        let mut next: Vec<usize> = Vec::with_capacity(self.prog.len());
-        let mut on_current = vec![false; self.prog.len()];
-        let mut on_next = vec![false; self.prog.len()];
-        let mut stack: Vec<usize> = Vec::with_capacity(self.prog.len());
-        for pos in 0..=len {
-            // The search start is injected at every position, which is what
-            // makes this unanchored without a `.*` prefix that `^` would then
-            // have to see through.
-            self.add(&mut current, &mut on_current, &mut stack, 0, pos, &chars);
-            for pc in &current {
-                if matches!(self.prog.get(*pc), Some(Inst::Match)) {
-                    return true;
-                }
-            }
-            let Some(c) = chars.get(pos) else { break };
-            next.clear();
-            for slot in on_next.iter_mut() {
-                *slot = false;
-            }
-            for pc in &current {
-                let consumes = match self.prog.get(*pc) {
-                    Some(Inst::Char(want)) => want == c,
-                    Some(Inst::Any) => true,
-                    Some(Inst::Class(at)) => match self.classes.get(*at) {
-                        Some((negated, items)) => {
-                            crate::pattern::class_matches(*negated, items, *c)
-                        }
-                        None => false,
-                    },
-                    _ => false,
-                };
-                if consumes {
-                    self.add(&mut next, &mut on_next, &mut stack, pc + 1, pos + 1, &chars);
-                }
-            }
-            std::mem::swap(&mut current, &mut next);
-            std::mem::swap(&mut on_current, &mut on_next);
-        }
-        false
+/// Byte offsets for one path per consuming instruction. At a given position,
+/// paths reaching the same instruction have identical possible suffixes. The
+/// first one has the earliest start, breaking ties in branch order.
+struct Live {
+    seen: Vec<bool>,
+    pcs: Vec<usize>,
+    offsets: Vec<usize>,
+}
+
+impl Live {
+    fn new(a: &impl Reservations, count: usize) -> Result<Self, Error> {
+        Ok(Self {
+            seen: allocation::filled_vec(a, count, false)?,
+            pcs: Vec::new(),
+            offsets: Vec::new(),
+        })
     }
 
-    /// Add `pc` and everything reachable from it without consuming a character.
-    /// Iterative with an explicit stack: the epsilon closure of a program with
-    /// 100k instructions is 100k deep, and recursion there is the overflow this
-    /// engine exists to avoid.
-    fn add(
-        &self,
-        list: &mut Vec<usize>,
-        seen: &mut [bool],
-        stack: &mut Vec<usize>,
-        pc: usize,
-        pos: usize,
-        chars: &[char],
-    ) {
-        let len = chars.len();
-        stack.clear();
-        stack.push(pc);
-        while let Some(pc) = stack.pop() {
-            match seen.get(pc) {
-                Some(true) | None => continue,
-                Some(false) => {}
+    fn clear(&mut self) {
+        self.seen.fill(false);
+        self.pcs.clear();
+        self.offsets.clear();
+    }
+}
+
+enum Step {
+    Visit(usize),
+    Restore(usize, usize),
+}
+
+struct Search<'a, A> {
+    re: &'a Regex,
+    admission: &'a A,
+    stack: Vec<Step>,
+    offsets: Vec<usize>,
+}
+
+impl<A: Reservations> Search<'_, A> {
+    /// Depth-first epsilon closure. Undo each capture before taking a sibling
+    /// branch. A long chain of splits must not recurse on the machine stack.
+    fn add(&mut self, list: &mut Live, pc: usize, text: &str, pos: usize) -> Result<(), Error> {
+        let a = self.admission;
+        allocation::push_in(a, &mut self.stack, Step::Visit(pc))?;
+        while let Some(step) = self.stack.pop() {
+            let pc = match step {
+                Step::Visit(pc) => pc,
+                Step::Restore(slot, old) => {
+                    *self.offsets.get_mut(slot).ok_or(Error)? = old;
+                    continue;
+                }
+            };
+            let seen = list.seen.get_mut(pc).ok_or(Error)?;
+            if std::mem::replace(seen, true) {
+                continue;
             }
-            if let Some(slot) = seen.get_mut(pc) {
-                *slot = true;
-            }
-            match self.prog.get(pc) {
-                Some(Inst::Jmp(t)) => stack.push(*t),
-                Some(Inst::Split(a, b)) => {
-                    stack.push(*b);
-                    stack.push(*a);
+            let target = match self.re.prog.get(pc).ok_or(Error)? {
+                Inst::Jmp(t) => *t,
+                Inst::Split(first, second) => {
+                    allocation::push_in(a, &mut self.stack, Step::Visit(*second))?;
+                    *first
                 }
-                Some(Inst::AssertStart) => {
-                    if pos == 0 {
-                        stack.push(pc + 1);
-                    }
+                Inst::Save(slot) => {
+                    let value = self.offsets.get_mut(*slot).ok_or(Error)?;
+                    allocation::push_in(a, &mut self.stack, Step::Restore(*slot, *value))?;
+                    *value = pos;
+                    pc + 1
                 }
-                Some(Inst::AssertEnd) => {
-                    if pos == len {
-                        stack.push(pc + 1);
-                    }
-                }
-                Some(Inst::AssertBoundary(kind)) => {
-                    // Both sides, because every one of these is a question
-                    // about the PAIR: off either end counts as a non-word.
-                    let before = pos
-                        .checked_sub(1)
-                        .and_then(|i| chars.get(i))
-                        .is_some_and(|c| is_word_char(*c));
-                    let after = chars.get(pos).is_some_and(|c| is_word_char(*c));
+                Inst::AssertStart if pos != 0 => continue,
+                Inst::AssertEnd if pos != text.len() => continue,
+                Inst::AssertStart | Inst::AssertEnd => pc + 1,
+                Inst::AssertBoundary(kind) => {
+                    let before = text
+                        .get(..pos)
+                        .and_then(|s| s.chars().next_back())
+                        .is_some_and(is_word_char);
+                    let after = text
+                        .get(pos..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(is_word_char);
                     let ok = match kind {
                         Boundary::Word => before != after,
                         Boundary::NotWord => before == after,
                         Boundary::WordStart => !before && after,
                         Boundary::WordEnd => before && !after,
                     };
-                    if ok {
-                        stack.push(pc + 1);
+                    if !ok {
+                        continue;
                     }
+                    pc + 1
                 }
-                Some(_) => list.push(pc),
-                None => {}
-            }
+                _ => {
+                    allocation::push_in(a, &mut list.pcs, pc)?;
+                    allocation::extend_from_slice_in(a, &mut list.offsets, &self.offsets)?;
+                    continue;
+                }
+            };
+            allocation::push_in(a, &mut self.stack, Step::Visit(target))?;
         }
+        Ok(())
+    }
+}
+
+impl Regex {
+    /// The leftmost longest match, then its parenthesized subexpressions in
+    /// opening order. An unmatched group expands to an empty string.
+    pub fn captures(
+        &self,
+        a: &impl Reservations,
+        text: &str,
+    ) -> Result<Vec<(usize, String)>, Error> {
+        let width = 2 * (self.groups + 1);
+        let mut search = Search {
+            re: self,
+            admission: a,
+            stack: Vec::new(),
+            offsets: allocation::filled_vec(a, width, 0)?,
+        };
+        let mut current = Live::new(a, self.prog.len())?;
+        let mut next = Live::new(a, self.prog.len())?;
+        let mut best = Vec::new();
+        let mut start = usize::MAX;
+        for (pos, ch) in text
+            .char_indices()
+            .map(|(i, c)| (i, Some(c)))
+            .chain(std::iter::once((text.len(), None)))
+        {
+            if best.is_empty() {
+                search.offsets.fill(0);
+                *search.offsets.first_mut().ok_or(Error)? = pos;
+                search.add(&mut current, 0, text, pos)?;
+            }
+            next.clear();
+            for (&pc, row) in current.pcs.iter().zip(current.offsets.chunks_exact(width)) {
+                let from = *row.first().ok_or(Error)?;
+                if from > start {
+                    break;
+                }
+                let inst = self.prog.get(pc).ok_or(Error)?;
+                if matches!(inst, Inst::Match) {
+                    start = from;
+                    best.clear();
+                    allocation::extend_from_slice_in(a, &mut best, row)?;
+                    *best.get_mut(1).ok_or(Error)? = pos;
+                    continue;
+                }
+                let Some(c) = ch else { continue };
+                let consumes = match inst {
+                    Inst::Char(want) => *want == c,
+                    Inst::Any => true,
+                    Inst::Class(at) => self.classes.get(*at).is_some_and(|(negated, items)| {
+                        crate::pattern::class_matches(*negated, items, c)
+                    }),
+                    _ => false,
+                };
+                if consumes {
+                    search.offsets.copy_from_slice(row);
+                    search.add(&mut next, pc + 1, text, pos + c.len_utf8())?;
+                }
+            }
+            if !best.is_empty() && next.pcs.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        let mut remaining = MAX_CAPTURE_BYTES;
+        for &[lo, hi] in best.as_chunks::<2>().0 {
+            let len = hi.checked_sub(lo).ok_or(Error)?;
+            remaining = remaining.checked_sub(len).ok_or(Error)?;
+        }
+        let mut result = Vec::new();
+        allocation::reserve_vec_exact(a, &mut result, best.len() / 2)?;
+        for (index, &[lo, hi]) in best.as_chunks::<2>().0.iter().enumerate() {
+            let value = allocation::string_in(a, text.get(lo..hi).ok_or(Error)?)?;
+            allocation::push_in(a, &mut result, (index, value))?;
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    fn is_match(&self, text: &str) -> bool {
+        !self
+            .captures(&allocation::Alloc::UNLIMITED, text)
+            .unwrap()
+            .is_empty()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compile(pat: &[QChar]) -> Result<Regex, CompileError> {
+        compile_in(&allocation::Alloc::UNLIMITED, pat)
+    }
+
+    #[test]
+    fn nested_captures_cannot_multiply_a_large_subject() {
+        let pattern = format!("{}.*{}", "(".repeat(16), ")".repeat(16));
+        let re = compile(&q(&pattern)).unwrap();
+        let text = "x".repeat(1024 * 1024);
+        assert!(re.captures(&allocation::Alloc::UNLIMITED, &text).is_err());
+    }
+
+    #[test]
+    fn capture_space_and_reservations_are_bounded() {
+        assert!(compile(&q(&"(a)".repeat(1000))).is_err());
+        let pat = q("(a(b)|a(c))");
+        assert!(matches!(
+            compile_in(&allocation::Alloc::new(0), &pat),
+            Err(CompileError::Allocation)
+        ));
+        let re = compile(&pat).unwrap();
+        assert!(re.captures(&allocation::Alloc::new(0), "ac").is_err());
+        let groups = re.captures(&allocation::Alloc::UNLIMITED, "ac").unwrap();
+        assert_eq!(
+            groups.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+            ["ac", "ac", "", "c"]
+        );
+    }
 
     fn q(s: &str) -> Vec<QChar> {
         s.chars()

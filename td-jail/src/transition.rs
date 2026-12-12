@@ -213,8 +213,11 @@ const RUNTIME_ALIASES: &[(&str, &str)] = &[
 ];
 /// A workspace takes the loader directories and two tools from its runtime.
 const WORKSPACE_RUNTIME_ALIASES: &[(&str, &str)] = &[("lib", "/usr/lib"), ("lib64", "/usr/lib64")];
-const WORKSPACE_RUNTIME_TOOLS: &[(&str, &str)] =
-    &[("sh", "/usr/bin/bash"), ("curl", "/usr/bin/curl")];
+const WORKSPACE_RUNTIME_TOOLS: &[(&str, &str)] = &[
+    ("sh", "/usr/bin/bash"),
+    ("bash", "/usr/bin/bash"),
+    ("curl", "/usr/bin/curl"),
+];
 /// Keep SDK implementations visible through PATH as native /bin grows.
 const RUNTIME_PATH_TOOLS: &[&str] = &["find", "fold", "stat", "awk", "sha512sum"];
 /// `native-glibc`'s `/lib64`: the same links as `/lib`, so a foreign
@@ -9532,6 +9535,7 @@ mod tests {
         for (tool, target) in [
             ("git", "/td/store/git/bin/git"),
             ("sh", "/td/store/sh/bin/td-sh"),
+            ("bash", "/td/store/sh/bin/td-sh"),
             ("curl", "/td/store/net/bin/td-net"),
         ] {
             symlink(target, host.join(tool)).unwrap();
@@ -9546,6 +9550,7 @@ mod tests {
         for (tool, target) in [
             ("git", "/td/store/git/bin/git"),
             ("sh", "/usr/bin/bash"),
+            ("bash", "/usr/bin/bash"),
             ("curl", "/usr/bin/curl"),
         ] {
             assert_eq!(fs::read_link(bin.join(tool)).unwrap(), Path::new(target));
