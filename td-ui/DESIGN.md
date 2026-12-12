@@ -1366,9 +1366,10 @@ answers which action a chord names; `help` prints the table aligned,
 which a consumer's `--help actions` shows so an agent reads the table
 instead of guessing.
 
-`request` routes one payload over `control`'s envelope, at most eight
-fields after the verb, and answers as `control` frames it (field spaces
-denote literal Tabs):
+`request` and the socket worker both use `Envelope::arguments_into`
+with eight borrowed field slots. Empty fields count toward that bound.
+`request` routes one payload and answers as `control` frames it. Field
+spaces below denote literal Tabs.
 
 - `1 ID state`: the consumer's body.
 - `1 ID actions`: `N`, then per action its name and, each in hex with

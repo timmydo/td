@@ -103,6 +103,19 @@ pub struct Envelope<'a> {
     pub args: core::str::Split<'a, char>,
 }
 
+impl<'a> Envelope<'a> {
+    /// Borrow the remaining fields in caller slots. An extra field is a
+    /// protocol error and can leave an already parsed prefix in the slots.
+    pub fn arguments_into<'s>(self, slots: &'s mut [&'a str]) -> Result<&'s [&'a str]> {
+        let mut used = 0;
+        for field in self.args {
+            *slots.get_mut(used).ok_or(Error::Protocol)? = field;
+            used += 1;
+        }
+        slots.get(..used).ok_or(Error::Protocol)
+    }
+}
+
 /// Check the whole line before recovering the ID. A refusal before that
 /// point carries ID zero. The verb and remaining fields belong to the caller.
 pub fn envelope(input: &[u8]) -> core::result::Result<Envelope<'_>, (u64, Error)> {
@@ -185,5 +198,19 @@ mod tests {
         assert_eq!(line.args.next(), Some(""));
         bytes.push(0xff);
         assert_eq!(envelope(&bytes).err(), Some((0, Error::Limit)));
+    }
+
+    #[test]
+    fn arguments_borrow_only_the_used_slots_and_count_empty_fields() {
+        let mut slots = ["unused"; 3];
+        let line = envelope(b"1\t12\tv\tfirst\t").unwrap();
+        assert_eq!(line.arguments_into(&mut slots).unwrap(), ["first", ""]);
+        assert_eq!(slots.last(), Some(&"unused"));
+        let line = envelope(b"1\t12\tv").unwrap();
+        assert!(line.arguments_into(&mut []).unwrap().is_empty());
+        let line = envelope(b"1\t12\tv\t").unwrap();
+        assert_eq!(line.arguments_into(&mut []), Err(Error::Protocol));
+        let line = envelope(b"1\t12\tv\t1\t2\t3\t4").unwrap();
+        assert_eq!(line.arguments_into(&mut slots), Err(Error::Protocol));
     }
 }

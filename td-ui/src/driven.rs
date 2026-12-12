@@ -237,11 +237,12 @@ pub fn help(bindings: &[Binding]) -> String {
 /// One request over the generic verbs, answered as `control` frames it.
 /// A consumer's replay and socket both hand their payloads here.
 pub fn request<C: Controller>(controller: &mut C, input: &[u8]) -> String {
-    let Envelope { id, name, args } = match envelope::<C::Error>(input) {
+    let line = match envelope::<C::Error>(input) {
         Ok(envelope) => envelope,
         Err(refusal) => return refusal.response(),
     };
-    match dispatch(controller, id, name, args) {
+    let id = line.id;
+    match dispatch(controller, line) {
         Ok(reply) => reply,
         Err(error) => Refusal { id, error }.response(),
     }
@@ -264,13 +265,10 @@ impl Payload {
     }
 
     fn validate(payload: &[u8]) -> Result<u64, Refusal<control::Error>> {
-        let Envelope { id, args, .. } = envelope::<control::Error>(payload)?;
-        if args.take(ARGUMENTS + 1).count() > ARGUMENTS {
-            return Err(Refusal {
-                id,
-                error: control::Error::Protocol,
-            });
-        }
+        let line = envelope::<control::Error>(payload)?;
+        let id = line.id;
+        line.arguments_into(&mut [""; ARGUMENTS])
+            .map_err(|error| Refusal { id, error })?;
         Ok(id)
     }
 }
@@ -294,20 +292,11 @@ impl Parse for Payload {
     }
 }
 
-fn dispatch<'a, C: Controller>(
-    controller: &mut C,
-    id: u64,
-    name: &str,
-    args: impl Iterator<Item = &'a str>,
-) -> Result<String, C::Error> {
+fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<String, C::Error> {
     use control::Error::Protocol;
+    let (id, name) = (line.id, line.name);
     let mut fields = [""; ARGUMENTS];
-    let mut used = 0;
-    for argument in args {
-        *fields.get_mut(used).ok_or(Protocol)? = argument;
-        used += 1;
-    }
-    let arguments = fields.get(..used).ok_or(Protocol)?;
+    let arguments = line.arguments_into(&mut fields)?;
     let body = match (name, arguments) {
         ("state", []) => controller.state()?,
         ("actions", []) => actions(controller.bindings()),
