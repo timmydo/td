@@ -668,6 +668,20 @@ impl Client {
         .ok();
     }
 
+    /// TPM2_ContextSave: the context's bytes as ContextLoad takes them.
+    pub(crate) fn context_save(&mut self, handle: u32) -> Result<Vec<u8>, u32> {
+        let reply = self.call(0x162, &[&permanent(handle)], &mut [], &[], false);
+        match reply.code {
+            0 => Ok(reply.params),
+            code => Err(code),
+        }
+    }
+
+    /// TPM2_ContextLoad of bytes ContextSave gave.
+    pub(crate) fn context_load(&mut self, context: &[u8]) -> Reply {
+        self.call(0x161, &[], &mut [], context, true)
+    }
+
     /// A command on the lockout or platform hierarchy under a password.
     pub(crate) fn hierarchy_call(
         &mut self,

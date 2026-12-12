@@ -5,12 +5,12 @@ td cannot build: swtpm and libtpms need OpenSSL, GLib, json-glib and
 GnuTLS, none of which td builds, so every swtpm test runs on a host
 tool from outside td's graph. Today td-vtpm implements the commands
 firmware and a guest kernel send at boot and td's objects, sessions,
-policies, lockout hierarchy and signatures (below), and td-vmm presents
-it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"). td's TPM tests
-running against it in process in place of swtpm follow with its
-remaining commands. It implements only the part of TPM 2.0 (TCG TPM 2.0
-Library, Parts 1 to 3) that td, its firmware and its kernel use, and
-answers anything else as unimplemented.
+policies, lockout hierarchy, signatures and contexts (below), and td-vmm
+presents it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"); td's TPM
+tests running against it in process in place of swtpm come next. It
+implements only the part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1 to
+3) that td, its firmware and its kernel use, and answers anything else
+as unimplemented.
 
 It is `std`, because td-primitives, its cryptography, is; it forbids
 `unsafe` and adds no syscall surface to `UNSAFE.md`. Its one
@@ -121,18 +121,16 @@ Resume keeps, the PCR update counter, the platform authorization, the
 | 0x15d | Sign | ECDSA with SHA-256 by an unrestricted key, over the digest sent |
 | 0x167 | LoadExternal | A P-256 signing key's public area alone, into the null hierarchy |
 | 0x177 | VerifySignature | ECDSA with SHA-256 |
+| 0x161 | ContextLoad | An object's context into a free slot; a saved session's, once |
+| 0x162 | ContextSave | A loaded object, which stays loaded, or a loaded session, which is then saved |
 
 This is the set firmware and a Linux kernel without
 `CONFIG_TCG_TPM2_HMAC` issue at boot, td-boot's PCR 11 and
 td-protector's PCR 12 extensions, td-tpm's PCR-policy and
-PIN-authorized seals, the lockout hierarchy td-tpm takes, and the
-FIDO guest tests' signer and td-secret's ES256 verifier. The rest of
-td's use, the kernel's resource manager, is specified here and not yet
-implemented; until it is, it answers like any unknown command:
-
-| Code | Command | td's use |
-|---|---|---|
-| 0x162, 0x161 | ContextSave, ContextLoad | The kernel's resource manager swaps every object and session through these |
+PIN-authorized seals, the lockout hierarchy td-tpm takes, the FIDO
+guest tests' signer and td-secret's ES256 verifier, and the kernel's
+resource manager, which swaps every object and session through
+ContextSave and ContextLoad around each command.
 
 Every other command code answers `TPM_RC_COMMAND_CODE` (0x143). An
 error response is the tag 0x8001, the length 10 and the response
@@ -319,6 +317,34 @@ digest must be the HMAC of the tag and the digest under that
 hierarchy's proof (`TPM_RC_TICKET`, 0x3e1), as in libtpms. No command
 here issues one.
 
+**Contexts.** `Startup` draws a context key and restarts the context
+sequence, so no saved context outlives a power cycle. KDFa keyed with
+the context key over the context's hierarchy's proof gives a base key,
+and KDFa over that, the sequence number, the saved handle and the
+hierarchy gives each context's cipher key and IV ("CONTEXT") and HMAC
+key ("INTEGRITY"). The proof makes `Clear` void owner and endorsement
+contexts, as the reference's new `shProof` and `ehProof` do, and the
+null hierarchy's changes at each TPM Reset. An object's context is its
+hierarchy and saved handle 0x80000000 and a blob, an HMAC-SHA256 over
+the AES-128-CFB-encrypted object; the object stays loaded. A session's
+state stays in the TPM: `ContextSave` marks it saved under the
+sequence number, and its blob is an HMAC over that number and its
+handle in the null hierarchy, which a session context must name.
+`ContextLoad` puts an object into a free slot under a new handle,
+refusing a blob whose HMAC or contents do not verify, or whose
+hierarchy differs from the object's, with `TPM_RC_INTEGRITY` (0x1df);
+after that check a disabled hierarchy answers `TPM_RC_HIERARCHY` for
+the context (0x1c5), in libtpms's order. It makes a saved session
+loaded again at its own handle only for the sequence number it was
+saved under, so a session context loads once; a fourth loaded object
+or session answers `TPM_RC_OBJECT_MEMORY` or `TPM_RC_SESSION_MEMORY`.
+A saved session can be flushed. A session not loaded, or ended by a
+clear `continueSession`, answers `TPM_RC_REFERENCE_H0` (0x910) for
+its handle. Neither command takes a TPM2B, so neither can have an
+encrypting session, and a session that encrypts nothing is refused:
+no session in their authorization area can be the one saved or
+flushed.
+
 **Lockout hierarchy.** The lockout authorization admits the
 dictionary-attack commands and, with the platform's, `Clear` and
 `ClearControl`. Its authPolicy, which `SetPrimaryPolicy` sets and
@@ -430,3 +456,15 @@ key (0x19c), and accepts a ticket the null proof keyed;
 `LoadExternal` refuses another hierarchy (0x3c5), a storage key
 (0x2dc) and a point off the curve (0x2e7); and `VerifySignature` by a
 storage key answers 0x182.
+
+Objects and policy sessions swap out and back as the resource manager
+swaps them, a context loads once, a changed blob is refused, and
+nothing saved survives a new `Startup` (`src/tests/contexts.rs`).
+Through the client: an ended session has no context (0x910); an
+ECDH-salted HMAC session swaps out, answers 0x918 while saved, and
+works again once loaded; loads answer 0x902 and 0x903 when full; a
+changed sequence, handle or hierarchy answers 0x1df, and a handle that
+is neither 0x1cb; an object sealed under another hierarchy's keys
+answers 0x1df; `Startup` draws a new context key, shown with an owner
+object whose proof survives it; `Clear` voids owner and endorsement
+contexts but not a null one; and a disabled hierarchy answers 0x1c5.

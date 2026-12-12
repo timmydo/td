@@ -8,14 +8,14 @@ use crate::crypto;
 use crate::{NULL, PASSWORD};
 use std::collections::VecDeque;
 
-fn sized(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn sized(bytes: &[u8]) -> Vec<u8> {
     let mut out = (bytes.len() as u16).to_be_bytes().to_vec();
     out.extend_from_slice(bytes);
     out
 }
 
 /// A command; `password` adds one empty password session for the handle.
-fn command(code: u32, handle: Option<u32>, password: bool, params: &[u8]) -> Vec<u8> {
+pub(crate) fn command(code: u32, handle: Option<u32>, password: bool, params: &[u8]) -> Vec<u8> {
     let mut out = vec![0x80, if password { 0x02 } else { 0x01 }, 0, 0, 0, 0];
     out.extend_from_slice(&code.to_be_bytes());
     if let Some(handle) = handle {
@@ -32,12 +32,12 @@ fn command(code: u32, handle: Option<u32>, password: bool, params: &[u8]) -> Vec
     out
 }
 
-fn code(reply: &[u8]) -> u32 {
+pub(crate) fn code(reply: &[u8]) -> u32 {
     u32::from_be_bytes(reply[6..10].try_into().unwrap())
 }
 
 /// The signer's template: unrestricted ECDSA signing, personalized.
-fn template(attributes: u32) -> Vec<u8> {
+pub(crate) fn template(attributes: u32) -> Vec<u8> {
     let mut public = vec![0x00, 0x23, 0x00, 0x0b];
     public.extend_from_slice(&attributes.to_be_bytes());
     public.extend_from_slice(&[

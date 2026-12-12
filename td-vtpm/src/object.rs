@@ -249,7 +249,53 @@ impl Object {
     pub(crate) fn da_protected(&self) -> bool {
         self.attributes & NO_DA == 0
     }
+
+    /// Marshals what a context save keeps, to be rebuilt by `unmarshal`.
+    pub(crate) fn marshal(&self, out: &mut Writer<'_>) -> Option<()> {
+        out.u32(self.hierarchy)?;
+        out.sized(self.public())?;
+        out.sized(&self.qualified)?;
+        out.sized(self.auth.value())?;
+        match &self.secret {
+            Secret::None => out.u8(0)?,
+            Secret::Ecc(scalar) => {
+                out.u8(1)?;
+                out.bytes(scalar)?;
+            }
+            Secret::Sealed { data, len } => {
+                out.u8(2)?;
+                out.sized(data.get(..*len)?)?;
+            }
+        }
+        out.bytes(&self.seed)
+    }
+
+    /// Rebuilds an object `marshal` wrote; `None` unless every byte parses.
+    pub(crate) fn unmarshal(bytes: &[u8]) -> Option<Self> {
+        let mut input = Reader::new(bytes);
+        let hierarchy = input.u32()?;
+        let public = input.sized()?;
+        let qualified: [u8; NAME_LEN] = input.sized()?.try_into().ok()?;
+        let auth = Auth::new(input.sized()?)?;
+        let secret = match input.u8()? {
+            0 => Secret::None,
+            1 => Secret::Ecc(input.take(DIGEST)?.try_into().ok()?),
+            2 => sealed(input.sized()?)?,
+            _ => return None,
+        };
+        let seed = input.take(DIGEST)?.try_into().ok()?;
+        if !input.is_empty() {
+            return None;
+        }
+        let mut object = Self::new(hierarchy, public, &[], auth, secret, seed).ok()?;
+        object.qualified = qualified;
+        Some(object)
+    }
 }
+
+/// The longest object `marshal` writes.
+pub(crate) const MARSHALED_MAX: usize =
+    4 + (2 + PUBLIC_MAX) + (2 + NAME_LEN) + (2 + DIGEST) + 1 + (2 + SEALED_MAX) + DIGEST;
 
 impl Drop for Object {
     fn drop(&mut self) {

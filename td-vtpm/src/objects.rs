@@ -42,7 +42,7 @@ fn no_creation_pcrs(call: &mut Call<'_, '_>, n: usize) -> Result<(), u32> {
     call.done(n)
 }
 
-fn free_slot(tpm: &Tpm) -> Result<usize, u32> {
+pub(crate) fn free_slot(tpm: &Tpm) -> Result<usize, u32> {
     tpm.objects
         .iter()
         .position(Option::is_none)

@@ -139,7 +139,7 @@ pub(crate) struct Persistent {
     pub(crate) storage_seed: [u8; SEED],
     pub(crate) platform_seed: [u8; SEED],
     /// The owner and endorsement hierarchies' proofs, which key their
-    /// tickets; Clear draws both anew.
+    /// tickets and object contexts; Clear draws both anew.
     pub(crate) owner_proof: [u8; SEED],
     pub(crate) endorsement_proof: [u8; SEED],
     pub(crate) owner_auth: Auth,

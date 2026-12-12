@@ -18,6 +18,7 @@ pub(crate) const AUTHSIZE: u32 = 0x144;
 pub(crate) const AUTH_CONTEXT: u32 = 0x145;
 
 // Format zero warnings.
+pub(crate) const CONTEXT_GAP: u32 = 0x901;
 pub(crate) const OBJECT_MEMORY: u32 = 0x902;
 pub(crate) const SESSION_MEMORY: u32 = 0x903;
 pub(crate) const LOCALITY: u32 = 0x907;

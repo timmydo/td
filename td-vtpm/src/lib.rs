@@ -4,6 +4,10 @@ mod capability;
 #[cfg(test)]
 #[path = "tests/client.rs"]
 mod client;
+mod context;
+#[cfg(test)]
+#[path = "tests/contexts.rs"]
+mod contexts;
 mod crypto;
 #[cfg(test)]
 #[path = "tests/execute.rs"]
@@ -118,6 +122,9 @@ pub struct Tpm {
     nv_changed: bool,
     pub(crate) objects: [Option<Object>; OBJECTS],
     pub(crate) sessions: [Option<Session>; SESSIONS],
+    /// Keys this power cycle's saved contexts; `Startup` draws it anew.
+    pub(crate) context_key: [u8; DIGEST],
+    pub(crate) context_sequence: u64,
 }
 
 impl Tpm {
@@ -169,6 +176,8 @@ impl Tpm {
             nv_changed: true,
             objects: [None, None, None],
             sessions: Default::default(),
+            context_key: [0; DIGEST],
+            context_sequence: 0,
         }
     }
 
@@ -187,6 +196,7 @@ impl Tpm {
         self.previous_orderly = self.persistent.orderly;
         self.objects = [None, None, None];
         self.sessions = Default::default();
+        ct::zero(&mut self.context_key);
     }
 
     /// Writes the non-volatile state and returns its length.
@@ -469,6 +479,12 @@ impl Tpm {
                 return self.object(handle).map(|_| ()).map_err(|_| reference(n));
             }
             Handle::BindNull => handle == NULL,
+            Handle::Saveable => {
+                return match self.object(handle) {
+                    Ok(_) => Ok(()),
+                    Err(_) => self.session(handle).map(|_| ()).map_err(|_| reference(n)),
+                };
+            }
             Handle::PolicySession => {
                 let session = self.session(handle).map_err(|_| reference(n))?;
                 if session.kind == SessionKind::Hmac {
@@ -842,11 +858,24 @@ impl Tpm {
         }
     }
 
-    /// A hierarchy's proof, which keys its tickets. The owner's and the
-    /// endorsement's are drawn at manufacture and again by Clear, so
-    /// Clear voids their tickets as it does in the reference; the
-    /// platform's and the null hierarchy's derive from their seeds, so
-    /// the null proof changes at each TPM Reset.
+    /// Whether a hierarchy is enabled; the null hierarchy always is, and
+    /// anything that is no hierarchy never.
+    pub(crate) fn hierarchy_enabled(&self, hierarchy: u32) -> bool {
+        let bit = match hierarchy {
+            NULL => return true,
+            OWNER => SH_ENABLE,
+            ENDORSEMENT => EH_ENABLE,
+            PLATFORM => PH_ENABLE,
+            _ => return false,
+        };
+        self.enables & bit != 0
+    }
+
+    /// A hierarchy's proof, which keys its tickets and contexts. The
+    /// owner's and the endorsement's are drawn at manufacture and again by
+    /// Clear, so Clear voids their tickets and contexts as it does in the
+    /// reference; the platform's and the null hierarchy's derive from
+    /// their seeds, so the null proof changes at each TPM Reset.
     pub(crate) fn hierarchy_proof(&self, hierarchy: u32) -> [u8; DIGEST] {
         match hierarchy {
             OWNER => self.persistent.owner_proof,
@@ -867,6 +896,7 @@ impl Tpm {
 impl Drop for Tpm {
     fn drop(&mut self) {
         ct::zero(&mut self.null_seed);
+        ct::zero(&mut self.context_key);
     }
 }
 
@@ -939,6 +969,7 @@ pub(crate) enum Handle {
     KeyOrNull,
     BindNull,
     PolicySession,
+    Saveable,
 }
 
 pub(crate) struct Command {
@@ -987,6 +1018,7 @@ const CLEARING: &[Handle] = &[Handle::LockoutOrPlatform];
 const OBJECT: &[Handle] = &[Handle::Object];
 const SESSION_START: &[Handle] = &[Handle::KeyOrNull, Handle::BindNull];
 const POLICY: &[Handle] = &[Handle::PolicySession];
+const SAVEABLE: &[Handle] = &[Handle::Saveable];
 
 /// Every command, in increasing order of its code.
 pub(crate) const COMMANDS: &[Command] = &[
@@ -1024,6 +1056,8 @@ pub(crate) const COMMANDS: &[Command] = &[
     ),
     authorized(0x15d, OBJECT, 0, DECRYPTS, objects::sign),
     authorized(0x15e, OBJECT, 0, ENCRYPTS, objects::unseal),
+    open(0x161, NONE, 0, RHANDLE, context::load),
+    open(0x162, SAVEABLE, 0, 0, context::save),
     open(0x165, NONE, 0, 0, objects::flush_context),
     open(
         0x167,
@@ -1145,6 +1179,8 @@ fn startup(tpm: &mut Tpm, call: &mut Call<'_, '_>) -> Result<(), u32> {
     tpm.heal_since = now;
     state.orderly = false;
     state.saved = None;
+    call.env.random(&mut tpm.context_key);
+    tpm.context_sequence = 0;
     tpm.running = true;
     tpm.shut_down = false;
     tpm.nv_changed = true;
