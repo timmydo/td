@@ -1,7 +1,8 @@
-//! ACPI tables for UEFI boots. OVMF installs them through QEMU's fw_cfg
+//! ACPI tables. Under firmware, OVMF installs them through QEMU's fw_cfg
 //! linker/loader: it allocates each blob, adds blob addresses to pointer
-//! fields and stores each listed checksum. Only tables whose checksum then
-//! verifies are installed.
+//! fields and stores each listed checksum, and installs only tables whose
+//! checksum then verifies. A direct boot gets the same tables, placed in
+//! reserved RAM by applying the same commands (`Tables::place`).
 
 pub(super) const RSDP_FILE: &[u8] = b"etc/acpi/rsdp";
 pub(super) const TABLES_FILE: &[u8] = b"etc/acpi/tables";
@@ -124,7 +125,82 @@ impl Tables {
     pub(super) fn loader(&self) -> &[u8] {
         self.loader.get(..self.loader_len).unwrap_or_default()
     }
+
+    /// Places the tables for a direct boot, where no firmware runs the
+    /// loader: the RSDP in the legacy scan window and the tables after
+    /// it, both in the reserved E820 range a kexec preserves, linked and
+    /// checksummed by the same commands firmware would apply.
+    pub(super) fn place(&self, ram: &mut [u8]) -> Option<()> {
+        let blobs = [(RSDP_FILE, RSDP_AT), (TABLES_FILE, TABLES_AT)];
+        let base = |name: &[u8]| {
+            let name = name.split(|byte| *byte == 0).next()?;
+            blobs
+                .iter()
+                .find(|(file, _)| *file == name)
+                .map(|blob| blob.1)
+        };
+        // Both windows must fit RAM and stay below the cloud identity
+        // before anything is written.
+        let windows = [(self.rsdp(), RSDP_AT), (self.tables(), TABLES_AT)];
+        let rsdp_end = RSDP_AT.checked_add(self.rsdp().len())?;
+        let tables_end = TABLES_AT.checked_add(self.tables().len())?;
+        if rsdp_end > TABLES_AT || tables_end > PLACED_END || tables_end > ram.len() {
+            return None;
+        }
+        for (contents, at) in windows {
+            ram.get_mut(at..at.checked_add(contents.len())?)?
+                .copy_from_slice(contents);
+        }
+        let word = |command: &[u8], at: usize| -> Option<usize> {
+            let bytes = command.get(at..at.checked_add(4)?)?.try_into().ok()?;
+            usize::try_from(u32::from_le_bytes(bytes)).ok()
+        };
+        let span = |base: usize, start: usize, len: usize| -> Option<core::ops::Range<usize>> {
+            let first = base.checked_add(start)?;
+            Some(first..first.checked_add(len)?)
+        };
+        for command in self.loader().as_chunks::<COMMAND_LEN>().0 {
+            match u32::try_from(word(command, 0)?).ok()? {
+                ALLOCATE => {}
+                ADD_POINTER => {
+                    let dest = base(command.get(4..4 + FILE_NAME)?)?;
+                    let source = base(command.get(60..60 + FILE_NAME)?)?;
+                    let size = usize::from(*command.get(120)?);
+                    let field = ram.get_mut(span(dest, word(command, 116)?, size)?)?;
+                    let mut value = [0; 8];
+                    value.get_mut(..size)?.copy_from_slice(field);
+                    let patched = u64::from_le_bytes(value).checked_add(source as u64)?;
+                    // As firmware refuses, a pointer must fit its field.
+                    if size < 8 && patched >> (8 * size) != 0 {
+                        return None;
+                    }
+                    field.copy_from_slice(patched.to_le_bytes().get(..size)?);
+                }
+                ADD_CHECKSUM => {
+                    let blob = base(command.get(4..4 + FILE_NAME)?)?;
+                    let (result, start, len) =
+                        (word(command, 60)?, word(command, 64)?, word(command, 68)?);
+                    let sum = ram
+                        .get(span(blob, start, len)?)?
+                        .iter()
+                        .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+                    let slot = ram.get_mut(blob.checked_add(result)?)?;
+                    // As firmware does, the sum includes the stored byte.
+                    *slot = 0u8.wrapping_sub(sum);
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
 }
+
+/// Where a direct boot's tables live: the RSDP where Linux scans for it,
+/// the tables in the following page, all below the BIOS ROM window the
+/// cloud identity's SMBIOS entry uses at 0xf0000.
+const RSDP_AT: usize = 0xe0000;
+const TABLES_AT: usize = 0xe1000;
+const PLACED_END: usize = 0xf0000;
 
 struct Out<'a> {
     buf: &'a mut [u8],
@@ -460,9 +536,13 @@ mod tests {
     /// Applies the loader commands as OVMF does, with each blob at a
     /// distinct base address, and returns the patched blobs.
     fn load(tables: &Tables) -> Blobs {
+        load_at(tables, 0xf_0000, 0x7f00_0000)
+    }
+
+    fn load_at(tables: &Tables, rsdp: u64, blob: u64) -> Blobs {
         let mut blobs = [
-            (0xf_0000u64, tables.rsdp().to_vec()),
-            (0x7f00_0000u64, tables.tables().to_vec()),
+            (rsdp, tables.rsdp().to_vec()),
+            (blob, tables.tables().to_vec()),
         ];
         let index = |name: &[u8]| {
             let end = name.iter().position(|b| *b == 0).unwrap();
@@ -739,6 +819,39 @@ mod tests {
         let (plain_blobs, _, plain) = linked(2048 << 20);
         let plain_dsdt = table(&plain_blobs, u64::from(read_u32(&plain, 40)), b"DSDT");
         assert!(!plain_dsdt.windows(8).any(|window| window == b"MSFT0101"));
+    }
+
+    #[test]
+    fn a_direct_boot_places_linked_tables_where_linux_scans() {
+        let tables = Tables::new(256 << 20, true).unwrap();
+        let mut ram = vec![0u8; 1 << 20];
+        tables.place(&mut ram).unwrap();
+        let len = tables.tables().len();
+        let placed: Blobs = [
+            (RSDP_AT as u64, ram[RSDP_AT..RSDP_AT + RSDP_LEN].to_vec()),
+            (TABLES_AT as u64, ram[TABLES_AT..TABLES_AT + len].to_vec()),
+        ];
+        // The same links and checksums the firmware loader produces.
+        assert_eq!(placed, load_at(&tables, RSDP_AT as u64, TABLES_AT as u64));
+        let rsdp = &placed[0].1;
+        assert_eq!((&rsdp[..8], checksum(rsdp)), (&b"RSD PTR "[..], 0));
+        assert_eq!(RSDP_AT % 16, 0);
+        let rsdt = table(&placed, u64::from(read_u32(rsdp, 16)), b"RSDT");
+        let fadt = table(&placed, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
+        table(&placed, u64::from(read_u32(&rsdt, HEADER_LEN + 4)), b"TPM2");
+        table(&placed, u64::from(read_u32(&fadt, 40)), b"DSDT");
+        table(&placed, u64::from(read_u32(&fadt, 36)), b"FACS");
+        assert!(TABLES_AT + len <= PLACED_END);
+        // Nothing outside the two blobs is written.
+        assert!(ram[..RSDP_AT].iter().all(|byte| *byte == 0));
+        assert!(ram[RSDP_AT + RSDP_LEN..TABLES_AT]
+            .iter()
+            .all(|byte| *byte == 0));
+        assert!(ram[TABLES_AT + len..].iter().all(|byte| *byte == 0));
+        // RAM ending inside the window refuses before writing anything.
+        let mut short = vec![0u8; TABLES_AT + 16];
+        assert!(tables.place(&mut short).is_none());
+        assert!(short.iter().all(|byte| *byte == 0));
     }
 
     #[test]

@@ -29,7 +29,7 @@ them separately, and virtio rejects rings or descriptors in the PCI hole.
 The initramfs stays in low memory. Both input files
 are read only. The guest can address only its own memory. KVM supplies the PIC,
 IOAPIC, local APIC and PIT. A read-only CMOS clock supplies UTC. COM1 provides transmit and its IRQ on line
-4. The machine terminates on a guest keyboard-controller reset or, under UEFI, ACPI soft-off (see "UEFI boot"). A KVM
+4. The machine terminates on a guest keyboard-controller reset or, under UEFI or `--acpi`, ACPI soft-off (see "UEFI boot"). A KVM
 shutdown exit, including a triple fault, is an error.
 
 The ABI follows the [Linux x86 boot protocol](https://docs.kernel.org/arch/x86/boot.html)
@@ -128,23 +128,37 @@ back the configuration ports at 0xcf8. Its memory
 windows are the legacy VGA range and the hole from the end of low RAM to
 0xfebfffff. Its `_PRT` routes every slot's INTA through INTD to global
 line 11. There is no MADT, so Linux keeps the 8259 PIC and programs IRQ 11
-level-triggered from the routing table. Direct boot has no ACPI tables.
+level-triggered from the routing table.
 
-With `--tpm STATE`, a UEFI machine has td's own TPM 2.0
-([td-vtpm](../td-vtpm/DESIGN.md)) behind the PC Client FIFO (TIS 1.3)
-interface: five 4 KiB locality windows from 0xfed40000. The interface
-identifies as TIS 1.3 for TPM 2.0, vendor 0x7464, with 64-byte bursts
-and no interrupts. A command executes synchronously when the guest sets
-tpmGo, so the TPM is never busy. Commands and responses hold at most
-4096 bytes; once a command's tag and size (its first six bytes) are in,
-go runs what arrived even when the size is smaller than that or the
-buffer is full, and the TPM refuses the size. One locality is active
-at a time: a request while another is active is dropped, not queued,
-and seize is an ordinary request. Firmware and Linux use locality 0.
+A direct boot has the same tables only with `--acpi`, since no firmware
+runs the loader: the monitor applies its commands itself, placing the
+RSDP at 0xe0000, where Linux scans for one, and the tables from 0xe1000.
+Both lie in the reserved E820 range below the cloud identity's 0xf0000,
+which a kexec preserves, so a kernel the first one hands off to finds
+them by the same scan. The platform registers then answer as under
+firmware: PM1, the PM timer and soft-off, and the fw_cfg PIO interface
+serving the same files, which Linux has no device to probe. `--acpi`
+refuses `--sound-hotplug`, whose PCIe port signals on line 10, which no
+routing table names.
+
+With `--tpm STATE`, a UEFI machine or a direct boot with `--acpi` has
+td's own TPM 2.0 ([td-vtpm](../td-vtpm/DESIGN.md)) behind the PC Client
+FIFO (TIS 1.3) interface: five 4 KiB locality windows from 0xfed40000.
+The interface identifies as TIS 1.3 for TPM 2.0, vendor 0x7464, with
+64-byte bursts and no interrupts. A command executes synchronously when
+the guest sets tpmGo, so the TPM is never busy. Commands and responses
+hold at most 4096 bytes; once a command's tag and size (its first six
+bytes) are in, go runs what arrived even when the size is smaller than
+that or the buffer is full, and the TPM refuses the size. One locality
+is active at a time: a request while another is active is dropped, not
+queued, and seize is an ordinary request. Firmware and Linux use
+locality 0.
 The DSDT then adds `\_SB.TPM_` (`MSFT0101`, its windows as fixed
 memory), and a revision 4 TPM2 table with start method 6 joins the
 RSDT. OVMF measures the boot into the TPM and hands its event log to
-Linux, whose `tpm_tis` driver binds the device.
+Linux, whose `tpm_tis` driver binds the device. A direct boot has no
+firmware to measure it, so its PCRs start at their reset values and its
+kernel has no firmware event log.
 
 `STATE` holds the TPM's non-volatile state. A missing or empty file is
 a new TPM, seeded from the host's `/dev/random`; a fresh path is how a

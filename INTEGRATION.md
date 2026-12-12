@@ -48,7 +48,13 @@ Three standalone kernel probes use the same runner. Run
 `td-recipe-eval native-boot-kernel /absolute/path/to/td-vmm` to boot
 the kernel recipe's initramfs. Substitute `native-boot-erofs` to read
 the sentinel from a td-built read-only filesystem or `native-boot-kexec`
-to boot the two-kernel handoff fixture. Existing scripts can use
+to boot the two-kernel handoff fixture. `native-boot-kernel` boots the
+initramfs a second time with direct-boot ACPI and td's TPM, and Linux
+must bind `tpm_tis` to it then and only then. `native-boot-erofs` reads
+its sentinel a second time the same way, so the virtio disk's interrupts
+arrive through the ACPI routing table. `native-boot-kexec` runs
+its handoff with both, and each of its two kernels must find the TPM
+through ACPI. Existing scripts can use
 `qemu-boot`, `qemu-boot-erofs` and `qemu-boot-kexec` with their optional
 recipe name. These names use `td-vmm` from the caller's path.
 

@@ -90,7 +90,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--tpm STATE] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -113,7 +113,13 @@ fn run() -> io::Result<()> {
     let mut serial_input = None;
     let mut memory_mib = None;
     let mut tpm_state = None;
+    let mut acpi = false;
     while let Some(flag) = args.next() {
+        // The one flag without a value: ACPI tables for a direct boot.
+        if flag == "--acpi" && !acpi {
+            acpi = true;
+            continue;
+        }
         let path = args.next().ok_or_else(usage)?;
         if (flag == "--disk-rw" || flag == "--disk-ro") && medium.is_none() {
             medium = Some(virtio::Medium::Disk(block::Block::open(
@@ -205,7 +211,7 @@ fn run() -> io::Result<()> {
             )?);
         } else if flag == "--control" && control.is_none() {
             control = Some(path);
-        } else if flag == "--tpm" && first == "--ovmf" && tpm_state.is_none() {
+        } else if flag == "--tpm" && tpm_state.is_none() {
             tpm_state = Some(path);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
             let mib = path
@@ -233,6 +239,10 @@ fn run() -> io::Result<()> {
         nic.as_mut().ok_or_else(usage)?.cloud_route()?;
     }
     let ovmf = first == "--ovmf";
+    // Firmware boots always have ACPI; a TPM needs it to be found.
+    if (ovmf && acpi) || (tpm_state.is_some() && !ovmf && !acpi) {
+        return Err(usage());
+    }
     let has_medium =
         medium.is_some() || matches!(companion, Some(virtio::Companion::InstallTarget(_)));
     if ovmf && (cloud.is_some() || !has_medium) {
@@ -266,7 +276,8 @@ fn run() -> io::Result<()> {
         ));
     }
     if hotplug.is_some() {
-        if !sound.iter().all(Option::is_some) || ovmf {
+        // The hotplug port signals on line 10, which no routing table names.
+        if !sound.iter().all(Option::is_some) || ovmf || acpi {
             return Err(usage());
         }
         bus.port_slot = Some(pcie::Port::new());
@@ -307,6 +318,14 @@ fn run() -> io::Result<()> {
     if let Some(cloud) = cloud {
         boot::cloud_identity(memory.bytes(), cloud)?;
     }
+    // A direct boot's tables go into RAM now, before KVM registers it. They
+    // must equal what firmware::Platform::new builds for fw_cfg, so both
+    // take the low-RAM end and whether a TPM is attached.
+    if acpi {
+        acpi::Tables::new(bytes.min(boot::LOW_LIMIT), tpm_state.is_some())
+            .and_then(|tables| tables.place(memory.bytes()))
+            .ok_or_else(|| invalid("ACPI tables do not fit the direct-boot window"))?;
+    }
     let tpm = tpm_state
         .map(|path| tpm::Device::open(Path::new(&path)))
         .transpose()?;
@@ -328,6 +347,7 @@ fn run() -> io::Result<()> {
             pointer: endpoint(&pointer)?,
         },
         tpm,
+        acpi,
     )
 }
 

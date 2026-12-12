@@ -324,6 +324,7 @@ pub(super) fn execute(
     bus: crate::virtio::Bus,
     endpoints: crate::endpoint::Endpoints<'_>,
     mut tpm: Option<crate::tpm::Device>,
+    acpi: bool,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -448,10 +449,17 @@ pub(super) fn execute(
         .map(crate::input_endpoint)
         .transpose()?;
     let has_sound = bus.sound.iter().any(Option::is_some);
+    // Firmware boots always have the platform; a direct boot has it, and
+    // its ACPI tables in reserved RAM, when asked.
     let firmware = match &mut boot {
         Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((
             crate::firmware::Platform::new(ram.0.len, bus.boot_order, tpm.take())?,
-            vars,
+            Some(vars),
+        )),
+        // main placed this boot's tables in RAM before registration.
+        Boot::Linux(_) if acpi => Some((
+            crate::firmware::Platform::new(ram.0.len, None, tpm.take())?,
+            None,
         )),
         Boot::Linux(_) => None,
     };
@@ -708,7 +716,10 @@ fn run_cpu(
     run: &mut Mapping,
     mem: &File,
     shared: &SharedBus,
-    mut firmware: Option<(crate::firmware::Platform, &mut crate::firmware::Flash)>,
+    mut firmware: Option<(
+        crate::firmware::Platform,
+        Option<&mut crate::firmware::Flash>,
+    )>,
     mut display: Option<&mut FirmwareDisplay>,
 ) -> io::Result<()> {
     let mut console = io::stdout().lock();
@@ -791,9 +802,12 @@ fn run_cpu(
                             }
                             0x70 if direction == 1 => clock_select = *value & 0x7f,
                             0x71 if direction == 0 => {
+                                // Only firmware, which has the flash, reads memory sizing.
                                 *value = firmware
                                     .as_ref()
-                                    .and_then(|(p, _)| p.memory_cmos(clock_select))
+                                    .and_then(|(p, flash)| {
+                                        flash.as_ref().and(p.memory_cmos(clock_select))
+                                    })
                                     .unwrap_or_else(|| {
                                         clock_register(clock_select, td_civil_std::now_unix())
                                     });
@@ -842,7 +856,9 @@ fn run_cpu(
                     }
                 }
                 if let Some((platform, vars)) = &mut firmware {
-                    vars.access(addr, data, write != 0);
+                    if let Some(vars) = vars {
+                        vars.access(addr, data, write != 0);
+                    }
                     platform.mmio(addr, data, write != 0)?;
                 }
             }

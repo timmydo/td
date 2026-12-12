@@ -213,6 +213,7 @@ impl Platform {
         tpm: Option<crate::tpm::Device>,
     ) -> io::Result<Self> {
         let low_end = address_end.min(crate::boot::LOW_LIMIT);
+        // main places the same tables for a direct boot; keep the inputs equal.
         let acpi = crate::acpi::Tables::new(low_end, tpm.is_some())
             .ok_or_else(|| invalid("ACPI tables exceed their storage"))?;
         let files = [

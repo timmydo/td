@@ -831,9 +831,10 @@ struct FirefoxAudioEvidence {
 fn kernel_probe(
     admission: &Alloc,
     vmm: &Path,
-    images: (PathBuf, PathBuf),
+    images: (&Path, &Path),
     memory: &str,
     disk: Option<&Path>,
+    tpm: Option<&Path>,
     marker: &str,
 ) -> Result<BootResult, String> {
     let (kernel, initrd) = images;
@@ -846,6 +847,10 @@ fn kernel_probe(
     if let Some(path) = disk {
         command.arg("--disk-ro").arg(path);
     }
+    // ACPI tables in reserved RAM, through which Linux finds td's TPM.
+    if let Some(state) = tpm {
+        command.arg("--acpi").arg("--tpm").arg(state);
+    }
     native_console::boot_to_marker(
         admission,
         command,
@@ -856,31 +861,98 @@ fn kernel_probe(
 }
 
 pub(crate) fn run_kernel(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
-    kernel_probe(
+    let (kernel, initrd) = build_kernel(runner)?;
+    let plain = kernel_probe(
         runner.admission,
         vmm,
-        build_kernel(runner)?,
+        (&kernel, &initrd),
         "256",
+        None,
         None,
         MARKER,
     )?;
-    println!("PASS: the kernel ran its td-sh initramfs ({MARKER})");
+    let scratch =
+        release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "kernel-tpm")
+            .map_err(|e| native_console::error(runner.admission, "create TPM fixture", e))?;
+    let state = native_server::child(runner.admission, scratch.path(), "tpm.state")?;
+    let measured = kernel_probe(
+        runner.admission,
+        vmm,
+        (&kernel, &initrd),
+        "256",
+        None,
+        Some(&state),
+        MARKER,
+    )?;
+    for (result, tpm) in [(&plain, false), (&measured, true)] {
+        if tpm_bindings(&result.console) != usize::from(tpm) {
+            return Err(native_console::error(
+                runner.admission,
+                "direct boot",
+                "the TPM's presence disagrees with its attachment",
+            ));
+        }
+    }
+    println!(
+        "PASS: the kernel ran its td-sh initramfs ({MARKER}), and found td's TPM through ACPI"
+    );
     Ok(())
+}
+
+/// How many kernels in a console bound the TIS driver to td's TPM after
+/// finding it through ACPI.
+fn tpm_bindings(console: &str) -> usize {
+    let interpreted = console
+        .lines()
+        .filter(|line| line.contains("ACPI: Interpreter enabled"))
+        .count();
+    let bound = console
+        .lines()
+        .filter(|line| line.contains("tpm_tis MSFT0101:00: 2.0 TPM (vendor-id 0x7464"))
+        .count();
+    if interpreted == bound {
+        bound
+    } else {
+        usize::MAX
+    }
 }
 
 pub(crate) fn run_erofs(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let scratch = release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "erofs")
         .map_err(|e| native_console::error(runner.admission, "create EROFS fixture", e))?;
     let disk = build_probe_image(runner, scratch.path())?;
+    let (kernel, initrd) = build_kernel(runner)?;
     kernel_probe(
         runner.admission,
         vmm,
-        build_kernel(runner)?,
+        (&kernel, &initrd),
         "256",
         Some(&disk),
+        None,
         EROFS_MARKER,
     )?;
-    println!("PASS: td-sh read the sentinel from the read-only EROFS disk ({EROFS_MARKER})");
+    // Again with direct-boot ACPI: the virtio disk's interrupts now route
+    // through the DSDT's _PRT, and the read must still complete.
+    let state = native_server::child(runner.admission, scratch.path(), "tpm.state")?;
+    let routed = kernel_probe(
+        runner.admission,
+        vmm,
+        (&kernel, &initrd),
+        "256",
+        Some(&disk),
+        Some(&state),
+        EROFS_MARKER,
+    )?;
+    if tpm_bindings(&routed.console) != 1 {
+        return Err(native_console::error(
+            runner.admission,
+            "direct boot with ACPI",
+            "Linux did not find td's TPM through ACPI",
+        ));
+    }
+    println!(
+        "PASS: td-sh read the sentinel from the read-only EROFS disk ({EROFS_MARKER}), also with ACPI routing"
+    );
     Ok(())
 }
 
@@ -3677,14 +3749,29 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
 }
 
 pub(crate) fn run_kexec(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    let (kernel, initrd) = build_spike(runner)?;
+    let scratch =
+        release_delivery::fixture_temp::TempDir::new_in(runner.scratch_dir(), "kexec-tpm")
+            .map_err(|e| native_console::error(runner.admission, "create TPM fixture", e))?;
+    let state = native_server::child(runner.admission, scratch.path(), "tpm.state")?;
     let result = kernel_probe(
         runner.admission,
         vmm,
-        build_spike(runner)?,
+        (&kernel, &initrd),
         "512",
         None,
+        Some(&state),
         KEXEC_STAGE2_MARKER,
     )?;
+    // The tables live in reserved RAM that the handoff preserves, so the
+    // inner kernel finds them, and the TPM, by the same scan.
+    if tpm_bindings(&result.console) != 2 {
+        return Err(native_console::error(
+            runner.admission,
+            "kexec handoff",
+            "both kernels must find td's TPM through ACPI",
+        ));
+    }
     if !result
         .console
         .lines()
