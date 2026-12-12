@@ -4097,7 +4097,6 @@ td-ui/src/raster.rs	allocation-macro	1
 td-ui/src/raster.rs	unchecked-growth-or-clone	3
 td-ui/src/repeat.rs	allocating-conversion	1
 td-ui/src/repeat.rs	unchecked-growth-or-clone	2
-td-ui/src/replay.rs	allocation-macro	1
 td-ui/src/rich.rs	direct-reservation	2
 td-ui/src/rich.rs	unchecked-growth-or-clone	13
 td-ui/src/sys.rs	unchecked-growth-or-clone	1

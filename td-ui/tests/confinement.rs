@@ -896,9 +896,20 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     // one header, one body, one framed reply, no state of its own.
     let replay = include_str!("../src/replay.rs");
     let replay = replay.split("#[cfg(test)]").next().unwrap();
-    assert!(replay.contains("if length == 0 || length > MAX_FRAME {"));
+    assert_eq!(
+        replay.matches("frame::length(header, MAX_FRAME)").count(),
+        1
+    );
     assert_eq!(replay.matches("input.read_exact(").count(), 2);
-    assert_eq!(replay.matches("frame(reply.as_bytes())").count(), 1);
+    assert_eq!(
+        replay
+            .matches("frame::header(reply.len(), MAX_FRAME)")
+            .count(),
+        1
+    );
+    assert_eq!(replay.matches("output.write_all(").count(), 2);
+    assert!(replay.contains("output.write_all(&header)?;"));
+    assert!(replay.contains("output.write_all(reply.as_bytes())?;"));
     assert!(!replay.contains("struct "));
     assert!(!replay.contains("static "));
 }

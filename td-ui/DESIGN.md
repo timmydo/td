@@ -1312,7 +1312,11 @@ promise about filesystem operations or host scheduling.
 
 `replay::run` reads consecutive frames from a reader until EOF and writes
 one framed reply per frame, produced by the consumer's handler, to a
-writer, flushing after each. EOF between frames ends the session
+writer, flushing after each. `run_in` reuses caller scratch and checks
+admission before each growth. On refusal the body is unread and the
+handler is skipped. `run` supplies one vector per session. Both check
+the reply length before writing the header and body separately.
+EOF between frames ends the session
 normally; a partial header, a zero or over-ceiling length, a short body
 or a reply the frame encoder refuses is an error that ends it. The runner
 owns no state and no descriptor: a consumer's `--replay` hands it its

@@ -3,12 +3,31 @@
 //! consumer's handler. The runner owns no state and never reads past the
 //! frame it was told about; EOF between frames ends the session normally.
 
-use crate::control::{frame, MAX_FRAME};
+use crate::control::{Error, MAX_FRAME};
 use std::io::{self, Read, Write};
+use td_encoding::frame;
 
 pub fn run(
     input: &mut impl Read,
     output: &mut impl Write,
+    handle: impl FnMut(&[u8]) -> String,
+) -> io::Result<()> {
+    run_in(
+        input,
+        output,
+        &mut Vec::new(),
+        &td_alloc::Alloc::UNLIMITED,
+        handle,
+    )
+}
+
+/// Scratch may contain partial input on error. Its capacity is reused
+/// across requests. Supply spare capacity and zero attempts for a hard cap.
+pub fn run_in(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    scratch: &mut Vec<u8>,
+    admission: &dyn td_alloc::Reservations,
     mut handle: impl FnMut(&[u8]) -> String,
 ) -> io::Result<()> {
     loop {
@@ -31,15 +50,16 @@ pub fn run(
                 .get_mut(1..)
                 .ok_or_else(|| io::Error::other("header"))?,
         )?;
-        let length = u32::from_be_bytes(header) as usize;
-        if length == 0 || length > MAX_FRAME {
-            return Err(io::Error::other("replay frame length outside 1..=1048576"));
-        }
-        let mut bytes = vec![0; length];
-        input.read_exact(&mut bytes)?;
-        let reply = handle(&bytes);
-        let framed = frame(reply.as_bytes()).map_err(io::Error::other)?;
-        output.write_all(&framed)?;
+        let length = frame::length(header, MAX_FRAME)
+            .map_err(|_| io::Error::other("replay frame length outside 1..=1048576"))?;
+        td_alloc::resize_in(admission, scratch, length, 0)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        input.read_exact(scratch)?;
+        let reply = handle(scratch);
+        let header = frame::header(reply.len(), MAX_FRAME)
+            .map_err(|error| io::Error::other(Error::from(error)))?;
+        output.write_all(&header)?;
+        output.write_all(reply.as_bytes())?;
         output.flush()?;
     }
 }
@@ -48,7 +68,7 @@ pub fn run(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::control::{envelope, ok, Decoder, Error, Refusal};
+    use crate::control::{envelope, frame, ok, Decoder, Refusal};
 
     fn echo(payload: &[u8]) -> String {
         match envelope::<Error>(payload) {
@@ -124,6 +144,57 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, [&b"1\t1\tnew"[..], b"2\t2\tnew", b"1\t3\tstate\tx"]);
+    }
+
+    #[test]
+    fn scratch_reuses_capacity_and_refuses_before_reading_an_unadmitted_body() {
+        let mut stream = frame(b"abc").unwrap();
+        stream.extend(frame(b"x").unwrap());
+        stream.extend(frame(b"longer").unwrap());
+        let mut input = stream.as_slice();
+        let mut output = Vec::new();
+        let mut scratch = Vec::with_capacity(3);
+        let ptr = scratch.as_ptr();
+        let err = run_in(
+            &mut input,
+            &mut output,
+            &mut scratch,
+            &td_alloc::Alloc::new(0),
+            |bytes| {
+                assert_eq!(bytes.as_ptr(), ptr);
+                String::from_utf8(bytes.to_vec()).unwrap()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(input, b"longer");
+        assert_eq!(replies(&output), ["abc", "x"]);
+    }
+
+    #[test]
+    fn reply_checks_length_before_writing_and_handles_short_writes() {
+        #[derive(Default)]
+        struct Sink(Vec<u8>, usize);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(&byte) = bytes.first() {
+                    self.0.push(byte);
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.1 += 1;
+                Ok(())
+            }
+        }
+        let mut sink = Sink::default();
+        let request = frame(b"x").unwrap();
+        run(&mut request.as_slice(), &mut sink, |_| "abc".into()).unwrap();
+        assert!(run(&mut request.as_slice(), &mut sink, |_| String::new()).is_err());
+        assert_eq!(sink.0, frame(b"abc").unwrap());
+        assert_eq!(sink.1, 1);
     }
 
     #[test]
