@@ -1806,20 +1806,12 @@ impl Window {
             };
         }
         if let crate::control::Operation::WaitFrame(target) = request.operation {
-            return match self.frames.wait(target) {
-                Ok(Some(stamp)) => td_ui::control::ok(request.id, &stamp.fields()),
-                // The scheduler holds pending waits; direct dispatch still fails safely.
-                Ok(None) => crate::control::Refusal {
-                    id: request.id,
-                    error: crate::Error::Unavailable,
-                }
-                .response(),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            return request.answer(String::new(), |out| {
+                // Only the scheduler can hold a pending wait.
+                let stamp = self.frames.wait(target)?.ok_or(crate::Error::Unavailable)?;
+                write!(out, "{stamp}")?;
+                Ok(())
+            });
         }
         if matches!(
             request.operation,
@@ -2959,7 +2951,8 @@ impl Window {
             write!(out, "\t")?;
             self.control_jobs.write_fields(&mut out)?;
             write!(out, "\t{}", self.control_dialog_fields())?;
-            write!(out, "\t{}", self.frames.fields()?)?;
+            write!(out, "\t")?;
+            self.frames.write_fields(&mut out)?;
         }
         Ok(response)
     }
@@ -13154,10 +13147,7 @@ mod tests {
         }
         let mut query = control_client(&path, b"1\t90\tstate");
         let response = control_answer(&mut w, &mut query, &peer);
-        assert!(response.contains(&format!(
-            "\tframe-submitted={}\tframe-completed=-",
-            old.fields()
-        )));
+        assert!(response.contains(&format!("\tframe-submitted={}\tframe-completed=-", old)));
         let mut first = control_client(
             &path,
             format!("1\t1\twait-frame\t{}", old.generation()).as_bytes(),
@@ -13183,11 +13173,11 @@ mod tests {
         assert_eq!(w.frame_waiters.len(), 1);
         assert_eq!(
             control_answer(&mut w, &mut first, &peer),
-            format!("1\t1\tok\t{}", old.fields())
+            format!("1\t1\tok\t{}", old)
         );
         let mut query = control_client(&path, b"1\t91\tstate");
         assert!(control_answer(&mut w, &mut query, &peer)
-            .ends_with(&format!("\tframe-completed={}", old.fields())));
+            .ends_with(&format!("\tframe-completed={}", old)));
         assert_eq!(
             second.read(&mut byte).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -13201,13 +13191,12 @@ mod tests {
         done(&mut w);
         assert_eq!(
             control_answer(&mut w, &mut second, &peer),
-            format!("1\t2\tok\t{}", new.fields())
+            format!("1\t2\tok\t{}", new)
         );
         let mut query = control_client(&path, b"1\t92\tstate");
         assert!(control_answer(&mut w, &mut query, &peer).contains(&format!(
             "\tframe-submitted={}\tframe-completed={}",
-            new.fields(),
-            new.fields()
+            new, new
         )));
         assert!(w.client.buffers().iter().any(|buffer| buffer.busy())); // Callback is not release.
         w.stop_control();
@@ -13268,7 +13257,7 @@ mod tests {
         for (id, client) in (1..=3).zip(&mut clients) {
             assert_eq!(
                 control_answer(&mut w, client, &peer),
-                format!("1\t{id}\tok\t{}", stamp.fields())
+                format!("1\t{id}\tok\t{}", stamp)
             );
         }
         w.chord("Escape", false).unwrap();

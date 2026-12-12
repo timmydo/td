@@ -17,10 +17,13 @@ impl Stamp {
     pub(crate) fn generation(self) -> u64 {
         self.generation
     }
+}
 
-    pub(crate) fn fields(self) -> String {
+impl std::fmt::Display for Stamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (width, height) = self.geometry.dimensions();
-        format!(
+        write!(
+            f,
             "{},{},{},{},{width},{height},{}",
             self.generation,
             self.controller,
@@ -123,14 +126,24 @@ impl Frames {
         Ok(self.completed.filter(|stamp| stamp.generation >= target))
     }
 
-    pub(crate) fn fields(&self) -> Result<String> {
-        Ok(format!(
+    pub(crate) fn write_fields(&self, fields: &mut crate::control::Reply<'_>) -> Result<()> {
+        use crate::control::Optional;
+        write!(
+            fields,
             "input-generation={}\twindow-generation={}\tframe-submitted={}\tframe-completed={}",
             self.input_generation()?,
             self.generation()?,
-            self.submitted.map_or_else(|| "-".into(), Stamp::fields),
-            self.completed.map_or_else(|| "-".into(), Stamp::fields),
-        ))
+            Optional(self.submitted),
+            Optional(self.completed),
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fields(&self) -> Result<String> {
+        let mut out = String::new();
+        self.write_fields(&mut crate::control::Reply::new(&mut out))?;
+        Ok(out)
     }
 
     #[cfg(test)]
@@ -190,7 +203,7 @@ mod tests {
             "input-generation=1\twindow-generation=1\tframe-submitted=-\tframe-completed=-"
         );
         let stamp = frames.capture(&ui).unwrap();
-        assert_eq!(stamp.fields(), "1,0,0,0,800,600,1");
+        assert_eq!(stamp.to_string(), "1,0,0,0,800,600,1");
         frames.submit(stamp).unwrap();
         assert_eq!(
             frames.fields().unwrap(),
