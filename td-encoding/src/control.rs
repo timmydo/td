@@ -320,16 +320,69 @@ impl<T: core::fmt::Display> core::fmt::Display for TextField<T> {
 /// Format a byte field in fixed chunks, including the dash for empty input.
 pub struct HexField<'a>(pub &'a [u8]);
 
-impl core::fmt::Display for HexField<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl HexField<'_> {
+    const CHUNK: usize = 256;
+
+    fn visit(&self, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
         if self.0.is_empty() {
-            return f.write_str("-");
+            return emit("-");
         }
-        let mut scratch = [0; CODE_BYTES * 2];
-        for chunk in self.0.chunks(CODE_BYTES) {
-            f.write_str(hex_into(chunk, &mut scratch).map_err(|_| core::fmt::Error)?)?;
+        let mut scratch = [0; Self::CHUNK * 2];
+        for chunk in self.0.chunks(Self::CHUNK) {
+            emit(hex_into(chunk, &mut scratch)?)?;
         }
         Ok(())
+    }
+}
+
+impl core::fmt::Display for HexField<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.visit(&mut |s| f.write_str(s).map_err(|_| Error::Limit))
+            .map_err(|_| core::fmt::Error)
+    }
+}
+
+/// One borrowed value. The consumer owns the grammar of literal text.
+#[derive(Debug)]
+pub enum Field<'a> {
+    Text(&'a str),
+    Hex(&'a [u8]),
+}
+
+/// A fixed sequence of tab-separated fields. Framing checks the ceiling.
+#[derive(Debug)]
+pub struct Fields<'a, const N: usize>(pub [Field<'a>; N]);
+
+impl<const N: usize> Fields<'_, N> {
+    pub fn body_bytes(&self) -> Result<usize> {
+        self.0.iter().try_fold(N.saturating_sub(1), |total, field| {
+            let len = match field {
+                Field::Text(text) => text.len(),
+                Field::Hex(bytes) => bytes.len().checked_mul(2).ok_or(Error::Limit)?.max(1),
+            };
+            total.checked_add(len).ok_or(Error::Limit)
+        })
+    }
+
+    /// Emit in order, stopping at the first refusal.
+    pub fn visit(&self, mut emit: impl FnMut(&str) -> Result<()>) -> Result<()> {
+        for (i, field) in self.0.iter().enumerate() {
+            if i != 0 {
+                emit("\t")?;
+            }
+            match field {
+                Field::Text(text) => emit(text)?,
+                Field::Hex(bytes) => HexField(bytes).visit(&mut emit)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<const N: usize> core::fmt::Display for Fields<'_, N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.visit(|s| f.write_str(s).map_err(|_| Error::Limit))
+            .map_err(|_| core::fmt::Error)
     }
 }
 
@@ -428,7 +481,13 @@ mod tests {
 
     #[test]
     fn refusal_diagnostics_cover_empty_and_multichunk_legacy_codes() {
-        for code in ["", "busy", &"x".repeat(33), &"猫".repeat(40)] {
+        for code in [
+            "",
+            "busy",
+            &"x".repeat(33),
+            &"猫".repeat(40),
+            &"x".repeat(HexField::CHUNK + 1),
+        ] {
             let diagnostic = if code.is_empty() {
                 "-".into()
             } else {
@@ -514,5 +573,36 @@ mod tests {
             Success { id: 0, body: bad }.measure(&mut []),
             Err(Error::Limit)
         );
+    }
+
+    #[test]
+    fn fields_count_every_separator_and_stop_on_refusal() {
+        use Field::*;
+        assert_eq!(Fields([]).body_bytes(), Ok(0));
+        for size in [0, 1, 255, 256, 257, MAX_FRAME / 2 + 1] {
+            let bytes = vec![0xab; size];
+            let fields = Fields([Text(""), Hex(&bytes), Text("猫"), Hex(&[])]);
+            let value = if size == 0 {
+                "-".into()
+            } else {
+                "ab".repeat(size)
+            };
+            let expected = format!("\t{value}\t猫\t-");
+            assert_eq!(fields.body_bytes(), Ok(expected.len()));
+            assert_eq!(fields.to_string(), expected);
+            let mut visits = 0;
+            assert_eq!(
+                fields.visit(|_| {
+                    visits += 1;
+                    if visits == 3 {
+                        Err(Error::Limit)
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Err(Error::Limit)
+            );
+            assert_eq!(visits, 3);
+        }
     }
 }

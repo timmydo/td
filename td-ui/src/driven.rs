@@ -102,6 +102,22 @@ pub struct CustomReply<'a> {
 }
 
 impl CustomReply<'_> {
+    /// Reserve a complete line before encoding any of the fields.
+    pub fn send_fields<const N: usize>(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        fields: control::Fields<'_, N>,
+    ) -> control::Result<()> {
+        use control::Error::Limit;
+        let bytes = td_encoding::control::success_len(self.id, fields.body_bytes()?)?;
+        td_alloc::reserve_string_in(admission, self.out, bytes).map_err(|_| Limit)?;
+        let start = self.out.len();
+        control::append_ok(admission, self.out, self.id, "")?;
+        fields
+            .visit(|part| td_alloc::push_str_in(admission, self.out, part).map_err(|_| Limit))
+            .inspect_err(|_| self.out.truncate(start))
+    }
+
     /// Send a repeatable result before committing any effects.
     pub fn send(
         self,

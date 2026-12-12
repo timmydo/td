@@ -1475,8 +1475,11 @@ below denote literal Tabs.
 - A generic verb (`VERBS`) with fields it does not take: `protocol`,
   at the router. Anything else reaches the consumer's `request` with
   a `CustomReply`. The consumer validates its arguments, then sends
-  its repeatable result under its own reservation allowance. A verb
-  with effects must admit the reply before committing them. Refused
+  its repeatable result under its own reservation allowance. For a
+  fixed sequence of literal and hex fields, `send_fields` sizes the
+  line from borrowed lengths and encodes once into that reservation.
+  The consumer owns the grammar of literal text. A verb with effects
+  must admit the reply before committing them. Refused
   growth leaves the prior text intact and returns `limit`.
 
 The reading verbs borrow the controller. For `action`, `key`, `held`,

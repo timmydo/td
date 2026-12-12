@@ -284,6 +284,13 @@ impl Controller for Counter {
         reply: driven::CustomReply<'_>,
     ) -> Result<(), Error> {
         match (name, arguments) {
+            ("fields", [word]) => {
+                use control::Field::*;
+                Ok(reply.send_fields(
+                    self.reply_reservations(),
+                    control::Fields([Text("word"), Hex(word.as_bytes()), Hex(&[])]),
+                )?)
+            }
             ("double", []) => {
                 let next = self.count.checked_mul(2).ok_or(Error::Range)?;
                 reply.send(self.reply_reservations(), next)?;
@@ -980,6 +987,23 @@ fn custom_replies_admit_storage_before_committing_effects() {
     assert_eq!(c.count, 6);
     assert_eq!(ask(&mut c, "1\t9\tdouble\tbad"), refusal(9, "unknown"));
     assert_eq!(c.count, 6);
+}
+
+#[test]
+fn custom_fields_size_before_encoding_and_reuse_the_line() {
+    let mut c = Counter::new();
+    let word = "abc".repeat(256);
+    let query = format!("1\t10\tfields\t{word}");
+    let expected = format!("1\t10\tok\tword\t{}\t-", hex(word.as_bytes()));
+    c.admission = td_alloc::Alloc::new(0);
+    assert_eq!(ask(&mut c, &query), refusal(10, "limit"));
+    c.admission = td_alloc::Alloc::new(1);
+    let mut out = ask(&mut c, &query);
+    assert_eq!(out, expected);
+    let ptr = out.as_ptr();
+    driven::request_into(&mut c, query.as_bytes(), &mut out);
+    assert_eq!(out, expected);
+    assert_eq!(out.as_ptr(), ptr);
 }
 
 #[test]
