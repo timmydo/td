@@ -1518,21 +1518,6 @@ impl Window {
     }
 
     fn control_response(&mut self, request: &crate::control::Request) -> String {
-        let response = self.control_response_inner(request);
-        if request.is_mutating() && matches!(response.split('\t').nth(2), Some("ok" | "pending")) {
-            if let Err(detail) = self.sync_prompt_layout() {
-                self.control_input_error = Some(detail);
-                return crate::control::Refusal {
-                    id: request.id,
-                    error: crate::Error::Unavailable,
-                }
-                .response_in(response);
-            }
-        }
-        response
-    }
-
-    fn control_response_inner(&mut self, request: &crate::control::Request) -> String {
         if self.control_input_error.is_some() {
             return crate::control::Refusal {
                 id: request.id,
@@ -1547,72 +1532,17 @@ impl Window {
             }
             .response();
         }
-        if matches!(request.operation, crate::control::Operation::PromptState) {
-            return request.answer(String::new(), |out| self.control_prompt_state(out));
+        if !request.is_mutating() {
+            return self.control_query(request);
         }
-        if matches!(request.operation, crate::control::Operation::ClipboardState) {
-            return request.answer(String::new(), |out| self.control_clipboard_state(out));
-        }
-        if matches!(
+        if !matches!(
             request.operation,
             crate::control::Operation::PromptAnswer { .. }
-        ) {
-            return request.mutation(String::new(), || {
-                self.control_prompt_answer(&request.operation)?;
-                Ok(ControlAnswer::Done)
-            });
-        }
-        if matches!(request.operation, crate::control::Operation::Pointer { .. }) {
-            return request.mutation(String::new(), || {
-                self.control_pointer_event(&request.operation)?;
-                Ok(ControlAnswer::Done)
-            });
-        }
-        if matches!(request.operation, crate::control::Operation::Wheel { .. }) {
-            return request.mutation(String::new(), || {
-                self.control_wheel(&request.operation)?;
-                Ok(ControlAnswer::Done)
-            });
-        }
-        if let crate::control::Operation::Key {
-            tab,
-            revision,
-            generation,
-            chord,
-        } = &request.operation
-        {
-            return request.mutation(String::new(), || {
-                self.control_key(
-                    Target {
-                        tab: *tab,
-                        revision: *revision,
-                    },
-                    *generation,
-                    chord,
-                )?;
-                Ok(ControlAnswer::Done)
-            });
-        }
-        if let crate::control::Operation::DialogAnswer {
-            dialog,
-            tab,
-            revision,
-            answer,
-        } = &request.operation
-        {
-            return request.mutation(String::new(), || {
-                self.control_dialog_answer(
-                    *dialog,
-                    Target {
-                        tab: *tab,
-                        revision: *revision,
-                    },
-                    answer,
-                )
-            });
-        }
-        if request.is_mutating()
-            && (self.client.closed() || self.pointer_modal() || self.menu.is_some())
+                | crate::control::Operation::Pointer { .. }
+                | crate::control::Operation::Wheel { .. }
+                | crate::control::Operation::Key { .. }
+                | crate::control::Operation::DialogAnswer { .. }
+        ) && (self.client.closed() || self.pointer_modal() || self.menu.is_some())
         {
             return crate::control::Refusal {
                 id: request.id,
@@ -1620,105 +1550,27 @@ impl Window {
             }
             .response();
         }
-        if matches!(
-            request.operation,
-            crate::control::Operation::CloseTab { .. } | crate::control::Operation::Quit
-        ) {
-            return request.mutation(String::new(), || {
-                if self.files.is_none() || self.files.as_ref().is_some_and(|files| files.busy()) {
-                    return Err(crate::Error::Unavailable);
-                }
-                let scope = match request.operation {
-                    crate::control::Operation::CloseTab { tab, revision } => {
-                        self.ui.editor().revision_point(tab, revision)?;
-                        if self.ui.editor().active() != Some(tab) {
-                            return Err(crate::Error::InvalidArgument);
-                        }
-                        Scope::Tab { tab, revision }
-                    }
-                    crate::control::Operation::Quit => Scope::Window,
-                    _ => return Err(crate::Error::InvalidArgument),
-                };
-                // Native start_close also checks this, after its input cleanup.
-                self.last_dialog_id
-                    .checked_add(1)
-                    .ok_or(crate::Error::Exhausted)?;
-                // Pointer cancellation, clean-tab completion and prompt layout.
-                self.ui
-                    .generation()
-                    .checked_add(3)
-                    .ok_or(crate::Error::Exhausted)?;
-                self.start_close(scope)?;
-                self.control_mutation_accepted();
-                Ok(if self.closing.is_some() {
-                    ControlAnswer::Dialog(self.last_dialog_id)
-                } else {
-                    ControlAnswer::Closed
-                })
-            });
+        let response = match request.mutation(String::new(), || self.control_command(request)) {
+            Ok(response) => response,
+            Err(refusal) => return refusal,
+        };
+        if let Err(detail) = self.sync_prompt_layout() {
+            self.control_input_error = Some(detail);
+            return crate::control::Refusal {
+                id: request.id,
+                error: crate::Error::Unavailable,
+            }
+            .response_in(response);
         }
-        if let crate::control::Operation::Save {
-            tab,
-            revision,
-            path,
-        } = &request.operation
-        {
-            return request.mutation(String::new(), || {
-                if self.files.is_none()
-                    || self.files.as_ref().is_some_and(|files| files.busy())
-                    || self.control_file_job.is_some()
-                {
-                    return Err(crate::Error::Unavailable);
-                }
-                self.ui.editor().revision_point(*tab, *revision)?;
-                if self.ui.editor().active() != Some(*tab)
-                    || (path.is_none()
-                        && !self
-                            .files
-                            .as_ref()
-                            .is_some_and(|files| files.associated(*tab)))
-                {
-                    return Err(crate::Error::InvalidArgument);
-                }
-                self.control_save_job(
-                    Target {
-                        tab: *tab,
-                        revision: *revision,
-                    },
-                    path.clone(),
-                )
-                .map(ControlAnswer::Job)
-            });
+        response
+    }
+
+    fn control_query(&self, request: &crate::control::Request) -> String {
+        if matches!(request.operation, crate::control::Operation::PromptState) {
+            return request.answer(String::new(), |out| self.control_prompt_state(out));
         }
-        if let crate::control::Operation::Open(path) = &request.operation {
-            return request.mutation(String::new(), || {
-                self.control_open_job(path.clone()).map(ControlAnswer::Job)
-            });
-        }
-        if matches!(request.operation, crate::control::Operation::New) {
-            return request.mutation(String::new(), || {
-                let outcome = self.ui.dispatch(Event::New)?;
-                self.control_mutation_accepted();
-                match outcome {
-                    Outcome::Created(tab) => Ok(ControlAnswer::Number(tab)),
-                    _ => Err(crate::Error::Unavailable),
-                }
-            });
-        }
-        if let crate::control::Operation::CheckSpelling { tab, revision } = request.operation {
-            return request.mutation(String::new(), || {
-                self.ui.editor().revision_point(tab, revision)?;
-                if self.ui.editor().active() != Some(tab) {
-                    return Err(crate::Error::InvalidArgument);
-                }
-                let id = self.control_jobs.begin(tab, revision)?;
-                let started = self.spelling_request(tab, revision);
-                // No intervening admission: this fresh pending row cannot be evicted.
-                self.control_jobs.started(id, started)?;
-                self.observe_control_jobs();
-                self.frames.invalidate(true);
-                Ok(ControlAnswer::Job(id))
-            });
+        if matches!(request.operation, crate::control::Operation::ClipboardState) {
+            return request.answer(String::new(), |out| self.control_clipboard_state(out));
         }
         if let crate::control::Operation::WaitFrame(target) = request.operation {
             return request.answer(String::new(), |out| {
@@ -1734,17 +1586,158 @@ impl Window {
         ) {
             return request.spelling_response(&self.ui, &self.spelling);
         }
-        if request.is_edit() {
-            return request.mutation(String::new(), || {
-                request.execute(&mut self.ui)?;
-                self.control_mutation_accepted();
-                Ok(ControlAnswer::Done)
-            });
-        }
         if request.operation == crate::control::Operation::State {
             return request.answer(String::new(), |out| self.native_state(out));
         }
         request.response(&self.ui)
+    }
+
+    fn control_command(
+        &mut self,
+        request: &crate::control::Request,
+    ) -> crate::Result<ControlAnswer> {
+        if matches!(
+            request.operation,
+            crate::control::Operation::PromptAnswer { .. }
+        ) {
+            self.control_prompt_answer(&request.operation)?;
+            return Ok(ControlAnswer::Done);
+        }
+        if matches!(request.operation, crate::control::Operation::Pointer { .. }) {
+            self.control_pointer_event(&request.operation)?;
+            return Ok(ControlAnswer::Done);
+        }
+        if matches!(request.operation, crate::control::Operation::Wheel { .. }) {
+            self.control_wheel(&request.operation)?;
+            return Ok(ControlAnswer::Done);
+        }
+        if let crate::control::Operation::Key {
+            tab,
+            revision,
+            generation,
+            chord,
+        } = &request.operation
+        {
+            self.control_key(
+                Target {
+                    tab: *tab,
+                    revision: *revision,
+                },
+                *generation,
+                chord,
+            )?;
+            return Ok(ControlAnswer::Done);
+        }
+        if let crate::control::Operation::DialogAnswer {
+            dialog,
+            tab,
+            revision,
+            answer,
+        } = &request.operation
+        {
+            return self.control_dialog_answer(
+                *dialog,
+                Target {
+                    tab: *tab,
+                    revision: *revision,
+                },
+                answer,
+            );
+        }
+        if matches!(
+            request.operation,
+            crate::control::Operation::CloseTab { .. } | crate::control::Operation::Quit
+        ) {
+            if self.files.is_none() || self.files.as_ref().is_some_and(|files| files.busy()) {
+                return Err(crate::Error::Unavailable);
+            }
+            let scope = match request.operation {
+                crate::control::Operation::CloseTab { tab, revision } => {
+                    self.ui.editor().revision_point(tab, revision)?;
+                    if self.ui.editor().active() != Some(tab) {
+                        return Err(crate::Error::InvalidArgument);
+                    }
+                    Scope::Tab { tab, revision }
+                }
+                crate::control::Operation::Quit => Scope::Window,
+                _ => return Err(crate::Error::InvalidArgument),
+            };
+            // Native start_close also checks this, after its input cleanup.
+            self.last_dialog_id
+                .checked_add(1)
+                .ok_or(crate::Error::Exhausted)?;
+            // Pointer cancellation, clean-tab completion and prompt layout.
+            self.ui
+                .generation()
+                .checked_add(3)
+                .ok_or(crate::Error::Exhausted)?;
+            self.start_close(scope)?;
+            self.control_mutation_accepted();
+            return Ok(if self.closing.is_some() {
+                ControlAnswer::Dialog(self.last_dialog_id)
+            } else {
+                ControlAnswer::Closed
+            });
+        }
+        if let crate::control::Operation::Save {
+            tab,
+            revision,
+            path,
+        } = &request.operation
+        {
+            if self.files.is_none()
+                || self.files.as_ref().is_some_and(|files| files.busy())
+                || self.control_file_job.is_some()
+            {
+                return Err(crate::Error::Unavailable);
+            }
+            self.ui.editor().revision_point(*tab, *revision)?;
+            if self.ui.editor().active() != Some(*tab)
+                || (path.is_none()
+                    && !self
+                        .files
+                        .as_ref()
+                        .is_some_and(|files| files.associated(*tab)))
+            {
+                return Err(crate::Error::InvalidArgument);
+            }
+            return self
+                .control_save_job(
+                    Target {
+                        tab: *tab,
+                        revision: *revision,
+                    },
+                    path.clone(),
+                )
+                .map(ControlAnswer::Job);
+        }
+        if let crate::control::Operation::Open(path) = &request.operation {
+            return self.control_open_job(path.clone()).map(ControlAnswer::Job);
+        }
+        if matches!(request.operation, crate::control::Operation::New) {
+            let outcome = self.ui.dispatch(Event::New)?;
+            self.control_mutation_accepted();
+            return match outcome {
+                Outcome::Created(tab) => Ok(ControlAnswer::Number(tab)),
+                _ => Err(crate::Error::Unavailable),
+            };
+        }
+        if let crate::control::Operation::CheckSpelling { tab, revision } = request.operation {
+            self.ui.editor().revision_point(tab, revision)?;
+            if self.ui.editor().active() != Some(tab) {
+                return Err(crate::Error::InvalidArgument);
+            }
+            let id = self.control_jobs.begin(tab, revision)?;
+            let started = self.spelling_request(tab, revision);
+            // No intervening admission: this fresh pending row cannot be evicted.
+            self.control_jobs.started(id, started)?;
+            self.observe_control_jobs();
+            self.frames.invalidate(true);
+            return Ok(ControlAnswer::Job(id));
+        }
+        request.execute(&mut self.ui)?;
+        self.control_mutation_accepted();
+        Ok(ControlAnswer::Done)
     }
 
     fn control_input_health(&self) -> Result<()> {

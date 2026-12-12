@@ -839,15 +839,16 @@ impl Request {
             )
     }
 
+    /// Return the complete accepted or refused line after native admission.
     pub(crate) fn mutation(
         &self,
         mut storage: String,
         perform: impl FnOnce() -> Result<ControlAnswer>,
-    ) -> String {
+    ) -> std::result::Result<String, String> {
         storage.clear();
         match command_into(self.id, &mut Reply::new(&mut storage), perform) {
-            Ok(()) => storage,
-            Err(error) => self.mutation_refusal(error, storage),
+            Ok(()) => Ok(storage),
+            Err(error) => Err(self.mutation_refusal(error, storage)),
         }
     }
 
@@ -2246,7 +2247,8 @@ mod tests {
         assert_eq!(
             Request::parse(b"1\t3\tfind\t1\t0\t0\t0\t78\t0\t0")
                 .unwrap()
-                .mutation(String::new(), || Err(Error::Unavailable)),
+                .mutation(String::new(), || Err(Error::Unavailable))
+                .unwrap_err(),
             "1\t3\terror\tno-match\t6e6f2d6d61746368"
         );
     }
@@ -3071,14 +3073,18 @@ mod tests {
         };
         let mut line = String::with_capacity(COMMAND_BYTES);
         let ptr = line.as_ptr();
-        line = request.mutation(line, || Ok(ControlAnswer::Dialog(u64::MAX)));
+        line = request
+            .mutation(line, || Ok(ControlAnswer::Dialog(u64::MAX)))
+            .unwrap();
         assert_eq!(
             line,
             "1\t18446744073709551615\tok\tdialog\t18446744073709551615"
         );
-        line = request.mutation(line, || Ok(ControlAnswer::Done));
+        line = request.mutation(line, || Ok(ControlAnswer::Done)).unwrap();
         assert_eq!(line, "1\t18446744073709551615\tok\t");
-        line = request.mutation(line, || Err(Error::StaleRevision));
+        line = request
+            .mutation(line, || Err(Error::StaleRevision))
+            .unwrap_err();
         assert_eq!(
             line,
             Refusal {

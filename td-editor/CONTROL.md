@@ -97,7 +97,9 @@ Before dispatching a mutating command, the native adapter reserves
 space for a complete success, pending job or refusal line. A reservation
 failure prevents dispatch and preserves the job ID sequence. If even
 the refusal cannot be sent, the transport may report a notice. A later
-transport failure can still lose an accepted answer.
+transport failure can still lose an accepted answer. The native adapter
+uses a shared borrow for queries. Only an accepted command triggers
+post-command prompt layout, including a command that queued a job.
 
 An error response is `1 ID error CODE HEX_DIAGNOSTIC`. A recoverable request
 ID is echoed even if the command name is missing or later arguments are
