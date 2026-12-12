@@ -573,6 +573,13 @@ impl FrameRequest {
     }
 }
 
+/// One read of the current scene. Rendering stays with the consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Capture {
+    Text,
+    Frame(FrameRequest),
+}
+
 /// A syntactically valid request. The consumer still checks action names,
 /// action arguments, and the raster's surface and scale limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -581,8 +588,7 @@ pub enum Request<'a> {
     Actions,
     Action(&'a str, &'a [&'a str]),
     Input(Input<'a>),
-    Text,
-    Frame(FrameRequest),
+    Capture(Capture),
     Custom(&'a str, &'a [&'a str]),
 }
 
@@ -640,8 +646,8 @@ pub fn parse<'a>(
         }
         ("focus", [focused]) => Request::Input(Input::Focus(super::boolean(focused)?)),
         ("tick", [now]) => Request::Input(Input::Tick(decimal(now)?)),
-        ("text", []) => Request::Text,
-        ("frame", []) => Request::Frame(FrameRequest { page: None }),
+        ("text", []) => Request::Capture(Capture::Text),
+        ("frame", []) => Request::Capture(Capture::Frame(FrameRequest { page: None })),
         ("frame-page", [offset, limit]) => {
             let offset = size(offset)?;
             let limit = size(limit)?;
@@ -651,9 +657,9 @@ pub fn parse<'a>(
             if limit > PAGE_BYTES {
                 return Err(Limit);
             }
-            Request::Frame(FrameRequest {
+            Request::Capture(Capture::Frame(FrameRequest {
                 page: Some((offset, limit)),
-            })
+            }))
         }
         (verb, _) if VERBS.contains(&verb) => return Err(Protocol),
         _ => Request::Custom(name, arguments),
@@ -955,14 +961,14 @@ mod tests {
             ("frame-page", &["4", "3"][..], Ok("1\t9\tok\t2\t1\t4\t6172")),
             ("frame-page", &["6", "1"][..], Ok("1\t9\tok\t2\t1\t6\t-")),
         ] {
-            let Request::Frame(request) = parse(verb, fields, &mut key)? else {
+            let Request::Capture(Capture::Frame(request)) = parse(verb, fields, &mut key)? else {
                 return Err(Protocol);
             };
             out.clear();
             let result = request.append_in(&once, &mut out, 9, frame());
             assert_eq!(result.map(|_| out.as_str()), expected);
         }
-        let Request::Frame(request) = parse("frame", &[], &mut key)? else {
+        let Request::Capture(Capture::Frame(request)) = parse("frame", &[], &mut key)? else {
             return Err(Protocol);
         };
         let mut prefix = String::from("keep");

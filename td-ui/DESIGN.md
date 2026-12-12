@@ -1439,8 +1439,10 @@ arguments unchanged.
 `request` routes one payload and answers as `control` frames it.
 `request_into` replaces a caller's reply, reusing its capacity for every
 verb and for refusals. `Scratch::request_into` also retains the text
-and frame buffers across requests in a session. Every read emits the
-current scene again. Only growth consumes a reservation. Dropping the
+and frame buffers across requests in a session. The no_std parser groups
+`text`, `frame` and `frame-page` as `Capture`. Each valid capture
+borrows the controller for one fresh composition. The codec checks a page
+offset against the resulting frame. Only growth consumes a reservation. Dropping the
 scratch releases its capacity. The no_std codec supplies `StateReply`,
 `StateWriter`, `CustomReply` and the action listing writer. Known
 lengths and measured bodies share one reservation for prefix and

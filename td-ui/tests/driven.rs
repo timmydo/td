@@ -86,6 +86,7 @@ struct Counter {
     pointer: Option<(u32, u32)>,
     ticks: u64,
     busy: bool,
+    compositions: std::cell::Cell<usize>,
     marker: &'static str,
     cover: Option<Rect>,
 }
@@ -101,6 +102,7 @@ impl Counter {
             pointer: None,
             ticks: 0,
             busy: false,
+            compositions: std::cell::Cell::new(0),
             marker: "*",
             cover: None,
         }
@@ -274,6 +276,7 @@ impl Controller for Counter {
         &self,
         view: impl FnOnce(&dyn td_alloc::Reservations, &dyn Composition) -> R,
     ) -> Result<R, Error> {
+        self.compositions.set(self.compositions.get() + 1);
         Ok(view(&self.admission, self))
     }
 
@@ -1073,6 +1076,27 @@ fn session_scratch_reuses_both_readbacks_without_reusing_results() {
             ask(&mut reference, &query)
         };
         assert_eq!(out, expected, "{verb}");
+    }
+}
+
+#[test]
+fn only_well_formed_capture_verbs_borrow_the_scene_once() {
+    let mut c = Counter::new();
+    for verb in [
+        "state",
+        "actions",
+        "key\tff",
+        "text\textra",
+        "frame\t1",
+        "frame-page\t0\t0",
+        "frame-page\t0\t262145",
+    ] {
+        let _ = ask(&mut c, &format!("1\t7\t{verb}"));
+        assert_eq!(c.compositions.get(), 0, "{verb}");
+    }
+    for verb in ["text", "frame", "frame-page\t1\t2", "frame-page\t23041\t1"] {
+        let _ = ask(&mut c, &format!("1\t8\t{verb}"));
+        assert_eq!(c.compositions.replace(0), 1, "{verb}");
     }
 }
 

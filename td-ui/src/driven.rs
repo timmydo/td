@@ -14,7 +14,7 @@ use crate::control::{self, Envelope, ErrorCode};
 use crate::raster::{self, Composition, Scale, Surface};
 use td_draw::readback::{Grid, ProseGlyph, Text};
 use td_draw::XrgbBuffer;
-use td_encoding::control::driven::{Readback, RgbFrame};
+use td_encoding::control::driven::{Capture, Readback, RgbFrame};
 
 pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
 
@@ -97,6 +97,43 @@ impl Scratch {
             dispatch(self, controller, line, out)
         });
     }
+
+    fn capture<C: Controller>(
+        &mut self,
+        controller: &C,
+        request: Capture,
+        id: u64,
+        out: &mut String,
+    ) -> Result<(), C::Error> {
+        controller
+            .compose_with_reservations(|admission, scene| match request {
+                Capture::Text => {
+                    let visible = self.text.read(admission, scene).map_err(wire)?;
+                    let grid = visible.grid();
+                    Readback::Text {
+                        rows: grid.rows(),
+                        columns: grid.columns(),
+                    }
+                    .reply(id, visible.utf8_len())?
+                    .append_text(admission, out, visible.chars())
+                }
+                Capture::Frame(request) => {
+                    let (surface, rgb) = self.frame.capture(admission, scene).map_err(wire)?;
+                    request.append_in(
+                        admission,
+                        out,
+                        id,
+                        RgbFrame {
+                            width: surface.width,
+                            height: surface.height,
+                            scale: surface.scale.value(),
+                            rgb,
+                        },
+                    )
+                }
+            })?
+            .map_err(Into::into)
+    }
 }
 
 fn dispatch<C: Controller>(
@@ -145,31 +182,7 @@ fn dispatch<C: Controller>(
             }
             Command::Input(input)
         }
-        Request::Text => {
-            return controller
-                .compose_with_reservations(|admission, scene| {
-                    text_reply(&mut scratch.text, admission, scene, id, out)
-                })?
-                .map_err(Into::into);
-        }
-        Request::Frame(request) => {
-            return controller
-                .compose_with_reservations(|admission, scene| {
-                    let (surface, rgb) = scratch.frame.capture(admission, scene).map_err(wire)?;
-                    request.append_in(
-                        admission,
-                        out,
-                        id,
-                        RgbFrame {
-                            width: surface.width,
-                            height: surface.height,
-                            scale: surface.scale.value(),
-                            rgb,
-                        },
-                    )
-                })?
-                .map_err(Into::into);
-        }
+        Request::Capture(request) => return scratch.capture(controller, request, id, out),
         Request::Custom(name, arguments) => {
             return controller.request(name, arguments, CustomReply::new(id, out));
         }
@@ -225,23 +238,6 @@ pub fn text_in(
             .map_err(refused)?;
     }
     Ok((visible.grid().rows(), visible.grid().columns(), text))
-}
-
-fn text_reply(
-    scratch: &mut TextScratch,
-    admission: &dyn td_alloc::Reservations,
-    composition: &dyn Composition,
-    id: u64,
-    out: &mut String,
-) -> control::Result<()> {
-    let visible = scratch.read(admission, composition).map_err(wire)?;
-    let grid = visible.grid();
-    let reply = Readback::Text {
-        rows: grid.rows(),
-        columns: grid.columns(),
-    }
-    .reply(id, visible.utf8_len())?;
-    reply.append_text(admission, out, visible.chars())
 }
 
 /// Reusable storage for a single scene's text. Only growth needs admission.
