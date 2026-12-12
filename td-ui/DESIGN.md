@@ -1424,8 +1424,9 @@ below denote literal Tabs.
 - `1 ID actions`: `N`, then per action its name and, each in hex with
   `-` for none, its chord, argument shape and help. The router sizes
   the line first and reserves once through `Controller::reply_reservations`.
-  This allowance defaults to unlimited attempts. The no_std formatter
-  streams each hex field into that reservation in fixed-size chunks.
+  This allowance defaults to unlimited attempts. The no_std `Listing`
+  counts the body bytes and streams each hex field into that reservation
+  in fixed-size chunks.
 - `1 ID action NAME ARGS...`: NAME must be in the table, else
   `protocol`; the consumer's `action` judges the fields; the reply is the
   outcome word, `changed`, `ignored` or `quit`.

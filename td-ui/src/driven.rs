@@ -446,37 +446,12 @@ fn actions(
     out: &mut String,
 ) -> control::Result<()> {
     use control::Error::Limit;
-    use td_encoding::control::HexField;
-    let mut scratch = [0; 64];
-    let prefix = control::ok_into(id, bindings.len(), &mut scratch)?;
-    let mut total = prefix.len();
-    for binding in bindings {
-        total = total
-            .checked_add(4)
-            .and_then(|n| n.checked_add(binding.name.len()))
-            .ok_or(Limit)?;
-        for field in [binding.chord.unwrap_or(""), binding.arguments, binding.help] {
-            let bytes = field.len().checked_mul(2).ok_or(Limit)?.max(1);
-            total = total.checked_add(bytes).ok_or(Limit)?;
-        }
-    }
+    use td_encoding::control::{actions::Listing, success_len, Success};
+    let body = Listing(bindings);
+    let total = success_len(id, body.body_bytes()?)?;
     td_alloc::reserve_string_in(admission, out, total).map_err(|_| Limit)?;
-    td_alloc::push_str_in(admission, out, prefix).map_err(|_| Limit)?;
-    for binding in bindings {
-        td_alloc::write_fmt_in(
-            admission,
-            out,
-            format_args!(
-                "\t{}\t{}\t{}\t{}",
-                binding.name,
-                HexField(binding.chord.unwrap_or("").as_bytes()),
-                HexField(binding.arguments.as_bytes()),
-                HexField(binding.help.as_bytes())
-            ),
-        )
-        .map_err(|_| Limit)?;
-    }
-    Ok(())
+    let line = Success { id, body };
+    td_alloc::write_fmt_in(admission, out, format_args!("{line}")).map_err(|_| Limit)
 }
 
 /// The raster's refusals on the wire: an argument outside its contract is

@@ -92,6 +92,50 @@ pub fn bound<'a>(bindings: &'a [Binding], chord: &str) -> Option<&'a Binding> {
     bindings.iter().find(|binding| binding.chord == Some(chord))
 }
 
+/// The body of an `actions` reply. Validate the table with `check` first.
+pub struct Listing<'a>(pub &'a [Binding]);
+
+impl Binding {
+    fn fields(&self) -> [&'static str; 3] {
+        [self.chord.unwrap_or(""), self.arguments, self.help]
+    }
+}
+
+impl Listing<'_> {
+    /// Exact size before the frame encoder applies its ceiling.
+    pub fn body_bytes(&self) -> super::Result<usize> {
+        use super::Error::Limit;
+        let mut total = self.0.len().checked_ilog10().unwrap_or(0) as usize + 1;
+        for row in self.0 {
+            total = total
+                .checked_add(1)
+                .and_then(|n| n.checked_add(row.name.len()))
+                .ok_or(Limit)?;
+            for field in row.fields() {
+                let bytes = field.len().checked_mul(2).ok_or(Limit)?.max(1);
+                total = total
+                    .checked_add(1)
+                    .and_then(|n| n.checked_add(bytes))
+                    .ok_or(Limit)?;
+            }
+        }
+        Ok(total)
+    }
+}
+
+impl fmt::Display for Listing<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.len())?;
+        for row in self.0 {
+            write!(f, "\t{}", row.name)?;
+            for field in row.fields() {
+                write!(f, "\t{}", super::HexField(field.as_bytes()))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +146,28 @@ mod tests {
         assert!(!valid_chord(&format!("{}a", "é".repeat(KEY_BYTES / 2))));
         assert!(!valid_chord("a\u{85}b"));
         assert!(!valid_chord(""));
+    }
+
+    #[test]
+    fn listing_size_matches_separator_and_field_encoding() {
+        let row = Binding {
+            name: "show",
+            chord: Some("-"),
+            arguments: "",
+            help: "Show the current view with all its controls.",
+        };
+        let rows = [row; 100];
+        for count in [0, 1, 9, 10, 99, 100] {
+            let body = Listing(rows.get(..count).unwrap_or_default());
+            assert_eq!(body.body_bytes(), Ok(body.to_string().len()));
+        }
+        let row = Binding {
+            chord: Some("猫"),
+            help: "x",
+            ..row
+        };
+        assert_eq!(Listing(&[row]).to_string(), "1\tshow\te78cab\t-\t78");
+        let absent = Binding { chord: None, ..row };
+        assert_eq!(Listing(&[absent]).to_string(), "1\tshow\t-\t-\t78");
     }
 }
