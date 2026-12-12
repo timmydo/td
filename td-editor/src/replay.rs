@@ -68,11 +68,20 @@ impl Session {
                 revision: number(rev)?,
             }),
             ("key", [tab, rev, key]) => {
-                let chord = string(key)?;
+                let mut storage = [0; crate::control::KEY_BYTES];
+                let long;
+                let chord = if key.len() <= storage.len() * 2 {
+                    let bytes = td_ui::control::unhex_into(key, &mut storage)?;
+                    std::str::from_utf8(bytes).map_err(|_| Error::InvalidText)?
+                } else {
+                    // Preserve UTF-8, target and focus checks before keymap refusal.
+                    long = string(key)?;
+                    &long
+                };
                 self.dispatch(Event::Key {
                     tab: number(tab)?,
                     revision: number(rev)?,
-                    chord: &chord,
+                    chord,
                 })
             }
             ("resize", [width, height, scale]) => self.dispatch(Event::Resize {

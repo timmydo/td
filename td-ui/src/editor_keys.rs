@@ -4,6 +4,8 @@
 use crate::editor_error::{Error, Result};
 use crate::editor_model::{Command, Motion};
 
+pub const KEY_BYTES: usize = 32;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Profile {
     #[default]
@@ -45,7 +47,7 @@ impl Keymap {
     }
 
     pub fn translate(&mut self, chord: &str) -> Result<Action> {
-        if chord.is_empty() || chord.len() > 32 {
+        if chord.is_empty() || chord.len() > KEY_BYTES {
             return Err(Error::InvalidArgument);
         }
         if matches!(chord, "Escape" | "C-g") {

@@ -56,6 +56,9 @@ count toward the bound and a seventh field refuses before dispatch.
 Replay reserves a complete command reply before dispatch, including
 room for a controller request name, tab and revision. A reservation
 failure skips the command and attempts a `limit` refusal.
+Replay decodes key chords up to the keymap's 32-byte ceiling in fixed
+storage. Longer fields retain the ordinary owned decoder so malformed
+text, stale targets and focus checks still precede keymap refusal.
 
 In the examples below, field spaces denote literal Tab separators.
 

@@ -397,3 +397,28 @@ fn replay_preserves_empty_numeric_prefix_and_named_receipts() {
         );
     }
 }
+
+#[test]
+fn replay_keys_keep_decoding_and_target_refusal_order_at_the_chord_limit() {
+    let mut session = replay::Session::default();
+    session.request(b"1\t1\tnew");
+    let before = session.request(b"1\t2\tstate");
+    for n in [32, 33] {
+        let key = "61".repeat(n);
+        for (rev, encoded, error) in [
+            (0, key.clone(), "invalid-argument"),
+            (1, key.clone(), "stale-revision"),
+            (1, format!("{}ff", "61".repeat(n - 1)), "invalid-text"),
+            (1, format!("{}GG", "61".repeat(n - 1)), "protocol"),
+        ] {
+            let answer = session.request(format!("1\t3\tkey\t1\t{rev}\t{encoded}").as_bytes());
+            assert!(
+                answer.starts_with(&format!("1\t3\terror\t{error}\t")),
+                "{answer}"
+            );
+        }
+    }
+    assert_eq!(session.request(b"1\t2\tstate"), before);
+    assert_eq!(session.request(b"1\t4\tkey\t1\t0\tcebb"), "1\t4\tok\t");
+    assert_eq!(session.ui.editor().document(1).unwrap().text(), "λ");
+}
