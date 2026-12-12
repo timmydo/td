@@ -4585,12 +4585,13 @@ fn replay(rest: &[OsString]) -> Result<(), String> {
             .open(roll.as_os_str().as_bytes())
             .map_err(|e| format!("{}: {e}", roll.display()))?;
     }
+    let mut scratch = driven::Scratch::default();
     td_ui::replay::run_reusing(
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
         &mut Vec::new(),
         &mut String::new(),
-        |bytes, reply| driven::request_into(&mut session, bytes, reply),
+        |bytes, reply| scratch.request_into(&mut session, bytes, reply),
     )
     .map_err(|e| e.to_string())
 }

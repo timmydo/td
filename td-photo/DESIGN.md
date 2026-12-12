@@ -749,9 +749,11 @@ window, all speaking the toolkit's one vocabulary.
   opens a window.
 - **`--replay`: the window without a display.** `td-photo --replay [--size WxH]
   [ROLL]` reads requests on stdin and answers on stdout through td-ui's replay
-  runner and `driven::request_into`. The session reuses one input buffer
-  and one reply string, retaining their capacity until it ends. The
-  envelope follows td-ui/DESIGN.md with a
+  runner and `driven::Scratch::request_into`. The session retains the
+  capacity of its input buffer, reply string, text grids, glyph slots
+  and pixel buffer until it ends. A smaller frame uses only the active
+  area. Each read captures the current scene.
+  The envelope follows td-ui/DESIGN.md with a
   four-byte big-endian length, then one tab-separated ASCII line `1 ID verb
   args...`, answered by `1 ID ok ...` or `1 ID error CODE HEX`. The same
   controller runs and the frame is painted through the toolkit's raster into

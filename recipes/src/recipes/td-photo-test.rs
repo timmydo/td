@@ -260,9 +260,10 @@ mod tests {
             .split_whitespace()
             .collect();
         assert!(replay.contains(
-            "td_ui::replay::run_reusing(&mutio::stdin().lock(),&mutio::stdout().lock(),"
+            "letmutscratch=driven::Scratch::default();td_ui::replay::run_reusing(\
+             &mutio::stdin().lock(),&mutio::stdout().lock(),"
         ));
-        assert!(replay.contains("driven::request_into(&mutsession,bytes,reply)"));
+        assert!(replay.contains("scratch.request_into(&mutsession,bytes,reply)"));
         let look = include_str!("../../../td-photo/src/look.rs");
         assert!(look.contains("\"mono\","), "the mono look is not built in");
         let library = include_str!("../../../td-photo/src/library.rs");

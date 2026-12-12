@@ -2376,6 +2376,31 @@ fn the_binary_writes_the_default_look_from_the_window() {
 }
 
 #[test]
+fn replay_readback_after_shrinking_matches_a_fresh_session() {
+    let read = [
+        request(4, &["text"]),
+        request(5, &["frame"]),
+        request(6, &["frame-page", "449984", "32"]),
+    ];
+    let (ok, expected, err) = replay(&["--size", "500x300"], &read);
+    assert!(ok, "{err}");
+    assert_eq!(expected.len(), read.len());
+    assert!(expected.iter().all(|reply| reply[1] == "ok"));
+    assert_eq!(expected[2][5].len(), 32);
+    let mut session = Replay::start(&["--size", "800x600"]);
+    let warm = session.send(&[
+        request(1, &["text"]),
+        request(2, &["frame"]),
+        request(3, &["resize", "500", "300", "1"]),
+    ]);
+    assert_eq!(warm.len(), 3);
+    assert!(warm.iter().all(|reply| reply[1] == "ok"));
+    assert_eq!(session.send(&read), expected);
+    let (ok, _, err) = session.finish();
+    assert!(ok, "{err}");
+}
+
+#[test]
 fn the_binary_replays_the_cull_over_a_roll_and_writes_through_the_sidecar() {
     let temp = Temp::new("replay");
     let roll = temp.0.join("2026/2026-09-13");
