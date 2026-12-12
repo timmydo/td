@@ -1037,7 +1037,11 @@ separately does so at its own boundary, not in the toolkit.
 One frame is a four-byte unsigned big-endian length followed by that many
 payload bytes. Length excludes the header and must be 1..=1,048,576 bytes
 (`MAX_FRAME`), for requests and responses. There is no newline terminator.
-`frame` checks the bound before allocating its output. `Decoder`
+The no_std `td-encoding::frame` codec validates the header in both
+directions. `frame_into` writes one complete frame into caller storage.
+`append_frame` checks the bound before growing a caller's vector and
+returns `limit` on storage refusal. `frame` uses the default allowance.
+`Decoder`
 accumulates one frame, accepts arbitrary header/body fragmentation, and
 exposes its payload only after all declared bytes arrive. A zero length
 is `protocol`; a length over the ceiling is `limit`. Incomplete `finish`

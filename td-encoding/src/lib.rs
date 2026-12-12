@@ -3,9 +3,9 @@
 //! padding) both ways. The `_into` forms write to a caller's buffer
 //! and allocate nothing, for callers whose growth goes through td-alloc.
 //!
-//! `no_std` over td-std. The code is `encoding.rs`, which crates built
-//! without Cargo's dependency on this crate mount by `#[path]`; this root
-//! holds only what a mounted module cannot carry. Decoders that must
+//! `no_std` over td-std. The byte codecs live in `encoding.rs`, which crates built
+//! without Cargo's dependency on this crate mount by `#[path]`; `frame` adds
+//! bounded, length-prefixed messages for Cargo consumers. Decoders that must
 //! tolerate whitespace, either case, or a streaming MIME body keep their
 //! own rules where those rules are the protocol's.
 
@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod encoding;
+pub mod frame;
 
 pub use encoding::{
     base64, base64_into, from_base64, from_base64_into, from_hex, from_hex_into, hex, hex_into,

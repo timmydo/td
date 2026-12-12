@@ -17,6 +17,15 @@ pub enum Error {
     Limit,
 }
 
+impl From<td_encoding::frame::Error> for Error {
+    fn from(error: td_encoding::frame::Error) -> Self {
+        match error {
+            td_encoding::frame::Error::Invalid => Self::Protocol,
+            td_encoding::frame::Error::Limit => Self::Limit,
+        }
+    }
+}
+
 impl Error {
     pub fn code(self) -> &'static str {
         match self {
@@ -122,14 +131,7 @@ impl Decoder {
             if self.header_used < 4 {
                 return Ok(());
             }
-            let size =
-                usize::try_from(u32::from_be_bytes(self.header)).map_err(|_| Error::Limit)?;
-            if size == 0 {
-                return Err(Error::Protocol);
-            }
-            if size > MAX_FRAME {
-                return Err(Error::Limit);
-            }
+            let size = td_encoding::frame::length(self.header, MAX_FRAME)?;
             self.payload = vec![0; size];
         }
         let end = self.used.checked_add(bytes.len()).ok_or(Error::Limit)?;
@@ -155,18 +157,31 @@ impl Decoder {
     }
 }
 
+pub fn frame_into<'a>(payload: &[u8], out: &'a mut [u8]) -> Result<&'a [u8]> {
+    Ok(td_encoding::frame::encode_into(payload, out, MAX_FRAME)?)
+}
+
+/// Append a whole frame, leaving earlier bytes untouched on refusal.
+pub fn append_frame(
+    admission: &dyn td_alloc::Reservations,
+    out: &mut Vec<u8>,
+    payload: &[u8],
+) -> Result<()> {
+    let header = td_encoding::frame::header(payload.len(), MAX_FRAME)?;
+    let start = out.len();
+    let end = start
+        .checked_add(header.len())
+        .and_then(|n| n.checked_add(payload.len()))
+        .ok_or(Error::Limit)?;
+    td_alloc::resize_in(admission, out, end, 0).map_err(|_| Error::Limit)?;
+    frame_into(payload, out.get_mut(start..).ok_or(Error::Limit)?)?;
+    Ok(())
+}
+
 pub fn frame(payload: &[u8]) -> Result<Vec<u8>> {
-    if payload.is_empty() {
-        return Err(Error::Protocol);
-    }
-    if payload.len() > MAX_FRAME {
-        return Err(Error::Limit);
-    }
-    let length = u32::try_from(payload.len()).map_err(|_| Error::Limit)?;
-    let mut framed = Vec::with_capacity(payload.len() + 4);
-    framed.extend_from_slice(&length.to_be_bytes());
-    framed.extend_from_slice(payload);
-    Ok(framed)
+    let mut out = Vec::new();
+    append_frame(&td_alloc::Alloc::UNLIMITED, &mut out, payload)?;
+    Ok(out)
 }
 
 /// A validated request line: version one, the caller's ID, the verb and its
@@ -294,6 +309,29 @@ mod tests {
                 vec!["1".into(), "0".into(), "0".into(), "4".into()]
             )
         );
+    }
+
+    #[test]
+    fn framing_checks_the_length_before_admission() {
+        let one = td_alloc::Alloc::new(1);
+        let mut framed = Vec::new();
+        assert_eq!(append_frame(&one, &mut framed, b""), Err(Error::Protocol));
+        assert_eq!(
+            append_frame(&one, &mut framed, &vec![0; MAX_FRAME + 1]),
+            Err(Error::Limit)
+        );
+        let mut out = [0; 7];
+        append_frame(&one, &mut framed, b"abc").unwrap();
+        assert_eq!(framed, frame_into(b"abc", &mut out).unwrap());
+        assert_eq!(
+            append_frame(&one, &mut framed, &vec![0; MAX_FRAME]),
+            Err(Error::Limit)
+        );
+        assert_eq!(framed, out);
+        framed.clear();
+        append_frame(&one, &mut framed, b"abc").unwrap();
+        assert_eq!(framed, out);
+        assert_eq!(frame_into(b"abcd", &mut out), Err(Error::Limit));
     }
 
     #[test]
