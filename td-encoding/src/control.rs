@@ -5,7 +5,7 @@ mod buffer;
 pub mod driven;
 mod refusal;
 mod reply;
-pub use buffer::{append_frame, append_unhex, frame_into, Decoder};
+pub use buffer::{append_frame, append_unhex, frame_into, Decoder, OwnedFrame};
 pub use refusal::{envelope_as, respond_into, Parse, Refusal};
 pub use reply::{append_display_ok, append_ok, ok_into, Reply};
 

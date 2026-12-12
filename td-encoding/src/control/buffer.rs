@@ -31,6 +31,51 @@ impl Decoder {
     }
 }
 
+/// A complete control frame with a separate header for vectored writes.
+/// Both payload length and retained capacity are bounded by MAX_FRAME.
+pub struct OwnedFrame {
+    header: [u8; 4],
+    payload: Vec<u8>,
+}
+
+impl OwnedFrame {
+    /// Keep an admitted buffer or copy just its contents if it has excess capacity.
+    pub fn take_in(admission: &dyn td_alloc::Reservations, payload: Vec<u8>) -> Result<Self> {
+        if payload.capacity() > MAX_FRAME {
+            return Self::copy_in(admission, &payload);
+        }
+        let header = crate::frame::header(payload.len(), MAX_FRAME)?;
+        Ok(Self { header, payload })
+    }
+
+    /// Validate the length before requesting storage.
+    pub fn copy_in(admission: &dyn td_alloc::Reservations, payload: &[u8]) -> Result<Self> {
+        let header = crate::frame::header(payload.len(), MAX_FRAME)?;
+        let mut bytes =
+            td_alloc::filled_vec(admission, payload.len(), 0).map_err(|_| Error::Limit)?;
+        if bytes.capacity() > MAX_FRAME {
+            return Err(Error::Limit);
+        }
+        bytes.copy_from_slice(payload);
+        Ok(Self {
+            header,
+            payload: bytes,
+        })
+    }
+
+    pub fn header(&self) -> &[u8; 4] {
+        &self.header
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.payload.capacity()
+    }
+}
+
 pub fn frame_into<'a>(payload: &[u8], out: &'a mut [u8]) -> Result<&'a [u8]> {
     Ok(crate::frame::encode_into(payload, out, MAX_FRAME)?)
 }
@@ -81,6 +126,37 @@ pub(super) fn append_bytes(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_frames_bound_retained_bytes_and_only_reserve_for_copies() {
+        let none = td_alloc::Alloc::new(0);
+        let bytes = vec![1; MAX_FRAME];
+        let ptr = bytes.as_ptr();
+        let frame = OwnedFrame::take_in(&none, bytes).unwrap();
+        assert_eq!(frame.payload().as_ptr(), ptr);
+        assert_eq!(*frame.header(), (MAX_FRAME as u32).to_be_bytes());
+
+        let one = td_alloc::Alloc::new(1);
+        assert_eq!(OwnedFrame::copy_in(&one, b"").err(), Some(Error::Protocol));
+        assert_eq!(
+            OwnedFrame::take_in(&one, vec![0; MAX_FRAME + 1]).err(),
+            Some(Error::Limit)
+        );
+        let excess = || {
+            let mut bytes = Vec::with_capacity(MAX_FRAME + 1);
+            bytes.extend_from_slice(b"abc");
+            bytes
+        };
+        assert_eq!(
+            OwnedFrame::take_in(&none, excess()).err(),
+            Some(Error::Limit)
+        );
+        let copied = OwnedFrame::take_in(&one, excess()).unwrap();
+        assert_eq!(copied.header(), &[0, 0, 0, 3]);
+        assert_eq!(copied.payload(), b"abc");
+        assert!(copied.capacity() <= MAX_FRAME);
+        assert_eq!(OwnedFrame::copy_in(&one, b"x").err(), Some(Error::Limit));
+    }
 
     #[test]
     fn only_completing_a_valid_header_needs_payload_storage() {

@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
+use td_encoding::control::OwnedFrame;
 
 pub const CONNECTIONS: usize = 8;
 const REFUSAL_BYTES: usize = 4 + crate::control::MAX_REFUSAL;
@@ -31,12 +32,6 @@ impl Live {
     }
 }
 
-#[derive(Debug)]
-struct Reply {
-    header: [u8; 4],
-    payload: Vec<u8>,
-}
-
 /// One request. Dropping it without replying closes its connection.
 /// Liveness neither retains a snapshot nor replaces the consumer's own
 /// admission of the request against its live state.
@@ -44,7 +39,7 @@ struct Reply {
 pub struct Job<R> {
     request: R,
     live: Arc<Live>,
-    reply: Option<SyncSender<Reply>>,
+    reply: Option<SyncSender<OwnedFrame>>,
     worker: Thread,
 }
 
@@ -67,14 +62,8 @@ impl<R> Job<R> {
         if !self.is_live() {
             return Ok(false);
         }
-        if payload.capacity() > MAX_FRAME {
-            return self.respond(payload.as_bytes());
-        }
-        let header = td_encoding::frame::header(payload.len(), MAX_FRAME)?;
-        Ok(self.queue(Reply {
-            header,
-            payload: payload.into_bytes(),
-        }))
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Ok(self.queue(OwnedFrame::take_in(&admission, payload.into_bytes())?))
     }
 
     /// Copies only a valid bounded payload. Success means queued, not delivered.
@@ -82,18 +71,11 @@ impl<R> Job<R> {
         if !self.is_live() {
             return Ok(false);
         }
-        let header = td_encoding::frame::header(payload.len(), MAX_FRAME)?;
         let admission = td_alloc::Alloc::UNLIMITED;
-        let mut bytes =
-            td_alloc::filled_vec(&admission, payload.len(), 0).map_err(|_| Error::Limit)?;
-        bytes.copy_from_slice(payload);
-        Ok(self.queue(Reply {
-            header,
-            payload: bytes,
-        }))
+        Ok(self.queue(OwnedFrame::copy_in(&admission, payload)?))
     }
 
-    fn queue(&self, response: Reply) -> bool {
+    fn queue(&self, response: OwnedFrame) -> bool {
         self.reply
             .as_ref()
             .is_some_and(|reply| reply.try_send(response).is_ok())
@@ -188,9 +170,9 @@ impl<R> Drop for Worker<R> {
 
 enum Phase {
     Reading(Decoder),
-    Waiting(Receiver<Reply>),
+    Waiting(Receiver<OwnedFrame>),
     Writing {
-        reply: Reply,
+        reply: OwnedFrame,
         sent: usize,
     },
     Refusing {
@@ -290,7 +272,7 @@ impl Connection {
     fn write(&mut self) -> bool {
         match &mut self.phase {
             Phase::Writing { reply, sent } => {
-                write_step(&mut self.stream, &reply.header, &reply.payload, sent)
+                write_step(&mut self.stream, reply.header(), reply.payload(), sent)
             }
             Phase::Refusing { bytes, len, sent } => {
                 let Some(frame) = bytes.get(..*len) else {
@@ -921,11 +903,14 @@ mod tests {
                 panic!("no reply")
             };
             let reply = receiver.try_recv().unwrap();
-            assert_eq!(reply.payload, b"1\t7\tok\tchanged");
-            assert_eq!(reply.header, (reply.payload.len() as u32).to_be_bytes());
-            assert!(reply.payload.capacity() <= MAX_FRAME);
+            assert_eq!(reply.payload(), b"1\t7\tok\tchanged");
+            assert_eq!(
+                *reply.header(),
+                (reply.payload().len() as u32).to_be_bytes()
+            );
+            assert!(reply.capacity() <= MAX_FRAME);
             if capacity <= MAX_FRAME {
-                assert_eq!(reply.payload.as_ptr(), ptr);
+                assert_eq!(reply.payload().as_ptr(), ptr);
             }
         }
     }

@@ -1337,9 +1337,10 @@ The consumer answers through `Job::respond_with`, which checks liveness
 before passing the borrowed request to the consumer's handler; the
 handler applies the consumer's own admission and returns one payload.
 After dispatch, `respond_with` checks liveness again and validates the
-length. It queues the owned payload beside its header. A vector whose
-capacity exceeds one MiB goes through the bounded copy path used by
-`Job::respond` for borrowed bytes. The worker writes the header and body
+length. The no_std codec's `OwnedFrame` keeps the payload beside its
+header. A vector whose capacity exceeds one MiB goes through the same
+bounded copy path as borrowed bytes from `Job::respond`. The worker
+queues the frame and writes the header and body
 in a single vectored operation while header bytes remain, tracking the
 total sent across both slices. Success means queued. The worker
 does not validate the handler's response fields. A disconnected or
