@@ -11,9 +11,7 @@
 //! dispatch.
 
 use crate::control::{self, envelope, Envelope, ErrorCode, Parse, Refusal};
-use crate::font::Font;
 use crate::raster::{self, Composition, Scale, Surface};
-use std::sync::OnceLock;
 use td_draw::readback::{Grid, ProseGlyph, Text};
 use td_draw::XrgbBuffer;
 use td_encoding::control::driven::Readback;
@@ -521,20 +519,6 @@ impl Frame {
     }
 }
 
-/// The embedded face, parsed once per process, for every frame the seam
-/// paints.
-fn face() -> Result<td_font::cell::CellFont<'static, Vec<u32>>, raster::Error> {
-    static FACE: OnceLock<Option<Font>> = OnceLock::new();
-    let font = FACE
-        .get_or_init(|| crate::font::pinned().ok())
-        .as_ref()
-        // The face is a compile-time constant. A build whose face does not
-        // parse cannot paint at all, which is the seam's limit, not a fault
-        // of the request.
-        .ok_or(raster::Error::Limit)?;
-    raster::cell_font(font)
-}
-
 /// Paints the composition into a fresh buffer through the pinned face.
 pub fn paint(composition: &dyn Composition) -> Result<Frame, raster::Error> {
     let admission = td_alloc::Alloc::UNLIMITED;
@@ -547,16 +531,38 @@ pub fn paint_in(
     admission: &dyn td_alloc::Reservations,
     composition: &dyn Composition,
 ) -> Result<Frame, raster::Error> {
-    let surface = composition.surface();
-    surface.check()?;
-    let font = face()?;
-    let stride = surface.width * 4;
-    let mut pixels = td_alloc::filled_vec(admission, stride * surface.height, 0)
-        .map_err(|_| raster::Error::Limit)?;
-    let len = XrgbBuffer::new(&mut pixels, surface, stride)?.capture_rgb(composition, &font)?;
-    pixels.truncate(len);
+    let mut scratch = FrameScratch::default();
+    let (surface, _) = scratch.capture(admission, composition)?;
     Ok(Frame {
         surface,
-        rgb: pixels,
+        rgb: scratch.pixels,
     })
+}
+
+/// Pixel storage for successive captures through the pinned bitmap face.
+#[derive(Default)]
+pub struct FrameScratch {
+    pixels: Vec<u8>,
+}
+
+impl FrameScratch {
+    /// Paint over black and borrow the tight RGB rows until the next capture.
+    pub fn capture(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        composition: &dyn Composition,
+    ) -> Result<(Surface, &[u8]), raster::Error> {
+        let surface = composition.surface();
+        surface.check()?;
+        let font = crate::pinned_face::bitmap()?;
+        let stride = surface.width * 4;
+        // A composition can leave pixels untouched, including on a shrink.
+        self.pixels.clear();
+        td_alloc::resize_in(admission, &mut self.pixels, stride * surface.height, 0)
+            .map_err(|_| raster::Error::Limit)?;
+        let len =
+            XrgbBuffer::new(&mut self.pixels, surface, stride)?.capture_rgb(composition, &font)?;
+        self.pixels.truncate(len);
+        Ok((surface, &self.pixels))
+    }
 }

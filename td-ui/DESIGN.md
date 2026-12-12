@@ -1572,8 +1572,11 @@ That is the accessibility question answered at the seam the
 toolkit already has: every widget emits its text as Unicode scalars, so nothing
 is retyped for the agent. `paint_in` takes the controller's reservation
 allowance for one XRGB pixel buffer. `XrgbBuffer::capture_rgb` borrows
-the pinned face's cell rows, parsed once per process, and packs the result
-into the same allocation as tight RGB. The `Frame` owns those rows and its surface; its `ppm`
+the embedded cell rows from `pinned_face`, which parses the bitmap
+face once per process. `driven::FrameScratch` clears the active pixels
+before each capture and lends tight RGB rows packed in the same buffer.
+Only growth needs admission. `paint_in` hands that buffer to a `Frame`
+that owns the rows and surface. Its `ppm`
 copies the binary image. `into_ppm_in` consumes a frame and uses its spare
 capacity for the P6 header, reserving through the caller only when needed.
 The disk usage, software and mixer previews consume their frames. `paint`

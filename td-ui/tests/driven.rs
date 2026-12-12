@@ -1014,6 +1014,35 @@ fn custom_fields_size_before_encoding_and_reuse_the_line() {
 }
 
 #[test]
+fn frame_scratch_clears_untouched_pixels_and_recovers_after_refused_growth() {
+    struct Empty(Surface);
+    impl Composition for Empty {
+        fn surface(&self) -> Surface {
+            self.0
+        }
+        fn emit(&self, _: Rect, _: &mut dyn FnMut(Draw)) {}
+    }
+
+    let scene = Counter::new();
+    let expected = driven::paint(&scene).unwrap();
+    let mut scratch = driven::FrameScratch::default();
+    let none = td_alloc::Alloc::new(0);
+    let (surface, rgb) = scratch.capture(&td_alloc::Alloc::new(1), &scene).unwrap();
+    assert_eq!(surface, expected.surface);
+    assert_eq!(rgb, expected.rgb);
+    assert!(rgb.iter().any(|&b| b != 0));
+    let smaller = Surface::new(80, 16, surface.scale).unwrap();
+    let (_, blank) = scratch.capture(&none, &Empty(smaller)).unwrap();
+    assert_eq!(blank, &[0; 80 * 16 * 3]);
+    let larger = Surface::new(320, 96, surface.scale).unwrap();
+    assert_eq!(
+        scratch.capture(&none, &Empty(larger)),
+        Err(td_ui::raster::Error::Limit)
+    );
+    assert_eq!(scratch.capture(&none, &scene).unwrap().1, expected.rgb);
+}
+
+#[test]
 fn the_seam_runs_behind_the_replay_runner() {
     let mut c = Counter::new();
     let mut stream = Vec::new();

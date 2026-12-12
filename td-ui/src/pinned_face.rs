@@ -11,6 +11,8 @@
 //! program that draws prose reads the proportional families' four styles
 //! each as `prose::Faces` (`prose_or_note`), sharing its monospace
 //! typeface's bytes; without them its prose draws on the cell.
+//!
+//! Driven capture uses the embedded bitmap face without file access.
 
 use std::ffi::OsStr;
 use std::io::Write;
@@ -23,6 +25,22 @@ use crate::face_file::{self, Family, Place, BOLD, BOLD_ITALIC, INSTALL_HINT, ITA
 use crate::prose::Faces;
 use crate::raster::TextFamily;
 use crate::typeface::Typeface;
+
+/// The embedded face, parsed once per process, for every frame the seam
+/// paints.
+pub(crate) fn bitmap() -> Result<td_font::cell::CellFont<'static, Vec<u32>>, crate::raster::Error> {
+    use crate::{font::Font, raster};
+    use std::sync::OnceLock;
+    static FACE: OnceLock<Option<Font>> = OnceLock::new();
+    let font = FACE
+        .get_or_init(|| crate::font::pinned().ok())
+        .as_ref()
+        // The face is a compile-time constant. A build whose face does not
+        // parse cannot paint at all, which is the seam's limit, not a fault
+        // of the request.
+        .ok_or(raster::Error::Limit)?;
+    raster::cell_font(font)
+}
 
 /// The face's regular style from the first of `face_file::host_places`
 /// that holds it.
