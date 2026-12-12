@@ -2,9 +2,9 @@
 //! consumer state: it parses each request as the consumer's `Parse` type on
 //! its own thread and hands typed jobs to the consumer's turn loop.
 
-use crate::control::{frame, frame_into, Decoder, Error, ErrorCode, Parse, Refusal, MAX_FRAME};
+use crate::control::{frame_into, Decoder, Error, ErrorCode, Parse, Refusal, MAX_FRAME};
 use crate::control_socket::Socket;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -31,6 +31,12 @@ impl Live {
     }
 }
 
+#[derive(Debug)]
+struct Reply {
+    header: [u8; 4],
+    payload: Vec<u8>,
+}
+
 /// One request. Dropping it without replying closes its connection.
 /// Liveness neither retains a snapshot nor replaces the consumer's own
 /// admission of the request against its live state.
@@ -38,7 +44,7 @@ impl Live {
 pub struct Job<R> {
     request: R,
     live: Arc<Live>,
-    reply: Option<SyncSender<Vec<u8>>>,
+    reply: Option<SyncSender<Reply>>,
     worker: Thread,
 }
 
@@ -58,7 +64,17 @@ impl<R> Job<R> {
             return Ok(false);
         }
         let payload = dispatch(&self.request);
-        self.respond(payload.as_bytes())
+        if !self.is_live() {
+            return Ok(false);
+        }
+        if payload.capacity() > MAX_FRAME {
+            return self.respond(payload.as_bytes());
+        }
+        let header = td_encoding::frame::header(payload.len(), MAX_FRAME)?;
+        Ok(self.queue(Reply {
+            header,
+            payload: payload.into_bytes(),
+        }))
     }
 
     /// Copies only a valid bounded payload. Success means queued, not delivered.
@@ -66,11 +82,21 @@ impl<R> Job<R> {
         if !self.is_live() {
             return Ok(false);
         }
-        let response = frame(payload)?;
-        Ok(self
-            .reply
+        let header = td_encoding::frame::header(payload.len(), MAX_FRAME)?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut bytes =
+            td_alloc::filled_vec(&admission, payload.len(), 0).map_err(|_| Error::Limit)?;
+        bytes.copy_from_slice(payload);
+        Ok(self.queue(Reply {
+            header,
+            payload: bytes,
+        }))
+    }
+
+    fn queue(&self, response: Reply) -> bool {
+        self.reply
             .as_ref()
-            .is_some_and(|reply| reply.try_send(response).is_ok()))
+            .is_some_and(|reply| reply.try_send(response).is_ok())
     }
 }
 
@@ -162,9 +188,9 @@ impl<R> Drop for Worker<R> {
 
 enum Phase {
     Reading(Decoder),
-    Waiting(Receiver<Vec<u8>>),
+    Waiting(Receiver<Reply>),
     Writing {
-        bytes: Vec<u8>,
+        reply: Reply,
         sent: usize,
     },
     Refusing {
@@ -248,8 +274,8 @@ impl Connection {
                 Err(error) => transient(&error),
             },
             Phase::Waiting(response) => match response.try_recv() {
-                Ok(bytes) => {
-                    self.phase = Phase::Writing { bytes, sent: 0 };
+                Ok(reply) => {
+                    self.phase = Phase::Writing { reply, sent: 0 };
                     self.write()
                 }
                 Err(TryRecvError::Empty) => true,
@@ -262,27 +288,17 @@ impl Connection {
     }
 
     fn write(&mut self) -> bool {
-        let (bytes, sent) = match &mut self.phase {
-            Phase::Writing { bytes, sent } => (bytes.as_slice(), sent),
+        match &mut self.phase {
+            Phase::Writing { reply, sent } => {
+                write_step(&mut self.stream, &reply.header, &reply.payload, sent)
+            }
             Phase::Refusing { bytes, len, sent } => {
                 let Some(frame) = bytes.get(..*len) else {
                     return false;
                 };
-                (frame, sent)
+                write_step(&mut self.stream, &[], frame, sent)
             }
-            _ => return false,
-        };
-        let end = sent.saturating_add(IO_BYTES).min(bytes.len());
-        let Some(part) = bytes.get(*sent..end) else {
-            return false;
-        };
-        match self.stream.write(part) {
-            Ok(0) => false,
-            Ok(count) => {
-                *sent = sent.saturating_add(count);
-                *sent < bytes.len()
-            }
-            Err(error) => transient(&error),
+            _ => false,
         }
     }
 
@@ -309,6 +325,31 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.live.active.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Resume at a byte offset across both slices with one bounded write.
+fn write_step(stream: &mut impl Write, header: &[u8], payload: &[u8], sent: &mut usize) -> bool {
+    let Some(body) = payload.get(sent.saturating_sub(header.len())..) else {
+        return false;
+    };
+    let head = header.get(*sent..).unwrap_or_default();
+    let take = body.len().min(IO_BYTES.saturating_sub(head.len()));
+    let Some(part) = body.get(..take) else {
+        return false;
+    };
+    let result = if head.is_empty() {
+        stream.write(part)
+    } else {
+        stream.write_vectored(&[IoSlice::new(head), IoSlice::new(part)])
+    };
+    match result {
+        Ok(0) => false,
+        Ok(count) => {
+            *sent = sent.saturating_add(count);
+            count < head.len() + body.len()
+        }
+        Err(error) => transient(&error),
     }
 }
 
@@ -365,7 +406,7 @@ mod temp_dir;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::control::{envelope, Envelope};
+    use crate::control::{envelope, frame, Envelope};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
@@ -864,6 +905,54 @@ mod tests {
             })
             .unwrap());
         assert!(called);
+    }
+
+    #[test]
+    fn owned_replies_keep_bounded_buffers_and_release_excess_capacity() {
+        for capacity in [32, MAX_FRAME + 1] {
+            let now = Instant::now();
+            let (mut connection, mut peer) = connection(now);
+            let job = request(&mut connection, &mut peer, now);
+            let mut text = String::with_capacity(capacity);
+            text.push_str("1\t7\tok\tchanged");
+            let ptr = text.as_ptr();
+            assert!(job.respond_with(|_| text).unwrap());
+            let Phase::Waiting(receiver) = &connection.phase else {
+                panic!("no reply")
+            };
+            let reply = receiver.try_recv().unwrap();
+            assert_eq!(reply.payload, b"1\t7\tok\tchanged");
+            assert_eq!(reply.header, (reply.payload.len() as u32).to_be_bytes());
+            assert!(reply.payload.capacity() <= MAX_FRAME);
+            if capacity <= MAX_FRAME {
+                assert_eq!(reply.payload.as_ptr(), ptr);
+            }
+        }
+    }
+
+    #[test]
+    fn single_byte_writes_resume_inside_the_header_and_body() {
+        struct Slow(Vec<u8>);
+        impl Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.push(*bytes.first().unwrap());
+                Ok(1)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Slow(Vec::new());
+        let mut sent = 0;
+        let expected = frame(b"abc").unwrap();
+        for position in 1..=expected.len() {
+            assert_eq!(
+                write_step(&mut sink, &3u32.to_be_bytes(), b"abc", &mut sent),
+                position < expected.len()
+            );
+            assert_eq!(sent, position);
+        }
+        assert_eq!(sink.0, expected);
     }
 
     #[test]

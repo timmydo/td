@@ -1255,10 +1255,10 @@ parks for at most ten milliseconds with live connections, or 100
 milliseconds when idle. Replies, abandoned jobs and shutdown unpark the
 worker early. A ready reply attempts its first write in the same step; a
 refusal after a read waits until the next step to preserve the I/O
-bound. This deliberately paces output near 1.6 MiB/s per connection: a
-maximal one-MiB reply takes 64 steps, about 640 milliseconds, and
-td-editor's largest hex-encoded text page, 512 KiB, 32 steps, about 320,
-excluding scheduling delays.
+bound. This paces output near 1.6 MiB/s per connection. With full
+writes and no scheduling delays, a one-MiB payload and its header
+take 65 steps. A 512-KiB text page with its envelope and header
+takes 33 steps.
 Idle polling trades up to 100 milliseconds of acceptance latency for
 fewer wakeups; blocking accept would require a separate reliable shutdown
 wakeup. Scheduling delay and kernel execution are not hard real-time
@@ -1294,8 +1294,12 @@ before waking the worker to close the client.
 The consumer answers through `Job::respond_with`, which checks liveness
 before passing the borrowed request to the consumer's handler; the
 handler applies the consumer's own admission and returns one payload.
-The underlying `Job::respond` checks liveness and frame limits before
-copying/queuing it; success means queued, not delivered or rendered. It
+After dispatch, `respond_with` checks liveness again and validates the
+length. It queues the owned payload beside its header. A vector whose
+capacity exceeds one MiB goes through the bounded copy path used by
+`Job::respond` for borrowed bytes. The worker writes the header and body
+in a single vectored operation while header bytes remain, tracking the
+total sent across both slices. Success means queued. The worker
 does not validate the handler's response fields. A disconnected or
 expired job returns false; an invalid payload size returns the shared
 frame error. Closing a connection cancels its queued/held job; a deadline
