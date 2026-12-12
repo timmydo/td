@@ -194,6 +194,14 @@ pub fn hex_field(value: &str) -> Result<&str> {
     }
 }
 
+/// Complete success line in bytes. Framing checks the transport ceiling.
+pub fn success_len(id: u64, body_bytes: usize) -> Result<usize> {
+    let digits = id.checked_ilog10().unwrap_or(0) as usize + 1;
+    body_bytes
+        .checked_add(b"1\t\tok\t".len() + digits)
+        .ok_or(Error::Limit)
+}
+
 /// Render the body directly after the success prefix.
 pub struct Success<B> {
     pub id: u64,
@@ -384,5 +392,17 @@ mod tests {
         }
         assert_eq!(unhex_len(&"a".repeat(MAX_FRAME)), Ok(MAX_FRAME / 2));
         assert_eq!(unhex_len(&"a".repeat(MAX_FRAME + 2)), Err(Error::Protocol));
+    }
+
+    #[test]
+    fn success_size_matches_decimal_boundaries_and_counts_body_bytes() {
+        let body = "ab\t猫";
+        for id in [0, 1, 9, 10, 99, 100, u64::MAX] {
+            let line = Success { id, body }.to_string();
+            assert_eq!(success_len(id, body.len()), Ok(line.len()));
+            let prefix = success_len(id, 0).unwrap();
+            assert_eq!(success_len(id, usize::MAX - prefix), Ok(usize::MAX));
+            assert_eq!(success_len(id, usize::MAX - prefix + 1), Err(Error::Limit));
+        }
     }
 }

@@ -4021,7 +4021,6 @@ td-ui/src/clipboard.rs	direct-reservation	1
 td-ui/src/clipboard.rs	unchecked-growth-or-clone	1
 td-ui/src/confirmations.rs	direct-reservation	3
 td-ui/src/confirmations.rs	unchecked-growth-or-clone	5
-td-ui/src/control.rs	allocation-macro	1
 td-ui/src/control_socket.rs	allocating-constructor	2
 td-ui/src/control_socket.rs	allocating-conversion	5
 td-ui/src/control_socket.rs	allocation-macro	3

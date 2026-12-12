@@ -67,7 +67,25 @@ impl<E: ErrorCode> Refusal<E> {
 
 /// `1 ID ok BODY`, the success line every consumer answers with.
 pub fn ok(id: u64, body: &str) -> String {
-    format!("{}", td_encoding::control::Success { id, body })
+    let mut out = String::new();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    if append_ok(&admission, &mut out, id, body).is_err() {
+        out.clear();
+    }
+    out
+}
+
+/// Append one complete success line. The frame encoder checks its size.
+pub fn append_ok(
+    admission: &dyn td_alloc::Reservations,
+    out: &mut String,
+    id: u64,
+    body: &str,
+) -> Result<()> {
+    let bytes = td_encoding::control::success_len(id, body.len())?;
+    td_alloc::reserve_string_in(admission, out, bytes).map_err(|_| Error::Limit)?;
+    let line = td_encoding::control::Success { id, body };
+    td_alloc::write_fmt_in(admission, out, format_args!("{line}")).map_err(|_| Error::Limit)
 }
 
 /// Write a success line to caller storage. The body owns its formatting
@@ -806,5 +824,20 @@ mod tests {
         bytes.reserve(2);
         append_unhex(&none, &mut bytes, "0001").unwrap();
         assert_eq!(bytes, [97, 255, 0, 1]);
+    }
+
+    #[test]
+    fn success_append_admits_a_whole_line_and_reuses_capacity() {
+        let none = td_alloc::Alloc::new(0);
+        let mut out = String::from("猫");
+        let body = "x".repeat(MAX_FRAME);
+        assert_eq!(append_ok(&none, &mut out, 1, &body), Err(Error::Limit));
+        assert_eq!(out, "猫");
+        append_ok(&td_alloc::Alloc::new(1), &mut out, u64::MAX, &body).unwrap();
+        assert_eq!(out, format!("猫1\t{}\tok\t{body}", u64::MAX));
+        out.clear();
+        append_ok(&none, &mut out, 0, "").unwrap();
+        assert_eq!(out, "1\t0\tok\t");
+        assert_eq!(ok(u64::MAX, &body), format!("1\t{}\tok\t{body}", u64::MAX));
     }
 }

@@ -1096,8 +1096,11 @@ the Tab bytes in an untrusted payload; unknown names, missing or extra
 fields and argument grammar are the consumer's `protocol` refusals.
 
 A success is `1 ID ok BODY`. The no_std formatter writes the body
-directly after the prefix. `ok` returns the owned line and `ok_into`
-borrows caller storage. Formatting failure can leave a prefix there.
+directly after the prefix. Its `success_len` counts the whole line in
+bytes. `append_ok` reserves that size once and preserves prior text on
+refusal. `ok` returns the owned line or an empty result that fails
+framing if storage runs out. `ok_into` borrows caller storage.
+Formatting failure can leave a prefix there.
 The frame encoder checks the final size. `Reply` appends formatted
 fields to caller storage under a reservation allowance and a byte
 ceiling of at most `MAX_FRAME`, counting any prior bytes. `success`
