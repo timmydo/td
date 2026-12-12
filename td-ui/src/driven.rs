@@ -20,26 +20,8 @@ use td_draw::XrgbBuffer;
 pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
 
 pub use td_encoding::control::driven::{
-    Input, PointerPhase, ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
+    Input, Outcome, PointerPhase, ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
 };
-
-/// What a dispatch did, as the reply words it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Outcome {
-    Changed,
-    Ignored,
-    Quit,
-}
-
-impl Outcome {
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Changed => "changed",
-            Self::Ignored => "ignored",
-            Self::Quit => "quit",
-        }
-    }
-}
 
 /// One state success in caller storage. The transport checks the final size.
 pub struct StateReply<'a> {
@@ -331,12 +313,7 @@ fn dispatch<C: Controller>(
         }
     };
     // Reserve for any outcome before the consumer can change state.
-    let longest = [Outcome::Changed, Outcome::Ignored, Outcome::Quit]
-        .into_iter()
-        .map(|o| o.word().len())
-        .max()
-        .unwrap_or(0);
-    let capacity = td_encoding::control::success_len(id, longest)?;
+    let capacity = Outcome::reply_capacity(id)?;
     td_alloc::reserve_string_in(controller.reply_reservations(), out, capacity)
         .map_err(|_| control::Error::Limit)?;
     let outcome = match command {

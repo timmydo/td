@@ -1,4 +1,4 @@
-//! Semantic inputs to the driving protocol.
+//! Semantic inputs and outcomes of the driving protocol.
 
 /// The modifier roles a state holds, as a chord names them: `C-` control,
 /// `M-` alt, `S-` shift, in that order, and `-` alone for none.
@@ -78,6 +78,34 @@ pub enum PointerPhase {
     Press,
     Move,
     Release,
+}
+
+/// What a dispatch did, as the reply words it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Changed,
+    Ignored,
+    Quit,
+}
+
+impl Outcome {
+    /// Bytes to reserve before dispatch, regardless of the result.
+    pub fn reply_capacity(id: u64) -> super::Result<usize> {
+        let longest = [Self::Changed, Self::Ignored, Self::Quit]
+            .into_iter()
+            .map(|outcome| outcome.word().len())
+            .max()
+            .unwrap_or(0);
+        super::success_len(id, longest)
+    }
+
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Changed => "changed",
+            Self::Ignored => "ignored",
+            Self::Quit => "quit",
+        }
+    }
 }
 
 /// One semantic input, as the keyboard, pointer, compositor or clock would
@@ -258,6 +286,30 @@ mod tests {
                 parse(name, &[""], &mut key),
                 Ok(Request::Custom(..))
             ));
+        }
+    }
+
+    #[test]
+    fn outcome_capacity_fits_the_longest_success_exactly() {
+        for id in [0, 9, 10, u64::MAX] {
+            let lengths = [
+                (Outcome::Changed, "changed"),
+                (Outcome::Ignored, "ignored"),
+                (Outcome::Quit, "quit"),
+            ]
+            .map(|(outcome, expected)| {
+                assert_eq!(outcome.word(), expected);
+                super::super::Success {
+                    id,
+                    body: outcome.word(),
+                }
+                .to_string()
+                .len()
+            });
+            assert_eq!(
+                Outcome::reply_capacity(id),
+                Ok(lengths.into_iter().max().unwrap_or(0))
+            );
         }
     }
 }

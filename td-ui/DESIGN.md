@@ -1484,7 +1484,8 @@ below denote literal Tabs.
 
 The reading verbs borrow the controller. For `action`, `key`, `held`,
 `pointer`, `wheel`, `resize`, `focus` and `tick`, the router checks the
-wire fields and reserves a complete outcome line through
+wire fields and uses the no_std `Outcome::reply_capacity` to reserve
+a complete outcome line through
 `reply_reservations` before calling the consumer. Admission refusal
 selects `limit` without dispatch. As with other owned refusals, delivery
 requires storage for the diagnostic. Action-specific arguments and state
