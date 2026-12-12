@@ -203,6 +203,10 @@ impl Executor<'_> {
         self.entries(a, cx, wp.table, wp.indexes, true)?;
         self.parent_checks(cx, wp.table, TEMP, wp.changed)?;
         self.blobs(a, cx, wp.table, Some(reg), TEMP, wp.changed)?;
+        // The new row's image is written and its cells borrow none of
+        // it: released, as planning counts it, before an `exists` in
+        // `returning` takes the arena.
+        self.st.top = row.at;
         // `returning` reads the row written.
         if let Some(r) = self.st.regs.get_mut(reg) {
             r.cells = cells;

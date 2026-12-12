@@ -1187,6 +1187,18 @@ query find_ex_join(a u32, term text(200)) for r {
     where d.a = $a and d.w contains $term
         and exists(select c.k from c join p as z on z.id = c.v where c.p = d.id scan 3)
     limit 100 scan 7 }
+table wide { id u32, w text(200), z text(20), primary key (id), }
+command put_wide(id u32) for r { insert wide (id, w, z) values ($id, 'x', 'kept'); }
+command wide_set(id u32, a u32) for r {
+    let x = update wide set w = 'y' where id >= $id limit 4
+        returning id, exists(select d.id from doc as d where d.a = $a and d.id = wide.id) as found,
+            w, z;
+    return x; }
+command wide_upsert(id u32, a u32) for r {
+    let x = insert wide (id, w, z) values ($id, 'x', 'new') on conflict update set w = 'y'
+        returning id, exists(select d.id from doc as d where d.a = $a and d.id = wide.id) as found,
+            w, z;
+    return x; }
 ";
 
 fn small_world<R>(
@@ -2558,6 +2570,38 @@ fn an_exists_in_an_insert_s_values_runs() {
         }
         let rows = w.query(e, ex, r, "one_p", vec![u(4)]);
         assert_eq!(rows, w.m.query(w.st("one_p"), &[u(4)], r));
+    });
+}
+
+/// An `exists` in a write's `returning`, after an update or an `on
+/// conflict update` of a row wider than the `exists`'s headroom: the
+/// new row's image is the update's own, released before `returning`
+/// runs, as the planner counts it. Text columns after the `exists`,
+/// one changed and one not, borrow none of what was released; an
+/// update of several rows does so for each.
+#[test]
+fn an_exists_in_a_write_s_returning_runs() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        for id in 1..=2u64 {
+            w.both(e, ex, r, &[("put_wide", vec![u(id)])], &[]).unwrap();
+        }
+        w.both(e, ex, r, &[("put_doc", vec![u(1), u(1), t("x")])], &[])
+            .unwrap();
+        // A conflict, updated, and a fresh insert.
+        for id in [1u64, 3] {
+            w.both(e, ex, r, &[("wide_upsert", vec![u(id), u(1)])], &[])
+                .unwrap();
+        }
+        // Each row from id on, several a call: its `exists`, then its
+        // changed text and its unchanged one, read after the release.
+        for id in 1..=2u64 {
+            let got = w
+                .both(e, ex, r, &[("wide_set", vec![u(id), u(1)])], &[])
+                .unwrap();
+            let n = u32::from_le_bytes(got[..4].try_into().unwrap());
+            assert_eq!(n, 4 - id as u32);
+        }
     });
 }
 
