@@ -2889,35 +2889,45 @@ impl Window {
 
     fn native_state(&self, mut response: String) -> crate::Result<String> {
         if response.split('\t').nth(2) == Some("ok") {
+            use crate::control::{EntryPath, HexField, Optional, Reply, Target};
+            let mut out = Reply::new(&mut response);
             if let Some(files) = &self.files {
                 for (tab, _) in self.ui.editor().tabs() {
                     if let Some(directory) = files.directory(tab) {
-                        response.push_str(&format!(
+                        write!(
+                            out,
                             "\tdirectory={tab},{},{}",
                             directory.len(),
-                            crate::control::hex(directory.path.as_os_str().as_encoded_bytes())
-                        ));
-                        response.push_str(&format!(
+                            HexField(directory.path.as_os_str().as_encoded_bytes())
+                        )?;
+                        write!(
+                            out,
                             "\tdirectory-sort={tab},{},{}",
                             directory.sort.label(),
                             u8::from(directory.reverse)
-                        ));
-                        response
-                            .push_str(&format!("\tdirectory-marks={tab},{}", directory.marked()));
-                        if let Some(path) = (self.ui.editor().active() == Some(tab))
-                            .then(|| self.directory_entry_path(tab))
+                        )?;
+                        write!(out, "\tdirectory-marks={tab},{}", directory.marked())?;
+                        if let Some(name) = (self.ui.editor().active() == Some(tab))
+                            .then(|| {
+                                self.directory_row(tab)
+                                    .and_then(|row| directory.entry_name(row))
+                            })
                             .flatten()
                         {
-                            response.push_str(&format!(
+                            write!(
+                                out,
                                 "\tdirectory-entry={tab},{}",
-                                crate::control::hex(path.as_os_str().as_encoded_bytes())
-                            ));
+                                EntryPath(
+                                    directory.path.as_os_str().as_encoded_bytes(),
+                                    name.as_encoded_bytes()
+                                )
+                            )?;
                         }
                     }
                 }
             }
             let flag = u8::from;
-            response.push_str(&format!(
+            write!(out,
                 concat!(
                     "\tadapter=native-prompt-answer\tkey-ready={}\tpointer-ready={}\twheel-ready={}\tpointer-drag={}\tnative={},{},{},{}",
                     "\tmodal={},{},{},{},{},{},{},{},{}\tspelling={},{}",
@@ -2925,11 +2935,11 @@ impl Window {
                 flag(self.control_key_available()),
                 flag(self.control_pointer_available()),
                 flag(self.control_wheel_available()),
-                self.control_pointer.as_ref().filter(|point| {
+                Optional(self.control_pointer.as_ref().filter(|point| {
                     self.ui.pointer_drag() == Some(point.tab())
                         && self.ui.editor().active() == Some(point.tab())
                         && self.ui.editor().check_revision(point).is_ok()
-                }).map_or_else(|| "-".into(), |point| format!("{},{}", point.tab(), point.revision())),
+                }).map(|point| Target(point.tab(), point.revision()))),
                 flag(self.client.configured()),
                 flag(self.files.is_some()),
                 flag(self.files.as_ref().is_some_and(|files| files.busy())),
@@ -2943,17 +2953,12 @@ impl Window {
                 flag(self.number.is_some()),
                 flag(self.command.is_some()),
                 flag(self.replace.is_some()),
-                self.spelling
-                    .dictionary_entries()
-                    .map_or_else(|| "-".into(), |n| n.to_string()),
+                Optional(self.spelling.dictionary_entries()),
                 flag(self.spelling.running()),
-            ));
-            response.push('\t');
-            response.push_str(&self.control_jobs.fields()?);
-            response.push('\t');
-            response.push_str(&self.control_dialog_fields());
-            response.push('\t');
-            response.push_str(&self.frames.fields()?);
+            )?;
+            write!(out, "\t{}", self.control_jobs.fields()?)?;
+            write!(out, "\t{}", self.control_dialog_fields())?;
+            write!(out, "\t{}", self.frames.fields()?)?;
         }
         Ok(response)
     }
@@ -4026,14 +4031,19 @@ impl Window {
     }
 
     fn directory_entry_path(&self, tab: td_ui::editor_model::TabId) -> Option<PathBuf> {
-        let doc = self.ui.editor().document(tab).ok()?;
-        let row = doc
-            .text()
-            .get(..doc.selection().caret)?
-            .bytes()
-            .filter(|b| *b == b'\n')
-            .count();
+        let row = self.directory_row(tab)?;
         self.files.as_ref()?.directory(tab)?.entry(row)
+    }
+
+    fn directory_row(&self, tab: td_ui::editor_model::TabId) -> Option<usize> {
+        let doc = self.ui.editor().document(tab).ok()?;
+        Some(
+            doc.text()
+                .get(..doc.selection().caret)?
+                .bytes()
+                .filter(|b| *b == b'\n')
+                .count(),
+        )
     }
 
     fn mark_directory(&mut self, tab: td_ui::editor_model::TabId, revision: u64, delete: bool) {

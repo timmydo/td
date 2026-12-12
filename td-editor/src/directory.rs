@@ -190,9 +190,11 @@ impl Snapshot {
     }
 
     pub(crate) fn entry(&self, row: usize) -> Option<PathBuf> {
-        self.entries
-            .get(row)
-            .map(|entry| self.path.join(&entry.name))
+        self.entry_name(row).map(|name| self.path.join(name))
+    }
+
+    pub(crate) fn entry_name(&self, row: usize) -> Option<&std::ffi::OsStr> {
+        self.entries.get(row).map(|entry| entry.name.as_os_str())
     }
 
     pub(crate) fn len(&self) -> usize {

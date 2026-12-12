@@ -1035,6 +1035,29 @@ pub(crate) fn envelope(input: &[u8]) -> std::result::Result<Envelope<'_>, Refusa
     td_ui::control::envelope(input)
 }
 
+pub(crate) struct Target(pub TabId, pub u64);
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{},{}", self.0, self.1)
+    }
+}
+
+/// A directory entry is a nonempty single component.
+pub(crate) struct EntryPath<'a>(pub &'a [u8], pub &'a [u8]);
+
+impl std::fmt::Display for EntryPath<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.0.is_empty() {
+            write!(f, "{}", HexField(self.0))?;
+            if !self.0.ends_with(b"/") {
+                f.write_str("2f")?;
+            }
+        }
+        write!(f, "{}", HexField(self.1))
+    }
+}
+
 /// An absent wire value is a single dash.
 pub(crate) struct Optional<T>(pub Option<T>);
 
@@ -2940,5 +2963,18 @@ mod tests {
             }
             .response()
         );
+    }
+
+    #[test]
+    fn entry_path_encodes_the_joined_os_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = b"n\xff";
+        for base in ["", "/", "/tmp", "/tmp/", "/tmp//"] {
+            let joined = PathBuf::from(base).join(std::ffi::OsStr::from_bytes(name));
+            assert_eq!(
+                EntryPath(base.as_bytes(), name).to_string(),
+                hex(joined.as_os_str().as_bytes())
+            );
+        }
     }
 }
