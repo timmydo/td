@@ -359,3 +359,21 @@ fn the_executable_replays_without_a_display_and_rejects_invalid_window_inputs() 
     assert!(failure.stdout.is_empty());
     assert!(String::from_utf8_lossy(&failure.stderr).contains("unknown window option"));
 }
+
+#[test]
+fn replay_field_ceiling_counts_empty_fields_before_dispatch() {
+    let mut session = replay::Session::default();
+    assert_eq!(session.request(b"1\t1\tnew"), "1\t1\tok\t1");
+    let before = session.request(b"1\t0\tstate");
+    let mut request = b"1\t17\tpointer\t1\t0\tpress\t8\t49\t0".to_vec();
+    request.push(b'\t');
+    let refused = "1\t17\terror\tprotocol\t70726f746f636f6c";
+    assert_eq!(session.request(&request), refused);
+    request.resize(replay::MAX_FRAME, b'\t');
+    assert_eq!(session.request(&request), refused);
+    assert_eq!(session.request(b"1\t0\tstate"), before);
+    assert_eq!(
+        session.request(b"1\t18\tpointer\t1\t0\tpress\t8\t49\t0"),
+        "1\t18\tok\t"
+    );
+}

@@ -1738,7 +1738,7 @@ td-editor/src/remote.rs	unchecked-growth-or-clone	17
 td-editor/src/replace.rs	allocating-conversion	1
 td-editor/src/replace.rs	allocation-macro	5
 td-editor/src/replace.rs	unchecked-growth-or-clone	4
-td-editor/src/replay.rs	allocating-conversion	3
+td-editor/src/replay.rs	allocating-conversion	2
 td-editor/src/replay.rs	allocation-macro	1
 td-editor/src/search.rs	allocation-macro	1
 td-editor/src/search.rs	unchecked-growth-or-clone	1

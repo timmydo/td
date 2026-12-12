@@ -27,15 +27,12 @@ impl Session {
             Ok(envelope) => envelope,
             Err(refusal) => return refusal.response(),
         };
-        let request = envelope.id;
-        // No command has more than six arguments. Never collect an unbounded
-        // number of tab-separated fields from an untrusted frame.
-        let args: Vec<&str> = envelope.args.take(7).collect();
-        let result = if args.len() > 6 {
-            Err(Error::Protocol)
-        } else {
-            self.command(envelope.name, &args)
-        };
+        let (request, name) = (envelope.id, envelope.name);
+        let mut fields = [""; 6];
+        let result = envelope
+            .arguments_into(&mut fields)
+            .map_err(Error::from)
+            .and_then(|args| self.command(name, args));
         match result {
             Ok(body) => td_ui::control::ok(request, &body),
             Err(error) => crate::control::Refusal { id: request, error }.response(),

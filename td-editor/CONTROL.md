@@ -51,6 +51,8 @@ a vector proportional to the number of Tab bytes in an untrusted payload.
 Envelope validation, error-ID recovery and the field codecs are td-ui's
 (`envelope`, `decimal`, `size`, `boolean`, `hex`, `unhex`), shared with
 replay, while the two adapters retain distinct command allowlists.
+Replay borrows at most six argument fields in fixed slots. Empty fields
+count toward the bound and a seventh field refuses before dispatch.
 
 In the examples below, field spaces denote literal Tab separators.
 
