@@ -868,7 +868,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         "requests.try_send(job)",
         "self.requests.try_recv()",
         "reply.try_send(response)",
-        "R::parse(payload)",
+        "R::parse_owned(payload)",
         "thread::park_timeout(poll_interval(connections.is_empty()))",
         "Duration::from_millis(100)",
         ".join()",
@@ -877,7 +877,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     }
     // The worker parses only through the consumer's `Parse` and touches no
     // consumer state: the one generic parameter is the request type.
-    assert_eq!(production.matches("R::parse(").count(), 1);
+    assert_eq!(production.matches("R::parse_owned(").count(), 1);
     assert!(!production.contains("Controller"));
     assert!(!production.contains("App"));
     let socket = include_str!("../src/control_socket.rs");

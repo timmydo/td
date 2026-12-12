@@ -135,7 +135,8 @@ pub trait Controller {
         &self,
         view: impl FnOnce(&dyn td_alloc::Reservations, &dyn Composition) -> R,
     ) -> Result<R, Self::Error> {
-        self.compose(|scene| view(&td_alloc::Alloc::UNLIMITED, scene))
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.compose(|scene| view(&admission, scene))
     }
     /// A verb outside the generic set; unknown verbs are `protocol`.
     fn request(&mut self, name: &str, arguments: &[&str]) -> Result<String, Self::Error> {
@@ -261,11 +262,8 @@ impl Payload {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
-}
 
-impl Parse for Payload {
-    type Error = control::Error;
-    fn parse(payload: &[u8]) -> Result<Self, Refusal<control::Error>> {
+    fn validate(payload: &[u8]) -> Result<u64, Refusal<control::Error>> {
         let Envelope { id, args, .. } = envelope::<control::Error>(payload)?;
         if args.take(ARGUMENTS + 1).count() > ARGUMENTS {
             return Err(Refusal {
@@ -273,9 +271,26 @@ impl Parse for Payload {
                 error: control::Error::Protocol,
             });
         }
-        Ok(Self {
-            bytes: payload.to_vec(),
-        })
+        Ok(id)
+    }
+}
+
+impl Parse for Payload {
+    type Error = control::Error;
+
+    fn parse(payload: &[u8]) -> Result<Self, Refusal<control::Error>> {
+        let id = Self::validate(payload)?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let bytes = td_alloc::copy_vec(&admission, payload).map_err(|_| Refusal {
+            id,
+            error: control::Error::Limit,
+        })?;
+        Ok(Self { bytes })
+    }
+
+    fn parse_owned(bytes: Vec<u8>) -> Result<Self, Refusal<control::Error>> {
+        Self::validate(&bytes)?;
+        Ok(Self { bytes })
     }
 }
 
@@ -493,7 +508,8 @@ fn wire(error: raster::Error) -> control::Error {
 /// lose its end. Returns the grid's rows and columns and the text, of at
 /// most that many lines.
 pub fn text(composition: &dyn Composition) -> Result<(usize, usize, String), raster::Error> {
-    text_in(&td_alloc::Alloc::UNLIMITED, composition)
+    let admission = td_alloc::Alloc::UNLIMITED;
+    text_in(&admission, composition)
 }
 
 /// Reads the text with the caller's reservation allowance for temporary

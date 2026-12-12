@@ -4035,7 +4035,7 @@ td-ui/src/control_worker.rs	allocating-constructor	1
 td-ui/src/control_worker.rs	allocating-conversion	1
 td-ui/src/control_worker.rs	heap-owner	2
 td-ui/src/control_worker.rs	unchecked-growth-or-clone	2
-td-ui/src/driven.rs	allocating-conversion	2
+td-ui/src/driven.rs	allocating-conversion	1
 td-ui/src/driven.rs	allocation-macro	8
 td-ui/src/driven.rs	unchecked-growth-or-clone	9
 td-ui/src/editor.rs	unchecked-growth-or-clone	3

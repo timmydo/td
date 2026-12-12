@@ -1222,7 +1222,7 @@ grant.
 thread, named `td-ui-control`, owns the listener and every accepted
 connection; no socket I/O occurs in `try_request` or `Job::respond`. The
 thread holds no consumer state and no lock on it: the one thing it knows of
-the consumer is the request type `R: Parse`, whose `parse` it runs on each
+the consumer is the request type `R: Parse`, whose `parse_owned` it runs on each
 complete payload. The consumer's turn loop owns dispatch and command-line
 opt-in.
 
@@ -1287,9 +1287,12 @@ the consumer's live admission of a request against its state.
 
 Request payload allocation is at most one MiB per reading connection.
 What a parsed `R` retains is the consumer's contract (td-editor's holds a
-fixed-size descriptor plus at most 256 KiB of decoded text); the worker
-drops the wire payload when moving to the wait and may briefly hold
-both. Each response channel/connection owns at most one framed reply of
+fixed-size descriptor plus at most 256 KiB of decoded text). The worker
+passes the completed buffer to `Parse::parse_owned`. Its default borrows
+it for `parse` and drops it before queuing the job. Driven `Payload`
+checks the same envelope and argument count and moves the bytes into
+the job without copying. Each response channel/connection owns at most
+one framed reply of
 one MiB plus four bytes. A reply may briefly coexist with its original
 request allocation during handoff; there are at most eight such
 connections and eight queued jobs. One reusable 16-KiB scratch buffer
@@ -1522,7 +1525,7 @@ and the packed RGB body from the original XRGB storage.
   own input, which the caller budgets (hex-encoding a page allocates
   twice its bytes before `frame` judges the reply). The worker knows the
   consumer only as `R: Parse`; it holds no consumer state, and the one
-  parse site is `R::parse`. Whether a parsed request reads or acts is
+  parse site is `R::parse_owned`. Whether a parsed request reads or acts is
   the consumer's decision at dispatch, never the transport's.
 - The transport: `endpoint` prefers `WAYLAND_SOCKET`, which `connect`
   duplicates close-on-exec rather than adopting, so the borrowed original
@@ -2421,7 +2424,7 @@ socket's open flags, path and identity constants, procfs reads, mode and
 identity checks, and the absence of `connect`, environment reads,
 canonicalization, a fixed overflow number and the trusted-root variable;
 the worker's thread name, its slot, buffer and deadline constants, its
-bounded channels and nonblocking operations, `R::parse` as its sole
+bounded channels and nonblocking operations, `R::parse_owned` as its sole
 parse site, and the absence of blocking reads, writes and receives; and
 the runner's ceiling check, its two exact reads and one framed reply.
 The socket's `/proc/sys/kernel/overflowuid` literal is excluded from the

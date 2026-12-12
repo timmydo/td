@@ -12,13 +12,8 @@ pub fn run(
     output: &mut impl Write,
     handle: impl FnMut(&[u8]) -> String,
 ) -> io::Result<()> {
-    run_in(
-        input,
-        output,
-        &mut Vec::new(),
-        &td_alloc::Alloc::UNLIMITED,
-        handle,
-    )
+    let admission = td_alloc::Alloc::UNLIMITED;
+    run_in(input, output, &mut Vec::new(), &admission, handle)
 }
 
 /// Scratch may contain partial input on error. Its capacity is reused

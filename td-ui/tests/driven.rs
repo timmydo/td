@@ -914,7 +914,15 @@ fn a_payload_is_judged_on_the_worker_thread_and_answered_on_the_turn() {
     ] {
         let refused = Payload::parse(bad.as_bytes()).err().unwrap();
         assert_eq!(refused.response(), refusal(id, "protocol"), "{bad}");
+        assert_eq!(
+            Payload::parse_owned(bad.as_bytes().to_vec()).err(),
+            Some(refused)
+        );
     }
+    let bytes = b"1\t7\taction\tadd\t3".to_vec();
+    let ptr = bytes.as_ptr();
+    let owned = Payload::parse_owned(bytes).unwrap();
+    assert_eq!(owned.bytes().as_ptr(), ptr);
     let mut c = Counter::new();
     let payload = Payload::parse(b"1\t7\taction\tadd\t3").ok().unwrap();
     assert_eq!(payload.bytes(), b"1\t7\taction\tadd\t3");

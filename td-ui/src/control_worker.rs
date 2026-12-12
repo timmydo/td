@@ -197,10 +197,14 @@ impl Connection {
                     if let Err(error) = decoder.push(bytes) {
                         return self.refuse(Refusal { id: 0, error });
                     }
-                    let Some(payload) = decoder.payload() else {
+                    if decoder.payload().is_none() {
                         return true;
+                    }
+                    let payload = match std::mem::take(decoder).finish() {
+                        Ok(payload) => payload,
+                        Err(error) => return self.refuse(Refusal { id: 0, error }),
                     };
-                    let request = match R::parse(payload) {
+                    let request = match R::parse_owned(payload) {
                         Ok(request) => request,
                         Err(refusal) => return self.refuse(refusal),
                     };

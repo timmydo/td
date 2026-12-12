@@ -94,6 +94,11 @@ pub fn ok(id: u64, body: &str) -> String {
 pub trait Parse: Sized + Send + 'static {
     type Error: ErrorCode;
     fn parse(payload: &[u8]) -> std::result::Result<Self, Refusal<Self::Error>>;
+
+    /// Apply the same checks as `parse`, optionally retaining the wire buffer.
+    fn parse_owned(payload: Vec<u8>) -> std::result::Result<Self, Refusal<Self::Error>> {
+        Self::parse(&payload)
+    }
 }
 
 /// One length-prefixed frame. Any refusal poisons it and drops partial text.
@@ -102,9 +107,8 @@ pub struct Decoder(td_encoding::frame::Decoder<Vec<u8>, MAX_FRAME>);
 
 impl Decoder {
     pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
-        self.push_with(bytes, |size| {
-            td_alloc::filled_vec(&td_alloc::Alloc::UNLIMITED, size, 0).ok()
-        })
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.push_with(bytes, |size| td_alloc::filled_vec(&admission, size, 0).ok())
     }
 
     /// Supply an exact payload buffer only when a valid header completes.
@@ -148,7 +152,8 @@ pub fn append_frame(
 
 pub fn frame(payload: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    append_frame(&td_alloc::Alloc::UNLIMITED, &mut out, payload)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    append_frame(&admission, &mut out, payload)?;
     Ok(out)
 }
 
