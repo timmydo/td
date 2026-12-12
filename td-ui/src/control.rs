@@ -6,7 +6,7 @@
 //! maps `Error` into its own error type, whose codes travel in a `Refusal`.
 
 pub use td_encoding::control::{
-    boolean, decimal, size, valid_code, Error, ErrorCode, Result, MAX_FRAME,
+    boolean, decimal, size, valid_code, Error, ErrorCode, Result, MAX_FRAME, MAX_REFUSAL,
 };
 
 /// A request refused before or after parsing: the recovered ID (zero when
@@ -21,8 +21,23 @@ pub struct Refusal<E = Error> {
 impl<E: ErrorCode> Refusal<E> {
     /// `1 ID error CODE HEX`, the diagnostic being the code's own bytes.
     pub fn response(&self) -> String {
+        format!(
+            "{}",
+            td_encoding::control::RefusalLine {
+                id: self.id,
+                code: self.error.code()
+            }
+        )
+    }
+
+    /// Validate the code before writing. Short storage can contain a prefix.
+    pub fn response_into<'a>(&self, out: &'a mut [u8]) -> Result<&'a str> {
         let code = self.error.code();
-        format!("1\t{}\terror\t{code}\t{}", self.id, hex(code.as_bytes()))
+        if !valid_code(code) {
+            return Err(Error::Protocol);
+        }
+        let line = td_encoding::control::RefusalLine { id: self.id, code };
+        td_alloc::format_into(out, format_args!("{line}")).map_err(|_| Error::Limit)
     }
 }
 
@@ -421,6 +436,36 @@ mod tests {
             }
             .response(),
             "1\t9\terror\tstale-revision\t7374616c652d7265766973696f6e"
+        );
+    }
+
+    #[test]
+    fn refusal_storage_covers_the_longest_line_and_checks_the_code() {
+        struct Code(&'static str);
+        impl ErrorCode for Code {
+            fn code(&self) -> &'static str {
+                self.0
+            }
+        }
+        let mut out = [0; MAX_REFUSAL];
+        let refusal = Refusal {
+            id: u64::MAX,
+            error: Code("0123456789abcdef0123456789abcdef"),
+        };
+        assert_eq!(refusal.response_into(&mut out).unwrap(), refusal.response());
+        assert_eq!(refusal.response().len(), MAX_REFUSAL);
+        assert_eq!(
+            refusal.response_into(out.get_mut(..MAX_REFUSAL - 1).unwrap()),
+            Err(Error::Limit)
+        );
+        let invalid = Refusal {
+            id: 1,
+            error: Code("not valid"),
+        };
+        assert_eq!(invalid.response_into(&mut out), Err(Error::Protocol));
+        assert_eq!(
+            invalid.response(),
+            "1\t1\terror\tnot valid\t6e6f742076616c6964"
         );
     }
 

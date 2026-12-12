@@ -47,9 +47,13 @@ pub trait ErrorCode {
     fn code(&self) -> &'static str;
 }
 
+const CODE_BYTES: usize = 32;
+/// Version, decimal u64, status, separators, code and its hex diagnostic.
+pub const MAX_REFUSAL: usize = b"1\t\terror\t\t".len() + 20 + CODE_BYTES * 3;
+
 /// One to 32 bytes of lowercase ASCII letters, digits and hyphens.
 pub fn valid_code(code: &str) -> bool {
-    (1..=32).contains(&code.len())
+    (1..=CODE_BYTES).contains(&code.len())
         && code
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -180,6 +184,27 @@ pub fn hex_field(value: &str) -> Result<&str> {
     }
 }
 
+/// The line formatter also serves legacy callers whose codes are unchecked.
+/// Enforce valid_code before relying on MAX_REFUSAL.
+pub struct RefusalLine<'a> {
+    pub id: u64,
+    pub code: &'a str,
+}
+
+impl core::fmt::Display for RefusalLine<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "1\t{}\terror\t{}\t", self.id, self.code)?;
+        if self.code.is_empty() {
+            return f.write_str("-");
+        }
+        let mut scratch = [0; CODE_BYTES * 2];
+        for chunk in self.code.as_bytes().chunks(CODE_BYTES) {
+            f.write_str(hex_into(chunk, &mut scratch).map_err(|_| core::fmt::Error)?)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -271,5 +296,20 @@ mod tests {
         assert_eq!(hex_len(usize::MAX), Err(Error::Limit));
         assert_eq!(hex_len(MAX_FRAME / 2), Ok(MAX_FRAME));
         assert_eq!(hex_len(MAX_FRAME / 2 + 1), Err(Error::Limit));
+    }
+
+    #[test]
+    fn refusal_diagnostics_cover_empty_and_multichunk_legacy_codes() {
+        for code in ["", "busy", &"x".repeat(33), &"猫".repeat(40)] {
+            let diagnostic = if code.is_empty() {
+                "-".into()
+            } else {
+                crate::hex(code.as_bytes())
+            };
+            assert_eq!(
+                RefusalLine { id: 7, code }.to_string(),
+                format!("1\t7\terror\t{code}\t{diagnostic}")
+            );
+        }
     }
 }

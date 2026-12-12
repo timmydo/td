@@ -1090,8 +1090,10 @@ A success is `1 ID ok BODY` (`ok`); an error is `1 ID error CODE HEX`
 (`Refusal::response`), the diagnostic being the code's own ASCII bytes
 in hex. A code is one to 32 bytes of lowercase ASCII letters, digits and
 hyphens (`valid_code`), since it stands unquoted in the tab-separated
-line; the toolkit renders whatever `ErrorCode` returns, so a consumer
-pins its codes against that grammar in its own tests. The toolkit
+line. The no_std formatter serves both paths. `Refusal::response_into`
+checks the code before writing into caller storage. The worker uses
+this path with `MAX_REFUSAL` bytes. The owned `response` renders any
+code, so consumers pin the grammar in their own tests. The toolkit
 renders these two lines; a consumer may answer with a further status
 word in the same position for its own protocol, as td-editor answers a
 queued job with `1 ID pending JOB`, which its own reference specifies.

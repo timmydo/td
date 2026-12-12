@@ -2,9 +2,7 @@
 //! consumer state: it parses each request as the consumer's `Parse` type on
 //! its own thread and hands typed jobs to the consumer's turn loop.
 
-use crate::control::{
-    frame, frame_into, valid_code, Decoder, Error, ErrorCode, Parse, Refusal, MAX_FRAME,
-};
+use crate::control::{frame, frame_into, Decoder, Error, ErrorCode, Parse, Refusal, MAX_FRAME};
 use crate::control_socket::Socket;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -15,8 +13,7 @@ use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 pub const CONNECTIONS: usize = 8;
-// Header, version, decimal u64, error field, code and hex diagnostic.
-const REFUSAL_BYTES: usize = 4 + 2 + 20 + 7 + 32 + 1 + 64;
+const REFUSAL_BYTES: usize = 4 + crate::control::MAX_REFUSAL;
 const IO_BYTES: usize = 16 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
@@ -292,22 +289,8 @@ impl Connection {
     fn refuse<E: ErrorCode>(&mut self, refusal: Refusal<E>) -> bool {
         // Drop a partially allocated request before constructing the response.
         self.phase = Phase::Closed;
-        let code = refusal.error.code();
-        if !valid_code(code) {
-            return false;
-        }
-        let mut hex = [0; 64];
-        let Some(diagnostic) = td_encoding::hex_into(code.as_bytes(), &mut hex)
-            .and_then(|n| hex.get(..n))
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        else {
-            return false;
-        };
-        let mut line = [0; REFUSAL_BYTES - 4];
-        let Ok(payload) = td_alloc::format_into(
-            &mut line,
-            format_args!("1\t{}\terror\t{code}\t{diagnostic}", refusal.id),
-        ) else {
+        let mut line = [0; crate::control::MAX_REFUSAL];
+        let Ok(payload) = refusal.response_into(&mut line) else {
             return false;
         };
         let mut bytes = [0; REFUSAL_BYTES];
