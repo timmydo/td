@@ -2593,6 +2593,8 @@ impl State {
                 None => f.write_str("none"),
             })
         }
+        // Workers can charge the shared budget between sizing and writing.
+        let model_bytes = self.budget.used();
         std::fmt::from_fn(move |f| {
             let history = self.model.history();
             write!(f, "tab={}\tfocus={:?}\tquery={}\tselected={}\tlive={}\tinspected_ns={}\tnewest_ns={}\trows={}\tretained={}\tmodel_bytes={}\tactions={}\tdetail={}",
@@ -2605,7 +2607,7 @@ impl State {
                 history.samples().last().map(|s|s.time_ns).unwrap_or(0),
                 self.visible(),
                 history.samples().len(),
-                self.budget.used(),
+                model_bytes,
                 self.actions.stage(),
                 key(self.detail.map(Key::Process))
             )
@@ -3703,6 +3705,17 @@ mod tests {
         state.key("Return", false);
         assert_eq!(state.actions.stage(), "preparing");
         checked(&state, "preparing");
+    }
+    #[test]
+    fn a_report_snapshots_the_shared_budget_for_both_passes() {
+        let budget = Budget::new(crate::budget::LIMIT).unwrap();
+        let state =
+            State::new(&budget, Surface::new(800, 600, Default::default()).unwrap()).unwrap();
+        let report = state.report();
+        let before = report.to_string();
+        let _pressure = budget.charge(budget.maximum() - budget.used()).unwrap();
+        assert_ne!(state.report().to_string(), before);
+        assert_eq!(report.to_string(), before);
     }
     #[test]
     fn the_help_button_asks_for_the_key_list_and_the_toolbar_fits_where_four_did() {

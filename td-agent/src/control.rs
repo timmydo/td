@@ -212,72 +212,6 @@ pub struct Remote<'a> {
 }
 
 impl Remote<'_> {
-    fn append_state(
-        &self,
-        admission: &dyn td_alloc::Reservations,
-        out: &mut String,
-    ) -> Result<(), Refusal> {
-        let app = &*self.app;
-        let active = app.active();
-        let state = active
-            .and_then(|id| app.rows().iter().find(|r| &r.id == id))
-            .map_or("none", |r| r.state.word());
-        // The key dialog says where its keyboard is and how long its
-        // entry is, never what it holds.
-        let (dialog, entry) = app
-            .dialog()
-            .map_or(("none", 0), |dialog| (dialog.part(), dialog.length()));
-        // The picker's selection and filter: model names, which hold no
-        // secret, unlike the dialog's entry.
-        let (picker, query) = app.picker().map_or(("none", ""), |picker| {
-            (picker.selected().unwrap_or("nothing"), picker.query())
-        });
-        // The chooser's folder: a path of the human's, as the deletion
-        // question would name it once chosen.
-        use td_ui::control::TextField::TabsAndNewlines;
-        let chooser = std::fmt::from_fn(|f| match app.chooser() {
-            Some(chooser) => write!(f, "{}", chooser.folder().display()),
-            None if app.chooser_coming() => f.write_str("coming"),
-            None => f.write_str("none"),
-        });
-        let status = app.status_display();
-        td_alloc::write_fmt_in(admission, out, format_args!(
-            "conversations={}\tactive={}\tstate={state}\tfocus={}\tmessages={}\tcomposer={}\tmenu={}\tdialog={dialog}\tentry={entry}\tpicker={picker}\tpicking={}\tquery={query}\tconfirm={}\tmodel={}\teffort={}\tdefault={}\tchooser={}\tnotes={}\tunread={}\tnote={}\tarchived={}\tshown={}\trow-menu={}\tstatus={}\tcard={}\ttemplate={}\tactivity={}",
-            app.rows().len(),
-            active.map_or("none", |id| id.as_str()),
-            app.focus().word(),
-            app.transcript().len(),
-            app.composed().len(),
-            if app.menu_open() { "open" } else { "closed" },
-            app.picking(),
-            app.confirm().map_or("none", |confirm| confirm.focus()),
-            app.model(),
-            app.effort(),
-            app.default_model(),
-            TabsAndNewlines(chooser),
-            if app.messages_window().is_some() {
-                "open"
-            } else {
-                "closed"
-            },
-            app.unread(),
-            TabsAndNewlines(app.notice().unwrap_or("")),
-            app.rows().iter().filter(|r| r.archived).count(),
-            if app.shows_archived() { "all" } else { "unarchived" },
-            app.menu_row().map_or("none", |id| id.as_str()),
-            TabsAndNewlines(status),
-            if app.workspace_card().is_some() {
-                "open"
-            } else {
-                "closed"
-            },
-            // The template dialog's part, as the key dialog's: what its
-            // fields hold is read through `text`.
-            app.template_dialog().map_or("none", |template| template.part()),
-            if app.shows_activity() { "shown" } else { "folded" },
-        )).map_err(|_| Refusal::Limit)
-    }
-
     /// Whether the input changed anything: the window asked for something
     /// or must paint again.
     fn outcome(&mut self, before: u64) -> driven::Outcome {
@@ -387,10 +321,66 @@ impl Controller for Remote<'_> {
         })
     }
 
-    fn state(&self) -> Result<String, Refusal> {
-        let mut text = String::new();
-        self.append_state(self.reply_reservations(), &mut text)?;
-        Ok(text)
+    fn state(&self, reply: driven::StateReply<'_>) -> Result<(), Refusal> {
+        let app = &*self.app;
+        let active = app.active();
+        let state = active
+            .and_then(|id| app.rows().iter().find(|r| &r.id == id))
+            .map_or("none", |r| r.state.word());
+        // The key dialog says where its keyboard is and how long its
+        // entry is, never what it holds.
+        let (dialog, entry) = app
+            .dialog()
+            .map_or(("none", 0), |dialog| (dialog.part(), dialog.length()));
+        // The picker's selection and filter: model names, which hold no
+        // secret, unlike the dialog's entry.
+        let (picker, query) = app.picker().map_or(("none", ""), |picker| {
+            (picker.selected().unwrap_or("nothing"), picker.query())
+        });
+        // The chooser's folder: a path of the human's, as the deletion
+        // question would name it once chosen.
+        use td_ui::control::TextField::TabsAndNewlines;
+        let chooser = std::fmt::from_fn(|f| match app.chooser() {
+            Some(chooser) => write!(f, "{}", chooser.folder().display()),
+            None if app.chooser_coming() => f.write_str("coming"),
+            None => f.write_str("none"),
+        });
+        let status = app.status_display();
+        reply.send(format_args!(
+            "conversations={}\tactive={}\tstate={state}\tfocus={}\tmessages={}\tcomposer={}\tmenu={}\tdialog={dialog}\tentry={entry}\tpicker={picker}\tpicking={}\tquery={query}\tconfirm={}\tmodel={}\teffort={}\tdefault={}\tchooser={}\tnotes={}\tunread={}\tnote={}\tarchived={}\tshown={}\trow-menu={}\tstatus={}\tcard={}\ttemplate={}\tactivity={}",
+            app.rows().len(),
+            active.map_or("none", |id| id.as_str()),
+            app.focus().word(),
+            app.transcript().len(),
+            app.composed().len(),
+            if app.menu_open() { "open" } else { "closed" },
+            app.picking(),
+            app.confirm().map_or("none", |confirm| confirm.focus()),
+            app.model(),
+            app.effort(),
+            app.default_model(),
+            TabsAndNewlines(chooser),
+            if app.messages_window().is_some() {
+                "open"
+            } else {
+                "closed"
+            },
+            app.unread(),
+            TabsAndNewlines(app.notice().unwrap_or("")),
+            app.rows().iter().filter(|r| r.archived).count(),
+            if app.shows_archived() { "all" } else { "unarchived" },
+            app.menu_row().map_or("none", |id| id.as_str()),
+            TabsAndNewlines(status),
+            if app.workspace_card().is_some() {
+                "open"
+            } else {
+                "closed"
+            },
+            // The template dialog's part, as the key dialog's: what its
+            // fields hold is read through `text`.
+            app.template_dialog().map_or("none", |template| template.part()),
+            if app.shows_activity() { "shown" } else { "folded" },
+        )).map_err(|_| Refusal::Limit)
     }
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Refusal> {
@@ -403,15 +393,31 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    fn snapshot(remote: &Remote<'_>) -> String {
+        let mut out = String::new();
+        remote
+            .state(driven::StateReply::new(
+                7,
+                &mut out,
+                remote.reply_reservations(),
+            ))
+            .unwrap();
+        out
+    }
+
     #[test]
     fn state_refusals_preserve_the_prefix() {
         let mut app = crate::ui::tests::app();
         app.note("a note\twith a tab\n猫");
         let remote = Remote { app: &mut app };
-        let expected = remote.state().unwrap();
+        let expected = snapshot(&remote);
         let succeeded = (0..32).any(|attempts| {
             let mut text = String::from("header");
-            match remote.append_state(&td_alloc::Alloc::new(attempts), &mut text) {
+            match remote.state(driven::StateReply::new(
+                7,
+                &mut text,
+                &td_alloc::Alloc::new(attempts),
+            )) {
                 Ok(()) => {
                     assert!(attempts > 0);
                     assert_eq!(text, format!("header{expected}"));
@@ -425,7 +431,7 @@ mod tests {
             }
         });
         assert!(succeeded);
-        assert_eq!(remote.state().unwrap(), expected);
+        assert_eq!(snapshot(&remote), expected);
     }
 
     #[test]
@@ -437,20 +443,20 @@ mod tests {
             driven::request(&mut remote, b"1\t1\taction\tfocus-next"),
             "1\t1\tok\tchanged"
         );
-        assert!(remote.state().unwrap().contains("focus=list"));
+        assert!(snapshot(&remote).contains("focus=list"));
         // `new` opens the template chooser, or, with no workspaces,
         // starts a conversation with none.
         assert_eq!(
             driven::request(&mut remote, b"1\t2\taction\tnew"),
             "1\t2\tok\tchanged"
         );
-        assert!(remote.state().unwrap().contains("picking=template"));
+        assert!(snapshot(&remote).contains("picking=template"));
         assert!(remote.app.take_requests().is_empty());
         driven::request(
             &mut remote,
             format!("1\t5\tkey\t{}", hex("Escape")).as_bytes(),
         );
-        assert!(remote.state().unwrap().contains("picking=none"));
+        assert!(snapshot(&remote).contains("picking=none"));
         remote
             .app
             .set_no_workspaces(Some("no workspace jail".into()));
@@ -466,7 +472,7 @@ mod tests {
             let line = format!("1\t{}\tkey\t{hex}", 10 + n);
             assert!(driven::request(&mut remote, line.as_bytes()).ends_with("changed"));
         }
-        assert!(remote.state().unwrap().contains("composer=2"));
+        assert!(snapshot(&remote).contains("composer=2"));
         driven::request(&mut remote, b"1\t20\taction\tsend");
         assert_eq!(
             remote.app.take_requests(),
@@ -488,14 +494,14 @@ mod tests {
     fn the_row_menu_and_show_archived_are_driven() {
         let mut app = crate::ui::tests::app();
         let mut remote = Remote { app: &mut app };
-        let state = remote.state().unwrap();
+        let state = snapshot(&remote);
         assert!(
             state.contains("\tarchived=0\tshown=unarchived\trow-menu=none\t"),
             "{state}"
         );
         assert!(driven::request(&mut remote, b"1\t1\taction\trow-menu").ends_with("changed"));
         let active = remote.app.active().unwrap().to_string();
-        let state = remote.state().unwrap();
+        let state = snapshot(&remote);
         assert!(state.contains(&format!("\trow-menu={active}\t")), "{state}");
         assert!(state.contains("menu=open"));
         driven::request(
@@ -507,12 +513,12 @@ mod tests {
             matches!(&archive[..], [Request::Archive { id, archived: true }] if id.as_str() == active),
             "{archive:?}"
         );
-        assert!(remote.state().unwrap().contains("\trow-menu=none\t"));
+        assert!(snapshot(&remote).contains("\trow-menu=none\t"));
         assert!(driven::request(&mut remote, b"1\t3\taction\tshow-archived").ends_with("changed"));
-        assert!(remote.state().unwrap().contains("\tshown=all\t"));
-        assert!(remote.state().unwrap().ends_with("\tactivity=folded"));
+        assert!(snapshot(&remote).contains("\tshown=all\t"));
+        assert!(snapshot(&remote).ends_with("\tactivity=folded"));
         assert!(driven::request(&mut remote, b"1\t4\taction\tshow-activity").ends_with("changed"));
-        assert!(remote.state().unwrap().ends_with("\tactivity=shown"));
+        assert!(snapshot(&remote).ends_with("\tactivity=shown"));
     }
 
     /// The template dialog and Edit template… through the seam: the
@@ -521,18 +527,18 @@ mod tests {
     fn the_template_dialog_is_driven() {
         let mut app = crate::ui::tests::app();
         let mut remote = Remote { app: &mut app };
-        assert!(remote.state().unwrap().contains("\ttemplate=none\t"));
+        assert!(snapshot(&remote).contains("\ttemplate=none\t"));
         assert!(driven::request(&mut remote, b"1\t1\taction\tedit-template").ends_with("changed"));
         assert!(remote.app.notice().unwrap().contains("New template"));
         assert!(driven::request(&mut remote, b"1\t2\taction\tnew-template").ends_with("changed"));
-        assert!(remote.state().unwrap().contains("\ttemplate=name\t"));
+        assert!(snapshot(&remote).contains("\ttemplate=name\t"));
         driven::request(&mut remote, format!("1\t3\tkey\t{}", hex("Tab")).as_bytes());
-        assert!(remote.state().unwrap().contains("\ttemplate=remote\t"));
+        assert!(snapshot(&remote).contains("\ttemplate=remote\t"));
         driven::request(
             &mut remote,
             format!("1\t4\tkey\t{}", hex("Escape")).as_bytes(),
         );
-        assert!(remote.state().unwrap().contains("\ttemplate=none\t"));
+        assert!(snapshot(&remote).contains("\ttemplate=none\t"));
         remote
             .app
             .set_saved_templates(vec![crate::config::Template {
@@ -546,10 +552,7 @@ mod tests {
                 sandbox: None,
             }]);
         driven::request(&mut remote, b"1\t5\taction\tedit-template");
-        assert!(remote
-            .state()
-            .unwrap()
-            .contains("\tpicking=edit-template\t"));
+        assert!(snapshot(&remote).contains("\tpicking=edit-template\t"));
     }
 
     /// The File menu and the key dialog through the seam: opened, typed
@@ -562,34 +565,34 @@ mod tests {
         app.set_key_path(Some("/home/me/.config/td-agent/openrouter.key".into()));
         app.set_keyed(false);
         let mut remote = Remote { app: &mut app };
-        assert!(remote.state().unwrap().contains("menu=closed\tdialog=none"));
+        assert!(snapshot(&remote).contains("menu=closed\tdialog=none"));
         // `messages` opens the Messages window; the state says so, counts
         // the unread and carries the newest note whole.
         remote.app.note("a note\twith a tab\n猫");
-        let state = remote.state().unwrap();
+        let state = snapshot(&remote);
         assert!(
             state.contains("notes=closed\tunread=1\tnote=a note with a tab 猫\t"),
             "{state}"
         );
         assert!(driven::request(&mut remote, b"1\t90\taction\tmessages").ends_with("changed"));
-        assert!(remote.state().unwrap().contains("notes=open\tunread=0\t"));
+        assert!(snapshot(&remote).contains("notes=open\tunread=0\t"));
         driven::request(
             &mut remote,
             format!("1\t91\tkey\t{}", hex("Escape")).as_bytes(),
         );
-        assert!(remote.state().unwrap().contains("notes=closed"));
-        assert!(remote.state().unwrap().contains("| no key: F10 |"));
+        assert!(snapshot(&remote).contains("notes=closed"));
+        assert!(snapshot(&remote).contains("| no key: F10 |"));
         // `workspace` is `C-S-w`: with no repository workspace open, it
         // says so and opens nothing.
         driven::request(&mut remote, b"1\t92\taction\tworkspace");
-        assert!(remote.state().unwrap().contains("\tcard=closed\t"));
+        assert!(snapshot(&remote).contains("\tcard=closed\t"));
         assert!(remote
             .app
             .notice()
             .unwrap()
             .contains("no repository workspace"));
         assert!(driven::request(&mut remote, b"1\t1\taction\tmenu").ends_with("changed"));
-        assert!(remote.state().unwrap().contains("menu=open"));
+        assert!(snapshot(&remote).contains("menu=open"));
         // Down to Set OpenRouter key…, below New conversation… and the
         // two template items, and chosen.
         for _ in 0..3 {
@@ -602,7 +605,7 @@ mod tests {
             &mut remote,
             format!("1\t5\tkey\t{}", hex("Return")).as_bytes(),
         );
-        let state = remote.state().unwrap();
+        let state = snapshot(&remote);
         assert!(
             state.contains("menu=closed\tdialog=entry\tentry=0"),
             "{state}"
@@ -611,7 +614,7 @@ mod tests {
             let line = format!("1\t{}\tkey\t{}", 10 + n, hex(&c.to_string()));
             assert!(driven::request(&mut remote, line.as_bytes()).ends_with("changed"));
         }
-        let state = remote.state().unwrap();
+        let state = snapshot(&remote);
         assert!(state.contains(&format!("entry={}", KEY.len())), "{state}");
         let text = driven::request(&mut remote, b"1\t60\ttext");
         let shown =
@@ -638,18 +641,18 @@ mod tests {
         remote
             .app
             .key_saved("/home/me/.config/td-agent/openrouter.key");
-        let state = remote.state().unwrap();
+        let state = snapshot(&remote);
         assert!(state.contains("dialog=none\tentry=0"), "{state}");
         assert!(!state.contains("no key"), "{state}");
         assert!(state.contains("the key is stored in"), "{state}");
         // `set-key` opens the dialog directly.
         assert!(driven::request(&mut remote, b"1\t70\taction\tset-key").ends_with("changed"));
-        assert!(remote.state().unwrap().contains("dialog=entry"));
+        assert!(snapshot(&remote).contains("dialog=entry"));
         driven::request(
             &mut remote,
             format!("1\t71\tkey\t{}", hex("Escape")).as_bytes(),
         );
-        assert!(remote.state().unwrap().contains("dialog=none"));
+        assert!(snapshot(&remote).contains("dialog=none"));
         // `export-diagnostics` asks the session for the archive.
         assert!(
             driven::request(&mut remote, b"1\t72\taction\texport-diagnostics").ends_with("changed")
@@ -670,10 +673,7 @@ mod tests {
         app.set_offers(vec![offer("m/conv"), offer("m/new")], "medium");
         let mut remote = Remote { app: &mut app };
         assert!(driven::request(&mut remote, b"1\t1\taction\tdefault-model").ends_with("changed"));
-        assert!(remote
-            .state()
-            .unwrap()
-            .contains("picker=m/conv\tpicking=default\t"));
+        assert!(snapshot(&remote).contains("picker=m/conv\tpicking=default\t"));
         driven::request(
             &mut remote,
             format!("1\t2\tkey\t{}", hex("Down")).as_bytes(),
@@ -682,7 +682,7 @@ mod tests {
             &mut remote,
             format!("1\t3\tkey\t{}", hex("Return")).as_bytes(),
         );
-        assert!(remote.state().unwrap().contains("picking=none"));
+        assert!(snapshot(&remote).contains("picking=none"));
         assert_eq!(
             remote.app.take_requests(),
             [Request::SetDefault("m/new".into())]
@@ -699,14 +699,14 @@ mod tests {
         assert!(
             driven::request(&mut remote, b"1\t1\taction\tdelete-conversation").ends_with("changed")
         );
-        assert!(remote.state().unwrap().contains("confirm=cancel"));
+        assert!(snapshot(&remote).contains("confirm=cancel"));
         driven::request(&mut remote, format!("1\t2\tkey\t{}", hex("Tab")).as_bytes());
-        assert!(remote.state().unwrap().contains("confirm=delete"));
+        assert!(snapshot(&remote).contains("confirm=delete"));
         driven::request(
             &mut remote,
             format!("1\t3\tkey\t{}", hex("Return")).as_bytes(),
         );
-        assert!(remote.state().unwrap().contains("confirm=none"));
+        assert!(snapshot(&remote).contains("confirm=none"));
         assert_eq!(
             remote.app.take_requests(),
             [Request::Delete(crate::ui::tests::id(2))]
@@ -726,7 +726,7 @@ mod tests {
         };
         app.set_offers(vec![offer("m/default"), offer("m/conv")], "medium");
         let mut remote = Remote { app: &mut app };
-        let state = remote.state().unwrap();
+        let state = snapshot(&remote);
         assert!(
             state.contains(
                 "picker=none\tpicking=none\tquery=\tconfirm=none\tmodel=m/default\teffort=medium\tdefault=m/default\t"
@@ -734,15 +734,12 @@ mod tests {
             "{state}"
         );
         assert!(driven::request(&mut remote, b"1\t1\taction\tmodel").ends_with("changed"));
-        assert!(remote
-            .state()
-            .unwrap()
-            .contains("picker=m/default\tpicking=conversation\tquery="));
+        assert!(snapshot(&remote).contains("picker=m/default\tpicking=conversation\tquery="));
         for (n, c) in ["c", "o", "n", "v"].iter().enumerate() {
             let line = format!("1\t{}\tkey\t{}", 10 + n, hex(c));
             assert!(driven::request(&mut remote, line.as_bytes()).ends_with("changed"));
         }
-        let state = remote.state().unwrap();
+        let state = snapshot(&remote);
         assert!(
             state.contains("picker=m/conv\tpicking=conversation\tquery=conv"),
             "{state}"
@@ -751,7 +748,7 @@ mod tests {
             &mut remote,
             format!("1\t20\tkey\t{}", hex("Return")).as_bytes(),
         );
-        assert!(remote.state().unwrap().contains("picker=none"));
+        assert!(snapshot(&remote).contains("picker=none"));
         assert_eq!(
             remote.app.take_requests(),
             [Request::Choose {

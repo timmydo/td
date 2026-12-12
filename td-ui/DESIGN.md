@@ -1432,8 +1432,12 @@ arguments unchanged.
 verb and for refusals. Only growth consumes a reservation. Field spaces
 below denote literal Tabs.
 
-- `1 ID state`: the consumer's body. The router reserves the complete
-  line through `reply_reservations` after obtaining the body.
+- `1 ID state`: the consumer sends tab-separated facts through a
+  `StateReply` into the caller's storage. For a repeatable body,
+  `send` measures the complete line and reserves at most once through
+  `reply_reservations`. A consumer that borrows its allowance from the
+  model can use `stream_in` to write fallible fields once in order.
+  Refusal restores the prior text. Transport framing checks size.
 - `1 ID actions`: `N`, then per action its name and, each in hex with
   `-` for none, its chord, argument shape and help. The router sizes
   the line first and reserves once through `Controller::reply_reservations`.

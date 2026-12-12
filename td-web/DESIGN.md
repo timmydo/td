@@ -1666,9 +1666,10 @@ prints the action table.
   §6's "The profile" lists; and `line`, the
   status row's text, which find's row or the encoding row replaces
   while it has the focus and no message is shown (its text is then
-  `query` or `encoding`). Field and
-  status-line formatting use the window's page root for reservation
-  attempts. If that formatting is refused, `state` returns `limit` for
+  `query` or `encoding`). The reply header and fields go directly
+  into caller storage in order. Reply growth and status-line formatting
+  use the window's page root for reservation attempts. A refusal stops
+  later fields and `state` returns `limit` for
   the whole request. The painted status row can still show the parts
   that fit.
 - **What it shows.** `text`, `frame` and `frame-page` read one paint of

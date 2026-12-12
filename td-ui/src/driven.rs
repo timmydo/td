@@ -41,6 +41,59 @@ impl Outcome {
     }
 }
 
+/// One state success in caller storage. The transport checks the final size.
+pub struct StateReply<'a> {
+    id: u64,
+    out: &'a mut String,
+    admission: &'a dyn td_alloc::Reservations,
+}
+
+impl<'a> StateReply<'a> {
+    pub fn new(id: u64, out: &'a mut String, admission: &'a dyn td_alloc::Reservations) -> Self {
+        Self { id, out, admission }
+    }
+
+    /// Append a repeatable body or leave prior text intact.
+    /// Large replies may format twice.
+    pub fn send(self, body: impl core::fmt::Display) -> control::Result<()> {
+        control::append_display_ok(self.admission, self.out, self.id, body)
+    }
+
+    /// Format fallible fields once under a model's borrowed allowance.
+    pub fn stream_in(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        body: impl FnOnce(&mut StateWriter<'_>) -> control::Result<()>,
+    ) -> control::Result<()> {
+        let start = self.out.len();
+        let mut writer = StateWriter {
+            out: self.out,
+            admission,
+        };
+        write!(
+            writer,
+            "{}",
+            td_encoding::control::Success {
+                id: self.id,
+                body: ""
+            }
+        )?;
+        body(&mut writer).inspect_err(|_| self.out.truncate(start))
+    }
+}
+
+/// Append-only state fields. Each write rolls back on refusal.
+pub struct StateWriter<'a> {
+    out: &'a mut String,
+    admission: &'a dyn td_alloc::Reservations,
+}
+
+impl StateWriter<'_> {
+    pub fn write_fmt(&mut self, args: core::fmt::Arguments<'_>) -> control::Result<()> {
+        td_alloc::write_fmt_in(self.admission, self.out, args).map_err(|_| control::Error::Limit)
+    }
+}
+
 /// A consumer's driven surface. The reading verbs borrow; `action` and
 /// `input` are the consumer's own admission, the same its keyboard uses.
 pub trait Controller {
@@ -56,8 +109,8 @@ pub trait Controller {
     fn action(&mut self, name: &str, arguments: &[&str]) -> Result<Outcome, Self::Error>;
     /// Deliver one input through the consumer's own key and pointer paths.
     fn input(&mut self, input: Input<'_>) -> Result<Outcome, Self::Error>;
-    /// The body of `state`: the consumer's tab-separated facts.
-    fn state(&self) -> Result<String, Self::Error>;
+    /// Send the consumer's tab-separated facts through the supplied reply.
+    fn state(&self, reply: StateReply<'_>) -> Result<(), Self::Error>;
     /// One reading of what the window shows now, for `text`, `frame` and
     /// `frame-page`: `view` runs once over the composition. A consumer
     /// whose scene borrows its model builds the scene here, per request,
@@ -196,13 +249,7 @@ fn dispatch<C: Controller>(
     let mut storage = [0; KEY_BYTES];
     let command = match parse(name, arguments, &mut storage)? {
         Request::State => {
-            let body = controller.state()?;
-            return Ok(control::append_ok(
-                controller.reply_reservations(),
-                out,
-                id,
-                &body,
-            )?);
+            return controller.state(StateReply::new(id, out, controller.reply_reservations()));
         }
         Request::Actions => {
             return Ok(actions(

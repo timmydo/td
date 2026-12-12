@@ -3887,7 +3887,6 @@ td-taskmgr/src/budget.rs	heap-owner	1
 td-taskmgr/src/budget.rs	unchecked-growth-or-clone	6
 td-taskmgr/src/collector.rs	direct-reservation	1
 td-taskmgr/src/collector.rs	unchecked-growth-or-clone	10
-td-taskmgr/src/control.rs	allocation-macro	1
 td-taskmgr/src/device_selection.rs	allocating-conversion	1
 td-taskmgr/src/device_selection.rs	unchecked-growth-or-clone	2
 td-taskmgr/src/devices.rs	direct-reservation	3

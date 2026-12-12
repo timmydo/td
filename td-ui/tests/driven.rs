@@ -252,15 +252,18 @@ impl Controller for Counter {
         }
     }
 
-    fn state(&self) -> Result<String, Error> {
-        Ok(format!(
+    fn state(&self, reply: driven::StateReply<'_>) -> Result<(), Error> {
+        let pointer = self
+            .pointer
+            .map_or("-".to_string(), |(x, y)| format!("{x},{y}"));
+        reply.send(format_args!(
             "count={}\tfocus={}\tpointer={}\tticks={}",
             self.count,
             u8::from(self.focused),
-            self.pointer
-                .map_or("-".to_string(), |(x, y)| format!("{x},{y}")),
+            pointer,
             self.ticks
-        ))
+        ))?;
+        Ok(())
     }
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Error> {
@@ -928,6 +931,29 @@ fn state_reserves_once_and_short_command_storage_prevents_effects() {
     driven::request_into(&mut counter, b"1\t9\taction\tincrement", &mut out);
     assert_eq!(out, "1\t9\tok\tchanged");
     assert_eq!(counter.count, 1);
+}
+
+#[test]
+fn streamed_state_refusal_restores_the_prefix_and_reuse_needs_no_growth() {
+    let none = td_alloc::Alloc::new(0);
+    let mut out = String::from("猫");
+    let result = driven::StateReply::new(17, &mut out, &none)
+        .stream_in(&none, |_| panic!("header must fit first"));
+    assert_eq!(result, Err(control::Error::Limit));
+    assert_eq!(out, "猫");
+    let large = "z".repeat(control::MAX_FRAME);
+    out.reserve(64);
+    let result = driven::StateReply::new(17, &mut out, &none).stream_in(&none, |writer| {
+        write!(writer, "a=1")?;
+        write!(writer, "\tb={large}")
+    });
+    assert_eq!(result, Err(control::Error::Limit));
+    assert_eq!(out, "猫");
+    out.reserve(large.len() + 64);
+    driven::StateReply::new(17, &mut out, &none)
+        .stream_in(&none, |writer| write!(writer, "a=1\tb={large}"))
+        .unwrap();
+    assert_eq!(out, format!("猫1\t17\tok\ta=1\tb={large}"));
 }
 
 #[test]

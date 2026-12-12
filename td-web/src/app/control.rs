@@ -5,11 +5,10 @@
 //! test operates the window it would see.
 
 use std::cell::RefCell;
-use std::fmt;
 
 use td_alloc::{Budget, BudgetVec};
 use td_ui::control::{self, Error, ErrorCode};
-use td_ui::driven::{Binding, Controller, Input, Outcome, PointerPhase};
+use td_ui::driven::{Binding, Controller, Input, Outcome, PointerPhase, StateReply, StateWriter};
 use td_ui::picture::Fitted;
 use td_ui::raster::{Composition, Draw, Primitive, Rect, Scale, Surface};
 use td_ui::window::{self, Flow, Handler, NoClipboard};
@@ -461,12 +460,12 @@ impl Controller for Remote<'_> {
         })
     }
 
-    fn state(&self) -> Result<String, Refusal> {
+    fn state(&self, reply: StateReply<'_>) -> Result<(), Refusal> {
         let app = self.app.try_borrow().map_err(|_| Refusal::Limit)?;
         let budget = &app.window_budget;
-        let mut out = String::new();
-        facts(&app, budget, &mut out).map_err(|_| Refusal::Limit)?;
-        Ok(out)
+        reply
+            .stream_in(budget, |out| facts(&app, budget, out))
+            .map_err(Into::into)
     }
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Refusal> {
@@ -497,21 +496,18 @@ impl Controller for Remote<'_> {
 
 /// `state`'s body: `KEY=VALUE` fields, a tab between, a value's tabs,
 /// line ends and other controls each a space.
-fn facts(app: &App, budget: &Budget, out: &mut String) -> Result<(), td_alloc::Error> {
-    let mut fields = StateFields {
-        out,
-        budget,
-        separator: "",
-    };
+fn facts(app: &App, budget: &Budget, out: &mut StateWriter<'_>) -> control::Result<()> {
+    use control::TextField::Controls;
     let doc = &app.current.doc;
     match &doc.url {
-        Some(url) => fields.field(
-            "url",
-            format_args!("{}{}", url.origin(), url.path_and_query()),
+        Some(url) => write!(
+            out,
+            "url={}{}",
+            Controls(url.origin()),
+            Controls(url.path_and_query())
         )?,
-        None => fields.field("url", "none")?,
+        None => write!(out, "url=none")?,
     }
-    fields.field("title", &app.title)?;
     let focus = match app.focus {
         Focus::Address => "address",
         Focus::Page => "page",
@@ -519,77 +515,59 @@ fn facts(app: &App, budget: &Budget, out: &mut String) -> Result<(), td_alloc::E
         Focus::Encoding => "encoding",
         Focus::Folder => "folder",
     };
-    fields.field("focus", focus)?;
-    fields.field("address", app.address.text())?;
     let loading = match &app.loading {
         Some(loading) if loading.styling => "styles",
         Some(_) => "page",
         None if app.current.pictures.as_ref().is_some_and(|p| p.busy()) => "pictures",
         None => "none",
     };
-    fields.field("loading", loading)?;
     let body = match &doc.body {
         Body::Blank => "blank",
         Body::Page(_) => "page",
         Body::Picture(_) => "picture",
         Body::Resources => "refused",
     };
-    fields.field("body", body)?;
-    fields.field("status", doc.status)?;
-    fields.field("back", app.back.len())?;
-    fields.field("forward", app.forward.len())?;
-    fields.field("tabs", app.tabs.len())?;
-    fields.field("tab", app.tabs.active() + 1)?;
-    fields.field("reader", if app.reading.is_some() { "1" } else { "0" })?;
+    write!(
+        out,
+        "\ttitle={}\tfocus={focus}\taddress={}\tloading={loading}\tbody={body}\
+         \tstatus={}\tback={}\tforward={}\ttabs={}\ttab={}\treader={}",
+        Controls(&app.title),
+        Controls(app.address.text()),
+        doc.status,
+        app.back.len(),
+        app.forward.len(),
+        app.tabs.len(),
+        app.tabs.active() + 1,
+        u8::from(app.reading.is_some())
+    )?;
     let view = &app.current.view;
     match view.focus.and_then(|link| app.link_shown(link)) {
-        Some(address) => fields.field("link", address)?,
-        None => fields.field("link", "none")?,
+        Some(address) => write!(out, "\tlink={}", Controls(address))?,
+        None => write!(out, "\tlink=none")?,
     }
     match app.hover.and_then(|link| app.link_shown(link)) {
-        Some(address) => fields.field("hover", address)?,
-        None => fields.field("hover", "none")?,
+        Some(address) => write!(out, "\thover={}", Controls(address))?,
+        None => write!(out, "\thover=none")?,
     }
     let selection = view.selection.and_then(|s| s.range()).is_some();
-    fields.field("selection", if selection { "some" } else { "none" })?;
-    fields.field("query", app.query.text())?;
-    fields.field("matches", view.hits().len())?;
-    fields.field("encoding", app.encodings.text())?;
-    fields.field("styles", if app.current.styles { "page" } else { "none" })?;
-    fields.field("face", if app.serif { "serif" } else { "sans" })?;
-    fields.field("saving", if app.saving.is_some() { "1" } else { "0" })?;
+    write!(
+        out,
+        "\tselection={}\tquery={}\tmatches={}\tencoding={}\tstyles={}\tface={}\tsaving={}",
+        if selection { "some" } else { "none" },
+        Controls(app.query.text()),
+        view.hits().len(),
+        Controls(app.encodings.text()),
+        if app.current.styles { "page" } else { "none" },
+        if app.serif { "serif" } else { "sans" },
+        u8::from(app.saving.is_some())
+    )?;
     match &app.profile {
-        Ok(profile) => fields.field("profile", format_args!("kept {}", profile.bytes()))?,
-        Err(unkept) => fields.field("profile", unkept)?,
+        Ok(profile) => write!(out, "\tprofile=kept {}", profile.bytes())?,
+        Err(unkept) => write!(out, "\tprofile={}", Controls(unkept))?,
     }
-    fields.field("private", if app.private { "1" } else { "0" })?;
-    fields.field(
-        "line",
-        app.try_status_text(budget).map_err(|_| td_alloc::Error)?,
-    )
-}
-
-struct StateFields<'a> {
-    out: &'a mut String,
-    budget: &'a Budget,
-    separator: &'static str,
-}
-
-impl StateFields<'_> {
-    fn field(&mut self, key: &str, value: impl fmt::Display) -> Result<(), td_alloc::Error> {
-        td_alloc::write_fmt_in(
-            self.budget,
-            self.out,
-            format_args!(
-                "{}{key}={}",
-                self.separator,
-                control::TextField::Controls(value)
-            ),
-        )
-        .map_err(|_| td_alloc::Error)?;
-        self.separator = "\t";
-        Ok(())
-    }
+    write!(out, "\tprivate={}", u8::from(app.private))?;
+    let line = app.try_status_text(budget).map_err(|_| Error::Limit)?;
+    write!(out, "\tline={}", Controls(line))
 }
 
 /// One paint of the window, its draws kept in order in storage charged
@@ -1078,6 +1056,21 @@ mod tests {
                 ask(&mut app, "1\t4\taction\tnext-link");
             }
         }
+    }
+
+    #[test]
+    fn state_reuses_the_reply_under_an_exhausted_window_allowance() {
+        let mut app = app(site());
+        app.message = Some("fixed\t猫".into());
+        let request = "1\t72\tstate";
+        let expected = ask(&mut app, request);
+        assert!(body(&expected).ends_with("line=fixed 猫"));
+        crate::app::tests::with_window_admission(&mut app, 0, |app| {
+            assert_eq!(ask(app, request), "1\t72\terror\tlimit\t6c696d6974");
+            let mut out = String::with_capacity(expected.len());
+            driven::request_into(&mut Remote::new(app), request.as_bytes(), &mut out);
+            assert_eq!(out, expected);
+        });
     }
 
     #[test]

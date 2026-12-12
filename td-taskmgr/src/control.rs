@@ -128,13 +128,15 @@ impl Controller for Remote<'_> {
         };
         Ok(self.outcome(outcome))
     }
-    fn state(&self) -> Result<String, Refusal> {
-        Ok(format!(
-            "{}\tpresentations={}\tdirty={}",
-            self.state.report(),
-            self.presentations,
-            self.state.dirty()
-        ))
+    fn state(&self, reply: driven::StateReply<'_>) -> Result<(), Refusal> {
+        reply
+            .send(format_args!(
+                "{}\tpresentations={}\tdirty={}",
+                self.state.report(),
+                self.presentations,
+                self.state.dirty()
+            ))
+            .map_err(Into::into)
     }
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Refusal> {
         Ok(view(self.state))
@@ -206,6 +208,6 @@ mod tests {
             "1\t3\tok\tquit"
         );
         assert_eq!(remote.effect, Some(Outcome::Quit));
-        assert!(remote.state().unwrap().contains("presentations=4"));
+        assert!(driven::request(&mut remote, b"1\t4\tstate").contains("presentations=4"));
     }
 }

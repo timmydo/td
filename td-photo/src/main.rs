@@ -4492,17 +4492,6 @@ impl Session {
     }
 }
 
-impl Session {
-    fn append_state(
-        &self,
-        admission: &dyn td_alloc::Reservations,
-        out: &mut String,
-    ) -> Result<(), ui::Error> {
-        td_alloc::write_fmt_in(admission, out, format_args!("{}", self.ui.state()))
-            .map_err(|_| td_ui::control::Error::Limit.into())
-    }
-}
-
 impl driven::Controller for Session {
     type Error = ui::Error;
 
@@ -4524,10 +4513,8 @@ impl driven::Controller for Session {
         Ok(outcome)
     }
 
-    fn state(&self) -> Result<String, ui::Error> {
-        let mut out = String::new();
-        self.append_state(self.reply_reservations(), &mut out)?;
-        Ok(out)
+    fn state(&self, reply: driven::StateReply<'_>) -> Result<(), ui::Error> {
+        Ok(reply.send(self.ui.state())?)
     }
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, ui::Error> {
@@ -4612,15 +4599,18 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used, clippy::panic)]
     fn state_refusal_preserves_storage_and_recovers() {
-        let session = Session::new(Surface::new(800, 600, Scale::default()).unwrap());
-        let expected = session.ui.state().to_string();
+        let mut session = Session::new(Surface::new(800, 600, Scale::default()).unwrap());
+        let expected = format!("1\t7\tok\t{}", session.ui.state());
         for attempts in 0..32 {
             let mut text = String::from("prefix");
-            let result = session.append_state(&td_alloc::Alloc::new(attempts), &mut text);
+            let result = driven::Controller::state(
+                &session,
+                driven::StateReply::new(7, &mut text, &td_alloc::Alloc::new(attempts)),
+            );
             if result.is_ok() {
                 assert!(attempts > 0);
                 assert_eq!(text, format!("prefix{expected}"));
-                assert_eq!(driven::Controller::state(&session).unwrap(), expected);
+                assert_eq!(driven::request(&mut session, b"1\t7\tstate"), expected);
                 return;
             }
             assert_eq!(
