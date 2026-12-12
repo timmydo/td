@@ -136,6 +136,17 @@ impl<'s> Lexer<'s> {
             .unwrap_or("")
     }
 
+    /// Whether a line terminator stands in the white space and comments
+    /// from byte `at` to the next token, as a token there would report.
+    #[must_use]
+    pub fn newline_at(&self, at: u32) -> bool {
+        let mut cur = Cursor {
+            text: self.text,
+            pos: at as usize,
+        };
+        skip_trivia(&mut cur, self.module).unwrap_or(false)
+    }
+
     /// The next token under `goal`. After an error the lexer has moved
     /// past the offending text (a whole string or name whose escape it
     /// refused), so a caller that goes on still advances.

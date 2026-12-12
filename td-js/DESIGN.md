@@ -1,6 +1,7 @@
 # td-js
 
-**Status: normative design; of it, the lexer is built ("Lexer").**
+**Status: normative design; of it, the lexer ("Lexer") and the parser
+for the core subset ("Parser") are built.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
 order the parts land in and how large each is. A document that cites a
@@ -78,10 +79,13 @@ None reaches the system: they are computation in td-web's process, so
 they add no syscall and td-web's allowlist (applications/jail.md,
 "Per-application allowlists") is derived as before, until the per-site
 processes ("Process model") change what td-web's own binary does. Their
-storage is td-alloc's, budgeted, and their sources are guarded paths of
-the allocation guard (td-alloc/DESIGN.md, "Adoption and enforcement").
+storage is td-alloc's, budgeted, and the allocation guard's inventory
+(td-alloc/DESIGN.md, "Adoption and enforcement") records no debt for
+their production sources, which allocate through td-alloc alone.
 A dependency joins td-js's manifest with the stage that first needs it:
-the lexer needs only `core`.
+the lexer needs only `core`; the parser's tree and stacks are
+td-alloc's budgeted vectors, and td-js names no heap type of its own,
+so td-std comes in through td-alloc alone.
 
 ## Lexer
 
@@ -143,6 +147,120 @@ after a name's first character, which the grammar names itself. White
 space is tab, vertical tab, form feed, U+FEFF and the seventeen space
 separators, a set unchanged since Unicode 6.3; td-unicode's tables take
 over both when they land.
+
+## Parser
+
+The parser takes a Script (§16.1) of the core subset and gives a syntax
+tree: every statement of §14 but `for`-`of`, `for await` and `with`;
+function declarations and expressions, arrow functions with either
+body, and methods, getters and setters in object literals, each with
+plain identifier parameters and an optional trailing comma; `var`,
+`let` and `const`; template literals, tagged or not; array literals
+with holes; object literals with identifier, string, numeric, BigInt
+and computed keys and shorthand properties; every operator of §13 at
+its precedence, optional chains and `new.target` among them; and the
+directive prologues that make code strict. Regular expression and
+BigInt literals are parsed as tokens with their spans; the stages that
+build `RegExp` and `BigInt` give them values. A regular expression's
+flags are the lexer's to check; its pattern's early errors (§13.2.7.2)
+are td-ecma-regex's, refused when the library stage compiles the
+literal, so until then a script with an invalid pattern parses.
+
+The tree is one flat array of nodes, each a kind and a byte span, the
+span covering the node's whole source text for error messages and
+`Function.prototype.toString`; children are named by index, a list of
+them is a run in one shared array, and names and cooked values are
+UTF-16 code units in one pool. Names are interned: equal names are one
+atom, found through a table hashed by SipHash-1-3 (over the names'
+UTF-16LE bytes) under a key the caller must supply from the host's
+random bits ("Determinism"), so a page cannot choose names that
+collide; the options have no default key. The tree keeps every
+parenthesis as a node, which early errors read and the compiler looks
+through, and marks each function and the script strict or not. The
+tree and the parser's working stacks are the caller's, made from a
+td-alloc budget and reused across parses; a refused growth is an
+`OutOfMemory` error, never a panic, and an invariant of the parser
+found broken is an `Internal` error, which the host takes as an engine
+fault ("Bounded work"), never a SyntaxError script could catch.
+Clearing them for the next parse costs what the last parse built: a
+name table grown past what its names needed is let go.
+
+It never recurses. Each production recursive descent would call is a
+step the parser's loop starts, and what it would do on return is a
+frame on an explicit stack, resumed with the child's result; binary
+operators are reduced over a stack of their own by precedence, so a
+long chain of them, a long member or call chain, and any list are
+iterated. `MAX_NESTING` counts what nests: every kind of bracket (a
+parenthesis, an array or object literal and each value or computed key
+in one, arguments, an index, a template substitution, a block, a
+function body), each prefix operator and pending `new`, the right of
+an assignment, a conditional's branches, each `**` waiting for its
+right operand, an arrow's concise body, and each statement inside
+another (an `if`'s branch, a loop's body, a label's statement, a
+`switch` clause). A parse lexes each token once under the goal the
+grammar wants where it stands, and again at most when a `}` turns out
+to close a template substitution, when a `/` was looked at before the
+grammar knew whether an operand stands there, when a "use strict"
+directive changes what the next token may be, or when `let` at a
+statement's or a `for` head's start turns out to be an identifier and
+it and the token after it are read again; each step does constant work
+beyond the tokens it takes and the list it finishes, so a parse is
+linear in its source, and the work it did (tokens lexed, steps taken,
+name-table slots visited) is the caller's to read.
+
+Automatic semicolon insertion follows §12.10: a semicolon is inserted
+before a token no production takes when a line terminator precedes it,
+before `}`, at the end of the input, and after a do-while's `)`; never
+where it would make an empty statement or a `for` head's semicolon. A
+line terminator ends `return`, `break` and `continue` before their
+operand, is a SyntaxError after `throw` and before an arrow's `=>`,
+keeps `++` and `--` from being postfix, and keeps `async` from
+beginning an async function.
+
+Early errors are values with spans, the first one ending the parse:
+reserved words and keywords spelled with escapes as identifiers;
+strict code's reserved words, `eval` and `arguments` bound or assigned,
+`delete` of a name, `with`, legacy octal literals and escapes (a
+"use strict" directive refusing one in an earlier directive, and a
+function's name and parameters judged again when its own body is
+strict); duplicate parameters where strict code, an arrow or a method
+forbids them;
+redeclarations against §14.2.1, §14.12.1, §14.15.1, §15.2.1 and §16.1.1,
+`let` as a lexical name and `const` without an initializer; assignment,
+update and `for`-`in` targets; arrow parameters through
+CoverParenthesizedExpressionAndArrowParameterList; `**` after a unary
+operator and `??` beside `||` or `&&`; an untagged template's escape
+without a value, a template or a `new` on an optional chain; a
+duplicate `__proto__` (decided at its statement's end or its concise
+arrow body's, since a literal covering a pattern is exempt, so a later
+error in the same statement may be the one reported); accessor
+parameter counts; two `default` clauses; duplicate and unreachable
+labels and `continue` to a label of no loop; `break`, `continue`,
+`return` and `new.target` outside what admits them; a function or
+lexical declaration where only a statement may stand. Each check is
+constant time: an atom carries its innermost open lexical declaration,
+its innermost open `let`, `const` or block function (which a `var`
+conflicts with through a catch parameter shadowing it), its last `var`
+in an open function and its innermost open label, a scope, function
+or label leaving restores what it overwrote, and a clock stamping
+scopes and `var`s tells whether a `var` came inside a scope.
+
+To come, each with the stage that parses it, refused until then as
+"not supported yet" with its span (`Feature`): classes, `super` and
+private names; generators; async functions and arrows, and `for
+await`; destructuring patterns and an object literal's `a = b`; spread
+elements and arguments and rest parameters; default parameters;
+`for`-`of`; modules, `import()` and `import.meta`; the `with`
+statement in sloppy code; and Annex B's syntax: function declarations
+labelled or as an `if` statement's branch, duplicate function
+declarations in a sloppy block, a `var` redeclaring a catch parameter,
+and an initializer in a `for`-`in` head. Where the language refuses
+such syntax anyway, the specific error is reported, not "not supported
+yet": a generator or async function where only a statement may stand,
+Annex B admitting a plain function alone, and a getter's parameter or
+a setter's second or rest one, of whatever form. A function's text for
+`new Function` and the eval code a direct `eval` parses come with
+`eval` in the core subset.
 
 ## Values and the heap
 
@@ -1072,6 +1190,7 @@ whatever its `credentials`, and no request a `referer`; a synchronous
 fails; `localStorage` lasts the run alone at first; `alert`, `confirm`
 and `prompt` show nothing at first; no CSP report is sent, and a
 report-only policy is not read; identifiers outside ASCII are refused
-until td-unicode lands. The bounds above (`MAX_SOURCE`,
+until td-unicode lands, and the syntax "Parser" lists as to come until
+the rest of the language does. The bounds above (`MAX_SOURCE`,
 `MAX_STRING`, `MAX_FRAMES` and the rest) are the implementation limits
 the specifications leave to an engine.

@@ -1,0 +1,511 @@
+//! The syntax tree the parser builds: one flat array of nodes, each with
+//! its byte span, children named by index, lists of children in one
+//! shared array, and every name and literal value as UTF-16 code units in
+//! one pool, all charged to the caller's budget (td-js/DESIGN.md,
+//! "Parser").
+
+use crate::token::{Flags, Span};
+use td_alloc::{Budget, BudgetError, BudgetVec};
+
+/// A node, by its index in `Ast`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeId(pub u32);
+
+/// A run of children in `Ast`'s list array.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct List {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// An interned name: equal names are equal atoms.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Atom(pub u32);
+
+/// A run of UTF-16 code units in `Ast`'s pool: a cooked value.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Text {
+    pub start: u32,
+    pub len: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Node {
+    pub kind: Kind,
+    pub span: Span,
+}
+
+/// What a node is. Statements, expressions and the pieces of both;
+/// `Paren` keeps a parenthesized expression's parentheses, which early
+/// errors and `Function.prototype.toString` need and the compiler looks
+/// through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// A Script (§16.1): its statements and whether a directive made it
+    /// strict.
+    Script {
+        body: List,
+        strict: bool,
+    },
+
+    /// An ExpressionStatement; a directive (§11.2.1) is one whose
+    /// expression is a `String`.
+    Expression(NodeId),
+    /// A VariableStatement or LexicalDeclaration: `Declarator`s.
+    Declaration {
+        kind: DeclKind,
+        declarators: List,
+    },
+    Declarator {
+        name: Atom,
+        init: Option<NodeId>,
+    },
+    Empty,
+    Block(List),
+    If {
+        test: NodeId,
+        consequent: NodeId,
+        alternate: Option<NodeId>,
+    },
+    For {
+        init: Option<NodeId>,
+        test: Option<NodeId>,
+        update: Option<NodeId>,
+        body: NodeId,
+    },
+    /// `for (left in right)`; `left` is a one-declarator `Declaration`
+    /// without initializer, or an assignment target.
+    ForIn {
+        left: NodeId,
+        right: NodeId,
+        body: NodeId,
+    },
+    While {
+        test: NodeId,
+        body: NodeId,
+    },
+    DoWhile {
+        body: NodeId,
+        test: NodeId,
+    },
+    Continue(Option<Atom>),
+    Break(Option<Atom>),
+    Return(Option<NodeId>),
+    Throw(NodeId),
+    /// `block` and `finalizer` are `Block`s, `handler` a `Catch`.
+    Try {
+        block: NodeId,
+        handler: Option<NodeId>,
+        finalizer: Option<NodeId>,
+    },
+    /// A Catch clause; its parameter is optional (§14.15).
+    Catch {
+        param: Option<Atom>,
+        body: NodeId,
+    },
+    Switch {
+        discriminant: NodeId,
+        cases: List,
+    },
+    /// A CaseClause, or the DefaultClause when `test` is `None`.
+    Case {
+        test: Option<NodeId>,
+        body: List,
+    },
+    Labeled {
+        label: Atom,
+        body: NodeId,
+    },
+    Debugger,
+
+    /// A function of any kind, declaration or expression.
+    Function(Function),
+
+    /// An IdentifierReference, or a BindingIdentifier where the place
+    /// says (a parameter).
+    Identifier(Atom),
+    /// An IdentifierName as a property's key, not a reference.
+    Name(Atom),
+    This,
+    Null,
+    Boolean(bool),
+    Number(f64),
+    String(Text),
+    /// A BigInt literal: its digits are its span, read in `radix`.
+    BigInt {
+        radix: u8,
+    },
+    /// A regular expression literal: its body's span and its flags.
+    RegExp {
+        body: Span,
+        flags: Flags,
+    },
+    /// `quasis` are `TemplateElement`s, one more than `expressions`.
+    Template {
+        quasis: List,
+        expressions: List,
+    },
+    /// A template's piece: its template value, absent in a tagged
+    /// template where an escape has none (§13.2.8.6), and its raw value.
+    TemplateElement {
+        cooked: Option<Text>,
+        raw: Text,
+    },
+    TaggedTemplate {
+        tag: NodeId,
+        quasi: NodeId,
+    },
+    /// Elements, a `Hole` for each elision.
+    Array(List),
+    Hole,
+    /// `Property` nodes.
+    Object(List),
+    /// A PropertyDefinition: its key is a `Name`, `String`, `Number` or
+    /// `BigInt`, or any expression when `computed`.
+    Property {
+        kind: PropertyKind,
+        key: NodeId,
+        value: NodeId,
+        computed: bool,
+    },
+    Paren(NodeId),
+    Sequence(List),
+    Unary {
+        op: UnaryOp,
+        argument: NodeId,
+    },
+    Update {
+        op: UpdateOp,
+        prefix: bool,
+        argument: NodeId,
+    },
+    Binary {
+        op: BinaryOp,
+        left: NodeId,
+        right: NodeId,
+    },
+    Assign {
+        op: AssignOp,
+        target: NodeId,
+        value: NodeId,
+    },
+    Conditional {
+        test: NodeId,
+        consequent: NodeId,
+        alternate: NodeId,
+    },
+    /// A call; `optional` when it is `?.(…)`.
+    Call {
+        callee: NodeId,
+        arguments: List,
+        optional: bool,
+    },
+    /// `new callee(arguments)`; `new callee` has no arguments.
+    New {
+        callee: NodeId,
+        arguments: List,
+    },
+    /// `object.property`, or `object?.property` when `optional`.
+    Member {
+        object: NodeId,
+        property: Atom,
+        optional: bool,
+    },
+    /// `object[index]`, or `object?.[index]` when `optional`.
+    Index {
+        object: NodeId,
+        index: NodeId,
+        optional: bool,
+    },
+    /// An OptionalChain's whole extent (§13.3.9): a `?.` inside it
+    /// short-circuits to its end.
+    Chain(NodeId),
+    NewTarget,
+    /// `()`, which stands only before `=>`; never in a finished tree.
+    EmptyParens,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Function {
+    pub kind: FunctionKind,
+    pub name: Option<Atom>,
+    /// `Identifier` nodes, the parameters' bindings.
+    pub params: List,
+    /// The body's statements; an arrow's concise body is one expression.
+    pub body: List,
+    /// Whether the function's code is strict (§11.2.2).
+    pub strict: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FunctionKind {
+    Declaration,
+    Expression,
+    /// An arrow function whose body is a block.
+    Arrow,
+    /// An arrow function whose body is one expression (ConciseBody).
+    ArrowExpression,
+    Method,
+    Getter,
+    Setter,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeclKind {
+    Var,
+    Let,
+    Const,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PropertyKind {
+    /// `key: value`.
+    Init,
+    /// `key`, an IdentifierReference standing for `key: key`.
+    Shorthand,
+    /// `key() {}`; the value is a `Function`.
+    Method,
+    Get,
+    Set,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnaryOp {
+    Delete,
+    Void,
+    Typeof,
+    Plus,
+    Minus,
+    BitNot,
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpdateOp {
+    Increment,
+    Decrement,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BinaryOp {
+    Coalesce,
+    Or,
+    And,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Eq,
+    NotEq,
+    StrictEq,
+    StrictNotEq,
+    Lt,
+    Gt,
+    LtEq,
+    GtEq,
+    Instanceof,
+    In,
+    Shl,
+    Shr,
+    UShr,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Exp,
+}
+
+impl BinaryOp {
+    /// Binding power, higher binding tighter (§13.6 to §13.13); `??`
+    /// shares `||`'s and may not mix with it or `&&` (§13.13).
+    #[must_use]
+    pub fn precedence(self) -> u8 {
+        match self {
+            BinaryOp::Coalesce | BinaryOp::Or => 1,
+            BinaryOp::And => 2,
+            BinaryOp::BitOr => 3,
+            BinaryOp::BitXor => 4,
+            BinaryOp::BitAnd => 5,
+            BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::StrictEq | BinaryOp::StrictNotEq => 6,
+            BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::LtEq
+            | BinaryOp::GtEq
+            | BinaryOp::Instanceof
+            | BinaryOp::In => 7,
+            BinaryOp::Shl | BinaryOp::Shr | BinaryOp::UShr => 8,
+            BinaryOp::Add | BinaryOp::Sub => 9,
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 10,
+            BinaryOp::Exp => 11,
+        }
+    }
+
+    /// The operator's spelling.
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            BinaryOp::Coalesce => "??",
+            BinaryOp::Or => "||",
+            BinaryOp::And => "&&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::Eq => "==",
+            BinaryOp::NotEq => "!=",
+            BinaryOp::StrictEq => "===",
+            BinaryOp::StrictNotEq => "!==",
+            BinaryOp::Lt => "<",
+            BinaryOp::Gt => ">",
+            BinaryOp::LtEq => "<=",
+            BinaryOp::GtEq => ">=",
+            BinaryOp::Instanceof => "instanceof",
+            BinaryOp::In => "in",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
+            BinaryOp::UShr => ">>>",
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::Rem => "%",
+            BinaryOp::Exp => "**",
+        }
+    }
+}
+
+impl UnaryOp {
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            UnaryOp::Delete => "delete",
+            UnaryOp::Void => "void",
+            UnaryOp::Typeof => "typeof",
+            UnaryOp::Plus => "+",
+            UnaryOp::Minus => "-",
+            UnaryOp::BitNot => "~",
+            UnaryOp::Not => "!",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Exp,
+    Shl,
+    Shr,
+    UShr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    And,
+    Or,
+    Coalesce,
+}
+
+impl AssignOp {
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            AssignOp::Assign => "=",
+            AssignOp::Add => "+=",
+            AssignOp::Sub => "-=",
+            AssignOp::Mul => "*=",
+            AssignOp::Div => "/=",
+            AssignOp::Rem => "%=",
+            AssignOp::Exp => "**=",
+            AssignOp::Shl => "<<=",
+            AssignOp::Shr => ">>=",
+            AssignOp::UShr => ">>>=",
+            AssignOp::BitAnd => "&=",
+            AssignOp::BitOr => "|=",
+            AssignOp::BitXor => "^=",
+            AssignOp::And => "&&=",
+            AssignOp::Or => "||=",
+            AssignOp::Coalesce => "??=",
+        }
+    }
+}
+
+/// The tree's storage, the caller's to make, reuse and drop: each parse
+/// clears it and fills it again, its growth charged to the budget it was
+/// made from.
+pub struct Ast {
+    pub(crate) nodes: BudgetVec<Node>,
+    pub(crate) lists: BudgetVec<NodeId>,
+    pub(crate) units: BudgetVec<u16>,
+    pub(crate) atoms: BudgetVec<Text>,
+}
+
+impl Ast {
+    /// Empty storage charged to `budget`.
+    pub fn new(budget: &Budget) -> Result<Ast, BudgetError> {
+        Ok(Ast {
+            nodes: BudgetVec::new(budget)?,
+            lists: BudgetVec::new(budget)?,
+            units: BudgetVec::new(budget)?,
+            atoms: BudgetVec::new(budget)?,
+        })
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.nodes.clear();
+        self.lists.clear();
+        self.units.clear();
+        self.atoms.clear();
+    }
+
+    #[must_use]
+    pub fn node(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(id.0 as usize)
+    }
+
+    /// The children a list names; empty when its run lies outside this
+    /// tree (a list of another tree may name unrelated nodes).
+    #[must_use]
+    pub fn list(&self, list: List) -> &[NodeId] {
+        let start = list.start as usize;
+        self.lists
+            .get(start..start.saturating_add(list.len as usize))
+            .unwrap_or(&[])
+    }
+
+    /// A cooked value's code units.
+    #[must_use]
+    pub fn text(&self, text: Text) -> &[u16] {
+        let start = text.start as usize;
+        self.units
+            .get(start..start.saturating_add(text.len as usize))
+            .unwrap_or(&[])
+    }
+
+    /// An atom's name, as UTF-16 code units.
+    #[must_use]
+    pub fn atom(&self, atom: Atom) -> &[u16] {
+        self.atoms
+            .get(atom.0 as usize)
+            .map_or(&[], |text| self.text(*text))
+    }
+
+    /// How many nodes the tree holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// How many distinct names the tree holds.
+    #[must_use]
+    pub fn atom_count(&self) -> usize {
+        self.atoms.len()
+    }
+}
