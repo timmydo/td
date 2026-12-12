@@ -1075,7 +1075,9 @@ wheel magnitude bound. `decimal` fields contain one or more digits only:
 leading zeros are accepted; signs, spaces, exponents and overflow are
 refused. IDs fit `u64`; `size` additionally fits the host's `usize`;
 `boolean` is `0` or `1`. Byte strings are lowercase `hex`, two digits per
-byte, the empty string spelled `-`. `unhex_into` decodes the same field
+byte, the empty string spelled `-`. The no_std field encoder `hex_into`
+checks the field ceiling and output length before writing. A literal
+hyphen is `2d`. `unhex_into` decodes the same field
 into caller storage and returns `protocol` if the bytes do not fit.
 `td-encoding::control::envelope` validates the version, the ID and the
 presence of a name. The UI maps its errors into the consumer’s error

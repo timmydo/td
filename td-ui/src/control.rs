@@ -119,26 +119,10 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn unhex(value: &str) -> Result<Vec<u8>> {
-    td_encoding::from_hex(hex_field(value)?).ok_or(Error::Protocol)
+    td_encoding::from_hex(td_encoding::control::hex_field(value)?).ok_or(Error::Protocol)
 }
 
-/// Borrow the bytes of one hex field in caller storage. A field outside the
-/// wire grammar or larger than the supplied buffer is a protocol error.
-/// After an invalid digit, storage may contain a decoded prefix.
-pub fn unhex_into<'a>(value: &str, out: &'a mut [u8]) -> Result<&'a [u8]> {
-    let len =
-        td_encoding::from_hex_into(hex_field(value)?.as_bytes(), out).ok_or(Error::Protocol)?;
-    out.get(..len).ok_or(Error::Protocol)
-}
-
-fn hex_field(value: &str) -> Result<&str> {
-    match value {
-        "-" => Ok(""),
-        "" => Err(Error::Protocol),
-        _ if value.len() > MAX_FRAME => Err(Error::Protocol),
-        _ => Ok(value),
-    }
-}
+pub use td_encoding::control::{hex_into, unhex_into};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

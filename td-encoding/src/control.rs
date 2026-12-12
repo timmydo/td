@@ -141,6 +141,45 @@ pub fn envelope(input: &[u8]) -> core::result::Result<Envelope<'_>, (u64, Error)
         .map_err(|error| (id, error))
 }
 
+/// Encoded field length, including the empty marker when applicable.
+pub fn hex_len(bytes: usize) -> Result<usize> {
+    bytes
+        .checked_mul(2)
+        .map(|n| n.max(1))
+        .filter(|&n| n <= MAX_FRAME)
+        .ok_or(Error::Limit)
+}
+
+/// Encode one field. Refusal leaves the caller's storage untouched.
+pub fn hex_into<'a>(bytes: &[u8], out: &'a mut [u8]) -> Result<&'a str> {
+    let field = out.get_mut(..hex_len(bytes.len())?).ok_or(Error::Limit)?;
+    if bytes.is_empty() {
+        field.fill(b'-');
+    } else {
+        crate::hex_into(bytes, field).ok_or(Error::Limit)?;
+    }
+    core::str::from_utf8(field).map_err(|_| Error::Protocol)
+}
+
+/// Borrow the bytes of one hex field in caller storage. A field outside the
+/// wire grammar or larger than the supplied buffer is a protocol error.
+/// After an invalid digit, storage may contain a decoded prefix.
+pub fn unhex_into<'a>(value: &str, out: &'a mut [u8]) -> Result<&'a [u8]> {
+    let len = crate::from_hex_into(hex_field(value)?.as_bytes(), out).ok_or(Error::Protocol)?;
+    out.get(..len).ok_or(Error::Protocol)
+}
+
+/// Normalize the empty marker and enforce the field bound. The byte
+/// decoder still checks parity and every digit.
+pub fn hex_field(value: &str) -> Result<&str> {
+    match value {
+        "-" => Ok(""),
+        "" => Err(Error::Protocol),
+        _ if value.len() > MAX_FRAME => Err(Error::Protocol),
+        _ => Ok(value),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -212,5 +251,25 @@ mod tests {
         assert_eq!(line.arguments_into(&mut []), Err(Error::Protocol));
         let line = envelope(b"1\t12\tv\t1\t2\t3\t4").unwrap();
         assert_eq!(line.arguments_into(&mut slots), Err(Error::Protocol));
+    }
+
+    #[test]
+    fn byte_fields_spell_absence_and_a_literal_dash_differently() {
+        let mut out = [b'!'; 3];
+        assert_eq!(hex_into(b"", &mut out), Ok("-"));
+        assert_eq!(out, *b"-!!");
+        assert_eq!(hex_into(b"-", &mut out), Ok("2d"));
+        assert_eq!(out, *b"2d!");
+        assert_eq!(hex_into(b"ab", &mut out), Err(Error::Limit));
+        assert_eq!(out, *b"2d!");
+        assert_eq!(hex_into(b"", &mut []), Err(Error::Limit));
+        assert_eq!(unhex_into("-", &mut out).unwrap(), b"");
+        assert_eq!(unhex_into("2d", &mut out).unwrap(), b"-");
+        for bad in ["", "2D", "--", "-0", "0"] {
+            assert_eq!(unhex_into(bad, &mut out), Err(Error::Protocol));
+        }
+        assert_eq!(hex_len(usize::MAX), Err(Error::Limit));
+        assert_eq!(hex_len(MAX_FRAME / 2), Ok(MAX_FRAME));
+        assert_eq!(hex_len(MAX_FRAME / 2 + 1), Err(Error::Limit));
     }
 }
