@@ -23,31 +23,38 @@ impl Session {
     /// Payload errors produce a framed error and allow the next request.
     /// Errors before a recoverable request ID use 0.
     pub fn request(&mut self, input: &[u8]) -> String {
-        let envelope = match crate::control::envelope(input) {
-            Ok(envelope) => envelope,
-            Err(refusal) => return refusal.response(),
-        };
-        if matches!(envelope.name, "state" | "text") {
-            return match crate::control::Request::from_envelope(envelope) {
-                Ok(query) => query.response(&self.ui),
-                Err(refusal) => refusal.response(),
-            };
-        }
-        let (request, name) = (envelope.id, envelope.name);
-        let mut fields = [""; 6];
         let mut storage = String::new();
-        let result = envelope
-            .arguments_into(&mut fields)
-            .map_err(Error::from)
-            .and_then(|args| {
-                command_into(request, &mut Reply::new(&mut storage), || {
-                    self.command(name, args)
-                })
-            });
-        match result {
-            Ok(()) => storage,
-            Err(error) => crate::control::Refusal { id: request, error }.response_in(storage),
+        self.request_into(input, &mut storage);
+        storage
+    }
+
+    /// Replace caller storage with one reply. An empty result means even
+    /// the refusal could not be stored and the transport must stop.
+    pub fn request_into(&mut self, input: &[u8], storage: &mut String) {
+        storage.clear();
+        if let Err(refusal) = self.respond(input, &mut Reply::new(storage)) {
+            *storage = refusal.response_in(std::mem::take(storage));
         }
+    }
+
+    fn respond(
+        &mut self,
+        input: &[u8],
+        out: &mut Reply<'_>,
+    ) -> std::result::Result<(), crate::control::Refusal> {
+        let envelope = crate::control::envelope(input)?;
+        let id = envelope.id;
+        let result = if matches!(envelope.name, "state" | "text") {
+            crate::control::Request::from_envelope(envelope)?.response_into(&self.ui, out)
+        } else {
+            let name = envelope.name;
+            let mut fields = [""; 6];
+            envelope
+                .arguments_into(&mut fields)
+                .map_err(Error::from)
+                .and_then(|args| command_into(id, out, || self.command(name, args)))
+        };
+        result.map_err(|error| crate::control::Refusal { id, error })
     }
 
     fn command(&mut self, name: &str, args: &[&str]) -> Result<ControlAnswer> {
@@ -207,5 +214,11 @@ impl Session {
 
 pub fn run(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
     let mut session = Session::default();
-    td_ui::replay::run(input, output, |bytes| session.request(bytes))
+    td_ui::replay::run_reusing(
+        input,
+        output,
+        &mut Vec::new(),
+        &mut String::new(),
+        |bytes, out| session.request_into(bytes, out),
+    )
 }

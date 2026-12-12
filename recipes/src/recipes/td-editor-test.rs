@@ -107,10 +107,20 @@ mod tests {
         // replay module, so the EOF pinned below is the one the step meets.
         assert!(main.contains("td_editor::replay::run(&mut io::stdin().lock()"));
         let editor_replay = include_str!("../../../td-editor/src/replay.rs");
-        assert!(editor_replay.contains("td_ui::replay::run(input, output,"));
+        fn body<'a>(source: &'a str, signature: &str) -> &'a str {
+            let (_, rest) = source
+                .split_once(signature)
+                .expect("missing replay function");
+            rest.split_once("\n}").expect("missing function end").0
+        }
+        let entry: String = body(editor_replay, "pub fn run(")
+            .split_whitespace()
+            .collect();
+        assert!(entry.contains("td_ui::replay::run_reusing(input,output,"));
         let runner = include_str!("../../../td-ui/src/replay.rs");
+        assert!(body(runner, "pub fn run_reusing(").contains("read_frames(input, scratch,"));
         assert!(
-            runner.contains("Ok(0) => return Ok(()),"),
+            body(runner, "fn read_frames(").contains("Ok(0) => return Ok(()),"),
             "EOF between frames is no longer clean"
         );
     }

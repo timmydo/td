@@ -422,3 +422,31 @@ fn replay_keys_keep_decoding_and_target_refusal_order_at_the_chord_limit() {
     assert_eq!(session.request(b"1\t4\tkey\t1\t0\tcebb"), "1\t4\tok\t");
     assert_eq!(session.ui.editor().document(1).unwrap().text(), "λ");
 }
+
+#[test]
+fn reusable_session_replaces_success_and_error_lines_in_the_same_storage() {
+    let mut session = replay::Session::default();
+    let mut out = String::with_capacity(4096);
+    out.push_str("stale");
+    let ptr = out.as_ptr();
+    for (query, expected) in [
+        ("1\t1\tnew", "1\t1\tok\t1"),
+        ("1\t2\tinsert\t1\t0\tcebb", "1\t2\tok\t1"),
+        ("1\t3\ttext\t1\t1\t0\t4", "1\t3\tok\t2\tcebb"),
+        (
+            "1\t4\ttext\t1\t0\t0\t4",
+            "1\t4\terror\tstale-revision\t7374616c652d7265766973696f6e",
+        ),
+        (
+            "1\t5\tstate\textra",
+            "1\t5\terror\tprotocol\t70726f746f636f6c",
+        ),
+        ("2\t6\tnew", "1\t0\terror\tprotocol\t70726f746f636f6c"),
+        ("1\t7\tbogus", "1\t7\terror\tprotocol\t70726f746f636f6c"),
+        ("1\t8\tundo\t1\t1", "1\t8\tok\t2"),
+    ] {
+        session.request_into(query.as_bytes(), &mut out);
+        assert_eq!(out, expected, "{query}");
+        assert_eq!(out.as_ptr(), ptr);
+    }
+}
