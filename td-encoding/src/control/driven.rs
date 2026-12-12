@@ -1,5 +1,51 @@
 //! Semantic inputs and outcomes of the driving protocol.
 
+/// Incremental FNV-1a for comparing frame bytes, without any security claim.
+pub struct Fnv1a64(u64);
+
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+impl Fnv1a64 {
+    #[inline]
+    pub fn update(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+
+    pub fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut digest = Fnv1a64::default();
+    digest.update(bytes);
+    digest.finish()
+}
+
+/// The body of a frame reply. The UI supplies validated geometry and RGB bytes.
+pub struct FrameDigest {
+    pub width: usize,
+    pub height: usize,
+    pub scale: usize,
+    pub digest: u64,
+}
+
+impl core::fmt::Display for FrameDigest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{}\t{}\t{}\t{:016x}",
+            self.width, self.height, self.scale, self.digest
+        )
+    }
+}
+
 /// The modifier roles a state holds, as a chord names them: `C-` control,
 /// `M-` alt, `S-` shift, in that order, and `-` alone for none.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -311,5 +357,23 @@ mod tests {
                 Ok(lengths.into_iter().max().unwrap_or(0))
             );
         }
+    }
+
+    #[test]
+    fn frame_digest_is_stable_across_splits_and_padded_on_the_wire() {
+        assert_eq!(fnv1a64(b""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a64(b"foobar"), 0x85944171f73967e8);
+        let mut digest = Fnv1a64::default();
+        digest.update(b"foo");
+        digest.update(b"");
+        digest.update(b"bar");
+        assert_eq!(digest.finish(), fnv1a64(b"foobar"));
+        let frame = FrameDigest {
+            width: 320,
+            height: 200,
+            scale: 2,
+            digest: 0xabc,
+        };
+        assert_eq!(frame.to_string(), "320\t200\t2\t0000000000000abc");
     }
 }

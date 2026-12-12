@@ -20,7 +20,7 @@ use td_draw::XrgbBuffer;
 pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
 
 pub use td_encoding::control::driven::{
-    Input, Outcome, PointerPhase, ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
+    fnv1a64, Fnv1a64, Input, Outcome, PointerPhase, ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
 };
 
 /// One state success in caller storage. The transport checks the final size.
@@ -275,13 +275,12 @@ fn dispatch<C: Controller>(
                     let mut scratch = [0; 128];
                     let line = control::ok_into(
                         id,
-                        format_args!(
-                            "{}\t{}\t{}\t{:016x}",
-                            frame.surface.width,
-                            frame.surface.height,
-                            frame.surface.scale.value(),
-                            fnv1a64(&frame.rgb)
-                        ),
+                        td_encoding::control::driven::FrameDigest {
+                            width: frame.surface.width,
+                            height: frame.surface.height,
+                            scale: frame.surface.scale.value(),
+                            digest: fnv1a64(&frame.rgb),
+                        },
                         &mut scratch,
                     )?;
                     td_alloc::push_str_in(admission, out, line).map_err(|_| control::Error::Limit)
@@ -560,13 +559,5 @@ pub fn paint_in(
     Ok(Frame {
         surface,
         rgb: pixels,
-    })
-}
-
-/// FNV-1a over bytes: a cheap equality witness for frames, not a hash for
-/// anything adversarial.
-pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
     })
 }
