@@ -5,10 +5,10 @@
 //!
 //! `no_std` over td-std and td-alloc. Crates built without a Cargo
 //! dependency on this crate mount just the byte codecs in `encoding.rs`
-//! by `#[path]`. Cargo consumers also get bounded messages, field grammar
-//! and reply storage in `frame` and `control`. Decoders that must
-//! tolerate whitespace, either case, or a streaming MIME body keep their
-//! own rules where those rules are the protocol's.
+//! by `#[path]`. Cargo consumers also get bounded messages, field grammar,
+//! driven request routing and reply storage in `frame` and `control`.
+//! Decoders that must tolerate whitespace, either case, or a streaming
+//! MIME body keep their own rules where those rules are the protocol's.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]

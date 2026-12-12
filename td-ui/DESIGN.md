@@ -1433,9 +1433,12 @@ shared with key input, the first `BindingError` and the `bound` lookup.
 with eight borrowed field slots. Empty fields count toward that bound.
 After envelope validation, `td_encoding::control::driven::parse` turns
 the verb and fields into a borrowed `Request` in no_std. This checks
-generic syntax and wire limits. The UI checks action membership and
-raster limits before dispatch. Consumer-specific verbs borrow their
-arguments unchanged.
+generic syntax and wire limits. The no_std router checks action names
+against the target's bindings and asks the UI adapter to validate
+resize against the raster limits. It then reserves outcome storage
+before delivering an action or input. The adapter implements the
+codec's `Target` over the consumer's `Controller`. Consumer-specific
+verbs borrow their arguments unchanged.
 `request` routes one payload and answers as `control` frames it.
 `request_into` replaces a caller's reply, reusing its capacity for every
 verb and for refusals. `Scratch::request_into` also retains the text

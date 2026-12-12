@@ -10,11 +10,11 @@
 //! reading verbs and passes acting ones through the consumer's own
 //! dispatch.
 
-use crate::control::{self, Envelope, ErrorCode};
+use crate::control::{self, ErrorCode};
 use crate::raster::{self, Composition, Scale, Surface};
 use td_draw::readback::{Grid, ProseGlyph, Text};
 use td_draw::XrgbBuffer;
-use td_encoding::control::driven::{Capture, Readback, RgbFrame};
+use td_encoding::control::driven::{self, Capture, Command, Readback, RgbFrame, Target};
 
 pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
 
@@ -93,9 +93,7 @@ impl Scratch {
         input: &[u8],
         out: &mut String,
     ) {
-        control::respond_into(input, out, |line, out| {
-            dispatch(self, controller, line, out)
-        });
+        driven::request_into(&mut Adapter(controller), self, input, out);
     }
 
     fn capture<C: Controller>(
@@ -136,63 +134,54 @@ impl Scratch {
     }
 }
 
-fn dispatch<C: Controller>(
-    scratch: &mut Scratch,
-    controller: &mut C,
-    line: Envelope<'_>,
-    out: &mut String,
-) -> Result<(), C::Error> {
-    use control::Error::Protocol;
-    use td_encoding::control::driven::{parse, OutcomeReply, Request};
-    let (id, name) = (line.id, line.name);
-    let mut fields = [""; ARGUMENTS];
-    let arguments = line.arguments_into(&mut fields)?;
-    enum Command<'a> {
-        Action(&'a str, &'a [&'a str]),
-        Input(Input<'a>),
+struct Adapter<'a, C>(&'a mut C);
+
+impl<C: Controller> Target for Adapter<'_, C> {
+    type Error = C::Error;
+    type Scratch = Scratch;
+
+    fn bindings(&self) -> &[Binding] {
+        self.0.bindings()
     }
-    let mut storage = [0; KEY_BYTES];
-    let command = match parse(name, arguments, &mut storage)? {
-        Request::State => {
-            return controller.state(StateReply::new(id, out, controller.reply_reservations()));
+
+    fn reply_reservations(&self) -> &dyn td_alloc::Reservations {
+        self.0.reply_reservations()
+    }
+
+    fn state(&self, reply: StateReply<'_>) -> Result<(), Self::Error> {
+        self.0.state(reply)
+    }
+
+    fn validate_resize(&self, width: usize, height: usize, scale: u8) -> control::Result<()> {
+        Surface::new(width, height, Scale::new(scale).map_err(wire)?).map_err(wire)?;
+        Ok(())
+    }
+
+    fn apply(&mut self, command: Command<'_>) -> Result<Outcome, Self::Error> {
+        match command {
+            Command::Action(action, rest) => self.0.action(action, rest),
+            Command::Input(input) => self.0.input(input),
         }
-        Request::Actions => {
-            return Ok(
-                td_encoding::control::actions::Listing(controller.bindings()).append_ok(
-                    controller.reply_reservations(),
-                    out,
-                    id,
-                )?,
-            );
-        }
-        Request::Action(action, rest) => {
-            if !controller.bindings().iter().any(|b| b.name == action) {
-                return Err(Protocol.into());
-            }
-            Command::Action(action, rest)
-        }
-        Request::Input(input) => {
-            if let Input::Resize {
-                width,
-                height,
-                scale,
-            } = input
-            {
-                Surface::new(width, height, Scale::new(scale).map_err(wire)?).map_err(wire)?;
-            }
-            Command::Input(input)
-        }
-        Request::Capture(request) => return scratch.capture(controller, request, id, out),
-        Request::Custom(name, arguments) => {
-            return controller.request(name, arguments, CustomReply::new(id, out));
-        }
-    };
-    let reply = OutcomeReply::reserve(controller.reply_reservations(), out, id)?;
-    let outcome = match command {
-        Command::Action(action, rest) => controller.action(action, rest)?,
-        Command::Input(input) => controller.input(input)?,
-    };
-    Ok(reply.send(outcome)?)
+    }
+
+    fn capture(
+        &self,
+        scratch: &mut Scratch,
+        request: Capture,
+        id: u64,
+        out: &mut String,
+    ) -> Result<(), Self::Error> {
+        scratch.capture(self.0, request, id, out)
+    }
+
+    fn request(
+        &mut self,
+        name: &str,
+        arguments: &[&str],
+        reply: CustomReply<'_>,
+    ) -> Result<(), Self::Error> {
+        self.0.request(name, arguments, reply)
+    }
 }
 
 /// The raster's refusals on the wire: an argument outside its contract is

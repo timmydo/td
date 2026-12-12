@@ -1,5 +1,9 @@
 //! Semantic inputs and outcomes of the driving protocol.
 
+mod route;
+
+pub use route::{request_into, Command, Target};
+
 use crate::control;
 use td_std::string::String;
 use td_std::vec::Vec;
@@ -580,8 +584,8 @@ pub enum Capture {
     Frame(FrameRequest),
 }
 
-/// A syntactically valid request. The consumer still checks action names,
-/// action arguments, and the raster's surface and scale limits.
+/// A syntactically valid request. Dispatch still checks action names,
+/// action arguments and the target's rendering limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Request<'a> {
     State,
