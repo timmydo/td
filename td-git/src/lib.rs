@@ -1,0 +1,347 @@
+//! Native Git interchange formats and stateful fetch. See td-forge/DESIGN.md.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+use core::str;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Format {
+    Sha1,
+    Sha256,
+}
+
+impl Format {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    fn width(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+        }
+    }
+
+    fn valid_id(self, id: &str) -> bool {
+        id.len() == self.width() * 2
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && id.bytes().any(|b| b != b'0')
+    }
+}
+
+/// Borrow the canonical wire spelling, including leading zeroes.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Tip<'a> {
+    format: Format,
+    id: &'a str,
+    reference: &'a str,
+}
+
+impl<'a> Tip<'a> {
+    pub fn format(self) -> Format {
+        self.format
+    }
+
+    pub fn id(self) -> &'a str {
+        self.id
+    }
+
+    pub fn reference(self) -> &'a str {
+        self.reference
+    }
+
+    /// Parse exactly the textual prefix through the empty line. A single
+    /// branch without a prerequisite or filter describes a full snapshot.
+    pub fn from_bundle(header: &'a [u8]) -> Option<Self> {
+        let text = str::from_utf8(header).ok()?.strip_suffix("\n\n")?;
+        let (format, line) = if let Some(line) = text.strip_prefix("# v2 git bundle\n") {
+            (Format::Sha1, line)
+        } else {
+            let (algo, line) = text
+                .strip_prefix("# v3 git bundle\n@object-format=")?
+                .split_once('\n')?;
+            let format = match algo {
+                "sha1" => Format::Sha1,
+                "sha256" => Format::Sha256,
+                _ => return None,
+            };
+            (format, line)
+        };
+        let (id, reference) = line.split_once(' ')?;
+        let branch = reference.strip_prefix("refs/heads/")?;
+        if !format.valid_id(id)
+            || branch.len() > 200
+            // Clone reserves refs/remotes/<remote>/HEAD for its symref.
+            || branch.split('/').next() == Some("HEAD")
+            || branch.contains("..")
+            || !branch.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with(['.', '-'])
+                    && !part.ends_with('.')
+                    && !part.ends_with(".lock")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            format,
+            id,
+            reference,
+        })
+    }
+
+    /// Framing check only. The publisher vouches for the entire pack.
+    pub fn accepts_pack(self, prefix: &[u8; 12], size: u64) -> bool {
+        matches!(prefix, [b'P', b'A', b'C', b'K', 0, 0, 0, 2 | 3, ..])
+            && prefix.get(8..) != Some(&[0; 4])
+            && size > (prefix.len() + self.format.width()) as u64
+    }
+}
+
+/// The upload-pack subset has no large data packets from the client.
+pub const MAX_PAYLOAD: usize = 1024;
+
+/// Parse the length of an incoming pkt-line. Zero is flush. Reject
+/// reserved lengths, empty data and controls from other protocol versions.
+pub fn request_length(prefix: &[u8; 4]) -> Option<usize> {
+    if !prefix.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let n = usize::from_str_radix(str::from_utf8(prefix).ok()?, 16).ok()?;
+    match n {
+        0 => Some(0),
+        5.. if n <= MAX_PAYLOAD + 4 => Some(n - 4),
+        _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reply {
+    ReadMore,
+    Nak,
+    SendPack,
+    Finish,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    First,
+    Wants,
+    Haves,
+    Closed,
+}
+
+/// A whole-pack server has no common base to negotiate. Even a long
+/// history of haves costs constant space. Failure closes the exchange.
+pub struct Fetch<'a> {
+    tip: Tip<'a>,
+    phase: Phase,
+    remaining: usize,
+}
+
+impl<'a> Fetch<'a> {
+    pub fn new(tip: Tip<'a>) -> Self {
+        Self {
+            tip,
+            phase: Phase::First,
+            // Without a common base Git can send its entire local history.
+            remaining: 1 << 20,
+        }
+    }
+
+    /// An empty slice denotes flush. None refuses the request.
+    pub fn receive(&mut self, packet: &[u8]) -> Option<Reply> {
+        let phase = core::mem::replace(&mut self.phase, Phase::Closed);
+        self.remaining = self.remaining.checked_sub(1)?;
+        if packet.len() > MAX_PAYLOAD {
+            return None;
+        }
+        let (next, reply) = if packet.is_empty() {
+            match phase {
+                Phase::First => (Phase::Closed, Reply::Finish),
+                Phase::Wants => (Phase::Haves, Reply::ReadMore),
+                Phase::Haves => (Phase::Haves, Reply::Nak),
+                Phase::Closed => return None,
+            }
+        } else {
+            let line = str::from_utf8(packet.strip_suffix(b"\n").unwrap_or(packet)).ok()?;
+            match phase {
+                Phase::First => {
+                    let (id, caps) = line.strip_prefix("want ")?.split_once(' ')?;
+                    if id != self.tip.id || !self.accepts(caps) {
+                        return None;
+                    }
+                    (Phase::Wants, Reply::ReadMore)
+                }
+                Phase::Wants if line.strip_prefix("want ") == Some(self.tip.id) => {
+                    (Phase::Wants, Reply::ReadMore)
+                }
+                Phase::Haves if line == "done" => (Phase::Closed, Reply::SendPack),
+                Phase::Haves if self.tip.format.valid_id(line.strip_prefix("have ")?) => {
+                    (Phase::Haves, Reply::ReadMore)
+                }
+                _ => return None,
+            }
+        };
+        self.phase = next;
+        Some(reply)
+    }
+
+    fn accepts(&self, caps: &str) -> bool {
+        let mut offset = false;
+        let mut saw_format = false;
+        for cap in caps.split(' ') {
+            if cap == "ofs-delta" && !offset {
+                offset = true;
+            } else if cap.strip_prefix("object-format=") == Some(self.tip.format.name())
+                && !saw_format
+            {
+                saw_format = true;
+            } else {
+                return false;
+            }
+        }
+        // Stock Git can omit object-format even on a SHA-256 fetch.
+        offset
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "0123456789012345678901234567890123456789";
+    const HEADER: &[u8] =
+        b"# v2 git bundle\n0123456789012345678901234567890123456789 refs/heads/main\n\n";
+
+    #[test]
+    fn accepts_only_a_single_public_branch() {
+        let tip = Tip::from_bundle(HEADER).unwrap();
+        assert_eq!(tip.id(), ID);
+        assert_eq!(tip.reference(), "refs/heads/main");
+        assert_eq!(tip.format(), Format::Sha1);
+        for n in 0..HEADER.len() {
+            assert!(Tip::from_bundle(HEADER.get(..n).unwrap()).is_none());
+        }
+        for name in [
+            "",
+            "HEAD",
+            "HEAD/one",
+            "a..b",
+            "a/b.lock",
+            "a\0b",
+            "a/-b",
+            ".a",
+            "/b",
+            "a/",
+            "a//b",
+            "a b",
+            "a\nb",
+            "a:b",
+            "a.",
+            &"a".repeat(201),
+        ] {
+            let header = format!("# v2 git bundle\n{ID} refs/heads/{name}\n\n");
+            assert!(Tip::from_bundle(header.as_bytes()).is_none(), "{name:?}");
+        }
+        for header in [
+            format!("# v2 git bundle\n{ID} refs/tags/v1\n\n"),
+            format!("# v2 git bundle\n{ID} refs/heads/a\n{ID} refs/heads/b\n\n"),
+            format!("# v2 git bundle\n-{ID} base\n{ID} refs/heads/a\n\n"),
+            format!("# v2 git bundle\n{} refs/heads/a\n\n", "0".repeat(40)),
+            format!("# v2 git bundle\n{} refs/heads/a\n\n", "A".repeat(40)),
+            format!("# v3 git bundle\n@object-format=sha256\n{ID} refs/heads/a\n\n"),
+            format!("# v3 git bundle\n@filter=blob:none\n{ID} refs/heads/a\n\n"),
+        ] {
+            assert!(Tip::from_bundle(header.as_bytes()).is_none(), "{header:?}");
+        }
+    }
+
+    #[test]
+    fn sha256_can_negotiate_with_or_without_explicit_format() {
+        let id = "f".repeat(64);
+        let header = format!("# v3 git bundle\n@object-format=sha256\n{id} refs/heads/work/a\n\n");
+        let tip = Tip::from_bundle(header.as_bytes()).unwrap();
+        assert_eq!(tip.format(), Format::Sha256);
+        let prefix = b"PACK\0\0\0\x03\0\0\0\x01";
+        assert!(!tip.accepts_pack(prefix, 44));
+        assert!(tip.accepts_pack(prefix, 45));
+        for caps in ["ofs-delta", "ofs-delta object-format=sha256"] {
+            let mut fetch = Fetch::new(tip);
+            assert_eq!(
+                fetch.receive(format!("want {id} {caps}").as_bytes()),
+                Some(Reply::ReadMore)
+            );
+            assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
+            assert_eq!(fetch.receive(format!("have {ID}").as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn bounds_packet_lengths_and_session_work() {
+        assert_eq!(request_length(b"0000"), Some(0));
+        assert_eq!(request_length(b"000a"), Some(6));
+        assert_eq!(request_length(b"0404"), Some(MAX_PAYLOAD));
+        for packet in [
+            b"0001", b"0002", b"0003", b"0004", b"+005", b"0405", b"ffff", b"00zz",
+        ] {
+            assert_eq!(request_length(packet), None);
+        }
+        let mut fetch = Fetch::new(Tip::from_bundle(HEADER).unwrap());
+        let want = format!("want {ID}");
+        fetch
+            .receive(format!("{want} ofs-delta").as_bytes())
+            .unwrap();
+        fetch.remaining = 1;
+        assert_eq!(fetch.receive(want.as_bytes()), Some(Reply::ReadMore));
+        assert_eq!(fetch.receive(b""), None);
+    }
+
+    #[test]
+    fn client_can_walk_a_long_history_without_a_common_base() {
+        let mut fetch = Fetch::new(Tip::from_bundle(HEADER).unwrap());
+        fetch
+            .receive(format!("want {ID} ofs-delta").as_bytes())
+            .unwrap();
+        assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
+        for i in 1..=5000 {
+            let have = format!("have {i:040x}\n");
+            assert_eq!(fetch.receive(have.as_bytes()), Some(Reply::ReadMore));
+            if i % 32 == 0 {
+                assert_eq!(fetch.receive(b""), Some(Reply::Nak));
+            }
+        }
+        assert_eq!(fetch.receive(b"done"), Some(Reply::SendPack));
+        assert_eq!(fetch.receive(b"done"), None);
+    }
+
+    #[test]
+    fn rejects_unadvertised_requests_and_closes_after_failure() {
+        for first in [
+            "done",
+            "have x",
+            &format!("want {ID}"),
+            &format!("want {} ofs-delta", "d".repeat(40)),
+            &format!("want {ID} ofs-delta side-band"),
+            &format!("want {ID} ofs-delta object-format=sha256"),
+        ] {
+            let mut fetch = Fetch::new(Tip::from_bundle(HEADER).unwrap());
+            assert_eq!(fetch.receive(first.as_bytes()), None);
+            assert_eq!(fetch.receive(b""), None);
+        }
+        let mut fetch = Fetch::new(Tip::from_bundle(HEADER).unwrap());
+        let want = format!("want {ID} ofs-delta\n");
+        assert_eq!(fetch.receive(want.as_bytes()), Some(Reply::ReadMore));
+        assert_eq!(fetch.receive(b"done"), None);
+        assert_eq!(fetch.receive(want.as_bytes()), None);
+    }
+}
