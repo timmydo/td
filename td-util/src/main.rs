@@ -128,6 +128,7 @@ use std::process::ExitCode;
 #[derive(Clone, Copy)]
 enum Applet {
     Text(fn(&[String]) -> Result<u8, String>),
+    Bytes(fn(&allocation::Alloc, &[std::ffi::OsString]) -> Result<u8, String>),
     Native(fn(std::env::ArgsOs) -> u8),
 }
 
@@ -143,7 +144,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("cpio", Applet::Text(cpio::run)),
     ("diff", Applet::Text(diff::run)),
     ("dmesg", Applet::Text(dmesg::run)),
-    ("find", Applet::Text(find::run)),
+    ("find", Applet::Bytes(find::run)),
     ("flock", Applet::Native(flock::run)),
     ("free", Applet::Text(free::run)),
     ("gen_init_cpio", Applet::Text(gen_init_cpio::run)),
@@ -265,6 +266,17 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let result = match applet {
+        Applet::Bytes(run) => {
+            let admission = allocation::Alloc::UNLIMITED;
+            let mut argv = Vec::new();
+            for arg in args {
+                if allocation::push_in(&admission, &mut argv, arg).is_err() {
+                    emit_err("td-util: out of memory\n");
+                    return ExitCode::from(1);
+                }
+            }
+            run(&admission, &argv)
+        }
         Applet::Native(run) => return ExitCode::from(run(args)),
         Applet::Text(run) => {
             let argv: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();

@@ -891,15 +891,7 @@ const TD_PORTAL_SETTINGS: &str = include_str!("../../../td-portal/default-settin
 /// `nothing_on_the_image_is_busybox` is what keeps it that way. Every /bin entry now
 /// resolves into a binary td built from source — the four static multicalls, uutils,
 /// ripgrep, fd and the SSH daemon.
-///
-/// What that cost, recorded because it is a real loss rather than a clean win: `find`
-/// and `xargs` are not on the image at all. They were never `/bin` symlinks (the
-/// ladder's findutils dead-axis lock forbids those tokens in step text and cannot tell
-/// a cpio member name from a host invocation), so they were reachable only as
-/// `busybox find` / `busybox xargs`, and uutils ships neither — they are findutils, not
-/// coreutils. `/bin/fd` covers the common `find` case; `xargs` has no replacement here.
-/// `find_and_xargs_left_the_image` is what makes that a checked drop rather than a
-/// remark; it cannot be `DROPPED_APPLETS`, for the reason recorded there.
+/// td-util also serves find and xargs. Only find gets a public link.
 
 /// The shell, served by the static td-sh binary — the `sh` and `ash` busybox used to
 /// own. NOT a multicall: td-sh is one program and both names run it, so unlike the
@@ -951,11 +943,8 @@ const TD_TXT_APPLETS: &[&str] = &["grep", "sed"];
 /// `more`/`awk` join the drops — `awk` because no generated script may name it anyway
 /// (`no_generated_script_invokes_awk`), `more` because there is no reason to ship two
 /// pagers. Neither has a call site to break.
-/// The two names the multicall's departure dropped are deliberately NOT here, and the
-/// reason is worth stating: this list is spliced into `shape_check`'s shell text, and the
-/// ladder's findutils dead-axis lock rejects the tokens `find` and `xargs` anywhere in a
-/// step's command surface — the same lock that kept them off `/bin` in the first place.
-/// So their drop is asserted in Rust instead, by `find_and_xargs_left_the_image`.
+/// The check for xargs stays in Rust because the recipe command guard
+/// rejects findutils names in build scripts.
 const DROPPED_APPLETS: &[&str] = &["vi", "more", "awk"];
 /// The credential switch, served by the static td-login multicall — the busybox applet
 /// that changes WHO A PROCESS IS. It is its own binary, with its own entry in UNSAFE.md,
@@ -1269,7 +1258,7 @@ const UUTILS_APPLETS: &[&str] = &[
     "env", "df", "du", "chmod", "chown", "sleep", "sync", "wc", "head", "tail", "sort", "date",
     "whoami", "tty", "dd", "mktemp", "seq", "touch", "mknod", "kill", "readlink", "basename",
     "dirname", "true", "false", "printenv", "link", "unlink", "cut", "tr", "expr", "tee", "uniq",
-    "install", "mkfifo", "timeout", "yes",
+    "install", "mkfifo", "timeout", "yes", "fold", "stat",
 ];
 
 enum UutilsProbe {
@@ -4223,6 +4212,7 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
     // These run through `exec-primary` as the unprivileged user, so the dmesg leg needs an unprivileged
     // /dev/kmsg read — which linux-x86-64 guarantees by pinning CONFIG_SECURITY_DMESG_RESTRICT
     // off. Drop dmesg from the farm and that pin is orphaned.
+    let find_probe = crate::shared::FIND_BOOT_PROBE;
     let mut td_util_probes = String::new();
     for applet in TD_UTIL_APPLETS {
         let command = td_util_probe_command(applet);
@@ -4549,7 +4539,7 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
          if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
          'u=1; /bin/td-util --list >/dev/null 2>&1 || \
          {{ echo \"td-util: --list failed\"; u=0; }}; \
-         {td_util_probes}[ \"$u\" = 1 ]'; then \
+         {find_probe}{td_util_probes}[ \"$u\" = 1 ]'; then \
          [ \"$mtu\" = 1 ] || {{ echo {TD_UTIL_RUNTIME_MARKER}; mtu=1; }}; else healthy=0; fi; \
          if {PRIMARY_PROBE_LAUNCHER} /bin/sh -c \
          'i=1; e=; /bin/td-init --list >/dev/null 2>&1 || \
@@ -6372,6 +6362,11 @@ fn collect_root_steps(
         target: "{in:td-util}/bin/td-util".into(),
         link: "{root}/real-root/bin/td-util".into(),
     })?;
+    // Keep find out of the generated build scripts that probe the farm.
+    add(Step::Symlink {
+        target: allocation::string_in(admission, "{in:td-util}/bin/td-util")?,
+        link: allocation::string_in(admission, "{root}/real-root/bin/find")?,
+    })?;
     for app in TD_UTIL_APPLETS {
         add(Step::Symlink {
             target: "{in:td-util}/bin/td-util".into(),
@@ -6789,6 +6784,10 @@ fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
      done; \
      uu=\"{root}/real-root{in:uutils}/bin/coreutils\"; uutgt=\"{in:uutils}/bin/coreutils\"; \
      { [ -f \"$uu\" ] && [ -x \"$uu\" ]; } || { echo 'root tree: the uutils coreutils multicall is not packed at real-root{in:uutils}/bin/coreutils - the /bin coreutils symlinks would all dangle (#547)' >&2; exit 1; }; \
+     folded=$(printf 'abcd\\n' | \"$uu\" fold -b -w 2) || exit 1; \
+     [ \"$folded\" = \"$(printf 'ab\\ncd')\" ] || exit 1; \
+     identity=$(\"$uu\" stat -c '%d %i %.9Z' \"$root/bin/sh\") || exit 1; \
+     printf '%s\\n' \"$identity\" | grep -Eq '^[0-9]+ [0-9]+ [0-9]+\\.[0-9]{9}$' || exit 1; \
      for a in @UUTILS_APPLETS@; do \
          [ \"$(readlink \"$root/bin/$a\" 2>/dev/null)\" = \"$uutgt\" ] || { echo \"root tree: /bin/$a is not a symlink to the staged uutils multicall ($uutgt) - the uutils /bin farm regressed (#547)\" >&2; exit 1; }; \
      done; \
@@ -16798,67 +16797,23 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         );
     }
 
-    /// `find` and `xargs` left the image with the multicall, and this is the
-    /// only place that says so. They were never `/bin` names — the ladder's
-    /// findutils dead-axis lock forbids those tokens in step text and cannot
-    /// tell a member name from an invocation — so they lived only as
-    /// `busybox find` / `busybox xargs`, and uutils ships neither: they are
-    /// findutils, not coreutils. `DROPPED_APPLETS` would be the natural home
-    /// for the assertion and cannot hold it, because that list is spliced into
-    /// shape_check's shell text and would trip the very lock in question.
-    ///
-    /// This is a LOSS, recorded as one. `/bin/fd` covers the common `find`
-    /// case; nothing here replaces `xargs`.
-    ///
-    /// The farm and symlink legs below were ALREADY true before the multicall
-    /// left — that is this comment's own premise, so on their own they assert
-    /// nothing this landing changed. What makes the drop real is that the only
-    /// thing which ever served these names is not packed, so the first leg is
-    /// the load-bearing one: restore the `CopyTree` and `busybox find` works
-    /// again, and without it the rest of this test would not notice.
     #[test]
-    fn find_and_xargs_left_the_image() {
-        // The provider, gone. Same scan as `nothing_on_the_image_is_busybox`,
-        // asserted here too because THIS is the test that claims these two
-        // names are unreachable, and they are reachable the moment it is back.
-        for step in real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap() {
-            if let Step::CopyTree { from, .. } = &step {
-                assert!(
-                    !from.contains("busybox"),
-                    "the busybox package is packed again, so `busybox find` and \
-                     `busybox xargs` are reachable and this test's claim is false"
-                );
-            }
-            if let Step::Symlink { target, .. } = &step {
-                assert!(
-                    !target.contains("busybox"),
-                    "a /bin entry resolves into busybox again, so the multiplexer \
-                     is back and with it these two names"
-                );
-            }
+    fn find_is_a_target_link_to_the_existing_multicall() {
+        for sys in [&SYSTEM, &SERVER] {
+            assert!(build_bootsuccess(sys)
+                .contains("/bin/find /etc/os-release -maxdepth 0 >/dev/null 2>&1 || u=0;"));
         }
-        let td_init = td_init_applets();
-        let applications = application_names(&SYSTEM);
+        let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
+        assert!(steps
+            .iter()
+            .any(|step| matches!(step, Step::Symlink {link,target}
+            if link == "{root}/real-root/bin/find" && target == "{in:td-util}/bin/td-util")));
+        assert!(applet_table(include_str!("../../../td-util/src/main.rs"))
+            .iter()
+            .any(|a| a == "find"));
         let packed = packed_bin_names();
-        for name in ["find", "xargs"] {
-            for (farm, set) in &bin_farms(&td_init, &applications) {
-                assert!(
-                    !set.contains(&name),
-                    "'{name}' is in the {farm} farm - it left with busybox, and bringing \
-                     it back means a recipe that builds it, not a symlink"
-                );
-            }
-            assert!(
-                !packed.iter().any(|p| p == name),
-                "/bin/{name} is packed, but nothing on this image provides it"
-            );
-        }
-        // `fd` is what carries the common case, so its /bin entry is part of
-        // this claim rather than an unrelated fact.
-        assert!(
-            packed.iter().any(|p| p == "fd"),
-            "/bin/fd is not packed - it is what `find` leaving was acceptable because of"
-        );
+        assert!(packed.iter().any(|name| name == "fd"));
+        assert!(!packed.iter().any(|name| name == "xargs"));
     }
 
     /// NOTHING on this image is busybox — not the archives, and since `getty`

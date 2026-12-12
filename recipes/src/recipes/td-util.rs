@@ -25,7 +25,8 @@ use crate::types::{Recipe, Step};
 //
 // A third kind replaces busybox in the build graph: find, xargs, cmp, diff,
 // od, uname, gzip/gunzip/zcat, cpio and gen_init_cpio. They are served by `td-util <applet>` like the
-// eleven above and get no `/bin` name. `find` and `xargs` are the retired
+// eleven above. The image also exposes /bin/find for development scripts.
+// `find` and `xargs` are the retired
 // findutils words, so the ladder guard's TOOL_PROVIDER_BODIES names the three
 // bodies that serve them. main.rs's `#[path]` includes, ENGINE below, are
 // staged at the checkout's layout.

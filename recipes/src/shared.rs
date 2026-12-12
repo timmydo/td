@@ -1199,6 +1199,8 @@ pub const TD_UTIL_RUNTIME_MARKER: &str = "TD-UTIL-RUN-OK";
 /// so it is proven here or nowhere.
 pub const TD_TXT_RUNTIME_MARKER: &str = "TD-TXT-RUN-OK";
 
+pub const FIND_BOOT_PROBE: &str = "/bin/find /etc/os-release -maxdepth 0 >/dev/null 2>&1 || u=0; ";
+
 /// Printed by `/etc/bootsuccess` ONLY after every `/bin` name the static td-init multicall
 /// serves has been exercised by its absolute `/bin` path. Unlike the td-util farm, three of
 /// those names are IRREVERSIBLE — `reboot`/`poweroff`/`halt` end the boot — so they are probed
@@ -2649,8 +2651,29 @@ mod tests {
                     if provides(stem, step, cmd) || !step_invokes(step, text, cmd) {
                         continue;
                     }
-                    // The one exemption lives in `farm_invocation` above, which
-                    // this loop no longer sees a ToolFarm for.
+                    // A workspace omits these links when it mounts an SDK.
+                    // Scan every other literal in the transition module.
+                    if stem == "td-jail"
+                        && *cmd == "find"
+                        && rust_module_path(step) == Some("{src}/transition.rs")
+                        && text.split_once(r#"const RUNTIME_PATH_TOOLS: &[&str] = &["find", "fold", "stat", "awk"];"#)
+                            .is_some_and(|(l, r)| !rust_source_invokes(l, cmd) && !rust_source_invokes(r, cmd))
+                    {
+                        continue;
+                    }
+                    // The guest runs this fixed probe after pivoting to its
+                    // own /bin. Keep scanning both sides for other commands.
+                    if *cmd == "find"
+                        && matches!(step, Step::WriteFile {path, exec: true, ..}
+                            if path == "{root}/real-root/etc/bootsuccess")
+                        && steps.iter().any(|s| matches!(s, Step::Symlink {link, target}
+                            if link == "{root}/real-root/bin/find" && target == "{in:td-util}/bin/td-util"))
+                        && text
+                            .split_once(super::FIND_BOOT_PROBE)
+                            .is_some_and(|(l, r)| !invokes(l, cmd) && !invokes(r, cmd))
+                    {
+                        continue;
+                    }
                     return Some((cmd, text.to_string()));
                 }
             }

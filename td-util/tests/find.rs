@@ -155,3 +155,136 @@ fn mmin_compares_the_exact_age() {
     }
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[test]
+fn invalid_starting_path_cannot_delete_a_different_file() {
+    use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+    let dir = td_fs::TempDir::new("td-util-find-bytes").unwrap();
+    let raw = dir.join(std::ffi::OsStr::from_bytes(b"name\xff"));
+    let replacement = dir.join("name\u{fffd}");
+    std::fs::write(&raw, b"raw").unwrap();
+    std::fs::write(&replacement, b"other").unwrap();
+    let result = Command::new(exe())
+        .arg0("find")
+        .arg(&raw)
+        .arg("-delete")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(!raw.exists());
+    assert_eq!(std::fs::read(replacement).unwrap(), b"other");
+}
+
+#[test]
+fn last_follow_option_wins() {
+    let dir = td_fs::TempDir::new("td-util-find-links").unwrap();
+    std::fs::create_dir(dir.join("tree")).unwrap();
+    std::os::unix::fs::symlink("tree", dir.join("link")).unwrap();
+    assert_eq!(
+        find(&dir, &["-L", "-H", ".", "-type", "l"]),
+        (0, "./link\n".into())
+    );
+    assert_eq!(
+        find(&dir, &["-L", "-H", "link", "-type", "d"]),
+        (0, "link\n".into())
+    );
+}
+
+#[test]
+fn delete_stays_with_the_open_directory_after_a_rename() {
+    let dir = td_fs::TempDir::new("td-util-find-rename").unwrap();
+    for tree in ["walk", "other"] {
+        std::fs::create_dir(dir.join(tree)).unwrap();
+        std::fs::write(dir.join(tree).join("b"), b"").unwrap();
+    }
+    std::fs::write(dir.join("walk/a"), b"").unwrap();
+    let (status, _) = find(
+        &dir,
+        &[
+            "walk",
+            "-mindepth",
+            "1",
+            "-name",
+            "a",
+            "-exec",
+            "mv",
+            "walk",
+            "moved",
+            ";",
+            "-exec",
+            "ln",
+            "-s",
+            "other",
+            "walk",
+            ";",
+            "-o",
+            "-delete",
+        ],
+    );
+    assert_eq!(status, 0);
+    assert!(dir.join("other/b").exists());
+    assert!(!dir.join("moved/b").exists());
+}
+
+#[test]
+fn delete_keeps_the_starting_parent_open() {
+    let dir = td_fs::TempDir::new("td-util-find-parent").unwrap();
+    std::fs::create_dir_all(dir.join("one/tree")).unwrap();
+    std::fs::create_dir_all(dir.join("two/tree")).unwrap();
+    std::fs::write(dir.join("one/tree/a"), b"").unwrap();
+    let (status, _) = find(
+        &dir,
+        &[
+            "one/tree", "(", "-name", "a", "-exec", "mv", "one", "moved", ";", "-exec", "ln", "-s",
+            "two", "one", ";", "-o", "-true", ")", "-delete",
+        ],
+    );
+    assert!(dir.join("two/tree").is_dir());
+    assert_eq!(status, 0);
+    assert!(!dir.join("moved/tree").exists());
+}
+
+#[test]
+fn exec_rejects_a_path_replaced_during_the_walk() {
+    for (policy, end) in [("-P", ";"), ("-P", "+"), ("-L", ";"), ("-L", "+")] {
+        let dir = td_fs::TempDir::new("td-util-find-exec-rename").unwrap();
+        std::fs::create_dir(dir.join("walk")).unwrap();
+        std::fs::create_dir(dir.join("other")).unwrap();
+        std::fs::write(dir.join("walk/a"), b"").unwrap();
+        std::fs::write(dir.join("walk/b"), b"").unwrap();
+        if policy == "-L" {
+            std::os::unix::fs::symlink("../moved/b", dir.join("other/b")).unwrap();
+        } else {
+            std::fs::write(dir.join("other/b"), b"keep").unwrap();
+        }
+        let (status, _) = find(
+            &dir,
+            &[
+                policy, "walk", "-name", "a", "-exec", "mv", "walk", "moved", ";", "-exec", "ln",
+                "-s", "other", "walk", ";", "-o", "-empty", "-exec", "rm", "{}", end,
+            ],
+        );
+        if policy == "-L" {
+            assert!(dir.join("other/b").is_symlink());
+        } else {
+            assert_eq!(std::fs::read(dir.join("other/b")).unwrap(), b"keep");
+        }
+        assert_ne!(status, 0);
+    }
+}
+
+#[test]
+fn delete_rejects_a_replaced_root() {
+    let dir = td_fs::TempDir::new("td-util-find-exchange").unwrap();
+    std::fs::create_dir(dir.join("walk")).unwrap();
+    std::fs::write(dir.join("walk/a"), b"").unwrap();
+    let (status, _) = find(
+        &dir,
+        &[
+            "walk", "-name", "a", "-exec", "mv", "walk", "moved", ";", "-exec", "mkdir", "walk",
+            ";", "-o", "-delete",
+        ],
+    );
+    assert!(dir.join("walk").is_dir());
+    assert_ne!(status, 0);
+}

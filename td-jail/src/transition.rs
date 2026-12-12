@@ -215,6 +215,8 @@ const RUNTIME_ALIASES: &[(&str, &str)] = &[
 const WORKSPACE_RUNTIME_ALIASES: &[(&str, &str)] = &[("lib", "/usr/lib"), ("lib64", "/usr/lib64")];
 const WORKSPACE_RUNTIME_TOOLS: &[(&str, &str)] =
     &[("sh", "/usr/bin/bash"), ("curl", "/usr/bin/curl")];
+/// Keep SDK implementations visible through PATH as native /bin grows.
+const RUNTIME_PATH_TOOLS: &[&str] = &["find", "fold", "stat", "awk"];
 /// `native-glibc`'s `/lib64`: the same links as `/lib`, so a foreign
 /// program's `/lib64/ld-linux-x86-64.so.2` is td's glibc loader.
 const NATIVE_LIB64_TARGET: &str = "/lib";
@@ -7895,9 +7897,10 @@ fn install_workspace_bin_links(
     for entry in fs::read_dir(host)? {
         let entry = entry?;
         let name = entry.file_name();
-        if WORKSPACE_RUNTIME_TOOLS
-            .iter()
-            .any(|(tool, _)| name == *tool)
+        if RUNTIME_PATH_TOOLS.iter().any(|tool| name == *tool)
+            || WORKSPACE_RUNTIME_TOOLS
+                .iter()
+                .any(|(tool, _)| name == *tool)
         {
             continue;
         }
@@ -9533,7 +9536,13 @@ mod tests {
         ] {
             symlink(target, host.join(tool)).unwrap();
         }
+        for tool in RUNTIME_PATH_TOOLS {
+            symlink("/td/store/native/bin/tool", host.join(tool)).unwrap();
+        }
         install_workspace_bin_links(&MOUNT_ADMISSION, &host, &bin).unwrap();
+        for tool in RUNTIME_PATH_TOOLS {
+            assert!(fs::symlink_metadata(bin.join(tool)).is_err());
+        }
         for (tool, target) in [
             ("git", "/td/store/git/bin/git"),
             ("sh", "/usr/bin/bash"),

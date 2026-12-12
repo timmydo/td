@@ -264,7 +264,8 @@ with `/lib` and `/lib64` links into it, and takes the runtime's
 `ld.so.cache`, `ld.so.conf` and `ld.so.conf.d` into `/etc` in place of the
 host's. The workspace's `/bin` precedes `/usr/bin` and reproduces td's
 links except for `sh` and `curl`, which select the runtime's Bash in sh
-mode and its curl. No
+mode and its curl. The jail also omits the native links for
+`find`, `fold` and `stat` so the runtime supplies those tools. No
 `LD_LIBRARY_PATH` is set, so the runtime's loader cache serves the
 runtime's programs. td's own programs are static or linked against td's
 imported Debian glibc, and nothing requires one to carry a `RUNPATH`
