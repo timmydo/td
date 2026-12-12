@@ -5,7 +5,7 @@
 //! test operates the window it would see.
 
 use std::cell::RefCell;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use td_alloc::{Budget, BudgetVec};
 use td_ui::control::{self, Error, ErrorCode};
@@ -463,7 +463,10 @@ impl Controller for Remote<'_> {
 
     fn state(&self) -> Result<String, Refusal> {
         let app = self.app.try_borrow().map_err(|_| Refusal::Limit)?;
-        facts(&app, &app.window_budget).map_err(|_| Refusal::Limit)
+        let budget = &app.window_budget;
+        let mut out = String::new();
+        facts(&app, budget, &mut out).map_err(|_| Refusal::Limit)?;
+        Ok(out)
     }
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Refusal> {
@@ -494,10 +497,11 @@ impl Controller for Remote<'_> {
 
 /// `state`'s body: `KEY=VALUE` fields, a tab between, a value's tabs,
 /// line ends and other controls each a space.
-fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error> {
+fn facts(app: &App, budget: &Budget, out: &mut String) -> Result<(), td_alloc::Error> {
     let mut fields = StateFields {
-        text: String::new(),
+        out,
         budget,
+        separator: "",
     };
     let doc = &app.current.doc;
     match &doc.url {
@@ -562,39 +566,28 @@ fn facts(app: &App, budget: &td_alloc::Budget) -> Result<String, td_alloc::Error
     fields.field(
         "line",
         app.try_status_text(budget).map_err(|_| td_alloc::Error)?,
-    )?;
-    Ok(fields.text)
+    )
 }
 
 struct StateFields<'a> {
-    text: String,
+    out: &'a mut String,
     budget: &'a Budget,
+    separator: &'static str,
 }
 
 impl StateFields<'_> {
     fn field(&mut self, key: &str, value: impl fmt::Display) -> Result<(), td_alloc::Error> {
-        let separator = if self.text.is_empty() { "" } else { "\t" };
         td_alloc::write_fmt_in(
             self.budget,
-            &mut self.text,
-            format_args!("{separator}{key}="),
+            self.out,
+            format_args!(
+                "{}{key}={}",
+                self.separator,
+                control::TextField::Controls(value)
+            ),
         )
         .map_err(|_| td_alloc::Error)?;
-        write!(self, "{value}").map_err(|_| td_alloc::Error)
-    }
-}
-
-// Only values pass through this writer. Separators belong to the field grammar.
-impl fmt::Write for StateFields<'_> {
-    fn write_str(&mut self, value: &str) -> fmt::Result {
-        let mut parts = value.split(char::is_control);
-        if let Some(first) = parts.next() {
-            td_alloc::push_str_in(self.budget, &mut self.text, first).map_err(|_| fmt::Error)?;
-        }
-        for part in parts {
-            td_alloc::push_str_in(self.budget, &mut self.text, " ").map_err(|_| fmt::Error)?;
-            td_alloc::push_str_in(self.budget, &mut self.text, part).map_err(|_| fmt::Error)?;
-        }
+        self.separator = "\t";
         Ok(())
     }
 }
