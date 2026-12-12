@@ -1429,8 +1429,10 @@ raster limits before dispatch. Consumer-specific verbs borrow their
 arguments unchanged.
 `request` routes one payload and answers as `control` frames it.
 `request_into` replaces a caller's reply, reusing its capacity for every
-verb and for refusals. Only growth consumes a reservation. Field spaces
-below denote literal Tabs.
+verb and for refusals. `Scratch::request_into` also retains the text
+and frame buffers across requests in a session. Every read emits the
+current scene again. Only growth consumes a reservation. Dropping the
+scratch releases its capacity. Field spaces below denote literal Tabs.
 
 - `1 ID state`: the consumer sends tab-separated facts through a
   `StateReply` into the caller's storage. For a repeatable body,

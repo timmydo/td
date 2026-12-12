@@ -161,13 +161,32 @@ pub fn request<C: Controller>(controller: &mut C, input: &[u8]) -> String {
 
 /// Replace the previous reply, reusing its storage even for refusals.
 pub fn request_into<C: Controller>(controller: &mut C, input: &[u8], out: &mut String) {
-    out.clear();
-    let result = envelope::<C::Error>(input).and_then(|line| {
-        let id = line.id;
-        dispatch(controller, line, out).map_err(|error| Refusal { id, error })
-    });
-    if let Err(refusal) = result {
-        *out = refusal.response_in(core::mem::take(out));
+    Scratch::default().request_into(controller, input, out);
+}
+
+/// Retains readback capacity for one session. Drop it to release the buffers.
+#[derive(Default)]
+pub struct Scratch {
+    text: TextScratch,
+    frame: FrameScratch,
+}
+
+impl Scratch {
+    /// Replace the reply and read the current scene afresh on every capture.
+    pub fn request_into<C: Controller>(
+        &mut self,
+        controller: &mut C,
+        input: &[u8],
+        out: &mut String,
+    ) {
+        out.clear();
+        let result = envelope::<C::Error>(input).and_then(|line| {
+            let id = line.id;
+            dispatch(self, controller, line, out).map_err(|error| Refusal { id, error })
+        });
+        if let Err(refusal) = result {
+            *out = refusal.response_in(core::mem::take(out));
+        }
     }
 }
 
@@ -216,6 +235,7 @@ impl Parse for Payload {
 }
 
 fn dispatch<C: Controller>(
+    scratch: &mut Scratch,
     controller: &mut C,
     line: Envelope<'_>,
     out: &mut String,
@@ -262,25 +282,25 @@ fn dispatch<C: Controller>(
         Request::Text => {
             return controller
                 .compose_with_reservations(|admission, scene| {
-                    text_reply(admission, scene, id, out)
+                    text_reply(&mut scratch.text, admission, scene, id, out)
                 })?
                 .map_err(Into::into);
         }
         Request::Frame => {
             return controller
                 .compose_with_reservations(|admission, scene| {
-                    let frame = paint_in(admission, scene).map_err(wire)?;
+                    let (surface, rgb) = scratch.frame.capture(admission, scene).map_err(wire)?;
                     // Four decimal fields, status, separators and the 16-digit digest.
-                    let mut scratch = [0; 128];
+                    let mut header = [0; 128];
                     let line = control::ok_into(
                         id,
                         td_encoding::control::driven::FrameDigest {
-                            width: frame.surface.width,
-                            height: frame.surface.height,
-                            scale: frame.surface.scale.value(),
-                            digest: fnv1a64(&frame.rgb),
+                            width: surface.width,
+                            height: surface.height,
+                            scale: surface.scale.value(),
+                            digest: fnv1a64(rgb),
                         },
-                        &mut scratch,
+                        &mut header,
                     )?;
                     td_alloc::push_str_in(admission, out, line).map_err(|_| control::Error::Limit)
                 })?
@@ -289,12 +309,12 @@ fn dispatch<C: Controller>(
         Request::FramePage { offset, limit } => {
             return controller
                 .compose_with_reservations(|admission, scene| {
-                    let frame = paint_in(admission, scene).map_err(wire)?;
-                    let end = offset.saturating_add(limit).min(frame.rgb.len());
-                    let page = frame.rgb.get(offset..end).ok_or(Protocol)?;
+                    let (surface, rgb) = scratch.frame.capture(admission, scene).map_err(wire)?;
+                    let end = offset.saturating_add(limit).min(rgb.len());
+                    let page = rgb.get(offset..end).ok_or(Protocol)?;
                     let reply = Readback::FramePage {
-                        width: frame.surface.width,
-                        height: frame.surface.height,
+                        width: surface.width,
+                        height: surface.height,
                         offset,
                     }
                     .reply(id, page.len())?;
@@ -395,36 +415,35 @@ pub fn text_in(
     admission: &dyn td_alloc::Reservations,
     composition: &dyn Composition,
 ) -> Result<(usize, usize, String), raster::Error> {
-    with_text(admission, composition, |visible| {
-        let mut text = String::new();
-        let refused = |_| raster::Error::Limit;
-        td_alloc::reserve_string_in(admission, &mut text, visible.utf8_len()).map_err(refused)?;
-        for scalar in visible.chars() {
-            td_alloc::push_str_in(admission, &mut text, scalar.encode_utf8(&mut [0; 4]))
-                .map_err(refused)?;
-        }
-        Ok((visible.grid().rows(), visible.grid().columns(), text))
-    })?
+    let mut scratch = TextScratch::default();
+    let visible = scratch.read(admission, composition)?;
+    let mut text = String::new();
+    let refused = |_| raster::Error::Limit;
+    td_alloc::reserve_string_in(admission, &mut text, visible.utf8_len()).map_err(refused)?;
+    for scalar in visible.chars() {
+        td_alloc::push_str_in(admission, &mut text, scalar.encode_utf8(&mut [0; 4]))
+            .map_err(refused)?;
+    }
+    Ok((visible.grid().rows(), visible.grid().columns(), text))
 }
 
 fn text_reply(
+    scratch: &mut TextScratch,
     admission: &dyn td_alloc::Reservations,
     composition: &dyn Composition,
     id: u64,
     out: &mut String,
 ) -> control::Result<()> {
-    with_text(admission, composition, |visible| {
-        let grid = visible.grid();
-        let reply = Readback::Text {
-            rows: grid.rows(),
-            columns: grid.columns(),
-        }
-        .reply(id, visible.utf8_len())?;
-        hex_reply(admission, out, reply.line_bytes(), |line| {
-            reply.write_text(line, visible.chars())
-        })
+    let visible = scratch.read(admission, composition).map_err(wire)?;
+    let grid = visible.grid();
+    let reply = Readback::Text {
+        rows: grid.rows(),
+        columns: grid.columns(),
+    }
+    .reply(id, visible.utf8_len())?;
+    hex_reply(admission, out, reply.line_bytes(), |line| {
+        reply.write_text(line, visible.chars())
     })
-    .map_err(wire)?
 }
 
 /// Reusable storage for a single scene's text. Only growth needs admission.
@@ -453,16 +472,6 @@ impl TextScratch {
             |entries, glyph| td_alloc::push_in(admission, entries, glyph).map_err(refused),
         )
     }
-}
-
-fn with_text<R>(
-    admission: &dyn td_alloc::Reservations,
-    composition: &dyn Composition,
-    read: impl FnOnce(Text<'_>) -> R,
-) -> Result<R, raster::Error> {
-    TextScratch::default()
-        .read(admission, composition)
-        .map(read)
 }
 
 /// One painted frame: its surface and its pixels as tight RGB rows.

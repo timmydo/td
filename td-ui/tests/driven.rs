@@ -1043,6 +1043,40 @@ fn frame_scratch_clears_untouched_pixels_and_recovers_after_refused_growth() {
 }
 
 #[test]
+fn session_scratch_reuses_both_readbacks_without_reusing_results() {
+    let mut scratch = driven::Scratch::default();
+    let mut c = Counter::new();
+    let mut reference = Counter::new();
+    let mut out = String::with_capacity(1024);
+    for (verb, attempts, limited) in [
+        ("text", 2, false),
+        ("frame", 1, false),
+        ("action\tincrement", 0, false),
+        ("text", 0, false),
+        ("frame-page\t0\t200", 0, false),
+        ("frame", 0, false),
+        ("resize\t320\t96\t1", 0, false),
+        ("text", 1, true), // The second grid refuses growth.
+        ("frame-page\t0\t200", 0, true),
+        ("resize\t80\t16\t1", 0, false),
+        ("frame", 0, false),
+        ("text", 0, false),
+        ("frame-page\t3841\t1", 0, false),
+        ("frame-page\t3840\t1", 0, false),
+    ] {
+        let query = format!("1\t8\t{verb}");
+        c.admission = td_alloc::Alloc::new(attempts);
+        scratch.request_into(&mut c, query.as_bytes(), &mut out);
+        let expected = if limited {
+            refusal(8, "limit")
+        } else {
+            ask(&mut reference, &query)
+        };
+        assert_eq!(out, expected, "{verb}");
+    }
+}
+
+#[test]
 fn the_seam_runs_behind_the_replay_runner() {
     let mut c = Counter::new();
     let mut stream = Vec::new();
