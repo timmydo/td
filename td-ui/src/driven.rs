@@ -14,7 +14,7 @@ use crate::control::{self, envelope, Envelope, ErrorCode, Parse, Refusal};
 use crate::font::Font;
 use crate::raster::{self, Composition, Scale, Surface};
 use std::sync::OnceLock;
-use td_draw::readback::{Grid, Text};
+use td_draw::readback::{Grid, ProseGlyph, Text};
 use td_draw::XrgbBuffer;
 use td_encoding::control::driven::Readback;
 
@@ -393,7 +393,7 @@ fn wire(error: raster::Error) -> control::Error {
 /// rows are trimmed on the right and trailing blank rows dropped.
 ///
 /// A proportional glyph (any family but the cell's) stands at a pixel,
-/// not a cell, so it is read once the stream ends (`Grid::place_prose`): a scalar
+/// not a cell, so it is read once the stream ends (`td_draw::readback::Grid::place_prose`): a scalar
 /// a cell, in the order of its line, never over text drawn after it,
 /// and a line may run past the grid's columns, to twice them, rather than
 /// lose its end. Returns the grid's rows and columns and the text, of at
@@ -451,23 +451,42 @@ fn text_reply(
     .map_err(wire)?
 }
 
+/// Reusable storage for a single scene's text. Only growth needs admission.
+#[derive(Default)]
+pub struct TextScratch {
+    cells: Vec<char>,
+    paint: Vec<(usize, bool)>,
+    prose: Vec<ProseGlyph>,
+}
+
+impl TextScratch {
+    /// Overwrite scratch with one complete reading. Discard contents on error.
+    pub fn read(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        scene: &dyn Composition,
+    ) -> Result<Text<'_>, raster::Error> {
+        let layout = Grid::new(scene.surface())?;
+        let refused = |_| raster::Error::Limit;
+        td_alloc::resize_in(admission, &mut self.cells, layout.slots(), ' ').map_err(refused)?;
+        td_alloc::resize_in(admission, &mut self.paint, layout.slots(), (0, false))
+            .map_err(refused)?;
+        layout.reader(&mut self.cells, &mut self.paint)?.read_with(
+            |bounds, sink| scene.emit(bounds, sink),
+            &mut self.prose,
+            |entries, glyph| td_alloc::push_in(admission, entries, glyph).map_err(refused),
+        )
+    }
+}
+
 fn with_text<R>(
     admission: &dyn td_alloc::Reservations,
     composition: &dyn Composition,
     read: impl FnOnce(Text<'_>) -> R,
 ) -> Result<R, raster::Error> {
-    let surface = composition.surface();
-    let layout = Grid::new(surface)?;
-    let refused = |_| raster::Error::Limit;
-    let mut cells = td_alloc::filled_vec(admission, layout.slots(), ' ').map_err(refused)?;
-    let mut paint = td_alloc::filled_vec(admission, layout.slots(), (0, false)).map_err(refused)?;
-    let mut reader = layout.reader(&mut cells, &mut paint)?;
-    let mut prose = Vec::new();
-    reader.record(
-        |bounds, sink| composition.emit(bounds, sink),
-        |glyph| td_alloc::push_in(admission, &mut prose, glyph).map_err(refused),
-    )?;
-    Ok(read(reader.finish(&mut prose)))
+    TextScratch::default()
+        .read(admission, composition)
+        .map(read)
 }
 
 /// One painted frame: its surface and its pixels as tight RGB rows.

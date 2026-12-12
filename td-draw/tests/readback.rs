@@ -202,4 +202,34 @@ fn bounded_composition_capture_reuses_scratch_and_emits_once_per_read() {
     assert_eq!(text.encode_into(&mut [0; 4]).unwrap(), "B猫");
     assert_eq!(cells[4], 'x');
     assert_eq!(scene.0.get(), 2);
+
+    let mut prose = Vec::new();
+    let grid = Grid::new(scene.surface()).unwrap();
+    for attempts in [1, 0] {
+        let admission = td_alloc::Alloc::new(attempts);
+        let text = grid
+            .reader(&mut cells, &mut paint)
+            .unwrap()
+            .read_with(
+                |bounds, sink| scene.emit(bounds, sink),
+                &mut prose,
+                |entries, glyph| {
+                    td_alloc::push_in(&admission, entries, glyph)
+                        .map_err(|_| td_font::prose::GeometryError::Limit)
+                },
+            )
+            .unwrap();
+        assert_eq!(text.encode_into(&mut [0; 4]).unwrap(), "B猫");
+    }
+    let empty = grid
+        .reader(&mut cells, &mut paint)
+        .unwrap()
+        .read_with(
+            |_, _| {},
+            &mut prose,
+            |_, _| Err(td_font::prose::GeometryError::Limit),
+        )
+        .unwrap();
+    assert_eq!(empty.utf8_len(), 0);
+    assert_eq!(scene.0.get(), 4);
 }

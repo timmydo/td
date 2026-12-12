@@ -651,6 +651,13 @@ fn text_readback_refuses_each_buffer_and_preserves_unicode_and_blank_rows() {
             Err(td_ui::raster::Error::Limit)
         );
     }
+    let mut scratch = driven::TextScratch::default();
+    for attempts in [3, 0] {
+        let visible = scratch
+            .read(&td_alloc::Alloc::new(attempts), &scene)
+            .unwrap();
+        assert_eq!(visible.chars().collect::<String>(), expected.2);
+    }
     let read = driven::text_in(&td_alloc::Alloc::new(4), &scene);
     assert_eq!(read, Ok(expected));
 }

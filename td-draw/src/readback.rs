@@ -482,15 +482,33 @@ pub fn read_into<'a>(
     prose: &mut [ProseGlyph],
 ) -> Result<Text<'a>, GeometryError> {
     let grid = Grid::new(scene.surface())?;
-    let mut reader = grid.reader(cells, paint)?;
-    let mut used = 0;
-    reader.record(
+    grid.reader(cells, paint)?.read_with(
         |bounds, sink| scene.emit(bounds, sink),
-        |glyph| {
-            *prose.get_mut(used).ok_or(GeometryError::Limit)? = glyph;
+        prose,
+        |_, _| Err(GeometryError::Limit),
+    )
+}
+
+impl<'a> Reader<'a, '_> {
+    /// Record one complete stream. Reuse the prose prefix, asking the caller
+    /// to append one glyph only when all slots are occupied. Discard scratch
+    /// contents on refusal. Only the cells back the returned text.
+    pub fn read_with<P: AsMut<[ProseGlyph]> + ?Sized>(
+        mut self,
+        emit: impl FnOnce(Rect, &mut dyn FnMut(Draw)),
+        prose: &mut P,
+        mut append: impl FnMut(&mut P, ProseGlyph) -> Result<(), GeometryError>,
+    ) -> Result<Text<'a>, GeometryError> {
+        let mut used = 0;
+        self.record(emit, |glyph| {
+            if let Some(slot) = prose.as_mut().get_mut(used) {
+                *slot = glyph;
+            } else {
+                append(prose, glyph)?;
+            }
             used += 1;
             Ok(())
-        },
-    )?;
-    Ok(reader.finish(prose.get_mut(..used).ok_or(GeometryError::Limit)?))
+        })?;
+        Ok(self.finish(prose.as_mut().get_mut(..used).ok_or(GeometryError::Limit)?))
+    }
 }
