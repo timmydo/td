@@ -462,8 +462,8 @@ fn fixed_trees(admission: &impl allocation::Reservations) -> Result<(Huffman, Hu
     }
     let dist_lengths = [5u8; 32];
     Ok((
-        Huffman::from_lengths(admission, &lit_lengths)?,
-        Huffman::from_lengths(admission, &dist_lengths)?,
+        Huffman::from_lengths(admission, Alphabet::Literals, &lit_lengths)?,
+        Huffman::from_lengths(admission, Alphabet::Distances, &dist_lengths)?,
     ))
 }
 
@@ -496,7 +496,7 @@ fn dynamic_trees(
             .ok_or(RawError::Message("code-length order index out of bounds"))?;
         *slot = len;
     }
-    let code_tree = Huffman::from_lengths(admission, &code_lengths)?;
+    let code_tree = Huffman::from_lengths(admission, Alphabet::Lengths, &code_lengths)?;
     let total = hlit
         .checked_add(hdist)
         .ok_or(RawError::Message("dynamic Huffman length count overflow"))?;
@@ -547,8 +547,8 @@ fn dynamic_trees(
         .get(hlit..)
         .ok_or(RawError::Message("distance length slice out of bounds"))?;
     Ok((
-        Huffman::from_lengths(admission, lit_lengths)?,
-        Huffman::from_lengths(admission, dist_lengths)?,
+        Huffman::from_lengths(admission, Alphabet::Literals, lit_lengths)?,
+        Huffman::from_lengths(admission, Alphabet::Distances, dist_lengths)?,
     ))
 }
 
@@ -838,6 +838,13 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Alphabet {
+    Lengths,
+    Literals,
+    Distances,
+}
+
 struct Huffman {
     counts: [u16; MAX_BITS + 1],
     symbols: Vec<u16>,
@@ -846,6 +853,7 @@ struct Huffman {
 impl Huffman {
     fn from_lengths(
         admission: &impl allocation::Reservations,
+        alphabet: Alphabet,
         lengths: &[u8],
     ) -> Result<Huffman, RawError> {
         let mut counts = [0u16; MAX_BITS + 1];
@@ -884,6 +892,17 @@ impl Huffman {
                 .checked_add(usize::from(*count))
                 .ok_or(RawError::Message("Huffman symbol count overflow"))
         })?;
+        if left > 0 {
+            let single = symbol_count == 1 && counts.get(1) == Some(&1);
+            let valid = match alphabet {
+                Alphabet::Lengths => false,
+                Alphabet::Literals => single,
+                Alphabet::Distances => single || symbol_count == 0,
+            };
+            if !valid {
+                return Err(RawError::Message("incomplete Huffman tree"));
+            }
+        }
         let mut offsets = [0usize; MAX_BITS + 1];
         for len in 1..MAX_BITS {
             let previous = *offsets
@@ -1245,8 +1264,43 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_incomplete_code_length_tree_even_if_used_codes_decode() {
+        // Only symbols 1 and 18, both two bits. They describe a lone
+        // one-bit end-of-block code and one one-bit distance code.
+        let raw = [5, 192, 1, 1, 0, 0, 0, 0, 32, 255, 174, 1];
+        assert_eq!(
+            decompress_raw_prefix_checked(&allocation::Alloc::UNLIMITED, &raw, 0),
+            Err(RawError::Message("incomplete Huffman tree"))
+        );
+    }
+
+    #[test]
+    fn only_data_alphabets_admit_a_single_bit_and_only_distances_can_be_empty() {
+        let admission = allocation::Alloc::UNLIMITED;
+        let accepts =
+            |alphabet, lengths: &[u8]| Huffman::from_lengths(&admission, alphabet, lengths).is_ok();
+        for alphabet in [Alphabet::Lengths, Alphabet::Literals, Alphabet::Distances] {
+            assert!(accepts(alphabet, &[1, 2, 2]));
+            assert!(!accepts(alphabet, &[1, 2]));
+            assert!(!accepts(alphabet, &[2]));
+            assert!(!accepts(alphabet, &[1, 1, 1]));
+        }
+        assert!(!accepts(Alphabet::Lengths, &[1]));
+        assert!(accepts(Alphabet::Literals, &[1]));
+        assert!(accepts(Alphabet::Distances, &[1]));
+        assert!(!accepts(Alphabet::Lengths, &[0]));
+        assert!(!accepts(Alphabet::Literals, &[0]));
+        assert!(accepts(Alphabet::Distances, &[0]));
+    }
+
+    #[test]
     fn wide_huffman_bucket_lookup_is_bounded_by_code_length() {
-        let tree = Huffman::from_lengths(&allocation::Alloc::UNLIMITED, &vec![8; 256]).unwrap();
+        let tree = Huffman::from_lengths(
+            &allocation::Alloc::UNLIMITED,
+            Alphabet::Literals,
+            &vec![8; 256],
+        )
+        .unwrap();
         let mut bits = BitReader::new(&[0xff]);
 
         let (symbol, steps) = tree.decode_with_steps(&mut bits).unwrap();

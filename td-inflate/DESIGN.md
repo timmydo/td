@@ -45,7 +45,11 @@ for existing callers and are outside the allocation-free error guarantee.
 
 Input is bounded at 257 MiB, gzip members at 4096 and DEFLATE blocks at
 2^20 per decode, shared across gzip members. Huffman lookup is bounded by
-15 code bits. Output grows only after checking its bound; gzip holds the
+15 code bits. Code-length trees must be complete. Literal/length and
+distance trees may also have just one one-bit code. A distance tree
+may be empty if no match needs a distance. The literal/length tree
+must always include the end-of-block symbol.
+Output grows only after checking its bound; gzip holds the
 aggregate output and at most one bounded member before appending it.
 Callers supply any tighter input, output and concurrency budgets.
 
