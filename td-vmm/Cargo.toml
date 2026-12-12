@@ -13,6 +13,8 @@ td-alloc = { path = "../td-alloc" }
 td-civil = { path = "../td-civil" }
 td-civil-std = { path = "../td-civil-std" }
 td-fs = { path = "../td-fs" }
+td-primitives = { path = "../td-primitives" }
+td-vtpm = { path = "../td-vtpm" }
 
 [workspace]
 

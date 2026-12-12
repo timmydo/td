@@ -37,13 +37,14 @@ pub(super) struct Tables {
     rsdp: [u8; RSDP_LEN],
     tables: [u8; 4096],
     tables_len: usize,
-    loader: [u8; COMMAND_LEN * 12],
+    loader: [u8; COMMAND_LEN * 16],
     loader_len: usize,
 }
 
 impl Tables {
-    /// Describes a platform whose low RAM ends at `low_end`.
-    pub(super) fn new(low_end: usize) -> Option<Self> {
+    /// Describes a platform whose low RAM ends at `low_end`, with the TIS
+    /// TPM's device and TPM2 table when `tpm` is set.
+    pub(super) fn new(low_end: usize, tpm: bool) -> Option<Self> {
         let window = u32::try_from(low_end)
             .ok()
             .filter(|start| *start < WINDOW_END)?;
@@ -57,12 +58,21 @@ impl Tables {
         out.u8(2)?;
         out.bytes(&[0; 31])?;
         let dsdt = out.len;
-        dsdt_table(&mut out, window)?;
+        dsdt_table(&mut out, window, tpm)?;
         let fadt = out.len;
         fadt_table(&mut out, facs, dsdt)?;
+        let tpm2 = if tpm {
+            let start = out.len;
+            tpm2_table(&mut out)?;
+            Some(start)
+        } else {
+            None
+        };
         let rsdt = out.len;
         out.header(b"RSDT", 1)?;
-        out.u32(u32::try_from(fadt).ok()?)?;
+        for table in [Some(fadt), tpm2].into_iter().flatten() {
+            out.u32(u32::try_from(table).ok()?)?;
+        }
         out.finish(rsdt)?;
         let tables_len = out.len;
 
@@ -74,7 +84,7 @@ impl Tables {
         head.u8(0)?;
         head.u32(u32::try_from(rsdt).ok()?)?;
 
-        let mut loader = [0; COMMAND_LEN * 12];
+        let mut loader = [0; COMMAND_LEN * 16];
         let mut commands = Loader {
             out: Out::new(&mut loader),
         };
@@ -84,7 +94,12 @@ impl Tables {
         commands.pointer(TABLES_FILE, fadt + 36, TABLES_FILE, 4)?;
         commands.pointer(TABLES_FILE, fadt + 40, TABLES_FILE, 4)?;
         commands.checksum(&tables, fadt)?;
-        commands.pointer(TABLES_FILE, rsdt + HEADER_LEN, TABLES_FILE, 4)?;
+        if let Some(tpm2) = tpm2 {
+            commands.checksum(&tables, tpm2)?;
+        }
+        for entry in 0..1 + usize::from(tpm2.is_some()) {
+            commands.pointer(TABLES_FILE, rsdt + HEADER_LEN + 4 * entry, TABLES_FILE, 4)?;
+        }
         commands.checksum(&tables, rsdt)?;
         commands.pointer(RSDP_FILE, 16, TABLES_FILE, 4)?;
         commands.sum(RSDP_FILE, 8, 0, RSDP_LEN)?;
@@ -223,7 +238,7 @@ impl<'a> Out<'a> {
     }
 }
 
-fn dsdt_table(out: &mut Out<'_>, window: u32) -> Option<()> {
+fn dsdt_table(out: &mut Out<'_>, window: u32, tpm: bool) -> Option<()> {
     let start = out.len;
     out.header(b"DSDT", 2)?;
     // Name (\_S5, Package () { 0, 0, 0, 0 }): soft-off is SLP_TYP 0.
@@ -267,7 +282,40 @@ fn dsdt_table(out: &mut Out<'_>, window: u32) -> Option<()> {
     }
     out.close(routes)?;
     out.close(device)?;
+    if tpm {
+        // Device (TPM_) { _HID "MSFT0101", _STA 0x0f, _CRS the windows }
+        out.bytes(&[0x5b, 0x82])?;
+        let device = out.open()?;
+        out.bytes(b"TPM_")?;
+        out.name(b"_HID")?;
+        out.u8(0x0d)?;
+        out.bytes(b"MSFT0101\0")?;
+        out.name(b"_STA")?;
+        out.integer(0x0f)?;
+        out.name(b"_CRS")?;
+        out.u8(0x11)?;
+        let buffer = out.open()?;
+        out.integer(14)?;
+        // Memory32Fixed (ReadWrite, base, length), then the end tag.
+        out.bytes(&[0x86, 0x09, 0x00, 0x01])?;
+        out.u32(crate::tis::BASE as u32)?;
+        out.u32(crate::tis::SIZE as u32)?;
+        out.bytes(&[0x79, 0x00])?;
+        out.close(buffer)?;
+        out.close(device)?;
+    }
     out.close(scope)?;
+    out.finish(start)
+}
+
+/// A client TPM 2.0 whose start method 6 is the memory-mapped FIFO.
+fn tpm2_table(out: &mut Out<'_>) -> Option<()> {
+    let start = out.len;
+    out.header(b"TPM2", 4)?;
+    out.u16(0)?;
+    out.u16(0)?;
+    out.bytes(&[0; 8])?;
+    out.u32(6)?;
     out.finish(start)
 }
 
@@ -474,7 +522,7 @@ mod tests {
     }
 
     fn linked(low_end: usize) -> (Blobs, Vec<u8>, Vec<u8>) {
-        let blobs = load(&Tables::new(low_end).unwrap());
+        let blobs = load(&Tables::new(low_end, false).unwrap());
         let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
         let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
         (blobs, rsdt, fadt)
@@ -665,11 +713,40 @@ mod tests {
     }
 
     #[test]
+    fn a_tpm_adds_its_table_and_its_device_beside_the_root_bridge() {
+        let blobs = load(&Tables::new(2048 << 20, true).unwrap());
+        let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
+        assert_eq!(rsdt.len(), HEADER_LEN + 8);
+        let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
+        let tpm2 = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN + 4)), b"TPM2");
+        assert_eq!(tpm2.len(), 52);
+        assert_eq!(tpm2[8], 4);
+        assert_eq!(
+            tpm2[HEADER_LEN..],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0]
+        );
+        let dsdt = table(&blobs, u64::from(read_u32(&fadt, 40)), b"DSDT");
+        let device = b"TPM_\x08_HID\x0dMSFT0101\x00\x08_STA\x0a\x0f\x08_CRS\x11\x11\x0a\x0e\
+            \x86\x09\x00\x01\x00\x00\xd4\xfe\x00\x50\x00\x00\x79\x00";
+        let at = dsdt
+            .windows(device.len())
+            .position(|window| window == device)
+            .unwrap();
+        // The device's PkgLength covers its name and three objects exactly.
+        assert_eq!(dsdt[at - 3..at - 1], [0x5b, 0x82]);
+        assert_eq!(usize::from(dsdt[at - 1]), device.len() + 1);
+        assert_eq!(at + device.len(), dsdt.len());
+        let (plain_blobs, _, plain) = linked(2048 << 20);
+        let plain_dsdt = table(&plain_blobs, u64::from(read_u32(&plain, 40)), b"DSDT");
+        assert!(!plain_dsdt.windows(8).any(|window| window == b"MSFT0101"));
+    }
+
+    #[test]
     fn the_memory_window_starts_at_the_end_of_low_ram() {
-        assert!(Tables::new(0xfec0_0000).is_none());
-        assert!(Tables::new(usize::MAX).is_none());
+        assert!(Tables::new(0xfec0_0000, false).is_none());
+        assert!(Tables::new(usize::MAX, true).is_none());
         for low_end in [256 << 20, 2048 << 20, 3 << 30] {
-            assert!(Tables::new(low_end).is_some());
+            assert!(Tables::new(low_end, true).is_some());
         }
     }
 }

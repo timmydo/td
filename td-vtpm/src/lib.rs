@@ -125,9 +125,9 @@ impl Tpm {
         }
     }
 
-    /// The platform's `_TPM_Init`: a power cycle in place, as a guest
-    /// reboot gives. The volatile state goes, the non-volatile state
-    /// stays, and the next command must be `Startup`.
+    /// The platform's `_TPM_Init`: a power cycle in place, for a caller
+    /// that keeps one `Tpm` across reboots. The volatile state goes, the
+    /// non-volatile state stays, and the next command must be `Startup`.
     pub fn reset(&mut self) {
         self.running = false;
         self.shut_down = false;

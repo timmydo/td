@@ -28,6 +28,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let populated = child(runner.admission, root, "boot.img")?;
     let empty = child(runner.admission, root, "empty.img")?;
     let fallback = child(runner.admission, root, "fallback.img")?;
+    let tpm_state = child(runner.admission, root, "tpm.state")?;
     write_disk(&installer, &populated, Some((&kernel, &initramfs)))?;
 
     let endpoints = native_console::Endpoints::new(runner.admission, "td-gop")?;
@@ -56,6 +57,11 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             .arg(template)
             .args(["--memory-mib", memory, access])
             .arg(primary);
+        // The boot with its own firmware entry also carries td's TPM.
+        let tpm = template == entry;
+        if tpm {
+            command.arg("--tpm").arg(&tpm_state);
+        }
         if marker == FALLBACK_MARKER {
             endpoints.grant(runner.admission, &mut command)?;
             command.args(["--screen", "screen"]);
@@ -94,6 +100,23 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             },
         )
         .map_err(|reason| native_console::context(runner.admission, phase, reason))?;
+        // Firmware measured the boot into the TPM's log, and Linux found
+        // the TPM from its ACPI device and bound the FIFO driver to it.
+        let bound = result
+            .console
+            .lines()
+            .any(|line| line.contains("tpm_tis MSFT0101:00: 2.0 TPM (vendor-id 0x7464"));
+        let logged = result
+            .console
+            .lines()
+            .any(|line| line.starts_with("efi: ") && line.contains(" TPMEventLog="));
+        if (bound, logged) != (tpm, tpm) {
+            return Err(error(
+                runner.admission,
+                phase,
+                "the TPM's presence disagrees with its attachment",
+            ));
+        }
         if marker == FALLBACK_MARKER
             && !result
                 .console

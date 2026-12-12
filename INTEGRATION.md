@@ -54,7 +54,10 @@ recipe name. These names use `td-vmm` from the caller's path.
 
 The `native-boot-uefi` step cold-boots the EFI partition produced by
 `td-install layout` and verifies boot from a second disk when the first
-has an empty EFI partition. Run it directly with
+has an empty EFI partition. The boot with its own firmware entry also
+attaches td's TPM: firmware must leave its measurement log for Linux,
+and Linux must bind `tpm_tis` to the ACPI device. The other boots must
+show no TPM. Run it directly with
 `td-recipe-eval native-boot-uefi /absolute/path/to/td-vmm`.
 
 The `native-boot-media` step cold-boots the same hybrid ISO as a CD-ROM

@@ -2265,9 +2265,10 @@ fn compute_selection(root: &Path, changed: &[String]) -> Selection {
 /// the formatter it and a live boot run (td-btrfs), and the libraries
 /// td-boot links for volume discovery, its PCR 11 measurement and the live
 /// selector's PCR 12 cap: td-protector with its td-luks header reader,
-/// td-tpm and td-json.
-/// td-fs, which td-boot and the installer compile in, is left out by
-/// decision: its changes run the gates on a branch and the oracles on main.
+/// td-tpm and td-json; and td-vmm with td-vtpm, the TPM it presents.
+/// td-fs, which td-boot and the installer compile in, and td-primitives,
+/// td-vtpm's cryptography, are left out by decision: their changes run
+/// the gates on a branch and the oracles on main.
 /// A change to one's code, manifest, lock or build script, or to its recipe
 /// file of the same name, is named in the selection's notes as on the boot
 /// path. The integration tier still runs on main alone: a branch's `ready`
@@ -2290,6 +2291,7 @@ const BOOT_CRATES: &[&str] = &[
     "td-svc",
     "td-tpm",
     "td-vmm",
+    "td-vtpm",
 ];
 
 /// Beyond the boot crates: the kernel and system recipes, the oracles'

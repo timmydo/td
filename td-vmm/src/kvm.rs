@@ -323,6 +323,7 @@ pub(super) fn execute(
     mut boot: Boot,
     bus: crate::virtio::Bus,
     endpoints: crate::endpoint::Endpoints<'_>,
+    mut tpm: Option<crate::tpm::Device>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -449,7 +450,7 @@ pub(super) fn execute(
     let has_sound = bus.sound.iter().any(Option::is_some);
     let firmware = match &mut boot {
         Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((
-            crate::firmware::Platform::new(ram.0.len, bus.boot_order)?,
+            crate::firmware::Platform::new(ram.0.len, bus.boot_order, tpm.take())?,
             vars,
         )),
         Boot::Linux(_) => None,
@@ -840,8 +841,9 @@ fn run_cpu(
                         set_irq(vm, bus.irq())?;
                     }
                 }
-                if let Some((_, vars)) = &mut firmware {
+                if let Some((platform, vars)) = &mut firmware {
                     vars.access(addr, data, write != 0);
+                    platform.mmio(addr, data, write != 0)?;
                 }
             }
             8 => return Err(invalid("KVM guest shutdown (possible triple fault)")),

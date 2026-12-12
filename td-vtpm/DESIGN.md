@@ -4,12 +4,13 @@ td-vtpm is td's own software TPM 2.0. It is to replace swtpm, which
 td cannot build: swtpm and libtpms need OpenSSL, GLib, json-glib and
 GnuTLS, none of which td builds, so every swtpm test runs on a host
 tool from outside td's graph. Today td-vtpm implements the commands
-firmware and a guest kernel send at boot (below), and nothing uses it
-yet. td-vmm presenting it to guests, and td's TPM tests running
-against it in process in place of swtpm, follow once its objects and
-sessions exist. It implements only the part of TPM 2.0 (TCG TPM 2.0
-Library, Parts 1 to 3) that td, its firmware and its kernel use, and
-answers anything else as unimplemented.
+firmware and a guest kernel send at boot (below), and td-vmm presents
+it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"). td's TPM tests
+running against it, in process and in guests, in place of swtpm,
+follow once its objects and sessions exist. It implements only the
+part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1 to 3) that td, its
+firmware and its kernel use, and answers anything else as
+unimplemented.
 
 It is `std`, because td-primitives, its cryptography, is; it forbids
 `unsafe` and adds no syscall surface to `UNSAFE.md`. Its one
@@ -45,8 +46,10 @@ TPM, and nothing in td treats td-vtpm as evidence about the host.
   says whether a command changed that state since the last save, so a
   caller persists after exactly those commands.
 - `Tpm::reset` is the platform's `_TPM_Init`: a power cycle in place,
-  which td-vmm gives on a guest reboot. The volatile state goes, the
-  non-volatile state stays, and the next command must be `Startup`.
+  for a caller that keeps one `Tpm` across reboots. The volatile state
+  goes, the non-volatile state stays, and the next command must be
+  `Startup`. td-vmm instead starts a new process for each boot and
+  restores the TPM from its state file, which is the same cycle.
 
 A power cut is the caller dropping the `Tpm` without `Shutdown`, or
 resetting it: the next `Startup` sees a non-orderly shutdown.

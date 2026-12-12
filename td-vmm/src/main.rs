@@ -19,6 +19,8 @@ mod pointer;
 mod screen;
 mod serial;
 mod sound;
+mod tis;
+mod tpm;
 mod usb_storage;
 mod vbe;
 mod virtio;
@@ -88,7 +90,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--tpm STATE] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -110,6 +112,7 @@ fn run() -> io::Result<()> {
     let mut keyboard = None;
     let mut serial_input = None;
     let mut memory_mib = None;
+    let mut tpm_state = None;
     while let Some(flag) = args.next() {
         let path = args.next().ok_or_else(usage)?;
         if (flag == "--disk-rw" || flag == "--disk-ro") && medium.is_none() {
@@ -202,6 +205,8 @@ fn run() -> io::Result<()> {
             )?);
         } else if flag == "--control" && control.is_none() {
             control = Some(path);
+        } else if flag == "--tpm" && first == "--ovmf" && tpm_state.is_none() {
+            tpm_state = Some(path);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
             let mib = path
                 .to_str()
@@ -302,6 +307,9 @@ fn run() -> io::Result<()> {
     if let Some(cloud) = cloud {
         boot::cloud_identity(memory.bytes(), cloud)?;
     }
+    let tpm = tpm_state
+        .map(|path| tpm::Device::open(Path::new(&path)))
+        .transpose()?;
     let endpoint = |name: &Option<std::ffi::OsString>| {
         name.as_deref()
             .map(|name| endpoint::Endpoint::new(name, endpoint_dir.as_ref()))
@@ -319,6 +327,7 @@ fn run() -> io::Result<()> {
             hotplug: endpoint(&hotplug)?,
             pointer: endpoint(&pointer)?,
         },
+        tpm,
     )
 }
 

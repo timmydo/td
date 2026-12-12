@@ -153,6 +153,8 @@ fn only_the_kvm_module_owns_raw_resources() {
             "screen.rs",
             "serial.rs",
             "sound.rs",
+            "tis.rs",
+            "tpm.rs",
             "usb_storage.rs",
             "vbe.rs",
             "virtio.rs",

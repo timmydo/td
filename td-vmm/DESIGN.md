@@ -129,6 +129,40 @@ windows are the legacy VGA range and the hole from the end of low RAM to
 0xfebfffff. Its `_PRT` routes every slot's INTA through INTD to global
 line 11. There is no MADT, so Linux keeps the 8259 PIC and programs IRQ 11
 level-triggered from the routing table. Direct boot has no ACPI tables.
+
+With `--tpm STATE`, a UEFI machine has td's own TPM 2.0
+([td-vtpm](../td-vtpm/DESIGN.md)) behind the PC Client FIFO (TIS 1.3)
+interface: five 4 KiB locality windows from 0xfed40000. The interface
+identifies as TIS 1.3 for TPM 2.0, vendor 0x7464, with 64-byte bursts
+and no interrupts. A command executes synchronously when the guest sets
+tpmGo, so the TPM is never busy. Commands and responses hold at most
+4096 bytes; once a command's tag and size (its first six bytes) are in,
+go runs what arrived even when the size is smaller than that or the
+buffer is full, and the TPM refuses the size. One locality is active
+at a time: a request while another is active is dropped, not queued,
+and seize is an ordinary request. Firmware and Linux use locality 0.
+The DSDT then adds `\_SB.TPM_` (`MSFT0101`, its windows as fixed
+memory), and a revision 4 TPM2 table with start method 6 joins the
+RSDT. OVMF measures the boot into the TPM and hands its event log to
+Linux, whose `tpm_tis` driver binds the device.
+
+`STATE` holds the TPM's non-volatile state. A missing or empty file is
+a new TPM, seeded from the host's `/dev/random`; a fresh path is how a
+caller asks for another TPM. An empty file is one a creation left
+before its first write. Any other file must be a regular file td-vtpm
+accepts; symlinks are refused, and a FIFO cannot stall the open. The
+monitor holds an exclusive lock on the state's inode for the machine's
+lifetime and refuses a file another monitor holds. After every command
+that changed the non-volatile state it removes any stale `STATE.new`,
+creates it exclusively with mode 0600, locks it, writes the whole state,
+syncs it, renames it over `STATE` and syncs the directory. The file
+therefore always holds one complete state, and the lock moves with it.
+A guest that keeps changing non-volatile state costs two syncs and a
+rename per command on the vCPU thread, as with swtpm. A failed write or
+entropy read stops the machine. Each boot is a new process, so a guest
+reboot or a killed monitor is a TPM power cycle: without `Shutdown`
+first, the next `Startup` sees an unclean stop.
+
 With `--screen SOCKET`, PCI slot 5 presents a VBE linear framebuffer
 to the firmware's graphics output driver. BAR 0 maps 4 MiB of dedicated
 video memory in the guest PCI window. The firmware programs a packed
@@ -501,7 +535,10 @@ created descriptor, or borrow a mapping as bytes. It opens the fixed
 device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock and the link, PCIe slot, keyboard, pointer and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
-against the mapping. The optional disk is an explicitly named regular file. Virtio, NVMe, AHCI and USB storage use
+against the mapping. The optional disk is an explicitly named regular file.
+The optional TPM state is too, beside which the monitor derives only
+`STATE.new`, opens the containing directory to sync it, and reads
+`/dev/random` for a new TPM's seeds. Virtio, NVMe, AHCI and USB storage use
 positioned reads and writes on the memory file. The playback timer serves
 the transmit queue and the pointer receiver serves the event queue
 concurrently with guest execution. Other queues run on vCPU exits. The

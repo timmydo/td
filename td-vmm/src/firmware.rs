@@ -204,14 +204,16 @@ pub(super) struct Platform {
     /// PM1 status, enable and control registers.
     pm1: [u8; 6],
     powered_off: bool,
+    tpm: Option<crate::tis::Tis<crate::tpm::Device>>,
 }
 impl Platform {
     pub(super) fn new(
         address_end: usize,
         boot_order: Option<&'static BootOrder>,
+        tpm: Option<crate::tpm::Device>,
     ) -> io::Result<Self> {
         let low_end = address_end.min(crate::boot::LOW_LIMIT);
-        let acpi = crate::acpi::Tables::new(low_end)
+        let acpi = crate::acpi::Tables::new(low_end, tpm.is_some())
             .ok_or_else(|| invalid("ACPI tables exceed their storage"))?;
         let files = [
             (
@@ -263,7 +265,16 @@ impl Platform {
             cursor: 0,
             pm1: [0; 6],
             powered_off: false,
+            tpm: tpm.map(crate::tis::Tis::new),
         })
+    }
+
+    /// The TPM's locality windows, when the machine has one.
+    pub(super) fn mmio(&mut self, addr: u64, data: &mut [u8], write: bool) -> io::Result<()> {
+        match &mut self.tpm {
+            Some(tpm) => tpm.access(addr, data, write),
+            None => Ok(()),
+        }
     }
     pub(super) fn memory_cmos(&self, index: u8) -> Option<u8> {
         match index {
@@ -451,7 +462,7 @@ mod tests {
             Some(USB),
             Some(SATA_OPTICAL),
         ] {
-            let mut pc = Platform::new(2048 << 20, expected).unwrap();
+            let mut pc = Platform::new(2048 << 20, expected, None).unwrap();
             let files = directory(&mut pc);
             let names: Vec<_> = files.iter().map(|(_, _, name)| name.as_str()).collect();
             let acpi = ["etc/acpi/rsdp", "etc/acpi/tables", "etc/table-loader"];
@@ -500,7 +511,7 @@ mod tests {
 
     #[test]
     fn acpi_files_read_back_whole_through_their_selectors() {
-        let mut pc = Platform::new(2048 << 20, None).unwrap();
+        let mut pc = Platform::new(2048 << 20, None, None).unwrap();
         let expected = [
             pc.acpi.rsdp().to_vec(),
             pc.acpi.tables().to_vec(),
@@ -517,7 +528,7 @@ mod tests {
 
     #[test]
     fn pm1_control_reports_acpi_mode_and_never_latches_sleep() {
-        let mut pc = Platform::new(2048 << 20, None).unwrap();
+        let mut pc = Platform::new(2048 << 20, None, None).unwrap();
         let mut control = [0xff; 2];
         pc.port(0xb004, &mut control, true);
         assert_eq!(control, [1, 0]);
@@ -539,20 +550,20 @@ mod tests {
         // SLP_TYP 0 with SLP_EN, written as one word or its high byte.
         pc.port(0xb004, &mut [0x01, 0x20], false);
         assert!(pc.powered_off());
-        let mut byte = Platform::new(2048 << 20, None).unwrap();
+        let mut byte = Platform::new(2048 << 20, None, None).unwrap();
         byte.port(0xb005, &mut [0x20], false);
         assert!(byte.powered_off());
     }
 
     #[test]
     fn firmware_can_discover_memory_and_reread_fw_cfg_items() {
-        let mut pc = Platform::new(2048 << 20, None).unwrap();
+        let mut pc = Platform::new(2048 << 20, None, None).unwrap();
         assert_eq!(
             (pc.memory_cmos(0x34), pc.memory_cmos(0x35)),
             (Some(0), Some(0x7f))
         );
         assert_eq!(pc.memory_cmos(0x36), None);
-        let large = Platform::new(crate::boot::HIGH_BASE + (1 << 30), None).unwrap();
+        let large = Platform::new(crate::boot::HIGH_BASE + (1 << 30), None, None).unwrap();
         assert_eq!(
             (large.memory_cmos(0x34), large.memory_cmos(0x35)),
             (Some(0), Some(0xbf))
