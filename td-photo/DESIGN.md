@@ -1200,8 +1200,9 @@ The library is folders of originals; there is no database.
   `thumbs` are the cache's own and must be real directories, since `cache clear`
   unlinks inside them, so a symlink in either place is refused rather than
   followed. A thumbnail is `thumbs/KEY-N.ppm`: `KEY` is the FNV-1a-64 hex of the
-  original's resolved path, byte length and modification time, `N` the long
-  edge, and the file is the PPM `image::write_ppm` writes, published by the link
+  original's resolved path bytes, a zero byte, then little-endian file
+  length (u64), modification seconds (u64) and nanoseconds (u32).
+  `N` is the long edge. The PPM `image::write_ppm` writes is published by the link
   rule through a temporary named for the filling process (`KEY-N.ppm.PID.tmp`),
   so two processes filling one entry never contend for a name and the first to
   publish wins. The stamp is taken before the lookup and again from the open

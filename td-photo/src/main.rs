@@ -524,16 +524,14 @@ fn probe(path: &Path, rest: &[OsString]) -> Result<(), String> {
         let (mut min, mut max, mut sum) = (u16::MAX, 0u16, 0u64);
         // FNV-1a over the samples as little-endian bytes, the oracle
         // tests/fixtures/README.md records for the reference frame.
-        let mut hash: u64 = 0xcbf29ce484222325;
+        let mut digest = driven::Fnv1a64::default();
         for s in &decoded.samples {
             min = min.min(*s);
             max = max.max(*s);
             sum += u64::from(*s);
-            for b in s.to_le_bytes() {
-                hash ^= u64::from(b);
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
+            digest.update(&s.to_le_bytes());
         }
+        let hash = digest.finish();
         let mean = sum as f64 / decoded.samples.len().max(1) as f64;
         writeln!(
             out,
@@ -557,7 +555,7 @@ fn probe(path: &Path, rest: &[OsString]) -> Result<(), String> {
                     "preview-decode: {index} {}x{} fnv1a64 {:#018x}, {} ms",
                     image.width,
                     image.height,
-                    fnv1a64(&image.data),
+                    driven::fnv1a64(&image.data),
                     started.elapsed().as_millis()
                 ),
                 Err(e) => writeln!(out, "preview-decode: {index} {e}"),
@@ -577,16 +575,6 @@ const _: () = assert!(
 
 pub(crate) fn intensity_share(hundredths: i32) -> f32 {
     hundredths.clamp(0, library::MAX_LOOK_INTENSITY) as f32 / library::DEFAULT_LOOK_INTENSITY as f32
-}
-
-/// FNV-1a-64 over bytes, the hash the fixture README records.
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
 }
 
 fn develop_file(path: &Path, out: &Path, rest: &[OsString]) -> Result<(), String> {
@@ -2052,7 +2040,7 @@ fn make_thumbnail(
         None
     };
     if let Some((key, _)) = &cache {
-        match cache_lookup(key, long_edge) {
+        match cache_lookup(key) {
             Ok(Some(image)) => {
                 return Ok(Made {
                     image,
@@ -2144,13 +2132,28 @@ fn cache_note(note: &str) {
 /// byte length and modification time, then the long edge, so an original
 /// that was edited or replaced, as far as those tell, never answers from
 /// a stale thumbnail.
-fn cache_key(stamp: &Stamp, long_edge: usize) -> String {
-    let mut bytes = stamp.resolved.as_os_str().as_encoded_bytes().to_vec();
-    bytes.push(0);
-    bytes.extend_from_slice(&stamp.len.to_le_bytes());
-    bytes.extend_from_slice(&stamp.secs.to_le_bytes());
-    bytes.extend_from_slice(&stamp.nanos.to_le_bytes());
-    format!("{:016x}-{long_edge}", fnv1a64(&bytes))
+struct CacheKey {
+    digest: u64,
+    long_edge: usize,
+}
+
+impl std::fmt::Display for CacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}-{}", self.digest, self.long_edge)
+    }
+}
+
+fn cache_key(stamp: &Stamp, long_edge: usize) -> CacheKey {
+    let mut digest = driven::Fnv1a64::default();
+    digest.update(stamp.resolved.as_os_str().as_encoded_bytes());
+    digest.update(&[0]);
+    digest.update(&stamp.len.to_le_bytes());
+    digest.update(&stamp.secs.to_le_bytes());
+    digest.update(&stamp.nanos.to_le_bytes());
+    CacheKey {
+        digest: digest.finish(),
+        long_edge,
+    }
 }
 
 /// Whether a file name is one this crate's cache writes: an entry
@@ -2188,7 +2191,7 @@ fn is_cache_name(name: &str) -> bool {
 /// larger than the asked edge, is a hit; anything else in the entry's
 /// place is a miss, and an entry of the right kind with the wrong content
 /// is unlinked so the miss refills it.
-fn cache_lookup(key: &str, long_edge: usize) -> Result<Option<Rgb8>, String> {
+fn cache_lookup(key: &CacheKey) -> Result<Option<Rgb8>, String> {
     let Some(dir) = thumbs_dir()? else {
         return Ok(None);
     };
@@ -2212,7 +2215,7 @@ fn cache_lookup(key: &str, long_edge: usize) -> Result<Option<Rgb8>, String> {
     }
     // The one fact the key promises that the bytes can contradict is the
     // long edge, so an entry past it is malformed too.
-    let image = read_ppm(&bytes).filter(|image| image.width.max(image.height) <= long_edge);
+    let image = read_ppm(&bytes).filter(|image| image.width.max(image.height) <= key.long_edge);
     if image.is_none() {
         // Ours by name and kind; a failed unlink leaves a miss, as before.
         let _ = fs::remove_file(&path);
@@ -2224,7 +2227,7 @@ fn cache_lookup(key: &str, long_edge: usize) -> Result<Option<Rgb8>, String> {
 /// named for this process so two fillers never contend for a name, and a
 /// temporary a killed process left behind blocks nothing (`cache clear`
 /// removes it).
-fn cache_store(key: &str, image: &Rgb8) -> Result<(), String> {
+fn cache_store(key: &CacheKey, image: &Rgb8) -> Result<(), String> {
     let base = cache_dir()?;
     own_dir(&base)?;
     let dir = base.join("thumbs");
@@ -4600,6 +4603,17 @@ fn help_actions() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_key_preserves_non_utf8_paths_and_little_endian_stamp_fields() {
+        let stamp = Stamp {
+            resolved: PathBuf::from(OsStr::from_bytes(b"/r/\xff")),
+            len: 0x0102030405060708,
+            secs: 0x1020304050607080,
+            nanos: 0x12345678,
+        };
+        assert_eq!(cache_key(&stamp, 400).to_string(), "50439515426b165e-400");
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]
