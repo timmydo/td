@@ -1107,7 +1107,8 @@ the transport to enforce the frame limit.
 refusal. `ok` returns the owned line or an empty result that fails
 framing if storage runs out. `ok_into` borrows caller storage.
 Formatting failure can leave a prefix there.
-The frame encoder checks the final size. `Reply` appends formatted
+The frame encoder checks the final size. The UI reexports the no_std
+`td_encoding::control::Reply` writer. It appends formatted
 fields to caller storage under a reservation allowance and a byte
 ceiling of at most `MAX_FRAME`, counting any prior bytes. `success`
 restores the original length on a returned error. Reserved capacity

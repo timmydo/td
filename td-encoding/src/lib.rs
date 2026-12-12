@@ -3,10 +3,10 @@
 //! padding) both ways. The `_into` forms write to a caller's buffer
 //! and allocate nothing, for callers whose growth goes through td-alloc.
 //!
-//! `no_std` over td-std. The byte codecs live in `encoding.rs`, which crates built
-//! without Cargo's dependency on this crate mount by `#[path]`; `frame` and
-//! `control` add bounded messages and their field grammar for Cargo
-//! consumers. Decoders that must
+//! `no_std` over td-std and td-alloc. Crates built without a Cargo
+//! dependency on this crate mount just the byte codecs in `encoding.rs`
+//! by `#[path]`. Cargo consumers also get bounded messages, field grammar
+//! and reply storage in `frame` and `control`. Decoders that must
 //! tolerate whitespace, either case, or a streaming MIME body keep their
 //! own rules where those rules are the protocol's.
 
