@@ -27,6 +27,12 @@ impl Session {
             Ok(envelope) => envelope,
             Err(refusal) => return refusal.response(),
         };
+        if matches!(envelope.name, "state" | "text") {
+            return match crate::control::Request::from_envelope(envelope) {
+                Ok(query) => query.response(&self.ui),
+                Err(refusal) => refusal.response(),
+            };
+        }
         let (request, name) = (envelope.id, envelope.name);
         let mut fields = [""; 6];
         let result = envelope
@@ -43,14 +49,6 @@ impl Session {
         match (name, args) {
             ("new", []) => reply(self.ui.dispatch(Event::New)?),
             ("load", [bytes]) => reply(self.ui.dispatch(Event::Load(&unhex(bytes)?))?),
-            ("state", []) => crate::control::state(&self.ui),
-            ("text", [tab, revision, offset, limit]) => crate::control::page(
-                &self.ui,
-                number(tab)?,
-                number(revision)?,
-                size(offset)?,
-                size(limit)?,
-            ),
             ("select-tab", [tab]) => reply(self.ui.dispatch(Event::SelectTab(number(tab)?))?),
             ("set-key-profile", [profile]) => {
                 let profile = match *profile {

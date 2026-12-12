@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use td_ui::editor::{Controller, Event};
 use td_ui::editor_model::{Command, Selection, TabId};
 
-pub(crate) use td_ui::control::{boolean, decimal, size, Envelope};
+pub(crate) use td_ui::control::{boolean, decimal, size, Envelope, HexField, Reply};
 pub use td_ui::control::{frame, hex, unhex, Decoder, MAX_FRAME};
 
 /// A refusal carrying the editor's error; the toolkit renders the line.
@@ -510,7 +510,11 @@ impl Request {
     /// Parse only the implemented operations. Recoverable IDs echo on errors;
     /// errors before a recoverable ID use zero, matching replay.
     pub fn parse(input: &[u8]) -> std::result::Result<Self, Refusal> {
-        let Envelope { id, name, mut args } = envelope(input)?;
+        Self::from_envelope(envelope(input)?)
+    }
+
+    pub(crate) fn from_envelope(line: Envelope<'_>) -> std::result::Result<Self, Refusal> {
+        let Envelope { id, name, mut args } = line;
         let result = (|| {
             let operation = match name {
                 "state" => Operation::State,
@@ -718,14 +722,23 @@ impl Request {
 
     /// Controller snapshot only. Native state adds its own flags and frames.
     pub fn response(&self, ui: &Controller) -> String {
-        let result = match &self.operation {
-            Operation::State => state(ui),
+        let mut out = String::new();
+        match self.response_into(ui, &mut Reply::new(&mut out)) {
+            Ok(()) => out,
+            Err(error) => Refusal { id: self.id, error }.response(),
+        }
+    }
+
+    /// Append the complete success line, preserving prior output on error.
+    pub fn response_into(&self, ui: &Controller, out: &mut Reply<'_>) -> Result<()> {
+        out.success(self.id, |out| match &self.operation {
+            Operation::State => write_state(ui, out),
             Operation::Text {
                 tab,
                 revision,
                 offset,
                 limit,
-            } => page(ui, *tab, *revision, *offset, *limit),
+            } => write_page(ui, *tab, *revision, *offset, *limit, out),
             Operation::PromptState
             | Operation::ClipboardState
             | Operation::Edit { .. }
@@ -742,11 +755,7 @@ impl Request {
             | Operation::CheckSpelling { .. }
             | Operation::SpellingResults { .. }
             | Operation::WaitFrame(_) => Err(Error::Unavailable),
-        };
-        match result {
-            Ok(body) => td_ui::control::ok(self.id, &body),
-            Err(error) => Refusal { id: self.id, error }.response(),
-        }
+        })
     }
 
     pub fn is_edit(&self) -> bool {
@@ -1016,8 +1025,21 @@ pub(crate) fn envelope(input: &[u8]) -> std::result::Result<Envelope<'_>, Refusa
     td_ui::control::envelope(input)
 }
 
-pub(crate) fn state(ui: &Controller) -> Result<String> {
-    let mut out = format!(
+/// An absent wire value is a single dash.
+pub(crate) struct Optional<T>(pub Option<T>);
+
+impl<T: std::fmt::Display> std::fmt::Display for Optional<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(value) => value.fmt(f),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+fn write_state(ui: &Controller, out: &mut Reply<'_>) -> Result<()> {
+    write!(
+        out,
         "active={}\tkeys={}\tprefix={}",
         ui.editor().active().unwrap_or(0),
         match ui.keys().profile() {
@@ -1025,20 +1047,22 @@ pub(crate) fn state(ui: &Controller) -> Result<String> {
             td_ui::editor_keys::Profile::Emacs => "emacs",
         },
         u8::from(ui.keys().pending())
-    );
+    )?;
     if ui.geometry().prompt_rows() != 0 {
-        out.push_str(&format!(
+        write!(
+            out,
             "\tminibuffer={},{}",
             ui.geometry().prompt_rows(),
             ui.geometry().prompt().height
-        ));
+        )?;
     }
     for (id, doc) in ui.editor().tabs() {
         let sel = doc.selection();
         if doc.directory() {
-            out.push_str(&format!("\ttab-kind={id},directory"));
+            write!(out, "\ttab-kind={id},directory")?;
         }
-        out.push_str(&format!(
+        write!(
+            out,
             "\ttab={id},{},{},{},{},{},{},{},{},{}",
             doc.revision(),
             u8::from(doc.dirty()),
@@ -1052,21 +1076,23 @@ pub(crate) fn state(ui: &Controller) -> Result<String> {
                 td_ui::editor_text::LineEnding::Lf => "lf",
                 td_ui::editor_text::LineEnding::CrLf => "crlf",
             }
-        ));
+        )?;
     }
     let (width, height) = ui.geometry().dimensions();
-    out.push_str(&format!(
+    write!(
+        out,
         "\tgeneration={}\twindow={width},{height},{}\tfocus={}\tline-numbers={}",
         ui.generation(),
         ui.geometry().scale().value(),
         u8::from(ui.focused()),
         u8::from(ui.line_numbers())
-    ));
+    )?;
     for (id, _) in ui.editor().tabs() {
         let view = ui.tab_view(id)?;
         let origin = view.viewport.origin();
         let (columns, rows) = view.viewport.dimensions();
-        out.push_str(&format!(
+        write!(
+            out,
             "\tview={id},{},{},{columns},{rows},{},{},{}",
             origin.row,
             origin.column,
@@ -1075,20 +1101,20 @@ pub(crate) fn state(ui: &Controller) -> Result<String> {
                 td_ui::editor_layout::Affinity::Upstream => "upstream",
                 td_ui::editor_layout::Affinity::Downstream => "downstream",
             },
-            view.desired_column
-                .map_or_else(|| "-".into(), |value| value.to_string())
-        ));
+            Optional(view.desired_column)
+        )?;
     }
-    Ok(out)
+    Ok(())
 }
 
-pub(crate) fn page(
+fn write_page(
     ui: &Controller,
     tab: TabId,
     revision: u64,
     offset: usize,
     limit: usize,
-) -> Result<String> {
+    out: &mut Reply<'_>,
+) -> Result<()> {
     let doc = ui.editor().document(tab)?;
     if doc.revision() != revision {
         return Err(Error::StaleRevision);
@@ -1101,14 +1127,18 @@ pub(crate) fn page(
     while !doc.text().is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
-    Ok(format!(
-        "{end}\t{}",
-        hex(doc
-            .text()
-            .get(offset..end)
-            .ok_or(Error::InvalidPosition)?
-            .as_bytes())
-    ))
+    let text = doc.text().get(offset..end).ok_or(Error::InvalidPosition)?;
+    write!(out, "{end}\t")?;
+    out.reserve_bytes(text.len().checked_mul(2).ok_or(Error::Limit)?.max(1))?;
+    write!(out, "{}", HexField(text.as_bytes()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn state(ui: &Controller) -> Result<String> {
+    let mut out = String::new();
+    write_state(ui, &mut Reply::new(&mut out))?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1117,6 +1147,18 @@ mod tests {
     use super::*;
     use td_ui::editor::Event;
     use td_ui::editor_model::{Command, Selection};
+
+    fn page(
+        ui: &Controller,
+        tab: TabId,
+        revision: u64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<String> {
+        let mut out = String::new();
+        write_page(ui, tab, revision, offset, limit, &mut Reply::new(&mut out))?;
+        Ok(out)
+    }
 
     #[test]
     fn line_number_mode_is_default_on_revision_checked_and_nonediting() {
@@ -2818,5 +2860,48 @@ mod tests {
         assert_eq!(oversized.execute(&mut ui), Err(Error::Limit));
         assert_eq!(state(&ui), before);
         assert_eq!(ui.editor().document(1).unwrap().text(), "aλz");
+    }
+
+    #[test]
+    fn page_writer_appends_only_a_complete_scalar_aligned_reply() {
+        let mut ui = Controller::default();
+        ui.dispatch(Event::Load("aλ🚀z".as_bytes())).unwrap();
+        let query = Request::parse(b"1\t17\ttext\t1\t0\t3\t4").unwrap();
+        let mut out = String::from("prefix");
+        query.response_into(&ui, &mut Reply::new(&mut out)).unwrap();
+        assert_eq!(out, "prefix1\t17\tok\t7\tf09f9a80");
+        let stale = Request::parse(b"1\t17\ttext\t1\t1\t3\t4").unwrap();
+        assert_eq!(
+            stale.response_into(&ui, &mut Reply::new(&mut out)),
+            Err(Error::StaleRevision)
+        );
+        assert_eq!(out, "prefix1\t17\tok\t7\tf09f9a80");
+    }
+
+    #[test]
+    fn controller_state_reuses_an_existing_reply_and_rejects_overflow() {
+        let mut ui = Controller::default();
+        for _ in 0..16 {
+            ui.dispatch(Event::New).unwrap();
+        }
+        let request = Request::parse(b"1\t8\tstate").unwrap();
+        let mut out = String::with_capacity(MAX_FRAME);
+        let ptr = out.as_ptr();
+        request
+            .response_into(&ui, &mut Reply::new(&mut out))
+            .unwrap();
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out.matches("\ttab=").count(), 16);
+        assert_eq!(out.matches("\tview=").count(), 16);
+        assert!(out.ends_with(",-"));
+        let line_len = out.len();
+        out.clear();
+        out.push_str(&"x".repeat(MAX_FRAME - line_len + 1));
+        let original_len = out.len();
+        assert_eq!(
+            request.response_into(&ui, &mut Reply::new(&mut out)),
+            Err(Error::Limit)
+        );
+        assert_eq!(out.len(), original_len);
     }
 }

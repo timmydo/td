@@ -94,7 +94,7 @@ An error response is `1 ID error CODE HEX_DIAGNOSTIC`. A recoverable request
 ID is echoed even if the command name is missing or later arguments are
 invalid. Failures before a valid ID is parsed use zero: frame-size, ASCII
 and version checks precede ID parsing. Replay uses this same envelope helper,
-and both response lines are rendered by td-ui's `ok` and
+and both response lines are rendered by td-ui's `ok`, `Reply` and
 `Refusal::response`: the editor's `Refusal` is the toolkit's
 `Refusal<Error>`, and the transport's own `protocol` and `limit` map onto
 the editor's codes of the same name.
@@ -1130,6 +1130,12 @@ admission and output, not the duration of a synchronous admitted model command.
 
 ## Text response
 
+Replay and the native adapter use the same read-only parser and writer
+for `state` and `text`. `Request::response_into` appends a complete
+success line to caller storage or preserves earlier bytes on refusal.
+A text page streams its borrowed UTF-8 bytes as hex after reserving
+space for the field.
+
 Success is `1 ID ok NEXT HEX_TEXT`. `TAB` may name an inactive tab. Missing
 tabs return `missing-tab`; a changed revision returns `stale-revision`, even
 if Undo restored the same bytes. Revision is checked when answering, not just
@@ -1340,6 +1346,8 @@ Success begins `1 ID ok` followed by these tab-separated fields, in order:
    desired column is `-`. View coordinates are the existing controller's
    zero-based visual row/column origin, not document byte offsets.
 
+The controller writes all rows directly into the bounded reply. A storage
+refusal discards the entire line and keeps the caller's earlier bytes.
 There are at most 64 tab/view pairs. No text bytes, file path, title, dictionary,
 pending dialog/job or spelling range is serialized by this controller-only
 snapshot. Its generation means local UI state, **not** a submitted buffer,
