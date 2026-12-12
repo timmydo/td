@@ -66,6 +66,83 @@ impl Readback {
         + 3 * (usize::MAX.ilog10() as usize + 1);
 }
 
+/// A text or frame-page success sized before reserving output storage.
+pub struct ReadbackReply {
+    header: [u8; Readback::MAX_PREFIX],
+    header_len: usize,
+    total: usize,
+}
+
+impl Readback {
+    /// The byte count is the original RGB or UTF-8 length, before hex.
+    /// Framing still checks the final transport ceiling.
+    pub fn reply(&self, id: u64, bytes: usize) -> super::Result<ReadbackReply> {
+        use super::{Error::Limit, HexField, Success};
+        let mut header = [0; Self::MAX_PREFIX];
+        let header_len = Success {
+            id,
+            body: format_args!("{self}\t"),
+        }
+        .measure(&mut header)?;
+        if header_len > header.len() {
+            return Err(Limit);
+        }
+        let total = header_len
+            .checked_add(HexField::encoded_len(bytes)?)
+            .ok_or(Limit)?;
+        Ok(ReadbackReply {
+            header,
+            header_len,
+            total,
+        })
+    }
+}
+
+impl ReadbackReply {
+    pub fn line_bytes(&self) -> usize {
+        self.total
+    }
+
+    /// Short storage stays intact. Discard the line if the input length
+    /// differs from the one supplied for sizing.
+    fn write_into(
+        &self,
+        out: &mut [u8],
+        encode: impl FnOnce(&mut [u8]) -> Option<usize>,
+    ) -> super::Result<()> {
+        use super::Error::Limit;
+        let line = out.get_mut(..self.total).ok_or(Limit)?;
+        let (head, field) = line.split_at_mut_checked(self.header_len).ok_or(Limit)?;
+        head.copy_from_slice(self.header.get(..self.header_len).ok_or(Limit)?);
+        let written = encode(field).ok_or(Limit)?;
+        if written == 0 && field.len() == 1 {
+            field.fill(b'-');
+        } else if written != field.len() {
+            return Err(Limit);
+        }
+        Ok(())
+    }
+
+    pub fn write_bytes(&self, out: &mut [u8], bytes: &[u8]) -> super::Result<()> {
+        self.write_into(out, |field| crate::hex_into(bytes, field))
+    }
+
+    pub fn write_text(
+        &self,
+        out: &mut [u8],
+        mut chars: impl Iterator<Item = char>,
+    ) -> super::Result<()> {
+        self.write_into(out, |field| {
+            chars.try_fold(0, |used, scalar| {
+                let mut scratch = [0; 4];
+                let bytes = scalar.encode_utf8(&mut scratch).as_bytes();
+                let written = crate::hex_into(bytes, field.get_mut(used..)?)?;
+                used.checked_add(written)
+            })
+        })
+    }
+}
+
 impl core::fmt::Display for Readback {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -435,5 +512,43 @@ mod tests {
             storage.as_slice(),
             format!("1\t{id}\tok\t{n}\t{n}\t{n}\t").as_bytes()
         );
+    }
+
+    #[test]
+    fn readback_writes_exact_lines_and_rejects_size_mismatches() -> super::super::Result<()> {
+        use super::super::{Error::Limit, MAX_FRAME};
+        let text = Readback::Text {
+            rows: 2,
+            columns: 8,
+        };
+        let input = "é\n猫";
+        let reply = text.reply(9, input.len())?;
+        const EXPECTED: &[u8] = b"1\t9\tok\t2\t8\tc3a90ae78cab";
+        assert_eq!(reply.line_bytes(), EXPECTED.len());
+        let mut short = [42; EXPECTED.len() - 1];
+        assert_eq!(reply.write_text(&mut short, input.chars()), Err(Limit));
+        assert!(short.iter().all(|b| *b == 42));
+        let mut out = [42; EXPECTED.len()];
+        assert_eq!(reply.write_text(&mut out, "".chars()), Err(Limit));
+        assert_eq!(reply.write_text(&mut out, "too long".chars()), Err(Limit));
+        reply.write_text(&mut out, input.chars())?;
+        assert_eq!(&out, EXPECTED);
+        let page = Readback::FramePage {
+            width: 3,
+            height: 1,
+            offset: 9,
+        };
+        let empty = page.reply(10, 0)?;
+        assert_eq!(empty.write_bytes(&mut out, b"x"), Err(Limit));
+        out.fill(42);
+        empty.write_bytes(&mut out, b"")?;
+        assert_eq!(
+            out.get(..empty.line_bytes()),
+            Some(b"1\t10\tok\t3\t1\t9\t-".as_slice())
+        );
+        assert_eq!(out.get(empty.line_bytes()), Some(&42));
+        assert!(text.reply(1, MAX_FRAME)?.line_bytes() > MAX_FRAME);
+        assert!(matches!(page.reply(u64::MAX, usize::MAX / 2), Err(Limit)));
+        Ok(())
     }
 }

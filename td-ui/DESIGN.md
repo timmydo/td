@@ -1473,9 +1473,10 @@ below denote literal Tabs.
   LIMIT 1 to 256 KiB (`PAGE_BYTES`), an offset past the end `protocol`.
   The controller admits the pixel buffer and one complete page reply. An empty
   page at the end carries the same dash as other empty byte fields.
-  For both text and page replies, the no_std codec defines the
-  `Readback` dimensions, prefix space and hex byte count. The UI fills
-  the reserved line and the transport checks the final frame size.
+  The no_std `Readback::reply` sizes the complete line from the
+  dimensions and input byte count. The UI reserves storage once and
+  lends it to `ReadbackReply`, which writes the header and encodes
+  the RGB bytes or UTF-8 scalars directly. The transport checks size.
 - A generic verb (`VERBS`) with fields it does not take: `protocol`,
   at the router. Anything else reaches the consumer's `request` with
   a `CustomReply`. The consumer validates its arguments, then sends

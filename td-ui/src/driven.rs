@@ -294,18 +294,15 @@ fn dispatch<C: Controller>(
                     let frame = paint_in(admission, scene).map_err(wire)?;
                     let end = offset.saturating_add(limit).min(frame.rgb.len());
                     let page = frame.rgb.get(offset..end).ok_or(Protocol)?;
-                    hex_reply(
-                        admission,
-                        out,
-                        id,
-                        Readback::FramePage {
-                            width: frame.surface.width,
-                            height: frame.surface.height,
-                            offset,
-                        },
-                        page.len(),
-                        |field| td_encoding::hex_into(page, field),
-                    )
+                    let reply = Readback::FramePage {
+                        width: frame.surface.width,
+                        height: frame.surface.height,
+                        offset,
+                    }
+                    .reply(id, page.len())?;
+                    hex_reply(admission, out, reply.line_bytes(), |field| {
+                        reply.write_bytes(field, page)
+                    })
                 })?
                 .map_err(Into::into);
         }
@@ -333,28 +330,19 @@ fn dispatch<C: Controller>(
 fn hex_reply(
     admission: &dyn td_alloc::Reservations,
     out: &mut String,
-    id: u64,
-    fields: Readback,
-    byte_count: usize,
-    encode: impl FnOnce(&mut [u8]) -> Option<usize>,
+    length: usize,
+    encode: impl FnOnce(&mut [u8]) -> control::Result<()>,
 ) -> control::Result<()> {
     use control::Error::Limit;
-    let mut scratch = [0; Readback::MAX_PREFIX];
-    let prefix = control::ok_into(id, format_args!("{fields}\t"), &mut scratch)?;
-    let encoded = control::HexField::encoded_len(byte_count)?;
-    let length = prefix.len().checked_add(encoded).ok_or(Limit)?;
     td_alloc::reserve_string_in(admission, out, length).map_err(|_| Limit)?;
-    let mut reply = core::mem::take(out).into_bytes();
-    td_alloc::resize_in(admission, &mut reply, length, 0).map_err(|_| Limit)?;
-    let (header, field) = reply.split_at_mut_checked(prefix.len()).ok_or(Limit)?;
-    header.copy_from_slice(prefix.as_bytes());
-    if byte_count == 0 {
-        field.fill(b'-');
-    } else if encode(field) != Some(encoded) {
-        return Err(Limit);
+    let mut bytes = core::mem::take(out).into_bytes();
+    td_alloc::resize_in(admission, &mut bytes, length, 0).map_err(|_| Limit)?;
+    let result = encode(&mut bytes);
+    if result.is_err() {
+        bytes.clear();
     }
-    *out = String::from_utf8(reply).map_err(|_| control::Error::Protocol)?;
-    Ok(())
+    *out = String::from_utf8(bytes).map_err(|_| control::Error::Protocol)?;
+    result
 }
 
 /// `N` then, per action, its name and, each in hex with `-` for none, its
@@ -429,24 +417,14 @@ fn text_reply(
 ) -> control::Result<()> {
     with_text(admission, composition, |visible| {
         let grid = visible.grid();
-        hex_reply(
-            admission,
-            out,
-            id,
-            Readback::Text {
-                rows: grid.rows(),
-                columns: grid.columns(),
-            },
-            visible.utf8_len(),
-            |field| {
-                visible.chars().try_fold(0, |used, scalar| {
-                    let mut scratch = [0; 4];
-                    let bytes = scalar.encode_utf8(&mut scratch).as_bytes();
-                    let written = td_encoding::hex_into(bytes, field.get_mut(used..)?)?;
-                    Some(used + written)
-                })
-            },
-        )
+        let reply = Readback::Text {
+            rows: grid.rows(),
+            columns: grid.columns(),
+        }
+        .reply(id, visible.utf8_len())?;
+        hex_reply(admission, out, reply.line_bytes(), |line| {
+            reply.write_text(line, visible.chars())
+        })
     })
     .map_err(wire)?
 }
