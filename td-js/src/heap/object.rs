@@ -1,0 +1,849 @@
+//! Objects, shapes, symbols and environments (td-js/DESIGN.md, "Values
+//! and the heap"). An object's properties are laid out by a shape, a
+//! hidden class shared through a transition tree, until it holds more
+//! than `MAX_SHAPE_PROPERTIES`, deletes one or changes one's attributes;
+//! then it keeps its own dictionary.
+
+use super::{Edge, Fault, Heap, Termination};
+use crate::value::{EnvRef, ObjRef, ShapeRef, StrRef, SymRef, Value};
+use td_alloc::{Budget, BudgetVec};
+
+/// Property slots an object holds inline; the rest overflow.
+pub const INLINE_SLOTS: usize = 4;
+/// The most properties one shape chain lays out (initial).
+pub const MAX_SHAPE_PROPERTIES: u32 = 128;
+/// The most transitions a shape records; past them a new shape is made
+/// unshared (initial).
+pub const MAX_TRANSITIONS: u32 = 64;
+
+/// A property's attributes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attrs(u8);
+
+impl Attrs {
+    pub const WRITABLE: u8 = 1;
+    pub const ENUMERABLE: u8 = 2;
+    pub const CONFIGURABLE: u8 = 4;
+    /// Writable, enumerable and configurable, as an assignment makes.
+    pub const DEFAULT: Attrs = Attrs(7);
+    pub fn new(bits: u8) -> Attrs {
+        Attrs(bits & 7)
+    }
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// A property key: an interned string or a symbol, compared by identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyKey {
+    String(StrRef),
+    Symbol(SymRef),
+}
+
+impl PropertyKey {
+    pub fn value(self) -> Value {
+        match self {
+            PropertyKey::String(r) => r.into(),
+            PropertyKey::Symbol(r) => r.into(),
+        }
+    }
+}
+
+pub enum Class {
+    Ordinary,
+    /// A function's object; its code joins with the compiler.
+    Closure {
+        env: EnvRef,
+    },
+}
+
+pub(crate) struct Entry {
+    /// `None` once deleted.
+    pub(crate) key: Option<PropertyKey>,
+    pub(crate) attrs: Attrs,
+}
+
+/// An object's own property table, its entries in slot order.
+pub(crate) struct Dict {
+    pub(crate) entries: BudgetVec<Entry>,
+    /// Open-addressed: an entry's index plus one, 0 for empty. A deleted
+    /// entry keeps its slot until the table is rebuilt.
+    pub(crate) index: BudgetVec<u32>,
+    pub(crate) live: u32,
+}
+
+pub(crate) enum Props {
+    Shaped(ShapeRef),
+    Dict(Dict),
+}
+
+pub struct Object {
+    pub(crate) props: Props,
+    pub(crate) proto: Option<ObjRef>,
+    pub(crate) class: Class,
+    /// Slots in use: the shape's property count, or the dictionary's
+    /// entries, deleted ones included.
+    pub(crate) len: u32,
+    pub(crate) inline: [Value; INLINE_SLOTS],
+    /// Slots past the inline ones; its length is `len - INLINE_SLOTS`.
+    pub(crate) overflow: Option<BudgetVec<Value>>,
+}
+
+pub struct Shape {
+    pub(crate) parent: Option<ShapeRef>,
+    /// `None` only for the root shape.
+    pub(crate) key: Option<PropertyKey>,
+    pub(crate) attrs: Attrs,
+    /// Properties laid out, this one's slot being `count - 1`.
+    pub(crate) count: u32,
+    /// Transitions, weak: a child lives while an object or a child of its
+    /// own holds it, and the collector unlinks it when none does.
+    pub(crate) first_child: Option<ShapeRef>,
+    pub(crate) next_sibling: Option<ShapeRef>,
+    pub(crate) children: u32,
+}
+
+impl Shape {
+    pub(crate) fn root() -> Shape {
+        Shape {
+            parent: None,
+            key: None,
+            attrs: Attrs::DEFAULT,
+            count: 0,
+            first_child: None,
+            next_sibling: None,
+            children: 0,
+        }
+    }
+}
+
+pub struct Symbol {
+    pub(crate) description: Option<StrRef>,
+}
+
+/// A closure's captured bindings; the compiler decides their layout.
+pub struct Env {
+    pub(crate) parent: Option<EnvRef>,
+    pub(crate) slots: BudgetVec<Value>,
+}
+
+impl Object {
+    pub(crate) fn slot(&self, index: u32) -> Option<Value> {
+        let index = index as usize;
+        match index.checked_sub(INLINE_SLOTS) {
+            None => self.inline.get(index).copied(),
+            Some(over) => self.overflow.as_ref()?.get(over).copied(),
+        }
+    }
+
+    fn slot_mut(&mut self, index: u32) -> Option<&mut Value> {
+        let index = index as usize;
+        match index.checked_sub(INLINE_SLOTS) {
+            None => self.inline.get_mut(index),
+            Some(over) => self.overflow.as_mut()?.get_mut(over),
+        }
+    }
+
+    /// Makes room for one more slot.
+    fn reserve_slot(&mut self, budget: &Budget) -> Result<(), Termination> {
+        let need = (self.len as usize).saturating_add(1);
+        let Some(over) = need.checked_sub(INLINE_SLOTS).filter(|&n| n > 0) else {
+            return Ok(());
+        };
+        match &mut self.overflow {
+            Some(v) => {
+                if over > v.capacity() {
+                    BudgetVec::try_reserve(v, over.saturating_sub(v.len()))?;
+                }
+            }
+            None => self.overflow = Some(td_alloc::BudgetVec::with_capacity(budget, 4)?),
+        }
+        Ok(())
+    }
+
+    /// Appends a slot holding `value`, into room `reserve_slot` made.
+    fn add_slot(&mut self, value: Value) -> Result<(), Termination> {
+        let index = self.len;
+        // Counted before anything is written, so a refusal writes nothing.
+        let len = index.checked_add(1).ok_or(Fault::CounterOverflow)?;
+        if (index as usize) < INLINE_SLOTS {
+            *self.inline.get_mut(index as usize).ok_or(Fault::Corrupt)? = value;
+        } else {
+            let over = self.overflow.as_mut().ok_or(Fault::Corrupt)?;
+            over.push_within_capacity(value)
+                .map_err(|_| Fault::Corrupt)?;
+        }
+        self.len = len;
+        Ok(())
+    }
+}
+
+impl Dict {
+    pub(crate) fn find(&self, key: PropertyKey, hash: u64) -> Option<u32> {
+        let mask = self.index.len().checked_sub(1)?;
+        let mut slot = (hash as usize) & mask;
+        for _ in 0..self.index.len() {
+            let entry = (*self.index.get(slot)?).checked_sub(1)?;
+            if self.entries.get(entry as usize)?.key == Some(key) {
+                return Some(entry);
+            }
+            slot = (slot + 1) & mask;
+        }
+        None
+    }
+
+    fn place(&mut self, entry: u32, hash: u64) -> Result<(), Termination> {
+        let mask = self.index.len().checked_sub(1).ok_or(Fault::Corrupt)?;
+        let mut slot = (hash as usize) & mask;
+        for _ in 0..self.index.len() {
+            let cell = self.index.get_mut(slot).ok_or(Fault::Corrupt)?;
+            if *cell == 0 {
+                *cell = entry.checked_add(1).ok_or(Fault::CounterOverflow)?;
+                return Ok(());
+            }
+            slot = (slot + 1) & mask;
+        }
+        Err(Fault::Corrupt.into())
+    }
+
+    /// Re-places every live entry, the table's size kept.
+    fn reindex(&mut self, hash: impl Fn(PropertyKey) -> u64) -> Result<(), Termination> {
+        for cell in self.index.iter_mut() {
+            *cell = 0;
+        }
+        let len = u32::try_from(self.entries.len()).map_err(|_| Fault::CounterOverflow)?;
+        for entry in 0..len {
+            if let Some(key) = self.entries.get(entry as usize).and_then(|e| e.key) {
+                self.place(entry, hash(key))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn index_size(entries: usize) -> Result<usize, Termination> {
+    entries
+        .saturating_mul(2)
+        .max(8)
+        .checked_next_power_of_two()
+        .ok_or(Fault::CounterOverflow.into())
+}
+
+impl Heap {
+    pub(crate) fn key_hash(hash_key: [u64; 2], key: PropertyKey) -> u64 {
+        let bits = key.value().bits();
+        crate::scope::siphash_units::<1, 3>(hash_key, (0..4).map(|i| (bits >> (16 * i)) as u16))
+    }
+
+    pub(crate) fn obj(&self, r: ObjRef) -> Result<&Object, Termination> {
+        self.objects.get(r.0).ok_or(Fault::StaleHandle.into())
+    }
+
+    fn obj_mut(&mut self, r: ObjRef) -> Result<&mut Object, Termination> {
+        self.objects.get_mut(r.0).ok_or(Fault::StaleHandle.into())
+    }
+
+    fn shape(&self, r: ShapeRef) -> Result<&Shape, Termination> {
+        self.shapes.get(r.0).ok_or(Fault::Corrupt.into())
+    }
+
+    fn check_key(&self, key: PropertyKey) -> Result<(), Termination> {
+        match key {
+            PropertyKey::String(r) => {
+                if !self.str_ref(r)?.atom {
+                    return Err(Fault::NotAtom.into());
+                }
+            }
+            PropertyKey::Symbol(r) => {
+                self.symbols.get(r.0).ok_or(Fault::StaleHandle)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_object(&mut self, object: Object) -> Result<ObjRef, Termination> {
+        self.retry(|h| {
+            h.reserve_gray()?;
+            Ok(h.objects.make_room()?)
+        })?;
+        let r = self.objects.occupy(object).map_err(|_| Fault::Corrupt)?;
+        Ok(ObjRef(r))
+    }
+
+    fn new_object(&self, proto: Option<ObjRef>, class: Class) -> Object {
+        Object {
+            props: Props::Shaped(self.root_shape),
+            proto,
+            class,
+            len: 0,
+            inline: [Value::UNDEFINED; INLINE_SLOTS],
+            overflow: None,
+        }
+    }
+
+    /// A new ordinary object with no properties.
+    pub fn alloc_object(&mut self, proto: Option<ObjRef>) -> Result<ObjRef, Termination> {
+        let pins = [Edge::Value(proto.map_or(Value::NULL, Value::from))];
+        self.pinned(&pins, |h| {
+            h.safepoint()?;
+            let object = h.new_object(proto, Class::Ordinary);
+            h.insert_object(object)
+        })
+    }
+
+    /// A new function object closing over `env`.
+    pub fn alloc_closure(
+        &mut self,
+        proto: Option<ObjRef>,
+        env: EnvRef,
+    ) -> Result<ObjRef, Termination> {
+        let pins = [
+            Edge::Value(proto.map_or(Value::NULL, Value::from)),
+            Edge::Env(env),
+        ];
+        self.pinned(&pins, |h| {
+            h.safepoint()?;
+            let object = h.new_object(proto, Class::Closure { env });
+            h.insert_object(object)
+        })
+    }
+
+    pub fn closure_env(&self, r: ObjRef) -> Result<Option<EnvRef>, Termination> {
+        Ok(match self.obj(r)?.class {
+            Class::Closure { env } => Some(env),
+            Class::Ordinary => None,
+        })
+    }
+
+    pub fn proto(&self, r: ObjRef) -> Result<Option<ObjRef>, Termination> {
+        Ok(self.obj(r)?.proto)
+    }
+
+    pub fn set_proto(&mut self, r: ObjRef, proto: Option<ObjRef>) -> Result<(), Termination> {
+        if let Some(p) = proto {
+            self.obj(p)?;
+        }
+        self.obj_mut(r)?.proto = proto;
+        Ok(())
+    }
+
+    /// Where `key` lives in `object`: its slot and attributes.
+    fn lookup(
+        &self,
+        object: &Object,
+        key: PropertyKey,
+    ) -> Result<Option<(u32, Attrs)>, Termination> {
+        match &object.props {
+            Props::Shaped(top) => {
+                let mut at = *top;
+                // A chain is at most MAX_SHAPE_PROPERTIES long, plus its root.
+                for _ in 0..=MAX_SHAPE_PROPERTIES {
+                    let shape = self.shape(at)?;
+                    if shape.key == Some(key) {
+                        let slot = shape.count.checked_sub(1).ok_or(Fault::Corrupt)?;
+                        return Ok(Some((slot, shape.attrs)));
+                    }
+                    match shape.parent {
+                        Some(parent) => at = parent,
+                        None => return Ok(None),
+                    }
+                }
+                Err(Fault::Corrupt.into())
+            }
+            Props::Dict(dict) => Ok(dict
+                .find(key, Self::key_hash(self.hash_key, key))
+                .and_then(|e| Some((e, dict.entries.get(e as usize)?.attrs)))),
+        }
+    }
+
+    /// `key`'s own value and attributes on `r`, if it has one.
+    pub fn get_own(
+        &self,
+        r: ObjRef,
+        key: PropertyKey,
+    ) -> Result<Option<(Value, Attrs)>, Termination> {
+        self.check_key(key)?;
+        let object = self.obj(r)?;
+        let Some((slot, attrs)) = self.lookup(object, key)? else {
+            return Ok(None);
+        };
+        let value = object.slot(slot).ok_or(Fault::Corrupt)?;
+        Ok(Some((value, attrs)))
+    }
+
+    pub fn property_count(&self, r: ObjRef) -> Result<u32, Termination> {
+        let object = self.obj(r)?;
+        Ok(match &object.props {
+            Props::Shaped(_) => object.len,
+            Props::Dict(dict) => dict.live,
+        })
+    }
+
+    /// Whether `r` keeps its own dictionary rather than a shared shape.
+    pub fn is_dictionary(&self, r: ObjRef) -> Result<bool, Termination> {
+        Ok(matches!(self.obj(r)?.props, Props::Dict(_)))
+    }
+
+    /// Appends `r`'s own keys, in the order they were added, to `out`.
+    /// `out` is the caller's storage, and this reads the heap without
+    /// collecting: a refusal is out of memory here, and a caller whose
+    /// storage shares the heap's budget may collect and ask again.
+    pub fn own_keys(&self, r: ObjRef, out: &mut BudgetVec<PropertyKey>) -> Result<(), Termination> {
+        let base = out.len();
+        let done = self.own_keys_into(r, out);
+        // Whatever failed, `out` holds what it held before.
+        if done.is_err() {
+            out.truncate(base);
+        }
+        done
+    }
+
+    fn own_keys_into(
+        &self,
+        r: ObjRef,
+        out: &mut BudgetVec<PropertyKey>,
+    ) -> Result<(), Termination> {
+        let object = self.obj(r)?;
+        let base = out.len();
+        match &object.props {
+            Props::Shaped(top) => {
+                BudgetVec::try_reserve(out, object.len as usize)?;
+                let mut at = Some(*top);
+                for _ in 0..=MAX_SHAPE_PROPERTIES {
+                    let Some(r) = at else { break };
+                    let shape = self.shape(r)?;
+                    if let Some(key) = shape.key {
+                        out.push_within_capacity(key).map_err(|_| Fault::Corrupt)?;
+                    }
+                    at = shape.parent;
+                }
+                // A chain longer than any shape's is corrupt, as `lookup`
+                // finds it.
+                if at.is_some() {
+                    return Err(Fault::Corrupt.into());
+                }
+                out.get_mut(base..).ok_or(Fault::Corrupt)?.reverse();
+            }
+            Props::Dict(dict) => {
+                BudgetVec::try_reserve(out, dict.live as usize)?;
+                for key in dict.entries.iter().filter_map(|e| e.key) {
+                    out.push_within_capacity(key).map_err(|_| Fault::Corrupt)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets an existing own property's value, never allocating: false when
+    /// `r` has no such property.
+    pub fn set_own(
+        &mut self,
+        r: ObjRef,
+        key: PropertyKey,
+        value: Value,
+    ) -> Result<bool, Termination> {
+        self.check(value)?;
+        self.check_key(key)?;
+        let object = self.obj(r)?;
+        let Some((slot, _)) = self.lookup(object, key)? else {
+            return Ok(false);
+        };
+        *self.obj_mut(r)?.slot_mut(slot).ok_or(Fault::Corrupt)? = value;
+        Ok(true)
+    }
+
+    /// Defines or redefines `key` on `r` with `value` and `attrs`.
+    pub fn define_own(
+        &mut self,
+        r: ObjRef,
+        key: PropertyKey,
+        value: Value,
+        attrs: Attrs,
+    ) -> Result<(), Termination> {
+        let pins = [
+            Edge::Value(r.into()),
+            Edge::Value(key.value()),
+            Edge::Value(value),
+        ];
+        self.pinned(&pins, |h| {
+            h.check_key(key)?;
+            h.safepoint()?;
+            h.define_pinned(r, key, value, attrs)
+        })
+    }
+
+    fn define_pinned(
+        &mut self,
+        r: ObjRef,
+        key: PropertyKey,
+        value: Value,
+        attrs: Attrs,
+    ) -> Result<(), Termination> {
+        if let Some((slot, old)) = self.lookup(self.obj(r)?, key)? {
+            if old != attrs {
+                self.make_dictionary(r)?;
+                let hash = Self::key_hash(self.hash_key, key);
+                let Props::Dict(dict) = &mut self.obj_mut(r)?.props else {
+                    return Err(Fault::Corrupt.into());
+                };
+                let entry = dict.find(key, hash).ok_or(Fault::Corrupt)?;
+                dict.entries
+                    .get_mut(entry as usize)
+                    .ok_or(Fault::Corrupt)?
+                    .attrs = attrs;
+            }
+            *self.obj_mut(r)?.slot_mut(slot).ok_or(Fault::Corrupt)? = value;
+            return Ok(());
+        }
+        let object = self.obj(r)?;
+        match object.props {
+            Props::Shaped(_) if object.len < MAX_SHAPE_PROPERTIES => {
+                self.add_shaped(r, key, value, attrs)
+            }
+            _ => {
+                self.make_dictionary(r)?;
+                self.add_dictionary(r, key, value, attrs)
+            }
+        }
+    }
+
+    fn add_shaped(
+        &mut self,
+        r: ObjRef,
+        key: PropertyKey,
+        value: Value,
+        attrs: Attrs,
+    ) -> Result<(), Termination> {
+        self.retry(|h| {
+            let object = h.objects.get_mut(r.0).ok_or(Fault::StaleHandle)?;
+            object.reserve_slot(&h.budget)
+        })?;
+        let Props::Shaped(parent) = self.obj(r)?.props else {
+            return Err(Fault::Corrupt.into());
+        };
+        // A transition found is used before anything can collect it (it is
+        // weak, and nothing holds it yet); only a new shape needs room,
+        // reserved after the search found none. A collection then may free
+        // a transition, never make one, so the miss stands; `parent` is
+        // held by `r`, which the caller pinned.
+        let child = match self.find_transition(parent, key, attrs)? {
+            Some(child) => child,
+            None => {
+                self.retry(|h| {
+                    h.reserve_gray()?;
+                    Ok(h.shapes.make_room()?)
+                })?;
+                self.new_shape(parent, key, attrs)?
+            }
+        };
+        let object = self.obj_mut(r)?;
+        object.add_slot(value)?;
+        object.props = Props::Shaped(child);
+        Ok(())
+    }
+
+    fn find_transition(
+        &self,
+        parent: ShapeRef,
+        key: PropertyKey,
+        attrs: Attrs,
+    ) -> Result<Option<ShapeRef>, Termination> {
+        let shape = self.shape(parent)?;
+        let mut at = shape.first_child;
+        for _ in 0..shape.children {
+            let Some(r) = at else { break };
+            let child = self.shape(r)?;
+            if child.key == Some(key) && child.attrs == attrs {
+                return Ok(Some(r));
+            }
+            at = child.next_sibling;
+        }
+        Ok(None)
+    }
+
+    /// A new shape from a reserved slot, recorded as `parent`'s
+    /// transition while it has room for one.
+    fn new_shape(
+        &mut self,
+        parent: ShapeRef,
+        key: PropertyKey,
+        attrs: Attrs,
+    ) -> Result<ShapeRef, Termination> {
+        let p = self.shape(parent)?;
+        let linked = p.children < MAX_TRANSITIONS;
+        let shape = Shape {
+            parent: Some(parent),
+            key: Some(key),
+            attrs,
+            count: p.count.checked_add(1).ok_or(Fault::CounterOverflow)?,
+            first_child: None,
+            next_sibling: if linked { p.first_child } else { None },
+            children: 0,
+        };
+        let child = ShapeRef(self.shapes.occupy(shape).map_err(|_| Fault::Corrupt)?);
+        if linked {
+            let p = self.shapes.get_mut(parent.0).ok_or(Fault::Corrupt)?;
+            p.first_child = Some(child);
+            p.children = p.children.saturating_add(1);
+        }
+        Ok(child)
+    }
+
+    /// Gives `r` its own dictionary, its properties in their order.
+    fn make_dictionary(&mut self, r: ObjRef) -> Result<(), Termination> {
+        let object = self.obj(r)?;
+        let Props::Shaped(top) = object.props else {
+            return Ok(());
+        };
+        let len = object.len as usize;
+        let mut dict = self.retry(|h| {
+            Ok(Dict {
+                entries: td_alloc::BudgetVec::with_capacity(&h.budget, len.saturating_add(1))?,
+                index: BudgetVec::filled(&h.budget, index_size(len.saturating_add(1))?, 0)?,
+                live: 0,
+            })
+        })?;
+        for _ in 0..len {
+            let blank = Entry {
+                key: None,
+                attrs: Attrs::DEFAULT,
+            };
+            dict.entries
+                .push_within_capacity(blank)
+                .map_err(|_| Fault::Corrupt)?;
+        }
+        let mut at = Some(top);
+        for _ in 0..=MAX_SHAPE_PROPERTIES {
+            let Some(s) = at else { break };
+            let shape = self.shape(s)?;
+            if let Some(key) = shape.key {
+                let slot = shape.count.checked_sub(1).ok_or(Fault::Corrupt)?;
+                let entry = dict.entries.get_mut(slot as usize).ok_or(Fault::Corrupt)?;
+                entry.key = Some(key);
+                entry.attrs = shape.attrs;
+            }
+            at = shape.parent;
+        }
+        if at.is_some() {
+            return Err(Fault::Corrupt.into());
+        }
+        dict.live = u32::try_from(len).map_err(|_| Fault::CounterOverflow)?;
+        let hash_key = self.hash_key;
+        dict.reindex(|k| Self::key_hash(hash_key, k))?;
+        self.obj_mut(r)?.props = Props::Dict(dict);
+        Ok(())
+    }
+
+    fn add_dictionary(
+        &mut self,
+        r: ObjRef,
+        key: PropertyKey,
+        value: Value,
+        attrs: Attrs,
+    ) -> Result<(), Termination> {
+        let hash_key = self.hash_key;
+        self.compact(r)?;
+        self.retry(|h| {
+            let budget = &h.budget;
+            let object = h.objects.get_mut(r.0).ok_or(Fault::StaleHandle)?;
+            object.reserve_slot(budget)?;
+            let Props::Dict(dict) = &mut object.props else {
+                return Err(Fault::Corrupt.into());
+            };
+            BudgetVec::try_reserve(&mut dict.entries, 1)?;
+            let size = index_size(dict.entries.len().saturating_add(1))?;
+            if size > dict.index.len() {
+                let index = BudgetVec::filled(budget, size, 0)?;
+                dict.index = index;
+                dict.reindex(|k| Self::key_hash(hash_key, k))?;
+            }
+            Ok(())
+        })?;
+        let object = self.obj_mut(r)?;
+        let entry = object.len;
+        object.add_slot(value)?;
+        let Props::Dict(dict) = &mut object.props else {
+            return Err(Fault::Corrupt.into());
+        };
+        dict.entries
+            .push_within_capacity(Entry {
+                key: Some(key),
+                attrs,
+            })
+            .map_err(|_| Fault::Corrupt)?;
+        dict.place(entry, Self::key_hash(hash_key, key))?;
+        dict.live = dict.live.checked_add(1).ok_or(Fault::CounterOverflow)?;
+        Ok(())
+    }
+
+    /// Squeezes deleted entries out of a dictionary once they are at least
+    /// eight and as many as the live ones, in place.
+    fn compact(&mut self, r: ObjRef) -> Result<(), Termination> {
+        let hash_key = self.hash_key;
+        let object = self.obj_mut(r)?;
+        let Props::Dict(dict) = &object.props else {
+            return Ok(());
+        };
+        let dead = object.len.saturating_sub(dict.live);
+        if dead < 8 || dead < dict.live {
+            return Ok(());
+        }
+        let mut kept = 0u32;
+        for from in 0..object.len {
+            let Props::Dict(dict) = &mut object.props else {
+                return Err(Fault::Corrupt.into());
+            };
+            let Some(key) = dict.entries.get(from as usize).and_then(|e| e.key) else {
+                continue;
+            };
+            if from != kept {
+                let attrs = dict.entries.get(from as usize).ok_or(Fault::Corrupt)?.attrs;
+                let to = dict.entries.get_mut(kept as usize).ok_or(Fault::Corrupt)?;
+                to.key = Some(key);
+                to.attrs = attrs;
+                let value = object.slot(from).ok_or(Fault::Corrupt)?;
+                *object.slot_mut(kept).ok_or(Fault::Corrupt)? = value;
+            }
+            kept = kept.saturating_add(1);
+        }
+        for index in kept..object.len.min(INLINE_SLOTS as u32) {
+            *object.slot_mut(index).ok_or(Fault::Corrupt)? = Value::UNDEFINED;
+        }
+        if let Some(over) = object.overflow.as_mut() {
+            over.truncate((kept as usize).saturating_sub(INLINE_SLOTS));
+        }
+        object.len = kept;
+        let Props::Dict(dict) = &mut object.props else {
+            return Err(Fault::Corrupt.into());
+        };
+        dict.entries.truncate(kept as usize);
+        dict.reindex(|k| Self::key_hash(hash_key, k))?;
+        Ok(())
+    }
+
+    /// Deletes `key` from `r`: false when `r` has no such property.
+    pub fn delete_own(&mut self, r: ObjRef, key: PropertyKey) -> Result<bool, Termination> {
+        let pins = [Edge::Value(r.into()), Edge::Value(key.value())];
+        self.pinned(&pins, |h| {
+            h.check_key(key)?;
+            // A safepoint whether or not there is a property to delete.
+            h.safepoint()?;
+            if h.lookup(h.obj(r)?, key)?.is_none() {
+                return Ok(false);
+            }
+            h.make_dictionary(r)?;
+            let hash = Self::key_hash(h.hash_key, key);
+            let object = h.obj_mut(r)?;
+            let Props::Dict(dict) = &mut object.props else {
+                return Err(Fault::Corrupt.into());
+            };
+            let entry = dict.find(key, hash).ok_or(Fault::Corrupt)?;
+            dict.entries
+                .get_mut(entry as usize)
+                .ok_or(Fault::Corrupt)?
+                .key = None;
+            dict.live = dict.live.saturating_sub(1);
+            *object.slot_mut(entry).ok_or(Fault::Corrupt)? = Value::UNDEFINED;
+            Ok(true)
+        })
+    }
+
+    // Symbols.
+
+    pub fn alloc_symbol(&mut self, description: Option<StrRef>) -> Result<SymRef, Termination> {
+        let pins = [Edge::Value(
+            description.map_or(Value::UNDEFINED, Value::from),
+        )];
+        self.pinned(&pins, |h| {
+            h.safepoint()?;
+            h.retry(|h| Ok(h.symbols.make_room()?))?;
+            let r = h
+                .symbols
+                .occupy(Symbol { description })
+                .map_err(|_| Fault::Corrupt)?;
+            Ok(SymRef(r))
+        })
+    }
+
+    pub fn symbol_description(&self, r: SymRef) -> Result<Option<StrRef>, Termination> {
+        Ok(self.symbols.get(r.0).ok_or(Fault::StaleHandle)?.description)
+    }
+
+    // Environments.
+
+    /// A new environment of `len` bindings, each `undefined`.
+    pub fn alloc_env(&mut self, parent: Option<EnvRef>, len: u32) -> Result<EnvRef, Termination> {
+        let mut pins = [Edge::Value(Value::UNDEFINED)];
+        if let Some(p) = parent {
+            pins = [Edge::Env(p)];
+        }
+        self.pinned(&pins, |h| {
+            h.safepoint()?;
+            // One step, so one refusal is met by at most one collection.
+            let slots = h.retry(|h| {
+                h.reserve_gray()?;
+                h.envs.make_room()?;
+                Ok(BudgetVec::filled(
+                    &h.budget,
+                    len as usize,
+                    Value::UNDEFINED,
+                )?)
+            })?;
+            let r = h
+                .envs
+                .occupy(Env { parent, slots })
+                .map_err(|_| Fault::Corrupt)?;
+            Ok(EnvRef(r))
+        })
+    }
+
+    fn env(&self, r: EnvRef) -> Result<&Env, Termination> {
+        self.envs.get(r.0).ok_or(Fault::StaleHandle.into())
+    }
+
+    pub fn env_parent(&self, r: EnvRef) -> Result<Option<EnvRef>, Termination> {
+        Ok(self.env(r)?.parent)
+    }
+
+    pub fn env_get(&self, r: EnvRef, index: u32) -> Result<Value, Termination> {
+        self.env(r)?
+            .slots
+            .get(index as usize)
+            .copied()
+            .ok_or(Fault::Bound.into())
+    }
+
+    pub fn env_set(&mut self, r: EnvRef, index: u32, value: Value) -> Result<(), Termination> {
+        self.check(value)?;
+        let env = self.envs.get_mut(r.0).ok_or(Fault::StaleHandle)?;
+        *env.slots.get_mut(index as usize).ok_or(Fault::Bound)? = value;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::HeapOptions;
+
+    /// A slot past the count's range is refused before anything is
+    /// written, so the refusal leaves the object as it was ("Collection":
+    /// a refusal leaves every property as it was).
+    #[test]
+    fn add_slot_refuses_before_writing() {
+        let budget = Budget::new(1 << 20).unwrap();
+        let mut heap = Heap::new(&budget, HeapOptions::new([1, 2])).unwrap();
+        let r = heap.alloc_object(None).unwrap();
+        let object = heap.objects.get_mut(r.0).unwrap();
+        object.len = u32::MAX;
+        object.overflow = Some(BudgetVec::with_capacity(&budget, 1).unwrap());
+        assert_eq!(
+            object.add_slot(Value::TRUE),
+            Err(Fault::CounterOverflow.into())
+        );
+        assert_eq!(object.overflow.as_ref().map(|o| o.len()), Some(0));
+        assert_eq!(object.len, u32::MAX);
+    }
+}

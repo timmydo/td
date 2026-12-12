@@ -613,6 +613,15 @@ pub(crate) fn siphash13(key: [u64; 2], units: &[u16]) -> u64 {
 /// SipHash-c-d over UTF-16LE bytes; 2-4 is the instance a test checks
 /// against the standard library's.
 pub(crate) fn siphash<const C: usize, const D: usize>(key: [u64; 2], units: &[u16]) -> u64 {
+    siphash_units::<C, D>(key, units.iter().copied())
+}
+
+/// SipHash-c-d over the UTF-16LE bytes of any run of code units, so a
+/// Latin-1 string and a UTF-16 one holding the same units hash alike.
+pub(crate) fn siphash_units<const C: usize, const D: usize>(
+    key: [u64; 2],
+    units: impl Iterator<Item = u16>,
+) -> u64 {
     let [k0, k1] = key;
     let mut v = [
         k0 ^ 0x736f_6d65_7073_6575,
@@ -634,21 +643,19 @@ pub(crate) fn siphash<const C: usize, const D: usize>(key: [u64; 2], units: &[u1
         v2 = v2.rotate_left(32);
         *v = [v0, v1, v2, v3];
     }
-    let pack = |units: &[u16]| {
-        units
-            .iter()
-            .enumerate()
-            .fold(0u64, |m, (i, &u)| m | (u64::from(u) << (16 * i)))
-    };
-    let (chunks, rest) = units.as_chunks::<4>();
-    for chunk in chunks {
-        let m = pack(chunk);
-        v[3] ^= m;
-        (0..C).for_each(|_| round(&mut v));
-        v[0] ^= m;
+    let mut m = 0u64;
+    let mut count = 0u64;
+    for unit in units {
+        m |= u64::from(unit) << (16 * (count % 4));
+        count = count.wrapping_add(1);
+        if count.is_multiple_of(4) {
+            v[3] ^= m;
+            (0..C).for_each(|_| round(&mut v));
+            v[0] ^= m;
+            m = 0;
+        }
     }
-    let tail = pack(rest);
-    let last = tail | (((units.len() as u64).wrapping_mul(2) & 0xff) << 56);
+    let last = m | ((count.wrapping_mul(2) & 0xff) << 56);
     v[3] ^= last;
     (0..C).for_each(|_| round(&mut v));
     v[0] ^= last;

@@ -1,0 +1,358 @@
+//! The heap verifier: every reference a live referent or a root holds
+//! names a live referent of its kind at its generation, and the arenas,
+//! the atom table and the shape tree keep their invariants. The tests and
+//! the stress mode run it after each collection; it allocates nothing and
+//! never recurses.
+
+use super::arena::{Arena, State, NONE};
+use super::object::{Class, Props, INLINE_SLOTS, MAX_SHAPE_PROPERTIES, MAX_TRANSITIONS};
+use super::string::{Units, MAX_STRING};
+use super::{Edge, Heap};
+use crate::value::{Ref, StrRef, Value};
+
+/// What the verifier found broken, and where.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Corrupt {
+    pub what: &'static str,
+    pub index: u32,
+}
+
+fn fail<T>(what: &'static str, index: u32) -> Result<T, Corrupt> {
+    Err(Corrupt { what, index })
+}
+
+fn check_arena<T>(arena: &Arena<T>, what: &'static str) -> Result<(), Corrupt> {
+    let (mut live, mut free, mut retired) = (0u32, 0u32, 0u32);
+    for (i, slot) in arena.slots.iter().enumerate() {
+        let index = u32::try_from(i).unwrap_or(NONE);
+        if slot.mark {
+            return fail(what, index);
+        }
+        match slot.state {
+            State::Live(_) => live = live.saturating_add(1),
+            State::Free(_) => free = free.saturating_add(1),
+            State::Retired if slot.gen == u16::MAX => retired = retired.saturating_add(1),
+            State::Retired => return fail("retired before its generation was spent", index),
+        }
+    }
+    if live != arena.live || free != arena.free_len || retired != arena.retired {
+        return fail(what, live);
+    }
+    // The free list holds every free slot once: as many steps as free
+    // slots, each to a free one, ending at NONE.
+    let mut at = arena.free;
+    for _ in 0..free {
+        match arena.slots.get(at as usize).map(|s| &s.state) {
+            Some(State::Free(next)) => at = *next,
+            _ => return fail("free list", at),
+        }
+    }
+    if at != NONE {
+        return fail("free list longer than the free slots", at);
+    }
+    Ok(())
+}
+
+impl Heap {
+    fn live_value(&self, value: Value, what: &'static str, index: u32) -> Result<(), Corrupt> {
+        if self.check(value).is_err() {
+            return fail(what, index);
+        }
+        Ok(())
+    }
+
+    fn live_edge(&self, edge: Edge, what: &'static str, index: u32) -> Result<(), Corrupt> {
+        if self.check_edge(edge).is_err() {
+            return fail(what, index);
+        }
+        Ok(())
+    }
+
+    fn live_atom(&self, r: StrRef, what: &'static str, index: u32) -> Result<(), Corrupt> {
+        match self.strings.get(r.0) {
+            Some(s) if s.atom => Ok(()),
+            _ => fail(what, index),
+        }
+    }
+
+    pub fn verify(&self) -> Result<(), Corrupt> {
+        check_arena(&self.objects, "object arena")?;
+        check_arena(&self.strings, "string arena")?;
+        check_arena(&self.symbols, "symbol arena")?;
+        check_arena(&self.shapes, "shape arena")?;
+        check_arena(&self.envs, "environment arena")?;
+        check_arena(&self.roots, "root table")?;
+        self.verify_roots()?;
+        self.verify_objects()?;
+        self.verify_shapes()?;
+        self.verify_strings()?;
+        for index in 0..self.symbols.len() {
+            if let Some(d) = self.symbols.live_at(index).and_then(|s| s.description) {
+                self.live_value(d.into(), "symbol description", index)?;
+            }
+        }
+        for index in 0..self.envs.len() {
+            let Some(env) = self.envs.live_at(index) else {
+                continue;
+            };
+            if let Some(p) = env.parent {
+                self.live_edge(Edge::Env(p), "environment parent", index)?;
+            }
+            for &value in env.slots.iter() {
+                self.live_value(value, "environment slot", index)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_roots(&self) -> Result<(), Corrupt> {
+        // Inside an operation its pins are roots; past them, nothing.
+        for (i, &edge) in self.pins.iter().enumerate() {
+            let index = u32::try_from(i).unwrap_or(NONE);
+            if i < self.pinned {
+                self.live_edge(edge, "pin", index)?;
+            } else if edge != Edge::Value(Value::UNDEFINED) {
+                return fail("pin left after its operation", index);
+            }
+        }
+        if !self.mark_stack.is_empty() {
+            return fail("mark stack left full", 0);
+        }
+        // Room for every referent marking pushes, so it never grows.
+        if self.mark_stack.capacity() < self.gray_room() {
+            return fail("mark stack smaller than the live traced slots", 0);
+        }
+        self.live_edge(Edge::Shape(self.root_shape), "root shape", 0)?;
+        for index in 0..self.roots.len() {
+            if let Some(&value) = self.roots.live_at(index) {
+                self.live_value(value, "root", index)?;
+            }
+        }
+        let mut base = 0u32;
+        for &(start, _) in self.scopes.iter() {
+            if start < base || start as usize > self.locals.len() {
+                return fail("scope bases out of order", start);
+            }
+            base = start;
+        }
+        // Each local carries the serial of the innermost scope opened at
+        // or before it; none lies outside every scope.
+        let mut next = 0usize;
+        let mut serial = None;
+        for (i, &(value, s)) in self.locals.iter().enumerate() {
+            let index = u32::try_from(i).unwrap_or(NONE);
+            self.live_value(value, "local", index)?;
+            while let Some(&(start, open)) = self.scopes.get(next) {
+                if start as usize > i {
+                    break;
+                }
+                serial = Some(open);
+                next = next.saturating_add(1);
+            }
+            if serial != Some(s) {
+                return fail("local outside its scope", index);
+            }
+        }
+        for (i, &value) in self.registers.iter().enumerate() {
+            self.live_value(value, "register", u32::try_from(i).unwrap_or(NONE))?;
+        }
+        Ok(())
+    }
+
+    fn verify_objects(&self) -> Result<(), Corrupt> {
+        for index in 0..self.objects.len() {
+            let Some(object) = self.objects.live_at(index) else {
+                continue;
+            };
+            let over = object.overflow.as_ref().map_or(0, |v| v.len());
+            if over != (object.len as usize).saturating_sub(INLINE_SLOTS) {
+                return fail("overflow length", index);
+            }
+            for slot in 0..object.len {
+                match object.slot(slot) {
+                    Some(value) => self.live_value(value, "object slot", index)?,
+                    None => return fail("object slot missing", index),
+                }
+            }
+            if let Some(p) = object.proto {
+                self.live_value(p.into(), "prototype", index)?;
+            }
+            if let Class::Closure { env } = object.class {
+                self.live_edge(Edge::Env(env), "closure environment", index)?;
+            }
+            match &object.props {
+                Props::Shaped(s) => {
+                    self.live_edge(Edge::Shape(*s), "object shape", index)?;
+                    let count = self.shapes.get(s.0).map_or(u32::MAX, |s| s.count);
+                    if count != object.len {
+                        return fail("object length is not its shape's count", index);
+                    }
+                }
+                Props::Dict(dict) => {
+                    if dict.entries.len() != object.len as usize {
+                        return fail("dictionary entries", index);
+                    }
+                    // Every cell empty or naming an entry, live ones once
+                    // each (a deleted entry keeps its cell until the next
+                    // rebuild), and one cell empty so a probe for a
+                    // missing key ends; checked before any probe reads
+                    // the cells.
+                    let (mut named, mut empty) = (0u32, false);
+                    for &cell in dict.index.iter() {
+                        let Some(e) = cell.checked_sub(1) else {
+                            empty = true;
+                            continue;
+                        };
+                        match dict.entries.get(e as usize) {
+                            Some(entry) if entry.key.is_some() => {
+                                named = named.saturating_add(1);
+                            }
+                            Some(_) => {}
+                            None => return fail("dictionary index past its entries", index),
+                        }
+                    }
+                    if named != dict.live || !empty {
+                        return fail("dictionary index cells", index);
+                    }
+                    let mut live = 0u32;
+                    for (e, entry) in dict.entries.iter().enumerate() {
+                        let Some(key) = entry.key else { continue };
+                        live = live.saturating_add(1);
+                        self.live_value(key.value(), "dictionary key", index)?;
+                        if let super::PropertyKey::String(r) = key {
+                            self.live_atom(r, "dictionary key not an atom", index)?;
+                        }
+                        let hash = Heap::key_hash(self.hash_key, key);
+                        if dict.find(key, hash) != u32::try_from(e).ok() {
+                            return fail("dictionary index", index);
+                        }
+                    }
+                    if live != dict.live
+                        || dict.index.len() < dict.entries.len()
+                        || !dict.index.len().is_power_of_two()
+                    {
+                        return fail("dictionary counts", index);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_shapes(&self) -> Result<(), Corrupt> {
+        for index in 0..self.shapes.len() {
+            let Some(shape) = self.shapes.live_at(index) else {
+                continue;
+            };
+            let gen = self.shapes.slots.get(index as usize).map_or(0, |s| s.gen);
+            let me = Ref { index, gen };
+            match (shape.parent, shape.key) {
+                (None, None) => {
+                    if self.root_shape.0 != me || shape.count != 0 {
+                        return fail("a second root shape", index);
+                    }
+                }
+                (Some(p), Some(key)) => {
+                    self.live_edge(Edge::Shape(p), "shape parent", index)?;
+                    self.live_value(key.value(), "shape key", index)?;
+                    if let super::PropertyKey::String(r) = key {
+                        self.live_atom(r, "shape key not an atom", index)?;
+                    }
+                    let parent_count = self.shapes.get(p.0).map_or(u32::MAX, |p| p.count);
+                    if parent_count.checked_add(1) != Some(shape.count)
+                        || shape.count > MAX_SHAPE_PROPERTIES
+                    {
+                        return fail("shape count", index);
+                    }
+                }
+                _ => return fail("shape key without parent", index),
+            }
+            // A count past what a shape records is refused before the walk,
+            // which would otherwise take that many steps round a cycle.
+            if shape.children > MAX_TRANSITIONS {
+                return fail("more transitions than a shape records", index);
+            }
+            let mut at = shape.first_child;
+            for _ in 0..shape.children {
+                let Some(child) = at else {
+                    return fail("fewer transitions than counted", index);
+                };
+                let Some(c) = self.shapes.get(child.0) else {
+                    return fail("transition to a freed shape", index);
+                };
+                if c.parent.map(|p| p.0) != Some(me) {
+                    return fail("transition to another's child", index);
+                }
+                at = c.next_sibling;
+            }
+            if at.is_some() {
+                return fail("more transitions than counted", index);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_strings(&self) -> Result<(), Corrupt> {
+        let mut atoms = 0u32;
+        for index in 0..self.strings.len() {
+            let Some(s) = self.strings.live_at(index) else {
+                continue;
+            };
+            let view = s.view();
+            if view.len() > MAX_STRING {
+                return fail("string past MAX_STRING", index);
+            }
+            if let Units::Utf16(units) = &s.units {
+                if units.iter().all(|&u| u <= 0xFF) {
+                    return fail("UTF-16 string that fits Latin-1", index);
+                }
+            }
+            if s.atom {
+                atoms = atoms.saturating_add(1);
+                if s.hash != self.atom_hash(view.units()) {
+                    return fail("atom hash", index);
+                }
+                // The one atom for its contents: a probe finds this one.
+                let gen = self.strings.slots.get(index as usize).map_or(0, |s| s.gen);
+                if self.find_atom(s.hash, view) != Some(StrRef(Ref { index, gen })) {
+                    return fail("atom not unique", index);
+                }
+            }
+        }
+        if atoms != self.atom_count {
+            return fail("atom count", atoms);
+        }
+        if !self.atoms.is_empty() && !self.atoms.len().is_power_of_two() {
+            return fail("atom table size", 0);
+        }
+        if (self.atom_count as usize).saturating_mul(2) > self.atoms.len() {
+            return fail("atom table more than half full", 0);
+        }
+        let mut entries = 0u32;
+        let mask = self.atoms.len().saturating_sub(1);
+        for (slot, entry) in self.atoms.iter().enumerate() {
+            let Some(atom) = entry else { continue };
+            entries = entries.saturating_add(1);
+            let index = atom.0.index;
+            let Some(s) = self.strings.get(atom.0).filter(|s| s.atom) else {
+                return fail("atom table entry", index);
+            };
+            // Every slot from the atom's home to where it sits is taken,
+            // so a probe for it finds it.
+            let mut at = (s.hash as usize) & mask;
+            for _ in 0..self.atoms.len() {
+                if at == slot {
+                    break;
+                }
+                if self.atoms.get(at).is_none_or(|e| e.is_none()) {
+                    return fail("atom probe sequence", index);
+                }
+                at = (at + 1) & mask;
+            }
+        }
+        if entries != atoms {
+            return fail("atom table count", entries);
+        }
+        Ok(())
+    }
+}

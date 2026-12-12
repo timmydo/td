@@ -1,0 +1,206 @@
+//! One typed arena: slots with generations, a free list, mark bits
+//! (td-js/DESIGN.md, "Values and the heap", "Collection").
+
+use crate::value::Ref;
+use td_alloc::{Budget, BudgetError, BudgetVec};
+
+/// The free list's end, and an index no slot ever has.
+pub(crate) const NONE: u32 = u32::MAX;
+
+pub(crate) enum State<T> {
+    Live(T),
+    /// On the free list, naming the next free slot.
+    Free(u32),
+    /// Its generation is spent: never reused.
+    Retired,
+}
+
+pub(crate) struct Slot<T> {
+    pub(crate) gen: u16,
+    pub(crate) mark: bool,
+    pub(crate) state: State<T>,
+}
+
+pub(crate) struct Arena<T> {
+    pub(crate) slots: BudgetVec<Slot<T>>,
+    pub(crate) free: u32,
+    pub(crate) live: u32,
+    pub(crate) free_len: u32,
+    pub(crate) retired: u32,
+}
+
+impl<T> Arena<T> {
+    pub(crate) fn new(budget: &Budget) -> Result<Self, BudgetError> {
+        Ok(Arena {
+            slots: BudgetVec::new(budget)?,
+            free: NONE,
+            live: 0,
+            free_len: 0,
+            retired: 0,
+        })
+    }
+
+    /// Makes sure the next `occupy` needs no storage: a free slot, or room
+    /// for one more. A collection after this only adds free slots.
+    pub(crate) fn make_room(&mut self) -> Result<(), BudgetError> {
+        if self.free != NONE {
+            return Ok(());
+        }
+        // Before the capacity test: a vector with room past the last index
+        // a slot may have still cannot take another.
+        if self.slots.len() >= NONE as usize {
+            return Err(BudgetError::Overflow);
+        }
+        if self.slots.len() < self.slots.capacity() {
+            return Ok(());
+        }
+        BudgetVec::try_reserve(&mut self.slots, 1)
+    }
+
+    /// Places `value` in a free slot or a new one, or gives it back when
+    /// nothing was reserved.
+    pub(crate) fn occupy(&mut self, value: T) -> Result<Ref, T> {
+        let index = self.free;
+        if let Some(slot) = self.slots.get_mut(index as usize) {
+            let State::Free(next) = slot.state else {
+                return Err(value);
+            };
+            slot.state = State::Live(value);
+            self.free = next;
+            self.free_len = self.free_len.saturating_sub(1);
+            self.live = self.live.saturating_add(1);
+            return Ok(Ref {
+                index,
+                gen: slot.gen,
+            });
+        }
+        let Ok(index) = u32::try_from(self.slots.len()) else {
+            return Err(value);
+        };
+        if index == NONE {
+            return Err(value);
+        }
+        // A placeholder first, so a full vector gives `value` straight back.
+        let placeholder = Slot {
+            gen: 0,
+            mark: false,
+            state: State::Retired,
+        };
+        if self.slots.push_within_capacity(placeholder).is_err() {
+            return Err(value);
+        }
+        let Some(slot) = self.slots.get_mut(index as usize) else {
+            return Err(value);
+        };
+        slot.state = State::Live(value);
+        self.live = self.live.saturating_add(1);
+        Ok(Ref { index, gen: 0 })
+    }
+
+    pub(crate) fn get(&self, r: Ref) -> Option<&T> {
+        match self.slots.get(r.index as usize) {
+            Some(Slot {
+                gen,
+                state: State::Live(value),
+                ..
+            }) if *gen == r.gen => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self, r: Ref) -> Option<&mut T> {
+        match self.slots.get_mut(r.index as usize) {
+            Some(Slot {
+                gen,
+                state: State::Live(value),
+                ..
+            }) if *gen == r.gen => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The live value at an index, whatever its generation: for the
+    /// collector, which reaches slots it has itself marked.
+    pub(crate) fn live_at(&self, index: u32) -> Option<&T> {
+        match self.slots.get(index as usize) {
+            Some(Slot {
+                state: State::Live(value),
+                ..
+            }) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_marked(&self, index: u32) -> bool {
+        self.slots.get(index as usize).is_some_and(|s| s.mark)
+    }
+
+    /// Marks a live referent: `Ok(true)` the first time, `Err` for a
+    /// reference that names no live referent.
+    pub(crate) fn mark(&mut self, r: Ref) -> Result<bool, ()> {
+        match self.slots.get_mut(r.index as usize) {
+            Some(slot) if slot.gen == r.gen && matches!(slot.state, State::Live(_)) => {
+                let first = !slot.mark;
+                slot.mark = true;
+                Ok(first)
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// Frees a live slot: its generation advances, so every reference to
+    /// what it held fails its check, and a slot whose generation would
+    /// wrap is retired instead of reused. Gives back what it held.
+    pub(crate) fn release(&mut self, index: u32) -> Option<T> {
+        let free = self.free;
+        let slot = self.slots.get_mut(index as usize)?;
+        if !matches!(slot.state, State::Live(_)) {
+            return None;
+        }
+        slot.mark = false;
+        let next = match slot.gen.checked_add(1) {
+            Some(gen) => {
+                slot.gen = gen;
+                State::Free(free)
+            }
+            None => State::Retired,
+        };
+        let retired = matches!(next, State::Retired);
+        let State::Live(value) = core::mem::replace(&mut slot.state, next) else {
+            return None;
+        };
+        self.live = self.live.saturating_sub(1);
+        if retired {
+            self.retired = self.retired.saturating_add(1);
+        } else {
+            self.free = index;
+            self.free_len = self.free_len.saturating_add(1);
+        }
+        Some(value)
+    }
+
+    /// Frees every live slot left unmarked and clears the survivors'
+    /// marks, handing each freed value to `freed` before it is dropped.
+    pub(crate) fn sweep(&mut self, mut freed: impl FnMut(&T)) {
+        let len = u32::try_from(self.slots.len()).unwrap_or(NONE);
+        for index in 0..len {
+            let Some(slot) = self.slots.get_mut(index as usize) else {
+                break;
+            };
+            if !matches!(slot.state, State::Live(_)) {
+                continue;
+            }
+            if slot.mark {
+                slot.mark = false;
+                continue;
+            }
+            if let Some(value) = self.release(index) {
+                freed(&value);
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> u32 {
+        u32::try_from(self.slots.len()).unwrap_or(NONE)
+    }
+}

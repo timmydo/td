@@ -1,7 +1,9 @@
 # td-js
 
-**Status: normative design; of it, the lexer ("Lexer") and the parser
-for the core subset ("Parser") are built.**
+**Status: normative design; of it, the lexer ("Lexer"), the parser
+for the core subset ("Parser"), and the values, heap and collector
+("Values and the heap", "Collection", "Strings", each saying what is
+still to come) are built.**
 Every other passage states the target contract of td's own JavaScript
 engine and the web bindings td-web runs it through; "Stages" gives the
 order the parts land in and how large each is. A document that cites a
@@ -267,29 +269,86 @@ a setter's second or rest one, of whatever form. A function's text for
 A heap reference is an index into one of the heap's typed arenas, a
 `u32`, with a 16-bit generation. Freeing a slot advances its
 generation, and a slot whose generation would wrap is retired, never
-reused, so a reference kept past its object's life never names the
+reused (its few bytes of slot stay, once per 65,536 lives of that
+slot), so a reference kept past its object's life never names the
 object that reuses the slot: it fails its check. A failed check is an
 engine fault ("Bounded work"), which ends the page's script, never a
-read of another object. The arenas are typed (objects, shapes,
-strings, functions and their environments, bytecode, and the rest),
-so a reference names its kind and is checked against it.
+read of another object. The arenas are typed, so a reference names
+its kind and is checked against it: objects (ordinary ones and
+functions, a function's object holding its environment, and its code
+once the compiler lands), strings, symbols, shapes and environments;
+bytecode and `BigInt` digits join with the stages that make them. Each
+arena is a vector of slots under the heap's budget, each slot live,
+free (on a free list, reused last-freed first) or retired.
 
 A `Value` is an opaque `u64`, NaN-boxed: a double is its own bits, read
-with `f64::from_bits`, every NaN canonicalized to one so no payload
-crosses; anything else is a tag in a NaN's payload with its arena
-index and generation (48 bits) or its immediate (a small integer,
-`undefined`, `null`, a boolean). No `unsafe`, no pointer and no
-transmute is involved: a `Value` is an integer td-js decodes.
+with `f64::from_bits`, every NaN, quiet or signalling, of either sign
+and any payload, canonicalized to `0x7FF8_0000_0000_0000` so no payload
+crosses; anything else lies in the payload of a negative quiet NaN,
+which no stored double is, as a 3-bit tag over 48 bits: an arena index
+and generation (strings, symbols, objects), or an immediate
+(`undefined`, `null`, a boolean, an `i32`). A number that is integral,
+in `i32` range and not -0 is always the integer immediate, so each
+value has one encoding: equal bits are always SameValue, and SameValue
+is equal bits for every kind but strings, which compare by contents
+unless both are atoms. Shapes and
+environments are never values: the heap references them by typed
+indices of their own. No `unsafe`, no pointer and no transmute is
+involved: a `Value` is an integer td-js decodes.
 
-Each heap has an identity, and a handle the engine gives its host
-(a `Rooted` value a binding holds, a function a timer will call)
-carries it, so a handle from one page's heap presented to another's is
-refused, never resolved there. One heap is one realm: one global
-object and its intrinsics, for one page. td-web has no frames, so a
-page never holds a second realm.
+Each heap has an identity, drawn from a process-wide counter, and a
+handle the engine gives its host (a `Rooted` value a binding holds, a
+function a timer will call) or a built-in (a handle scope and its
+locals, below) carries it, so a handle from one page's heap presented
+to another's is refused, never resolved there. A `Value` and the typed
+references have no bits left for it: they are checked for liveness and
+generation, not identity, so the engine and its bindings keep each
+heap's values with that heap and hand the host only handles for what
+it holds. One heap is one realm: one global object and its intrinsics,
+for one page. td-web has no frames, so a page never holds a second
+realm.
+
+What keeps a value alive across allocation, besides being reachable
+from another live one:
+
+- **The root table**, the host's: `root` gives a `Rooted` handle,
+  whose slot has a generation as an arena slot does, so a handle used
+  after `unroot` is stale, not another root.
+- **Handle scopes**, for Rust code (a built-in) holding values across
+  an allocation, as "Collection" requires. Scopes nest, and a `Local`
+  carries its scope's serial, so a local of a closed scope is stale
+  even after a later scope reuses its place. A value is rooted only in
+  the innermost open scope; rooting into an outer one is refused, never
+  done by closing the inner one under its user. Closing a scope closes
+  every scope still open inside it, so one a built-in left open on an
+  error path is released with its caller's.
+- **The register stack**, which the interpreter's frames will use, a
+  root traced whole up to its length.
+- **Pins**: each heap operation pins the references it was given for
+  its length, so its own collections keep them. A caller roots only
+  what it holds across two operations.
+
+An object's properties are laid out by a shape, a hidden class: each
+shape adds one key, with its attributes, to its parent's, so an
+object's slot for a key is its place in the chain, and objects given
+the same keys in the same order share one shape through the parent's
+transitions. Transitions are weak: a shape lives while an object or a
+child shape holds it, and the collector unlinks the transitions to
+those it frees. A shape records at most `MAX_TRANSITIONS` (64,
+initial); past them a new shape is made unshared. An object past
+`MAX_SHAPE_PROPERTIES` (128, initial) properties, or one that deletes a
+property or changes one's attributes, keeps its own dictionary
+instead: its keys in order, indexed by a table hashed by SipHash-1-3
+keyed per heap ("Determinism"), deleted entries squeezed out in place
+once they are at least eight and as many as the live ones. An object holds
+`INLINE_SLOTS` (4) property values inline and the rest in an overflow
+vector. Property keys are atoms or symbols, compared by identity.
+Arrays' elements, accessors and the inline caches that read shapes
+come with the interpreter and "Performance and hardening".
 
 A page's heap is held to a script child of the page's td-alloc budget
-(td-web/DESIGN.md §10, "Memory"; below, "Memory").
+(td-web/DESIGN.md §10, "Memory"; below, "Memory"): every arena, string,
+overflow vector, table and the mark stack are charged to it.
 
 ## Collection
 
@@ -304,11 +363,53 @@ and bounded by the heap's size. `WeakMap` and `WeakSet` mark as
 ephemerons; `WeakRef` and `FinalizationRegistry` are cleared, and their
 callbacks queued as host jobs, after a collection.
 
+As built, the roots are the root table, the open handle scopes, the
+register stack, the current operation's pins and the root shape; the
+realm, the job and timer queues and the DOM join with the stages that
+make them, as do the weak collections. A string or a symbol is marked
+where it is reached, having no edge but a symbol's to its description;
+objects, shapes and environments go through the stack. Every object,
+shape or environment slot is made with room reserved for it on the
+mark stack, so marking never needs the stack to grow, even in the
+collection a refusal forces; the room is counted by live slots, which
+marking pushes at most once each, not by the arenas' lengths, so a slot
+a collection freed is reused with no more room. The rescan stays as the
+fallback for a stack held short. Shape transitions, which are weak, are pruned between
+marking and sweeping; the atom table, weak too, is rebuilt after the
+sweep. A reference found stale while marking, or a failed verification
+after a collection, is an engine fault, after which the heap refuses
+every operation that allocates: it is only good to drop. A safepoint
+collects when the heap is in stress mode, or once the budget's use has
+grown past twice what the last collection left, and at least
+`MIN_HEADROOM` (256 KiB) past it.
+
+The heap's verifier checks, after a collection, that every reference a
+live referent or a root holds names a live referent of its kind at its
+generation, that each arena's live, free and retired counts match a
+recount and its free list holds every free slot once, that no mark is
+left set, that every atom is in the table once and found by its probe,
+that every handle-scope local carries the serial of its scope, and that
+shapes, transitions (at most `MAX_TRANSITIONS` counted) and dictionaries
+keep their counts and indices (every index cell empty or naming an
+entry, each live entry named once and found by its probe, a cell left
+empty). It allocates nothing and never recurses.
+A heap made with `verify` runs it after every collection, a failure
+being an engine fault; with `stress`, every safepoint collects. The
+self-differential tests ("Testing") run with both.
+
 A collection runs only at a safepoint: between instructions, where
 every live value is in a register or a frame, or inside a built-in at
 an allocation, where every value the built-in holds is in a rooted slot
 of a handle scope the collector traces; a built-in keeps no `Value` in
-a Rust local across an allocation or a call back into script. Built-in
+a Rust local across an allocation or a call back into script. Each of
+the heap's own operations that may allocate is a safepoint of that kind
+on every path, one that finds nothing to make too, so stress mode
+collects wherever a caller's rooting hole could show:
+it reserves what it needs before it writes, collecting there when the
+budget refuses and reserving again once, so a refusal leaves every
+property, value and root as it was (an object may have changed its
+representation, to a dictionary or compacted) and nothing the
+operation made is collected before it is reachable. Built-in
 functions are written so that nothing they do is visible until they
 commit: one refused memory before its first visible step (a callback
 into script, a write to an object) undoes nothing because it changed
@@ -339,13 +440,31 @@ else as UTF-16; concatenation builds a rope, flattened when read
 indexwise, its depth bounded so a flattening needs no recursion. Property
 keys and identifiers are interned atoms, compared by identity. A string
 is at most `MAX_STRING` code units (`2²⁶`, initial); past it the
-operation that would make it throws `RangeError`.
+operation that would make it throws `RangeError`, and a longer string
+asked of the heap itself is an engine fault.
+
+A string is always held in the narrowest form its units fit, so equal
+strings share a representation. Atoms are found through an
+open-addressed table, at most half full, hashed by SipHash-1-3 over the
+string's UTF-16LE units under the heap's key ("Determinism"): a string
+with no atom yet becomes its contents' atom, never copied. The table is
+weak: an atom nothing else holds is freed by the sweep, and the table
+rebuilt in place at its size. Ropes are to come with concatenation, in
+the interpreter.
 
 At the DOM boundary text is UTF-8, as td-html holds it: a string script
 writes into the tree is encoded, and a lone surrogate in it becomes
 U+FFFD (a documented departure: browsers' DOMs hold UTF-16 and keep
 it). Read back, the tree's text is decoded to a string, so such a
 string does not round-trip through the DOM.
+
+To come, open from this stage's last review:
+
+- `intern_iter` reserves the atom table's growth before copying the
+  units, in one retry step; a growth made before the copy is refused
+  stays, since the table never shrinks, so the collection that follows
+  keeps the budget it took and may leave a spurious out of memory. The
+  grown table is to be installed only once the whole step succeeds.
 
 ## Numbers, BigInt and Date
 
@@ -1135,7 +1254,10 @@ of Rust with their tests; the mutable tree runs beside the first three:
   validator, interpreter with fuel, frames and suspension, the
   collector, strings and numbers, functions and closures, objects and
   arrays, exceptions, and the basic built-ins; the test262 runner and
-  its expectations.
+  its expectations. Its parts land in this order: the lexer, the
+  parser, the values and heap with the collector (what the compiler's
+  constants and the interpreter's registers are made of), then the
+  compiler and validator, the interpreter, and the built-ins.
 - **The rest of the language**, 20 to 30 thousand: classes, generators,
   async functions and promises, destructuring and spread, symbols and
   iterators, Proxy and Reflect, modules, strict mode's remainder and

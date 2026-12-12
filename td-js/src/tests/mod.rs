@@ -5,7 +5,10 @@
 mod early;
 mod generate;
 mod grammar;
+mod heap;
+mod mutator;
 mod tree;
+mod value;
 
 use crate::{parse_script, Ast, Kind, NodeId, ParseError, ParseErrorKind, ParseOptions, Scratch};
 use td_alloc::Budget;
