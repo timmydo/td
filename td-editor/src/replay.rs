@@ -31,30 +31,19 @@ impl Session {
     /// Replace caller storage with one reply. An empty result means even
     /// the refusal could not be stored and the transport must stop.
     pub fn request_into(&mut self, input: &[u8], storage: &mut String) {
-        storage.clear();
-        if let Err(refusal) = self.respond(input, &mut Reply::new(storage)) {
-            *storage = refusal.response_in(std::mem::take(storage));
-        }
-    }
-
-    fn respond(
-        &mut self,
-        input: &[u8],
-        out: &mut Reply<'_>,
-    ) -> std::result::Result<(), crate::control::Refusal> {
-        let envelope = crate::control::envelope(input)?;
-        let id = envelope.id;
-        let result = if matches!(envelope.name, "state" | "text") {
-            crate::control::Request::from_envelope(envelope)?.response_into(&self.ui, out)
-        } else {
+        td_ui::control::respond_into(input, storage, |envelope, storage| {
+            let mut out = Reply::new(storage);
+            if matches!(envelope.name, "state" | "text") {
+                return crate::control::Request::from_envelope(envelope)
+                    .map_err(|refusal| refusal.error)?
+                    .response_into(&self.ui, &mut out);
+            }
+            let id = envelope.id;
             let name = envelope.name;
             let mut fields = [""; 6];
-            envelope
-                .arguments_into(&mut fields)
-                .map_err(Error::from)
-                .and_then(|args| command_into(id, out, || self.command(name, args)))
-        };
-        result.map_err(|error| crate::control::Refusal { id, error })
+            let args = envelope.arguments_into(&mut fields)?;
+            command_into(id, &mut out, || self.command(name, args))
+        });
     }
 
     fn command(&mut self, name: &str, args: &[&str]) -> Result<ControlAnswer> {

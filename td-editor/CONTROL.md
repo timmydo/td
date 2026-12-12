@@ -121,8 +121,10 @@ lowercase hex. Empty byte strings use `-`; nonempty hex has two lowercase
 digits per byte. `hex`/`unhex` and the frame/page limits are shared with
 replay, whose old public helper names remain re-exports, not duplicate codecs.
 Replay uses the bounded response-frame encoder. `Session::request_into`
-replaces the caller's reply buffer on every request, including a
-parse refusal. The framed runner reuses input and reply capacity
+uses td-ui's `respond_into` to validate the envelope and replace the
+caller's reply on every request, including a parse refusal. The editor
+checks its own command set, tab IDs and revisions.
+The framed runner reuses input and reply capacity
 until EOF or a framing error. An empty reply terminates the stream.
 
 ## Clipboard inspection

@@ -444,6 +444,10 @@ fn reusable_session_replaces_success_and_error_lines_in_the_same_storage() {
         ("2\t6\tnew", "1\t0\terror\tprotocol\t70726f746f636f6c"),
         ("1\t7\tbogus", "1\t7\terror\tprotocol\t70726f746f636f6c"),
         ("1\t8\tundo\t1\t1", "1\t8\tok\t2"),
+        ("1\t9", "1\t9\terror\tprotocol\t70726f746f636f6c"),
+        ("1\t10\ttext\t1", "1\t10\terror\tprotocol\t70726f746f636f6c"),
+        ("1\t11\tnew\n", "1\t0\terror\tprotocol\t70726f746f636f6c"),
+        ("1\t12\ttext\t1\t2\t0\t4", "1\t12\tok\t0\t-"),
     ] {
         session.request_into(query.as_bytes(), &mut out);
         assert_eq!(out, expected, "{query}");

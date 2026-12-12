@@ -564,7 +564,7 @@ impl Request {
     /// Parse only the implemented operations. Recoverable IDs echo on errors;
     /// errors before a recoverable ID use zero, matching replay.
     pub fn parse(input: &[u8]) -> std::result::Result<Self, Refusal> {
-        Self::from_envelope(envelope(input)?)
+        Self::from_envelope(td_ui::control::envelope(input)?)
     }
 
     pub(crate) fn from_envelope(line: Envelope<'_>) -> std::result::Result<Self, Refusal> {
@@ -1096,11 +1096,6 @@ fn os_path(encoded: &str) -> Result<PathBuf> {
         return Err(Error::InvalidArgument);
     }
     Ok(std::ffi::OsString::from_vec(path).into())
-}
-
-/// The shared envelope, its refusal lifted into the editor's error.
-pub(crate) fn envelope(input: &[u8]) -> std::result::Result<Envelope<'_>, Refusal> {
-    td_ui::control::envelope(input)
 }
 
 pub(crate) struct Target(pub TabId, pub u64);
