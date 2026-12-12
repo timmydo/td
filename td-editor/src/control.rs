@@ -504,6 +504,7 @@ impl td_ui::control::Parse for Request {
 
 pub(crate) enum ControlAnswer {
     Done,
+    Closed,
     Number(u64),
     Dialog(u64),
     Job(u64),
@@ -523,6 +524,7 @@ fn command_into(
         match perform()? {
             ControlAnswer::Job(job) => write!(out, "{}", td_ui::control::Pending { id, job })?,
             ControlAnswer::Number(value) => out.success(id, |out| write!(out, "{value}"))?,
+            ControlAnswer::Closed => out.success(id, |out| write!(out, "closed"))?,
             ControlAnswer::Done => out.success(id, |_| Ok::<(), Error>(()))?,
             ControlAnswer::Dialog(dialog) => {
                 out.success(id, |out| write!(out, "dialog\t{dialog}"))?

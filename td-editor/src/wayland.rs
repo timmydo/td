@@ -1624,7 +1624,7 @@ impl Window {
             request.operation,
             crate::control::Operation::CloseTab { .. } | crate::control::Operation::Quit
         ) {
-            let result = (|| -> crate::Result<String> {
+            return request.mutation(String::new(), || {
                 if self.files.is_none() || self.files.as_ref().is_some_and(|files| files.busy()) {
                     return Err(crate::Error::Unavailable);
                 }
@@ -1651,19 +1651,11 @@ impl Window {
                 self.start_close(scope)?;
                 self.control_mutation_accepted();
                 Ok(if self.closing.is_some() {
-                    format!("dialog\t{}", self.last_dialog_id)
+                    ControlAnswer::Dialog(self.last_dialog_id)
                 } else {
-                    "closed".into()
+                    ControlAnswer::Closed
                 })
-            })();
-            return match result {
-                Ok(body) => td_ui::control::ok(request.id, &body),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            });
         }
         if let crate::control::Operation::Save {
             tab,

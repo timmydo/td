@@ -93,9 +93,8 @@ A native state read writes the controller and native fields together.
 All share the frame limit. A failure in either part discards the full
 success line and reuses the buffer for the refusal.
 
-Before creating a tab, editing, starting a file or spelling job, answering
-a dialog or prompt, or delivering a key, pointer or wheel command, the
-adapter reserves a full success, pending job or error line. A reservation
+Before dispatching a mutating command, the native adapter reserves
+space for a complete success, pending job or refusal line. A reservation
 failure prevents dispatch and preserves the job ID sequence. If even
 the refusal cannot be sent, the transport may report a notice. A later
 transport failure can still lose an accepted answer.
