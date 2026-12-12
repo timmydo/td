@@ -20,8 +20,8 @@ use std::sync::OnceLock;
 use td_draw::readback::{Grid, Text};
 use td_draw::XrgbBuffer;
 
-/// A key chord on the wire: bytes after hex decoding.
-pub const KEY_BYTES: usize = 32;
+pub use td_encoding::control::actions::{bound, check, Binding, BindingError, KEY_BYTES};
+
 /// Fields after the verb in one request.
 pub const ARGUMENTS: usize = 8;
 /// Frame bytes in one `frame-page` reply, hex-encoded to half a frame.
@@ -102,17 +102,6 @@ impl Outcome {
     }
 }
 
-/// One row of a consumer's action table: the name `action` takes, the
-/// chord its keyboard binds by default, the argument shape and the help
-/// line, so an agent reads the table instead of guessing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Binding {
-    pub name: &'static str,
-    pub chord: Option<&'static str>,
-    pub arguments: &'static str,
-    pub help: &'static str,
-}
-
 /// A consumer's driven surface. The reading verbs borrow; `action` and
 /// `input` are the consumer's own admission, the same its keyboard uses.
 pub trait Controller {
@@ -148,58 +137,6 @@ pub trait Controller {
         let _ = (name, arguments);
         Err(control::Error::Protocol.into())
     }
-}
-
-/// The table's grammar, held once in a consumer's tests: names in the code
-/// grammar and unique, chords unique and within the key bound, argument
-/// shapes and help lines printable ASCII without tabs, help present.
-pub fn check(bindings: &[Binding]) -> Result<(), String> {
-    for (index, binding) in bindings.iter().enumerate() {
-        if !control::valid_code(binding.name) {
-            return Err(format!(
-                "action name `{}` is outside the code grammar",
-                binding.name
-            ));
-        }
-        if binding.help.is_empty() {
-            return Err(format!("action `{}` has no help line", binding.name));
-        }
-        for (what, text) in [("arguments", binding.arguments), ("help", binding.help)] {
-            if !text.bytes().all(|b| (b' '..=b'~').contains(&b)) {
-                return Err(format!(
-                    "action `{}` {what} is not printable ASCII",
-                    binding.name
-                ));
-            }
-        }
-        if let Some(chord) = binding.chord {
-            if chord.is_empty() || chord.len() > KEY_BYTES || chord.chars().any(char::is_control) {
-                return Err(format!(
-                    "action `{}` chord `{chord}` is outside the key bound",
-                    binding.name
-                ));
-            }
-        }
-        for earlier in bindings.get(..index).unwrap_or(&[]) {
-            if earlier.name == binding.name {
-                return Err(format!("action name `{}` is bound twice", binding.name));
-            }
-            if binding.chord.is_some() && earlier.chord == binding.chord {
-                return Err(format!(
-                    "chord `{}` binds both `{}` and `{}`",
-                    binding.chord.unwrap_or(""),
-                    earlier.name,
-                    binding.name
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The action a chord is bound to, if any.
-pub fn bound<'a>(bindings: &'a [Binding], chord: &str) -> Option<&'a Binding> {
-    bindings.iter().find(|binding| binding.chord == Some(chord))
 }
 
 /// The table as `--help actions` prints it: one aligned row per action.
@@ -344,7 +281,7 @@ fn dispatch<C: Controller>(
         ("key", [chord]) => {
             let chord =
                 core::str::from_utf8(unhex_into(chord, &mut storage)?).map_err(|_| Protocol)?;
-            if chord.is_empty() || chord.chars().any(char::is_control) {
+            if !td_encoding::control::actions::valid_chord(chord) {
                 return Err(Protocol.into());
             }
             Command::Input(Input::Key { chord })

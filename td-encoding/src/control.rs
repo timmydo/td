@@ -1,5 +1,7 @@
 //! Wire grammar of td's tab-separated driving protocol.
 
+pub mod actions;
+
 pub const MAX_FRAME: usize = 1024 * 1024;
 
 /// What the transport itself can refuse; a consumer's parser adds its own

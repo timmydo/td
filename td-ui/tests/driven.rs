@@ -329,8 +329,12 @@ fn the_table_is_held_to_its_grammar_and_printed_aligned() {
             "chord `q` binds both `a` and `b`",
         ),
     ] {
-        assert_eq!(driven::check(&table).unwrap_err(), message);
+        assert_eq!(driven::check(&table).unwrap_err().to_string(), message);
     }
+    assert_eq!(
+        driven::check(&[row("a", Some("x"), "", "x"), row("b", Some("x"), "", "y")]),
+        Err(driven::BindingError::DuplicateChord("x", "a", "b"))
+    );
     // Two unbound actions do not collide on the absent chord.
     driven::check(&[row("a", None, "", "x"), row("b", None, "", "y")]).unwrap();
     // Columns are padded in characters, so a multi-byte chord lines up.

@@ -1405,8 +1405,10 @@ The action table is `Binding` rows: the name `action` takes, the chord
 the consumer's keyboard binds by default, the argument shape and a help
 line. `check` holds a table to its grammar (names in the code grammar and
 unique, chords unique and within the key bound, shapes and help printable
-ASCII, help present), and a consumer pins its table with it; `bound`
-answers which action a chord names; `help` prints the table aligned,
+ASCII, help present). A consumer pins its table with it. The no_std
+`td_encoding::control::actions` module owns the rows, the chord rules
+shared with key input, the first `BindingError` and the `bound` lookup.
+`driven` reexports the table API. `help` prints the table aligned,
 which a consumer's `--help actions` shows so an agent reads the table
 instead of guessing.
 
