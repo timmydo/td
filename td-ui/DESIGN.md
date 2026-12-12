@@ -1055,7 +1055,11 @@ arrive: the worker dispatches at most once per connection and closes it
 after the response. `finish` transfers the completed buffer; it performs
 no read or EOF check. Empty input chunks make no progress. The decoder
 allocates at most one MiB of payload storage, only after validating the
-length; the full declared storage is allocated on header completion,
+length. The no_std decoder asks its caller for exactly the declared
+storage once, on header completion. It accepts a borrowed slice or an
+owned buffer. The UI adapter's `push_with` takes a caller-provided
+vector and refuses with `limit` if unavailable or the wrong length.
+`push` uses a fallible reservation. The full storage is acquired
 before body bytes arrive, so the worker budgets each admitted connection
 against that one-MiB allocation, not against bytes received so far.
 

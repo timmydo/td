@@ -98,62 +98,30 @@ pub trait Parse: Sized + Send + 'static {
 
 /// One length-prefixed frame. Any refusal poisons it and drops partial text.
 #[derive(Default)]
-pub struct Decoder {
-    header: [u8; 4],
-    header_used: usize,
-    payload: Vec<u8>,
-    used: usize,
-    failed: bool,
-}
+pub struct Decoder(td_encoding::frame::Decoder<Vec<u8>, MAX_FRAME>);
 
 impl Decoder {
     pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
-        let result = self.append(bytes);
-        if result.is_err() {
-            self.failed = true;
-            self.payload = Vec::new();
-        }
-        result
+        self.push_with(bytes, |size| {
+            td_alloc::filled_vec(&td_alloc::Alloc::UNLIMITED, size, 0).ok()
+        })
     }
 
-    fn append(&mut self, mut bytes: &[u8]) -> Result<()> {
-        if self.failed {
-            return Err(Error::Protocol);
-        }
-        if self.header_used < 4 {
-            let take = bytes.len().min(4 - self.header_used);
-            self.header
-                .get_mut(self.header_used..self.header_used + take)
-                .ok_or(Error::Protocol)?
-                .copy_from_slice(bytes.get(..take).ok_or(Error::Protocol)?);
-            self.header_used += take;
-            bytes = bytes.get(take..).ok_or(Error::Protocol)?;
-            if self.header_used < 4 {
-                return Ok(());
-            }
-            let size = td_encoding::frame::length(self.header, MAX_FRAME)?;
-            self.payload = vec![0; size];
-        }
-        let end = self.used.checked_add(bytes.len()).ok_or(Error::Limit)?;
-        self.payload
-            .get_mut(self.used..end)
-            .ok_or(Error::Protocol)?
-            .copy_from_slice(bytes);
-        self.used = end;
-        Ok(())
+    /// Supply an exact payload buffer only when a valid header completes.
+    pub fn push_with(
+        &mut self,
+        bytes: &[u8],
+        provide: impl FnOnce(usize) -> Option<Vec<u8>>,
+    ) -> Result<()> {
+        Ok(self.0.feed(bytes, provide)?)
     }
 
     pub fn payload(&self) -> Option<&[u8]> {
-        (!self.failed && self.header_used == 4 && self.used == self.payload.len())
-            .then_some(self.payload.as_slice())
+        self.0.payload()
     }
 
-    /// EOF before a complete payload is an error, not a shorter request.
     pub fn finish(self) -> Result<Vec<u8>> {
-        if self.payload().is_none() {
-            return Err(Error::Protocol);
-        }
-        Ok(self.payload)
+        Ok(self.0.finish()?)
     }
 }
 
@@ -312,6 +280,26 @@ mod tests {
     }
 
     #[test]
+    fn only_completing_a_valid_header_needs_payload_storage() {
+        let mut decoder = Decoder::default();
+        decoder.push_with(b"\0\0\0", |_| None).unwrap();
+        assert_eq!(decoder.push_with(b"\x03abc", |_| None), Err(Error::Limit));
+        assert_eq!(decoder.push(b"abc"), Err(Error::Protocol));
+        assert_eq!(decoder.finish(), Err(Error::Protocol));
+
+        let mut storage = vec![0; 3];
+        let ptr = storage.as_ptr();
+        let mut decoder = Decoder::default();
+        decoder
+            .push_with(b"\0\0\0\x03a", |_| Some(std::mem::take(&mut storage)))
+            .unwrap();
+        decoder.push_with(b"bc", |_| None).unwrap();
+        let payload = decoder.finish().unwrap();
+        assert_eq!(payload.as_ptr(), ptr);
+        assert_eq!(payload, b"abc");
+    }
+
+    #[test]
     fn framing_checks_the_length_before_admission() {
         let one = td_alloc::Alloc::new(1);
         let mut framed = Vec::new();
@@ -345,7 +333,6 @@ mod tests {
         for length in [0u32, MAX_FRAME as u32 + 1, u32::MAX] {
             let mut decoder = Decoder::default();
             assert!(decoder.push(&length.to_be_bytes()).is_err());
-            assert!(decoder.payload.is_empty());
             assert_eq!(decoder.push(&bytes), Err(Error::Protocol));
             assert!(decoder.payload().is_none());
         }
