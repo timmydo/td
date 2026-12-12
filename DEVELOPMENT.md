@@ -440,26 +440,23 @@ branch `ready` and in gate 325.
 
 # Code review
 
-Each commit gets one independent review at high effort. Start a fresh
-`agy` session in the owning worktree. Use Gemini Neon for typical code
-reviews. Use Gemini Carbon for larger architectural reviews, such as a
-change to ownership across crates or to a system trust boundary. Choose by
-the decisions the reviewer needs to evaluate, regardless of line count.
+Each commit gets one independent review at high effort. Prefer Gemini
+Neon for all `agy` reviews, even for large architectural changes.
+Gemini Carbon consumes quota much faster.
 
-Set `commit` to the full commit ID. Inside the existing sandbox, run the
-command for the chosen model from the owning worktree:
+Set `commit` to the full commit ID. From the owning worktree inside the
+existing sandbox, start a fresh `agy` session.
 
 ```sh
 prompt="Independently review commit $commit in this repository. Inspect the complete commit, relevant instructions and surrounding code read-only. Return prioritized findings with file locations."
 agy --dangerously-skip-permissions --model gemini-4-neon-high --effort high -p "$prompt"
-agy --dangerously-skip-permissions --model gemini-4-carbon-high --effort high -p "$prompt"
 ```
 
 The reviewer retrieves the commit with Git. `--dangerously-skip-permissions`
 automatically approves tool calls within the outer sandbox's permissions.
-The prompt directs the reviewer to inspect read-only. `agy models` lists
-the concrete IDs. Keep the acting agent's conclusions out of the prompt. If the required
-model is unavailable, report that to the user.
+The prompt directs the reviewer to inspect read-only. Keep the acting
+agent's conclusions out of the prompt. If Neon is unavailable or its
+quota is exhausted, report that to the user.
 
 The acting agent reconciles each finding, fixes valid issues and explains
 rejected findings with evidence. After a source change, have the reviewer
@@ -469,7 +466,7 @@ by “Rebasing after ready”.
 
 Record the reviewed commit, findings, dispositions and any confirmation
 in the commit body. Close with the concrete model ID, effort and checks.
-For example, a typical agy review records:
+For a Neon review, use these trailers.
 
 ```text
 Reviewed-by: agy/gemini-4-neon-high
@@ -477,9 +474,9 @@ Review-effort: high
 Checks: <checks actually run>
 ```
 
-For a larger architectural review record `agy/gemini-4-carbon-high`.
-Both `ready` and `td-review` accept those two agy identities. They also
-recognize GPT Astra, Claude Fable and Claude Opus review records from the
+Both `ready` and `td-review` accept review records for Neon and Carbon
+(`agy/gemini-4-carbon-high`). They also recognize GPT Astra, Claude
+Fable and Claude Opus review records from the
 subagent, Codex CLI, Claude CLI and td-agent routes. Where the person
 directs it, a Claude Opus subagent reviews instead, run at high effort and
 given the same read-only prompt with the acting agent's conclusions kept
