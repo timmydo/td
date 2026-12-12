@@ -105,6 +105,7 @@ mod drm;
 mod filter;
 mod font;
 mod font_data;
+mod frame_clock;
 mod framebuffer;
 mod headless;
 mod help;
@@ -614,6 +615,10 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
             observer.connection_live,
         )?;
     }
+    // The KMS watchdog thread also keeps the frame clock's cursor deadlines.
+    if flips.is_some() {
+        runtime.set_clock_wake(&frame_clock::CLOCK_WAKE);
+    }
     let runtime = Arc::new(Mutex::new(runtime));
     // Before the first paint, so the flip it queues has a reader: a
     // completion that arrived first would wait in the card's queue, but a
@@ -787,8 +792,10 @@ fn announce_first_flip(out: &mut impl Write, frame: output::FrameId) -> Result<(
 const FLIP_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The KMS backend's two threads: one blocks on the card for completions
-/// and delivers each under the runtime lock, the other bounds the wait for
-/// a completion that never comes.
+/// and delivers each, with its vblank stamp for the frame clock, under the
+/// runtime lock; the other bounds the wait for a completion that never
+/// comes, and commits a staged cursor change at the frame clock's
+/// deadline.
 ///
 /// An error from either ends the process. The reader's are a card it cannot
 /// read and a completion the runtime cannot place; the watchdog's is a
@@ -811,12 +818,13 @@ fn start_flip_threads(
         .spawn(move || {
             let mut announced = false;
             loop {
-                let delivered = flips.next().and_then(|frame| {
-                    completions
+                let delivered = flips.next().and_then(|completion| {
+                    let mut runtime = completions
                         .lock()
-                        .map_err(|_| "runtime lock poisoned".to_string())?
-                        .output_event(output::OutputEvent::Presented(frame))?;
-                    Ok(frame)
+                        .map_err(|_| "runtime lock poisoned".to_string())?;
+                    runtime.observe_vblank(completion.vblank, completion.read_at);
+                    runtime.output_event(output::OutputEvent::Presented(completion.frame))?;
+                    Ok(completion.frame)
                 });
                 match delivered {
                     Ok(frame) if !announced => {
@@ -839,20 +847,38 @@ fn start_flip_threads(
     let watched = Arc::clone(runtime);
     std::thread::Builder::new()
         .name("td-kms-watchdog".into())
-        .spawn(move || loop {
-            std::thread::sleep(FLIP_WATCHDOG_INTERVAL);
-            let checked = watched
-                .lock()
-                .map_err(|_| "runtime lock poisoned".to_string())
-                .and_then(|mut runtime| {
+        .spawn(move || {
+            let mut tick = std::time::Instant::now();
+            loop {
+                // The watchdog's tick, or the frame clock's cursor deadline
+                // when that is sooner. The wake is never held with the lock.
+                tick = match tick.checked_add(FLIP_WATCHDOG_INTERVAL) {
+                    Some(next) => next,
+                    // A clock at its end: pace by sleeping rather than spin.
+                    None => {
+                        std::thread::sleep(FLIP_WATCHDOG_INTERVAL);
+                        std::time::Instant::now()
+                    }
+                };
+                let checked = loop {
+                    frame_clock::CLOCK_WAKE.wait(tick);
+                    let mut runtime = match watched.lock() {
+                        Ok(runtime) => runtime,
+                        Err(_) => break Err("runtime lock poisoned".to_string()),
+                    };
                     let now = std::time::Instant::now();
-                    let checked = runtime.output_watchdog(now);
-                    runtime.display_idle_tick(now);
-                    checked
-                });
-            if let Err(error) = checked {
-                eprintln!("td-compositor: page-flip watchdog: {error}");
-                process::exit(1);
+                    runtime.frame_clock_tick(now);
+                    if now >= tick {
+                        let checked = runtime.output_watchdog(now);
+                        runtime.display_idle_tick(now);
+                        tick = now;
+                        break checked;
+                    }
+                };
+                if let Err(error) = checked {
+                    eprintln!("td-compositor: page-flip watchdog: {error}");
+                    process::exit(1);
+                }
             }
         })
         .map_err(|error| format!("start the page-flip watchdog: {error}"))?;
@@ -1352,6 +1378,7 @@ mod confinement {
         ("filter.rs", include_str!("filter.rs")),
         ("font.rs", include_str!("font.rs")),
         ("font_data.rs", include_str!("font_data.rs")),
+        ("frame_clock.rs", include_str!("frame_clock.rs")),
         ("framebuffer.rs", include_str!("framebuffer.rs")),
         (
             "gregorian.rs",
@@ -3821,9 +3848,9 @@ pub struct MappedRegion {
         // lock is owed, and nothing on a private screen; Print captures
         // nothing then either, `Super+q` closes nothing, a client's own
         // fullscreen request changes nothing, and the cursor plane shows
-        // nothing, and a staged cursor change does not wait on a withheld
-        // paint.
-        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 14);
+        // nothing, and a staged cursor change, at once or at the frame
+        // clock's deadline, does not wait on a withheld paint.
+        assert_eq!(occurrences(runtime, "self.resume_withholds()"), 15);
         assert!(runtime.contains(
             "        !self.scene.private_screen() && self.resume.as_ref().is_some_and(|resume| resume.holds())\n"
         ));

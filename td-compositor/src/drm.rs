@@ -17,13 +17,13 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::buffer::{DamageRect, DamageRegion};
 use crate::output::{
     CursorFault, CursorImage, CursorPlaneSize, CursorUpdate, Damage, Fourcc, FrameId, FrameTarget,
     FrameView, Output, OutputBackend, OutputDimensions, OutputId, OutputScale, OutputTransform,
-    Submission, DRM_FORMAT_XRGB8888,
+    StagedCursor, Submission, DRM_FORMAT_XRGB8888,
 };
 use crate::sys;
 
@@ -1808,6 +1808,8 @@ pub struct SwapChain<C, M> {
     dark: bool,
     /// How long without input before the runtime turns the display off.
     idle: Option<Duration>,
+    /// The mode's refresh period, for the runtime's frame clock.
+    period: Option<Duration>,
     output: Output,
     stride: usize,
 }
@@ -1887,6 +1889,7 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
             unfolded: false,
             dark: false,
             idle: None,
+            period: None,
             output,
             stride,
         };
@@ -2399,6 +2402,18 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
                 .queued
                 .is_none_or(|queued| queued.cursor == images.glass)
     }
+
+    fn staged_cursor(&self) -> StagedCursor {
+        match self.cursor_change() {
+            None => StagedCursor::Nothing,
+            Some(CursorState::Hidden) => StagedCursor::Clear,
+            Some(CursorState::Shown { .. }) => StagedCursor::Image,
+        }
+    }
+
+    fn refresh_period(&self) -> Option<Duration> {
+        self.period
+    }
 }
 
 impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
@@ -2561,11 +2576,22 @@ pub struct FlipEvents {
     /// zero (`drm_file.c:582`), so a smaller buffer takes on a
     /// forward-progress contract this reader has no reason to accept.
     chunk: Vec<u8>,
+    /// When the read that delivered `pending` returned.
+    read_at: Instant,
+}
+
+/// One page-flip completion: its frame, the vblank's stamp, and when it was
+/// read, which the frame clock relates to the stamp.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FlipCompletion {
+    pub frame: FrameId,
+    pub vblank: crate::frame_clock::VblankStamp,
+    pub read_at: Instant,
 }
 
 impl FlipEvents {
     /// Block until the next page-flip completion and name its frame.
-    pub fn next(&mut self) -> Result<FrameId, String> {
+    pub fn next(&mut self) -> Result<FlipCompletion, String> {
         loop {
             if let Some(completion) = take_completion(&mut self.pending) {
                 // The one CRTC this backend drives is the only one it flips,
@@ -2578,7 +2604,14 @@ impl FlipEvents {
                         completion.crtc_id, self.crtc_id
                     ));
                 }
-                return Ok(FrameId::from_cookie(completion.user_data));
+                return Ok(FlipCompletion {
+                    frame: FrameId::from_cookie(completion.user_data),
+                    vblank: crate::frame_clock::VblankStamp {
+                        micros: completion.micros,
+                        sequence: completion.sequence,
+                    },
+                    read_at: self.read_at,
+                });
             }
             // Everything a whole read delivered has been parsed, and the
             // kernel never splits an event across reads, so bytes left over
@@ -2598,9 +2631,11 @@ impl FlipEvents {
                             .to_string(),
                     )
                 }
-                Ok(read) => self
-                    .pending
-                    .extend_from_slice(self.chunk.get(..read).unwrap_or_default()),
+                Ok(read) => {
+                    self.read_at = Instant::now();
+                    self.pending
+                        .extend_from_slice(self.chunk.get(..read).unwrap_or_default());
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     return Err(format!(
@@ -2736,9 +2771,17 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
         crtc_id: scanout.crtc_id,
         pending: Vec::with_capacity(sys::DRM_EVENT_VBLANK_LEN * 4),
         chunk: zeroed(4096)?,
+        read_at: Instant::now(),
     };
     let mut chain = SwapChain::new(crtc, [first, second], output, stride)?;
     chain.idle = idle_sleep(&discovery.driver);
+    chain.period = crate::frame_clock::mode_period(
+        scanout.mode.clock,
+        scanout.mode.htotal,
+        scanout.mode.vtotal,
+        scanout.mode.vscan,
+        scanout.mode.flags,
+    );
     let (chain, cursor) = match cursor {
         Ok((images, size)) => chain.with_cursor(images, size),
         Err(report) => (chain, report),
@@ -3084,6 +3127,12 @@ pub(crate) mod testing {
     }
 
     impl TestChain {
+        /// The chain on a mode refreshing every `period`.
+        pub fn with_period(mut self, period: std::time::Duration) -> Self {
+            self.period = Some(period);
+            self
+        }
+
         /// The bytes buffer `index` holds.
         pub fn buffer(&self, index: usize) -> &[u8] {
             &self.buffers[index].memory.view
@@ -4392,6 +4441,7 @@ mod tests {
             crtc_id: 29,
             pending: Vec::new(),
             chunk: vec![0; 4096],
+            read_at: Instant::now(),
         }
     }
 
@@ -4402,8 +4452,8 @@ mod tests {
         bytes.extend(event_bytes(sys::DRM_EVENT_FLIP_COMPLETE, 2, 29));
         bytes.extend(event_bytes(sys::DRM_EVENT_FLIP_COMPLETE, 3, 29));
         let mut events = events_from(&bytes, "order");
-        assert_eq!(events.next().unwrap(), FrameId::from_cookie(2));
-        assert_eq!(events.next().unwrap(), FrameId::from_cookie(3));
+        assert_eq!(events.next().unwrap().frame, FrameId::from_cookie(2));
+        assert_eq!(events.next().unwrap().frame, FrameId::from_cookie(3));
         let short = events.next().unwrap_err();
         assert!(short.contains("short read"), "{short}");
     }

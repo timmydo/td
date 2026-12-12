@@ -414,6 +414,15 @@ pub struct CursorImage<'a> {
     pub hotspot: (i64, i64),
 }
 
+/// A cursor change staged for the next commit. Only an image or a move
+/// waits for the frame clock: a clear is never put off.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StagedCursor {
+    Nothing,
+    Clear,
+    Image,
+}
+
 /// What became of a cursor request the plane took.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CursorUpdate {
@@ -580,6 +589,17 @@ pub trait OutputBackend {
     /// glass, not still staged or in flight. Cursor evidence waits for it.
     fn cursor_settled(&self) -> bool {
         true
+    }
+
+    /// What cursor change is staged that `commit_cursor` would commit.
+    fn staged_cursor(&self) -> StagedCursor {
+        StagedCursor::Nothing
+    }
+
+    /// How often the output's vblank comes, when the mode says simply; the
+    /// frame clock's period. None leaves cursor changes committed at once.
+    fn refresh_period(&self) -> Option<std::time::Duration> {
+        None
     }
 
     /// Render `scene` into this backend's target and submit it.

@@ -1251,9 +1251,15 @@ pub fn drm_get_crtc(card: &impl AsRawFd, crtc_id: u32) -> Result<DrmModeCrtc, St
 /// back in order. `td-compositor/DESIGN.md` recorded "an identity neither
 /// `Submission` nor `OutputEvent` carries" as the blocker for consuming these;
 /// the identity was in the ABI the whole time.
+///
+/// `micros` is the vblank's CLOCK_MONOTONIC time (`tv_sec`, `tv_usec`) and
+/// `sequence` the CRTC's vblank counter, which a driver without vblank
+/// interrupts leaves at zero; the frame clock reads both.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DrmFlipCompletion {
     pub user_data: u64,
+    pub micros: u64,
+    pub sequence: u32,
     pub crtc_id: u32,
 }
 
@@ -1287,8 +1293,13 @@ pub fn parse_drm_event(bytes: &[u8]) -> Option<(usize, Option<DrmFlipCompletion>
     if kind != DRM_EVENT_FLIP_COMPLETE || length < DRM_EVENT_VBLANK_LEN {
         return Some((length, None));
     }
+    let micros = u64::from(read_u32(bytes, 16)?)
+        .saturating_mul(1_000_000)
+        .saturating_add(u64::from(read_u32(bytes, 20)?));
     let completion = DrmFlipCompletion {
         user_data: read_u64(bytes, 8)?,
+        micros,
+        sequence: read_u32(bytes, 24)?,
         crtc_id: read_u32(bytes, 28)?,
     };
     Some((length, Some(completion)))
@@ -2492,8 +2503,8 @@ mod tests {
         bytes.extend_from_slice(&kind.to_le_bytes());
         bytes.extend_from_slice(&length.to_le_bytes());
         bytes.extend_from_slice(&user_data.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // tv_sec
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // tv_usec
+        bytes.extend_from_slice(&3u32.to_le_bytes()); // tv_sec
+        bytes.extend_from_slice(&250u32.to_le_bytes()); // tv_usec
         bytes.extend_from_slice(&sequence.to_le_bytes());
         bytes.extend_from_slice(&crtc_id.to_le_bytes());
         bytes
@@ -2510,6 +2521,8 @@ mod tests {
             completion,
             Some(DrmFlipCompletion {
                 user_data: 0xdead_beef,
+                micros: 3_000_250,
+                sequence: 41,
                 crtc_id: 29,
             })
         );

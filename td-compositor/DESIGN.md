@@ -4810,13 +4810,58 @@ pitch, since one frame is rendered at it and copied into either.
     in flight waits for its completion, which takes the owed paint with
     it or commits it alone. Motion is therefore one position-only commit
     per vblank at most, with no composition.
-  - What that costs: a cursor-only commit holds the next vblank, so a
-    client that commits a frame just after one is queued lands a vblank
-    later. Under continuous motion over an animating client, client
-    frames and cursor commits can alternate, halving the client's rate.
-    Scheduling the cursor-only commit late in the refresh interval, so
-    it rides with a client frame, is not built: it needs a frame clock
-    the runtime does not have.
+  - **Frame clock.** A cursor-only commit holds the next vblank, so one
+    made as soon as the pointer moves would make a client frame
+    committed just after it land a vblank late. Under continuous motion
+    over an animating client, the two would alternate and halve the
+    client's rate. So an image or a move staged with nothing in flight
+    is not committed at once. It is committed at a deadline
+    `CURSOR_COMMIT_MARGIN` (3 ms) before the next predicted vblank, and
+    a paint owed before then carries it in the frame's own commit. One
+    commit per vblank carries both, and a cursor change never takes the
+    slot from a client frame owed before the deadline.
+    - What remains: a frame owed inside the margin finds the cursor's
+      commit in flight and lands a vblank later than it might have, so
+      under continuous motion a client whose frames come in the last
+      3 ms of every refresh (about 13.7 to 16.7 ms of frame time at
+      60 Hz) still alternates with cursor commits. The margin is the
+      setting that trades this window against a missed deadline;
+      hardware measurement decides whether it can shrink.
+    - The prediction (`frame_clock.rs`) reads each completion's
+      `tv_sec`/`tv_usec`, a CLOCK_MONOTONIC time in the vblank (the
+      end of vblank, under a driver with precise timestamps, which may
+      follow the event), and its vblank `sequence`. `Instant` is that
+      clock but cannot be built from a raw time, so the stamp is related
+      to the `Instant` its completion was read at, through the least of
+      the newest eight offsets: the delivery whose wake and read added
+      least, which puts the deadline relative to the earliest a
+      completion is seen in the refresh. The next vblank is the newest
+      stamp, so mapped, advanced by whole periods of the stamps' own
+      spacing.
+    - The phase is known only from two completions read within a
+      second of each other and of now, whose sequences advance and
+      whose spacing agrees with the mode's period (`clock`, `htotal`,
+      `vtotal`; none for an interlaced, doublescan or vscan mode) to
+      5%. With no phase
+      the change is committed at once, as before. That is the case for
+      the first frames, after a wake or a stall recovery (both reset the
+      clock), after a second without completions, and on a driver
+      without vblank interrupts, which reports sequence zero (simpledrm).
+    - A deadline already within the margin commits at once. A clear is
+      never put off: it goes at once, as a private screen needs.
+    - The KMS watchdog thread keeps the deadline. It waits on the
+      process's one `ClockWake` (a static mutex and condition variable;
+      futex waits the compositor already makes) until the sooner of its
+      one-second tick and the deadline. At the deadline,
+      `Runtime::frame_clock_tick` takes an owed paint, which carries the
+      change, or commits the change alone; a commit in flight or a dark
+      CRTC leaves it to the completion or the wake. A frame queued with
+      the change clears the deadline. The watchdog's idle
+      `flush_cursor` backs every case within a tick. The wake's mutex is
+      a leaf, never held while the runtime's is taken.
+    - Nothing reports a missed deadline yet. A panel where 3 ms is too
+      little would run motion alone at half refresh, which the hardware
+      checklist looks for.
   - An image is written at the top left of a buffer neither on glass nor
     in flight, the rest transparent, and staged at the pointer less its
     hotspot. With one buffer on glass and the other in flight there is

@@ -86,6 +86,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-compositor/src/font_data.rs"),
     ),
     (
+        "frame_clock",
+        include_str!("../../../td-compositor/src/frame_clock.rs"),
+    ),
+    (
         "framebuffer",
         include_str!("../../../td-compositor/src/framebuffer.rs"),
     ),
