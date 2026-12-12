@@ -1,5 +1,101 @@
 //! Semantic inputs and outcomes of the driving protocol.
 
+use crate::control;
+use td_std::string::String;
+
+/// One state success in caller storage. The transport checks the final size.
+pub struct StateReply<'a> {
+    id: u64,
+    out: &'a mut String,
+    admission: &'a dyn td_alloc::Reservations,
+}
+
+impl<'a> StateReply<'a> {
+    pub fn new(id: u64, out: &'a mut String, admission: &'a dyn td_alloc::Reservations) -> Self {
+        Self { id, out, admission }
+    }
+
+    /// Append a repeatable body or leave prior text intact.
+    /// Large replies may format twice.
+    pub fn send(self, body: impl core::fmt::Display) -> control::Result<()> {
+        control::append_display_ok(self.admission, self.out, self.id, body)
+    }
+
+    /// Format fallible fields once under a model's borrowed allowance.
+    pub fn stream_in(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        body: impl FnOnce(&mut StateWriter<'_>) -> control::Result<()>,
+    ) -> control::Result<()> {
+        let start = self.out.len();
+        let mut writer = StateWriter {
+            out: self.out,
+            admission,
+        };
+        write!(
+            writer,
+            "{}",
+            control::Success {
+                id: self.id,
+                body: ""
+            }
+        )?;
+        body(&mut writer).inspect_err(|_| self.out.truncate(start))
+    }
+}
+
+/// Append-only state fields. Each write rolls back on refusal.
+pub struct StateWriter<'a> {
+    out: &'a mut String,
+    admission: &'a dyn td_alloc::Reservations,
+}
+
+impl StateWriter<'_> {
+    pub fn write_fmt(&mut self, args: core::fmt::Arguments<'_>) -> control::Result<()> {
+        td_alloc::write_fmt_in(self.admission, self.out, args).map_err(|_| control::Error::Limit)
+    }
+}
+
+/// The caller's output for one consumer-specific verb. A mutable
+/// controller lends its allowance when sending the reply.
+pub struct CustomReply<'a> {
+    id: u64,
+    out: &'a mut String,
+}
+
+impl<'a> CustomReply<'a> {
+    pub fn new(id: u64, out: &'a mut String) -> Self {
+        Self { id, out }
+    }
+
+    /// Reserve a complete line before encoding any of the fields.
+    pub fn send_fields<const N: usize>(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        fields: control::Fields<'_, N>,
+    ) -> control::Result<()> {
+        let bytes = control::success_len(self.id, fields.body_bytes()?)?;
+        control::reply::append_line(
+            admission,
+            self.out,
+            control::Success {
+                id: self.id,
+                body: fields,
+            },
+            bytes,
+        )
+    }
+
+    /// Send a repeatable result before committing any effects.
+    pub fn send(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        body: impl core::fmt::Display,
+    ) -> control::Result<()> {
+        control::append_display_ok(admission, self.out, self.id, body)
+    }
+}
+
 /// Incremental FNV-1a for comparing frame bytes, without any security claim.
 pub struct Fnv1a64(u64);
 
@@ -549,6 +645,27 @@ mod tests {
         assert_eq!(out.get(empty.line_bytes()), Some(&42));
         assert!(text.reply(1, MAX_FRAME)?.line_bytes() > MAX_FRAME);
         assert!(matches!(page.reply(u64::MAX, usize::MAX / 2), Err(Limit)));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_fields_share_one_reservation_and_preserve_the_prefix() -> control::Result<()> {
+        use control::{Field, Fields};
+        let bytes = [0xba; 513];
+        let fields = || Fields([Field::Text("猫"), Field::Hex(&bytes), Field::Hex(b"")]);
+        let mut out = String::from("prefix");
+        let none = td_alloc::Alloc::new(0);
+        assert_eq!(
+            CustomReply::new(7, &mut out).send_fields(&none, fields()),
+            Err(control::Error::Limit)
+        );
+        assert_eq!(out, "prefix");
+        let expected = format!("prefix1\t7\tok\t猫\t{}\t-", "ba".repeat(bytes.len()));
+        for attempts in [1, 0] {
+            out.truncate("prefix".len());
+            CustomReply::new(7, &mut out).send_fields(&td_alloc::Alloc::new(attempts), fields())?;
+            assert_eq!(out, expected);
+        }
         Ok(())
     }
 }

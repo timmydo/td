@@ -141,6 +141,17 @@ impl Binding {
 }
 
 impl Listing<'_> {
+    /// Reserve a complete success before streaming the action table.
+    pub fn append_ok(
+        &self,
+        admission: &dyn td_alloc::Reservations,
+        out: &mut td_std::string::String,
+        id: u64,
+    ) -> super::Result<()> {
+        let bytes = super::success_len(id, self.body_bytes()?)?;
+        super::reply::append_line(admission, out, super::Success { id, body: self }, bytes)
+    }
+
     /// Exact size before the frame encoder applies its ceiling.
     pub fn body_bytes(&self) -> super::Result<usize> {
         use super::Error::Limit;

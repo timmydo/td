@@ -1436,7 +1436,10 @@ arguments unchanged.
 verb and for refusals. `Scratch::request_into` also retains the text
 and frame buffers across requests in a session. Every read emits the
 current scene again. Only growth consumes a reservation. Dropping the
-scratch releases its capacity. Field spaces below denote literal Tabs.
+scratch releases its capacity. The no_std codec supplies `StateReply`,
+`StateWriter`, `CustomReply` and the action listing writer. Known
+lengths and measured bodies share one reservation for prefix and
+body. Field spaces below denote literal Tabs.
 
 - `1 ID state`: the consumer sends tab-separated facts through a
   `StateReply` into the caller's storage. For a repeatable body,

@@ -19,95 +19,9 @@ use td_encoding::control::driven::Readback;
 pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
 
 pub use td_encoding::control::driven::{
-    fnv1a64, Fnv1a64, Input, Outcome, PointerPhase, ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
+    fnv1a64, CustomReply, Fnv1a64, Input, Outcome, PointerPhase, StateReply, StateWriter,
+    ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
 };
-
-/// One state success in caller storage. The transport checks the final size.
-pub struct StateReply<'a> {
-    id: u64,
-    out: &'a mut String,
-    admission: &'a dyn td_alloc::Reservations,
-}
-
-impl<'a> StateReply<'a> {
-    pub fn new(id: u64, out: &'a mut String, admission: &'a dyn td_alloc::Reservations) -> Self {
-        Self { id, out, admission }
-    }
-
-    /// Append a repeatable body or leave prior text intact.
-    /// Large replies may format twice.
-    pub fn send(self, body: impl core::fmt::Display) -> control::Result<()> {
-        control::append_display_ok(self.admission, self.out, self.id, body)
-    }
-
-    /// Format fallible fields once under a model's borrowed allowance.
-    pub fn stream_in(
-        self,
-        admission: &dyn td_alloc::Reservations,
-        body: impl FnOnce(&mut StateWriter<'_>) -> control::Result<()>,
-    ) -> control::Result<()> {
-        let start = self.out.len();
-        let mut writer = StateWriter {
-            out: self.out,
-            admission,
-        };
-        write!(
-            writer,
-            "{}",
-            td_encoding::control::Success {
-                id: self.id,
-                body: ""
-            }
-        )?;
-        body(&mut writer).inspect_err(|_| self.out.truncate(start))
-    }
-}
-
-/// Append-only state fields. Each write rolls back on refusal.
-pub struct StateWriter<'a> {
-    out: &'a mut String,
-    admission: &'a dyn td_alloc::Reservations,
-}
-
-impl StateWriter<'_> {
-    pub fn write_fmt(&mut self, args: core::fmt::Arguments<'_>) -> control::Result<()> {
-        td_alloc::write_fmt_in(self.admission, self.out, args).map_err(|_| control::Error::Limit)
-    }
-}
-
-/// The caller's output for one consumer-specific verb. A mutable
-/// controller lends its allowance when sending the reply.
-pub struct CustomReply<'a> {
-    id: u64,
-    out: &'a mut String,
-}
-
-impl CustomReply<'_> {
-    /// Reserve a complete line before encoding any of the fields.
-    pub fn send_fields<const N: usize>(
-        self,
-        admission: &dyn td_alloc::Reservations,
-        fields: control::Fields<'_, N>,
-    ) -> control::Result<()> {
-        use control::Error::Limit;
-        let bytes = td_encoding::control::success_len(self.id, fields.body_bytes()?)?;
-        td_alloc::reserve_string_in(admission, self.out, bytes).map_err(|_| Limit)?;
-        let start = self.out.len();
-        control::append_ok(admission, self.out, self.id, "")?;
-        fields
-            .visit(|part| td_alloc::push_str_in(admission, self.out, part).map_err(|_| Limit))
-            .inspect_err(|_| self.out.truncate(start))
-    }
-
-    /// Send a repeatable result before committing any effects.
-    pub fn send(
-        self,
-        admission: &dyn td_alloc::Reservations,
-        body: impl core::fmt::Display,
-    ) -> control::Result<()> {
-        control::append_display_ok(admission, self.out, self.id, body)
-    }
-}
 
 /// A consumer's driven surface. The reading verbs borrow; `action` and
 /// `input` are the consumer's own admission, the same its keyboard uses.
@@ -255,12 +169,13 @@ fn dispatch<C: Controller>(
             return controller.state(StateReply::new(id, out, controller.reply_reservations()));
         }
         Request::Actions => {
-            return Ok(actions(
-                controller.reply_reservations(),
-                id,
-                controller.bindings(),
-                out,
-            )?);
+            return Ok(
+                td_encoding::control::actions::Listing(controller.bindings()).append_ok(
+                    controller.reply_reservations(),
+                    out,
+                    id,
+                )?,
+            );
         }
         Request::Action(action, rest) => {
             if !controller.bindings().iter().any(|b| b.name == action) {
@@ -325,7 +240,7 @@ fn dispatch<C: Controller>(
                 .map_err(Into::into);
         }
         Request::Custom(name, arguments) => {
-            return controller.request(name, arguments, CustomReply { id, out });
+            return controller.request(name, arguments, CustomReply::new(id, out));
         }
     };
     // Reserve for any outcome before the consumer can change state.
@@ -361,25 +276,6 @@ fn hex_reply(
     }
     *out = String::from_utf8(bytes).map_err(|_| control::Error::Protocol)?;
     result
-}
-
-/// `N` then, per action, its name and, each in hex with `-` for none, its
-/// chord, argument shape and help line. Hex keeps a literal `-` chord
-/// apart from absence and whatever a table holds off the ASCII line;
-/// `check` is the consumer's pin on the name.
-fn actions(
-    admission: &dyn td_alloc::Reservations,
-    id: u64,
-    bindings: &[Binding],
-    out: &mut String,
-) -> control::Result<()> {
-    use control::Error::Limit;
-    use td_encoding::control::{actions::Listing, success_len, Success};
-    let body = Listing(bindings);
-    let total = success_len(id, body.body_bytes()?)?;
-    td_alloc::reserve_string_in(admission, out, total).map_err(|_| Limit)?;
-    let line = Success { id, body };
-    td_alloc::write_fmt_in(admission, out, format_args!("{line}")).map_err(|_| Limit)
 }
 
 /// The raster's refusals on the wire: an argument outside its contract is

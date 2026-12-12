@@ -11,9 +11,7 @@ pub fn append_ok(
     body: &str,
 ) -> Result<()> {
     let bytes = success_len(id, body.len())?;
-    td_alloc::reserve_string_in(admission, out, bytes).map_err(|_| Error::Limit)?;
-    let line = Success { id, body };
-    td_alloc::write_fmt_in(admission, out, format_args!("{line}")).map_err(|_| Error::Limit)
+    append_line(admission, out, Success { id, body }, bytes)
 }
 
 /// Append a repeatable formatted success with at most one growth.
@@ -31,6 +29,16 @@ pub fn append_display_ok(
         let text = core::str::from_utf8(saved).map_err(|_| Error::Protocol)?;
         return td_alloc::push_str_in(admission, out, text).map_err(|_| Error::Limit);
     }
+    append_line(admission, out, line, bytes)
+}
+
+/// The caller has counted the prefix and body. Admit one growth at most.
+pub(super) fn append_line(
+    admission: &dyn td_alloc::Reservations,
+    out: &mut String,
+    line: Success<impl core::fmt::Display>,
+    bytes: usize,
+) -> Result<()> {
     td_alloc::reserve_string_in(admission, out, bytes).map_err(|_| Error::Limit)?;
     let fixed = td_alloc::Alloc::new(0);
     td_alloc::write_fmt_in(&fixed, out, format_args!("{line}")).map_err(|_| Error::Limit)
