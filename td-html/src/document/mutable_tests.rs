@@ -13,27 +13,27 @@ use super::*;
 use crate::html5::MAX_DEPTH;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn open(html: &str) -> MutableDocument {
+pub(super) fn open(html: &str) -> MutableDocument {
     MutableDocument::new(parse(html).unwrap(), ParseLimits::default()).unwrap()
 }
-fn plenty() -> Fuel {
+pub(super) fn plenty() -> Fuel {
     Fuel::new(usize::MAX)
 }
-fn by_id(d: &MutableDocument, id: &str) -> NodeId {
+pub(super) fn by_id(d: &MutableDocument, id: &str) -> NodeId {
     d.document()
         .nodes()
         .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(id))
         .map(|(id, _)| id)
         .unwrap()
 }
-fn body(d: &MutableDocument) -> NodeId {
+pub(super) fn body(d: &MutableDocument) -> NodeId {
     d.document()
         .nodes()
         .find(|(_, n)| n.element().is_some_and(|e| e.name == "body"))
         .map(|(id, _)| id)
         .unwrap()
 }
-fn kids(d: &MutableDocument, id: NodeId) -> Vec<NodeId> {
+pub(super) fn kids(d: &MutableDocument, id: NodeId) -> Vec<NodeId> {
     d.children(id).map(|(id, _)| id).collect()
 }
 fn serialize(d: &Document, id: NodeId, out: &mut String) {
@@ -84,7 +84,7 @@ fn serialize(d: &Document, id: NodeId, out: &mut String) {
 }
 // Every node's shape, attached or not, keyed by id, with the counts and
 // queued records: what a refused edit must leave as it was.
-fn state(d: &MutableDocument) -> String {
+pub(super) fn state(d: &MutableDocument) -> String {
     let mut out = String::new();
     for (id, n) in d.document().nodes() {
         if n.parent().is_none() {
@@ -142,7 +142,7 @@ fn recount(d: &MutableDocument) -> (usize, usize, usize) {
     }
     (nodes, attributes, bytes)
 }
-fn invariants(d: &MutableDocument) {
+pub(super) fn invariants(d: &MutableDocument) {
     let doc = d.document();
     assert_eq!(doc.node(doc.root()).unwrap().parent(), None);
     let live: BTreeSet<NodeId> = doc.nodes().map(|(id, _)| id).collect();
@@ -189,6 +189,7 @@ fn invariants(d: &MutableDocument) {
         next = d.slots[next as usize].next_free;
     }
     assert_eq!(free.len(), d.free);
+    assert_eq!(d.free_tail, free.last().map_or(NO_SLOT, |i| *i as u32));
     assert_eq!(
         live.len() + d.free + d.retired,
         doc.len(),
@@ -860,10 +861,10 @@ fn attribute_bounds_below_at_and_above() {
     invariants(&d);
 }
 
-fn record(d: &MutableDocument, index: usize) -> MutationRecord<'_> {
+pub(super) fn record(d: &MutableDocument, index: usize) -> MutationRecord<'_> {
     d.records().nth(index).unwrap()
 }
-fn tree(
+pub(super) fn tree(
     r: MutationRecord<'_>,
 ) -> (
     NodeId,
@@ -1440,6 +1441,45 @@ fn next_sibling(m: &Model, id: NodeId) -> Option<NodeId> {
     let at = list.iter().position(|c| *c == id)?;
     list.get(at + 1).copied()
 }
+// Fragments the random edits set as a node's inner HTML: tables,
+// templates, foreign content, nesting past the depth limit.
+const MARKUPS: &[&str] = &[
+    "",
+    "text",
+    "<p>a<b>b</b></p>",
+    "<td>cell<tr><td>",
+    "<template><i>t</i></template>",
+    "<div><div><div><div><div>deep",
+    "<svg><g><path/></g></svg><math><mi>x",
+    "<!--c--><select><option>o",
+    "<table><tr><td>x</table>y",
+    "<noscript><p>n</p></noscript>",
+];
+// Where the inner HTML of `id` lands: a template's contents, else it.
+fn inner_target(d: &MutableDocument, id: NodeId) -> NodeId {
+    match d.node(id).and_then(|n| n.element()) {
+        Some(e) if e.namespace == Namespace::Html && e.name == "template" => {
+            e.template_contents.unwrap()
+        }
+        _ => id,
+    }
+}
+// Whether `target` is an ancestor of `id`, through templates' hosts.
+fn under(d: &MutableDocument, id: NodeId, target: NodeId) -> bool {
+    let mut at = id;
+    loop {
+        if at == target {
+            return true;
+        }
+        at = match d.node(at).unwrap().parent() {
+            Some(parent) => parent,
+            None => match d.slots[at.index()].host {
+                Some(host) => host,
+                None => return false,
+            },
+        };
+    }
+}
 #[test]
 fn random_edits_keep_the_tree_whole() {
     for seed in [1u64, 2, 3, 0x5eed, 0xdead_beef] {
@@ -1466,6 +1506,8 @@ fn random_edits_keep_the_tree_whole() {
                 }
             };
             let (mut a, b, mut c) = (pick(&mut rng), pick(&mut rng), pick(&mut rng));
+            let mut markup = "";
+            let mut options = ParseOptions::default();
             let before = state(&d);
             let mut model = model_of(&d);
             // Mostly a reference child that is the parent's, and a parent
@@ -1475,10 +1517,21 @@ fn random_edits_keep_the_tree_whole() {
                     c = children[rng.below(children.len())];
                 }
             }
-            let op = rng.below(12);
+            let op = rng.below(13);
             if op == 5 && rng.below(4) != 0 {
                 if let Some(p) = model_parent(&model, b) {
                     a = p;
+                }
+            }
+            // Mostly an element to set the inner HTML of.
+            if op == 12 && rng.below(4) != 0 {
+                let elements: Vec<NodeId> = live
+                    .iter()
+                    .copied()
+                    .filter(|id| d.node(*id).is_some_and(|n| n.element().is_some()))
+                    .collect();
+                if !elements.is_empty() {
+                    a = elements[rng.below(elements.len())];
                 }
             }
             let maybe = if rng.below(3) == 0 { None } else { Some(c) };
@@ -1563,12 +1616,41 @@ fn random_edits_keep_the_tree_whole() {
                     "set_data",
                     d.set_data(a, ["", "data", "longer data"][rng.below(3)], f),
                 ),
-                _ => ("free", {
+                11 => ("free", {
                     let r = d.free(a);
                     if r.is_ok() {
                         model_detach(&mut model, a);
                         model.remove(&a);
                         freed.push(a);
+                    }
+                    r
+                }),
+                _ => ("set_inner_html", {
+                    markup = MARKUPS[rng.below(MARKUPS.len())];
+                    options.scripting = rng.below(2) == 0;
+                    let r = d.set_inner_html(a, markup, options, f);
+                    if r.is_ok() {
+                        // Every node kept keeps its children, but the
+                        // target's are new, and every new node lies under
+                        // the target, through templates' contents.
+                        let target = inner_target(&d, a);
+                        let after = model_of(&d);
+                        for (id, children) in &model {
+                            if *id != target {
+                                assert_eq!(
+                                    after.get(id),
+                                    Some(children),
+                                    "seed {seed} step {step}"
+                                );
+                            }
+                        }
+                        for id in after.keys().filter(|id| !model.contains_key(id)) {
+                            assert!(under(&d, *id, target), "seed {seed} step {step}");
+                        }
+                        for id in &after[&target] {
+                            assert!(!model.contains_key(id));
+                        }
+                        model = after;
                     }
                     r
                 }),
@@ -1609,6 +1691,15 @@ fn random_edits_keep_the_tree_whole() {
                                 deeper.get_mut(&a).unwrap().clear();
                                 model_insert(&mut deeper, fragment, b, a, None);
                             }
+                            "set_inner_html" => {
+                                // The same edit with no depth limit.
+                                let copy = d.snapshot(d.budget()).unwrap();
+                                let mut wide =
+                                    MutableDocument::new(copy, ParseLimits::default()).unwrap();
+                                wide.set_inner_html(a, markup, options, &mut plenty())
+                                    .unwrap();
+                                deeper = model_of(&wide);
+                            }
                             _ => panic!("{name} refused for depth"),
                         }
                         assert!(
@@ -1631,6 +1722,7 @@ fn random_edits_keep_the_tree_whole() {
             "set_attribute",
             "set_data",
             "free",
+            "set_inner_html",
         ] {
             assert!(
                 successes.get(name).is_some_and(|n| *n > 5),

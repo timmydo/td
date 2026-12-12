@@ -40,16 +40,20 @@ impl Builder<'_> {
         })
     }
     pub(super) fn foreign_text(&self) -> bool {
-        self.current_element()
+        self.adjusted_current_element()
             .is_some_and(|e| e.namespace != Namespace::Html && !integration(e) && !math_text(e))
     }
+    // HTML's tree construction dispatcher, by the adjusted current node,
+    // and the rules for parsing tokens in foreign content: whether the
+    // token was handled here.
     pub(super) fn foreign_token(&mut self, token: &Token) -> Result<bool, ParseError> {
-        let Some(e) = self.current_element() else {
+        let Some(e) = self.adjusted_current_element() else {
             return Ok(false);
         };
         if e.namespace == Namespace::Html {
             return Ok(false);
         }
+        let namespace = e.namespace;
         if let Token::Tag(t) = token {
             if !t.end
                 && (integration(e)
@@ -79,29 +83,29 @@ impl Builder<'_> {
                 return Ok(false);
             }
             Token::Tag(t) if !t.end => {
-                let ns = self
-                    .current_element()
-                    .map(|e| e.namespace)
-                    .unwrap_or(Namespace::Html);
-                self.insert_element(t, ns, !t.self_closing)?;
+                self.insert_element(t, namespace, !t.self_closing)?;
             }
             Token::Tag(t) => {
-                for i in (0..self.open.len()).rev() {
+                // "Any other end tag": from the current node down, a step
+                // each, to an HTML element, whose insertion mode takes the
+                // token, never past the topmost (the fragment case).
+                let current = self.open.len().checked_sub(1).ok_or(ParseError::State)?;
+                let mut i = current;
+                loop {
                     self.step()?;
                     let id = *self.open.get(i).ok_or(ParseError::State)?;
-                    let Some(e) = self.node(id)?.element() else {
-                        continue;
-                    };
-                    if e.namespace == Namespace::Html {
+                    let e = self.node(id)?.element().ok_or(ParseError::State)?;
+                    if i < current && e.namespace == Namespace::Html {
                         return Ok(false);
+                    }
+                    if i == 0 {
+                        return Ok(true);
                     }
                     if e.name.eq_ignore_ascii_case(&t.name) {
                         self.open.truncate(i);
                         return Ok(true);
                     }
-                    if e.namespace == Namespace::Html {
-                        return Ok(false);
-                    }
+                    i -= 1;
                 }
             }
             Token::Text(_) => return Err(ParseError::State),

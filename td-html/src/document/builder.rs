@@ -40,12 +40,30 @@ pub(super) struct Builder<'a> {
     pub head: Option<NodeId>,
     pub form: Option<NodeId>,
     pub ignore_lf: bool,
+    // HTML's scripting flag: `noscript` holds raw text when it is on.
+    pub scripting: bool,
+    // The fragment case's context element, in no tree of this parse.
+    context: Option<Element>,
+    // Template insertion modes the context pushed, not a template on the
+    // stack of open elements.
+    context_templates: usize,
+    // The fragment case's root html element, whose children are the result.
+    root: Option<NodeId>,
+}
+/// The fragment parsing algorithm's inputs from the context element's
+/// document (HTML's "Parsing HTML fragments").
+pub(super) struct FragmentContext {
+    pub element: Element,
+    /// A form element is the context or one of its ancestors.
+    pub form: bool,
+    pub quirks: QuirksMode,
 }
 impl<'a> Builder<'a> {
     pub fn new(
         input: &'a str,
         limits: ParseLimits,
         memory: &td_alloc::Budget,
+        scripting: bool,
     ) -> Result<Self, ParseError> {
         let tok = Tokenizer::with_budget(input, limits, memory)?;
         let root = NodeId::new(0)?;
@@ -74,9 +92,89 @@ impl<'a> Builder<'a> {
             head: None,
             form: None,
             ignore_lf: false,
+            scripting,
+            context: None,
+            context_templates: 0,
+            root: None,
         };
         b.allocate(NodeKind::Document)?;
         Ok(b)
+    }
+    /// The fragment parsing algorithm's steps 1 to 11 for `context`; its
+    /// result is the children of the root html element, the open stack's
+    /// first entry.
+    pub fn fragment(
+        input: &'a str,
+        limits: ParseLimits,
+        memory: &td_alloc::Budget,
+        scripting: bool,
+        context: FragmentContext,
+    ) -> Result<Self, ParseError> {
+        let mut b = Self::new(input, limits, memory, scripting)?;
+        // The markup is a string: a leading U+FEFF is its first character.
+        b.tok.keep_leading_feff();
+        // Step 2: the context's document's quirks mode.
+        b.doc.quirks = context.quirks;
+        let element = context.element;
+        // Step 4: the tokenizer state for the context element.
+        if element.namespace == Namespace::Html {
+            let mode = match element.name.as_str() {
+                "title" | "textarea" => TextMode::Rcdata,
+                "style" | "xmp" | "iframe" | "noembed" | "noframes" => TextMode::Rawtext,
+                "script" => TextMode::Script,
+                "noscript" if scripting => TextMode::Rawtext,
+                "plaintext" => TextMode::Plaintext,
+                _ => TextMode::Data,
+            };
+            b.tok.set_text_mode(mode);
+            // Step 8: a template context pushes "in template".
+            if element.name == "template" {
+                b.templates.try_push(Mode::Template)?;
+                b.context_templates = 1;
+            }
+        }
+        // Steps 5 to 7: a root html element, alone on the open stack. It
+        // is left out of the document node, so the result's depths below
+        // it are those it will have below its new parent.
+        let tag = b.synthetic("html", false)?;
+        let root = b.new_element(&tag, Namespace::Html)?;
+        // The root is at depth 0, inside any bound.
+        b.open.try_push(root)?;
+        b.root = Some(root);
+        b.context = Some(element);
+        // Step 10.
+        b.reset_mode()?;
+        // Step 11: the form element pointer names a form outside this
+        // parse, which no open element is (the document node never is).
+        if context.form {
+            b.form = Some(b.doc.root);
+        }
+        b.tok.set_foreign(
+            b.adjusted_current_element()
+                .is_some_and(|e| e.namespace != Namespace::Html),
+        );
+        Ok(b)
+    }
+    /// The root html element of a fragment parse.
+    pub fn fragment_root(&self) -> Option<NodeId> {
+        self.root
+    }
+    // HTML's "adjusted current node": the context element while only the
+    // root is open in the fragment case, else the current node.
+    pub fn adjusted_current_element(&self) -> Option<&Element> {
+        match &self.context {
+            Some(context) if self.open.len() == 1 => Some(context),
+            _ => self.current_element(),
+        }
+    }
+    // Whether a template element is on the stack of open elements: each
+    // pushed a template insertion mode, which a template context's own
+    // mode does not count as.
+    pub fn template_open(&self) -> bool {
+        self.templates.len() > self.context_templates
+    }
+    pub fn fragment_case(&self) -> bool {
+        self.context.is_some()
     }
     #[cfg(test)]
     pub fn parse(mut self) -> Result<Document, ParseError> {
@@ -111,7 +209,7 @@ impl<'a> Builder<'a> {
                 self.tok.recycle(token);
             }
             self.tok.set_foreign(
-                self.current_element()
+                self.adjusted_current_element()
                     .is_some_and(|e| e.namespace != Namespace::Html),
             );
         }
@@ -148,7 +246,7 @@ impl<'a> Builder<'a> {
                     self.open.pop();
                     self.mode = self.original;
                 }
-                _ if !self.templates.is_empty() => {
+                _ if self.template_open() => {
                     self.close_template()?;
                 }
                 _ => break,
@@ -433,10 +531,21 @@ impl<'a> Builder<'a> {
         Ok((parent, before))
     }
     pub fn push_open(&mut self, id: NodeId) -> Result<(), ParseError> {
-        if self.open.len() >= self.tok.budget.limits.depth {
+        self.open_room()?;
+        self.open.try_push(id)?;
+        Ok(())
+    }
+    // Whether another element may open within `limits.depth`. A
+    // document's html element is at depth 1, a fragment's root at depth
+    // 0, so the root does not count against the bound.
+    pub fn open_room(&self) -> Result<(), ParseError> {
+        let open = self
+            .open
+            .len()
+            .saturating_sub(usize::from(self.root.is_some()));
+        if open >= self.tok.budget.limits.depth {
             return Err(ParseError::Depth);
         }
-        self.open.try_push(id)?;
         Ok(())
     }
     pub fn new_element(&mut self, tag: &Tag, namespace: Namespace) -> Result<NodeId, ParseError> {
@@ -651,12 +760,20 @@ impl<'a> Builder<'a> {
         self.implied("p", false)?;
         self.pop_through("p")
     }
+    // HTML's "reset the insertion mode appropriately"; at the first open
+    // element `last` is set, and in the fragment case that node is the
+    // context element.
     pub fn reset_mode(&mut self) -> Result<(), ParseError> {
         for i in (0..self.open.len()).rev() {
             self.step()?;
+            let last = i == 0;
             let id = *self.open.get(i).ok_or(ParseError::State)?;
-            let Some(e) = self.node(id)?.element() else {
-                continue;
+            let e = match (&self.context, last) {
+                (Some(context), true) => context,
+                _ => match self.node(id)?.element() {
+                    Some(e) => e,
+                    None => continue,
+                },
             };
             if e.namespace != Namespace::Html {
                 continue;
@@ -681,14 +798,14 @@ impl<'a> Builder<'a> {
                         Mode::Select
                     }
                 }
-                "td" | "th" => Mode::Cell,
+                "td" | "th" if !last => Mode::Cell,
                 "tr" => Mode::Row,
                 "tbody" | "thead" | "tfoot" => Mode::TableBody,
                 "caption" => Mode::Caption,
                 "colgroup" => Mode::ColumnGroup,
                 "table" => Mode::Table,
                 "template" => self.templates.last().copied().unwrap_or(Mode::Template),
-                "head" => Mode::Head,
+                "head" if !last => Mode::Head,
                 "body" => Mode::Body,
                 "html" => {
                     if self.head.is_some() {

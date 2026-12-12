@@ -273,7 +273,23 @@ pub fn parse_spent(
     limits: ParseLimits,
     memory: &td_alloc::Budget,
 ) -> (Result<Document, ParseError>, usize) {
-    let mut builder = match builder::Builder::new(input, limits, memory) {
+    parse_with_options(input, limits, memory, ParseOptions::default())
+}
+/// How a document or fragment is parsed, beside its limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// HTML's scripting flag, off by default: on for a page whose script
+    /// will run, so `noscript` holds raw text. td-html runs no script.
+    pub scripting: bool,
+}
+/// `parse_spent` under `options`.
+pub fn parse_with_options(
+    input: &str,
+    limits: ParseLimits,
+    memory: &td_alloc::Budget,
+    options: ParseOptions,
+) -> (Result<Document, ParseError>, usize) {
+    let mut builder = match builder::Builder::new(input, limits, memory, options.scripting) {
         Ok(builder) => builder,
         Err(error) => return (Err(error), 0),
     };

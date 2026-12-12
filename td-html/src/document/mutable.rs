@@ -36,13 +36,16 @@ pub enum MutationError {
     Kind,
     /// An empty element or attribute name.
     Name,
+    /// Markup to parse longer than `limits.input`.
+    Input,
     Nodes,
     Attributes,
     Bytes,
     AttributesPerTag,
     NameBytes,
     AttributeBytes,
-    /// The caller's fuel ran out before the edit began.
+    /// The caller's fuel ran out, or a fragment's parse reached
+    /// `limits.work`; either before the edit changed anything.
     Work,
     /// An inconsistency no valid document reaches.
     State,
@@ -1640,6 +1643,9 @@ fn is_element(kind: &NodeKind) -> bool {
 fn is_doctype(kind: &NodeKind) -> bool {
     matches!(kind, NodeKind::Doctype(_))
 }
+
+#[path = "fragment.rs"]
+mod fragment;
 
 #[cfg(test)]
 #[path = "mutable_tests.rs"]

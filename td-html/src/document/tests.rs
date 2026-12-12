@@ -465,6 +465,7 @@ fn tree_moves_check_descendants_and_cycles_before_link_changes() {
             ..Default::default()
         },
         &td_alloc::Budget::new(html5::MAX_TREE_BYTES).unwrap(),
+        false,
     )
     .unwrap();
     let root = b.doc.root;
@@ -734,7 +735,8 @@ fn batched_text_and_ascii_tokens_match_scalar_recovery_and_work() {
         for second in pieces {
             let input = format!("{first}{second}{first}");
             let fast = parse_with_budget(&input, ParseLimits::default(), &root).unwrap();
-            let mut builder = builder::Builder::new(&input, ParseLimits::default(), &root).unwrap();
+            let mut builder =
+                builder::Builder::new(&input, ParseLimits::default(), &root, false).unwrap();
             builder.scalar_text = true;
             builder.tok.scalar_runs = true;
             let scalar = builder.parse().unwrap();
@@ -823,7 +825,8 @@ fn a_clone_costs_its_attributes_and_their_bytes() {
         ("<b a=v>x", 1, 1 + 2),
         ("<b a0=v a1=vv a22=vvv>x", 3, 1 + 7 + 6),
     ] {
-        let mut builder = builder::Builder::new(input, ParseLimits::default(), &memory).unwrap();
+        let mut builder =
+            builder::Builder::new(input, ParseLimits::default(), &memory, false).unwrap();
         builder.run().unwrap();
         let b = (0..builder.doc.len())
             .filter_map(|n| NodeId::new(n).ok())

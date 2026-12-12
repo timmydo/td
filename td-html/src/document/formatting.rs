@@ -260,9 +260,7 @@ impl Builder<'_> {
                 self.open.remove(i);
             }
             let at = self.open_position(furthest)?.ok_or(ParseError::State)? + 1;
-            if self.open.len() >= self.tok.budget.limits.depth {
-                return Err(ParseError::Depth);
-            }
+            self.open_room()?;
             self.open.try_push(replacement)?;
             self.open
                 .get_mut(at..)

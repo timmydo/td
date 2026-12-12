@@ -111,6 +111,13 @@ impl<'a> Tokenizer<'a> {
             self.spare_tag = Some(tag);
         }
     }
+    // A fragment's markup is a string, not decoded bytes, so a leading
+    // U+FEFF is text, not a byte order mark. Before the first token only.
+    pub(crate) fn keep_leading_feff(&mut self) {
+        if self.position == 3 && self.input.starts_with('\u{feff}') {
+            self.position = 0;
+        }
+    }
     pub fn set_text_mode(&mut self, mode: TextMode) {
         self.mode = mode;
         self.script_escape = 0;

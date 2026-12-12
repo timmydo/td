@@ -269,13 +269,12 @@ belongs to the caller. CRLF and lone CR become LF; an initial BOM is
 ignored. NUL handling follows the tokenizer state and tree context.
 The parser runs no script, and there is no `document.write`, network
 access, speculative parser, custom-element callback, XML parser or
-shadow DOM. The scripting flag is off, so `noscript` is parsed as
-markup. To come for td-web's script (td-js/DESIGN.md, "Script
-execution"): the caller may set the flag on, for a page whose script
-will run, so `noscript` holds raw text as WHATWG has it; td-web's own
-pages and every page whose script is off keep it off. There is no public
-fragment-parser entry point; one is to come beside the mutable document
-below.
+shadow DOM. The scripting flag is off by default, so `noscript` is
+parsed as markup. A caller sets it on (`ParseOptions::scripting`) for a
+page whose script will run (td-js/DESIGN.md, "Script execution"), so
+`noscript` in head and body holds raw text as WHATWG has it; td-web's
+own pages and every page whose script is off keep it off. The fragment
+parser ("Fragment parsing", below) takes the same flag.
 
 The tokenizer implements data, RCDATA, RAWTEXT, script data (including
 escaped and double-escaped forms), PLAINTEXT, tag/end-tag and all attribute
@@ -325,10 +324,12 @@ or XML well-formedness check. Unknown HTML elements remain elements.
 ### API and ownership
 
 `document::parse(&str)` and `parse_with_limits(&str, ParseLimits)` return
-`Result<Document, ParseError>`. A refusal returns no partial tree. Nodes
-are arena-indexed by opaque `NodeId`; no Rc or recursive node ownership
-escapes parsing, and a `Document` has no mutation API: a mutable
-document edits one under its own type ("Mutable document", below).
+`Result<Document, ParseError>`; `parse_with_options` is `parse_spent`
+(below) with `ParseOptions`, the scripting flag. A refusal returns no
+partial tree. Nodes are arena-indexed by opaque `NodeId`; no Rc or
+recursive node ownership escapes parsing, and a `Document` has no
+mutation API: a mutable document edits one under its own type
+("Mutable document", below).
 `Document::node` validates an id, its generation included, and returns
 an immutable node. IDs are local to their document, not global identity.
 The document owns all names, attributes and text and does not borrow the
@@ -487,11 +488,69 @@ vacant one `node` and `nodes` skip and `len` counts, and its
 borrows the live tree as a `Document` until the next edit. An id is
 local to a mutable document and the snapshots copied from it.
 
-To come: a fragment parser, WHATWG's for a context element, makes the
-nodes `innerHTML` and its kin insert, under the same limits as a
-document's parse; form controls' state (a value and its dirty flag,
+To come: form controls' state (a value and its dirty flag,
 checkedness, selectedness, the files chosen) becomes the document's
 too.
+
+### Fragment parsing
+
+`MutableDocument::parse_fragment(context, markup, options, fuel)` runs
+WHATWG's fragment parsing algorithm ("Parsing HTML fragments") for the
+element `context`, and `set_inner_html` is the `innerHTML` setter over
+it. The parse takes the algorithm's steps: the context's document's
+quirks mode; the tokenizer state the context's contents use (RCDATA
+for `title` and `textarea`; RAWTEXT for `style`, `xmp`, `iframe`,
+`noembed`, `noframes` and, with the scripting flag on, `noscript`;
+script data for `script`; PLAINTEXT for `plaintext`; data otherwise,
+the names HTML elements' only), no end tag being appropriate until a
+start tag is emitted; a root `html` element alone on the stack of open
+elements; "in template" pushed for a `template` context; the insertion
+mode reset with the context standing for the root; and the form
+element pointer set when the context or an ancestor, straight up its
+parents and not through a template's host, is a `form`. While only the
+root is open the context is the adjusted current node, so an SVG or
+MathML context parses its tokens as foreign content and an integration
+point's as HTML, CDATA sections open from the first token, and a
+foreign end tag reaching the topmost open element is ignored. A
+template element counts as open only when its own template insertion
+mode was pushed after the context's. `</html>` in "after body" is
+ignored, so a comment after it stays in the result. A `frameset`
+context parses as "in body", frameset being excluded. HTML takes the
+fragment parser's scripting flag from the context's document, so the
+caller passes the flag that document was parsed with: td-js-web its
+page's. The markup is a string, not bytes decoded, so a leading U+FEFF
+is its first character, kept as text, where a document's input ignores
+an initial one ("Parsing model").
+
+The parse runs in the document's budget under the document's limits,
+as a parse of its own with a parse's cumulative bounds, its work
+capped at and charged to the caller's fuel; markup past
+`limits.input` is refused with `Input`. Its result, the root's
+children and the template contents below them, is then counted, a
+step a node, against the document's live counts with the fragment
+holding it, and refused with `Depth` if its deepest node would land
+past `limits.depth`; only then is anything made, a node and its
+strings moved from the parse's arena into a slot of the document's,
+never copied. `parse_fragment` returns that fragment in no tree,
+queuing no record, for `insertAdjacentHTML` and its kin to insert with
+the operations above. `set_inner_html` replaces every child of the
+context, or of a template's contents for a template, by one
+`replace_children` ("replace all": a record of the fragment's children
+leaving it, then the context's), and frees the emptied fragment. That
+first record, which the DOM queues though no observer can be on a
+fragment never exposed, names the freed id, so the holder skips it; it
+counts toward the record bounds like any, and one dropped there makes
+the rendering update take the tree as wholly changed. The
+old children stay allocated, parentless, for their holder to free. A
+refusal at any step, a limit's, the fuel's, td-alloc's or the
+replacement's own, leaves the tree, its counts, its records and its
+free list as they were: what was made before the replacement refused
+is undone, its reused slots back at the head of the free list at their
+generations, so the next node made takes the id it would have. A
+template whose contents were freed takes no inner HTML (`State`).
+`set_inner_html` spends a step before its own checks, so that refusal,
+a stale context's (`Stale`) and one that is no element's (`Kind`)
+each cost one, as an edit's constant checks do.
 
 ### Admission and work bounds
 
@@ -586,8 +645,8 @@ adapted from named html5lib cases, with WHATWG section references; no test
 suite is vendored. Tokenizer expectations include duplicates, EOF in each
 state family, references in text/attributes, raw-text closing prefixes,
 script escapes, comments, doctypes and CDATA. Tree tests report case counts
-by insertion mode and explicitly identify excluded frameset, fragment,
-scripting and newer customizable-select/processing-instruction cases.
+by insertion mode and explicitly identify excluded frameset and newer
+customizable-select/processing-instruction cases.
 
 Each configurable bound has below/at/above tests; fixed algorithm bounds
 have fixtures exercising the boundary. Tree tests assert bidirectional
@@ -595,8 +654,14 @@ links, unique reachability, namespace handling, formatting repair,
 foster parenting and template isolation. Mutable-document tests cite
 the DOM standard's step for each edit, record and hierarchy refusal,
 check that every refusal leaves the document as it was, and run seeded
-random edits against a model of each parent's children, holding the
-links, depth and live counts against a recount after every step.
+random edits, inner HTML replacements among them, against a model of
+each parent's children, holding the links, depth and live counts
+against a recount after every step. Fragment tests cite the fragment
+algorithm's step each case holds, covering every context tokenizer
+state, template, table, select, html and foreign contexts, the form
+pointer and the scripting flag, and step fuel and td-alloc's budget up
+from too little, every refusal leaving the document, its free list
+included, as it was.
 Real-page measurements use the
 eight sites named in td-css/DESIGN.md, with page capture identity, node
 and attribute counts, parse-plus-cascade time and peak process memory.
@@ -621,14 +686,20 @@ per-element attribute bound, even when every individual tag fits.
 
 The scratch tree oracle compares full tree shapes against html5lib-tests
 revision `9329e64694e7835d0dcff9811e22856ef6ad16f9`. Of 1,488 document
-cases run, 1,462 match. Twenty-five exercise newer select-content rules
-excluded above; one intentionally exceeds `MAX_NAME_BYTES`. Another
-192 fragment, 104 frameset and eight scripting-enabled cases are excluded
-before running. Raw fixture bytes preserve CR and trailing input newlines.
-The suite and its generated harness are not shipped.
+cases run with the scripting flag off, 1,462 match. Twenty-five exercise
+newer select-content rules excluded above; one intentionally exceeds
+`MAX_NAME_BYTES`. The 104 frameset cases are excluded before running.
+The eight scripting-enabled cases match with the flag on, and the cases
+that name no flag match with it on as they do with it off. Of the 192
+fragment cases, each run through `set_inner_html` on a context element
+made in a no-quirks document, 186 match: three exercise frameset and
+three the newer select-content rules. Raw fixture bytes preserve CR
+and trailing input newlines. The suite and its generated harness are
+not shipped.
 
-Passing cases that visit each insertion mode are listed below; one case
-may visit several modes. The mode instrumentation is scratch-only.
+Passing document cases (fragment cases not among them) that visit each
+insertion mode are listed below; one case may visit several modes. The
+mode instrumentation is scratch-only.
 These counts describe tested tree shapes, not exhaustive algorithm or
 parse-error conformance. Original small Rust fixtures hold the repair,
 foreign-content and template contracts in the crate, beside generated
@@ -653,6 +724,6 @@ link-invariant tests and resource edges.
 | After after body | 76 |
 
 The frameset modes are excluded, and the historical select modes are
-intentional. Template contents are separate fragment roots; no fragment
-entry point is implied by their presence. The tree destructor drops a flat
+intentional. Template contents are separate fragment roots. The tree
+destructor drops a flat
 arena, including detached formatting nodes, without following child links.

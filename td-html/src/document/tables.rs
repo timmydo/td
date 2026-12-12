@@ -361,7 +361,7 @@ impl Builder<'_> {
                     return Ok(());
                 }
                 (false, "form") => {
-                    if self.form.is_none() && self.templates.is_empty() {
+                    if self.form.is_none() && !self.template_open() {
                         self.form = Some(self.insert_element(t, Namespace::Html, false)?);
                     } else {
                         self.error();

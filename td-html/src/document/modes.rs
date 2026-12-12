@@ -366,7 +366,11 @@ impl Builder<'_> {
                     }
                     Token::Tag(t) if !t.end && t.name == "html" => return self.body(t),
                     Token::Tag(t) if t.end && t.name == "html" => {
-                        self.mode = Mode::AfterAfterBody;
+                        if self.fragment_case() {
+                            self.error();
+                        } else {
+                            self.mode = Mode::AfterAfterBody;
+                        }
                         return Ok(());
                     }
                     _ => {
@@ -406,6 +410,9 @@ impl Builder<'_> {
                 (false, "title") => self.start_text(t, TextMode::Rcdata)?,
                 (false, "style" | "noframes") => self.start_text(t, TextMode::Rawtext)?,
                 (false, "script") => self.start_text(t, TextMode::Script)?,
+                (false, "noscript") if self.scripting => {
+                    self.start_text(t, TextMode::Rawtext)?;
+                }
                 (false, "noscript") => {
                     self.insert_element(t, Namespace::Html, true)?;
                     self.mode = Mode::HeadNoscript;
@@ -451,7 +458,7 @@ impl Builder<'_> {
         }
         match name {
             "html" => {
-                if self.templates.is_empty() {
+                if !self.template_open() {
                     if let Some(id) = self.open.first().copied() {
                         self.merge_attributes(id, t)?;
                     }
@@ -463,7 +470,7 @@ impl Builder<'_> {
                 self.head_token(&Token::Tag(copy))?;
             }
             "body" => {
-                if self.templates.is_empty() {
+                if !self.template_open() {
                     if let Some(i) = self.find_open("body")? {
                         let id = *self.open.get(i).ok_or(ParseError::State)?;
                         self.merge_attributes(id, t)?;
@@ -496,7 +503,7 @@ impl Builder<'_> {
                 self.ignore_lf = true;
             }
             "form" => {
-                if self.form.is_some() && self.templates.is_empty() {
+                if self.form.is_some() && !self.template_open() {
                     self.error();
                     return Ok(());
                 }
@@ -504,7 +511,7 @@ impl Builder<'_> {
                     self.close_p()?;
                 }
                 let id = self.insert_element(t, Namespace::Html, true)?;
-                if self.templates.is_empty() {
+                if !self.template_open() {
                     self.form = Some(id);
                 }
             }
@@ -618,6 +625,7 @@ impl Builder<'_> {
                 self.start_text(t, TextMode::Rawtext)?;
             }
             "iframe" | "noembed" => self.start_text(t, TextMode::Rawtext)?,
+            "noscript" if self.scripting => self.start_text(t, TextMode::Rawtext)?,
             "select" => {
                 self.reconstruct()?;
                 self.insert_element(t, Namespace::Html, true)?;
@@ -675,7 +683,9 @@ impl Builder<'_> {
             "template" => self.close_template()?,
             "body" | "html" => {
                 if self.scoped("body", "")? {
-                    self.mode = if name == "html" {
+                    // `</html>` is reprocessed in "after body", which
+                    // ignores it in the fragment case.
+                    self.mode = if name == "html" && !self.fragment_case() {
                         Mode::AfterAfterBody
                     } else {
                         Mode::AfterBody
@@ -724,7 +734,7 @@ impl Builder<'_> {
                     self.error();
                 }
             }
-            "form" if self.templates.is_empty() => {
+            "form" if !self.template_open() => {
                 let form = self.form.take();
                 if let Some(id) = form {
                     if self.scoped("form", "")? {
