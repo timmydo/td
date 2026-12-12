@@ -267,9 +267,15 @@ as independent test examples. This is a documented subset, not a claim
 of browser conformance. Input is decoded UTF-8 (`&str`); encoding sniffing
 belongs to the caller. CRLF and lone CR become LF; an initial BOM is
 ignored. NUL handling follows the tokenizer state and tree context.
-Scripts never run, the scripting flag is off, and there is no
-`document.write`, network access, speculative parser, custom-element
-callback, XML parser, shadow DOM or public fragment-parser entry point.
+The parser runs no script, and there is no `document.write`, network
+access, speculative parser, custom-element callback, XML parser or
+shadow DOM. The scripting flag is off, so `noscript` is parsed as
+markup. To come for td-web's script (td-js/DESIGN.md, "Script
+execution"): the caller may set the flag on, for a page whose script
+will run, so `noscript` holds raw text as WHATWG has it; td-web's own
+pages and every page whose script is off keep it off. There is no public
+fragment-parser entry point; one is to come with the mutable document
+below.
 
 The tokenizer implements data, RCDATA, RAWTEXT, script data (including
 escaped and double-escaped forms), PLAINTEXT, tag/end-tag and all attribute
@@ -321,7 +327,8 @@ or XML well-formedness check. Unknown HTML elements remain elements.
 `document::parse(&str)` and `parse_with_limits(&str, ParseLimits)` return
 `Result<Document, ParseError>`. A refusal returns no partial tree. Nodes
 are arena-indexed by opaque `NodeId`; no Rc, recursive node ownership or
-mutation API escapes parsing. `Document::node` validates an id and returns
+mutation API escapes parsing ("Mutable document", below, is to come).
+`Document::node` validates an id and returns
 an immutable node. IDs are local to their document, not global identity.
 The document owns all names, attributes and text and does not borrow the
 input. `parse_with_budget(input, limits, &Budget)` shares the caller's
@@ -376,6 +383,41 @@ context from a start tag: only the builder knows whether that start tag
 was accepted. EOF and terminal refusal remain terminal on repeated calls.
 Callers retaining every token must budget that retained storage themselves.
 
+### Mutable document
+
+To come, for td-web's script (td-js/DESIGN.md, "The mutable tree"): a
+document a parse made can be mutated, under the same budget and the
+same per-node bounds as its parse, but counted live: a freed node's
+slot is reused and counts no more toward `MAX_NODES` or
+`MAX_ATTRIBUTES`, replaced or freed strings leave the `MAX_TREE_BYTES`
+count as their storage returns its td-alloc charge, and an operation's
+work is charged to its caller (a task's fuel), not to the parse's
+cumulative `MAX_WORK`, so a page that changes for hours is held to what
+it holds, not to all it ever made. Its operations insert, remove and
+replace nodes, set and remove attributes, set text and create nodes,
+each checking
+the DOM's hierarchy rules first and refusing with a typed error
+td-js-web reports as `HierarchyRequestError`, the tree unchanged. A
+`NodeId` gains a generation: freeing a node advances its slot's
+generation, and a slot whose generation would wrap is retired, never
+reused, so an id kept past the node names nothing and `node` returns
+`None`, never the node that reuses the slot. A node removed
+stays allocated while its holder (td-js-web's collector) keeps it;
+freeing is that holder's call, never recursive, as dropping the
+document is not. Each operation appends a mutation record (its kind,
+target, the nodes added and removed and an attribute's old value)
+for the caller to drain, charged to the budget until drained. A
+fragment parser, WHATWG's for a context
+element, makes the nodes `innerHTML` and its kin insert, under the
+same limits as a document's parse. An edit that would take any node
+past `MAX_DEPTH` (256) is refused, never flattened, as a parse past it
+is (a documented departure: browsers nest deeper). Form controls' state
+(a value and its dirty flag, checkedness, selectedness, the files
+chosen) is the document's too. The parsed, immutable `Document` stays
+the type every reader takes: a reader holds an immutable snapshot the
+mutable document copies at the caller's request, with the same ids, so
+an id is local to a mutable document and the snapshots copied from it.
+
 ### Admission and work bounds
 
 `html5::ParseLimits` lets callers lower each of the following ceilings;
@@ -383,8 +425,10 @@ values above a ceiling are clamped, zero is a valid restrictive limit.
 All arithmetic used in admission is checked or saturating. Refusal names
 its limit. Budgets are charged before allocating or extending the item
 which would exceed them, including discarded duplicate attributes,
-formatting clones and implicit elements. They are cumulative, never
-refunded after a node is moved or parsing drops a temporary token.
+formatting clones and implicit elements. Within a parse they are
+cumulative, never refunded after a node is moved or parsing drops a
+temporary token; a mutable document counts them live ("Mutable
+document").
 
 | Constant | Ceiling | What it bounds |
 |---|---:|---|

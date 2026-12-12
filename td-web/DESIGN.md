@@ -19,18 +19,22 @@ what a replacement would need.
 ## 1. Scope
 
 td-web shows documents: HTML, plain text and images reached by
-`http` and `https`. It runs no script. JavaScript is not in its scope
-today and may be added later by its own design amendment; nothing here
-forbids it, but every surface below is specified as if no script ran,
-and any later script engine must be an interpreter: td-web never maps
-executable memory and never carries a JIT (§2).
+`http` and `https`. It runs no script yet. Script is to come through
+td-js, td's own JavaScript interpreter (td-js/DESIGN.md), in the stages
+that design gives: first in td-web's own process behind a developer
+flag only, then on by default once each site's script runs in a content
+process of its own (td-js/DESIGN.md, "Process model"). Every surface
+below is specified as if no script ran, but the passages naming
+script, which state what holds once it does; td-js/DESIGN.md,
+"Security contract", holds the rest. Script is interpreted: td-web
+never maps executable memory and never carries a JIT (§2).
 
-What td-web does not do, so a reader can say so: it runs no script,
-plugin or WebAssembly; it speaks to the session bus only to hold its
-link-intake name and take the calls by which the portal hands it a
-link (§7), and to ask the portal's FileChooser for the files the person
-picks for a form ("Form controls") or a bookmarks file to import (§6,
-"Bookmarks"), and calls no other portal and no
+What td-web does not do, so a reader can say so: it runs no plugin or
+WebAssembly, and no script yet; it speaks to the session bus only to
+hold its link-intake name and take the calls by which the portal hands
+it a link (§7), and to ask the portal's FileChooser for the files the
+person picks for a form ("Form controls") or a bookmarks file to import
+(§6, "Bookmarks"), and calls no other portal and no
 audio service; it listens on no socket but td-ui's
 control socket, and that only when run on a host with one (§8,
 "Driving"); it keeps no cache on disk, and nothing between runs but
@@ -82,10 +86,23 @@ picture decoders' pixel caps), and a
 refused or malformed document is shown as an error page, never a
 crash.
 
-**No executable memory.** td-web, and any later script support, never
-asks for writable and executable memory, never maps a file executable
-and never loads code at run time. A JIT would be a new UNSAFE.md surface
-and an amendment to this section; it is out of scope.
+**No executable memory.** td-web, and its script support, never asks
+for writable and executable memory, never maps a file executable and
+never loads native code at run time. A script's source compiled at run
+time into td-js's bytecode, `eval` and `new Function` among it, is data
+the interpreter reads, not code the processor executes
+(td-js/DESIGN.md, "Scope"). A JIT would be a new UNSAFE.md surface and
+an amendment to this section; it is out of scope.
+
+To come with script (td-js/DESIGN.md, "Crates"): td-js, td-js-web and
+td-ecma-regex, with td-unicode's tables, join the closure above, each a
+roster crate that forbids `unsafe` and adds no external dependency;
+td-civil-std too, which loads the session's zone for `Date`, td-nfc,
+whose engine `String.prototype.normalize` runs, and a td crate's
+SHA-256 for Content Security Policy's hashes, named in that landing.
+td-unicode's tables are Unicode data, so the `web` package then
+carries the Unicode License V3 notice (td-mime/UNICODE.md, "Pinned
+license notice"), as it carries the filter lists' and td-charset's.
 
 ## 3. Account and confinement
 
@@ -355,6 +372,19 @@ reads, appends and syncs it (`read`, `write`, `lseek`, `fdatasync`,
 `fsync`), cuts a torn tail (`ftruncate`), and renames a rewritten log,
 or a damaged one set aside, into place (`rename`), each on the list.
 
+**Script.** To come (td-js/DESIGN.md, "Threads", "Memory" and "Process
+model"). Run in this process behind the developer flag, script is
+computation on the render thread, which becomes the content thread,
+and adds no syscall, so the allowlist is derived as before; a page's
+heap and snapshots are charged within `PAGES`, the jail's limits raised
+only once measurement shows the need. Script on by default runs each
+site's pages in a content process of its own inside this jail, each
+narrowing its own seccomp filter and holding no fetch socket and no
+Wayland connection: that landing derives the allowlist again, records
+the content processes' narrower program, and raises `pids-max` and
+the memory terms above by what it measures, each content process
+counting its own threads, font data and memory.
+
 **Its own fetch service.** A service-account jail takes the fetch
 socket only from its own runtime directory, owned by its own UID
 (td-jail `sockets=fetch`). td-web therefore has its own `td-fetchd`,
@@ -387,7 +417,9 @@ timeouts and the body ceilings; td-web holds a unix socket. It speaks
 `http` and `https` only, and asks for GET but for a form's POST, its
 body in its form's encoding and its `content-type` that encoding's
 ("Form controls"), through the client's `post`, or `post_public`
-for a hop asked `public`.
+for a hop asked `public`. To come: a page's script also asks `HEAD`,
+`PUT`, `DELETE`, `PATCH` and `OPTIONS`, under CORS as td-web enforces
+it (td-js/DESIGN.md, "Fetch").
 
 **Redirects are td-web's.** Every request asks the service to follow
 none (`redirects 0`), and td-web follows a `3xx` with a `location`
@@ -418,9 +450,17 @@ by who chose them:
 - A **subresource** is a request the document chose: a stylesheet, and
   later an inline image or a frame. It is always sent `public`, so a
   page on the internet cannot make td-web touch a device on the local
-  network. td-web makes no request the person did not cause by
-  navigating. A `<meta http-equiv=refresh>` is neither followed nor
-  shown.
+  network. Without script td-web makes no request the person did not
+  cause by navigating. A `<meta http-equiv=refresh>` is neither
+  followed nor shown.
+- To come, a **script's request** is the document's choice too: a
+  `fetch` or `XMLHttpRequest`, a `<script src>` and a navigation a
+  script starts are sent `public`, but a page the fetch service reports
+  was answered from a local-network address keeps that reach for its
+  script's same-origin requests and for its script's navigations that
+  stay on its host, each held to the address the page was answered
+  from so a rebound name carries none of it elsewhere
+  (td-js/DESIGN.md, "Fetch", "Navigation and windows").
 
 **Bounds.** A body is taken up to `MAX_DOCUMENT` (16 MiB), a picture's
 too; a larger body is refused by the service and shown as an error. A
@@ -458,7 +498,10 @@ sheet blocked is not applied, counted among the page's sheets not
 applied ("Subresources"); a picture blocked keeps its placeholder, its
 frame and its `alt` text, counted not shown; a font blocked fails, as
 one that does not load, its text in the next source or td's faces
-("Web fonts"). A check td-adblock cannot decide
+("Web fonts"). To come with script: a `<script src>` is checked as
+kind `script` and a script's request as `xmlhttprequest`, a blocked
+script firing its element's `error` event and never running
+(td-js/DESIGN.md, "Blocking"). A check td-adblock cannot decide
 within its bounds (td-adblock/DESIGN.md, "A check") lets the request
 go: a check past its bound errs toward allowing. A URL of 4,000 bytes
 written of the pinned lists' commonest words is
@@ -873,8 +916,11 @@ specifies one, with the four decisions the user took:
   protection alone ("The profile", "At rest").
 - **No third-party cookies.** Navigations carry the jar's cookies, and
   so do subresources of the page's own site; a subresource of another
-  site sends none and keeps none of its `set-cookie`. With no script
-  td-web shows nothing a third party's cookie serves.
+  site sends none and keeps none of its `set-cookie`. Script changes
+  none of it (to come, td-js/DESIGN.md, "Cookies"): a page's script
+  reads and writes only the page's site's cookies, and its requests to
+  another origin send and keep none, so a third party's cookie serves
+  nothing in td-web, script or not.
 - **One key forgets them all.** `Ctrl+Shift+Delete` (Firefox's clearing
   key) empties the jar wherever the focus is, its places kept, and the
   profile's cookies with it, and the
@@ -900,9 +946,15 @@ or `None`, another or none read as `Lax`, `None` kept only `Secure`,
 as browsers keep it; and the `__Secure-` and `__Host-` prefixes in any
 case, a nameless value taking neither, and `__Host-` asking `Path=/`
 written and no `Domain`, an empty one neither, which is stricter than
-6265bis. `HttpOnly` changes nothing: no API but HTTP's shows a
-cookie. A `cookie` header lists the cookies a request
-matches, longer paths first, then the earlier created; a cookie that
+6265bis. `HttpOnly` hides a cookie from script: with no script
+running no API but HTTP's shows a cookie, and once script runs
+`document.cookie` shows the page's site's cookies as a same-site
+request carries them, but the `HttpOnly` ones, and a cookie it writes
+is read by this parser and kept under these caps, as a `set-cookie`
+line of the page's site is, but by 6265bis's non-HTTP path, never
+setting or replacing an `HttpOnly` cookie (to come, td-js/DESIGN.md,
+"Cookies"). A `cookie` header lists the cookies a request matches,
+longer paths first, then the earlier created; a cookie that
 would take it past the fetch service's 8 KiB head line is left out,
 and a shorter one after it is still sent; which requests send `Strict`
 ones is below. Its bounds: 50 cookies a site (a
@@ -970,8 +1022,13 @@ and keeping nothing more for the session, its state not to be trusted.
 persistent cookies, one row each: its key the domain's and the path's
 lengths in two bytes each, the domain, the path and the name; its value
 when it expires and its creation in eight bytes each, a byte of flags
-(`Secure`, then `SameSite` in two bits) and the value's text. While the
-jar keeps an answer's `set-cookie` lines it tells the profile of each
+(`Secure`, then `SameSite` in two bits) and the value's text. To come
+before any script runs: the jar keeps `HttpOnly`, and the flags byte
+a bit for it, in a profile version of its own that migrates this one
+taking every row it holds as `HttpOnly`, since this format did not
+record it, so no cookie a site meant for HTTP alone reaches script
+(td-js/DESIGN.md, "Cookies"). While the jar keeps an answer's
+`set-cookie` lines it tells the profile of each
 cookie it keeps and each it removes, expired, evicted or expired by its
 site, and the answer's changes are one td-kv commit: a persistent cookie
 kept is put, a cookie gone, or replaced by a session cookie of its
@@ -1019,6 +1076,14 @@ rewrite the disk refused; tried again`), which stays owed. The row's
 bytes td-web writes are zeroed on its stack once
 written, behind `black_box` so the stores stand; td-kv's own copies are
 not.
+
+**Storage.** To come with script (td-js/DESIGN.md, "Storage"): a
+page's `sessionStorage`, per tab and origin in memory, and its
+`localStorage`, per origin and kept for the run alone at first, later
+in the profile under a share of its own. `Ctrl+Shift+Delete` forgets
+every origin's storage with the cookies, and a private window's storage
+is its own, empty when it begins and let go when it ends, as its jar
+is.
 
 **History.** The profile's `history` table (`history.rs`) keeps each
 page visited: its URL (origin, path and query, no fragment, at most
@@ -1797,7 +1862,11 @@ cascade scratch. td-web's own tables are td-alloc `BudgetVec`s in
 the page's budget. The tree, sheets and styled document are immutable
 and shared (`Arc`) between the window thread, which paints, hit-tests,
 finds and copies from them, and the render thread, which lays them out
-again; a layout is replaced whole, never edited.
+again; a layout is replaced whole, never edited. Once script runs the
+render thread is the content thread, its page's live tree mutable,
+and what it hands the window stays immutable: a snapshot of that tree
+at each rendering update, cascaded and laid out as these steps do
+(to come, td-js/DESIGN.md, "Rendering updates").
 
 **Handover.** The render thread sends a finished layout, or page, to
 the window thread, which installs it on its next turn and sends the one
@@ -2625,6 +2694,14 @@ more 4 MiB bodies out: pictures come about as fast as at four slots
 or better (six is not measured yet), and sheets keep the two the
 bound above gives them.
 
+To come with script (td-js/DESIGN.md, "Fetch"): a script's requests and
+`<script src>` bodies take these slots too, at most `SCRIPT_SLOTS` (4)
+at once, and counted with pictures and fonts toward `PICTURE_SLOTS`,
+so two stay for the next page's sheets whatever a page's pictures,
+fonts and script ask, each hop under its own `SCRIPT_WAIT` deadline,
+and the body a request sends at most `MAX_FORM_BODY` within its slot's
+`MAX_SUBRESOURCE`.
+
 **Waiting.** A page waits for its sheets, as browsers hold rendering
 for them, rather than being shown and restyled. The render thread
 decodes and parses the page, finds its sheets and decodes its `data:`
@@ -3302,11 +3379,14 @@ own. CSS Fonts 4 fetches a font in CORS mode, so a browser draws
 another origin's font only when it answers with
 `Access-Control-Allow-Origin`; td-web asks no CORS and draws such a
 font all the same. CORS keeps a page's script from reading another
-origin's bytes; td-web runs no script ("Scope"), and nothing of a font
-reaches a page but the glyphs drawn on the window, so a page learns
-nothing it could not by naming the font's URL in an `img`. Its cost is
-that a site's fonts withheld from other origins by CORS are drawn for
-them here, where browsers draw a fallback. Fonts take the slots
+origin's bytes; td-web runs no script yet ("Scope"), and nothing of a
+font reaches a page but the glyphs drawn on the window, so a page
+learns nothing it could not by naming the font's URL in an `img`. Its
+cost is that a site's fonts withheld from other origins by CORS are
+drawn for them here, where browsers draw a fallback. To come with
+script: a page script is on for fetches its fonts in CORS mode,
+credentials its own origin's alone, as CSS Fonts 4 has it
+(td-js/DESIGN.md, "Fetch"). Fonts take the slots
 pictures take, within `PICTURE_SLOTS` ("Slots"), and are asked only
 while no navigation is out. A font's thread hands a
 `2xx` body to the render thread (`Renderer::font`), which decodes it
@@ -4687,7 +4767,14 @@ that prompt is what the person sees (the row still says it, the page
 has the keys; a navigation begun lets it go): `Enter` sends it, any other key does
 not; any other input but the pointer's moving (a paste, a press, the
 wheel) lets it go unsent, and a key once the prompt is gone is the
-window's. Line breaks in every entry's name and value are CR LF,
+window's. To come with script: a password's `value` reads empty to
+the script of a page not reached over `https`, whatever its `type`
+becomes, so no script carries away what this wait guards; the wait is
+judged as a submission is sent, a script's included, by the form's
+controls and target then; and on a page reached over `https` whose
+script is on, every submission to plain `http` waits so, whatever it
+carries (td-js/DESIGN.md, "Pages and frames").
+Line breaks in every entry's name and value are CR LF,
 as HTML's "create an entry" makes them; an option disabled by its
 group is never sent; a `multiple` select sends the person's choice
 where they made one, and the markup's selected options else.
@@ -4724,8 +4811,9 @@ as the person left it, else as its markup gives it:
   host after any slashes for `http`, `https`, `ws`, `wss` and `ftp`.
 
 Not checked, a form they would refuse going and its server answering:
-a `pattern`, which is a JavaScript regular expression td has no
-engine for, to be checked once td has one; a date or time input's
+a `pattern`, which is a JavaScript regular expression, to be checked
+through td-ecma-regex once it lands (td-js/DESIGN.md, "Regular
+expressions"); a date or time input's
 syntax, `min`, `max` and `step`; and
 a required file input, td-web choosing no file. A radio group's
 members are kept, sorted by name, in the page's budget for the check;
@@ -4737,7 +4825,8 @@ zeroed as the check ends.
 
 ### Out, and the security posture
 
-Not shown, each a later amendment: script (§1); forms beyond
+Not shown, each a later amendment: script, until td-js's stages land
+(§1; td-js/DESIGN.md); forms beyond
 focusing, checking, choosing, typing and submission (§10,
 "Form controls": a `pattern` checked, and a date or time input
 checked); of positioning
@@ -4759,7 +4848,7 @@ ground and hides what lies under it (a fixed or sticky header's
 `box-shadow` blanks a band of the content below it, a visible
 `position: fixed; inset: 0` translucent backdrop the page) until
 td-ui composes a fill over what is drawn; content a page hides with
-`opacity: 0` for its script to fade in stays hidden, as td runs no
+`opacity: 0` for its script to fade in stays hidden, while td runs no
 script: honouring `opacity: 0` keeps tooltips and menus hidden at
 that cost; flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
@@ -4830,13 +4919,16 @@ td-css computes with the index of the sheet that names it and td-web
 fetches as a picture ("Background pictures"), and from an
 `@font-face` source, which td-css lists with its face and the same
 sheet index (td-css/DESIGN.md, "Font faces") and td-web fetches as
-"Web fonts" says, with no CORS: no script runs and no font's bytes are
-readable by a page, only its glyphs drawn; td-css skips the other
-properties that would hold one (a cursor, a list-style image); a
-custom property keeps a `url()` among its tokens, and nothing fetches
-it but a background image it is substituted into. Every subresource
-request is `public` (§4) and of the kinds above alone; a `data:` URL
-makes none. No executable memory (§2).
+"Web fonts" says: with no CORS while no script runs, since no font's
+bytes are readable by a page and only its glyphs are drawn, and in
+CORS mode once it does (td-js/DESIGN.md, "Fetch"); td-css skips the
+other properties that would hold one (a cursor, a list-style image);
+a custom property keeps a `url()` among its tokens, and nothing
+fetches it but a background image it is substituted into. While no
+script runs, every subresource request is `public` (§4) and of the
+kinds above alone; script adds its own, `<script src>`, `fetch` and
+`XMLHttpRequest`, whose reach td-js/DESIGN.md, "Fetch", gives. A
+`data:` URL makes none. No executable memory (§2).
 
 ### Increments
 
@@ -5262,7 +5354,9 @@ order; each is its own design amendment when it starts:
 - **Owned budgets** in td-css and td-layout, each replacing
   its declared charge in §10's memory with storage held in a td-alloc
   budget.
-- **Toward replacing Firefox.** Script (an interpreter, §2),
-  bidirectional text and shaping, a per-site process model (which td-jail
-  does not offer today: one jail, no nested namespaces), and becoming a
-  link handler (§7).
+- **Toward replacing Firefox.** Script, td-js's interpreter (§2) with
+  each site's script in a content process of its own inside the one
+  jail, children narrowing their own seccomp filters rather than nested
+  namespaces, which td-jail does not offer (td-js/DESIGN.md, "Process
+  model"); bidirectional text and shaping; and becoming a link handler
+  (§7).

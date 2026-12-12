@@ -26,6 +26,14 @@ formatting repair. Handles are cheap `Copy` values borrowing the index and
 original element. IDs remain local to their document. The document and
 state provider must outlive the index; the API exposes no mutation.
 
+To come with td-web's script (td-js/DESIGN.md, "Rendering updates";
+td-html/DESIGN.md, "Mutable document"): the document indexed is still
+immutable, a parse's or a snapshot td-html's mutable document copies
+at a rendering update or a forced layout, sharing that document's ids,
+never the live tree script mutates. Selector matching over the live
+tree, for `querySelector` and its kin, is a second adapter of this
+crate over the mutable document, with the same projection and bounds.
+
 The projection excludes foreign elements and their entire subtrees,
 including HTML descendants of foreign integration points, but for an
 inline drawing: an SVG-namespace `svg` whose parent is projected is a

@@ -1003,6 +1003,33 @@ removes the rest: over two hundred calls and the whole `ioctl` space,
 for the three programs that parse the most untrusted mail, news and web
 pages.
 
+**td-web's content processes.** To come (td-js/DESIGN.md, "Process
+model"): with script on by default, td-web runs each site's pages in a
+content process of its own inside its one jail, as Firefox's children
+run inside theirs (below), with no nested namespace. Each makes itself
+not dumpable and installs a program of its own, which stacks on the
+`web` program and can only take from it, before it runs any page's
+script and while it is still single-threaded, so the program binds
+every thread it makes later without `SECCOMP_FILTER_FLAG_TSYNC`; the
+filter above admits both `prctl(PR_SET_SECCOMP)` and `seccomp(2)` for
+that. The program is an allowlist of computation's calls alone
+(memory without `PROT_EXEC`, `futex`, the clocks, `getrandom`, I/O on
+the descriptors it holds, a thread's `clone`, exit, and `tgkill` held
+to its own process); every call that names a path, every socket call
+(`socketpair` among them), `prlimit64`, `prctl`, `seccomp`, `execve`,
+`kill` and a process-making `clone` are refused, so it holds no
+descriptor but its inherited pair to td-web's process and reaches no
+file. td-js/DESIGN.md, "Process model", gives the list's terms.
+Spawning them, giving each its pair and its memory bound, installing
+that program and ending one that outlives its pair reach `execve`,
+`wait4`, `prctl` or `seccomp` and whatever else the realized binary
+shows (`socketpair` for the pair, `prlimit64` for the bound,
+`pidfd_send_signal` for the ending, where the `web` list lacks them),
+so that landing derives the `web` list again from its realized binary,
+records the content processes' program here and in `unsafe/td-jail.md`
+or the surface that installs it, and proves it with the probe's
+witnesses as the others are.
+
 ## Firefox's nested sandbox
 
 Firefox runs under the one standard deny filter; there is no

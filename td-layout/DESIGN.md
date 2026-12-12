@@ -2,7 +2,10 @@
 
 ## 1. Boundary
 
-td-layout lays out td-html's immutable document with td-css computed values.
+td-layout lays out td-html's immutable document with td-css computed values:
+a parse's, or, once td-web runs script, an immutable snapshot of the
+mutable document taken at a rendering update or a forced layout (to
+come, td-js/DESIGN.md, "Rendering updates").
 It is a `no_std` library (`td-std/DESIGN.md`) with path dependencies on
 td-alloc, td-html, td-css, td-dom, td-font, td-math, td-pixels and td-svg (for an inline
 drawing's size attributes, §5), with no external dependencies.
@@ -15,7 +18,10 @@ before narrowing the result to td-pixels' rectangle dimensions. Scroll
 limits include the layout height and overflow, rounded outward to device
 pixels, with the horizontal inset deducted from the available width. The library does not
 fetch, decode images, paint, run scripts, handle input, or
-depend on td-ui. td-web consumes it (td-web/DESIGN.md §10). td-html's
+depend on td-ui; once td-web runs script (to come), a page's script runs
+beside it on td-web's content thread, which asks it for a layout,
+never inside it. td-web consumes
+it (td-web/DESIGN.md §10). td-html's
 text and rich renderers, which td-mail and td-news keep, remain
 independent of it and byte-identical.
 
@@ -2655,7 +2661,12 @@ signed image margins and fractional replaced geometry, rounded outward to
 margins; geometric rectangles still have non-negative extents. This saves
 output memory but does not skip the measurement work. The first API repeats
 that pass for another window; paragraph checkpoints and incremental layout
-are deferred. It has exact total height, unlike a progressively unknown
+are deferred. To come with td-web's script: a page's script changes its
+tree, and each coalesced change is at first a full recascade and layout
+of a new snapshot, as a page
+arriving is, and incremental restyle and relayout is td-js's stage of
+that name (td-js/DESIGN.md, "Stages"), measured against this whole
+pass. It has exact total height, unlike a progressively unknown
 document tail. A consumer may discard the previous Layout before resize to
 avoid overlapping outputs. If it keeps both, it passes the previous
 output_bytes in Request.retained_output_bytes; the same admission budget

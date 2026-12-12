@@ -156,6 +156,13 @@ thread. An `inline::Witnessed` rides on a page, each decoded picture and
 each fitted copy, and tells a witness, when one is given, what dropped
 on the thread that dropped it; none is given in production.
 
+To come with td-web's script (td-js/DESIGN.md, "Form state", "Regular
+expressions"): a control's state lives in td-html's mutable document,
+and `controls::State` reads it there rather than from the caller's
+own tables; and `validity` checks a `pattern` through td-ecma-regex.
+td-page itself runs no script and depends on no part of td-js but that
+regular-expression crate.
+
 ### Page selection
 
 `selection::Pointer` keeps one gesture and the preceding click. The caller
@@ -188,7 +195,8 @@ range and offers its text to the clipboard under its own limit and budget.
 
 A standalone `td-*` roster crate (AGENTS.md "Rust code") built with core and
 td's own crates by path (td-alloc, td-charset, td-css, td-draw, td-font, td-html,
-td-layout, td-math, td-picture, td-pixels, td-std, td-svg-paint, td-url), no external dependency, and
+td-layout, td-math, td-picture, td-pixels, td-std, td-svg-paint, td-url;
+td-ecma-regex to come, §2), no external dependency, and
 `#![forbid(unsafe_code)]`. Its inputs are hostile: every parser it
 feeds is bounded by td-web/DESIGN.md §10's limits and the crates' own.
 Its storage is td-alloc's, budgeted, and its sources are guarded paths

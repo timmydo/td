@@ -1,0 +1,1012 @@
+# td-js
+
+**Status: normative design; nothing of it is built yet.** Every passage
+states the target contract of td's own JavaScript engine and the web
+bindings td-web runs it through; "Stages" gives the order the parts
+land in and how large each is. A document that cites a passage here
+marks it "To come" until the stage that builds it lands, and each
+stage's landing amends this design where building it taught otherwise.
+
+td-js is an interpreter for the scripted web, written by td in safe
+Rust, so that td-web (td-web/DESIGN.md) can run a page's script without
+any engine td did not write. It complements Firefox, which stays td's
+browser for the scripted web at least until td-web's script is on by
+default ("Process model").
+
+## Scope
+
+The language is ECMAScript 2024 with the web-compatibility parts of its
+Annex B (the `__proto__` accessor and literal property, HTML-like
+comments, legacy octal literals and escapes outside strict code,
+`escape`, `unescape`, the string HTML methods, `RegExp`'s legacy
+syntax, block-level functions in sloppy code, `getYear` and its kin), as
+the person decided (2026-12-12). Left out at first, each a later
+amendment: `Intl`; `SharedArrayBuffer` and `Atomics`; `Temporal`;
+decorators; proper tail calls, which no browser but one ships. The
+`toLocale*` methods answer as en-US does, fixed, whatever the person's
+locale; `localeCompare` compares by code points, since without
+collation data there is no locale order (a documented departure). A
+later `Intl` is en-US only and carries no CLDR data.
+
+**An interpreter, never a JIT.** td-web never asks for writable and
+executable memory, never maps a file executable and never loads native
+code at run time (td-web/DESIGN.md §2, "No executable memory"); td-js
+keeps that whole. Source is compiled at run time to td-js bytecode,
+`eval`, `new Function` and a module fetched later included, and the
+bytecode is data the interpreter reads, never code the processor
+executes. A JIT, or any machine code generated at run time, is out of
+scope, now and later.
+
+## Crates
+
+Four standalone `td-*` roster crates (AGENTS.md "Rust code"), each
+`#![forbid(unsafe_code)]`, `no_std` outside tests over td-std and
+td-alloc (td-std/DESIGN.md, td-alloc/DESIGN.md), with no external
+dependency and no production panic, unchecked indexing or unbounded
+input:
+
+- **`td-js`**, the engine: lexer, parser, a register bytecode compiler
+  and its validator, the interpreter with its fuel, deadline and cancel
+  checks, the collector, and the language's built-in library. What it
+  needs of the system it takes through its host trait ("The host"). It
+  depends on td-ecma-regex, td-unicode, td-math (the `Math` functions,
+  so their results never depend on a platform library), td-civil
+  (`Date`'s calendar and a zone's TZif rules) and td-nfc (the engine
+  `normalize` runs, "Unicode tables"). td-math has `acos`, `atan` and
+  `atan2` but no `asin`, hyperbolic, `cbrt`, `expm1`, `log1p` or `log2`
+  yet; the library stage adds them to td-math under its own design
+  (td-math/DESIGN.md), not to td-js.
+- **`td-ecma-regex`**: ECMAScript regular expressions ("Regular
+  expressions"). td-js builds `RegExp` on it, and td-page checks a form
+  control's `pattern` through it (td-web/DESIGN.md §10, "Form
+  controls"); beyond td-std and td-alloc it depends on td-unicode
+  alone.
+- **`td-js-web`**: the web platform's bindings over td-js ("Web
+  bindings"): the DOM over td-html's mutable document, the CSSOM parts
+  over td-css, `URL` over td-url, events, timers and the HTML event
+  loop's data structures with time the caller supplies, and fetch,
+  cookies, storage and navigation through a host trait td-web
+  implements, which also computes the SHA-256 digests a Content
+  Security Policy's hashes are compared with.
+- **`td-unicode`**: the Unicode property tables td-js and td-ecma-regex
+  read, generated from the same pinned Unicode 17.0.0 data td-mime's
+  normalization tables are, into one crate both read (AGENTS.md
+  principle 2; td-mime/UNICODE.md, "Shared tables").
+
+None reaches the system: they are computation in td-web's process, so
+they add no syscall and td-web's allowlist (applications/jail.md,
+"Per-application allowlists") is derived as before, until the per-site
+processes ("Process model") change what td-web's own binary does. Their
+storage is td-alloc's, budgeted, and their sources are guarded paths of
+the allocation guard (td-alloc/DESIGN.md, "Adoption and enforcement").
+
+## Values and the heap
+
+A heap reference is an index into one of the heap's typed arenas, a
+`u32`, with a 16-bit generation. Freeing a slot advances its
+generation, and a slot whose generation would wrap is retired, never
+reused, so a reference kept past its object's life never names the
+object that reuses the slot: it fails its check. A failed check is an
+engine fault ("Bounded work"), which ends the page's script, never a
+read of another object. The arenas are typed (objects, shapes,
+strings, functions and their environments, bytecode, and the rest),
+so a reference names its kind and is checked against it.
+
+A `Value` is an opaque `u64`, NaN-boxed: a double is its own bits, read
+with `f64::from_bits`, every NaN canonicalized to one so no payload
+crosses; anything else is a tag in a NaN's payload with its arena
+index and generation (48 bits) or its immediate (a small integer,
+`undefined`, `null`, a boolean). No `unsafe`, no pointer and no
+transmute is involved: a `Value` is an integer td-js decodes.
+
+Each heap has an identity, and a handle the engine gives its host
+(a `Rooted` value a binding holds, a function a timer will call)
+carries it, so a handle from one page's heap presented to another's is
+refused, never resolved there. One heap is one realm: one global
+object and its intrinsics, for one page. td-web has no frames, so a
+page never holds a second realm.
+
+A page's heap is held to a script child of the page's td-alloc budget
+(td-web/DESIGN.md §10, "Memory"; below, "Memory").
+
+## Collection
+
+The collector is non-moving, precise and stop-the-world: mark from the
+roots (the realm, the interpreter's frames and registers, the job and
+timer queues, the host's rooted handles, and the DOM nodes script can
+reach, "The mutable tree") with an explicit mark stack, never by Rust
+recursion, then sweep each arena, freeing unmarked slots and advancing
+their generations. A mark stack that cannot grow falls back to
+rescanning the arenas for marked objects with unmarked children, slower
+and bounded by the heap's size. `WeakMap` and `WeakSet` mark as
+ephemerons; `WeakRef` and `FinalizationRegistry` are cleared, and their
+callbacks queued as host jobs, after a collection.
+
+A collection runs only at a safepoint: between instructions, where
+every live value is in a register or a frame, or inside a built-in at
+an allocation, where every value the built-in holds is in a rooted slot
+of a handle scope the collector traces; a built-in keeps no `Value` in
+a Rust local across an allocation or a call back into script. Built-in
+functions are written so that nothing they do is visible until they
+commit: one refused memory before its first visible step (a callback
+into script, a write to an object) undoes nothing because it changed
+nothing, and the interpreter collects and runs it again whole. One
+refused after such a step is never run again: it collects and retries
+that allocation alone, in place. A refusal after a full collection is
+out of memory: the page's script ends, uncatchably, as an engine fault
+does, and the page's DOM stays as it was last laid, the status row
+saying why. A limit the language itself names (an array's length past
+2³² − 1, a string past `MAX_STRING`, a `BigInt` past `MAX_BIGINT_BITS`
+(2²⁰, initial), an `ArrayBuffer` past `MAX_BUFFER` (64 MiB, initial))
+is the language's `RangeError`, which script may catch.
+
+Incremental marking, under a Dijkstra insertion barrier, is a later
+part of "Performance and hardening" ("Stages"); the collector stays
+non-moving.
+
+The DOM and the heap are traced together: a node script holds keeps its
+tree reachable as the tree requires, and an event listener, an expando
+property or a callback a node holds is traced from that node, so a cycle
+through the DOM and script is collected by the one tracer when nothing
+else reaches it ("The mutable tree").
+
+## Strings
+
+A string is held as Latin-1, a byte a code unit, while every unit fits,
+else as UTF-16; concatenation builds a rope, flattened when read
+indexwise, its depth bounded so a flattening needs no recursion. Property
+keys and identifiers are interned atoms, compared by identity. A string
+is at most `MAX_STRING` code units (`2²⁶`, initial); past it the
+operation that would make it throws `RangeError`.
+
+At the DOM boundary text is UTF-8, as td-html holds it: a string script
+writes into the tree is encoded, and a lone surrogate in it becomes
+U+FFFD (a documented departure: browsers' DOMs hold UTF-16 and keep
+it). Read back, the tree's text is decoded to a string, so such a
+string does not round-trip through the DOM.
+
+## Numbers, BigInt and Date
+
+A number's shortest round-trip digits come from `core`'s
+`Display` for `f64`, and a numeric literal or `Number(string)` is parsed
+by `core`'s correctly rounded `str::parse`; td-js lays the digits out
+as ECMAScript's `Number::toString` does (exponent form below 10⁻⁶ and
+from 10²¹), and writes radix conversion, `toFixed`, `toPrecision` and
+`toExponential` itself, from the exact decimal value of the double, so
+their ties fall where the specification puts them. `BigInt` is td-js's
+own variable-time arithmetic, not td-primitives' constant-time
+integers, which exist for secrets: a page's numbers are no secret, and
+time proportional to their size is what script expects; each limb
+operation is charged fuel ("Bounded work").
+
+`Date` reckons civil time through td-civil, and its local time by the
+TZif rules of the session's zone, from the system's source-built
+tzdata (applications/app-environment.md), which td-web loads through
+td-civil-std's `local_zone` and hands td-js as the td-civil `Zone` it
+parsed, through its host ("The host"); with none, local time is UTC.
+`Date.now` and `new Date()` read the host's wall clock, coarsened
+("Timing").
+
+## Bounded work
+
+Every instruction is charged fuel by its class: a plain operation one,
+a call or a property miss more, an allocation by its size, and a
+built-in by the elements, code units or limbs it visits, so a
+`sort` of a long array or a long string's `replace` costs what it does.
+The interpreter checks fuel at every backward jump and every call, and
+a built-in checks fuel, the deadline and the cancel flag inside its own
+loops, at least every `CHECK_EVERY` elements, code units or limbs
+(4,096, initial), so `join` over an array-like of length 2³² − 1 is
+seen as soon as any loop is. Running out of fuel ends the slice at the
+next resumable check ("Suspension"); past the task's deadline or a
+cancel the host set, it ends the task at once, from inside a built-in
+as from bytecode. A forced layout's cascade and
+layout work ("Rendering updates") is converted into fuel and charged
+to the task that forced it, counting toward its slices and
+`SLOW_TASK` as its own instructions do.
+
+- **Frames.** A call pushes a frame on the interpreter's own frame
+  stack, heap storage charged to the script budget, never a Rust frame:
+  a JavaScript function calling another adds no Rust recursion.
+  `MAX_FRAMES` (10,000, initial) bounds the depth; past it the call
+  throws `RangeError`, as browsers' "too much recursion" does.
+  Generators and async functions keep their frames in the heap, so they
+  suspend without a Rust stack. A built-in that calls back into script
+  (a comparator, an accessor, a Proxy trap, a callback of `forEach`)
+  re-enters the interpreter, at most `MAX_NATIVE_DEPTH` (64, initial)
+  deep.
+- **Parsing.** The parser keeps an explicit stack, never recursing in
+  Rust, and refuses nesting past `MAX_NESTING` (1,024, initial) with a
+  `SyntaxError`. One source is at most `MAX_SOURCE` (4 MiB of UTF-8 or
+  its code units, initial), a script's body, an `eval`'s or a
+  `Function`'s text alike; one function's bytecode, registers and
+  constants are bounded by `MAX_BYTECODE`, `MAX_REGISTERS` and
+  `MAX_CONSTANTS`, set where the core stage measures them.
+- **Validation.** Bytecode is checked before it runs, by a validator
+  separate from the compiler: every register within its frame, every
+  jump to an instruction boundary in its function, every constant and
+  handler in its tables. A function that fails it never runs, and its
+  script ends with an engine fault.
+- **Engine faults.** An invariant the engine relies on found broken (a
+  stale handle, a validated bound exceeded, a counter overflowing) ends
+  the page's script, uncatchably, with "engine fault" in the status row,
+  the page's DOM staying as last laid. td-js never panics.
+- **Determinism.** Given the same host inputs (the clocks, the random
+  bits, the order jobs and fetch answers arrive in, and what the page's
+  budget admits, which other pages under the same root share), a run
+  makes the same choices: fuel, collections and property orders depend
+  on nothing else. A property map's hash is keyed per heap from the
+  host's random bits, so a page cannot flood one.
+
+**Suspension.** A task runs in slices of `SLICE_FUEL`, set by the core
+stage's measurement so a slice takes about 10 ms on the development
+host. A slice ends at a
+fuel check with no built-in's frame below it in the interpreter, so
+the task can be resumed exactly there; one that runs out inside a
+built-in, or a built-in's callback, ends at the next such check, while
+the deadline and the cancel flag are honoured at once wherever they
+are seen. The promise jobs run after each task are part of it, under
+its fuel, slices, deadline and `SLOW_TASK`, so a job that queues itself
+forever is a slow task like any. A regular expression's
+match keeps its backtracking state explicitly, so one out of fuel
+returns to the interpreter, which suspends at that instruction and
+resumes the match. Between slices the content thread answers the window
+("Threads"): a stop, a freeze, a relayout of the last laid page. A task
+still running past `SLOW_TASK` (10 s, as Firefox's slow-script
+warning) has the status row say the page's script is slow and name the
+key that stops it ("Stages", "Bindings and integration"); stopping ends
+the task and every later one of that page, as out of memory does.
+
+**The deadline and the cancel flag** are the host's, and each ends
+the task alone; the engine runs the next ("The host"). The deadline is
+an instant on the host's monotonic clock, for a host that holds a task
+to a fixed time, such as a test runner; td-js-web sets none for a
+page's task, whose script the person ends, not a clock. The cancel
+flag is an atomic the host may set from any thread: td-web's window
+thread sets it, without waiting on the content thread, when the person
+stops a slow script, navigates or closes the tab or quits, or a site's
+process is to end, and it ends the task wherever it is next seen. A
+callback a built-in runs (a comparator, a `replace` function, a
+`forEach` callback, an accessor, a Proxy trap) runs below that
+built-in's frame, so no slice ends until it returns: one that loops
+holds the content thread, and every page on it, until it returns or
+the flag is set. The window thread is not held: it paints the last
+layout and takes td-web's own keys ("Events and input"), and it times
+`SLOW_TASK` itself from the task's start, which the content thread
+publishes as an atomic, so a task held below a built-in is named slow
+as any is.
+
+Under per-site processes ("Process model") the window thread and the
+content thread are in two processes and share no memory, so neither
+atomic is the window's to touch. Each content process runs a second
+thread, its control thread, which alone reads the pair to td-web and
+hands the content thread its messages through an in-process queue,
+the two threads writing to the pair whole messages, one at a time. A
+stop reaches the control thread while the content thread is held, and
+it sets the cancel flag in its own process; it reads the task's
+published start at least once a second and tells td-web when a task
+passes `SLOW_TASK`, so the window names it slow as before. To end a
+site's process td-web closes its pair, and the control thread, seeing
+the pair end, exits the whole process; one still alive `KILL_GRACE`
+(1 s, initial) after is ended by td-web through the process
+descriptor its spawn kept (`pidfd_send_signal`). A held content thread
+holds only its own site's pages.
+
+## The host
+
+td-js asks nothing of the system; its host trait supplies:
+
+- the monotonic clock and the wall clock (coarsened by the host,
+  "Timing");
+- random bits, for `Math.random`'s generator, the property-hash keys
+  and `crypto.getRandomValues`;
+- the job queues: promise jobs, which td-js runs to empty after each
+  task within that task's bounds ("Suspension"), and the host's tasks
+  and timers, whose order is the host's;
+- module loading: the source of a module specifier resolved against its
+  referrer, or a refusal, asynchronously;
+- a print sink, for the test runner's `print` and the console;
+- the session's zone, a td-civil `Zone`, for `Date`'s local time
+  ("Numbers, BigInt and Date");
+- the deadline and the cancel flag a task is checked against
+  ("Bounded work").
+
+td-js-web is that host for a page, and td-web, in turn, is td-js-web's
+("Web bindings"); td-js's own test runner is another ("Testing").
+
+## Regular expressions
+
+td-ecma-regex compiles and matches ECMAScript 2024 patterns: the `d`,
+`g`, `i`, `m`, `s`, `u`, `v` and `y` flags, named groups, lookbehind,
+Unicode property escapes and the `v` flag's set notation and
+properties of strings from td-unicode's tables, and Annex B's legacy
+syntax outside `u` and `v`. Case-insensitive matching canonicalizes as
+the specification says, by simple case folding under `u` and `v` and by
+upper-casing otherwise. A pattern is compiled into a program bounded by
+`MAX_PATTERN` (64 KiB, initial) and its capture count; matching
+backtracks over an explicit stack, every step charged to the caller's
+fuel, so a pathological pattern costs its caller time it measures,
+never a stack overflow or an unbounded wait.
+
+td-page checks a control's `pattern` with the `v` flag, anchored as
+HTML anchors it, under a fixed step budget: a pattern that does not
+compile is ignored, as HTML has it, and one past its budget lets the
+form go as an unchecked constraint does (td-web/DESIGN.md §10, "Form
+controls").
+
+## Unicode tables
+
+td-unicode holds, from Unicode 17.0.0: ID_Start and ID_Continue for
+identifiers, White_Space and the separators for the lexer, full case
+mappings (SpecialCasing's unconditional ones, with Final_Sigma decided
+in context) and simple case folding, canonical and compatibility
+decompositions and composition for `normalize` over td-nfc's engine
+(which orders and composes; NFD and NFKD are the same engine given a
+`compose` that answers none, td-nfc/DESIGN.md),
+and for td-ecma-regex General_Category, Script, Script_Extensions, the
+binary properties ECMAScript names and the emoji properties of
+strings. Its inputs, their pins and its generator are
+td-mime/UNICODE.md's ("Shared tables"), one generation for every
+consumer: a pin within an existing class, reviewed as such (TRUST.md,
+"Pinned upstream data"). td-js consults no ambient Rust or host Unicode
+table: `char`'s case methods follow Rust's Unicode version, not the
+pin.
+
+## Web bindings
+
+td-js-web gives a page's script the platform it expects, over the
+crates td-web already makes pages with. What it binds at the
+bindings stage, and what is breadth after it, "Stages" lists; this
+section is the model every binding follows.
+
+### The mutable tree
+
+td-html's document becomes mutable for script (td-html/DESIGN.md,
+"Mutable document"): nodes inserted, removed and replaced, attributes
+and text set, through operations that check HTML's hierarchy rules and
+throw `HierarchyRequestError` where the DOM does. A `NodeId` carries a
+generation, as a heap reference does, so an id kept past its node's
+freeing names nothing. A node removed stays alive while script or
+another part of the tree holds it; one no root reaches is freed by the
+collector's sweep, which traces the tree as part of the heap
+("Collection"). Each node script has touched has one wrapper object,
+found through a per-heap map from id to wrapper, so `a === b` holds for
+the same node however it was reached.
+
+Mutations append records, for `MutationObserver` and for the rendering
+update to learn what changed, charged to the script budget and drained
+at the end of each task; a task whose records would pass
+`MAX_RECORDS` (65,536, initial) has the rendering update take the tree
+as wholly changed and `MutationObserver` callbacks told of the records
+kept, the rest dropped. `innerHTML`, `outerHTML` and
+`insertAdjacentHTML` parse through td-html's fragment parser, with the
+same bounds as a document's parse. A tree edit that would take a node
+past td-html's `MAX_DEPTH` (256) is refused with `HierarchyRequestError`
+(a documented departure: browsers nest deeper), as a parse past it is
+refused. Selector matching for `querySelector`, `matches` and `closest`
+uses td-css's matcher over the live tree, through a second td-dom
+adapter over the mutable document (td-dom/DESIGN.md, "Projection and
+API"); it is bounded by td-css's matching steps, charged to the task's
+fuel.
+
+### Script execution
+
+A page with script is parsed whole first, with td-html's scripting flag
+on, so `noscript` holds raw text and shows nothing. Its scripts then
+run in document order, as if every classic script were `defer`: the
+`<script src>` bodies are fetched as subresources ("Fetch") once the
+document is parsed, gathered with its other subresources
+(td-web/DESIGN.md §10, "Waiting"), as td-html parses with no network
+access, and each runs once those before it have; an `async` script
+runs when it comes. Then `DOMContentLoaded`,
+and `load` once the page's sheets, pictures and fonts have settled
+(td-web/DESIGN.md §10, "Waiting", "Subresources", "Web fonts"). A
+module script (`type=module`) is fetched with its imports, in CORS
+mode, and runs in the same order. Parsing never pauses for a script,
+so there is no `document.write`: it and `writeln` do nothing, and the
+page's script notes count them (a documented departure; a page that
+writes its own markup shows without it). Inline event handler attributes
+(`onclick="…"`) compile as functions when first needed, under the
+page's Content Security Policy ("Content Security Policy").
+
+A `<script src>` body is run only when its type allows it: one served
+as `image/*`, `audio/*`, `video/*` or `text/csv` never runs, a module
+or a script served with `x-content-type-options: nosniff` runs only
+under a JavaScript MIME type, as Fetch and HTML have it. Its text is
+decoded by its byte order mark, its `content-type`'s `charset`, the
+element's `charset` attribute, else the page's encoding, through
+td-charset, as HTML orders it. An error thrown by a script of another
+origin fetched without CORS reaches `onerror` and `error` events as
+HTML's muted "Script error.", its message, place and value withheld.
+
+A script element runs at most once, as HTML's "already started" flag
+has it. One the fragment parser made (`innerHTML`, `outerHTML`,
+`insertAdjacentHTML`, td-html/DESIGN.md, "Mutable document") is marked
+already started as it is inserted and never runs, wherever it is moved
+later. One a script made (`createElement('script')`) runs when it is
+first connected to the document with a `src` or text, a `src` one
+fetched then and run as an `async` one is, an inline one at once,
+each under the page's policy ("Content Security Policy"); moving or
+inserting it again runs nothing.
+
+A `javascript:` URL activated by the person on a page runs as that
+page's script, under its policy's inline rule; one typed or pasted into
+the address row runs nothing.
+
+What a script changed is the page shown, not the page fetched: `Ctrl+S`
+and `Ctrl+U` keep saving and showing the body and markup that arrived
+(td-web/DESIGN.md §5, "Saving"; §8, "Source"), and a reader view is
+written from the snapshot shown (td-web/DESIGN.md §8, "Reader view").
+
+### Rendering updates
+
+The window paints immutable things (td-web/DESIGN.md §10, "Pipeline and
+threads"); script mutates. Between them stands a snapshot: at a
+rendering update, the content thread copies the live tree into an
+immutable `Document` holding the same node ids, cascades and lays it
+out as a page is today, and hands the layout to the window, which
+installs it on its next turn and lets the one it replaces go back
+(td-web/DESIGN.md §10, "Handover"). td-dom and td-layout keep reading
+an immutable document (td-dom/DESIGN.md, "Projection and API";
+td-layout/DESIGN.md §1). An update runs after a task that mutated the
+tree, at most once each `FRAME_MS` (16 ms, initial), the page's
+`requestAnimationFrame` callbacks first; updates coalesce, so a burst
+of mutations is one copy and one layout.
+
+At first each update copies the whole tree and cascades and lays out
+the whole page again; structural sharing between snapshots and
+incremental restyle and relayout are their own stage ("Stages",
+"Incremental restyle and relayout"), each measured before and after.
+A script that asks for geometry or computed style (`offsetWidth`,
+`getBoundingClientRect`, `getComputedStyle`) has the content thread
+take that snapshot and lay it out at once, synchronously, as browsers
+force a layout; the result serves the next update too while nothing
+mutates meanwhile. `getComputedStyle` reports no `:visited` style, which
+td-css never matches. A panic caught while the content thread makes a
+page's snapshot or layout (td-web/DESIGN.md §3, "Memory") ends that
+page's script too, since its live tree may be left inconsistent; the
+page stays as last laid.
+
+### Events and input
+
+The window keeps hit-testing, as it does: a click, a key or the wheel
+is resolved there against the layout shown, to a node id. With each
+update the page publishes which event types it listens for; input of a
+type nothing listens for acts at once on the window, as it does without
+script, so a page that listens for nothing keeps today's latency. Input
+of a listened type is sent to the content thread with its node id, which
+dispatches it through capture, target and bubble; its default action
+(following a link, focusing, checking a box, submitting a form) is
+taken after the dispatch, unless a listener cancelled it. A node freed
+since the layout was made gives the event to its nearest ancestor still
+alive, else the document. Wheel and touch listeners are passive:
+scrolling is the window's and never waits on script. A dispatch the
+person caused grants the page transient user activation for
+`ACTIVATION_MS` (5 s, as Firefox's).
+
+td-web's own window keys, those of td-web/DESIGN.md §8's table with
+`Ctrl` or `Alt` held, its function keys, and the script toggle and the
+key that stops a slow script, are taken on the window thread and never
+dispatched to the page, so no page can cancel them and a busy content
+thread never delays them; so are keys typed into the address, find,
+encoding and folder rows. The table's page keys, those it lists
+without a modifier or with `Shift` alone (`Tab`, `Enter`, `Space`, the
+arrows, `PageUp`, `PageDown`, `Home`, `End`, `Escape`, `/`, `?`), are
+dispatched to a page listening for keys first, their td-web action
+the default action a listener may cancel, as browsers treat focus,
+scrolling and find keys; on a page that listens for none they act at
+once. `Escape` is dispatched to the page only while td-web has nothing
+of its own for it to stop or let go (the table's `Escape (page)` row:
+a choice of files out, a load, pictures or fonts still to come, a save
+fetching); while it has, `Escape` is the window's and never
+dispatched, so no page keeps the person from stopping a load. While
+one of td-web's own prompts waits (the prompt before a password goes
+over plain `http`, the one before a form is sent again;
+td-web/DESIGN.md §10, "Form controls"), every key is the prompt's,
+taken on the window thread and never dispatched, so a page can
+neither answer a prompt nor swallow the key that declines it. Keys a
+focused field takes as text are the field's, as they are without
+script.
+
+A navigation the person starts is the person's only if its target is
+the one the layout shown gave it: a link's `href`, or a form's
+`action` and `method` and its submitter's `formaction` and
+`formmethod`, resolved against the document's base URL, each as it
+stood when that layout was made. One whose target a script changed
+since, through those attributes, a `<base>` it inserted or changed, or
+the form or submitter a control belongs to, is followed as a
+navigation the document chose ("Navigation and windows"), not one the
+person did.
+
+### Form state
+
+A control's state (a field's value and its dirty flag, a box checked,
+an option chosen, the files chosen) moves into the tree, where
+script reads and sets it and td-page's controls read it to paint and
+submit (td-page/DESIGN.md §1, `controls`); td-web's `forms.rs` state
+becomes the tree's. The person's edits are applied to the tree in the
+order they arrive, as tasks, so a script reading a field after the
+person typed reads what they typed. Meanwhile the window paints each
+edit over the snapshot shown at once, as it edits a field today, until
+an update carrying it is installed, so typing into a field nothing
+listens to keeps today's latency.
+
+## Threads
+
+td-web's render thread becomes the content thread: a page's script, its
+restyles and its layouts share it, one job at a time, so a forced
+layout is a call on the same thread and a script never races its
+page's layout. The window thread keeps painting, hit-testing, finding
+and copying from the immutable layouts and snapshots it is handed, and
+never runs script. A parked tab's kept page (td-web/DESIGN.md §8,
+"Tabs") runs no rendering update; its timers are throttled to a task a
+second and the page is frozen, running no task at all, once parked
+longer than `FREEZE_AFTER`, both set by measurement at the bindings
+stage. A kept page let go loses its script state: shown again, it is
+fetched again and its scripts run anew.
+
+## Memory
+
+A page's heap, its live tree and its bindings' storage are charged to
+a script child of the page's budget, inside `PAGES` (td-web/DESIGN.md
+§10, "Memory"); a laid snapshot is the page term's, as a page's tree,
+styled document and layout are today. The script child's ceiling and
+its place among the page's terms are set at the bindings stage by
+measuring real pages; the jail's limits (td-web/DESIGN.md §3) are
+raised only after that measurement shows the need, never ahead of it.
+The window-side state script adds, the storage of "Storage", is taken
+from `PAGES` as the history's form bodies are, or comes as a jail term
+with a measured rise of the limits in that same landing: the jail's sum
+has about a megabyte to spare over the 20 MB margin its test holds
+(td-web/DESIGN.md §10, "The jail"). Script bodies are held by their
+fetch threads within the subresources' term, as a sheet's are. A heap
+slot retired at its generation's wrap ("Values and the heap") stays
+charged to the script child as a live slot is: a slot per 65,536
+frees at most, so a page that runs for hours grows by little, and
+retirement needs no bound of its own.
+
+## Process model
+
+As the person decided (2026-12-12): script is on by default, and script
+runs in a separate content process per site. The contract that decision
+is read as, and recorded as the person's:
+
+- A **content process** per site, a site being a scheme and a host,
+  HTML's same site as td-web's `Strict` cookies take it
+  (td-web/DESIGN.md §6, "Cookies"): it holds
+  that site's pages, in every tab, with their trees, script heaps,
+  styles and layouts. td-web's process keeps the window, the fetch
+  threads, the cookie jar, the profile, blocking and the session bus;
+  it hands each content process the bodies it fetched for it and takes
+  back snapshots and layouts, or what paints them, whichever the stage
+  measures as cheaper.
+- Inside td-web's one jail, as Firefox's children run inside its
+  (applications/jail.md, "Firefox's nested sandbox"): no nested
+  namespace, which td-jail does not offer and does not need to. Each
+  content process makes itself not dumpable and then installs a
+  seccomp program of its own before it runs any page's script, while
+  it is still single-threaded: a filter binds the thread that installs
+  it and every thread that thread makes later, so one installed before
+  the control thread ("Bounded work") is made binds them all, with no
+  `SECCOMP_FILTER_FLAG_TSYNC`. The jail's filter admits both
+  `prctl(PR_SET_SECCOMP)` and `seccomp(2)` (applications/jail.md, "The
+  seccomp filter"), and the `web` list gains whichever the realized
+  binary makes (below). That program is an allowlist, not a list of
+  what it takes from the `web` program, and admits
+  computation alone: memory (`mmap` and `mprotect` never with
+  `PROT_EXEC`, `munmap`, `madvise`, `brk`), `futex`, the clocks and
+  `nanosleep`, `getrandom`, reading, writing and waiting on the
+  descriptors it holds, `clone` with exactly a thread's flags, the
+  signal-return and exit calls, and `tgkill` held to its own process,
+  which the program can name since the process builds it. Every call
+  that names a path (opening, `stat` and `access` in all their forms,
+  `readlink`, `unlink`, `rename`, `mkdir`, `chdir`), every socket call
+  (`socket`, `socketpair`, `connect`), `prlimit64`, `prctl`,
+  `seccomp`, `execve`, `kill` and a `clone` that would make a process
+  are refused. So it holds no descriptor but its inherited pair to
+  td-web's process (no fetch socket, Wayland connection or profile),
+  which its control thread reads, reaches no file of the
+  profile or Downloads, changes no process's limits, makes itself
+  dumpable again or starts nothing; and td-web's own process is not
+  dumpable either, so no process reaches another's memory through
+  `/proc`. Filters stack, so the program only takes away from the
+  jail's; its exact list is derived from the realized binary and
+  recorded beside the `web` list (applications/jail.md, "td-web's
+  content processes").
+  td-web's crate stays `#![forbid(unsafe_code)]`: installing the filter
+  goes through a surface UNSAFE.md records, an amendment in that
+  landing.
+- Each content process has its own memory ceiling, its own td-alloc
+  root under a per-process share and a kernel-enforced bound beside it
+  (an address-space limit set through `prlimit64` at its spawn, or a
+  cgroup leaf td-jail's delegation would have to give, decided at that
+  stage), so a page that exhausts one ends its site's process, not
+  td-web; its
+  own font data, and atlas if it paints; and its threads, counted in
+  the jail's `pids-max` (today 18 of 32 at td-web's peak,
+  td-web/DESIGN.md §3), which the stage raises with its measurement.
+  At most `MAX_SITE_PROCESSES`, set by that measurement, run at once;
+  past it the least recently
+  shown site's process ends, its pages losing their script state as a
+  kept page let go does. Making the window private, or not
+  (td-web/DESIGN.md §6, "Private windows"), lets every page go, so
+  every content process ends then and none carries script state from
+  one mode into the other.
+- Spawning them, by exec of td-web's own binary or a fork from a
+  single-threaded process made at startup, installing their filter
+  (`prctl`'s `PR_SET_SECCOMP` or `seccomp(2)`) and ending one that
+  outlives its pair (`pidfd_send_signal`) reach calls the shared
+  allowlist holds for td-jail's stage 2 but td-web's binary has never
+  made; the stage derives the `web` list again from the realized
+  binary, as any new reach does, and records the content processes'
+  narrower program beside it (applications/jail.md, "Per-application
+  allowlists").
+
+**Staging.** Until the per-site processes land, script runs in td-web's
+own process, on the content thread, and only behind a developer flag
+(`td-web --script`), which the `web` application's entry never passes:
+the shipped td-web runs no script. Turning script on by default is the
+per-site processes' landing, and requires it.
+
+## Security contract
+
+Script is the page's, and gains nothing the page's markup does not
+already have, but what this section grants it.
+
+### Pages and frames
+
+- A page's script reaches its own document only: td-web has no frames,
+  `iframe` and `frame` laying nothing (td-web/DESIGN.md §10, "Out, and
+  the security posture"), so there is no other document in reach and
+  `window.parent`, `top` and `frames` are the page's own window.
+- td-web's own pages, its history and bookmarks lists, its error and
+  blocking notices, a source and a reader view's markup
+  (td-web/DESIGN.md §6, "Pages of td-web's own"; §8, "Source", "Reader
+  view"), never run script: they are parsed with the scripting flag off
+  and no script element on them is run.
+- `:visited` stays unmatchable, so no style or geometry reveals the
+  history.
+- A file input's `value` reads `C:\fakepath\` and the first file's
+  name, as HTML has it; a script reads a chosen file's bytes only
+  through the File API, when that breadth lands, and only of the files
+  the person chose in td-portal's chooser for that input.
+- The clipboard is read only from a paste the person made, through that
+  paste event's data; a script writes it only under user activation.
+- On a page not reached over `https`, a password field keeps its text
+  from script: its `value` reads empty, a `FormData` of its form leaves
+  it out, a change of its `type` does not reveal it, the key, input,
+  `beforeinput` and composition events of typing into it carry no key
+  or data, and a paste into it carries no `clipboardData`, the text
+  still pasted into the field, so script cannot carry away what
+  td-web's prompt before an `http` password submission guards
+  (td-web/DESIGN.md §10, "Form controls"). The guard follows the
+  person's text, not the field's `type`: text typed or pasted into a
+  field while it is a password stays kept from script, and counts as a
+  password's for that prompt, whatever its `type` is later changed to,
+  until the field's value is replaced.
+- That prompt is judged as a submission is sent, by the form's state
+  then: its controls, wherever a script moved them, and its target
+  from the `action`, `method`, `formaction` and `formmethod` a script
+  left, resolved against the base URL then. It holds for a submission
+  a script starts (`submit()`, `requestSubmit()`, a synthetic click)
+  as for the person's, and only the person's `Enter`, taken on the
+  window thread ("Events and input"), sends it. On a page reached over
+  `https` a script reads a password as in every browser and may copy
+  it into any field, so with script on, every form submission from
+  such a page to plain `http` asks that prompt, whatever its fields;
+  a script's own requests from it go over `https` alone, mixed content
+  being refused ("Fetch"). What a script sends in a navigation's URL
+  it built, or draws as a field of its own making, is outside that
+  guard, as it is in every browser.
+- The scripting flag is off for a site the person turned script off
+  for, its `noscript` content shown, as for every page while script is
+  off.
+
+### Navigation and windows
+
+A navigation a script starts (setting `location`, a form's `submit()`,
+a synthetic click on a link, `history` traversal) is chosen by the
+document, not the person (td-web/DESIGN.md §4, "Reach"): its cookies go
+in the cross-site context, never `Strict`, unless its target is the
+page's own site; it is sent `public` unless it stays on the page's host
+and the page itself was answered from a local-network address
+("Fetch", "Reach"). `window.open`, and anything else that opens a tab,
+needs the page's transient user activation; without it nothing opens.
+A tab so opened is opened without an opener: `window.open` returns
+`null`, `window.opener` is always `null`, a link's `target=_blank`
+implies `noopener`, and no `postMessage` crosses between tabs, so no
+script reaches another tab's document. `history`'s
+`pushState` and `replaceState` change the tab's entry only within the
+page's origin. `alert`, `confirm` and `prompt` show nothing at first,
+answering as a dismissed dialog does (`false`, `null`), and the page's
+script notes count them.
+
+### Cookies
+
+`document.cookie` shows the page's own site's cookies as a same-site
+request would carry them, without `HttpOnly` ones, which stay HTTP's
+alone (td-web/DESIGN.md §6, "Cookies"); the jar records `HttpOnly`, and
+the profile's rows a bit for it, before any script runs
+(td-web/DESIGN.md §6, "Kept between runs"). A cookie script writes is read
+by the same 6265bis parser and kept under the same caps, prefixes and
+`Secure` rules as a `set-cookie` header, through 6265bis's non-HTTP
+path: an `HttpOnly` attribute it names drops the cookie, and it never
+replaces an `HttpOnly` cookie of the same name, domain and path. It is
+never a third party's: td-web still keeps no third-party cookie, so a
+script from another site running in the page reads the page's cookies,
+as the page's own does, and its requests to its own site send and keep
+none ("Fetch").
+
+### Storage
+
+`sessionStorage` is per tab and origin, in memory, gone with the tab.
+`localStorage` is per origin and, at first, session-only: kept in
+memory for the run, never written. A later amendment keeps it in the
+profile under a share of its own, as the profile's tables are shared
+(td-web/DESIGN.md §6, "The profile"). Each origin's storage is bounded
+(5 MiB of keys and values in UTF-16, as browsers bound it), and all of
+it by a term of the jail's sum ("Memory"). `Ctrl+Shift+Delete` forgets
+every origin's storage with the cookies. While the window is private
+its storage is its own, empty when the window is made private and gone
+when it is made so no longer, as its private cookie jar is
+(td-web/DESIGN.md §6, "Private windows").
+
+### Fetch
+
+`fetch` and `XMLHttpRequest` go through td-web's fetch threads and its
+fetch service as every request does (td-web/DESIGN.md §4), td-web
+enforcing:
+
+- CORS: a request to another origin sends an `origin`, a non-simple one
+  is preceded by its `OPTIONS` preflight, and a response another origin
+  sent without the access its headers must grant is withheld from
+  script, as Fetch has it.
+- Credentials are the page's own origin's alone: a request to another
+  origin, even of the page's site on another port, sends and keeps no
+  cookie whatever its `credentials` asks (a documented departure,
+  stricter than the site rule td-web's subresources follow,
+  td-web/DESIGN.md §6, "Cookies").
+- Reach: every script request is `public`, but a same-origin request
+  from a page reached on the local network keeps that page's reach, so
+  a device's page can talk to its own device. A page is reached on the
+  local network only when the fetch service reports that its own
+  answer came from a private or shared address, one a `public` request
+  would have been refused (applications/updates.md, "td-mail and
+  td-news", "The fetch service"), never because its navigation was not
+  asked `public`; and each request it keeps that reach for is answered
+  only from that same address, the service refusing one whose name now
+  resolves elsewhere. So a site the person typed cannot rebind its name
+  to a device on the network, nor one device's page to another device,
+  and read it as its own origin.
+- Fetch's forbidden request headers are dropped, and a response's
+  `set-cookie` never reaches script; td-web's jar keeps it only from a
+  request to the page's own origin whose `credentials` sends cookies
+  (`same-origin`, the default, or `include`), the requests the rule
+  above sends them on, and from none other.
+- A classic `<script src>` without `crossorigin` is a subresource, its
+  cookies sent and kept by td-web's subresource rule (td-web/DESIGN.md
+  §6, "Cookies"), as a sheet's are. One with `crossorigin`, and a
+  module script, is fetched in CORS mode under the two rules above:
+  `anonymous` and a module's default send cookies to the page's own
+  origin alone, and `use-credentials` sends them no wider.
+- Methods: `GET`, `POST`, `HEAD`, `PUT`, `DELETE`, `PATCH` and
+  `OPTIONS`, which the fetch service serves for td-web's script
+  (applications/updates.md, "td-mail and td-news", "The fetch
+  service"); every hop's redirect is td-web's to follow
+  (td-web/DESIGN.md §4, "Redirects are td-web's").
+- Redirects are judged hop by hop, as Fetch has them, and the rules
+  above apply to each hop by its own URL: a hop to another origin
+  than the page's sends and keeps no cookie. Once a chain has left the
+  page's origin, the rest of it is cross-origin whatever its later
+  hops' URLs, as Fetch's tainted origin makes it: CORS applies to the
+  response, and the `origin` sent after a hop that left the page's
+  origin is `null`; a `<script src>` fetched without CORS that left
+  the page's origin is muted as one of another origin ("Script
+  execution"); and the local reach above is not kept past the first
+  hop off the page's own origin, so a redirect cannot carry it to
+  another host.
+- A script request takes a subresource slot (td-web/DESIGN.md §10,
+  "Slots") as a sheet does, at most `SCRIPT_SLOTS` (4) of the eight at
+  once and counted with pictures and fonts toward their six, so two
+  always stay for the next page's sheets, each hop under
+  a `deadline` of `SCRIPT_WAIT` (30 s, initial), a long poll answered
+  past it failing as a network error; its response body is bounded as
+  a subresource's is, and a `<script src>` body is at most
+  `MAX_SUBRESOURCE` (4 MiB). The body a request sends (a string,
+  `FormData`, `URLSearchParams` or bytes) is at most `MAX_FORM_BODY`
+  (1 MiB), as a form's is (td-web/DESIGN.md §10, "Form controls"),
+  charged until sent to its slot's share of the subresources' bodies
+  (`MAX_SUBRESOURCE`, td-web/DESIGN.md §10, "Memory"), so a script's
+  uploads add no term to the jail's sum; a longer one fails as a
+  network error before anything is sent. A synchronous
+  `XMLHttpRequest` is refused. Mixed content is refused at whichever
+  hop it appears; no request sends a `referer`, and
+  `document.referrer` is empty.
+- A page's fonts, which td-web fetches without CORS while no script
+  runs (td-web/DESIGN.md §10, "Web fonts"), are fetched in CORS mode
+  on a page script is on for, whether or not any of its script has
+  run (not one whose policy's `sandbox` runs none, "Content Security
+  Policy"), with credentials `same-origin`, as CSS Fonts 4 has it: a
+  font of another origin, even of the page's site, sends and keeps no
+  cookie, and one that does not grant the page's origin fails as one
+  that does not load, its text in the next source, so script measures
+  no glyph of a font its origin withheld.
+
+### Timing
+
+`Date.now` and `performance.now` are coarsened to 1 ms. There is no
+`SharedArrayBuffer`, no `Atomics.wait` and, at first, no worker, so a
+page has no finer clock to build.
+
+### Content Security Policy
+
+td-web reads a page's `content-security-policy` header and its `<meta
+http-equiv>` policy and enforces, as CSP3 has them:
+
+- `script-src-elem` for script elements and `javascript:` URLs, and
+  `script-src-attr` for inline event handlers, each falling back to
+  `script-src`, then `default-src`;
+- `script-src` (nonces, SHA-256 hashes, `'unsafe-inline'`,
+  `'unsafe-eval'`, `'strict-dynamic'`, and `'unsafe-hashes'`, which
+  lets a hash allow a handler) for both, and for every string compiled
+  as code: `eval`, `new Function`, and a string given to `setTimeout`
+  or `setInterval`, each run only under `'unsafe-eval'`;
+- `connect-src` for `fetch` and `XMLHttpRequest`, falling back to
+  `default-src`;
+- `base-uri`: a `<base>` whose URL it does not allow leaves the
+  document's base URL as it was;
+- `form-action`: a submission whose target, or a redirect's, it does
+  not allow is not sent.
+
+A directive that governs script and td-web does not enforce
+(`require-trusted-types-for` and `trusted-types`, until Trusted Types
+lands) fails closed: the page runs no script, as if script were off
+for it, rather than run script its policy meant to restrict (a
+documented departure). A directive td-web does not know is read past,
+as CSP has it, so one CSP adds later that governs script joins this
+list, or those enforced, in the landing that teaches td-web its name.
+Every policy a page is given, each header and each `<meta>`, is
+enforced, as CSP has it: a script, a connection, a base URL or a
+submission is allowed only if every policy allows it, never the last
+one alone. A header's `sandbox` without both `allow-scripts` and
+`allow-same-origin` runs no script on the page, as if script were off
+for it: with `allow-scripts` alone a browser runs the script in an
+opaque origin, which td-web does not model, so it runs none rather
+than run it in the site's own origin, with its cookies, storage and
+same-origin reach (a documented departure). A `sandbox` in a `<meta>`
+policy is ignored, as CSP has it. td-web never sends a report:
+`report-uri` and `report-to` are read past, and a
+`content-security-policy-report-only` policy is neither enforced nor
+reported.
+
+### Blocking
+
+Blocking (td-web/DESIGN.md §4, "Blocking") checks a `<script src>` as
+kind `script` and a script's requests as kind `xmlhttprequest`; a
+blocked script fires its element's `error` event and never runs. With
+script, element hiding (td-web/DESIGN.md §11, "Blocking beyond
+requests") matters more, since scripts fill a page's ad slots in place.
+
+### To come
+
+To come, open from the design's last review, each to be settled by the
+landing that builds its part:
+
+- CSP gives a `javascript:` URL to `script-src-elem`, where CSP3's
+  inline check gives it to `script-src-attr`, so a policy allowing one
+  and refusing the other fails open; and a `javascript:` navigation a
+  script starts (`location`, a synthetic click) is not yet specified.
+- The http password guard names the reads it hides; constraint
+  validation (`pattern`, `minlength`, `checkValidity()`, `validity`,
+  `:valid`) and the selection and range APIs on the guarded field are
+  to see the empty value too, only a submission reading the text.
+- CSP hash sources name SHA-256 alone; `'sha384-…'` and `'sha512-…'`
+  are to count too, so that a hash beside `'unsafe-inline'` makes it
+  ignored, as CSP3 has it, rather than failing open.
+- The `web` seccomp list as applications/jail.md and "Process model"
+  describe it differs from td-jail's (`prctl`, `seccomp`, `socketpair`,
+  `prlimit64`, `pidfd_open`, `pidfd_send_signal`); the text and the
+  list are to be made one.
+- A script request's body, held until its reply is read and for a 307
+  or 308 replay, overlaps the reply, so `SCRIPT_SLOTS` uploads can pass
+  the subresources' term; a body-bearing request's reply limit is to
+  take the body's length off.
+
+## Testing
+
+`cargo test` stays offline: each crate's tests are hand-written
+fixtures, each citing the specification section it holds, as td-html's
+do (td-html/DESIGN.md, "Test contract and work order").
+
+- **test262**, ECMAScript's conformance suite, pinned by its upstream
+  archive URL at a commit and its SHA-256 as a source pin read only by
+  td-js's conformance and fuzzing checks, as OpenSSH's pin serves only
+  td-ssh-test's peer (UPDATING.md, "Source pins"): never shipped, never
+  an input to a shipped output (TRUST.md, "Pinned upstream data"). A
+  runner td-js writes, over std, gives it the host test262 asks for
+  (`$262` with `evalScript`, `detachArrayBuffer` and `gc`; `print`;
+  `$DONE` for async tests) and reads each test's front matter. It runs
+  the suite but `intl402`, `staging` and the tests of features left out
+  ("Scope"), against expectations committed beside the crate: a test
+  that newly fails is red, and one that newly passes is red too until
+  the expectations say so, so the file always says exactly where td-js
+  stands.
+- **Fuzzing**, by generators td writes, seeded: grammar-based programs,
+  mutations of test262's tests, and parse-print-parse round trips. The
+  checks run each with fixed seeds; longer runs are by hand, in agent
+  scratch.
+- **Self-differential**: the same programs give the same output with
+  inline caches on and off, with a collection at every safepoint, and
+  compiled lazily and eagerly.
+- **Goldens** for what test262 does not cover (Annex B corners, an
+  error's `stack`, the bindings' behaviour) are committed outputs a
+  human recorded from browsers; no foreign engine runs in a check.
+- Real pages are a corpus in agent scratch only, never committed, as
+  td-layout's is (td-layout/DESIGN.md §6).
+
+## Stages
+
+In order, each one or more landings with its own review, sized in lines
+of Rust with their tests; the mutable tree runs beside the first three:
+
+- **The core subset**, 20 to 30 thousand: lexer, parser, compiler,
+  validator, interpreter with fuel, frames and suspension, the
+  collector, strings and numbers, functions and closures, objects and
+  arrays, exceptions, and the basic built-ins; the test262 runner and
+  its expectations.
+- **The rest of the language**, 20 to 30 thousand: classes, generators,
+  async functions and promises, destructuring and spread, symbols and
+  iterators, Proxy and Reflect, modules, strict mode's remainder and
+  Annex B.
+- **The library**, 20 to 25 thousand: `RegExp` over td-ecma-regex,
+  `Date`, the collections and weak ones, typed arrays and
+  `ArrayBuffer`, `BigInt`, JSON, the en-US `toLocale*`.
+- **Performance and hardening**, 8 to 15 thousand: shapes and inline
+  caches, incremental marking, the fuzzers' and differentials' findings.
+- **The mutable tree and its update pipeline**, 10 to 20 thousand,
+  beside the core subset, the rest of the language and the library:
+  td-html's mutable document and fragment parser, snapshots, the
+  content thread, forced layout.
+- **Bindings and integration**, 35 to 60 thousand: td-js-web's DOM,
+  events, timers, fetch, cookies, storage, CSP and blocking kinds in
+  td-web, behind the developer flag; a per-site script toggle
+  (`Ctrl+Shift+J`, for the session, as `Ctrl+Shift+B` turns blocking
+  off), the key that stops a slow script, and the budget terms
+  ("Memory").
+- **Incremental restyle and relayout**, 15 to 30 thousand.
+- **Breadth**, 50 to 100 thousand and more: the rest of the platform
+  pages expect (canvas, the File API, workers, media, WebSocket,
+  `IndexedDB` and the like), each its own amendment.
+- **Per-site processes**, 10 to 20 thousand ("Process model"),
+  required before script is on by default.
+
+Before the bindings stage, a thin slice runs behind the developer flag
+once the core subset and the mutable tree have landed: `textContent`,
+`classList` and `addEventListener('click')` on a page's elements, so the
+whole path, a click to a listener to a mutation to a new layout, is
+proved early.
+
+## Departures
+
+Collected from above, each a documented departure from the
+specifications or from browsers: a lone surrogate written into the DOM
+becomes U+FFFD; a tree edit past depth 256 is refused; a CSP
+`sandbox` allowing scripts but not the same origin runs none, and
+neither does a policy with a script directive td-web does not
+enforce; every classic script runs as if `defer`, and `document.write`
+does nothing; `toLocale*` answer as en-US whatever the locale, and
+`localeCompare` compares code points; a `MutationObserver` past
+`MAX_RECORDS` in one task is told only of the records kept; a
+`javascript:` URL typed or pasted into the address row runs nothing;
+wheel and touch listeners are always passive, and `Escape` reaches a
+page only while td-web has nothing of its own to stop; a password
+field's text is kept from script on a page not reached over `https`,
+whatever its `type` becomes; a script request's body past
+`MAX_FORM_BODY` fails; a cross-origin request carries no cookie
+whatever its `credentials`, and no request a `referer`; a synchronous
+`XMLHttpRequest` is refused, and a script request past `SCRIPT_WAIT`
+fails; `localStorage` lasts the run alone at first; `alert`, `confirm`
+and `prompt` show nothing at first; no CSP report is sent, and a
+report-only policy is not read. The bounds above (`MAX_SOURCE`,
+`MAX_STRING`, `MAX_FRAMES` and the rest) are the implementation limits
+the specifications leave to an engine.

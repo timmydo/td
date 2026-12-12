@@ -128,6 +128,28 @@ Use simple lowercase from this pin for ../td-mta/POLICY.md's default comparison/
 Do not substitute Rust's evolving Unicode tables or claim full case folding,
 locale collation, or the IANA i;unicode-casemap algorithm.
 
+## Shared tables
+
+To come, for td's JavaScript engine (td-js/DESIGN.md, "Unicode
+tables"): one shared `no_std` crate, `td-unicode`, holds every table
+generated from this pin, and td-mime, td-js and td-ecma-regex read them
+there (AGENTS.md principle 2). The landing that makes it moves this
+document's committed inputs, generator, verifier and tables into it
+whole, td-mime reading its tables from it, so one generation and one
+copy of the inputs remain. It adds, from the same Unicode 17.0.0
+release and under the same rules (exact size and SHA-256 checked by the
+ordinary tests, offline generation compared byte for byte, no ambient
+tables): the derived core and binary properties, `PropList.txt`, the
+full and special case mappings and `CaseFolding.txt`, `Scripts.txt`
+and `ScriptExtensions.txt`, the property and value aliases, the
+compatibility decompositions this document's tables leave out, and
+the emoji data and sequences ECMAScript's property escapes name, each
+listed in the pin table above when it is added, with its size and
+digest, and its whole URL where it lies outside the `ucd/` directory,
+as the emoji sequences do. These are more files of a pin td already
+takes, reviewed as such, not a new class (TRUST.md, "Pinned upstream
+data").
+
 ## Normalization
 
 Implement NFC as specified by Unicode 17.0's normalization algorithm:

@@ -561,7 +561,17 @@ td-inflate for content decoding. So:
    response over the client's limit or 64 MiB; a response header over
    the line bound; and `redirects` over five, whatever the method. A
    `POST` asking for one to five is malformed: a redirected body is a
-   different request. The service speaks HTTP through td-net's own
+   different request. Any other method is malformed. To come for
+   td-web's script (td-js/DESIGN.md, "Fetch"): `HEAD`, `PUT`, `DELETE`,
+   `PATCH` and `OPTIONS` as well, each asked with `redirects 0` as the
+   client follows its own, under the same bounds as `POST` for those
+   that carry a body, and `HEAD` answered with its head alone; and,
+   for a request not asked `public`, a reply line naming the address
+   it reached and whether a `public` request would have been refused
+   it, with a request key asking that a request reach only a named
+   address, so td-web can keep a page's local-network reach without a
+   rebound name carrying it elsewhere. The
+   service speaks HTTP through td-net's own
    transport (`net/src/transport`): td-url reads the URL, up to the
    line bound, and every redirect target, td-h1 writes each request
    head and frames each response over HTTP/1.1, td-h2 frames HTTP/2,
