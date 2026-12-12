@@ -873,7 +873,7 @@ impl<'a> Compiler<'a> {
         if self.output.faces.len() == fonts::MAX_FONT_FACES {
             return Ok(());
         }
-        if let Some(face) = fonts::face(&rule.prelude, block, memory)? {
+        if let Some(face) = fonts::face(&rule.prelude, block, self.sheet, memory)? {
             self.output.faces.try_push(face)?;
         }
         Ok(())

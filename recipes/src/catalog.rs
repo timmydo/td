@@ -763,6 +763,7 @@ mod tests {
                 "td-util",
                 "td-web",
                 "td-webp",
+                "td-woff",
             ]
         );
         lone.sort_unstable();

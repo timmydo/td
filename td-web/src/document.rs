@@ -732,6 +732,8 @@ pub enum Made {
 #[allow(clippy::large_enum_variant)]
 enum Job {
     Reply(Reply),
+    /// A page's font fetched, to be decoded into its page's inbox.
+    Font(crate::fonts::Decode),
     /// An inline picture fetched, to be decoded into its page's inbox.
     Picture(crate::pictures::Decode),
     Styles {
@@ -756,6 +758,10 @@ enum Ran {
 fn render(job: Job, memory: &Budget) -> Rendered {
     match job {
         Job::Reply(reply) => render_reply(reply, memory),
+        Job::Font(decode) => {
+            crate::fonts::decode(decode);
+            None
+        }
         Job::Picture(decode) => {
             crate::pictures::decode(decode);
             None
@@ -874,6 +880,8 @@ pub enum Lane {
     Again {
         again: Again,
         fonts: SharedFonts,
+        /// The page's own fonts it is measured with (DESIGN.md, "Web fonts").
+        page_fonts: Option<BudgetShared<td_page::faces::PageFonts>>,
         cancel: Cancel,
         answer: Answer,
     },
@@ -894,6 +902,8 @@ pub enum Dropped {
     Arrival(Receiver<Option<(Document, Option<String>)>>),
     /// A page stopped while its sheets were fetched.
     Styling(Styling),
+    /// The fonts of a page let go, decoded ones among them.
+    Fonts(crate::fonts::Fonts),
     /// The pictures of a page let go, decoded ones among them.
     Pictures(crate::pictures::Pictures),
     /// A decoded picture another candidate's replaced.
@@ -922,6 +932,7 @@ fn lane(item: Lane, _: &Budget) {
         Lane::Drop(Dropped::Arrival(answer)) => drop(answer),
         Lane::Drop(Dropped::Styling(styling)) => drop(styling),
         Lane::Drop(Dropped::Pictures(pictures)) => drop(pictures),
+        Lane::Drop(Dropped::Fonts(fonts)) => drop(fonts),
         Lane::Drop(Dropped::Inline(inline)) => drop(inline),
         Lane::Drop(Dropped::Inlines(inlines)) => drop(inlines),
         Lane::Picture(data) => crate::pictures::decode_data(data),
@@ -929,6 +940,7 @@ fn lane(item: Lane, _: &Budget) {
         Lane::Repaint(job) => crate::pictures::repaint(job),
         Lane::Again {
             again,
+            page_fonts,
             fonts,
             cancel,
             answer,
@@ -943,6 +955,7 @@ fn lane(item: Lane, _: &Budget) {
                 Err(Refusal::Cancelled)
             } else {
                 let mut measure = measure_for(fonts.as_ref().as_ref(), again.want, &again.budget);
+                measure.set_fonts(page_fonts);
                 pipeline::again(again, &mut measure, &cancel)
             };
             #[cfg(test)]
@@ -1301,6 +1314,16 @@ impl Renderer {
     /// let go here, a body and handles, no pixels.
     pub fn picture(&self, decode: crate::pictures::Decode) {
         match self.run(Job::Picture(decode)) {
+            Ran::Done(_) => {}
+            Ran::Memory(job) | Ran::Lost(job) => drop(job),
+        }
+    }
+
+    /// A page's font decoded on the render thread into its page's inbox,
+    /// waiting for it there; one the render thread did not take is let
+    /// go here, a body and handles.
+    pub fn font(&self, decode: crate::fonts::Decode) {
+        match self.run(Job::Font(decode)) {
             Ran::Done(_) => {}
             Ran::Memory(job) | Ran::Lost(job) => drop(job),
         }
@@ -2687,6 +2710,7 @@ pub(crate) mod tests {
         let posted = renderer.post(Lane::Again {
             again: again_of(page, want),
             fonts,
+            page_fonts: None,
             cancel,
             answer: answer.try_clone().unwrap(),
         });
@@ -2723,6 +2747,7 @@ pub(crate) mod tests {
         let posted = renderer.post(Lane::Again {
             again: again_of(page, want),
             fonts,
+            page_fonts: None,
             cancel: cancel.try_clone().unwrap(),
             answer: answer.try_clone().unwrap(),
         });
@@ -2760,6 +2785,7 @@ pub(crate) mod tests {
         let posted = renderer.post(Lane::Again {
             again: again_of(page, narrow),
             fonts,
+            page_fonts: None,
             cancel,
             answer: answer.try_clone().unwrap(),
         });
@@ -2777,6 +2803,7 @@ pub(crate) mod tests {
         let posted = renderer.post(Lane::Again {
             again: again_of(page, narrow),
             fonts,
+            page_fonts: None,
             cancel,
             answer: answer.try_clone().unwrap(),
         });

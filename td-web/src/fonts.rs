@@ -1,0 +1,821 @@
+//! A page's own fonts fetched as subresources and decoded on the render
+//! thread (DESIGN.md, "Web fonts"): those its text wants, each from
+//! the first of its sources td reads that loads, at most
+//! `MAX_PAGE_FACES`, in the slots pictures take, a font's body and its
+//! decoding bounded, and laid together by one relayout once they settle.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use td_adblock::Kind;
+use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
+use td_css::fonts::FontFace;
+use td_page::faces::{self, PageFonts};
+use td_page::gather::Sheets;
+use td_page::page::Styled;
+use td_ui::face::FaceBytes;
+use td_ui::prose::MAX_PAGE_FACES;
+use td_url::{Reference, Url};
+use td_woff::{Container, Woff, WINDOW_BYTES};
+
+use crate::blocking::{self, Blocking, Screen, Tally};
+use crate::cookies::{self, Site};
+use crate::document::Renderer;
+use crate::fetch::{self, Ask, Failure, Loaded};
+use crate::subresource::{self, fetch_thread, Slot, Slots};
+
+/// How long, in ms, fonts that came wait for others before one relayout
+/// lays them: `PICTURE_SETTLE`'s.
+pub const FONT_SETTLE: u64 = crate::pictures::PICTURE_SETTLE;
+/// How long a font's fetch is given, from its ask.
+pub const FONT_WAIT: Duration = crate::pictures::PICTURE_WAIT;
+/// The most bytes a font's body is fetched to.
+pub const MAX_FONT_BODY: u64 = 1 << 20;
+/// The most bytes a font decodes to: its sfnt, held while the page is.
+pub const MAX_FONT_BYTES: usize = 2 << 20;
+/// What a font asks for.
+pub const ACCEPT: &str = "font/woff,font/ttf,font/otf,*/*;q=0.1";
+/// What a font asks: `public` whatever its page's reach; its deadline is
+/// set as it is asked.
+const FONT: Ask = Ask {
+    public: true,
+    accept: ACCEPT,
+    limit: MAX_FONT_BODY,
+    deadline: None,
+};
+
+const _: () = assert!(MAX_FONT_BODY as usize <= MAX_FONT_BYTES);
+const _: () = assert!(MAX_FONT_BYTES <= td_woff::MAX_SFNT_BYTES);
+// A font decoding beside its window fits the fonts term.
+const _: () = assert!(MAX_FONT_BYTES + WINDOW_BYTES < td_page::memory::FONTS);
+
+/// Why a font is not drawn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Why {
+    /// Its fetch failed or was refused, or what came is no font that
+    /// reads.
+    Failed,
+    /// A font td does not draw: CFF outlines, a collection, WOFF 2.0.
+    Unsupported,
+    /// The fonts term had not the room for it, or it decodes past
+    /// `MAX_FONT_BYTES`.
+    Room,
+    /// Not fetched: no source of a scheme td-web fetches.
+    Skipped,
+    /// `Escape` stopped it before it came.
+    Stopped,
+}
+
+/// What became of a font asked for.
+pub enum Answer {
+    Font(FaceBytes),
+    Refused(Why),
+}
+
+enum Place {
+    Empty,
+    Ready(Answer),
+    Taken,
+}
+
+/// Where a page's font fetches and decodings answer, each font a place of
+/// its own, and whether the page has gone, read before each hop and
+/// before an answer is put.
+pub struct Inbox {
+    places: Mutex<[Place; MAX_PAGE_FACES]>,
+    gone: AtomicBool,
+}
+
+impl Inbox {
+    fn new() -> Self {
+        Self {
+            places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
+            gone: AtomicBool::new(false),
+        }
+    }
+
+    /// `answer` for font `at`, given back when the page has gone or the
+    /// font was answered already.
+    fn put(&self, at: usize, answer: Answer) -> Option<Answer> {
+        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.gone.load(Ordering::SeqCst) {
+            return Some(answer);
+        }
+        match places.get_mut(at) {
+            Some(place @ Place::Empty) => {
+                *place = Place::Ready(answer);
+                None
+            }
+            _ => Some(answer),
+        }
+    }
+
+    /// Font `at`'s place emptied, its answer taken, to be asked again
+    /// from its next source; false once the page has gone.
+    fn rearm(&self, at: usize) -> bool {
+        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.gone.load(Ordering::SeqCst) {
+            return false;
+        }
+        match places.get_mut(at) {
+            Some(place @ Place::Taken) => {
+                *place = Place::Empty;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Marks the page gone, under the lock `put` reads it under.
+    fn close(&self) {
+        let _places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Font `at`'s answer, owed to its inbox: put `Failed` as it drops,
+/// unless it was answered first, so no font stays out whatever ends its
+/// fetch or decoding.
+struct Owed {
+    at: usize,
+    inbox: BudgetShared<Inbox>,
+    armed: bool,
+}
+
+impl Owed {
+    fn gone(&self) -> bool {
+        self.inbox.gone.load(Ordering::SeqCst)
+    }
+
+    fn answer(mut self, answer: Answer) {
+        self.armed = false;
+        drop(self.inbox.put(self.at, answer));
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if self.armed {
+            drop(self.inbox.put(self.at, Answer::Refused(Why::Failed)));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Wanted,
+    Out,
+    Come,
+    Refused(Why),
+}
+
+/// A font wanted: its rule, where it is fetched from, and whether its
+/// sheet is foreign (`Sheets::is_foreign`), whose fonts carry no
+/// cookies.
+struct Entry {
+    /// Its rule's sources td reads, joined, in order: the next is asked
+    /// when one fails or is a font td does not draw.
+    urls: BudgetVec<BudgetString>,
+    /// The one asked, or to be.
+    source: usize,
+    foreign: bool,
+    state: State,
+}
+
+/// What a font's fetch is given and asks with.
+pub struct Asker<'a> {
+    pub fetcher: &'a fetch::Shared,
+    pub cookies: &'a cookies::Shared,
+    pub renderer: &'a Renderer,
+    pub slots: &'a Slots,
+    /// The most slots pictures and fonts take at once: `PICTURE_SLOTS`.
+    pub most: usize,
+    pub wait: Duration,
+    /// The window's blocking, and what the page had blocked, which a
+    /// font blocked adds to.
+    pub blocking: &'a Blocking,
+    pub tally: Option<&'a Tally>,
+}
+
+/// A page's own fonts: those wanted, asked as slots free, those come
+/// taken into the page's set of them, laid once they settle.
+pub struct Fonts {
+    inbox: BudgetShared<Inbox>,
+    entries: BudgetVec<Entry>,
+    /// Each entry's rule, its descriptors for the set.
+    rules: BudgetVec<FontFace>,
+    /// The fonts come, taken: what the next relayout measures with.
+    fonts: Option<BudgetShared<PageFonts>>,
+    site: Site,
+    /// The page's URL as the blocking lists match it.
+    page: BudgetString,
+    term: Budget,
+    next: usize,
+    came: u32,
+    settled: u32,
+    /// When the first font not yet laid was taken.
+    since: Option<u64>,
+}
+
+impl Fonts {
+    /// The fonts `styled`'s text wants (td-page's `faces::wanted`), a
+    /// page from `url` whose `style` elements' URLs join against `base`
+    /// and whose gathered `sheets`' URLs against the URL each answered
+    /// from (`subresource::sheet_url`), in a term a child of `page` of
+    /// `term` bytes; none when it wants none.
+    pub fn new(
+        styled: &Styled,
+        sheets: Option<&Sheets>,
+        url: &Url,
+        base: &Url,
+        page: &Budget,
+        term: usize,
+    ) -> Result<Option<Self>, BudgetError> {
+        let rules = styled.font_rules();
+        let wanted = faces::wanted(styled, rules);
+        if wanted == 0 {
+            return Ok(None);
+        }
+        let term = page.child(term.saturating_add(Budget::metadata_bytes()))?;
+        let site = Site::of(url, &term)?;
+        let mut entries = td_alloc::BudgetVec::with_capacity(&term, MAX_PAGE_FACES)?;
+        let mut kept = td_alloc::BudgetVec::with_capacity(&term, MAX_PAGE_FACES)?;
+        for (at, rule) in rules.iter().enumerate() {
+            if wanted & (1 << at) == 0 {
+                continue;
+            }
+            if entries.len() == MAX_PAGE_FACES {
+                break;
+            }
+            let from = styled.sheet_base(rule.sheet());
+            let joined_against = subresource::sheet_url(from, sheets, base);
+            let foreign = subresource::sheet_foreign(from, sheets);
+            let mut urls = td_alloc::BudgetVec::with_capacity(&term, rule.sources().len())?;
+            let readable = rule
+                .sources()
+                .iter()
+                .filter(|source| faces::readable(source.format()));
+            for source in readable {
+                let joined = subresource::join_in_sheet(joined_against.as_deref(), source.url());
+                if let Some(Reference::Fetch { url, .. }) = joined {
+                    urls.try_push(BudgetString::copy(&term, &url.text())?)?;
+                }
+            }
+            let state = if urls.is_empty() {
+                State::Refused(Why::Skipped)
+            } else {
+                State::Wanted
+            };
+            entries.try_push(Entry {
+                urls,
+                source: 0,
+                foreign,
+                state,
+            })?;
+            kept.try_push(rule.try_clone().map_err(|_| BudgetError::Limit)?)?;
+        }
+        Ok(Some(Self {
+            inbox: BudgetShared::new(&term, Inbox::new())?,
+            entries,
+            rules: kept,
+            fonts: None,
+            site,
+            page: blocking::page_text(url, &term)?,
+            term,
+            next: 0,
+            came: 0,
+            settled: 0,
+            since: None,
+        }))
+    }
+
+    /// Asks for each font wanted, in its rules' order, while a slot is
+    /// free.
+    pub fn ask(&mut self, asker: &Asker<'_>) {
+        while let Some(entry) = self.entries.get_mut(self.next) {
+            let at = self.next;
+            if entry.state != State::Wanted {
+                self.next += 1;
+                continue;
+            }
+            if asker.slots.out() >= asker.most || self.inbox.gone.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(slot) = asker.slots.take_within(asker.most) else {
+                return;
+            };
+            let Some(deadline) = Instant::now().checked_add(asker.wait) else {
+                entry.state = State::Refused(Why::Failed);
+                continue;
+            };
+            let asked = (|| {
+                let url = entry.urls.get(entry.source).ok_or(BudgetError::Limit)?;
+                Ok::<_, BudgetError>(Asked {
+                    owed: Owed {
+                        at,
+                        inbox: self.inbox.try_clone()?,
+                        armed: false,
+                    },
+                    url: BudgetString::copy(&self.term, url)?,
+                    foreign: entry.foreign,
+                    site: self.site.copy(&self.term)?,
+                    page: BudgetString::copy(&self.term, self.page.as_str())?,
+                    blocking: asker.blocking.try_clone()?,
+                    tally: asker.tally.map(Tally::try_clone).transpose()?,
+                    cookies: asker.cookies.try_clone()?,
+                    deadline,
+                    term: self.term.try_clone()?,
+                    renderer: asker.renderer.try_clone()?,
+                })
+            })();
+            let spawned = match asked {
+                Ok(asked) => spawn(asker.fetcher, asked, slot),
+                Err(_) => Err(()),
+            };
+            if let Some(entry) = self.entries.get_mut(at) {
+                entry.state = match spawned {
+                    Ok(()) => State::Out,
+                    Err(()) => State::Refused(Why::Room),
+                };
+            }
+            self.next += 1;
+        }
+    }
+
+    /// Takes the answers come since, `now` in ms: each font into the
+    /// page's set, each refusal noted. Whether any font came.
+    pub fn take(&mut self, now: u64) -> bool {
+        let mut answers: [Option<Answer>; MAX_PAGE_FACES] = std::array::from_fn(|_| None);
+        {
+            let mut places = self
+                .inbox
+                .places
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (place, answer) in places.iter_mut().zip(answers.iter_mut()) {
+                if matches!(place, Place::Ready(_)) {
+                    if let Place::Ready(ready) = std::mem::replace(place, Place::Taken) {
+                        *answer = Some(ready);
+                    }
+                }
+            }
+        }
+        let mut came = false;
+        for (at, answer) in answers.into_iter().enumerate() {
+            let Some(answer) = answer else {
+                continue;
+            };
+            let state = match answer {
+                Answer::Font(bytes) => match self.add(at, bytes) {
+                    Ok(()) => {
+                        came = true;
+                        State::Come
+                    }
+                    Err(why) => State::Refused(why),
+                },
+                Answer::Refused(why) => State::Refused(why),
+            };
+            let Some(entry) = self.entries.get_mut(at) else {
+                continue;
+            };
+            // A source that failed, or is a font td does not draw, gives
+            // way to the next, as CSS Fonts 4 takes the first that loads.
+            let next = matches!(state, State::Refused(Why::Failed | Why::Unsupported))
+                && entry.source + 1 < entry.urls.len()
+                && self.inbox.rearm(at);
+            if next {
+                entry.source += 1;
+                entry.state = State::Wanted;
+                self.next = self.next.min(at);
+            } else {
+                entry.state = state;
+            }
+        }
+        if came {
+            self.came = self.came.saturating_add(1);
+            self.since.get_or_insert(now);
+        }
+        came
+    }
+
+    /// Font `at`'s bytes taken into a new set of the page's fonts.
+    fn add(&mut self, at: usize, bytes: FaceBytes) -> Result<(), Why> {
+        let rule = self.rules.get(at).ok_or(Why::Failed)?;
+        let made = match &self.fonts {
+            Some(fonts) => fonts.with(rule, bytes, &self.term),
+            None => PageFonts::new(&self.term)
+                .map_err(faces::Refused::Memory)
+                .and_then(|none| none.with(rule, bytes, &self.term)),
+        };
+        let fonts = match made {
+            Ok(fonts) => fonts,
+            Err(faces::Refused::Memory(_)) => return Err(Why::Room),
+            Err(faces::Refused::Font(_)) => return Err(Why::Failed),
+        };
+        self.fonts = Some(BudgetShared::new(&self.term, fonts).map_err(|_| Why::Room)?);
+        Ok(())
+    }
+
+    /// Whether fonts came that no layout has laid, the last
+    /// `FONT_SETTLE` ms ago.
+    pub fn due(&self, now: u64) -> bool {
+        self.came > self.settled
+            && self
+                .since
+                .is_some_and(|since| now.saturating_sub(since) >= FONT_SETTLE)
+    }
+
+    /// Those come counted laid: the next relayout measures with them.
+    pub fn settle(&mut self) {
+        self.settled = self.came;
+        self.since = None;
+    }
+
+    /// The page's fonts come and taken, for a relayout.
+    pub fn fonts(&self) -> Option<&BudgetShared<PageFonts>> {
+        self.fonts.as_ref()
+    }
+
+    /// Whether any is still to be asked for or to come.
+    #[cfg(test)]
+    pub fn out(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry.state, State::Wanted | State::Out))
+    }
+
+    /// How many came, and how many were wanted.
+    #[cfg(test)]
+    pub fn count(&self) -> (usize, usize) {
+        let come = self
+            .entries
+            .iter()
+            .filter(|entry| entry.state == State::Come)
+            .count();
+        (come, self.entries.len())
+    }
+
+    /// Why font `at` is not drawn, if it is not.
+    #[cfg(test)]
+    pub fn refused(&self, at: usize) -> Option<Why> {
+        match self.entries.get(at)?.state {
+            State::Refused(why) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// `Escape`: those still to come stopped, their fetches asking no
+    /// further hop; those come stay. Whether any was.
+    pub fn stop(&mut self) -> bool {
+        let mut any = false;
+        for entry in self.entries.iter_mut() {
+            if matches!(entry.state, State::Wanted | State::Out) {
+                entry.state = State::Refused(Why::Stopped);
+                any = true;
+            }
+        }
+        if any {
+            self.inbox.close();
+        }
+        any
+    }
+
+    /// The page is left: its fetches ask no further hop and what they
+    /// answer is let go where it is put.
+    pub fn leave(&self) {
+        self.inbox.close();
+    }
+}
+
+/// What a font's fetch thread is given.
+struct Asked {
+    owed: Owed,
+    url: BudgetString,
+    foreign: bool,
+    site: Site,
+    /// The page's URL, the window's blocking and the page's tally the
+    /// font's request is screened by.
+    page: BudgetString,
+    blocking: Blocking,
+    tally: Option<Tally>,
+    cookies: cookies::Shared,
+    deadline: Instant,
+    term: Budget,
+    renderer: Renderer,
+}
+
+/// Fetches a font on a thread of its own, holding `slot` until the
+/// render thread has decoded it, or it was refused.
+fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
+    let fetcher = fetch::Shared::clone(fetcher);
+    fetch_thread(&asked.term, "td-web font")
+        .spawn(move || {
+            let Asked {
+                mut owed,
+                url,
+                foreign,
+                site,
+                page,
+                blocking,
+                tally,
+                cookies,
+                deadline,
+                term,
+                renderer,
+            } = asked;
+            owed.armed = true;
+            let ask = Ask {
+                deadline: Some(deadline),
+                ..FONT
+            };
+            let gone = || owed.inbox.gone.load(Ordering::SeqCst);
+            let screen = Screen::subresource(
+                &blocking,
+                tally.as_ref(),
+                Kind::Font,
+                page.as_str(),
+                site.host(),
+            );
+            let fetched = match Url::parse(url.as_str()) {
+                Ok(url) => {
+                    let fetcher = fetcher.as_ref();
+                    fetch::subresource(&screen, fetcher, &cookies, &site, foreign, url, ask, &gone)
+                }
+                Err(_) => Err(Failure::Fetch),
+            };
+            drop((url, site, page, blocking, tally, cookies));
+            if let Ok(loaded) = fetched {
+                if (200..300).contains(&loaded.reply.status) {
+                    renderer.font(Decode { owed, loaded, term });
+                }
+            }
+            drop(slot);
+        })
+        .map(drop)
+        .map_err(drop)
+}
+
+/// A fetched font for the render thread to decode.
+pub struct Decode {
+    owed: Owed,
+    loaded: Loaded,
+    term: Budget,
+}
+
+/// On the render thread: a fetched font decoded into its page's inbox.
+pub(crate) fn decode(job: Decode) {
+    let Decode { owed, loaded, term } = job;
+    if owed.gone() {
+        return;
+    }
+    let answer = decoded(&loaded.reply.body, &term);
+    drop(loaded);
+    owed.answer(answer);
+}
+
+/// A font's bytes as td draws them, in storage charged to `term`: a
+/// TrueType sfnt copied, WOFF 1.0 decoded (td-woff), each held to
+/// `MAX_FONT_BYTES` and read by td-font's reader before it is kept; CFF,
+/// collections and WOFF 2.0 unsupported.
+fn decoded(body: &[u8], term: &Budget) -> Answer {
+    let bytes = match td_woff::sniff(body) {
+        Container::TrueType => {
+            if body.len() > MAX_FONT_BYTES {
+                return Answer::Refused(Why::Room);
+            }
+            let mut out = match td_alloc::BudgetVec::with_capacity(term, body.len()) {
+                Ok(out) => out,
+                Err(_) => return Answer::Refused(Why::Room),
+            };
+            if out.try_extend_from_slice(body).is_err() {
+                return Answer::Refused(Why::Room);
+            }
+            out
+        }
+        Container::Woff => match woff(body, term) {
+            Ok(out) => out,
+            Err(why) => return Answer::Refused(why),
+        },
+        Container::Cff | Container::Collection | Container::Woff2 => {
+            return Answer::Refused(Why::Unsupported)
+        }
+        Container::Unknown => return Answer::Refused(Why::Failed),
+    };
+    if td_ui::sfnt::Font::parse(&bytes).is_err() {
+        return Answer::Refused(Why::Failed);
+    }
+    Answer::Font(FaceBytes::charged(bytes))
+}
+
+/// A WOFF 1.0 font decoded into storage charged to `term`, its DEFLATE
+/// window charged while it decodes.
+fn woff(body: &[u8], term: &Budget) -> Result<BudgetVec<u8>, Why> {
+    let file = Woff::read(body).map_err(|_| Why::Failed)?;
+    if file.flavor() == Container::Cff {
+        return Err(Why::Unsupported);
+    }
+    if file.sfnt_len() > MAX_FONT_BYTES {
+        return Err(Why::Room);
+    }
+    let mut out = BudgetVec::filled(term, file.sfnt_len(), 0u8).map_err(|_| Why::Room)?;
+    let mut window = BudgetVec::filled(term, WINDOW_BYTES, 0u8).map_err(|_| Why::Room)?;
+    file.decode(&mut out, &mut window, term)
+        .map_err(|_| Why::Failed)?;
+    drop(window);
+    Ok(out)
+}
+
+/// td-font's test font encoder, so no fetched font takes part.
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+#[path = "../../td-font/tests/fonts/mod.rs"]
+mod encoder;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+pub(crate) mod tests {
+    use super::*;
+    use encoder::{encoded, rectangle, Glyph};
+
+    /// td-ui's prose faces over one test font, 'm' 800 units wide and
+    /// '0' its cell's 600: a window measuring proportionally, as page
+    /// fonts are measured.
+    pub(crate) fn prose() -> td_ui::prose::Faces {
+        let m = ('m', Glyph::Simple(vec![rectangle(0, 0, 700, 500)]), 800);
+        let zero = ('0', Glyph::Simple(vec![rectangle(0, 0, 500, 500)]), 600);
+        let bytes = encoded(&[m, zero], 800, -200);
+        let four = [bytes.clone(), bytes.clone(), bytes.clone(), bytes];
+        td_ui::prose::Faces::new(four.clone(), four).unwrap()
+    }
+
+    /// A TrueType font mapping each of `scalars`, `advance` units wide.
+    pub(crate) fn ttf(scalars: &[char], advance: u16) -> Vec<u8> {
+        let glyphs: Vec<(char, Glyph, u16)> = scalars
+            .iter()
+            .map(|&c| {
+                let ink = Glyph::Simple(vec![rectangle(0, 0, i32::from(advance), 500)]);
+                (c, ink, advance)
+            })
+            .collect();
+        encoded(&glyphs, 800, -200)
+    }
+
+    fn be16(bytes: &[u8], at: usize) -> usize {
+        usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]))
+    }
+
+    fn be32(bytes: &[u8], at: usize) -> usize {
+        u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+    }
+
+    /// `sfnt` wrapped as WOFF 1.0, every table stored.
+    pub(crate) fn woff(sfnt: &[u8]) -> Vec<u8> {
+        let count = be16(sfnt, 4);
+        let mut records: Vec<(&[u8], &[u8], usize)> = (0..count)
+            .map(|index| {
+                let at = 12 + 16 * index;
+                let (offset, length) = (be32(sfnt, at + 8), be32(sfnt, at + 12));
+                (&sfnt[at..at + 4], &sfnt[offset..offset + length], length)
+            })
+            .collect();
+        records.sort_by(|a, b| a.0.cmp(b.0));
+        let start = 44 + 20 * count;
+        let mut directory = Vec::new();
+        let mut data = Vec::new();
+        for (tag, table, length) in &records {
+            directory.extend_from_slice(tag);
+            directory.extend_from_slice(&((start + data.len()) as u32).to_be_bytes());
+            directory.extend_from_slice(&(*length as u32).to_be_bytes());
+            directory.extend_from_slice(&(*length as u32).to_be_bytes());
+            directory.extend_from_slice(&[0; 4]);
+            data.extend_from_slice(table);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+        }
+        let mut out = b"wOFF".to_vec();
+        out.extend_from_slice(&sfnt[0..4]);
+        out.extend_from_slice(&((start + data.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&(count as u16).to_be_bytes());
+        out.extend_from_slice(&[0; 30]);
+        out.extend_from_slice(&directory);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn term() -> Budget {
+        Budget::new(td_page::memory::FONTS).unwrap()
+    }
+
+    fn font(answer: Answer) -> FaceBytes {
+        match answer {
+            Answer::Font(bytes) => bytes,
+            Answer::Refused(why) => panic!("{why:?}"),
+        }
+    }
+
+    fn refused(answer: Answer) -> Why {
+        match answer {
+            Answer::Font(_) => panic!("a font"),
+            Answer::Refused(why) => why,
+        }
+    }
+
+    #[test]
+    fn a_truetype_font_is_kept_and_a_woff_one_decoded_each_charged() {
+        let sfnt = ttf(&['m', '\u{e000}'], 600);
+        let term = term();
+        let base = term.used();
+        let kept = font(decoded(&sfnt, &term));
+        assert_eq!(&kept[..], &sfnt[..]);
+        assert!(term.used() >= base + sfnt.len());
+        let read = td_ui::sfnt::Font::parse(&kept).unwrap();
+        assert!(read.glyph('\u{e000}').is_some());
+        drop(kept);
+        assert_eq!(term.used(), base, "its charge goes with it");
+        let wrapped = woff(&sfnt);
+        assert_eq!(td_woff::sniff(&wrapped), Container::Woff);
+        let decoded = font(decoded(&wrapped, &term));
+        let read = td_ui::sfnt::Font::parse(&decoded).unwrap();
+        assert_eq!(
+            read.glyph('m'),
+            td_ui::sfnt::Font::parse(&sfnt).unwrap().glyph('m')
+        );
+        assert!(term.used() >= base + decoded.len());
+        drop(decoded);
+        assert_eq!(term.used(), base, "the window let go too");
+    }
+
+    #[test]
+    fn fonts_td_does_not_draw_or_read_are_refused_by_why() {
+        let term = term();
+        let sfnt = ttf(&['m'], 600);
+        let mut cff = sfnt.clone();
+        cff[0..4].copy_from_slice(b"OTTO");
+        assert_eq!(refused(decoded(&cff, &term)), Why::Unsupported);
+        let mut cff_woff = woff(&sfnt);
+        cff_woff[4..8].copy_from_slice(b"OTTO");
+        assert_eq!(refused(decoded(&cff_woff, &term)), Why::Unsupported);
+        assert_eq!(refused(decoded(b"wOF2 and more", &term)), Why::Unsupported);
+        assert_eq!(refused(decoded(b"ttcf and more", &term)), Why::Unsupported);
+        assert_eq!(refused(decoded(b"<html>", &term)), Why::Failed);
+        assert_eq!(refused(decoded(b"", &term)), Why::Failed);
+        // A TrueType tag over bytes that do not read.
+        assert_eq!(
+            refused(decoded(b"\x00\x01\x00\x00junk", &term)),
+            Why::Failed
+        );
+        let mut broken = woff(&sfnt);
+        broken[8..12].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(refused(decoded(&broken, &term)), Why::Failed);
+    }
+
+    #[test]
+    fn a_font_past_its_bound_or_its_term_is_refused_for_room() {
+        let sfnt = ttf(&['m'], 600);
+        // A WOFF whose one table claims more than a font may decode to.
+        let mut big = woff(&sfnt);
+        let table = 44 + 8;
+        let past = (MAX_FONT_BYTES as u32).to_be_bytes();
+        big[table + 4..table + 8].copy_from_slice(&past);
+        assert_eq!(refused(decoded(&big, &term())), Why::Room);
+        // A TrueType body past it.
+        let mut long = sfnt.clone();
+        long.resize(MAX_FONT_BYTES + 1, 0);
+        assert_eq!(refused(decoded(&long, &term())), Why::Room);
+        // A term without room for the font, or for the window beside it.
+        let tight = Budget::new(sfnt.len() / 2).unwrap();
+        assert_eq!(refused(decoded(&sfnt, &tight)), Why::Room);
+        let wrapped = woff(&sfnt);
+        let tight = Budget::new(sfnt.len() + WINDOW_BYTES / 2).unwrap();
+        assert_eq!(refused(decoded(&wrapped, &tight)), Why::Room);
+    }
+
+    #[test]
+    fn mutated_fonts_are_kept_or_refused_without_a_panic() {
+        let sfnt = ttf(&['m', 'q', '\u{e000}'], 600);
+        let files = [woff(&sfnt), sfnt];
+        let term = term();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..2000 {
+            let mut bytes = files[round % 2].clone();
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let at = state as usize % bytes.len();
+            bytes[at] = (state >> 32) as u8;
+            if round % 7 == 0 {
+                bytes.truncate(at);
+            }
+            if let Answer::Font(bytes) = decoded(&bytes, &term) {
+                assert!(td_ui::sfnt::Font::parse(&bytes).is_ok());
+            }
+        }
+    }
+}

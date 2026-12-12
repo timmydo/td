@@ -28,6 +28,7 @@ mod cookies;
 mod document;
 mod fetch;
 mod files;
+mod fonts;
 mod forms;
 mod history;
 mod links;

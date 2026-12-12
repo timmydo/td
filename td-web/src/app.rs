@@ -41,6 +41,7 @@ use crate::bookmarks;
 use crate::cookies::{self, Context, Cookies};
 use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer, MAX_MARKUP};
 use crate::fetch;
+use crate::fonts::{self, Fonts};
 use crate::forms::Forms;
 use crate::history;
 use crate::pages;
@@ -65,6 +66,7 @@ use td_page::{
     selection::{DRAG_SCROLL_LINES, NEAR},
     text::Place,
 };
+use td_ui::prose::PageFaces;
 
 pub mod control;
 
@@ -725,6 +727,10 @@ struct Current {
     held: Option<Entry>,
     /// The page's inline pictures (DESIGN.md §10, "Subresources").
     pictures: Option<Pictures>,
+    /// The page's own fonts (DESIGN.md, "Web fonts"), and whether
+    /// those its first layout wanted were looked for.
+    fonts: Option<Fonts>,
+    fonts_asked: bool,
     /// A navigation cancelled the relayout that ran beside the layout
     /// shown: laid again once no navigation is out.
     relay_after: bool,
@@ -781,6 +787,8 @@ impl Current {
             fitted: PictureFit::Empty,
             held: None,
             pictures: None,
+            fonts: None,
+            fonts_asked: false,
             relay_after: false,
             refit: None,
             refitting: false,
@@ -815,7 +823,10 @@ impl PictureFit {
 }
 
 /// The measure `doc`'s layout was laid with, made anew in `slot` when
-/// the layout's scale or face changed, and a handle on the layout.
+/// the layout's scale or face changed and given the layout's own fonts
+/// (`Measure::follow`), and a handle on the layout: every place, hit
+/// and selection over it replays through td-page's `text` and `view`,
+/// which take any `FontMetrics` and follow nothing themselves.
 fn measure_of<'m>(
     doc: &Document,
     slot: &'m mut Option<Measure>,
@@ -836,6 +847,7 @@ fn measure_of<'m>(
         ));
     }
     let measure = slot.as_mut()?;
+    measure.follow(&laid);
     Some((laid, measure))
 }
 
@@ -993,6 +1005,8 @@ pub struct App {
     paint_work: Option<u64>,
     /// How long a picture's fetch is given.
     picture_wait: Duration,
+    /// How long each font's fetch is given: `FONT_WAIT`.
+    font_wait: Duration,
     /// The most subresource slots its pictures take at once.
     picture_slots: usize,
     surface: Surface,
@@ -1063,6 +1077,9 @@ impl Drop for App {
         }
         if let Some(pictures) = &self.current.pictures {
             pictures.leave();
+        }
+        if let Some(fonts) = &self.current.fonts {
+            fonts.leave();
         }
     }
 }
@@ -1442,6 +1459,7 @@ impl App {
             slots,
             style_wait: subresource::STYLE_WAIT,
             picture_wait: pictures::PICTURE_WAIT,
+            font_wait: fonts::FONT_WAIT,
             picture_slots: pictures::PICTURE_SLOTS,
             pictures_term: crate::memory::PICTURES,
             fit_work: pictures::FIT_WORK,
@@ -2918,6 +2936,86 @@ impl App {
         }
     }
 
+    /// The page's own fonts (DESIGN.md, "Web fonts"): those its first
+    /// layout with its own styles wants, looked for once it is shown;
+    /// those come taken; those wanted asked for as slots free while no
+    /// navigation is out; and those come laid by one relayout once
+    /// `FONT_SETTLE` has passed, never while a relayout runs.
+    fn fonts(&mut self) {
+        let now = self.clock.now();
+        if !self.current.fonts_asked {
+            self.start_fonts();
+        }
+        let Some(fonts) = self.current.fonts.as_mut() else {
+            return;
+        };
+        if fonts.take(now) {
+            self.redraw = true;
+        }
+        if self.loading.is_some() {
+            return;
+        }
+        let asker = fonts::Asker {
+            fetcher: &self.fetcher,
+            cookies: &self.cookies,
+            renderer: &self.renderer,
+            slots: &self.slots,
+            most: self.picture_slots,
+            wait: self.font_wait,
+            blocking: &self.blocking,
+            tally: self.current.tally.as_ref(),
+        };
+        fonts.ask(&asker);
+        if self.current.relayout.is_some() || self.current.again {
+            return;
+        }
+        if fonts.due(now) {
+            fonts.settle();
+            self.relayout();
+            self.redraw = true;
+        }
+    }
+
+    /// The fonts the page's layout with its own styles wants, looked for
+    /// once a layout is shown: a page laid without them, a text page or
+    /// one wanting none has none.
+    fn start_fonts(&mut self) {
+        let base = self.base();
+        let Some(page) = self.current.doc.page() else {
+            return;
+        };
+        let Some(laid) = page.laid.as_ref() else {
+            return;
+        };
+        self.current.fonts_asked = true;
+        let (Some(url), Some(base)) = (self.current.doc.url.as_ref(), base) else {
+            return;
+        };
+        if !laid.styled().own || page.tree.source() != Source::Markup {
+            return;
+        }
+        // Refused for memory, the page keeps td's faces.
+        if let Ok(Some(fonts)) = Fonts::new(
+            laid.styled(),
+            page.sheets.as_deref(),
+            url,
+            &base,
+            &page.budget,
+            td_page::memory::FONTS,
+        ) {
+            self.current.fonts = Some(fonts);
+        }
+    }
+
+    /// The page's fonts let go on the render thread, their fetches told
+    /// first.
+    fn let_go_fonts(&mut self) {
+        if let Some(fonts) = self.current.fonts.take() {
+            fonts.leave();
+            self.renderer.let_go(Dropped::Fonts(fonts));
+        }
+    }
+
     /// The page's pictures let go on the render thread, their fetches
     /// told first.
     fn let_go_pictures(&mut self) {
@@ -3216,8 +3314,13 @@ impl App {
             doc,
             relayout,
             pictures,
+            fonts,
             ..
         } = old;
+        if let Some(fonts) = fonts {
+            fonts.leave();
+            self.renderer.let_go(Dropped::Fonts(fonts));
+        }
         if let Some(pictures) = pictures {
             pictures.leave();
             self.renderer.let_go(Dropped::Pictures(pictures));
@@ -3260,8 +3363,14 @@ impl App {
             return true;
         }
         // Then the page's pictures still to come; those come stay.
+        // Its fonts still to come stop with them; those come stay.
+        let fonts = self.current.fonts.as_mut().is_some_and(Fonts::stop);
         if self.current.pictures.as_mut().is_some_and(Pictures::stop) {
             self.message = Some("pictures stopped".into());
+            return true;
+        }
+        if fonts {
+            self.message = Some("fonts stopped".into());
             return true;
         }
         // A save that has answered says what became of it, a failure
@@ -3605,7 +3714,19 @@ impl App {
         }
         let laid = page.laid.as_ref();
         let refitting = self.current.refitting;
+        // The page's fonts come since the layout shown was measured.
+        let page_fonts = self
+            .current
+            .fonts
+            .as_ref()
+            .and_then(Fonts::fonts)
+            .and_then(|fonts| fonts.try_clone().ok());
+        let new_fonts = laid.is_some_and(|laid| match (laid.fonts(), page_fonts.as_ref()) {
+            (Some(had), Some(have)) => !BudgetShared::ptr_eq(had, have),
+            (had, have) => had.is_some() != have.is_some(),
+        });
         if !refitting
+            && !new_fonts
             && laid.is_some_and(|laid| pipeline::redo(laid.want, want) == pipeline::Redo::Nothing)
         {
             // Back to what is shown: nothing was refused it.
@@ -3679,6 +3800,7 @@ impl App {
         };
         let item = Lane::Again {
             again,
+            page_fonts,
             fonts,
             cancel: theirs,
             answer: answered,
@@ -3788,6 +3910,7 @@ impl App {
                 // the old one is in it, nor a change to its controls.
                 if !same {
                     self.let_go_pictures();
+                    self.let_go_fonts();
                     self.current.forms.clear();
                     self.current.picking = None;
                     self.current.field = None;
@@ -3816,7 +3939,10 @@ impl App {
                 if let Body::Page(page) = old {
                     self.renderer.let_go(Dropped::Page(page));
                 }
+                // It holds the page's fonts and what it learned of them.
+                self.current.measure = None;
                 self.let_go_pictures();
+                self.let_go_fonts();
                 self.current.forms.clear();
                 self.current.picking = None;
                 self.current.field = None;
@@ -6417,6 +6543,7 @@ impl Handler for App {
             self.redraw = true;
         }
         self.pictures();
+        self.fonts();
         // How a viewer ended, said once the status row is not a prompt's.
         let ended = match self.prompted() {
             true => 0,
@@ -6546,11 +6673,17 @@ trait Canvas {
     /// The fitted picture `id` names, its top left at `rect`'s, within
     /// `clip`, each of its pixels `factor` device pixels across.
     fn image(&mut self, clip: Rect, rect: Rect, id: u64, fitted: &Fitted, factor: usize);
+    /// The page's own fonts its glyphs name (td-font's `PageFaces`); a
+    /// recording, which keeps no glyph's pixels, takes none.
+    fn set_page(&mut self, _page: &PageFaces) {}
 }
 
 impl Canvas for Raster<'_, '_> {
     fn draw(&mut self, draw: Draw) {
         Raster::draw(self, draw);
+    }
+    fn set_page(&mut self, page: &PageFaces) {
+        Raster::set_page(self, page);
     }
     fn image(&mut self, clip: Rect, rect: Rect, _: u64, fitted: &Fitted, factor: usize) {
         self.image_scaled(clip, rect, fitted, factor);
@@ -6599,6 +6732,8 @@ impl App {
             strip.emit(labels, bounds, &mut |draw| canvas.draw(draw));
         }
         let page = self.page_rect();
+        // Whether the raster was given a layout's fonts this frame.
+        let mut given = false;
         match &self.current.doc.body {
             Body::Picture(picture) => {
                 fill(page, PAPER, bounds, &mut |draw| canvas.draw(draw));
@@ -6647,6 +6782,11 @@ impl App {
                                 controls: Some(&self.current.forms),
                             };
                             let frame = view.frame(&pane);
+                            // The page's own fonts its layout measured,
+                            // drawn by the raster from now on.
+                            let none = PageFaces::default();
+                            canvas.set_page(laid.fonts().map_or(&none, |fonts| fonts.faces()));
+                            given = true;
                             // An inline picture is its layout's fitted copy.
                             let mut sink = |draw: Draw| match draw.primitive {
                                 Primitive::Image { id, rect } => {
@@ -6672,6 +6812,11 @@ impl App {
                 self.scratch = scratch;
                 self.current.cut = painted.is_some_and(|p| p.cut);
             }
+        }
+        // Any other frame lets a page's fonts go from the window's faces:
+        // a page left, its layout not yet made, or a picture shown.
+        if !given {
+            canvas.set_page(&PageFaces::default());
         }
         let status = self.status();
         if self.focus == Focus::Find && self.message.is_none() {
@@ -10431,6 +10576,7 @@ mod tests {
         let posted = app.renderer.post(Lane::Again {
             again,
             fonts,
+            page_fonts: None,
             cancel,
             answer,
         });
@@ -10658,6 +10804,7 @@ mod tests {
         let posted = app.renderer.post(Lane::Again {
             again,
             fonts,
+            page_fonts: None,
             cancel,
             answer,
         });
@@ -21140,6 +21287,7 @@ mod tests {
             .post(Lane::Again {
                 again,
                 fonts,
+                page_fonts: None,
                 cancel,
                 answer,
             })
@@ -21928,5 +22076,501 @@ mod tests {
             "no page: blocking is turned off for a page's site"
         );
         assert!(app.loading.is_none());
+    }
+
+    // A page's own fonts (DESIGN.md, "Web fonts").
+
+    /// Waits for the page's fonts to come and be laid.
+    fn fonted(app: &mut App) {
+        until(app, "the fonts did not come", |app| {
+            !app.current.fonts.as_ref().is_some_and(Fonts::out)
+                && app
+                    .current
+                    .fonts
+                    .as_ref()
+                    .is_none_or(|fonts| !fonts.due(u64::MAX))
+                && app.current.relayout.is_none()
+                && !app.current.again
+        });
+    }
+
+    /// Each glyph a frame of the window draws in the page, with the
+    /// family it is drawn in.
+    fn families(app: &mut App) -> Vec<(char, TextFamily)> {
+        framed(app)
+            .iter()
+            .filter_map(|draw| match draw.primitive {
+                Primitive::Glyph { scalar, style, .. } if style.family != TextFamily::Cell => {
+                    Some((scalar, style.family))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    const ICONS: &str = "<style>@font-face{font-family:Icons;src:url(/i.woff2) format('woff2'),\
+        url(/i.woff) format('woff')}\
+        @font-face{font-family:Unused;src:url(/u.ttf)}\
+        p{font-family:Icons;margin:0}</style><p>m\u{e000}";
+
+    #[test]
+    fn a_pages_own_font_comes_and_its_text_is_drawn_in_it() {
+        let font = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/f", "text/html", ICONS)
+                .reply(
+                    "https://example.org/i.woff",
+                    200,
+                    &[("content-type", "font/woff")],
+                    &font,
+                ),
+        );
+        let mut app = app_at(Arc::clone(&table), 1);
+        typed(&mut app, "example.org/f");
+        fonted(&mut app);
+        let fonts = laid(&app).fonts().unwrap();
+        assert!(fonts.faces().get(0).is_some() && fonts.faces().get(1).is_none());
+        assert_eq!(app.current.fonts.as_ref().unwrap().count(), (1, 1));
+        // The icon in its font; 'm', which it lacks, in Sans, the page's
+        // body family.
+        let drawn = families(&mut app);
+        assert!(
+            drawn.contains(&('\u{e000}', TextFamily::Page(0))),
+            "{drawn:?}"
+        );
+        assert!(drawn.contains(&('m', TextFamily::Sans)), "{drawn:?}");
+        // Asked once, public, as a font: the first source td reads, not
+        // the WOFF 2.0 one, nor the font no text names.
+        let asked: Vec<(String, bool)> = table
+            .reach()
+            .into_iter()
+            .filter(|(url, _)| !url.ends_with("/f"))
+            .collect();
+        assert_eq!(asked, [("https://example.org/i.woff".to_string(), true)]);
+        slots_free(&app);
+    }
+
+    /// A selection dragged over a fonted page ends where the page's font
+    /// laid its text, before any frame is drawn: the window's measure,
+    /// made anew for the new layout, takes the layout's fonts before a
+    /// place is found.
+    #[test]
+    fn a_selection_ends_where_the_pages_font_laid_its_text() {
+        let font = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/f", "text/html", ICONS)
+                .reply(
+                    "https://example.org/i.woff",
+                    200,
+                    &[("content-type", "font/woff")],
+                    &font,
+                ),
+        );
+        let surface = Surface::new(800, 600, Scale::new(1).unwrap()).unwrap();
+        let faces = fonts::tests::prose();
+        let mut app = App::new(table.clone(), surface, Some(faces.data().clone())).unwrap();
+        app.style_wait = std::time::Duration::from_secs(60);
+        typed(&mut app, "example.org/f");
+        fonted(&mut app);
+        assert!(app.current.measure.is_none(), "no frame since the relayout");
+        let pane = app.pane();
+        let frame = app.current.view.frame(&pane);
+        let (from, to) = {
+            let line = &laid(&app).lines()[0];
+            let x = line.fragments[0].x;
+            // Sans's 'm', 800 units at 16 px, and the icon in its font,
+            // 900 units: 27.2 px.
+            assert!((line.fragments[0].width - 27.2).abs() < 0.05);
+            let y = frame.y + (line.y + line.height / 2.0) as i64;
+            (
+                (frame.x + (x + 1.0) as i64, y),
+                (frame.x + (x + 18.0) as i64, y),
+            )
+        };
+        app.drag_from(from, to);
+        // 18 px falls short of the icon's middle (20 px), so the
+        // selection ends before it; replayed in Sans, it ends past it.
+        let selection = app.current.view.selection.unwrap();
+        assert_eq!((selection.anchor.offset, selection.focus.offset), (0, 1));
+    }
+
+    /// A relayout refused into the static notice lets the page's fonts
+    /// go, the window's measure, which painted in them, among their
+    /// holders: the page's budget, the fonts term's parent, gives back
+    /// all the term held.
+    #[test]
+    fn a_refused_relayout_lets_the_pages_fonts_go() {
+        let font = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/f", "text/html", ICONS)
+                .reply("https://example.org/i.woff", 200, &[], &font),
+        );
+        let mut app = app_at(table, 1);
+        typed(&mut app, "example.org/f");
+        fonted(&mut app);
+        assert!(families(&mut app).contains(&('\u{e000}', TextFamily::Page(0))));
+        assert!(app
+            .current
+            .measure
+            .as_ref()
+            .is_some_and(|measure| measure.fonts().is_some()));
+        let page = app.current.doc.page().unwrap().budget.try_clone().unwrap();
+        let held = hold_render(&app);
+        let (_, cancel, answer) = app.renderer.relayout_parts(&app.window_budget).unwrap();
+        *answer.lock().unwrap() = Some(Err(Refusal::Limit("memory")));
+        app.current.relayout = Some(Relayout {
+            answer,
+            cancel,
+            top: app.anchor(),
+            focused: None,
+            want: app.want(),
+            let_go: true,
+        });
+        app.poll(0);
+        assert!(matches!(app.current.doc.body, Body::Resources));
+        assert!(app.current.measure.is_none() && app.current.fonts.is_none());
+        drop(held);
+        // Under a kilobyte left of what was charged: none of the fonts'
+        // bytes nor the 16 KiB of the measure's coverage.
+        until(&mut app, "the page's fonts were held", |_| {
+            page.used() < 1024
+        });
+    }
+
+    /// A font a list blocks as a font is never asked: its text stays in
+    /// td's faces, and the status row counts it blocked.
+    #[test]
+    fn a_blocked_font_is_never_asked() {
+        let font = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/f", "text/html", ICONS)
+                .reply("https://example.org/i.woff", 200, &[], &font),
+        );
+        let mut app = blocking_app(&table, "||example.org/i.woff$font\n");
+        typed(&mut app, "example.org/f");
+        fonted(&mut app);
+        assert!(!table.urls().iter().any(|url| url.ends_with("/i.woff")));
+        assert_eq!(
+            app.current.fonts.as_ref().unwrap().refused(0),
+            Some(fonts::Why::Failed)
+        );
+        assert!(laid(&app).fonts().is_none());
+        let notes = notes(&mut app);
+        assert!(
+            notes.contains("1 request blocked; Ctrl+Shift+B lets the site's through"),
+            "{notes}"
+        );
+    }
+
+    /// A frame's canvas recording whether the last page fonts it was
+    /// given held a font.
+    struct Given(Option<bool>);
+    impl Canvas for Given {
+        fn draw(&mut self, _: Draw) {}
+        fn image(&mut self, _: Rect, _: Rect, _: u64, _: &Fitted, _: usize) {}
+        fn set_page(&mut self, page: &PageFaces) {
+            self.0 = Some(page.get(0).is_some());
+        }
+    }
+
+    /// A frame drawing no layout, here a picture shown after the page,
+    /// gives the raster no fonts, so the window's faces let the page's
+    /// go (DESIGN.md, "Memory").
+    #[test]
+    fn a_frame_drawing_no_layout_lets_the_pages_fonts_go() {
+        let font = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
+        let table = Arc::new(
+            Table::default()
+                .page("https://example.org/f", "text/html", ICONS)
+                .reply("https://example.org/i.woff", 200, &[], &font)
+                .reply(
+                    "https://example.org/g.gif",
+                    200,
+                    &[("content-type", "image/gif")],
+                    crate::picture::tests::GIF,
+                ),
+        );
+        let mut app = app_at(table, 1);
+        let given = |app: &mut App| {
+            let mut given = Given(None);
+            let surface = app.surface;
+            app.frame(surface, &mut given);
+            given.0
+        };
+        typed(&mut app, "example.org/f");
+        fonted(&mut app);
+        assert_eq!(given(&mut app), Some(true));
+        typed(&mut app, "example.org/g.gif");
+        assert!(matches!(app.current.doc.body, Body::Picture(_)));
+        assert_eq!(given(&mut app), Some(false), "the page's fonts let go");
+    }
+
+    #[test]
+    fn a_fonts_url_is_joined_against_its_sheets_and_a_font_not_read_is_skipped() {
+        let otto = {
+            let mut font = fonts::tests::ttf(&['m'], 600);
+            font[0..4].copy_from_slice(b"OTTO");
+            font
+        };
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/g",
+                    "text/html",
+                    "<link rel=stylesheet href=/css/s.css><p>mq",
+                )
+                .sheet(
+                    "https://example.org/css/s.css",
+                    "@font-face{font-family:Body;src:url(b.ttf)}p{font-family:Body}",
+                )
+                .reply("https://example.org/css/b.ttf", 200, &[], &otto),
+        );
+        let mut app = app_at(Arc::clone(&table), 1);
+        typed(&mut app, "example.org/g");
+        fonted(&mut app);
+        assert!(table
+            .urls()
+            .contains(&"https://example.org/css/b.ttf".to_string()));
+        let fonts = app.current.fonts.as_ref().unwrap();
+        assert_eq!(fonts.refused(0), Some(fonts::Why::Unsupported));
+        assert_eq!(fonts.count(), (0, 1));
+        assert!(laid(&app).fonts().is_none());
+        assert!(families(&mut app)
+            .iter()
+            .all(|(_, family)| *family == TextFamily::Sans));
+        slots_free(&app);
+    }
+
+    /// A font a redirected sheet names is joined against the URL the
+    /// sheet answered from, as CSS Values 4 resolves a sheet's URLs
+    /// against its response URL, and as its background pictures' are.
+    #[test]
+    fn a_redirected_sheets_font_is_joined_against_where_it_answered() {
+        let font = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/r",
+                    "text/html",
+                    "<link rel=stylesheet href=/old/s.css><p>\u{e000}",
+                )
+                .redirect("https://example.org/old/s.css", "/new/s.css")
+                .sheet(
+                    "https://example.org/new/s.css",
+                    "@font-face{font-family:Icons;src:url(i.woff)}p{font-family:Icons}",
+                )
+                .reply(
+                    "https://example.org/new/i.woff",
+                    200,
+                    &[("content-type", "font/woff")],
+                    &font,
+                ),
+        );
+        let mut app = app_at(Arc::clone(&table), 1);
+        typed(&mut app, "example.org/r");
+        fonted(&mut app);
+        let asked = table.urls();
+        assert!(
+            asked.contains(&"https://example.org/new/i.woff".to_string()),
+            "{asked:?}"
+        );
+        assert!(
+            !asked.contains(&"https://example.org/old/i.woff".to_string()),
+            "{asked:?}"
+        );
+        assert!(laid(&app).fonts().is_some());
+        slots_free(&app);
+    }
+
+    /// The `cookie` headers a font at `font` was asked with, the page
+    /// `https://example.org/` setting a Strict and a Lax cookie and
+    /// linking `sheet`, `table` answering the rest.
+    fn font_cookies(table: Table, sheet: &str, font: &str) -> Vec<String> {
+        let page = format!("<link rel=stylesheet href=\"{sheet}\"><p>\u{e000}");
+        let woff = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
+        let table = Arc::new(
+            table
+                .reply(
+                    "https://example.org/",
+                    200,
+                    &[
+                        ("content-type", "text/html"),
+                        ("set-cookie", "s=1; SameSite=Strict"),
+                        ("set-cookie", "l=1"),
+                    ],
+                    page.as_bytes(),
+                )
+                .reply(font, 200, &[("content-type", "font/woff")], &woff),
+        );
+        let mut app = app_at(Arc::clone(&table), 1);
+        typed(&mut app, "example.org/");
+        fonted(&mut app);
+        assert!(laid(&app).fonts().is_some(), "{:?}", table.urls());
+        slots_free(&app);
+        table
+            .sent()
+            .into_iter()
+            .filter(|(url, _)| url == font)
+            .map(|(_, cookie)| cookie)
+            .collect()
+    }
+
+    const ICON_FACE: &str = "p{font-family:Icons}@font-face{font-family:Icons;src:url";
+
+    /// A font the page's own sheet names on its site sends the page's
+    /// cookies, Strict ones too.
+    #[test]
+    fn a_font_of_the_pages_own_sheet_has_its_cookies() {
+        let table = Table::default().sheet(
+            "https://example.org/s.css",
+            &format!("{ICON_FACE}(i.woff)}}"),
+        );
+        let sent = font_cookies(table, "/s.css", "https://example.org/i.woff");
+        assert_eq!(sent, ["s=1; l=1"]);
+    }
+
+    /// A font on the page's site that another site's sheet names sends
+    /// none of the page's cookies: the sheet is foreign (DESIGN.md §6,
+    /// "Cookies").
+    #[test]
+    fn a_font_another_sites_sheet_names_has_no_cookie() {
+        let table = Table::default().sheet(
+            "https://cdn.example/s.css",
+            &format!("{ICON_FACE}(https://example.org/i.woff)}}"),
+        );
+        let sent = font_cookies(
+            table,
+            "https://cdn.example/s.css",
+            "https://example.org/i.woff",
+        );
+        assert_eq!(sent, [""]);
+    }
+
+    /// Another site's sheet redirected to the page's site stays foreign,
+    /// as its own fetch sends no cookie past the hop: a font it names
+    /// there sends none either.
+    #[test]
+    fn a_font_of_another_sites_sheet_redirected_home_has_no_cookie() {
+        let table = Table::default()
+            .redirect("https://cdn.example/s.css", "https://example.org/s.css")
+            .sheet(
+                "https://example.org/s.css",
+                &format!("{ICON_FACE}(i.woff)}}"),
+            );
+        let sent = font_cookies(
+            table,
+            "https://cdn.example/s.css",
+            "https://example.org/i.woff",
+        );
+        assert_eq!(sent, [""]);
+    }
+
+    /// A `data:` sheet another site's sheet imports is foreign as its
+    /// importer is: a font it names on the page's site sends no cookie.
+    #[test]
+    fn a_font_of_a_data_sheet_another_site_imports_has_no_cookie() {
+        let table = Table::default().sheet(
+            "https://cdn.example/s.css",
+            &format!("@import 'data:text/css,{ICON_FACE}(https://example.org/i.woff)}}';"),
+        );
+        let sent = font_cookies(
+            table,
+            "https://cdn.example/s.css",
+            "https://example.org/i.woff",
+        );
+        assert_eq!(sent, [""]);
+    }
+
+    /// A source that fails, or is a font td does not draw, gives way to
+    /// the next, as CSS Fonts 4 takes the first that loads.
+    #[test]
+    fn a_font_comes_from_the_first_of_its_sources_that_loads() {
+        let font = fonts::tests::ttf(&['\u{e000}'], 900);
+        let mut cff = font.clone();
+        cff[0..4].copy_from_slice(b"OTTO");
+        let table = Arc::new(
+            Table::default()
+                .page(
+                    "https://example.org/s",
+                    "text/html",
+                    "<style>@font-face{font-family:Icons;src:url(/a.woff2),\
+                     url(/gone.ttf),url(/c.otf),url(/d.ttf),url(/e.ttf)}\
+                     p{font-family:Icons}</style><p>\u{e000}",
+                )
+                .reply("https://example.org/a.woff2", 200, &[], b"wOF2 and more")
+                .reply("https://example.org/gone.ttf", 404, &[], b"")
+                .reply("https://example.org/c.otf", 200, &[], &cff)
+                .reply("https://example.org/d.ttf", 200, &[], &font)
+                .reply("https://example.org/e.ttf", 200, &[], &font),
+        );
+        let mut app = app_at(Arc::clone(&table), 1);
+        typed(&mut app, "example.org/s");
+        fonted(&mut app);
+        assert!(laid(&app).fonts().is_some());
+        assert_eq!(app.current.fonts.as_ref().unwrap().count(), (1, 1));
+        let asked: Vec<String> = table
+            .urls()
+            .into_iter()
+            .filter(|url| !url.ends_with("/s"))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                "https://example.org/a.woff2",
+                "https://example.org/gone.ttf",
+                "https://example.org/c.otf",
+                "https://example.org/d.ttf",
+            ],
+            "each in turn, none past the one that loads"
+        );
+        slots_free(&app);
+    }
+
+    #[test]
+    fn a_page_naming_no_font_its_text_uses_asks_for_none() {
+        let table = Arc::new(Table::default().page(
+            "https://example.org/n",
+            "text/html",
+            "<style>@font-face{font-family:Icons;src:url(/i.woff)}</style><p>text",
+        ));
+        let mut app = app_at(Arc::clone(&table), 1);
+        typed(&mut app, "example.org/n");
+        fonted(&mut app);
+        assert!(app.current.fonts.is_none());
+        assert_eq!(table.urls(), ["https://example.org/n"]);
+    }
+
+    #[test]
+    fn a_failed_font_leaves_the_page_in_tds_faces_and_escape_stops_those_out() {
+        let table = Arc::new(Table::default().page("https://example.org/f", "text/html", ICONS));
+        let mut app = app_at(Arc::clone(&table), 1);
+        typed(&mut app, "example.org/f");
+        fonted(&mut app);
+        let fonts = app.current.fonts.as_ref().unwrap();
+        assert_eq!(fonts.refused(0), Some(fonts::Why::Failed));
+        assert!(laid(&app).fonts().is_none());
+        // A font still to come is stopped by Escape, and says so.
+        let font = fonts::tests::woff(&fonts::tests::ttf(&['\u{e000}'], 900));
+        let slow = Arc::new(
+            Table::default()
+                .page("https://example.org/f", "text/html", ICONS)
+                .reply("https://example.org/i.woff", 200, &[], &font),
+        );
+        let mut app = app_at(slow, 1);
+        app.picture_slots = 0;
+        typed(&mut app, "example.org/f");
+        until(&mut app, "the fonts were not wanted", |app| {
+            app.current.fonts.is_some()
+        });
+        assert!(app.current.fonts.as_ref().unwrap().out());
+        assert!(app.stop());
+        assert_eq!(app.status_text(), "fonts stopped");
+        let fonts = app.current.fonts.as_ref().unwrap();
+        assert_eq!(fonts.refused(0), Some(fonts::Why::Stopped));
+        assert!(!fonts.out());
     }
 }

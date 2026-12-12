@@ -47,6 +47,7 @@ td-adblock = { path = "../td-adblock" }
 td-alloc = { path = "../td-alloc" }
 td-charset = { path = "../td-charset" }
 td-civil = { path = "../td-civil" }
+td-css = { path = "../td-css" }
 td-fetch-client = { path = "../td-fetch-client" }
 td-html = { path = "../td-html" }
 td-kv = { path = "../td-kv" }
@@ -55,13 +56,12 @@ td-page = { path = "../td-page" }
 td-picture = { path = "../td-picture" }
 td-ui = { path = "../td-ui" }
 td-url = { path = "../td-url" }
+td-woff = { path = "../td-woff" }
 
 # Test scratch, owned by td-fs's TempDir guard (AGENTS.md "Parallel work"),
-# the computed values the tests read a page's styles by, and the native
-# cases' headless compositor harness; the PNG and JPEG encoders its
-# picture fixtures are made with.
+# the native cases' headless compositor harness; the PNG and JPEG
+# encoders its picture fixtures are made with.
 [dev-dependencies]
-td-css = { path = "../td-css" }
 td-fs = { path = "../td-fs" }
 td-jpeg = { path = "../td-jpeg" }
 td-png = { path = "../td-png" }

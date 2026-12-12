@@ -6,6 +6,7 @@
 //! they settle or `STYLE_WAIT` passes, the render thread decoding each as
 //! it comes.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -16,8 +17,9 @@ use crate::document::{Document, Dropped, Made, Renderer, Stop, Styling};
 use crate::fetch::{self, Ask, Failure, Loaded};
 use td_adblock::Kind;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString};
-use td_page::gather::{self, Refused};
-use td_url::Url;
+use td_page::gather::{self, Refused, Sheets};
+use td_page::sheets::SheetBase;
+use td_url::{Reference, Url};
 
 /// The most subresource fetches out at once, across the window's pages.
 pub const MAX_SUBRESOURCES: usize = 8;
@@ -178,6 +180,49 @@ impl Mailbox {
                 each(answer);
             }
         }
+    }
+}
+
+/// The URL the URLs a sheet of the page's style set names are joined
+/// against (td-page's `SheetBase`): the page's `base` for a `style`
+/// element's or attribute's; for a gathered sheet the URL it answered
+/// from, after redirects, as CSS Values 4 resolves a sheet's URLs against
+/// its response URL; none for a `data:` sheet's, which has no URL.
+pub(crate) fn sheet_url<'u>(
+    from: SheetBase,
+    sheets: Option<&Sheets>,
+    base: &'u Url,
+) -> Option<Cow<'u, Url>> {
+    match from {
+        SheetBase::Document => Some(Cow::Borrowed(base)),
+        SheetBase::Gathered(at) => sheets
+            .and_then(|sheets| sheets.answered(at as usize))
+            .and_then(|url| Url::parse(url).ok())
+            .map(Cow::Owned),
+    }
+}
+
+/// Whether what a sheet of the page's style set names is fetched as
+/// another site's (`Sheets::is_foreign`): a gathered sheet off-site at
+/// any hop, or imported by one that was; with no sheets at hand, so too.
+/// A `style` element's or attribute's is the page's own.
+pub(crate) fn sheet_foreign(from: SheetBase, sheets: Option<&Sheets>) -> bool {
+    match from {
+        SheetBase::Document => false,
+        SheetBase::Gathered(at) => sheets.is_none_or(|sheets| sheets.is_foreign(at as usize)),
+    }
+}
+
+/// `text`, a URL a sheet names, joined against the sheet's URL
+/// (`sheet_url`); with none, a `data:` sheet's, only an absolute URL. None
+/// when it does not parse.
+pub(crate) fn join_in_sheet(sheet: Option<&Url>, text: &str) -> Option<Reference> {
+    match sheet {
+        Some(base) => td_url::resolve(base, text).ok(),
+        None => Url::parse(text.trim()).ok().map(|url| Reference::Fetch {
+            url,
+            fragment: None,
+        }),
     }
 }
 

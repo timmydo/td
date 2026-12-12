@@ -16,7 +16,7 @@ pub(crate) fn root(attempts: usize) -> Result<Budget, BudgetError> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_page::memory::{PAGE, SHEETS};
+    use td_page::memory::{FONTS, PAGE, SHEETS};
     /// DESIGN.md §10, "The jail": what td-alloc holds (the root, `PAGES`
     /// and its control blocks) and the fixed terms beside it stay at least
     /// 20 MB under the jail's `memory-high`.
@@ -32,10 +32,12 @@ mod tests {
         // 9) at most MAX_SUBRESOURCE, held in reserve before it exists.
         const MAX_SUBRESOURCE: usize = 4 << 20;
         assert!(td_page::gather::MAX_SHEET <= MAX_SUBRESOURCE);
+        // A font's body too, which shares the subresources' slots.
+        assert!(crate::fonts::MAX_FONT_BODY as usize <= MAX_SUBRESOURCE);
         let subresources = crate::subresource::MAX_SUBRESOURCES * MAX_SUBRESOURCE;
         // td-page holds a page's terms to their sum and the tree and
         // sheets to their terms.
-        assert_eq!(PAGE + SHEETS + PICTURES, PAGES);
+        assert_eq!(PAGE + SHEETS + PICTURES + FONTS, PAGES);
         // A navigated picture's peak, its decoders' bulk and the table
         // overhead, fits the root.
         assert!(PICTURE_WORK >= td_ui::picture::MAX_PICTURE_PIXELS * 12);

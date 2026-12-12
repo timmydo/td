@@ -1291,7 +1291,10 @@ td-css does not give yet. `conditions::source_size` and
 `sizes` and `<source media>` attributes for td-page and td-web.
 `StyleSet::font_faces` lists a set's faces ("Font
 faces", above): `fonts::FontFace` gives its `family`, `sources` (each a `url`
-and a `format`), `weight`, `style`, `ranges` and `covers`.
+and a `format`), `weight`, `style`, `ranges`, `covers` and `sheet`, the
+index in the caller's list of the sheet it came from, the same index a
+background image's `Images::sheet` carries, whose URL a caller joins
+its sources against.
 
 `cascade` exports `StyleSet`, `Sheet`, `Refused`, `Refusal`, `Origin`,
 `ComputeStats` and `HTML_UA_CSS`; these and

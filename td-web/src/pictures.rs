@@ -23,7 +23,7 @@ use crate::cookies::{self, Site};
 use crate::document::{Dropped, Lane, Renderer};
 use crate::fetch::{self, Ask, Failure, Loaded};
 use crate::picture::{self, Format};
-use crate::subresource::{fetch_thread, Slot, Slots};
+use crate::subresource::{self, fetch_thread, Slot, Slots};
 use td_adblock::Kind;
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::NodeId;
@@ -33,7 +33,6 @@ use td_page::inline::{
     URL_READ,
 };
 use td_page::page::Laid;
-use td_page::sheets::SheetBase;
 use td_page::sources::{self, Attribute, Chosen, Environment};
 use td_page::tree::Tree;
 use td_url::{Reference, Url};
@@ -1362,36 +1361,17 @@ impl Pictures {
             let at = if is_data(text) {
                 self.backdrop_of(text, false, &mut work)
             } else {
-                // A foreign sheet's, another site's or imported by one,
-                // as its own imports are; with no sheets at hand, so too.
-                let foreign = match from {
-                    SheetBase::Document => false,
-                    SheetBase::Gathered(at) => {
-                        sheets.is_none_or(|sheets| sheets.is_foreign(at as usize))
-                    }
-                };
-                let joined = match from {
-                    SheetBase::Document => td_url::resolve(base, text),
-                    SheetBase::Gathered(at) => {
-                        let answered = sheets.and_then(|sheets| sheets.answered(at as usize));
-                        match answered.and_then(|url| Url::parse(url).ok()) {
-                            Some(base) => td_url::resolve(&base, text),
-                            // A `data:` sheet's: only an absolute URL.
-                            None => Url::parse(text.trim()).map(|url| Reference::Fetch {
-                                url,
-                                fragment: None,
-                            }),
-                        }
-                    }
-                };
+                let foreign = subresource::sheet_foreign(from, sheets);
+                let joined_against = subresource::sheet_url(from, sheets, base);
+                let joined = subresource::join_in_sheet(joined_against.as_deref(), text);
                 match joined {
-                    Ok(Reference::Fetch { url, .. }) => {
+                    Some(Reference::Fetch { url, .. }) => {
                         // Another site's URL sends the page's cookies
                         // neither way: fetched once.
                         let foreign = foreign && self.site.holds(&url);
                         self.backdrop_of(&url.text(), foreign, &mut work)
                     }
-                    Ok(Reference::Other { .. }) | Err(_) => Ok(None),
+                    Some(Reference::Other { .. }) | None => Ok(None),
                 }
             };
             let key = at.and_then(|at| {

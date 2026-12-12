@@ -443,20 +443,22 @@ bounding its decoded bytes (`applications/updates.md#td-mail-and-td-news`,
 **Blocking.** td-web blocks ads and trackers by EasyList and
 EasyPrivacy, as td-adblock pins and reads them (td-adblock/DESIGN.md),
 on by default. Every hop of a navigation, a redirect's included, and
-every hop of a subresource, a sheet's or a picture's, is checked
-before it is asked of the fetch service, and one blocked is not asked:
-nothing of it reaches the network. A navigation's hop is checked as
-kind `document`, its own page, and a rule with no type option applies
-to every kind but `document`, as Adblock Plus has it
+every hop of a subresource, a sheet's, a picture's or a font's, is
+checked before it is asked of the fetch service, and one blocked is
+not asked: nothing of it reaches the network. A navigation's hop is
+checked as kind `document`, its own page, and a rule with no type
+option applies to every kind but `document`, as Adblock Plus has it
 (td-adblock/DESIGN.md, "Syntax"), so only a rule naming `$document`
 blocks a navigation; the navigation then ends on
 td-web's own page, a notice naming the URL blocked, the rule's list and
 the rule, cut at 200 bytes, and the key below. A subresource is checked
-as its kind, `stylesheet` or `image`, for its page: the page's URL
-decides `$domain=`, `$third-party` and a `$document` exception. A sheet
-blocked is not applied, counted among the page's sheets not applied
-("Subresources"); a picture blocked keeps its placeholder, its frame and
-its `alt` text, counted not shown. A check td-adblock cannot decide
+as its kind, `stylesheet`, `image` or `font`, for its page: the page's
+URL decides `$domain=`, `$third-party` and a `$document` exception. A
+sheet blocked is not applied, counted among the page's sheets not
+applied ("Subresources"); a picture blocked keeps its placeholder, its
+frame and its `alt` text, counted not shown; a font blocked fails, as
+one that does not load, its text in the next source or td's faces
+("Web fonts"). A check td-adblock cannot decide
 within its bounds (td-adblock/DESIGN.md, "A check") lets the request
 go: a check past its bound errs toward allowing. A URL of 4,000 bytes
 written of the pinned lists' commonest words is
@@ -929,19 +931,18 @@ page's site. A sheet so had from another site is foreign, and so is
 every sheet it imports, at any depth and through a `data:` sheet:
 those send and keep none either, of the page's site though they are,
 since another site chose them (the importer is a request's initiator,
-as Fetch has it). For the same reason a background picture any
-foreign sheet names, a `data:` sheet among those, is fetched as
+as Fetch has it). For the same reason a background picture or font
+any foreign sheet names, a `data:` sheet among those, is fetched as
 another site's, sending and keeping none, of the page's site though
 it is; one a `style` element or attribute, or a sheet of the page's
-own, names is the page's own ("Background pictures"). A `data:` URL
-asks nothing. Once a navigation, a save or a subresource is stopped,
-or overtaken, it asks no more hops and keeps no answer's cookies. A
-request sends `Strict` cookies when the person chose it or the
-target's own site led to it, a site being a scheme and a host, as
-HTML's same site is: an address typed,
-or given on the command line or the control seam (§8), a reload, a
-history step and a save are the person's choice, and a link or
-picture followed from a page of the target's site, and the page's own
+own, names is the page's own ("Background pictures", "Web fonts"). A
+`data:` URL asks nothing. Once a navigation, a save or a subresource
+is stopped, or overtaken, it asks no more hops and keeps no answer's
+cookies. A request sends `Strict` cookies when the person chose it or
+the target's own site led to it, a site being a scheme and a host, as
+HTML's same site is: an address typed, or given on the command line
+or the control seam (§8), a reload, a history step and a save are the
+person's choice, and a link or picture followed from a page of the target's site, and the page's own
 site's subresources, are that site's. A
 link from another site's page or from td-web's own, a link another
 program hands td-web through the portal (§7), which may be a mail's or
@@ -1977,33 +1978,34 @@ through td-alloc as well. Any refusal follows "Cuts" below.
 | index | td-dom's owned arrays and construction's per-node maps, only during construction | `MAX_INDEX_BYTES` and 80 bytes a node, within the page's |
 | layout | owned geometry, lines, fragments and td-web's indexes over them | the page's |
 | page | tree, styled and layout together | 224 MiB, td-layout's `MAX_PAGE_BYTES` |
-| sheets | their text, linked and imported sheets' kept for the page's life, compiled rules and scratch; referenced strings/tokens remain charged until their final owner drops | 48 MiB |
+| sheets | their text, linked and imported sheets' kept for the page's life, compiled rules and scratch; referenced strings/tokens remain charged until their final owner drops | 40 MiB |
 | pictures | inline pictures' pixels, their fitted copies, the peak of the one decoding and their bookkeeping | 48 MiB |
+| fonts | the page's own fonts (below, "Web fonts"): each decoded font, at most `MAX_FONT_BYTES` (2 MiB), a WOFF's 32 KiB DEFLATE window while it decodes, the set of them (its list of their rules; each rule's descriptors stay charged to the sheets term, as computed styles' shared strings do), each measure's 16 KiB of coverage, the entries and URLs of those wanted | 8 MiB |
 | chosen files | the files the person chose for the page's file inputs, read whole, with their names (`files.rs`), held beside the page in its budget | 24 MiB, `MAX_FILES` |
 
-The ceilings of page, sheets and pictures sum to `PAGES`, so a page
-alone is refused only by its own terms and what the root holds beside
-the pages: the render thread's reusable slots and lane, the shared font data
-handle, each relayout's cancel flag and answer slot, the paint order's
-scratch (4.5 MiB taken at the first paint, grown to at most 18 MiB by
-a paint that fills it, "Painting" below) and the window's measure
-caches, a few MiB in all and about 20 once that scratch is grown, the
-history's POST bodies, at most 1 MiB each for 101 entries a tab
-(State), every tab's together held within the window's budget they
-are charged to, the page's chosen files, at most 24 MiB (the table's
-row, outside the three terms), a multipart body's room while it is
-written and sent (1 MiB and the page's chosen files' bytes, so at most
-25 MiB, kept by no history entry once it holds files), the tabs' table
-and each parked tab's history and name, and the pages parked tabs
-keep, with their chosen files, giving way to the tab shown (Window and
-keys, "Tabs"), which come out of `PAGES`; and, only while td-ui's seam
-reads the window on a host (Window and keys, "Driving"), its recording
-of one paint, 64 bytes a draw, at most 20 MiB and 36 MiB while it
-doubles the last time, so a page made meanwhile can be refused for it.
-The sheets child
-bounds simultaneously live compilation layouts,
+The ceilings of page, sheets, pictures and fonts sum to `PAGES`, so a
+page alone is refused only by its own terms and what the root holds
+beside the pages: the render thread's reusable slots and lane, the
+shared font data handle, each relayout's cancel flag and answer slot,
+the paint order's scratch (4.5 MiB taken at the first paint, grown to
+at most 18 MiB by a paint that fills it, "Painting" below) and the
+window's measure caches, a few MiB in all and about 20 once that
+scratch is grown, the history's POST bodies, at most 1 MiB each for
+101 entries a tab (State), every tab's together held within the
+window's budget they are charged to, the page's chosen files, at most
+24 MiB (the table's row, outside the four terms), a multipart body's
+room while it is written and sent (1 MiB and the page's chosen files'
+bytes, so at most 25 MiB, kept by no history entry once it holds
+files), the tabs' table and each parked tab's history and name, and
+the pages parked tabs keep, with their chosen files, giving way to the
+tab shown (Window and keys, "Tabs"), which come out of `PAGES`; and,
+only while td-ui's seam reads the window on a host (Window and keys,
+"Driving"), its recording of one paint, 64 bytes a draw, at most
+20 MiB and 36 MiB while it doubles the last time, so a page made
+meanwhile can be refused for it. The sheets child bounds
+simultaneously live compilation layouts,
 including scratch and replacement overlap. Source-size limits alone do
-not guarantee admission: a sufficiently complex sheet can exhaust 48 MiB
+not guarantee admission: a sufficiently complex sheet can exhaust 40 MiB
 before compilation finishes, and the page follows "Cuts" below. A
 page's gathered sheets (below, "Subresources") hold at most 4 MiB of
 text, their entries, at most twice `MAX_SHEET_FETCHES` and never
@@ -2015,8 +2017,26 @@ increment 8 with every sheet it links and imports, the least child
 that compiles them found by halving), a page's sheets need at most
 27.2 MiB of the term, GitHub's 23 sheets of 3.6 MiB of text, which
 compile to a set of 13.7 MiB; The Guardian's inline sheets 11.7 MiB;
-every other page 0.2 to 5.5 MiB. The term stays 48 MiB, its room
+every other page 0.2 to 5.5 MiB. The term is 40 MiB, its room
 over the corpus for hostile sheets, which it refuses.
+
+The fonts term, 8 MiB, is taken from the sheets term rather than the
+jail's margin: the corpus's sheets need 27.2 MiB of its 40. It holds
+three fonts at their 2 MiB bound with room beside them for the wanted
+fonts' entries and URLs, each measure's 16 KiB of coverage and a WOFF
+decoding's 32 KiB window, and the usual web font of 20 to 200 KiB many
+times over; a font it has not the room for is refused for room and its
+text drawn in td's faces. A font's body in flight is a subresource's
+(below, "The jail"), at most `MAX_FONT_BODY` (1 MiB) of
+`MAX_SUBRESOURCE`. A page's fonts stay charged while anything holds
+them: its layouts, the render thread's measure for a relayout, the
+window's measure and its raster's faces. The page let go, by a
+navigation or a relayout refused into the static notice ("Cuts"), the
+window's measure goes with it, and every frame gives the window's
+raster the fonts of the layout it draws, or none when it draws no
+layout (a picture, a page not yet laid, a notice, a blank), so the
+raster's prose faces let the old fonts' pages go at the next frame
+(td-ui/DESIGN.md, "Page faces") and the term returns to the root then.
 
 A page's pictures (below, "Subresources") are held in a child of its
 budget, the pictures term: each decoded picture's pixels at its
@@ -3250,8 +3270,71 @@ reads, at most `faces::MAX_RULES` (64) in cascade order
 (`Styled::font_rules`): a source of WOFF 1.0, TrueType or OpenType, or
 of no `format()`. A rule offering only WOFF 2.0, a collection, EOT or
 SVG is not kept. The rules' strings stay charged to the sheets term, as
-a computed style's shared strings do ("Memory"). td-web fetches no page
-font: a page's text is drawn in td's faces.
+a computed style's shared strings do ("Memory"). Each rule carries the
+index of the sheet it came from (td-css's `FontFace::sheet`), whose
+base td-page keeps as it does for a background image's URLs
+(`Styled::sheet_base`, "Background pictures").
+
+**Fetching** (td-web's `fonts`). Once the page shown has a layout with
+its own styles, the fonts its text wants (below, "Which are wanted")
+are looked for, once a page: at most `MAX_PAGE_FACES` (16), in their
+rules' order, each from its rule's sources td reads, joined as a
+background image's URL is (`subresource::sheet_url`): against the URL
+a gathered sheet answered from, after redirects, as CSS Values 4
+resolves a sheet's URLs against its response URL; against the page's
+base for a `style` element's; and only when absolute for a `data:`
+sheet's, which has no URL. The first source is asked first and each
+failing one (its fetch failed or was refused, or what came is no font
+that reads, or one td does not draw) giving way to the next, as CSS
+Fonts 4 takes the first source that loads. A source of a scheme td-web
+does not fetch, `data:` among them, is not fetched; a page wanting none, a text page or one laid without
+its own styles (`F9`) asks for none. Each is a subresource as a picture
+is ("Subresources", "Requests"): each hop checked by the blocking
+lists as kind `font` ("Blocking"), a GET sent `public`, its redirects
+followed, mixed content refused, `accept: font/woff,font/ttf,font/otf,
+*/*;q=0.1`, its body at most `MAX_FONT_BODY` (1 MiB), its wait
+`FONT_WAIT` (`PICTURE_WAIT`'s 30 s), and the page's own site's cookies
+sent and kept; one whose sheet is foreign, as §6 "Cookies" has it
+(had from another site at any redirect hop, or imported at any depth
+by a sheet that was, a `data:` one included), sends and keeps none, as
+that sheet's own imports do; a `style` element's fonts are the page's
+own. CSS Fonts 4 fetches a font in CORS mode, so a browser draws
+another origin's font only when it answers with
+`Access-Control-Allow-Origin`; td-web asks no CORS and draws such a
+font all the same. CORS keeps a page's script from reading another
+origin's bytes; td-web runs no script ("Scope"), and nothing of a font
+reaches a page but the glyphs drawn on the window, so a page learns
+nothing it could not by naming the font's URL in an `img`. Its cost is
+that a site's fonts withheld from other origins by CORS are drawn for
+them here, where browsers draw a fallback. Fonts take the slots
+pictures take, within `PICTURE_SLOTS` ("Slots"), and are asked only
+while no navigation is out. A font's thread hands a
+`2xx` body to the render thread (`Renderer::font`), which decodes it
+into the fonts term ("Memory") and puts it in the page's inbox, a
+place a font: a TrueType font (`00 01 00 00` or `true`) is copied,
+WOFF 1.0 decoded by td-woff (td-woff/DESIGN.md), each held to
+`MAX_FONT_BYTES` (2 MiB) and read by td-font's reader before it is kept;
+CFF-flavoured OpenType (`OTTO`, bare or in WOFF), a collection and
+WOFF 2.0 are refused as fonts td does not draw, anything else as
+failed. A font refused, for whatever cause, leaves its text in the
+next font of its family list or td's faces; nothing is noted in the
+status row.
+
+**Laid as they come.** The window takes the inbox at each poll, each
+font come making a new set of the page's fonts (td-page's
+`PageFonts::with`). Those come are laid by one relayout `FONT_SETTLE`
+(`PICTURE_SETTLE`'s 250 ms) after the first of them, never while a
+relayout runs: a layout alone, the page's text measured in its fonts
+on the render thread (the relayout carries them, `Lane::Again`'s
+`page_fonts`), and a relayout for any other cause lays the fonts come
+by then. Until then the page is drawn in td's faces, as CSS's
+`font-display: swap` draws it, whatever the rule's `font-display`
+says. Each frame gives the raster the layout's fonts, or none when it
+draws no layout (td-ui's `Raster::set_page`; above, "Memory").
+`Escape` stops the fonts still to come with the pictures, those come
+staying, the status row saying `fonts stopped` when no picture was; a
+page let go, overtaken, reloaded or stepped down to rung 3 lets its
+fonts go on the render thread, their fetches told first.
 
 **Matching** (td-page's `faces`), CSS Fonts 4 §5.2 as far as td's
 descriptors go: a computed family list is read in order, a family td
@@ -3288,19 +3371,24 @@ measured for it (`Measure::resolver`, the same choice), so a paint and
 its layout never disagree; placing, selecting and hit-testing replay
 through whatever `FontMetrics` they are given (td-layout's
 `source::extents_until`), so their caller follows before passing its
-page measure. Which fonts map a scalar is remembered in the measure,
-twice (`faces::Coverage`, 1024 places each, 16 KiB in all charged to
-the fonts' budget): one for its measuring, a paint's replay among it,
-one lent to each paint's resolver and given back, so neither forgets
-for the other. While the page's fonts stay, a window's measure asks a
-font's map about a (font, scalar) pair once, and not again while it
-remembers it; the places are direct-mapped, so a pair is asked again
-once another taking its place was, and a page whose text shown holds
-more than 1024 pairs asks some at every paint. New fonts forget both,
-a coverage given back for fonts since replaced is dropped, and one with
-no places (a resolver asked while another was out) does not replace
-the measure's. The window's raster draws the fonts once given their
-faces (td-ui's `Raster::set_page`; td-ui/DESIGN.md, "Page faces").
+page measure: the window takes its measure for the layout shown
+through one path (`measure_of`), which follows the layout, so a click,
+a drag, a word, a caret's motion or a link found over a page laid in
+its fonts lands where its glyphs were laid and drawn, even before a
+frame of the new layout. Which fonts map a scalar is remembered in the
+measure, twice (`faces::Coverage`, 1024 places each, 16 KiB in all
+charged to the fonts' budget): one for its measuring, a paint's replay
+among it, one lent to each paint's resolver and given back, so neither
+forgets for the other. While the page's fonts stay, a window's measure
+asks a font's map about a (font, scalar) pair once, and not again
+while it remembers it; the places are direct-mapped, so a pair is
+asked again once another taking its place was, and a page whose text
+shown holds more than 1024 pairs asks some at every paint. New fonts
+forget both, a coverage given back for fonts since replaced is
+dropped, and one with no places (a resolver asked while another was
+out) does not replace the measure's. The window's raster draws the
+fonts once given their faces (td-ui's `Raster::set_page`;
+td-ui/DESIGN.md, "Page faces").
 
 **Which are wanted** (`faces::wanted`): for each text box, its style's
 groups, and for each block of 256 scalars its text holds (each plane
@@ -4695,15 +4783,15 @@ td-layout's automatic one (increment 6); of generated content
 `q { quotes: none }` is not honoured; `::marker`, `::first-line` and
 `::first-letter`; and a pseudo-element's inline
 margins, borders and padding, as any inline box's; presentational
-attributes; a page's own fonts (td-web fetches none; "Web fonts"); an
-inline box's background picture and `background-attachment: fixed`
-(below, "Background pictures"), and leaving out the pictures of a box
-of `opacity: 0`, which paints nothing but whose pictures are still
-named, fetched and laid, counted against `MAX_BACKGROUNDS` and
-`MAX_TILES`; and transforms, which td-css does not compute; SVG and
-MathML,
-outside td-dom's projection; frames, `object`, `embed`, `video` and
-`audio`; and `:visited`, which td-css never matches.
+attributes; a page's fonts beyond "Web fonts" (WOFF 2.0, CFF, shaping,
+synthesis); an inline box's background picture and
+`background-attachment: fixed` (below, "Background pictures"), and
+leaving out the pictures of a box of `opacity: 0`, which paints
+nothing but whose pictures are still named, fetched and laid, counted
+against `MAX_BACKGROUNDS` and `MAX_TILES`; and transforms, which
+td-css does not compute; SVG and MathML, outside td-dom's projection;
+frames, `object`, `embed`, `video` and `audio`; and `:visited`, which
+td-css never matches.
 
 **Time.** td-css bounds each element's matching (`MAX_MATCH_STEPS`)
 and its `var()` substitution (`MAX_SUBSTITUTION_COMPONENTS` and
@@ -4737,16 +4825,18 @@ to 235 ms, list items in 62 by `MAX_WORK` in 269 to 282 ms.
 No new syscall: td-css, td-dom and td-layout are `no_std` computation
 in td-web's process, so its allowlist (§3) is derived as before and
 does not change. td-css follows no URL: a `url()` reaches td-web from
-`@import` and `<link>`, above, and from a background image's layer,
-which td-css computes with the index of the sheet that names it and
-td-web fetches as a picture ("Background pictures"); td-css lists an
-`@font-face` source's URL with its face (td-css/DESIGN.md, "Font
-faces"), which td-web does not fetch; it skips the other properties
-that would hold one (a cursor, a list-style image); a custom property
-keeps a `url()` among its tokens, and nothing fetches it but a
-background image it is substituted into. Every subresource request is
-`public` (§4) and of the kinds above alone; a `data:` URL makes none.
-No executable memory (§2).
+`@import` and `<link>`, above, from a background image's layer, which
+td-css computes with the index of the sheet that names it and td-web
+fetches as a picture ("Background pictures"), and from an
+`@font-face` source, which td-css lists with its face and the same
+sheet index (td-css/DESIGN.md, "Font faces") and td-web fetches as
+"Web fonts" says, with no CORS: no script runs and no font's bytes are
+readable by a page, only its glyphs drawn; td-css skips the other
+properties that would hold one (a cursor, a list-style image); a
+custom property keeps a `url()` among its tokens, and nothing fetches
+it but a background image it is substituted into. Every subresource
+request is `public` (§4) and of the kinds above alone; a `data:` URL
+makes none. No executable memory (§2).
 
 ### Increments
 

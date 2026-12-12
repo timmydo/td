@@ -70,6 +70,7 @@ pub struct FontFace {
     weight: (u16, u16),
     style: FaceStyle,
     ranges: BudgetVec<(u32, u32)>,
+    sheet: Option<u16>,
 }
 
 impl FontFace {
@@ -92,6 +93,13 @@ impl FontFace {
     pub fn ranges(&self) -> &[(u32, u32)] {
         &self.ranges
     }
+    /// The sheet it came from: its index in the list a set was compiled
+    /// from (`StyleSet::from_sheets`), whose URL its sources are resolved
+    /// against, as a background image's are (`Images::sheet`, the same
+    /// index the compiler keeps); none past an index a `u16` holds.
+    pub fn sheet(&self) -> Option<usize> {
+        self.sheet.map(usize::from)
+    }
     /// Whether `scalar` is in one of the face's ranges.
     pub fn covers(&self, scalar: char) -> bool {
         let scalar = u32::from(scalar);
@@ -113,6 +121,7 @@ impl FontFace {
             weight: self.weight,
             style: self.style,
             ranges,
+            sheet: self.sheet,
         })
     }
 }
@@ -120,10 +129,12 @@ impl FontFace {
 /// A `@font-face` rule's prelude and block read as a face: None when its
 /// prelude is not empty, or it has no family or no source td-css keeps.
 /// A descriptor whose value does not parse is ignored, the last valid one
-/// of a name winning; `!important` makes a descriptor invalid.
+/// of a name winning; `!important` makes a descriptor invalid. `sheet` is
+/// the index of the sheet it came from.
 pub(crate) fn face(
     prelude: &[Component],
     block: &[Component],
+    sheet: Option<u16>,
     memory: &Budget,
 ) -> Result<Option<FontFace>, Error> {
     if !syntax::trim(prelude).is_empty() {
@@ -180,6 +191,7 @@ pub(crate) fn face(
         weight,
         style,
         ranges,
+        sheet,
     }))
 }
 
@@ -776,6 +788,12 @@ mod tests {
         assert!(refused.is_empty());
         let families: Vec<&str> = set.font_faces().iter().map(FontFace::family).collect();
         assert_eq!(families, ["A", "S", "B", "C"]);
+        let sheets: Vec<Option<usize>> = set.font_faces().iter().map(FontFace::sheet).collect();
+        assert_eq!(
+            sheets,
+            [Some(0), Some(1), Some(1), Some(3)],
+            "each face its sheet's index"
+        );
     }
 
     #[test]

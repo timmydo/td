@@ -435,11 +435,12 @@ named and encoded, read or refused without a panic.
 consumers share: real sfnt bytes with compact coordinates, flag runs,
 both `loca` formats and both character-map formats, so no fetched font
 takes part in an oracle. It is no test target of td-font's own; td-ui's
-tests and `vt_render_spec.rs`, td-page's page-font tests,
+tests and `vt_render_spec.rs`, td-page's and td-web's page-font tests,
 td-compositor's `text.rs` tests (its recipe stages it flat as
 `tests/fonts.rs`) and td-recipe-eval's screen oracles mount it by path.
-It lives here because each of them already reads td-font, so mounting it
-adds no reader to any crate's graph.
+It lives here because each of them already reads td-font, directly or
+through a crate it reads, so mounting it widens no crate's readers in
+the builder's reader graph.
 
 ## 4. Roadmap (not normative)
 

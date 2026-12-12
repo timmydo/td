@@ -128,6 +128,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-inflate"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-jpeg"
 version = "0.1.0"
 dependencies = [
@@ -280,6 +288,7 @@ dependencies = [
  "td-test-compositor",
  "td-ui",
  "td-url",
+ "td-woff",
 ]
 
 [[package]]
@@ -288,4 +297,11 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-std",
+]
+
+[[package]]
+name = "td-woff"
+version = "0.1.0"
+dependencies = [
+ "td-inflate",
 ]

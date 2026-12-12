@@ -8,9 +8,9 @@ use crate::types::Recipe;
 /// td-picture, the picture path it decodes through), td-compositor for
 /// the font and wire sources td-ui mounts, engine for td-png's
 /// checksums, td-inflate for its decoder and td-util for its DEFLATE
-/// encoder, td-civil for cookies' expiry dates, td-kv for its profile,
-/// td-adblock for the filter
-/// lists it blocks requests by, the dev-only td-fs its
+/// encoder, td-woff for a page's own fonts' containers, td-civil for
+/// cookies' expiry dates, td-kv for its profile, td-adblock for the
+/// filter lists it blocks requests by, the dev-only td-fs its
 /// tests' scratch comes from and td-test-compositor its native cases
 /// drive the compositor with, the
 /// `td-web-source` seed pinned by the compiled local-source roster, and the
@@ -55,6 +55,7 @@ pub fn recipe() -> Recipe {
             "td-compositor",
             "engine",
             "td-inflate",
+            "td-woff",
             "td-test-compositor",
         ])
         .build_root()
@@ -114,6 +115,7 @@ mod tests {
                 "td-compositor".into(),
                 "engine".into(),
                 "td-inflate".into(),
+                "td-woff".into(),
                 "td-test-compositor".into(),
             ])
         );
@@ -158,6 +160,7 @@ mod tests {
                 "td-fs",
                 "td-gif",
                 "td-html",
+                "td-inflate",
                 "td-jpeg",
                 "td-kv",
                 "td-layout",
@@ -174,6 +177,7 @@ mod tests {
                 "td-url",
                 "td-web",
                 "td-webp",
+                "td-woff",
             ]
         );
         assert!(!lock.contains("source = "));
