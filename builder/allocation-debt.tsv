@@ -1707,8 +1707,7 @@ td-editor/src/control.rs	allocation-macro	2
 td-editor/src/control.rs	unchecked-growth-or-clone	4
 td-editor/src/control_frame.rs	allocation-macro	2
 td-editor/src/control_jobs.rs	allocating-constructor	1
-td-editor/src/control_jobs.rs	allocation-macro	1
-td-editor/src/control_jobs.rs	unchecked-growth-or-clone	11
+td-editor/src/control_jobs.rs	unchecked-growth-or-clone	10
 td-editor/src/directory.rs	allocating-constructor	2
 td-editor/src/directory.rs	allocating-conversion	5
 td-editor/src/directory.rs	allocation-macro	10

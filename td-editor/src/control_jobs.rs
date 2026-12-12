@@ -3,7 +3,6 @@
 use crate::spelling::{ScanStatus, WindowState};
 use crate::{Error, Result};
 use std::collections::VecDeque;
-use std::fmt::Write;
 use td_ui::editor_model::{Editor, TabId};
 
 const RECORDS: usize = 64;
@@ -308,9 +307,8 @@ impl Jobs {
         changed
     }
 
-    pub(crate) fn fields(&self) -> Result<String> {
-        let mut fields = format!("job-last={}", self.last);
-        fields.reserve(self.records.len() * 128);
+    pub(crate) fn write_fields(&self, fields: &mut crate::control::Reply<'_>) -> Result<()> {
+        write!(fields, "job-last={}", self.last)?;
         for record in &self.records {
             let (status, error) = match record.status {
                 Status::Pending => ("pending", "-"),
@@ -337,10 +335,16 @@ impl Jobs {
                 record.tab,
                 record.revision,
                 record.scan.unwrap_or(0)
-            )
-            .map_err(|_| Error::Protocol)?;
+            )?;
         }
-        Ok(fields)
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fields(&self) -> Result<String> {
+        let mut out = String::new();
+        self.write_fields(&mut crate::control::Reply::new(&mut out))?;
+        Ok(out)
     }
 
     #[cfg(test)]
@@ -610,6 +614,18 @@ mod tests {
         assert!(fields.contains("job=1,spelling,"));
         assert!(!fields.contains("job=2,spelling,"));
         assert!(fields.contains("job=65,spelling,"));
+        let mut line = String::with_capacity(crate::control::MAX_FRAME);
+        line.push_str(&"x".repeat(crate::control::MAX_FRAME - fields.len()));
+        let prior = line.len();
+        let ptr = line.as_ptr();
+        jobs.write_fields(&mut crate::control::Reply::new(&mut line))
+            .unwrap();
+        assert_eq!(line.as_ptr(), ptr);
+        assert_eq!(line.get(prior..), Some(fields.as_str()));
+        assert_eq!(
+            jobs.write_fields(&mut crate::control::Reply::new(&mut line)),
+            Err(Error::Limit)
+        );
         jobs.exhaust_for_test();
         let before = jobs.fields().unwrap();
         assert_eq!(jobs.begin(4, 0), Err(Error::Exhausted));

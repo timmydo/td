@@ -2956,7 +2956,8 @@ impl Window {
                 Optional(self.spelling.dictionary_entries()),
                 flag(self.spelling.running()),
             )?;
-            write!(out, "\t{}", self.control_jobs.fields()?)?;
+            write!(out, "\t")?;
+            self.control_jobs.write_fields(&mut out)?;
             write!(out, "\t{}", self.control_dialog_fields())?;
             write!(out, "\t{}", self.frames.fields()?)?;
         }
