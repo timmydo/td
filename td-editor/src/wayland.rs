@@ -1671,7 +1671,7 @@ impl Window {
             path,
         } = &request.operation
         {
-            let result = (|| -> crate::Result<u64> {
+            return request.mutation(String::new(), || {
                 if self.files.is_none()
                     || self.files.as_ref().is_some_and(|files| files.busy())
                     || self.control_file_job.is_some()
@@ -1695,26 +1695,13 @@ impl Window {
                     },
                     path.clone(),
                 )
-            })();
-            return match result {
-                Ok(id) => format!("1\t{}\tpending\t{id}", request.id),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+                .map(ControlAnswer::Job)
+            });
         }
         if let crate::control::Operation::Open(path) = &request.operation {
-            let result = self.control_open_job(path.clone());
-            return match result {
-                Ok(id) => format!("1\t{}\tpending\t{id}", request.id),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            return request.mutation(String::new(), || {
+                self.control_open_job(path.clone()).map(ControlAnswer::Job)
+            });
         }
         if matches!(request.operation, crate::control::Operation::New) {
             return request.mutation(String::new(), || {
@@ -1727,7 +1714,7 @@ impl Window {
             });
         }
         if let crate::control::Operation::CheckSpelling { tab, revision } = request.operation {
-            let result = (|| -> crate::Result<u64> {
+            return request.mutation(String::new(), || {
                 self.ui.editor().revision_point(tab, revision)?;
                 if self.ui.editor().active() != Some(tab) {
                     return Err(crate::Error::InvalidArgument);
@@ -1738,16 +1725,8 @@ impl Window {
                 self.control_jobs.started(id, started)?;
                 self.observe_control_jobs();
                 self.frames.invalidate(true);
-                Ok(id)
-            })();
-            return match result {
-                Ok(id) => format!("1\t{}\tpending\t{id}", request.id),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+                Ok(ControlAnswer::Job(id))
+            });
         }
         if let crate::control::Operation::WaitFrame(target) = request.operation {
             return request.answer(String::new(), |out| {
