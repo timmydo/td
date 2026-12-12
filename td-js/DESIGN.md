@@ -85,7 +85,10 @@ they add no syscall and td-web's allowlist (applications/jail.md,
 processes ("Process model") change what td-web's own binary does. Their
 storage is td-alloc's, budgeted, and the allocation guard's inventory
 (td-alloc/DESIGN.md, "Adoption and enforcement") records no debt for
-their production sources, which allocate through td-alloc alone.
+their production sources, which allocate through td-alloc alone: td-js
+is one of the guard's budget-only crates, which name neither `std` nor
+`alloc` and whose calls of alloc's slice and `str` methods are
+counted, so its methods take the names the language gives them.
 A dependency joins td-js's manifest with the stage that first needs it:
 the lexer needs only `core`; the parser's tree and stacks are
 td-alloc's budgeted vectors, and td-js names no heap type of its own,

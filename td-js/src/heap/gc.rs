@@ -8,7 +8,6 @@ use super::object::{Class, Props, MAX_TRANSITIONS};
 use super::string::{Units, MAX_ROPE_DEPTH};
 use super::{Edge, Fault, Heap, Termination};
 use crate::value::{EnvRef, Ref, ShapeRef, StrRef, Value, ValueKind};
-use td_alloc::BudgetVec;
 
 impl Heap {
     pub(crate) fn collect_inner(&mut self) -> Result<(), Termination> {
@@ -79,7 +78,7 @@ impl Heap {
             return;
         }
         if self.mark_stack.len() == self.mark_stack.capacity()
-            && BudgetVec::try_reserve(&mut self.mark_stack, 1).is_err()
+            && self.mark_stack.try_reserve(1).is_err()
         {
             self.overflowed = true;
             return;

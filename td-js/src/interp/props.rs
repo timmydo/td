@@ -42,7 +42,7 @@ fn index_of(view: StrView<'_>) -> Option<u32> {
         return None;
     }
     let mut units = view.units();
-    let first = Clone::clone(&units).next()?;
+    let first = units.clone().next()?;
     if first == u16::from(b'0') && len > 1 {
         return None;
     }
@@ -622,7 +622,7 @@ impl Engine {
     fn enum_keys(&mut self, o: ObjRef, out: &mut BudgetVec<Value>, seen: &mut KeySet) -> X<()> {
         if let Class::Array { elements, .. } = self.heap.class(o)? {
             let n = elements.len();
-            BudgetVec::try_reserve(out, n)
+            out.try_reserve(n)
                 .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
             for i in 0..n {
                 let present = match self.heap.class(o)? {
@@ -642,11 +642,11 @@ impl Engine {
         let mut keys: BudgetVec<PropertyKey> =
             self.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
         if self.heap.own_keys(o, &mut keys).is_err() {
-            self.heap.collect_now()?;
+            self.heap.collect()?;
             keys.clear();
             self.heap.own_keys(o, &mut keys)?;
         }
-        BudgetVec::try_reserve(out, keys.len())
+        out.try_reserve(keys.len())
             .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
         // Indices first, ascending; the rest in order.
         let mut indices: BudgetVec<u32> = self.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
@@ -708,7 +708,7 @@ impl Engine {
         // collects and gathers again once.
         let r = match self.fill_keys(it, target) {
             Err(super::Abrupt::Term(crate::Termination::OutOfMemory)) => {
-                self.heap.collect_now()?;
+                self.heap.collect()?;
                 self.fill_keys(it, target)
             }
             done => done,
@@ -726,7 +726,7 @@ impl Engine {
             ValueKind::Undefined => None,
             ValueKind::String => {
                 let len = self.heap.string_len(target.string().ok_or_else(fault)?)?;
-                BudgetVec::try_reserve(&mut out, len)
+                out.try_reserve(len)
                     .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
                 for i in 0..len {
                     let k = Value::int(i32::try_from(i).map_err(|_| fault())?);

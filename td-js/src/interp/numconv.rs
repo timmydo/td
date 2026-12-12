@@ -155,9 +155,7 @@ fn is_str_whitespace(unit: u16) -> bool {
 pub(crate) fn string_to_number(view: StrView<'_>) -> f64 {
     let len = view.len();
     let units = view.units();
-    let lead = Clone::clone(&units)
-        .take_while(|&u| is_str_whitespace(u))
-        .count();
+    let lead = units.clone().take_while(|&u| is_str_whitespace(u)).count();
     if lead == len {
         return 0.0;
     }
@@ -177,8 +175,8 @@ pub(crate) fn string_to_number(view: StrView<'_>) -> f64 {
     let body = units.skip(lead).take(len - lead - trail);
     let n = len - lead - trail;
     // A non-decimal integer: 0x, 0o, 0b and digits, no sign.
-    let first = Clone::clone(&body).next();
-    let second = Clone::clone(&body).nth(1).map(|u| u | 0x20);
+    let first = body.clone().next();
+    let second = body.clone().nth(1).map(|u| u | 0x20);
     if first == Some(u16::from(b'0')) && n > 2 {
         let radix = match second {
             Some(0x78) => Some((16, 4)),
@@ -187,8 +185,8 @@ pub(crate) fn string_to_number(view: StrView<'_>) -> f64 {
             _ => None,
         };
         if let Some((radix, bits)) = radix {
-            let digits = Clone::clone(&body).skip(2);
-            if !Clone::clone(&digits).all(|u| digit(u, radix).is_some()) {
+            let digits = body.clone().skip(2);
+            if !digits.clone().all(|u| digit(u, radix).is_some()) {
                 return f64::NAN;
             }
             return power_of_two(digits.filter_map(|u| digit(u, radix)), bits);
@@ -196,10 +194,10 @@ pub(crate) fn string_to_number(view: StrView<'_>) -> f64 {
     }
     let signed = matches!(first, Some(0x2D | 0x2B));
     let negative = first == Some(0x2D);
-    let unsigned = Clone::clone(&body).skip(usize::from(signed));
-    let magnitude = if Clone::clone(&unsigned).eq("Infinity".encode_utf16()) {
+    let unsigned = body.clone().skip(usize::from(signed));
+    let magnitude = if unsigned.clone().eq("Infinity".encode_utf16()) {
         f64::INFINITY
-    } else if decimal_literal(Clone::clone(&unsigned)) {
+    } else if decimal_literal(unsigned.clone()) {
         decimal_bytes(unsigned.map(|u| u as u8)).unwrap_or(f64::NAN)
     } else {
         return f64::NAN;

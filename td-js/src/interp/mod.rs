@@ -452,7 +452,7 @@ impl Engine {
         // Parsing, compiling and validating change nothing in the heap: a
         // refusal collects and runs them again once.
         let prepared = match self.prepare(source) {
-            Err(Termination::OutOfMemory) => match self.heap.collect_now() {
+            Err(Termination::OutOfMemory) => match self.heap.collect() {
                 Ok(()) => self.prepare(source),
                 Err(t) => Err(t),
             },
@@ -614,12 +614,9 @@ impl Engine {
             .retry(|h| Ok(BudgetVec::filled(&h.budget, n, None)?))?;
         for i in (0..n).rev() {
             let unit = program.units.get(i).ok_or_else(fault)?;
-            let mut values: BudgetVec<Value> = self.heap.retry(|h| {
-                Ok(td_alloc::BudgetVec::with_capacity(
-                    &h.budget,
-                    unit.consts.len(),
-                )?)
-            })?;
+            let mut values: BudgetVec<Value> = self
+                .heap
+                .retry(|h| Ok(BudgetVec::with_capacity(&h.budget, unit.consts.len())?))?;
             for &c in unit.consts.iter() {
                 let v: Value = match c {
                     Const::Number(x) => Value::number(x),
@@ -636,7 +633,7 @@ impl Engine {
             // collects and builds it again once.
             let shared = match self.make_code(program, i, &refs, &values, name) {
                 Err(Abrupt::Term(Termination::OutOfMemory)) => {
-                    self.heap.collect_now()?;
+                    self.heap.collect()?;
                     self.make_code(program, i, &refs, &values, name)?
                 }
                 done => done?,
@@ -659,21 +656,18 @@ impl Engine {
     ) -> X<BudgetShared<Code>> {
         let unit = program.units.get(i).ok_or_else(fault)?;
         let budget = &self.heap.budget;
-        let mut consts = td_alloc::BudgetVec::with_capacity(budget, values.len()).map_err(oom)?;
+        let mut consts = BudgetVec::with_capacity(budget, values.len()).map_err(oom)?;
         consts.try_extend_from_slice(values).map_err(oom)?;
-        let mut children =
-            td_alloc::BudgetVec::with_capacity(budget, unit.children.len()).map_err(oom)?;
+        let mut children = BudgetVec::with_capacity(budget, unit.children.len()).map_err(oom)?;
         for &c in unit.children.iter() {
             let r = refs.get(c as usize).copied().flatten().ok_or_else(fault)?;
             children.push_within_capacity(r).map_err(|_| fault())?;
         }
-        let mut ops = td_alloc::BudgetVec::with_capacity(budget, unit.ops.len()).map_err(oom)?;
+        let mut ops = BudgetVec::with_capacity(budget, unit.ops.len()).map_err(oom)?;
         ops.try_extend_from_slice(&unit.ops).map_err(oom)?;
-        let mut scopes =
-            td_alloc::BudgetVec::with_capacity(budget, unit.scopes.len()).map_err(oom)?;
+        let mut scopes = BudgetVec::with_capacity(budget, unit.scopes.len()).map_err(oom)?;
         scopes.try_extend_from_slice(&unit.scopes).map_err(oom)?;
-        let mut handlers =
-            td_alloc::BudgetVec::with_capacity(budget, unit.handlers.len()).map_err(oom)?;
+        let mut handlers = BudgetVec::with_capacity(budget, unit.handlers.len()).map_err(oom)?;
         handlers
             .try_extend_from_slice(&unit.handlers)
             .map_err(oom)?;
@@ -718,7 +712,7 @@ impl Engine {
             .map_err(Abrupt::from)
             .and_then(|p| {
                 self.tpush(p.into())?;
-                Ok(self.heap.concatenate(p, base)?)
+                Ok(self.heap.concat(p, base)?)
             });
         self.trunc(mark);
         let joined = joined?;
@@ -769,7 +763,7 @@ impl Engine {
             let more = end - len;
             self.heap.pinned(&[], |h| {
                 h.safepoint()?;
-                h.retry(|h| Ok(BudgetVec::try_reserve(&mut h.registers, more)?))
+                h.retry(|h| Ok(h.registers.try_reserve(more)?))
             })?;
             for _ in 0..more {
                 self.heap
@@ -816,7 +810,7 @@ impl Engine {
             // callee register; reserving first keeps them so.
             self.heap.pinned(&[], |h| {
                 h.safepoint()?;
-                h.retry(|h| Ok(BudgetVec::try_reserve(&mut h.frames, 1)?))
+                h.retry(|h| Ok(h.frames.try_reserve(1)?))
             })?;
         }
         self.heap
@@ -870,7 +864,7 @@ impl Engine {
     /// the slice when fuel is out and no built-in is below.
     fn checkpoint(&mut self) -> X<()> {
         if self.options.stress {
-            self.heap.collect_now()?;
+            self.heap.collect()?;
         }
         if self.fuel <= 0 && self.native_depth == 0 {
             return Err(Abrupt::Suspend);
@@ -1136,7 +1130,7 @@ impl Engine {
         ];
         self.heap.pinned(&edges, |h| {
             h.safepoint()?;
-            h.retry(|h| Ok(BudgetVec::try_reserve(&mut h.registers, n)?))
+            h.retry(|h| Ok(h.registers.try_reserve(n)?))
         })?;
         for &v in values.iter().take(n) {
             self.heap

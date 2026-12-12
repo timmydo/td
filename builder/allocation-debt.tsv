@@ -10,10 +10,10 @@ builder/src/affected.rs	unchecked-growth-or-clone	126
 builder/src/affected/source_reads.rs	allocating-conversion	13
 builder/src/affected/source_reads.rs	allocation-macro	5
 builder/src/affected/source_reads.rs	unchecked-growth-or-clone	19
-builder/src/allocation_guard.rs	allocating-conversion	37
-builder/src/allocation_guard.rs	allocation-macro	11
+builder/src/allocation_guard.rs	allocating-conversion	44
+builder/src/allocation_guard.rs	allocation-macro	24
 builder/src/allocation_guard.rs	heap-owner	1
-builder/src/allocation_guard.rs	unchecked-growth-or-clone	10
+builder/src/allocation_guard.rs	unchecked-growth-or-clone	12
 builder/src/build.rs	allocating-constructor	8
 builder/src/build.rs	allocating-conversion	159
 builder/src/build.rs	allocation-macro	415

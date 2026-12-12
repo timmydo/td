@@ -187,10 +187,10 @@ impl Object {
         match &mut self.overflow {
             Some(v) => {
                 if over > v.capacity() {
-                    BudgetVec::try_reserve(v, over.saturating_sub(v.len()))?;
+                    v.try_reserve(over.saturating_sub(v.len()))?;
                 }
             }
-            None => self.overflow = Some(td_alloc::BudgetVec::with_capacity(budget, 4)?),
+            None => self.overflow = Some(BudgetVec::with_capacity(budget, 4)?),
         }
         Ok(())
     }
@@ -298,9 +298,9 @@ impl Heap {
     fn insert_object(&mut self, object: Object) -> Result<ObjRef, Termination> {
         self.retry(|h| {
             h.reserve_gray()?;
-            Ok(h.objects.make_room()?)
+            Ok(h.objects.reserve()?)
         })?;
-        let r = self.objects.occupy(object).map_err(|_| Fault::Corrupt)?;
+        let r = self.objects.insert(object).map_err(|_| Fault::Corrupt)?;
         Ok(ObjRef(r))
     }
 
@@ -411,7 +411,7 @@ impl Heap {
                     return Err(Fault::Corrupt.into());
                 };
                 if elements.capacity() < elements.len().saturating_add(additional) {
-                    BudgetVec::try_reserve(elements, additional)?;
+                    elements.try_reserve(additional)?;
                 }
                 Ok(())
             })
@@ -510,7 +510,7 @@ impl Heap {
         let base = out.len();
         match &object.props {
             Props::Shaped(top) => {
-                BudgetVec::try_reserve(out, object.len as usize)?;
+                out.try_reserve(object.len as usize)?;
                 let mut at = Some(*top);
                 for _ in 0..=MAX_SHAPE_PROPERTIES {
                     let Some(r) = at else { break };
@@ -528,7 +528,7 @@ impl Heap {
                 out.get_mut(base..).ok_or(Fault::Corrupt)?.reverse();
             }
             Props::Dict(dict) => {
-                BudgetVec::try_reserve(out, dict.live as usize)?;
+                out.try_reserve(dict.live as usize)?;
                 for key in dict.entries.iter().filter_map(|e| e.key) {
                     out.push_within_capacity(key).map_err(|_| Fault::Corrupt)?;
                 }
@@ -634,7 +634,7 @@ impl Heap {
             None => {
                 self.retry(|h| {
                     h.reserve_gray()?;
-                    Ok(h.shapes.make_room()?)
+                    Ok(h.shapes.reserve()?)
                 })?;
                 self.new_shape(parent, key, attrs)?
             }
@@ -683,7 +683,7 @@ impl Heap {
             next_sibling: if linked { p.first_child } else { None },
             children: 0,
         };
-        let child = ShapeRef(self.shapes.occupy(shape).map_err(|_| Fault::Corrupt)?);
+        let child = ShapeRef(self.shapes.insert(shape).map_err(|_| Fault::Corrupt)?);
         if linked {
             let p = self.shapes.get_mut(parent.0).ok_or(Fault::Corrupt)?;
             p.first_child = Some(child);
@@ -701,7 +701,7 @@ impl Heap {
         let len = object.len as usize;
         let mut dict = self.retry(|h| {
             Ok(Dict {
-                entries: td_alloc::BudgetVec::with_capacity(&h.budget, len.saturating_add(1))?,
+                entries: BudgetVec::with_capacity(&h.budget, len.saturating_add(1))?,
                 index: BudgetVec::filled(&h.budget, index_size(len.saturating_add(1))?, 0)?,
                 live: 0,
             })
@@ -753,7 +753,7 @@ impl Heap {
             let Props::Dict(dict) = &mut object.props else {
                 return Err(Fault::Corrupt.into());
             };
-            BudgetVec::try_reserve(&mut dict.entries, 1)?;
+            dict.entries.try_reserve(1)?;
             let size = index_size(dict.entries.len().saturating_add(1))?;
             if size > dict.index.len() {
                 let index = BudgetVec::filled(budget, size, 0)?;
@@ -859,10 +859,10 @@ impl Heap {
         )];
         self.pinned(&pins, |h| {
             h.safepoint()?;
-            h.retry(|h| Ok(h.symbols.make_room()?))?;
+            h.retry(|h| Ok(h.symbols.reserve()?))?;
             let r = h
                 .symbols
-                .occupy(Symbol { description })
+                .insert(Symbol { description })
                 .map_err(|_| Fault::Corrupt)?;
             Ok(SymRef(r))
         })
@@ -921,12 +921,12 @@ impl Heap {
             // One step, so one refusal is met by at most one collection.
             let slots = h.retry(|h| {
                 h.reserve_gray()?;
-                h.envs.make_room()?;
+                h.envs.reserve()?;
                 Ok(BudgetVec::filled(&h.budget, len as usize, fill)?)
             })?;
             let r = h
                 .envs
-                .occupy(Env { parent, slots })
+                .insert(Env { parent, slots })
                 .map_err(|_| Fault::Corrupt)?;
             Ok(EnvRef(r))
         })

@@ -40,9 +40,9 @@ impl<T> Arena<T> {
         })
     }
 
-    /// Makes sure the next `occupy` needs no storage: a free slot, or room
+    /// Makes sure the next `insert` needs no storage: a free slot, or room
     /// for one more. A collection after this only adds free slots.
-    pub(crate) fn make_room(&mut self) -> Result<(), BudgetError> {
+    pub(crate) fn reserve(&mut self) -> Result<(), BudgetError> {
         if self.free != NONE {
             return Ok(());
         }
@@ -54,12 +54,12 @@ impl<T> Arena<T> {
         if self.slots.len() < self.slots.capacity() {
             return Ok(());
         }
-        BudgetVec::try_reserve(&mut self.slots, 1)
+        self.slots.try_reserve(1)
     }
 
     /// Places `value` in a free slot or a new one, or gives it back when
     /// nothing was reserved.
-    pub(crate) fn occupy(&mut self, value: T) -> Result<Ref, T> {
+    pub(crate) fn insert(&mut self, value: T) -> Result<Ref, T> {
         let index = self.free;
         if let Some(slot) = self.slots.get_mut(index as usize) {
             let State::Free(next) = slot.state else {

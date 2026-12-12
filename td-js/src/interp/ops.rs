@@ -284,7 +284,7 @@ impl Engine {
 
     /// The string concatenation of §13.15.3 step 4, past `MAX_STRING` the
     /// language's RangeError. Each must be rooted.
-    pub(crate) fn concatenate(&mut self, a: StrRef, b: StrRef) -> X<StrRef> {
+    pub(crate) fn concat(&mut self, a: StrRef, b: StrRef) -> X<StrRef> {
         let len = self
             .heap
             .string_len(a)?
@@ -292,7 +292,7 @@ impl Engine {
         if len > MAX_STRING {
             return Err(self.throw(ErrorKind::Range, &[Piece::S("Invalid string length")]));
         }
-        Ok(self.heap.concatenate(a, b)?)
+        Ok(self.heap.concat(a, b)?)
     }
 
     pub(crate) fn unary(&mut self, host: &mut dyn Host, op: Op, v: Value) -> X<Value> {
@@ -409,7 +409,7 @@ impl Engine {
             return Ok(Value::number(x + y));
         }
         if let (Some(a), Some(b)) = (l.string(), r.string()) {
-            return Ok(self.concatenate(a, b)?.into());
+            return Ok(self.concat(a, b)?.into());
         }
         let mark = self.heap.registers_len();
         let result = (|| -> X<Value> {
@@ -422,7 +422,7 @@ impl Engine {
                 self.set_abs(lat, ls.into())?;
                 let rs = self.string_of(host, rp)?;
                 self.set_abs(rat, rs.into())?;
-                return Ok(self.concatenate(ls, rs)?.into());
+                return Ok(self.concat(ls, rs)?.into());
             }
             let x = self.number_of(host, lp)?;
             let y = self.number_of(host, rp)?;

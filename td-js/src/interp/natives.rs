@@ -82,10 +82,10 @@ impl Engine {
                 let s = self.string_of(host, v)?;
                 let piece = self.tpush(s.into())?;
                 if i > 0 {
-                    line = self.concatenate(line, space)?;
+                    line = self.concat(line, space)?;
                     self.set_abs(at, line.into())?;
                 }
-                line = self.concatenate(line, s)?;
+                line = self.concat(line, s)?;
                 self.set_abs(at, line.into())?;
                 self.trunc(piece);
             }
@@ -137,7 +137,7 @@ impl Engine {
                     self.check_host(host)?;
                 }
                 if i > 0 {
-                    out = self.concatenate(out, comma)?;
+                    out = self.concat(out, comma)?;
                     self.set_abs(at, out.into())?;
                 }
                 let v = self.get(host, this, super::props::Key::Index(i))?;
@@ -147,7 +147,7 @@ impl Engine {
                 let piece = self.tpush(v)?;
                 let s = self.string_of(host, v)?;
                 self.set_abs(piece, s.into())?;
-                out = self.concatenate(out, s)?;
+                out = self.concat(out, s)?;
                 self.set_abs(at, out.into())?;
                 self.trunc(piece);
             }
@@ -199,9 +199,9 @@ impl Engine {
             }
             let sep = self.heap.intern_str(": ")?;
             self.tpush(sep.into())?;
-            let head = self.concatenate(name, sep)?;
+            let head = self.concat(name, sep)?;
             self.tpush(head.into())?;
-            Ok(self.concatenate(head, message)?.into())
+            Ok(self.concat(head, message)?.into())
         })();
         self.trunc(mark);
         r

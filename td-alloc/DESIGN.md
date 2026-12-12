@@ -211,6 +211,66 @@ and String diagnostics, recorded in that same inventory. It is an explicit
 bootstrap debt admission, not an allocation-safe runtime boundary; migrating
 it requires migrating that whole scanner operation and its error paths.
 
+A budget-only crate (`BUDGET_ONLY_CRATES` in the guard: td-js and
+td-math) names neither `std` nor `alloc` in production, so no std heap
+type, `vec!`, `format!`, `ToOwned` or `ToString` is in scope there. It
+still loads alloc through td-alloc, so alloc's inherent `[T]`, `str` and
+`CStr` methods (`to_vec`, `repeat`, `join`, `replace`, `concat`, `sort`,
+`to_string_lossy` and their kin, with their boxes' `into_vec`,
+`into_string` and `into_c_string`) stay reachable through any slice,
+`str` or `CStr`, td-alloc's owners included: the guard counts each there
+when it is called as a method with the arity alloc's method takes, or
+with arguments it cannot count (a macro fragment, a closure, a `<` no
+`::` opens), a call of another arity being some other method; when it
+is reached by any path but `core::mem::replace`, since an alias, import,
+projection or `Self` can name `str` or a slice by any word; and whenever
+it is named inside a macro body or invocation, where a fragment can make
+it a method and a matcher can drop the `.` or `fn` written before it. A
+`r#` spelling is the same name (a macro's included), and a field of that
+name is no call. Core's methods of those names and arities
+(`char::to_lowercase`, `u8::to_ascii_uppercase`) are counted too,
+conservatively, by method or path; such code uses `make_ascii_*`
+instead. Every other allocating
+method (`push`, `clone`, `collect`, `try_reserve`, `with_capacity` and the
+rest) needs a std receiver, which such code gets only through a call
+counted there or a td-alloc helper it may not name, so on td-alloc's
+owners those names are admitted growth and the guard does not count
+them there; the allocation macros and raw allocator calls still count.
+It holds the premise instead of trusting it: one library root declaring
+`no_std` among its leading attributes, no build script, binary or other
+target, no production `std`, `alloc`, `extern` or `include` name, no
+path attribute, no module declared inside a macro body or invocation
+(whose fragments could assemble a path attribute the scan cannot see),
+`core` only as a whole import or, outside any macro, as the root of a
+path before a named segment (so `core::mem::replace` is core's: a
+generic parameter `core: ::Tr` or a matcher splitting `core::x` into a
+name it imports as could shadow the crate), no production module in a
+directory the scan skips as test code (an out-of-line test module
+elsewhere is scanned as production), no word naming one of td-alloc's
+helpers over std collections (by word, not path, since a glob import
+reaches them unqualified; so a budget-only crate gives no item of its
+own such a name, `push_back` included, rather than the guard following
+imports), and dependencies only on td-alloc and budget-only crates,
+each declared as `{ path = "../NAME" }` in a manifest of bare keys under
+known tables with no multi-line string, which its line reading could
+misplace. A crate failing it fails the guard, never falls back to
+counting. Such a
+crate names its methods as the language it implements does, never to
+steer around the scanner.
+
+To come, open from the guard's last review:
+
+- `production_code` blanks a line-leading `#[cfg(test)] mod … { … }`
+  before the budget-only premises and the counting run, inside a macro
+  invocation too, where the macro may emit the body into production
+  code; such a block inside a macro is to be refused before blanking.
+- The pin of td-alloc's public std-collection surface stops an `impl`,
+  `pub struct` or `pub type` where clause at its first comma, exempts a
+  whole `pub trait` whose first method has a helper's name, and its
+  list of alloc types leaves out `CString`, `Weak`, `ToOwned`,
+  `ToString` and the `alloc`, `ffi`, `boxed`, `rc`, `sync` and `borrow`
+  paths.
+
 The newc writer in `engine/src/cpio.rs` is also mounted by standalone
 target programs and fixtures. Its original `build` entry point has one
 direct fallible reservation for the complete validated archive. Callers

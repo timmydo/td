@@ -28,9 +28,223 @@ fn tokens(code: &str) -> Vec<String> {
 }
 
 fn operations(source: &str) -> BTreeMap<String, usize> {
-    let code =
-        td_engine::embed_scan::blank_literals(&td_engine::embed_scan::production_code(source));
+    operations_in(source, false)
+}
+
+/// The arguments of the call whose `(` is at `open`: none for `()`, else
+/// one more than the commas outside nested brackets and generics (a
+/// turbofish and the generics nested in it, `->` not closing one).
+/// `None` when it cannot tell: no call there, a macro fragment (`$`)
+/// among the arguments, a top-level `<` that no `::` opens (a
+/// comparison, a shift or a qualified path) or `|` (a closure's
+/// parameters), unbalanced brackets, or nesting past its fixed stack.
+fn call_arity(tokens: &[String], open: usize) -> Option<usize> {
+    if tokens.get(open).map(String::as_str) != Some("(") {
+        return None;
+    }
+    let mut stack = [b'('; 64];
+    let mut len = 0usize;
+    let mut commas = 0usize;
+    let mut last = "(";
+    let mut before_last = "";
+    for token in tokens.iter().skip(open + 1) {
+        let top = len.checked_sub(1).and_then(|n| stack.get(n)).copied();
+        let opened = match token.as_str() {
+            "$" => return None,
+            "(" | "[" | "{" => token.bytes().next(),
+            "<" if (last == ":" && before_last == ":") || top == Some(b'<') => Some(b'<'),
+            "<" | "|" if top.is_none() => return None,
+            ")" if top.is_none() => {
+                return Some(match last {
+                    "(" => 0,
+                    "," => commas,
+                    _ => commas + 1,
+                });
+            }
+            ")" | "]" | "}" => {
+                let pair = match top {
+                    Some(b'(') => ")",
+                    Some(b'[') => "]",
+                    Some(b'{') => "}",
+                    _ => return None,
+                };
+                if token != pair {
+                    return None;
+                }
+                len -= 1;
+                None
+            }
+            ">" if last != "-" && top == Some(b'<') => {
+                len -= 1;
+                None
+            }
+            "," if top.is_none() => {
+                commas += 1;
+                None
+            }
+            _ => None,
+        };
+        if let Some(bracket) = opened {
+            *stack.get_mut(len)? = bracket;
+            len += 1;
+        }
+        before_last = last;
+        last = token.as_str();
+    }
+    None
+}
+
+/// alloc's inherent methods of `[T]`, `str` and `CStr` (and of their
+/// boxes), which any crate whose graph loads alloc reaches through a
+/// slice, `str` or `CStr` (td-alloc's owners deref to one), with the
+/// arguments each takes; `None` where a closure argument defeats
+/// counting them.
+const ALLOC_INHERENT: &[(&str, Option<usize>, &str)] = &[
+    ("concat", Some(0), "allocating-conversion"),
+    ("to_vec", Some(0), "allocating-conversion"),
+    ("to_vec_in", Some(1), "allocating-conversion"),
+    ("into_vec", Some(0), "allocating-conversion"),
+    ("into_string", Some(0), "allocating-conversion"),
+    ("into_boxed_bytes", Some(0), "allocating-conversion"),
+    ("to_string_lossy", Some(0), "allocating-conversion"),
+    ("into_c_string", Some(0), "allocating-conversion"),
+    ("to_lowercase", Some(0), "allocating-conversion"),
+    ("to_uppercase", Some(0), "allocating-conversion"),
+    ("to_ascii_lowercase", Some(0), "allocating-conversion"),
+    ("to_ascii_uppercase", Some(0), "allocating-conversion"),
+    ("into_boxed_slice", Some(0), "allocating-conversion"),
+    ("into_boxed_str", Some(0), "allocating-conversion"),
+    ("join", Some(1), "allocating-conversion"),
+    ("connect", Some(1), "allocating-conversion"),
+    ("repeat", Some(1), "allocating-conversion"),
+    ("replace", Some(2), "allocating-conversion"),
+    ("replacen", Some(3), "allocating-conversion"),
+    ("sort", Some(0), "unchecked-growth-or-clone"),
+    ("sort_by", None, "unchecked-growth-or-clone"),
+    ("sort_by_key", None, "unchecked-growth-or-clone"),
+    ("sort_by_cached_key", None, "unchecked-growth-or-clone"),
+];
+
+/// In a budget-only crate, an alloc inherent method (`r#` spelling
+/// included) called as one: on a receiver with the arity it takes or one
+/// `call_arity` cannot tell, or by any path but `core::mem::replace`
+/// (an alias, import, projection or `Self` can name `str` or a slice by
+/// any word); or named anywhere inside a macro (`in_macro`), where a
+/// fragment can make it a method or path segment and a matcher can
+/// drop the `.` or `fn` written before it.
+fn alloc_inherent(tokens: &[String], i: usize, in_macro: bool) -> Option<&'static str> {
+    let token = tokens.get(i)?;
+    let &(_, arity, category) = ALLOC_INHERENT.iter().find(|(name, ..)| name == token)?;
+    let at = |n: usize| tokens.get(n).map(String::as_str);
+    let start = i
+        .checked_sub(2)
+        .filter(|&r| at(r) == Some("r") && at(r + 1) == Some("#"))
+        .unwrap_or(i);
+    let back = |n: usize| start.checked_sub(n).and_then(at);
+    let before = back(1);
+    let next = at(i + 1);
+    // `core` names only the core crate there (`budget_only_source`).
+    let mem_replace = token == "replace"
+        && [back(2), back(3), back(4), back(5), back(6)]
+            == [Some(":"), Some("mem"), Some(":"), Some(":"), Some("core")];
+    let path = before == Some(":") && back(2) == Some(":") && !mem_replace;
+    let method = before == Some(".")
+        && (next == Some(":")
+            || (next == Some("(")
+                && arity.is_none_or(|n| call_arity(tokens, i + 1).is_none_or(|k| k == n))));
+    (path || method || in_macro).then_some(category)
+}
+
+/// For each token, whether it lies inside a `macro_rules!` body or a
+/// macro invocation's delimiters, where a fragment can stand for any
+/// word. A keyword before `!(` is a negation, not an invocation, unless
+/// written raw.
+fn in_macro(tokens: &[String]) -> Vec<bool> {
+    let mut flags = Vec::new();
+    // Each open delimiter's flag, innermost last, as bits of a fixed
+    // stack; past its depth every token counts as inside.
+    let mut opened = 0u128;
+    let mut depth = 0u32;
+    let mut inside = 0u32;
+    for (i, token) in tokens.iter().enumerate() {
+        let back = |n: usize| {
+            i.checked_sub(n)
+                .and_then(|n| tokens.get(n))
+                .map(String::as_str)
+        };
+        let word = |t: Option<&str>| {
+            t.is_some_and(|t| {
+                t.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                    && ![
+                        "if", "while", "match", "return", "in", "else", "break", "let",
+                    ]
+                    .contains(&t)
+            })
+        };
+        let flag = match token.as_str() {
+            "(" | "[" | "{" => {
+                // `r#if!(..)` invokes, and `macro_rules! r#m` defines, a
+                // macro whatever word follows the `r#`.
+                let raw = |n: usize| back(n + 1) == Some("#") && back(n + 2) == Some("r");
+                let invoked = back(1) == Some("!") && (word(back(2)) || raw(2));
+                let defined = (back(2) == Some("!") && back(3) == Some("macro_rules"))
+                    || (raw(1) && back(4) == Some("!") && back(5) == Some("macro_rules"));
+                let opens = invoked || defined;
+                let flag = inside > 0 || opens || depth >= 128;
+                if depth < 128 && opens {
+                    opened |= 1 << depth;
+                    inside += 1;
+                }
+                depth = depth.saturating_add(1);
+                flag
+            }
+            ")" | "]" | "}" => {
+                let flag = inside > 0 || depth > 128;
+                depth = depth.saturating_sub(1);
+                if depth < 128 && opened & (1 << depth) != 0 {
+                    opened &= !(1 << depth);
+                    inside = inside.saturating_sub(1);
+                }
+                flag
+            }
+            _ => inside > 0 || depth >= 128,
+        };
+        flags.push(flag);
+    }
+    flags
+}
+
+/// Production code with its literals blanked but for an `L` where each
+/// run of blanked bytes begins, so a literal still counts as an argument.
+fn marked_literals(source: &str) -> String {
+    let code = td_engine::embed_scan::production_code(source);
+    let blanked = td_engine::embed_scan::blank_literals(&code);
+    let mut out = blanked.clone().into_bytes();
+    let mut inside = false;
+    for (i, (&o, &b)) in code.as_bytes().iter().zip(blanked.as_bytes()).enumerate() {
+        let literal = o != b' ' && b == b' ';
+        if literal && !inside {
+            if let Some(byte) = out.get_mut(i) {
+                *byte = b'L';
+            }
+        }
+        inside = literal;
+    }
+    String::from_utf8(out).unwrap_or(blanked)
+}
+
+fn operations_in(source: &str, budget_only: bool) -> BTreeMap<String, usize> {
+    let code = if budget_only {
+        marked_literals(source)
+    } else {
+        td_engine::embed_scan::blank_literals(&td_engine::embed_scan::production_code(source))
+    };
     let tokens = tokens(&code);
+    let macros = if budget_only {
+        in_macro(&tokens)
+    } else {
+        Vec::new()
+    };
     let mut counts = BTreeMap::new();
     for (i, token) in tokens.iter().enumerate() {
         let before = i
@@ -38,6 +252,13 @@ fn operations(source: &str) -> BTreeMap<String, usize> {
             .and_then(|n| tokens.get(n))
             .map(String::as_str);
         let next = tokens.get(i + 1).map(String::as_str);
+        if budget_only {
+            let in_macro = macros.get(i).copied().unwrap_or(false);
+            if let Some(category) = alloc_inherent(&tokens, i, in_macro) {
+                *counts.entry(category.to_string()).or_insert(0) += 1;
+                continue;
+            }
+        }
         let category = if ["alloc", "alloc_zeroed", "realloc", "dealloc"].contains(&token.as_str())
             && next == Some("(")
             && before != Some(".")
@@ -142,6 +363,9 @@ fn operations(source: &str) -> BTreeMap<String, usize> {
         } else {
             None
         };
+        // A name only a std receiver gives these meanings, and no
+        // budget-only code holds one but through a call counted above.
+        let category = category.filter(|c| !(budget_only && METHOD_OPERATIONS.contains(c)));
         if let Some(category) = category {
             *counts.entry(category.to_string()).or_insert(0) += 1;
         }
@@ -149,7 +373,12 @@ fn operations(source: &str) -> BTreeMap<String, usize> {
     counts
 }
 
-fn walk(root: &Path, path: &Path, inventory: &mut Inventory) -> Result<(), String> {
+fn walk(
+    root: &Path,
+    path: &Path,
+    budget_only: bool,
+    inventory: &mut Inventory,
+) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!(
@@ -167,7 +396,7 @@ fn walk(root: &Path, path: &Path, inventory: &mut Inventory) -> Result<(), Strin
             ) {
                 continue;
             }
-            walk(root, &entry.path(), inventory)?;
+            walk(root, &entry.path(), budget_only, inventory)?;
         }
     } else if path.extension().is_some_and(|e| e == "rs") {
         let relative = path
@@ -177,8 +406,254 @@ fn walk(root: &Path, path: &Path, inventory: &mut Inventory) -> Result<(), Strin
             .ok_or("non-UTF-8 allocation scan path")?
             .to_string();
         let source = fs::read_to_string(path).map_err(|e| format!("{relative}: {e}"))?;
-        for (operation, count) in operations(&source) {
+        if budget_only {
+            budget_only_source(&source).map_err(|error| format!("{relative}: {error}"))?;
+        }
+        for (operation, count) in operations_in(&source, budget_only) {
             inventory.insert((relative.clone(), operation), count);
+        }
+    }
+    Ok(())
+}
+
+/// Crates whose production code names neither `std` nor `alloc`, so no
+/// std heap type, `vec!`, `format!`, `ToOwned` or `ToString` is in scope
+/// there. Such a crate still loads alloc through td-alloc, so alloc's
+/// inherent `[T]`, `str` and `CStr` methods (`to_vec`, `join`, ...)
+/// stay reachable through any slice, `str` or `CStr`, td-alloc's owners'
+/// included: those are counted as methods of their arity, by any path
+/// and anywhere in a macro (`alloc_inherent`).
+/// What else allocates needs a std receiver (`push`, `clone`, `collect`,
+/// `try_reserve`, `with_capacity`), which such code can only get through
+/// a call counted there or a td-alloc helper it may not name, so those
+/// names are not counted: on td-alloc's owners they are admitted growth.
+/// The guard holds the premise (td-alloc/DESIGN.md, "Adoption and
+/// enforcement").
+const BUDGET_ONLY_CRATES: &[&str] = &["td-js", "td-math"];
+/// The operations recognized by a method's name alone, which only a std
+/// collection could make allocate.
+const METHOD_OPERATIONS: &[&str] = &[
+    "allocating-conversion",
+    "unchecked-growth-or-clone",
+    "direct-reservation",
+    "allocating-constructor",
+];
+/// td-alloc's public helper functions (`td-alloc/src/lib.rs`), which
+/// take or make std collections but for `format_into`, whose caller
+/// slice a budget-only crate has no use for; it names none of them.
+const STD_COLLECTION_HELPERS: &[&str] = &[
+    "reserve_vec",
+    "reserve_vec_exact",
+    "with_capacity_in",
+    "filled_vec",
+    "copy_vec",
+    "push_in",
+    "extend_from_slice_in",
+    "resize_in",
+    "push_back",
+    "reserve_string_in",
+    "push_str_in",
+    "string_in",
+    "format_into",
+    "format_in",
+    "write_fmt_in",
+];
+
+fn budget_only_crate(root: &Path, name: &str) -> Result<(), String> {
+    let dir = root.join(name);
+    for extra in ["build.rs", "src/main.rs", "src/bin"] {
+        if fs::symlink_metadata(dir.join(extra)).is_ok() {
+            return Err(format!("{name}: a budget-only crate has no {extra}"));
+        }
+    }
+    let manifest =
+        fs::read_to_string(dir.join("Cargo.toml")).map_err(|e| format!("{name}: {e}"))?;
+    budget_only_manifest(&manifest).map_err(|error| format!("{name}/Cargo.toml: {error}"))?;
+    let lib = fs::read_to_string(dir.join("src/lib.rs")).map_err(|e| format!("{name}: {e}"))?;
+    budget_only_root(&lib).map_err(|error| format!("{name}/src/lib.rs: {error}"))
+}
+
+/// One library at `src/lib.rs`, no build script or other target, and
+/// dependencies among the budget-only crates and td-alloc. The reading
+/// is by line, so what TOML could spell past it is refused: a key before
+/// the first table, a quoted or dotted key (`"build"`, `lib.path`), and a
+/// multi-line string, whose lines could pose as a table.
+fn budget_only_manifest(manifest: &str) -> Result<(), String> {
+    if manifest.contains("\"\"\"") || manifest.contains("'''") {
+        return Err("a budget-only crate's manifest has no multi-line string".into());
+    }
+    let mut section = "";
+    for line in manifest.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            if !matches!(
+                line,
+                "[package]"
+                    | "[workspace]"
+                    | "[lib]"
+                    | "[dependencies]"
+                    | "[dev-dependencies]"
+                    | "[package.metadata.td-gate]"
+                    | "[lints.rust]"
+                    | "[lints.clippy]"
+            ) {
+                return Err(format!("a budget-only crate has no {line} table"));
+            }
+            section = line;
+            continue;
+        }
+        let key = line.split('=').next().unwrap_or("").trim();
+        if section.is_empty()
+            || key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "a budget-only crate's manifest sets only bare keys inside a table: {line}"
+            ));
+        }
+        if (section == "[package]" && key == "build") || (section == "[lib]" && key == "path") {
+            return Err(format!("a budget-only crate sets no {section} {key}"));
+        }
+        if section == "[dependencies]" {
+            let compact: String = line.split_whitespace().collect();
+            let plain = format!("{key}={{path=\"../{key}\"}}");
+            if (key != "td-alloc" && !BUDGET_ONLY_CRATES.contains(&key)) || compact != plain {
+                return Err(format!(
+                    "a budget-only crate depends only on td-alloc and budget-only crates, each as {{ path = \"../NAME\" }}: {line}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The root declares `no_std` among its leading inner attributes.
+fn budget_only_root(source: &str) -> Result<(), String> {
+    let code =
+        td_engine::embed_scan::blank_literals(&td_engine::embed_scan::production_code(source));
+    let compact: String = code.split_whitespace().collect();
+    let mut rest = compact.as_str();
+    while rest.starts_with("#![") {
+        // The whole attribute, to its `]` at depth zero.
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        let attr = rest.get(..end).unwrap_or("");
+        if attr == "#![no_std]" || attr == "#![cfg_attr(not(test),no_std)]" {
+            return Ok(());
+        }
+        rest = rest.get(end..).unwrap_or("");
+    }
+    Err("a budget-only crate's root declares no_std before its first item".into())
+}
+
+/// Directories the scan skips as test code, which no production module
+/// of a budget-only crate may be.
+const SKIPPED_MODULES: &[&str] = &["tests", "benches", "examples", "target"];
+
+fn budget_only_source(source: &str) -> Result<(), String> {
+    let code =
+        td_engine::embed_scan::blank_literals(&td_engine::embed_scan::production_code(source));
+    let tokens = tokens(&code);
+    let macros = in_macro(&tokens);
+    let mut attribute_depth = 0usize;
+    let mut in_use = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let at = |n: usize| tokens.get(n).map(String::as_str);
+        let next = at(i + 1);
+        match token.as_str() {
+            // `use<..>` captures generics; it imports nothing.
+            "use" if next != Some("<") => in_use = true,
+            ";" => in_use = false,
+            _ => {}
+        }
+        if attribute_depth == 0
+            && token == "["
+            && (i.checked_sub(1).and_then(at) == Some("#")
+                || (i.checked_sub(1).and_then(at) == Some("!")
+                    && i.checked_sub(2).and_then(at) == Some("#")))
+        {
+            attribute_depth = 1;
+        } else if attribute_depth > 0 {
+            match token.as_str() {
+                "[" => attribute_depth += 1,
+                "]" => attribute_depth -= 1,
+                "path" if next == Some("=") => {
+                    return Err("budget-only code mounts no file by a path attribute".into());
+                }
+                _ => {}
+            }
+        }
+        // A macro can assemble `include!` from an `include` fragment.
+        if matches!(token.as_str(), "std" | "alloc" | "extern" | "include")
+            || STD_COLLECTION_HELPERS.contains(&token.as_str())
+        {
+            return Err(format!(
+                "budget-only code names no {token}: it reaches the heap through td-alloc's owners"
+            ));
+        }
+        // `core::mem::replace` is the one path `alloc_inherent` admits,
+        // so `core` must be the core crate: a path's root before a named
+        // segment, or what a `use` imports whole; never an item, import,
+        // segment (`r#` spelling included), metavariable or generic
+        // parameter (`<core: ::Tr<mem = str>>`), and never inside a
+        // macro, whose matcher can split a path-shaped `core::x` into a
+        // name it binds (`use self::shim as $c;`).
+        if token == "core" {
+            let start = i
+                .checked_sub(2)
+                .filter(|&r| at(r) == Some("r") && at(r + 1) == Some("#"))
+                .unwrap_or(i);
+            let back = |n: usize| start.checked_sub(n).and_then(at);
+            let named =
+                at(i + 3).is_some_and(|t| t.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+            let root = if in_use {
+                back(1) == Some("use")
+                    || [back(1), back(2), back(3)] == [Some(":"), Some(":"), Some("use")]
+            } else {
+                [back(2), back(1)] != [Some(":"), Some(":")]
+                    && next == Some(":")
+                    && at(i + 2) == Some(":")
+                    && named
+            };
+            if !root || macros.get(i).copied().unwrap_or(true) {
+                return Err("budget-only code names core only as the root of a path".into());
+            }
+        }
+        // `mod r#tests` names the same directory.
+        let name = if next == Some("r") && at(i + 2) == Some("#") {
+            at(i + 3)
+        } else {
+            next
+        };
+        if token == "mod" && name.is_some_and(|n| SKIPPED_MODULES.contains(&n)) {
+            return Err(format!(
+                "budget-only code declares no production module {}: the scan skips it",
+                name.unwrap_or("")
+            ));
+        }
+        // A macro's fragments could assemble a path attribute and a
+        // module from words the scan above cannot see together, but the
+        // `mod` itself must be written in the body or the invocation.
+        if token == "mod" && macros.get(i).copied().unwrap_or(true) {
+            return Err("budget-only code declares no module inside a macro".into());
         }
     }
     Ok(())
@@ -195,7 +670,11 @@ fn inventory(root: &Path) -> Result<Inventory, String> {
         if ["builder", "recipes", "engine", "net"].contains(&name) || name.starts_with("td-") {
             let path = entry.path();
             if path.join("Cargo.toml").is_file() {
-                walk(root, &path, &mut out)?;
+                let budget_only = BUDGET_ONLY_CRATES.contains(&name);
+                if budget_only {
+                    budget_only_crate(root, name)?;
+                }
+                walk(root, &path, budget_only, &mut out)?;
             }
         }
     }
@@ -856,5 +1335,625 @@ mod tests {
         )
         .unwrap();
         assert!(check(root).unwrap_err().contains("new.rs"));
+    }
+
+    const BUDGET_ONLY_MANIFEST: &str = "[package]\nname = \"td-js\"\n\n[lib]\ndoctest = false\n\n[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-math = { path = \"../td-math\" }\n";
+    /// Methods spelled like std growth, each on td-alloc's storage or a
+    /// type of td-js's own: the false positives budget-only crates shed.
+    /// `concat(a, b)`, `join()` and `replace(x)` have arities alloc's
+    /// methods of those names do not, and `mem::replace` is core's.
+    const BUDGET_ONLY_BODY: &str = "fn f() { heap.collect()?; heap.concat(a, b)?; units.clone().next(); v.try_reserve(1)?; v.try_reserve_exact(1)?; BudgetVec::with_capacity(&b, 4)?; arena.insert(x); s.push(u); ValueKind::String; t.join(); o.replace(x); core::mem::replace(&mut a, b); }";
+
+    fn budget_only_root_dir() -> crate::test_temp::TempDir {
+        let temp = crate::test_temp::TempDir::new("allocation-budget-only").unwrap();
+        let root = temp.path();
+        for name in ["td-js", "td-example"] {
+            fs::create_dir_all(root.join(name).join("src")).unwrap();
+            fs::write(
+                root.join(name).join("src/lib.rs"),
+                "//! A crate.\n#![cfg_attr(not(test), no_std)]\n#![forbid(unsafe_code)]\nmod heap;\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\nmod more { use std::vec::Vec; }\n",
+            )
+            .unwrap();
+            fs::write(root.join(name).join("src/heap.rs"), BUDGET_ONLY_BODY).unwrap();
+        }
+        fs::write(root.join("td-js/Cargo.toml"), BUDGET_ONLY_MANIFEST).unwrap();
+        fs::write(
+            root.join("td-example/Cargo.toml"),
+            "[package]\nname = \"td-example\"\n",
+        )
+        .unwrap();
+        temp
+    }
+
+    #[test]
+    fn budget_only_crates_shed_method_named_false_positives() {
+        let temp = budget_only_root_dir();
+        let found = inventory(temp.path()).unwrap();
+        assert!(
+            !found.keys().any(|(path, _)| path.starts_with("td-js/")),
+            "{found:?}"
+        );
+        // The same body anywhere else still counts every name.
+        for operation in [
+            "allocating-conversion",
+            "unchecked-growth-or-clone",
+            "direct-reservation",
+            "allocating-constructor",
+        ] {
+            assert!(
+                found.contains_key(&("td-example/src/heap.rs".to_string(), operation.to_string())),
+                "{operation}"
+            );
+        }
+    }
+
+    /// alloc's `[T]` and `str` methods stay reachable in a budget-only
+    /// crate (td-alloc loads alloc, and its owners deref to slices), so
+    /// each is counted there, called as a method of its arity or by
+    /// path; so are the allocation macros.
+    #[test]
+    fn budget_only_crates_count_alloc_inherent_methods() {
+        for (body, operation) in [
+            ("fn f() { b.to_vec().len(); }", "allocating-conversion"),
+            ("fn f() { s.repeat(3); }", "allocating-conversion"),
+            ("fn f() { parts.concat(); }", "allocating-conversion"),
+            ("fn f() { parts.join(\",\"); }", "allocating-conversion"),
+            (
+                "fn f() { s.replace(\"a\", \"b\"); }",
+                "allocating-conversion",
+            ),
+            (
+                "fn f() { s.replacen(\"a\", \"b\", 1); }",
+                "allocating-conversion",
+            ),
+            ("fn f() { s.to_lowercase(); }", "allocating-conversion"),
+            (
+                "fn f() { s.to_ascii_uppercase(); }",
+                "allocating-conversion",
+            ),
+            ("fn f() { b.into_boxed_slice(); }", "allocating-conversion"),
+            ("fn f() { c.to_string_lossy(); }", "allocating-conversion"),
+            ("fn f() { c.into_c_string(); }", "allocating-conversion"),
+            ("fn f() { b.into_vec(); }", "allocating-conversion"),
+            ("fn f() { s.into_string(); }", "allocating-conversion"),
+            ("fn f() { s.into_boxed_bytes(); }", "allocating-conversion"),
+            ("fn f() { b.to_vec_in(a); }", "allocating-conversion"),
+            ("fn f() { b.to_vec::<>(); }", "allocating-conversion"),
+            (
+                "fn f() { names.map(str::to_lowercase); }",
+                "allocating-conversion",
+            ),
+            ("fn f() { <[u8]>::to_vec(&b); }", "allocating-conversion"),
+            ("fn f() { v.sort(); }", "unchecked-growth-or-clone"),
+            (
+                "fn f() { v.sort_by(|a, b| a.cmp(b)); }",
+                "unchecked-growth-or-clone",
+            ),
+            (
+                "fn f() { v.sort_by_cached_key(|a| *a); }",
+                "unchecked-growth-or-clone",
+            ),
+            ("fn f() { vec![1]; }", "allocation-macro"),
+        ] {
+            let temp = budget_only_root_dir();
+            fs::write(temp.path().join("td-js/src/heap.rs"), body).unwrap();
+            let found = inventory(temp.path()).unwrap();
+            assert_eq!(
+                found.get(&("td-js/src/heap.rs".to_string(), operation.to_string())),
+                Some(&1),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_arity_counts_top_level_arguments() {
+        let arity = |s: &str| call_arity(&tokens(s), 0);
+        assert_eq!(arity("()"), Some(0));
+        assert_eq!(arity("(a)"), Some(1));
+        assert_eq!(arity("(a, f(b, c), [d, e])"), Some(3));
+        assert_eq!(arity("(a, b,)"), Some(2));
+        assert_eq!(arity("(a"), None);
+        assert_eq!(arity("x"), None);
+        // Generics nested in a turbofish, and `->` inside one.
+        assert_eq!(arity("(make::<Result<A, B>, C>())"), Some(1));
+        assert_eq!(arity("(f::<Result<A, B>, C>(x), y)"), Some(2));
+        assert_eq!(arity("(make::<fn() -> u8, u8>())"), Some(1));
+        assert_eq!(arity("(f::<{ N > 3 }, u8>(), y)"), Some(2));
+        // What it cannot tell: a qualified path, a comparison, a closure.
+        assert_eq!(arity("(<T as Trait<A, B>>::SEP)"), None);
+        assert_eq!(arity("(a < b, c)"), None);
+        assert_eq!(arity("(|a, b| a)"), None);
+        assert_eq!(arity("(f(a < b, c > d), e)"), Some(2));
+        assert_eq!(arity("(a, f::<A)"), None);
+    }
+
+    #[test]
+    fn budget_only_crates_refuse_every_way_to_a_std_heap() {
+        for (body, refusal) in [
+            ("extern crate alloc;", "names no extern"),
+            ("use alloc::vec::Vec;", "names no alloc"),
+            (
+                "fn f() { let v = std::vec::Vec::<u8>::new(); }",
+                "names no std",
+            ),
+            (
+                "fn f() { let mut v = td_alloc::copy_vec(&a, &[1])?; v.push(2); }",
+                "names no copy_vec",
+            ),
+            (
+                "fn f() { td_alloc::push_in(&a, &mut v, 1)?; }",
+                "names no push_in",
+            ),
+            ("include!(\"other.rs\");", "names no include"),
+            ("#[path = \"other.rs\"] mod other;", "by a path attribute"),
+            (
+                "#[cfg_attr(not(test), path = \"../../td-std/src/lib.rs\")] mod other;",
+                "by a path attribute",
+            ),
+            ("mod tests;", "production module tests"),
+            ("pub mod benches { }", "production module benches"),
+        ] {
+            let temp = budget_only_root_dir();
+            fs::write(temp.path().join("td-js/src/heap.rs"), body).unwrap();
+            let error = inventory(temp.path()).unwrap_err();
+            assert!(
+                error.contains("td-js/src/heap.rs") && error.contains(refusal),
+                "{body}: {error}"
+            );
+        }
+        for (path, text, refusal) in [
+            ("td-js/src/lib.rs", "mod heap;", "declares no_std"),
+            (
+                "td-js/src/lib.rs",
+                "#![cfg_attr(feature = \"x\", no_std)]\nmod heap;",
+                "declares no_std",
+            ),
+            (
+                "td-js/src/lib.rs",
+                "const X: &str = \"#![no_std]\";\nmod heap;",
+                "declares no_std",
+            ),
+            (
+                "td-js/src/lib.rs",
+                "mod heap;\nmod m { #![no_std] }",
+                "declares no_std",
+            ),
+            (
+                "td-js/src/lib.rs",
+                "mod heap;\nmod m {\n    #![allow(dead_code)]\n    #![no_std]\n}",
+                "declares no_std",
+            ),
+            ("td-js/src/main.rs", "fn main() {}", "has no src/main.rs"),
+            ("td-js/build.rs", "fn main() {}", "has no build.rs"),
+            (
+                "td-js/Cargo.toml",
+                "[package]\nname = \"td-js\"\n[dependencies]\ntd-json = { path = \"../td-json\" }\n",
+                "depends only on",
+            ),
+            (
+                "td-js/Cargo.toml",
+                "[package]\nname = \"td-js\"\n[dependencies]\ntd-alloc = { path = \"../td-std\", package = \"td-std\" }\n",
+                "depends only on",
+            ),
+            (
+                "td-js/Cargo.toml",
+                "[package]\nname = \"td-js\"\n[dependencies]\ntd-alloc = { path = \"../td-std\" }\n",
+                "depends only on",
+            ),
+            (
+                "td-js/Cargo.toml",
+                "[package]\nname = \"td-js\"\n[build-dependencies]\ntd-alloc = { path = \"../td-alloc\" }\n",
+                "no [build-dependencies] table",
+            ),
+            (
+                "td-js/Cargo.toml",
+                "[package]\nname = \"td-js\"\nbuild = \"gen.rs\"\n",
+                "sets no [package] build",
+            ),
+            (
+                "td-js/Cargo.toml",
+                "[package]\nname = \"td-js\"\n[lib]\npath = \"lib.rs\"\n",
+                "sets no [lib] path",
+            ),
+            (
+                "td-js/Cargo.toml",
+                "[package]\nname = \"td-js\"\n[[bin]]\nname = \"x\"\n",
+                "no [[bin]] table",
+            ),
+        ] {
+            let temp = budget_only_root_dir();
+            fs::write(temp.path().join(path), text).unwrap();
+            let error = inventory(temp.path()).unwrap_err();
+            assert!(
+                error.contains("td-js") && error.contains(refusal),
+                "{path}: {error}"
+            );
+        }
+    }
+    /// Each public item, impl, alias, trait and enum in `code`, as its
+    /// tokens: an item's signature to its body or `;` (a function's
+    /// where-clause included), a field to its comma at depth zero, a
+    /// `use` to its `;`, and a trait or enum whole.
+    fn public_surface(code: &str) -> Vec<Vec<String>> {
+        let words = tokens(&td_engine::embed_scan::blank_literals(
+            &td_engine::embed_scan::production_code(code),
+        ));
+        let at = |n: usize| words.get(n).map(String::as_str);
+        let mut items = Vec::new();
+        let mut i = 0;
+        while let Some(word) = at(i) {
+            let prev = i.checked_sub(1).and_then(at);
+            let starts = (word == "pub" && at(i + 1) != Some("("))
+                || (matches!(word, "impl" | "type")
+                    && matches!(prev, None | Some("}" | ";" | "{" | "]" | "unsafe")));
+            if !starts {
+                i += 1;
+                continue;
+            }
+            let (mut paren, mut angle, mut brace) = (0usize, 0usize, 0usize);
+            let mut kind = "";
+            let mut item = Vec::new();
+            while let Some(t) = at(i) {
+                item.push(t.to_string());
+                let last = i.checked_sub(1).and_then(at);
+                i += 1;
+                if kind.is_empty() && paren == 0 && matches!(t, "fn" | "use" | "trait" | "enum") {
+                    kind = t;
+                }
+                let whole = matches!(kind, "use" | "trait" | "enum");
+                match t {
+                    "(" | "[" => paren += 1,
+                    ")" | "]" => paren = paren.saturating_sub(1),
+                    "<" => angle += 1,
+                    ">" if !matches!(last, Some("-" | "=")) => angle = angle.saturating_sub(1),
+                    "{" if whole => brace += 1,
+                    "}" if brace > 0 => {
+                        brace -= 1;
+                        if brace == 0 && kind != "use" {
+                            break;
+                        }
+                    }
+                    "{" | "}" if paren == 0 => break,
+                    ";" if paren == 0 && brace == 0 => break,
+                    "," if paren == 0
+                        && angle == 0
+                        && brace == 0
+                        && !matches!(kind, "fn" | "use") =>
+                    {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            items.push(item);
+        }
+        items
+    }
+
+    /// The std collections a public td-alloc item may not name. `IntoIter`
+    /// is spelled by every `IntoIterator` impl, so only a bare one (std's,
+    /// imported) counts.
+    fn names_std_collection(item: &[String]) -> bool {
+        item.iter().enumerate().any(|(i, w)| {
+            let prev = i
+                .checked_sub(1)
+                .and_then(|n| item.get(n))
+                .map(String::as_str);
+            [
+                "Vec",
+                "String",
+                "VecDeque",
+                "Box",
+                "Rc",
+                "Arc",
+                "Cow",
+                "BTreeMap",
+                "BTreeSet",
+                "HashMap",
+                "HashSet",
+                "BinaryHeap",
+                "LinkedList",
+                "vec",
+                "string",
+                "collections",
+                "td_std",
+            ]
+            .contains(&w.as_str())
+                || (w == "IntoIter" && !matches!(prev, Some("type" | ":")))
+        })
+    }
+
+    /// The free functions a helpers source declares public at its top
+    /// level, `const`, `unsafe` or `extern` ones included.
+    fn public_functions(code: &str) -> Vec<String> {
+        let code =
+            td_engine::embed_scan::blank_literals(&td_engine::embed_scan::production_code(code));
+        code.lines()
+            .filter(|line| line.starts_with("pub ") || line.starts_with("pub\t"))
+            .filter_map(|line| {
+                let words = tokens(line);
+                let at = words.iter().position(|w| w == "fn")?;
+                let qualified = words
+                    .get(1..at)?
+                    .iter()
+                    .all(|w| matches!(w.as_str(), "const" | "unsafe" | "async" | "extern"));
+                qualified.then(|| words.get(at + 1).cloned()).flatten()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn td_alloc_surface_reading_sees_whole_items() {
+        let found = |code: &str| {
+            public_surface(code)
+                .iter()
+                .filter(|item| names_std_collection(item))
+                .count()
+        };
+        // Parameters past the first line, return types, where-clauses,
+        // trait methods, enum variants, fields and the wider collections.
+        for code in [
+            "impl<K> M<K> {\n    pub fn get<F>(\n        &mut self,\n        key: K,\n        f: F,\n    ) -> Result<&mut Vec<u8>, Error>\n    where\n        F: FnOnce(),\n    {\n    }\n}",
+            "pub fn f<F>(x: F) -> u8\nwhere\n    F: Into<u8>,\n    F: Into<Vec<u8>>,\n{\n}",
+            "pub trait T {\n    fn f(&self) -> Vec<u8>;\n}",
+            "pub enum E {\n    A,\n    B(Vec<u8>),\n}",
+            "pub struct S {\n    pub a: u8,\n    pub b: BTreeSet<u8>,\n}",
+            "pub struct S(pub HashSet<u8>);",
+            "use td_std::vec::IntoIter;\npub fn f() -> IntoIter<u8> {}",
+            "pub const fn f() -> BinaryHeap<u8> {}",
+        ] {
+            assert_eq!(found(code), 1, "{code}");
+        }
+        for code in [
+            "impl<T> IntoIterator for B<T> {\n    type IntoIter = It<T>;\n    fn into_iter(self) -> Self::IntoIter {}\n}",
+            "pub(super) fn vector<T>(out: &mut Vec<T>) {}",
+            "pub use storage::{\n    Arena, BudgetVec,\n};",
+        ] {
+            assert_eq!(found(code), 0, "{code}");
+        }
+        assert_eq!(
+            public_functions("pub fn a() {}\npub const fn b() {}\npub unsafe fn c<T>() {}\npub struct D;\npub(super) fn e() {}\n    pub fn method() {}\n"),
+            ["a", "b", "c"]
+        );
+    }
+
+    /// The helpers a budget-only crate may not name are td-alloc's surface
+    /// over std collections as far as a reading of its sources finds: its
+    /// mounted helpers' public free functions, with no re-export, alias or
+    /// module beside them, and no other public item, impl, associated
+    /// type, trait or enum of td-alloc naming a std collection.
+    #[test]
+    fn std_collection_helpers_cover_td_allocs_std_surface() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../td-alloc/src");
+        let helpers = fs::read_to_string(root.join("lib.rs")).unwrap();
+        let mut named = public_functions(&helpers);
+        let mut listed = STD_COLLECTION_HELPERS.to_vec();
+        named.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(named, listed);
+        for refused in ["pub use", "pub type", "pub mod"] {
+            assert!(!helpers.contains(refused), "{refused}");
+        }
+        let mut sources = 0;
+        for entry in fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            sources += 1;
+            for item in public_surface(&fs::read_to_string(&path).unwrap()) {
+                // A listed helper is the one public item that may.
+                let helper = item.iter().position(|w| w == "fn").is_some_and(|f| {
+                    item.get(f + 1)
+                        .is_some_and(|name| STD_COLLECTION_HELPERS.contains(&name.as_str()))
+                });
+                assert!(
+                    helper || !names_std_collection(&item),
+                    "{}: {}",
+                    path.display(),
+                    item.join(" ")
+                );
+            }
+        }
+        assert!(sources >= 5);
+    }
+
+    #[test]
+    fn budget_only_crates_refuse_hidden_mounts_and_aliases() {
+        for (body, refusal) in [
+            (
+                "macro_rules! m { ($($a:tt)*) => { #[$($a)*] mod other; } }",
+                "module inside a macro",
+            ),
+            ("mod r#tests;", "production module tests"),
+            // The fragments assemble `#[path = "..."] mod other;`.
+            (
+                "macro_rules! m { ($p:ident, $e:tt, $f:literal, $k:tt, $n:ident) => { #[$p $e $f] $k $n; }; } m!(path, =, \"../../td-std/src/lib.rs\", mod, other);",
+                "module inside a macro",
+            ),
+            ("fn f() { m![{ mod other; }] }", "module inside a macro"),
+            (
+                "macro_rules! i { ($m:ident, $b:tt, $f:literal) => { $m $b ($f); } } i!(include, !, \"other.rs\");",
+                "names no include",
+            ),
+            ("mod core { pub mod mem {} }", "core only as the root"),
+            ("use crate::shim::core;", "core only as the root"),
+            ("use crate::shim::{core::{self}};", "core only as the root"),
+            ("use crate::shim as core;", "core only as the root"),
+            ("fn f<core>() {}", "core only as the root"),
+            ("fn f() { crate::core::mem::replace(a, b, c); }", "core only as the root"),
+            ("fn f() { crate::r#core::mem::replace(a, b, c); }", "core only as the root"),
+            // A generic parameter shadows the crate: `core::mem` is `str`.
+            (
+                "fn f<core: ::td_math::M<mem = str>>(s: &str) { core::mem::replace(s, \"a\", \"b\"); }",
+                "core only as the root",
+            ),
+            // The matcher splits the path-shaped invocation and imports
+            // a module of `type mem = str;` as `core`.
+            (
+                "macro_rules! alias { ($c:ident :: $($r:tt)*) => { use self::shim as $c; }; } alias!(core::shim);",
+                "core only as the root",
+            ),
+            ("fn f() { m!(core::mem::swap(a, b)) }", "core only as the root"),
+            // A raw name defines or invokes a macro too.
+            (
+                "macro_rules! r#m { ($($a:tt)*) => { #[$($a)*] mod other; } }",
+                "module inside a macro",
+            ),
+            ("fn f() { r#if!{ mod other; } }", "module inside a macro"),
+        ] {
+            let temp = budget_only_root_dir();
+            fs::write(temp.path().join("td-js/src/heap.rs"), body).unwrap();
+            let error = inventory(temp.path()).unwrap_err();
+            assert!(error.contains(refusal), "{body}: {error}");
+        }
+        let temp = budget_only_root_dir();
+        fs::write(
+            temp.path().join("td-js/src/lib.rs"),
+            "#![cfg_attr(any(), x([]#![no_std]))]\nmod heap;",
+        )
+        .unwrap();
+        assert!(inventory(temp.path())
+            .unwrap_err()
+            .contains("declares no_std"));
+        // A macro forwarding its own attributes mounts nothing; arrays
+        // are no slices; `core` as a path's root or a whole import is the
+        // core crate.
+        for body in [
+            "macro_rules! m { ($(#[$doc:meta])* $n:ident) => { $(#[$doc])* fn $n() {} } }",
+            "type Hash = [u8; 32];",
+            "use core::fmt::Write; use core; use ::core::mem; use r#core::cmp; fn f() -> core::cmp::Ordering { S { ops: core::mem::replace(&mut a, b) }; }",
+            // `use<..>` imports nothing, so the body's `core` is a root.
+            "fn f<'a>() -> impl Sized + use<'a> { core::mem::replace(&mut a, b) }",
+        ] {
+            let temp = budget_only_root_dir();
+            fs::write(temp.path().join("td-js/src/heap.rs"), body).unwrap();
+            assert!(
+                !inventory(temp.path())
+                    .unwrap()
+                    .keys()
+                    .any(|(path, _)| path.starts_with("td-js/")),
+                "{body}"
+            );
+        }
+    }
+
+    /// Any word can name `str` or a slice (an alias, an import, a
+    /// projection, `Self`), so every path to an alloc inherent name counts
+    /// but `core::mem::replace`; so does such a name anywhere in a macro,
+    /// where a fragment can make it a method or a matcher drop its `.`
+    /// (a raw-named macro's body included); a field of that name is no
+    /// call.
+    #[test]
+    fn budget_only_crates_count_alloc_inherent_paths_raw_names_and_fragments() {
+        for (body, count) in [
+            (
+                "type S<T> = [T]; type B = S<u8>; fn f() { B::to_vec(&b); }",
+                1,
+            ),
+            (
+                "use core::primitive::str as S; fn f() { S::to_lowercase(s); }",
+                1,
+            ),
+            (
+                "fn f() { <BudgetVec<u8> as core::ops::Deref>::Target::to_vec(&b); }",
+                1,
+            ),
+            (
+                "impl Tr for str { fn f(s: &Self) { Self::repeat(s, 3); } }",
+                1,
+            ),
+            ("use core::mem; fn f() { mem::replace(&mut a, b); }", 1),
+            ("fn f() { u8::to_ascii_uppercase(&b); }", 1),
+            ("fn f() { core::mem::replace(&mut a, b); }", 0),
+            (
+                "fn f() { b.r#to_vec(); s.r#repeat(3); str::r#to_lowercase(s); }",
+                3,
+            ),
+            (
+                "macro_rules! m { ($a:ident) => { x.$a() } } fn f() { m!(to_vec); }",
+                1,
+            ),
+            // A matcher can drop the `.` or `fn` written before the name.
+            (
+                "macro_rules! m { (. $n:ident) => { b.$n() } } fn f() { m!(. to_vec); }",
+                1,
+            ),
+            (
+                "macro_rules! m { (fn $n:ident) => { b.$n() } } fn f() { m!(fn to_vec); }",
+                1,
+            ),
+            (
+                "macro_rules! m { ($r:expr, $a:tt) => { $r.join $a } } fn f() { m!(v, (\",\")); }",
+                1,
+            ),
+            // The body of a raw-named macro is a macro body.
+            (
+                "macro_rules! r#m { ($r:expr, $a:tt) => { $r.to_vec $a } }",
+                1,
+            ),
+            (
+                "fn f() { self.replace = cfg.repeat; node.concat; o.join; }",
+                0,
+            ),
+        ] {
+            let temp = budget_only_root_dir();
+            fs::write(temp.path().join("td-js/src/heap.rs"), body).unwrap();
+            let found = inventory(temp.path()).unwrap();
+            let counted: usize = found
+                .iter()
+                .filter(|((path, _), _)| path == "td-js/src/heap.rs")
+                .map(|(_, n)| n)
+                .sum();
+            assert_eq!(counted, count, "{body}: {found:?}");
+        }
+    }
+
+    /// A budget-only manifest is read by line; whatever TOML could spell
+    /// past that reading is refused.
+    #[test]
+    fn budget_only_manifests_refuse_keys_the_line_reading_misses() {
+        for text in [
+            "dependencies.td-std = { path = \"../td-std\" }\n[package]\nname = \"td-js\"\n",
+            "lib.path = \"other.rs\"\n[package]\nname = \"td-js\"\n",
+            "[package]\nname = \"td-js\"\n\"build\" = \"gen.rs\"\n",
+            "[package]\nname = \"td-js\"\n'build' = \"gen.rs\"\n",
+            "[package]\nname = \"td-js\"\n[lib]\n\"path\" = \"other.rs\"\n",
+            "[package]\nname = \"td-js\"\n[dependencies]\ntd-alloc.path = \"../td-std\"\n",
+            "lib = { path = \"other.rs\" }\n[package]\nname = \"td-js\"\n",
+            "package = { build = \"gen.rs\" }\n",
+            // `build` is still [package]'s: the string ends at `end = """`.
+            "[package]\nname = \"td-js\"\ndescription = \"\"\"\n[dev-dependencies]\nend = \"\"\"\nbuild = \"gen.rs\"\n",
+            "[package]\nname = \"td-js\"\ndescription = '''\n[dev-dependencies]\nend = '''\nbuild = \"gen.rs\"\n",
+        ] {
+            assert!(budget_only_manifest(text).is_err(), "{text}");
+        }
+        budget_only_manifest(BUDGET_ONLY_MANIFEST).unwrap();
+    }
+
+    #[test]
+    fn arity_sees_through_generics_and_counts_macro_fragments() {
+        for body in [
+            "fn f() { s.replace(f::<A, B>(x), \"y\"); }",
+            "fn f() { parts.join(g::<A, B>()); }",
+            "fn f() { s.replace($($t)*); }",
+            "fn f() { b.to_vec($($t)*); }",
+            "fn f() { parts.connect(\",\"); }",
+            "fn f() { parts.join(make::<Result<A, B>, C>()); }",
+            "fn f() { s.replace(f::<Result<A, B>, C>(x), \"y\"); }",
+            "fn f() { parts.join(make::<fn() -> u8, u8>()); }",
+            "fn f() { parts.join(<T as Trait<A, B>>::SEP); }",
+            "fn f() { parts.join(|a, b| a); }",
+        ] {
+            let temp = budget_only_root_dir();
+            fs::write(temp.path().join("td-js/src/heap.rs"), body).unwrap();
+            let found = inventory(temp.path()).unwrap();
+            assert_eq!(
+                found.get(&(
+                    "td-js/src/heap.rs".to_string(),
+                    "allocating-conversion".to_string()
+                )),
+                Some(&1),
+                "{body}"
+            );
+        }
     }
 }

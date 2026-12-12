@@ -237,9 +237,9 @@ impl Heap {
         let id = next_heap_id()?;
         let budget = budget.try_clone()?;
         let mut shapes = Arena::new(&budget)?;
-        shapes.make_room()?;
+        shapes.reserve()?;
         let root_shape = shapes
-            .occupy(Shape::root())
+            .insert(Shape::root())
             .map(ShapeRef)
             .map_err(|_| Termination::OutOfMemory)?;
         let mut heap = Heap {
@@ -311,11 +311,6 @@ impl Heap {
         &self.budget
     }
 
-    /// A full collection, at a safepoint the caller chose.
-    pub fn collect(&mut self) -> Result<(), Termination> {
-        self.collect_now()
-    }
-
     /// Collects when stress asks it at every safepoint, or when the budget
     /// has grown past the headroom the last collection set.
     pub(crate) fn safepoint(&mut self) -> Result<(), Termination> {
@@ -323,12 +318,13 @@ impl Heap {
             return Err(Fault::Corrupt.into());
         }
         if self.stress || self.budget.used() >= self.next_gc_at {
-            self.collect_now()?;
+            self.collect()?;
         }
         Ok(())
     }
 
-    pub(crate) fn collect_now(&mut self) -> Result<(), Termination> {
+    /// A full collection, at a safepoint the caller chose.
+    pub fn collect(&mut self) -> Result<(), Termination> {
         if self.faulted {
             return Err(Fault::Corrupt.into());
         }
@@ -358,7 +354,7 @@ impl Heap {
         let have = self.mark_stack.capacity();
         if need > have {
             let more = need.saturating_sub(self.mark_stack.len());
-            BudgetVec::try_reserve(&mut self.mark_stack, more)?;
+            self.mark_stack.try_reserve(more)?;
         }
         Ok(())
     }
@@ -382,7 +378,7 @@ impl Heap {
             done => return done,
         }
         self.stats.refusals = self.stats.refusals.saturating_add(1);
-        self.collect_now()?;
+        self.collect()?;
         step(self)
     }
 
@@ -461,8 +457,8 @@ impl Heap {
     pub fn root(&mut self, value: Value) -> Result<Rooted, Termination> {
         self.pinned(&[Edge::Value(value)], |h| {
             h.safepoint()?;
-            h.retry(|h| Ok(h.roots.make_room()?))?;
-            let slot = h.roots.occupy(value).map_err(|_| Fault::Corrupt)?;
+            h.retry(|h| Ok(h.roots.reserve()?))?;
+            let slot = h.roots.insert(value).map_err(|_| Fault::Corrupt)?;
             Ok(Rooted { heap: h.id, slot })
         })
     }
@@ -499,7 +495,7 @@ impl Heap {
         let next = serial.checked_add(1).ok_or(Fault::CounterOverflow)?;
         let base = u32::try_from(self.locals.len()).map_err(|_| Fault::CounterOverflow)?;
         self.safepoint()?;
-        self.retry(|h| Ok(BudgetVec::try_reserve(&mut h.scopes, 1)?))?;
+        self.retry(|h| Ok(h.scopes.try_reserve(1)?))?;
         self.next_serial = next;
         self.scopes
             .push_within_capacity((base, serial))
@@ -537,7 +533,7 @@ impl Heap {
         let index = u32::try_from(self.locals.len()).map_err(|_| Fault::CounterOverflow)?;
         self.pinned(&[Edge::Value(value)], |h| {
             h.safepoint()?;
-            h.retry(|h| Ok(BudgetVec::try_reserve(&mut h.locals, 1)?))
+            h.retry(|h| Ok(h.locals.try_reserve(1)?))
         })?;
         self.locals
             .push_within_capacity((value, scope.serial))
@@ -587,7 +583,7 @@ impl Heap {
         let index = u32::try_from(self.registers.len()).map_err(|_| Fault::CounterOverflow)?;
         self.pinned(&[Edge::Value(value)], |h| {
             h.safepoint()?;
-            h.retry(|h| Ok(BudgetVec::try_reserve(&mut h.registers, 1)?))
+            h.retry(|h| Ok(h.registers.try_reserve(1)?))
         })?;
         self.registers
             .push_within_capacity(value)

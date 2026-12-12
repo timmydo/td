@@ -1216,7 +1216,7 @@ fn a_symbol_keeps_its_rope_description_whole() {
     let left = heap.alloc_str("a description long enough").unwrap();
     let rl = heap.root(left.into()).unwrap();
     let right = heap.alloc_str(" to be made a rope").unwrap();
-    let rope = heap.concatenate(left, right).unwrap();
+    let rope = heap.concat(left, right).unwrap();
     heap.unroot(rl).unwrap();
     assert!(heap.string(rope).is_err(), "a rope");
     let sym = heap.alloc_symbol(Some(rope)).unwrap();

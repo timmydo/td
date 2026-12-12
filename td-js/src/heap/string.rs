@@ -116,15 +116,15 @@ fn copy_units(
     len: usize,
     units: impl Iterator<Item = u16> + Clone,
 ) -> Result<Units, Termination> {
-    if Clone::clone(&units).all(|u| u <= 0xFF) {
-        let mut out = td_alloc::BudgetVec::with_capacity(budget, len)?;
+    if units.clone().all(|u| u <= 0xFF) {
+        let mut out = BudgetVec::with_capacity(budget, len)?;
         for unit in units {
             out.push_within_capacity(unit as u8)
                 .map_err(|_| Fault::Corrupt)?;
         }
         Ok(Units::Latin1(out))
     } else {
-        let mut out = td_alloc::BudgetVec::with_capacity(budget, len)?;
+        let mut out = BudgetVec::with_capacity(budget, len)?;
         for unit in units {
             out.push_within_capacity(unit).map_err(|_| Fault::Corrupt)?;
         }
@@ -154,15 +154,15 @@ impl Heap {
         self.safepoint()?;
         // One step, so one refusal is met by at most one collection.
         let units = self.retry(|h| {
-            h.strings.make_room()?;
-            copy_units(&h.budget, len, Clone::clone(&units))
+            h.strings.reserve()?;
+            copy_units(&h.budget, len, units.clone())
         })?;
         let s = Str {
             units,
             atom: false,
             hash: 0,
         };
-        let r = self.strings.occupy(s).map_err(|_| Fault::Corrupt)?;
+        let r = self.strings.insert(s).map_err(|_| Fault::Corrupt)?;
         Ok(StrRef(r))
     }
 
@@ -179,7 +179,7 @@ impl Heap {
     /// The concatenation of `a` and `b` (§13.15.3 ApplyStringOrNumericBinaryOperator):
     /// a rope unless short; at most `MAX_STRING` units, which the caller
     /// checks first, since past it is the language's `RangeError`.
-    pub(crate) fn concatenate(&mut self, a: StrRef, b: StrRef) -> Result<StrRef, Termination> {
+    pub(crate) fn concat(&mut self, a: StrRef, b: StrRef) -> Result<StrRef, Termination> {
         self.pinned(&[Edge::Value(a.into()), Edge::Value(b.into())], |h| {
             let (la, lb) = (h.str_ref(a)?.len(), h.str_ref(b)?.len());
             if la == 0 {
@@ -201,7 +201,7 @@ impl Heap {
                     let vb = h.string(b)?;
                     copy_units(&h.budget, len, va.units().chain(vb.units()))
                 })?;
-                return h.occupy_string(units);
+                return h.insert_string(units);
             }
             // Flatten the deeper piece while the rope would pass its bound.
             for _ in 0..2 {
@@ -223,11 +223,11 @@ impl Heap {
                 depth,
                 latin1: sa.latin1() && sb.latin1(),
             };
-            h.occupy_string(Units::Rope(rope))
+            h.insert_string(Units::Rope(rope))
         })
     }
 
-    fn occupy_string(&mut self, units: Units) -> Result<StrRef, Termination> {
+    fn insert_string(&mut self, units: Units) -> Result<StrRef, Termination> {
         let s = Str {
             units,
             atom: false,
@@ -236,8 +236,8 @@ impl Heap {
         // Room after the units: a refusal here collects with `s` held
         // only by this frame, whose referents (a rope's pieces) the
         // caller pinned.
-        self.retry(|h| Ok(h.strings.make_room()?))?;
-        let r = self.strings.occupy(s).map_err(|_| Fault::Corrupt)?;
+        self.retry(|h| Ok(h.strings.reserve()?))?;
+        let r = self.strings.insert(s).map_err(|_| Fault::Corrupt)?;
         Ok(StrRef(r))
     }
 
@@ -252,9 +252,9 @@ impl Heap {
             h.safepoint()?;
             let mut units = h.retry(|h| {
                 Ok(if latin1 {
-                    Units::Latin1(td_alloc::BudgetVec::with_capacity(&h.budget, len)?)
+                    Units::Latin1(BudgetVec::with_capacity(&h.budget, len)?)
                 } else {
-                    Units::Utf16(td_alloc::BudgetVec::with_capacity(&h.budget, len)?)
+                    Units::Utf16(BudgetVec::with_capacity(&h.budget, len)?)
                 })
             })?;
             let mut stack = [r; MAX_ROPE_DEPTH + 1];
@@ -331,7 +331,7 @@ impl Heap {
         for _ in 0..self.atoms.len() {
             let entry = (*self.atoms.get(slot)?)?;
             if let Some(s) = self.strings.get(entry.0) {
-                let same = |v: StrView<'_>| v.len() == len && v.units().eq(Clone::clone(&units));
+                let same = |v: StrView<'_>| v.len() == len && v.units().eq(units.clone());
                 if s.hash == hash && s.view().is_some_and(same) {
                     return Some(entry);
                 }
@@ -454,8 +454,8 @@ impl Heap {
             return Err(Fault::Bound.into());
         }
         self.safepoint()?;
-        let hash = self.atom_hash(Clone::clone(&units));
-        if let Some(atom) = self.find_atom_units(hash, len, Clone::clone(&units)) {
+        let hash = self.atom_hash(units.clone());
+        if let Some(atom) = self.find_atom_units(hash, len, units.clone()) {
             return Ok(atom);
         }
         // One step for the string's slot, its units and the table's room,
@@ -463,16 +463,16 @@ impl Heap {
         // leaves no string behind; a collection frees atoms and never
         // makes one, so the miss stands.
         let units = self.retry(|h| {
-            h.strings.make_room()?;
+            h.strings.reserve()?;
             h.reserve_atom()?;
-            copy_units(&h.budget, len, Clone::clone(&units))
+            copy_units(&h.budget, len, units.clone())
         })?;
         let s = Str {
             units,
             atom: false,
             hash: 0,
         };
-        let r = StrRef(self.strings.occupy(s).map_err(|_| Fault::Corrupt)?);
+        let r = StrRef(self.strings.insert(s).map_err(|_| Fault::Corrupt)?);
         self.add_atom(hash, r)
     }
 
