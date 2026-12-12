@@ -206,11 +206,20 @@ pub struct RefusalLine<'a> {
 impl core::fmt::Display for RefusalLine<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "1\t{}\terror\t{}\t", self.id, self.code)?;
-        if self.code.is_empty() {
+        HexField(self.code.as_bytes()).fmt(f)
+    }
+}
+
+/// Format a byte field in fixed chunks, including the dash for empty input.
+pub struct HexField<'a>(pub &'a [u8]);
+
+impl core::fmt::Display for HexField<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0.is_empty() {
             return f.write_str("-");
         }
         let mut scratch = [0; CODE_BYTES * 2];
-        for chunk in self.code.as_bytes().chunks(CODE_BYTES) {
+        for chunk in self.0.chunks(CODE_BYTES) {
             f.write_str(hex_into(chunk, &mut scratch).map_err(|_| core::fmt::Error)?)?;
         }
         Ok(())

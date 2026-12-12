@@ -174,6 +174,10 @@ impl Composition for Counter {
 impl Controller for Counter {
     type Error = Error;
 
+    fn reply_reservations(&self) -> &dyn td_alloc::Reservations {
+        &self.admission
+    }
+
     fn bindings(&self) -> &'static [Binding] {
         BINDINGS
     }
@@ -627,6 +631,19 @@ fn text_readback_refuses_each_buffer_and_preserves_unicode_and_blank_rows() {
     }
     let read = driven::text_in(&td_alloc::Alloc::new(4), &scene);
     assert_eq!(read, Ok(expected));
+}
+
+#[test]
+fn actions_charge_one_complete_reply_and_keep_the_id_on_refusal() {
+    let mut counter = Counter::new();
+    let query = "1\t18446744073709551615\tactions";
+    let expected = ask(&mut counter, query);
+    assert!(expected.starts_with("1\t18446744073709551615\tok\t4\tincrement\t5570\t-\t"));
+    counter.admission = td_alloc::Alloc::new(0);
+    assert_eq!(ask(&mut counter, query), refusal(u64::MAX, "limit"));
+    counter.admission = td_alloc::Alloc::new(1);
+    assert_eq!(ask(&mut counter, query), expected);
+    assert_eq!(ask(&mut counter, query), refusal(u64::MAX, "limit"));
 }
 
 #[test]

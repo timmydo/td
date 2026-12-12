@@ -11,7 +11,7 @@
 //! dispatch.
 
 use crate::control::{
-    self, decimal, envelope, hex, ok, size, unhex_into, Envelope, ErrorCode, Parse, Refusal,
+    self, decimal, envelope, ok, size, unhex_into, Envelope, ErrorCode, Parse, Refusal,
 };
 use crate::font::Font;
 use crate::keyboard::Held;
@@ -119,6 +119,11 @@ pub trait Controller {
     type Error: ErrorCode + From<control::Error>;
     /// The closed action table; `check` holds it to the grammar.
     fn bindings(&self) -> &'static [Binding];
+    /// Admission for reply storage independent of scene composition.
+    fn reply_reservations(&self) -> &dyn td_alloc::Reservations {
+        static DEFAULT: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+        &DEFAULT
+    }
     /// Apply one named action with the fields the request carried.
     fn action(&mut self, name: &str, arguments: &[&str]) -> Result<Outcome, Self::Error>;
     /// Deliver one input through the consumer's own key and pointer paths.
@@ -299,7 +304,16 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
     let arguments = line.arguments_into(&mut fields)?;
     let body = match (name, arguments) {
         ("state", []) => controller.state()?,
-        ("actions", []) => actions(controller.bindings()),
+        ("actions", []) => {
+            let mut reply = String::new();
+            actions(
+                controller.reply_reservations(),
+                id,
+                controller.bindings(),
+                &mut reply,
+            )?;
+            return Ok(reply);
+        }
         ("action", [action, rest @ ..]) => {
             if !controller.bindings().iter().any(|b| b.name == *action) {
                 return Err(Protocol.into());
@@ -450,23 +464,44 @@ fn hex_reply(
 /// chord, argument shape and help line. Hex keeps a literal `-` chord
 /// apart from absence and whatever a table holds off the ASCII line;
 /// `check` is the consumer's pin on the name.
-fn actions(bindings: &[Binding]) -> String {
-    let mut out = bindings.len().to_string();
+fn actions(
+    admission: &dyn td_alloc::Reservations,
+    id: u64,
+    bindings: &[Binding],
+    out: &mut String,
+) -> control::Result<()> {
+    use control::Error::Limit;
+    use td_encoding::control::HexField;
+    let mut scratch = [0; 64];
+    let prefix = control::ok_into(id, bindings.len(), &mut scratch)?;
+    let mut total = prefix.len();
     for binding in bindings {
-        out.push('\t');
-        out.push_str(binding.name);
-        out.push('\t');
-        out.push_str(
-            &binding
-                .chord
-                .map_or("-".into(), |chord| hex(chord.as_bytes())),
-        );
-        out.push('\t');
-        out.push_str(&hex(binding.arguments.as_bytes()));
-        out.push('\t');
-        out.push_str(&hex(binding.help.as_bytes()));
+        total = total
+            .checked_add(4)
+            .and_then(|n| n.checked_add(binding.name.len()))
+            .ok_or(Limit)?;
+        for field in [binding.chord.unwrap_or(""), binding.arguments, binding.help] {
+            let bytes = field.len().checked_mul(2).ok_or(Limit)?.max(1);
+            total = total.checked_add(bytes).ok_or(Limit)?;
+        }
     }
-    out
+    td_alloc::reserve_string_in(admission, out, total).map_err(|_| Limit)?;
+    td_alloc::push_str_in(admission, out, prefix).map_err(|_| Limit)?;
+    for binding in bindings {
+        td_alloc::write_fmt_in(
+            admission,
+            out,
+            format_args!(
+                "\t{}\t{}\t{}\t{}",
+                binding.name,
+                HexField(binding.chord.unwrap_or("").as_bytes()),
+                HexField(binding.arguments.as_bytes()),
+                HexField(binding.help.as_bytes())
+            ),
+        )
+        .map_err(|_| Limit)?;
+    }
+    Ok(())
 }
 
 /// The raster's refusals on the wire: an argument outside its contract is
