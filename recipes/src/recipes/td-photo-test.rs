@@ -250,7 +250,19 @@ mod tests {
         assert!(main.contains("(-5.0..=5.0).contains(v)"));
         // The `--replay` arm reaches td-ui's runner, whose clean EOF the
         // editor's companion pins.
-        assert!(main.contains("td_ui::replay::run(&mut io::stdin().lock()"));
+        let replay: String = main
+            .split_once("fn replay(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0
+            .split_whitespace()
+            .collect();
+        assert!(replay.contains(
+            "td_ui::replay::run_reusing(&mutio::stdin().lock(),&mutio::stdout().lock(),"
+        ));
+        assert!(replay.contains("driven::request_into(&mutsession,bytes,reply)"));
         let look = include_str!("../../../td-photo/src/look.rs");
         assert!(look.contains("\"mono\","), "the mono look is not built in");
         let library = include_str!("../../../td-photo/src/library.rs");

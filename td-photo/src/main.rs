@@ -4574,9 +4574,13 @@ fn replay(rest: &[OsString]) -> Result<(), String> {
             .open(roll.as_os_str().as_bytes())
             .map_err(|e| format!("{}: {e}", roll.display()))?;
     }
-    td_ui::replay::run(&mut io::stdin().lock(), &mut io::stdout().lock(), |bytes| {
-        driven::request(&mut session, bytes)
-    })
+    td_ui::replay::run_reusing(
+        &mut io::stdin().lock(),
+        &mut io::stdout().lock(),
+        &mut Vec::new(),
+        &mut String::new(),
+        |bytes, reply| driven::request_into(&mut session, bytes, reply),
+    )
     .map_err(|e| e.to_string())
 }
 
