@@ -2660,8 +2660,8 @@ impl Window {
         Ok(ControlAnswer::Job(id))
     }
 
-    fn control_dialog_fields(&self) -> String {
-        let mut fields = format!("dialog-last={}\tdialog=", self.last_dialog_id);
+    fn write_control_dialog(&self, fields: &mut crate::control::Reply<'_>) -> crate::Result<()> {
+        write!(fields, "dialog-last={}\tdialog=", self.last_dialog_id)?;
         let Some(close) = self.closing.as_ref() else {
             if let Some(target) = self.reloading {
                 if self
@@ -2670,12 +2670,13 @@ impl Window {
                     .revision_point(target.tab, target.revision)
                     .is_ok()
                 {
-                    fields.push_str(&format!(
+                    write!(
+                        fields,
                         "{},conflict,reloading,{},{},cancel",
                         self.last_dialog_id, target.tab, target.revision
-                    ));
+                    )?;
                 } else {
-                    fields.push_str(&format!("{},conflict,invalid,-,-,-", self.last_dialog_id));
+                    write!(fields, "{},conflict,invalid,-,-,-", self.last_dialog_id)?;
                 }
             } else if let Some(conflict) = &self.conflict {
                 match conflict.target(self.ui.editor()) {
@@ -2685,14 +2686,13 @@ impl Window {
                         } else {
                             ("question", "cancel+reload+save-as")
                         };
-                        fields.push_str(&format!(
+                        write!(
+                            fields,
                             "{},conflict,{phase},{},{},{answers}",
                             self.last_dialog_id, target.tab, target.revision
-                        ));
+                        )?;
                     }
-                    Err(_) => {
-                        fields.push_str(&format!("{},conflict,invalid,-,-,-", self.last_dialog_id))
-                    }
+                    Err(_) => write!(fields, "{},conflict,invalid,-,-,-", self.last_dialog_id)?,
                 }
             } else if let Some(prompt) = &self.prompt {
                 if let Some(identity) = &prompt.identity {
@@ -2706,22 +2706,23 @@ impl Window {
                         PathAction::Copy(_) => "path-copy",
                     };
                     if self.ui.editor().check_revision(&identity.point).is_ok() {
-                        fields.push_str(&format!(
+                        write!(
+                            fields,
                             "{},{scope},path,{},{},cancel+path",
                             identity.id,
                             identity.point.tab(),
                             identity.point.revision()
-                        ));
+                        )?;
                     } else {
-                        fields.push_str(&format!("{},{scope},invalid,-,-,-", identity.id));
+                        write!(fields, "{},{scope},invalid,-,-,-", identity.id)?;
                     }
                 } else {
-                    fields.push('-');
+                    write!(fields, "-")?;
                 }
             } else {
-                fields.push('-');
+                write!(fields, "-")?;
             }
-            return fields;
+            return Ok(());
         };
         let scope = match close.scope() {
             Scope::Tab { .. } => "close-tab",
@@ -2735,13 +2736,14 @@ impl Window {
             ("question", "cancel+discard+save")
         };
         match close.next(self.ui.editor()) {
-            Ok(Some(target)) => fields.push_str(&format!(
+            Ok(Some(target)) => write!(
+                fields,
                 "{},{scope},{phase},{},{},{answers}",
                 self.last_dialog_id, target.tab, target.revision
-            )),
-            _ => fields.push_str(&format!("{},{scope},invalid,-,-,-", self.last_dialog_id)),
+            )?,
+            _ => write!(fields, "{},{scope},invalid,-,-,-", self.last_dialog_id)?,
         }
-        fields
+        Ok(())
     }
 
     fn control_mutation_accepted(&mut self) {
@@ -2853,7 +2855,7 @@ impl Window {
             "\tkey-ready={}\t",
             u8::from(self.control_key_available())
         ));
-        fields.push_str(&self.control_dialog_fields());
+        self.write_control_dialog(&mut crate::control::Reply::new(&mut fields))?;
         fields.push('\t');
         fields.push_str(&self.prompt.as_ref().map_or_else(
             || crate::path_completion::State::Idle.fields(self.completion_rows()),
@@ -2950,7 +2952,8 @@ impl Window {
             )?;
             write!(out, "\t")?;
             self.control_jobs.write_fields(&mut out)?;
-            write!(out, "\t{}", self.control_dialog_fields())?;
+            write!(out, "\t")?;
+            self.write_control_dialog(&mut out)?;
             write!(out, "\t")?;
             self.frames.write_fields(&mut out)?;
         }
@@ -5398,6 +5401,13 @@ pub fn file_window(options: FileWindowOptions) -> io::Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     impl super::Window {
+        fn control_dialog_fields(&self) -> String {
+            let mut out = String::new();
+            self.write_control_dialog(&mut crate::control::Reply::new(&mut out))
+                .unwrap();
+            out
+        }
+
         fn activate_menu(&mut self, index: usize) -> Result<()> {
             let Some(row) = self.menu.as_ref().and_then(|menu| menu.row(index)) else {
                 return Ok(());

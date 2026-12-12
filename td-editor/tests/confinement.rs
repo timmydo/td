@@ -389,7 +389,7 @@ fn native_prompt_inspection_is_borrow_only_and_cannot_dispatch_or_poll() {
     for pin in [
         "snapshot.fields(",
         "self.frames.input_generation()?",
-        "self.control_dialog_fields()",
+        "self.write_control_dialog(",
         "self.control_key_available()",
     ] {
         assert!(query.contains(pin), "{pin}");

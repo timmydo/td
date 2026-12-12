@@ -1753,9 +1753,9 @@ td-editor/src/transfer.rs	allocating-conversion	1
 td-editor/src/transfer.rs	allocation-macro	1
 td-editor/src/transfer.rs	unchecked-growth-or-clone	1
 td-editor/src/wayland.rs	allocating-conversion	32
-td-editor/src/wayland.rs	allocation-macro	134
+td-editor/src/wayland.rs	allocation-macro	125
 td-editor/src/wayland.rs	heap-owner	1
-td-editor/src/wayland.rs	unchecked-growth-or-clone	39
+td-editor/src/wayland.rs	unchecked-growth-or-clone	28
 td-encoding/src/encoding.rs	allocating-constructor	3
 td-encoding/src/encoding.rs	allocating-conversion	1
 td-encoding/src/encoding.rs	unchecked-growth-or-clone	3
