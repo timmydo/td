@@ -1112,7 +1112,9 @@ whole group before calling its body. That writer cannot grow storage or
 exceed the group size. Failure discards the group's bytes. A caller
 that changes state must cover all possible replies in the reservation,
 since rollback applies only to the bytes. `HexField` streams bytes
-through the no_std formatter.
+through the no_std formatter. `TextField` writes a formatted value
+with one space per control character or per Tab and newline, according
+to the consumer's field grammar. Field separators stay outside it.
 A consumer with asynchronous jobs can reply `1 ID pending JOB` on
 admission. The no_std `Pending` formatter takes the request and job IDs
 as unsigned 64-bit integers. `MAX_PENDING` covers both at full width.

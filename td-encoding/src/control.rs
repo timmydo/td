@@ -246,6 +246,48 @@ impl core::fmt::Display for RefusalLine<'_> {
     }
 }
 
+/// One formatted value in a tab-separated state report. Replace each
+/// selected character with one space, including adjacent separators.
+pub enum TextField<T> {
+    Controls(T),
+    TabsAndNewlines(T),
+}
+
+impl<T: core::fmt::Display> core::fmt::Display for TextField<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt;
+        struct Filter<'a, 'b> {
+            out: &'a mut fmt::Formatter<'b>,
+            controls: bool,
+        }
+        impl fmt::Write for Filter<'_, '_> {
+            fn write_str(&mut self, value: &str) -> fmt::Result {
+                let controls = self.controls;
+                let mut parts = value.split(|c: char| {
+                    if controls {
+                        c.is_control()
+                    } else {
+                        matches!(c, '\t' | '\n')
+                    }
+                });
+                if let Some(first) = parts.next() {
+                    self.out.write_str(first)?;
+                }
+                for part in parts {
+                    self.out.write_str(" ")?;
+                    self.out.write_str(part)?;
+                }
+                Ok(())
+            }
+        }
+        let (value, controls) = match self {
+            Self::Controls(value) => (value, true),
+            Self::TabsAndNewlines(value) => (value, false),
+        };
+        fmt::write(&mut Filter { out: f, controls }, format_args!("{value}"))
+    }
+}
+
 /// Format a byte field in fixed chunks, including the dash for empty input.
 pub struct HexField<'a>(pub &'a [u8]);
 
@@ -407,5 +449,16 @@ mod tests {
             assert_eq!(success_len(id, usize::MAX - prefix), Ok(usize::MAX));
             assert_eq!(success_len(id, usize::MAX - prefix + 1), Err(Error::Limit));
         }
+    }
+
+    #[test]
+    fn text_field_policies_preserve_nonseparators_across_writes() {
+        use TextField::*;
+        let parts = ("\t猫\n", "\r\u{85}🙂");
+        let value = format_args!("{}\t{}\n", parts.0, parts.1);
+        assert_eq!(Controls(value).to_string(), " 猫    🙂 ");
+        assert_eq!(TabsAndNewlines(value).to_string(), " 猫  \r\u{85}🙂 ");
+        assert_eq!(Controls("").to_string(), "");
+        assert_eq!(Controls("\n\t").to_string(), "  ");
     }
 }

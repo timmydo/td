@@ -6,8 +6,8 @@
 //! maps `Error` into its own error type, whose codes travel in a `Refusal`.
 
 pub use td_encoding::control::{
-    boolean, decimal, size, valid_code, Error, ErrorCode, HexField, Pending, Result, MAX_FRAME,
-    MAX_PENDING, MAX_REFUSAL,
+    boolean, decimal, size, valid_code, Error, ErrorCode, HexField, Pending, Result, TextField,
+    MAX_FRAME, MAX_PENDING, MAX_REFUSAL,
 };
 
 /// A request refused before or after parsing: the recovered ID (zero when
