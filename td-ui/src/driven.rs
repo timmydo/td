@@ -423,8 +423,7 @@ fn hex_reply(
     let mut scratch = [0; b"1\t\tok\t\t\t\t".len()
         + (u64::MAX.ilog10() as usize + 1)
         + 3 * (usize::MAX.ilog10() as usize + 1)];
-    let prefix = td_alloc::format_into(&mut scratch, format_args!("1\t{id}\tok\t{fields}\t"))
-        .map_err(|_| Limit)?;
+    let prefix = control::ok_into(id, format_args!("{fields}\t"), &mut scratch)?;
     let encoded = byte_count.checked_mul(2).ok_or(Limit)?.max(1);
     let length = prefix.len().checked_add(encoded).ok_or(Limit)?;
     let mut reply = td_alloc::filled_vec(admission, length, 0).map_err(|_| Limit)?;

@@ -1086,7 +1086,10 @@ remaining fields as a bounded iterator, never a vector proportional to
 the Tab bytes in an untrusted payload; unknown names, missing or extra
 fields and argument grammar are the consumer's `protocol` refusals.
 
-A success is `1 ID ok BODY` (`ok`); an error is `1 ID error CODE HEX`
+A success is `1 ID ok BODY`. The no_std formatter writes the body
+directly after the prefix. `ok` returns the owned line and `ok_into`
+borrows caller storage. Formatting failure can leave a prefix there.
+The frame encoder checks the final size. An error is `1 ID error CODE HEX`
 (`Refusal::response`), the diagnostic being the code's own ASCII bytes
 in hex. A code is one to 32 bytes of lowercase ASCII letters, digits and
 hyphens (`valid_code`), since it stands unquoted in the tab-separated

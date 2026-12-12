@@ -184,6 +184,18 @@ pub fn hex_field(value: &str) -> Result<&str> {
     }
 }
 
+/// Render the body directly after the success prefix.
+pub struct Success<B> {
+    pub id: u64,
+    pub body: B,
+}
+
+impl<B: core::fmt::Display> core::fmt::Display for Success<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "1\t{}\tok\t{}", self.id, self.body)
+    }
+}
+
 /// The line formatter also serves legacy callers whose codes are unchecked.
 /// Enforce valid_code before relying on MAX_REFUSAL.
 pub struct RefusalLine<'a> {

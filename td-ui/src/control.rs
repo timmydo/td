@@ -43,7 +43,14 @@ impl<E: ErrorCode> Refusal<E> {
 
 /// `1 ID ok BODY`, the success line every consumer answers with.
 pub fn ok(id: u64, body: &str) -> String {
-    format!("1\t{id}\tok\t{body}")
+    format!("{}", td_encoding::control::Success { id, body })
+}
+
+/// Write a success line to caller storage. The body owns its formatting
+/// costs. A formatting or space failure can leave a prefix in the output.
+pub fn ok_into(id: u64, body: impl core::fmt::Display, out: &mut [u8]) -> Result<&str> {
+    let line = td_encoding::control::Success { id, body };
+    td_alloc::format_into(out, format_args!("{line}")).map_err(|_| Error::Limit)
 }
 
 /// A request type the worker parses on its own thread, before any consumer
@@ -500,5 +507,23 @@ mod tests {
             }
         }
         assert_eq!(completed, 334);
+    }
+
+    #[test]
+    fn success_uses_only_the_written_prefix_and_counts_utf8_bytes() {
+        let body = "one\t猫";
+        let mut out = [b'!'; 64];
+        let expected = ok(u64::MAX, body);
+        assert_eq!(ok_into(u64::MAX, body, &mut out).unwrap(), expected);
+        assert_eq!(out.get(expected.len()), Some(&b'!'));
+        assert_eq!(
+            ok_into(u64::MAX, body, out.get_mut(..expected.len()).unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ok_into(u64::MAX, body, out.get_mut(..expected.len() - 1).unwrap()),
+            Err(Error::Limit)
+        );
+        assert_eq!(ok_into(0, "", &mut out), Ok("1\t0\tok\t"));
     }
 }
