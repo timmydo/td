@@ -7159,6 +7159,47 @@ mod tests {
         panic!("the fetch did not answer");
     }
 
+    /// Polls the window until `told` hears a drop `wanted` takes. A
+    /// let-go the full lane refuses is held by the renderer until a poll
+    /// posts it (DESIGN.md §10, "Handover"), so a wait that does not poll
+    /// can wait on a drop never sent to the render thread.
+    fn heard<T>(app: &mut App, told: &mpsc::Receiver<T>, wanted: impl Fn(&T) -> bool) -> T {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            app.poll(0);
+            match told.try_recv() {
+                Ok(item) if wanted(&item) => return item,
+                Ok(_) => continue,
+                Err(TryRecvError::Disconnected) => panic!("the drop's watch went"),
+                Err(TryRecvError::Empty) if std::time::Instant::now() >= deadline => {
+                    panic!("the drop was not heard")
+                }
+                Err(TryRecvError::Empty) => std::thread::sleep(std::time::Duration::from_millis(2)),
+            }
+        }
+    }
+
+    /// The first drop `dropped` hears, polling the window as `heard` does.
+    fn dropped_by<T>(app: &mut App, dropped: &mpsc::Receiver<T>) -> T {
+        heard(app, dropped, |_| true)
+    }
+
+    /// Waits until the render thread has dropped all the renderer was
+    /// given to let go: those the full lane refused are posted as it
+    /// frees room, not just as many as one `release` fits.
+    fn drained(renderer: &Renderer) {
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            renderer.idle();
+            renderer.release();
+            if !renderer.holding() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "a let-go stayed held");
+        }
+        renderer.idle();
+    }
+
     /// Waits for the relayouts asked to come and takes them.
     pub(super) fn relaid(app: &mut App) {
         let deadline = std::time::Instant::now() + WAIT;
@@ -8357,8 +8398,7 @@ mod tests {
         // The root's headroom one byte short: the least recent goes. What
         // was let go is dropped first, so the root is still.
         idle(&app);
-        app.renderer.release();
-        app.renderer.idle();
+        drained(&app.renderer);
         let root = app.renderer.budget();
         app.keep_reserve = root.limit() - root.used() + 1;
         app.poll(0);
@@ -9693,7 +9733,7 @@ mod tests {
         kept.unwrap().page.doc.recorder = Some(told);
         key(&mut app, "C-S-p");
         settle(&mut app);
-        let thread = dropped.recv_timeout(WAIT).unwrap();
+        let thread = dropped_by(&mut app, &dropped);
         assert_ne!(thread, std::thread::current().id());
         assert!(app.private);
         assert_eq!(app.tabs.len(), 1, "every other tab closed");
@@ -10669,9 +10709,7 @@ mod tests {
         // what it was given to let go is gone.
         let quiet = |app: &mut App| {
             relaid(app);
-            app.renderer.idle();
-            app.renderer.release();
-            app.renderer.idle();
+            drained(&app.renderer);
         };
         let (mut probe, root) = under(memory::PAGES);
         let alone = root.used();
@@ -10915,7 +10953,7 @@ mod tests {
         idle(&app);
         typed(&mut app, "example.org/a");
         idle(&app);
-        let thread = dropped.recv().unwrap();
+        let thread = dropped_by(&mut app, &dropped);
         assert_ne!(thread, std::thread::current().id());
         // A navigation stopped with its answer in hand: the answer is let
         // go there too.
@@ -10936,7 +10974,7 @@ mod tests {
         key(&mut app2, "Escape");
         assert!(app2.loading.is_none());
         idle(&app2);
-        assert_ne!(dropped.recv().unwrap(), std::thread::current().id());
+        assert_ne!(dropped_by(&mut app2, &dropped), std::thread::current().id());
     }
 
     /// A relayout's new page replaces the page shown, which, with the
@@ -10954,7 +10992,7 @@ mod tests {
         );
         resize(&mut app, 500);
         idle(&app);
-        let thread = dropped.recv_timeout(WAIT).unwrap();
+        let thread = dropped_by(&mut app, &dropped);
         assert_ne!(thread, std::thread::current().id());
     }
 
@@ -15552,9 +15590,7 @@ mod tests {
         // nor of the replaced ones is held.
         key(&mut app, "M-Left");
         settle(&mut app);
-        app.renderer.idle();
-        app.renderer.release();
-        app.renderer.idle();
+        drained(&app.renderer);
         assert_eq!(page_text(&app), "home");
         assert_eq!(app.renderer.budget().used(), used);
     }
@@ -15690,7 +15726,7 @@ mod tests {
         asked(&mut app, &gate, "https://next-hop.example/r0.css");
         key(&mut app, "Escape");
         // Within a tick the page is let go and its fetch told.
-        dropped.recv_timeout(WAIT).unwrap();
+        dropped_by(&mut app, &dropped);
         // The service answers the hop out with a redirect: not followed.
         release.send(()).unwrap();
         slots_free(&app);
@@ -15723,7 +15759,7 @@ mod tests {
         asked(&mut app, &gate, "https://drop-waiting.example/w.css");
         let stopped = std::time::Instant::now();
         key(&mut app, "Escape");
-        let name = dropped.recv_timeout(WAIT).unwrap();
+        let name = dropped_by(&mut app, &dropped);
         assert_eq!(name.as_deref(), Some("td-web render"));
         assert!(
             stopped.elapsed() < subresource::TICK * 25,
@@ -15756,7 +15792,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         key(&mut app, "Escape");
-        let name = dropped.recv_timeout(WAIT).unwrap();
+        let name = dropped_by(&mut app, &dropped);
         assert_eq!(name.as_deref(), Some("td-web render"));
         release.send(()).unwrap();
         slots_free(&app);
@@ -16805,9 +16841,8 @@ mod tests {
         pictured(&mut app);
         assert!(told.try_iter().all(|(what, _)| what != "inline"));
         resized(&mut app, surface(700));
-        let inline =
-            std::iter::from_fn(|| told.recv_timeout(WAIT).ok()).find(|(what, _)| *what == "inline");
-        assert_eq!(inline, Some(("inline", true)));
+        let inline = heard(&mut app, &told, |(what, _)| *what == "inline");
+        assert_eq!(inline, ("inline", true));
         let mut fresh = app_of(table.clone(), 700);
         typed(&mut fresh, "replaced.example/f");
         pictured(&mut fresh);
@@ -17990,9 +18025,7 @@ mod tests {
         drop(held);
         pictured_ticking(&mut app);
         slots_free(&app);
-        app.renderer.idle();
-        app.renderer.release();
-        app.renderer.idle();
+        drained(&app.renderer);
         let inlines: Vec<_> = told
             .try_iter()
             .filter(|(what, _)| *what == "inline")
@@ -21143,9 +21176,7 @@ mod tests {
         let told = pictures::tests::watch(page);
         let mut app = app_over(gate.clone());
         typed(&mut app, "drops.example/home");
-        app.renderer.idle();
-        app.renderer.release();
-        app.renderer.idle();
+        drained(&app.renderer);
         let used = app.renderer.budget().used();
         typed(&mut app, "drops.example/");
         asked(&mut app, &gate, h);
@@ -21157,9 +21188,7 @@ mod tests {
         release.send(()).unwrap();
         slots_free(&app);
         idle(&app);
-        app.renderer.idle();
-        app.renderer.release();
-        app.renderer.idle();
+        drained(&app.renderer);
         let mut drops: Vec<_> = told.try_iter().collect();
         drops.sort_unstable();
         assert_eq!(drops, [("fit", true), ("inline", true), ("pictures", true)]);
