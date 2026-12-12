@@ -32,50 +32,7 @@ pub struct Stroke {
     pub text: Option<char>,
 }
 
-/// The modifier roles a state holds, as a chord names them: `C-` control,
-/// `M-` alt, `S-` shift, in that order, and `-` alone for none.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Held {
-    pub control: bool,
-    pub alt: bool,
-    pub shift: bool,
-}
-
-impl Held {
-    /// The chord prefix: `C-M-S-` with the absent roles left out, `-`
-    /// for none.
-    pub fn prefix(self) -> String {
-        let mut out = String::new();
-        for (held, mark) in [(self.control, "C-"), (self.alt, "M-"), (self.shift, "S-")] {
-            if held {
-                out.push_str(mark);
-            }
-        }
-        if out.is_empty() {
-            out.push('-');
-        }
-        out
-    }
-    /// A prefix as `prefix` writes it, and nothing else.
-    pub fn parse(text: &str) -> Option<Self> {
-        if text == "-" {
-            return Some(Self::default());
-        }
-        let mut held = Self::default();
-        let mut rest = text;
-        for (mark, slot) in [
-            ("C-", &mut held.control),
-            ("M-", &mut held.alt),
-            ("S-", &mut held.shift),
-        ] {
-            if let Some(after) = rest.strip_prefix(mark) {
-                *slot = true;
-                rest = after;
-            }
-        }
-        (rest.is_empty() && held != Self::default()).then_some(held)
-    }
-}
+pub use td_encoding::control::driven::Held;
 
 /// Event-local refusal, not a failed keymap compilation. Adapters diagnose
 /// the event without invalidating the previously compiled keyboard map.

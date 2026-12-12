@@ -316,7 +316,9 @@ of its own files may name each module.
   plus a compositor modifier snapshot to logical chords; `Held`, the
   control, alt and shift roles a snapshot holds (`Keymap::held`; a state
   the map refuses holds none), with its chord `prefix` (`C-M-S-` in that
-  order, `-` for none) and the `parse` of one. No display,
+  order, `-` for none) and the `parse` of one. The keyboard reexports
+  `Held` from the no_std `td_encoding::control::driven` module.
+  The eight prefixes are static strings. No display,
   descriptor, environment, action execution or clock is accessed. The
   bounded lexical envelope and the compatibility target are the ones
   td-editor/DESIGN.md records under "Implemented keyboard compiler"; that

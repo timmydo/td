@@ -1,6 +1,7 @@
 //! Wire grammar of td's tab-separated driving protocol.
 
 pub mod actions;
+pub mod driven;
 
 pub const MAX_FRAME: usize = 1024 * 1024;
 

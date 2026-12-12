@@ -738,7 +738,8 @@ fn held_roles_are_the_states_of_the_map_and_name_themselves_as_a_prefix() {
             "C-M-S-",
         ),
     ] {
-        assert_eq!(held.prefix(), prefix);
+        let spelling: &'static str = held.prefix();
+        assert_eq!(spelling, prefix);
         assert_eq!(Held::parse(prefix), Some(held), "{prefix}");
     }
     for bad in ["", "M", "M-C-", "--", "C-C-", "M-x", " -"] {
