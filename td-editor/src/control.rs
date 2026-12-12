@@ -504,6 +504,7 @@ impl td_ui::control::Parse for Request {
 
 pub(crate) enum ControlAnswer {
     Done,
+    Number(u64),
     Dialog(u64),
     Job(u64),
 }
@@ -521,6 +522,7 @@ fn command_into(
     out.reserved(COMMAND_BYTES, |out| {
         match perform()? {
             ControlAnswer::Job(job) => write!(out, "{}", td_ui::control::Pending { id, job })?,
+            ControlAnswer::Number(value) => out.success(id, |out| write!(out, "{value}"))?,
             ControlAnswer::Done => out.success(id, |_| Ok::<(), Error>(()))?,
             ControlAnswer::Dialog(dialog) => {
                 out.success(id, |out| write!(out, "dialog\t{dialog}"))?
@@ -797,7 +799,7 @@ impl Request {
     }
 
     /// Only after native admission: do not classify modal refusal as no match.
-    pub(crate) fn admitted_edit_refusal(&self, error: Error) -> String {
+    fn mutation_refusal(&self, error: Error, storage: String) -> String {
         if error == Error::Unavailable
             && matches!(
                 self.operation,
@@ -811,9 +813,9 @@ impl Request {
                 id: self.id,
                 error: NoMatch,
             }
-            .response()
+            .response_in(storage)
         } else {
-            Refusal { id: self.id, error }.response()
+            Refusal { id: self.id, error }.response_in(storage)
         }
     }
 
@@ -843,7 +845,7 @@ impl Request {
         storage.clear();
         match command_into(self.id, &mut Reply::new(&mut storage), perform) {
             Ok(()) => storage,
-            Err(error) => Refusal { id: self.id, error }.response_in(storage),
+            Err(error) => self.mutation_refusal(error, storage),
         }
     }
 
@@ -2242,7 +2244,7 @@ mod tests {
         assert_eq!(
             Request::parse(b"1\t3\tfind\t1\t0\t0\t0\t78\t0\t0")
                 .unwrap()
-                .admitted_edit_refusal(Error::Unavailable),
+                .mutation(String::new(), || Err(Error::Unavailable)),
             "1\t3\terror\tno-match\t6e6f2d6d61746368"
         );
     }

@@ -1717,26 +1717,14 @@ impl Window {
             };
         }
         if matches!(request.operation, crate::control::Operation::New) {
-            return match self.ui.dispatch(Event::New) {
-                Ok(Outcome::Created(tab)) => {
-                    self.control_mutation_accepted();
-                    td_ui::control::ok(request.id, &tab.to_string())
+            return request.mutation(String::new(), || {
+                let outcome = self.ui.dispatch(Event::New)?;
+                self.control_mutation_accepted();
+                match outcome {
+                    Outcome::Created(tab) => Ok(ControlAnswer::Number(tab)),
+                    _ => Err(crate::Error::Unavailable),
                 }
-                Ok(_) => {
-                    // Defensive against a changed controller outcome, not bad wire input.
-                    self.control_mutation_accepted();
-                    crate::control::Refusal {
-                        id: request.id,
-                        error: crate::Error::Unavailable,
-                    }
-                    .response()
-                }
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            });
         }
         if let crate::control::Operation::CheckSpelling { tab, revision } = request.operation {
             let result = (|| -> crate::Result<u64> {
@@ -1776,14 +1764,11 @@ impl Window {
             return request.spelling_response(&self.ui, &self.spelling);
         }
         if request.is_edit() {
-            let result = request.execute(&mut self.ui);
-            return match result {
-                Ok(()) => {
-                    self.control_mutation_accepted();
-                    td_ui::control::ok(request.id, "")
-                }
-                Err(error) => request.admitted_edit_refusal(error),
-            };
+            return request.mutation(String::new(), || {
+                request.execute(&mut self.ui)?;
+                self.control_mutation_accepted();
+                Ok(ControlAnswer::Done)
+            });
         }
         if request.operation == crate::control::Operation::State {
             return request.answer(String::new(), |out| self.native_state(out));
