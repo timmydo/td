@@ -23,7 +23,9 @@ mod sha256;
 
 mod auth;
 pub mod device_pin;
-#[cfg(test)]
+// The in-process oracle against td-vtpm. td-secret's recipe compiles these
+// tests with rustc and no td-vtpm, and leaves it out with this cfg.
+#[cfg(all(test, not(td_tpm_no_vtpm)))]
 mod emulator_tests;
 mod lockout;
 mod session;
@@ -1518,8 +1520,8 @@ mod tests {
     }
 
     /// TPM_RC_VALUE on parameter 1, TPM_RC_POLICY_FAIL on session 1, and
-    /// TPM_RC_INTEGRITY on parameter 1 (inPrivate), as swtpm answers a private
-    /// area that fails Load.
+    /// TPM_RC_INTEGRITY on parameter 1 (inPrivate), as libtpms and td-vtpm
+    /// answer a private area that fails Load.
     const RC_VALUE: u32 = 0x1c4;
     const RC_POLICY_FAIL: u32 = 0x99d;
     const RC_INTEGRITY: u32 = 0x1df;

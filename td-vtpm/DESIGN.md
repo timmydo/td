@@ -5,12 +5,12 @@ td cannot build: swtpm and libtpms need OpenSSL, GLib, json-glib and
 GnuTLS, none of which td builds, so every swtpm test runs on a host
 tool from outside td's graph. Today td-vtpm implements the commands
 firmware and a guest kernel send at boot and td's objects, sessions,
-policies, lockout hierarchy, signatures and contexts (below), and td-vmm
-presents it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"); td's TPM
-tests running against it in process in place of swtpm come next. It
-implements only the part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1 to
-3) that td, its firmware and its kernel use, and answers anything else
-as unimplemented.
+policies, lockout hierarchy, signatures and contexts (below). td-vmm
+presents it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"), and
+td-tpm's client oracle runs against it in process (td-tpm/DESIGN.md).
+It implements only the part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1
+to 3) that td, its firmware and its kernel use, and answers anything
+else as unimplemented.
 
 It is `std`, because td-primitives, its cryptography, is; it forbids
 `unsafe` and adds no syscall surface to `UNSAFE.md`. Its one
@@ -290,9 +290,10 @@ clears the record. `Startup` after a non-orderly shutdown with the
 record set counts one failure, so a power cut cannot hide a failure
 that had not reached the state; as in the reference's `DAStartup`, it
 counts nothing when `recoveryTime` is zero or the counter is already
-at its limit. libtpms, which td's swtpm oracles in td-tpm,
-td-protector and td-secret ran on, is the reference implementation, so
-those oracles' expectations carry over.
+at its limit. libtpms is the reference implementation: td-protector's
+and td-secret's swtpm oracles run on it, and td-tpm's oracle
+expectations were written against it, so those expectations carry
+over.
 
 **Signatures.** `LoadExternal` takes an empty private area, a P-256
 signing key's public area with its point, and `TPM_RH_NULL`; another
@@ -468,3 +469,6 @@ is neither 0x1cb; an object sealed under another hierarchy's keys
 answers 0x1df; `Startup` draws a new context key, shown with an owner
 object whose proof survives it; `Clear` voids owner and endorsement
 contexts but not a null one; and a disabled hierarchy answers 0x1c5.
+
+td-tpm's twelve oracle tests run against this TPM in process through
+td-tpm's client with every `cargo test` there.

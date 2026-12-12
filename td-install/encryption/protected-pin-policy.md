@@ -170,9 +170,11 @@ A wrong PIN fails with `TPM_RC_AUTH_FAIL` on Unseal's session (0x98e), a
 locked-out TPM with `TPM_RC_LOCKOUT` (0x921). The TPM compares a policy
 session's digest with the object's authPolicy before it checks the
 session's HMAC, so a changed chain and a closed cap are refused without
-consuming an attempt; the emulator tests pin that order against the
-pinned swtpm. Disclosed: after 32 wrong PINs one attempt returns every
-ten minutes the TPM is powered; a TPM may count a power loss without an
+consuming an attempt; td-tpm's oracle pins that order against td-vtpm,
+which checks a policy before its HMAC as libtpms does
+(td-vtpm/DESIGN.md, "Authorization"). Disclosed: after 32 wrong PINs
+one attempt returns every ten minutes the TPM is powered; a TPM may
+count a power loss without an
 orderly shutdown as a failure, which shows as fewer attempts; and a
 firmware TPM (AMD fTPM, Intel PTT) keeps its counter in the platform's
 SPI flash, so someone who can rewrite that flash can roll the counter

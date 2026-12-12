@@ -25,10 +25,6 @@ const TPM_SOURCES: &[(&str, &str)] = &[
         "{src}/td-tpm/src/session.rs",
         include_str!("../../../td-tpm/src/session.rs"),
     ),
-    (
-        "{src}/td-tpm/src/emulator_tests.rs",
-        include_str!("../../../td-tpm/src/emulator_tests.rs"),
-    ),
 ];
 /// The FIDO2 client crate td-secret and td-tpm depend on
 /// (td-fido/DESIGN.md): its files, with the test-only authenticator side
@@ -586,7 +582,13 @@ pub fn recipe() -> Recipe {
             "td_tpm_tests",
             "{root}/tpm-tests",
             "{src}/td-tpm/src/lib.rs",
-            &["--extern", "td_fido={root}/test-deps/libtd_fido.rlib"][..],
+            &[
+                "--extern",
+                "td_fido={root}/test-deps/libtd_fido.rlib",
+                // The in-process oracle needs td-vtpm, which this build lacks.
+                "--cfg",
+                "td_tpm_no_vtpm",
+            ][..],
         ),
         (
             "td_fido_tests",

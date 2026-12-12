@@ -3965,8 +3965,9 @@ td-tpm/src/auth.rs	allocating-constructor	3
 td-tpm/src/auth.rs	allocating-conversion	4
 td-tpm/src/auth.rs	unchecked-growth-or-clone	2
 td-tpm/src/device_pin.rs	heap-owner	1
-td-tpm/src/emulator_tests.rs	allocating-conversion	6
-td-tpm/src/emulator_tests.rs	allocation-macro	4
+td-tpm/src/emulator_tests.rs	allocating-conversion	1
+td-tpm/src/emulator_tests.rs	allocation-macro	1
+td-tpm/src/emulator_tests.rs	heap-owner	1
 td-tpm/src/emulator_tests.rs	unchecked-growth-or-clone	9
 td-tpm/src/lib.rs	allocating-constructor	5
 td-tpm/src/lib.rs	allocating-conversion	14

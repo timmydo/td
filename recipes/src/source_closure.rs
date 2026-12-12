@@ -90,19 +90,30 @@ pub(crate) fn trees_named(crates: &[&str]) -> (BTreeSet<String>, usize) {
     (trees, mounts)
 }
 
-/// Cargo's transitive sibling closure, including dev-dependencies, and every
-/// source tree its literal file mounts reach.
+/// Cargo's transitive sibling closure and every source tree its literal file
+/// mounts reach. The named crates' dev-dependencies count, as their tests
+/// build them; a dependency's do not, as Cargo builds none of them.
 pub(crate) fn cargo_trees_named(crates: &[&str]) -> (BTreeSet<String>, usize) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let named = crates.len();
     let mut crates: Vec<String> = crates.iter().map(|name| name.to_string()).collect();
     let mut next = 0;
     while next < crates.len() {
         let manifest =
             std::fs::read_to_string(root.join(&crates[next]).join("Cargo.toml")).unwrap();
+        let mut dev = false;
         for line in manifest
             .lines()
             .filter(|line| !line.trim_start().starts_with('#'))
         {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('[') {
+                dev = trimmed.contains("dev-dependencies");
+                continue;
+            }
+            if dev && next >= named {
+                continue;
+            }
             if let Some((_, rest)) = line.split_once("{ path = \"../") {
                 let name = rest.split('"').next().unwrap();
                 if !crates.iter().any(|value| value == name) {

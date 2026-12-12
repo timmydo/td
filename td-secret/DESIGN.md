@@ -903,10 +903,12 @@ The ignored tests take the first `swtpm` on `PATH`, refuse one that is
 missing or not 0.10.1 quoting the version line it printed, create fresh
 emulator state and Unix sockets, and never open a hardware TPM. The
 emulator helper lives in td-secret's test module over td-tpm's public
-client, which td-firstboot and td-portal also compile; td-tpm has no
-emulator oracle of its own. The ignored emulator tests cover restart,
-changed PCRs, a different TPM, private-blob tampering, unmeasured-PCR
-refusal, and migration plus volatile release of a real encrypted store
+client, which td-firstboot and td-portal also compile. td-tpm's own
+oracle runs in process against td-vtpm (td-tpm/DESIGN.md), so these
+swtpm oracles are td's remaining evidence against the reference TPM.
+The ignored emulator tests cover restart, changed PCRs, a different
+TPM, private-blob tampering, unmeasured-PCR refusal, and migration
+plus volatile release of a real encrypted store
 without persisting the new master in its store directory. Filesystem
 fixtures cover volatile release, fingerprint mismatch, missing keys,
 metadata, stale temporary cleanup, failed unseal, root identity, core

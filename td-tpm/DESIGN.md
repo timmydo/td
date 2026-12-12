@@ -255,11 +255,12 @@ td-protector's (take, proof, reset and clear, td-protector/DESIGN.md
   parameter to encrypt. The TPM keys a reply's HMAC with the
   authorization the hierarchy holds once the command has run, so
   HierarchyChangeAuth's reply verifies under the new value and Clear's
-  under the empty one; the pinned swtpm confirms both. After each
-  command every handle it left owned is flushed, best effort: the
-  primary, a session the TPM did not end, and a session whose
-  StartAuthSession reply was refused after the TPM had started it. A
-  successful Clear flushed the primary itself.
+  under the empty one; td-tpm's session vectors fix both replies byte
+  for byte from an independent Python model, and td-vtpm answers them.
+  After each command every handle it left owned is flushed, best
+  effort: the primary, a session the TPM did not end, and a session
+  whose StartAuthSession reply was refused after the TPM had started
+  it. A successful Clear flushed the primary itself.
 - **Refusals.** A refusal of the lockout command itself with
   `TPM_RC_AUTH_FAIL` or `TPM_RC_LOCKOUT` is
   `LockoutError::Authorization` with the command and its `AuthRefusal`:
@@ -398,18 +399,32 @@ its session and primary flushed, Clear's `TPM_RC_DISABLED` typed and
 another command's not, and an authorization code from a command before
 the lockout one not typed as the lockout's.
 
-Ignored oracles against the pinned swtpm 0.10.1, the first `swtpm` on
-`PATH` (`emulator_tests.rs`: `cargo test --manifest-path
-td-tpm/Cargo.toml emulator_ -- --ignored`), seal and unseal with the
-right PIN in a salted session; refuse a wrong PIN with 0x98e and raise
-the counter, which an orderly restart keeps, while a noDA object's wrong
-PIN is 0x9a2 and uncounted; lock out after 32 wrong PINs with 0x921,
-refusing the right PIN too, a lockout that outlasts a restart until
-`reset_lockout` under the lockout authorization ends it and the right
-PIN unseals; refuse a changed PCR 4 and a
-closed PCR 12 at PolicyPCR and, in a session over the PCRs as they read,
-at Unseal's policy check, without the counter moving; refuse a fresh TPM
-state at Load; refuse another primary's Name before Load; re-seal under
+Oracles against td's own TPM, td-vtpm, run in process through the
+client's `Transport` with every `cargo test` (`emulator_tests.rs`;
+td-vtpm is a dev-dependency). Each starts a newly manufactured TPM, so
+no two share one; a restart is an orderly Shutdown, the TPM rebuilt
+from its saved state, and Startup; the host's entropy and a clock the
+test advances drive it, so the lockout tests pass time without waiting.
+td-secret's recipe, which compiles these tests with rustc and stages
+no td-vtpm, leaves the module out with `--cfg td_tpm_no_vtpm`.
+
+What these oracles show is that td-tpm agrees with td-vtpm. That is
+evidence about a real TPM only as far as td-vtpm is faithful to one:
+td-vtpm follows the reference implementation, libtpms, wherever td
+relies on a behaviour (td-vtpm/DESIGN.md says where and how); the
+session formulas and five replies match an independent Python model
+byte for byte (`tests/session_vectors.txt`); and td-protector's and
+td-secret's ignored oracles still run against the pinned swtpm.
+
+td-tpm's oracles seal and unseal with the right PIN in a salted
+session; refuse a wrong PIN with 0x98e and raise the counter, which an
+orderly restart keeps, while a noDA object's wrong PIN is 0x9a2 and
+uncounted; lock out after 32 wrong PINs with 0x921, refusing the right
+PIN too, a lockout that outlasts a restart until `reset_lockout` under
+the lockout authorization ends it and the right PIN unseals; refuse a
+changed PCR 4 and a closed PCR 12 at PolicyPCR and, in a session over
+the PCRs as they read, at Unseal's policy check, without the counter
+moving; refuse a fresh TPM state at Load; refuse another primary's Name before Load; re-seal under
 the recorded primary's Name; and refuse, under a fresh TPM, a re-seal
 recording the first TPM's primary before its Create is sent. For the
 lockout hierarchy they take it from the empty authorization, refuse a
@@ -418,8 +433,9 @@ with only GetCapability sent, and keep the authorization and the
 parameters across a restart; set td's parameters and others, read back
 by `dictionary_attack` and taking effect at the PIN; refuse a wrong
 value at LockReset and at DictionaryAttackParameters with 0x98e, then
-the right one with 0x921 inside a lockoutRecovery of four seconds, the
-PIN counter untouched, and accept it once that has passed; take a TPM
+the right one with 0x921 until a lockoutRecovery of four seconds has
+passed to the millisecond, the PIN counter untouched, and accept it at
+its end; take a TPM
 whose lockoutPolicy another system set beside the empty lockoutAuth
 (the zero digest, set by a raw TPM2_SetPrimaryPolicy that stands for
 that system), after which a policy session that LockReset and the

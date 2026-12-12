@@ -15,8 +15,13 @@ clippy-all-targets = true
 [dependencies]
 td-fido = { path = "../td-fido" }
 
+# td's own TPM, which the client's oracle tests run against in process.
+[dev-dependencies]
+td-vtpm = { path = "../td-vtpm" }
+
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(td_tpm_no_vtpm)"] }
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -1,18 +1,15 @@
-//! The pinned-swtpm oracle for salted and PIN-authorized sessions and the
-//! lockout hierarchy, run as td-secret/DESIGN.md "TPM validation" runs
-//! td-secret's, with swtpm 0.10.1 on PATH: `cargo test --manifest-path
-//! td-tpm/Cargo.toml emulator_ -- --ignored`.
+//! The oracle for salted and PIN-authorized sessions and the lockout
+//! hierarchy, run in process against td's own TPM (td-vtpm/DESIGN.md)
+//! through the client's `Transport`.
 
 use super::*;
 use std::cell::RefCell;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use td_vtpm::{Environment, Tpm, RESPONSE_MAX, STATE_MAX};
 
 use crate::lockout::{change_auth, Request};
 
+const STARTUP: u32 = 0x144;
 const SHUTDOWN: u32 = 0x145;
 const CLEAR_CONTROL: u32 = 0x127;
 /// TPM_RC_AUTH_UNAVAILABLE: a policy session for an empty authPolicy.
@@ -24,110 +21,81 @@ const TD_PARAMETERS: DaParameters = DaParameters {
     lockout_recovery: 86400,
 };
 
-/// A socket transport recording every command code it carries.
-struct Socket {
-    stream: UnixStream,
+/// The host's entropy, and a clock in milliseconds the test advances, so
+/// the lockout tests pass time without waiting for it.
+struct Host(u64);
+impl Environment for Host {
+    fn random(&mut self, out: &mut [u8]) {
+        File::open("/dev/urandom")
+            .and_then(|mut device| device.read_exact(out))
+            .unwrap();
+    }
+
+    fn milliseconds(&mut self) -> u64 {
+        self.0
+    }
+}
+
+struct Shared {
+    tpm: Tpm,
+    host: Host,
+}
+
+/// A transport into the in-process TPM, recording every command code.
+struct InProcess {
+    shared: Rc<RefCell<Shared>>,
     codes: Rc<RefCell<Vec<u32>>>,
 }
-impl Transport for Socket {
+impl Transport for InProcess {
     fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
         if let Some(code) = command.get(6..10) {
             self.codes
                 .borrow_mut()
                 .push(u32::from_be_bytes(code.try_into().unwrap()));
         }
-        self.stream.write_all(command).map_err(|e| e.to_string())?;
-        let mut header = [0; 10];
-        self.stream
-            .read_exact(&mut header)
-            .map_err(|e| e.to_string())?;
-        let size = u32::from_be_bytes(header[2..6].try_into().unwrap()) as usize;
-        if !(10..=MAX_PACKET).contains(&size) {
-            return Err("invalid test TPM packet".into());
-        }
-        let mut reply = header.to_vec();
-        reply.resize(size, 0);
-        self.stream
-            .read_exact(&mut reply[10..])
-            .map_err(|e| e.to_string())?;
-        Ok(reply)
+        let mut shared = self.shared.borrow_mut();
+        let Shared { tpm, host } = &mut *shared;
+        let mut response = [0u8; RESPONSE_MAX];
+        let len = tpm.execute(host, 0, command, &mut response);
+        Ok(response[..len].to_vec())
     }
 }
 
 struct Emulator {
-    child: Child,
-    state: PathBuf,
-    socket: PathBuf,
+    shared: Rc<RefCell<Shared>>,
     codes: Rc<RefCell<Vec<u32>>>,
 }
 
-/// Checks that the first `swtpm` on PATH is the pinned 0.10.1. The spawn
-/// itself searches PATH, so no lookup of td's is needed here.
-fn swtpm() -> &'static str {
-    let version = match Command::new("swtpm").arg("--version").output() {
-        Ok(version) => version,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            panic!("swtpm not found on PATH; the oracle needs swtpm 0.10.1")
-        }
-        Err(e) => panic!("swtpm --version: {e}"),
-    };
-    let stdout = String::from_utf8_lossy(&version.stdout);
-    assert!(
-        version.status.success() && stdout.starts_with("TPM emulator version 0.10.1,"),
-        "the swtpm on PATH is not swtpm 0.10.1: {stdout}"
-    );
-    "swtpm"
-}
-
-fn spawn(state: &Path, socket: &Path) -> Child {
-    let executable = swtpm();
-    let mut child = Command::new(executable)
-        .args(["socket", "--tpm2", "--tpmstate"])
-        .arg(format!("dir={},mode=0600", state.display()))
-        .arg("--server")
-        .arg(format!("type=unixio,path={}", socket.display()))
-        .args(["--flags", "not-need-init,startup-clear"])
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    // The socket path appears at bind(), before swtpm listens: wait
-    // for a connection it accepts, not for the path.
-    while std::os::unix::net::UnixStream::connect(socket).is_err() {
-        assert!(child.try_wait().unwrap().is_none(), "swtpm exited");
-        assert!(Instant::now() < deadline, "swtpm startup timeout");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child
-}
-
 impl Emulator {
-    fn start(name: &str) -> Self {
-        let state = std::env::temp_dir().join(format!(
-            "td-tpm-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&state).unwrap();
-        let socket = state.join("socket");
-        Self {
-            child: spawn(&state, &socket),
-            state,
-            socket,
-            codes: Rc::default(),
-        }
+    /// Passes `milliseconds` of TPM time.
+    fn advance(&self, milliseconds: u64) {
+        self.shared.borrow_mut().host.0 += milliseconds;
     }
 
-    fn client(&self) -> Client<Socket> {
-        let stream = UnixStream::connect(&self.socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+    /// A newly manufactured TPM, started: one no other test shares.
+    fn start() -> Self {
+        let mut host = Host(0);
+        let tpm = Tpm::manufacture(&mut host);
+        let emulator = Self {
+            shared: Rc::new(RefCell::new(Shared { tpm, host })),
+            codes: Rc::default(),
+        };
+        emulator.startup();
+        emulator
+    }
+
+    fn startup(&self) {
+        let (_, out) = self
+            .client()
+            .call(STARTUP, &[], None, &[0, 0], false)
             .unwrap();
-        Client::new(Socket {
-            stream,
+        assert!(out.is_empty());
+        self.codes();
+    }
+
+    fn client(&self) -> Client<InProcess> {
+        Client::new(InProcess {
+            shared: self.shared.clone(),
             codes: self.codes.clone(),
         })
     }
@@ -137,18 +105,21 @@ impl Emulator {
         std::mem::take(&mut self.codes.borrow_mut())
     }
 
-    /// An orderly TPM2_Shutdown(CLEAR), then a new swtpm process on the
-    /// same state: a reboot, its PCRs at reset.
+    /// An orderly TPM2_Shutdown(CLEAR), then the TPM rebuilt from its
+    /// saved state and started: a reboot, its PCRs at reset.
     fn restart(&mut self) {
         let (_, out) = self
             .client()
             .call(SHUTDOWN, &[], None, &[0, 0], false)
             .unwrap();
         assert!(out.is_empty());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.socket);
-        self.child = spawn(&self.state, &self.socket);
+        {
+            let mut shared = self.shared.borrow_mut();
+            let mut state = [0u8; STATE_MAX];
+            let len = shared.tpm.save(&mut state).unwrap();
+            shared.tpm = Tpm::restore(&state[..len]).unwrap();
+        }
+        self.startup();
     }
 
     /// The fixture selector's measurements in PCRs 4 and 9.
@@ -249,14 +220,6 @@ fn wrong(auth: &LockoutAuth) -> LockoutAuth {
     LockoutAuth::from_bytes(&mut bytes).unwrap()
 }
 
-impl Drop for Emulator {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.state);
-    }
-}
-
 /// A PIN-derived authValue with a trailing zero the TPM trims.
 fn pin(byte: u8) -> [u8; 32] {
     let mut auth = [byte; 32];
@@ -292,9 +255,8 @@ fn unseal(
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_seals_and_unseals_with_the_right_pin_in_a_salted_session() {
-    let tpm = Emulator::start("pin");
+    let tpm = Emulator::start();
     tpm.measure();
     let policy = tpm.policy();
     let sealed = seal(&tpm, &policy, DA_SEALED_ATTRIBUTES);
@@ -325,9 +287,8 @@ fn emulator_seals_and_unseals_with_the_right_pin_in_a_salted_session() {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_counts_a_wrong_pin_across_a_restart() {
-    let mut tpm = Emulator::start("wrong");
+    let mut tpm = Emulator::start();
     tpm.measure();
     let policy = tpm.policy();
     let sealed = seal(&tpm, &policy, DA_SEALED_ATTRIBUTES);
@@ -367,9 +328,8 @@ fn emulator_counts_a_wrong_pin_across_a_restart() {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_locks_out_after_32_wrong_pins_until_the_lockout_reset() {
-    let mut tpm = Emulator::start("lockout");
+    let mut tpm = Emulator::start();
     let auth = tpm.take(TD_PARAMETERS);
     assert_eq!(tpm.parameters(), TD_PARAMETERS);
     tpm.measure();
@@ -409,9 +369,8 @@ fn emulator_locks_out_after_32_wrong_pins_until_the_lockout_reset() {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_takes_the_lockout_hierarchy_once_and_keeps_it_across_a_restart() {
-    let mut tpm = Emulator::start("take");
+    let mut tpm = Emulator::start();
     let name = tpm.primary_name();
     let auth = LockoutAuth::generate().unwrap();
     assert!(!tpm.client().dictionary_attack().unwrap().lockout_auth_set);
@@ -459,9 +418,8 @@ fn emulator_takes_the_lockout_hierarchy_once_and_keeps_it_across_a_restart() {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_sets_the_dictionary_attack_parameters_under_the_lockout_authorization() {
-    let tpm = Emulator::start("parameters");
+    let tpm = Emulator::start();
     let auth = tpm.take(TD_PARAMETERS);
     assert_eq!(tpm.parameters(), TD_PARAMETERS);
     let name = tpm.primary_name();
@@ -505,9 +463,8 @@ fn da_bytes(values: DaParameters) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_takeover_empties_a_lockout_policy_another_system_set() {
-    let tpm = Emulator::start("policy");
+    let tpm = Emulator::start();
     tpm.foreign_lockout_policy();
     let foreign = DaParameters {
         max_tries: 1000,
@@ -550,9 +507,8 @@ fn emulator_takeover_empties_a_lockout_policy_another_system_set() {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_a_proof_repairs_a_take_interrupted_before_its_policy() {
-    let tpm = Emulator::start("repair");
+    let tpm = Emulator::start();
     tpm.foreign_lockout_policy();
     let name = tpm.primary_name();
     let auth = LockoutAuth::generate().unwrap();
@@ -573,10 +529,9 @@ fn emulator_a_proof_repairs_a_take_interrupted_before_its_policy() {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_refuses_a_wrong_lockout_authorization_until_lockout_recovery() {
-    let tpm = Emulator::start("wrong-lockout");
-    // lockoutRecovery in seconds: the refusals below must land inside it.
+    let tpm = Emulator::start();
+    // lockoutRecovery in seconds, which the test steps its clock across.
     const RECOVERY: u32 = 4;
     let recovery = DaParameters {
         lockout_recovery: RECOVERY,
@@ -586,7 +541,7 @@ fn emulator_refuses_a_wrong_lockout_authorization_until_lockout_recovery() {
     let name = tpm.primary_name();
     let wrong = wrong(&auth);
     let refused = |command: u32, kind| Err(LockoutError::Authorization { command, kind });
-    type Command = fn(&mut Client<Socket>, &[u8], &LockoutAuth) -> Result<(), LockoutError>;
+    type Command = fn(&mut Client<InProcess>, &[u8], &LockoutAuth) -> Result<(), LockoutError>;
     let reset: Command = |client, name, auth| client.reset_lockout(name, auth);
     let prove: Command = |client, name, auth| {
         client.set_dictionary_attack(
@@ -609,29 +564,28 @@ fn emulator_refuses_a_wrong_lockout_authorization_until_lockout_recovery() {
             command(&mut tpm.client(), &name, &wrong),
             refused(code, AuthRefusal::AuthFail)
         );
-        let failed_at = Instant::now();
         assert_eq!(tpm.codes().iter().filter(|sent| **sent == code).count(), 1);
         for command in [reset, prove] {
             let locked = command(&mut tpm.client(), &name, &auth).unwrap_err();
             assert_eq!(locked.authorization(), Some(AuthRefusal::Lockout));
         }
-        // Both refusals fell inside lockoutRecovery, so the success below
-        // is its end and not a slow run's.
-        let window = Duration::from_secs(RECOVERY.into());
-        assert!(failed_at.elapsed() < window, "{:?}", failed_at.elapsed());
         // A wrong value counts against the lockout hierarchy alone.
         let state = tpm.client().dictionary_attack().unwrap();
         assert!(!state.in_lockout);
         assert_eq!(state.counter, 0);
-        std::thread::sleep((window + Duration::from_secs(1)).saturating_sub(failed_at.elapsed()));
+        // Still refused a millisecond before lockoutRecovery ends, and
+        // admitted at its end.
+        tpm.advance(u64::from(RECOVERY) * 1000 - 1);
+        let locked = command(&mut tpm.client(), &name, &auth).unwrap_err();
+        assert_eq!(locked.authorization(), Some(AuthRefusal::Lockout));
+        tpm.advance(1);
         command(&mut tpm.client(), &name, &auth).unwrap();
     }
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_clears_the_tpm_under_the_lockout_authorization() {
-    let tpm = Emulator::start("clear");
+    let tpm = Emulator::start();
     tpm.measure();
     let policy = tpm.policy();
     let sealed = seal(&tpm, &policy, DA_SEALED_ATTRIBUTES);
@@ -685,9 +639,8 @@ fn emulator_clears_the_tpm_under_the_lockout_authorization() {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_refuses_a_changed_chain_and_a_closed_cap_without_counting() {
-    let mut tpm = Emulator::start("chain");
+    let mut tpm = Emulator::start();
     tpm.measure();
     let policy = tpm.policy();
     let sealed = seal(&tpm, &policy, DA_SEALED_ATTRIBUTES);
@@ -722,9 +675,8 @@ fn emulator_refuses_a_changed_chain_and_a_closed_cap_without_counting() {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn emulator_refuses_a_fresh_tpm_and_another_primary_before_seal_or_unseal() {
-    let first = Emulator::start("first");
+    let first = Emulator::start();
     first.measure();
     let policy = first.policy();
     let sealed = seal(&first, &policy, DA_SEALED_ATTRIBUTES);
@@ -759,7 +711,7 @@ fn emulator_refuses_a_fresh_tpm_and_another_primary_before_seal_or_unseal() {
 
     // A fresh TPM state has another primary, and its seed does not load
     // the object even under its own primary's Name.
-    let fresh = Emulator::start("fresh");
+    let fresh = Emulator::start();
     fresh.measure();
     // A re-seal that records the first primary is refused under the
     // fresh one before its session is salted: no Create is sent.
@@ -810,9 +762,8 @@ fn emulator_refuses_a_fresh_tpm_and_another_primary_before_seal_or_unseal() {
 }
 
 #[test]
-#[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
 fn device_pin_vault_survives_boot_measurements_and_requires_the_original_tpm_and_pin() {
-    let original = Emulator::start("vault-device");
+    let original = Emulator::start();
     let (_, primary_name) = original.client().storage_primary(None).unwrap();
     let mut payload = PAYLOAD;
     let sealed = original
@@ -839,7 +790,7 @@ fn device_pin_vault_survives_boot_measurements_and_requires_the_original_tpm_and
         open(&original, 8).unwrap_err().authorization(),
         Some(AuthRefusal::AuthFail)
     );
-    let other = Emulator::start("vault-other-device");
+    let other = Emulator::start();
     assert!(open(&other, 7).is_err());
     assert!(!other.codes().contains(&UNSEAL));
 }
