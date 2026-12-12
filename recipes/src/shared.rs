@@ -2656,7 +2656,7 @@ mod tests {
                     if stem == "td-jail"
                         && *cmd == "find"
                         && rust_module_path(step) == Some("{src}/transition.rs")
-                        && text.split_once(r#"const RUNTIME_PATH_TOOLS: &[&str] = &["find", "fold", "stat", "awk"];"#)
+                        && text.split_once(r#"const RUNTIME_PATH_TOOLS: &[&str] = &["find", "fold", "stat", "awk", "sha512sum"];"#)
                             .is_some_and(|(l, r)| !rust_source_invokes(l, cmd) && !rust_source_invokes(r, cmd))
                     {
                         continue;

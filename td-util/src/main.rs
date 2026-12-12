@@ -7,8 +7,7 @@
 //! names uutils does not provide at all — `less` not quite: uutils has a pager
 //! behind a feature flag that compiles a crossterm stack in, which is a dependency
 //! this image does not take, so busybox was being carried for `more` alone.
-//! `sha256sum` is one too: uutils' checksum feature pulls a crate closure td
-//! does not take, so the engine's own SHA-256 serves it.
+//! `sha256sum` and `sha512sum` use td-primitives for their digests.
 //! `cat`/`chmod`/`chown`/`ln`/`mkdir`/`printf`/`readlink`/`rm`/`sleep`/`test` it
 //! DOES provide — dynamically linked, against a runtime closure that the pre-pivot
 //! initramfs has no loader for and that the boot self-check exists to report the
@@ -93,21 +92,7 @@ mod od;
 mod printf;
 mod procfs;
 mod ps;
-// The engine's SHA-256, the copy source preparation trusts. The engine file's
-// own tests, held to the engine's lints rather than these.
-#[path = "../../engine/src/sha256.rs"]
-#[allow(dead_code)]
-#[cfg_attr(
-    test,
-    allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::indexing_slicing,
-        clippy::panic
-    )
-)]
-mod sha256;
-mod sha256sum;
+mod shasum;
 mod sleep;
 mod sys;
 mod tar;
@@ -160,9 +145,16 @@ const APPLETS: &[(&str, Applet)] = &[
     ("ps", Applet::Text(ps::run)),
     ("readlink", Applet::Text(fileops::readlink)),
     ("rm", Applet::Text(fileops::rm)),
-    ("sha256sum", Applet::Text(sha256sum::run)),
+    (
+        "sha256sum",
+        Applet::Text(shasum::run::<td_primitives::sha::Sha256>),
+    ),
+    (
+        "sha512sum",
+        Applet::Text(shasum::run::<td_primitives::sha::Sha512>),
+    ),
     ("sleep", Applet::Text(sleep::run)),
-    ("tar", Applet::Text(tar::run)),
+    ("tar", Applet::Native(tar::run)),
     ("test", Applet::Text(test::run)),
     ("uname", Applet::Text(uname::run)),
     ("which", Applet::Text(which::run)),
@@ -435,10 +427,6 @@ mod confinement {
             "tar_write.rs",
             concat!("#[", "path=\"../../engine/src/tar_write.rs\"]"),
         ),
-        (
-            "sha256.rs",
-            concat!("#[", "path=\"../../engine/src/sha256.rs\"]"),
-        ),
     ];
 
     #[test]
@@ -561,7 +549,7 @@ mod confinement {
                 "printf.rs",
                 "procfs.rs",
                 "ps.rs",
-                "sha256sum.rs",
+                "shasum.rs",
                 "sleep.rs",
                 "sys.rs",
                 "tar.rs",

@@ -1220,7 +1220,7 @@ fn td_init_probe(applet: &str, probe: &Probe) -> String {
 }
 
 /// The diagnostics userland, served by the static td-util multicall — the busybox names
-/// uutils does not provide, and `sha256sum`, which the uutils build leaves out.
+/// uutils does not provide, and both SHA-2 applets, which the uutils build leaves out.
 /// Like busybox and uutils it dispatches on argv[0]'s basename, so
 /// a `/bin/<applet>` -> td-util symlink runs that applet. Unlike uutils it is an ET_EXEC
 /// with an EMPTY runtime closure, so these entries keep working when no dynamic loader
@@ -1239,6 +1239,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "less",
     "tar",
     "sha256sum",
+    "sha512sum",
 ];
 
 /// The core file/text userland, served by the uutils `coreutils` multicall (#547). Every
@@ -4179,6 +4180,10 @@ fn td_util_probe_command(applet: &str) -> String {
         "sha256sum" => Some(
             "td_sha=$(printf abc | /bin/sha256sum) && [ \"$td_sha\" = \
              \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\" ]",
+        ),
+        "sha512sum" => Some(
+            "td_sha=$(printf abc | /bin/sha512sum) && [ \"$td_sha\" = \
+             \"ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f  -\" ]",
         ),
         _ => None,
     };
@@ -17780,6 +17785,10 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         assert!(bootsuccess.contains(
             "td_sha=$(printf abc | /bin/sha256sum) && [ \"$td_sha\" = \
              \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -\" ]"
+        ));
+        assert!(bootsuccess.contains(
+            "td_sha=$(printf abc | /bin/sha512sum) && [ \"$td_sha\" = \
+             \"ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f  -\" ]"
         ));
         // A pager with no operand reads stdin. Deriving the args above means the
         // assertion follows whatever the generator does, so state the one property

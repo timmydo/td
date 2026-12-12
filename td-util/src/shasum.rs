@@ -1,12 +1,6 @@
-//! `sha256sum` — SHA-256 digests in coreutils' line format, and `-c` to
-//! check them.
+//! `sha256sum` and `sha512sum` generate and check coreutils digest lines.
 //!
-//! Installers and release pages publish `HASH  NAME` lines and expect a
-//! `sha256sum` on `PATH`. td's root ships no uutils checksum applet (its
-//! feature pulls a crate closure td does not take), so this serves the name
-//! from the engine's own SHA-256, the copy source preparation trusts.
-//!
-//! A digest line is the 64 lowercase hex digits, a space, ` ` for text or
+//! A digest line is 64 or 128 lowercase hex digits, a space, ` ` for text or
 //! `*` for binary mode (the two are the same bytes on Linux), and the name.
 //! A name holding a backslash, a newline or a carriage return is written
 //! escaped (`\\`, `\n`, `\r`) behind a leading `\`, as coreutils does.
@@ -24,19 +18,48 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 
-use crate::sha256::Sha256;
+use td_primitives::sha::{Digest, Sha256, Sha512};
 
-const USAGE: &str = "usage: sha256sum [-b|-t] [FILE]...\n       \
+pub(crate) trait Algorithm: Digest {
+    const APPLET: &'static str;
+    const LABEL: &'static str;
+    const TAG: &'static [u8];
+    const USAGE: &'static str;
+    const ZERO: Self::Output;
+    type Hex: AsRef<[u8]> + AsMut<[u8]>;
+    const BLANK: Self::Hex;
+}
+
+impl Algorithm for Sha256 {
+    const APPLET: &'static str = "sha256sum";
+    const LABEL: &'static str = "SHA256";
+    const TAG: &'static [u8] = b"SHA256 (";
+    const USAGE: &'static str = "usage: sha256sum [-b|-t] [FILE]...\n       \
                      sha256sum -c [--ignore-missing] [--quiet] [--status] [--strict] [-w] \
                      [FILE]...";
-const VERSION: &str = "sha256sum (td-util)";
+    const ZERO: Self::Output = [0; Self::OUTPUT_LEN];
+    type Hex = [u8; Self::OUTPUT_LEN * 2];
+    const BLANK: Self::Hex = [0; Self::OUTPUT_LEN * 2];
+}
+
+impl Algorithm for Sha512 {
+    const APPLET: &'static str = "sha512sum";
+    const LABEL: &'static str = "SHA512";
+    const TAG: &'static [u8] = b"SHA512 (";
+    const USAGE: &'static str = "usage: sha512sum [-b|-t] [FILE]...\n       \
+                     sha512sum -c [--ignore-missing] [--quiet] [--status] [--strict] [-w] \
+                     [FILE]...";
+    const ZERO: Self::Output = [0; Self::OUTPUT_LEN];
+    type Hex = [u8; Self::OUTPUT_LEN * 2];
+    const BLANK: Self::Hex = [0; Self::OUTPUT_LEN * 2];
+}
+
 /// Bytes read per call while hashing or reading a check file.
 const CHUNK: usize = 64 * 1024;
 /// The longest check line read whole: a name of PATH_MAX escaped to its
 /// double, the digest and the separators.
-const MAX_LINE: usize = 2 * 4096 + 64 + 3;
+const MAX_LINE: usize = 2 * 4096 + 128 + 3;
 const HEX: &[u8; 16] = b"0123456789abcdef";
-const TAG: &[u8] = b"SHA256 (";
 const TAG_DIGEST: &[u8] = b") = ";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,9 +87,9 @@ enum Failure {
     Output(io::Error),
 }
 
-pub fn run(args: &[String]) -> Result<u8, String> {
+pub fn run<D: Algorithm>(args: &[String]) -> Result<u8, String> {
     let admission = crate::allocation::Alloc::UNLIMITED;
-    Ok(run_in(
+    Ok(run_in::<D>(
         &admission,
         args,
         &mut io::stdout().lock(),
@@ -74,25 +97,25 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     ))
 }
 
-fn run_in(
+fn run_in<D: Algorithm>(
     admission: &impl crate::allocation::Reservations,
     args: &[String],
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
-    match parse(args) {
-        Ok(Parsed::Run(options)) => sum(admission, options, operands(args), out, err),
-        Ok(Parsed::Help) => u8::from(writeln!(out, "{USAGE}").is_err()),
-        Ok(Parsed::Version) => u8::from(writeln!(out, "{VERSION}").is_err()),
+    match parse::<D>(args) {
+        Ok(Parsed::Run(options)) => sum::<D>(admission, options, operands(args), out, err),
+        Ok(Parsed::Help) => u8::from(writeln!(out, "{}", D::USAGE).is_err()),
+        Ok(Parsed::Version) => u8::from(writeln!(out, "{} (td-util)", D::APPLET).is_err()),
         Err(message) => {
-            report(err, &[], format_args!("{message}"));
+            report::<D>(err, &[], format_args!("{message}"));
             1
         }
     }
 }
 
 /// Every operand's line or check, and the status.
-fn sum<'a>(
+fn sum<'a, D: Algorithm>(
     admission: &impl crate::allocation::Reservations,
     options: Options,
     operands: impl Iterator<Item = &'a str>,
@@ -105,7 +128,7 @@ fn sum<'a>(
         match crate::allocation::filled_vec(admission, MAX_LINE, 0) {
             Ok(line) => line,
             Err(_) => {
-                report(err, &[], format_args!("out of memory"));
+                report::<D>(err, &[], format_args!("out of memory"));
                 return 1;
             }
         }
@@ -115,7 +138,7 @@ fn sum<'a>(
     let mut status = 0u8;
     for operand in stdin.into_iter().chain(operands) {
         if operand.contains(char::REPLACEMENT_CHARACTER) {
-            report(
+            report::<D>(
                 err,
                 &[operand.as_bytes()],
                 format_args!(": not a UTF-8 name, which td-util cannot pass on exactly"),
@@ -124,30 +147,35 @@ fn sum<'a>(
             continue;
         }
         let result = if options.check {
-            check(&mut line, operand, options, out, err)
+            check::<D>(&mut line, operand, options, out, err)
         } else {
-            digest_line(operand, options.binary, out)
+            digest_line::<D>(operand, options.binary, out)
         };
         match result {
             Ok(code) => status = status.max(code),
             Err(Failure::Operand(e)) => {
-                report(err, &[operand.as_bytes()], format_args!(": {e}"));
+                report::<D>(err, &[operand.as_bytes()], format_args!(": {e}"));
                 status = 1;
             }
-            Err(Failure::Output(e)) => return output_failed(options, status, &e, err),
+            Err(Failure::Output(e)) => return output_failed::<D>(options, status, &e, err),
         }
     }
     match out.flush() {
         Ok(()) => status,
-        Err(e) => output_failed(options, status, &e, err),
+        Err(e) => output_failed::<D>(options, status, &e, err),
     }
 }
 
 /// Standard output failed. A reader that went away ends a listing quietly,
 /// as td-util's other applets do; a check cut short is never a success.
-fn output_failed(options: Options, status: u8, error: &io::Error, err: &mut impl Write) -> u8 {
+fn output_failed<D: Algorithm>(
+    options: Options,
+    status: u8,
+    error: &io::Error,
+    err: &mut impl Write,
+) -> u8 {
     if error.kind() != io::ErrorKind::BrokenPipe {
-        report(err, &[b"standard output"], format_args!(": {error}"));
+        report::<D>(err, &[b"standard output"], format_args!(": {error}"));
         return 1;
     }
     if options.check {
@@ -174,7 +202,7 @@ fn option(arg: &str) -> bool {
     arg.starts_with('-') && arg != "-"
 }
 
-fn parse(args: &[String]) -> Result<Parsed, &'static str> {
+fn parse<D: Algorithm>(args: &[String]) -> Result<Parsed, &'static str> {
     let mut options = Options::default();
     let mut mode = false;
     for arg in args
@@ -196,7 +224,7 @@ fn parse(args: &[String]) -> Result<Parsed, &'static str> {
             "--ignore-missing" => options.ignore_missing = true,
             "--help" => return Ok(Parsed::Help),
             "--version" => return Ok(Parsed::Version),
-            long if long.starts_with("--") => return Err(USAGE),
+            long if long.starts_with("--") => return Err(D::USAGE),
             short => {
                 for flag in short.bytes().skip(1) {
                     match flag {
@@ -206,7 +234,7 @@ fn parse(args: &[String]) -> Result<Parsed, &'static str> {
                             mode = true;
                         }
                         b'w' => options.warn = true,
-                        _ => return Err(USAGE),
+                        _ => return Err(D::USAGE),
                     }
                 }
             }
@@ -218,20 +246,24 @@ fn parse(args: &[String]) -> Result<Parsed, &'static str> {
     let check_only =
         options.quiet || options.status || options.warn || options.strict || options.ignore_missing;
     if check_only && !options.check {
-        return Err(USAGE);
+        return Err(D::USAGE);
     }
     Ok(Parsed::Run(options))
 }
 
 /// Hash `name`, `-` being standard input, and write its line.
-fn digest_line(name: &str, binary: bool, out: &mut impl Write) -> Result<u8, Failure> {
-    let digest = hex(&hash_path(name.as_bytes()).map_err(Failure::Operand)?);
-    write_digest_line(&digest, name.as_bytes(), binary, out).map_err(Failure::Output)?;
+fn digest_line<D: Algorithm>(
+    name: &str,
+    binary: bool,
+    out: &mut impl Write,
+) -> Result<u8, Failure> {
+    let digest = hex::<D>(&hash_path::<D>(name.as_bytes()).map_err(Failure::Operand)?);
+    write_digest_line(digest.as_ref(), name.as_bytes(), binary, out).map_err(Failure::Output)?;
     Ok(0)
 }
 
 fn write_digest_line(
-    digest: &[u8; 64],
+    digest: &[u8],
     name: &[u8],
     binary: bool,
     out: &mut impl Write,
@@ -250,16 +282,16 @@ fn write_digest_line(
     out.write_all(b"\n")
 }
 
-fn hash_path(name: &[u8]) -> io::Result<[u8; 32]> {
+fn hash_path<D: Algorithm>(name: &[u8]) -> io::Result<D::Output> {
     if name == b"-" {
-        hash_reader(io::stdin().lock())
+        hash_reader::<D>(io::stdin().lock())
     } else {
-        hash_reader(File::open(OsStr::from_bytes(name))?)
+        hash_reader::<D>(File::open(OsStr::from_bytes(name))?)
     }
 }
 
-fn hash_reader(mut reader: impl Read) -> io::Result<[u8; 32]> {
-    let mut hasher = Sha256::new();
+fn hash_reader<D: Algorithm>(mut reader: impl Read) -> io::Result<D::Output> {
+    let mut hasher = D::new();
     let mut buffer = [0u8; CHUNK];
     loop {
         let read = match reader.read(&mut buffer) {
@@ -272,9 +304,15 @@ fn hash_reader(mut reader: impl Read) -> io::Result<[u8; 32]> {
     }
 }
 
-fn hex(digest: &[u8; 32]) -> [u8; 64] {
-    let mut text = [0u8; 64];
-    for ([high, low], byte) in text.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
+fn hex<D: Algorithm>(digest: &D::Output) -> D::Hex {
+    let mut text = D::BLANK;
+    for ([high, low], byte) in text
+        .as_mut()
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(digest.as_ref())
+    {
         *high = HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0');
         *low = HEX.get(usize::from(byte & 0xf)).copied().unwrap_or(b'0');
     }
@@ -306,13 +344,13 @@ fn trim_blanks(line: &mut [u8]) -> &mut [u8] {
     line.get_mut(blanks..).unwrap_or_default()
 }
 
-/// Exactly 64 hex digits, either case, as the digest they spell.
-fn digest_of(digits: &[u8]) -> Option<[u8; 32]> {
-    if digits.len() != 64 {
+/// Exactly one digest's hex digits, either case, as the digest they spell.
+fn digest_of<D: Algorithm>(digits: &[u8]) -> Option<D::Output> {
+    if digits.len() != D::OUTPUT_LEN * 2 {
         return None;
     }
-    let mut digest = [0u8; 32];
-    for (byte, [high, low]) in digest.iter_mut().zip(digits.as_chunks::<2>().0) {
+    let mut digest = D::ZERO;
+    for (byte, [high, low]) in digest.as_mut().iter_mut().zip(digits.as_chunks::<2>().0) {
         *byte = (nibble(*high)? << 4) | nibble(*low)?;
     }
     Some(digest)
@@ -328,25 +366,25 @@ fn nibble(digit: u8) -> Option<u8> {
 }
 
 /// Decode the name in the reusable check-line buffer. Each escape shrinks.
-fn parse_line(line: &mut [u8]) -> Option<([u8; 32], &[u8])> {
+fn parse_line<D: Algorithm>(line: &mut [u8]) -> Option<(D::Output, &[u8])> {
     let (escaped, line) = match line {
         [b'\\', rest @ ..] => (true, rest),
         rest => (false, rest),
     };
-    let (digest, raw) = if line.starts_with(TAG) {
-        let tagged = line.get_mut(TAG.len()..)?;
+    let (digest, raw) = if line.starts_with(D::TAG) {
+        let tagged = line.get_mut(D::TAG.len()..)?;
         let at = tagged
             .windows(TAG_DIGEST.len())
             .rposition(|window| window == TAG_DIGEST)?;
         let (raw, suffix) = tagged.split_at_mut_checked(at)?;
-        (digest_of(suffix.strip_prefix(TAG_DIGEST)?)?, raw)
+        (digest_of::<D>(suffix.strip_prefix(TAG_DIGEST)?)?, raw)
     } else {
-        let (digits, rest) = line.split_at_mut_checked(64)?;
+        let (digits, rest) = line.split_at_mut_checked(D::OUTPUT_LEN * 2)?;
         let raw = match rest {
             [b' ' | b'\t', b' ' | b'*', raw @ ..] | [b' ' | b'\t', raw @ ..] => raw,
             _ => return None,
         };
-        (digest_of(digits)?, raw)
+        (digest_of::<D>(digits)?, raw)
     };
     if raw.is_empty() {
         return None;
@@ -379,7 +417,7 @@ fn parse_line(line: &mut [u8]) -> Option<([u8; 32], &[u8])> {
 /// Check each line of `list`, `-` being standard input: `NAME: OK` or
 /// `NAME: FAILED`, as `options` allow, and 1 for any mismatch, unreadable
 /// file, or a list with no line to check.
-fn check(
+fn check<D: Algorithm>(
     line: &mut [u8],
     list: &str,
     options: Options,
@@ -387,10 +425,10 @@ fn check(
     err: &mut impl Write,
 ) -> Result<u8, Failure> {
     if list == "-" {
-        check_reader(line, list, true, io::stdin().lock(), options, out, err)
+        check_reader::<D>(line, list, true, io::stdin().lock(), options, out, err)
     } else {
         let file = File::open(list).map_err(Failure::Operand)?;
-        check_reader(line, list, false, file, options, out, err)
+        check_reader::<D>(line, list, false, file, options, out, err)
     }
 }
 
@@ -403,7 +441,8 @@ struct Tally {
     improper: u64,
 }
 
-struct Checker<'a> {
+struct Checker<'a, D> {
+    algorithm: std::marker::PhantomData<D>,
     list: &'a str,
     /// The list is standard input, so a `-` in it names nothing to hash.
     from_stdin: bool,
@@ -411,7 +450,7 @@ struct Checker<'a> {
     tally: Tally,
 }
 
-fn check_reader(
+fn check_reader<D: Algorithm>(
     line: &mut [u8],
     list: &str,
     from_stdin: bool,
@@ -422,6 +461,7 @@ fn check_reader(
 ) -> Result<u8, Failure> {
     let mut used = 0;
     let mut checker = Checker {
+        algorithm: std::marker::PhantomData::<D>,
         list,
         from_stdin,
         options,
@@ -473,7 +513,7 @@ fn check_reader(
     Ok(checker.finish(err))
 }
 
-impl Checker<'_> {
+impl<D: Algorithm> Checker<'_, D> {
     fn line(
         &mut self,
         line: &mut [u8],
@@ -492,7 +532,7 @@ impl Checker<'_> {
             self.tally.proper += 1;
             self.tally.unreadable += 1;
             if !self.options.status {
-                report(
+                report::<D>(
                     err,
                     &[self.list.as_bytes()],
                     format_args!(": {number}: a line longer than {MAX_LINE} bytes, not checked"),
@@ -500,7 +540,7 @@ impl Checker<'_> {
             }
             return Ok(());
         }
-        let Some((expected, name)) = parse_line(line) else {
+        let Some((expected, name)) = parse_line::<D>(line) else {
             self.improper(number, err);
             return Ok(());
         };
@@ -510,8 +550,8 @@ impl Checker<'_> {
         }
         self.tally.proper += 1;
         let quiet = self.options.quiet || self.options.status;
-        let verdict: &[u8] = match hash_path(name) {
-            Ok(actual) if actual == expected => {
+        let verdict: &[u8] = match hash_path::<D>(name) {
+            Ok(actual) if actual.as_ref() == expected.as_ref() => {
                 self.tally.verified += 1;
                 if quiet {
                     return Ok(());
@@ -529,7 +569,7 @@ impl Checker<'_> {
             Err(e) => {
                 self.tally.unreadable += 1;
                 if !self.options.status {
-                    report(err, &[name], format_args!(": {e}"));
+                    report::<D>(err, &[name], format_args!(": {e}"));
                 }
                 b": FAILED open or read\n"
             }
@@ -550,10 +590,13 @@ impl Checker<'_> {
     fn improper(&mut self, number: u64, err: &mut impl Write) {
         self.tally.improper += 1;
         if self.options.warn && !self.options.status {
-            report(
+            report::<D>(
                 err,
                 &[self.list.as_bytes()],
-                format_args!(": {number}: improperly formatted SHA256 checksum line"),
+                format_args!(
+                    ": {number}: improperly formatted {} checksum line",
+                    D::LABEL
+                ),
             );
         }
     }
@@ -563,10 +606,10 @@ impl Checker<'_> {
         let (tally, options) = (&self.tally, self.options);
         let list = self.list.as_bytes();
         if tally.proper == 0 {
-            report(
+            report::<D>(
                 err,
                 &[list],
-                format_args!(": no properly formatted SHA256 checksum lines found"),
+                format_args!(": no properly formatted {} checksum lines found", D::LABEL),
             );
             return 1;
         }
@@ -590,13 +633,13 @@ impl Checker<'_> {
             ] {
                 if count > 0 {
                     let text = if count == 1 { one } else { many };
-                    report(err, &[], format_args!("WARNING: {count} {text}"));
+                    report::<D>(err, &[], format_args!("WARNING: {count} {text}"));
                 }
             }
         }
         if options.ignore_missing && tally.verified == 0 && tally.unreadable == 0 {
             if !options.status {
-                report(err, &[list], format_args!(": no file was verified"));
+                report::<D>(err, &[list], format_args!(": no file was verified"));
             }
             return 1;
         }
@@ -606,8 +649,8 @@ impl Checker<'_> {
 
 /// `sha256sum: PREFIX...DETAIL` on `err`; nowhere is left to report a
 /// failure to write it.
-fn report(err: &mut impl Write, prefix: &[&[u8]], detail: fmt::Arguments<'_>) {
-    let _ = err.write_all(b"sha256sum: ");
+fn report<D: Algorithm>(err: &mut impl Write, prefix: &[&[u8]], detail: fmt::Arguments<'_>) {
+    let _ = write!(err, "{}: ", D::APPLET);
     for part in prefix {
         let _ = err.write_all(part);
     }
@@ -639,7 +682,7 @@ mod tests {
     /// Checks `list` as a file named `l`: the status, stdout and stderr.
     fn checked(list: &str, options: Options) -> (u8, String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status = check_reader(
+        let status = check_reader::<Sha256>(
             &mut [0; MAX_LINE],
             "l",
             false,
@@ -659,19 +702,19 @@ mod tests {
     #[test]
     fn options_may_follow_operands_until_double_dash() {
         let a = args(&["-c", "list", "--quiet", "-w"]);
-        let Parsed::Run(options) = parse(&a).unwrap() else {
+        let Parsed::Run(options) = parse::<Sha256>(&a).unwrap() else {
             panic!("not a run");
         };
         assert!(options.check && options.quiet && options.warn && !options.binary);
         assert_eq!(operands(&a).collect::<Vec<_>>(), ["list"]);
         let a = args(&["a", "-b", "--", "-c", "-"]);
-        let Parsed::Run(options) = parse(&a).unwrap() else {
+        let Parsed::Run(options) = parse::<Sha256>(&a).unwrap() else {
             panic!("not a run");
         };
         assert!(options.binary && !options.check);
         assert_eq!(operands(&a).collect::<Vec<_>>(), ["a", "-c", "-"]);
-        assert_eq!(parse(&args(&["x", "--help"])), Ok(Parsed::Help));
-        assert_eq!(parse(&args(&["--version"])), Ok(Parsed::Version));
+        assert_eq!(parse::<Sha256>(&args(&["x", "--help"])), Ok(Parsed::Help));
+        assert_eq!(parse::<Sha256>(&args(&["--version"])), Ok(Parsed::Version));
         for bad in [
             &["-x"][..],
             &["--nope"],
@@ -681,7 +724,7 @@ mod tests {
             &["-cb"],
             &["-c", "--text"],
         ] {
-            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+            assert!(parse::<Sha256>(&args(bad)).is_err(), "{bad:?}");
         }
     }
 
@@ -692,19 +735,19 @@ mod tests {
         std::fs::write(&file, b"abc").unwrap();
         let name = file.to_str().unwrap();
         let mut out = Vec::new();
-        digest_line(name, false, &mut out).unwrap();
+        digest_line::<Sha256>(name, false, &mut out).unwrap();
         assert_eq!(out, format!("{ABC}  {name}\n").into_bytes());
         out.clear();
-        digest_line(name, true, &mut out).unwrap();
+        digest_line::<Sha256>(name, true, &mut out).unwrap();
         assert_eq!(out, format!("{ABC} *{name}\n").into_bytes());
         // A name with a backslash or newline is escaped behind a `\`.
         let odd = dir.join("x\\y\nz");
         std::fs::write(&odd, b"").unwrap();
         out.clear();
-        digest_line(odd.to_str().unwrap(), false, &mut out).unwrap();
+        digest_line::<Sha256>(odd.to_str().unwrap(), false, &mut out).unwrap();
         let shown = format!("{}", dir.display());
         assert_eq!(out, format!("\\{EMPTY}  {shown}/x\\\\y\\nz\n").into_bytes());
-        let missing = digest_line(dir.join("missing").to_str().unwrap(), false, &mut out);
+        let missing = digest_line::<Sha256>(dir.join("missing").to_str().unwrap(), false, &mut out);
         assert!(matches!(missing, Err(Failure::Operand(_))));
     }
 
@@ -726,12 +769,12 @@ mod tests {
         std::fs::write(&file, b"abc").unwrap();
         let name = file.to_str().unwrap();
         assert!(matches!(
-            digest_line(name, false, &mut Gone),
+            digest_line::<Sha256>(name, false, &mut Gone),
             Err(Failure::Output(_))
         ));
         let mut err = Vec::new();
         assert_eq!(
-            sum(
+            sum::<Sha256>(
                 &ADMISSION,
                 Options::default(),
                 [name].into_iter(),
@@ -744,7 +787,7 @@ mod tests {
         std::fs::write(&list, format!("{ABC}  {name}\n")).unwrap();
         let list = list.to_str().unwrap();
         assert_eq!(
-            sum(
+            sum::<Sha256>(
                 &ADMISSION,
                 check_options(),
                 [list].into_iter(),
@@ -763,7 +806,7 @@ mod tests {
             .collect();
         let mut one = Sha256::new();
         one.update(&data);
-        assert_eq!(hash_reader(&data[..]).unwrap(), one.finalize());
+        assert_eq!(hash_reader::<Sha256>(&data[..]).unwrap(), one.finalize());
     }
 
     #[test]
@@ -779,7 +822,7 @@ mod tests {
             (format!("\\SHA256 (a\\nb) = {ABC}"), b"a\nb"),
         ] {
             let mut bytes = line.as_bytes().to_vec();
-            let (_, name) = parse_line(&mut bytes).unwrap();
+            let (_, name) = parse_line::<Sha256>(&mut bytes).unwrap();
             assert_eq!(name, want, "{line:?}");
         }
         for bad in [
@@ -797,7 +840,7 @@ mod tests {
             String::from("garbage"),
         ] {
             assert!(
-                parse_line(&mut bad.as_bytes().to_vec()).is_none(),
+                parse_line::<Sha256>(&mut bad.as_bytes().to_vec()).is_none(),
                 "{bad:?}"
             );
         }
@@ -819,7 +862,7 @@ mod tests {
         let argv = args(&["-c", list.to_str().unwrap(), list.to_str().unwrap()]);
         for attempts in 0..=1 {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let status = run_in(
+            let status = run_in::<Sha256>(
                 &crate::allocation::Alloc::new(attempts),
                 &argv,
                 &mut out,
@@ -836,15 +879,15 @@ mod tests {
             }
         }
         let quiet = args(&["-c", "--quiet", list.to_str().unwrap()]);
-        assert_eq!(run(&quiet), Ok(0));
+        assert_eq!(run::<Sha256>(&quiet), Ok(0));
         for (option, code, message) in [
-            ("--help", 0, USAGE),
-            ("--version", 0, VERSION),
-            ("--bad", 1, USAGE),
+            ("--help", 0, Sha256::USAGE),
+            ("--version", 0, "sha256sum (td-util)"),
+            ("--bad", 1, Sha256::USAGE),
         ] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             assert_eq!(
-                run_in(
+                run_in::<Sha256>(
                     &crate::allocation::Alloc::new(0),
                     &args(&[name.as_str(), option]),
                     &mut out,
@@ -967,7 +1010,7 @@ mod tests {
             std::fs::write(&path, b"abc").unwrap();
             let mut line = Vec::new();
             write_digest_line(
-                &hex(&hash_path(path.as_os_str().as_bytes()).unwrap()),
+                &hex::<Sha256>(&hash_path::<Sha256>(path.as_os_str().as_bytes()).unwrap()),
                 path.as_os_str().as_bytes(),
                 false,
                 &mut line,
@@ -993,7 +1036,7 @@ mod tests {
     fn a_dash_in_a_list_from_stdin_is_improper() {
         let list = format!("{ABC}  -\n");
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let status = check_reader(
+        let status = check_reader::<Sha256>(
             &mut [0; MAX_LINE],
             "-",
             true,

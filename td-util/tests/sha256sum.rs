@@ -154,3 +154,27 @@ fn a_check_cut_short_by_its_reader_fails() {
     drop(child.stdout.take());
     assert_eq!(child.wait().unwrap().code(), Some(1));
 }
+
+#[test]
+fn sha512sum_writes_and_checks_the_full_digest() {
+    let d = td_fs::TempDir::new("sha512sum").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_td-util"))
+            .arg("sha512sum")
+            .args(args)
+            .current_dir(&d)
+            .output()
+            .unwrap()
+    };
+    let hash = "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f";
+    std::fs::write(d.join("payload"), b"abc").unwrap();
+    let result = run(&["payload"]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, format!("{hash}  payload\n").as_bytes());
+    std::fs::write(d.join("list"), format!("SHA512 (payload) = {hash}\n")).unwrap();
+    assert!(run(&["-c", "--status", "list"]).status.success());
+    std::fs::write(d.join("payload"), b"abd").unwrap();
+    assert!(!run(&["-c", "--status", "list"]).status.success());
+    std::fs::write(d.join("list"), format!("{ABC}  payload\n")).unwrap();
+    assert!(!run(&["-c", "list"]).status.success());
+}

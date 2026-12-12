@@ -14,8 +14,7 @@ use crate::types::{Recipe, Step};
 // provide at all, and get `/bin` symlinks — `less` not quite: uutils has a pager
 // behind a feature flag that compiles a crossterm stack in, which is a dependency
 // this image does not take, so busybox was being carried for `more` alone.
-// `sha256sum` gets one too: its uutils feature pulls a checksum crate closure td
-// does not take, so it is served here from the engine's own SHA-256.
+// Both checksum applets use td-primitives, avoiding the uutils checksum closure.
 // `cat`, `chmod`, `chown`, `ln`, `mkdir`, `printf`, `readlink`, `rm`, `sleep` and
 // `test` it DOES provide — dynamically linked, which the pre-pivot initramfs has no
 // loader for and which `/etc/rootcheck` must not depend on, since reporting a broken
@@ -36,7 +35,7 @@ use crate::types::{Recipe, Step};
 // confinement tests.
 //
 // system-x86-64 packs td-util into the real root AND both initramfs cpios, routes
-// /bin/{clear,which,free,ps,dmesg,hwcheck,less,tar,sha256sum} here, and calls the others as
+// /bin/{clear,which,free,ps,dmesg,hwcheck,less,tar,sha256sum,sha512sum} here, and calls the others as
 // `td-util <applet>` where it used to call `busybox <applet>`. The greeter runs each
 // by its /bin path and emits TD_UTIL_RUNTIME_MARKER only if all of them exit 0, so
 // `td-recipe-eval qemu-boot-system` re-proves the whole
@@ -96,10 +95,7 @@ const MODULES: &[(&str, &str)] = &[
     ("printf", include_str!("../../../td-util/src/printf.rs")),
     ("procfs", include_str!("../../../td-util/src/procfs.rs")),
     ("ps", include_str!("../../../td-util/src/ps.rs")),
-    (
-        "sha256sum",
-        include_str!("../../../td-util/src/sha256sum.rs"),
-    ),
+    ("shasum", include_str!("../../../td-util/src/shasum.rs")),
     ("sleep", include_str!("../../../td-util/src/sleep.rs")),
     ("sys", include_str!("../../../td-util/src/sys.rs")),
     ("tar", include_str!("../../../td-util/src/tar.rs")),
@@ -147,10 +143,87 @@ const ENGINE: &[(&str, &str, &str)] = &[
         "{src}/engine/src/tar_write.rs",
         include_str!("../../../engine/src/tar_write.rs"),
     ),
+];
+
+// Build the same td-primitives library as Cargo, excluding test-only modules.
+const PRIMITIVES: &[(&str, &str)] = &[
     (
-        "sha256",
-        "{src}/engine/src/sha256.rs",
-        include_str!("../../../engine/src/sha256.rs"),
+        "accel.rs",
+        include_str!("../../../td-primitives/src/accel.rs"),
+    ),
+    (
+        "aes128_cfb.rs",
+        include_str!("../../../td-primitives/src/aes128_cfb.rs"),
+    ),
+    (
+        "aes256_ctr.rs",
+        include_str!("../../../td-primitives/src/aes256_ctr.rs"),
+    ),
+    (
+        "aes_gcm.rs",
+        include_str!("../../../td-primitives/src/aes_gcm.rs"),
+    ),
+    (
+        "aes_ni.rs",
+        include_str!("../../../td-primitives/src/aes_ni.rs"),
+    ),
+    (
+        "bcrypt_pbkdf.rs",
+        include_str!("../../../td-primitives/src/bcrypt_pbkdf.rs"),
+    ),
+    (
+        "bignum.rs",
+        include_str!("../../../td-primitives/src/bignum.rs"),
+    ),
+    (
+        "chacha20_poly1305.rs",
+        include_str!("../../../td-primitives/src/chacha20_poly1305.rs"),
+    ),
+    (
+        "chacha_avx2.rs",
+        include_str!("../../../td-primitives/src/chacha_avx2.rs"),
+    ),
+    ("ct.rs", include_str!("../../../td-primitives/src/ct.rs")),
+    (
+        "curve25519.rs",
+        include_str!("../../../td-primitives/src/curve25519.rs"),
+    ),
+    ("der.rs", include_str!("../../../td-primitives/src/der.rs")),
+    ("ec.rs", include_str!("../../../td-primitives/src/ec.rs")),
+    (
+        "ed448.rs",
+        include_str!("../../../td-primitives/src/ed448.rs"),
+    ),
+    (
+        "hmac.rs",
+        include_str!("../../../td-primitives/src/hmac.rs"),
+    ),
+    (
+        "keccak.rs",
+        include_str!("../../../td-primitives/src/keccak.rs"),
+    ),
+    ("lib.rs", include_str!("../../../td-primitives/src/lib.rs")),
+    (
+        "mldsa87.rs",
+        include_str!("../../../td-primitives/src/mldsa87.rs"),
+    ),
+    (
+        "mlkem768.rs",
+        include_str!("../../../td-primitives/src/mlkem768.rs"),
+    ),
+    (
+        "random.rs",
+        include_str!("../../../td-primitives/src/random.rs"),
+    ),
+    ("rsa.rs", include_str!("../../../td-primitives/src/rsa.rs")),
+    ("sha.rs", include_str!("../../../td-primitives/src/sha.rs")),
+    (
+        "sha_ni.rs",
+        include_str!("../../../td-primitives/src/sha_ni.rs"),
+    ),
+    (
+        "sntrup761.rs",
+        include_str!("../../../td-primitives/src/sntrup761.rs"),
     ),
 ];
 
@@ -226,6 +299,13 @@ pub fn build(name: &str, rust: &str) -> Recipe {
     }
     for (krate, files, name, library, source) in [
         (
+            "primitives",
+            PRIMITIVES,
+            "td_primitives",
+            "{src}/libtd_primitives.rlib",
+            "{src}/td-primitives/src/lib.rs",
+        ),
+        (
             "calendar",
             CALENDAR,
             "td_calendar",
@@ -268,13 +348,14 @@ pub fn build(name: &str, rust: &str) -> Recipe {
                 exec: false,
             });
         }
-        let dependency = match name {
+        let extra = match name {
+            "td_primitives" => "-Dunsafe_code",
             "td_civil" => "--extern=td_std={src}/libtd_std.rlib",
             "td_civil_std" => "--extern=td_civil={src}/libtd_civil.rlib",
             _ => "",
         };
         let args = [
-            dependency,
+            extra,
             "--edition",
             "2021",
             "--crate-name",
@@ -298,7 +379,7 @@ pub fn build(name: &str, rust: &str) -> Recipe {
             source,
         ];
         let [_, common @ ..] = &args;
-        let args: &[&str] = if dependency.is_empty() { common } else { &args };
+        let args: &[&str] = if extra.is_empty() { common } else { &args };
         steps.push(target_rustc("{src}", rustc, args).env("SOURCE_DATE_EPOCH", "1"));
     }
     steps.push(
@@ -333,6 +414,8 @@ pub fn build(name: &str, rust: &str) -> Recipe {
                 "td_fs={src}/libtd_fs.rlib",
                 "--extern",
                 "td_std={src}/libtd_std.rlib",
+                "--extern",
+                "td_primitives={src}/libtd_primitives.rlib",
                 &main_rs,
             ],
         )
@@ -355,7 +438,7 @@ pub fn build(name: &str, rust: &str) -> Recipe {
 
 #[cfg(test)]
 mod tests {
-    use super::{CALENDAR, CIVIL, CIVIL_STD, ENGINE, FS, MAIN_RS, MODULES, STD};
+    use super::{CALENDAR, CIVIL, CIVIL_STD, ENGINE, FS, MAIN_RS, MODULES, PRIMITIVES, STD};
 
     #[test]
     fn embedded_sources_do_not_contain_recipe_template_tokens() {
@@ -367,6 +450,7 @@ mod tests {
                     .chain(CIVIL)
                     .chain(CIVIL_STD)
                     .chain(FS)
+                    .chain(PRIMITIVES)
                     .chain(STD)
                     .copied(),
             )
@@ -484,6 +568,7 @@ mod tests {
         }
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for (name, files) in [
+            ("td-primitives", PRIMITIVES),
             ("td-calendar", CALENDAR),
             ("td-civil", CIVIL),
             ("td-civil-std", CIVIL_STD),

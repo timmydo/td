@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -16,7 +16,7 @@ pub fn extract_tar_reader<R: Read>(
     source_name: &str,
     dest: &Path,
 ) -> Result<(), String> {
-    extract_tar_reader_with_options(file, source_name, dest, MAX_TAR_ENTRY_BYTES, None)
+    extract_tar_reader_with_options(file, source_name, dest, MAX_TAR_ENTRY_BYTES, None, None)
 }
 
 /// `cli_umask` enables interactive extraction: restrictive initial files,
@@ -28,8 +28,11 @@ pub fn extract_tar_reader_with_options<R: Read>(
     dest: &Path,
     max_entry_bytes: u64,
     cli_umask: Option<u32>,
+    mut select: Option<&mut dyn FnMut(&Path) -> bool>,
 ) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| format!("mkdir {}: {e}", dest.display()))?;
+    // A selected child can have a skipped, restrictive directory header.
+    let parent_mode = if select.is_some() { 0o700 } else { 0o777 };
     let mut pending_path: Option<PathBuf> = None;
     let mut pending_link: Option<PathBuf> = None;
     // A pax extended ('x') header MUST be followed by an ordinary entry it
@@ -143,9 +146,23 @@ pub fn extract_tar_reader_with_options<R: Read>(
             }
         }
         let out = safe_join(dest, &entry.path)?;
+        // Select only after resolving long names and charging the full entry.
+        let skip = |file: &mut R| {
+            skip_entry_data(file, entry.size)
+                .map_err(|e| format!("skip {}: {e}", entry.path.display()))
+        };
         match entry.kind {
+            _ if select.as_mut().is_some_and(|include| !include(&entry.path)) => skip(file)?,
+            // Without tracking every extracted target we cannot distinguish
+            // an archived file from a stale destination with the same name.
+            EntryKind::Hardlink { .. } if select.is_some() => {
+                return Err(format!(
+                    "cannot selectively extract hard link {}",
+                    entry.path.display()
+                ));
+            }
             EntryKind::Directory => {
-                ensure_directory(dest, &entry.path, &out)?;
+                ensure_directory(dest, &entry.path, &out, parent_mode)?;
                 if let Some(mask) = cli_umask {
                     let mode = entry.mode & !mask & 0o777;
                     // Keep owner access until descendants and metadata finish.
@@ -153,11 +170,10 @@ pub fn extract_tar_reader_with_options<R: Read>(
                         .map_err(|e| format!("chmod {}: {e}", out.display()))?;
                     directories.insert(out.clone(), (mode, entry.mtime));
                 }
-                skip_entry_data(file, entry.size)
-                    .map_err(|e| format!("skip {}: {e}", entry.path.display()))?;
+                skip(file)?;
             }
             EntryKind::Regular => {
-                ensure_parent_dirs(dest, &entry.path)?;
+                ensure_parent_dirs(dest, &entry.path, parent_mode)?;
                 remove_existing_non_dir(&out)?;
                 let mut options = File::options();
                 options.write(true).create(true).truncate(true);
@@ -195,19 +211,18 @@ pub fn extract_tar_reader_with_options<R: Read>(
                     .map_err(|e| format!("chmod {}: {e}", out.display()))?;
             }
             EntryKind::Symlink { target } => {
-                ensure_parent_dirs(dest, &entry.path)?;
+                ensure_parent_dirs(dest, &entry.path, parent_mode)?;
                 remove_existing_non_dir(&out)?;
                 symlink(&target, &out).map_err(|e| {
                     format!("symlink {} -> {}: {e}", out.display(), target.display())
                 })?;
-                skip_entry_data(file, entry.size)
-                    .map_err(|e| format!("skip {}: {e}", entry.path.display()))?;
+                skip(file)?;
             }
             EntryKind::Hardlink { target } => {
-                ensure_parent_dirs(dest, &entry.path)?;
+                ensure_parent_dirs(dest, &entry.path, parent_mode)?;
                 let target_out = safe_join(dest, &target)?;
                 let target_parent = target.parent().unwrap_or_else(|| Path::new(""));
-                ensure_no_symlink_ancestors(dest, target_parent)?;
+                ensure_no_symlink_ancestors(dest, target_parent, parent_mode)?;
                 let meta = fs::symlink_metadata(&target_out)
                     .map_err(|e| format!("hardlink target {}: {e}", target.display()))?;
                 if meta.file_type().is_symlink() {
@@ -221,8 +236,7 @@ pub fn extract_tar_reader_with_options<R: Read>(
                         target_out.display()
                     )
                 })?;
-                skip_entry_data(file, entry.size)
-                    .map_err(|e| format!("skip {}: {e}", entry.path.display()))?;
+                skip(file)?;
             }
             EntryKind::LongName
             | EntryKind::LongLink
@@ -537,12 +551,12 @@ fn ensure_no_dangling_header(
     Ok(())
 }
 
-fn ensure_parent_dirs(root: &Path, rel: &Path) -> Result<(), String> {
+fn ensure_parent_dirs(root: &Path, rel: &Path, mode: u32) -> Result<(), String> {
     let parent = rel.parent().unwrap_or_else(|| Path::new(""));
-    ensure_no_symlink_ancestors(root, parent)
+    ensure_no_symlink_ancestors(root, parent, mode)
 }
 
-fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<(), String> {
+fn ensure_no_symlink_ancestors(root: &Path, rel: &Path, mode: u32) -> Result<(), String> {
     if rel.is_absolute() || has_parent_component(rel) {
         return Err(format!("refusing escaping tar path {}", rel.display()));
     }
@@ -568,7 +582,9 @@ fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<(), String> {
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        fs::create_dir(&cur)
+                        fs::DirBuilder::new()
+                            .mode(mode)
+                            .create(&cur)
                             .map_err(|err| format!("mkdir {}: {err}", cur.display()))?;
                     }
                     Err(e) => return Err(format!("stat {}: {e}", cur.display())),
@@ -581,8 +597,8 @@ fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_directory(root: &Path, rel: &Path, out: &Path) -> Result<(), String> {
-    ensure_parent_dirs(root, rel)?;
+fn ensure_directory(root: &Path, rel: &Path, out: &Path, parent_mode: u32) -> Result<(), String> {
+    ensure_parent_dirs(root, rel, parent_mode)?;
     match fs::symlink_metadata(out) {
         Ok(meta) => {
             let ft = meta.file_type();

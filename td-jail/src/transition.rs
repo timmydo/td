@@ -216,7 +216,7 @@ const WORKSPACE_RUNTIME_ALIASES: &[(&str, &str)] = &[("lib", "/usr/lib"), ("lib6
 const WORKSPACE_RUNTIME_TOOLS: &[(&str, &str)] =
     &[("sh", "/usr/bin/bash"), ("curl", "/usr/bin/curl")];
 /// Keep SDK implementations visible through PATH as native /bin grows.
-const RUNTIME_PATH_TOOLS: &[&str] = &["find", "fold", "stat", "awk"];
+const RUNTIME_PATH_TOOLS: &[&str] = &["find", "fold", "stat", "awk", "sha512sum"];
 /// `native-glibc`'s `/lib64`: the same links as `/lib`, so a foreign
 /// program's `/lib64/ld-linux-x86-64.so.2` is td's glibc loader.
 const NATIVE_LIB64_TARGET: &str = "/lib";

@@ -96,16 +96,18 @@ pub fn recipe() -> Recipe {
                 "-c",
                 &format!(
                     "l=$('{bin}' --list) || {{ echo 'td-util --list failed' >&2; exit 1; }}; \
-                     for a in cat chmod chown clear cmp cpio diff dmesg flock free gen_init_cpio gunzip gzip hwcheck less ln mkdir mv od printf ps readlink rm sha256sum sleep tar test uname which zcat; do \
+                     for a in cat chmod chown clear cmp cpio diff dmesg flock free gen_init_cpio gunzip gzip hwcheck less ln mkdir mv od printf ps readlink rm sha256sum sha512sum sleep tar test uname which zcat; do \
                          printf '%s\\n' \"$l\" | grep -q -x -F \"$a\" || {{ echo \"td-util does not serve applet '$a'\" >&2; exit 1; }}; \
                      done; \
                      n=$(printf '%s\\n' \"$l\" | wc -l); \
-                     [ \"$n\" -eq 32 ] || {{ echo \"td-util serves $n applets, expected exactly 32 — update this check deliberately when adding one\" >&2; exit 1; }}; \
+                     [ \"$n\" -eq 33 ] || {{ echo \"td-util serves $n applets, expected exactly 33 — update this check deliberately when adding one\" >&2; exit 1; }}; \
                      exec 9>lock || exit 1; '{bin}' flock -n 9 || exit 1; \
                      rc=0; '{bin}' flock -n lock /usr/bin/true || rc=$?; [ \"$rc\" -eq 1 ] || exit 1; \
                      exec 9>&- || exit 1; '{bin}' flock -n lock /usr/bin/true || exit 1; \
                      d=$(printf abc | '{bin}' sha256sum) || {{ echo 'td-util sha256sum failed' >&2; exit 1; }}; \
                      [ \"$d\" = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  -' ] || {{ echo \"sha256sum of abc printed '$d'\" >&2; exit 1; }}; \
+                     d=$(printf abc | '{bin}' sha512sum) || exit 1; \
+                     [ \"$d\" = 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f  -' ] || exit 1; \
                      printf abc > sha-a; \
                      '{bin}' sha256sum sha-a > sha-td.list && /usr/bin/sha256sum -c --status sha-td.list || {{ echo 'coreutils sha256sum refused the td-util line' >&2; exit 1; }}; \
                      /usr/bin/sha256sum sha-a > sha-gnu.list && '{bin}' sha256sum -c --status sha-gnu.list || {{ echo 'td-util sha256sum refused the coreutils line' >&2; exit 1; }}; \
@@ -425,7 +427,7 @@ pub fn recipe() -> Recipe {
     });
     steps.push(Step::WriteFile {
         path: "{out}/result".into(),
-        content: "PASS: td-util is a statically-linked ELF64 x86-64 executable (ET_EXEC) with no PT_INTERP and no dynamic NEEDED entry; it serves exactly thirty-two applets, among them cat/chmod/chown/clear/cmp/cpio/diff/dmesg/flock/free/gen_init_cpio/gunzip/gzip/hwcheck/less/ln/mkdir/mv/od/printf/ps/readlink/rm/sha256sum/sleep/tar/test/uname/which/zcat, dispatches through both the argv[0] and `td-util <applet>` forms, renames with mv and refuses its unimplemented forms, honours its exit codes (`which` 1 = not resolved, 2 = usage; `test` 0 = true, 1 = false, 2 = bad expression), digests with SHA-256 in a line coreutils sha256sum -c accepts, interoperates with zlib's minigzip, GNU gzip and a GNU cpio newc archive, and parses /proc for free/ps/uname where /proc is mounted\n".into(),
+        content: "PASS: td-util is a statically-linked ELF64 x86-64 executable (ET_EXEC) with no PT_INTERP and no dynamic NEEDED entry; it serves exactly thirty-three applets, among them cat/chmod/chown/clear/cmp/cpio/diff/dmesg/flock/free/gen_init_cpio/gunzip/gzip/hwcheck/less/ln/mkdir/mv/od/printf/ps/readlink/rm/sha256sum/sha512sum/sleep/tar/test/uname/which/zcat, dispatches through both the argv[0] and `td-util <applet>` forms, renames with mv and refuses its unimplemented forms, honours its exit codes (`which` 1 = not resolved, 2 = usage; `test` 0 = true, 1 = false, 2 = bad expression), digests with SHA-256 in a line coreutils sha256sum -c accepts, interoperates with zlib's minigzip, GNU gzip and a GNU cpio newc archive, and parses /proc for free/ps/uname where /proc is mounted\n".into(),
         exec: false,
     });
     steps.push(Step::Require {

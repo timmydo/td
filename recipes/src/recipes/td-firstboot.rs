@@ -573,6 +573,7 @@ mod tests {
         for library in [
             "td_civil={src}/libtd_civil.rlib",
             "td_civil_std={src}/libtd_civil_std.rlib",
+            "td_primitives={src}/libtd_primitives.rlib",
             "td_fs={src}/libtd_fs.rlib",
             "td_std={src}/libtd_std.rlib",
         ] {

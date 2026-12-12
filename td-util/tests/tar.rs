@@ -505,3 +505,85 @@ fn a_missing_directory_operand_cannot_publish_a_regular_archive() {
         assert!(!d.join("missing").exists());
     }
 }
+
+#[test]
+fn extracts_requested_members_only_and_requires_every_name() {
+    let d = TempDir::new("td-util-tar-select").unwrap();
+    let mut bytes = header("extra", b'0', 3, "");
+    bytes.extend_from_slice(b"abc");
+    bytes.resize(1024, 0);
+    bytes.extend(archive("./antigravity"));
+    fs::write(d.join("input.tar"), bytes).unwrap();
+    fs::create_dir(d.join("out")).unwrap();
+    assert!(run(&d, &["gzip", "input.tar"]).status.success());
+    let result = run(
+        &d,
+        &["tar", "-xzf", "input.tar.gz", "-C", "out", "antigravity"],
+    );
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read(d.join("out/antigravity")).unwrap(), b"fixture");
+    assert_eq!(fs::read_dir(d.join("out")).unwrap().count(), 1);
+    let result = run(
+        &d,
+        &[
+            "tar",
+            "-xzf",
+            "input.tar.gz",
+            "-C",
+            "out",
+            "extra",
+            "absent",
+        ],
+    );
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("absent"));
+}
+
+#[test]
+fn member_selection_never_uses_a_preexisting_hard_link_target() {
+    let d = TempDir::new("td-util-tar-selected-hardlink").unwrap();
+    fs::write(d.join("in.tar"), archive("tool")).unwrap();
+    fs::write(d.join("tool"), "stale").unwrap();
+    fs::write(d.join("hard"), "keep").unwrap();
+    let result = run(&d, &["tar", "-xf", "in.tar", "hard"]);
+    assert_eq!(result.status.code(), Some(2));
+    assert_eq!(fs::read(d.join("hard")).unwrap(), b"keep");
+}
+
+#[test]
+fn selected_children_get_private_implicit_parents() {
+    let d = TempDir::new("td-util-tar-selected-parents").unwrap();
+    let mut bytes = header_mode("private/", b'5', 0, "", 0o700);
+    bytes.extend(archive("private/data"));
+    fs::write(d.join("in.tar"), bytes).unwrap();
+    let result = Command::new("/bin/sh")
+        .args(["-c", "umask 022; exec \"$@\"", "tar-fixture"])
+        .arg(env!("CARGO_BIN_EXE_td-util"))
+        .args(["tar", "-xf", "in.tar", "private/data"])
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::metadata(d.join("private")).unwrap().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(fs::read(d.join("private/data")).unwrap(), b"fixture");
+}
+
+#[test]
+fn lossy_member_name_cannot_select_a_different_file() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = TempDir::new("td-util-tar-lossy").unwrap();
+    fs::write(d.join("in.tar"), archive("�")).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_td-util"))
+        .args(["tar", "-xf", "in.tar"])
+        .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(!d.join("�").exists());
+    assert!(run(&d, &["tar", "-xf", "in.tar", "�"]).status.success());
+    assert_eq!(fs::read(d.join("�")).unwrap(), b"fixture");
+}

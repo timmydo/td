@@ -19,12 +19,14 @@ const COPY_BUFFER: usize = 64 * 1024;
 const O_NOFOLLOW: i32 = 0o400000;
 const O_NONBLOCK: i32 = 0o4000;
 const O_NOCTTY: i32 = 0o400;
-const HELP: &str = "Usage: tar -x [-z] -f ARCHIVE [-C DIRECTORY]\n\
+const HELP: &str = "Usage: tar -x [-z] -f ARCHIVE [-C DIRECTORY] [--] [MEMBER...]\n\
        tar -c [-z] -f ARCHIVE [-C DIRECTORY] [--] PATH...\n\
 Extract or create a tar or gzip-compressed tar archive. Combined flags (-xzf, -czf)\n\
 are supported; unsupported options are errors.\n\
 \n\
 Extraction:\n\
+Each MEMBER selects a relative name and its descendants. Missing names and\n\
+selected hard links fail. New implicit parents are private with MEMBER.\n\
 Limits: 1 GiB per file, 16 GiB total payload, 1 million entries.\n\
 Gzip limits: 257 MiB compressed, 1 GiB expanded (decoded in memory).\n\
 Modes honor the process umask; special permission bits are stripped.\n\
@@ -59,12 +61,24 @@ enum Mode {
 
 /// Every error is status 2, as GNU tar's is, so that `-c`'s 1 says only that a
 /// file changed in an archive that is whole.
-pub fn run(args: &[String]) -> Result<u8, String> {
-    match tar(args) {
-        Ok(status) => Ok(status),
+pub fn run(args: std::env::ArgsOs) -> u8 {
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let mut words = Vec::new();
+    for arg in args {
+        let Ok(word) = arg.into_string() else {
+            crate::emit_err("tar: arguments must be UTF-8\n");
+            return 2;
+        };
+        if crate::allocation::push_in(&admission, &mut words, word).is_err() {
+            crate::emit_err("tar: out of memory\n");
+            return 2;
+        }
+    }
+    match tar(&words) {
+        Ok(status) => status,
         Err(error) => {
             crate::emit_err(&format!("tar: {error}\n"));
-            Ok(2)
+            2
         }
     }
 }
@@ -129,18 +143,18 @@ fn tar(args: &[String]) -> Result<u8, String> {
         }
     }
     match mode {
-        Some(Mode::Extract) => {
-            if let Some(path) = paths.first() {
-                return Err(format!("unsupported operand {path}; see tar --help"));
-            }
-            extract(gzip, archive, directory)
-        }
+        Some(Mode::Extract) => extract(gzip, archive, directory, &paths),
         Some(Mode::Create) => create(gzip, archive, directory, &paths),
         None => Err("-x or -c is required; see tar --help".to_string()),
     }
 }
 
-fn extract(gzip: bool, archive: Option<&str>, directory: Option<&str>) -> Result<u8, String> {
+fn extract(
+    gzip: bool,
+    archive: Option<&str>,
+    directory: Option<&str>,
+    members: &[&str],
+) -> Result<u8, String> {
     let archive = archive
         .filter(|s| !s.is_empty() && *s != "-")
         .ok_or_else(|| "-f requires an archive filename (stdin is unsupported)".to_string())?;
@@ -152,8 +166,25 @@ fn extract(gzip: bool, archive: Option<&str>, directory: Option<&str>) -> Result
         ));
     }
     let mask = process_umask()?;
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let Ok(mut found) = crate::allocation::filled_vec(&admission, members.len(), false) else {
+        crate::emit_err("tar: out of memory\n");
+        return Ok(2);
+    };
+    let mut include = |path: &Path| {
+        let path = path.strip_prefix(".").unwrap_or(path);
+        let mut selected = false;
+        for (member, seen) in members.iter().zip(&mut found) {
+            let name = Path::new(member);
+            if !member.is_empty() && path.starts_with(name.strip_prefix(".").unwrap_or(name)) {
+                *seen = true;
+                selected = true;
+            }
+        }
+        selected
+    };
+    let select = (!members.is_empty()).then_some(&mut include as &mut dyn FnMut(&Path) -> bool);
     if gzip {
-        let admission = crate::allocation::Alloc::UNLIMITED;
         let bytes = crate::gzip_file::decompress_file_with_limit(
             &admission,
             Path::new(archive),
@@ -165,6 +196,7 @@ fn extract(gzip: bool, archive: Option<&str>, directory: Option<&str>) -> Result
             dest,
             MAX_ENTRY_BYTES,
             Some(mask),
+            select,
         )?;
     } else {
         let file = File::open(archive).map_err(|e| format!("open {archive}: {e}"))?;
@@ -174,7 +206,13 @@ fn extract(gzip: bool, archive: Option<&str>, directory: Option<&str>) -> Result
             dest,
             MAX_ENTRY_BYTES,
             Some(mask),
+            select,
         )?;
+    }
+    for (member, seen) in members.iter().zip(found) {
+        if !seen {
+            return Err(format!("member not found: {member}"));
+        }
     }
     Ok(0)
 }

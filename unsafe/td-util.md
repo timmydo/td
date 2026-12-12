@@ -67,16 +67,19 @@ and publishes a new archive name with descriptor-bound no-replace rename.
 The tar confinement test pins those call sites. The other build-tool
 applets walk, read, write and spawn through safe standard-library APIs.
 
-Seven modules are not td-util's own: `main.rs` reaches td-alloc, the
-engine's CRC, SHA-256, tar extractor, tar writer and bounded gzip file
+The checksum applets link td-primitives as a library. Its public
+digest interface keeps SHA-256's CPU dispatch within the existing
+`unsafe/td-primitives.md` boundary. SHA-512 uses portable Rust.
+
+Six modules come from sibling sources. `main.rs` reaches td-alloc, the
+engine's CRC, tar extractor, tar writer and bounded gzip file
 read, and td-inflate's decoder by
 `#[path = "../../td-alloc/src/lib.rs"]`,
 `#[path = "../../engine/src/crc32.rs"]`,
-`#[path = "../../engine/src/sha256.rs"]`,
 `#[path = "../../engine/src/tar_extract.rs"]`,
 `#[path = "../../engine/src/tar_write.rs"]`,
 `#[path = "../../engine/src/gzip_file.rs"]` and
-`#[path = "../../td-inflate/src/gzip.rs"]`. Those seven attributes are the
+`#[path = "../../td-inflate/src/gzip.rs"]`. Those six attributes are the
 only decoupling constructs the confinement scan admits, each pinned
 verbatim and removed exactly once before the scan refuses the rest,
 and the engine files themselves are scanned: no `unsafe` and no

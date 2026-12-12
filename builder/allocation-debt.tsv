@@ -301,7 +301,7 @@ engine/src/tar.rs	allocating-conversion	9
 engine/src/tar.rs	allocation-macro	27
 engine/src/tar.rs	unchecked-growth-or-clone	1
 engine/src/tar_extract.rs	allocating-conversion	27
-engine/src/tar_extract.rs	allocation-macro	63
+engine/src/tar_extract.rs	allocation-macro	62
 engine/src/tar_extract.rs	unchecked-growth-or-clone	4
 engine/src/tar_write.rs	allocation-macro	2
 engine/src/target_profile.rs	allocating-conversion	4
