@@ -60,7 +60,12 @@ fn surface(width: usize, height: usize) -> Surface {
 }
 
 fn fields(controller: &Controller) -> Vec<String> {
-    controller.state().split('\t').map(str::to_string).collect()
+    controller
+        .state()
+        .to_string()
+        .split('\t')
+        .map(str::to_string)
+        .collect()
 }
 
 /// The wire's spelling of the `i`th test photo's name.
@@ -430,7 +435,7 @@ fn a_session_walks_the_grid_and_reports_its_state() {
     let layout = c.layout();
     assert_eq!((layout.columns, layout.rows), (4, 3));
     assert_eq!(
-        c.state(),
+        c.state().to_string(),
         "cull\t-\t0\t0\t-\tall\tgrid\t-\t-\t-\t-\t-\t-\t0\t0\t-\t0\t-\tfit\t92\tfull\tjpeg\t-\t-\t-\t-\t-\t-\t-\t-"
     );
     for name in ["next", "pick", "view", "first"] {
@@ -6664,7 +6669,7 @@ fn the_mode_strip_ends_with_help_which_the_model_ignores() {
         u32::try_from(help.y + i64::from(help.height) / 2).unwrap(),
     );
     let press_help = |c: &mut Controller| {
-        let before = c.state();
+        let before = c.state().to_string();
         let pressed = c
             .input(Input::Pointer {
                 phase: PointerPhase::Press,
@@ -6673,7 +6678,7 @@ fn the_mode_strip_ends_with_help_which_the_model_ignores() {
             })
             .unwrap();
         assert_eq!(pressed, (Outcome::Ignored, Vec::new()));
-        assert_eq!(c.state(), before);
+        assert_eq!(c.state().to_string(), before);
     };
     press_help(&mut c);
     c.open("roll", b"/r", photos(3)).unwrap();
@@ -7253,7 +7258,7 @@ fn the_tonal_regions_are_set_and_slid_in_the_pane() {
             );
         }
     }
-    let state = c.state();
+    let state = c.state().to_string();
     let tail: Vec<&str> = state.split('\t').rev().skip(2).take(4).collect();
     assert_eq!(tail, ["-0.05", "0.10", "0.70", "-0.40"]);
     assert!(c
@@ -7341,7 +7346,7 @@ fn the_tonal_regions_are_set_and_slid_in_the_pane() {
             "bad-argument"
         );
     }
-    assert!(c.state().ends_with("\t0.30\t-"));
+    assert!(c.state().to_string().ends_with("\t0.30\t-"));
     assert!(c.photo(0).unwrap().ends_with("\t-0.05\t0.30\t-"));
     assert_eq!(c.adjust_label(5), "Clarity 0.30");
     let (x, y) = knob(&c, 5, ui::ADJUST_STEPS);
@@ -8056,8 +8061,8 @@ fn zoom_walks_the_ladder_from_the_fit_and_the_wheel_turns_it() {
     // one step in is 100, and out of it is the fit.
     assert_eq!(ui::zoom_step(None, 50, r#in), Some(100));
     assert_eq!(ui::zoom_step(Some(100), 50, out), None);
-    assert_eq!(ui::zoom_word(None), "fit");
-    assert_eq!(ui::zoom_word(Some((50, (1, 2)))), "50@1,2");
+    assert_eq!(ui::zoom_word(None).to_string(), "fit");
+    assert_eq!(ui::zoom_word(Some((50, (1, 2)))).to_string(), "50@1,2");
 
     let mut c = Controller::new(surface(800, 600));
     c.open("roll", b"/r", photos(5)).unwrap();
@@ -10005,7 +10010,7 @@ fn the_lighting_is_nudged_set_and_slid_in_the_pane() {
         apply(&mut c, &effects).unwrap();
     }
     assert_eq!(c.adjust_label(6), "Lighting 0.05");
-    assert!(c.state().ends_with("\t0.05"));
+    assert!(c.state().to_string().ends_with("\t0.05"));
     assert!(c.photo(0).unwrap().ends_with("\t-\t0.05"));
     let (_, effects) = c.action("lighting", &["-1.00"]).unwrap();
     assert_eq!(

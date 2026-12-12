@@ -4492,6 +4492,17 @@ impl Session {
     }
 }
 
+impl Session {
+    fn append_state(
+        &self,
+        admission: &dyn td_alloc::Reservations,
+        out: &mut String,
+    ) -> Result<(), ui::Error> {
+        td_alloc::write_fmt_in(admission, out, format_args!("{}", self.ui.state()))
+            .map_err(|_| td_ui::control::Error::Limit.into())
+    }
+}
+
 impl driven::Controller for Session {
     type Error = ui::Error;
 
@@ -4514,7 +4525,9 @@ impl driven::Controller for Session {
     }
 
     fn state(&self) -> Result<String, ui::Error> {
-        Ok(self.ui.state())
+        let mut out = String::new();
+        self.append_state(self.reply_reservations(), &mut out)?;
+        Ok(out)
     }
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, ui::Error> {
@@ -4595,6 +4608,29 @@ fn help_actions() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn state_refusal_preserves_storage_and_recovers() {
+        let session = Session::new(Surface::new(800, 600, Scale::default()).unwrap());
+        let expected = session.ui.state().to_string();
+        for attempts in 0..32 {
+            let mut text = String::from("prefix");
+            let result = session.append_state(&td_alloc::Alloc::new(attempts), &mut text);
+            if result.is_ok() {
+                assert!(attempts > 0);
+                assert_eq!(text, format!("prefix{expected}"));
+                assert_eq!(driven::Controller::state(&session).unwrap(), expected);
+                return;
+            }
+            assert_eq!(
+                result,
+                Err(ui::Error::Transport(td_ui::control::Error::Limit))
+            );
+            assert_eq!(text, "prefix");
+        }
+        panic!("state never fit");
+    }
 
     /// Spots pointed at one after another, each asked for before the
     /// last landed: each later one takes up the auto step the earlier

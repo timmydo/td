@@ -1323,11 +1323,11 @@ const _: () = assert!(TOOL_BUTTONS.len() == TOOL_COUNT && TOOL_ACTIONS.len() == 
 /// develop as it was), `Some(percent)` shows the image at that percent of
 /// full resolution around a centre. The `state` word: `fit`, or the
 /// percent and the centre as `Z@X,Y`.
-pub fn zoom_word(zoom: Option<(u32, (u32, u32))>) -> String {
-    match zoom {
-        None => "fit".to_string(),
-        Some((percent, (x, y))) => format!("{percent}@{x},{y}"),
-    }
+pub fn zoom_word(zoom: Option<(u32, (u32, u32))>) -> impl fmt::Display {
+    fmt::from_fn(move |f| match zoom {
+        None => f.write_str("fit"),
+        Some((percent, (x, y))) => write!(f, "{percent}@{x},{y}"),
+    })
 }
 
 /// The centre held where a `box_w` by `box_h` window at `zoom` percent
@@ -4166,49 +4166,76 @@ impl Controller {
     /// then the photo's contrast and look intensity, its tonal regions
     /// (highlights, shadows, whites, blacks), its clarity and its
     /// lighting. Absent values are `-`.
-    pub fn state(&self) -> String {
-        let position = self.position();
-        let photo = self.cursor.and_then(|index| self.photos.get(index));
-        let dash = || "-".to_string();
-        [
-            self.mode.word().to_string(),
-            self.roll.as_ref().map_or_else(dash, |roll| hex(&roll.path)),
-            self.photos.len().to_string(),
-            self.shown.len().to_string(),
-            position.map_or_else(dash, |p| p.to_string()),
-            self.filter.word().to_string(),
-            self.view.word().to_string(),
-            photo.map_or_else(dash, |p| hex(p.name.as_bytes())),
-            photo.map_or_else(dash, |p| p.value(Key::Flag).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::Exposure).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::Crop).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::Look).to_string()),
-            photo.map_or_else(dash, |p| p.status().to_string()),
-            self.jobs.to_string(),
-            self.generation.to_string(),
-            self.chooser
-                .as_ref()
-                .map_or_else(dash, |chooser| hex(&chooser.folder)),
-            self.steps().len().to_string(),
-            self.history_step.map_or_else(dash, |step| step.to_string()),
+    pub fn state(&self) -> impl fmt::Display + '_ {
+        fn number<T: fmt::Display>(value: Option<T>, absent: &'static str) -> impl fmt::Display {
+            fmt::from_fn(move |f| match &value {
+                Some(value) => write!(f, "{value}"),
+                None => f.write_str(absent),
+            })
+        }
+        fmt::from_fn(move |f| {
+            let photo = self.cursor.and_then(|index| self.photos.get(index));
+            let value = |key| photo.map_or("-", |p| p.value(key));
+            write!(
+                f,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                self.mode.word(),
+                control::HexField(self.roll.as_ref().map_or(&[], |roll| roll.path.as_slice())),
+                self.photos.len(),
+                self.shown.len(),
+                number(self.position(), "-"),
+                self.filter.word(),
+                self.view.word(),
+            )?;
+            write!(
+                f,
+                "\t{}\t{}\t{}\t{}\t{}\t{}",
+                control::HexField(photo.map_or(&[], |p| p.name.as_bytes())),
+                value(Key::Flag),
+                value(Key::Exposure),
+                value(Key::Crop),
+                value(Key::Look),
+                photo.map_or("-", Photo::status),
+            )?;
+            write!(
+                f,
+                "\t{}\t{}\t{}\t{}\t{}\t",
+                self.jobs,
+                self.generation,
+                control::HexField(
+                    self.chooser
+                        .as_ref()
+                        .map_or(&[], |chooser| chooser.folder.as_slice())
+                ),
+                self.steps().len(),
+                number(self.history_step, "-"),
+            )?;
             if self.comparing() {
-                "camera".to_string()
+                f.write_str("camera")?;
             } else {
-                zoom_word(self.zoom())
-            },
-            self.settings.quality.to_string(),
-            settings::long_edge_text(self.settings.long_edge),
-            self.settings.format.name().to_string(),
-            photo.map_or_else(dash, |p| p.value(Key::Contrast).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::LookIntensity).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::Highlights).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::Shadows).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::Whites).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::Blacks).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::Clarity).to_string()),
-            photo.map_or_else(dash, |p| p.value(Key::Lighting).to_string()),
-        ]
-        .join("\t")
+                write!(f, "{}", zoom_word(self.zoom()))?;
+            }
+            write!(
+                f,
+                "\t{}\t{}\t{}",
+                self.settings.quality,
+                number(self.settings.long_edge, settings::FULL),
+                self.settings.format.name(),
+            )?;
+            for key in [
+                Key::Contrast,
+                Key::LookIntensity,
+                Key::Highlights,
+                Key::Shadows,
+                Key::Whites,
+                Key::Blacks,
+                Key::Clarity,
+                Key::Lighting,
+            ] {
+                write!(f, "\t{}", value(key))?;
+            }
+            Ok(())
+        })
     }
 
     /// The `photo N` body: the Nth shown photo's name in hex, flag,
