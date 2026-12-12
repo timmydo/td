@@ -1416,6 +1416,11 @@ instead of guessing.
 
 `request` and the socket worker both use `Envelope::arguments_into`
 with eight borrowed field slots. Empty fields count toward that bound.
+After envelope validation, `td_encoding::control::driven::parse` turns
+the verb and fields into a borrowed `Request` in no_std. This checks
+generic syntax and wire limits. The UI checks action membership and
+raster limits before dispatch. Consumer-specific verbs borrow their
+arguments unchanged.
 `request` routes one payload and answers as `control` frames it.
 `request_into` replaces a caller's reply, reusing its capacity for every
 verb and for refusals. Only growth consumes a reservation. Field spaces

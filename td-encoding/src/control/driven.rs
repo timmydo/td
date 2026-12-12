@@ -46,6 +46,156 @@ impl Held {
     }
 }
 
+use super::actions::KEY_BYTES;
+
+/// Fields after the verb in one request.
+pub const ARGUMENTS: usize = 8;
+/// Frame bytes in one `frame-page` reply, hex-encoded to half a frame.
+pub const PAGE_BYTES: usize = 256 * 1024;
+/// Wheel deltas in whole rows or columns per request.
+pub const WHEEL_LIMIT: i32 = 16_777_216;
+/// The generic verbs. One of these with fields it does not take is
+/// `protocol` at the router; only other names reach a consumer's
+/// `request`.
+pub const VERBS: &[&str] = &[
+    "state",
+    "actions",
+    "action",
+    "key",
+    "held",
+    "pointer",
+    "wheel",
+    "resize",
+    "focus",
+    "tick",
+    "text",
+    "frame",
+    "frame-page",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PointerPhase {
+    Press,
+    Move,
+    Release,
+}
+
+/// One semantic input, as the keyboard, pointer, compositor or clock would
+/// deliver it; the consumer's own key table turns a chord into an action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Input<'a> {
+    Key {
+        chord: &'a str,
+    },
+    /// The modifiers held changed, with no key under them; the keyboard
+    /// reports it once per change, and on
+    /// the wire `held` names them as a chord prefix (`C-M-S-`, `-` for
+    /// none).
+    Held(Held),
+    Pointer {
+        phase: PointerPhase,
+        x: u32,
+        y: u32,
+    },
+    Wheel {
+        rows: i32,
+        columns: i32,
+    },
+    Resize {
+        width: usize,
+        height: usize,
+        scale: u8,
+    },
+    Focus(bool),
+    Tick(u64),
+}
+
+/// A syntactically valid request. The consumer still checks action names,
+/// action arguments, and the raster's surface and scale limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request<'a> {
+    State,
+    Actions,
+    Action(&'a str, &'a [&'a str]),
+    Input(Input<'a>),
+    Text,
+    Frame,
+    FramePage { offset: usize, limit: usize },
+    Custom(&'a str, &'a [&'a str]),
+}
+
+/// Parse fields after envelope validation. Borrow the fields and use the
+/// caller's fixed storage for the decoded key chord.
+pub fn parse<'a>(
+    name: &'a str,
+    arguments: &'a [&'a str],
+    storage: &'a mut [u8; KEY_BYTES],
+) -> super::Result<Request<'a>> {
+    use super::{
+        decimal, size,
+        Error::{Limit, Protocol},
+    };
+    if arguments.len() > ARGUMENTS {
+        return Err(Protocol);
+    }
+    Ok(match (name, arguments) {
+        ("state", []) => Request::State,
+        ("actions", []) => Request::Actions,
+        ("action", [action, rest @ ..]) => Request::Action(action, rest),
+        ("key", [chord]) => {
+            let chord =
+                core::str::from_utf8(super::unhex_into(chord, storage)?).map_err(|_| Protocol)?;
+            if !super::actions::valid_chord(chord) {
+                return Err(Protocol);
+            }
+            Request::Input(Input::Key { chord })
+        }
+        ("held", [held]) => Request::Input(Input::Held(Held::parse(held).ok_or(Protocol)?)),
+        ("pointer", [phase, x, y]) => {
+            let phase = match *phase {
+                "press" => PointerPhase::Press,
+                "move" => PointerPhase::Move,
+                "release" => PointerPhase::Release,
+                _ => return Err(Protocol),
+            };
+            let x = u32::try_from(decimal(x)?).map_err(|_| Protocol)?;
+            let y = u32::try_from(decimal(y)?).map_err(|_| Protocol)?;
+            Request::Input(Input::Pointer { phase, x, y })
+        }
+        ("wheel", [rows, columns]) => Request::Input(Input::Wheel {
+            rows: super::signed(rows, WHEEL_LIMIT)?,
+            columns: super::signed(columns, WHEEL_LIMIT)?,
+        }),
+        ("resize", [width, height, scale]) => {
+            let width = size(width)?;
+            let height = size(height)?;
+            let scale = u8::try_from(decimal(scale)?).map_err(|_| Protocol)?;
+            Request::Input(Input::Resize {
+                width,
+                height,
+                scale,
+            })
+        }
+        ("focus", [focused]) => Request::Input(Input::Focus(super::boolean(focused)?)),
+        ("tick", [now]) => Request::Input(Input::Tick(decimal(now)?)),
+        ("text", []) => Request::Text,
+        ("frame", []) => Request::Frame,
+        ("frame-page", [offset, limit]) => {
+            let offset = size(offset)?;
+            let limit = size(limit)?;
+            if limit == 0 {
+                return Err(Protocol);
+            }
+            if limit > PAGE_BYTES {
+                return Err(Limit);
+            }
+            Request::FramePage { offset, limit }
+        }
+        (verb, _) if VERBS.contains(&verb) => return Err(Protocol),
+        _ => Request::Custom(name, arguments),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +209,55 @@ mod tests {
                 shift: bits & 1 != 0,
             };
             assert_eq!(Held::parse(held.prefix()), Some(held));
+        }
+    }
+
+    #[test]
+    fn syntax_precedes_consumer_dispatch() {
+        use super::super::Error::{Limit, Protocol};
+        let mut key = [0; KEY_BYTES];
+        assert_eq!(
+            parse("key", &["e78cab"], &mut key),
+            Ok(Request::Input(Input::Key { chord: "猫" }))
+        );
+        for invalid in ["-", "FF", "ff", "00", "090a", &"61".repeat(KEY_BYTES + 1)] {
+            assert_eq!(parse("key", &[invalid], &mut key), Err(Protocol));
+        }
+        assert_eq!(
+            parse("pointer", &["press", "4294967296", "0"], &mut key),
+            Err(Protocol)
+        );
+        assert_eq!(
+            parse("wheel", &["-16777216", "+1"], &mut key),
+            Err(Protocol)
+        );
+        assert_eq!(parse("frame-page", &["0", "0"], &mut key), Err(Protocol));
+        assert_eq!(parse("frame-page", &["0", "262145"], &mut key), Err(Limit));
+        assert_eq!(
+            parse("frame-page", &["bad", "262145"], &mut key),
+            Err(Protocol)
+        );
+        assert_eq!(
+            parse("action", &["x", ""], &mut key),
+            Ok(Request::Action("x", &[""]))
+        );
+        assert_eq!(
+            parse("extension", &["x", ""], &mut key),
+            Ok(Request::Custom("extension", &["x", ""]))
+        );
+        assert_eq!(
+            parse("extension", &[""; ARGUMENTS + 1], &mut key),
+            Err(Protocol)
+        );
+        for name in VERBS {
+            assert_eq!(
+                parse(name, &[], &mut key).is_ok(),
+                matches!(*name, "state" | "actions" | "frame" | "text")
+            );
+            assert!(!matches!(
+                parse(name, &[""], &mut key),
+                Ok(Request::Custom(..))
+            ));
         }
     }
 }

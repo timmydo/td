@@ -10,11 +10,8 @@
 //! reading verbs and passes acting ones through the consumer's own
 //! dispatch.
 
-use crate::control::{
-    self, decimal, envelope, size, unhex_into, Envelope, ErrorCode, Parse, Refusal,
-};
+use crate::control::{self, envelope, Envelope, ErrorCode, Parse, Refusal};
 use crate::font::Font;
-use crate::keyboard::Held;
 use crate::raster::{self, Composition, Scale, Surface};
 use std::sync::OnceLock;
 use td_draw::readback::{Grid, Text};
@@ -22,67 +19,9 @@ use td_draw::XrgbBuffer;
 
 pub use td_encoding::control::actions::{bound, check, Binding, BindingError, KEY_BYTES};
 
-/// Fields after the verb in one request.
-pub const ARGUMENTS: usize = 8;
-/// Frame bytes in one `frame-page` reply, hex-encoded to half a frame.
-pub const PAGE_BYTES: usize = 256 * 1024;
-/// Wheel deltas in whole rows or columns per request.
-pub const WHEEL_LIMIT: i32 = 16_777_216;
-/// The generic verbs. One of these with fields it does not take is
-/// `protocol` at the router; only other names reach a consumer's
-/// `request`.
-pub const VERBS: &[&str] = &[
-    "state",
-    "actions",
-    "action",
-    "key",
-    "held",
-    "pointer",
-    "wheel",
-    "resize",
-    "focus",
-    "tick",
-    "text",
-    "frame",
-    "frame-page",
-];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PointerPhase {
-    Press,
-    Move,
-    Release,
-}
-
-/// One semantic input, as the keyboard, pointer, compositor or clock would
-/// deliver it; the consumer's own key table turns a chord into an action.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Input<'a> {
-    Key {
-        chord: &'a str,
-    },
-    /// The modifiers held changed, with no key under them; the keyboard
-    /// reports it once per change (`client::KeyboardEvent::Held`), and on
-    /// the wire `held` names them as a chord prefix (`C-M-S-`, `-` for
-    /// none).
-    Held(Held),
-    Pointer {
-        phase: PointerPhase,
-        x: u32,
-        y: u32,
-    },
-    Wheel {
-        rows: i32,
-        columns: i32,
-    },
-    Resize {
-        width: usize,
-        height: usize,
-        scale: u8,
-    },
-    Focus(bool),
-    Tick(u64),
-}
+pub use td_encoding::control::driven::{
+    Input, PointerPhase, ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
+};
 
 /// What a dispatch did, as the reply words it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,6 +185,7 @@ fn dispatch<C: Controller>(
     out: &mut String,
 ) -> Result<(), C::Error> {
     use control::Error::Protocol;
+    use td_encoding::control::driven::{parse, Request};
     let (id, name) = (line.id, line.name);
     let mut fields = [""; ARGUMENTS];
     let arguments = line.arguments_into(&mut fields)?;
@@ -254,8 +194,8 @@ fn dispatch<C: Controller>(
         Input(Input<'a>),
     }
     let mut storage = [0; KEY_BYTES];
-    let command = match (name, arguments) {
-        ("state", []) => {
+    let command = match parse(name, arguments, &mut storage)? {
+        Request::State => {
             let body = controller.state()?;
             return Ok(control::append_ok(
                 controller.reply_reservations(),
@@ -264,7 +204,7 @@ fn dispatch<C: Controller>(
                 &body,
             )?);
         }
-        ("actions", []) => {
+        Request::Actions => {
             return Ok(actions(
                 controller.reply_reservations(),
                 id,
@@ -272,58 +212,31 @@ fn dispatch<C: Controller>(
                 out,
             )?);
         }
-        ("action", [action, rest @ ..]) => {
-            if !controller.bindings().iter().any(|b| b.name == *action) {
+        Request::Action(action, rest) => {
+            if !controller.bindings().iter().any(|b| b.name == action) {
                 return Err(Protocol.into());
             }
             Command::Action(action, rest)
         }
-        ("key", [chord]) => {
-            let chord =
-                core::str::from_utf8(unhex_into(chord, &mut storage)?).map_err(|_| Protocol)?;
-            if !td_encoding::control::actions::valid_chord(chord) {
-                return Err(Protocol.into());
-            }
-            Command::Input(Input::Key { chord })
-        }
-        ("held", [held]) => Command::Input(Input::Held(Held::parse(held).ok_or(Protocol)?)),
-        ("pointer", [phase, x, y]) => {
-            let phase = match *phase {
-                "press" => PointerPhase::Press,
-                "move" => PointerPhase::Move,
-                "release" => PointerPhase::Release,
-                _ => return Err(Protocol.into()),
-            };
-            let x = u32::try_from(decimal(x)?).map_err(|_| Protocol)?;
-            let y = u32::try_from(decimal(y)?).map_err(|_| Protocol)?;
-            Command::Input(Input::Pointer { phase, x, y })
-        }
-        ("wheel", [rows, columns]) => Command::Input(Input::Wheel {
-            rows: td_encoding::control::signed(rows, WHEEL_LIMIT)?,
-            columns: td_encoding::control::signed(columns, WHEEL_LIMIT)?,
-        }),
-        ("resize", [width, height, scale]) => {
-            let width = size(width)?;
-            let height = size(height)?;
-            let scale = u8::try_from(decimal(scale)?).map_err(|_| Protocol)?;
-            // The raster's ceilings, before the consumer lays anything out.
-            Surface::new(width, height, Scale::new(scale).map_err(wire)?).map_err(wire)?;
-            Command::Input(Input::Resize {
+        Request::Input(input) => {
+            if let Input::Resize {
                 width,
                 height,
                 scale,
-            })
+            } = input
+            {
+                Surface::new(width, height, Scale::new(scale).map_err(wire)?).map_err(wire)?;
+            }
+            Command::Input(input)
         }
-        ("focus", [focused]) => Command::Input(Input::Focus(control::boolean(focused)?)),
-        ("tick", [now]) => Command::Input(Input::Tick(decimal(now)?)),
-        ("text", []) => {
+        Request::Text => {
             return controller
                 .compose_with_reservations(|admission, scene| {
                     text_reply(admission, scene, id, out)
                 })?
                 .map_err(Into::into);
         }
-        ("frame", []) => {
+        Request::Frame => {
             return controller
                 .compose_with_reservations(|admission, scene| {
                     let frame = paint_in(admission, scene).map_err(wire)?;
@@ -344,15 +257,7 @@ fn dispatch<C: Controller>(
                 })?
                 .map_err(Into::into);
         }
-        ("frame-page", [offset, limit]) => {
-            let offset = size(offset)?;
-            let limit = size(limit)?;
-            if limit == 0 {
-                return Err(Protocol.into());
-            }
-            if limit > PAGE_BYTES {
-                return Err(control::Error::Limit.into());
-            }
+        Request::FramePage { offset, limit } => {
             return controller
                 .compose_with_reservations(|admission, scene| {
                     let frame = paint_in(admission, scene).map_err(wire)?;
@@ -372,8 +277,7 @@ fn dispatch<C: Controller>(
                 })?
                 .map_err(Into::into);
         }
-        (verb, _) if VERBS.contains(&verb) => return Err(Protocol.into()),
-        _ => {
+        Request::Custom(name, arguments) => {
             // Custom verbs own their effects and may already have committed.
             let body = controller.request(name, arguments)?;
             let admission = td_alloc::Alloc::UNLIMITED;
