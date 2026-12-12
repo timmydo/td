@@ -151,7 +151,7 @@ impl Listing<'_> {
                 .and_then(|n| n.checked_add(row.name.len()))
                 .ok_or(Limit)?;
             for field in row.fields() {
-                let bytes = field.len().checked_mul(2).ok_or(Limit)?.max(1);
+                let bytes = super::HexField::encoded_len(field.len())?;
                 total = total
                     .checked_add(1)
                     .and_then(|n| n.checked_add(bytes))

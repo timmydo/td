@@ -148,13 +148,13 @@ pub fn envelope(input: &[u8]) -> core::result::Result<Envelope<'_>, (u64, Error)
         .map_err(|error| (id, error))
 }
 
-/// Encoded field length, including the empty marker when applicable.
+/// Encoded length of a field required to fit the frame ceiling.
 pub fn hex_len(bytes: usize) -> Result<usize> {
-    bytes
-        .checked_mul(2)
-        .map(|n| n.max(1))
-        .filter(|&n| n <= MAX_FRAME)
-        .ok_or(Error::Limit)
+    let len = HexField::encoded_len(bytes)?;
+    if len > MAX_FRAME {
+        return Err(Error::Limit);
+    }
+    Ok(len)
 }
 
 /// Encode one field. Refusal leaves the caller's storage untouched.
@@ -323,6 +323,11 @@ pub struct HexField<'a>(pub &'a [u8]);
 impl HexField<'_> {
     const CHUNK: usize = 256;
 
+    /// Bytes including the empty marker, before transport framing.
+    pub fn encoded_len(bytes: usize) -> Result<usize> {
+        bytes.checked_mul(2).map(|n| n.max(1)).ok_or(Error::Limit)
+    }
+
     fn visit(&self, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
         if self.0.is_empty() {
             return emit("-");
@@ -358,7 +363,7 @@ impl<const N: usize> Fields<'_, N> {
         self.0.iter().try_fold(N.saturating_sub(1), |total, field| {
             let len = match field {
                 Field::Text(text) => text.len(),
-                Field::Hex(bytes) => bytes.len().checked_mul(2).ok_or(Error::Limit)?.max(1),
+                Field::Hex(bytes) => HexField::encoded_len(bytes.len())?,
             };
             total.checked_add(len).ok_or(Error::Limit)
         })

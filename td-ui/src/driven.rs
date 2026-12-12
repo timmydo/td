@@ -16,6 +16,7 @@ use crate::raster::{self, Composition, Scale, Surface};
 use std::sync::OnceLock;
 use td_draw::readback::{Grid, Text};
 use td_draw::XrgbBuffer;
+use td_encoding::control::driven::Readback;
 
 pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
 
@@ -297,10 +298,11 @@ fn dispatch<C: Controller>(
                         admission,
                         out,
                         id,
-                        format_args!(
-                            "{}\t{}\t{offset}",
-                            frame.surface.width, frame.surface.height
-                        ),
+                        Readback::FramePage {
+                            width: frame.surface.width,
+                            height: frame.surface.height,
+                            offset,
+                        },
                         page.len(),
                         |field| td_encoding::hex_into(page, field),
                     )
@@ -332,17 +334,14 @@ fn hex_reply(
     admission: &dyn td_alloc::Reservations,
     out: &mut String,
     id: u64,
-    fields: core::fmt::Arguments<'_>,
+    fields: Readback,
     byte_count: usize,
     encode: impl FnOnce(&mut [u8]) -> Option<usize>,
 ) -> control::Result<()> {
     use control::Error::Limit;
-    // The ID and at most three usize fields, separators included.
-    let mut scratch = [0; b"1\t\tok\t\t\t\t".len()
-        + (u64::MAX.ilog10() as usize + 1)
-        + 3 * (usize::MAX.ilog10() as usize + 1)];
+    let mut scratch = [0; Readback::MAX_PREFIX];
     let prefix = control::ok_into(id, format_args!("{fields}\t"), &mut scratch)?;
-    let encoded = byte_count.checked_mul(2).ok_or(Limit)?.max(1);
+    let encoded = control::HexField::encoded_len(byte_count)?;
     let length = prefix.len().checked_add(encoded).ok_or(Limit)?;
     td_alloc::reserve_string_in(admission, out, length).map_err(|_| Limit)?;
     let mut reply = core::mem::take(out).into_bytes();
@@ -434,7 +433,10 @@ fn text_reply(
             admission,
             out,
             id,
-            format_args!("{}\t{}", grid.rows(), grid.columns()),
+            Readback::Text {
+                rows: grid.rows(),
+                columns: grid.columns(),
+            },
             visible.utf8_len(),
             |field| {
                 visible.chars().try_fold(0, |used, scalar| {

@@ -46,6 +46,39 @@ impl core::fmt::Display for FrameDigest {
     }
 }
 
+/// The dimensions preceding a text or frame-page reply's hex field.
+pub enum Readback {
+    Text {
+        rows: usize,
+        columns: usize,
+    },
+    FramePage {
+        width: usize,
+        height: usize,
+        offset: usize,
+    },
+}
+
+impl Readback {
+    /// Success header, dimensions and final tab, even at maximum widths.
+    pub const MAX_PREFIX: usize = b"1\t\tok\t\t\t\t".len()
+        + (u64::MAX.ilog10() as usize + 1)
+        + 3 * (usize::MAX.ilog10() as usize + 1);
+}
+
+impl core::fmt::Display for Readback {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Text { rows, columns } => write!(f, "{rows}\t{columns}"),
+            Self::FramePage {
+                width,
+                height,
+                offset,
+            } => write!(f, "{width}\t{height}\t{offset}"),
+        }
+    }
+}
+
 /// The modifier roles a state holds, as a chord names them: `C-` control,
 /// `M-` alt, `S-` shift, in that order, and `-` alone for none.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -375,5 +408,32 @@ mod tests {
             digest: 0xabc,
         };
         assert_eq!(frame.to_string(), "320\t200\t2\t0000000000000abc");
+    }
+
+    #[test]
+    fn readback_headers_fit_through_the_last_tab() {
+        use super::super::Success;
+        let text = Readback::Text {
+            rows: 2,
+            columns: 9,
+        };
+        assert_eq!(text.to_string(), "2\t9");
+        let n = usize::MAX;
+        let page = Readback::FramePage {
+            width: n,
+            height: n,
+            offset: n,
+        };
+        let mut storage = [0; Readback::MAX_PREFIX];
+        let id = u64::MAX;
+        let line = Success {
+            id,
+            body: format_args!("{page}\t"),
+        };
+        assert_eq!(line.measure(&mut storage), Ok(storage.len()));
+        assert_eq!(
+            storage.as_slice(),
+            format!("1\t{id}\tok\t{n}\t{n}\t{n}\t").as_bytes()
+        );
     }
 }
