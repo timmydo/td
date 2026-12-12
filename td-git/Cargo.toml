@@ -7,6 +7,12 @@ description = "Native Git publication and fetch protocol over caller storage"
 
 [workspace]
 
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-encoding = { path = "../td-encoding" }
+td-inflate = { path = "../td-inflate" }
+td-std = { path = "../td-std" }
+
 [package.metadata.td-gate]
 clippy-all-targets = true
 

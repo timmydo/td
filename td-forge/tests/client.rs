@@ -3,7 +3,10 @@
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::Command;
+use td_alloc::Alloc;
 use td_fs::TempDir;
+use td_git::{pack::Id, Format, Tip};
+use td_primitives::sha::{sha1, Digest, Sha256};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_td-forge");
 const UPLOAD: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-pack"#;
@@ -97,5 +100,110 @@ fn clone_and_fetch_both_object_formats() {
             .unwrap();
         assert!(!failure.status.success());
         assert!(String::from_utf8_lossy(&failure.stderr).contains("os error 28"));
+    }
+}
+
+fn compare_objects(root: &Path, bundle: &[u8]) {
+    let start = bundle.windows(2).position(|s| s == b"\n\n").unwrap() + 2;
+    let (header, pack) = bundle.split_at(start);
+    let admission = Alloc::UNLIMITED;
+    let objects = Tip::from_bundle(header)
+        .unwrap()
+        .verify_pack(&admission, pack, |format, data| match format {
+            Format::Sha1 => Id::Sha1(sha1(data)),
+            Format::Sha256 => Id::Sha256(Sha256::digest(data)),
+        })
+        .unwrap();
+    assert!(objects.iter().any(|o| o.depth > 0));
+    let ids = git(
+        root,
+        &["rev-list", "--objects", "--no-object-names", "--all"],
+    );
+    let mut expected: Vec<_> = ids.lines().collect();
+    expected.sort_unstable();
+    assert_eq!(expected.len(), objects.len());
+    for (object, expected) in objects.iter().zip(expected) {
+        let bytes: &[u8] = match &object.id {
+            Id::Sha1(id) => id,
+            Id::Sha256(id) => id,
+        };
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, expected);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn verify_git_bundles() {
+    for format in ["sha1", "sha256"] {
+        let scratch = TempDir::new("forge-verify").unwrap();
+        let root = scratch.path();
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        for n in 1..=3 {
+            fs::write(
+                root.join("data"),
+                format!("{}revision {n}", "line\n".repeat(4096)),
+            )
+            .unwrap();
+            git(root, &["add", "data"]);
+            git(root, &["commit", "-m", "publish"]);
+        }
+        let snapshot = root.join("public.bundle");
+        let verify = || {
+            Command::new(SERVER)
+                .arg("verify-bundle")
+                .arg(&snapshot)
+                .output()
+                .unwrap()
+        };
+        git(
+            root,
+            &["bundle", "create", "public.bundle", "refs/heads/main"],
+        );
+        let run = verify();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let id = git(root, &["rev-parse", "HEAD"]);
+        let summary = String::from_utf8(run.stdout).unwrap();
+        assert!(summary.contains(id.trim()));
+        assert!(summary.contains("9 objects"));
+        assert!(!summary.contains(" 0 deltas"));
+        let original = fs::read(&snapshot).unwrap();
+        compare_objects(root, &original);
+        let mut corrupt = original.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        fs::write(&snapshot, corrupt).unwrap();
+        let failure = verify();
+        assert!(!failure.status.success());
+        assert!(failure.stdout.is_empty());
+        let offset = original
+            .windows(id.trim().len())
+            .position(|s| s == id.trim().as_bytes())
+            .unwrap();
+        let mut wrong = original.clone();
+        let blob = git(root, &["rev-parse", "HEAD:data"]);
+        wrong
+            .get_mut(offset..offset + blob.trim().len())
+            .unwrap()
+            .copy_from_slice(blob.trim().as_bytes());
+        fs::write(&snapshot, wrong).unwrap();
+        let failure = verify();
+        assert!(!failure.status.success());
+        assert!(failure.stdout.is_empty());
+        fs::write(&snapshot, original).unwrap();
+        let failed_write = Command::new(SERVER)
+            .arg("verify-bundle")
+            .arg(&snapshot)
+            .stdout(File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        assert!(!failed_write.status.success());
+        assert!(String::from_utf8_lossy(&failed_write.stderr).contains("os error 28"));
     }
 }

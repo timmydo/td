@@ -1,11 +1,14 @@
-//! One stateful, read-only upload-pack session over a trusted publication.
+//! Offline verification and read-only fetch over a trusted publication.
 #![forbid(unsafe_code)]
 
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
-use td_git::{request_length, Fetch, Reply, Tip, MAX_PAYLOAD};
+use td_alloc::{filled_vec, Alloc, Reservations};
+use td_git::pack::{self, Id};
+use td_git::{request_length, Fetch, Format, Reply, Tip, MAX_PAYLOAD};
+use td_primitives::sha::{sha1, Digest, Sha256};
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -89,27 +92,85 @@ fn serve(
     }
 }
 
-fn run() -> io::Result<()> {
+enum Failure {
+    Io(io::Error),
+    Pack(pack::Error),
+}
+
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+fn verify(
+    admission: &impl Reservations,
+    source: impl Read,
+    size: u64,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let mut limited = source.take(size);
+    let mut buf = [0; 512];
+    let tip = header(&mut limited, &mut buf)?;
+    if limited.limit() > pack::MAX_PACK as u64 {
+        return Err(Failure::Pack(pack::Error::Limit));
+    }
+    let mut bytes = filled_vec(admission, limited.limit() as usize, 0)
+        .map_err(|_| Failure::Pack(pack::Error::Allocation))?;
+    limited.read_exact(&mut bytes)?;
+    let objects = tip
+        .verify_pack(admission, &bytes, |format, data| match format {
+            Format::Sha1 => Id::Sha1(sha1(data)),
+            Format::Sha256 => Id::Sha256(Sha256::digest(data)),
+        })
+        .map_err(Failure::Pack)?;
+    let deltas = objects.iter().filter(|o| o.depth > 0).count();
+    writeln!(
+        out,
+        "{} {} {} {} objects {} deltas",
+        tip.format().name(),
+        tip.id(),
+        tip.reference(),
+        objects.len(),
+        deltas
+    )?;
+    Ok(out.flush()?)
+}
+
+fn run() -> Result<(), Failure> {
     let mut args = env::args_os().skip(1);
     let (Some(command), Some(path), None) = (args.next(), args.next(), args.next()) else {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(Failure::Io(io::ErrorKind::InvalidInput.into()));
     };
-    if command != "upload-pack" {
-        return Err(io::ErrorKind::InvalidInput.into());
+    if command != "upload-pack" && command != "verify-bundle" {
+        return Err(Failure::Io(io::ErrorKind::InvalidInput.into()));
     }
     let file = File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(invalid());
+        return Err(invalid().into());
     }
-    serve(file, meta.len(), io::stdin().lock(), io::stdout().lock())
+    if command == "verify-bundle" {
+        let admission = Alloc::UNLIMITED;
+        return verify(&admission, file, meta.len(), io::stdout().lock());
+    }
+    Ok(serve(
+        file,
+        meta.len(),
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )?)
 }
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(io::stderr().lock(), "td-forge upload-pack FILE: {e}");
+            let mut err = io::stderr().lock();
+            let _ = match e {
+                Failure::Io(e) => writeln!(err, "td-forge (upload-pack|verify-bundle) FILE: {e}"),
+                Failure::Pack(e) => writeln!(err, "td-forge verify-bundle: pack rejected ({e:?})"),
+            };
             ExitCode::FAILURE
         }
     }
@@ -125,6 +186,25 @@ mod tests {
         b"# v2 git bundle\n0123456789012345678901234567890123456789 refs/heads/main\n\n";
     const PACK: &[u8] = b"PACK\0\0\0\x02\0\0\0\x01opaque pack data plus trailer";
     const WANT: &[u8] = b"003cwant 0123456789012345678901234567890123456789 ofs-delta\n0000";
+
+    #[test]
+    fn verifier_checks_size_before_allocating_and_propagates_refusal() {
+        let admission = Alloc::new(0);
+        let mut output = Vec::new();
+        for (size, error) in [
+            (pack::MAX_PACK + 1, pack::Error::Limit),
+            (PACK.len(), pack::Error::Allocation),
+        ] {
+            let result = verify(
+                &admission,
+                HEADER,
+                (HEADER.len() + size) as u64,
+                &mut output,
+            );
+            assert!(matches!(result, Err(Failure::Pack(e)) if e == error));
+            assert!(output.is_empty());
+        }
+    }
 
     #[test]
     fn discovery_and_negotiation() {

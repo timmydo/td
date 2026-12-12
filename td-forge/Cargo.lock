@@ -3,11 +3,27 @@
 version = 4
 
 [[package]]
+name = "td-alloc"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
+name = "td-encoding"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
 name = "td-forge"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-fs",
  "td-git",
+ "td-primitives",
 ]
 
 [[package]]
@@ -16,4 +32,26 @@ version = "0.1.0"
 
 [[package]]
 name = "td-git"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-encoding",
+ "td-inflate",
+ "td-std",
+]
+
+[[package]]
+name = "td-inflate"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
+name = "td-primitives"
+version = "0.1.0"
+
+[[package]]
+name = "td-std"
 version = "0.1.0"

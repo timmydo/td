@@ -1,7 +1,6 @@
-//! SHA-256, SHA-384, SHA-512 (FIPS 180-4) and SHA-1. SHA-1 exists only because
-//! the OpenPGP v4 fingerprint and SSH's hashed `known_hosts` are defined by it: it
-//! is not a `Digest`, so the one HMAC on it is `hmac::hmac_sha1` and no signature
-//! can be built on it.
+//! SHA-256, SHA-384, SHA-512 (FIPS 180-4) and SHA-1. See DESIGN.md for
+//! the legacy formats that require SHA-1. Keeping it outside `Digest`
+//! confines its HMAC use to `hmac::hmac_sha1` and excludes signatures.
 //!
 //! All of them run in time that depends only on the input's length.
 
@@ -268,7 +267,7 @@ impl Digest for Sha384 {
     }
 }
 
-/// Legacy: for fingerprints the OpenPGP format fixes, never for a signature.
+/// Legacy format compatibility only. Never use this for a signature.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     sha1_of_parts(&[data])
 }

@@ -33,6 +33,7 @@ Use paths without shell metacharacters or spaces for this example.
 
 ```sh
 git bundle create "$out/public.bundle" refs/heads/main
+"$forge" verify-bundle "$out/public.bundle"
 git ls-remote --symref --upload-pack="$forge upload-pack" "file://$out/public.bundle"
 git clone --no-local --upload-pack="$forge upload-pack" "file://$out/public.bundle" "$out/client"
 ```
@@ -42,6 +43,36 @@ client. The executable consumes the Git interchange format directly.
 See [bundle format](https://git-scm.com/docs/gitformat-bundle) and
 [pack transfer](https://git-scm.com/docs/gitprotocol-pack).
 
+### Offline pack verification
+
+`td-forge verify-bundle FILE` reads one operator-selected snapshot and
+prints the object format, tip, branch, object count and delta count on
+success. It writes no repository state. Run it once before installing
+the immutable file. Fetch sessions skip this work.
+
+td-git checks the [pack format](https://git-scm.com/docs/gitformat-pack),
+trailer digest, entry count, declared sizes and each zlib stream with
+its Adler-32. It requires a 32 KiB window and no preset dictionary. It
+groups deltas by base offset or object ID, then walks from whole objects
+through their descendants. This resolves forward references and keeps
+only the active chain of reconstructed bodies. Every entry must resolve
+inside the pack. The verifier hashes the canonical type, size, NUL and
+body of each object, rejects duplicate IDs and requires the advertised
+tip to identify a commit. The resulting in-memory index lists object
+IDs, types, pack offsets, sizes and delta depths in ID order.
+
+The verifier admits packs up to 256 MiB with at most 500,000 entries.
+Inflated entries, including delta programs, may total 512 MiB. Each
+entry and each reconstructed object is limited to 64 MiB. Delta depth
+is capped at 64 with at most 256 MiB of results along one active path.
+All final object bodies together may total 8 GiB. These are data limits.
+Allow additional memory for allocator capacity, indexes and hash scratch.
+
+Success establishes pack integrity only. The verifier does not validate
+commit, tree or tag syntax, prove reachability or completeness, detect
+SHA-1 collision attacks, or authorize publication. A pack can still
+contain unrelated private bytes or omit referenced objects.
+
 ### Publication boundary
 
 FILE is a **trusted, immutable, wholly public regular file** selected by
@@ -49,8 +80,8 @@ the operator. Every byte of its pack, including extra or unreachable
 objects, can reach any client. Never point this command at a submission,
 a private store or a file chosen by a remote caller. A publisher must
 verify the object graph and pack integrity before installation. The
-reader checks envelope syntax and pack framing only. It cannot establish
-reachability, object identity, checksum validity or completeness. Replace
+upload-pack reader checks envelope syntax and pack framing only. It cannot
+establish reachability, object identity, checksum validity or completeness. Replace
 snapshots by atomic rename. Each session uses one open file throughout.
 
 The accepted subset is a v2 SHA-1 bundle or a v3 bundle declaring

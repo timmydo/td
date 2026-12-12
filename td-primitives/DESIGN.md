@@ -43,8 +43,8 @@ instructions a runtime check found.
 
 | Module | Algorithms | Consumer need |
 |---|---|---|
-| `sha` | SHA-256, SHA-384, SHA-512 (FIPS 180-4) | TLS transcripts and signatures; forkable because TLS forks its transcript |
-| `sha` | SHA-1, as one function and not a `Digest` | The OpenPGP v4 fingerprint and SSH's hashed `known_hosts`, which those formats define by it. No signature can be built on it, and no HMAC but the one below |
+| `sha` | SHA-256, SHA-384, SHA-512 (FIPS 180-4) | TLS transcripts and signatures. TLS forks its transcript. td-forge also uses SHA-256 for Git packs and object IDs |
+| `sha` | SHA-1, as one function and not a `Digest` | OpenPGP v4 fingerprints, SSH's hashed `known_hosts` and td-forge's offline checks of SHA-1 Git packs and object IDs. No signature can be built on it, and no HMAC but the one below |
 | `hmac` | HMAC (RFC 2104) | TLS key schedules. HKDF and the TLS 1.2 PRF are not here: rustls derives both from it |
 | `hmac` | `hmac_sha1`, one function | td-ssh's reading of hashed `known_hosts` entries, whose format defines it. SHA-1 still is no `Digest` |
 | `hmac` | `pbkdf2_sha256`: PBKDF2-HMAC-SHA-256 (RFC 8018 5.2), up to 1024 bytes of output | td-postgres's SCRAM-SHA-256 client (RFC 7677), whose `Hi` it is. It has no cap on iterations: a database server chooses them, so the caller that reads them sets one |

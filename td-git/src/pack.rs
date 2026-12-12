@@ -1,0 +1,569 @@
+//! Self-contained pack verification. See gitformat-pack and td-forge/DESIGN.md.
+
+use crate::{Format, Tip};
+use td_alloc::{extend_from_slice_in, format_into, push_in, with_capacity_in, Reservations};
+use td_std::vec::Vec;
+
+pub const MAX_PACK: usize = 256 << 20;
+const MAX_ENTRIES: usize = 500_000;
+const MAX_OBJECT: usize = 64 << 20;
+const MAX_INFLATED: usize = 512 << 20;
+const MAX_CHAIN_BYTES: usize = 256 << 20;
+const MAX_DEPTH: u8 = 64;
+const MAX_RECONSTRUCTED: u64 = 8 << 30;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Id {
+    Sha1([u8; 20]),
+    Sha256([u8; 32]),
+}
+
+impl Id {
+    fn read(format: Format, input: &mut &[u8]) -> Result<Self, Error> {
+        Ok(match format {
+            Format::Sha1 => Self::Sha1(bytes(input)?),
+            Format::Sha256 => Self::Sha256(bytes(input)?),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Kind {
+    Commit,
+    Tree,
+    Blob,
+    Tag,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Tree => "tree",
+            Self::Blob => "blob",
+            Self::Tag => "tag",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Object {
+    pub id: Id,
+    pub kind: Kind,
+    pub offset: usize,
+    pub size: usize,
+    pub depth: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Allocation,
+    Limit,
+    Framing,
+    Checksum,
+    Zlib,
+    Delta,
+    Duplicate,
+    Tip,
+}
+
+impl From<td_alloc::Error> for Error {
+    fn from(_: td_alloc::Error) -> Self {
+        Self::Allocation
+    }
+}
+
+fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
+    let (data, rest) = input.split_at_checked(n).ok_or(Error::Framing)?;
+    *input = rest;
+    Ok(data)
+}
+
+fn bytes<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], Error> {
+    take(input, N)?.try_into().map_err(|_| Error::Framing)
+}
+
+fn byte(input: &mut &[u8]) -> Result<u8, Error> {
+    let [b] = bytes(input)?;
+    Ok(b)
+}
+
+// The entry type occupies three of the first seven bits. Delta sizes
+// have all seven available. Neither needs more than 27 bits here.
+fn size(input: &mut &[u8], mut b: u8, first_bits: u32) -> Result<usize, Error> {
+    let mut n = usize::from(b) & ((1 << first_bits) - 1);
+    let mut shift = first_bits;
+    while b & 128 != 0 {
+        if shift > 26 {
+            return Err(Error::Limit);
+        }
+        b = byte(input)?;
+        n |= usize::from(b & 127) << shift;
+        shift += 7;
+    }
+    if n > MAX_OBJECT {
+        return Err(Error::Limit);
+    }
+    Ok(n)
+}
+
+fn base_offset(input: &mut &[u8], offset: usize) -> Result<usize, Error> {
+    let mut b = byte(input)?;
+    let mut distance = usize::from(b & 127);
+    while b & 128 != 0 {
+        b = byte(input)?;
+        distance = distance
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(128))
+            .and_then(|n| n.checked_add(usize::from(b & 127)))
+            .ok_or(Error::Delta)?;
+    }
+    if distance == 0 {
+        return Err(Error::Delta);
+    }
+    offset.checked_sub(distance).ok_or(Error::Delta)
+}
+
+fn inflate(admission: &impl Reservations, input: &mut &[u8], len: usize) -> Result<Vec<u8>, Error> {
+    // Accept the standard Git 32 KiB zlib window and no dictionary.
+    let header @ [method, flags] = bytes(input)?;
+    if method != 0x78 || flags & 32 != 0 || !u16::from_be_bytes(header).is_multiple_of(31) {
+        return Err(Error::Zlib);
+    }
+    let (data, used) = td_inflate::decompress_raw_prefix_preallocated_checked(
+        admission, input, len,
+    )
+    .map_err(|e| match e {
+        td_inflate::RawError::Allocation => Error::Allocation,
+        _ => Error::Zlib,
+    })?;
+    take(input, used)?;
+    if data.len() != len || u32::from_be_bytes(bytes(input)?) != td_inflate::adler32(&data) {
+        return Err(Error::Zlib);
+    }
+    Ok(data)
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Base {
+    Whole(Kind),
+    Offset(usize),
+    Reference(Id),
+}
+
+struct Entry {
+    offset: usize,
+    base: Base,
+    data: Vec<u8>,
+}
+
+fn entries(
+    admission: &impl Reservations,
+    format: Format,
+    body: &[u8],
+    count: usize,
+) -> Result<Vec<Entry>, Error> {
+    let mut input = body.get(12..).ok_or(Error::Framing)?;
+    let mut remaining = MAX_INFLATED;
+    let mut entries = with_capacity_in(admission, count)?;
+    for _ in 0..count {
+        let offset = body.len() - input.len();
+        let b = byte(&mut input)?;
+        let len = size(&mut input, b, 4)?;
+        remaining = remaining.checked_sub(len).ok_or(Error::Limit)?;
+        let base = match (b >> 4) & 7 {
+            1 => Base::Whole(Kind::Commit),
+            2 => Base::Whole(Kind::Tree),
+            3 => Base::Whole(Kind::Blob),
+            4 => Base::Whole(Kind::Tag),
+            6 => Base::Offset(base_offset(&mut input, offset)?),
+            7 => Base::Reference(Id::read(format, &mut input)?),
+            _ => return Err(Error::Framing),
+        };
+        let data = inflate(admission, &mut input, len)?;
+        push_in(admission, &mut entries, Entry { offset, base, data })?;
+    }
+    if !input.is_empty() {
+        return Err(Error::Framing);
+    }
+    entries.sort_unstable_by_key(|entry| entry.base);
+    Ok(entries)
+}
+
+fn copy_field(input: &mut &[u8], flags: u8, width: u32) -> Result<usize, Error> {
+    let mut value = 0;
+    for i in 0..width {
+        if flags & (1 << i) != 0 {
+            value |= usize::from(byte(input)?) << (8 * i);
+        }
+    }
+    Ok(value)
+}
+
+fn apply(
+    admission: &impl Reservations,
+    mut input: &[u8],
+    base: &[u8],
+    available: usize,
+) -> Result<Vec<u8>, Error> {
+    // Git patch-delta rejects instruction streams shorter than four bytes.
+    if input.len() < 4 {
+        return Err(Error::Delta);
+    }
+    let first = byte(&mut input)?;
+    if size(&mut input, first, 7)? != base.len() {
+        return Err(Error::Delta);
+    }
+    let first = byte(&mut input)?;
+    let len = size(&mut input, first, 7)?;
+    if len > available {
+        return Err(Error::Limit);
+    }
+    let mut out = with_capacity_in(admission, len)?;
+    while !input.is_empty() {
+        let op = byte(&mut input)?;
+        let data = match op {
+            0 => return Err(Error::Delta),
+            1..=127 => take(&mut input, usize::from(op))?,
+            _ => {
+                let offset = copy_field(&mut input, op, 4)?;
+                let n = copy_field(&mut input, op >> 4, 3)?;
+                let n = if n == 0 { 65536 } else { n };
+                base.get(offset..)
+                    .and_then(|s| s.get(..n))
+                    .ok_or(Error::Delta)?
+            }
+        };
+        if data.len() > len - out.len() {
+            return Err(Error::Delta);
+        }
+        extend_from_slice_in(admission, &mut out, data)?;
+    }
+    if out.len() != len {
+        return Err(Error::Delta);
+    }
+    Ok(out)
+}
+
+struct Resolver<'a, A, H> {
+    admission: &'a A,
+    hash: H,
+    format: Format,
+    scratch: Vec<u8>,
+    objects: Vec<Object>,
+    remaining: u64,
+}
+
+impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
+    // Visit children by either key, including forward references. Only
+    // reconstructed ancestors on this bounded path have to stay resident.
+    fn visit(
+        &mut self,
+        entries: &[Entry],
+        offset: usize,
+        kind: Kind,
+        data: &[u8],
+        depth: u8,
+        available: usize,
+    ) -> Result<(), Error> {
+        if self.objects.len() >= entries.len() {
+            return Err(Error::Duplicate);
+        }
+        self.remaining = self
+            .remaining
+            .checked_sub(data.len() as u64)
+            .ok_or(Error::Limit)?;
+        let mut buf = [0; 32];
+        let header = format_into(&mut buf, format_args!("{} {}\0", kind.name(), data.len()))
+            .map_err(|_| Error::Limit)?;
+        self.scratch.clear();
+        td_alloc::reserve_vec_exact(self.admission, &mut self.scratch, header.len() + data.len())?;
+        extend_from_slice_in(self.admission, &mut self.scratch, header.as_bytes())?;
+        extend_from_slice_in(self.admission, &mut self.scratch, data)?;
+        let id = (self.hash)(self.format, &self.scratch);
+        push_in(
+            self.admission,
+            &mut self.objects,
+            Object {
+                id,
+                kind,
+                offset,
+                size: data.len(),
+                depth,
+            },
+        )?;
+
+        for key in [Base::Offset(offset), Base::Reference(id)] {
+            let start = entries.partition_point(|e| e.base < key);
+            for child in entries
+                .get(start..)
+                .ok_or(Error::Delta)?
+                .iter()
+                .take_while(|e| e.base == key)
+            {
+                if depth == MAX_DEPTH {
+                    return Err(Error::Limit);
+                }
+                let result = apply(self.admission, &child.data, data, available)?;
+                self.visit(
+                    entries,
+                    child.offset,
+                    kind,
+                    &result,
+                    depth + 1,
+                    available - result.len(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Tip<'_> {
+    /// Check a self-contained pack and index it by object ID. The caller
+    /// supplies the exact hash for the format. This checks the tip's type
+    /// but does not parse object contents or establish graph closure.
+    pub fn verify_pack(
+        self,
+        admission: &impl Reservations,
+        pack: &[u8],
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Vec<Object>, Error> {
+        if pack.len() > MAX_PACK {
+            return Err(Error::Limit);
+        }
+        let prefix = pack.first_chunk::<12>().ok_or(Error::Framing)?;
+        if !self.accepts_pack(prefix, pack.len() as u64) {
+            return Err(Error::Framing);
+        }
+        let count = u32::from_be_bytes(*prefix.last_chunk().ok_or(Error::Framing)?) as usize;
+        if count > MAX_ENTRIES {
+            return Err(Error::Limit);
+        }
+        let (body, mut trailer) = pack
+            .split_at_checked(pack.len() - self.format.width())
+            .ok_or(Error::Framing)?;
+        if hash(self.format, body) != Id::read(self.format, &mut trailer)? {
+            return Err(Error::Checksum);
+        }
+        let entries = entries(admission, self.format, body, count)?;
+        let mut resolver = Resolver {
+            admission,
+            hash,
+            format: self.format,
+            scratch: Vec::new(),
+            objects: with_capacity_in(admission, count)?,
+            remaining: MAX_RECONSTRUCTED,
+        };
+        for entry in &entries {
+            if let Base::Whole(kind) = entry.base {
+                resolver.visit(
+                    &entries,
+                    entry.offset,
+                    kind,
+                    &entry.data,
+                    0,
+                    MAX_CHAIN_BYTES,
+                )?;
+            }
+        }
+        let mut objects = resolver.objects;
+        if objects.len() != count {
+            return Err(Error::Delta);
+        }
+        objects.sort_unstable_by_key(|object| object.id);
+        if objects
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a.id == b.id))
+        {
+            return Err(Error::Duplicate);
+        }
+        let mut raw = [0; 32];
+        td_encoding::from_hex_into(self.id.as_bytes(), &mut raw).ok_or(Error::Tip)?;
+        let id = Id::read(self.format, &mut raw.as_slice())?;
+        if !objects.iter().any(|o| o.id == id && o.kind == Kind::Commit) {
+            return Err(Error::Tip);
+        }
+        Ok(objects)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use td_alloc::Alloc;
+
+    const TIP: Tip<'static> = Tip {
+        format: Format::Sha1,
+        id: "0101010101010101010101010101010101010101",
+        reference: "refs/heads/main",
+    };
+
+    // A stored DEFLATE block inside a standard zlib stream.
+    fn stream(data: &[u8]) -> Vec<u8> {
+        let n = u16::try_from(data.len()).unwrap();
+        let mut out = vec![0x78, 1, 1];
+        out.extend(n.to_le_bytes());
+        out.extend((!n).to_le_bytes());
+        out.extend(data);
+        out.extend(td_inflate::adler32(data).to_be_bytes());
+        out
+    }
+
+    fn pack(count: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = b"PACK\0\0\0\x03".to_vec();
+        out.extend(count.to_be_bytes());
+        out.extend(payload);
+        out.extend([9; 20]);
+        out
+    }
+
+    fn hash(_: Format, data: &[u8]) -> Id {
+        let marker = match data {
+            b"commit 1\0a" => 1,
+            b"commit 2\0ab" => 2,
+            b"commit 3\0abc" => 3,
+            _ => 9,
+        };
+        Id::Sha1([marker; 20])
+    }
+
+    fn mixed() -> Vec<u8> {
+        // Forward REF to the last entry, then OFS to the REF.
+        let mut data = vec![0x76];
+        data.extend([1; 20]);
+        data.extend(stream(&[1, 2, 0x90, 1, 1, b'b']));
+        data.extend([0x66, u8::try_from(data.len()).unwrap()]);
+        data.extend(stream(&[2, 3, 0x90, 2, 1, b'c']));
+        data.push(0x11);
+        data.extend(stream(b"a"));
+        pack(3, &data)
+    }
+
+    #[test]
+    fn forward_and_chained_deltas_with_fallible_storage() {
+        let input = mixed();
+        let mut success = false;
+        for attempts in 0..64 {
+            match TIP.verify_pack(&Alloc::new(attempts), &input, hash) {
+                Err(Error::Allocation) => continue,
+                result => {
+                    let objects = result.unwrap();
+                    assert_eq!(objects.len(), 3);
+                    for (i, object) in objects.iter().enumerate() {
+                        assert_eq!(object.depth as usize, i);
+                        assert_eq!(object.size, i + 1);
+                        assert_eq!(object.kind, Kind::Commit);
+                        assert_eq!(object.id, Id::Sha1([i as u8 + 1; 20]));
+                    }
+                    assert!(attempts > 0);
+                    success = true;
+                    break;
+                }
+            }
+        }
+        assert!(success);
+        let admission = Alloc::UNLIMITED;
+        assert!(TIP.verify_pack(&admission, &input, hash).is_ok());
+    }
+
+    #[test]
+    fn corrupt_entries_even_with_matching_pack_trailer() {
+        let admission = Alloc::UNLIMITED;
+        let error = |data: &[u8]| TIP.verify_pack(&admission, data, hash).unwrap_err();
+        let input = mixed();
+        for end in 0..input.len() {
+            assert!(TIP
+                .verify_pack(&admission, input.get(..end).unwrap(), hash)
+                .is_err());
+        }
+        let mut missing = input.clone();
+        *missing.get_mut(13).unwrap() = 4;
+        assert_eq!(error(&missing), Error::Delta);
+        let mut wrong_offset = input.clone();
+        *wrong_offset
+            .get_mut(12 + 21 + stream(&[0; 6]).len() + 1)
+            .unwrap() -= 1;
+        assert_eq!(error(&wrong_offset), Error::Delta);
+        let mut object = vec![0x11];
+        object.extend(stream(b"a"));
+        assert_eq!(error(&pack(2, &object.repeat(2))), Error::Duplicate);
+        assert_eq!(error(&pack(1, &object.repeat(2))), Error::Framing);
+        assert_eq!(error(&pack(u32::MAX, &object)), Error::Limit);
+        assert_eq!(error(&pack(1, &[0xff; 32])), Error::Limit);
+        assert_eq!(error(&pack(1, &[0x51])), Error::Framing);
+        *object.first_mut().unwrap() = 0x12;
+        assert_eq!(error(&pack(1, &object)), Error::Zlib);
+        *object.first_mut().unwrap() = 0x11;
+        for i in [1, 2, object.len() - 1] {
+            let mut bad = object.clone();
+            *bad.get_mut(i).unwrap() ^= 1;
+            assert_eq!(error(&pack(1, &bad)), Error::Zlib);
+        }
+    }
+
+    #[test]
+    fn depth_limit() {
+        let mut data = vec![0x11];
+        data.extend(stream(&[1]));
+        let mut previous = 0;
+        let admission = Alloc::UNLIMITED;
+        let identify = |_: Format, data: &[u8]| {
+            if data.starts_with(b"PACK") {
+                Id::Sha1([9; 20])
+            } else {
+                Id::Sha1([*data.last().unwrap(); 20])
+            }
+        };
+        for depth in 1..=MAX_DEPTH + 1 {
+            let offset = data.len();
+            data.extend([0x64, (offset - previous) as u8]);
+            data.extend(stream(&[1, 1, 1, depth + 1]));
+            previous = offset;
+            if depth >= MAX_DEPTH {
+                let result =
+                    TIP.verify_pack(&admission, &pack(u32::from(depth) + 1, &data), identify);
+                if depth == MAX_DEPTH {
+                    assert!(result.is_ok());
+                } else {
+                    assert_eq!(result.unwrap_err(), Error::Limit);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delta_bounds_and_sparse_copy_fields() {
+        let admission = Alloc::UNLIMITED;
+        let delta = |input: &[u8]| apply(&admission, input, b"abc", 4);
+        for invalid in [
+            &[2, 1, 1, 9][..],
+            &[3, 1, 0, 0],
+            &[3, 0],
+            &[3, 2, 1, 9],
+            &[3, 1, 2, 9, 9],
+            &[3, 3, 3, 9],
+            &[3, 2, 0x91, 2, 2],
+            &[3, 2, 0xff, 2],
+        ] {
+            assert!(delta(invalid).is_err());
+        }
+        assert_eq!(delta(&[3, 5, 0x90, 3]), Err(Error::Limit));
+        assert_eq!(delta(&[3, 3, 0x91, 1, 2, 1, b'!']).unwrap(), b"bc!");
+        let base = vec![7; 65536];
+        assert_eq!(
+            apply(
+                &admission,
+                &[128, 128, 4, 128, 128, 4, 128],
+                &base,
+                base.len()
+            )
+            .unwrap(),
+            base
+        );
+        assert_eq!(base_offset(&mut &[0x80, 0][..], 140), Ok(12));
+        assert!(base_offset(&mut &[255; 16][..], 140).is_err());
+        assert!(base_offset(&mut &[0][..], 140).is_err());
+    }
+}

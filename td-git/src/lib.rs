@@ -4,6 +4,8 @@
 
 use core::str;
 
+pub mod pack;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
     Sha1,

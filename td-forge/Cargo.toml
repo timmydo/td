@@ -8,6 +8,8 @@ description = "Portable self-hosted Git forge"
 [workspace]
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
+td-primitives = { path = "../td-primitives" }
 td-git = { path = "../td-git" }
 
 [dev-dependencies]
