@@ -6,7 +6,7 @@
 //! maps `Error` into its own error type, whose codes travel in a `Refusal`.
 
 pub use td_encoding::control::{
-    boolean, decimal, size, valid_code, Error, ErrorCode, Result, MAX_FRAME, MAX_REFUSAL,
+    boolean, decimal, size, valid_code, Error, ErrorCode, HexField, Result, MAX_FRAME, MAX_REFUSAL,
 };
 
 /// A request refused before or after parsing: the recovered ID (zero when
@@ -69,6 +69,105 @@ pub fn ok(id: u64, body: &str) -> String {
 pub fn ok_into(id: u64, body: impl core::fmt::Display, out: &mut [u8]) -> Result<&str> {
     let line = td_encoding::control::Success { id, body };
     td_alloc::format_into(out, format_args!("{line}")).map_err(|_| Error::Limit)
+}
+
+/// A control payload in caller storage. The bound includes existing bytes.
+pub struct Reply<'a> {
+    out: &'a mut String,
+    limit: usize,
+    admission: &'a dyn td_alloc::Reservations,
+}
+
+impl<'a> Reply<'a> {
+    pub fn new(out: &'a mut String) -> Self {
+        static DEFAULT: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+        Self::bounded(out, MAX_FRAME, &DEFAULT)
+    }
+
+    pub fn bounded(
+        out: &'a mut String,
+        limit: usize,
+        admission: &'a dyn td_alloc::Reservations,
+    ) -> Self {
+        Self {
+            out,
+            limit: limit.min(MAX_FRAME),
+            admission,
+        }
+    }
+
+    fn check_size(&self, additional: usize) -> Result<()> {
+        if self
+            .out
+            .len()
+            .checked_add(additional)
+            .is_none_or(|n| n > self.limit)
+        {
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+
+    pub fn reserve_bytes(&mut self, additional: usize) -> Result<()> {
+        self.check_size(additional)?;
+        td_alloc::reserve_string_in(self.admission, self.out, additional).map_err(|_| Error::Limit)
+    }
+
+    /// Append one formatted group or restore the prior contents. The caller
+    /// owns the cost of formatting its arguments.
+    pub fn write_fmt(&mut self, args: core::fmt::Arguments<'_>) -> Result<()> {
+        struct Sink<'s, 'a> {
+            reply: &'s mut Reply<'a>,
+            failed: bool,
+        }
+        impl core::fmt::Write for Sink<'_, '_> {
+            fn write_str(&mut self, text: &str) -> core::fmt::Result {
+                if self.failed
+                    || self.reply.check_size(text.len()).is_err()
+                    || td_alloc::push_str_in(self.reply.admission, self.reply.out, text).is_err()
+                {
+                    self.failed = true;
+                    return Err(core::fmt::Error);
+                }
+                Ok(())
+            }
+        }
+
+        self.check_size(0)?;
+        let start = self.out.len();
+        let mut sink = Sink {
+            reply: self,
+            failed: false,
+        };
+        if core::fmt::write(&mut sink, args).is_err() || sink.failed {
+            self.out.truncate(start);
+            return Err(Error::Limit);
+        }
+        Ok(())
+    }
+
+    /// Append a success prefix and its body together. A body error keeps
+    /// its type and discards all bytes appended for this reply.
+    /// The body cannot swap in a different writer as the rollback target.
+    /// ```compile_fail
+    /// use td_ui::control::{Reply, Error};
+    /// let (mut a, mut b) = (String::from("x"), String::from("猫"));
+    /// let mut other = Reply::new(&mut b);
+    /// let _ = Reply::new(&mut a).success(1, |line| {
+    ///     core::mem::swap(line, &mut other);
+    ///     Err(Error::Limit)
+    /// });
+    /// ```
+    pub fn success<E: From<Error>>(
+        &mut self,
+        id: u64,
+        body: impl FnOnce(&mut Reply<'_>) -> core::result::Result<(), E>,
+    ) -> core::result::Result<(), E> {
+        let start = self.out.len();
+        write!(self, "{}", td_encoding::control::Success { id, body: "" })?;
+        let mut fields = Reply::bounded(self.out, self.limit, self.admission);
+        body(&mut fields).inspect_err(|_| self.out.truncate(start))
+    }
 }
 
 /// A request type the worker parses on its own thread, before any consumer
@@ -561,5 +660,35 @@ mod tests {
         out.reserve(MAX_REFUSAL);
         refusal.append_response(&none, &mut out).unwrap();
         assert_eq!(out, format!("prefix{}", refusal.response()));
+    }
+
+    #[test]
+    fn reply_rolls_back_partial_lines_and_respects_spare_capacity() {
+        let mut out = String::from("seed");
+        let none = td_alloc::Alloc::new(0);
+        let mut short = Reply::bounded(&mut out, 3, &none);
+        struct Silent;
+        impl core::fmt::Display for Silent {
+            fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                Ok(())
+            }
+        }
+        assert_eq!(write!(short, "{Silent}"), Err(Error::Limit));
+        let mut line = Reply::bounded(&mut out, MAX_FRAME, &none);
+        let result: Result<()> = line.success(1, |line| write!(line, "abc"));
+        assert_eq!(result, Err(Error::Limit));
+        assert_eq!(out, "seed");
+        out.reserve(64);
+        let mut line = Reply::bounded(&mut out, 13, &none);
+        let result: Result<()> = line.success(1, |line| write!(line, "猫"));
+        assert_eq!(result, Err(Error::Limit));
+        let result: Result<()> = line.success(2, |line| {
+            write!(line, "x")?;
+            Err(Error::Protocol)
+        });
+        assert_eq!(result, Err(Error::Protocol));
+        line.success(3, |line| write!(line, "{}", HexField(b"-")))
+            .unwrap();
+        assert_eq!(out, "seed1\t3\tok\t2d");
     }
 }

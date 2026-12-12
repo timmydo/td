@@ -1089,7 +1089,12 @@ fields and argument grammar are the consumer's `protocol` refusals.
 A success is `1 ID ok BODY`. The no_std formatter writes the body
 directly after the prefix. `ok` returns the owned line and `ok_into`
 borrows caller storage. Formatting failure can leave a prefix there.
-The frame encoder checks the final size. An error is `1 ID error CODE HEX`
+The frame encoder checks the final size. `Reply` appends formatted
+fields to caller storage under a reservation allowance and a byte
+ceiling of at most `MAX_FRAME`, counting any prior bytes. `success`
+restores the original length on a returned error. Reserved capacity
+remains reusable. `HexField` streams bytes through the no_std formatter.
+An error is `1 ID error CODE HEX`
 (`Refusal::response`), the diagnostic being the code's own ASCII bytes
 in hex. A code is one to 32 bytes of lowercase ASCII letters, digits and
 hyphens (`valid_code`), since it stands unquoted in the tab-separated
