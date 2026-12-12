@@ -346,8 +346,8 @@ fn dispatch<'a, C: Controller>(
         }
         ("wheel", [rows, columns]) => controller
             .input(Input::Wheel {
-                rows: signed(rows)?,
-                columns: signed(columns)?,
+                rows: td_encoding::control::signed(rows, WHEEL_LIMIT)?,
+                columns: td_encoding::control::signed(columns, WHEEL_LIMIT)?,
             })?
             .word()
             .into(),
@@ -470,19 +470,6 @@ fn actions(bindings: &[Binding]) -> String {
         out.push_str(&hex(binding.help.as_bytes()));
     }
     out
-}
-
-fn signed(value: &str) -> control::Result<i32> {
-    let digits = value.strip_prefix('-').unwrap_or(value);
-    let magnitude = i32::try_from(decimal(digits)?).map_err(|_| control::Error::Protocol)?;
-    if magnitude > WHEEL_LIMIT {
-        return Err(control::Error::Protocol);
-    }
-    Ok(if digits.len() != value.len() {
-        -magnitude
-    } else {
-        magnitude
-    })
 }
 
 /// The raster's refusals on the wire: an argument outside its contract is

@@ -5,66 +5,9 @@
 //! it explicit bytes. A consumer parses its own verbs behind `Parse` and
 //! maps `Error` into its own error type, whose codes travel in a `Refusal`.
 
-pub const MAX_FRAME: usize = 1024 * 1024;
-
-/// What the transport itself can refuse; a consumer's parser adds its own
-/// codes behind `ErrorCode`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    /// A malformed frame, envelope or field.
-    Protocol,
-    /// A well-formed request or reply past a ceiling.
-    Limit,
-}
-
-impl From<td_encoding::frame::Error> for Error {
-    fn from(error: td_encoding::frame::Error) -> Self {
-        match error {
-            td_encoding::frame::Error::Invalid => Self::Protocol,
-            td_encoding::frame::Error::Limit => Self::Limit,
-        }
-    }
-}
-
-impl Error {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::Protocol => "protocol",
-            Self::Limit => "limit",
-        }
-    }
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.code())
-    }
-}
-
-impl std::error::Error for Error {}
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-/// An error a refusal line can carry: one stable code per variant, in the
-/// grammar `valid_code` states, since the code stands unquoted in the
-/// tab-separated line. A consumer pins its codes against it in its tests.
-pub trait ErrorCode {
-    fn code(&self) -> &'static str;
-}
-
-/// One to 32 bytes of lowercase ASCII letters, digits and hyphens.
-pub fn valid_code(code: &str) -> bool {
-    (1..=32).contains(&code.len())
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-impl ErrorCode for Error {
-    fn code(&self) -> &'static str {
-        Error::code(*self)
-    }
-}
+pub use td_encoding::control::{
+    boolean, decimal, size, valid_code, Error, ErrorCode, Result, MAX_FRAME,
+};
 
 /// A request refused before or after parsing: the recovered ID (zero when
 /// the failure came before one was read) and the error whose code the
@@ -192,26 +135,6 @@ pub fn envelope<E: From<Error>>(input: &[u8]) -> std::result::Result<Envelope<'_
             id,
             error: error.into(),
         })
-}
-
-/// Digits only: no sign, space, exponent or overflow. Leading zeros pass.
-pub fn decimal(text: &str) -> Result<u64> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::Protocol);
-    }
-    text.parse().map_err(|_| Error::Protocol)
-}
-
-pub fn size(text: &str) -> Result<usize> {
-    usize::try_from(decimal(text)?).map_err(|_| Error::Protocol)
-}
-
-pub fn boolean(value: &str) -> Result<bool> {
-    match value {
-        "0" => Ok(false),
-        "1" => Ok(true),
-        _ => Err(Error::Protocol),
-    }
 }
 
 /// Lowercase hex, two digits per byte; the empty string is `-`.

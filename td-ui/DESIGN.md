@@ -1069,7 +1069,9 @@ against that one-MiB allocation, not against bytes received so far.
 
 Payloads are ASCII tab-separated records: `1 ID NAME ARGS...` with literal
 Tab separators. Literal control bytes other than Tab, DEL and non-ASCII
-bytes are refused. `decimal` fields contain one or more digits only:
+bytes are refused. The no_std `td-encoding::control` module owns the
+scalar grammar and the transport's error codes. The UI supplies the
+wheel magnitude bound. `decimal` fields contain one or more digits only:
 leading zeros are accepted; signs, spaces, exponents and overflow are
 refused. IDs fit `u64`; `size` additionally fits the host's `usize`;
 `boolean` is `0` or `1`. Byte strings are lowercase `hex`, two digits per
