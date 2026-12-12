@@ -15,7 +15,7 @@ pub const PARTITIONS_MARKER: &str = "TD-INSTALL-PARTITIONS-REFRESHED";
 /// The installation service installed onto the named disk under consent.
 pub const SERVED_MARKER: &str = "TD-INSTALL-SERVED";
 
-// qemu-install-encrypted's guest evidence. No record carries a recovery
+// native-install-encrypted's guest evidence. No record carries a recovery
 // key's digits or anything derived from them.
 /// In the recovery-key phase, with the plan's UUID and the disk: neither
 /// of the disk's partition table ranges, which held the host's seeded GPT

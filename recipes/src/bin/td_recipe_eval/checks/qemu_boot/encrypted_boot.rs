@@ -1,6 +1,6 @@
 //! `td-recipe-eval qemu-boot-encrypted --tpm /absolute/path/to/swtpm`:
 //! td-install/encryption/acceptance-evidence.md's boot oracle, outside the
-//! integration tier. It installs a device-bound system as `qemu-install-encrypted`
+//! integration tier. It installs a device-bound system as `native-install-encrypted`
 //! does, onto a disposable disk under firmware measuring into the pinned
 //! swtpm, then boots the selector td ships from that disk through the same
 //! firmware and the same TPM state, and drives every leg of "Acceptance
@@ -1055,7 +1055,7 @@ impl Machine<'_> {
         println!("   [{LABEL}] {leg}");
         let booted = boot_source(
             admission,
-            &self.bench.qemu,
+            self.bench.qemu()?,
             BootSource::Firmware {
                 code: &self.bench.code,
                 vars: &vars,
@@ -1098,7 +1098,7 @@ impl Machine<'_> {
 /// the header-state and changed legs copies of it after its second boot.
 pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> {
     secret::verify_swtpm(tpm)?;
-    let bench = Bench::new(runner)?;
+    let bench = Bench::new(runner, None)?;
     let started = Instant::now();
     let mut installed: Option<(TargetDisk, TargetDisk)> = None;
     let mut machine: Option<Machine<'_>> = None;
@@ -1211,7 +1211,7 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
     let driven = live::drive_wizard(
         runner.admission,
         &live::LiveRun {
-            monitor: super::native_live::Monitor::Qemu(&bench.qemu),
+            monitor: super::native_live::Monitor::Qemu(bench.qemu()?),
             code: &bench.code,
             vars: &vars,
             iso: &iso,
@@ -1271,7 +1271,7 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
     ))
 }
 
-/// The installation, as `qemu-install-encrypted`'s installed leg checks it,
+/// The installation, as `native-install-encrypted`'s installed leg checks it,
 /// under the machine's TPM state, the key acknowledged then sent to the host
 /// over the private serial port. Returns the disk and the machine.
 fn install_leg<'a>(
@@ -1814,7 +1814,7 @@ fn live(
     println!("   [{LABEL}] the live medium on the installed machine");
     let booted = boot_source(
         runner.admission,
-        &machine.bench.qemu,
+        machine.bench.qemu()?,
         BootSource::Firmware {
             code: &machine.bench.code,
             vars: &vars,

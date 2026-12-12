@@ -1,20 +1,16 @@
-//! `td-recipe-eval qemu-install-encrypted --tpm /absolute/path/to/swtpm`:
+//! `td-recipe-eval native-install-encrypted /absolute/path/to/td-vmm`:
 //! td-install/encryption/acceptance-evidence.md's encrypted-installation
 //! oracle, with td-install/encryption/activation.md's storage choice: the
 //! service takes no storage operand, and its review is device-bound exactly
-//! when the machine has the TPM, a display device and a keyboard.
-//! Outside the integration tier. Like `qemu-secret-system` it takes an
-//! explicit swtpm (td-secret/DESIGN.md "TPM validation"), run from a fresh
-//! state directory behind a private socket for each leg, never a host TPM;
-//! without one it is an unprovisioned host gap, not a usage error. The
-//! installed system is not booted: `qemu-boot-encrypted` proves selector
-//! release.
+//! when the machine has the TPM, a display device and a keyboard. It boots
+//! pinned OVMF on KVM through td-vmm, and each TPM leg gets a fresh td TPM
+//! (td-vtpm) from its own state file, never a host TPM. The installed
+//! system is not booted: `qemu-boot-encrypted` proves selector release.
+//! Its bench and host checks are shared with that command, which still
+//! boots under qemu and swtpm.
 use super::install::{self, protocol, LiveInstaller, TargetDisk};
 use super::*;
 use td_engine::allocation::Alloc;
-
-/// What this oracle builds: the system and the guest fixture.
-pub(crate) const TARGETS: &[&str] = &["system-x86-64", "td-install-qemu-test"];
 
 /// The guest's attachment and the paths it sees.
 const SOURCE_DEVICE: &str = "/dev/sr0";
@@ -31,25 +27,14 @@ const ENCRYPTION_SECTOR: u64 = 4096;
 const GPT_ENTRY_BYTES: u64 = 128 * 128;
 const RECOVERY_DIGITS: usize = 48;
 
-pub(crate) fn options(args: &[String]) -> Result<Option<PathBuf>, String> {
-    match args {
-        [] => Ok(None),
-        [flag, path] if flag == "--tpm" && Path::new(path).is_absolute() => {
-            Ok(Some(PathBuf::from(path)))
-        }
-        _ => Err(
-            "usage: td-recipe-eval qemu-install-encrypted [--tpm /absolute/path/to/swtpm]".into(),
-        ),
-    }
-}
-
-/// What every device-bound leg builds once: the host's qemu and firmware,
-/// the system deployment the fixture installs, the fixture's live
-/// medium parts and the encrypted target's capacity, in a scratch
-/// directory removed when the bench is dropped.
+/// What every device-bound leg builds once: the machine it boots on (the
+/// host's qemu, or td-vmm) with its firmware, the system deployment the
+/// fixture installs, the fixture's live medium parts and the encrypted
+/// target's capacity, in a scratch directory removed when the bench is
+/// dropped.
 pub(super) struct Bench<'a> {
     admission: &'a Alloc,
-    pub(super) qemu: String,
+    monitor: Monitor<'a>,
     pub(super) code: PathBuf,
     pub(super) vars_template: PathBuf,
     pub(super) timeout: Duration,
@@ -68,14 +53,35 @@ pub(super) struct Bench<'a> {
     pub(super) scratch: Scratch,
 }
 
+/// The machine the legs boot on: the host's qemu, or td-vmm with the
+/// pinned OVMF.
+enum Monitor<'a> {
+    Qemu(String),
+    Native(&'a Path),
+}
+
 impl<'a> Bench<'a> {
-    pub(super) fn new(runner: &RecipeCheckRunner<'a>) -> Result<Self, String> {
-        let qemu = find_qemu()?;
+    /// The bench for td-vmm at `vmm`, or for the host's qemu without one.
+    pub(super) fn new(
+        runner: &RecipeCheckRunner<'a>,
+        vmm: Option<&'a Path>,
+    ) -> Result<Self, String> {
+        let monitor = match vmm {
+            Some(vmm) => Monitor::Native(vmm),
+            None => Monitor::Qemu(find_qemu()?),
+        };
         let timeout = install::installation_timeout(
             env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(),
             1800,
         );
-        let (code, vars_template) = efi::firmware(&qemu)?;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let scratch = Scratch {
+            dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
+        };
+        let (code, vars_template) = match &monitor {
+            Monitor::Qemu(qemu) => efi::firmware(qemu)?,
+            Monitor::Native(_) => native_server::firmware(runner, &scratch.dir)?,
+        };
         let (_, selector, source) = build_system(runner)?;
         let LiveInstaller {
             kernel,
@@ -83,10 +89,6 @@ impl<'a> Bench<'a> {
             common,
             extra,
         } = LiveInstaller::load(runner)?;
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let scratch = Scratch {
-            dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
-        };
         let deployment = scratch.dir.join("source");
         fs::create_dir(&deployment)
             .map_err(|error| format!("create system deployment: {error}"))?;
@@ -113,7 +115,7 @@ impl<'a> Bench<'a> {
             .ok_or("encrypted installation capacity overflow")?;
         Ok(Self {
             admission: runner.admission,
-            qemu,
+            monitor,
             code,
             vars_template,
             timeout,
@@ -186,28 +188,52 @@ impl<'a> Bench<'a> {
 
     pub(super) fn host(&self) -> Host<'_> {
         Host {
-            qemu: &self.qemu,
+            monitor: &self.monitor,
             code: &self.code,
             scratch: &self.scratch.dir,
             timeout: self.timeout,
         }
     }
+
+    /// The host's qemu, for the legs that still boot under it.
+    pub(super) fn qemu(&self) -> Result<&str, String> {
+        match &self.monitor {
+            Monitor::Qemu(qemu) => Ok(qemu),
+            Monitor::Native(_) => Err("this leg needs the host's qemu".into()),
+        }
+    }
 }
 
-/// The legs, each on a fresh disk from one ISO apiece: the service's
-/// unencrypted review without a TPM, withdrawn; unencrypted installations
-/// with the TPM and without a display device or a keyboard; the
-/// device-bound installation acknowledged and verified; and a power cut in
-/// the recovery-key phase.
-pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> {
-    secret::verify_swtpm(tpm)?;
-    let bench = Bench::new(runner)?;
+/// The legs, each on a fresh disk from one ISO apiece and, with a TPM, a
+/// fresh td TPM: the service's unencrypted review without a TPM,
+/// withdrawn; unencrypted installations with the TPM and without a display
+/// device or a keyboard; the device-bound installation acknowledged and
+/// verified; and a power cut in the recovery-key phase.
+pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    let bench = Bench::new(runner, Some(vmm))?;
     let scratch = &bench.scratch;
     let (capacity, payload_bytes, id) = (bench.capacity, bench.payload_bytes, &bench.id);
     let medium = |phase: &str| bench.medium(phase, Vec::new());
     let firmware = |name: &str| bench.vars(name);
+    // A missing state file is a new TPM: every leg starts from its own.
+    let tpm_file = |leg: &str, suffix: &str| -> Result<PathBuf, String> {
+        let name =
+            td_engine::allocation::format_in(runner.admission, format_args!("{leg}.tpm{suffix}"))
+                .map_err(|_| String::new())?;
+        super::fixture_path(runner.admission, &scratch.dir, &name)
+    };
+    let tpm = |leg: &str| tpm_file(leg, "");
+    // A leg's TPM ends with the leg: its state, which holds its seeds, and
+    // any temporary td-vmm left when cut mid-write.
+    let remove_tpm = |leg: &str| -> Result<(), String> {
+        remove(&tpm(leg)?)?;
+        let temporary = tpm_file(leg, ".new")?;
+        if fs::symlink_metadata(&temporary).is_ok() {
+            remove(&temporary)?;
+        }
+        Ok(())
+    };
     let host = bench.host();
-    static SEQ: AtomicU64 = AtomicU64::new(0);
 
     // Without a TPM the review is unencrypted, the disk untouched.
     {
@@ -216,7 +242,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
         target.seed_preservation_canaries()?;
         let before = target.fingerprint()?;
         let vars = firmware("no-tpm")?;
-        println!("   [qemu-install-encrypted] no TPM: the review must be unencrypted");
+        println!("   [native-install-encrypted] no TPM: the review must be unencrypted");
         let started = Instant::now();
         let result = host.boot(
             runner.admission,
@@ -231,7 +257,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
             return Err("the no-TPM leg changed its disk".into());
         }
         println!(
-            "   [qemu-install-encrypted] no TPM passed in {:.2}s",
+            "   [native-install-encrypted] no TPM passed in {:.2}s",
             started.elapsed().as_secs_f64()
         );
         remove(&target.path)?;
@@ -240,7 +266,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
 
     // With the TPM and without a keyboard console, unencrypted and
     // installed: no display device, so no framebuffer console binds, and
-    // a display with no keyboard.
+    // a display with no keyboard, so no i8042 controller answers.
     for (leg, devices, what) in [
         (
             "no-display",
@@ -256,41 +282,35 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
                 display: true,
                 keyboard: false,
             },
-            "no keyboard (q35,i8042=off)",
+            "no keyboard controller",
         ),
     ] {
         let iso = medium("install-no-console")?;
         let target = TargetDisk::with_capacity(&scratch.dir, &format!("{leg}.img"), capacity)?;
         let vars = firmware(leg)?;
-        let tpm_scratch = Scratch {
-            dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-        };
-        let emulator = secret::Emulator::start(tpm, &tpm_scratch.dir, leg)?;
-        println!("   [qemu-install-encrypted] {what} under swtpm: unencrypted, installed");
-        let result = host
-            .boot_with(
-                runner.admission,
-                &iso,
-                &vars,
-                &target,
-                protocol::ENCRYPTED_END_MARKER,
-                Some(emulator.socket.as_path()),
-                None,
-                None,
-                devices,
-            )
-            .map_err(|error| redacted(&emulator.diagnostic(&error)))?;
+        let state = tpm(leg)?;
+        println!("   [native-install-encrypted] {what} with td's TPM: unencrypted, installed");
+        let result = host.boot_with(
+            runner.admission,
+            &iso,
+            &vars,
+            &target,
+            protocol::ENCRYPTED_END_MARKER,
+            Some(&state),
+            None,
+            None,
+            devices,
+        )?;
         save_console(runner, leg, &result)?;
-        let uuid =
-            validate_no_console(&result).map_err(|error| redacted(&emulator.diagnostic(&error)))?;
-        emulator.finish()?;
+        let uuid = validate_no_console(&result)?;
         verify_unencrypted(&target.path, &uuid)?;
         println!(
-            "   [qemu-install-encrypted] {leg} passed in {:.2}s: GPT and Btrfs volume {uuid}, \
+            "   [native-install-encrypted] {leg} passed in {:.2}s: GPT and Btrfs volume {uuid}, \
              no LUKS2 header",
             result.elapsed.as_secs_f64()
         );
         remove(&target.path)?;
+        remove_tpm(leg)?;
         remove(&iso)?;
     }
 
@@ -300,31 +320,24 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
         let target = TargetDisk::with_capacity(&scratch.dir, "encrypted.img", capacity)?;
         seed_table(&target.path, capacity)?;
         let vars = firmware("encrypted")?;
-        let tpm_scratch = Scratch {
-            dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-        };
-        let emulator = secret::Emulator::start(tpm, &tpm_scratch.dir, "encrypted")?;
+        let state = tpm("encrypted")?;
         println!(
-            "   [qemu-install-encrypted] installing {payload_bytes} bytes device-bound under swtpm"
+            "   [native-install-encrypted] installing {payload_bytes} bytes device-bound under td's TPM"
         );
-        let result = host
-            .boot(
-                runner.admission,
-                &iso,
-                &vars,
-                &target,
-                protocol::ENCRYPTED_END_MARKER,
-                Some(emulator.socket.as_path()),
-            )
-            .map_err(|error| redacted(&emulator.diagnostic(&error)))?;
+        let result = host.boot(
+            runner.admission,
+            &iso,
+            &vars,
+            &target,
+            protocol::ENCRYPTED_END_MARKER,
+            Some(&state),
+        )?;
         println!(
-            "   [qemu-install-encrypted] installation elapsed: {:.2}s",
+            "   [native-install-encrypted] installation elapsed: {:.2}s",
             result.elapsed.as_secs_f64()
         );
         save_console(runner, "encrypted", &result)?;
-        let (uuid, mapped) = validate_installation(&result, capacity, id)
-            .map_err(|error| redacted(&emulator.diagnostic(&error)))?;
-        emulator.finish()?;
+        let (uuid, mapped) = validate_installation(&result, capacity, id)?;
         let image = verify_image(&target.path, 512, &uuid, true)?;
         if mapped != image.data_bytes {
             return Err(format!(
@@ -333,11 +346,12 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
             ));
         }
         println!(
-            "   [qemu-install-encrypted] host: GPT, LUKS2 header {uuid} (keyslots 0 and 1, \
+            "   [native-install-encrypted] host: GPT, LUKS2 header {uuid} (keyslots 0 and 1, \
              first-boot token on 1), {} ciphertext bytes free of plaintext markers",
             image.data_bytes
         );
         remove(&target.path)?;
+        remove_tpm("encrypted")?;
         remove(&iso)?;
     }
 
@@ -347,52 +361,46 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
         let target = TargetDisk::with_capacity(&scratch.dir, "cut.img", capacity)?;
         seed_table(&target.path, capacity)?;
         let vars = firmware("cut")?;
-        let tpm_scratch = Scratch {
-            dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-        };
-        let emulator = secret::Emulator::start(tpm, &tpm_scratch.dir, "cut")?;
-        println!("   [qemu-install-encrypted] power cut before the recovery key is acknowledged");
-        let result = host
-            .boot(
-                runner.admission,
-                &iso,
-                &vars,
-                &target,
-                protocol::ENCRYPTED_END_MARKER,
-                Some(emulator.socket.as_path()),
-            )
-            .map_err(|error| redacted(&emulator.diagnostic(&error)))?;
+        let state = tpm("cut")?;
+        println!("   [native-install-encrypted] power cut before the recovery key is acknowledged");
+        let result = host.boot(
+            runner.admission,
+            &iso,
+            &vars,
+            &target,
+            protocol::ENCRYPTED_END_MARKER,
+            Some(&state),
+        )?;
         save_console(runner, "cut", &result)?;
-        let uuid = validate_cut(&result).map_err(|error| redacted(&emulator.diagnostic(&error)))?;
-        emulator.finish()?;
+        let uuid = validate_cut(&result)?;
         verify_image(&target.path, 512, &uuid, false)?;
         remove(&target.path)?;
+        remove_tpm("cut")?;
         remove(&iso)?;
     }
     println!(
         "PASS: storage chosen by the installation service's own probes: without a TPM an \
-         unencrypted review, withdrawn with its disk unchanged; with the pinned swtpm and no \
-         display device, or no keyboard, an unencrypted review installed as GPT and a Btrfs \
-         volume with no LUKS2 header; with the swtpm, display and keyboard a device-bound \
-         installation: LUKS2 formatted with the plan's \
-         UUID, keyslots 0 and 1 and the first-boot token, verified in the guest by td's reader \
-         and the TPM; recovery key sent once, a second ask and a stale acknowledgement refused, \
-         confirmed, then the table written over the seeded one's cleared ranges; the recovery \
-         key opens the volume holding the published deployment and settings and a mistyped \
-         one does not; no recovery key on the disk, in the opened volume, on the console or in \
-         sampled command lines, every sampled cryptsetup line one of td-install's, format \
-         and add-key among them; no Btrfs or staged plaintext in a data segment that \
-         started zeroed (no erasure claim); a power cut before the acknowledgement leaves the seeded \
-         table's ranges zero. The installed system is not booted: qemu-boot-encrypted \
-         proves selector release"
+         unencrypted review, withdrawn with its disk unchanged; with td's TPM and no display \
+         device, or no keyboard, an unencrypted review installed as GPT and a Btrfs volume with \
+         no LUKS2 header; with td's TPM, display and keyboard a device-bound installation: \
+         LUKS2 formatted with the plan's UUID, keyslots 0 and 1 and the first-boot token, \
+         verified in the guest by td's reader and the TPM; recovery key sent once, a second ask \
+         and a stale acknowledgement refused, confirmed, then the table written over the seeded \
+         one's cleared ranges; the recovery key opens the volume holding the published \
+         deployment and settings and a mistyped one does not; no recovery key on the disk, in \
+         the opened volume, on the console or in sampled command lines, every sampled \
+         cryptsetup line one of td-install's, format and add-key among them; no Btrfs or staged \
+         plaintext in a data segment that started zeroed (no erasure claim); a power cut before \
+         the acknowledgement leaves the seeded table's ranges zero. The installed system is not \
+         booted: qemu-boot-encrypted proves selector release"
     );
     Ok(())
 }
 
-/// What every leg's boot shares: the host's qemu and firmware code, the
+/// What every leg's boot shares: the machine (qemu or td-vmm), its firmware code, the
 /// scratch directory and the deadline.
 pub(super) struct Host<'a> {
-    pub(super) qemu: &'a str,
+    monitor: &'a Monitor<'a>,
     pub(super) code: &'a Path,
     pub(super) scratch: &'a Path,
     pub(super) timeout: Duration,
@@ -400,8 +408,9 @@ pub(super) struct Host<'a> {
 
 impl Host<'_> {
     /// One firmware boot of `iso` as optical media, `target` the virtio
-    /// installation disk and `socket` the emulator's, if any. The runner's
-    /// own failures (a deadline, a console read) carry the console's last
+    /// installation disk and `tpm` the TPM, if any: the emulator's socket
+    /// under qemu, td's TPM's state file under td-vmm. The runner's own
+    /// failures (a deadline, a console read) carry the console's last
     /// lines, so they are redacted here, as nowhere else.
     fn boot(
         &self,
@@ -410,7 +419,7 @@ impl Host<'_> {
         vars: &Path,
         target: &TargetDisk,
         marker: &str,
-        socket: Option<&Path>,
+        tpm: Option<&Path>,
     ) -> Result<BootResult, String> {
         self.boot_with(
             admission,
@@ -418,7 +427,7 @@ impl Host<'_> {
             vars,
             target,
             marker,
-            socket,
+            tpm,
             None,
             None,
             Devices::ALL,
@@ -426,7 +435,8 @@ impl Host<'_> {
     }
 
     /// `boot`, the guest's private virtio port written to `side_channel`
-    /// and the whole raw console to `console` (`BootPlan::keep_console`).
+    /// and the whole raw console to `console` (`BootPlan::keep_console`),
+    /// both under qemu only.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn boot_with(
         &self,
@@ -435,29 +445,33 @@ impl Host<'_> {
         vars: &Path,
         target: &TargetDisk,
         marker: &str,
-        socket: Option<&Path>,
+        tpm: Option<&Path>,
         side_channel: Option<&Path>,
         console: Option<&Path>,
         devices: Devices,
     ) -> Result<BootResult, String> {
         let mut plan = install::plan(iso, true, marker);
-        plan.tpm_socket = socket;
-        plan.side_channel = side_channel;
-        plan.keep_console = console;
-        plan.devices = devices;
-        boot_source(
-            admission,
-            self.qemu,
-            BootSource::Firmware {
-                code: self.code,
-                vars,
-                attachment: FirmwareAttachment::Optical,
-                installation_target: Some(target),
-            },
-            plan,
-            self.scratch,
-            self.timeout,
-        )
+        let source = BootSource::Firmware {
+            code: self.code,
+            vars,
+            attachment: FirmwareAttachment::Optical,
+            installation_target: Some(target),
+        };
+        match self.monitor {
+            Monitor::Qemu(qemu) => {
+                plan.tpm_socket = tpm;
+                plan.side_channel = side_channel;
+                plan.keep_console = console;
+                plan.devices = devices;
+                boot_source(admission, qemu, source, plan, self.scratch, self.timeout)
+            }
+            Monitor::Native(_) if side_channel.is_some() || console.is_some() => {
+                Err("td-vmm has no side channel or kept console".into())
+            }
+            Monitor::Native(vmm) => {
+                install::native::boot(admission, vmm, source, plan, self.timeout, devices, tpm)
+            }
+        }
         .map_err(|error| redacted(&error))
     }
 }
@@ -1460,24 +1474,6 @@ mod tests {
         let mut bytes = copy(b"LUKS\xba\xbe", 0, json);
         bytes.extend(copy(b"SKUL\xba\xbe", LUKS2_HEADER_BYTES, json));
         bytes
-    }
-
-    #[test]
-    fn options_need_an_absolute_emulator_or_nothing() {
-        assert_eq!(options(&[]).unwrap(), None);
-        assert_eq!(
-            options(&["--tpm".into(), "/tmp/swtpm".into()]).unwrap(),
-            Some(PathBuf::from("/tmp/swtpm"))
-        );
-        for args in [
-            vec!["--tpm"],
-            vec!["--tpm", "swtpm"],
-            vec!["--tpm", "/tmp/swtpm", "extra"],
-            vec!["system-x86-64"],
-        ] {
-            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
-            assert!(options(&args).is_err());
-        }
     }
 
     #[test]

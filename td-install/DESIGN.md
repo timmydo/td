@@ -2294,18 +2294,18 @@ installation and detached-boot deadline. The diagnostic takes no
 destination operand. Run it directly after warming the feed with
 `td-recipe-eval native-install-system /absolute/path/to/td-vmm`.
 
-`td-recipe-eval qemu-install-encrypted --tpm /absolute/path/to/swtpm` is
-"Device-bound formatting"'s oracle, outside the integration tier
-(ENCRYPTION.md "Acceptance evidence"); without `--tpm` it is an
-unprovisioned host gap (exit 69). It builds what `native-install-system`
-builds and boots the same live fixture through optical firmware media
-onto a fresh 512-byte virtio target, each
-leg from its own ISO and firmware variables, the emulated TPM a tpm-tis
-device on a fresh swtpm state behind a private socket. A no-TPM leg
-requires an unencrypted review, withdrawn with the whole target
-unchanged, and two legs with the TPM and no display device, or no
-keyboard, an unencrypted review installed as GPT and a Btrfs volume with
-no LUKS2 header (ENCRYPTION.md "Activation"). The installed
+`td-recipe-eval native-install-encrypted /absolute/path/to/td-vmm` is
+"Device-bound formatting"'s oracle and an integration-tier step
+(ENCRYPTION.md "Acceptance evidence"). It builds system-x86-64,
+td-install-qemu-test and ovmf-test-firmware and boots the live fixture through
+pinned OVMF on KVM, from optical firmware media onto a fresh 512-byte
+virtio target, each leg from its own ISO and firmware variables. The TPM
+is td's own (td-vtpm) behind td-vmm's TIS interface, each leg's from a
+fresh state file, so a new TPM. A no-TPM leg requires an unencrypted
+review, withdrawn with the whole target unchanged, and two legs with the
+TPM and no display device (no `--screen`), or no keyboard (no `--keyboard`,
+so no i8042 controller answers), an unencrypted review installed as GPT
+and a Btrfs volume with no LUKS2 header (ENCRYPTION.md "Activation"). The installed
 leg's and the cut leg's targets start with a valid GPT the host wrote
 into the two table ranges alone. The installed leg drives the
 device-bound service through the recovery-key phase as both of its

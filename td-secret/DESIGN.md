@@ -928,13 +928,13 @@ and the eleven HID guests below to the authority checks. The host starts a
 private software TPM control socket and attaches QEMU's emulated TIS device; there is no host TPM
 passthrough. The source-built test executable calls the unchanged
 `Device::open` and `Client` implementations through `/dev/tpmrm0`.
-`td-recipe-eval qemu-install-encrypted --tpm` (td-install/ENCRYPTION.md
-"Acceptance evidence") requires the same pinned emulator and starts it
-the same way, from fresh state for each leg, attached to a UEFI firmware
-boot whose measurements reach it. `td-recipe-eval qemu-boot-encrypted --tpm` starts
-it the same way, but keeps one state across the installed machine's
-installation and boots, as a machine's TPM would, and uses a fresh state
-only in its fresh-TPM leg.
+`td-recipe-eval qemu-boot-encrypted --tpm` (td-install/ENCRYPTION.md
+"Acceptance evidence") starts the same emulator the same way, attached
+to a UEFI firmware boot whose measurements reach it, keeps one state
+across the installed machine's installation and boots, as a machine's
+TPM would, and uses a fresh state only in its fresh-TPM leg.
+`td-recipe-eval native-install-encrypted` needs no emulator: td-vmm
+presents td's own TPM (td-vtpm), fresh for each leg.
 
 The sealing guest extends SHA-256 PCR 7 with a fixed fixture measurement,
 seals a known fixture key with a metadata binding, verifies immediate

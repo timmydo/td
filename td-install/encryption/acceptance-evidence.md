@@ -5,11 +5,13 @@ authentication and recovery policy and the index of parts; read it
 first. A quoted section name in these parts names the part or section
 that index lists.
 
-Use disposable QEMU disks and the existing pinned TPM emulator oracle; no
-test touches an operator's disk or enrolls their hardware.
+Use disposable virtual disks and a software TPM: the installation oracle
+runs on td-vmm with td's own TPM (td-vtpm), and the boot oracle on QEMU
+with the host's swtpm. No test touches an operator's disk or enrolls
+their hardware.
 
 For the device-bound tier, install under UEFI firmware that measures into
-the emulated TPM; the firmware oracle must attach that TPM. Require a real
+that software TPM; each oracle's firmware must attach it. Require a real
 encrypted read/write roundtrip and reboot persistence with no interaction,
 and a first-boot transition interrupted between its keyslot, token, test
 and destroy steps (td-protector "Transitions") that completes on the
@@ -24,12 +26,11 @@ volume key, protector secrets and recovery key from the ESP, logs, scratch
 artifacts and command lines.
 
 The encrypted-installation oracle, `td-recipe-eval
-qemu-install-encrypted --tpm /absolute/path/to/swtpm`, is separate from
-the integration tier. Like `qemu-secret-system` it needs an explicit
-swtpm path (td-secret/DESIGN.md "TPM validation" says which builds
-serve); without one it is an unprovisioned host gap, not a usage error.
-Its guest drives the service, with the swtpm, a display device and the
-PS/2 keyboard attached so that its plans are device-bound, onto a
+native-install-encrypted /absolute/path/to/td-vmm`, is an integration-tier
+step. It boots on KVM through td-vmm, whose TPM is td's own (td-vtpm),
+fresh for each leg; no host TPM or emulator is involved. Its guest drives
+the service, with that TPM, a display device and the PS/2 keyboard
+attached so that its plans are device-bound, onto a
 disposable disk whose two table ranges hold a valid GPT the host seeded,
 as both of its peers: it fetches the recovery key once, requires a
 second ask refused as sent and an acknowledgement naming another review
@@ -63,10 +64,10 @@ legs follow below. The installed system is not booted: its release is
 the boot oracle's.
 
 The boot oracle, `td-recipe-eval qemu-boot-encrypted --tpm
-/absolute/path/to/swtpm`, is likewise outside the integration tier and
+/absolute/path/to/swtpm`, is outside the integration tier and
 an unprovisioned host gap without `--tpm`. Its legs are the device-bound
 requirements above, except the no-TPM disclosure, which `qemu-boot-live`
-proves by installing (`qemu-install-encrypted`'s no-TPM leg reviews and
+proves by installing (`native-install-encrypted`'s no-TPM leg reviews and
 withdraws); `qemu-boot-live`, which attaches no TPM, also keeps proving
 the live selector's skip. A fresh swtpm state stands in for a cleared or
 different TPM: a cleared TPM's new storage primary seed has the same
@@ -75,7 +76,7 @@ primary loads. There is no test-only selector build: the oracle boots
 the selector td ships. The unseal after the cap is the deployment
 initramfs's defence-in-depth attempt ("Boot and authority boundaries").
 
-It installs as `qemu-install-encrypted`'s installed leg does, with one
+It installs as `native-install-encrypted`'s installed leg does, with one
 difference: after the guest's checks it writes the recovery key to a
 virtio serial port that only the host reads, never to the console.
 Firmware writes its own console to every ISA serial port, so the channel
@@ -187,7 +188,7 @@ never leave td-boot inside the selector, so it cannot search for them
 on the disk or in any console, as the encrypted-installation oracle
 cannot for td-install's. And it builds no test-only selector, so it
 cannot sample the selector's td-luks command lines as
-`qemu-install-encrypted` samples td-install's: neither the protector's
+`native-install-encrypted` samples td-install's: neither the protector's
 `open` and transition commands nor the recovery flow's `td-luks open`
 with the recovery key. Instead, td-protector's td-luks runner tests pin
 that each argument list is spelled exactly, that a child gets no
@@ -200,7 +201,7 @@ of a TPM, with the keyboard console found (`disclosure=no-tpm`); its
 consent prompt must show exactly `UNENCRYPTED STORAGE, AUTOMATIC LOGIN`
 among its rows, and it installs and boots. It is the evidence that a
 machine without a TPM installs unencrypted with that disclosure in the
-plan consented to; `qemu-install-encrypted`'s no-TPM leg only reviews
+plan consented to; `native-install-encrypted`'s no-TPM leg only reviews
 and withdraws. td-init's tests drive the two-line order through scripted
 lines (the first to complete is read, a partial entry on the other is
 discarded, a skipped line, no line, end of input on either, a line whose
@@ -242,22 +243,24 @@ zero words, over-long and malformed attributes).
   the key read. The installed disk then boots through
   firmware twice with nothing typed, as "First boot" and "Second boot"
   require.
-- **Storage choice without the operand.** `qemu-install-encrypted`'s
-  guest drives the service with no operand. With the swtpm and a display
-  device attached its plans are device-bound and its legs run as above.
-  Its no-TPM leg requires an unencrypted review naming the missing TPM.
-  Two legs with the swtpm require an unencrypted review naming the
-  missing keyboard console, and install unencrypted: one with no display
-  device (`-vga none` and no other, for QEMU's default VGA would give
-  OVMF a GOP and simpledrm a framebuffer), so that no framebuffer
-  console binds, and one with a display device but no keyboard, its
-  machine `q35,i8042=off` (which the host QEMU 10.2.1 accepts) with no
-  USB or virtio keyboard attached. The guest records every review's
-  storage and probe findings on the console, and the host requires
-  exactly the expected one; it then reads an unencrypted leg's image
-  itself: the installer's GPT, and a Btrfs volume with the reviewed
-  identity and no LUKS2 header. The no-TPM leg withdraws its review and
-  leaves its disk unchanged.
+- **Storage choice without the operand.** `native-install-encrypted`'s
+  guest drives the service with no operand. With td's TPM, fresh for each
+  leg, and a display device attached its plans are device-bound and its
+  legs run as above. Its no-TPM leg requires an unencrypted review naming
+  the missing TPM. Two legs with the TPM require an unencrypted review
+  naming the missing keyboard console, and install unencrypted: one with
+  no display device (no `--screen`, so td-vmm presents no VBE framebuffer,
+  OVMF has no GOP and simpledrm none to bind), so that no framebuffer
+  console binds, and one with a display device but no keyboard (no
+  `--keyboard`, so the i8042 ports read 0xff and Linux finds no
+  controller, though the FADT still declares one, as it does on every
+  td-vmm machine) with no USB or virtio keyboard attached. The guest
+  records every review's storage and probe findings on the console, and
+  the host requires exactly the expected one; it then reads an
+  unencrypted leg's image itself: the installer's GPT, and a Btrfs volume
+  with the reviewed identity and no LUKS2 header. The no-TPM leg
+  withdraws its review and leaves its disk unchanged. Each leg's TPM
+  state is removed with its disk.
 - **Recovery on the VT.** The changed-initramfs leg attaches a display
   device and answers its three secret-line prompts and the reseal
   question on the VT, through QMP key events to the PS/2 keyboard

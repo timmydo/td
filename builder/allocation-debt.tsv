@@ -482,7 +482,7 @@ recipes/src/bin/td-recipe-eval.rs	allocating-conversion	3
 recipes/src/bin/td-recipe-eval.rs	allocation-macro	7
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-constructor	2
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-conversion	228
-recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	316
+recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	314
 recipes/src/bin/td_recipe_eval/check_runner.rs	unchecked-growth-or-clone	142
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocating-conversion	2
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocation-macro	8

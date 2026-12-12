@@ -358,11 +358,19 @@ impl Machine<'_> {
         plan: BootPlan<'_>,
         timeout: Duration,
     ) -> Result<BootResult, String> {
-        native::boot(admission, self.0, source, plan, timeout, false)
+        native::boot(
+            admission,
+            self.0,
+            source,
+            plan,
+            timeout,
+            Devices::NONE,
+            None,
+        )
     }
 }
 
-mod native;
+pub(super) mod native;
 
 type Medium = (&'static str, FirmwareAttachment, &'static str);
 
@@ -1884,7 +1892,8 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
             },
             plan(&iso, true, protocol::INSTALL_MARKER),
             timeout,
-            true,
+            Devices::ALL,
+            None,
         )?;
         println!(
             "   [native-install-system] {name} installation elapsed: {:.2}s",

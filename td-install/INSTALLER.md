@@ -1585,8 +1585,8 @@ installation") and opens the consent channel, so an execute td-authd answers
 with consent installs. Tests drive the core's two ends with fakes and the
 execution on a regular-file disk; `native-install-system` drives the service
 itself as root in a guest, as both of its peers, onto a disposable disk it
-then boots (td-install-qemu-test/DESIGN.md), and `qemu-install-encrypted`
-drives it under an emulated TPM with a display and keyboard, typing the
+then boots (td-install-qemu-test/DESIGN.md), and `native-install-encrypted`
+drives it under td's TPM with a display and keyboard, typing the
 recovery key back, and without either probe's device (ENCRYPTION.md
 "Acceptance evidence"). The service holds the source
 directory open for its life, so the medium's filesystem, and the kernel's

@@ -15,13 +15,14 @@ fn source_args(attachment: FirmwareAttachment) -> Option<&'static [&'static str]
     }
 }
 
-pub(super) fn boot(
+pub(in super::super) fn boot(
     admission: &Alloc,
     vmm: &Path,
     source: BootSource<'_>,
     plan: BootPlan<'_>,
     timeout: Duration,
-    keyboard_console: bool,
+    console: Devices,
+    tpm: Option<&Path>,
 ) -> Result<BootResult, String> {
     let BootSource::Firmware {
         code,
@@ -116,14 +117,26 @@ pub(super) fn boot(
             command.args(["--install-bus", "ahci"]);
         }
     }
-    let _endpoints = if keyboard_console {
+    // A display and a keyboard are each attached only when asked for:
+    // without --screen there is no framebuffer, without --keyboard no
+    // i8042 controller answers.
+    let _endpoints = if console.display || console.keyboard {
         let root = native_console::Endpoints::new(admission, "td-install-console")?;
         root.grant(admission, &mut command)?;
-        command.args(["--screen", "screen", "--keyboard", "keyboard"]);
+        if console.display {
+            command.args(["--screen", "screen"]);
+        }
+        if console.keyboard {
+            command.args(["--keyboard", "keyboard"]);
+        }
         Some(root)
     } else {
         None
     };
+    // td's own TPM: a missing state file is a new one.
+    if let Some(state) = tpm {
+        command.arg("--tpm").arg(state);
+    }
     boot_to_marker(
         admission,
         command,

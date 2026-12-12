@@ -6,7 +6,8 @@ GnuTLS, none of which td builds, so every swtpm test runs on a host
 tool from outside td's graph. Today td-vtpm implements the commands
 firmware and a guest kernel send at boot and td's objects, sessions,
 policies, lockout hierarchy, signatures and contexts (below). td-vmm
-presents it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"), and
+presents it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"),
+`native-install-encrypted` installs onto it (td-install/DESIGN.md), and
 td-tpm's client oracle runs against it in process (td-tpm/DESIGN.md).
 It implements only the part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1
 to 3) that td, its firmware and its kernel use, and answers anything

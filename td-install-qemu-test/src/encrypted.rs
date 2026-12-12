@@ -1,4 +1,4 @@
-//! The guest legs of `qemu-install-encrypted` (td-install/ENCRYPTION.md
+//! The guest legs of `native-install-encrypted` (td-install/ENCRYPTION.md
 //! "Device-bound formatting" and "Activation"): the service, started
 //! without a storage operand, reviews device-bound storage with the TPM
 //! and keyboard console its probes find, and is driven as both of its peers through the
@@ -458,7 +458,7 @@ fn drive(
     deployment: [u8; 32],
     cut: bool,
 ) -> Result<(String, RecoveryDigits), String> {
-    // The swtpm, the display device and the PS/2 keyboard: both probes.
+    // The TPM, the display device and the PS/2 keyboard: both probes.
     let basis = installation_plan::Basis::new(true, true);
     let plan = start_installation(service, device, media, deployment, basis)?;
     let nonce = *plan.nonce();

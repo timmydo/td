@@ -2,8 +2,8 @@
 
 use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_HOTPLUG, NATIVE_INSTALL,
-    NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK,
-    NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
+    NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_REMOTE,
+    NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -101,6 +101,11 @@ const STEPS: &[Step] = &[
         name: NATIVE_INSTALL_SYSTEM,
         argv: &[],
         proves: "the installation service installs the full deployment from optical and raw media; signed applications run on the installed disk using a private KVM feed peer",
+    },
+    Step {
+        name: NATIVE_INSTALL_ENCRYPTED,
+        argv: &[],
+        proves: "the installation service chooses storage by its own probes under td's TPM: unencrypted without a TPM, a display or a keyboard, and device-bound LUKS2 with the recovery key acknowledged when all are present, with no key on the disk or console and a power cut leaving the seeded table's ranges zero",
     },
     Step {
         name: NATIVE_SYSTEM,
@@ -391,6 +396,7 @@ mod tests {
             NATIVE_REMOTE,
             NATIVE_LIVE,
             NATIVE_INSTALL_SYSTEM,
+            NATIVE_INSTALL_ENCRYPTED,
         ] {
             assert!(note.contains(name), "{note}");
         }

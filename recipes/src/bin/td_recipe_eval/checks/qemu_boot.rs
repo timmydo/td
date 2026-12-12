@@ -5436,11 +5436,12 @@ struct BootPlan<'a> {
     devices: Devices,
 }
 
-/// The display device and keyboard a boot attaches: virtio-vga, and q35's
-/// i8042 PS/2 controller with its keyboard. Without the display no other
-/// display device is attached either (QEMU's default VGA would give
-/// firmware a GOP); without the keyboard the q35 machine has `i8042=off`
-/// and no USB or virtio keyboard is attached.
+/// The display device and keyboard a boot attaches. Under td-vmm the
+/// display is `--screen` (a VBE framebuffer firmware takes as its GOP) and
+/// the keyboard `--keyboard` (the i8042 controller's keyboard); without
+/// them the machine has no framebuffer, or no controller answering its
+/// ports. A qemu boot always has both: virtio-vga and q35's or pc's
+/// i8042.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Devices {
     display: bool,
@@ -5448,6 +5449,10 @@ struct Devices {
 }
 
 impl Devices {
+    const NONE: Self = Self {
+        display: false,
+        keyboard: false,
+    };
     const ALL: Self = Self {
         display: true,
         keyboard: true,
@@ -5910,15 +5915,13 @@ fn boot_source(
     let vt_answers = plan
         .answers
         .is_some_and(|answers| answers.line == serial_shell::AnswerLine::Vt);
-    if vt_answers && (input || plan.screen.is_some() || !plan.devices.keyboard) {
+    if vt_answers && (input || plan.screen.is_some()) {
         return Err("answers on the VT need the keyboard and QMP to themselves".into());
     }
     let serial_answers = plan.answers.is_some() && !vt_answers;
-    if !plan.devices.display && (plan.screen.is_some() || plan.screens.is_some()) {
-        return Err("a screen expectation needs the display device".into());
-    }
-    if !plan.devices.keyboard && (input || plan.physical_input.is_some()) {
-        return Err("physical input needs the keyboard".into());
+    // Only td-vmm leaves out the display or the keyboard.
+    if plan.devices != Devices::ALL {
+        return Err("a machine without the display or the keyboard needs td-vmm".into());
     }
     let qmp_scratch = if input
         || plan.screen.is_some()
@@ -5976,15 +5979,7 @@ fn boot_source(
         source,
         BootSource::Firmware { .. } | BootSource::LiveSetup { .. } | BootSource::Suspendable { .. }
     );
-    cmd.args([
-        "-M",
-        match (q35, plan.devices.keyboard) {
-            (true, true) => "q35",
-            (true, false) => "q35,i8042=off",
-            (false, true) => "pc",
-            (false, false) => return Err("only a q35 boot can leave out the keyboard".into()),
-        },
-    ]);
+    cmd.args(["-M", if q35 { "q35" } else { "pc" }]);
     for name in accel.names {
         let arg = if q35 {
             crate::checks::accel::q35_accel_arg(name)
@@ -5998,10 +5993,7 @@ fn boot_source(
     cmd.args(["-cpu", "Nehalem", "-m", plan.mem, "-no-reboot"])
         .args(["-display", "none", "-monitor", "none"])
         .args(["-no-user-config", "-vga", "none"])
-        .args(["-device", "virtio-tablet-pci"]);
-    if plan.devices.display {
-        cmd.args(["-device", "virtio-vga"]);
-    }
+        .args(["-device", "virtio-tablet-pci", "-device", "virtio-vga"]);
     match &serial_path {
         // A socket the oracle types into, QEMU waiting for it so no console
         // byte is sent before, and logging ttyS0 to the same console file.

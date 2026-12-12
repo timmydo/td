@@ -2,7 +2,7 @@
 
 This crate is a diagnostic PID-1 program for `td-recipe-eval native-install`
 and the live installation phases of `native-install-system`,
-`qemu-install-encrypted` and `qemu-boot-encrypted`.
+`native-install-encrypted` and `qemu-boot-encrypted`.
 It is built from source through the ordinary Rust recipe graph and is never packed
 in the system or graphical installer profile. It adds no user-facing device
 admission or account configuration. In
@@ -605,7 +605,7 @@ matrix remains unchanged.
 
 ## Device-bound installation
 
-`qemu-install-encrypted` (td-install/DESIGN.md, ENCRYPTION.md "Acceptance
+`native-install-encrypted` (td-install/DESIGN.md, ENCRYPTION.md "Acceptance
 evidence") boots four phases of this fixture from the full-system ISO
 through optical firmware media onto a fresh virtio target. Each mounts
 the source, validates it, loop-mounts the EROFS as the verified

@@ -129,6 +129,15 @@ installation service from optical and raw media. It checks two detached
 boots per disk and runs the jailed applications on the raw-installed
 disk using a private KVM guest as their feed. Run it after warming with
 `td-recipe-eval native-install-system /absolute/path/to/td-vmm`. The
+`native-install-encrypted` step installs from the same image under td's
+own TPM, which td-vmm presents fresh for each leg: without a TPM, a
+display device or a keyboard the installation service must choose an
+unencrypted disk, and with all three a device-bound LUKS2 volume whose
+recovery key the guest acknowledges; the host checks the header,
+ciphertext and table, that no key text appears, and that a power cut
+before the acknowledgement leaves the seeded table's ranges zero
+(td-install/DESIGN.md). Run it with
+`td-recipe-eval native-install-encrypted /absolute/path/to/td-vmm`. The
 `native-boot-system` step runs the transactional desktop boots on KVM,
 including the two physical-input Firefox sessions and the capture of the
 first session's audio. Its application feed is a private guest on the
@@ -184,7 +193,7 @@ selection prints that the tier is deferred to main, and names in its
 notes a change to the boot path — the code, manifest, lock or build
 script of td-boot, td-btrfs, td-desktop-peer, td-firstboot, td-init, td-install,
 td-install-qemu-test, td-json, td-kexec, td-login, td-protector, td-sh,
-td-svc, td-tpm or td-vmm, or the recipe of the same name; the linux-x86-64,
+td-svc, td-tpm, td-vmm or td-vtpm, or the recipe of the same name; the linux-x86-64,
 system-x86-64 or server-x86-64 recipe; the
 oracles' code; or the integration and native test dispatch in `builder/src/`. The cost is that a
 boot-breaking change is found on main, after it lands. A branch that

@@ -477,7 +477,7 @@ existing step. Each step checks its own guest or management evidence.
 | Headless server and admin update | Persistent block storage, guest-initiated reboot, cloud seed media and metadata, paired private networking, a feed guest and loopback SSH, and real guest health/rollback evidence. |
 | System and deployment rollback | Selector and kexec handoffs, writable Btrfs media, physical input, captured display and serial channels, and evidence from the unmodified services and desktop. |
 | Audio routing and hotplug | Two virtio-sound cards with separate PCM captures. A PCIe slot inserts and removes the second card while the stock audio service runs. |
-| Live media and installation | Firmware boot from the produced media, writable EFI variables, the disk controllers and boot order of each scenario, then boot from the installed disk. |
+| Live media and installation | Firmware boot from the produced media, writable EFI variables, the disk controllers and boot order of each scenario, then boot from the installed disk; for the storage choice under encryption, td's TPM fresh for each leg and machines without the display or the keyboard. |
 | Remote desktop | A locked enrolled desktop accepts the stock viewer over SSH from a second KVM guest. The host reads physical scanout and sends attention keys independently of the viewer. |
 
 The integration runner boots the machines for each run and records the
