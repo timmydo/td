@@ -168,30 +168,43 @@ impl State {
         }
     }
 
-    pub(crate) fn fields(&self, rows: usize) -> String {
+    pub(crate) fn write_fields(
+        &self,
+        rows: usize,
+        out: &mut crate::control::Reply<'_>,
+    ) -> crate::Result<()> {
+        use crate::control::{HexField, Optional};
         match self {
-            Self::Idle => "completion=idle".into(),
-            Self::Pending(id) => format!("completion=pending\tcompletion-id={id}"),
-            Self::Failed(detail) => format!(
-                "completion=error\tcompletion-error={}",
-                crate::control::hex(detail.chars().take(160).collect::<String>().as_bytes())
-            ),
+            Self::Idle => write!(out, "completion=idle")?,
+            Self::Pending(id) => write!(out, "completion=pending\tcompletion-id={id}")?,
+            Self::Failed(detail) => {
+                let end = detail
+                    .char_indices()
+                    .nth(160)
+                    .map_or(detail.len(), |(end, _)| end);
+                let prefix = detail
+                    .as_bytes()
+                    .get(..end)
+                    .ok_or(crate::Error::InvalidPosition)?;
+                write!(
+                    out,
+                    "completion=error\tcompletion-error={}",
+                    HexField(prefix)
+                )?;
+            }
             Self::Ready(matches) => {
-                let mut fields = format!("completion=ready\tcompletion-count={}\tcompletion-skipped={}\tcompletion-selected={}",
-                    matches.paths.len(), matches.skipped, matches.selected.map_or_else(|| "-".into(), |i| i.to_string()));
-                fields.push_str(&format!(
-                    "\tcompletion-page-size={}",
-                    rows.clamp(1, PAGE_ROWS)
-                ));
+                write!(out, "completion=ready\tcompletion-count={}\tcompletion-skipped={}\tcompletion-selected={}\tcompletion-page-size={}",
+                    matches.paths.len(), matches.skipped, Optional(matches.selected), rows.clamp(1, PAGE_ROWS))?;
                 for (index, path) in matches.page(rows) {
-                    fields.push_str(&format!(
+                    write!(
+                        out,
                         "\tcompletion-item={index},{}",
-                        crate::control::hex(path.as_bytes())
-                    ));
+                        HexField(path.as_bytes())
+                    )?;
                 }
-                fields
             }
         }
+        Ok(())
     }
 }
 
@@ -333,6 +346,34 @@ pub(crate) fn scan(text: &str) -> Result<Matches> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    impl State {
+        pub(crate) fn fields(&self, rows: usize) -> String {
+            let mut out = String::new();
+            self.write_fields(rows, &mut crate::control::Reply::new(&mut out))
+                .unwrap();
+            out
+        }
+    }
+
+    #[test]
+    fn completion_error_stops_after_160_scalars() {
+        for detail in [
+            String::new(),
+            "λ".repeat(159),
+            "🚀".repeat(160),
+            "λ🚀".repeat(81),
+        ] {
+            let expected: String = detail.chars().take(160).collect();
+            assert_eq!(
+                State::Failed(detail).fields(3),
+                format!(
+                    "completion=error\tcompletion-error={}",
+                    crate::control::hex(expected.as_bytes())
+                )
+            );
+        }
+    }
+
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
     struct Directory(std::path::PathBuf);

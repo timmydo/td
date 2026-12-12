@@ -2857,10 +2857,16 @@ impl Window {
         ));
         self.write_control_dialog(&mut crate::control::Reply::new(&mut fields))?;
         fields.push('\t');
-        fields.push_str(&self.prompt.as_ref().map_or_else(
-            || crate::path_completion::State::Idle.fields(self.completion_rows()),
-            |prompt| prompt.completion.fields(self.completion_rows()),
-        ));
+        let completion = self
+            .prompt
+            .as_ref()
+            .map_or(&crate::path_completion::State::Idle, |prompt| {
+                &prompt.completion
+            });
+        completion.write_fields(
+            self.completion_rows(),
+            &mut crate::control::Reply::new(&mut fields),
+        )?;
         if let Some(PathPrompt {
             action: PathAction::Delete(review),
             ..
