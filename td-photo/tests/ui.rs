@@ -496,11 +496,11 @@ fn a_session_walks_the_grid_and_reports_its_state() {
     assert_eq!(c.action("select", &["x"]).unwrap_err().code(), "protocol");
     assert_eq!(c.action("select", &[]).unwrap_err().code(), "protocol");
     assert_eq!(
-        c.photo(0).unwrap(),
+        c.photo(0).unwrap().to_string(),
         format!("{}\t-\t-\t-\t-\tnone\t-\t-\t-\t-\t-\t-\t-\t-\t-", name(0))
     );
     assert_eq!(
-        c.photo(3).unwrap(),
+        c.photo(3).unwrap().to_string(),
         format!(
             "{}\t-\t-\t-\t-\terror\t{}\t-\t-\t-\t-\t-\t-\t-\t-",
             name(3),
@@ -1162,6 +1162,7 @@ fn contrast_is_nudged_and_set_in_develop_mode() {
     assert!(c
         .photo(0)
         .unwrap()
+        .to_string()
         .ends_with("\t-0.40\t-\t-\t-\t-\t-\t-\t-"));
 }
 
@@ -1423,7 +1424,11 @@ fn look_intensity_is_nudged_and_set_with_a_look() {
     );
     assert_eq!(apply(&mut c, &effects).unwrap(), Outcome::Changed);
     assert_eq!(fields(&c)[LOOK_INTENSITY], "0.35");
-    assert!(c.photo(0).unwrap().ends_with("\t0.35\t-\t-\t-\t-\t-\t-"));
+    assert!(c
+        .photo(0)
+        .unwrap()
+        .to_string()
+        .ends_with("\t0.35\t-\t-\t-\t-\t-\t-"));
     let labels: Vec<String> = c
         .photos()
         .first()
@@ -1805,7 +1810,7 @@ fn auto_picks_asks_for_every_picks_measure() {
     assert_eq!(effects, [Effect::AutoPicks]);
     assert_eq!(apply(&mut c, &effects).unwrap(), Outcome::Changed);
     let values = |index: usize| {
-        let photo = c.photo(index).unwrap();
+        let photo = c.photo(index).unwrap().to_string();
         // Contrast, before the look intensity, the four tonal regions and
         // the clarity.
         photo
@@ -7264,6 +7269,7 @@ fn the_tonal_regions_are_set_and_slid_in_the_pane() {
     assert!(c
         .photo(0)
         .unwrap()
+        .to_string()
         .ends_with("\t-0.40\t0.70\t0.10\t-0.05\t-\t-"));
 
     let names: Vec<&str> = ui::ADJUSTS.iter().map(|(name, _)| *name).collect();
@@ -7347,7 +7353,11 @@ fn the_tonal_regions_are_set_and_slid_in_the_pane() {
         );
     }
     assert!(c.state().to_string().ends_with("\t0.30\t-"));
-    assert!(c.photo(0).unwrap().ends_with("\t-0.05\t0.30\t-"));
+    assert!(c
+        .photo(0)
+        .unwrap()
+        .to_string()
+        .ends_with("\t-0.05\t0.30\t-"));
     assert_eq!(c.adjust_label(5), "Clarity 0.30");
     let (x, y) = knob(&c, 5, ui::ADJUST_STEPS);
     assert_eq!(press(&mut c, x, y), Outcome::Changed);
@@ -10011,7 +10021,7 @@ fn the_lighting_is_nudged_set_and_slid_in_the_pane() {
     }
     assert_eq!(c.adjust_label(6), "Lighting 0.05");
     assert!(c.state().to_string().ends_with("\t0.05"));
-    assert!(c.photo(0).unwrap().ends_with("\t-\t0.05"));
+    assert!(c.photo(0).unwrap().to_string().ends_with("\t-\t0.05"));
     let (_, effects) = c.action("lighting", &["-1.00"]).unwrap();
     assert_eq!(
         effects,

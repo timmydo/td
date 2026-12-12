@@ -764,8 +764,10 @@ window, all speaking the toolkit's one vocabulary.
   shown photo's name in hex, flag, exposure, crop, look, sidecar state, for
   a refused sidecar the reason in hex (`-` otherwise), then contrast,
   look intensity, the tonal regions: highlights, shadows, whites,
-  blacks, the clarity and the lighting) and
-  `wait-idle MS`: `ok idle` once no
+  blacks, the clarity and the lighting). The controller lends these
+  fields to the reply formatter, which streams the name and refusal
+  reason in hex and uses the session's reply storage. The other
+  custom verb is `wait-idle MS`: `ok idle` once no
   job is outstanding, the wants are computed for the model as it stands and
   the frame the compositor acknowledged (its frame callback) is the model's,
   `ok busy` at the deadline, `MS` at most `MAX_WAIT_MS` (4,000, under the

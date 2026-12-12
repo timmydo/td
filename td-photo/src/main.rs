@@ -4535,7 +4535,7 @@ impl driven::Controller for Session {
             ("photo", [position]) => {
                 let position = usize::try_from(td_ui::control::decimal(position)?)
                     .map_err(|_| ui::Error::BadArgument)?;
-                Ok(reply.send(self.reply_reservations(), self.ui.photo(position)?)?)
+                Ok(reply.send_fields(self.reply_reservations(), self.ui.photo(position)?)?)
             }
             ("wait-idle", [ms]) => {
                 if td_ui::control::decimal(ms)? > ui::MAX_WAIT_MS {
@@ -4600,6 +4600,44 @@ fn help_actions() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn photo_reuses_reply_storage_for_long_and_empty_hex_fields() {
+        let mut session = Session::new(Surface::new(800, 600, Scale::default()).unwrap());
+        let name = "猫".repeat(80);
+        let reason = "bad\tstep\n".repeat(8);
+        session
+            .ui
+            .open(
+                "roll",
+                b"/r",
+                vec![
+                    Photo {
+                        name: name.clone(),
+                        error: Some(reason.clone()),
+                        ..Photo::default()
+                    },
+                    Photo::default(),
+                ],
+            )
+            .unwrap();
+        let mut out = String::with_capacity(1024);
+        let ptr = out.as_ptr();
+        for (query, name, status, reason) in [
+            ("1\t7\tphoto\t0", name.as_str(), "error", reason.as_str()),
+            ("1\t7\tphoto\t1", "", "none", ""),
+        ] {
+            driven::request_into(&mut session, query.as_bytes(), &mut out);
+            let name = td_ui::control::hex(name.as_bytes());
+            let reason = td_ui::control::hex(reason.as_bytes());
+            assert_eq!(
+                out,
+                format!("1\t7\tok\t{name}\t-\t-\t-\t-\t{status}\t{reason}\t-\t-\t-\t-\t-\t-\t-\t-")
+            );
+            assert_eq!(out.as_ptr(), ptr);
+        }
+    }
 
     #[test]
     #[allow(clippy::unwrap_used, clippy::panic)]

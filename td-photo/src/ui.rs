@@ -8,7 +8,7 @@
 use std::fmt;
 
 use td_ui::chrome::{Block, Button, Buttons, Item, List, Slider, Status, DISABLED, ROW};
-use td_ui::control::{self, decimal, hex, ErrorCode};
+use td_ui::control::{self, decimal, ErrorCode};
 use td_ui::driven::{self, Binding, Input, Outcome, PointerPhase};
 use td_ui::finder;
 use td_ui::keys;
@@ -4242,35 +4242,30 @@ impl Controller {
     /// exposure, crop, look, sidecar state, for a refused sidecar the
     /// reason in hex (`-` otherwise), contrast, look intensity, the tonal
     /// regions (highlights, shadows, whites, blacks), clarity and lighting.
-    pub fn photo(&self, position: usize) -> Result<String, Error> {
+    pub fn photo(&self, position: usize) -> Result<control::Fields<'_, 15>, Error> {
+        use control::Field::{Hex, Text};
         if self.roll.is_none() {
             return Err(Error::NoRoll);
         }
         let index = *self.shown.get(position).ok_or(Error::NoPhoto)?;
         let photo = self.photos.get(index).ok_or(Error::NoPhoto)?;
-        let reason = photo
-            .error
-            .as_ref()
-            .map_or_else(|| "-".to_string(), |error| hex(error.as_bytes()));
-        let name = hex(photo.name.as_bytes());
-        Ok([
-            name.as_str(),
-            photo.value(Key::Flag),
-            photo.value(Key::Exposure),
-            photo.value(Key::Crop),
-            photo.value(Key::Look),
-            photo.status(),
-            reason.as_str(),
-            photo.value(Key::Contrast),
-            photo.value(Key::LookIntensity),
-            photo.value(Key::Highlights),
-            photo.value(Key::Shadows),
-            photo.value(Key::Whites),
-            photo.value(Key::Blacks),
-            photo.value(Key::Clarity),
-            photo.value(Key::Lighting),
-        ]
-        .join("\t"))
+        Ok(control::Fields([
+            Hex(photo.name.as_bytes()),
+            Text(photo.value(Key::Flag)),
+            Text(photo.value(Key::Exposure)),
+            Text(photo.value(Key::Crop)),
+            Text(photo.value(Key::Look)),
+            Text(photo.status()),
+            Hex(photo.error.as_deref().unwrap_or("").as_bytes()),
+            Text(photo.value(Key::Contrast)),
+            Text(photo.value(Key::LookIntensity)),
+            Text(photo.value(Key::Highlights)),
+            Text(photo.value(Key::Shadows)),
+            Text(photo.value(Key::Whites)),
+            Text(photo.value(Key::Blacks)),
+            Text(photo.value(Key::Clarity)),
+            Text(photo.value(Key::Lighting)),
+        ]))
     }
 
     /// What the window shows now, borrowing the model.
