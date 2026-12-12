@@ -67,7 +67,12 @@ fn invalid(message: &'static str) -> io::Error {
 
 /// A process owning the instance directory may explicitly cut power. A blocked
 /// vCPU still has to be stoppable after its supervisor exits.
-fn listen_control(endpoint: &endpoint::Endpoint<'_>) -> io::Result<()> {
+/// `stop` ends the machine and `wake` resumes it from S3, or is kept for
+/// the next suspend.
+fn listen_control(
+    endpoint: &endpoint::Endpoint<'_>,
+    power: &'static firmware::Power,
+) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let path = endpoint.bind_path()?;
     let socket = UnixDatagram::bind(path)?;
@@ -76,8 +81,11 @@ fn listen_control(endpoint: &endpoint::Endpoint<'_>) -> io::Result<()> {
         let mut buf = [0; 5];
         loop {
             match socket.recv(&mut buf) {
-                Ok(4) if buf.get(..4) == Some(b"stop") => std::process::exit(0),
-                Ok(_) => (),
+                Ok(len) => match buf.get(..len) {
+                    Some(b"stop") => std::process::exit(0),
+                    Some(b"wake") => power.wake(),
+                    _ => (),
+                },
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
                 Err(_) => break,
             }
@@ -320,11 +328,16 @@ fn run() -> io::Result<()> {
     }
     // A direct boot's tables go into RAM now, before KVM registers it. They
     // must equal what firmware::Platform::new builds for fw_cfg, so both
-    // take the low-RAM end and whether a TPM is attached.
+    // take the low-RAM end, whether a TPM is attached, and whether a
+    // control socket exists to wake a guest suspended to RAM.
     if acpi {
-        acpi::Tables::new(bytes.min(boot::LOW_LIMIT), tpm_state.is_some())
-            .and_then(|tables| tables.place(memory.bytes()))
-            .ok_or_else(|| invalid("ACPI tables do not fit the direct-boot window"))?;
+        acpi::Tables::new(
+            bytes.min(boot::LOW_LIMIT),
+            tpm_state.is_some(),
+            control.is_some(),
+        )
+        .and_then(|tables| tables.place(memory.bytes()))
+        .ok_or_else(|| invalid("ACPI tables do not fit the direct-boot window"))?;
     }
     let tpm = tpm_state
         .map(|path| tpm::Device::open(Path::new(&path)))

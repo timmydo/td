@@ -150,7 +150,7 @@ impl Segment {
     }
 }
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Table {
     base: u64,
     limit: u16,
@@ -236,43 +236,64 @@ fn set_cpu(kvm: &File, cpu: &File, boot: &Boot) -> io::Result<()> {
         // A newly created bootstrap vCPU is already at the x86 reset vector.
         return Ok(());
     };
+    edit_sregs(cpu, |s| {
+        s.cs = Segment::flat(16, 11);
+        s.ds = Segment::flat(24, 3);
+        s.es = s.ds;
+        s.ss = s.ds;
+        s.fs = s.ds;
+        s.gs = s.ds;
+        s.gdt = Table {
+            base: boot::GDT as u64,
+            limit: 31,
+            ..Table::default()
+        };
+        s.cr0 |= 1;
+    })?;
+    set_regs(
+        cpu,
+        [
+            0,
+            0,
+            0,
+            0,
+            boot::PARAMS as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            *entry as u64,
+            2,
+        ],
+    )
+}
+
+/// Reads the vCPU's special registers, applies `edit` and writes them
+/// back.
+fn edit_sregs(cpu: &File, edit: impl FnOnce(&mut Sregs)) -> io::Result<()> {
     let mut s = Sregs::default();
     ioctl(cpu, KVM_GET_SREGS, (&raw mut s) as usize)?;
-    s.cs = Segment::flat(16, 11);
-    s.ds = Segment::flat(24, 3);
-    s.es = s.ds;
-    s.ss = s.ds;
-    s.fs = s.ds;
-    s.gs = s.ds;
-    s.gdt = Table {
-        base: boot::GDT as u64,
-        limit: 31,
-        ..Table::default()
-    };
-    s.cr0 |= 1;
+    edit(&mut s);
     ioctl(cpu, KVM_SET_SREGS, input::<KVM_SET_SREGS, _>(&s))?;
-    let regs: [u64; 18] = [
-        0,
-        0,
-        0,
-        0,
-        boot::PARAMS as u64,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        *entry as u64,
-        2,
-    ];
+    Ok(())
+}
+
+/// Sets RAX through R15, RIP and RFLAGS, in the kernel's order.
+fn set_regs(cpu: &File, regs: [u64; 18]) -> io::Result<()> {
     ioctl(cpu, KVM_SET_REGS, input::<KVM_SET_REGS, _>(&regs))?;
     Ok(())
+}
+
+/// One synchronous entry into the guest.
+fn enter(cpu: &File) -> io::Result<usize> {
+    ioctl(cpu, KVM_RUN, 0)
 }
 
 pub(super) enum Boot {
@@ -407,8 +428,9 @@ pub(super) fn execute(
     let cpu = fresh(ioctl(&vm, KVM_CREATE_VCPU, 0)?)?;
     set_cpu(&kvm, &cpu, &boot)?;
     let mut run = Mapping::map(len, &cpu)?;
+
     if let Some(path) = &endpoints.control {
-        crate::listen_control(path)?;
+        crate::listen_control(path, &crate::firmware::POWER)?;
     }
     if let Some(path) = &endpoints.screen {
         if let Some(video) = &display {
@@ -453,18 +475,24 @@ pub(super) fn execute(
     // its ACPI tables in reserved RAM, when asked.
     let firmware = match &mut boot {
         Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((
-            crate::firmware::Platform::new(ram.0.len, bus.boot_order, tpm.take())?,
+            crate::firmware::Platform::new(ram.0.len, bus.boot_order, tpm.take(), false)?,
             Some(vars),
         )),
         // main placed this boot's tables in RAM before registration.
         Boot::Linux(_) if acpi => Some((
-            crate::firmware::Platform::new(ram.0.len, None, tpm.take())?,
+            crate::firmware::Platform::new(
+                ram.0.len,
+                None,
+                tpm.take(),
+                endpoints.control.is_some(),
+            )?,
             None,
         )),
         Boot::Linux(_) => None,
     };
     let shared = SharedBus {
         bus: std::sync::Mutex::new(bus),
+        power: &crate::firmware::POWER,
         serial: crate::serial::Port::default(),
         keyboard: key_socket
             .as_ref()
@@ -563,6 +591,8 @@ struct SharedBus {
     pointer_changed: std::sync::Condvar,
     sound_changed: std::sync::Condvar,
     stopped: std::sync::atomic::AtomicBool,
+    /// Whether the guest is suspended, shared with the control socket.
+    power: &'static crate::firmware::Power,
 }
 impl SharedBus {
     fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, crate::virtio::Bus>> {
@@ -725,7 +755,7 @@ fn run_cpu(
     let mut console = io::stdout().lock();
     let mut clock_select = 0u8;
     loop {
-        match ioctl(cpu, KVM_RUN, 0) {
+        match enter(cpu) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
@@ -868,7 +898,103 @@ fn run_cpu(
                 return Err(invalid("unhandled KVM exit"));
             }
         }
+        // S3: the machine waits for its wake, then resumes where firmware
+        // would hand over, at the guest's real-mode waking vector.
+        if let Some((platform, _)) = &mut firmware {
+            if platform.take_suspend() {
+                console.flush()?;
+                shared.power.suspend_until_woken()?;
+                platform.resumed();
+                resume_real_mode(cpu, run, mem)?;
+            }
+        }
     }
+}
+
+impl Segment {
+    fn real(selector: u16, kind: u8) -> Self {
+        Self {
+            base: u64::from(selector) << 4,
+            limit: 0xffff,
+            selector,
+            kind,
+            present: 1,
+            s: 1,
+            ..Self::default()
+        }
+    }
+}
+
+/// Restarts the vCPU in real mode at the direct boot's FACS waking
+/// vector, with RAM and devices as the guest left them.
+fn resume_real_mode(cpu: &File, run: &mut Mapping, mem: &File) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    // One entry with immediate_exit set completes the guest's pending
+    // port write before its registers are replaced.
+    let immediate_exit = |run: &mut Mapping, value| {
+        let flag = run
+            .bytes()
+            .get_mut(1)
+            .ok_or_else(|| invalid("short KVM run mapping"))?;
+        *flag = value;
+        Ok::<(), io::Error>(())
+    };
+    immediate_exit(run, 1)?;
+    let completed = enter(cpu);
+    immediate_exit(run, 0)?;
+    match completed {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+        other => {
+            other?;
+        }
+    }
+    let mut vector = [0; 4];
+    mem.read_exact_at(&mut vector, crate::acpi::DIRECT_WAKING_VECTOR)?;
+    let vector = u32::from_le_bytes(vector);
+    let segment = u16::try_from(vector >> 4)
+        .ok()
+        .filter(|_| vector != 0)
+        .ok_or_else(|| invalid("the guest left no real-mode waking vector"))?;
+    edit_sregs(cpu, |s| {
+        s.cs = Segment::real(segment, 11);
+        s.ds = Segment::real(0, 3);
+        s.es = s.ds;
+        s.ss = s.ds;
+        s.fs = s.ds;
+        s.gs = s.ds;
+        // A busy TSS and an LDT, both system descriptors, as at reset.
+        s.tr = Segment {
+            s: 0,
+            ..Segment::real(0, 11)
+        };
+        s.ldt = Segment {
+            s: 0,
+            ..Segment::real(0, 2)
+        };
+        s.gdt = Table {
+            limit: 0xffff,
+            ..Table::default()
+        };
+        s.idt = s.gdt;
+        // The architectural reset values: real mode, no paging, no long mode.
+        (s.cr0, s.cr2, s.cr3, s.cr4, s.efer) = (0x6000_0010, 0, 0, 0, 0);
+        // No interrupt is pending into a fresh real-mode start.
+        s.interrupt_bitmap = [0; 4];
+    })?;
+    // General registers zero; RIP the vector's offset; RFLAGS its fixed bit.
+    let mut regs = [0; 18];
+    let [.., ip, flags] = &mut regs;
+    (*ip, *flags) = (u64::from(vector & 0xf), 2);
+    set_regs(cpu, regs)?;
+    // The host's record that the guest came back through its own vector.
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            io::stderr(),
+            "td-vmm: resumed from S3 at waking vector {vector:#x}"
+        );
+    }
+    Ok(())
 }
 
 fn field<const N: usize>(bytes: &[u8], start: usize) -> io::Result<[u8; N]> {

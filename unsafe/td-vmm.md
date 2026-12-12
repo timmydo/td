@@ -46,5 +46,10 @@ Its receive thread can change that line under the same controller lock
 as the vCPU port handler. It receives neither a vCPU descriptor nor
 access to guest memory. The optional COM1 receiver has the same limits
 and drives IRQ 4 under the UART lock shared with the vCPU port handler.
-The mapping and descriptor lifetimes and the guest interface are
-specified in `td-vmm/DESIGN.md`.
+An S3 resume of a direct boot stays on the vCPU thread and adds no
+request: between synchronous runs it sets the run page's immediate_exit
+byte for one RUN that completes the guest's pending port write, clears
+it, reads the 32-bit waking vector through the RAM file's positioned
+I/O, and sets real-mode registers through the same GET_SREGS, SET_SREGS
+and SET_REGS call sites boot uses. The mapping and descriptor lifetimes
+and the guest interface are specified in `td-vmm/DESIGN.md`.

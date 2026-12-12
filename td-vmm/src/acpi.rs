@@ -44,8 +44,10 @@ pub(super) struct Tables {
 
 impl Tables {
     /// Describes a platform whose low RAM ends at `low_end`, with the TIS
-    /// TPM's device and TPM2 table when `tpm` is set.
-    pub(super) fn new(low_end: usize, tpm: bool) -> Option<Self> {
+    /// TPM's device and TPM2 table when `tpm` is set, and suspend-to-RAM
+    /// (S3) when `sleep` is set: a direct boot, whose resume the monitor
+    /// performs itself.
+    pub(super) fn new(low_end: usize, tpm: bool, sleep: bool) -> Option<Self> {
         let window = u32::try_from(low_end)
             .ok()
             .filter(|start| *start < WINDOW_END)?;
@@ -59,7 +61,7 @@ impl Tables {
         out.u8(2)?;
         out.bytes(&[0; 31])?;
         let dsdt = out.len;
-        dsdt_table(&mut out, window, tpm)?;
+        dsdt_table(&mut out, window, tpm, sleep)?;
         let fadt = out.len;
         fadt_table(&mut out, facs, dsdt)?;
         let tpm2 = if tpm {
@@ -200,6 +202,9 @@ impl Tables {
 /// cloud identity's SMBIOS entry uses at 0xf0000.
 const RSDP_AT: usize = 0xe0000;
 const TABLES_AT: usize = 0xe1000;
+/// A direct boot's firmware waking vector: the FACS opens the tables
+/// blob, and the 32-bit real-mode vector is its fourth field.
+pub(super) const DIRECT_WAKING_VECTOR: u64 = TABLES_AT as u64 + 12;
 const PLACED_END: usize = 0xf0000;
 
 struct Out<'a> {
@@ -314,16 +319,20 @@ impl<'a> Out<'a> {
     }
 }
 
-fn dsdt_table(out: &mut Out<'_>, window: u32, tpm: bool) -> Option<()> {
+fn dsdt_table(out: &mut Out<'_>, window: u32, tpm: bool, sleep: bool) -> Option<()> {
     let start = out.len;
     out.header(b"DSDT", 2)?;
-    // Name (\_S5, Package () { 0, 0, 0, 0 }): soft-off is SLP_TYP 0.
-    out.u8(0x08)?;
-    out.bytes(b"\\_S5_")?;
-    out.u8(0x12)?;
-    let off = out.open()?;
-    out.bytes(&[4, 0, 0, 0, 0])?;
-    out.close(off)?;
+    // Name (\_S5, Package () { 0, 0, 0, 0 }): soft-off is SLP_TYP 0, and
+    // Name (\_S3, Package () { 1, 1, 0, 0 }): suspend-to-RAM is SLP_TYP 1.
+    for (name, kind) in [(b"\\_S5_", Some(0)), (b"\\_S3_", sleep.then_some(1))] {
+        let Some(kind) = kind else { continue };
+        out.u8(0x08)?;
+        out.bytes(name)?;
+        out.u8(0x12)?;
+        let package = out.open()?;
+        out.bytes(&[4, kind, kind, 0, 0])?;
+        out.close(package)?;
+    }
     // Scope (\_SB) { Device (PCI0) { ... } }
     out.u8(0x10)?;
     let scope = out.open()?;
@@ -602,7 +611,7 @@ mod tests {
     }
 
     fn linked(low_end: usize) -> (Blobs, Vec<u8>, Vec<u8>) {
-        let blobs = load(&Tables::new(low_end, false).unwrap());
+        let blobs = load(&Tables::new(low_end, false, false).unwrap());
         let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
         let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
         (blobs, rsdt, fadt)
@@ -794,7 +803,7 @@ mod tests {
 
     #[test]
     fn a_tpm_adds_its_table_and_its_device_beside_the_root_bridge() {
-        let blobs = load(&Tables::new(2048 << 20, true).unwrap());
+        let blobs = load(&Tables::new(2048 << 20, true, false).unwrap());
         let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
         assert_eq!(rsdt.len(), HEADER_LEN + 8);
         let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
@@ -822,8 +831,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_direct_boot_offers_suspend_to_ram() {
+        let s3 = b"\x08\\_S3_\x12\x06\x04\x01\x01\x00\x00";
+        for (sleep, offered) in [(false, false), (true, true)] {
+            let (blobs, _, fadt) = {
+                let blobs = load(&Tables::new(256 << 20, false, sleep).unwrap());
+                let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
+                let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
+                (blobs, rsdt, fadt)
+            };
+            let dsdt = table(&blobs, u64::from(read_u32(&fadt, 40)), b"DSDT");
+            let found = dsdt.windows(s3.len()).any(|window| window == s3);
+            assert_eq!(found, offered);
+            // The waking vector the monitor reads is the FACS's fourth field.
+            let facs = u64::from(read_u32(&fadt, 36));
+            assert_eq!(
+                facs - blobs[1].0 + TABLES_AT as u64 + 12,
+                DIRECT_WAKING_VECTOR
+            );
+        }
+    }
+
+    #[test]
     fn a_direct_boot_places_linked_tables_where_linux_scans() {
-        let tables = Tables::new(256 << 20, true).unwrap();
+        let tables = Tables::new(256 << 20, true, true).unwrap();
         let mut ram = vec![0u8; 1 << 20];
         tables.place(&mut ram).unwrap();
         let len = tables.tables().len();
@@ -856,10 +887,10 @@ mod tests {
 
     #[test]
     fn the_memory_window_starts_at_the_end_of_low_ram() {
-        assert!(Tables::new(0xfec0_0000, false).is_none());
-        assert!(Tables::new(usize::MAX, true).is_none());
+        assert!(Tables::new(0xfec0_0000, false, false).is_none());
+        assert!(Tables::new(usize::MAX, true, true).is_none());
         for low_end in [256 << 20, 2048 << 20, 3 << 30] {
-            assert!(Tables::new(low_end, true).is_some());
+            assert!(Tables::new(low_end, true, true).is_some());
         }
     }
 }

@@ -125,17 +125,43 @@ pub(super) fn boot_to_marker(
 
 pub(super) fn boot_to_marker_then(
     admission: &Alloc,
-    mut command: Command,
+    command: Command,
     marker: &str,
     timeout: Duration,
     end: AfterMarker,
     inspect: impl FnOnce(Instant) -> Result<(), String>,
 ) -> Result<BootResult, String> {
+    let mut inspect = Some(inspect);
+    boot_through_markers(
+        admission,
+        command,
+        &[marker],
+        timeout,
+        end,
+        |_, deadline| inspect.take().map_or(Ok(()), |inspect| inspect(deadline)),
+    )
+}
+
+/// Boots to each marker in turn on one console, calling `after` with the
+/// marker's index and the boot's deadline once it appears, then reaps the
+/// guest as `end` says. The evidence latches at the last marker.
+pub(super) fn boot_through_markers(
+    admission: &Alloc,
+    mut command: Command,
+    markers: &[&str],
+    timeout: Duration,
+    end: AfterMarker,
+    mut after: impl FnMut(usize, Instant) -> Result<(), String>,
+) -> Result<BootResult, String> {
+    let last = *markers.last().ok_or("a native boot needs a marker")?;
     let mut bytes =
         allocation::with_capacity_in(admission, SERIAL_BYTES).map_err(|_| String::new())?;
     let (mut serial, output) =
         UnixStream::pair().map_err(|e| error(admission, "guest serial", e))?;
     let start = Instant::now();
+    let deadline = start
+        .checked_add(timeout)
+        .ok_or("native boot deadline overflow")?;
     let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(output)))
@@ -143,31 +169,32 @@ pub(super) fn boot_to_marker_then(
         .map_err(|e| error(admission, "start td-vmm", e))?;
     drop(command);
     let mut guest = native_server::Guest(child);
-    let result = capture(
-        admission,
-        &mut serial,
-        &mut bytes,
-        SERIAL_BYTES,
-        marker,
-        start,
-        timeout,
-    );
-    if let Err(reason) = result {
-        if reason.is_empty() {
-            return Err(reason);
+    let mut cursor = 0;
+    for (index, marker) in markers.iter().enumerate() {
+        let result = capture(
+            admission,
+            &mut serial,
+            &mut bytes,
+            SERIAL_BYTES,
+            marker,
+            start,
+            timeout,
+            &mut cursor,
+        );
+        if let Err(reason) = result {
+            if reason.is_empty() {
+                return Err(reason);
+            }
+            let tail = bytes
+                .get(bytes.len().saturating_sub(6000)..)
+                .unwrap_or_default();
+            let mut report = reason;
+            let _ = append_console(admission, &mut report, "\n", tail, "");
+            return Err(report);
         }
-        let tail = bytes
-            .get(bytes.len().saturating_sub(6000)..)
-            .unwrap_or_default();
-        let mut report = reason;
-        let _ = append_console(admission, &mut report, "\n", tail, "");
-        return Err(report);
+        after(index, deadline)?;
     }
-    inspect(
-        start
-            .checked_add(timeout)
-            .ok_or("native boot deadline overflow")?,
-    )?;
+    let marker = last;
     let reset = match end {
         AfterMarker::RequirePowerCut => guest.stop().map(|()| false),
         AfterMarker::AllowReset => guest.stop_or_reset(),
@@ -263,12 +290,22 @@ fn capture(
     marker: &str,
     start: Instant,
     timeout: Duration,
+    cursor: &mut usize,
 ) -> Result<(), String> {
     allocation::reserve_vec_exact(admission, bytes, limit.saturating_sub(bytes.len()))
         .map_err(|_| String::new())?;
     let mut chunk = [0; 8192];
-    let mut line_start = bytes.len();
+    // Lines a previous marker's read already brought in are scanned first.
+    let mut line_start = *cursor;
+    let mut unscanned = *cursor < bytes.len();
     loop {
+        if std::mem::take(&mut unscanned) {
+            if let Some(found) = scan(admission, bytes, *cursor, &mut line_start, marker)? {
+                *cursor = found;
+                return Ok(());
+            }
+            continue;
+        }
         let old = bytes.len();
         let count = chunk.len().min(limit.saturating_sub(old));
         if count == 0 {
@@ -309,36 +346,75 @@ fn capture(
         if contains(window, KERNEL_PANIC) {
             return Err(error(admission, "kernel panic waiting for", marker));
         }
-        for i in old..bytes.len() {
-            if bytes.get(i) == Some(&b'\n') {
-                let line = bytes
-                    .get(line_start..i)
-                    .and_then(|b| std::str::from_utf8(b).ok());
-                line_start = i + 1;
-                let reached = if marker == protocol::INTERRUPTED_MARKER {
-                    line.and_then(interrupted_lengths).is_some()
-                } else {
-                    line.is_some_and(|line| reports_marker(line, marker))
-                };
-                if reached {
-                    return Ok(());
-                }
-                if line.is_some_and(|line| reports_marker(line, protocol::REFUSAL_COMPLETE_MARKER))
-                {
-                    return Err(error(
-                        admission,
-                        "installer refused while waiting for",
-                        marker,
-                    ));
-                }
+        if let Some(found) = scan(admission, bytes, old, &mut line_start, marker)? {
+            *cursor = found;
+            return Ok(());
+        }
+    }
+}
+
+/// Scans the complete lines among `bytes[from..]`, returning the offset
+/// after the line that reports `marker`.
+fn scan(
+    admission: &Alloc,
+    bytes: &[u8],
+    from: usize,
+    line_start: &mut usize,
+    marker: &str,
+) -> Result<Option<usize>, String> {
+    for i in from..bytes.len() {
+        if bytes.get(i) == Some(&b'\n') {
+            let line = bytes
+                .get(*line_start..i)
+                .and_then(|b| std::str::from_utf8(b).ok());
+            *line_start = i + 1;
+            let reached = if marker == protocol::INTERRUPTED_MARKER {
+                line.and_then(interrupted_lengths).is_some()
+            } else {
+                line.is_some_and(|line| reports_marker(line, marker))
+            };
+            if reached {
+                return Ok(Some(i + 1));
+            }
+            if line.is_some_and(|line| reports_marker(line, protocol::REFUSAL_COMPLETE_MARKER)) {
+                return Err(error(
+                    admission,
+                    "installer refused while waiting for",
+                    marker,
+                ));
             }
         }
     }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn markers_that_arrive_in_one_read_are_each_found() {
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"boot\nFIRST\nnoise\nSECOND\n").unwrap();
+        let mut bytes = Vec::new();
+        let mut cursor = 0;
+        for marker in ["FIRST", "SECOND"] {
+            // The writer stays open: a second read would time out.
+            capture(
+                &Alloc::UNLIMITED,
+                &mut reader,
+                &mut bytes,
+                64,
+                marker,
+                Instant::now(),
+                Duration::from_millis(200),
+                &mut cursor,
+            )
+            .unwrap();
+        }
+        assert_eq!(cursor, bytes.len());
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]
@@ -355,6 +431,7 @@ mod tests {
                 "DONE",
                 Instant::now(),
                 Duration::from_secs(1),
+                &mut 0,
             );
             assert_eq!(result.is_ok(), count == 5);
             assert_eq!(bytes, b"DONE\n".get(..count).unwrap());
@@ -377,6 +454,7 @@ mod tests {
             "DONE",
             Instant::now(),
             Duration::from_millis(50),
+            &mut 0,
         );
         let reason = result.unwrap_err();
         assert!(reason.contains("guest timed out waiting for"), "{reason}");
@@ -398,6 +476,7 @@ mod tests {
                 "DONE",
                 Instant::now(),
                 Duration::from_secs(1),
+                &mut 0,
             )
         };
         assert_eq!(run(&Alloc::new(0)), Err(String::new()));
@@ -568,7 +647,8 @@ mod tests {
                     input.len(),
                     marker,
                     Instant::now(),
-                    Duration::from_secs(2)
+                    Duration::from_secs(2),
+                    &mut 0,
                 )
                 .is_ok(),
                 expected

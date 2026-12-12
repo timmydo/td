@@ -31,7 +31,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -893,10 +893,157 @@ pub(crate) fn run_kernel(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
             ));
         }
     }
+    suspend_probe(runner, vmm, &kernel, &initrd, scratch.path())?;
     println!(
-        "PASS: the kernel ran its td-sh initramfs ({MARKER}), and found td's TPM through ACPI"
+        "PASS: the kernel ran its td-sh initramfs ({MARKER}), found td's TPM through ACPI, and resumed from suspend-to-RAM"
     );
     Ok(())
+}
+
+/// The guest's /init for the suspend probe: it enters S3 (deep) and, once
+/// woken, reports its boot clock across the sleep and the success count.
+const SUSPEND_INIT: &[u8] = b"#!/bin/sh\n\
+/bin/td-util mkdir -p /sys /proc\n\
+/bin/td-init mount -t sysfs sysfs /sys\n\
+/bin/td-init mount -t proc proc /proc\n\
+echo deep > /sys/power/mem_sleep\n\
+echo \"TD-S3-BEFORE $(/bin/td-util cat /proc/uptime)\"\n\
+echo TD-S3-SUSPENDING\n\
+echo mem > /sys/power/state\n\
+echo \"TD-S3-AFTER $(/bin/td-util cat /proc/uptime) $(/bin/td-util cat /sys/power/suspend_stats/success)\"\n\
+echo TD-S3-RESUMED\n\
+exec /bin/td-init reboot -f\n";
+
+/// How long the host holds a suspended guest before waking it.
+const SUSPEND_HOLD: Duration = Duration::from_secs(5);
+
+/// A direct boot with ACPI suspends to RAM; the host wakes it over the
+/// control socket after `SUSPEND_HOLD`, and the guest must resume with its
+/// boot clock advanced across the sleep.
+fn suspend_probe(
+    runner: &RecipeCheckRunner,
+    vmm: &Path,
+    kernel: &Path,
+    initrd: &Path,
+    scratch: &Path,
+) -> Result<(), String> {
+    use td_engine::cpio::{Entry, Kind};
+    let admission = runner.admission;
+    let initramfs = native_server::child(admission, scratch, "suspend.cpio")?;
+    // The copy keeps the store's read-only mode; the overlay appends to it.
+    let length = fs::copy(initrd, &initramfs)
+        .and_then(|length| {
+            fs::set_permissions(&initramfs, fs::Permissions::from_mode(0o600)).map(|()| length)
+        })
+        .map_err(|e| native_console::error(admission, "copy the initramfs", e))?;
+    let archive = fixture_archive(
+        admission,
+        &[Entry {
+            name: "init",
+            mode: 0o755,
+            kind: Kind::File(SUSPEND_INIT),
+        }],
+    )?;
+    let length = usize::try_from(length)
+        .map_err(|e| native_console::error(admission, "initramfs length", e))?;
+    append_initramfs(admission, &initramfs, length, &archive)?;
+    let endpoints = native_console::Endpoints::new(admission, "td-suspend")?;
+    let mut directory = [0; native_console::FD_PATH_BYTES];
+    let control = native_server::child(admission, endpoints.sockets(&mut directory)?, "control")?;
+    let mut command = Command::new(vmm);
+    command
+        .arg(kernel)
+        .arg(&initramfs)
+        .arg(kernel_append(""))
+        .args(["--memory-mib", "256", "--acpi"]);
+    endpoints.grant(admission, &mut command)?;
+    command.args(["--control", "control"]);
+    let diagnostics = native_server::child(admission, scratch, "suspend.err")?;
+    let errors = File::create(&diagnostics)
+        .map_err(|e| native_console::error(admission, "monitor diagnostics", e))?;
+    command.stderr(errors);
+    let result = native_console::boot_through_markers(
+        admission,
+        command,
+        &["TD-S3-SUSPENDING", "TD-S3-RESUMED"],
+        boot_timeout(),
+        native_console::AfterMarker::AllowReset,
+        |index, _| {
+            if index == 0 {
+                thread::sleep(SUSPEND_HOLD);
+                UnixDatagram::unbound()
+                    .and_then(|socket| socket.send_to(b"wake", &control))
+                    .map_err(|e| native_console::error(admission, "wake the guest", e))?;
+            }
+            Ok(())
+        },
+    )?;
+    let uptime = |prefix: &str| {
+        result
+            .console
+            .lines()
+            .find_map(|line| line.trim_end().strip_prefix(prefix))
+            .and_then(|rest| rest.split_ascii_whitespace().next())
+            .and_then(|seconds| seconds.parse::<f64>().ok())
+    };
+    let successes = result
+        .console
+        .lines()
+        .find_map(|line| line.trim_end().strip_prefix("TD-S3-AFTER "))
+        .and_then(|rest| rest.split_ascii_whitespace().nth(2));
+    // The kernel entered S3 and resumed, and td-vmm, not a plain return
+    // from the sleep write, sent it there through its own waking vector.
+    let resumed = fs::read_to_string(&diagnostics)
+        .is_ok_and(|text| text.contains("td-vmm: resumed from S3 at waking vector 0x"));
+    let entered = resumed
+        && [
+            "PM: suspend entry (deep)",
+            "ACPI: PM: Preparing to enter system sleep state S3",
+            "ACPI: PM: Low-level resume complete",
+            "ACPI: PM: Waking up from system sleep state S3",
+        ]
+        .iter()
+        .all(|line| result.console.contains(line));
+    match (uptime("TD-S3-BEFORE "), uptime("TD-S3-AFTER "), successes) {
+        (Some(before), Some(after), Some("1"))
+            if entered && after - before >= SUSPEND_HOLD.as_secs_f64() - 1.0 =>
+        {
+            Ok(())
+        }
+        _ => {
+            // Report what the guest and its kernel said about the sleep.
+            let line = |needle: &str| {
+                result
+                    .console
+                    .lines()
+                    .find(|line| line.contains(needle))
+                    .map_or("(missing)", str::trim_end)
+            };
+            let evidence = td_engine::allocation::format_in(
+                admission,
+                format_args!(
+                    "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                    line("TD-S3-BEFORE "),
+                    line("TD-S3-AFTER "),
+                    line("PM: suspend entry"),
+                    line("enter system sleep state"),
+                    line("Low-level resume complete"),
+                    line("Waking up from system sleep state"),
+                    if resumed {
+                        "td-vmm reported its resume"
+                    } else {
+                        "td-vmm reported no resume"
+                    },
+                ),
+            )
+            .unwrap_or_default();
+            Err(native_console::error(
+                admission,
+                "the guest did not sleep and resume once across the hold",
+                evidence,
+            ))
+        }
+    }
 }
 
 /// How many kernels in a console bound the TIS driver to td's TPM after

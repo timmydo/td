@@ -204,6 +204,11 @@ pub(super) struct Platform {
     /// PM1 status, enable and control registers.
     pm1: [u8; 6],
     powered_off: bool,
+    /// Whether the tables offer S3: a direct boot the monitor resumes,
+    /// with a control socket to wake it.
+    sleep: bool,
+    suspending: bool,
+    woken: bool,
     tpm: Option<crate::tis::Tis<crate::tpm::Device>>,
 }
 impl Platform {
@@ -211,10 +216,11 @@ impl Platform {
         address_end: usize,
         boot_order: Option<&'static BootOrder>,
         tpm: Option<crate::tpm::Device>,
+        sleep: bool,
     ) -> io::Result<Self> {
         let low_end = address_end.min(crate::boot::LOW_LIMIT);
         // main places the same tables for a direct boot; keep the inputs equal.
-        let acpi = crate::acpi::Tables::new(low_end, tpm.is_some())
+        let acpi = crate::acpi::Tables::new(low_end, tpm.is_some(), sleep)
             .ok_or_else(|| invalid("ACPI tables exceed their storage"))?;
         let files = [
             (
@@ -266,6 +272,9 @@ impl Platform {
             cursor: 0,
             pm1: [0; 6],
             powered_off: false,
+            sleep,
+            suspending: false,
+            woken: false,
             tpm: tpm.map(crate::tis::Tis::new),
         })
     }
@@ -320,8 +329,9 @@ impl Platform {
         }
     }
 
-    /// No PM1 event ever latches, and with no SMI command port the
-    /// platform is always in ACPI mode: SCI_EN reads set.
+    /// No PM1 event latches but the wake status a resume sets, and with no
+    /// SMI command port the platform is always in ACPI mode: SCI_EN reads
+    /// set.
     fn pm1_access(&mut self, index: usize, byte: &mut u8, read: bool) {
         let Some(register) = self.pm1.get_mut(index) else {
             if read {
@@ -330,18 +340,23 @@ impl Platform {
             return;
         };
         match (index, read) {
-            (0 | 1, true) => *byte = 0,
+            (0, true) => *byte = 0,
+            (1, true) => *byte = if self.woken { WAK_STS } else { 0 },
             (4, true) => *byte = *register | 1,
             (_, true) => *byte = *register,
-            (0 | 1, false) => {}
+            (0, false) => {}
+            // WAK_STS clears when written with one.
+            (1, false) => self.woken &= *byte & WAK_STS == 0,
             // GBL_RLS is write-only.
             (4, false) => *register = *byte & !0x04,
-            // SLP_EN is write-only. With SLP_TYP 0, the DSDT's S5, it
-            // powers the machine off; no other sleep type exists.
+            // SLP_EN is write-only. SLP_TYP 0, the DSDT's S5, powers the
+            // machine off; SLP_TYP 1, a direct boot's S3, suspends it.
             (5, false) => {
                 *register = *byte & !0x20;
-                if *byte & 0x3c == 0x20 {
-                    self.powered_off = true;
+                match *byte & 0x3c {
+                    0x20 => self.powered_off = true,
+                    0x24 if self.sleep => self.suspending = true,
+                    _ => {}
                 }
             }
             (_, false) => *register = *byte,
@@ -351,6 +366,75 @@ impl Platform {
     /// Whether the guest entered S5 through PM1 control.
     pub(super) fn powered_off(&self) -> bool {
         self.powered_off
+    }
+
+    /// Whether the guest just entered S3; asking clears it.
+    pub(super) fn take_suspend(&mut self) -> bool {
+        std::mem::take(&mut self.suspending)
+    }
+
+    /// The machine resumed from S3: PM1 status reports the wake.
+    pub(super) fn resumed(&mut self) {
+        self.woken = true;
+    }
+}
+
+/// PM1 status bit 15, in the register's high byte.
+const WAK_STS: u8 = 0x80;
+
+/// The wake a suspended machine waits for, shared between the vCPU
+/// thread and the control socket. A wake that arrives while the machine
+/// still runs is kept for its next suspend, so a caller that waits for
+/// the guest's suspend message and then wakes it cannot lose the race
+/// with the guest's final port write. A monitor runs one machine, so the
+/// state is one static.
+pub(super) struct Power {
+    state: std::sync::Mutex<Wake>,
+    changed: std::sync::Condvar,
+}
+
+pub(super) static POWER: Power = Power::new();
+
+struct Wake {
+    suspended: bool,
+    pending: bool,
+}
+
+impl Power {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(Wake {
+                suspended: false,
+                pending: false,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Blocks until a wake, or returns at once for a kept one.
+    pub(super) fn suspend_until_woken(&self) -> io::Result<()> {
+        let poisoned = |_| invalid("power state poisoned");
+        let mut state = self.state.lock().map_err(poisoned)?;
+        if std::mem::take(&mut state.pending) {
+            return Ok(());
+        }
+        state.suspended = true;
+        while state.suspended {
+            state = self.changed.wait(state).map_err(poisoned)?;
+        }
+        Ok(())
+    }
+
+    /// Wakes a suspended machine, or keeps the wake for the next suspend.
+    pub(super) fn wake(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.suspended {
+                state.suspended = false;
+                self.changed.notify_all();
+            } else {
+                state.pending = true;
+            }
+        }
     }
 }
 
@@ -463,7 +547,7 @@ mod tests {
             Some(USB),
             Some(SATA_OPTICAL),
         ] {
-            let mut pc = Platform::new(2048 << 20, expected, None).unwrap();
+            let mut pc = Platform::new(2048 << 20, expected, None, false).unwrap();
             let files = directory(&mut pc);
             let names: Vec<_> = files.iter().map(|(_, _, name)| name.as_str()).collect();
             let acpi = ["etc/acpi/rsdp", "etc/acpi/tables", "etc/table-loader"];
@@ -512,7 +596,7 @@ mod tests {
 
     #[test]
     fn acpi_files_read_back_whole_through_their_selectors() {
-        let mut pc = Platform::new(2048 << 20, None, None).unwrap();
+        let mut pc = Platform::new(2048 << 20, None, None, false).unwrap();
         let expected = [
             pc.acpi.rsdp().to_vec(),
             pc.acpi.tables().to_vec(),
@@ -528,8 +612,60 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_boot_suspends_on_s3_and_reports_its_wake_once() {
+        // S3 exists only where the monitor resumes the guest itself.
+        let mut firmware = Platform::new(2048 << 20, None, None, false).unwrap();
+        firmware.port(0xb005, &mut [0x24], false);
+        assert!(!firmware.take_suspend() && !firmware.powered_off());
+        let mut direct = Platform::new(2048 << 20, None, None, true).unwrap();
+        direct.port(0xb004, &mut [0x01, 0x24], false);
+        assert!(direct.take_suspend());
+        assert!(!direct.take_suspend() && !direct.powered_off());
+        let mut status = [0xff; 2];
+        direct.port(0xb000, &mut status, true);
+        assert_eq!(status, [0, 0]);
+        direct.resumed();
+        direct.port(0xb000, &mut status, true);
+        assert_eq!(status, [0, WAK_STS]);
+        // Writing zero leaves the wake status; writing one clears it.
+        direct.port(0xb001, &mut [0x7f], false);
+        direct.port(0xb000, &mut status, true);
+        assert_eq!(status, [0, WAK_STS]);
+        direct.port(0xb001, &mut [WAK_STS], false);
+        direct.port(0xb000, &mut status, true);
+        assert_eq!(status, [0, 0]);
+        // S5 still powers a direct boot off.
+        direct.port(0xb005, &mut [0x20], false);
+        assert!(direct.powered_off());
+    }
+
+    fn suspended(power: &Power) -> bool {
+        power.state.lock().is_ok_and(|state| state.suspended)
+    }
+
+    #[test]
+    fn a_suspended_machine_waits_for_its_wake() {
+        let power = Power::new();
+        assert!(!suspended(&power));
+        // A wake before the suspend is kept for it, once.
+        power.wake();
+        power.suspend_until_woken().unwrap();
+        assert!(!suspended(&power));
+        std::thread::scope(|scope| {
+            let sleeper = scope.spawn(|| power.suspend_until_woken());
+            while !suspended(&power) {
+                std::thread::yield_now();
+            }
+            assert!(!sleeper.is_finished());
+            power.wake();
+            sleeper.join().unwrap().unwrap();
+        });
+        assert!(!suspended(&power));
+    }
+
+    #[test]
     fn pm1_control_reports_acpi_mode_and_never_latches_sleep() {
-        let mut pc = Platform::new(2048 << 20, None, None).unwrap();
+        let mut pc = Platform::new(2048 << 20, None, None, false).unwrap();
         let mut control = [0xff; 2];
         pc.port(0xb004, &mut control, true);
         assert_eq!(control, [1, 0]);
@@ -551,20 +687,20 @@ mod tests {
         // SLP_TYP 0 with SLP_EN, written as one word or its high byte.
         pc.port(0xb004, &mut [0x01, 0x20], false);
         assert!(pc.powered_off());
-        let mut byte = Platform::new(2048 << 20, None, None).unwrap();
+        let mut byte = Platform::new(2048 << 20, None, None, false).unwrap();
         byte.port(0xb005, &mut [0x20], false);
         assert!(byte.powered_off());
     }
 
     #[test]
     fn firmware_can_discover_memory_and_reread_fw_cfg_items() {
-        let mut pc = Platform::new(2048 << 20, None, None).unwrap();
+        let mut pc = Platform::new(2048 << 20, None, None, false).unwrap();
         assert_eq!(
             (pc.memory_cmos(0x34), pc.memory_cmos(0x35)),
             (Some(0), Some(0x7f))
         );
         assert_eq!(pc.memory_cmos(0x36), None);
-        let large = Platform::new(crate::boot::HIGH_BASE + (1 << 30), None, None).unwrap();
+        let large = Platform::new(crate::boot::HIGH_BASE + (1 << 30), None, None, false).unwrap();
         assert_eq!(
             (large.memory_cmos(0x34), large.memory_cmos(0x35)),
             (Some(0), Some(0xbf))

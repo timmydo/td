@@ -118,11 +118,12 @@ checksum byte zero. The FADT (revision 3) declares the PIIX PM1 event
 and control blocks at I/O 0xb000 and 0xb004, the PM timer at 0xb008 and
 SCI on IRQ 9. It has no SMI command port, so the platform is always in
 ACPI mode and PM1 control always reads SCI_EN set. It also declares
-legacy devices and an i8042 controller. No PM1 event ever latches. The
-DSDT's only sleep state is S5 with SLP_TYP 0, so a guest power-off, by
-Linux or by firmware ResetSystem, writes SLP_EN with that type and the
-monitor ends the machine as it does on a keyboard-controller reset.
-SLP_EN with another type is ignored. The DSDT's one PCI root bridge
+legacy devices and an i8042 controller. Under firmware no PM1 event ever
+latches, and the DSDT's only sleep state is S5 with SLP_TYP 0, so a guest
+power-off, by Linux or by firmware ResetSystem, writes SLP_EN with that
+type and the monitor ends the machine as it does on a keyboard-controller
+reset. SLP_EN with another type is ignored there; a direct boot can also
+offer S3, below. The DSDT's one PCI root bridge
 decodes buses 0–255 and I/O ports 0–0xcf7 and 0xd00–0xffff, holding
 back the configuration ports at 0xcf8. Its memory
 windows are the legacy VGA range and the hole from the end of low RAM to
@@ -140,6 +141,22 @@ firmware: PM1, the PM timer and soft-off, and the fw_cfg PIO interface
 serving the same files, which Linux has no device to probe. `--acpi`
 refuses `--sound-hotplug`, whose PCIe port signals on line 10, which no
 routing table names.
+
+A direct boot with a control socket also offers suspend-to-RAM: its
+DSDT carries `\_S3` with SLP_TYP 1. Without the socket nothing could wake
+a suspended guest, so no S3 is offered and Linux keeps suspend-to-idle.
+The monitor itself plays the firmware's resume role, as the FACS sits at
+a fixed address there. When the guest writes SLP_EN with that type, the
+vCPU parks until `wake` arrives on the control socket. RAM, devices and
+the host clock carry on, so the guest's boot time includes the sleep.
+On wake, one entry with `immediate_exit` completes the guest's pending
+port write. The vCPU then restarts in real mode, at the architectural
+reset values with no interrupt pending, at the 32-bit waking vector the
+guest stored in the FACS; a guest that set only the 64-bit vector stops
+the machine. The monitor reports the vector it resumed at on standard
+error. PM1 status reports WAK_STS until the guest clears it. A UEFI
+boot offers no S3: resuming there is the firmware's work, which OVMF
+would need platform support for that the monitor does not provide.
 
 With `--tpm STATE`, a UEFI machine or a direct boot with `--acpi` has
 td's own TPM 2.0 ([td-vtpm](../td-vtpm/DESIGN.md)) behind the PC Client
@@ -537,9 +554,13 @@ session checks. The second NEWKEYS exchange proves a rekey occurred.
 
 With `--control SOCKET`, the initialized machine binds a mode-0600 Unix
 datagram socket in a private directory. The four bytes `stop` request a
-power cut, including while the vCPU is halted. The manager holds the
-instance lock when replacing a stale endpoint or requesting a stop.
-The guest has no access to this host endpoint.
+power cut, including while the vCPU is halted. The four bytes `wake`
+resume a guest suspended to RAM (see "UEFI boot", direct boots with
+`--acpi`); a wake that arrives while the guest still runs is kept for
+its next suspend, so a caller that sees the guest announce its suspend
+and then wakes it cannot lose the race with the guest's last port write.
+The manager holds the instance lock when replacing a stale endpoint or
+requesting a stop. The guest has no access to this host endpoint.
 
 ## Host boundary
 
