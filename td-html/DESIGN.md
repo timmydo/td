@@ -274,7 +274,7 @@ markup. To come for td-web's script (td-js/DESIGN.md, "Script
 execution"): the caller may set the flag on, for a page whose script
 will run, so `noscript` holds raw text as WHATWG has it; td-web's own
 pages and every page whose script is off keep it off. There is no public
-fragment-parser entry point; one is to come with the mutable document
+fragment-parser entry point; one is to come beside the mutable document
 below.
 
 The tokenizer implements data, RCDATA, RAWTEXT, script data (including
@@ -326,9 +326,10 @@ or XML well-formedness check. Unknown HTML elements remain elements.
 
 `document::parse(&str)` and `parse_with_limits(&str, ParseLimits)` return
 `Result<Document, ParseError>`. A refusal returns no partial tree. Nodes
-are arena-indexed by opaque `NodeId`; no Rc, recursive node ownership or
-mutation API escapes parsing ("Mutable document", below, is to come).
-`Document::node` validates an id and returns
+are arena-indexed by opaque `NodeId`; no Rc or recursive node ownership
+escapes parsing, and a `Document` has no mutation API: a mutable
+document edits one under its own type ("Mutable document", below).
+`Document::node` validates an id, its generation included, and returns
 an immutable node. IDs are local to their document, not global identity.
 The document owns all names, attributes and text and does not borrow the
 input. `parse_with_budget(input, limits, &Budget)` shares the caller's
@@ -385,38 +386,112 @@ Callers retaining every token must budget that retained storage themselves.
 
 ### Mutable document
 
-To come, for td-web's script (td-js/DESIGN.md, "The mutable tree"): a
-document a parse made can be mutated, under the same budget and the
-same per-node bounds as its parse, but counted live: a freed node's
-slot is reused and counts no more toward `MAX_NODES` or
-`MAX_ATTRIBUTES`, replaced or freed strings leave the `MAX_TREE_BYTES`
-count as their storage returns its td-alloc charge, and an operation's
-work is charged to its caller (a task's fuel), not to the parse's
-cumulative `MAX_WORK`, so a page that changes for hours is held to what
-it holds, not to all it ever made. Its operations insert, remove and
-replace nodes, set and remove attributes, set text and create nodes,
-each checking
-the DOM's hierarchy rules first and refusing with a typed error
-td-js-web reports as `HierarchyRequestError`, the tree unchanged. A
-`NodeId` gains a generation: freeing a node advances its slot's
-generation, and a slot whose generation would wrap is retired, never
-reused, so an id kept past the node names nothing and `node` returns
-`None`, never the node that reuses the slot. A node removed
-stays allocated while its holder (td-js-web's collector) keeps it;
-freeing is that holder's call, never recursive, as dropping the
-document is not. Each operation appends a mutation record (its kind,
-target, the nodes added and removed and an attribute's old value)
-for the caller to drain, charged to the budget until drained. A
-fragment parser, WHATWG's for a context
-element, makes the nodes `innerHTML` and its kin insert, under the
-same limits as a document's parse. An edit that would take any node
-past `MAX_DEPTH` (256) is refused, never flattened, as a parse past it
-is (a documented departure: browsers nest deeper). Form controls' state
-(a value and its dirty flag, checkedness, selectedness, the files
-chosen) is the document's too. The parsed, immutable `Document` stays
-the type every reader takes: a reader holds an immutable snapshot the
-mutable document copies at the caller's request, with the same ids, so
-an id is local to a mutable document and the snapshots copied from it.
+`document::mutable::MutableDocument::new(document, limits)` takes a
+parsed document, or a snapshot, to edit for td-web's script
+(td-js/DESIGN.md, "The mutable tree"), in the budget the document was
+made in and under the limits given, clamped as a parse's; it refuses
+one already past them. Its counts are live: the nodes allocated now,
+attached or not, against `limits.nodes`; their attributes against
+`limits.attributes`; and their charge in the parse's model
+(`NODE_CHARGE` a node, `ATTRIBUTE_CHARGE` an attribute, `BYTE_CHARGE`
+a byte of each name, value, text, comment and doctype string) against
+`limits.bytes`. A freed node, a removed attribute and a replaced string
+leave the counts as their storage returns its td-alloc charge, so a
+page that changes for hours is held to what it holds, not to all it
+ever made. `MAX_ATTRIBUTES_PER_TAG`, `MAX_NAME_BYTES` and
+`MAX_ATTRIBUTE_BYTES` bound each edit, and each node of a document
+taken, as they bound a parse; an attribute's name is bounded as markup
+writes it, a prefix included. An operation's work is charged to its
+caller's `Fuel` (a task's fuel), not to the parse's cumulative
+`MAX_WORK`: a step a node it visits (ancestors, children, the subtree a
+depth check walks, the nodes it moves), a step an attribute it looks at
+and a byte of the name it compares there, a step an attribute a
+removal shifts, and a byte it copies, all paid before it changes
+anything, and a copy's bytes after the checks that need no walk, so a
+refusal those make costs a step. Two calls take no fuel, as they are not
+script's: `free`, the collector's, whose walk of a node's children
+orphans each child once in a sweep, and `snapshot`, the rendering
+update's, bounded by the document's own limits.
+
+Its operations are the DOM's ([DOM standard](https://dom.spec.whatwg.org/),
+"Mutation algorithms"): `insert_before` and `append_child` (pre-insert),
+`remove_child`, `replace_child`, `replace_children` (pre-insertion
+validity before null, then "replace all", which `textContent` and
+`innerHTML` use too), `set_attribute` and `remove_attribute` by
+qualified name (case folding and name validity are the caller's, as
+the bindings know the document's kind), `set_data` on text and
+comments, and `create_element` (an HTML `template` made with its
+contents fragment, whose host it is), `create_text`, `create_comment`
+and `create_fragment`. Each checks the DOM's hierarchy rules first,
+pre-insertion validity with its host-including ancestors through a
+template's contents and replace's own rules, and refuses with
+`MutationError::HierarchyRequest` or `NotFound`, which td-js-web
+reports as `HierarchyRequestError` and `NotFoundError`. Every refusal,
+a limit's, the fuel's or td-alloc's included, leaves the document, its
+counts and its records as they were. An edit that would take any node
+past `limits.depth` (`MAX_DEPTH`, 256) is refused with `Depth`, which
+td-js-web reports as `HierarchyRequestError`, never flattened, as a
+parse past it is (a documented departure: browsers nest deeper). Depth
+counts a node's ancestors up to its own root, attached or not, as a
+parse counts a template's contents. Unlike a parse, whose open
+elements bound templates nested in each other's contents, edits can
+chain a template into another's contents without that depth bound, so
+a reader descending through `template_contents` bounds its own descent.
+Adjacent text nodes are not coalesced, as the DOM does not coalesce
+them.
+
+A `NodeId` packs its slot's index (18 bits, enough for `MAX_NODES`)
+under a 14-bit generation, so an id stays four bytes and a parse's ids,
+all generation 0, keep their values. Freeing a node advances its slot's
+generation; freed slots are reused oldest first, and one freed at
+`MAX_GENERATION` (16,382), whose next generation would not fit, is
+retired, never reused. So an id kept past its node names nothing and
+`node` returns `None`, never the node that reuses the slot. Live, free
+and retired slots together never pass `MAX_NODES`: with slots reused in
+turn, a page frees on the order of four billion nodes before retired
+slots refuse a new one. A document taken from a snapshot lists its free
+slots in slot order. A node removed stays allocated while its holder
+(td-js-web's collector) keeps it; `free` is that holder's call: it
+unlinks the node without a record and leaves its children parentless,
+never freeing them with it, as dropping the document is not recursive
+either. The document node is never freed.
+
+Each tree edit queues the DOM's records ("Queuing a mutation record")
+for the caller to drain, in "insert"'s and "replace"'s own order: a
+childList record with its target, the nodes added and removed and the
+previous and next sibling, a node moved recorded leaving its old parent
+first (in "replace", before the child it replaces leaves, so a node
+replacing itself is recorded leaving and then arriving, removing none)
+and a fragment's children leaving it; an attributes record with the
+attribute's local name, namespace and old value, none for one added; a
+characterData record with the old data, moved out of the tree rather
+than copied. Records are charged to the document's budget, which
+td-web makes its page's script budget, until drained (`clear_records`);
+a drain keeps the queue's storage only up to a small queue's (64
+records, 256 node ids), so a burst's growth returns to the budget.
+A record past `MAX_RECORDS` (65,536), whose nodes would take the queue
+past `MAX_RECORD_NODES` (524,288), or whose old value would take the
+old values it holds past `MAX_RECORD_BYTES` (16 MiB), is dropped, as is
+every one after it until the queue is drained, and `dropped_records`
+counts them, so a task's rendering update can take the tree as wholly
+changed (td-js/DESIGN.md, "The mutable tree"). A record to be dropped
+takes no storage. The budget itself can still refuse an edit whose
+record it cannot hold, with `Bytes`.
+
+The parsed, immutable `Document` stays the type every reader takes:
+`snapshot(&Budget)` copies the live tree into one holding the same ids,
+its strings copied into the caller's budget and its names and doctypes,
+which no edit changes, shared. A freed or retired slot stays in it as a
+vacant one `node` and `nodes` skip and `len` counts, and its
+`charged_bytes` is the live charge and its `work` 0. `document()`
+borrows the live tree as a `Document` until the next edit. An id is
+local to a mutable document and the snapshots copied from it.
+
+To come: a fragment parser, WHATWG's for a context element, makes the
+nodes `innerHTML` and its kin insert, under the same limits as a
+document's parse; form controls' state (a value and its dirty flag,
+checkedness, selectedness, the files chosen) becomes the document's
+too.
 
 ### Admission and work bounds
 
@@ -517,7 +592,12 @@ scripting and newer customizable-select/processing-instruction cases.
 Each configurable bound has below/at/above tests; fixed algorithm bounds
 have fixtures exercising the boundary. Tree tests assert bidirectional
 links, unique reachability, namespace handling, formatting repair,
-foster parenting and template isolation. Real-page measurements use the
+foster parenting and template isolation. Mutable-document tests cite
+the DOM standard's step for each edit, record and hierarchy refusal,
+check that every refusal leaves the document as it was, and run seeded
+random edits against a model of each parent's children, holding the
+links, depth and live counts against a recount after every step.
+Real-page measurements use the
 eight sites named in td-css/DESIGN.md, with page capture identity, node
 and attribute counts, parse-plus-cascade time and peak process memory.
 
@@ -531,7 +611,8 @@ proposal; it is not a fifth implementation step in this workstream.
 
 The immutable arena API exposes `Document::root`, checked `node`, `children`
 and allocation-order `nodes`, plus `quirks_mode`, `work`, `charged_bytes`
-and `errors`. `NodeId::index` is a document-local index for callers' tables.
+and `errors`. `NodeId::index` is a document-local index for callers' tables,
+and `NodeId::generation` its slot's generation, 0 for a parse's.
 `Document::errors` combines tokenizer diagnostics with the tree builder's
 reported recoveries; it is not a full WHATWG error-code or location oracle.
 Element prefixes and namespaces are enums; ordinary attributes have no

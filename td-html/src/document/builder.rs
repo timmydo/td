@@ -53,6 +53,7 @@ impl<'a> Builder<'a> {
             tok,
             doc: Document {
                 nodes: BudgetVec::new(memory)?,
+                generations: BudgetVec::new(memory)?,
                 root,
                 quirks: QuirksMode::NoQuirks,
                 errors: 0,

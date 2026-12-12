@@ -137,8 +137,9 @@ Picture decoding, raw DEFLATE decoding, picture fitting and td-charset's
 whole-input `decode` use the shared reservation path. Their codecs retain
 input/output/work bounds. The raw inflater's legacy String-returning
 wrappers and image encoders are outside the allocation-free error
-guarantee. The HTML document parser, DOM traversal index, CSS syntax/cascade/interner
-and layout storage own their allocations through shared budgets. Their
+guarantee. The HTML document parser and mutable document, DOM traversal
+index, CSS syntax/cascade/interner and layout storage own their
+allocations through shared budgets. Their
 production sources reject recognized unchecked allocations and standard
 heap collection names. Layout outputs retain their own charges while
 overlapping replacements are constructed. CSS tokens may outlive their

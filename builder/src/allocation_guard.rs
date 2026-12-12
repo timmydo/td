@@ -332,6 +332,7 @@ const TREE_STORAGE_SOURCES: &[&str] = &[
     "td-html/src/document/tables.rs",
     "td-html/src/document/formatting.rs",
     "td-html/src/document/foreign.rs",
+    "td-html/src/document/mutable.rs",
 ];
 const LAYOUT_STORAGE_SOURCES: &[&str] = &[
     "td-layout/src/lib.rs",

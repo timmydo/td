@@ -1895,6 +1895,9 @@ td-fs/src/unix_connect.rs	unchecked-growth-or-clone	1
 td-header/src/tests.rs	allocating-conversion	7
 td-header/src/tests.rs	allocation-macro	9
 td-header/src/tests.rs	unchecked-growth-or-clone	1
+td-html/src/document/mutable_tests.rs	allocating-conversion	16
+td-html/src/document/mutable_tests.rs	allocation-macro	52
+td-html/src/document/mutable_tests.rs	unchecked-growth-or-clone	31
 td-html/src/document/tests.rs	allocating-conversion	11
 td-html/src/document/tests.rs	allocation-macro	9
 td-html/src/document/tests.rs	unchecked-growth-or-clone	19

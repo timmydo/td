@@ -1,5 +1,6 @@
 use td_alloc::{BudgetShared, BudgetString, BudgetVec};
-// Immutable arena-indexed HTML documents. Parsing never invokes scripts or I/O.
+// Arena-indexed HTML documents. Parsing never invokes scripts or I/O; the
+// mutable document edits one as the DOM does (td-html/DESIGN.md).
 use crate::html5::{self, ParseError, ParseLimits, Token, Tokenizer};
 use core::num::NonZeroU32;
 mod builder;
@@ -8,20 +9,42 @@ mod tables;
 use modes::ws;
 mod foreign;
 mod formatting;
+pub mod mutable;
+
+// An id packs a slot index under its slot's generation, so it stays four
+// bytes and a parse's ids, all generation 0, are the index plus one.
+const INDEX_BITS: u32 = 18;
+const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
+const _: () = assert!(html5::MAX_NODES <= 1 << INDEX_BITS);
+/// The last generation a slot takes; one more would not fit the id, so a
+/// slot freed at it is retired instead.
+pub const MAX_GENERATION: u16 = (1 << (32 - INDEX_BITS)) - 2;
+// A slot's generation word: the generation, and whether the slot holds no
+// node (vacant) and will never hold one again (retired).
+const GENERATION_MASK: u16 = 0x3fff;
+const VACANT: u16 = 0x8000;
+const RETIRED: u16 = 0x4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(NonZeroU32);
 impl NodeId {
     fn new(index: usize) -> Result<Self, ParseError> {
-        let value = u32::try_from(index)
-            .ok()
-            .and_then(|v| v.checked_add(1))
-            .and_then(NonZeroU32::new)
-            .ok_or(ParseError::Nodes)?;
-        Ok(Self(value))
+        Self::from_parts(index, 0).ok_or(ParseError::Nodes)
+    }
+    fn from_parts(index: usize, generation: u16) -> Option<Self> {
+        let index = u32::try_from(index).ok().filter(|i| *i <= INDEX_MASK)?;
+        if generation > MAX_GENERATION {
+            return None;
+        }
+        let raw = (u32::from(generation) << INDEX_BITS) | index;
+        raw.checked_add(1).and_then(NonZeroU32::new).map(Self)
     }
     pub fn index(self) -> usize {
-        (self.0.get() - 1) as usize
+        ((self.0.get() - 1) & INDEX_MASK) as usize
+    }
+    /// The generation of the slot this id was made for: 0 for a parse's.
+    pub fn generation(self) -> u16 {
+        ((self.0.get() - 1) >> INDEX_BITS) as u16
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +163,9 @@ pub enum QuirksMode {
 #[derive(Debug)]
 pub struct Document {
     nodes: BudgetVec<Node>,
+    // Each slot's generation word, or empty for a parse's, whose slots all
+    // hold generation 0.
+    generations: BudgetVec<u16>,
     root: NodeId,
     quirks: QuirksMode,
     errors: usize,
@@ -153,9 +179,20 @@ impl Document {
     pub fn root(&self) -> NodeId {
         self.root
     }
+    /// The node an id names, or None for an id this document never made,
+    /// one whose node was freed, or one made before its slot was reused.
     pub fn node(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(id.index())
+        let index = id.index();
+        // A vacant slot's word carries a flag no id's generation does.
+        if self.generation_word(index) != id.generation() {
+            return None;
+        }
+        self.nodes.get(index)
     }
+    fn generation_word(&self, index: usize) -> u16 {
+        self.generations.get(index).copied().unwrap_or(0)
+    }
+    /// The arena's slots, a vacant one a mutable document left included.
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -168,9 +205,12 @@ impl Document {
     pub fn errors(&self) -> usize {
         self.errors
     }
+    /// The parse's work; a snapshot's is 0.
     pub fn work(&self) -> usize {
         self.work
     }
+    /// The parse's cumulative charge; a snapshot's is the live charge of
+    /// the mutable document it was copied from.
     pub fn charged_bytes(&self) -> usize {
         self.charged_bytes
     }
@@ -180,11 +220,15 @@ impl Document {
             next: self.node(id).and_then(Node::first_child),
         }
     }
+    /// Every node in allocation order, vacant slots skipped.
     pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| NodeId::new(i).ok().map(|id| (id, n)))
+        self.nodes.iter().enumerate().filter_map(|(i, n)| {
+            let word = self.generation_word(i);
+            if word & VACANT != 0 {
+                return None;
+            }
+            NodeId::from_parts(i, word).map(|id| (id, n))
+        })
     }
 }
 pub struct Children<'a> {
