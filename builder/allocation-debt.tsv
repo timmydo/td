@@ -1703,8 +1703,8 @@ td-dua/src/worker.rs	allocation-macro	1
 td-dua/src/worker.rs	heap-owner	1
 td-editor/src/command.rs	allocation-macro	1
 td-editor/src/command.rs	unchecked-growth-or-clone	5
-td-editor/src/control.rs	allocation-macro	4
-td-editor/src/control.rs	unchecked-growth-or-clone	6
+td-editor/src/control.rs	allocation-macro	2
+td-editor/src/control.rs	unchecked-growth-or-clone	4
 td-editor/src/control_frame.rs	allocation-macro	2
 td-editor/src/control_jobs.rs	allocating-constructor	1
 td-editor/src/control_jobs.rs	allocation-macro	1

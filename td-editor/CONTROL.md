@@ -1187,6 +1187,7 @@ including the line break shown here, are single Tabs on the wire.
 - Each range is one `START,END` field, in ascending document order, with
   scalar-aligned, half-open UTF-8 byte offsets into the normalized text.
   An empty page has one `-` field instead. No word text is copied.
+  The encoder writes counts and ranges directly into the bounded reply.
 
 Validation order is missing tab/revision (`missing-tab`/`stale-revision`),
 limit or zero-scan/nonzero-offset misuse (`invalid-argument`), nonzero scan

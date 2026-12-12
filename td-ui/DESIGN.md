@@ -1102,7 +1102,8 @@ line. The no_std formatter serves both paths. `Refusal::response_into`
 checks the code before writing into caller storage. The worker uses
 this path with `MAX_REFUSAL` bytes. The owned `response` renders any
 code, so consumers pin the grammar in their own tests. `append_response`
-reports failed growth without changing earlier text. If the owned API
+reports failed growth without changing earlier text. `response_in`
+reuses a caller's buffer, replacing its contents. If the owned API
 cannot allocate even the diagnostic, it returns an empty string. The
 transport refuses to frame it and closes without a reply. Replay returns
 `ErrorKind::Other` without boxing a diagnostic for an empty reply.

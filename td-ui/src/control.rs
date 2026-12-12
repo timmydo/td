@@ -22,10 +22,15 @@ impl<E: ErrorCode> Refusal<E> {
     /// `1 ID error CODE HEX`, the diagnostic being the code's own bytes.
     /// If even the error line cannot grow, the empty result fails framing.
     pub fn response(&self) -> String {
+        self.response_in(String::new())
+    }
+
+    /// Replace the contents of a caller buffer with a refusal or an empty line.
+    pub fn response_in(&self, mut out: String) -> String {
         let admission = td_alloc::Alloc::UNLIMITED;
-        let mut out = String::new();
+        out.clear();
         if self.append_response(&admission, &mut out).is_err() {
-            return String::new();
+            out.clear();
         }
         out
     }

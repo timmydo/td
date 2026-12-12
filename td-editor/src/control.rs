@@ -2,7 +2,6 @@
 //! and revision-checked edits. No listener or I/O.
 
 use crate::{Error, Result};
-use std::fmt::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use td_ui::editor::{Controller, Event};
@@ -725,7 +724,7 @@ impl Request {
         let mut out = String::new();
         match self.response_into(ui, &mut Reply::new(&mut out)) {
             Ok(()) => out,
-            Err(error) => Refusal { id: self.id, error }.response(),
+            Err(error) => Refusal { id: self.id, error }.response_in(out),
         }
     }
 
@@ -801,12 +800,25 @@ impl Request {
             )
     }
 
+    /// Consume one caller buffer. Only complete replies leave this method.
+    pub(crate) fn answer(
+        &self,
+        mut storage: String,
+        body: impl FnOnce(&mut Reply<'_>) -> Result<()>,
+    ) -> String {
+        storage.clear();
+        match Reply::new(&mut storage).success(self.id, body) {
+            Ok(()) => storage,
+            Err(error) => Refusal { id: self.id, error }.response_in(storage),
+        }
+    }
+
     pub(crate) fn spelling_response(
         &self,
         ui: &Controller,
         spelling: &crate::spelling::WindowState,
     ) -> String {
-        let result = (|| {
+        self.answer(String::new(), |out| {
             let Operation::SpellingResults {
                 tab,
                 revision,
@@ -828,39 +840,37 @@ impl Request {
             let page = remaining
                 .get(..remaining.len().min(limit))
                 .ok_or(Error::InvalidPosition)?;
-            let counts = snapshot.counts.map_or_else(
-                || "-\t-\t-\t-".into(),
-                |counts| {
-                    format!(
-                        "{}\t{}\t{}\t{}",
-                        counts.checked,
-                        counts.unknown,
-                        counts.skipped,
-                        u8::from(counts.truncated)
-                    )
-                },
-            );
-            let mut body = format!(
-                "{tab}\t{revision}\t{}\t{}\t{}\t{}\t{counts}",
+            write!(
+                out,
+                "{tab}\t{revision}\t{}\t{}\t{}\t{}",
                 snapshot.scan,
                 snapshot.status.code(),
                 offset + page.len(),
                 snapshot.marks.len()
-            );
-            if page.is_empty() {
-                body.push_str("\t-");
+            )?;
+            if let Some(counts) = snapshot.counts {
+                write!(
+                    out,
+                    "\t{}\t{}\t{}\t{}",
+                    counts.checked,
+                    counts.unknown,
+                    counts.skipped,
+                    u8::from(counts.truncated)
+                )?;
             } else {
-                body.reserve(page.len() * 42); // Tab plus two maximum-width u64 offsets.
+                write!(out, "\t-\t-\t-\t-")?;
+            }
+            if page.is_empty() {
+                write!(out, "\t-")?;
+            } else {
+                // A tab, two decimal u64 offsets and their comma.
+                out.reserve_bytes(page.len().checked_mul(42).ok_or(Error::Limit)?)?;
                 for range in page {
-                    write!(body, "\t{},{}", range.start, range.end).map_err(|_| Error::Protocol)?;
+                    write!(out, "\t{},{}", range.start, range.end)?;
                 }
             }
-            Ok(body)
-        })();
-        match result {
-            Ok(body) => td_ui::control::ok(self.id, &body),
-            Err(error) => Refusal { id: self.id, error }.response(),
-        }
+            Ok(())
+        })
     }
 
     /// Native modal/liveness admission belongs to the adapter. No file or
@@ -2903,5 +2913,32 @@ mod tests {
             Err(Error::Limit)
         );
         assert_eq!(out.len(), original_len);
+    }
+
+    #[test]
+    fn answer_reuses_storage_and_discards_a_failed_body() {
+        let request = Request::parse(b"1\t87\tstate").unwrap();
+        let mut storage = String::with_capacity(128);
+        storage.push_str("old");
+        let ptr = storage.as_ptr();
+        let line = request.answer(storage, |out| {
+            write!(out, "done")?;
+            Ok(())
+        });
+        assert_eq!(line.as_ptr(), ptr);
+        assert_eq!(line, "1\t87\tok\tdone");
+        let refused = request.answer(line, |out| {
+            write!(out, "partial")?;
+            Err(Error::Limit)
+        });
+        assert_eq!(refused.as_ptr(), ptr);
+        assert_eq!(
+            refused,
+            Refusal {
+                id: 87,
+                error: Error::Limit
+            }
+            .response()
+        );
     }
 }
