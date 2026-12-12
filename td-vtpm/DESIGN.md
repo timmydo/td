@@ -4,13 +4,13 @@ td-vtpm is td's own software TPM 2.0. It is to replace swtpm, which
 td cannot build: swtpm and libtpms need OpenSSL, GLib, json-glib and
 GnuTLS, none of which td builds, so every swtpm test runs on a host
 tool from outside td's graph. Today td-vtpm implements the commands
-firmware and a guest kernel send at boot and td's objects, sessions and
-policies (below), and td-vmm presents it to UEFI guests
-(`td-vmm/DESIGN.md`, "UEFI boot"). td's TPM tests running against it
-in process in place of swtpm follow with its remaining commands. It
-implements only the part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1 to
-3) that td, its firmware and its kernel use, and answers anything else
-as unimplemented.
+firmware and a guest kernel send at boot and td's objects, sessions,
+policies and lockout hierarchy (below), and td-vmm presents it to UEFI
+guests (`td-vmm/DESIGN.md`, "UEFI boot"). td's TPM tests running
+against it in process in place of swtpm follow with its remaining
+commands. It implements only the part of TPM 2.0 (TCG TPM 2.0 Library,
+Parts 1 to 3) that td, its firmware and its kernel use, and answers
+anything else as unimplemented.
 
 It is `std`, because td-primitives, its cryptography, is; it forbids
 `unsafe` and adds no syscall surface to `UNSAFE.md`. Its one
@@ -62,26 +62,31 @@ resetting it: the next `Startup` sees a non-orderly shutdown.
 ## Persistent state
 
 `save` writes, in order: the magic `TDVTPM`, a 16-bit format version
-(1), the 16-bit length of the body, the body, and SHA-256 over
+(2), the 16-bit length of the body, the body, and SHA-256 over
 everything before it. `restore` refuses a wrong magic, an unknown
 version, a length that disagrees with the input, a body that does not
 parse exactly, or a digest that does not match, so a torn or
 corrupted file is refused rather than half-read. The caller makes
 writes atomic (td-vmm writes a temporary file, syncs it and renames
 it over the old one); the digest guards what reaches the disk anyway.
-There is one version. A later field is a new version, and `restore`
-refuses an older one rather than migrating it: the state is a test
-or VM fixture, and a caller that changes versions starts a fresh TPM.
+A later field is a new version, and `restore` refuses an older one
+rather than migrating it: the state is a test or VM fixture, and a
+caller that changes versions starts a fresh TPM. Version 1, before
+the owner and endorsement proofs, the lockout authPolicy and
+`disableClear`, is refused like any other: td-vmm answers a state
+file of it with "refused TPM state", and its caller passes a fresh
+path for a new TPM.
 
-The body holds the three primary seeds, the owner, endorsement and
-lockout authorization values, the dictionary-attack counter and
-parameters, whether a failed lockout authorization has disabled the
-next, whether the last shutdown was orderly, whether a DA-protected
-entity was authorized since `Startup`, and what an orderly
-`Shutdown(STATE)` saved: the PCR values a Resume keeps, the PCR
-update counter, the platform authorization, the `shEnable`,
-`ehEnable` and `phEnableNV` enables, and the null seed. `restore`
-refuses an enable bit outside those four.
+The body holds the three primary seeds, the owner and endorsement
+proofs, the owner, endorsement and lockout authorization values, the
+dictionary-attack counter and parameters, whether a failed lockout
+authorization has disabled the next, whether the last shutdown was
+orderly, whether a DA-protected entity was authorized since
+`Startup`, `disableClear`, the lockout hierarchy's authPolicy if one
+is set, and what an orderly `Shutdown(STATE)` saved: the PCR values a
+Resume keeps, the PCR update counter, the platform authorization, the
+`shEnable`, `ehEnable` and `phEnableNV` enables, and the null seed.
+`restore` refuses an enable bit outside those four.
 
 ## Commands
 
@@ -108,12 +113,17 @@ refuses an enable bit outside those four.
 | 0x16b | PolicyAuthValue | |
 | 0x16c | PolicyCommandCode | |
 | 0x189 | PolicyGetDigest | |
+| 0x126 | Clear | Under the lockout or platform authorization; "Lockout hierarchy" says what it resets |
+| 0x127 | ClearControl | The lockout authorization only disables `Clear`; the platform's also enables it |
+| 0x12e | SetPrimaryPolicy | The lockout hierarchy's authPolicy: a SHA-256 digest, or empty with `TPM_ALG_NULL` |
+| 0x139 | DictionaryAttackLockReset | The failure count to zero |
+| 0x13a | DictionaryAttackParameters | Keeps the failure count, as the reference implementation does after its errata |
 
 This is the set firmware and a Linux kernel without
 `CONFIG_TCG_TPM2_HMAC` issue at boot, td-boot's PCR 11 and
-td-protector's PCR 12 extensions, and td-tpm's PCR-policy and
-PIN-authorized seals. The rest of td's use (the lockout hierarchy that
-td-tpm takes, the FIDO guest tests' signer and the kernel's resource
+td-protector's PCR 12 extensions, td-tpm's PCR-policy and
+PIN-authorized seals, and the lockout hierarchy td-tpm takes. The rest
+of td's use (the FIDO guest tests' signer and the kernel's resource
 manager) is specified here and not yet implemented; until each is, it
 answers like any unknown command:
 
@@ -123,11 +133,6 @@ answers like any unknown command:
 | 0x177 | VerifySignature | ECDSA with SHA-256 |
 | 0x15d | Sign | ECDSA with SHA-256, for the FIDO guest tests |
 | 0x162, 0x161 | ContextSave, ContextLoad | The kernel's resource manager swaps every object and session through these |
-| 0x12e | SetPrimaryPolicy | |
-| 0x13a | DictionaryAttackParameters | |
-| 0x139 | DictionaryAttackLockReset | |
-| 0x126 | Clear | |
-| 0x127 | ClearControl | |
 
 Every other command code answers `TPM_RC_COMMAND_CODE` (0x143). An
 error response is the tag 0x8001, the length 10 and the response
@@ -180,9 +185,11 @@ the data; a private area another parent wrapped, or any changed byte,
 answers `TPM_RC_INTEGRITY` for the private parameter (0x1df), as
 swtpm does. Creation data names no PCRs, the locality, the parent and
 outsideInfo of at most 64 bytes; the creation ticket's digest is an
-HMAC over the ticket tag, the Name and the creation hash, keyed with a
-proof KDFa derives from the hierarchy's seed, the null hierarchy's
-included. Three objects are loaded at once.
+HMAC over the ticket tag, the Name and the creation hash, keyed with
+the hierarchy's proof: the owner's and the endorsement's are drawn at
+manufacture and again by `Clear`, and the platform's and the null
+hierarchy's are KDFa of their seeds, so the null proof changes at each
+TPM Reset. Three objects are loaded at once.
 
 **Sessions.** `StartAuthSession` takes a 16- to 32-byte caller nonce
 and answers a 32-byte TPM nonce. Bound sessions are not implemented:
@@ -231,8 +238,8 @@ A policy session without `PolicyAuthValue` is keyed by its sessionKey
 alone too, and its failure, like that of a session that authorizes
 nothing, answers `TPM_RC_BAD_AUTH` and counts nothing: it says nothing
 of the authorization value (the reference's `IncrementLockout`, where
-`includeAuth` is clear). A policy session then needs a non-empty entity policy
-(`TPM_RC_AUTH_UNAVAILABLE`, 0x12f), its digest equal to it
+`includeAuth` is clear). A policy session then needs a non-empty
+entity policy (`TPM_RC_AUTH_UNAVAILABLE`, 0x12f), its digest equal to it
 (`TPM_RC_POLICY_FAIL`, 0x99d for the first session), any recorded
 command code equal to this command's (`TPM_RC_POLICY_CC`) and the PCR
 update counter unchanged since `PolicyPCR` (`TPM_RC_PCR_CHANGED`),
@@ -289,6 +296,30 @@ at its limit. libtpms, which td's swtpm oracles in td-tpm,
 td-protector and td-secret ran on, is the reference implementation, so
 those oracles' expectations carry over.
 
+**Lockout hierarchy.** The lockout authorization admits the
+dictionary-attack commands and, with the platform's, `Clear` and
+`ClearControl`. Its authPolicy, which `SetPrimaryPolicy` sets and
+empties, admits a policy session instead; with no authPolicy a policy
+session answers `TPM_RC_AUTH_UNAVAILABLE` (0x12f), and either refusal
+costs the lockout authorization nothing. `Clear` answers
+`TPM_RC_DISABLED` (0x120) while `disableClear` is set. Otherwise it
+draws a new storage seed, so every storage key changes and nothing
+sealed under the old one loads; draws new owner and endorsement
+proofs, so no ticket of either hierarchy verifies, as the reference's
+new `shProof` and `ehProof` do; empties the owner, endorsement and
+lockout authorization values and the lockout authPolicy; ends a
+disabled lockout authorization; restores the dictionary-attack
+defaults with a zero count; sets `shEnable` and `ehEnable`; and
+flushes the loaded objects of the storage and endorsement
+hierarchies. The endorsement seed is kept. `ClearControl(NO)` under
+the lockout authorization answers a bare `TPM_RC_AUTH_FAIL` (0x08e,
+no session number) and counts nothing, as libtpms's `ClearControl`
+does. `SetPrimaryPolicy` keeps only the lockout hierarchy's policy;
+another hierarchy answers `TPM_RC_VALUE` for its handle (0x184) before
+any authorization.
+TPMA_PERMANENT reports `disableClear` beside the three
+authorizations-set bits and `inLockout`.
+
 **Primary keys.** A primary key is derived, not stored. Its private
 scalar is the first KDFa(SHA-256) output, keyed with the hierarchy's
 seed over the label "td-vtpm primary", the SHA-256 of the public
@@ -312,16 +343,21 @@ sessions are tracked, loaded or saved; another answers
 
 Each command has unit tests over exact bytes, including the response
 codes td handles specially. The persistent state round-trips, and a
-flipped bit, a short file, an unknown version, a wrong magic and an
-unknown enable bit are each refused. Resume, Restart and Reset are
-tested for their PCRs, enables, null seed and `orderly` report.
+flipped bit, a short file, a newer version, version 1, a wrong magic
+and an unknown enable bit are each refused. Resume, Restart and Reset
+are tested for their PCRs, enables, null seed and `orderly` report.
 td-tpm's `tests/session_vectors.txt`, from an independent Python model
 of the TPM side, is replayed (`src/tests/vectors.rs`): the salt and both
 sessionKeys, CFB both ways, and the trial policy digest are the
 model's; `Unseal` in the salted policy session with the vector's
 object and nonces answers the model's reply byte for byte; and
 `Create` in the salted HMAC session decrypts the sensitive area and
-answers with an HMAC the model's key verifies.
+answers with an HMAC the model's key verifies. HierarchyChangeAuth,
+SetPrimaryPolicy, DictionaryAttackParameters,
+DictionaryAttackLockReset and Clear, each the first command in the
+vector's salted HMAC session on the lockout hierarchy, answer the
+model's replies byte for byte, the first keyed with the new value and
+Clear's with the empty one it leaves.
 
 `src/tests/execute.rs` drives every object, session, policy and
 dictionary-attack command through `execute` with a client
@@ -346,3 +382,17 @@ sessions' nonces; audit bits and idle extra sessions are refused; with
 an empty key and value an empty HMAC gets an empty one back and the
 empty key's HMAC gets that key's back; disabling a hierarchy flushes
 its objects; and `GetCapability` reports loaded handles and counts.
+
+`src/tests/lockout.rs` holds the lockout hierarchy the same way:
+`ClearControl(YES)` makes `Clear` answer 0x120, the lockout
+authorization cannot undo it (0x08e) and the platform's can, and a
+value other than YES or NO answers 0x1c4; `Clear` empties the values
+and the lockout policy, restores the DA defaults, flushes owner and
+endorsement objects but not the platform's, and voids endorsement
+tickets though the endorsement primary comes back the same; a platform
+`Clear` ends a disabled lockout authorization; a lockout policy
+answers 0x12f until set and then admits a policy session, whose
+restarted policy answers 0x99d; `SetPrimaryPolicy` refuses another
+hierarchy (0x184), a wrong size (0x1d5) and another hash (0x2c3); and
+`DictionaryAttackParameters` keeps the count, which
+`DictionaryAttackLockReset` clears.

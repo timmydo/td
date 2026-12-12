@@ -3,8 +3,8 @@
 
 use crate::crypto::{derive_scalar, digest, kdfa, public_point, Zeroing};
 use crate::object::{
-    self, creation, parse_public, proof, sealed, with_unique, Creator, Kind, Object, Secret,
-    OUTSIDE_MAX, PUBLIC_MAX, SEALED_MAX, SENSITIVE_DATA_ORIGIN, TRANSIENT,
+    self, creation, parse_public, sealed, with_unique, Creator, Kind, Object, Secret, OUTSIDE_MAX,
+    PUBLIC_MAX, SEALED_MAX, SENSITIVE_DATA_ORIGIN, TRANSIENT,
 };
 use crate::state::Auth;
 use crate::wire::Reader;
@@ -74,7 +74,7 @@ pub(crate) fn create_primary(tpm: &mut Tpm, call: &mut Call<'_, '_>) -> Result<(
     let scalar = derive_scalar(seed, b"td-vtpm primary", &context).ok_or(rc::FAILURE)?;
     let (x, y) = public_point(&scalar.0).ok_or(rc::FAILURE)?;
     let protection = Zeroing(kdfa(seed, b"td-vtpm storage", &[&context], &[]));
-    let hierarchy_proof = proof(seed);
+    let hierarchy_proof = tpm.hierarchy_proof(hierarchy);
     let mut full = [0u8; PUBLIC_MAX];
     let len = with_unique(public, parsed.unique_at, &[&x, &y], &mut full).ok_or(rc::FAILURE)?;
     let parent = hierarchy.to_be_bytes();
@@ -154,7 +154,7 @@ pub(crate) fn create(tpm: &mut Tpm, call: &mut Call<'_, '_>) -> Result<(), u32> 
         name: &parent.name,
         qualified: &parent.qualified,
         hierarchy: parent.hierarchy,
-        proof: proof(tpm.hierarchy_seed(parent.hierarchy)),
+        proof: tpm.hierarchy_proof(parent.hierarchy),
     };
     creation(call.out, call.locality, &creator, &child.name, outside).ok_or(fail)
 }

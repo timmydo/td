@@ -254,3 +254,64 @@ fn create_in_the_salted_hmac_session_decrypts_and_answers_with_a_valid_hmac() {
         [&[0, 32][..], &unique].concat()[..]
     );
 }
+
+#[test]
+fn the_lockout_commands_in_a_salted_hmac_session_answer_the_models_replies_exactly() {
+    let lockout = vector("lockout_auth");
+    for (label, before) in [
+        ("change_auth", &[][..]),
+        ("set_primary_policy", &lockout[..]),
+        ("da_parameters", &lockout[..]),
+        ("lock_reset", &lockout[..]),
+        ("clear", &lockout[..]),
+    ] {
+        let mut script = Script {
+            queue: VecDeque::new(),
+            now: 0,
+        };
+        let mut tpm = started(&mut script);
+        tpm.persistent.lockout_auth = Auth::new(before).unwrap();
+        tpm.sessions[0] = Some(session(
+            Kind::Hmac,
+            array("hmac_key"),
+            array("hmac_nonce_tpm"),
+        ));
+        let mut command = vector(label);
+        let at = 10 + 4 + 4;
+        assert_eq!(command[at..at + 4], [3, 0, 0, 0], "{label}");
+        command[at] = 2;
+        if label == "clear" {
+            // The new storage seed, then the owner and endorsement proofs.
+            for byte in [0x33, 0x34, 0x35] {
+                script.queue.push_back(vec![byte; 32]);
+            }
+        }
+        script
+            .queue
+            .push_back(vector(&format!("{label}_reply_tpm")));
+        tpm.persistent.dictionary.failed = 2;
+        tpm.persistent.lockout_policy = Some([4; 32]);
+        let reply = run(&mut tpm, &mut script, &command);
+        assert_eq!(reply, vector(&format!("{label}_reply")), "{label}");
+        let state = &tpm.persistent;
+        match label {
+            "change_auth" => assert_eq!(state.lockout_auth.value(), &lockout[..31]),
+            "set_primary_policy" => assert_eq!(state.lockout_policy, None),
+            "da_parameters" => {
+                // The count is kept, as after the reference's errata.
+                let dictionary = state.dictionary;
+                let values = (dictionary.failed, dictionary.max, dictionary.recovery);
+                assert_eq!(values, (2, 32, 600));
+                assert_eq!(dictionary.lockout_recovery, 86400);
+            }
+            "lock_reset" => assert_eq!(state.dictionary.failed, 0),
+            _ => {
+                assert_eq!(state.lockout_auth.value(), b"");
+                assert_eq!(state.storage_seed, [0x33; 32]);
+                assert_eq!(state.owner_proof, [0x34; 32]);
+                assert_eq!(state.endorsement_proof, [0x35; 32]);
+                assert_eq!(state.lockout_policy, None);
+            }
+        }
+    }
+}

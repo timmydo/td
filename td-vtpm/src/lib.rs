@@ -8,6 +8,10 @@ mod crypto;
 #[cfg(test)]
 #[path = "tests/execute.rs"]
 mod execute;
+mod hierarchy;
+#[cfg(test)]
+#[path = "tests/lockout.rs"]
+mod lockout;
 mod object;
 mod objects;
 mod pcr;
@@ -116,15 +120,17 @@ pub struct Tpm {
 impl Tpm {
     /// A new TPM: fresh seeds, empty authorizations, default parameters.
     pub fn manufacture(env: &mut dyn Environment) -> Self {
-        let mut seeds = [[0; SEED]; 3];
+        let mut seeds = [[0; SEED]; 5];
         for seed in &mut seeds {
             env.random(seed);
         }
-        let [endorsement_seed, storage_seed, platform_seed] = seeds;
+        let [endorsement_seed, storage_seed, platform_seed, owner_proof, endorsement_proof] = seeds;
         Self::from_persistent(Persistent {
             endorsement_seed,
             storage_seed,
             platform_seed,
+            owner_proof,
+            endorsement_proof,
             owner_auth: Auth::EMPTY,
             endorsement_auth: Auth::EMPTY,
             lockout_auth: Auth::EMPTY,
@@ -132,6 +138,8 @@ impl Tpm {
             lockout_disabled: false,
             orderly: true,
             da_used: false,
+            lockout_policy: None,
+            disable_clear: false,
             saved: None,
         })
     }
@@ -448,6 +456,8 @@ impl Tpm {
             Handle::Hierarchy => matches!(handle, OWNER | ENDORSEMENT | PLATFORM),
             Handle::HierarchyAuth => matches!(handle, LOCKOUT | OWNER | ENDORSEMENT | PLATFORM),
             Handle::Primary => matches!(handle, OWNER | ENDORSEMENT | PLATFORM | NULL),
+            Handle::Lockout => handle == LOCKOUT,
+            Handle::LockoutOrPlatform => matches!(handle, LOCKOUT | PLATFORM),
             Handle::Object => return self.object(handle).map(|_| ()).map_err(|_| reference(n)),
             Handle::KeyOrNull => {
                 if handle == NULL {
@@ -592,6 +602,9 @@ impl Tpm {
 
     /// An entity's authorization policy; empty where none is set.
     fn entity_policy(&self, handle: u32) -> &[u8] {
+        if handle == LOCKOUT {
+            return self.persistent.lockout_policy();
+        }
         match self.object(handle) {
             Ok(object) => object.policy(),
             Err(_) => &[],
@@ -816,13 +829,26 @@ impl Tpm {
             .ok_or(rc::handle(rc::HANDLE, 1))
     }
 
-    /// The seed of a hierarchy: a primary's source and its tickets' proof.
+    /// The seed of a hierarchy: its primaries' source.
     pub(crate) fn hierarchy_seed(&self, hierarchy: u32) -> &[u8; SEED] {
         match hierarchy {
             OWNER => &self.persistent.storage_seed,
             ENDORSEMENT => &self.persistent.endorsement_seed,
             PLATFORM => &self.persistent.platform_seed,
             _ => &self.null_seed,
+        }
+    }
+
+    /// A hierarchy's proof, which keys its tickets. The owner's and the
+    /// endorsement's are drawn at manufacture and again by Clear, so
+    /// Clear voids their tickets as it does in the reference; the
+    /// platform's and the null hierarchy's derive from their seeds, so
+    /// the null proof changes at each TPM Reset.
+    pub(crate) fn hierarchy_proof(&self, hierarchy: u32) -> [u8; DIGEST] {
+        match hierarchy {
+            OWNER => self.persistent.owner_proof,
+            ENDORSEMENT => self.persistent.endorsement_proof,
+            _ => object::proof(self.hierarchy_seed(hierarchy)),
         }
     }
 
@@ -904,6 +930,8 @@ pub(crate) enum Handle {
     Hierarchy,
     HierarchyAuth,
     Primary,
+    Lockout,
+    LockoutOrPlatform,
     Object,
     KeyOrNull,
     BindNull,
@@ -951,6 +979,8 @@ const PCR: &[Handle] = &[Handle::Pcr];
 const HIERARCHY: &[Handle] = &[Handle::Hierarchy];
 const HIERARCHY_AUTH: &[Handle] = &[Handle::HierarchyAuth];
 const PRIMARY: &[Handle] = &[Handle::Primary];
+const LOCKOUT_ONLY: &[Handle] = &[Handle::Lockout];
+const CLEARING: &[Handle] = &[Handle::LockoutOrPlatform];
 const OBJECT: &[Handle] = &[Handle::Object];
 const SESSION_START: &[Handle] = &[Handle::KeyOrNull, Handle::BindNull];
 const POLICY: &[Handle] = &[Handle::PolicySession];
@@ -958,7 +988,16 @@ const POLICY: &[Handle] = &[Handle::PolicySession];
 /// Every command, in increasing order of its code.
 pub(crate) const COMMANDS: &[Command] = &[
     authorized(0x121, HIERARCHY, NV | EXTENSIVE, 0, hierarchy_control),
+    authorized(0x126, CLEARING, NV | EXTENSIVE, 0, hierarchy::clear),
+    authorized(0x127, CLEARING, NV, 0, hierarchy::clear_control),
     authorized(0x129, HIERARCHY_AUTH, NV, DECRYPTS, hierarchy_change_auth),
+    authorized(
+        0x12e,
+        LOCKOUT_ONLY,
+        NV,
+        DECRYPTS,
+        hierarchy::set_primary_policy,
+    ),
     authorized(
         0x131,
         PRIMARY,
@@ -966,6 +1005,8 @@ pub(crate) const COMMANDS: &[Command] = &[
         RHANDLE | DECRYPTS | ENCRYPTS,
         objects::create_primary,
     ),
+    authorized(0x139, LOCKOUT_ONLY, NV, 0, hierarchy::lock_reset),
+    authorized(0x13a, LOCKOUT_ONLY, NV, 0, hierarchy::parameters),
     open(0x142, NONE, NV, 0, incremental_self_test),
     open(0x143, NONE, NV, 0, self_test),
     open(STARTUP, NONE, NV, 0, startup),

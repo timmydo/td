@@ -7,6 +7,7 @@ pub(crate) const BAD_TAG: u32 = 0x01e;
 // Format zero.
 pub(crate) const INITIALIZE: u32 = 0x100;
 pub(crate) const FAILURE: u32 = 0x101;
+pub(crate) const DISABLED: u32 = 0x120;
 pub(crate) const AUTH_TYPE: u32 = 0x124;
 pub(crate) const AUTH_MISSING: u32 = 0x125;
 pub(crate) const COMMAND_SIZE: u32 = 0x142;

@@ -260,12 +260,14 @@ fn resolve(tpm: &Tpm, value: Value) -> u32 {
     match value {
         Value::Fixed(value) => value,
         Value::Permanent => {
-            // tpmGeneratedEPS, and the three authorizations set and inLockout.
+            // tpmGeneratedEPS, the three authorizations set, disableClear
+            // and inLockout.
             let mut permanent = 1 << 10;
             for (bit, set) in [
                 (0, !state.owner_auth.value().is_empty()),
                 (1, !state.endorsement_auth.value().is_empty()),
                 (2, !state.lockout_auth.value().is_empty()),
+                (8, state.disable_clear),
                 (9, dictionary.in_lockout()),
             ] {
                 if set {

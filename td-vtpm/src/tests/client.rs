@@ -12,10 +12,18 @@ use td_primitives::sha::{Digest, Sha256};
 
 pub(crate) const OWNER: u32 = 0x4000_0001;
 pub(crate) const NULL: u32 = 0x4000_0007;
+pub(crate) const LOCKOUT: u32 = 0x4000_000a;
 pub(crate) const PASSWORD: u32 = 0x4000_0009;
 pub(crate) const ENDORSEMENT: u32 = 0x4000_000b;
+pub(crate) const PLATFORM: u32 = 0x4000_000c;
 
+pub(crate) const CLEAR: u32 = 0x126;
+pub(crate) const CLEAR_CONTROL: u32 = 0x127;
+pub(crate) const HIERARCHY_CHANGE_AUTH: u32 = 0x129;
+pub(crate) const SET_PRIMARY_POLICY: u32 = 0x12e;
 pub(crate) const CREATE_PRIMARY: u32 = 0x131;
+pub(crate) const LOCK_RESET: u32 = 0x139;
+pub(crate) const DA_PARAMETERS: u32 = 0x13a;
 pub(crate) const CREATE: u32 = 0x153;
 pub(crate) const LOAD: u32 = 0x157;
 pub(crate) const UNSEAL: u32 = 0x15e;
@@ -660,13 +668,26 @@ impl Client {
         .ok();
     }
 
-    /// Sets the dictionary-attack parameters, keeping the count, as
-    /// TPM2_DictionaryAttackParameters does.
+    /// A command on the lockout or platform hierarchy under a password.
+    pub(crate) fn hierarchy_call(
+        &mut self,
+        code: u32,
+        hierarchy: u32,
+        password: &[u8],
+        params: &[u8],
+    ) -> Reply {
+        let entity = permanent(hierarchy);
+        let uses = &mut [Use::Password(password)];
+        self.call(code, &[&entity], uses, params, false)
+    }
+
+    /// TPM2_DictionaryAttackParameters under an empty lockout password.
     pub(crate) fn da_parameters(&mut self, max: u32, recovery: u32, lockout_recovery: u32) {
-        let dictionary = &mut self.tpm.persistent.dictionary;
-        dictionary.max = max;
-        dictionary.recovery = recovery;
-        dictionary.lockout_recovery = lockout_recovery;
+        let mut params = max.to_be_bytes().to_vec();
+        params.extend_from_slice(&recovery.to_be_bytes());
+        params.extend_from_slice(&lockout_recovery.to_be_bytes());
+        self.hierarchy_call(DA_PARAMETERS, LOCKOUT, b"", &params)
+            .ok();
     }
 
     /// One TPM property's value.

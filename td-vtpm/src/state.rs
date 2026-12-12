@@ -8,10 +8,10 @@ use td_primitives::sha::{Digest, Sha256};
 
 pub(crate) const SEED: usize = 32;
 const MAGIC: &[u8; 6] = b"TDVTPM";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const AUTH_LEN: usize = 1 + DIGEST;
 const SAVED_LEN: usize = PCRS_KEPT * DIGEST + 4 + AUTH_LEN + 1 + SEED;
-const BODY_MAX: usize = 3 * SEED + 3 * AUTH_LEN + 16 + 3 + 1 + SAVED_LEN;
+const BODY_MAX: usize = 5 * SEED + 3 * AUTH_LEN + 16 + 4 + (1 + DIGEST) + 1 + SAVED_LEN;
 const HEADER_LEN: usize = MAGIC.len() + 2 + 2;
 
 /// The longest state `save` writes.
@@ -138,6 +138,10 @@ pub(crate) struct Persistent {
     pub(crate) endorsement_seed: [u8; SEED],
     pub(crate) storage_seed: [u8; SEED],
     pub(crate) platform_seed: [u8; SEED],
+    /// The owner and endorsement hierarchies' proofs, which key their
+    /// tickets; Clear draws both anew.
+    pub(crate) owner_proof: [u8; SEED],
+    pub(crate) endorsement_proof: [u8; SEED],
     pub(crate) owner_auth: Auth,
     pub(crate) endorsement_auth: Auth,
     pub(crate) lockout_auth: Auth,
@@ -150,10 +154,20 @@ pub(crate) struct Persistent {
     /// alone clears it; an unclean stop then counts one failure (the
     /// reference's USE_DA_USED).
     pub(crate) da_used: bool,
+    /// The lockout hierarchy's authPolicy, from SetPrimaryPolicy.
+    pub(crate) lockout_policy: Option<[u8; DIGEST]>,
+    /// TPMA_PERMANENT's disableClear: ClearControl(YES) refuses Clear.
+    pub(crate) disable_clear: bool,
     pub(crate) saved: Option<Saved>,
 }
 
 impl Persistent {
+    pub(crate) fn lockout_policy(&self) -> &[u8] {
+        self.lockout_policy
+            .as_ref()
+            .map_or(&[], |policy| policy.as_slice())
+    }
+
     pub(crate) fn save(&self, out: &mut [u8; STATE_MAX]) -> Option<usize> {
         let mut writer = Writer::new(out);
         writer.bytes(MAGIC)?;
@@ -165,6 +179,8 @@ impl Persistent {
             &self.endorsement_seed,
             &self.storage_seed,
             &self.platform_seed,
+            &self.owner_proof,
+            &self.endorsement_proof,
         ] {
             writer.bytes(seed)?;
         }
@@ -180,8 +196,20 @@ impl Persistent {
         for value in [failed, max, recovery, lockout_recovery] {
             writer.u32(value)?;
         }
-        for flag in [self.lockout_disabled, self.orderly, self.da_used] {
+        for flag in [
+            self.lockout_disabled,
+            self.orderly,
+            self.da_used,
+            self.disable_clear,
+        ] {
             writer.u8(u8::from(flag))?;
+        }
+        match &self.lockout_policy {
+            None => writer.u8(0)?,
+            Some(policy) => {
+                writer.u8(1)?;
+                writer.bytes(policy)?;
+            }
         }
         match &self.saved {
             None => writer.u8(0)?,
@@ -225,6 +253,8 @@ impl Persistent {
             endorsement_seed: seed(&mut input)?,
             storage_seed: seed(&mut input)?,
             platform_seed: seed(&mut input)?,
+            owner_proof: seed(&mut input)?,
+            endorsement_proof: seed(&mut input)?,
             owner_auth: Auth::read(&mut input)?,
             endorsement_auth: Auth::read(&mut input)?,
             lockout_auth: Auth::read(&mut input)?,
@@ -237,8 +267,13 @@ impl Persistent {
             lockout_disabled: flag(&mut input)?,
             orderly: flag(&mut input)?,
             da_used: flag(&mut input)?,
+            disable_clear: flag(&mut input)?,
+            lockout_policy: None,
             saved: None,
         };
+        if flag(&mut input)? {
+            state.lockout_policy = Some(input.take(DIGEST)?.try_into().ok()?);
+        }
         if flag(&mut input)? {
             let mut pcrs = [[0; DIGEST]; PCRS_KEPT];
             for pcr in &mut pcrs {
@@ -278,6 +313,8 @@ impl Drop for Persistent {
             &mut self.endorsement_seed,
             &mut self.storage_seed,
             &mut self.platform_seed,
+            &mut self.owner_proof,
+            &mut self.endorsement_proof,
         ] {
             ct::zero(seed);
         }
@@ -294,6 +331,8 @@ mod tests {
             endorsement_seed: [1; SEED],
             storage_seed: [2; SEED],
             platform_seed: [3; SEED],
+            owner_proof: [5; SEED],
+            endorsement_proof: [6; SEED],
             owner_auth: Auth::new(b"owner").unwrap(),
             endorsement_auth: Auth::EMPTY,
             lockout_auth: Auth::new(&[7; 32]).unwrap(),
@@ -306,6 +345,8 @@ mod tests {
             lockout_disabled: true,
             orderly: false,
             da_used: true,
+            disable_clear: true,
+            lockout_policy: Some([5; DIGEST]),
             saved: saved.then(|| Saved {
                 pcrs: [[9; DIGEST]; PCRS_KEPT],
                 update_counter: 41,
@@ -349,10 +390,12 @@ mod tests {
         for cut in 0..len {
             assert!(Persistent::restore(&good[..cut]).is_none(), "cut at {cut}");
         }
-        // A newer version, another magic or an unknown enable bit is
+        // A newer or older version (1, before the proofs, the lockout policy
+        // and disableClear), another magic or an unknown enable bit is
         // refused even with a valid digest.
         let enables_at = len - DIGEST - SEED - 1;
-        for (at, value) in [(6, 1u8), (7, 2), (0, b'X'), (enables_at, 0x1a)] {
+        let versions = [(6, 1u8), (7, 3), (7, 1)];
+        for (at, value) in versions.into_iter().chain([(0, b'X'), (enables_at, 0x1a)]) {
             let mut other = good[..len - DIGEST].to_vec();
             other[at] = value;
             assert!(Persistent::restore(&resealed(&other)).is_none(), "{at}");
