@@ -1494,9 +1494,9 @@ command email_destroy_wide(account bytes(16), next u64, first u32,
 -- did under its lock, and releases each one's length; the usage
 -- falling monotonically, the last step's test is the sum's. A
 -- retired body is a blob change, and its cascades unlink up to three
--- more (the part table, the search fields and text): a Txn's 64 blob
--- changes are 16 fully derived bodies, 21 with only a search row, 64
--- bare (gap 12). 16 a call fill them at worst.
+-- more (the part table, the search fields and text): a Txn's 1,024
+-- blob changes are td-mta's whole destroy, 256 fully derived bodies,
+-- in 16 calls of 16 (gap 12, closed by td-db's cap).
 command blobs_retire(account bytes(16), next u64, blobs [bytes(16); 16])
         for frontend, relay, migadu, owner {
     require one accounts where id = $account and sequence = $next else stale;

@@ -198,7 +198,8 @@ impl Tx<'_> {
         self.access.tree_change(tree, None)
     }
 
-    /// A blob reference gained or lost, at most 64 (DESIGN.md §11).
+    /// A blob reference gained or lost, at most 1,024 (DESIGN.md §11,
+    /// §12).
     pub fn blob(&mut self, change: BlobChange) -> Result<(), Stop> {
         self.access.blob(change)
     }

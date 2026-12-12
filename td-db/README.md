@@ -706,9 +706,11 @@ the store file, identified by its SHA-256 and reference-counted (§11
 `blob_end`), receives a ticket, and passes the ticket as a `blob`
 argument to a command that stores it. Reading uses a handle a query
 returned within a `Begin` snapshot. A blob is at most `blob-max` (64 MiB
-by default, 1 GiB ceiling). A trigram index on a blob column indexes
-the bytes as the connection uploads them, and an import as it loads
-them from the export.
+by default, 1 GiB ceiling). A transaction gains or loses at most 1,024
+blob references, one for each blob value a row it writes or deletes
+sets or drops. A trigram index on a blob column indexes the bytes as
+the connection uploads them, and an import as it loads them from the
+export.
 
 ### Queries
 
@@ -794,13 +796,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 It needs `td-db-plan = { path = "../td-db-plan" }` beside the
 dependencies above. It caught two bounds in drafts of the example
-schema, which first had `on delete cascade(4096)`, then `cascade(256)`:
+schema, which first had `on delete cascade(4096)`, then `cascade(400)`:
 
 ```text
 $ schema-check draft1.tdb
 Error: "draft1.tdb:50:5: a command's statement over 65,535 row visits"
 $ schema-check draft2.tdb
-Error: "draft2.tdb:50:5: over 64 blob changes"
+Error: "draft2.tdb:50:5: over 4 MiB of log"
 ```
 
 `create` says the same of the first draft, naming the kind of rule:
@@ -810,10 +812,13 @@ $ td-db-server create --store mail.store --size 256M --schema draft1.tdb
 td-db-server: mail.store: schema: does not plan at 50:5 (Bounds): a command's statement over 65,535 row visits
 ```
 
-A transaction may change at most 64 blob references, and each cascaded
-message drops one, so `cascade(64)` is the most this table allows; an
-account with more messages has them deleted in batches first. With the
-schema accepted, `explain` shows each statement's path and bounds:
+A transaction writes at most 4 MiB of log, and each cascaded message's
+delete may log some 11.3 KiB, most of it its subject's trigram entries,
+so `cascade(361)` is the most this table allows. Each message also
+drops a blob reference, of a transaction's 1,024. The schema keeps
+`cascade(64)`; an account with more messages has them deleted in
+batches first. With the schema accepted, `explain` shows each
+statement's path and bounds:
 
 ```text
 command deliver

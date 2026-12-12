@@ -539,7 +539,8 @@ fn generic(family: usize, t: &Tab, all: &[Tab], v: usize) -> Option<String> {
     delete from {n} where {fixed} and {col} < ${col}
         order by key limit {limit};
 }}\n",
-            // A blob unlinked a row: a command changes at most 64.
+            // A row unlinking a blob is a blob change: 32 a prune, well
+            // within a command's 1,024.
             limit = if t.cols.iter().any(|c| c.ty == Type::Blob) {
                 32
             } else {

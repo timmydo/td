@@ -53,7 +53,7 @@ pub const LOG_MAX: u64 = 4 << 20;
 pub const MIGRATION_VISITS: u64 = 2;
 pub const MIGRATION_OPS: u64 = 1;
 pub const MIGRATION_LOG: u64 = 256;
-pub const BLOB_CHANGES_MAX: u64 = 64;
+pub const BLOB_CHANGES_MAX: u64 = 1_024;
 /// Storage reads a query may take before it is cut.
 pub const QUERY_READS: u64 = 4_096;
 /// Lookups of a query that can be cut, each a place in its

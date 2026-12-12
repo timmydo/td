@@ -47,8 +47,12 @@ pub const MAX_FRAME: usize = 64 << 10;
 pub const MAX_READ: usize = 256 << 10;
 /// The longest an upload or its ticket lives unlinked.
 pub const MAX_UPLOAD_MS: u64 = 3_600_000;
-/// Blob references one transaction may gain or lose.
-pub const MAX_BLOB_CHANGES: usize = 64;
+/// Blob references one transaction may gain or lose: td-mta's largest
+/// destroy, 256 emails whose bodies each retire with their three
+/// derived blobs (DESIGN.md §12).
+pub const MAX_BLOB_CHANGES: usize = 4 * 256;
+// The engine checks a transaction's changes by their `u16` positions.
+const _: () = assert!(MAX_BLOB_CHANGES <= 1 << 16);
 
 pub const KEY_LEN: usize = 33;
 /// Encoded bytes of one extent.

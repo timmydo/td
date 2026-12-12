@@ -733,6 +733,8 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// changes, its cursors and what it has spent.
     ov: Overlay,
     txn_blobs: Vec<BlobChange>,
+    /// [`Self::validate_blobs`]'s scratch: a position per blob change.
+    blob_order: Vec<u16>,
     cursors: Vec<Slot>,
     run: RunState,
     /// What each member of a discarded group wrote and answered, to
@@ -961,6 +963,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             changed_trees: 0,
             ov: Overlay::new(admission, MAX_TXN_OPS, MAX_TXN_PAYLOAD, TXN_TREE_OPS)?,
             txn_blobs: td_alloc::with_capacity_in(admission, MAX_BLOB_CHANGES)?,
+            blob_order: td_alloc::filled_vec(admission, MAX_BLOB_CHANGES, 0)?,
             cursors: {
                 let mut v = td_alloc::with_capacity_in(admission, MAX_CURSORS)?;
                 for _ in 0..MAX_CURSORS {
@@ -2316,24 +2319,41 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     /// every ticket usable by it, every blob it loses a reference to
     /// present with that many to lose.
     fn validate_blobs(&mut self, blobs: &[BlobChange], seq: u64) -> Result<(), Error> {
-        for (i, change) in blobs.iter().enumerate() {
+        for change in blobs {
             if let BlobChange::Add(add) = change {
                 self.db.uploads_check(add, seq, self.group_ns)?;
             }
-            // Each id's balance once, at its first change of either kind.
-            let id = change.id();
-            let earlier = blobs.get(..i).unwrap_or_default();
-            if earlier.iter().any(|b| b.id() == id) {
-                continue;
+        }
+        let mut order = std::mem::take(&mut self.blob_order);
+        let r = self.balance_blobs(blobs, &mut order);
+        self.blob_order = order;
+        r
+    }
+
+    /// Each id's balance once: the changes' positions sorted by id, so
+    /// 1,024 changes take some 10,000 comparisons, and the manifests
+    /// are read in key order.
+    fn balance_blobs(&mut self, blobs: &[BlobChange], order: &mut [u16]) -> Result<(), Error> {
+        let order = order
+            .get_mut(..blobs.len())
+            .ok_or(Error::Invalid("blob changes"))?;
+        for (i, o) in order.iter_mut().enumerate() {
+            *o = u16::try_from(i).map_err(|_| Error::Invalid("blob changes"))?;
+        }
+        let at = |i: &u16| blobs.get(usize::from(*i)).map(BlobChange::id);
+        order.sort_unstable_by(|a, b| at(a).cmp(&at(b)));
+        let mut changes = order.iter().filter_map(|i| blobs.get(usize::from(*i)));
+        let mut next = changes.next();
+        while let Some(first) = next {
+            let id = first.id();
+            let (mut gained, mut lost) = (0u64, 0u64);
+            while let Some(change) = next.filter(|c| c.id() == id) {
+                match change {
+                    BlobChange::Add(_) => gained += 1,
+                    BlobChange::Remove(_) => lost += 1,
+                }
+                next = changes.next();
             }
-            let gained = blobs
-                .iter()
-                .filter(|b| matches!(b, BlobChange::Add(a) if a.id() == id))
-                .count() as u64;
-            let lost = blobs
-                .iter()
-                .filter(|b| matches!(b, BlobChange::Remove(r) if r == id))
-                .count() as u64;
             if lost == 0 {
                 continue;
             }
@@ -2539,7 +2559,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             .ok_or(Error::Invalid("touched tree"))
     }
 
+    /// Mark tree `i` changed by the group, and the running member as
+    /// having changed it: an op nested in another (a manifest's rows
+    /// under a `BlobRef`) changes the trees before its outer op is
+    /// logged, and a refusal after it must discard the group.
     fn mark_changed(&mut self, i: usize) -> Result<(), Error> {
+        self.txn_changed = true;
         let t = self.touched_mut(i)?;
         if !t.changed {
             t.changed = true;
@@ -2724,6 +2749,11 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                         },
                         guard,
                     )?;
+                }
+                // The deletes may have released pages into the room
+                // checked above: check the extents' again.
+                if guard {
+                    self.guard(0, head.n as u64)?;
                 }
                 let commit = self.writer.commit();
                 let mut free = self.db.free_set()?;
@@ -13338,7 +13368,7 @@ mod tests {
                 "{o:?}"
             );
         }
-        // Blob changes: 64 references of a 0-byte blob, linked 16 at a
+        // Blob changes: 1,024 references of a 0-byte blob, linked 16 at a
         // time, then lost at once; one change more is the bound.
         let id = blob_id(&[]);
         for _ in 0..MAX_BLOB_CHANGES / 16 {
@@ -13415,6 +13445,255 @@ mod tests {
         );
         assert_eq!(e.commit_seq(), before);
         assert_eq!(rows(&e, 16).get(&b"slow"[..]), None);
+        check_structure(&e);
+    }
+
+    /// td-mta's largest destroy is one transaction (DESIGN.md §12): 256
+    /// bodies each retiring with three derived blobs lose 1,024
+    /// references at once. Here each is a distinct blob's last, so the
+    /// transaction deletes 1,024 manifests and releases 1,024 extents;
+    /// one change more is `Budget` with nothing applied.
+    #[test]
+    fn a_txn_loses_td_mta_s_largest_destroy() {
+        assert_eq!(MAX_BLOB_CHANGES, 4 * 256);
+        let s = SimStorage::new(0, 64 << 20, 90).unwrap();
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(32 << 20)).unwrap();
+        let data: Vec<[u8; 4]> = (0..MAX_BLOB_CHANGES as u32).map(u32::to_le_bytes).collect();
+        let ids: Vec<[u8; 32]> = data.iter().map(|d| blob_id(d)).collect();
+        for chunk in data.chunks(crate::blob::MAX_UPLOADS) {
+            let tickets: Vec<_> = chunk.iter().map(|d| upload(&db, d).unwrap()).collect();
+            let p = Prog(|tx: &mut Tx<'_>| {
+                for t in &tickets {
+                    tx.blob(BlobChange::Add(t.add()))?;
+                }
+                Ok(())
+            });
+            assert!(matches!(once(&mut e, &p), Outcome::Committed(_)));
+        }
+        e.checkpoint().unwrap();
+        let used = e.free_set().unwrap().used();
+        let losing = |n: usize| {
+            let ids = &ids;
+            Prog(move |tx: &mut Tx<'_>| {
+                tx.set_call(7);
+                for id in ids.iter().cycle().take(n) {
+                    tx.blob(BlobChange::Remove(*id))?;
+                }
+                Ok(())
+            })
+        };
+        let before = e.commit_seq();
+        // An id's changes apart are still one balance: two losses of a
+        // blob holding one reference, another's between them.
+        let apart = Prog(|tx: &mut Tx<'_>| {
+            for id in [ids[0], ids[1], ids[0]] {
+                tx.blob(BlobChange::Remove(id))?;
+            }
+            Ok(())
+        });
+        assert_eq!(
+            once(&mut e, &apart),
+            Outcome::Rejected(Error::Invalid("blob reference not held"))
+        );
+        assert_eq!(
+            once(&mut e, &losing(MAX_BLOB_CHANGES + 1)),
+            Outcome::Aborted(Abort::Budget { call: 7 })
+        );
+        assert_eq!(e.commit_seq(), before);
+        assert!(ids.iter().all(|id| blob_head_of(&e, id).is_some()));
+        assert!(matches!(
+            once(&mut e, &losing(MAX_BLOB_CHANGES)),
+            Outcome::Committed(_)
+        ));
+        assert!(ids.iter().all(|id| blob_head_of(&e, id).is_none()));
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        // Each blob's one block is free again.
+        let freed = used - e.free_set().unwrap().used();
+        assert!(freed >= MAX_BLOB_CHANGES as u64, "{freed}");
+        // Every ticket is checked before any balance: a spent ticket
+        // beside a reference never held is refused as the ticket alone.
+        let (a, b) = (blob_bytes(100, 1), blob_bytes(100, 2));
+        let (ida, idb) = (blob_id(&a), blob_id(&b));
+        let tb = upload(&db, &b).unwrap();
+        let changes = |cs: Vec<BlobChange>| {
+            Prog(move |tx: &mut Tx<'_>| {
+                for c in &cs {
+                    tx.blob(*c)?;
+                }
+                Ok(())
+            })
+        };
+        let link_b = changes(vec![BlobChange::Add(tb.add())]);
+        assert!(matches!(once(&mut e, &link_b), Outcome::Committed(_)));
+        let spent = once(&mut e, &link_b);
+        assert!(
+            matches!(spent, Outcome::Rejected(Error::Invalid(_))),
+            "{spent:?}"
+        );
+        assert_ne!(
+            spent,
+            Outcome::Rejected(Error::Invalid("blob reference not held"))
+        );
+        let both = changes(vec![
+            BlobChange::Remove([0xEE; 32]),
+            BlobChange::Add(tb.add()),
+        ]);
+        assert_eq!(once(&mut e, &both), spent);
+        // One id's gains and losses apart are one balance: a gained,
+        // b's loss between, a lost once commits, and twice is refused.
+        let ta = upload(&db, &a).unwrap();
+        let twice = changes(vec![
+            BlobChange::Remove(ida),
+            BlobChange::Remove(idb),
+            BlobChange::Add(ta.add()),
+            BlobChange::Remove(ida),
+        ]);
+        assert_eq!(
+            once(&mut e, &twice),
+            Outcome::Rejected(Error::Invalid("blob reference not held"))
+        );
+        let once_each = changes(vec![
+            BlobChange::Remove(ida),
+            BlobChange::Remove(idb),
+            BlobChange::Add(ta.add()),
+        ]);
+        assert!(matches!(once(&mut e, &once_each), Outcome::Committed(_)));
+        assert!(blob_head_of(&e, &ida).is_none() && blob_head_of(&e, &idb).is_none());
+        check_structure(&e);
+    }
+
+    /// A last reference's extents never take the release-queue room a
+    /// checkpoint and the owed directory updates need: its manifest
+    /// delete releases a sealed page first, so with room for exactly
+    /// the extents beside those needs the loss is refused `Busy`. The
+    /// extents are checked again after the delete, which like every
+    /// guard counts its tree's directory update once more, so the loss
+    /// commits only with room for that update and the delete's
+    /// releases besides. A loss refused after its manifest's deletes,
+    /// at that check or at a later part's delete, discards the group:
+    /// a member committing beside it, before or after, leaves the
+    /// manifest whole.
+    #[test]
+    fn a_last_reference_leaves_the_release_room_it_owes() {
+        let s = SimStorage::new(0, 96 << 20, 91).unwrap();
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(64 << 20)).unwrap();
+        let new16 = Prog(|tx: &mut Tx<'_>| tx.tree_new(16, 0));
+        assert!(matches!(once(&mut e, &new16), Outcome::Committed(_)));
+        // 16 MiB in one extent: a manifest of two parts.
+        let big = blob_bytes(16 << 20, 8);
+        let big_ticket = upload(&db, &big).unwrap();
+        // Every other free block reserved: an upload of 40 blocks takes
+        // 40 extents of one.
+        let blockers: Vec<u64> = {
+            let mut free = e.free_set().unwrap();
+            let holes: Vec<u64> = (0..free.blocks()).filter(|&b| !free.is_busy(b)).collect();
+            let blockers: Vec<u64> = holes.iter().copied().skip(1).step_by(2).collect();
+            for &b in &blockers {
+                free.reserve_run(b, 1).unwrap();
+            }
+            blockers
+        };
+        let data: Vec<Vec<u8>> = (9..12)
+            .map(|s| blob_bytes(40 * BLOCK64 as usize, s))
+            .collect();
+        let tickets: Vec<_> = data.iter().map(|d| upload(&db, d).unwrap()).collect();
+        {
+            let mut free = e.free_set().unwrap();
+            for &b in &blockers {
+                free.unreserve(b, 1).unwrap();
+            }
+        }
+        let link = Prog(|tx: &mut Tx<'_>| {
+            tx.blob(BlobChange::Add(big_ticket.add()))?;
+            for t in &tickets {
+                tx.blob(BlobChange::Add(t.add()))?;
+            }
+            Ok(())
+        });
+        assert!(matches!(once(&mut e, &link), Outcome::Committed(_)));
+        let big_id = blob_id(&big);
+        assert_eq!(blob_head_of(&e, &big_id).unwrap().parts(), 2);
+        let ids: Vec<[u8; 32]> = data.iter().map(|d| blob_id(d)).collect();
+        for id in &ids {
+            assert_eq!(blob_head_of(&e, id).unwrap().n, 40);
+        }
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        let queued = |e: &Sim<'_>| {
+            let free = e.free_set().unwrap();
+            free.release_cap() - free.release_room()
+        };
+        // In one group with a put that commits, the loss is refused at
+        // every room short of what it needs, and the manifest stays.
+        let mut key = 0u32;
+        for (id, lose_first) in [(ids[0], false), (ids[1], true), (big_id, false)] {
+            let lose = Prog(move |tx: &mut Tx<'_>| tx.blob(BlobChange::Remove(id)));
+            let mut beside = 0;
+            for room in 0.. {
+                assert!(room < 400, "never committed");
+                key += 1;
+                let k = key.to_be_bytes();
+                let put = Prog(move |tx: &mut Tx<'_>| tx.put(Write::Row, 16, &k, b"v"));
+                let q = queued(&e);
+                e.free_set().unwrap().cap_release_queue(q + room);
+                let lose_req = Request::Txn(with(&e, &lose));
+                let put_req = Request::Txn(with(&e, &put));
+                let reqs = if lose_first {
+                    [lose_req, put_req]
+                } else {
+                    [put_req, lose_req]
+                };
+                let out = e.run_group(&reqs).unwrap();
+                let (l, p) = if lose_first {
+                    (out.results()[0], out.results()[1])
+                } else {
+                    (out.results()[1], out.results()[0])
+                };
+                if matches!(l, Outcome::Committed(_)) {
+                    break;
+                }
+                assert_eq!(l, Outcome::Rejected(Error::Busy(BUSY_RELEASES)), "{room}");
+                assert!(blob_head_of(&e, &id).is_some(), "{room}");
+                if matches!(p, Outcome::Committed(_)) {
+                    beside += 1;
+                }
+                check_structure(&e);
+            }
+            assert!(beside > 0);
+            assert!(blob_head_of(&e, &id).is_none());
+        }
+        // Alone, with room for exactly the extents and what it owes.
+        let id = ids[2];
+        let runs = 40;
+        e.free_set().unwrap().cap_release_queue(RELEASE_RUNS);
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        // One changed tree's directory update owed, and the checkpoint.
+        let owes = e.checkpoint_need() as usize + OP_RELEASES as usize;
+        let lose = Prog(|tx: &mut Tx<'_>| tx.blob(BlobChange::Remove(id)));
+        let mut more = 0;
+        loop {
+            let q = queued(&e);
+            e.free_set()
+                .unwrap()
+                .cap_release_queue(q + owes + runs + more);
+            match once(&mut e, &lose) {
+                Outcome::Committed(_) => break,
+                o => assert_eq!(o, Outcome::Rejected(Error::Busy(BUSY_RELEASES)), "{more}"),
+            }
+            assert!(blob_head_of(&e, &id).is_some());
+            more += 1;
+            assert!(more < 2 * OP_RELEASES as usize, "never committed");
+        }
+        assert!(more > OP_RELEASES as usize, "{more}");
+        assert!(blob_head_of(&e, &id).is_none());
+        e.free_set().unwrap().cap_release_queue(RELEASE_RUNS);
+        e.checkpoint().unwrap();
         check_structure(&e);
     }
 

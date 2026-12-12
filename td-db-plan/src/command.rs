@@ -145,7 +145,7 @@ impl Planner<'_, '_> {
         } else if b.log_bytes > LOG_MAX {
             "over 4 MiB of log"
         } else if b.blob_changes > BLOB_CHANGES_MAX {
-            "over 64 blob changes"
+            "over 1,024 blob changes"
         } else if b.result_bytes > RESULT_MAX && self.command() {
             "a command's result over 16 KiB"
         } else {

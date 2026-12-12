@@ -2886,24 +2886,32 @@ fn a_destroy_s_bounds_and_guards_refuse_and_apply_nothing() {
     });
 }
 
-/// A destroy of more blob changes than a Txn may make (gap 12): a
-/// retired body is one, and its cascades unlink its search row's fields
-/// and text and its interpretation's part table. A Txn holds 64: 64
-/// bare bodies, 21 with a search row, 16 fully derived.
+/// td-mta's largest destroy, 256 emails, is one Txn whatever their
+/// bodies hold (gap 12, closed): a retired body is one blob change, and
+/// its cascades unlink its search row's fields and text and its
+/// interpretation's part table, so 256 fully derived bodies are 1,024,
+/// a Txn's most. 257 bare bodies commit, so every other bound holds a
+/// destroy one email past td-mta's; 257 fully derived are 1,028 and
+/// Budget at the last blobs_retire call, call 36.
 #[test]
-fn a_destroy_past_64_blob_changes_is_refused() {
-    // (search row, interpretation, the most that commit)
-    for (search, interpreted, cap) in [(false, false, 64u16), (true, false, 21), (true, true, 16)] {
-        for n in [cap, cap + 1] {
-            with_world(64, |m, db, e, _| {
-                destroy_past(m, db, e, n, search, interpreted, n == cap);
-            });
-        }
+fn td_mta_s_largest_destroy_is_one_txn() {
+    // (search row, interpretation, emails, whether they commit)
+    for (search, interpreted, n, fits) in [
+        (false, false, 256u16, true),
+        (true, false, 256, true),
+        (true, true, 256, true),
+        (false, false, 257, true),
+        (true, true, 257, false),
+    ] {
+        with_world(64, |m, db, e, _| {
+            destroy_past(m, db, e, n, search, interpreted, fits);
+        });
     }
 }
 
 /// Seed `n` emails of their own blobs, derived as asked, and destroy
-/// them all in one Txn: committed when `fits`, else Budget.
+/// them all in one Txn: committed when `fits`, else Budget at the last
+/// call.
 fn destroy_past(
     m: &mut Mta<'_>,
     db: &SDb<'_>,
@@ -3010,8 +3018,12 @@ fn destroy_past(
         assert!(dump(m, e, "d2_search", ACCOUNT).is_empty(), "{at}");
         assert!(dump(m, e, "d2_interpretations", ACCOUNT).is_empty(), "{at}");
     } else {
+        let last = calls.len() - 1;
         match end {
-            End::Other(o) => assert!(o.contains("Budget"), "{at}: {o}"),
+            End::Other(o) => assert!(
+                o.contains(&format!("Budget {{ call: {last} }}")),
+                "{at}: {o}"
+            ),
             o => panic!("{at}: {o:?}"),
         }
     }

@@ -127,6 +127,8 @@ pub const CONTINUATION_MAX: usize =
     resume::HEAD + PLACES * (resume::LEVEL_HEAD + KEY_MAX) + resume::TAG;
 // The wire's bound, which a client holds a token in, is this one.
 const _: () = assert!(CONTINUATION_MAX == td_db_client::wire::CONTINUATION_MAX);
+// A statement's planned blob changes are held to its transaction's.
+const _: () = assert!(td_db_plan::BLOB_CHANGES_MAX == td_db::blob::MAX_BLOB_CHANGES as u64);
 
 /// A blob a call stores: the upload's claim (DESIGN.md §11), and the
 /// trigram set its connection extracted for a trigram index, sorted and

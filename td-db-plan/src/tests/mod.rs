@@ -635,6 +635,26 @@ fn every_rule_refuses_its_case() {
     );
 }
 
+/// A statement changes at most its transaction's 1,024 blob references
+/// (DESIGN.md §12), td-mta's largest destroy: a delete of a blob row
+/// loses one, 1,024 in a `for` plan and one more delete is refused.
+#[test]
+fn a_statement_changes_at_most_1024_blob_references() {
+    assert_eq!(BLOB_CHANGES_MAX, 1_024);
+    let table = "table bl { id bytes(16), e blob, primary key (id), }";
+    let each = "for x in $xs { delete from bl where id = x; }";
+    let at = format!("{table} command q(xs [bytes(16); 1024]) for r {{ {each} }}");
+    let src = with(&at);
+    let s = schema(&src);
+    let p = plans(&s);
+    assert_eq!(plan_of(&s, &p, "q").bounds.blob_changes, 1_024);
+    let past = format!(
+        "{table} command q(xs [bytes(16); 1024], y bytes(16)) for r {{ {each} \
+         delete from bl where id = $y; }}"
+    );
+    refuses(&past, ErrorKind::Bounds, "over 1,024 blob changes");
+}
+
 #[test]
 fn paths_take_partial_indexes_descending_ranges_and_guards() {
     let src = with(

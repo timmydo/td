@@ -322,7 +322,12 @@ rollback to a retained deployment (AGENTS.md, principle 6) is refused
 cleanly. Format 2 lets a receipt list a statement a call, up to 520
 (section 12), which format 1 reads as corrupt; a build of format 2
 refuses a format 1 store, and there is no upgrade in place: export and
-import carry a store across (section 17).
+import carry a store across (section 17). A bound a transaction's
+record or a schema may now reach is not a format change when an
+earlier build reads what reaches it: a record of more blob changes is
+ops it replays whatever their number, and a stored schema it does not
+plan, as one with a statement past its blob changes, it refuses at
+start (`planning the stored schema`), before it serves.
 
 Integers are little endian in every format here except inside keys.
 Open reads all four copies and takes the highest valid sequence, even
@@ -1278,7 +1283,7 @@ two images, write order and five bitmaps.
 | Thread stacks | 1 MiB per connection thread |
 | Free set | 6 bitmaps of `max_blocks` / 8 B, 40 B a bitmap or index page of it, 512 KiB group log, 512 KiB of release births |
 | Reader slots | 24 B each |
-| Writer overlay and group buffer | 16 MiB + 8 MiB |
+| Writer overlay and group buffer | 16 MiB + 8 MiB, and 66 KiB for a transaction's blob changes |
 | Recovery's entry checksums | 16 B per log sector while recovery runs: 512 KiB for the default ring, 8 MiB at most |
 | Schema sources | 2 × 1 MiB |
 | Schema trees | 2 × 20.5 MiB, and 4.5 MiB while one parses |
@@ -1444,11 +1449,13 @@ Write path, entirely on the connection thread, through the shared `Db`
    drops the ticket, giving its extents back, and answers `Busy`; the
    archive's failure never fails the store.
 4. A transaction passes the ticket as a `blob` parameter; the engine
-   takes `BlobChange::Add` or `Remove(id)`, at most 64, applied before
-   its tree operations, gains first. A ticket that is spent, released
-   or expired, or removes beyond the references held plus gained, are
-   `Invalid` before anything applies, the balance checked once per id
-   whichever kind of change names it first. The writer emits `blob_link` if
+   takes `BlobChange::Add` or `Remove(id)`, at most 1,024 (section
+   12), applied before its tree operations, gains first. A ticket that
+   is spent, released or expired, or removes beyond the references held
+   plus gained, are `Invalid` before anything applies: every ticket is
+   checked first, then each id's balance once, the changes' positions
+   sorted by id, so each manifest is read once and in key order. The
+   writer emits `blob_link` if
    the id is new, or gives the duplicate's extents back if not, and
    `blob_ref` for each reference gained or lost. One ticket named twice
    links once. At zero references the manifest is deleted and the
@@ -1511,6 +1518,32 @@ slot and in the receipt and a decoded call in the writer's one table
 log payload, storage reads, foreign key checks, the result, the
 deadline) is the transaction's, whatever its calls; a call index is a
 `u16`.
+
+Blob changes are sized for td-mta's largest destroy: its batch of 256
+emails, whose bodies each retire with three derived blobs (the part
+table, the search row's fields and its text), 4 × 256 = 1,024 changes
+in one transaction for the same reasons. A change's own cost is fixed
+and small: 64 bytes in the engine's one table of changes and a
+two-byte position in its validation scratch, 66 KiB allocated at open
+(section 10), and nothing per group member, connection or receipt; and
+its log bytes, 37 for a reference lost and a link's for one gained,
+counted in the 4 MiB as it is made (1,024 losses log 37 KiB).
+Validation sorts the positions by id (section 11), so 1,024 changes
+take some 10,000 comparisons. The manifests the losses name are read
+there, part 0 of each, outside the 256 storage reads: those reads are
+bounded by the cap alone, at most 1,024 leaf reads in the writer, in
+key order. Two costs of a last reference are not reserved but guarded,
+as application is ("Execution in the writer"): its manifest rows, 1 to
+67, deleted outside the tree-operation count under the cache guard;
+and its extents, at most 64, queued for release under the
+release-queue guard, checked before the manifest's deletes and again
+after them, since the pages they replace may have taken the room. A
+transaction losing the last reference to 1,024 blobs of 64 extents
+each would need the whole 65,536-run queue, and is refused `Busy`
+each time it runs, as one needing more than half the cache is. A blob
+has 64 extents only when its upload found no larger free run; one
+uploaded into contiguous free blocks has one. Replay and the archive
+apply a record's ops without counting them.
 
 Read-modify-write is a snapshot read, client computation, then a
 transaction whose commands begin with `require` guards on what was
@@ -1666,7 +1699,7 @@ included; 4,096 table-row writes; 32,768 tree operations (every put,
 delete, creation and drop, a rewrite counted again); 4 MiB of log
 payload, counted per call from the record's fixed cost and once more
 exactly when the program returns; 16 cursors open at once; 8,192
-distinct trees created or dropped; 64 blob changes; a 16 KiB result. One
+distinct trees created or dropped; 1,024 blob changes; a 16 KiB result. One
 past any aborts `Budget`. A visit is one each: a get; a row of the tree
 a cursor reads within its range; an overlay entry a cursor passes or
 yields (a row only the overlay holds, a delete, a dropped tree's stale
@@ -2245,7 +2278,7 @@ section 18 limit: 65,536 visits (a command's 65,535, the catalog
 head's get beside them; a migration command's 65,534, the pending
 record's get too), 4,096 row writes, 32,768 tree operations (a
 migration command's 32,767, the head's put beside them), 4 MiB of log
-(a migration command's less 256 bytes), 64 blob changes, 256 KiB of
+(a migration command's less 256 bytes), 1,024 blob changes, 256 KiB of
 working memory, a let over
 1,024 rows, a query's row over a frame, a command's result over
 16 KiB, a query walking more than 8 lookups that are not a full unique
@@ -4524,7 +4557,7 @@ checks application references outside the inventory.
    references made. Each blob a batch's rows name is found by the
    index's binary search and uploaded from the export as a client's
    upload is, its SHA-256 checked at its end; a batch holds at most 16
-   uploads and 64 blob references. A blob rows of two batches name is
+   uploads and 1,024 blob references. A blob rows of two batches name is
    uploaded for each, the store keeping one and giving back the other's
    extents. Into a table with a trigram index on a blob column, each
    blob's trigram set is extracted from the bytes as they are uploaded,
@@ -4712,7 +4745,7 @@ before it was set keep their binding.
 | Row value | 64 KiB |
 | Blob | default 64 MiB, ceiling 1 GiB; 64 KiB chunks; 64 extents |
 | Blob uploads in progress | 16, 2 GiB reserved in total; deadline at most 1 h; as served, 2 a connection and 4 a role by default, the deadline at most `upload-timeout-ms` (300 s) |
-| Blob changes per transaction | 64 |
+| Blob changes per transaction | 1,024 |
 | Tables / trees | 256 / 4,096, of which a client's 4,093 |
 | Distinct trees created or dropped per transaction | 8,192 |
 | Trees one group touches | 8,192 |
@@ -4784,7 +4817,7 @@ before it was set keep their binding.
 | Backup stream | frames of at most 1 MiB; runs of 1 to 127 blocks |
 | Log archive | a segment's entries end once past 16 MiB, so under 16 MiB plus a largest entry; one archiver a directory; a listing of 1,048,576 segments and a prune's 1,048,576 linked blobs within their budgets; recovery's cache to 8,192 + 65,536 frames |
 | Export stream | bodies of at most 256 KiB; a source of 1 MiB; 4,096 index entries a frame |
-| Import batch | 256 rows, 1 MiB, 16 uploads, 64 blob references; halved past a transaction's bounds or the log ring; `--drop` 64 names |
+| Import batch | 256 rows, 1 MiB, 16 uploads, 1,024 blob references; halved past a transaction's bounds or the log ring; `--drop` 64 names |
 | Verify | a bit a block, a block a level; 1,000 findings listed a pass; blob ids counted 65,536 a pass |
 
 Every loop in the engine is bounded by one of these or by the file
