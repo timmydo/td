@@ -1,0 +1,172 @@
+//! One operator-owned immutable directory. The head is the commit point.
+use super::{bundle, directory, hash, invalid, serve, Failure};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, FileExt};
+use std::path::Path;
+use td_alloc::{filled_vec, format_into, Reservations};
+use td_git::pack::{self, Id, Index};
+use td_git::Tip;
+use td_primitives::sha::{Digest, Sha256};
+
+const HEAD: &str = "snapshot.head";
+const PACK: &str = "snapshot.pack";
+const INDEX: &str = "snapshot.idx";
+
+fn binding(header: &[u8], size: u64, trailer: &[u8]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(header);
+    digest.update(&size.to_be_bytes());
+    digest.update(trailer);
+    digest.finalize()
+}
+
+fn open(dir: &File, name: &str) -> io::Result<(File, u64)> {
+    let mut buf = [0; 96];
+    let path = format_into(
+        &mut buf,
+        format_args!("/proc/self/fd/{}/{name}", dir.as_raw_fd()),
+    )
+    .map_err(|_| invalid())?;
+    let (file, meta) = td_fs::open_real_file(Path::new(path), name)?;
+    Ok((file, meta.len()))
+}
+
+fn install(directory: &File, name: &str, data: &[u8], suffix: &[u8]) -> io::Result<()> {
+    td_fs::replace_stream(
+        directory,
+        name.as_ref(),
+        0o600,
+        |f| {
+            f.write_all(data)?;
+            f.write_all(suffix)
+        },
+        |stage, dest| fs::rename(stage, dest),
+    )
+}
+
+pub(super) fn import(
+    admission: &impl Reservations,
+    source: &Path,
+    dest: &Path,
+) -> Result<(), Failure> {
+    let (file, meta) = td_fs::open_real_file(source, "bundle")?;
+    let mut buf = [0; 512];
+    let (tip, pack) = bundle(admission, file, meta.len(), &mut buf)?;
+    let index = tip.index_pack(admission, &pack, hash)?;
+    let width = tip.format().width();
+    let header = buf
+        .get(..meta.len() as usize - pack.len())
+        .ok_or_else(invalid)?;
+    let trailer = pack.get(pack.len() - width..).ok_or_else(invalid)?;
+    let digest = binding(header, pack.len() as u64, trailer);
+
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = directory(parent)?;
+    fs::DirBuilder::new().mode(0o700).create(dest)?;
+    let dir = directory(dest)?;
+    parent.sync_all()?;
+    install(&dir, PACK, &pack, &[])?;
+    install(&dir, INDEX, &index, &[])?;
+    install(&dir, HEAD, header, &digest)?;
+    Ok(())
+}
+
+struct Snapshot<'a> {
+    pack: File,
+    size: usize,
+    tip: Tip<'a>,
+    header: &'a [u8],
+    trailer: [u8; 32],
+}
+
+fn snapshot<'a>(dir: &File, buf: &'a mut [u8; 512]) -> Result<Snapshot<'a>, Failure> {
+    let (mut head, length) = open(dir, HEAD)?;
+    let n = length.checked_sub(32).ok_or_else(invalid)?;
+    if n > buf.len() as u64 {
+        return Err(invalid().into());
+    }
+    let header = buf.get_mut(..n as usize).ok_or_else(invalid)?;
+    head.read_exact(header)?;
+    let mut expected = [0; 32];
+    head.read_exact(&mut expected)?;
+    let tip = Tip::from_bundle(header).ok_or_else(invalid)?;
+    let width = tip.format().width();
+    let (pack, size) = open(dir, PACK)?;
+    if size > pack::MAX_PACK as u64 || size <= (12 + width) as u64 {
+        return Err(invalid().into());
+    }
+    let mut trailer = [0; 32];
+    let raw = trailer.get_mut(..width).ok_or_else(invalid)?;
+    pack.read_exact_at(raw, size - width as u64)?;
+    if expected != binding(header, size, raw) {
+        return Err(pack::Error::Checksum.into());
+    }
+    Ok(Snapshot {
+        pack,
+        size: size as usize,
+        header,
+        tip,
+        trailer,
+    })
+}
+
+pub(super) fn upload(dir: &File, input: impl Read, out: impl Write) -> Result<(), Failure> {
+    let mut buf = [0; 512];
+    let snapshot = snapshot(dir, &mut buf)?;
+    let size = (snapshot.size + snapshot.header.len()) as u64;
+    Ok(serve(
+        snapshot.header.chain(snapshot.pack),
+        size,
+        input,
+        out,
+    )?)
+}
+
+pub(super) fn cat(
+    admission: &impl Reservations,
+    dir: &File,
+    text: &str,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let mut buf = [0; 512];
+    let snapshot = snapshot(dir, &mut buf)?;
+    let format = snapshot.tip.format();
+    let id = Id::from_hex(format, text).ok_or_else(invalid)?;
+    let (mut file, len) = open(dir, INDEX)?;
+    if len > pack::MAX_INDEX as u64 {
+        return Err(pack::Error::Limit.into());
+    }
+    let mut bytes = filled_vec(admission, len as usize, 0).map_err(|_| pack::Error::Allocation)?;
+    file.read_exact(&mut bytes)?;
+    let mut prefix = [0; 12];
+    snapshot.pack.read_exact_at(&mut prefix, 0)?;
+    let trailer = snapshot.trailer.get(..format.width()).ok_or_else(invalid)?;
+    let index = Index::open(
+        admission,
+        snapshot.tip,
+        &bytes,
+        &prefix,
+        snapshot.size,
+        trailer,
+        hash,
+    )?;
+    drop(bytes);
+    let (_, body) = index.lookup(
+        admission,
+        id,
+        |offset, target| {
+            snapshot
+                .pack
+                .read_exact_at(target, offset as u64)
+                .map_err(|_| pack::Error::Read)
+        },
+        hash,
+    )?;
+    out.write_all(&body)?;
+    Ok(out.flush()?)
+}

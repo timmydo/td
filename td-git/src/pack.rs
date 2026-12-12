@@ -1,8 +1,11 @@
 //! Self-contained pack verification. See gitformat-pack and td-forge/DESIGN.md.
 
-use crate::{Format, Tip};
+use crate::{crc32, Format, Tip};
 use td_alloc::{extend_from_slice_in, format_into, push_in, with_capacity_in, Reservations};
 use td_std::vec::Vec;
+
+mod index;
+pub use index::{Index, MAX_INDEX};
 
 pub const MAX_PACK: usize = 256 << 20;
 const MAX_ENTRIES: usize = 500_000;
@@ -19,6 +22,22 @@ pub enum Id {
 }
 
 impl Id {
+    pub fn from_hex(format: Format, text: &str) -> Option<Self> {
+        if !format.valid_id(text) {
+            return None;
+        }
+        let mut raw = [0; 32];
+        td_encoding::from_hex_into(text.as_bytes(), &mut raw)?;
+        Self::read(format, &mut raw.as_slice()).ok()
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha1(raw) => raw,
+            Self::Sha256(raw) => raw,
+        }
+    }
+
     fn read(format: Format, input: &mut &[u8]) -> Result<Self, Error> {
         Ok(match format {
             Format::Sha1 => Self::Sha1(bytes(input)?),
@@ -53,6 +72,7 @@ pub struct Object {
     pub offset: usize,
     pub size: usize,
     pub depth: u8,
+    pub crc: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,6 +85,9 @@ pub enum Error {
     Delta,
     Duplicate,
     Tip,
+    Index,
+    Missing,
+    Read,
 }
 
 impl From<td_alloc::Error> for Error {
@@ -138,7 +161,7 @@ fn inflate(admission: &impl Reservations, input: &mut &[u8], len: usize) -> Resu
         _ => Error::Zlib,
     })?;
     take(input, used)?;
-    if data.len() != len || u32::from_be_bytes(bytes(input)?) != td_inflate::adler32(&data) {
+    if data.len() != len || u32::from_be_bytes(bytes(input)?) != crc32::adler32(&data) {
         return Err(Error::Zlib);
     }
     Ok(data)
@@ -155,6 +178,39 @@ struct Entry {
     offset: usize,
     base: Base,
     data: Vec<u8>,
+    crc: u32,
+}
+
+fn entry(
+    admission: &impl Reservations,
+    format: Format,
+    input: &mut &[u8],
+    offset: usize,
+    remaining: &mut usize,
+) -> Result<Entry, Error> {
+    let start = *input;
+    let b = byte(input)?;
+    let len = size(input, b, 4)?;
+    *remaining = remaining.checked_sub(len).ok_or(Error::Limit)?;
+    let base = match (b >> 4) & 7 {
+        1 => Base::Whole(Kind::Commit),
+        2 => Base::Whole(Kind::Tree),
+        3 => Base::Whole(Kind::Blob),
+        4 => Base::Whole(Kind::Tag),
+        6 => Base::Offset(base_offset(input, offset)?),
+        7 => Base::Reference(Id::read(format, input)?),
+        _ => return Err(Error::Framing),
+    };
+    let data = inflate(admission, input, len)?;
+    let packed = start
+        .get(..start.len() - input.len())
+        .ok_or(Error::Framing)?;
+    Ok(Entry {
+        offset,
+        base,
+        data,
+        crc: crc32::crc32(packed),
+    })
 }
 
 fn entries(
@@ -168,20 +224,8 @@ fn entries(
     let mut entries = with_capacity_in(admission, count)?;
     for _ in 0..count {
         let offset = body.len() - input.len();
-        let b = byte(&mut input)?;
-        let len = size(&mut input, b, 4)?;
-        remaining = remaining.checked_sub(len).ok_or(Error::Limit)?;
-        let base = match (b >> 4) & 7 {
-            1 => Base::Whole(Kind::Commit),
-            2 => Base::Whole(Kind::Tree),
-            3 => Base::Whole(Kind::Blob),
-            4 => Base::Whole(Kind::Tag),
-            6 => Base::Offset(base_offset(&mut input, offset)?),
-            7 => Base::Reference(Id::read(format, &mut input)?),
-            _ => return Err(Error::Framing),
-        };
-        let data = inflate(admission, &mut input, len)?;
-        push_in(admission, &mut entries, Entry { offset, base, data })?;
+        let item = entry(admission, format, &mut input, offset, &mut remaining)?;
+        push_in(admission, &mut entries, item)?;
     }
     if !input.is_empty() {
         return Err(Error::Framing);
@@ -245,6 +289,24 @@ fn apply(
     Ok(out)
 }
 
+fn identify(
+    admission: &impl Reservations,
+    scratch: &mut Vec<u8>,
+    format: Format,
+    hash: &impl Fn(Format, &[u8]) -> Id,
+    kind: Kind,
+    data: &[u8],
+) -> Result<Id, Error> {
+    let mut buf = [0; 32];
+    let header = format_into(&mut buf, format_args!("{} {}\0", kind.name(), data.len()))
+        .map_err(|_| Error::Limit)?;
+    scratch.clear();
+    td_alloc::reserve_vec_exact(admission, scratch, header.len() + data.len())?;
+    extend_from_slice_in(admission, scratch, header.as_bytes())?;
+    extend_from_slice_in(admission, scratch, data)?;
+    Ok(hash(format, scratch))
+}
+
 struct Resolver<'a, A, H> {
     admission: &'a A,
     hash: H,
@@ -260,7 +322,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
     fn visit(
         &mut self,
         entries: &[Entry],
-        offset: usize,
+        item: &Entry,
         kind: Kind,
         data: &[u8],
         depth: u8,
@@ -273,14 +335,15 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
             .remaining
             .checked_sub(data.len() as u64)
             .ok_or(Error::Limit)?;
-        let mut buf = [0; 32];
-        let header = format_into(&mut buf, format_args!("{} {}\0", kind.name(), data.len()))
-            .map_err(|_| Error::Limit)?;
-        self.scratch.clear();
-        td_alloc::reserve_vec_exact(self.admission, &mut self.scratch, header.len() + data.len())?;
-        extend_from_slice_in(self.admission, &mut self.scratch, header.as_bytes())?;
-        extend_from_slice_in(self.admission, &mut self.scratch, data)?;
-        let id = (self.hash)(self.format, &self.scratch);
+        let offset = item.offset;
+        let id = identify(
+            self.admission,
+            &mut self.scratch,
+            self.format,
+            &self.hash,
+            kind,
+            data,
+        )?;
         push_in(
             self.admission,
             &mut self.objects,
@@ -290,6 +353,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
                 offset,
                 size: data.len(),
                 depth,
+                crc: item.crc,
             },
         )?;
 
@@ -307,7 +371,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
                 let result = apply(self.admission, &child.data, data, available)?;
                 self.visit(
                     entries,
-                    child.offset,
+                    child,
                     kind,
                     &result,
                     depth + 1,
@@ -357,14 +421,7 @@ impl Tip<'_> {
         };
         for entry in &entries {
             if let Base::Whole(kind) = entry.base {
-                resolver.visit(
-                    &entries,
-                    entry.offset,
-                    kind,
-                    &entry.data,
-                    0,
-                    MAX_CHAIN_BYTES,
-                )?;
+                resolver.visit(&entries, entry, kind, &entry.data, 0, MAX_CHAIN_BYTES)?;
             }
         }
         let mut objects = resolver.objects;
@@ -378,9 +435,7 @@ impl Tip<'_> {
         {
             return Err(Error::Duplicate);
         }
-        let mut raw = [0; 32];
-        td_encoding::from_hex_into(self.id.as_bytes(), &mut raw).ok_or(Error::Tip)?;
-        let id = Id::read(self.format, &mut raw.as_slice())?;
+        let id = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
         if !objects.iter().any(|o| o.id == id && o.kind == Kind::Commit) {
             return Err(Error::Tip);
         }
@@ -439,6 +494,95 @@ mod tests {
         data.push(0x11);
         data.extend(stream(b"a"));
         pack(3, &data)
+    }
+
+    #[test]
+    fn indexed_reads_visit_only_the_requested_chain() {
+        let pack = mixed();
+        let admission = Alloc::UNLIMITED;
+        let index = TIP.index_pack(&admission, &pack, hash).unwrap();
+        let open = |a: &Alloc, bytes: &[u8]| {
+            Index::open(
+                a,
+                TIP,
+                bytes,
+                pack.first_chunk().unwrap(),
+                pack.len(),
+                pack.last_chunk::<20>().unwrap(),
+                hash,
+            )
+        };
+        let reader = open(&admission, &index).unwrap();
+        for (n, body) in [(1, &b"a"[..]), (2, b"ab"), (3, b"abc")] {
+            let mut reads = 0;
+            let result = reader
+                .lookup(
+                    &admission,
+                    Id::Sha1([n; 20]),
+                    |start, out| {
+                        reads += 1;
+                        out.copy_from_slice(pack.get(start..start + out.len()).unwrap());
+                        Ok(())
+                    },
+                    hash,
+                )
+                .unwrap();
+            assert_eq!(result, (Kind::Commit, body.to_vec()));
+            assert_eq!(reads, n);
+        }
+        let read = |start: usize, out: &mut [u8]| {
+            out.copy_from_slice(pack.get(start..start + out.len()).unwrap());
+            Ok(())
+        };
+        let target = Id::Sha1([3; 20]);
+        let mut success = false;
+        for attempts in 0..64 {
+            let a = Alloc::new(attempts);
+            let result = TIP
+                .index_pack(&a, &pack, hash)
+                .and_then(|bytes| open(&a, &bytes))
+                .and_then(|idx| idx.lookup(&a, target, read, hash));
+            if result == Err(Error::Allocation) {
+                continue;
+            }
+            assert_eq!(result.unwrap().1, b"abc");
+            assert!(attempts > 0);
+            success = true;
+            break;
+        }
+        assert!(success);
+        assert_eq!(
+            reader.lookup(&admission, target, read, |_, _| target),
+            Err(Error::Checksum)
+        );
+        assert_eq!(
+            reader.lookup(&admission, target, |_, _| Err(Error::Read), hash),
+            Err(Error::Read)
+        );
+        assert_eq!(
+            reader.lookup(&admission, target, read, hash).unwrap().1,
+            b"abc"
+        );
+
+        // The fixture hash deliberately accepts these index mutations.
+        let ids = 8 + 4 * 256;
+        let crc = ids + 3 * 20;
+        let offsets = crc + 3 * 4;
+        for i in [0, 8, ids, offsets, index.len() - 21, index.len() - 1] {
+            let mut bad = index.clone();
+            *bad.get_mut(i).unwrap() ^= 128;
+            assert!(open(&admission, &bad).is_err());
+        }
+        let mut bad = index.clone();
+        *bad.get_mut(crc).unwrap() ^= 1;
+        let reader = open(&admission, &bad).unwrap();
+        assert_eq!(
+            reader.lookup(&admission, target, read, hash),
+            Err(Error::Checksum)
+        );
+        for end in 0..index.len() {
+            assert!(open(&admission, index.get(..end).unwrap()).is_err());
+        }
     }
 
     #[test]

@@ -4,6 +4,8 @@
 
 use core::str;
 
+#[path = "../../engine/src/crc32.rs"]
+mod crc32;
 pub mod pack;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,7 +22,7 @@ impl Format {
         }
     }
 
-    fn width(self) -> usize {
+    pub fn width(self) -> usize {
         match self {
             Self::Sha1 => 20,
             Self::Sha256 => 32,

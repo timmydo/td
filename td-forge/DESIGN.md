@@ -11,7 +11,7 @@ The rest describes the constraints on services as they are added.
 
 ## Available surface
 
-`td-forge upload-pack FILE` serves one already published snapshot over
+`td-forge upload-pack FILE|DIR` serves one already published snapshot over
 standard input and output. It implements the stateful Git v0 discovery
 and fetch exchange in Rust. A client can list refs, clone or update an
 existing clone. The server requires neither a Git installation nor a
@@ -33,9 +33,10 @@ Use paths without shell metacharacters or spaces for this example.
 
 ```sh
 git bundle create "$out/public.bundle" refs/heads/main
-"$forge" verify-bundle "$out/public.bundle"
-git ls-remote --symref --upload-pack="$forge upload-pack" "file://$out/public.bundle"
-git clone --no-local --upload-pack="$forge upload-pack" "file://$out/public.bundle" "$out/client"
+"$forge" import-bundle "$out/public.bundle" "$out/snapshot"
+"$forge" cat-object "$out/snapshot" "$(git rev-parse refs/heads/main)"
+git ls-remote --symref --upload-pack="$forge upload-pack" "file://$out/snapshot"
+git clone --no-local --upload-pack="$forge upload-pack" "file://$out/snapshot" "$out/client"
 ```
 
 The first command is an example of preparing input with an existing
@@ -73,16 +74,52 @@ commit, tree or tag syntax, prove reachability or completeness, detect
 SHA-1 collision attacks, or authorize publication. A pack can still
 contain unrelated private bytes or omit referenced objects.
 
+### Immutable snapshot directories
+
+`td-forge import-bundle FILE DIR` runs the same verification and creates a
+fresh directory for one snapshot. It preserves the compressed pack and
+builds a [Git v2 pack index](https://git-scm.com/docs/gitformat-pack).
+It never checks out files. The source bundle may be removed afterwards.
+Use a real regular input file, an existing trusted parent directory and
+a new destination name. Keep the parent and its paths stable during
+import. Linux must have procfs mounted at `/proc` for descriptor-relative
+access. The directory and files are private to the service account
+(0700 and 0600 before umask).
+
+Import creates DIR exclusively and syncs its parent. It installs
+`snapshot.pack`, `snapshot.idx`, then `snapshot.head` through td-fs's
+synced file replacement. Readers require the head and pin the directory
+and pack by descriptor. The head contains the original bundle header
+followed by a 32-byte SHA-256 digest of that header, the pack length
+as a big-endian u64 and the pack trailer in order. This catches a
+mismatched header, size or trailer. It authenticates no publisher.
+An interruption can leave an incomplete directory, and a final sync
+failure can leave a visible head of uncertain durability. Keep a failed
+destination offline and retry under a fresh name. The importer never
+updates an existing snapshot or switches a live ref.
+
+`td-forge cat-object DIR ID` writes the raw object body to stdout for a
+full lowercase hexadecimal ID. It accepts no ref, path or shorthand.
+Use this only as a local operator command. It can read every indexed
+object. On open td-git checks the index checksum and pack binding,
+fanout, ID order and offset bounds, then builds an in-memory offset
+order for this pack. The pack limit keeps every offset within 31 bits.
+Lookup reads only the named entry and its bases, checking entry CRCs,
+zlib streams, delta bounds and each canonical ID before returning any
+bytes. It does not check unrelated pack entries. The serving path
+uses only the head and pack. It never needs the derived index.
+
 ### Publication boundary
 
-FILE is a **trusted, immutable, wholly public regular file** selected by
-the operator. Every byte of its pack, including extra or unreachable
+The operator selects a **trusted, immutable, wholly public** bundle
+file or snapshot directory. Every byte of its pack, including extra or unreachable
 objects, can reach any client. Never point this command at a submission,
 a private store or a file chosen by a remote caller. A publisher must
 verify the object graph and pack integrity before installation. The
 upload-pack reader checks envelope syntax and pack framing only. It cannot
 establish reachability, object identity, checksum validity or completeness. Replace
-snapshots by atomic rename. Each session uses one open file throughout.
+bundle files by atomic rename. Select a new snapshot directory for later
+sessions. Each session uses one open pack throughout.
 
 The accepted subset is a v2 SHA-1 bundle or a v3 bundle declaring
 `@object-format=sha1` or `@object-format=sha256`, one nonzero lowercase

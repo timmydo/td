@@ -12,6 +12,10 @@ const SERVER: &str = env!("CARGO_BIN_EXE_td-forge");
 const UPLOAD: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-pack"#;
 
 fn git(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8(git_bytes(dir, args)).unwrap()
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
     let run = Command::new("git")
         .current_dir(dir)
         .env_clear()
@@ -33,7 +37,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         "{args:?}: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    String::from_utf8(run.stdout).unwrap()
+    run.stdout
 }
 
 #[test]
@@ -205,5 +209,137 @@ fn verify_git_bundles() {
             .unwrap();
         assert!(!failed_write.status.success());
         assert!(String::from_utf8_lossy(&failed_write.stderr).contains("os error 28"));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn reopen_indexed_snapshot() {
+    for format in ["sha1", "sha256"] {
+        let scratch = TempDir::new("forge-store").unwrap();
+        let root = scratch.path();
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        let bundle = root.join("source.bundle");
+        let dir = root.join("snapshot");
+        for n in 0..4 {
+            let mut data = b"hello\0world\n".repeat(1024);
+            data.push(n);
+            fs::write(root.join("data"), data).unwrap();
+            git(root, &["add", "data"]);
+            git(root, &["commit", "-m", "publish"]);
+        }
+        git(
+            root,
+            &["bundle", "create", "source.bundle", "refs/heads/main"],
+        );
+        let import = || {
+            Command::new(SERVER)
+                .arg("import-bundle")
+                .arg(&bundle)
+                .arg(&dir)
+                .output()
+                .unwrap()
+        };
+        let original = fs::read(&bundle).unwrap();
+        let mut damaged = original.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&bundle, damaged).unwrap();
+        assert!(!import().status.success());
+        assert!(!dir.exists());
+        fs::write(&bundle, original).unwrap();
+        let run = import();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(!import().status.success());
+        fs::remove_file(&bundle).unwrap();
+        git(root, &["verify-pack", "snapshot/snapshot.idx"]);
+        git(
+            root,
+            &["index-pack", "-o", "git.idx", "snapshot/snapshot.pack"],
+        );
+        assert_eq!(
+            fs::read(dir.join("snapshot.idx")).unwrap(),
+            fs::read(root.join("git.idx")).unwrap()
+        );
+        let url = format!("file://{}", dir.display());
+        git(root, &["clone", "--no-local", UPLOAD, &url, "client"]);
+        git(&root.join("client"), &["fsck", "--strict"]);
+        let cat = |id: &str| {
+            Command::new(SERVER)
+                .arg("cat-object")
+                .arg(&dir)
+                .arg(id)
+                .output()
+                .unwrap()
+        };
+        for id in git(
+            root,
+            &["rev-list", "--objects", "--no-object-names", "--all"],
+        )
+        .lines()
+        {
+            let kind = git(root, &["cat-file", "-t", id]);
+            let expected = git_bytes(root, &["cat-file", kind.trim(), id]);
+            let object = cat(id);
+            assert!(
+                object.status.success(),
+                "{id} {}",
+                String::from_utf8_lossy(&object.stderr)
+            );
+            assert_eq!(object.stdout, expected);
+        }
+        for id in ["HEAD", "../data", &"a".repeat(40), &"a".repeat(64)] {
+            let failed = cat(id);
+            assert!(!failed.status.success());
+            assert!(failed.stdout.is_empty());
+        }
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let id = head.trim();
+        let failed_write = Command::new(SERVER)
+            .arg("cat-object")
+            .arg(&dir)
+            .arg(id)
+            .stdout(File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        assert!(!failed_write.status.success());
+        assert!(String::from_utf8_lossy(&failed_write.stderr).contains("os error 28"));
+        let rejected = || {
+            let result = cat(id);
+            assert!(!result.status.success());
+            assert!(result.stdout.is_empty());
+        };
+        for file in ["snapshot.head", "snapshot.pack", "snapshot.idx"] {
+            let path = dir.join(file);
+            let saved = fs::read(&path).unwrap();
+            let mut damaged = saved.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            fs::write(&path, damaged).unwrap();
+            rejected();
+            fs::write(&path, saved.get(..saved.len() - 1).unwrap()).unwrap();
+            rejected();
+            fs::write(&path, saved).unwrap();
+        }
+        let pack = dir.join("snapshot.pack");
+        let mut damaged = fs::read(&pack).unwrap();
+        let end = damaged.len() - id.len() / 2;
+        damaged.get_mut(12..end).unwrap().fill(0);
+        fs::write(&pack, damaged).unwrap();
+        rejected();
+        fs::remove_file(dir.join("snapshot.head")).unwrap();
+        rejected();
+        let incomplete = Command::new(SERVER)
+            .arg("upload-pack")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(!incomplete.status.success());
+        assert!(incomplete.stdout.is_empty());
     }
 }

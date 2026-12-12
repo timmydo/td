@@ -4,14 +4,40 @@
 use std::env;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use td_alloc::{filled_vec, Alloc, Reservations};
 use td_git::pack::{self, Id};
 use td_git::{request_length, Fetch, Format, Reply, Tip, MAX_PAYLOAD};
 use td_primitives::sha::{sha1, Digest, Sha256};
 
+mod snapshot;
+
+fn hash(format: Format, data: &[u8]) -> Id {
+    match format {
+        Format::Sha1 => Id::Sha1(sha1(data)),
+        Format::Sha256 => Id::Sha256(Sha256::digest(data)),
+    }
+}
+
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
+}
+
+// Operator paths are stable. Reject a FIFO before open can wait for a writer.
+fn open_input(path: &Path) -> io::Result<File> {
+    let meta = path.metadata()?;
+    if !meta.is_dir() && !meta.is_file() {
+        return Err(invalid());
+    }
+    File::open(path)
+}
+
+fn directory(path: &Path) -> io::Result<File> {
+    if !path.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    File::open(path)
 }
 
 fn header<'a>(source: &mut impl Read, buf: &'a mut [u8]) -> io::Result<Tip<'a>> {
@@ -95,6 +121,13 @@ fn serve(
 enum Failure {
     Io(io::Error),
     Pack(pack::Error),
+    Usage,
+}
+
+impl From<pack::Error> for Failure {
+    fn from(e: pack::Error) -> Self {
+        Self::Pack(e)
+    }
 }
 
 impl From<io::Error> for Failure {
@@ -103,27 +136,32 @@ impl From<io::Error> for Failure {
     }
 }
 
-fn verify(
+fn bundle<'a>(
     admission: &impl Reservations,
     source: impl Read,
     size: u64,
-    mut out: impl Write,
-) -> Result<(), Failure> {
+    buf: &'a mut [u8; 512],
+) -> Result<(Tip<'a>, Vec<u8>), Failure> {
     let mut limited = source.take(size);
-    let mut buf = [0; 512];
-    let tip = header(&mut limited, &mut buf)?;
+    let tip = header(&mut limited, buf)?;
     if limited.limit() > pack::MAX_PACK as u64 {
         return Err(Failure::Pack(pack::Error::Limit));
     }
     let mut bytes = filled_vec(admission, limited.limit() as usize, 0)
         .map_err(|_| Failure::Pack(pack::Error::Allocation))?;
     limited.read_exact(&mut bytes)?;
-    let objects = tip
-        .verify_pack(admission, &bytes, |format, data| match format {
-            Format::Sha1 => Id::Sha1(sha1(data)),
-            Format::Sha256 => Id::Sha256(Sha256::digest(data)),
-        })
-        .map_err(Failure::Pack)?;
+    Ok((tip, bytes))
+}
+
+fn verify(
+    admission: &impl Reservations,
+    source: impl Read,
+    size: u64,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let mut buf = [0; 512];
+    let (tip, bytes) = bundle(admission, source, size, &mut buf)?;
+    let objects = tip.verify_pack(admission, &bytes, hash)?;
     let deltas = objects.iter().filter(|o| o.depth > 0).count();
     writeln!(
         out,
@@ -139,27 +177,43 @@ fn verify(
 
 fn run() -> Result<(), Failure> {
     let mut args = env::args_os().skip(1);
-    let (Some(command), Some(path), None) = (args.next(), args.next(), args.next()) else {
-        return Err(Failure::Io(io::ErrorKind::InvalidInput.into()));
+    let (Some(command), Some(path), extra, None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        return Err(Failure::Usage);
     };
-    if command != "upload-pack" && command != "verify-bundle" {
-        return Err(Failure::Io(io::ErrorKind::InvalidInput.into()));
+    let admission = Alloc::UNLIMITED;
+    let out = io::stdout().lock();
+    if let Some(extra) = extra {
+        if command == "import-bundle" {
+            return snapshot::import(&admission, Path::new(&path), Path::new(&extra));
+        }
+        if command == "cat-object" {
+            let directory = directory(Path::new(&path))?;
+            return snapshot::cat(
+                &admission,
+                &directory,
+                extra.to_str().ok_or(Failure::Usage)?,
+                out,
+            );
+        }
+        return Err(Failure::Usage);
     }
-    let file = File::open(path)?;
+    if command != "upload-pack" && command != "verify-bundle" {
+        return Err(Failure::Usage);
+    }
+    let file = open_input(Path::new(&path))?;
     let meta = file.metadata()?;
+    if command == "upload-pack" && meta.is_dir() {
+        return snapshot::upload(&file, io::stdin().lock(), out);
+    }
     if !meta.is_file() {
         return Err(invalid().into());
     }
     if command == "verify-bundle" {
-        let admission = Alloc::UNLIMITED;
-        return verify(&admission, file, meta.len(), io::stdout().lock());
+        return verify(&admission, file, meta.len(), out);
     }
-    Ok(serve(
-        file,
-        meta.len(),
-        io::stdin().lock(),
-        io::stdout().lock(),
-    )?)
+    Ok(serve(file, meta.len(), io::stdin().lock(), out)?)
 }
 
 fn main() -> ExitCode {
@@ -168,8 +222,9 @@ fn main() -> ExitCode {
         Err(e) => {
             let mut err = io::stderr().lock();
             let _ = match e {
-                Failure::Io(e) => writeln!(err, "td-forge (upload-pack|verify-bundle) FILE: {e}"),
-                Failure::Pack(e) => writeln!(err, "td-forge verify-bundle: pack rejected ({e:?})"),
+                Failure::Io(e) => writeln!(err, "td-forge: {e}"),
+                Failure::Pack(e) => writeln!(err, "td-forge: pack rejected ({e:?})"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID"),
             };
             ExitCode::FAILURE
         }
