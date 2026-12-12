@@ -240,6 +240,62 @@ impl ReadbackReply {
         self.total
     }
 
+    /// Append a page, retaining the original text on refusal.
+    pub fn append_bytes(
+        &self,
+        admission: &dyn td_alloc::Reservations,
+        out: &mut String,
+        bytes: &[u8],
+    ) -> control::Result<()> {
+        self.append_in(admission, out, |line| self.write_bytes(line, bytes))
+    }
+
+    /// Append visible text, retaining the original text on refusal.
+    pub fn append_text(
+        &self,
+        admission: &dyn td_alloc::Reservations,
+        out: &mut String,
+        chars: impl Iterator<Item = char>,
+    ) -> control::Result<()> {
+        self.append_in(admission, out, |line| self.write_text(line, chars))
+    }
+
+    fn append_in(
+        &self,
+        admission: &dyn td_alloc::Reservations,
+        out: &mut String,
+        encode: impl FnOnce(&mut [u8]) -> control::Result<()>,
+    ) -> control::Result<()> {
+        // The iterator may unwind while the string is on loan as bytes.
+        struct Loan<'a> {
+            out: &'a mut String,
+            bytes: Vec<u8>,
+            start: usize,
+        }
+        impl Drop for Loan<'_> {
+            fn drop(&mut self) {
+                self.bytes.truncate(self.start);
+                // Only the tail was writable. The prefix is still UTF-8.
+                if let Ok(prefix) = String::from_utf8(core::mem::take(&mut self.bytes)) {
+                    *self.out = prefix;
+                }
+            }
+        }
+        let mut loan = Loan {
+            start: out.len(),
+            bytes: core::mem::take(out).into_bytes(),
+            out,
+        };
+        control::buffer::append_bytes(admission, &mut loan.bytes, self.total, encode)?;
+        let text = String::from_utf8(core::mem::take(&mut loan.bytes)).map_err(|err| {
+            loan.bytes = err.into_bytes();
+            control::Error::Protocol
+        })?;
+        drop(loan);
+        *out = text;
+        Ok(())
+    }
+
     /// Short storage stays intact. Discard the line if the input length
     /// differs from the one supplied for sizing.
     fn write_into(
@@ -772,5 +828,48 @@ mod tests {
             })
         );
         assert_eq!(Payload::parse_owned(excess).err(), refusal);
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn readback_append_keeps_the_prefix_and_recovers_storage() -> control::Result<()> {
+        let reply = Readback::Text {
+            rows: 1,
+            columns: 2,
+        }
+        .reply(77, 3)?;
+        let none = td_alloc::Alloc::new(0);
+        let mut out = String::from("é");
+        assert_eq!(
+            reply.append_text(&none, &mut out, "猫".chars()),
+            Err(control::Error::Limit)
+        );
+        assert_eq!(out, "é");
+        reply.append_text(&td_alloc::Alloc::new(1), &mut out, "猫".chars())?;
+        assert_eq!(out, "é1\t77\tok\t1\t2\te78cab");
+        out.truncate("é".len());
+        let ptr = out.as_ptr();
+        for bytes in [b"ab".as_slice(), b"abcd"] {
+            assert_eq!(
+                reply.append_bytes(&none, &mut out, bytes),
+                Err(control::Error::Limit)
+            );
+            assert_eq!(out, "é");
+        }
+        #[cfg(panic = "unwind")]
+        {
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let chars = "a"
+                    .chars()
+                    .chain(core::iter::once_with(|| panic!("iterator")));
+                reply.append_text(&none, &mut out, chars)
+            }));
+            assert!(failed.is_err());
+            assert_eq!(out, "é");
+        }
+        reply.append_bytes(&none, &mut out, b"abc")?;
+        assert_eq!(out, "é1\t77\tok\t1\t2\t616263");
+        assert_eq!(ptr, out.as_ptr());
+        Ok(())
     }
 }

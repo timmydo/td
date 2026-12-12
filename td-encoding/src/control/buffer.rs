@@ -62,7 +62,7 @@ pub fn append_unhex(
     })
 }
 
-fn append_bytes(
+pub(super) fn append_bytes(
     admission: &dyn td_alloc::Reservations,
     out: &mut Vec<u8>,
     len: usize,

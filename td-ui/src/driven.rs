@@ -161,9 +161,9 @@ fn dispatch<C: Controller>(
             return controller
                 .compose_with_reservations(|admission, scene| {
                     let (surface, rgb) = scratch.frame.capture(admission, scene).map_err(wire)?;
-                    // Four decimal fields, status, separators and the 16-digit digest.
-                    let mut header = [0; 128];
-                    let line = control::ok_into(
+                    control::append_display_ok(
+                        admission,
+                        out,
                         id,
                         td_encoding::control::driven::FrameDigest {
                             width: surface.width,
@@ -171,9 +171,7 @@ fn dispatch<C: Controller>(
                             scale: surface.scale.value(),
                             digest: fnv1a64(rgb),
                         },
-                        &mut header,
-                    )?;
-                    td_alloc::push_str_in(admission, out, line).map_err(|_| control::Error::Limit)
+                    )
                 })?
                 .map_err(Into::into);
         }
@@ -189,9 +187,7 @@ fn dispatch<C: Controller>(
                         offset,
                     }
                     .reply(id, page.len())?;
-                    hex_reply(admission, out, reply.line_bytes(), |field| {
-                        reply.write_bytes(field, page)
-                    })
+                    reply.append_bytes(admission, out, page)
                 })?
                 .map_err(Into::into);
         }
@@ -205,25 +201,6 @@ fn dispatch<C: Controller>(
         Command::Input(input) => controller.input(input)?,
     };
     Ok(reply.send(outcome)?)
-}
-
-/// Build a success line with a final hex field in one admitted allocation.
-fn hex_reply(
-    admission: &dyn td_alloc::Reservations,
-    out: &mut String,
-    length: usize,
-    encode: impl FnOnce(&mut [u8]) -> control::Result<()>,
-) -> control::Result<()> {
-    use control::Error::Limit;
-    td_alloc::reserve_string_in(admission, out, length).map_err(|_| Limit)?;
-    let mut bytes = core::mem::take(out).into_bytes();
-    td_alloc::resize_in(admission, &mut bytes, length, 0).map_err(|_| Limit)?;
-    let result = encode(&mut bytes);
-    if result.is_err() {
-        bytes.clear();
-    }
-    *out = String::from_utf8(bytes).map_err(|_| control::Error::Protocol)?;
-    result
 }
 
 /// The raster's refusals on the wire: an argument outside its contract is
@@ -285,9 +262,7 @@ fn text_reply(
         columns: grid.columns(),
     }
     .reply(id, visible.utf8_len())?;
-    hex_reply(admission, out, reply.line_bytes(), |line| {
-        reply.write_text(line, visible.chars())
-    })
+    reply.append_text(admission, out, visible.chars())
 }
 
 /// Reusable storage for a single scene's text. Only growth needs admission.
