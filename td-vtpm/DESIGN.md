@@ -4,19 +4,24 @@ td-vtpm is td's own software TPM 2.0. It is to replace swtpm, which
 td cannot build: swtpm and libtpms need OpenSSL, GLib, json-glib and
 GnuTLS, none of which td builds, so every swtpm test runs on a host
 tool from outside td's graph. Today td-vtpm implements the commands
-firmware and a guest kernel send at boot (below), and td-vmm presents
-it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"). td's TPM tests
-running against it, in process and in guests, in place of swtpm,
-follow once its objects and sessions exist. It implements only the
-part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1 to 3) that td, its
-firmware and its kernel use, and answers anything else as
-unimplemented.
+firmware and a guest kernel send at boot and td's objects, sessions and
+policies (below), and td-vmm presents it to UEFI guests
+(`td-vmm/DESIGN.md`, "UEFI boot"). td's TPM tests running against it
+in process in place of swtpm follow with its remaining commands. It
+implements only the part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1 to
+3) that td, its firmware and its kernel use, and answers anything else
+as unimplemented.
 
 It is `std`, because td-primitives, its cryptography, is; it forbids
 `unsafe` and adds no syscall surface to `UNSAFE.md`. Its one
 dependency is `td-primitives = { path = "../td-primitives" }`: SHA-256,
-HMAC-SHA256, P-256 and AES-128-CFB. It allocates nothing: a `Tpm`
-holds fixed arrays, and a caller supplies every buffer it writes.
+HMAC-SHA256, P-256 and AES-128-CFB. A `Tpm` holds fixed arrays and a
+caller supplies every buffer it writes, and td-primitives' HMAC, ECDH
+and ECDSA allocate nothing beneath it. The one allocation on its paths
+is AES's: td-primitives boxes a key schedule so that a cipher moves
+without copying its round keys, and changing that would reach TLS's
+ciphers, so each parameter encryption, private-area wrap and unwrap
+allocates one schedule and frees it.
 
 ## Trust posture
 
@@ -88,36 +93,35 @@ refuses an enable bit outside those four.
 | 0x142 | IncrementalSelfTest | Nothing left to test |
 | 0x17c | GetTestResult | Empty data, success |
 | 0x17b | GetRandom | Up to 32 bytes from the caller's entropy |
-| 0x17a | GetCapability | Algorithms, handles, commands, PCR banks, properties, ECC curves |
+| 0x17a | GetCapability | The algorithms it implements; handles: PCRs, permanent handles, loaded objects, and loaded or saved sessions; commands; the PCR bank; properties, with live session and object counts; the P-256 curve |
 | 0x17e | PCR_Read | SHA-256 bank only, at most 8 digests a response |
 | 0x182 | PCR_Extend | SHA-256 digests; others refused |
-| 0x121 | HierarchyControl | Platform authorization sets or clears any enable; setting `phEnable`, already set, changes nothing. Owner authorization only clears `shEnable`, endorsement authorization only clears `ehEnable`; anything else answers `TPM_RC_AUTH_TYPE` |
+| 0x121 | HierarchyControl | Platform authorization sets or clears any enable; setting `phEnable`, already set, changes nothing. Owner authorization only clears `shEnable`, endorsement authorization only clears `ehEnable`; anything else answers `TPM_RC_AUTH_TYPE`. Clearing a hierarchy's enable flushes its loaded objects, as the reference's `ObjectFlushHierarchy` does |
 | 0x129 | HierarchyChangeAuth | At most 32 bytes, trailing zeros removed |
-
-This is the set firmware and a Linux kernel without
-`CONFIG_TCG_TPM2_HMAC` issue at boot, and that td-boot's PCR 11 and
-td-protector's PCR 12 extensions need. Only the password session
-authorizes them. The commands below, with HMAC, policy and trial
-sessions, are the rest of td's use (td-tpm, td-protector and td-secret,
-and the FIDO guest tests' signer). They are specified here and not yet
-implemented; until each is, it answers like any unknown command:
-
-| Code | Command | td's use |
-|---|---|---|
-| 0x131 | CreatePrimary | ECC P-256 restricted decryption storage key in the owner hierarchy; an ECC signing key in the null or owner hierarchy for the FIDO guest tests |
-| 0x153 | Create | Keyed-hash sealed objects of 1 to 128 bytes |
-| 0x157 | Load | |
+| 0x131 | CreatePrimary | An ECC P-256 storage key (restricted decryption, AES-128-CFB) or ECDSA signing key in any hierarchy, derived as "Primary keys" says |
+| 0x153 | Create | Keyed-hash sealed data of 1 to 128 bytes under a storage key |
+| 0x157 | Load | A sealed object under the storage key that created it |
 | 0x15e | Unseal | |
-| 0x167 | LoadExternal | ECC P-256 ECDSA public key in the null hierarchy |
-| 0x177 | VerifySignature | ECDSA with SHA-256 |
-| 0x15d | Sign | ECDSA with SHA-256, for the FIDO guest tests |
-| 0x173 | ReadPublic | |
-| 0x176 | StartAuthSession | HMAC, policy and trial sessions, unbound, unsalted or salted by ECDH on a storage key, AES-128-CFB parameter encryption |
+| 0x165 | FlushContext | A loaded object, or a session loaded or saved |
+| 0x176 | StartAuthSession | HMAC, policy and trial sessions, unbound, unsalted or salted by ECDH on a loaded storage key; AES-128-CFB or no parameter encryption; SHA-256 |
 | 0x17f | PolicyPCR | |
 | 0x16b | PolicyAuthValue | |
 | 0x16c | PolicyCommandCode | |
 | 0x189 | PolicyGetDigest | |
-| 0x165 | FlushContext | |
+
+This is the set firmware and a Linux kernel without
+`CONFIG_TCG_TPM2_HMAC` issue at boot, td-boot's PCR 11 and
+td-protector's PCR 12 extensions, and td-tpm's PCR-policy and
+PIN-authorized seals. The rest of td's use (the lockout hierarchy that
+td-tpm takes, the FIDO guest tests' signer and the kernel's resource
+manager) is specified here and not yet implemented; until each is, it
+answers like any unknown command:
+
+| Code | Command | td's use |
+|---|---|---|
+| 0x167 | LoadExternal | ECC P-256 ECDSA public key in the null hierarchy |
+| 0x177 | VerifySignature | ECDSA with SHA-256 |
+| 0x15d | Sign | ECDSA with SHA-256, for the FIDO guest tests |
 | 0x162, 0x161 | ContextSave, ContextLoad | The kernel's resource manager swaps every object and session through these |
 | 0x12e | SetPrimaryPolicy | |
 | 0x13a | DictionaryAttackParameters | |
@@ -142,7 +146,8 @@ saved and sets `phEnable`; with nothing saved it answers
 `TPM_RC_VALUE`. `Shutdown` records an orderly shutdown in the
 persistent state. Any command but another `Shutdown` after it cancels
 that record, as the TPM did not stop there. TPMA_STARTUP_CLEAR's
-`orderly` reports how the previous power cycle ended.
+`orderly` reports how the previous power cycle ended. Loaded objects
+and sessions are volatile: `reset` and `restore` start without them.
 
 **PCRs.** There is one bank, SHA-256, with 24 PCRs. Their localities
 follow the PC Client Platform TPM Profile: PCRs 0 to 16 and 23 extend
@@ -153,27 +158,125 @@ extend advances the update counter. A selection, or an extend's digest
 list, holds at most one entry, as there is one bank, and names SHA-256;
 another hash answers `TPM_RC_HASH`.
 
+**Objects.** A public area is SHA-256 throughout. An ECC object is a
+P-256 key with no KDF: either a storage key (restricted and decrypt,
+not sign, AES-128-CFB, no scheme) or a signing key (sign, neither
+restricted nor decrypt, no cipher, ECDSA with SHA-256 or no scheme).
+A keyed-hash object is sealed data: no scheme and none of sign,
+decrypt or restricted. Any other type, hash, curve, cipher, scheme,
+reserved attribute or combination answers the matching format-one code
+for the public parameter. A Name is the SHA-256 algorithm identifier
+and the digest of the public area; a qualified Name hashes the
+parent's qualified Name, or a primary's hierarchy handle, with the
+object's Name. `Create` takes sealed data whose `sensitiveDataOrigin`
+is clear, draws a 32-byte seedValue and sets `unique` to SHA-256 of
+seedValue and data. Its private area is this TPM's own: an HMAC-SHA256
+over the encrypted sensitive area and the object's Name, then that
+area (the authorization value, seedValue and data) under AES-128-CFB.
+KDFa over the parent's protection seed gives the cipher's key and IV
+("STORAGE", over the Name) and the HMAC's key ("INTEGRITY"). `Load`
+verifies the HMAC before anything else, and then that `unique` matches
+the data; a private area another parent wrapped, or any changed byte,
+answers `TPM_RC_INTEGRITY` for the private parameter (0x1df), as
+swtpm does. Creation data names no PCRs, the locality, the parent and
+outsideInfo of at most 64 bytes; the creation ticket's digest is an
+HMAC over the ticket tag, the Name and the creation hash, keyed with a
+proof KDFa derives from the hierarchy's seed, the null hierarchy's
+included. Three objects are loaded at once.
+
+**Sessions.** `StartAuthSession` takes a 16- to 32-byte caller nonce
+and answers a 32-byte TPM nonce. Bound sessions are not implemented:
+the bind handle must be `TPM_RH_NULL`. With `tpmKey` `TPM_RH_NULL`
+the salt must be empty and the sessionKey is empty. With a loaded ECC
+decryption key the salt is the caller's ephemeral point (two TPM2Bs);
+Z is the key's scalar times that point, the salt is KDFe(Z, "SECRET",
+the ephemeral x as sent, the key's x), and the sessionKey is
+KDFa(salt, "ATH", nonceTPM, nonceCaller). An HMAC session answers to
+0x02 handles and a policy or trial session to 0x03 handles; eight are
+tracked and three loaded. `PolicyPCR` in a policy session compares a
+non-empty `pcrDigest` with the selected PCRs' current digest
+(`TPM_RC_VALUE` for the parameter, 0x1c4) and records the PCR update
+counter; a later `PolicyPCR` once the counter has moved answers
+`TPM_RC_PCR_CHANGED`, as an earlier one no longer holds. A trial
+session takes the digest as given, or the current one when it is
+empty. Each assertion extends the policy digest as Part 3
+specifies: `PolicyPCR` with its selection as sent and the digest,
+`PolicyAuthValue` with its code, `PolicyCommandCode` with its code and
+the command's. A second, different `PolicyCommandCode` answers
+`TPM_RC_VALUE`.
+
 **Authorization.** A command's authorized handles take sessions in
-order. The password session (`TPM_RS_PW`) carries an empty nonce, any
-attributes and the authorization value itself, which is compared after
-removing trailing zeros; its response is an empty nonce, attributes
-0x01 and an empty HMAC. A hierarchy whose enable is clear answers
-`TPM_RC_HIERARCHY` for its handle. A PCR's authorization value is
-empty. As in the reference implementation, every permanent handle but
-the lockout hierarchy is exempt from dictionary-attack protection: a
-wrong owner, endorsement or platform value answers `TPM_RC_BAD_AUTH`
-and counts nothing, and a wrong lockout value answers
-`TPM_RC_AUTH_FAIL`.
+order, and a further session must set `decrypt` or `encrypt`, or it
+answers `TPM_RC_ATTRIBUTES` for that session. td-vtpm keeps no audit
+digest, so `audit`, `auditExclusive` and `auditReset` answer the same,
+as do the reserved bits. The password session
+(`TPM_RS_PW`) carries an empty nonce and the authorization value
+itself, which is compared after removing trailing zeros; its response
+is an empty nonce, attributes 0x01 and an empty HMAC. An HMAC session's
+HMAC, and a policy session's after `PolicyAuthValue`, is HMAC-SHA256
+keyed with the sessionKey and the entity's trimmed authorization value
+over cpHash (SHA-256 of the command code, every handle's Name and the
+parameters as sent), nonceCaller, the session's nonceTPM and the
+attributes. In the first session, when it authorizes a handle, the
+nonceTPM of a decrypt session other than it and of an encrypt session
+other than it and the decrypt session go between the nonces and the
+attributes (Part 1's nonceDecrypt and nonceEncrypt); no response HMAC
+includes them. With no sessionKey and no authorization value the HMAC
+key is empty: the command may carry an empty HMAC, and the response
+then carries one too, or the HMAC under the empty key, and the
+response then carries that, as libtpms's ComputeCommandHMAC and
+ComputeResponseHMAC decide by the caller's HMAC. A session that
+authorizes no handle is keyed by its sessionKey alone.
+A policy session without `PolicyAuthValue` is keyed by its sessionKey
+alone too, and its failure, like that of a session that authorizes
+nothing, answers `TPM_RC_BAD_AUTH` and counts nothing: it says nothing
+of the authorization value (the reference's `IncrementLockout`, where
+`includeAuth` is clear). A policy session then needs a non-empty entity policy
+(`TPM_RC_AUTH_UNAVAILABLE`, 0x12f), its digest equal to it
+(`TPM_RC_POLICY_FAIL`, 0x99d for the first session), any recorded
+command code equal to this command's (`TPM_RC_POLICY_CC`) and the PCR
+update counter unchanged since `PolicyPCR` (`TPM_RC_PCR_CHANGED`),
+all checked before the HMAC, so a policy failure costs no attempt. An
+object without `userWithAuth` takes only a policy session; a password
+or HMAC session answers `TPM_RC_AUTH_UNAVAILABLE`. A trial session
+authorizes nothing (`TPM_RC_AUTH_TYPE`). A session with `decrypt`
+set decrypts the command's first parameter, a TPM2B, with AES-128-CFB
+under KDFa(sessionKey and authorization value, "CFB", nonceCaller,
+nonceTPM); one with `encrypt` set encrypts the response's first
+parameter likewise with the new nonceTPM first. Each needs a session
+started with AES-128-CFB, a command whose parameter is a TPM2B, and at
+most one session of each. The response gives each session a new
+nonceTPM, echoes its attributes and gives an HMAC over rpHash (SHA-256
+of the response code, the command code and the parameters as sent,
+encrypted where they were), keyed as the command's was but with the
+entity's authorization value after the command; an empty key gives an
+empty HMAC. A session whose `continueSession` is
+clear ends with a successful command; one kept starts its policy over.
+A hierarchy whose enable is clear answers `TPM_RC_HIERARCHY` for its
+handle. A PCR's authorization value is empty. As in the reference
+implementation, every permanent handle but the lockout hierarchy is
+exempt from dictionary-attack protection: a wrong owner, endorsement
+or platform value answers `TPM_RC_BAD_AUTH` and counts nothing, and a
+wrong lockout value answers `TPM_RC_AUTH_FAIL`. So does a wrong value
+for an object with `noDA` set (`TPM_RC_BAD_AUTH`, 0x9a2).
 
 **Dictionary attack.** The counter, its limit and the two recovery
 times default to the reference implementation's 0, 3, 1000 and 1000
-seconds. A failed authorization of a DA-protected entity counts one
-failure; at the limit the TPM is in lockout and answers
-`TPM_RC_LOCKOUT` for DA-protected entities. One failure heals each
-`recoveryTime` of TPM time. Objects are the only DA-protected entities
-besides the lockout hierarchy, so counting and healing arrive with them.
-A failed lockout authorization answers `TPM_RC_LOCKOUT` to the next
-until `lockoutRecovery` has passed since the failure or, after a power
+seconds. A failed authorization of a DA-protected entity, an object
+without `noDA`, counts one failure and answers `TPM_RC_AUTH_FAIL`
+(0x98e for the first session); at the limit the TPM is in lockout and
+answers `TPM_RC_LOCKOUT` (0x921) for DA-protected entities before
+checking anything. One failure heals each `recoveryTime` of TPM time
+since the first failure counted or the last heal. A zero
+`recoveryTime` turns the counter off: a failure still answers
+`TPM_RC_AUTH_FAIL` but counts nothing, and a count already held clears
+at the next command (the reference's `DASelfHeal`). TPM time runs only
+while the TPM does: `Startup` restarts both the healing and the
+lockout-recovery timer, as the reference's `DAStartup` does, so a
+state restored under a clock far ahead of the one it was saved under
+neither heals nor recovers early. A failed lockout
+authorization answers `TPM_RC_LOCKOUT` to the next until
+`lockoutRecovery` has passed since the failure or, after a power
 cycle, since `Startup`; a zero `lockoutRecovery` waits for the next
 `Startup`. As the reference implementation does with `USE_DA_USED`,
 the first authorization check of a DA-protected entity in a power
@@ -182,24 +285,28 @@ clears the record. `Startup` after a non-orderly shutdown with the
 record set counts one failure, so a power cut cannot hide a failure
 that had not reached the state; as in the reference's `DAStartup`, it
 counts nothing when `recoveryTime` is zero or the counter is already
-at its limit. Until
-objects exist nothing records a use, so nothing counts. libtpms, which
-td's swtpm oracles in td-tpm, td-protector and td-secret ran on, is
-the reference implementation, so those oracles' expectations carry
-over.
+at its limit. libtpms, which td's swtpm oracles in td-tpm,
+td-protector and td-secret ran on, is the reference implementation, so
+those oracles' expectations carry over.
 
 **Primary keys.** A primary key is derived, not stored. Its private
-part comes from KDFa(SHA-256) keyed with the hierarchy's seed over the
-label of its type and the SHA-256 of the public template, with the
-creation's sensitive data folded in, so the same template and unique
-field always give the same key, as TPM 2.0 Part 1 requires, and
-`Clear` changes every storage key by changing the storage seed. It is
-not byte-compatible with any other TPM's keys, which nothing in td
-needs.
+scalar is the first KDFa(SHA-256) output, keyed with the hierarchy's
+seed over the label "td-vtpm primary", the SHA-256 of the public
+template and the sensitive-create area together, its authorization
+value trimmed as the object keeps it, and a counter, that
+lies in [1, n - 1]; its protection seed is KDFa over "td-vtpm storage"
+and the same digest. The same template, unique field and
+authorization, with or without trailing zeros, always give the same
+key and Name, as TPM 2.0 Part 1
+requires, a different unique field personalizes it, and a new
+hierarchy seed changes every key in the hierarchy. It is not
+byte-compatible with any other TPM's keys, which nothing in td needs.
+The null hierarchy's seed changes at each TPM Reset.
 
-**Capacity.** Commands and responses are at most 4096 bytes. With
-objects and sessions, three transient objects and three sessions are
-loaded at once, and 64 sessions may be active, loaded or saved.
+**Capacity.** Commands and responses are at most 4096 bytes. Three
+transient objects and three sessions are loaded at once, and eight
+sessions are tracked, loaded or saved; another answers
+`TPM_RC_OBJECT_MEMORY` or `TPM_RC_SESSION_MEMORY`.
 
 ## Tests
 
@@ -207,7 +314,35 @@ Each command has unit tests over exact bytes, including the response
 codes td handles specially. The persistent state round-trips, and a
 flipped bit, a short file, an unknown version, a wrong magic and an
 unknown enable bit are each refused. Resume, Restart and Reset are
-tested for their PCRs, enables, null seed and `orderly` report. Once sessions exist, td-tpm's
-`tests/session_vectors.txt` is the oracle for the salted session,
-parameter encryption and HMAC bytes, and td-tpm's, td-protector's and
-td-secret's emulator tests run against td-vtpm in place of swtpm.
+tested for their PCRs, enables, null seed and `orderly` report.
+td-tpm's `tests/session_vectors.txt`, from an independent Python model
+of the TPM side, is replayed (`src/tests/vectors.rs`): the salt and both
+sessionKeys, CFB both ways, and the trial policy digest are the
+model's; `Unseal` in the salted policy session with the vector's
+object and nonces answers the model's reply byte for byte; and
+`Create` in the salted HMAC session decrypts the sensitive area and
+answers with an HMAC the model's key verifies.
+
+`src/tests/execute.rs` drives every object, session, policy and
+dictionary-attack command through `execute` with a client
+(`src/tests/client.rs`) written from Part 1 over td-primitives rather
+than td-vtpm's session code, which checks every response HMAC it
+receives. It holds: primaries are deterministic and ignore trailing
+zeros in their authorization value; `Create`, `Load`, `Unseal` and
+`FlushContext` round-trip, and a flushed handle answers
+`TPM_RC_REFERENCE_H0`; a changed private area and another parent each
+answer 0x1df; a fourth object and a fourth session answer
+`TPM_RC_OBJECT_MEMORY` and `TPM_RC_SESSION_MEMORY`; an ECDH-salted
+HMAC session authorizes and encrypts the reply; the counter counts
+(0x98e), locks out (0x921), exempts noDA objects and hierarchies
+(0x9a2) and heals; a zero `recoveryTime` counts nothing; lockout
+survives `reset` and `restore` under a far later clock; a policy
+session answers 0x12f, 0x99d, `TPM_RC_POLICY_CC` and
+`TPM_RC_PCR_CHANGED` where each applies and authorizes when its
+`PolicyPCR` and `PolicyCommandCode` hold; a policy without
+`PolicyAuthValue` fails uncounted and with it a wrong value counts;
+the first session's HMAC needs the separate decrypt and encrypt
+sessions' nonces; audit bits and idle extra sessions are refused; with
+an empty key and value an empty HMAC gets an empty one back and the
+empty key's HMAC gets that key's back; disabling a hierarchy flushes
+its objects; and `GetCapability` reports loaded handles and counts.

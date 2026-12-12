@@ -1,6 +1,8 @@
 //! TPM2_GetCapability (Part 3, 30.2) over what this TPM implements.
 
+use crate::object::{OBJECTS, TRANSIENT};
 use crate::pcr::{SELECT, SHA256};
+use crate::session::{self, LOADED, SESSIONS};
 use crate::wire::{Reader, Writer};
 use crate::{rc, Tpm, COMMANDS, COMMAND_MAX, DIGEST, PCRS, RESPONSE_MAX};
 
@@ -18,9 +20,31 @@ const AUTH_POLICIES: u32 = 9;
 /// The most entries one response lists; a caller asks again for more.
 const LIST_MAX: usize = 64;
 
-/// TPMA_ALGORITHM's `hash` bit.
-const ALG_HASH: u32 = 1 << 2;
-const ALGORITHMS: &[(u16, u32)] = &[(SHA256, ALG_HASH)];
+// TPMA_ALGORITHM.
+const ASYMMETRIC: u32 = 1 << 0;
+const SYMMETRIC: u32 = 1 << 1;
+const HASH: u32 = 1 << 2;
+const OBJECT: u32 = 1 << 3;
+const SIGNING: u32 = 1 << 8;
+const ENCRYPTING: u32 = 1 << 9;
+const METHOD: u32 = 1 << 10;
+
+/// Every algorithm td-vtpm implements, in increasing order.
+const ALGORITHMS: &[(u16, u32)] = &[
+    (0x0006, SYMMETRIC),              // AES, 128-bit, CFB only
+    (0x0008, HASH | OBJECT),          // KEYEDHASH, sealed data only
+    (SHA256, HASH),                   // SHA256
+    (0x0010, 0),                      // NULL
+    (0x0018, ASYMMETRIC | SIGNING),   // ECDSA
+    (0x0019, ASYMMETRIC | METHOD),    // ECDH
+    (0x0020, HASH | METHOD),          // KDF1_SP800_56A: KDFe
+    (0x0022, HASH | METHOD),          // KDF1_SP800_108: KDFa
+    (0x0023, ASYMMETRIC | OBJECT),    // ECC
+    (0x0043, SYMMETRIC | ENCRYPTING), // CFB
+];
+
+/// The one curve: TPM_ECC_NIST_P256.
+const CURVES: &[u16] = &[0x0003];
 
 /// Permanent handles this TPM answers to, in order.
 pub(crate) const PERMANENT: &[u32] = &[
@@ -69,9 +93,29 @@ pub(crate) fn run(tpm: &Tpm, params: &mut Reader<'_>, out: &mut Writer<'_>) -> R
                     PERMANENT.iter().filter(|h| **h >= property),
                     |out, h| out.u32(*h),
                 )?,
-                0x01 | 0x02 | 0x03 | 0x80 | 0x81 => {
-                    list(out, wanted, core::iter::empty::<u32>(), |out, h| out.u32(h))?
+                // Loaded sessions, or context-saved ones, in slot order
+                // from the slot `property` names, each as its own handle.
+                0x02 | 0x03 => {
+                    let saved = kind == 0x03;
+                    let from = (property & 0x00ff_ffff) as usize;
+                    let sessions = tpm.sessions.iter().enumerate().skip(from);
+                    let handles = sessions.filter_map(|(slot, entry)| {
+                        let session = entry.as_ref()?;
+                        (session.saved.is_some() == saved)
+                            .then(|| session::handle(session.kind, slot))
+                    });
+                    list(out, wanted, handles, |out, h| out.u32(h))?
                 }
+                0x80 => list(
+                    out,
+                    wanted,
+                    (TRANSIENT..)
+                        .zip(&tpm.objects)
+                        .filter(|(handle, entry)| entry.is_some() && *handle >= property)
+                        .map(|(handle, _)| handle),
+                    |out, h| out.u32(h),
+                )?,
+                0x01 | 0x81 => list(out, wanted, core::iter::empty::<u32>(), |out, h| out.u32(h))?,
                 _ => return Err(rc::parameter(rc::VALUE, 2)),
             }
         }
@@ -81,7 +125,16 @@ pub(crate) fn run(tpm: &Tpm, params: &mut Reader<'_>, out: &mut Writer<'_>) -> R
             COMMANDS.iter().filter(|command| command.code >= property),
             |out, command| out.u32(command.attributes()),
         )?,
-        PP_COMMANDS | AUDIT_COMMANDS | PCR_PROPERTIES | ECC_CURVES | AUTH_POLICIES => {
+        ECC_CURVES => {
+            let from = u16::try_from(property).unwrap_or(u16::MAX);
+            list(
+                out,
+                wanted,
+                CURVES.iter().filter(|curve| **curve >= from),
+                |out, curve| out.u16(*curve),
+            )?
+        }
+        PP_COMMANDS | AUDIT_COMMANDS | PCR_PROPERTIES | AUTH_POLICIES => {
             out.u32(0).ok_or(fail)?;
             false
         }
@@ -142,6 +195,11 @@ enum Value {
     MaxTries,
     Recovery,
     LockoutRecovery,
+    Loaded,
+    LoadedAvail,
+    Active,
+    ActiveAvail,
+    TransientAvail,
 }
 
 /// Every TPM property, in increasing order of its identifier.
@@ -163,7 +221,7 @@ const PROPERTIES: &[(u32, Value)] = &[
     (0x10e, Value::Fixed(3)),                     // PT_HR_TRANSIENT_MIN
     (0x10f, Value::Fixed(0)),                     // PT_HR_PERSISTENT_MIN
     (0x110, Value::Fixed(3)),                     // PT_HR_LOADED_MIN
-    (0x111, Value::Fixed(64)),                    // PT_ACTIVE_SESSIONS_MAX
+    (0x111, Value::Fixed(SESSIONS as u32)),       // PT_ACTIVE_SESSIONS_MAX
     (0x112, Value::Fixed(PCRS as u32)),           // PT_PCR_COUNT
     (0x113, Value::Fixed(SELECT as u32)),         // PT_PCR_SELECT_MIN
     (0x114, Value::Fixed(0xffff)),                // PT_CONTEXT_GAP_MAX
@@ -183,11 +241,13 @@ const PROPERTIES: &[(u32, Value)] = &[
     (0x12b, Value::Fixed(0)),                     // PT_VENDOR_COMMANDS
     (0x200, Value::Permanent),
     (0x201, Value::StartupClear),
-    (0x202, Value::Fixed(0)), // PT_HR_NV_INDEX
-    (0x203, Value::Fixed(0)), // PT_HR_LOADED
-    (0x204, Value::Fixed(3)), // PT_HR_LOADED_AVAIL
-    (0x207, Value::Fixed(3)), // PT_HR_TRANSIENT_AVAIL
-    (0x208, Value::Fixed(0)), // PT_HR_PERSISTENT
+    (0x202, Value::Fixed(0)),       // PT_HR_NV_INDEX
+    (0x203, Value::Loaded),         // PT_HR_LOADED
+    (0x204, Value::LoadedAvail),    // PT_HR_LOADED_AVAIL
+    (0x205, Value::Active),         // PT_HR_ACTIVE
+    (0x206, Value::ActiveAvail),    // PT_HR_ACTIVE_AVAIL
+    (0x207, Value::TransientAvail), // PT_HR_TRANSIENT_AVAIL
+    (0x208, Value::Fixed(0)),       // PT_HR_PERSISTENT
     (0x20e, Value::Failed),
     (0x20f, Value::MaxTries),
     (0x210, Value::Recovery),
@@ -220,6 +280,18 @@ fn resolve(tpm: &Tpm, value: Value) -> u32 {
         Value::MaxTries => dictionary.max,
         Value::Recovery => dictionary.recovery,
         Value::LockoutRecovery => dictionary.lockout_recovery,
+        Value::Loaded => tpm.loaded_sessions() as u32,
+        // Another load needs both a loaded slot and a tracked one.
+        Value::LoadedAvail => {
+            let active = tpm.sessions.iter().flatten().count();
+            let loaded = LOADED.saturating_sub(tpm.loaded_sessions());
+            loaded.min(SESSIONS.saturating_sub(active)) as u32
+        }
+        Value::Active => tpm.sessions.iter().flatten().count() as u32,
+        Value::ActiveAvail => SESSIONS.saturating_sub(tpm.sessions.iter().flatten().count()) as u32,
+        Value::TransientAvail => {
+            OBJECTS.saturating_sub(tpm.objects.iter().flatten().count()) as u32
+        }
     }
 }
 

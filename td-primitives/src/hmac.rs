@@ -13,9 +13,15 @@ pub struct Hmac<D: Digest> {
     outer: D,
 }
 
+/// The longest block of any `Digest` here: SHA-384's and SHA-512's.
+const BLOCK_MAX: usize = 128;
+
 impl<D: Digest> Hmac<D> {
     pub fn new(key: &[u8]) -> Self {
-        let mut pad = vec![0u8; D::BLOCK_LEN];
+        // The pad lives on the stack: HMAC allocates nothing.
+        const { assert!(D::BLOCK_LEN <= BLOCK_MAX) };
+        let mut block = [0u8; BLOCK_MAX];
+        let pad = block.get_mut(..D::BLOCK_LEN).unwrap_or_default();
         if key.len() > D::BLOCK_LEN {
             let mut hashed = D::digest(key);
             for (out, byte) in pad.iter_mut().zip(hashed.as_ref()) {
@@ -27,17 +33,17 @@ impl<D: Digest> Hmac<D> {
                 *out = *byte;
             }
         }
-        for byte in &mut pad {
+        for byte in pad.iter_mut() {
             *byte ^= 0x36;
         }
         let mut inner = D::new();
-        inner.update(&pad);
-        for byte in &mut pad {
+        inner.update(pad);
+        for byte in pad.iter_mut() {
             *byte ^= 0x36 ^ 0x5c;
         }
         let mut outer = D::new();
-        outer.update(&pad);
-        ct::zero(&mut pad);
+        outer.update(pad);
+        ct::zero(&mut block);
         Self { inner, outer }
     }
 

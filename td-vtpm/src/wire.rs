@@ -1,6 +1,7 @@
 //! Big-endian TPM marshaling over borrowed bytes. A short read is `None`;
 //! callers turn it into the response code its position calls for.
 
+#[derive(Clone)]
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
 }
@@ -8,6 +9,15 @@ pub(crate) struct Reader<'a> {
 impl<'a> Reader<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// What is left to read, without reading it.
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        self.bytes
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -82,6 +92,25 @@ impl<'a> Writer<'a> {
     pub(crate) fn sized(&mut self, bytes: &[u8]) -> Option<()> {
         self.u16(u16::try_from(bytes.len()).ok()?)?;
         self.bytes(bytes)
+    }
+
+    /// Bytes already written, from `start` to `end`.
+    pub(crate) fn slice(&self, start: usize, end: usize) -> Option<&[u8]> {
+        self.bytes.get(start..end).filter(|_| end <= self.len)
+    }
+
+    pub(crate) fn slice_mut(&mut self, start: usize, end: usize) -> Option<&mut [u8]> {
+        let len = self.len;
+        self.bytes.get_mut(start..end).filter(|_| end <= len)
+    }
+
+    /// Overwrites two bytes already written at `at`.
+    pub(crate) fn put_u16(&mut self, at: usize, value: u16) -> Option<()> {
+        let end = at.checked_add(2).filter(|end| *end <= self.len)?;
+        self.bytes
+            .get_mut(at..end)?
+            .copy_from_slice(&value.to_be_bytes());
+        Some(())
     }
 
     /// Overwrites one byte already written at `at`.

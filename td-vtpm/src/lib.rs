@@ -1,13 +1,31 @@
 //! td's own TPM 2.0 (td-vtpm/DESIGN.md).
 
 mod capability;
+#[cfg(test)]
+#[path = "tests/client.rs"]
+mod client;
+mod crypto;
+#[cfg(test)]
+#[path = "tests/execute.rs"]
+mod execute;
+mod object;
+mod objects;
 mod pcr;
 mod rc;
+mod session;
+mod sessions;
 mod state;
+#[cfg(test)]
+#[path = "tests/vectors.rs"]
+mod vectors;
 mod wire;
 
+use crypto::SessionValue;
+use object::{Object, NAME_LEN, OBJECTS, TRANSIENT, USER_WITH_AUTH};
+use session::{Kind as SessionKind, Session, SESSIONS};
 pub use state::STATE_MAX;
 use state::{Auth, Dictionary, Persistent, Saved, SEED};
+use td_primitives::ct;
 use wire::{Reader, Writer};
 
 /// The longest command and response.
@@ -20,8 +38,11 @@ pub(crate) const PCRS: usize = 24;
 pub(crate) const PCRS_KEPT: usize = 16;
 
 const NO_SESSIONS: u16 = 0x8001;
-const SESSIONS: u16 = 0x8002;
-const SESSIONS_MAX: usize = 3;
+const SESSIONS_TAG: u16 = 0x8002;
+/// Sessions one command may carry.
+const AUTHS_MAX: usize = 3;
+/// Handles one command may carry.
+const HANDLES_MAX: usize = 2;
 
 pub(crate) const OWNER: u32 = 0x4000_0001;
 pub(crate) const NULL: u32 = 0x4000_0007;
@@ -42,6 +63,14 @@ const SU_CLEAR: u16 = 0;
 const SU_STATE: u16 = 1;
 const YES: u8 = 1;
 const NO: u8 = 0;
+
+// TPMA_SESSION.
+const CONTINUE_SESSION: u8 = 0x01;
+const DECRYPT: u8 = 0x20;
+const ENCRYPT: u8 = 0x40;
+/// The reserved bits and audit, auditExclusive and auditReset: td-vtpm
+/// keeps no audit digest, so it refuses a session that asks for one.
+const SESSION_UNSUPPORTED: u8 = 0x18 | 0x80 | 0x02 | 0x04;
 
 /// What the TPM takes from its host.
 pub trait Environment {
@@ -68,16 +97,20 @@ pub struct Tpm {
     running: bool,
     /// A command ran after `Shutdown`, so the shutdown no longer holds.
     shut_down: bool,
-    bank: pcr::Bank,
+    pub(crate) bank: pcr::Bank,
     platform_auth: Auth,
     pub(crate) enables: u8,
-    null_seed: [u8; SEED],
+    pub(crate) null_seed: [u8; SEED],
     /// When the lockout authorization's recovery timer started.
     lockout_since: u64,
+    /// When the dictionary-attack counter last healed by one.
+    heal_since: u64,
     /// Whether the power cycle before this one ended in `Shutdown`, as
     /// TPMA_STARTUP_CLEAR's `orderly` reports it.
     pub(crate) previous_orderly: bool,
     nv_changed: bool,
+    pub(crate) objects: [Option<Object>; OBJECTS],
+    pub(crate) sessions: [Option<Session>; SESSIONS],
 }
 
 impl Tpm {
@@ -121,7 +154,10 @@ impl Tpm {
             enables: ALL_ENABLED,
             null_seed: [0; SEED],
             lockout_since: 0,
+            heal_since: 0,
             nv_changed: true,
+            objects: [None, None, None],
+            sessions: Default::default(),
         }
     }
 
@@ -134,9 +170,12 @@ impl Tpm {
         self.bank = pcr::Bank::reset();
         self.platform_auth = Auth::EMPTY;
         self.enables = ALL_ENABLED;
-        td_primitives::ct::zero(&mut self.null_seed);
+        ct::zero(&mut self.null_seed);
         self.lockout_since = 0;
+        self.heal_since = 0;
         self.previous_orderly = self.persistent.orderly;
+        self.objects = [None, None, None];
+        self.sessions = Default::default();
     }
 
     /// Writes the non-volatile state and returns its length.
@@ -183,7 +222,7 @@ impl Tpm {
         let (Some(tag), Some(size), Some(code)) = header else {
             return Err(rc::COMMAND_SIZE);
         };
-        if tag != NO_SESSIONS && tag != SESSIONS {
+        if tag != NO_SESSIONS && tag != SESSIONS_TAG {
             return Err(rc::BAD_TAG);
         }
         if size as usize != command.len() || command.len() > COMMAND_MAX {
@@ -199,45 +238,64 @@ impl Tpm {
         if self.running == (code == STARTUP) {
             return Err(rc::INITIALIZE);
         }
-        let mut handles = [0u32; 1];
-        for (n, handle) in handles.iter_mut().take(spec.handles).enumerate() {
-            *handle = input.u32().ok_or(rc::handle(rc::INSUFFICIENT, n + 1))?;
+        let mut handles = [0u32; HANDLES_MAX];
+        for (n, kind) in spec.handles.iter().enumerate() {
+            let handle = input.u32().ok_or(rc::handle(rc::INSUFFICIENT, n + 1))?;
+            self.check_handle(*kind, handle, n + 1)?;
+            *handles.get_mut(n).ok_or(rc::FAILURE)? = handle;
         }
-        let handles = handles.get(..spec.handles).ok_or(rc::FAILURE)?;
-        for (n, handle) in handles.iter().enumerate() {
-            self.check_handle(spec.kind, *handle, n + 1)?;
-        }
-        let mut sessions = [Session::default(); SESSIONS_MAX];
-        let mut session_count = 0;
-        if tag == SESSIONS {
+        let handles = handles.get(..spec.handles.len()).ok_or(rc::FAILURE)?;
+        let mut auths = [Auth0::default(); AUTHS_MAX];
+        let mut auth_count = 0;
+        if tag == SESSIONS_TAG {
             let area_len = input.u32().ok_or(rc::AUTHSIZE)? as usize;
             let mut area = Reader::new(input.take(area_len).ok_or(rc::AUTHSIZE)?);
             while !area.is_empty() {
-                let session = sessions.get_mut(session_count).ok_or(rc::AUTHSIZE)?;
-                *session = Session::read(&mut area).ok_or(rc::AUTHSIZE)?;
-                session_count += 1;
+                let auth = auths.get_mut(auth_count).ok_or(rc::AUTHSIZE)?;
+                *auth = Auth0::read(&mut area).ok_or(rc::AUTHSIZE)?;
+                auth_count += 1;
             }
-            if session_count == 0 {
+            if auth_count == 0 {
                 return Err(rc::AUTHSIZE);
             }
         }
-        let sessions = sessions.get(..session_count).ok_or(rc::FAILURE)?;
-        if sessions.len() < spec.authorized {
+        let auths = auths.get(..auth_count).ok_or(rc::FAILURE)?;
+        if auths.len() < spec.authorized {
             return Err(rc::AUTH_MISSING);
         }
-        for (n, session) in sessions.iter().enumerate() {
-            if session.handle != PASSWORD {
-                return Err(rc::session(rc::HANDLE, n + 1));
-            }
-            if n >= spec.authorized {
-                return Err(rc::AUTH_CONTEXT);
-            }
-            if !session.nonce_empty {
-                return Err(rc::session(rc::NONCE, n + 1));
+        let parameters = input.take(input.remaining()).ok_or(rc::FAILURE)?;
+        self.check_sessions(spec, auths)?;
+        if self.running {
+            self.heal(env.milliseconds());
+        }
+
+        let cp_hash = self.cp_hash(code, handles, parameters);
+        // The first session's HMAC also covers the nonceTPM of a decrypt
+        // session and of an encrypt session other than itself (Part 1,
+        // "HMAC Computation").
+        let crypting = |bit| auths.iter().position(|auth| auth.attributes & bit != 0);
+        let (decrypt_at, encrypt_at) = (crypting(DECRYPT), crypting(ENCRYPT));
+        let mut extra = [[0u8; DIGEST]; 2];
+        let mut extra_len = [0; 2];
+        let others = [decrypt_at, encrypt_at.filter(|at| Some(*at) != decrypt_at)];
+        for ((at, nonce), len) in others.iter().zip(&mut extra).zip(&mut extra_len) {
+            if let Some(auth) = at.filter(|at| *at != 0).and_then(|at| auths.get(at)) {
+                *nonce = self.session(auth.handle)?.nonce_tpm;
+                *len = DIGEST;
             }
         }
-        for (n, (handle, session)) in handles.iter().zip(sessions).enumerate() {
-            self.authorize(env, *handle, session.value, n + 1)?;
+        let [decrypt_nonce, encrypt_nonce] = &extra;
+        let [decrypt_len, encrypt_len] = extra_len;
+        let first_extra: [&[u8]; 2] = [
+            decrypt_nonce.get(..decrypt_len).unwrap_or_default(),
+            encrypt_nonce.get(..encrypt_len).unwrap_or_default(),
+        ];
+        for (n, auth) in auths.iter().enumerate() {
+            let extra = if n == 0 { first_extra } else { [&[][..], &[]] };
+            match handles.get(n).filter(|_| n < spec.authorized) {
+                Some(handle) => self.authorize(env, code, *handle, auth, &cp_hash, extra, n + 1)?,
+                None => self.check_unbound(auth, &cp_hash, n + 1)?,
+            }
         }
         if self.shut_down && code != SHUTDOWN {
             // Anything run after Shutdown means the TPM did not stop there.
@@ -247,31 +305,53 @@ impl Tpm {
             self.nv_changed = true;
         }
 
+        // A decrypt session decrypts the first parameter in a copy.
+        let mut plain = [0u8; COMMAND_MAX];
+        let plain = plain.get_mut(..parameters.len()).ok_or(rc::FAILURE)?;
+        plain.copy_from_slice(parameters);
+        for (n, auth) in auths.iter().enumerate() {
+            if auth.attributes & DECRYPT != 0 {
+                let value = self
+                    .session_value(auth.handle, handles.get(n).filter(|_| n < spec.authorized))?;
+                let nonce_tpm = self.session(auth.handle)?.nonce_tpm;
+                value
+                    .crypt_first(plain, auth.nonce, &nonce_tpm, false)
+                    .ok_or(rc::parameter(rc::SIZE, 1))?;
+            }
+        }
+
         let mut out = Writer::new(response);
         let fail = rc::FAILURE;
         out.u16(tag).ok_or(fail)?;
         out.u32(0).ok_or(fail)?;
         out.u32(rc::SUCCESS).ok_or(fail)?;
-        let parameter_size_at = out.len();
-        if tag == SESSIONS {
+        let handle_at = out.len();
+        if spec.io & RHANDLE != 0 {
             out.u32(0).ok_or(fail)?;
         }
-        let parameters = out.len();
+        let parameter_size_at = out.len();
+        if tag == SESSIONS_TAG {
+            out.u32(0).ok_or(fail)?;
+        }
+        let parameters_at = out.len();
         let mut call = Call {
-            env,
+            env: &mut *env,
             locality,
             handles,
-            params: input,
+            params: Reader::new(plain),
             out: &mut out,
+            handle: None,
         };
         (spec.run)(self, &mut call)?;
-        if tag == SESSIONS {
-            let size = u32::try_from(out.len() - parameters).map_err(|_| fail)?;
+        let returned = call.handle;
+        if let Some(handle) = returned {
+            out.put_u32(handle_at, handle).ok_or(fail)?;
+        }
+        if tag == SESSIONS_TAG {
+            let params_len = out.len() - parameters_at;
+            self.respond(env, spec, code, handles, auths, &mut out, parameters_at)?;
+            let size = u32::try_from(params_len).map_err(|_| fail)?;
             out.put_u32(parameter_size_at, size).ok_or(fail)?;
-            for _ in sessions {
-                // A password session answers an empty nonce, continueSession, an empty HMAC.
-                out.bytes(&[0, 0, 1, 0, 0]).ok_or(fail)?;
-            }
         }
         let len = out.len();
         out.put_u32(2, u32::try_from(len).map_err(|_| fail)?)
@@ -279,13 +359,110 @@ impl Tpm {
         Ok(len)
     }
 
+    /// The authorization area of a successful response: each session's
+    /// new nonce, attributes and HMAC over the response parameters, which
+    /// an encrypt session first encrypts.
+    #[allow(clippy::too_many_arguments)]
+    fn respond(
+        &mut self,
+        env: &mut dyn Environment,
+        spec: &Command,
+        code: u32,
+        handles: &[u32],
+        auths: &[Auth0<'_>],
+        out: &mut Writer<'_>,
+        parameters_at: usize,
+    ) -> Result<(), u32> {
+        let fail = rc::FAILURE;
+        let end = out.len();
+        let mut nonces = [[0u8; DIGEST]; AUTHS_MAX];
+        for (auth, nonce) in auths.iter().zip(&mut nonces) {
+            if auth.handle != PASSWORD {
+                env.random(nonce);
+            }
+        }
+        for (n, auth) in auths.iter().enumerate() {
+            if auth.attributes & ENCRYPT != 0 {
+                let entity = handles.get(n).filter(|_| n < spec.authorized);
+                let value = self.session_value(auth.handle, entity)?;
+                let nonce = nonces.get(n).ok_or(fail)?;
+                let written = out.slice_mut(parameters_at, end).ok_or(fail)?;
+                value
+                    .crypt_first(written, nonce, auth.nonce, true)
+                    .ok_or(rc::FAILURE)?;
+            }
+        }
+        let rp_hash = crypto::digest(&[
+            &rc::SUCCESS.to_be_bytes(),
+            &code.to_be_bytes(),
+            out.slice(parameters_at, end).ok_or(fail)?,
+        ]);
+        for (n, (auth, nonce)) in auths.iter().zip(&nonces).enumerate() {
+            if auth.handle == PASSWORD {
+                // An empty nonce, continueSession, an empty HMAC.
+                out.bytes(&[0, 0, CONTINUE_SESSION, 0, 0]).ok_or(fail)?;
+                continue;
+            }
+            let entity = handles.get(n).filter(|_| n < spec.authorized);
+            out.sized(nonce).ok_or(fail)?;
+            out.u8(auth.attributes).ok_or(fail)?;
+            // A policy session without PolicyAuthValue keys by its
+            // sessionKey alone, and an empty key gives an empty HMAC when the
+            // command's was empty.
+            let value = self.session_value(auth.handle, entity)?;
+            let hmac = value.hmac(
+                &rp_hash,
+                nonce,
+                auth.nonce,
+                [&[], &[]],
+                auth.attributes,
+                auth.hmac,
+            );
+            out.sized(hmac.as_ref().map_or(&[][..], |hmac| &hmac[..]))
+                .ok_or(fail)?;
+        }
+        // A session ends unless continueSession asks to keep it; a kept
+        // policy session starts its policy again.
+        for (auth, nonce) in auths.iter().zip(&nonces) {
+            let Some(slot) = session::slot(auth.handle) else {
+                continue;
+            };
+            let entry = self.sessions.get_mut(slot).ok_or(fail)?;
+            if auth.attributes & CONTINUE_SESSION == 0 {
+                *entry = None;
+            } else if let Some(session) = entry {
+                session.nonce_tpm = *nonce;
+                session.policy = [0; DIGEST];
+                session.auth_value = false;
+                session.command_code = None;
+                session.pcr_counter = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Checks a handle's type for the command and its hierarchy's enable.
-    fn check_handle(&self, kind: Handles, handle: u32, n: usize) -> Result<(), u32> {
+    fn check_handle(&self, kind: Handle, handle: u32, n: usize) -> Result<(), u32> {
         let allowed = match kind {
-            Handles::None => false,
-            Handles::Pcr => handle < PCRS as u32 || handle == NULL,
-            Handles::Hierarchy => matches!(handle, OWNER | ENDORSEMENT | PLATFORM),
-            Handles::HierarchyAuth => matches!(handle, LOCKOUT | OWNER | ENDORSEMENT | PLATFORM),
+            Handle::Pcr => handle < PCRS as u32 || handle == NULL,
+            Handle::Hierarchy => matches!(handle, OWNER | ENDORSEMENT | PLATFORM),
+            Handle::HierarchyAuth => matches!(handle, LOCKOUT | OWNER | ENDORSEMENT | PLATFORM),
+            Handle::Primary => matches!(handle, OWNER | ENDORSEMENT | PLATFORM | NULL),
+            Handle::Object => return self.object(handle).map(|_| ()).map_err(|_| reference(n)),
+            Handle::KeyOrNull => {
+                if handle == NULL {
+                    return Ok(());
+                }
+                return self.object(handle).map(|_| ()).map_err(|_| reference(n));
+            }
+            Handle::BindNull => handle == NULL,
+            Handle::PolicySession => {
+                let session = self.session(handle).map_err(|_| reference(n))?;
+                if session.kind == SessionKind::Hmac {
+                    return Err(rc::handle(rc::VALUE, n));
+                }
+                return Ok(());
+            }
         };
         if !allowed {
             return Err(rc::handle(rc::VALUE, n));
@@ -302,111 +479,448 @@ impl Tpm {
         Ok(())
     }
 
-    /// A password session's check of one handle's authorization value.
-    /// Only the lockout hierarchy is protected from dictionary attack.
+    /// Each session's handle, nonce and attributes, before any is used.
+    fn check_sessions(&self, spec: &Command, auths: &[Auth0<'_>]) -> Result<(), u32> {
+        let (mut decrypts, mut encrypts) = (0, 0);
+        for (n, auth) in auths.iter().enumerate() {
+            let n = n + 1;
+            if auths
+                .iter()
+                .take(n - 1)
+                .any(|other| other.handle == auth.handle && auth.handle != PASSWORD)
+            {
+                return Err(rc::session(rc::HANDLE, n));
+            }
+            if auth.attributes & SESSION_UNSUPPORTED != 0 {
+                return Err(rc::session(rc::ATTRIBUTES, n));
+            }
+            let crypts = auth.attributes & (DECRYPT | ENCRYPT);
+            if auth.handle == PASSWORD {
+                if n > spec.authorized {
+                    return Err(rc::AUTH_CONTEXT);
+                }
+                if !auth.nonce.is_empty() {
+                    return Err(rc::session(rc::NONCE, n));
+                }
+                if crypts != 0 {
+                    return Err(rc::session(rc::ATTRIBUTES, n));
+                }
+                continue;
+            }
+            // A session that authorizes nothing must encrypt something.
+            if n > spec.authorized && crypts == 0 {
+                return Err(rc::session(rc::ATTRIBUTES, n));
+            }
+            let session = self
+                .session(auth.handle)
+                .map_err(|_| rc::REFERENCE_S0 + (n as u32 - 1))?;
+            if session.kind == SessionKind::Trial {
+                return Err(rc::AUTH_TYPE);
+            }
+            if !(16..=DIGEST).contains(&auth.nonce.len()) {
+                return Err(rc::session(rc::SIZE, n));
+            }
+            if crypts != 0 && !session.symmetric {
+                return Err(rc::session(rc::SYMMETRIC, n));
+            }
+            if auth.attributes & DECRYPT != 0 {
+                decrypts += 1;
+                if spec.io & DECRYPTS == 0 {
+                    return Err(rc::session(rc::ATTRIBUTES, n));
+                }
+            }
+            if auth.attributes & ENCRYPT != 0 {
+                encrypts += 1;
+                if spec.io & ENCRYPTS == 0 {
+                    return Err(rc::session(rc::ATTRIBUTES, n));
+                }
+            }
+        }
+        if decrypts > 1 || encrypts > 1 {
+            return Err(rc::session(rc::ATTRIBUTES, auths.len()));
+        }
+        Ok(())
+    }
+
+    /// cpHash: the command code, each handle's Name and the parameters as
+    /// they arrived.
+    fn cp_hash(&self, code: u32, handles: &[u32], parameters: &[u8]) -> [u8; DIGEST] {
+        let mut names = [[0u8; NAME_LEN]; HANDLES_MAX];
+        let mut lens = [0usize; HANDLES_MAX];
+        for ((handle, name), len) in handles.iter().zip(&mut names).zip(&mut lens) {
+            *len = self.entity_name(*handle, name);
+        }
+        let [first, second] = names;
+        let [first_len, second_len] = lens;
+        crypto::digest(&[
+            &code.to_be_bytes(),
+            first.get(..first_len).unwrap_or_default(),
+            second.get(..second_len).unwrap_or_default(),
+            parameters,
+        ])
+    }
+
+    /// An entity's Name: an object's computed Name, any other handle's
+    /// own four bytes.
+    pub(crate) fn entity_name(&self, handle: u32, out: &mut [u8; NAME_LEN]) -> usize {
+        match self.object(handle) {
+            Ok(object) => {
+                *out = object.name;
+                NAME_LEN
+            }
+            Err(_) => {
+                let (head, _) = out.split_at_mut(4);
+                head.copy_from_slice(&handle.to_be_bytes());
+                4
+            }
+        }
+    }
+
+    /// An entity's authorization value.
+    fn entity_auth(&self, handle: u32) -> &Auth {
+        match handle {
+            OWNER => &self.persistent.owner_auth,
+            ENDORSEMENT => &self.persistent.endorsement_auth,
+            LOCKOUT => &self.persistent.lockout_auth,
+            PLATFORM => &self.platform_auth,
+            _ => match self.object(handle) {
+                Ok(object) => &object.auth,
+                Err(_) => &state::NO_AUTH,
+            },
+        }
+    }
+
+    /// An entity's authorization policy; empty where none is set.
+    fn entity_policy(&self, handle: u32) -> &[u8] {
+        match self.object(handle) {
+            Ok(object) => object.policy(),
+            Err(_) => &[],
+        }
+    }
+
+    /// The session's HMAC key and, for the entity it authorizes, that
+    /// entity's authorization value.
+    fn session_value(&self, handle: u32, entity: Option<&u32>) -> Result<SessionValue, u32> {
+        let session = self.session(handle)?;
+        let auth = match entity {
+            Some(entity) if session.kind == SessionKind::Hmac || session.auth_value => {
+                self.entity_auth(*entity).value()
+            }
+            _ => &[],
+        };
+        SessionValue::new(session.key(), auth).ok_or(rc::FAILURE)
+    }
+
+    /// One session's authorization of one handle (Part 1, "Authorization
+    /// Checks"): a password, an HMAC, or a policy and perhaps an HMAC.
+    #[allow(clippy::too_many_arguments)]
     fn authorize(
         &mut self,
         env: &mut dyn Environment,
+        code: u32,
         handle: u32,
-        presented: &[u8],
+        auth: &Auth0<'_>,
+        cp_hash: &[u8; DIGEST],
+        extra: [&[u8]; 2],
         n: usize,
     ) -> Result<(), u32> {
-        let matches = match handle {
-            OWNER => self.persistent.owner_auth.matches(presented),
-            ENDORSEMENT => self.persistent.endorsement_auth.matches(presented),
-            PLATFORM => self.platform_auth.matches(presented),
-            LOCKOUT => {
-                let now = env.milliseconds();
-                if self.persistent.lockout_disabled {
-                    let recovery = u64::from(self.persistent.dictionary.lockout_recovery) * 1000;
-                    if recovery == 0 || now.saturating_sub(self.lockout_since) < recovery {
-                        return Err(rc::LOCKOUT);
-                    }
-                    self.persistent.lockout_disabled = false;
-                    self.nv_changed = true;
-                }
-                if self.persistent.lockout_auth.matches(presented) {
-                    return Ok(());
-                }
-                self.persistent.lockout_disabled = true;
-                self.lockout_since = now;
-                self.nv_changed = true;
-                return Err(rc::session(rc::AUTH_FAIL, n));
+        // An object without userWithAuth takes only a policy for its user role.
+        let user_with_auth = self
+            .object(handle)
+            .map_or(true, |object| object.attributes & USER_WITH_AUTH != 0);
+        if auth.handle == PASSWORD {
+            if !user_with_auth {
+                return Err(rc::AUTH_UNAVAILABLE);
             }
-            _ => Auth::EMPTY.matches(presented),
+            return self.check_value(env, handle, n, |value| value.matches(auth.hmac));
+        }
+        let session = self.session(auth.handle)?;
+        let (kind, key_bytes, key_len, nonce_tpm) = (
+            session.kind,
+            session.key,
+            session.key_len,
+            session.nonce_tpm,
+        );
+        let (policy, auth_value) = (session.policy, session.auth_value);
+        let (command_code, pcr_counter) = (session.command_code, session.pcr_counter);
+        let key = key_bytes.get(..key_len).ok_or(rc::FAILURE)?;
+        let check = |value: &Auth| match SessionValue::new(key, value.value()) {
+            Some(value) => value.verify(
+                cp_hash,
+                auth.nonce,
+                &nonce_tpm,
+                extra,
+                auth.attributes,
+                auth.hmac,
+            ),
+            None => false,
         };
-        if matches {
+        match kind {
+            SessionKind::Trial => Err(rc::AUTH_TYPE),
+            SessionKind::Hmac => {
+                if !user_with_auth {
+                    return Err(rc::AUTH_UNAVAILABLE);
+                }
+                self.check_value(env, handle, n, check)
+            }
+            SessionKind::Policy => {
+                let wanted = self.entity_policy(handle);
+                if wanted.is_empty() {
+                    return Err(rc::AUTH_UNAVAILABLE);
+                }
+                if !ct::eq(&policy, wanted) {
+                    return Err(rc::session(rc::POLICY_FAIL, n));
+                }
+                if command_code.is_some_and(|wanted| wanted != code) {
+                    return Err(rc::session(rc::POLICY_CC, n));
+                }
+                if pcr_counter.is_some_and(|counter| counter != self.bank.update_counter) {
+                    return Err(rc::PCR_CHANGED);
+                }
+                if auth_value {
+                    return self.check_value(env, handle, n, check);
+                }
+                // Without the authValue the failure says nothing of it, so
+                // it is not counted (the reference's IncrementLockout).
+                if !check(&Auth::EMPTY) {
+                    return Err(rc::session(rc::BAD_AUTH, n));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A session that authorizes no handle, used only to encrypt: its HMAC
+    /// is keyed by its sessionKey alone.
+    fn check_unbound(&self, auth: &Auth0<'_>, cp_hash: &[u8; DIGEST], n: usize) -> Result<(), u32> {
+        let session = self.session(auth.handle)?;
+        let value = SessionValue::new(session.key(), &[]).ok_or(rc::FAILURE)?;
+        let none: [&[u8]; 2] = [&[], &[]];
+        let nonce = &session.nonce_tpm;
+        if value.verify(cp_hash, auth.nonce, nonce, none, auth.attributes, auth.hmac) {
             Ok(())
         } else {
             Err(rc::session(rc::BAD_AUTH, n))
         }
     }
+
+    /// Compares a presented authorization with an entity's value, with
+    /// dictionary-attack protection: the lockout hierarchy allows one
+    /// failure per lockoutRecovery, and an object without noDA counts a
+    /// failure toward lockout and is refused in it.
+    fn check_value(
+        &mut self,
+        env: &mut dyn Environment,
+        handle: u32,
+        n: usize,
+        matches: impl Fn(&Auth) -> bool,
+    ) -> Result<(), u32> {
+        if handle == LOCKOUT {
+            let now = env.milliseconds();
+            if self.persistent.lockout_disabled {
+                let recovery = u64::from(self.persistent.dictionary.lockout_recovery) * 1000;
+                if recovery == 0 || now.saturating_sub(self.lockout_since) < recovery {
+                    return Err(rc::LOCKOUT);
+                }
+                self.persistent.lockout_disabled = false;
+                self.nv_changed = true;
+            }
+            if matches(&self.persistent.lockout_auth) {
+                return Ok(());
+            }
+            self.persistent.lockout_disabled = true;
+            self.lockout_since = now;
+            self.nv_changed = true;
+            return Err(rc::session(rc::AUTH_FAIL, n));
+        }
+        let protected = self.object(handle).is_ok_and(Object::da_protected);
+        if !protected {
+            return if matches(self.entity_auth(handle)) {
+                Ok(())
+            } else {
+                Err(rc::session(rc::BAD_AUTH, n))
+            };
+        }
+        if !self.persistent.da_used {
+            self.persistent.da_used = true;
+            self.nv_changed = true;
+        }
+        if self.persistent.dictionary.in_lockout() {
+            return Err(rc::LOCKOUT);
+        }
+        if matches(self.entity_auth(handle)) {
+            return Ok(());
+        }
+        // A zero recoveryTime turns the counter off: the failure is still
+        // an AUTH_FAIL, but nothing is counted.
+        let dictionary = &mut self.persistent.dictionary;
+        if dictionary.recovery != 0 {
+            if dictionary.failed == 0 {
+                self.heal_since = env.milliseconds();
+            }
+            dictionary.failed = dictionary.failed.saturating_add(1);
+            self.nv_changed = true;
+        }
+        Err(rc::session(rc::AUTH_FAIL, n))
+    }
+
+    /// One failure heals per recoveryTime; a zero recoveryTime disables
+    /// dictionary-attack protection and clears the count at once (the
+    /// reference's DASelfHeal).
+    fn heal(&mut self, now: u64) {
+        let dictionary = &mut self.persistent.dictionary;
+        let interval = u64::from(dictionary.recovery) * 1000;
+        if interval == 0 && dictionary.failed != 0 {
+            dictionary.failed = 0;
+            self.nv_changed = true;
+        }
+        if dictionary.failed == 0 || interval == 0 {
+            self.heal_since = now;
+            return;
+        }
+        let healed = now.saturating_sub(self.heal_since) / interval;
+        if healed > 0 {
+            let healed = u32::try_from(healed).unwrap_or(u32::MAX);
+            dictionary.failed = dictionary.failed.saturating_sub(healed);
+            self.heal_since = self.heal_since.saturating_add(u64::from(healed) * interval);
+            self.nv_changed = true;
+        }
+    }
+
+    pub(crate) fn object(&self, handle: u32) -> Result<&Object, u32> {
+        handle
+            .checked_sub(TRANSIENT)
+            .and_then(|slot| self.objects.get(slot as usize))
+            .and_then(Option::as_ref)
+            .ok_or(rc::handle(rc::HANDLE, 1))
+    }
+
+    /// A loaded session.
+    pub(crate) fn session(&self, handle: u32) -> Result<&Session, u32> {
+        session::slot(handle)
+            .and_then(|slot| self.sessions.get(slot))
+            .and_then(Option::as_ref)
+            .filter(|session| {
+                session.saved.is_none() && session::handle(session.kind, 0) == handle & 0xff00_0000
+            })
+            .ok_or(rc::handle(rc::HANDLE, 1))
+    }
+
+    pub(crate) fn session_mut(&mut self, handle: u32) -> Result<&mut Session, u32> {
+        session::slot(handle)
+            .and_then(|slot| self.sessions.get_mut(slot))
+            .and_then(Option::as_mut)
+            .filter(|session| {
+                session.saved.is_none() && session::handle(session.kind, 0) == handle & 0xff00_0000
+            })
+            .ok_or(rc::handle(rc::HANDLE, 1))
+    }
+
+    /// The seed of a hierarchy: a primary's source and its tickets' proof.
+    pub(crate) fn hierarchy_seed(&self, hierarchy: u32) -> &[u8; SEED] {
+        match hierarchy {
+            OWNER => &self.persistent.storage_seed,
+            ENDORSEMENT => &self.persistent.endorsement_seed,
+            PLATFORM => &self.persistent.platform_seed,
+            _ => &self.null_seed,
+        }
+    }
+
+    pub(crate) fn loaded_sessions(&self) -> usize {
+        self.sessions
+            .iter()
+            .flatten()
+            .filter(|session| session.saved.is_none())
+            .count()
+    }
 }
 
 impl Drop for Tpm {
     fn drop(&mut self) {
-        td_primitives::ct::zero(&mut self.null_seed);
+        ct::zero(&mut self.null_seed);
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Session<'a> {
-    handle: u32,
-    nonce_empty: bool,
-    /// The HMAC field, which a password session fills with the value itself.
-    value: &'a [u8],
+/// A handle not loaded: TPM_RC_REFERENCE_H0 and the handle's position.
+fn reference(n: usize) -> u32 {
+    rc::REFERENCE_H0 + (n.saturating_sub(1).min(6) as u32)
 }
 
-impl<'a> Session<'a> {
+/// One session in a command's authorization area.
+#[derive(Clone, Copy, Default)]
+struct Auth0<'a> {
+    handle: u32,
+    nonce: &'a [u8],
+    attributes: u8,
+    /// The HMAC field, which a password session fills with the value itself.
+    hmac: &'a [u8],
+}
+
+impl<'a> Auth0<'a> {
     fn read(area: &mut Reader<'a>) -> Option<Self> {
         let handle = area.u32()?;
         let nonce = area.sized()?;
-        area.u8()?;
-        let value = area.sized()?;
+        let attributes = area.u8()?;
+        let hmac = area.sized()?;
         Some(Self {
             handle,
-            nonce_empty: nonce.is_empty(),
-            value,
+            nonce,
+            attributes,
+            hmac,
         })
     }
 }
 
 /// What a command body reads and writes.
-struct Call<'a, 'b> {
-    env: &'a mut dyn Environment,
-    locality: u8,
-    handles: &'a [u32],
-    params: Reader<'a>,
-    out: &'a mut Writer<'b>,
+pub(crate) struct Call<'a, 'b> {
+    pub(crate) env: &'a mut dyn Environment,
+    pub(crate) locality: u8,
+    pub(crate) handles: &'a [u32],
+    pub(crate) params: Reader<'a>,
+    pub(crate) out: &'a mut Writer<'b>,
+    /// The handle a command creates, written before its parameters.
+    pub(crate) handle: Option<u32>,
 }
 
 impl Call<'_, '_> {
     /// The command's parameters are exhausted.
-    fn done(&self, n: usize) -> Result<(), u32> {
+    pub(crate) fn done(&self, n: usize) -> Result<(), u32> {
         if self.params.is_empty() {
             Ok(())
         } else {
             Err(rc::parameter(rc::SIZE, n))
         }
     }
+
+    pub(crate) fn first_handle(&self) -> Result<u32, u32> {
+        self.handles.first().copied().ok_or(rc::FAILURE)
+    }
 }
 
+/// What kind of handle a command takes in each position.
 #[derive(Clone, Copy)]
-enum Handles {
-    None,
+pub(crate) enum Handle {
     Pcr,
     Hierarchy,
     HierarchyAuth,
+    Primary,
+    Object,
+    KeyOrNull,
+    BindNull,
+    PolicySession,
 }
 
 pub(crate) struct Command {
     pub(crate) code: u32,
-    handles: usize,
-    kind: Handles,
+    handles: &'static [Handle],
+    /// Leading handles that need an authorization session.
     authorized: usize,
-    /// TPMA_CC's `nv`, `extensive`, `flushed` and `rHandle` bits, as the
-    /// reference implementation's command attribute table gives them.
+    /// TPMA_CC's `nv` and `extensive` bits, as the reference
+    /// implementation's command attribute table gives them.
     flags: u32,
+    /// The response carries a handle; a session may decrypt the first
+    /// parameter; a session may encrypt the first response parameter.
+    io: u8,
     run: fn(&mut Tpm, &mut Call<'_, '_>) -> Result<(), u32>,
 }
 
@@ -415,51 +929,110 @@ pub(crate) struct Command {
 const NV: u32 = 1 << 22;
 const EXTENSIVE: u32 = 1 << 23;
 
+const RHANDLE: u8 = 1 << 0;
+const DECRYPTS: u8 = 1 << 1;
+const ENCRYPTS: u8 = 1 << 2;
+
 impl Command {
-    /// TPMA_CC: the index, the flags and `cHandles`.
+    /// TPMA_CC: the index, the flags, `cHandles` and `rHandle`.
     pub(crate) fn attributes(&self) -> u32 {
-        (self.code & 0xffff) | self.flags | ((self.handles as u32) << 25)
+        (self.code & 0xffff)
+            | self.flags
+            | ((self.handles.len() as u32) << 25)
+            | (u32::from(self.io & RHANDLE) << 28)
     }
 }
 
 const STARTUP: u32 = 0x144;
 const SHUTDOWN: u32 = 0x145;
 
+const NONE: &[Handle] = &[];
+const PCR: &[Handle] = &[Handle::Pcr];
+const HIERARCHY: &[Handle] = &[Handle::Hierarchy];
+const HIERARCHY_AUTH: &[Handle] = &[Handle::HierarchyAuth];
+const PRIMARY: &[Handle] = &[Handle::Primary];
+const OBJECT: &[Handle] = &[Handle::Object];
+const SESSION_START: &[Handle] = &[Handle::KeyOrNull, Handle::BindNull];
+const POLICY: &[Handle] = &[Handle::PolicySession];
+
 /// Every command, in increasing order of its code.
 pub(crate) const COMMANDS: &[Command] = &[
-    command(0x121, Handles::Hierarchy, NV | EXTENSIVE, hierarchy_control),
-    command(0x129, Handles::HierarchyAuth, NV, hierarchy_change_auth),
-    command(0x142, Handles::None, NV, incremental_self_test),
-    command(0x143, Handles::None, NV, self_test),
-    command(STARTUP, Handles::None, NV, startup),
-    command(SHUTDOWN, Handles::None, NV, shutdown),
-    command(0x17a, Handles::None, 0, get_capability),
-    command(0x17b, Handles::None, 0, get_random),
-    command(0x17c, Handles::None, 0, get_test_result),
-    command(0x17e, Handles::None, 0, pcr_read),
-    command(0x182, Handles::Pcr, NV, pcr_extend),
+    authorized(0x121, HIERARCHY, NV | EXTENSIVE, 0, hierarchy_control),
+    authorized(0x129, HIERARCHY_AUTH, NV, DECRYPTS, hierarchy_change_auth),
+    authorized(
+        0x131,
+        PRIMARY,
+        0,
+        RHANDLE | DECRYPTS | ENCRYPTS,
+        objects::create_primary,
+    ),
+    open(0x142, NONE, NV, 0, incremental_self_test),
+    open(0x143, NONE, NV, 0, self_test),
+    open(STARTUP, NONE, NV, 0, startup),
+    open(SHUTDOWN, NONE, NV, 0, shutdown),
+    authorized(0x153, OBJECT, 0, DECRYPTS | ENCRYPTS, objects::create),
+    authorized(
+        0x157,
+        OBJECT,
+        0,
+        RHANDLE | DECRYPTS | ENCRYPTS,
+        objects::load,
+    ),
+    authorized(0x15e, OBJECT, 0, ENCRYPTS, objects::unseal),
+    open(0x165, NONE, 0, 0, objects::flush_context),
+    open(0x16b, POLICY, 0, 0, sessions::policy_auth_value),
+    open(0x16c, POLICY, 0, 0, sessions::policy_command_code),
+    open(
+        0x176,
+        SESSION_START,
+        0,
+        RHANDLE | DECRYPTS | ENCRYPTS,
+        sessions::start_auth_session,
+    ),
+    open(0x17a, NONE, 0, 0, get_capability),
+    open(0x17b, NONE, 0, ENCRYPTS, get_random),
+    open(0x17c, NONE, 0, 0, get_test_result),
+    open(0x17e, NONE, 0, 0, pcr_read),
+    open(0x17f, POLICY, 0, DECRYPTS, sessions::policy_pcr),
+    authorized(0x182, PCR, NV, 0, pcr_extend),
+    open(0x189, POLICY, 0, ENCRYPTS, sessions::policy_get_digest),
 ];
 
-const fn command(
+/// A command whose handles need no authorization.
+const fn open(
     code: u32,
-    kind: Handles,
+    handles: &'static [Handle],
     flags: u32,
+    io: u8,
     run: fn(&mut Tpm, &mut Call<'_, '_>) -> Result<(), u32>,
 ) -> Command {
-    let handles = match kind {
-        Handles::None => 0,
-        _ => 1,
-    };
     Command {
         code,
         handles,
-        kind,
-        authorized: handles,
+        authorized: 0,
         flags,
+        io,
         run,
     }
 }
 
+/// A command whose first handle needs an authorization session.
+const fn authorized(
+    code: u32,
+    handles: &'static [Handle],
+    flags: u32,
+    io: u8,
+    run: fn(&mut Tpm, &mut Call<'_, '_>) -> Result<(), u32>,
+) -> Command {
+    Command {
+        code,
+        handles,
+        authorized: 1,
+        flags,
+        io,
+        run,
+    }
+}
 fn startup(tpm: &mut Tpm, call: &mut Call<'_, '_>) -> Result<(), u32> {
     let kind = call
         .params
@@ -511,7 +1084,12 @@ fn startup(tpm: &mut Tpm, call: &mut Call<'_, '_>) -> Result<(), u32> {
     if state.dictionary.lockout_recovery == 0 {
         state.lockout_disabled = false;
     }
-    tpm.lockout_since = call.env.milliseconds();
+    // Both DA timers restart: time counts only while the TPM runs, and a
+    // restored state's clock need not be the one it was saved under
+    // (the reference's DAStartup).
+    let now = call.env.milliseconds();
+    tpm.lockout_since = now;
+    tpm.heal_since = now;
     state.orderly = false;
     state.saved = None;
     tpm.running = true;
@@ -641,6 +1219,18 @@ fn hierarchy_control(tpm: &mut Tpm, call: &mut Call<'_, '_>) -> Result<(), u32> 
         tpm.enables |= bit;
     } else {
         tpm.enables &= !bit;
+        // A disabled hierarchy's loaded objects go with it (the
+        // reference's ObjectFlushHierarchy), so a handle to one is stale.
+        if enable != PLATFORM_NV {
+            for slot in &mut tpm.objects {
+                if slot
+                    .as_ref()
+                    .is_some_and(|object| object.hierarchy == enable)
+                {
+                    *slot = None;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -820,7 +1410,7 @@ mod tests {
         wrong_size[5] = 13;
         assert_eq!(error(&exchange(&mut tpm, &mut env, 0, &wrong_size)), 0x142);
         assert_eq!(
-            error(&exchange(&mut tpm, &mut env, 0, &plain(0x131, &[]))),
+            error(&exchange(&mut tpm, &mut env, 0, &plain(0x163, &[]))),
             0x143
         );
         assert_eq!(
@@ -1157,12 +1747,25 @@ mod tests {
         );
         assert_eq!(error(&get(&mut tpm, &mut env, 1, 0x0500_0000, 8)), 0x2c4);
         assert_eq!(error(&get(&mut tpm, &mut env, 99, 0, 1)), 0x1c4);
-        // Algorithms: SHA-256 as a hash.
+        // Algorithms: ten, so asking for eight leaves more.
         let algs = get(&mut tpm, &mut env, 0, 0, 8);
+        assert_eq!(algs[10], 1);
+        assert_eq!(&algs[15..19], &[0, 0, 0, 8]);
+        assert_eq!(&algs[19..25], &[0, 0x06, 0, 0, 0, 2]);
+        let algs = get(&mut tpm, &mut env, 0, 0x0b, 2);
         assert_eq!(
             &algs[10..],
-            &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x0b, 0, 0, 0, 4]
+            &[1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0x0b, 0, 0, 0, 4, 0, 0x10, 0, 0, 0, 0]
         );
+        let algs = get(&mut tpm, &mut env, 0, 0x23, 8);
+        assert_eq!(
+            &algs[15..],
+            &[0, 0, 0, 2, 0, 0x23, 0, 0, 0, 9, 0, 0x43, 0, 0, 2, 2]
+        );
+        // Curves: P-256 alone.
+        let curves = get(&mut tpm, &mut env, 8, 0, 8);
+        assert_eq!(&curves[10..], &[0, 0, 0, 0, 8, 0, 0, 0, 1, 0, 3]);
+        assert_eq!(&get(&mut tpm, &mut env, 8, 4, 8)[15..], &[0, 0, 0, 0]);
     }
 
     #[test]

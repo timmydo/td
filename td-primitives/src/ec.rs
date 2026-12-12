@@ -13,6 +13,10 @@ use crate::bignum::{from_be, less_mask, select, to_be, zero_mask, Modulus};
 use crate::sha::{Digest, Sha256};
 use crate::{ct, der, random, Refused};
 
+/// The bytes of the widest scalar here, P-521's nine limbs: scalar buffers
+/// live on the stack, so no operation allocates.
+const SCALAR_MAX: usize = 8 * 9;
+
 const P256_P: [u64; 4] = [
     0xffffffffffffffff,
     0x00000000ffffffff,
@@ -413,12 +417,13 @@ impl<const N: usize> Curve<N> {
     /// bits as the order has. Only P-521's order is not whole bytes, and only a
     /// digest of 66 bytes or more reaches past it.
     fn digest_scalar(&self, digest: &[u8]) -> Result<[u64; N], Refused> {
-        let mut bytes = vec![0u8; 8 * N];
+        let mut buffer = [0u8; SCALAR_MAX];
+        let bytes = buffer.get_mut(..8 * N).ok_or(Refused)?;
         let take = digest.len().min(self.width);
         let head = digest.get(..take).ok_or(Refused)?;
         let room = bytes.get_mut(8 * N - take..).ok_or(Refused)?;
         room.copy_from_slice(head);
-        let mut limbs: [u64; N] = from_be(&bytes).ok_or(Refused)?;
+        let mut limbs: [u64; N] = from_be(bytes).ok_or(Refused)?;
         // Fewer than 8: `width` rounds p's bits up to a byte, and each order
         // here has its prime's bit length, as a unit test holds.
         let excess = (8 * take).saturating_sub(self.order_bits);
@@ -472,10 +477,11 @@ impl<const N: usize> Curve<N> {
         if value.len() > 8 * N {
             return Err(Refused);
         }
-        let mut bytes = vec![0u8; 8 * N];
+        let mut buffer = [0u8; SCALAR_MAX];
+        let bytes = buffer.get_mut(..8 * N).ok_or(Refused)?;
         let room = bytes.get_mut(8 * N - value.len()..).ok_or(Refused)?;
         room.copy_from_slice(value);
-        let limbs: [u64; N] = from_be(&bytes).ok_or(Refused)?;
+        let limbs: [u64; N] = from_be(bytes).ok_or(Refused)?;
         if zero_mask(&limbs) != 0 || less_mask(&limbs, &self.n.m) == 0 {
             return Err(Refused);
         }
@@ -498,16 +504,17 @@ impl<const N: usize> Curve<N> {
     /// A uniform scalar in 1..n, by rejection. Which draws were rejected says
     /// nothing of the one kept.
     fn generate_scalar(&self) -> Result<[u64; N], Refused> {
-        let mut bytes = vec![0u8; 8 * N];
+        let mut buffer = [0u8; SCALAR_MAX];
+        let bytes = buffer.get_mut(..8 * N).ok_or(Refused)?;
         for _ in 0..64 {
-            random::fill(&mut bytes)?;
-            let scalar = self.secret_scalar(&bytes);
+            random::fill(bytes)?;
+            let scalar = self.secret_scalar(bytes);
             if scalar.is_ok() {
-                ct::zero(&mut bytes);
+                ct::zero(bytes);
                 return scalar;
             }
         }
-        ct::zero(&mut bytes);
+        ct::zero(bytes);
         Err(Refused)
     }
 

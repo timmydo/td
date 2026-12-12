@@ -27,6 +27,14 @@ instructions a runtime check found.
   ciphertext and is checked first by the consumer. A policy session without
   PolicyAuthValue and an unsalted, unbound session with an empty authorization
   authenticate nothing.
+- **HMAC and ECDSA's scalar handling allocate nothing.** `Hmac` keeps its
+  key pad in a stack block as long as the longest `Digest` block, which a
+  compile-time check holds, and the curves' digest, signature and
+  generated scalars sit in a stack buffer as wide as P-521's, so td-vtpm
+  runs its HMACs, ECDH, ECDSA verification and signing without any.
+  AES's key schedule is boxed, so building a cipher allocates once, and
+  functions that return a `Vec`, such as `sign_sha256`'s DER, still
+  allocate that result.
 - **A primitive needs a known answer it did not write,** from a source other
   than this crate (below), and each corpus states its row count, so a truncated
   file reds rather than passing on less.

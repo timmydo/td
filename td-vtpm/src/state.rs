@@ -29,6 +29,9 @@ pub(crate) struct Auth {
     bytes: [u8; DIGEST],
 }
 
+/// The empty value, for an entity without one to borrow.
+pub(crate) static NO_AUTH: Auth = Auth::EMPTY;
+
 impl Auth {
     pub(crate) const EMPTY: Self = Self {
         len: 0,
