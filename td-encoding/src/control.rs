@@ -6,7 +6,7 @@ pub mod driven;
 mod refusal;
 mod reply;
 pub use buffer::{append_frame, append_unhex, frame_into, Decoder};
-pub use refusal::{envelope_as, Parse, Refusal};
+pub use refusal::{envelope_as, respond_into, Parse, Refusal};
 pub use reply::{append_display_ok, append_ok, ok_into, Reply};
 
 pub const MAX_FRAME: usize = 1024 * 1024;

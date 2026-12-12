@@ -80,6 +80,24 @@ pub fn envelope_as<E: From<Error>>(input: &[u8]) -> core::result::Result<Envelop
     })
 }
 
+/// Replace the previous reply. A returned error replaces even a partial
+/// success with a refusal under the recovered ID. An empty reply on storage
+/// failure tells the transport to stop.
+pub fn respond_into<E: From<Error> + ErrorCode>(
+    input: &[u8],
+    out: &mut String,
+    respond: impl FnOnce(Envelope<'_>, &mut String) -> core::result::Result<(), E>,
+) {
+    out.clear();
+    let result = envelope_as::<E>(input).and_then(|line| {
+        let id = line.id;
+        respond(line, out).map_err(|error| Refusal { id, error })
+    });
+    if let Err(refusal) = result {
+        *out = refusal.response_in(core::mem::take(out));
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -142,5 +160,31 @@ mod tests {
             assert_eq!(out, format!("1\t{id}\terror\tprotocol\t70726f746f636f6c"));
             assert_eq!(out.as_ptr(), ptr);
         }
+    }
+
+    #[test]
+    fn envelope_failure_skips_dispatch_and_late_failure_replaces_partial_text() {
+        let mut out = String::with_capacity(MAX_REFUSAL);
+        let ptr = out.as_ptr();
+        let mut calls = 0;
+        for (payload, expected) in [
+            ("1\t7\tstate", "1\t7\tok\tready"),
+            ("1\t8\tbad\n", "1\t0\terror\tprotocol\t70726f746f636f6c"),
+            ("1\t9", "1\t9\terror\tprotocol\t70726f746f636f6c"),
+            ("1\t10\tlate", "1\t10\terror\tlimit\t6c696d6974"),
+        ] {
+            respond_into(payload.as_bytes(), &mut out, |line, out| {
+                calls += 1;
+                assert!(out.is_empty());
+                crate::control::append_ok(&td_alloc::Alloc::new(0), out, line.id, "ready")?;
+                if line.name == "late" {
+                    return Err(Error::Limit);
+                }
+                Ok(())
+            });
+            assert_eq!(out, expected);
+            assert_eq!(out.as_ptr(), ptr);
+        }
+        assert_eq!(calls, 2);
     }
 }

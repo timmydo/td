@@ -10,7 +10,7 @@
 //! reading verbs and passes acting ones through the consumer's own
 //! dispatch.
 
-use crate::control::{self, envelope, Envelope, ErrorCode, Refusal};
+use crate::control::{self, Envelope, ErrorCode};
 use crate::raster::{self, Composition, Scale, Surface};
 use td_draw::readback::{Grid, ProseGlyph, Text};
 use td_draw::XrgbBuffer;
@@ -93,14 +93,9 @@ impl Scratch {
         input: &[u8],
         out: &mut String,
     ) {
-        out.clear();
-        let result = envelope::<C::Error>(input).and_then(|line| {
-            let id = line.id;
-            dispatch(self, controller, line, out).map_err(|error| Refusal { id, error })
+        control::respond_into(input, out, |line, out| {
+            dispatch(self, controller, line, out)
         });
-        if let Err(refusal) = result {
-            *out = refusal.response_in(core::mem::take(out));
-        }
     }
 }
 

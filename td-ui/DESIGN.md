@@ -1094,7 +1094,10 @@ reject malformed fields before reserving storage. Refused growth
 returns `limit` and preserves any earlier bytes.
 `td-encoding::control::envelope` validates the version, the ID and the
 presence of a name. Its `envelope_as` maps errors into the consumer’s
-type and keeps the recovered ID. The UI reexports it as `envelope`,
+type and keeps the recovered ID. `respond_into` clears the prior line,
+calls the consumer only after envelope validation and replaces partial
+output on error with a refusal under that ID. The UI reexports
+`envelope_as` as `envelope` and exposes `respond_into`,
 along with the no_std `Parse` trait and `Refusal`. The consumer
 receives the borrowed name with the
 remaining fields as a bounded iterator, never a vector proportional to

@@ -7,9 +7,9 @@
 
 pub use td_encoding::control::{
     append_display_ok, append_frame, append_ok, append_unhex, boolean, decimal,
-    envelope_as as envelope, frame_into, hex_into, ok_into, size, unhex_into, valid_code, Decoder,
-    Envelope, Error, ErrorCode, Field, Fields, HexField, Parse, Pending, Refusal, Reply, Result,
-    TextField, MAX_FRAME, MAX_PENDING, MAX_REFUSAL,
+    envelope_as as envelope, frame_into, hex_into, ok_into, respond_into, size, unhex_into,
+    valid_code, Decoder, Envelope, Error, ErrorCode, Field, Fields, HexField, Parse, Pending,
+    Refusal, Reply, Result, TextField, MAX_FRAME, MAX_PENDING, MAX_REFUSAL,
 };
 
 /// `1 ID ok BODY`, the success line every consumer answers with.
