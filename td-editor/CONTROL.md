@@ -214,7 +214,9 @@ metadata fit the existing one-MiB response bound without paging. Existing
 entry limits remain smaller or equal; this query does not enlarge them.
 Current producers fit below the snapshot ceiling (stored notices are capped
 at 512 characters); the outer bound also protects against future producer
-growth or internal misuse.
+growth or internal misuse. The snapshot, dialog, completion page and
+any deletion review share the reply's byte limit. A failed write discards
+the entire success line.
 
 Target checks use the existing owner/revision/selection/setting rules of
 the prompt. A stale retained entry remains inspectable: `target=-` and its

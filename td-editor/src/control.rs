@@ -46,7 +46,12 @@ impl PromptState<'_> {
         }
     }
 
-    pub(crate) fn fields(&self, generation: u64, notice: &str) -> Result<String> {
+    pub(crate) fn write_fields(
+        &self,
+        generation: u64,
+        notice: &str,
+        out: &mut Reply<'_>,
+    ) -> Result<()> {
         // Input tokens start at one; reject invalid serializer inputs too.
         if generation == 0 {
             return Err(Error::InvalidArgument);
@@ -58,16 +63,18 @@ impl PromptState<'_> {
             return Err(Error::Limit);
         }
         let (target, target_error) = match self.target {
-            None => ("-".into(), "-"),
-            Some(Ok((tab, revision))) => (format!("{tab},{revision}"), "-"),
-            Some(Err(error)) => ("-".into(), error.code()),
+            None => (None, "-"),
+            Some(Ok((tab, revision))) => (Some(Target(tab, revision)), "-"),
+            Some(Err(error)) => (None, error.code()),
         };
-        Ok(format!(
+        let target = Optional(target);
+        write!(out,
             "input-generation={generation}\tprompt={}\ttarget={target}\ttarget-error={target_error}\tfield={}\ttext={}\treplacement={}\trefused={}\tstatus={}\tnotice={}",
-            self.kind, self.field, hex(self.text.as_bytes()), hex(self.replacement.as_bytes()),
+            self.kind, self.field, HexField(self.text.as_bytes()), HexField(self.replacement.as_bytes()),
             self.refused.map_or("-", |refused| if refused { "1" } else { "0" }),
-            hex(self.status.as_bytes()), hex(notice.as_bytes())
-        ))
+            HexField(self.status.as_bytes()), HexField(notice.as_bytes())
+        )?;
+        Ok(())
     }
 }
 
@@ -1180,6 +1187,14 @@ mod tests {
     use super::*;
     use td_ui::editor::Event;
     use td_ui::editor_model::{Command, Selection};
+
+    impl PromptState<'_> {
+        fn fields(&self, generation: u64, notice: &str) -> Result<String> {
+            let mut line = String::new();
+            self.write_fields(generation, notice, &mut Reply::new(&mut line))?;
+            Ok(line)
+        }
+    }
 
     fn page(
         ui: &Controller,

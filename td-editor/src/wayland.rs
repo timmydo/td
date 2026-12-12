@@ -1553,14 +1553,7 @@ impl Window {
             .response();
         }
         if matches!(request.operation, crate::control::Operation::PromptState) {
-            return match self.control_prompt_state() {
-                Ok(body) => td_ui::control::ok(request.id, &body),
-                Err(error) => crate::control::Refusal {
-                    id: request.id,
-                    error,
-                }
-                .response(),
-            };
+            return request.answer(String::new(), |out| self.control_prompt_state(out));
         }
         if matches!(request.operation, crate::control::Operation::ClipboardState) {
             return match self.control_clipboard_state() {
@@ -2784,7 +2777,7 @@ impl Window {
         ))
     }
 
-    fn control_prompt_state(&self) -> crate::Result<String> {
+    fn control_prompt_state(&self, fields: &mut crate::control::Reply<'_>) -> crate::Result<()> {
         let mut snapshot = crate::control::PromptState::empty();
         if let Some(prompt) = &self.prompt {
             snapshot.kind = match prompt.action {
@@ -2847,44 +2840,45 @@ impl Window {
             snapshot.text = text;
             snapshot.refused = Some(refused);
         }
-        let mut fields = snapshot.fields(
+        snapshot.write_fields(
             self.frames.input_generation()?,
             self.notice.as_deref().unwrap_or(""),
+            fields,
         )?;
-        fields.push_str(&format!(
+        write!(
+            fields,
             "\tkey-ready={}\t",
             u8::from(self.control_key_available())
-        ));
-        self.write_control_dialog(&mut crate::control::Reply::new(&mut fields))?;
-        fields.push('\t');
+        )?;
+        self.write_control_dialog(fields)?;
+        write!(fields, "\t")?;
         let completion = self
             .prompt
             .as_ref()
             .map_or(&crate::path_completion::State::Idle, |prompt| {
                 &prompt.completion
             });
-        completion.write_fields(
-            self.completion_rows(),
-            &mut crate::control::Reply::new(&mut fields),
-        )?;
+        completion.write_fields(self.completion_rows(), fields)?;
         if let Some(PathPrompt {
             action: PathAction::Delete(review),
             ..
         }) = &self.prompt
         {
-            fields.push_str(&format!(
+            write!(
+                fields,
                 "\tdelete-count={}\tdelete-page={}",
                 review.plan.len(),
                 review.page
-            ));
+            )?;
             for (index, path) in review.plan.paths().enumerate() {
-                fields.push_str(&format!(
+                write!(
+                    fields,
                     "\tdelete-entry={index},{}",
-                    crate::control::hex(path.as_os_str().as_encoded_bytes())
-                ));
+                    crate::control::HexField(path.as_os_str().as_encoded_bytes())
+                )?;
             }
         }
-        Ok(fields)
+        Ok(())
     }
 
     fn native_state(&self, mut response: String) -> crate::Result<String> {
@@ -9909,7 +9903,9 @@ mod tests {
             .unwrap()
             .lines()
             .all(|line| line.chars().count() <= 32));
-        let state = w.control_prompt_state().unwrap();
+        let request = crate::control::Request::parse(b"1\t42\tprompt-state").unwrap();
+        let state = w.control_response(&request);
+        assert!(state.starts_with("1\t42\tok\t"));
         assert_eq!(state.matches("\tdelete-entry=").count(), 64);
         assert!(state.len() < 1024 * 1024 - 100);
     }

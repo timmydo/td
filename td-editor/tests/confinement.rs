@@ -382,12 +382,12 @@ fn native_prompt_inspection_is_borrow_only_and_cannot_dispatch_or_poll() {
     let source = include_str!("../src/wayland.rs");
     let production = source.split("#[cfg(test)]").next().unwrap();
     let query = production
-        .split("fn control_prompt_state(&self)")
+        .split("fn control_prompt_state(&self,")
         .nth(1)
         .unwrap();
     let query = query.split("\n    fn ").next().unwrap();
     for pin in [
-        "snapshot.fields(",
+        "snapshot.write_fields(",
         "self.frames.input_generation()?",
         "self.write_control_dialog(",
         "self.control_key_available()",
@@ -429,14 +429,12 @@ fn native_prompt_inspection_is_borrow_only_and_cannot_dispatch_or_poll() {
             < wrapper.find("self.sync_prompt_layout()").unwrap()
     );
     let control = include_str!("../src/control.rs");
-    let fields = control
-        .split("fn fields(&self, generation: u64, notice: &str)")
-        .nth(1)
-        .unwrap();
-    let fields = fields.split("\nimpl ").next().unwrap();
+    let fields = control.split("fn write_fields(").nth(1).unwrap();
+    let fields = fields.split("\n    }").next().unwrap();
+    assert!(fields.trim_start().starts_with("&self,"));
     assert!(
         fields.find("text.len() > PROMPT_BYTES").unwrap()
-            < fields.find("hex(self.text.as_bytes())").unwrap()
+            < fields.find("HexField(self.text.as_bytes())").unwrap()
     );
 }
 

@@ -1703,7 +1703,6 @@ td-dua/src/worker.rs	allocation-macro	1
 td-dua/src/worker.rs	heap-owner	1
 td-editor/src/command.rs	allocation-macro	1
 td-editor/src/command.rs	unchecked-growth-or-clone	5
-td-editor/src/control.rs	allocation-macro	2
 td-editor/src/control.rs	unchecked-growth-or-clone	4
 td-editor/src/control_jobs.rs	allocating-constructor	1
 td-editor/src/control_jobs.rs	unchecked-growth-or-clone	10
@@ -1753,9 +1752,9 @@ td-editor/src/transfer.rs	allocating-conversion	1
 td-editor/src/transfer.rs	allocation-macro	1
 td-editor/src/transfer.rs	unchecked-growth-or-clone	1
 td-editor/src/wayland.rs	allocating-conversion	32
-td-editor/src/wayland.rs	allocation-macro	125
+td-editor/src/wayland.rs	allocation-macro	122
 td-editor/src/wayland.rs	heap-owner	1
-td-editor/src/wayland.rs	unchecked-growth-or-clone	27
+td-editor/src/wayland.rs	unchecked-growth-or-clone	23
 td-encoding/src/encoding.rs	allocating-constructor	3
 td-encoding/src/encoding.rs	allocating-conversion	1
 td-encoding/src/encoding.rs	unchecked-growth-or-clone	3
