@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ui::pictures::{self, Come, Names, Pictures};
 use crate::ui::worker::{self, Job, Pending, Taken};
@@ -28,8 +28,10 @@ use td_page::inline::{Set, Shown};
 use td_page::page::{Laid, Want};
 use td_page::paint::{self, Frame, Marks, Scratch};
 use td_page::pipeline::{self, Again, Page, Refusal};
+use td_page::selection::{self, Click, Pointer, Press};
 use td_page::tree::Tree;
-use td_page::view::{Pane, View};
+use td_page::view::{Pane, Selection, View};
+use td_ui::clipboard::{OwnedText, TextError};
 use td_ui::picture::Fitted;
 use td_ui::prose::{Faces, Metrics};
 use td_ui::raster::{Draw, Primitive, Rect, Scale, TextFamily, BORDER, PAPER};
@@ -339,14 +341,19 @@ fn fetched(
     }
 }
 
-/// A line's top and bottom below a page's top, in device pixels.
-fn line_span(laid: &Laid, line: u32, scale: i64) -> Option<(i64, i64)> {
-    let line = laid.lines().get(usize::try_from(line).ok()?)?;
+/// The span to show in device pixels below the page's top. When the
+/// line is taller than the pane, keep its text baseline in view.
+fn line_span(laid: &Laid, line: usize, scale: i64, height: i64) -> Option<(i64, i64)> {
+    let line = laid.lines().get(line)?;
     let s = scale as f64;
-    Some((
-        (line.y * s).floor() as i64,
-        ((line.y + line.height) * s).ceil() as i64,
-    ))
+    let top = (line.y * s).floor() as i64;
+    let bottom = ((line.y + line.height) * s).ceil() as i64;
+    if bottom - top > height {
+        let baseline = ((line.y + line.baseline) * s).round() as i64;
+        let start = (baseline - height / 2).clamp(top, bottom - height);
+        return Some((start, start + height));
+    }
+    Some((top, bottom))
 }
 
 /// How far a laid page reaches below its top, in device pixels.
@@ -365,6 +372,19 @@ fn band(rect: Rect, top: i64, end: i64) -> Option<Rect> {
         height,
         ..rect
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinkClick {
+    Name,
+    Open,
+    OtherBrowser,
+}
+
+struct LinkPress {
+    at: (i64, i64),
+    link: usize,
+    action: LinkClick,
 }
 
 /// A message shown as its pages: the head, a rule, then the page, and
@@ -392,6 +412,9 @@ pub struct Paged {
     /// index among its links.
     focus: Option<usize>,
     hover: Option<usize>,
+    selection: Option<Selection>,
+    gesture: Pointer<LinkPress>,
+    epoch: Instant,
     /// The pointer as last seen, and whether a key has stepped the focus
     /// since: until the pointer moves, the link under it is not the one
     /// shown, so the status row and Return speak of the focused one.
@@ -581,6 +604,9 @@ impl Paged {
             y: 0,
             focus: None,
             hover: None,
+            selection: None,
+            gesture: Pointer::new(td_ui::messages::MULTI_CLICK_MS),
+            epoch: Instant::now(),
             pointer: None,
             stepped: false,
             named: false,
@@ -811,12 +837,18 @@ impl Paged {
     pub fn scroll_to(&mut self, bottom: bool) -> bool {
         let was = self.y;
         self.y = if bottom { self.most() } else { 0 };
+        if self.y != was {
+            self.reselect();
+        }
         self.y != was
     }
 
     fn scroll_by(&mut self, dy: i64) -> bool {
         let was = self.y;
         self.y = self.y.saturating_add(dy).clamp(0, self.most());
+        if self.y != was {
+            self.reselect();
+        }
         self.y != was
     }
 
@@ -825,26 +857,180 @@ impl Paged {
         self.rect.y - self.y + self.page_top
     }
 
-    /// The link under a window point, by its index among the page's
-    /// links: on the page below the rule alone.
-    pub fn link_at(&self, x: i64, y: i64) -> Option<usize> {
-        band(self.rect, self.page_y(), self.page_end()).filter(|page| page.contains(x, y))?;
-        let laid = self.page.laid.as_deref()?;
-        // td-page's view of the page alone, scrolled so its frame is the
-        // one `emit` paints it in, its fixed boxes scrolling with it.
-        let view = View {
-            y: self.y - self.page_top,
-            fixed_scrolls: true,
-            ..View::default()
-        };
-        let pane = Pane {
+    fn pane(&self) -> Pane {
+        Pane {
             rect: self.rect,
             inset: INSET * self.scale,
             scale: self.scale,
             line: self.line,
-        };
+        }
+    }
+
+    // The body has its own tree. Its origin follows the head, even for
+    // fixed boxes. Keep hit testing and painting in the same frame.
+    fn body_view(&self) -> View {
+        View {
+            y: self.y - self.page_top,
+            fixed_scrolls: true,
+            focus: self.focus,
+            selection: self.selection,
+            ..View::default()
+        }
+    }
+
+    fn on_body(&self, x: i64, y: i64) -> bool {
+        band(self.rect, self.page_y(), self.page_end()).is_some_and(|body| body.contains(x, y))
+    }
+
+    pub fn link_at(&self, x: i64, y: i64) -> Option<usize> {
+        if !self.on_body(x, y) {
+            return None;
+        }
+        let laid = self.page.laid.as_deref()?;
         let mut measure = self.measure.try_borrow_mut().ok()?;
-        view.link_at(laid, &mut *measure, &pane, x, y)
+        self.body_view()
+            .link_at(laid, &mut *measure, &self.pane(), x, y)
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub fn begin(&mut self, x: i64, y: i64, shift: bool) {
+        if !self.on_body(x, y) {
+            self.gesture.cancel();
+            self.selection = None;
+            return;
+        }
+        let Some(laid) = self.page.laid.as_deref() else {
+            return;
+        };
+        let link = self.link_at(x, y).map(|link| LinkPress {
+            at: (x, y),
+            link,
+            action: if self.shown_link() != Some(link) {
+                LinkClick::Name
+            } else if shift {
+                LinkClick::OtherBrowser
+            } else {
+                LinkClick::Open
+            },
+        });
+        let press = Press {
+            at: (x, y),
+            extend: shift && link.is_none(),
+            now: self.now(),
+        };
+        let mut view = self.body_view();
+        let pane = self.pane();
+        self.gesture.press(
+            &mut view,
+            laid,
+            self.measure.get_mut(),
+            &pane,
+            press,
+            |_, _| link,
+        );
+        self.selection = view.selection;
+        self.focus = view.focus;
+    }
+
+    pub fn held(&self) -> bool {
+        self.gesture.held()
+    }
+
+    pub fn cancel_pointer(&mut self) {
+        self.gesture.cancel();
+    }
+
+    pub fn drag(&mut self, x: i64, y: i64) {
+        self.gesture.motion((x, y), self.scale);
+        self.reselect();
+    }
+
+    fn reselect(&mut self) {
+        if !self.held() {
+            return;
+        }
+        let Some(laid) = self.page.laid.as_deref() else {
+            return;
+        };
+        let mut view = self.body_view();
+        let pane = self.pane();
+        self.gesture
+            .reselect(&mut view, laid, self.measure.get_mut(), &pane);
+        self.selection = view.selection;
+        self.focus = view.focus;
+    }
+
+    pub fn drag_past(&self) -> bool {
+        self.gesture.drag_past(&self.pane()).is_some()
+    }
+
+    pub fn drag_scroll(&mut self, now: u64) -> bool {
+        let Some(lines) = self.gesture.scroll_due(&self.pane(), now) else {
+            return false;
+        };
+        self.scroll_lines(lines as isize)
+    }
+
+    /// Preserve which link the row named before the button hid the hover.
+    pub fn release(&mut self, x: i64, y: i64) -> Option<LinkClick> {
+        let Click::Activate(hit) = self.gesture.release((x, y), self.now())? else {
+            return None;
+        };
+        let (px, py) = hit.at;
+        if self.link_at(px, py) != Some(hit.link) {
+            return None;
+        }
+        self.pointer = Some(hit.at);
+        self.stepped = false;
+        self.named = hit.action == LinkClick::Name;
+        self.hover = Some(hit.link);
+        Some(hit.action)
+    }
+
+    pub fn selection_key(&mut self, chord: &str) -> bool {
+        let Some(laid) = self.page.laid.as_deref() else {
+            return false;
+        };
+        let mut view = self.body_view();
+        if chord == "C-a" {
+            view.select_all(laid);
+        } else if let Some(motion) = selection::motion(chord) {
+            let pane = self.pane();
+            if let Some(focus) = view.extend_selection(laid, self.measure.get_mut(), &pane, motion)
+            {
+                let line = td_page::text::line_of(laid, focus);
+                if let Some((top, bottom)) =
+                    line_span(laid, line, self.scale, i64::from(self.rect.height))
+                {
+                    self.reveal(self.page_top + top, self.page_top + bottom);
+                }
+            }
+        } else {
+            return false;
+        }
+        self.gesture.cancel();
+        self.selection = view.selection;
+        self.focus = view.focus;
+        true
+    }
+
+    pub fn selected_text(&self) -> Result<Option<OwnedText>, TextError> {
+        let Some((start, end)) = self.selection.and_then(Selection::range) else {
+            return Ok(None);
+        };
+        let Some(laid) = self.page.laid.as_deref() else {
+            return Ok(None);
+        };
+        let text =
+            td_page::text::copied(laid, start, end, td_ui::clipboard::MAX_BYTES, &self.budget)?
+                .ok_or(TextError::TooLong)?;
+        if text.is_empty() {
+            return Ok(None);
+        }
+        OwnedText::copy(&self.budget, &text).map(Some)
     }
 
     /// The link under `at`, a window point or none; whether that changed.
@@ -867,9 +1053,11 @@ impl Paged {
         changed
     }
 
-    /// The focused link let go; whether there was one.
+    /// Clear the selection and focused link on Escape.
     pub fn unfocus(&mut self) -> bool {
-        self.focus.take().is_some()
+        self.gesture.cancel();
+        let selected = self.selection.take().is_some();
+        self.focus.take().is_some() || selected
     }
 
     /// Focuses the next or previous link, scrolling it into the body;
@@ -888,7 +1076,8 @@ impl Paged {
         let (scale, page_top, y) = (self.scale, self.page_top, self.y);
         let height = i64::from(self.rect.height);
         let span = |line: u32| {
-            line_span(laid, line, scale).map(|(top, bottom)| (page_top + top, page_top + bottom))
+            line_span(laid, line as usize, scale, height)
+                .map(|(top, bottom)| (page_top + top, page_top + bottom))
         };
         let next = match (self.focus, forward) {
             (None, true) => links
@@ -903,19 +1092,27 @@ impl Paged {
             (Some(at), false) => (at + count - 1) % count,
         };
         let shown = links.get(next).and_then(|&(_, line)| span(line));
+        self.gesture.cancel();
+        self.selection = None;
         self.focus = Some(next);
         self.hover = None;
         self.stepped = true;
         self.named = false;
         if let Some((top, bottom)) = shown {
-            if top < self.y {
-                self.y = top;
-            } else if bottom > self.y + height {
-                self.y = bottom - height;
-            }
-            self.y = self.y.clamp(0, self.most());
+            self.reveal(top, bottom);
         }
         true
+    }
+
+    // Scroll the whole message, including the head above the body.
+    fn reveal(&mut self, top: i64, bottom: i64) {
+        let height = i64::from(self.rect.height);
+        if top < self.y {
+            self.y = top;
+        } else if bottom > self.y + height {
+            self.y = bottom - height;
+        }
+        self.y = self.y.clamp(0, self.most());
     }
 
     /// Opens link `at` in `browser` (`td_ui::open::url`): what the status
@@ -946,26 +1143,6 @@ impl Paged {
     /// when it names none.
     pub fn open_shown(&self, browser: Option<&str>) -> Option<std::borrow::Cow<'static, str>> {
         self.open(self.shown_link()?, browser)
-    }
-
-    /// A press at a window point: the link under it opened, as `open`,
-    /// when it is the one the status row names; another link is named
-    /// first and opened by the next press. None off every link.
-    pub fn press(
-        &mut self,
-        x: i64,
-        y: i64,
-        browser: Option<&str>,
-    ) -> Option<std::borrow::Cow<'static, str>> {
-        let at = self.link_at(x, y)?;
-        if self.shown_link() == Some(at) {
-            return self.open(at, browser);
-        }
-        self.pointer = Some((x, y));
-        self.stepped = false;
-        self.named = true;
-        self.hover = Some(at);
-        Some("press again to open it".into())
     }
 
     /// What the status row says of the link under the pointer, else the
@@ -1100,8 +1277,12 @@ impl Paged {
             };
             // The focused or hovered link, drawn as selected, on the page.
             let marks = Marks {
-                link: link
+                selection: self
+                    .selection
                     .filter(|_| index == 1)
+                    .and_then(Selection::range),
+                link: link
+                    .filter(|_| index == 1 && self.selection.and_then(Selection::range).is_none())
                     .and_then(|at| laid.links().get(at))
                     .map(|&(node, _)| node),
                 ..Marks::default()
@@ -1785,6 +1966,32 @@ mod tests {
         // Without the rule the page shows.
         let plain = made("Subject: Hi", "<p>Seen words");
         assert!(text(&plain).contains("Seen words"));
+    }
+
+    #[test]
+    fn the_body_alone_is_highlighted_and_copied_across_scrolls() {
+        let mut paged = made("Subject: Hi", &"<p>words</p>".repeat(100));
+        assert!(paged.selection_key("C-a"));
+        let mut highlights = 0;
+        paged.emit(BODY, &mut |draw| {
+            if let Primitive::Fill {
+                rect,
+                color: td_ui::raster::SELECTED,
+            } = draw.primitive
+            {
+                assert!(rect.y >= paged.page_y());
+                highlights += 1;
+            }
+        });
+        assert!(highlights > 0);
+        assert!(paged.scroll_to(true));
+        let text = paged.selected_text().unwrap().unwrap();
+        assert_eq!(text.lines().count(), 100);
+        assert!(text.lines().all(|line| line == "words"));
+        assert!(paged.scroll_to(false));
+        paged.begin(BODY.x + 5, BODY.y + 2, false);
+        assert!(!paged.held());
+        assert!(paged.selected_text().unwrap().is_none());
     }
 
     /// Between the head and the page td-mail draws its rule, and nothing
@@ -3280,13 +3487,13 @@ mod tests {
             assert_eq!(page.target(0).unwrap_err(), "no memory for the link");
             assert_eq!(page.link_note().as_deref(), Some("no memory for the link"));
             let at = point_on(page, 1).unwrap();
-            assert_eq!(
-                page.press(at.0, at.1, None).as_deref(),
-                Some("press again to open it")
-            );
+            page.begin(at.0, at.1, false);
+            assert_eq!(page.release(at.0, at.1), Some(LinkClick::Name));
             assert_eq!(page.target(1).unwrap_err(), "no memory for the link");
+            page.begin(at.0, at.1, false);
+            assert_eq!(page.release(at.0, at.1), Some(LinkClick::Open));
             assert_eq!(
-                page.press(at.0, at.1, None).as_deref(),
+                page.open_shown(None).as_deref(),
                 Some("no memory for the link")
             );
             page.cut = true;
@@ -3430,10 +3637,8 @@ mod tests {
             Some("opened https://e.example/first with true")
         );
         // A press on the link under the pointer, not the one named.
-        assert_eq!(
-            paged.press(at.0, at.1, Some("true")).as_deref(),
-            Some("press again to open it")
-        );
+        paged.begin(at.0, at.1, false);
+        assert_eq!(paged.release(at.0, at.1), Some(LinkClick::Name));
         assert_eq!(paged.link_note().as_deref(), Some("https://e.example/big"));
         // Its button held, td-ui reports no pointer; the link stays named,
         // and is under the pointer again at the release.
@@ -3441,11 +3646,14 @@ mod tests {
         assert_eq!(paged.link_note().as_deref(), Some("https://e.example/big"));
         paged.hover(Some(at));
         assert_eq!(paged.link_note().as_deref(), Some("https://e.example/big"));
+        paged.begin(at.0, at.1, false);
+        assert_eq!(paged.release(at.0, at.1), Some(LinkClick::Open));
         assert_eq!(
-            paged.press(at.0, at.1, Some("true")).as_deref(),
+            paged.open_shown(Some("true")).as_deref(),
             Some("opened https://e.example/big with true")
         );
-        assert_eq!(paged.press(BODY.x - 1, at.1, Some("true")), None);
+        paged.begin(BODY.x - 1, at.1, false);
+        assert_eq!(paged.release(BODY.x - 1, at.1), None);
         // A moved pointer is followed again.
         assert!(paged.unfocus());
         assert!(paged.step_link(true));

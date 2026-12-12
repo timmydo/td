@@ -27,7 +27,7 @@ use crate::rules::CompiledRule;
 use crate::spam::SharedModel;
 use frame::{Draft, Dropdown, Frame, Layout, Pane, Side};
 use input::{Key, Menu};
-use page::{Held, Paged};
+use page::{Held, LinkClick, Paged};
 use sidebar::{Entry, Sidebar};
 use std::collections::VecDeque;
 use std::io;
@@ -1164,7 +1164,7 @@ impl Session {
                 };
                 match kept {
                     Ok(true) => {
-                        if let Some(text) = self.pane.killed() {
+                        if let Some(text) = self.pane.editor_copy() {
                             self.asks.push(Ask::Copy(text));
                         }
                         name == "cut"
@@ -1741,17 +1741,23 @@ impl Session {
             }
             return;
         }
+        if self.page_has_keys()
+            && self
+                .stack
+                .top_mut()
+                .and_then(|slot| slot.view.page_mut())
+                .is_some_and(|page| page.selection_key(chord))
+        {
+            self.last_user_activity = Instant::now();
+            self.redraw();
+            return;
+        }
         // Shift+Return over a page laid out, the views having the keys,
         // opens the named link in the other browser, as Return does in
         // the default one.
-        if chord == OTHER_OPEN_CHORD
-            && !self.tree_focused()
-            && self
-                .shape()
-                .is_some_and(|shape| shape.layout.page.is_some())
-        {
+        if chord == OTHER_OPEN_CHORD && self.page_has_keys() {
             self.last_user_activity = Instant::now();
-            if let Some(said) = self.open_in_other(None) {
+            if let Some(said) = self.open_in_other() {
                 self.note(said);
             }
             return;
@@ -1773,6 +1779,8 @@ impl Session {
                     .shape()
                     .is_some_and(|shape| shape.layout.pane.is_some())
                 {
+                    // Navigation can replace the body before the next paint.
+                    self.prepare_frame();
                     self.pane_chord(chord);
                 }
             }
@@ -2041,11 +2049,7 @@ impl Session {
             self.sidebar.focused = false;
             self.redraw();
         }
-        // A press on an attachment's picture below a message opens it as
-        // the attachment list does; one on a page's link opens it,
-        // Control held or not, once the status row names it: the page
-        // takes no other press.
-        if phase == PointerPhase::Press && shape.layout.page.is_some_and(|page| page.contains(x, y))
+        if shape.layout.page.is_some_and(|rect| rect.contains(x, y)) && phase == PointerPhase::Press
         {
             if !extend
                 && self
@@ -2056,18 +2060,32 @@ impl Session {
                 self.redraw();
                 return;
             }
-            // Shift held, the other browser's.
-            let said = if extend {
-                self.open_in_other(Some((x, y)))
-            } else {
-                let browser = self.setup.browser.as_deref();
-                self.stack
-                    .top_mut()
-                    .and_then(|slot| slot.view.page_mut())
-                    .and_then(|page| page.press(x, y, browser))
-            };
-            if let Some(said) = said {
-                self.note(said);
+            if let Some(page) = self.stack.top_mut().and_then(|slot| slot.view.page_mut()) {
+                page.begin(x, y, extend);
+                self.redraw();
+            }
+            return;
+        }
+        if phase != PointerPhase::Press {
+            if let Some(page) = self
+                .stack
+                .top_mut()
+                .and_then(|slot| slot.view.page_mut())
+                .filter(|p| p.held())
+            {
+                page.drag(x, y);
+                if phase == PointerPhase::Release {
+                    let said = match page.release(x, y) {
+                        Some(LinkClick::Name) => Some("press again to open it".into()),
+                        Some(LinkClick::OtherBrowser) => self.open_in_other(),
+                        Some(LinkClick::Open) => page.open_shown(self.setup.browser.as_deref()),
+                        None => None,
+                    };
+                    if let Some(said) = said {
+                        self.note(said);
+                    }
+                }
+                self.redraw();
                 return;
             }
         }
@@ -2294,32 +2312,19 @@ impl Session {
             .lay_out_page(layout.page, surface.scale, self.prose.as_ref());
     }
 
-    /// Opens a page's link in the other browser: the named one for
-    /// Shift+Return (`at` none), or as a Shift-press at `at`, which names
-    /// a link first as a plain press does. Where a link would open and no
-    /// other browser is set, says so: never the default browser in its
-    /// place. None where nothing would open.
-    fn open_in_other(&mut self, at: Option<(i64, i64)>) -> Option<std::borrow::Cow<'static, str>> {
-        let other = self
+    /// Shift+Return or a Shift-click on the named link.
+    fn open_in_other(&self) -> Option<std::borrow::Cow<'static, str>> {
+        let page = self.shown_page()?;
+        let at = page.shown_link()?;
+        let Some(other) = self
             .setup
             .other_browser
             .as_deref()
-            .filter(|command| !command.trim().is_empty());
-        let page = self.stack.top_mut().and_then(|slot| slot.view.page_mut())?;
-        let opens = match at {
-            Some((x, y)) => page.shown_link() == Some(page.link_at(x, y)?),
-            None => page.shown_link().is_some(),
-        };
-        if !opens {
-            return at.and_then(|(x, y)| page.press(x, y, None));
-        }
-        let Some(other) = other else {
+            .filter(|command| !command.trim().is_empty())
+        else {
             return Some(NO_OTHER_BROWSER.into());
         };
-        let said = match at {
-            Some((x, y)) => page.press(x, y, Some(other)),
-            None => page.open_shown(Some(other)),
-        }?;
+        let said = page.open(at, Some(other))?;
         Some(
             td_alloc::format_in(&self.admission, format_args!("other browser: {said}"))
                 .map(std::borrow::Cow::Owned)
@@ -2327,7 +2332,46 @@ impl Session {
         )
     }
 
-    /// The top view's pages, while its body is one.
+    fn copy_page(&mut self, clipboard: &mut dyn Clipboard, repeat: bool) {
+        use td_ui::clipboard::TextError;
+        self.last_user_activity = Instant::now();
+        let Some(page) = self.shown_page() else {
+            return;
+        };
+        let copy = page.selected_text().and_then(|selection| {
+            let Some(text) = selection else {
+                return Ok(None);
+            };
+            Ok(Some((text.try_clone()?, text)))
+        });
+        match copy {
+            Ok(Some((kept, text))) => {
+                self.pane.keep_page(kept);
+                if !repeat {
+                    match clipboard.copy_owned(text) {
+                        Ok(()) | Err(Refusal::NoDevice) => {}
+                        Err(_) => self.note("copy kept in td-mail only: clipboard refused"),
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(TextError::TooLong) => {
+                self.note("copy refused: the selection is past the clipboard's 1024 KiB ceiling")
+            }
+            Err(TextError::Resource(_)) => self.note("copy refused: no memory for the selection"),
+        }
+    }
+
+    // The previous message's page can remain cached until the next paint.
+    fn page_has_keys(&self) -> bool {
+        self.shown_page().is_some()
+            && !self.tree_focused()
+            && self
+                .shape()
+                .is_some_and(|shape| shape.layout.page.is_some())
+    }
+
+    /// The top view's cached pages.
     fn shown_page(&self) -> Option<&Paged> {
         self.stack
             .top()
@@ -2428,6 +2472,14 @@ impl Handler for Session {
         if presses && self.note.take().is_some() {
             self.redraw();
         }
+        if matches!(
+            input,
+            Input::CancelPointer | Input::Focus(false) | Input::Resize(_) | Input::Key { .. }
+        ) {
+            if let Some(page) = self.stack.top_mut().and_then(|slot| slot.view.page_mut()) {
+                page.cancel_pointer();
+            }
+        }
         // A dropdown open over the frame takes the input first, and then
         // the finder open over the body.
         let taken = self.menu.is_some() && self.menu_input(&input);
@@ -2470,7 +2522,9 @@ impl Handler for Session {
                         && (chord == "C-x"
                             || ((chord == "Return" || chord == OTHER_OPEN_CHORD)
                                 && self.shown_page().is_some()));
-                    if !held {
+                    if chord == "C-c" && self.page_has_keys() {
+                        self.copy_page(clipboard, repeat);
+                    } else if !held {
                         self.chord(chord);
                     }
                     if repeat && chord != "C-x" {
@@ -2525,6 +2579,14 @@ impl Handler for Session {
     }
 
     fn poll(&mut self, now: u64) -> Flow {
+        if self
+            .stack
+            .top_mut()
+            .and_then(|slot| slot.view.page_mut())
+            .is_some_and(|page| page.drag_scroll(now))
+        {
+            self.redraw();
+        }
         // A backend that is gone answers nothing more; the views stay up
         // on what they hold, as they did in the terminal. An account not
         // shown has no view to answer.
@@ -2687,6 +2749,8 @@ impl Handler for Session {
             .is_some_and(|slot| slot.view.page().is_some());
         if (self.dirty && message) || self.stack.working() {
             WORK_POLL_MS
+        } else if self.shown_page().is_some_and(Paged::drag_past) {
+            td_page::selection::DRAG_SCROLL_MS
         } else {
             POLL_MS
         }
@@ -4132,6 +4196,9 @@ mod frame_tests {
             self.copies.push(text);
             Ok(())
         }
+        fn copy_owned(&mut self, text: td_ui::clipboard::OwnedText) -> Result<(), Refusal> {
+            self.copy(Arc::from(text.as_str()))
+        }
         fn paste(&mut self) -> Result<(), Refusal> {
             self.attempts += 1;
             if let Some(refusal) = self.refuse {
@@ -4269,7 +4336,16 @@ mod frame_tests {
             session.cmd_tx().unwrap(),
             "me@example.com".to_string(),
             "e1".to_string(),
-            Vec::new(),
+            vec![
+                views::email_view::EmailNavEntry {
+                    id: "e1".into(),
+                    unread: false,
+                },
+                views::email_view::EmailNavEntry {
+                    id: "e2".into(),
+                    unread: true,
+                },
+            ],
             0,
             false,
             Vec::new(),
@@ -4586,6 +4662,101 @@ mod frame_tests {
         );
     }
 
+    #[test]
+    fn page_keyboard_selection_copies_only_while_the_message_is_shown() {
+        let (mut session, _cmd_rx, resp_tx) = session(true);
+        show_html(&mut session, &resp_tx, "<p>abc</p>");
+        session.settle_work();
+        let mut board = Board::new();
+        key(&mut session, "S-Right");
+        key_with(&mut session, "C-c", &mut board);
+        assert_eq!(board.copies.len(), 1);
+        assert_eq!(board.copies[0].as_ref(), "a");
+        key(&mut session, "h");
+        key_with(&mut session, "C-c", &mut board);
+        key(&mut session, "h");
+        session.settle_work();
+        key_with(&mut session, "C-c", &mut board);
+        assert_eq!(board.copies.len(), 1);
+        assert_eq!(session.pane.killed(), Some("a"));
+    }
+
+    #[test]
+    fn page_keyboard_selection_cannot_copy_the_previous_message_while_loading() {
+        let (mut session, _cmd_rx, resp_tx) = session(true);
+        show_html(&mut session, &resp_tx, "<p>old message</p>");
+        session.settle_work();
+        key(&mut session, "h");
+        session.prepare_frame();
+        key(&mut session, "C-a");
+        key(&mut session, "h");
+        session.settle_work();
+        key(&mut session, "C-a");
+        key(&mut session, "n");
+        assert!(session.shape().unwrap().layout.page.is_none());
+        let mut board = Board::new();
+        key_with(&mut session, "C-c", &mut board);
+        assert!(board.copies.is_empty());
+        assert!(session.pane.killed().is_none());
+    }
+
+    #[test]
+    fn page_keyboard_selection_keeps_visible_headers_in_place() {
+        let (mut session, _cmd_rx, resp_tx) = session(true);
+        show_html(&mut session, &resp_tx, &"<p>words</p>".repeat(100));
+        session.settle_work();
+        key(&mut session, "S-Right");
+        assert_eq!(session.shown_page().unwrap().y(), 0);
+    }
+
+    #[test]
+    fn page_keyboard_selection_stays_on_one_tall_line() {
+        let (mut session, _cmd_rx, resp_tx) = session(true);
+        show_html(
+            &mut session,
+            &resp_tx,
+            "<p style='line-height:1800px'>abcdef</p>",
+        );
+        session.settle_work();
+        key(&mut session, "S-Right");
+        let first = session.shown_page().unwrap().y();
+        assert!(session.shown().contains("abcdef"));
+        key(&mut session, "S-Right");
+        assert_eq!(session.shown_page().unwrap().y(), first);
+    }
+
+    #[test]
+    fn html_drag_copies_visible_text_without_opening_the_link() {
+        let state = td_fs::TempDir::new("td-mail-html-copy").unwrap();
+        let (mut session, _cmd_rx, resp_tx) = session(true);
+        session.setup.draft_dir = Some(state.path().join("drafts"));
+        session.setup.browser = Some("/nonexistent/td-mail-browser".into());
+        show_html(&mut session, &resp_tx,
+            "<p><a href='https://e.example/'>first</a> <b>café</b><span style='display:none'>secret</span></p><p>last</p>");
+        session.settle_work();
+        let (x, y) = page_point(&session, 0).unwrap();
+        session.motion(Some((x, y)));
+        let mut board = Board::new();
+        pointer(&mut session, PointerPhase::Press, x, y);
+        session.motion(None);
+        pointer(&mut session, PointerPhase::Move, x + 200, y);
+        pointer(&mut session, PointerPhase::Release, x + 200, y);
+        assert!(!session.shown().contains("link not opened"));
+        key_with(&mut session, "C-c", &mut board);
+        assert_eq!(board.copies.len(), 1);
+        assert_eq!(board.copies[0].as_ref(), "first café");
+        key_with(&mut session, "Escape", &mut board);
+        key_with(&mut session, "C-c", &mut board);
+        assert_eq!(board.copies.len(), 1);
+        key_with(&mut session, "C-a", &mut board);
+        key_with(&mut session, "C-c", &mut board);
+        assert_eq!(board.copies[1].as_ref(), "first café\nlast");
+        key(&mut session, "c");
+        key(&mut session, "C-a");
+        key_with(&mut session, "C-v", &mut board);
+        assert_eq!(text(&session), "first café\nlast");
+    }
+
     /// Over a page's link the pointer names its target first in the status
     /// row, and a press opens it through the configured browser, the note
     /// saying what the opener answered.
@@ -4692,13 +4863,10 @@ mod frame_tests {
         }
         {
             session.admission = td_alloc::Alloc::new(0);
-            assert_eq!(
-                session.open_in_other(None).as_deref(),
-                Some(NO_OTHER_BROWSER)
-            );
+            assert_eq!(session.open_in_other().as_deref(), Some(NO_OTHER_BROWSER));
             session.setup.other_browser = Some("true".into());
             assert_eq!(
-                session.open_in_other(None).as_deref(),
+                session.open_in_other().as_deref(),
                 Some("opened https://e.example/there with true")
             );
             let slot = session.stack.top().unwrap();
@@ -6208,7 +6376,7 @@ mod frame_tests {
         key_with(&mut session, "C-c", &mut board);
         assert_eq!(board.copies.len(), 1);
         assert!(board.copies[0].contains("old 2"), "{}", board.copies[0]);
-        assert_eq!(session.pane.killed(), Some(board.copies[0].clone()));
+        assert_eq!(session.pane.killed(), Some(board.copies[0].as_ref()));
         assert!(!session.shown().contains("copy kept"), "no note");
         // A paste into the preview pastes nothing and asks nothing.
         board.text = true;
@@ -6266,7 +6434,6 @@ mod frame_tests {
         assert!(session
             .pane
             .killed()
-            .as_deref()
             .is_some_and(|k| k.starts_with("pasted")));
         session.input(
             Input::Key {
@@ -6382,7 +6549,7 @@ mod frame_tests {
         );
         assert_eq!(text(&session), after_cut);
         assert_eq!(board.copies.len(), 1);
-        assert_eq!(session.pane.killed().as_deref(), Some(first));
+        assert_eq!(session.pane.killed(), Some(first));
     }
 
     /// The Folder label opens a dropdown of the folder actions under it,

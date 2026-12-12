@@ -56,9 +56,15 @@ use td_page::fonts::Measure;
 use td_page::page::{Laid, Want};
 use td_page::paint::{self, Marks, Scratch};
 use td_page::pipeline::{self, Again, Refusal, Rung};
-use td_page::text::{self, Move, Place};
+use td_page::selection::{Click, Pointer, Press, DRAG_SCROLL_MS};
+use td_page::text;
 use td_page::tree::Source;
 use td_page::view::{self, Anchor, Pane, Selection, View};
+#[cfg(test)]
+use td_page::{
+    selection::{DRAG_SCROLL_LINES, NEAR},
+    text::Place,
+};
 
 pub mod control;
 
@@ -88,11 +94,7 @@ const IDLE_WAIT_MS: u64 = 1000;
 pub const MIN_WRAP_EMS: i64 = 8;
 /// The most bytes a copy takes.
 pub const MAX_COPY: usize = td_ui::clipboard::MAX_BYTES;
-/// How near, in pixels at scale one, a press counts as a click's.
-const NEAR: i64 = 4;
 const MULTI_CLICK_MS: u64 = td_ui::messages::MULTI_CLICK_MS;
-const DRAG_SCROLL_MS: u64 = 50;
-const DRAG_SCROLL_LINES: i64 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Focus {
@@ -556,27 +558,9 @@ impl Drop for Relayout {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Press {
-    from: (i64, i64),
-    at: (i64, i64),
-    anchor: Place,
-    link: Option<usize>,
-    /// An image with no link under the press, which a click opens.
-    image: Option<td_html::document::NodeId>,
-    /// Control held at the press: a link or image clicked opens in a tab
-    /// behind the one shown.
-    behind: bool,
-    count: u8,
-    selecting: bool,
-    moved: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Click {
-    released: u64,
-    at: (i64, i64),
-    count: u8,
+enum Target {
+    Link(usize, bool),
+    Image(NodeId, bool),
 }
 
 /// Whether `node`'s picture is drawn in what `laid` lays: not a box
@@ -899,44 +883,6 @@ fn html_img(
         .filter(|e| e.namespace == td_html::document::Namespace::Html && e.name.as_str() == "img")
 }
 
-/// The start of the scalar under window point (x, y), by its extent:
-/// where a double click takes its word. None off text.
-fn scalar_under(
-    laid: &Laid,
-    measure: &mut Measure,
-    view: &View,
-    pane: &Pane,
-    x: i64,
-    y: i64,
-) -> Option<Place> {
-    let (_, item) = view.spot(laid, measure, pane, x, y)?;
-    let item = item?;
-    let text::Piece::Text(at) = item.piece else {
-        return None;
-    };
-    let line = laid.lines().get(text::line_of(laid, item.start))?;
-    let fragment = line.fragments.get(at)?;
-    // A fixed box's line is met where it is drawn, unscrolled.
-    let scroll = view.frame(pane).scroll();
-    let (px, _) = text::line_point(laid, line, view.point(pane, x, y), scroll);
-    let mut found = None;
-    text::extents(laid, measure, line, fragment, |e| {
-        if found.is_none() && e.x <= px && px < e.x + e.width {
-            found = Some(e.start);
-        }
-    });
-    found
-}
-
-/// Sets the selection; selecting lets the focused link go (DESIGN.md §8,
-/// "One of a selection and a focused link").
-fn select(view: &mut View, selection: Option<Selection>) {
-    if selection.is_some() {
-        view.focus = None;
-    }
-    view.selection = selection;
-}
-
 /// Steps find's current match, which becomes the selection.
 fn step_hit(view: &mut View, laid: &Laid, measure: &mut Measure, pane: &Pane, forward: bool) {
     view.step_hit(laid, measure, pane, forward);
@@ -1084,10 +1030,8 @@ pub struct App {
     /// The window's own prose metrics, for its body line.
     metrics: Metrics,
     serif: bool,
-    press: Option<Press>,
-    click: Option<Click>,
+    gesture: Pointer<Target>,
     clock: Clock,
-    drag_scrolled: Option<u64>,
     scratch: Scratch,
     /// The seam served on a control socket (`control`), when started
     /// with one.
@@ -1528,10 +1472,8 @@ impl App {
             show_keys: false,
             metrics,
             serif: false,
-            press: None,
-            click: None,
+            gesture: Pointer::new(MULTI_CLICK_MS),
             clock: Clock::new(),
-            drag_scrolled: None,
             scratch,
             control: None,
             links: None,
@@ -1806,11 +1748,9 @@ impl App {
             self.let_go_current(old);
             None
         };
-        self.press = None;
-        self.click = None;
+        self.gesture.cancel();
         self.hover = None;
         self.hover_image = None;
-        self.drag_scrolled = None;
         // The address row's suggestions and the folder row are the page
         // shown's, and so are the encoding row and the page's keys: the
         // next tab sets the focus, but a navigation it cannot start
@@ -2393,8 +2333,7 @@ impl App {
         let reader = std::mem::replace(&mut self.current, page);
         self.let_go_current(reader);
         self.title = title;
-        self.press = None;
-        self.click = None;
+        self.gesture.cancel();
         self.hover = None;
         self.hover_image = None;
         self.relayout();
@@ -2733,8 +2672,7 @@ impl App {
             let old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
             self.let_go_current(old);
             self.current.held = here;
-            self.press = None;
-            self.click = None;
+            self.gesture.cancel();
             self.hover = None;
             self.hover_image = None;
             self.redraw = true;
@@ -2801,8 +2739,7 @@ impl App {
         beside: bool,
     ) {
         // A press on the page before it is not on this one.
-        self.press = None;
-        self.click = None;
+        self.gesture.cancel();
         self.hover = None;
         self.hover_image = None;
         self.let_pending_go();
@@ -3950,13 +3887,10 @@ impl App {
                 {
                     let view = &mut self.current.view;
                     if let Some(hit) = view.hits().get(view.at).copied() {
-                        select(
-                            view,
-                            Some(Selection {
-                                anchor: hit.start,
-                                focus: hit.end,
-                            }),
-                        );
+                        view.select(Some(Selection {
+                            anchor: hit.start,
+                            focus: hit.end,
+                        }));
                         view.reveal(&laid, measure, &pane, hit.start);
                     }
                 }
@@ -4935,6 +4869,9 @@ impl App {
                 return;
             }
         }
+        if let Some(motion) = td_page::selection::motion(chord) {
+            return self.extend_by(motion);
+        }
         let pane = self.pane();
         let page = ((pane.height() - pane.line).max(pane.line) / pane.line.max(1)) as isize;
         match chord {
@@ -4948,9 +4885,6 @@ impl App {
             "?" => {
                 self.show_keys = true;
                 return;
-            }
-            "S-Left" | "S-Right" | "C-S-Left" | "C-S-Right" | "S-Up" | "S-Down" => {
-                return self.extend_by(chord);
             }
             "Return" | "C-Return" => {
                 if let Some(link) = self.current.view.focus {
@@ -4993,16 +4927,7 @@ impl App {
                 view.step_link(&laid, measure, &pane, chord == "Tab");
             }
             "n" | "N" | "S-n" => step_hit(view, &laid, measure, &pane, chord == "n"),
-            "C-a" => {
-                let (start, end) = text::page_bounds(&laid);
-                select(
-                    view,
-                    Some(Selection {
-                        anchor: start,
-                        focus: end,
-                    }),
-                );
-            }
+            "C-a" => view.select_all(&laid),
             _ => return,
         }
         self.refresh_hover();
@@ -5043,7 +4968,7 @@ impl App {
         let _ = self.query.act(Action::SelectAll);
     }
 
-    fn extend_by(&mut self, chord: &str) {
+    fn extend_by(&mut self, motion: text::Move) {
         let pane = self.pane();
         let Some((laid, measure)) =
             measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
@@ -5053,35 +4978,10 @@ impl App {
         let Ok(laid) = laid.try_clone() else {
             return;
         };
-        if laid.lines().is_empty() {
-            return;
-        }
         let view = &mut self.current.view;
-        let selection = view.selection.unwrap_or_else(|| {
-            let start = view
-                .focus
-                .and_then(|link| {
-                    let &(node, line) = view.ring(&laid).get(link)?;
-                    view::first_place(&laid, node, line as usize)
-                })
-                .or_else(|| view.anchor(&laid, &pane).map(|a| a.place))
-                .unwrap_or_default();
-            Selection {
-                anchor: start,
-                focus: start,
-            }
-        });
-        let motion = match chord {
-            "S-Left" => Move::Left,
-            "S-Right" => Move::Right,
-            "C-S-Left" => Move::WordLeft,
-            "C-S-Right" => Move::WordRight,
-            "S-Up" => Move::Up,
-            _ => Move::Down,
-        };
-        let focus = text::moved(&laid, measure, selection.focus, motion);
-        view.reveal(&laid, measure, &pane, focus);
-        select(view, Some(Selection { focus, ..selection }));
+        if let Some(focus) = view.extend_selection(&laid, measure, &pane, motion) {
+            view.reveal(&laid, measure, &pane, focus);
+        }
         self.refresh_hover();
     }
 
@@ -5756,8 +5656,7 @@ impl App {
         if let Some((page, _)) = self.reading.take() {
             self.let_go_current(page);
         }
-        self.press = None;
-        self.click = None;
+        self.gesture.cancel();
         self.hover = None;
         self.hover_image = None;
         self.back.clear();
@@ -5986,9 +5885,7 @@ impl App {
     /// triple click begins, Shift extending the selection from its
     /// anchor, Control (`behind`) opening a link clicked in a tab behind.
     fn press(&mut self, x: i64, y: i64, extend: bool, behind: bool) {
-        self.press = None;
-        self.drag_scrolled = None;
-        let click = self.click.take();
+        let mut gesture = std::mem::replace(&mut self.gesture, Pointer::new(MULTI_CLICK_MS));
         let address = self.address_rect();
         if address.contains(x, y) {
             self.focus = Focus::Address;
@@ -6012,122 +5909,45 @@ impl App {
         if self.current.find_refused {
             return;
         }
-        let now = self.clock.now();
-        let near = (NEAR * self.scale()).unsigned_abs();
-        let count = match click {
-            Some(click)
-                if !extend
-                    && click.count < 3
-                    && now.saturating_sub(click.released) <= MULTI_CLICK_MS
-                    && click.at.0.abs_diff(x) <= near
-                    && click.at.1.abs_diff(y) <= near =>
-            {
-                click.count + 1
-            }
-            _ => 1,
-        };
-        let link = self.link_at(x, y).filter(|_| count == 1 && !extend);
+        let link = self.link_at(x, y);
         let pane = self.pane();
         let Some((laid, measure)) =
             measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
         else {
             return;
         };
-        let Ok(laid) = laid.try_clone() else {
-            return;
-        };
-        let view = &mut self.current.view;
-        let spot = view.spot(&laid, measure, &pane, x, y);
-        let image = spot
-            .and_then(|(_, item)| unlinked_image(&laid, item, view, &pane, (x, y)))
-            .filter(|_| count == 1 && !extend);
-        let top = view
-            .anchor(&laid, &pane)
-            .map_or(Place::default(), |a| a.place);
-        let caret = spot.map_or(top, |(place, _)| place);
-        let anchor = match view.selection {
-            Some(selection) if extend => selection.anchor,
-            _ => caret,
-        };
-        let selection = match count {
-            _ if extend => Some(Selection {
-                anchor,
-                focus: caret,
-            }),
-            // The word of the scalar under the pointer, not the caret's.
-            2 => scalar_under(&laid, measure, view, &pane, x, y)
-                .and_then(|place| text::word(&laid, measure, place))
-                .map(|(anchor, focus)| Selection { anchor, focus }),
-            3 => spot
-                .and_then(|(place, _)| text::paragraph_places(&laid, place))
-                .map(|(anchor, focus)| Selection { anchor, focus }),
-            _ => None,
-        };
-        select(view, selection);
-        self.press = Some(Press {
-            from: (x, y),
-            at: (x, y),
-            anchor,
-            link,
-            image,
-            behind,
-            count,
-            selecting: extend,
-            moved: false,
-        });
+        gesture.press(
+            &mut self.current.view,
+            &laid,
+            measure,
+            &pane,
+            Press {
+                at: (x, y),
+                extend,
+                now: self.clock.now(),
+            },
+            |view, item| {
+                link.map(|at| Target::Link(at, behind)).or_else(|| {
+                    unlinked_image(&laid, item, view, &pane, (x, y))
+                        .map(|node| Target::Image(node, behind))
+                })
+            },
+        );
+        self.gesture = gesture;
     }
 
     fn drag(&mut self, x: i64, y: i64) {
-        let near = NEAR * self.scale();
-        let Some(press) = &mut self.press else {
-            return;
-        };
-        press.at = (x, y);
-        press.moved |= (x, y) != press.from;
-        if press.count == 1 && !press.selecting {
-            let (from_x, from_y) = press.from;
-            press.selecting = (x - from_x).abs() > near || (y - from_y).abs() > near;
-        }
-        if press.selecting {
-            self.select_to(x, y);
-        }
-    }
-
-    fn select_to(&mut self, x: i64, y: i64) {
-        let Some(press) = self.press else {
-            return;
-        };
-        let pane = self.pane();
-        let Some((laid, measure)) =
-            measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
-        else {
-            return;
-        };
-        let Ok(laid) = laid.try_clone() else {
-            return;
-        };
-        let view = &mut self.current.view;
-        if let Some((caret, _)) = view.spot(&laid, measure, &pane, x, y) {
-            select(
-                view,
-                Some(Selection {
-                    anchor: press.anchor,
-                    focus: caret,
-                }),
-            );
-        }
+        self.gesture.motion((x, y), self.scale());
+        self.reselect();
     }
 
     fn release(&mut self, x: i64, y: i64) {
-        self.drag_scrolled = None;
-        let Some(press) = self.press.take() else {
+        self.drag(x, y);
+        let Some(click) = self.gesture.release((x, y), self.clock.now()) else {
             return;
         };
-        if press.selecting {
-            return;
-        }
-        match (press.link, press.image) {
-            (Some(link), _) => {
+        match click {
+            Click::Activate(Target::Link(link, behind)) => {
                 // A control clicked is focused and acted on, not followed.
                 let control = self.current.laid().and_then(|laid| {
                     let &(node, _) = self.current.view.ring(laid).get(link)?;
@@ -6163,62 +5983,25 @@ impl App {
                     // so a field focused before leaves it.
                     None => {
                         self.current.view.focus = Some(link);
-                        self.follow_link(link, press.behind);
+                        self.follow_link(link, behind);
                     }
                 }
             }
             // A click on nothing focusable takes the focus off what had
             // it, as browsers blur: a field leaves, a shown password is
             // masked again.
-            (None, Some(image)) => {
+            Click::Activate(Target::Image(image, behind)) => {
                 self.current.view.focus = None;
-                self.follow_src(image, press.behind);
+                self.follow_src(image, behind);
             }
-            (None, None) => {
-                self.current.view.focus = None;
-                self.click = Some(Click {
-                    released: self.clock.now(),
-                    at: (x, y),
-                    count: press.count,
-                })
-            }
+            Click::Plain => self.current.view.focus = None,
         }
-    }
-
-    /// Body lines a drag past the pane's top or bottom scrolls by.
-    fn drag_past(&self) -> Option<i64> {
-        let press = self.press.filter(|press| press.selecting && press.moved)?;
-        let pane = self.pane();
-        // A pane that shows no line whole does not scroll so.
-        if pane.height() < pane.line {
-            return None;
-        }
-        let height = pane.line.max(1);
-        let top = pane.rect.y;
-        let bottom = top + pane.height();
-        let y = press.at.1;
-        let lines = if y < top {
-            -(1 + (top - y) / height)
-        } else if y >= bottom {
-            1 + (y - bottom) / height
-        } else {
-            return None;
-        };
-        Some(lines.clamp(-DRAG_SCROLL_LINES, DRAG_SCROLL_LINES))
     }
 
     fn drag_scroll(&mut self, now: u64) {
-        let Some(lines) = self.drag_past() else {
-            self.drag_scrolled = None;
+        let Some(lines) = self.gesture.scroll_due(&self.pane(), now) else {
             return;
         };
-        if self
-            .drag_scrolled
-            .is_some_and(|at| now.saturating_sub(at) < DRAG_SCROLL_MS)
-        {
-            return;
-        }
-        self.drag_scrolled = Some(now);
         let before = (self.current.view.y, self.current.view.selection);
         self.scroll(isize::try_from(lines).unwrap_or(0));
         self.reselect();
@@ -6228,8 +6011,15 @@ impl App {
     }
 
     fn reselect(&mut self) {
-        if let Some(press) = self.press.filter(|press| press.selecting) {
-            self.select_to(press.at.0, press.at.1);
+        if !self.gesture.held() {
+            return;
+        }
+        let pane = self.pane();
+        if let Some((laid, measure)) =
+            measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
+        {
+            self.gesture
+                .reselect(&mut self.current.view, &laid, measure, &pane);
         }
     }
 
@@ -6580,9 +6370,7 @@ impl Handler for App {
                 self.pointer(phase, x, y, extend, follow);
             }
             Input::CancelPointer => {
-                self.press = None;
-                self.click = None;
-                self.drag_scrolled = None;
+                self.gesture.cancel();
             }
             Input::Wheel { rows, columns } => {
                 self.message = None;
@@ -6670,7 +6458,7 @@ impl Handler for App {
     }
 
     fn wait_ms(&self, now: u64) -> u64 {
-        if self.drag_past().is_some() {
+        if self.gesture.drag_past(&self.pane()).is_some() {
             DRAG_SCROLL_MS
         } else if self.loading.is_some()
             || self.saving.is_some()

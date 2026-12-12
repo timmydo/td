@@ -173,6 +173,20 @@ impl Shown {
     }
 }
 
+enum Kill {
+    Editor(Arc<str>),
+    Page(td_ui::clipboard::OwnedText),
+}
+
+impl Kill {
+    fn text(&self) -> &str {
+        match self {
+            Self::Editor(text) => text,
+            Self::Page(text) => text,
+        }
+    }
+}
+
 /// td-ui's editor pane, holding a document per stacked view that
 /// shows a text or a draft; the active one is the top view's.
 pub struct Pane {
@@ -182,7 +196,7 @@ pub struct Pane {
     /// A press landed in the pane and has not been released.
     pub drag: bool,
     /// The kill ring: the last selection cut or copied, for a paste.
-    kill: Option<Arc<str>>,
+    kill: Option<Kill>,
 }
 
 impl Pane {
@@ -403,7 +417,7 @@ impl Pane {
         if self.event(Event::Cut(snapshot)) != Outcome::Changed {
             return Ok(false);
         }
-        self.kill = Some(text);
+        self.kill = Some(Kill::Editor(text));
         Ok(true)
     }
 
@@ -419,16 +433,28 @@ impl Pane {
         }
         match self.selection()? {
             Some(snapshot) => {
-                self.kill = Some(snapshot.text());
+                self.kill = Some(Kill::Editor(snapshot.text()));
                 Ok(true)
             }
             None => Ok(false),
         }
     }
 
-    /// The kill ring's text: the last selection or line cut or copied.
-    pub fn killed(&self) -> Option<Arc<str>> {
-        self.kill.clone()
+    pub fn keep_page(&mut self, text: td_ui::clipboard::OwnedText) {
+        self.kill = Some(Kill::Page(text));
+    }
+
+    /// The editor snapshot just cut or copied, for the window.
+    pub fn editor_copy(&self) -> Option<Arc<str>> {
+        match &self.kill {
+            Some(Kill::Editor(text)) => Some(Arc::clone(text)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn killed(&self) -> Option<&str> {
+        self.kill.as_ref().map(Kill::text)
     }
 
     /// `text` on a line of its own in the document `tab`, as a paste is
@@ -541,10 +567,12 @@ impl Pane {
     /// The kill ring into the document, over its selection: whether the
     /// document changed, or why the paste was refused.
     pub fn paste(&mut self) -> Result<bool, String> {
-        let Some(text) = self.kill.clone() else {
+        let Some(text) = self.kill.take() else {
             return Ok(false);
         };
-        self.insert(&text)
+        let result = self.insert(text.text());
+        self.kill = Some(text);
+        result
     }
 
     /// `text` into the document, over its selection, as a paste is: the
@@ -1121,7 +1149,7 @@ mod tests {
             Outcome::Request { name: "copy", .. }
         ));
         assert_eq!(pane.copy(), Ok(true));
-        assert_eq!(pane.killed().unwrap().as_ref(), "second\n");
+        assert_eq!(pane.killed().unwrap(), "second\n");
         assert_eq!(pane.editor().document(tab).unwrap().selection(), before);
         assert!(matches!(
             pane.chord("C-x"),
@@ -1129,7 +1157,7 @@ mod tests {
         ));
         assert_eq!(pane.cut(), Ok(true));
         assert_eq!(pane.editor().document(tab).unwrap().text(), "first\n");
-        assert_eq!(pane.killed().unwrap().as_ref(), "second\n");
+        assert_eq!(pane.killed().unwrap(), "second\n");
         assert_eq!(pane.chord("C-z"), Outcome::Changed);
         assert_eq!(
             pane.editor().document(tab).unwrap().text(),
@@ -1207,7 +1235,7 @@ mod tests {
             refused,
             "the selection is past the clipboard's 1024 KiB ceiling"
         );
-        assert_eq!(pane.killed().as_deref(), Some("To: \nxquoted"));
+        assert_eq!(pane.killed(), Some("To: \nxquoted"));
         pane.close(big);
         pane.edit(&mut draft, "d", || unreachable!("held"));
         // Saved at a snapshot, the draft is clean; edited, dirty; given up, clean again.

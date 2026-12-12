@@ -1188,7 +1188,7 @@ impl View for EmailView {
                 }
                 ViewAction::Continue
             }
-            Key::Escape if self.page_html().is_some() => {
+            Key::Escape if self.page_html().is_some() || self.pictured() => {
                 if let Some(page) = self.page.get_mut() {
                     page.unfocus();
                 }

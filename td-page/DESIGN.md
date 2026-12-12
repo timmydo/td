@@ -110,8 +110,8 @@ td-web/DESIGN.md is the contract for what these do: §10's "Pipeline
 and threads" (the steps; the threads are the caller's), "Memory" (a
 page's terms), "Sources", "Subresources" (gathering and cascade order;
 fetching is the caller's), "Places, find, selection and links", "Cuts"
-and "Painting"; §5's "Encodings" for `charset`; and §8's motions for
-`text`. A rule stated there is not restated here.
+and "Painting", and §5's "Encodings" for `charset`. A rule stated there
+is not restated here.
 
 ## 2. The boundary
 
@@ -144,6 +144,34 @@ last drop is the caller's to place: td-web keeps it on its render
 thread. An `inline::Witnessed` rides on a page, each decoded picture and
 each fitted copy, and tells a witness, when one is given, what dropped
 on the thread that dropped it; none is given in production.
+
+### Page selection
+
+`selection::Pointer` keeps one gesture and the preceding click. The caller
+supplies monotonic milliseconds, the multi-click interval (500 ms in both
+windows), the pane and an optional action for a single click. A press
+clears the selection. Moving more than four scaled pixels on either axis
+starts a drag from the place nearest the press. Only a click returns the
+action on release. Cancelling drops the gesture and click history.
+
+A second press within the interval and distance selects the word under
+the pointer. A third selects its paragraph, a fourth starts over. These
+clicks keep their range through a drag. An extending press instead moves
+the end from the existing anchor, starting at the press if there is none.
+It takes no click action. Only ordinary clicks without an action count
+towards a sequence.
+
+The caller updates the moving end after motion and after scrolling.
+Once the pointer has moved, holding a selection past the top or bottom
+requests a line of scrolling plus one per whole line beyond the edge,
+up to four every 50 ms. A pane shorter than a line requests none.
+
+`View::extend_selection` starts at the focused link or the top visible
+place when there is no selection. Shift with Left or Right moves by a
+character, with Ctrl by a word, and Shift with Up or Down by paragraph
+boundary. The caller reveals the moving end. Selecting clears link focus.
+`View::select_all` uses the bounds of one layout. The caller paints the
+range and offers its text to the clipboard under its own limit and budget.
 
 ## 3. Trust and build
 

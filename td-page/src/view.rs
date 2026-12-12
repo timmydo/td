@@ -620,6 +620,98 @@ mod tests {
     }
 
     #[test]
+    fn dragging_cancels_activation_and_tracks_scrolling_until_cancelled() {
+        use crate::selection::{Pointer, Press, DRAG_SCROLL_LINES, DRAG_SCROLL_MS};
+        let laid = many();
+        let pane = pane();
+        let mut measure = measure(WANT);
+        let mut view = View::default();
+        let mut pointer = Pointer::new(500);
+        let at = (pane.inset, pane.rect.y + 5);
+        let begin =
+            |pointer: &mut Pointer<usize>, view: &mut View, measure: &mut dyn FontMetrics| {
+                pointer.press(
+                    view,
+                    &laid,
+                    measure,
+                    &pane,
+                    Press {
+                        at,
+                        extend: false,
+                        now: 0,
+                    },
+                    |_, _| Some(7),
+                );
+            };
+        begin(&mut pointer, &mut view, &mut measure);
+        pointer.motion((at.0 + 30, at.1), pane.scale);
+        pointer.motion(at, pane.scale);
+        assert!(pointer.release(at, 10).is_none());
+        begin(&mut pointer, &mut view, &mut measure);
+        let below = (at.0, pane.rect.y + pane.height() + 10 * pane.line);
+        pointer.motion(below, pane.scale);
+        pointer.reselect(&mut view, &laid, &mut measure, &pane);
+        let before = view.selection.unwrap();
+        assert_eq!(pointer.scroll_due(&pane, 20), Some(DRAG_SCROLL_LINES));
+        assert_eq!(pointer.scroll_due(&pane, 21), None);
+        assert_eq!(
+            pointer.scroll_due(&pane, 20 + DRAG_SCROLL_MS),
+            Some(DRAG_SCROLL_LINES)
+        );
+        view.scroll(&laid, &pane, pane.line * DRAG_SCROLL_LINES, 0);
+        pointer.reselect(&mut view, &laid, &mut measure, &pane);
+        let after = view.selection.unwrap();
+        assert_eq!(before.anchor, after.anchor);
+        assert!(before.focus < after.focus);
+        pointer.cancel();
+        assert!(pointer.drag_past(&pane).is_none());
+        assert!(pointer.release(at, 100).is_none());
+    }
+
+    #[test]
+    fn repeated_clicks_select_a_word_then_its_paragraph() {
+        use crate::selection::{Pointer, Press};
+        let laid = laid("<body style='margin:0'>hello <b>world</b>");
+        let pane = pane();
+        let mut measure = measure(WANT);
+        let mut view = View::default();
+        let mut pointer = Pointer::<()>::new(500);
+        let at = (pane.inset + 2, pane.rect.y + 6);
+        for (now, expected) in [
+            (0, None),
+            (500, Some("hello")),
+            (600, Some("hello world")),
+            (650, None),
+        ] {
+            pointer.press(
+                &mut view,
+                &laid,
+                &mut measure,
+                &pane,
+                Press {
+                    at,
+                    extend: false,
+                    now,
+                },
+                |_, _| None,
+            );
+            let _ = pointer.release(at, now);
+            let selected = view
+                .selection
+                .and_then(Selection::range)
+                .map(|(start, end)| {
+                    let mut selected = String::new();
+                    let _ = text::copy(&laid, start, end, &mut |s| {
+                        selected.push_str(s);
+                        core::ops::ControlFlow::Continue(())
+                    });
+                    selected
+                });
+            assert_eq!(selected.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn scrolling_stays_within_the_page_and_the_top_is_kept() {
         let laid = many();
         let pane = pane();

@@ -199,7 +199,11 @@ pub const EMAIL_VIEW: Table = Table {
             "open_link_other",
             "Open the link the status row names in the other browser",
         ),
-        ("Escape", "unfocus_link", "Let the focused link go"),
+        ("drag", "select_text", "Select text. Double-click a word or triple-click a paragraph"),
+        ("S-arrows", "extend_selection", "Extend the text selection"),
+        ("C-a", "select_all", "Select all text in the message body"),
+        ("C-c", "copy", "Copy selected text"),
+        ("Escape", "unfocus_link", "Clear the selection and focused link"),
         (
             "h",
             "toggle_html",

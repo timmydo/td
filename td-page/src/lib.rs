@@ -19,6 +19,7 @@ pub mod page;
 pub mod paint;
 pub mod pipeline;
 pub mod search;
+pub mod selection;
 pub mod sheets;
 pub mod sources;
 mod stack;

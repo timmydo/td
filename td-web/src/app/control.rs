@@ -1321,7 +1321,7 @@ mod tests {
         ask(&mut app, "1\t5\tpointer\tpress\t5\t5");
         let press = format!("1\t6\tpointer\tpress\t{x}\t{y}");
         assert_eq!(body(&ask(&mut app, &press)), "ignored");
-        assert!(app.press.is_none(), "the second press reached the window");
+        assert!(!app.gesture.held(), "the second press reached the window");
     }
 
     /// The wheel scrolls as the window's does, and `tick` is its poll,

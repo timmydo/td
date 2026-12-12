@@ -109,10 +109,10 @@ those it shows, where it was read. A message shown as its text (a plain part,
 or HTML shown as text with h) shows them all, the ones its HTML names
 by `cid:` included, and is then itself laid as a page: td-mail's text
 page of the same text, above the attachments, scrolled with them by the
-reading keys, the page keys and the wheel. That page has no selection;
-i hides the pictures and shows the message as its text in the pane
-again, where it can be selected and copied, and i shows them again;
-over an HTML page, i hides only the pictures below it. Another message
+reading keys, the page keys and the wheel. Select and copy its body
+as in HTML mail. The i key hides the pictures and shows the message
+in the text pane. Press i again to bring them back. On an HTML page,
+i hides only the pictures below it. Another message
 opens with its pictures shown. The status row offers i when a message
 has pictures to show below it as it is shown: none when its HTML page
 shows them all. A text page shows the first 512 KiB of the text,
@@ -230,18 +230,29 @@ HTML, h moves between the page and the text rendering; with a
 plain part, between that part and the page; another message opens as
 its page again.
 
+Drag to select text in the message body, double-click a word or
+triple-click a paragraph. Shift-click outside a link or use Shift with
+the arrow keys to extend the selection. Ctrl+A selects the whole body,
+excluding the separate headers and attachment list. Ctrl+C copies the
+selection as plain text to the clipboard and keeps it for pasting into
+a draft with Ctrl+V. Escape clears the selection. Scrolling keeps it,
+and dragging past the window's reading area scrolls the message.
+A new page starts with no selection. See td-page/DESIGN.md, “Page
+selection”.
+
 A page's links open in the configured browser, outside td-mail, and
 nothing opens that the status row has not named first. The link under
-the pointer, else the focused one, is drawn as selected and its target
+the pointer, else the focused one, is highlighted when no text is selected. Its target
 leads the status row, over any note: where it really goes, as td-url
 reads its `href`, not the text it shows, a host too long for the row
-shown by its end alone, after an ellipsis. A press on the named link opens
-it, Control held or not; a press on another names it, and the next
+shown by its end alone, after an ellipsis. Clicking the named link
+opens it on release, with or without Control. Dragging from it selects
+text without opening it. A click on another link names it and the next
 opens it. l and L focus the next and previous link, scrolling it into
 view, and until the pointer moves the row names the focused link, not
 the one under a pointer at rest; Return opens the named link, once
 however long it is held, and Escape lets the focus go. With Shift held,
-a press and Return open the link in the other browser instead:
+a click and Return use the other browser configured by
 `other_browser` under `[ui]`, else `$OTHER_BROWSER`, which td's mail
 package sets to `td-open --with web`, so a link opens in Firefox by
 default and in td-web with Shift. To make td-web the default there, set
@@ -259,8 +270,7 @@ opened and the status row says why. A
 link td-mail's own head names is text, not a link. b's list, which the
 text rendering makes, still lists every URL; the digits that open a
 numbered link directly do nothing over a page, where the numbers are
-not shown. The page takes no other press yet, has no selection, and does
-not scroll across.
+not shown. The page does not scroll across.
 
 A page is made within a 32 MiB budget (`ui::page::BUDGET`). One past it
 steps down td-page's ladder: without its styles, then as its text, and

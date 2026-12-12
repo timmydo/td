@@ -1568,46 +1568,12 @@ alone.
 it is kept unchanged however far the page scrolls, and through a
 relayout that keeps the page's tree, as the place at the top is.
 
-- **Pointer.** A press on the page and a drag select from the place
-  nearest the press to the one nearest the pointer, as §10's
-  "Selection" places a point. Once the pointer has moved from where it
-  was pressed, held above the page or below its last line shown whole
-  it scrolls it once each `DRAG_SCROLL_MS` (50 ms), a line for each
-  line's height it is past the edge and at most `DRAG_SCROLL_LINES`
-  (4), so at most 80 lines a second, the selection following to the
-  lines then shown, as it does when the wheel turns during a drag; a
-  pane showing no line whole does not scroll so, and a scroll that
-  moves nothing asks for no paint. A press clears the selection and
-  selects nothing until the pointer goes further than `NEAR` (4 pixels
-  at scale one) from it on either axis: a press and its release within
-  that are a click, which follows the link under the press, and a
-  press on a link dragged further selects and follows nothing. A
-  second press within td-ui's `MULTI_CLICK_MS` (500 ms) of a click's
-  release and within `NEAR` of it selects the word of letters, digits
-  and `_` under it, across fragments and lines but not past its
-  paragraph (off a word, nothing); a third selects the paragraph whole;
-  a fourth is a first again, and the drag of a double or triple click
-  moves nothing. The window reports no click count, a pointer input
-  carries no time, and inputs are handled before the turn's `poll` is
-  told one, so td-web counts clicks on its own monotonic clock, read at
-  each press and release. A click that follows a link, a drag, a Shift
-  press and a press the pointer's leaving cancels are no click a later
-  press pairs with. A Shift press moves the selection's end there from
-  its anchor, and its drag goes on moving it; with nothing selected it
-  begins there. A Shift press follows no link.
-- **Keyboard.** td-web has no caret; the keys move the selection's
-  end. Find's current match is the selection whenever find moves to
-  one, as the query is typed, by `Enter` or by `n`, and a query that
-  matches nothing leaves none. On the page `Shift+Left` and
-  `Shift+Right` move the end a scalar, an image whole or the white
-  space a wrap left, from a paragraph's end to the next's start and
-  back; `Ctrl+Shift+Left` and `Ctrl+Shift+Right` to the start of the
-  word before or the end of the word after; `Shift+Up` and
-  `Shift+Down` to the paragraph's start or end, and from there to the
-  start of the paragraph before or the end of the one after; the page
-  scrolls as little as shows where the end went. With nothing selected
-  they begin at the focused link's start, else the top's place.
-  `Ctrl+A` selects the page.
+- **Pointer and keyboard.** td-page/DESIGN.md, “Page selection”, defines
+  gestures, drag scrolling and keyboard extension. td-web supplies its
+  monotonic clock and td-ui's `MULTI_CLICK_MS`. Shift-click extends
+  even on a link. A click can activate a link, image or form control.
+  `Ctrl+A` selects the page. Moving in find selects the current match,
+  or clears the selection when nothing matches.
 - **One of a selection and a focused link.** Selecting lets the
   focused link go and `Tab` clears the selection, so `Ctrl+C` copies
   the one there is (the precedence in the table above). `Escape` on
