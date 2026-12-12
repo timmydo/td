@@ -212,6 +212,72 @@ pub struct Remote<'a> {
 }
 
 impl Remote<'_> {
+    fn append_state(
+        &self,
+        admission: &dyn td_alloc::Reservations,
+        out: &mut String,
+    ) -> Result<(), Refusal> {
+        let app = &*self.app;
+        let active = app.active();
+        let state = active
+            .and_then(|id| app.rows().iter().find(|r| &r.id == id))
+            .map_or("none", |r| r.state.word());
+        // The key dialog says where its keyboard is and how long its
+        // entry is, never what it holds.
+        let (dialog, entry) = app
+            .dialog()
+            .map_or(("none", 0), |dialog| (dialog.part(), dialog.length()));
+        // The picker's selection and filter: model names, which hold no
+        // secret, unlike the dialog's entry.
+        let (picker, query) = app.picker().map_or(("none", ""), |picker| {
+            (picker.selected().unwrap_or("nothing"), picker.query())
+        });
+        // The chooser's folder: a path of the human's, as the deletion
+        // question would name it once chosen.
+        use td_ui::control::TextField::TabsAndNewlines;
+        let chooser = std::fmt::from_fn(|f| match app.chooser() {
+            Some(chooser) => write!(f, "{}", chooser.folder().display()),
+            None if app.chooser_coming() => f.write_str("coming"),
+            None => f.write_str("none"),
+        });
+        let status = app.status_display();
+        td_alloc::write_fmt_in(admission, out, format_args!(
+            "conversations={}\tactive={}\tstate={state}\tfocus={}\tmessages={}\tcomposer={}\tmenu={}\tdialog={dialog}\tentry={entry}\tpicker={picker}\tpicking={}\tquery={query}\tconfirm={}\tmodel={}\teffort={}\tdefault={}\tchooser={}\tnotes={}\tunread={}\tnote={}\tarchived={}\tshown={}\trow-menu={}\tstatus={}\tcard={}\ttemplate={}\tactivity={}",
+            app.rows().len(),
+            active.map_or("none", |id| id.as_str()),
+            app.focus().word(),
+            app.transcript().len(),
+            app.composed().len(),
+            if app.menu_open() { "open" } else { "closed" },
+            app.picking(),
+            app.confirm().map_or("none", |confirm| confirm.focus()),
+            app.model(),
+            app.effort(),
+            app.default_model(),
+            TabsAndNewlines(chooser),
+            if app.messages_window().is_some() {
+                "open"
+            } else {
+                "closed"
+            },
+            app.unread(),
+            TabsAndNewlines(app.notice().unwrap_or("")),
+            app.rows().iter().filter(|r| r.archived).count(),
+            if app.shows_archived() { "all" } else { "unarchived" },
+            app.menu_row().map_or("none", |id| id.as_str()),
+            TabsAndNewlines(status),
+            if app.workspace_card().is_some() {
+                "open"
+            } else {
+                "closed"
+            },
+            // The template dialog's part, as the key dialog's: what its
+            // fields hold is read through `text`.
+            app.template_dialog().map_or("none", |template| template.part()),
+            if app.shows_activity() { "shown" } else { "folded" },
+        )).map_err(|_| Refusal::Limit)
+    }
+
     /// Whether the input changed anything: the window asked for something
     /// or must paint again.
     fn outcome(&mut self, before: u64) -> driven::Outcome {
@@ -322,69 +388,9 @@ impl Controller for Remote<'_> {
     }
 
     fn state(&self) -> Result<String, Refusal> {
-        let app = &*self.app;
-        let active = app.active();
-        let state = active
-            .and_then(|id| app.rows().iter().find(|r| &r.id == id))
-            .map_or("none", |r| r.state.word());
-        // The key dialog says where its keyboard is and how long its
-        // entry is, never what it holds.
-        let (dialog, entry) = app
-            .dialog()
-            .map_or(("none", 0), |dialog| (dialog.part(), dialog.length()));
-        // The picker's selection and filter: model names, which hold no
-        // secret, unlike the dialog's entry.
-        let (picker, query) = app.picker().map_or(("none", ""), |picker| {
-            (picker.selected().unwrap_or("nothing"), picker.query())
-        });
-        // The chooser's folder: a path of the human's, as the deletion
-        // question would name it once chosen.
-        let chooser = app.chooser().map_or_else(
-            || {
-                if app.chooser_coming() {
-                    "coming"
-                } else {
-                    "none"
-                }
-                .to_string()
-            },
-            |chooser| chooser.folder().display().to_string(),
-        );
-        Ok(format!(
-            "conversations={}\tactive={}\tstate={state}\tfocus={}\tmessages={}\tcomposer={}\tmenu={}\tdialog={dialog}\tentry={entry}\tpicker={picker}\tpicking={}\tquery={query}\tconfirm={}\tmodel={}\teffort={}\tdefault={}\tchooser={}\tnotes={}\tunread={}\tnote={}\tarchived={}\tshown={}\trow-menu={}\tstatus={}\tcard={}\ttemplate={}\tactivity={}",
-            app.rows().len(),
-            active.map_or("none", |id| id.as_str()),
-            app.focus().word(),
-            app.transcript().len(),
-            app.composed().len(),
-            if app.menu_open() { "open" } else { "closed" },
-            app.picking(),
-            app.confirm().map_or("none", |confirm| confirm.focus()),
-            app.model(),
-            app.effort(),
-            app.default_model(),
-            chooser.replace(['\t', '\n'], " "),
-            if app.messages_window().is_some() {
-                "open"
-            } else {
-                "closed"
-            },
-            app.unread(),
-            app.notice().unwrap_or("").replace(['\t', '\n'], " "),
-            app.rows().iter().filter(|r| r.archived).count(),
-            if app.shows_archived() { "all" } else { "unarchived" },
-            app.menu_row().map_or("none", |id| id.as_str()),
-            app.status_line().replace(['\t', '\n'], " "),
-            if app.workspace_card().is_some() {
-                "open"
-            } else {
-                "closed"
-            },
-            // The template dialog's part, as the key dialog's: what its
-            // fields hold is read through `text`.
-            app.template_dialog().map_or("none", |template| template.part()),
-            if app.shows_activity() { "shown" } else { "folded" },
-        ))
+        let mut text = String::new();
+        self.append_state(self.reply_reservations(), &mut text)?;
+        Ok(text)
     }
 
     fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Refusal> {
@@ -396,6 +402,31 @@ impl Controller for Remote<'_> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn state_refusals_preserve_the_prefix() {
+        let mut app = crate::ui::tests::app();
+        app.note("a note\twith a tab\n猫");
+        let remote = Remote { app: &mut app };
+        let expected = remote.state().unwrap();
+        let succeeded = (0..32).any(|attempts| {
+            let mut text = String::from("header");
+            match remote.append_state(&td_alloc::Alloc::new(attempts), &mut text) {
+                Ok(()) => {
+                    assert!(attempts > 0);
+                    assert_eq!(text, format!("header{expected}"));
+                    true
+                }
+                refusal => {
+                    assert!(matches!(refusal, Err(Refusal::Limit)));
+                    assert_eq!(text, "header");
+                    false
+                }
+            }
+        });
+        assert!(succeeded);
+        assert_eq!(remote.state().unwrap(), expected);
+    }
 
     #[test]
     fn the_action_table_is_well_formed_and_drives_the_window() {
@@ -534,10 +565,10 @@ mod tests {
         assert!(remote.state().unwrap().contains("menu=closed\tdialog=none"));
         // `messages` opens the Messages window; the state says so, counts
         // the unread and carries the newest note whole.
-        remote.app.note("a note\twith a tab");
+        remote.app.note("a note\twith a tab\n猫");
         let state = remote.state().unwrap();
         assert!(
-            state.contains("notes=closed\tunread=1\tnote=a note with a tab\t"),
+            state.contains("notes=closed\tunread=1\tnote=a note with a tab 猫\t"),
             "{state}"
         );
         assert!(driven::request(&mut remote, b"1\t90\taction\tmessages").ends_with("changed"));

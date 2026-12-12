@@ -1959,7 +1959,10 @@ of the model's length, once both are known. The state is an alert
 while the conversation has failed or its far side cannot be reached;
 the retry hint, `no key: F10`, `unconfined: no jail` and `all allowed`
 are warnings. The control socket reports the whole line, each item with
-its label, joined by ` | `. A note (a refusal said by name, a
+its label, joined by ` | `. The controller streams the same ordered
+items the window collects to fit the row. If collecting them fails,
+the window drops the partial list and shows `status unavailable` in
+the alert colour where the row has room. A note (a refusal said by name, a
 step done, a background conversation's notice under its title) goes to a
 log of the last 500, each with the time it came and kept whole up to 16
 KiB, a longer one cut and saying so. `C-S-m` or File → `Messages…` opens

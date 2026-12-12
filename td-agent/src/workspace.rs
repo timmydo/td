@@ -289,17 +289,18 @@ const MAX_RECORD: usize = 16 * 1024;
 /// `path`'s bytes as a key holds them: printable ASCII but `%`, `[` and
 /// `]` as they are, every other byte as `%XX`, so two paths never share
 /// a key.
-fn escaped(path: &Path) -> String {
+fn escaped(path: &Path) -> impl std::fmt::Display + '_ {
     use std::os::unix::ffi::OsStrExt;
-    let mut out = String::new();
-    for b in path.as_os_str().as_bytes() {
-        if kept(*b) {
-            out.push(char::from(*b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+    std::fmt::from_fn(move |f| {
+        for &b in path.as_os_str().as_bytes() {
+            if kept(b) {
+                write!(f, "{}", char::from(b))?;
+            } else {
+                write!(f, "%{b:02X}")?;
+            }
         }
-    }
-    out
+        Ok(())
+    })
 }
 
 /// Whether `escaped` writes byte `b` as it is.
@@ -605,11 +606,29 @@ impl Workspace {
     /// name, which its forks share, a directory's path, or a scratch
     /// directory's conversation.
     pub fn key(&self, id: &Id) -> String {
-        match self {
-            Self::Scratch | Self::Template(_) => format!("conversation {}", id.as_str()),
-            Self::Directory(path) => format!("directory {}", escaped(path)),
-            Self::Repositories(repositories) => format!("workspace {}", repositories.name),
+        format!("{}", self.display_key(id))
+    }
+
+    fn display_key<'a>(&'a self, id: &'a Id) -> impl std::fmt::Display + 'a {
+        std::fmt::from_fn(move |f| match self {
+            Self::Scratch | Self::Template(_) => write!(f, "conversation {}", id.as_str()),
+            Self::Directory(path) => write!(f, "directory {}", escaped(path)),
+            Self::Repositories(repositories) => write!(f, "workspace {}", repositories.name),
+        })
+    }
+
+    /// Compare the window's mode key without constructing a second key.
+    pub(crate) fn matches_key(&self, id: &Id, candidate: &str) -> bool {
+        struct Remaining<'a>(&'a str);
+        impl std::fmt::Write for Remaining<'_> {
+            fn write_str(&mut self, chunk: &str) -> std::fmt::Result {
+                self.0 = self.0.strip_prefix(chunk).ok_or(std::fmt::Error)?;
+                Ok(())
+            }
         }
+        let mut remaining = Remaining(candidate);
+        std::fmt::write(&mut remaining, format_args!("{}", self.display_key(id))).is_ok()
+            && remaining.0.is_empty()
     }
 
     /// Whether td-agent made its directory, a scratch one.
@@ -1660,6 +1679,9 @@ mod tests {
             repositories,
         ] {
             let key = workspace.key(&id);
+            assert!(workspace.matches_key(&id, &key));
+            assert!(!workspace.matches_key(&id, &format!("{key}x")));
+            assert!(!workspace.matches_key(&id, key.get(..key.len() - 1).unwrap()));
             assert_eq!(crate::rules::workspace_key(&key).unwrap(), key);
         }
     }

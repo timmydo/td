@@ -80,9 +80,13 @@ pub fn parse(text: &str, up: bool) -> Option<u64> {
 /// `amount` as credits for a person, with a dollar sign: four decimal
 /// places, so a cent's fraction a request costs still shows.
 pub fn show(amount: u64) -> String {
+    format!("{}", display(amount))
+}
+
+pub(crate) fn display(amount: u64) -> impl std::fmt::Display {
     // Rounded to the nearest ten-thousandth.
     let tenths = (u128::from(amount) + 50_000_000) / 100_000_000;
-    format!("${}.{:04}", tenths / 10_000, tenths % 10_000)
+    std::fmt::from_fn(move |f| write!(f, "${}.{:04}", tenths / 10_000, tenths % 10_000))
 }
 
 /// A model's prices, pico-credits per token and per request, rounded up

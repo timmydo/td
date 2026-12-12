@@ -221,12 +221,14 @@ impl Meter {
 }
 
 /// A count of tokens, short.
-fn tokens(count: u64) -> String {
-    if count >= 10_000 {
-        format!("{}k", count / 1000)
-    } else {
-        count.to_string()
-    }
+fn tokens(count: u64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        if count >= 10_000 {
+            write!(f, "{}k", count / 1000)
+        } else {
+            write!(f, "{count}")
+        }
+    })
 }
 
 /// A reply the transcript draws as it streams in: its request, its
@@ -369,10 +371,10 @@ struct Tasks {
 /// One item of the status row: its text, the rank at which a narrow row
 /// lets it go (the highest first, 0 never), and which it is, for the
 /// shortenings that rename it.
-struct StatusPart {
+struct StatusPart<T = String> {
     /// What it is, drawn quiet before its text: empty for none.
     label: &'static str,
-    text: String,
+    text: T,
     rank: u8,
     kind: StatusKind,
     emphasis: Emphasis,
@@ -382,9 +384,9 @@ struct StatusPart {
     meter: Option<(u64, u64)>,
 }
 
-impl StatusPart {
+impl<T> StatusPart<T> {
     /// An item of the start group, plain, with no label.
-    fn plain(text: String, rank: u8) -> Self {
+    fn plain(text: T, rank: u8) -> Self {
         Self {
             label: "",
             text,
@@ -395,16 +397,20 @@ impl StatusPart {
             meter: None,
         }
     }
-
+}
+impl StatusPart {
     /// As the one-line status says it: its label, a space when it has
     /// text too, and its text, as wide as its segment's cells.
     fn line(&self) -> String {
-        let gap = if self.label.is_empty() || self.text.is_empty() {
+        format!("{}{}{}", self.label, self.gap(), self.text)
+    }
+
+    fn gap(&self) -> &'static str {
+        if self.label.is_empty() || self.text.is_empty() {
             ""
         } else {
             " "
-        };
-        format!("{}{gap}{}", self.label, self.text)
+        }
     }
 
     fn segment(&self) -> Segment<'_> {
@@ -1268,9 +1274,23 @@ impl App {
     }
 
     /// The status row's line, whole.
-    pub fn status_line(&self) -> String {
-        let items: Vec<String> = self.status_items().iter().map(StatusPart::line).collect();
-        items.join(" | ")
+    pub(crate) fn status_display(&self) -> impl std::fmt::Display + '_ {
+        std::fmt::from_fn(move |f| {
+            let mut gap = "";
+            self.visit_status(|part| {
+                f.write_str(gap)?;
+                gap = " | ";
+                if !part.label.is_empty() {
+                    write!(f, "{} ", part.label)?;
+                }
+                write!(f, "{}", part.text)
+            })
+        })
+    }
+
+    #[cfg(test)]
+    fn status_line(&self) -> String {
+        self.status_display().to_string()
     }
 
     /// The status row's items fitted to at most `cells` cells (DESIGN.md
@@ -1290,6 +1310,9 @@ impl App {
             return Vec::new();
         }
         let mut parts = self.status_items();
+        if parts.is_empty() {
+            return parts;
+        }
         let width = |parts: &[StatusPart]| segments_cells(parts.iter().map(StatusPart::segment));
         let model = self.model();
         let name = model
@@ -1359,6 +1382,54 @@ impl App {
     /// The status row's items in order, each with the rank at which a
     /// narrow row lets it go, the highest first; 0 is never let go.
     fn status_items(&self) -> Vec<StatusPart> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut parts = Vec::new();
+        if self.collect_status(&admission, &mut parts).is_err() {
+            parts.clear();
+        }
+        parts
+    }
+
+    fn collect_status(
+        &self,
+        admission: &dyn td_alloc::Reservations,
+        parts: &mut Vec<StatusPart>,
+    ) -> std::fmt::Result {
+        let prior = parts.len();
+        self.visit_status(|item| {
+            let StatusPart {
+                label,
+                text,
+                rank,
+                kind,
+                emphasis,
+                end,
+                meter,
+            } = item;
+            let text = td_alloc::format_in(admission, text).map_err(|_| std::fmt::Error)?;
+            td_alloc::push_in(
+                admission,
+                parts,
+                StatusPart {
+                    label,
+                    text,
+                    rank,
+                    kind,
+                    emphasis,
+                    end,
+                    meter,
+                },
+            )
+            .map_err(|_| std::fmt::Error)
+        })
+        .inspect_err(|_| parts.truncate(prior))
+    }
+
+    /// The live window fits owned parts. The wire writes the same items in order.
+    fn visit_status(
+        &self,
+        mut emit: impl FnMut(StatusPart<std::fmt::Arguments<'_>>) -> std::fmt::Result,
+    ) -> std::fmt::Result {
         let row = self
             .book
             .active
@@ -1371,11 +1442,6 @@ impl App {
         };
         // Only items of a fixed width: a note, however long, is counted
         // here and read whole in the Messages window.
-        let unread = match self.log.unread() {
-            0 => String::new(),
-            1 => "1 new message: C-S-m".to_string(),
-            n => format!("{n} new messages: C-S-m"),
-        };
         // The hint, and whether it is the retry hint, a warning.
         let (retry, retrying) = if self.chooser_coming() {
             ("reading folders: Escape cancels", false)
@@ -1399,132 +1465,128 @@ impl App {
             .iter()
             .find(|(id, _)| id == model)
             .map(|(_, length)| *length);
-        let context = match (self.meter.context, length) {
-            (Some(used), Some(length)) => format!("{}/{}", tokens(used), tokens(length)),
-            (Some(used), None) => tokens(used),
-            (None, Some(length)) => format!("0/{}", tokens(length)),
-            (None, None) => "-".to_string(),
-        };
-        // A spent amount, and the limit on it when one is set.
-        let of = |spent: u64, limit: Option<u64>| match limit {
-            Some(limit) => format!("{}/{}", cost::show(spent), cost::show(limit)),
-            None => cost::show(spent),
-        };
-        // The state is an alert when the conversation failed or its far
-        // side cannot be reached.
         let alert = self.away.is_some() || row.is_some_and(|r| r.state == RowState::Failed);
-        let mut parts: Vec<StatusPart> = [
-            (state, 0, alert),
-            (retry, 7, retrying),
-            (keyless, 4, true),
-            (unread.as_str(), 8, false),
-            (card, 9, false),
-        ]
-        .into_iter()
-        .filter(|(text, _, _)| !text.is_empty())
-        .map(|(text, rank, emphasised)| StatusPart {
-            emphasis: match (emphasised, rank) {
-                (false, _) => Emphasis::Plain,
-                (true, 0) => Emphasis::Alert,
-                (true, _) => Emphasis::Warning,
-            },
-            ..StatusPart::plain(text.to_string(), rank)
-        })
-        .collect();
-        // That no jail holds its tools, kept as long as the mode is.
-        if self.unconfined() {
-            parts.push(StatusPart {
-                emphasis: Emphasis::Warning,
-                ..StatusPart::plain(UNCONFINED_STATUS.to_string(), 1)
-            });
+        for (text, rank, emphasised) in
+            [(state, 0, alert), (retry, 7, retrying), (keyless, 4, true)]
+        {
+            if !text.is_empty() {
+                emit(StatusPart {
+                    emphasis: match (emphasised, rank) {
+                        (false, _) => Emphasis::Plain,
+                        (true, 0) => Emphasis::Alert,
+                        (true, _) => Emphasis::Warning,
+                    },
+                    ..StatusPart::plain(format_args!("{text}"), rank)
+                })?;
+            }
         }
-        if self.all_allowed() == Some(true) {
-            parts.push(StatusPart {
-                emphasis: Emphasis::Warning,
-                ..StatusPart::plain(ALL_ALLOWED_STATUS.to_string(), 1)
-            });
+        match self.log.unread() {
+            0 => (),
+            1 => emit(StatusPart::plain(format_args!("1 new message: C-S-m"), 8))?,
+            n => emit(StatusPart::plain(
+                format_args!("{n} new messages: C-S-m"),
+                8,
+            ))?,
         }
-        // The mode and the network policy before the model, and kept
-        // after it, as they say what runs unasked.
-        parts.push(StatusPart {
+        if !card.is_empty() {
+            emit(StatusPart::plain(format_args!("{card}"), 9))?;
+        }
+        for (show, text) in [
+            (self.unconfined(), UNCONFINED_STATUS),
+            (self.all_allowed() == Some(true), ALL_ALLOWED_STATUS),
+        ] {
+            if show {
+                emit(StatusPart {
+                    emphasis: Emphasis::Warning,
+                    ..StatusPart::plain(format_args!("{text}"), 1)
+                })?;
+            }
+        }
+        let classifier = if self.without_jev {
+            ", classifier without Jev"
+        } else {
+            ""
+        };
+        emit(StatusPart {
             label: "mode",
             kind: StatusKind::Mode,
-            ..StatusPart::plain(
-                format!(
-                    "{}{}",
-                    self.shown_mode().word(),
-                    if self.without_jev {
-                        ", classifier without Jev"
-                    } else {
-                        ""
-                    }
-                ),
-                1,
-            )
-        });
-        parts.push(StatusPart {
+            ..StatusPart::plain(format_args!("{}{classifier}", self.shown_mode().word()), 1)
+        })?;
+        let network = if row
+            .and_then(|r| r.workspace.as_ref())
+            .and_then(|w| self.networks.sandbox_for(w))
+            .is_some()
+        {
+            "sandbox profile"
+        } else {
+            "host"
+        };
+        let host = if self.networks.host_commands {
+            "; host execution enabled"
+        } else {
+            ""
+        };
+        emit(StatusPart {
             label: "network",
             ..StatusPart::plain(
-                format!(
-                    "{}; web {}{}",
-                    if self
-                        .book
-                        .active
-                        .as_ref()
-                        .and_then(|id| self.book.rows.iter().find(|r| &r.id == id))
-                        .and_then(|row| row.workspace.as_ref())
-                        .and_then(|workspace| self.networks.sandbox_for(workspace))
-                        .is_some()
-                    {
-                        "sandbox profile"
-                    } else {
-                        "host"
-                    },
-                    self.shown_network().name(),
-                    if self.networks.host_commands {
-                        "; host execution enabled"
-                    } else {
-                        ""
-                    }
-                ),
+                format_args!("{network}; web {}{host}", self.shown_network().name()),
                 2,
             )
-        });
-        parts.push(StatusPart {
+        })?;
+        emit(StatusPart {
             kind: StatusKind::Model,
-            ..StatusPart::plain(format!("{model} {effort}"), 3)
+            ..StatusPart::plain(format_args!("{model} {effort}"), 3)
+        })?;
+        fn end<'a>(
+            label: &'static str,
+            text: std::fmt::Arguments<'a>,
+            rank: u8,
+        ) -> StatusPart<std::fmt::Arguments<'a>> {
+            StatusPart {
+                label,
+                end: true,
+                ..StatusPart::plain(text, rank)
+            }
+        }
+        let context = std::fmt::from_fn(|f| match (self.meter.context, length) {
+            (Some(used), Some(length)) => write!(f, "{}/{}", tokens(used), tokens(length)),
+            (Some(used), None) => write!(f, "{}", tokens(used)),
+            (None, Some(length)) => write!(f, "0/{}", tokens(length)),
+            (None, None) => f.write_str("-"),
         });
-        // What it costs and holds, at the row's end.
-        let end = |label: &'static str, text: String, rank: u8| StatusPart {
-            label,
-            end: true,
-            ..StatusPart::plain(text, rank)
-        };
-        parts.push(StatusPart {
+        emit(StatusPart {
             meter: self.meter.context.zip(length),
-            ..end("ctx", context, 10)
-        });
-        parts.push(end(
+            ..end("ctx", format_args!("{context}"), 10)
+        })?;
+        fn of(spent: u64, limit: Option<u64>) -> impl std::fmt::Display {
+            std::fmt::from_fn(move |f| {
+                write!(f, "{}", cost::display(spent))?;
+                if let Some(limit) = limit {
+                    write!(f, "/{}", cost::display(limit))?;
+                }
+                Ok(())
+            })
+        }
+        emit(end(
             "cost",
-            of(self.meter.spent, self.limits.conversation),
+            format_args!("{}", of(self.meter.spent, self.limits.conversation)),
             11,
-        ));
+        ))?;
         if let Some(t) = self.today {
-            parts.push(end("today", of(t, self.limits.day), 12));
+            emit(end("today", format_args!("{}", of(t, self.limits.day)), 12))?;
         }
         if let Some(credit) = self.credit.as_deref() {
-            parts.push(end("", credit.to_string(), 13));
+            emit(end("", format_args!("{credit}"), 13))?;
         }
-        parts.push(end("", "no limits".to_string(), 14));
-        parts.push(end(
+        emit(end("", format_args!("no limits"), 14))?;
+        emit(end(
             "",
-            format!(
+            format_args!(
                 "{} background",
                 self.processes.values().map(Vec::len).sum::<usize>()
             ),
             15,
-        ));
-        parts
+        ))
     }
 
     /// Whether the classifier may allow without Jev.
@@ -1613,13 +1675,13 @@ impl App {
     fn workspace_mode(&self) -> Option<Mode> {
         let id = self.book.active.as_ref()?;
         let row = self.book.rows.iter().find(|r| &r.id == id)?;
-        let key = row.workspace.as_ref()?.key(id);
+        let workspace = row.workspace.as_ref()?;
         Some(match &self.modes {
             None => Mode::Ask,
             Some(modes) => modes
                 .iter()
                 .rev()
-                .find(|(of, _)| of == &key)
+                .find(|(of, _)| workspace.matches_key(id, of))
                 .map_or(self.mode, |(_, mode)| *mode),
         })
     }
@@ -7518,6 +7580,17 @@ impl App {
         });
         let cells = (rect.width as usize / (CELL_WIDTH * s)).saturating_sub(2);
         let parts = self.status_fitted_parts(cells);
+        if cells > 0 && parts.is_empty() {
+            let warning = Segment {
+                label: "",
+                value: "status unavailable",
+                emphasis: Emphasis::Alert,
+                end: false,
+                meter: None,
+            };
+            td_ui::chrome::segments(rect, self.surface.scale, &[warning], damage, sink);
+            return;
+        }
         let segments: Vec<Segment<'_>> = parts.iter().map(StatusPart::segment).collect();
         td_ui::chrome::segments(rect, self.surface.scale, &segments, damage, sink);
     }
@@ -7816,6 +7889,28 @@ pub mod tests {
             "{shown}"
         );
         assert_eq!(app.most_recent(), Some(id(1)));
+    }
+
+    #[test]
+    fn status_storage_refusal_drops_every_partial_row() {
+        let app = app();
+        let mut parts = Vec::new();
+        for attempts in 0..64 {
+            let admission = td_alloc::Alloc::new(attempts);
+            if app.collect_status(&admission, &mut parts).is_ok() {
+                assert!(attempts > 0);
+                let painted = parts
+                    .iter()
+                    .map(StatusPart::line)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                assert_eq!(painted, app.status_line());
+                assert_eq!(status_fitted(&app, 4096), painted);
+                return;
+            }
+            assert!(parts.is_empty());
+        }
+        panic!("status items never fit");
     }
 
     #[test]
