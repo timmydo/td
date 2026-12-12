@@ -3910,7 +3910,7 @@ td-taskmgr/src/ranking.rs	unchecked-growth-or-clone	2
 td-taskmgr/src/snapshot.rs	heap-owner	1
 td-taskmgr/src/snapshot.rs	unchecked-growth-or-clone	4
 td-taskmgr/src/ui.rs	allocating-conversion	7
-td-taskmgr/src/ui.rs	allocation-macro	4
+td-taskmgr/src/ui.rs	allocation-macro	1
 td-taskmgr/src/ui.rs	unchecked-growth-or-clone	8
 td-taskmgr/src/view.rs	allocating-conversion	2
 td-taskmgr/src/view.rs	unchecked-growth-or-clone	3

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use td_ui::keys::{self, Section};
 use td_ui::raster::{self, fill, Draw, GlyphStyle, Rect, Surface, CHROME, INK, PAPER, SELECTED};
 use td_ui::{charts, chrome, split, tree_table as tree, CELL_WIDTH};
-const TABS: [&str; 5] = ["Overview", "CPU", "Memory", "Network", "Disk"];
+const TABS: &[&str] = &["Overview", "CPU", "Memory", "Network", "Disk"];
 const LIVE: &str = "Live (C-l)";
 const RETURN_TO_LIVE: &str = "Return to Live (C-l)";
 const COMPARE_ALL: &str = "Compare all (C-a)";
@@ -2585,19 +2585,31 @@ impl td_ui::raster::Composition for State {
     }
 }
 impl State {
-    pub fn report(&self) -> String {
-        let selected = match self.selected() {
-            Some(Key::Process(key)) => {
-                format!("{}:{}:{}", key.generation, key.pid, key.start_ticks)
-            }
-            Some(Key::Unavailable) => "group".into(),
-            None => "none".into(),
-        };
-        let detail = self
-            .detail
-            .map(|key| format!("{}:{}:{}", key.generation, key.pid, key.start_ticks))
-            .unwrap_or_else(|| "none".into());
-        format!("tab={}\tfocus={:?}\tquery={}\tselected={}\tlive={}\tinspected_ns={}\tnewest_ns={}\trows={}\tretained={}\tmodel_bytes={}\tactions={}\tdetail={}",TABS.get(self.tab).copied().unwrap_or(""),self.focus,td_ui::control::hex(self.search.text().as_bytes()),selected,!self.model.historical(),self.model.history().selected().map(|s|s.time_ns).unwrap_or(0),self.model.history().samples().last().map(|s|s.time_ns).unwrap_or(0),self.visible(),self.model.history().samples().len(),self.budget.used(),self.actions.stage(),detail)
+    pub fn report(&self) -> impl std::fmt::Display + '_ {
+        fn key(value: Option<Key>) -> impl std::fmt::Display {
+            std::fmt::from_fn(move |f| match value {
+                Some(Key::Process(k)) => write!(f, "{}:{}:{}", k.generation, k.pid, k.start_ticks),
+                Some(Key::Unavailable) => f.write_str("group"),
+                None => f.write_str("none"),
+            })
+        }
+        std::fmt::from_fn(move |f| {
+            let history = self.model.history();
+            write!(f, "tab={}\tfocus={:?}\tquery={}\tselected={}\tlive={}\tinspected_ns={}\tnewest_ns={}\trows={}\tretained={}\tmodel_bytes={}\tactions={}\tdetail={}",
+                TABS.get(self.tab).copied().unwrap_or(""),
+                self.focus,
+                td_ui::control::HexField(self.search.text().as_bytes()),
+                key(self.selected()),
+                !self.model.historical(),
+                history.selected().map(|s|s.time_ns).unwrap_or(0),
+                history.samples().last().map(|s|s.time_ns).unwrap_or(0),
+                self.visible(),
+                history.samples().len(),
+                self.budget.used(),
+                self.actions.stage(),
+                key(self.detail.map(Key::Process))
+            )
+        })
     }
 }
 
@@ -2668,8 +2680,15 @@ mod tests {
         }
         state.refresh(true);
         state.tree_outcome(tree::Outcome::Selected(Key::Process(key(2))));
+        assert!(state
+            .report()
+            .to_string()
+            .contains("\tquery=776f726b\tselected=1:2:1\t"));
         state.open_detail(key(2));
         assert_eq!(state.detail, Some(key(2)));
+        let report = state.report().to_string();
+        assert!(report.contains("\tquery=-\t"));
+        assert!(report.ends_with("\tdetail=1:2:1"));
         assert!(state.search.text().is_empty());
         assert_eq!(state.visible(), 1);
         assert_eq!(state.kind(0), Some(Kind::ProcessCpu));
@@ -3696,7 +3715,7 @@ mod tests {
         observation(&mut state, &budget, 1_000_000_000);
         assert_eq!(HELP, format!("{} ({})", keys::BUTTON, keys::CHORD));
         assert_eq!(TOOLBAR.get(HELP_BUTTON), Some(&HELP));
-        let before = state.report();
+        let before = state.report().to_string();
         let rect = state.toolbar(4);
         assert_eq!(
             state.pointer(Phase::Press, rect.x + 5, rect.y + 5),
@@ -3706,7 +3725,7 @@ mod tests {
             state.pointer(Phase::Release, rect.x + 5, rect.y + 5),
             Outcome::ShowKeys
         );
-        assert_eq!(state.report(), before);
+        assert_eq!(state.report().to_string(), before);
         // A press on Help released elsewhere asks for nothing.
         state.pointer(Phase::Press, rect.x + 5, rect.y + 5);
         let away = state.pointer(Phase::Release, rect.x + 5, rect.y + 200);
