@@ -95,6 +95,39 @@ pub fn signed(value: &str, limit: i32) -> Result<i32> {
     })
 }
 
+/// A validated request line: version one, the caller's ID, the verb and its
+/// remaining fields, still unsplit past what the consumer takes.
+pub struct Envelope<'a> {
+    pub id: u64,
+    pub name: &'a str,
+    pub args: core::str::Split<'a, char>,
+}
+
+/// Check the whole line before recovering the ID. A refusal before that
+/// point carries ID zero. The verb and remaining fields belong to the caller.
+pub fn envelope(input: &[u8]) -> core::result::Result<Envelope<'_>, (u64, Error)> {
+    let mut id = 0;
+    let result = (|| {
+        if input.len() > MAX_FRAME {
+            return Err(Error::Limit);
+        }
+        let input = core::str::from_utf8(input).map_err(|_| Error::Protocol)?;
+        if !input.is_ascii() || input.bytes().any(|b| b < b' ' && b != b'\t' || b == 127) {
+            return Err(Error::Protocol);
+        }
+        let mut args = input.split('\t');
+        if args.next() != Some("1") {
+            return Err(Error::Protocol);
+        }
+        id = decimal(args.next().ok_or(Error::Protocol)?)?;
+        let name = args.next().ok_or(Error::Protocol)?;
+        Ok((name, args))
+    })();
+    result
+        .map(|(name, args)| Envelope { id, name, args })
+        .map_err(|error| (id, error))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -131,5 +164,26 @@ mod tests {
         for bad in ["-", "--1", "+1", "3", "-3", "-2147483648"] {
             assert_eq!(signed(bad, 2), Err(Error::Protocol));
         }
+    }
+
+    #[test]
+    fn validate_the_whole_line_before_recovering_an_id() {
+        for b in 0..=255 {
+            let line = [b'1', b'\t', b'9', b'\t', b];
+            if b == b'\t' || (32..127).contains(&b) {
+                assert_eq!(envelope(&line).unwrap().id, 9);
+            } else {
+                assert_eq!(envelope(&line).err(), Some((0, Error::Protocol)));
+            }
+        }
+        assert_eq!(envelope(b"1\t09").err(), Some((9, Error::Protocol)));
+        assert_eq!(envelope(b"2\t09\tstate").err(), Some((0, Error::Protocol)));
+        let mut bytes = vec![b'\t'; MAX_FRAME];
+        bytes.get_mut(..4).unwrap().copy_from_slice(b"1\t9\t");
+        let mut line = envelope(&bytes).unwrap();
+        assert_eq!(line.name, "");
+        assert_eq!(line.args.next(), Some(""));
+        bytes.push(0xff);
+        assert_eq!(envelope(&bytes).err(), Some((0, Error::Limit)));
     }
 }

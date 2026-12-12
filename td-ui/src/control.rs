@@ -100,41 +100,14 @@ pub fn frame(payload: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// A validated request line: version one, the caller's ID, the verb and its
-/// remaining fields, still unsplit past what the consumer takes.
-pub struct Envelope<'a> {
-    pub id: u64,
-    pub name: &'a str,
-    pub args: std::str::Split<'a, char>,
-}
+pub use td_encoding::control::Envelope;
 
-/// Validates the envelope only; the verb and its fields are the consumer's.
-/// Errors before a valid ID is read use zero; the refusal is lifted into the
-/// consumer's error type so its parser can `?` straight through.
+/// Lift the shared grammar's refusal into the consumer's error type.
 pub fn envelope<E: From<Error>>(input: &[u8]) -> std::result::Result<Envelope<'_>, Refusal<E>> {
-    let mut id = 0;
-    let result = (|| {
-        if input.len() > MAX_FRAME {
-            return Err(Error::Limit);
-        }
-        let input = std::str::from_utf8(input).map_err(|_| Error::Protocol)?;
-        if !input.is_ascii() || input.bytes().any(|b| b < b' ' && b != b'\t' || b == 127) {
-            return Err(Error::Protocol);
-        }
-        let mut args = input.split('\t');
-        if args.next() != Some("1") {
-            return Err(Error::Protocol);
-        }
-        id = decimal(args.next().ok_or(Error::Protocol)?)?;
-        let name = args.next().ok_or(Error::Protocol)?;
-        Ok((name, args))
-    })();
-    result
-        .map(|(name, args)| Envelope { id, name, args })
-        .map_err(|error| Refusal {
-            id,
-            error: error.into(),
-        })
+    td_encoding::control::envelope(input).map_err(|(id, error)| Refusal {
+        id,
+        error: error.into(),
+    })
 }
 
 /// Lowercase hex, two digits per byte; the empty string is `-`.

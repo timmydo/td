@@ -1077,8 +1077,9 @@ refused. IDs fit `u64`; `size` additionally fits the host's `usize`;
 `boolean` is `0` or `1`. Byte strings are lowercase `hex`, two digits per
 byte, the empty string spelled `-`. `unhex_into` decodes the same field
 into caller storage and returns `protocol` if the bytes do not fit.
-`envelope` validates the version, the
-ID and the presence of a name, and hands the consumer the name with the
+`td-encoding::control::envelope` validates the version, the ID and the
+presence of a name. The UI maps its errors into the consumer’s error
+type. The consumer receives the borrowed name with the
 remaining fields as a bounded iterator, never a vector proportional to
 the Tab bytes in an untrusted payload; unknown names, missing or extra
 fields and argument grammar are the consumer's `protocol` refusals.
