@@ -11,7 +11,7 @@
 //! dispatch.
 
 use crate::control::{
-    self, decimal, envelope, ok, size, unhex_into, Envelope, ErrorCode, Parse, Refusal,
+    self, decimal, envelope, size, unhex_into, Envelope, ErrorCode, Parse, Refusal,
 };
 use crate::font::Font;
 use crate::keyboard::Held;
@@ -242,14 +242,20 @@ pub fn help(bindings: &[Binding]) -> String {
 /// One request over the generic verbs, answered as `control` frames it.
 /// A consumer's replay and socket both hand their payloads here.
 pub fn request<C: Controller>(controller: &mut C, input: &[u8]) -> String {
-    let line = match envelope::<C::Error>(input) {
-        Ok(envelope) => envelope,
-        Err(refusal) => return refusal.response(),
-    };
-    let id = line.id;
-    match dispatch(controller, line) {
-        Ok(reply) => reply,
-        Err(error) => Refusal { id, error }.response(),
+    let mut out = String::new();
+    request_into(controller, input, &mut out);
+    out
+}
+
+/// Replace the previous reply, reusing its storage even for refusals.
+pub fn request_into<C: Controller>(controller: &mut C, input: &[u8], out: &mut String) {
+    out.clear();
+    let result = envelope::<C::Error>(input).and_then(|line| {
+        let id = line.id;
+        dispatch(controller, line, out).map_err(|error| Refusal { id, error })
+    });
+    if let Err(refusal) = result {
+        *out = refusal.response_in(core::mem::take(out));
     }
 }
 
@@ -297,7 +303,11 @@ impl Parse for Payload {
     }
 }
 
-fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<String, C::Error> {
+fn dispatch<C: Controller>(
+    controller: &mut C,
+    line: Envelope<'_>,
+    out: &mut String,
+) -> Result<(), C::Error> {
     use control::Error::Protocol;
     let (id, name) = (line.id, line.name);
     let mut fields = [""; ARGUMENTS];
@@ -308,16 +318,22 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
     }
     let mut storage = [0; KEY_BYTES];
     let command = match (name, arguments) {
-        ("state", []) => return Ok(ok(id, &controller.state()?)),
+        ("state", []) => {
+            let body = controller.state()?;
+            return Ok(control::append_ok(
+                controller.reply_reservations(),
+                out,
+                id,
+                &body,
+            )?);
+        }
         ("actions", []) => {
-            let mut reply = String::new();
-            actions(
+            return Ok(actions(
                 controller.reply_reservations(),
                 id,
                 controller.bindings(),
-                &mut reply,
-            )?;
-            return Ok(reply);
+                out,
+            )?);
         }
         ("action", [action, rest @ ..]) => {
             if !controller.bindings().iter().any(|b| b.name == *action) {
@@ -365,7 +381,9 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
         ("tick", [now]) => Command::Input(Input::Tick(decimal(now)?)),
         ("text", []) => {
             return controller
-                .compose_with_reservations(|admission, scene| text_reply(admission, scene, id))?
+                .compose_with_reservations(|admission, scene| {
+                    text_reply(admission, scene, id, out)
+                })?
                 .map_err(Into::into);
         }
         ("frame", []) => {
@@ -385,7 +403,7 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
                         ),
                         &mut scratch,
                     )?;
-                    td_alloc::string_in(admission, line).map_err(|_| control::Error::Limit)
+                    td_alloc::push_str_in(admission, out, line).map_err(|_| control::Error::Limit)
                 })?
                 .map_err(Into::into);
         }
@@ -405,6 +423,7 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
                     let page = frame.rgb.get(offset..end).ok_or(Protocol)?;
                     hex_reply(
                         admission,
+                        out,
                         id,
                         format_args!(
                             "{}\t{}\t{offset}",
@@ -417,7 +436,15 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
                 .map_err(Into::into);
         }
         (verb, _) if VERBS.contains(&verb) => return Err(Protocol.into()),
-        _ => return Ok(ok(id, &controller.request(name, arguments)?)),
+        _ => {
+            // Custom verbs own their effects and may already have committed.
+            let body = controller.request(name, arguments)?;
+            let admission = td_alloc::Alloc::UNLIMITED;
+            if control::append_ok(&admission, out, id, &body).is_err() {
+                out.clear();
+            }
+            return Ok(());
+        }
     };
     // Reserve for any outcome before the consumer can change state.
     let longest = [Outcome::Changed, Outcome::Ignored, Outcome::Quit]
@@ -425,26 +452,30 @@ fn dispatch<C: Controller>(controller: &mut C, line: Envelope<'_>) -> Result<Str
         .map(|o| o.word().len())
         .max()
         .unwrap_or(0);
-    let capacity = b"1\t\tok\t".len() + 20 + longest;
-    let mut reply = td_alloc::filled_vec(controller.reply_reservations(), capacity, 0)
+    let capacity = td_encoding::control::success_len(id, longest)?;
+    td_alloc::reserve_string_in(controller.reply_reservations(), out, capacity)
         .map_err(|_| control::Error::Limit)?;
     let outcome = match command {
         Command::Action(action, rest) => controller.action(action, rest)?,
         Command::Input(input) => controller.input(input)?,
     };
-    let used = control::ok_into(id, outcome.word(), &mut reply)?.len();
-    reply.truncate(used);
-    String::from_utf8(reply).map_err(|_| Protocol.into())
+    Ok(control::append_ok(
+        controller.reply_reservations(),
+        out,
+        id,
+        outcome.word(),
+    )?)
 }
 
 /// Build a success line with a final hex field in one admitted allocation.
 fn hex_reply(
     admission: &dyn td_alloc::Reservations,
+    out: &mut String,
     id: u64,
     fields: core::fmt::Arguments<'_>,
     byte_count: usize,
     encode: impl FnOnce(&mut [u8]) -> Option<usize>,
-) -> control::Result<String> {
+) -> control::Result<()> {
     use control::Error::Limit;
     // The ID and at most three usize fields, separators included.
     let mut scratch = [0; b"1\t\tok\t\t\t\t".len()
@@ -453,7 +484,9 @@ fn hex_reply(
     let prefix = control::ok_into(id, format_args!("{fields}\t"), &mut scratch)?;
     let encoded = byte_count.checked_mul(2).ok_or(Limit)?.max(1);
     let length = prefix.len().checked_add(encoded).ok_or(Limit)?;
-    let mut reply = td_alloc::filled_vec(admission, length, 0).map_err(|_| Limit)?;
+    td_alloc::reserve_string_in(admission, out, length).map_err(|_| Limit)?;
+    let mut reply = core::mem::take(out).into_bytes();
+    td_alloc::resize_in(admission, &mut reply, length, 0).map_err(|_| Limit)?;
     let (header, field) = reply.split_at_mut_checked(prefix.len()).ok_or(Limit)?;
     header.copy_from_slice(prefix.as_bytes());
     if byte_count == 0 {
@@ -461,7 +494,8 @@ fn hex_reply(
     } else if encode(field) != Some(encoded) {
         return Err(Limit);
     }
-    String::from_utf8(reply).map_err(|_| control::Error::Protocol)
+    *out = String::from_utf8(reply).map_err(|_| control::Error::Protocol)?;
+    Ok(())
 }
 
 /// `N` then, per action, its name and, each in hex with `-` for none, its
@@ -557,11 +591,13 @@ fn text_reply(
     admission: &dyn td_alloc::Reservations,
     composition: &dyn Composition,
     id: u64,
-) -> control::Result<String> {
+    out: &mut String,
+) -> control::Result<()> {
     with_text(admission, composition, |visible| {
         let grid = visible.grid();
         hex_reply(
             admission,
+            out,
             id,
             format_args!("{}\t{}", grid.rows(), grid.columns()),
             visible.utf8_len(),

@@ -1412,10 +1412,13 @@ instead of guessing.
 
 `request` and the socket worker both use `Envelope::arguments_into`
 with eight borrowed field slots. Empty fields count toward that bound.
-`request` routes one payload and answers as `control` frames it. Field
-spaces below denote literal Tabs.
+`request` routes one payload and answers as `control` frames it.
+`request_into` replaces a caller's reply, reusing its capacity for every
+verb and for refusals. Only growth consumes a reservation. Field spaces
+below denote literal Tabs.
 
-- `1 ID state`: the consumer's body.
+- `1 ID state`: the consumer's body. The router reserves the complete
+  line through `reply_reservations` after obtaining the body.
 - `1 ID actions`: `N`, then per action its name and, each in hex with
   `-` for none, its chord, argument shape and help. The router sizes
   the line first and reserves once through `Controller::reply_reservations`.
@@ -1450,7 +1453,10 @@ spaces below denote literal Tabs.
   The controller admits the pixel buffer and one complete page reply. An empty
   page at the end carries the same dash as other empty byte fields.
 - A generic verb (`VERBS`) with fields it does not take: `protocol`,
-  at the router. Anything else: the consumer's `request`.
+  at the router. Anything else: the consumer's `request`. These verbs
+  own their admission and can already have changed state when they
+  return a body. The router wraps it like `ok`, with unlimited attempts
+  and an empty result on exhaustion so framing fails.
 
 The reading verbs borrow the controller. For `action`, `key`, `held`,
 `pointer`, `wheel`, `resize`, `focus` and `tick`, the router checks the
@@ -1469,7 +1475,8 @@ A socket consumer runs `Worker<Payload>`: `Payload`'s `Parse` validates the
 envelope and the field count on the worker's thread, so a malformed frame is
 refused there as the transport promises, and the turn answers each job with
 `request` over the payload's bytes, where the verb and its fields are judged
-against the consumer. A replay hands `request` each frame's payload. `quit` is
+against the consumer. A replay can hand each frame's payload to
+`request_into` with a single buffer for the session. `quit` is
 reported, not acted on: the runner keeps answering and a window closes on its
 own terms, so a consumer tracks its own quit.
 

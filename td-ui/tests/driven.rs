@@ -883,6 +883,50 @@ fn text_reads_the_glyph_grid_and_frames_are_digested_and_paged() {
 }
 
 #[test]
+fn every_driven_reply_reuses_the_same_storage() {
+    let mut owned = Counter::new();
+    let mut reused = Counter::new();
+    let mut out = String::with_capacity(1024);
+    let ptr = out.as_ptr();
+    for (query, attempts) in [
+        ("1\t1\tactions", 0),
+        ("1\t2\tstate", 0),
+        ("1\t3\taction\tincrement", 0),
+        ("1\t18446744073709551615\tfocus\t1", 0),
+        ("1\t5\tdouble", 0),
+        ("1\t6\tkey\tff", 0),
+        ("1\t7\ttext", 2),
+        ("1\t8\tframe", 1),
+        ("1\t9\tframe-page\t0\t200", 1),
+        ("1\t10\tframe-page\t23040\t1", 1),
+        ("1\t11\taction\tadd\t5000", 0),
+        ("bad", 0),
+    ] {
+        reused.admission = td_alloc::Alloc::new(attempts);
+        driven::request_into(&mut reused, query.as_bytes(), &mut out);
+        assert_eq!(out, ask(&mut owned, query), "{query}");
+        assert_eq!(ptr, out.as_ptr(), "{query}");
+    }
+    assert_eq!(reused.count, 2);
+    assert!(reused.focused);
+}
+
+#[test]
+fn state_reserves_once_and_short_command_storage_prevents_effects() {
+    let mut counter = Counter::new();
+    counter.admission = td_alloc::Alloc::new(1);
+    assert!(ask(&mut counter, "1\t7\tstate").contains("\tok\t"));
+    assert_eq!(ask(&mut counter, "1\t8\tstate"), refusal(8, "limit"));
+    let mut out = String::from("old");
+    driven::request_into(&mut counter, b"1\t9\taction\tincrement", &mut out);
+    assert_eq!(out, refusal(9, "limit"));
+    assert_eq!(counter.count, 0);
+    driven::request_into(&mut counter, b"1\t9\taction\tincrement", &mut out);
+    assert_eq!(out, "1\t9\tok\tchanged");
+    assert_eq!(counter.count, 1);
+}
+
+#[test]
 fn the_seam_runs_behind_the_replay_runner() {
     let mut c = Counter::new();
     let mut stream = Vec::new();
