@@ -1,0 +1,30 @@
+[package]
+name = "td-js"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "td's own JavaScript engine for its browser; today its ECMAScript 2024 lexer"
+
+# Own workspace root, so cargo behaves the same from the main checkout as
+# from a worktree nested under it. The lexer allocates nothing and needs
+# only `core`; td-std and td-alloc join with the first stage that stores
+# anything (td-js/DESIGN.md, "Crates").
+[workspace]
+
+[lib]
+doctest = false
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

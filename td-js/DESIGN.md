@@ -1,11 +1,12 @@
 # td-js
 
-**Status: normative design; nothing of it is built yet.** Every passage
-states the target contract of td's own JavaScript engine and the web
-bindings td-web runs it through; "Stages" gives the order the parts
-land in and how large each is. A document that cites a passage here
-marks it "To come" until the stage that builds it lands, and each
-stage's landing amends this design where building it taught otherwise.
+**Status: normative design; of it, the lexer is built ("Lexer").**
+Every other passage states the target contract of td's own JavaScript
+engine and the web bindings td-web runs it through; "Stages" gives the
+order the parts land in and how large each is. A document that cites a
+passage here marks it "To come" until the stage that builds it lands,
+and each stage's landing amends this design where building it taught
+otherwise.
 
 td-js is an interpreter for the scripted web, written by td in safe
 Rust, so that td-web (td-web/DESIGN.md) can run a page's script without
@@ -79,6 +80,69 @@ they add no syscall and td-web's allowlist (applications/jail.md,
 processes ("Process model") change what td-web's own binary does. Their
 storage is td-alloc's, budgeted, and their sources are guarded paths of
 the allocation guard (td-alloc/DESIGN.md, "Adoption and enforcement").
+A dependency joins td-js's manifest with the stage that first needs it:
+the lexer needs only `core`.
+
+## Lexer
+
+The lexer takes the source as UTF-8 bytes, at most `MAX_SOURCE`,
+refusing anything else before the first token, and gives one token per
+call: what it is, its byte span, and whether a line terminator came
+before it, bare or inside a multi-line comment, which automatic
+semicolon insertion reads. It holds ECMA-262 §12 and the lexical part
+of Annex B: HTML-like comments in scripts but not modules, legacy octal
+literals and escapes and `\8` and `\9` outside strict code, and a
+hashbang line where a script or module may begin with one. An
+HTML-like close comment, `-->`, is a comment only after a line
+terminator, as B.1.1's grammar has it, so never on a script's first
+line.
+
+To come with `eval` in the core subset: the text of an `eval` or a
+`Function` is a string, and may hold a lone surrogate, which no UTF-8
+holds. One can stand only in a string, template, comment or regular
+expression literal, so that stage widens the lexer's input to admit an
+encoded lone surrogate there (generalized UTF-8, each surrogate in its
+three-byte form) and amends this passage; until then the lexer takes
+UTF-8 alone.
+
+The goal symbol is the caller's: each call says whether a `/` may begin
+a regular expression and whether a `}` closes a template substitution,
+as §12 has the syntactic grammar decide, and a checkpoint lets the
+parser lex the same text again under another goal. A regular
+expression's flags are checked there; its pattern is td-ecma-regex's.
+
+Nothing is allocated. A token reports the length in UTF-16 code units
+of its value (a name's, a string's, a template piece's cooked and raw
+values), and the caller has the value written into a buffer it sized
+from that length, so a value is decoded only when the parser keeps it.
+A numeric literal's value comes with its token: a decimal one from
+`core`'s correctly rounded parser, through a fixed buffer holding 800
+significant digits and one sticky digit for the rest, which rounds as
+the whole literal would since no halfway point between two doubles has
+more than 768; one in radix 2, 8 or 16 rounded from its leading bits,
+ties to even. A BigInt literal is its radix and span, for the BigInt
+stage to convert. A template piece with an escape that has no cooked
+value reports that escape, for the parser to refuse unless the template
+is tagged. Strict code's refusals come from the lexer once the parser
+has said the code is strict, and a string token keeps its first legacy
+escape, so a "use strict" directive after it can still refuse it.
+
+Errors are values with spans, and after one the lexer has moved past
+what it refused: a whole string or name holding a refused escape or
+character, a whole run of regular expression flags, the whole name
+after a number (one beginning with `n` included, where the number
+takes no BigInt suffix), and a lone `n` on such a number. It never
+recurses, and a token costs time linear in its length.
+
+Until td-unicode lands, identifiers are ASCII: a code point outside
+ASCII where only an identifier could stand (outside strings, templates,
+comments and regular expressions, and neither white space nor a line
+terminator) is refused with "identifiers outside ASCII are not
+supported yet", as is a `\u` escape naming one, except ZWNJ and ZWJ
+after a name's first character, which the grammar names itself. White
+space is tab, vertical tab, form feed, U+FEFF and the seventeen space
+separators, a set unchanged since Unicode 6.3; td-unicode's tables take
+over both when they land.
 
 ## Values and the heap
 
@@ -1007,6 +1071,7 @@ whatever its `credentials`, and no request a `referer`; a synchronous
 `XMLHttpRequest` is refused, and a script request past `SCRIPT_WAIT`
 fails; `localStorage` lasts the run alone at first; `alert`, `confirm`
 and `prompt` show nothing at first; no CSP report is sent, and a
-report-only policy is not read. The bounds above (`MAX_SOURCE`,
+report-only policy is not read; identifiers outside ASCII are refused
+until td-unicode lands. The bounds above (`MAX_SOURCE`,
 `MAX_STRING`, `MAX_FRAMES` and the rest) are the implementation limits
 the specifications leave to an engine.
