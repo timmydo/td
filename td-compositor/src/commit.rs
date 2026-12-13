@@ -151,6 +151,9 @@ pub(crate) enum SurfaceAction {
     InactiveBuffer {
         attached: Attached,
         charge: BufferCharge,
+        /// The surface's whole input region, for a commit that lands on a
+        /// subsurface given meanwhile.
+        input_region: Option<SharedInputRegion>,
     },
     CursorDetach {
         offset: (i32, i32),
@@ -301,6 +304,21 @@ fn apply_surface(
     }
     match step.action {
         SurfaceAction::Nothing => {}
+        // A role-less commit that waited in the client's queue while the
+        // surface was given a wl_subsurface: the client's latest contents
+        // for it, so they become the subsurface's.
+        SurfaceAction::InactiveDetach if runtime.has_subsurface_role(key) => {
+            runtime.detach_subsurface(key)?;
+        }
+        SurfaceAction::InactiveBuffer {
+            attached,
+            input_region,
+            ..
+        } if runtime.has_subsurface_role(key) => {
+            let contents = attached.contents(&DamageRegion::default(), runtime, key)?;
+            runtime.commit_subsurface_contents(key, Some(contents), Some(input_region))?;
+            give_back(&attached, sink)?;
+        }
         SurfaceAction::InactiveDetach => {
             runtime.detach_inactive_surface(key);
             sink(CommitEffect::Inactive {
@@ -308,7 +326,9 @@ fn apply_surface(
                 contents: None,
             })?;
         }
-        SurfaceAction::InactiveBuffer { attached, charge } => {
+        SurfaceAction::InactiveBuffer {
+            attached, charge, ..
+        } => {
             let contents = attached.surface()?;
             runtime.replace_inactive_surface(key, charge)?;
             sink(CommitEffect::Inactive {
@@ -809,6 +829,16 @@ fn merged_action(x: SurfaceAction, y: SurfaceAction) -> (SurfaceAction, Option<A
             None,
         ),
         (SubsurfaceInput { .. }, y @ SubsurfaceInput { .. }) => (y, None),
+        // A queued role-less buffer, then the subsurface the surface was
+        // given meanwhile: its buffer stays, read whole as its landing is.
+        (SurfaceAction::InactiveBuffer { attached, .. }, SubsurfaceInput { input_region }) => (
+            SubsurfaceBuffer {
+                attached,
+                damage: DamageRegion::default(),
+                input_region,
+            },
+            None,
+        ),
         // Any other pair: the later action is the surface's latest state.
         // A queued buffer it replaces goes back; a later buffer after a
         // queued null attach is read whole, since its client drew it for
@@ -845,6 +875,9 @@ fn merged_action(x: SurfaceAction, y: SurfaceAction) -> (SurfaceAction, Option<A
                 TileState { geometry, .. } | SurfaceAction::TileUnmap { geometry } => *geometry,
                 _ => None,
             };
+            // A later buffer's damage was drawn against a queued role-less
+            // buffer, which is never read either.
+            let unread = emptied || matches!(x, SurfaceAction::InactiveBuffer { .. });
             let replaced = match x {
                 TileBuffer { attached, .. }
                 | PopupBuffer { attached, .. }
@@ -861,7 +894,7 @@ fn merged_action(x: SurfaceAction, y: SurfaceAction) -> (SurfaceAction, Option<A
                     geometry,
                 } => TileBuffer {
                     attached,
-                    damage: if emptied {
+                    damage: if unread {
                         DamageRegion::default()
                     } else {
                         damage
@@ -877,7 +910,7 @@ fn merged_action(x: SurfaceAction, y: SurfaceAction) -> (SurfaceAction, Option<A
                     geometry,
                 } => PopupBuffer {
                     attached,
-                    damage: if emptied {
+                    damage: if unread {
                         DamageRegion::default()
                     } else {
                         damage
@@ -892,7 +925,7 @@ fn merged_action(x: SurfaceAction, y: SurfaceAction) -> (SurfaceAction, Option<A
                     input_region,
                 } => SubsurfaceBuffer {
                     attached,
-                    damage: if emptied {
+                    damage: if unread {
                         DamageRegion::default()
                     } else {
                         damage
@@ -935,7 +968,101 @@ impl SurfaceAction {
             SurfaceAction::SubsurfaceBuffer { input_region, .. } => {
                 SurfaceAction::SubsurfaceInput { input_region }
             }
+            // A role-less surface keeps its previous copy.
+            SurfaceAction::InactiveBuffer { .. } => SurfaceAction::Nothing,
             other => other,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(action: SurfaceAction, callbacks: Vec<u32>) -> CommitStep {
+        CommitStep::Surface(SurfaceStep {
+            target: Target {
+                key: SurfaceKey {
+                    client: 1,
+                    object: 6,
+                },
+                generation: 1,
+            },
+            action,
+            callbacks,
+            opaque_region: None,
+        })
+    }
+
+    /// A popup's dismissal stays in the queue to be told: a later commit
+    /// for the same surface is kept after it rather than folded into it,
+    /// and one after that folds into the later one.
+    #[test]
+    fn a_merge_keeps_a_queued_popup_dismissal() {
+        let mut queued = vec![step(SurfaceAction::PopupDismiss { attached: None }, vec![])];
+        let mut later = vec![step(SurfaceAction::Nothing, vec![9])];
+        merge(&mut queued, &mut later, &mut |_| Ok(())).unwrap();
+        let mut last = vec![step(SurfaceAction::Nothing, vec![10])];
+        merge(&mut queued, &mut last, &mut |_| Ok(())).unwrap();
+        let shape: Vec<(bool, Vec<u32>)> = queued
+            .iter()
+            .map(|step| match step {
+                CommitStep::Surface(step) => (
+                    matches!(step.action, SurfaceAction::PopupDismiss { .. }),
+                    step.callbacks.clone(),
+                ),
+                CommitStep::Subsurfaces(_) => (false, Vec::new()),
+            })
+            .collect();
+        assert_eq!(shape, [(true, vec![]), (false, vec![9, 10])]);
+    }
+
+    fn dmabuf(object: u32) -> Attached {
+        Attached {
+            object,
+            buffer: AttachedBuffer::Dmabuf {
+                serial: u64::from(object),
+                buffer: Arc::new(DmabufBuffer::for_test(4, 4, 64)),
+                lease: None,
+                fence: None,
+            },
+        }
+    }
+
+    /// A later subsurface buffer drew its damage against a queued role-less
+    /// buffer nobody read, so it is read whole; a later state-only
+    /// subsurface step keeps the role-less buffer, read whole.
+    #[test]
+    fn a_queued_roleless_buffer_is_read_whole_after_it() {
+        let mut damage = DamageRegion::default();
+        damage.add(crate::buffer::DamageRect::from_request(0, 0, 1, 1));
+        let roleless = || SurfaceAction::InactiveBuffer {
+            attached: dmabuf(40),
+            charge: BufferCharge::none(),
+            input_region: None,
+        };
+        let (merged, replaced) = merged_action(
+            roleless(),
+            SurfaceAction::SubsurfaceBuffer {
+                attached: dmabuf(41),
+                damage,
+                input_region: None,
+            },
+        );
+        assert!(matches!(
+            merged,
+            SurfaceAction::SubsurfaceBuffer { ref damage, .. } if damage.is_empty()
+        ));
+        assert_eq!(replaced.map(|attached| attached.object), Some(40));
+        let (merged, replaced) = merged_action(
+            roleless(),
+            SurfaceAction::SubsurfaceInput { input_region: None },
+        );
+        assert!(matches!(
+            merged,
+            SurfaceAction::SubsurfaceBuffer { ref attached, ref damage, .. }
+                if attached.object == 40 && damage.is_empty()
+        ));
+        assert!(replaced.is_none());
     }
 }

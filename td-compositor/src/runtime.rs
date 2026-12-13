@@ -1056,6 +1056,10 @@ pub struct Runtime {
     /// Surfaces whose next committed buffer is read whole: a fence expired
     /// on the buffer its damage was drawn against.
     read_whole: Vec<SurfaceKey>,
+    /// Surfaces given a `wl_subsurface` since their role ended or before
+    /// they had one: a commit decided while they were role-less applies to
+    /// the subsurface's contents (`has_subsurface_role`).
+    subsurface_roles: BTreeSet<SurfaceKey>,
     /// What runtime-applied commits left for each client's dispatch thread.
     client_mail: BTreeMap<u64, Vec<ClientMail>>,
     /// Effects of a runtime-applied commit, reused.
@@ -1327,6 +1331,7 @@ impl Runtime {
             lease_releases: BTreeMap::new(),
             held: Vec::new(),
             read_whole: Vec::new(),
+            subsurface_roles: BTreeSet::new(),
             client_mail: BTreeMap::new(),
             deferred_effects: Vec::new(),
             fence_expiries: BTreeMap::new(),
@@ -1448,6 +1453,7 @@ impl Runtime {
         self.held.retain(|held| held.client != client);
         self.client_mail.remove(&client);
         self.read_whole.retain(|key| key.client != client);
+        self.subsurface_roles.retain(|key| key.client != client);
         self.fence_expiries.remove(&client);
         self.disconnects.remove(&client);
     }
@@ -1480,6 +1486,20 @@ impl Runtime {
         let generation = self.next_surface_generation;
         self.next_surface_generation = generation.wrapping_add(1).max(1);
         self.surface_generations.insert(key, generation);
+        self.subsurface_roles.remove(&key);
+    }
+
+    /// `key` was given a `wl_subsurface`. Its role-less commits still
+    /// waiting in the client's queue were the client's latest contents
+    /// for it, so they apply to the subsurface when their turn comes, as
+    /// the copy they would have left would have been moved in.
+    pub(crate) fn give_subsurface_role(&mut self, key: SurfaceKey) {
+        self.subsurface_roles.insert(key);
+    }
+
+    /// Whether a role-less commit for `key` now lands on a subsurface.
+    pub(crate) fn has_subsurface_role(&self, key: SurfaceKey) -> bool {
+        self.subsurface_roles.contains(&key)
     }
 
     /// The menus a take-down cascaded over left the scene without a commit
@@ -1495,6 +1515,7 @@ impl Runtime {
     /// step recorded for it is one no later surface on the key is given.
     pub(crate) fn forget_surface(&mut self, key: SurfaceKey) {
         self.scene.forget_opaque_region(key);
+        self.subsurface_roles.remove(&key);
         self.surface_generations.remove(&key);
         self.read_whole.retain(|owed| *owed != key);
     }

@@ -170,7 +170,7 @@ impl ConfigureTracker {
     }
 
     #[cfg(test)]
-    fn outstanding(&self) -> Vec<u32> {
+    pub(crate) fn outstanding(&self) -> Vec<u32> {
         self.outstanding.iter().copied().collect()
     }
 

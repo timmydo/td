@@ -2085,7 +2085,8 @@ transaction goes to `Runtime::submit_commit`. A dmabuf step's fence is the
 sync file `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` exports from the buffer when the
 commit is decided — a synchronized child's when the child commits, so its
 parent's commit, which applies the cache, waits on what the buffer carried
-then; a role-less surface's commit waits on none, since nothing shows it.
+then. A role-less surface's commit waits too, though nothing shows it: a
+new `wl_subsurface` shows what its commits applied (below).
 A sync file already signalled when the commit is submitted holds nothing.
 
 A client's transactions apply in commit order, one queue per client. One
@@ -2108,11 +2109,34 @@ is bounded by the surfaces the client commits to while it waits, which
 is at most two fence bounds, and no client is disconnected for
 committing faster than its fences. The client's dispatch thread goes
 back to reading; it is never the thread that applies a held commit,
-because a client that sends nothing never reaches it. A role-less
-surface's copy follows the order its commits apply in, so while a null
-attach to one waits behind a held commit, giving that surface a
-subsurface role restores the copy the client already let go of, shown
-until the surface's next commit replaces it.
+because a client that sends nothing never reaches it.
+
+A role-less surface's copy follows the order its commits apply in. A new
+`wl_subsurface` moves the copy its applied commits left into the scene,
+and marks the surface (`Runtime::give_subsurface_role`, cleared when the
+surface is retired or destroyed): a role-less commit of it still waiting
+in the client's queue was the client's latest contents for it, so when
+its turn comes it applies to the subsurface — its buffer stored, or a
+null attach detaching — rather than to a copy nobody would show, with
+the input region the role-less commit carried. A later subsurface step
+that merges into such a queued buffer keeps it: a state-only one
+becomes that buffer read whole, and a later buffer is read whole, since
+its damage was drawn against a buffer nobody read. Since the parent's
+commit that maps the new association comes after it in the same queue,
+the subsurface first appears with the client's latest role-less
+contents, after their fence signalled. A role-less dmabuf whose fence
+passes its bound leaves the previous copy, and counts in the client's
+run of expiries like any other; neither its expiry nor its plain landing
+on a subsurface ends a run, while the buffer a later subsurface step
+merged into does, being a subsurface buffer then. The landing applies
+the input region its role-less commit carried, so a region-only commit
+made after it waits for the subsurface's next commit that carries a
+buffer or a region. A surface that
+becomes a cursor instead is retired, so a role-less commit still queued
+applies as a stale step, its buffer given back and its charge cleared,
+and the cursor shows the copy the applied commits left; the xdg role's
+refusal of a surface with a committed buffer counts a role-less buffer
+still queued.
 
 The fence waiter (`fence.rs`) is one thread. It takes the poll set from
 the runtime under its lock — every held commit's outstanding sync file,

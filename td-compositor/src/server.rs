@@ -559,6 +559,10 @@ struct SurfaceState {
     /// The region the last commit applied, which the scene holds too; kept
     /// here for the region quota.
     opaque_region: Option<SharedInputRegion>,
+    /// The last role-less commit decided attached a buffer: what
+    /// `inactive_contents` will hold once the client's queue applies it,
+    /// for the xdg role's buffer check.
+    roleless_buffer: bool,
     frame_callbacks: Vec<u32>,
     role: Option<SurfaceRole>,
     /// Current pixels before a role exists, or while a permanent subsurface
@@ -5490,9 +5494,14 @@ impl Client {
         let mut runtime = shared
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?;
-        // Under this hold, so a copy the runtime applied is the one restored.
+        // Under this hold, so a copy the runtime applied is the one restored
+        // and a role-less commit still queued lands on the subsurface.
         let mail = runtime.take_client_mail(self.id);
         self.apply_runtime_mail(mail);
+        runtime.give_subsurface_role(SurfaceKey {
+            client: self.id,
+            object: surface,
+        });
         self.restore_inactive_subsurface(surface, &mut runtime)
     }
 
@@ -6146,9 +6155,9 @@ impl Client {
                             )?);
                             // The fences it carries as it is committed; a
                             // synchronized child's were taken at its own
-                            // commit. A role-less surface shows nothing, so
-                            // its commit waits on none.
-                            if fence.is_none() && !inactive_contents {
+                            // commit. A role-less surface's waits too: a new
+                            // wl_subsurface shows what it applied.
+                            if fence.is_none() {
                                 *fence = self.export_fence(buffer)?;
                             }
                             BufferCharge::none()
@@ -6164,7 +6173,11 @@ impl Client {
                     self.mapped_charges.insert(id, charge);
                     self.mapped_total = next;
                     if inactive_contents {
-                        SurfaceAction::InactiveBuffer { attached, charge }
+                        SurfaceAction::InactiveBuffer {
+                            attached,
+                            charge,
+                            input_region: input_region.as_ref().map(Arc::clone),
+                        }
                     } else if subsurface {
                         SurfaceAction::SubsurfaceBuffer {
                             attached,
@@ -6213,6 +6226,11 @@ impl Client {
             current.input_region = input_region;
             current.opaque_region = state.opaque_region;
             current.inactive_contents = state.inactive_contents;
+            match &action {
+                SurfaceAction::InactiveBuffer { .. } => current.roleless_buffer = true,
+                SurfaceAction::InactiveDetach => current.roleless_buffer = false,
+                _ => {}
+            }
         }
         if matches!(action, SurfaceAction::Nothing)
             && frame_callbacks.is_empty()
@@ -6713,7 +6731,20 @@ impl Client {
                         }
                     };
                     match state.role {
-                        None => state.role = Some(SurfaceRole::Cursor),
+                        None => {
+                            state.role = Some(SurfaceRole::Cursor);
+                            // A role-less commit still waiting in the
+                            // client's queue applies as a stale step: its
+                            // buffer goes back, and the cursor shows the
+                            // copy the applied commits left.
+                            runtime.retire_surface(SurfaceKey {
+                                client: self.id,
+                                object: surface,
+                            });
+                            // And its charge, which the stale step will not
+                            // refund: a cursor is not charged per surface.
+                            self.clear_surface_charge(surface);
+                        }
                         Some(SurfaceRole::Cursor) => {}
                         Some(
                             SurfaceRole::Xdg(_)
@@ -7047,6 +7078,7 @@ impl Client {
                         return Err(format!("wl_surface {surface} already has a role"));
                     }
                     if state.inactive_contents.is_some()
+                        || state.roleless_buffer
                         || state
                             .pending_buffer
                             .as_ref()
@@ -16699,6 +16731,399 @@ mod tests {
                 ..
             }))
         ));
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// `mapped_popup` with the parent's initial configure acknowledged, so
+    /// the parent may take a buffer, and the dmabuf 60.
+    fn popup_with_ready_parent(
+        stem: &str,
+    ) -> (Client, UnixStream, Arc<Mutex<Runtime>>, PathBuf, PathBuf) {
+        let (mut client, peer, runtime, framebuffer_path, pool_path) = mapped_popup(stem);
+        let serial = match client.objects.get(&9) {
+            Some(Object::XdgSurface { configure, .. }) => {
+                configure.lock().unwrap().outstanding().last().copied()
+            }
+            _ => None,
+        }
+        .unwrap();
+        let mut ack = wire::Builder::new();
+        ack.u32(serial);
+        client
+            .dispatch(request(9, 4, ack).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        client
+            .insert(
+                60,
+                Object::Dmabuf(DmabufObject::new(DmabufBuffer::for_test(1, 1, 4096))),
+            )
+            .unwrap();
+        (client, peer, runtime, framebuffer_path, pool_path)
+    }
+
+    /// The FIFO in the other direction: the parent's map waits for its
+    /// fence, and the menu's commit made behind it waits too, applying
+    /// after the parent's.
+    #[test]
+    fn a_popup_commit_waits_behind_its_parents_held_map() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            popup_with_ready_parent("fence-parent");
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 5, 60).unwrap();
+        commit(&mut client).unwrap();
+        attach_surface(&mut client, 6, 7).unwrap();
+        frame(&mut client, 6, 72);
+        commit_surface_request(&mut client, 6);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.held_commits(88), 2);
+        assert_eq!(locked.held_frame_callbacks(88), 1, "the menu's waits");
+        assert_eq!(locked.surface_size(POPUP_PARENT_KEY), None);
+        signal(&mut fence);
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(locked.surface_size(POPUP_PARENT_KEY), Some((1, 1)));
+        assert_eq!(locked.surface_size(POPUP_KEY), Some((1, 1)));
+        assert_eq!(locked.held_frame_callbacks(88), 0);
+        drop(locked);
+        let _ = fs::remove_file(&framebuffer_path);
+        let _ = fs::remove_file(&pool_path);
+    }
+
+    /// A runtime-applied take-down refunds the menus it cascaded over on
+    /// the dispatch thread: mail it takes before its next request.
+    #[test]
+    fn a_runtime_applied_unmap_refunds_its_menus_by_mail() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            popup_with_ready_parent("fence-refund");
+        attach_surface(&mut client, 5, 60).unwrap();
+        commit(&mut client).unwrap();
+        assert!(
+            client.mapped_charges.contains_key(&6),
+            "the menu is charged"
+        );
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 5, 60).unwrap();
+        commit(&mut client).unwrap();
+        attach_surface(&mut client, 5, 0).unwrap();
+        commit(&mut client).unwrap();
+        assert_eq!(runtime.lock().unwrap().held_commits(88), 2);
+        signal(&mut fence);
+        runtime.lock().unwrap().poll_fences(Instant::now());
+        assert_eq!(runtime.lock().unwrap().surface_size(POPUP_KEY), None);
+        assert!(
+            client.mapped_charges.contains_key(&6),
+            "refunded off the dispatch thread"
+        );
+        frame(&mut client, 5, 90);
+        assert!(!client.mapped_charges.contains_key(&6));
+        let _ = fs::remove_file(&framebuffer_path);
+        let _ = fs::remove_file(&pool_path);
+    }
+
+    /// A fenced commit that merges into the queued one renews its bound:
+    /// the awaited commit expires at its own, the queued one waits on.
+    #[test]
+    fn a_fenced_merge_renews_the_queued_commits_bound() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-renew", 4096);
+        let start = Instant::now();
+        let _awaited = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        frame(&mut client, 5, 70);
+        commit_surface_request(&mut client, 5);
+        assert_eq!(runtime.lock().unwrap().held_commits(88), 2);
+        let _merged = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        let mut locked = runtime.lock().unwrap();
+        let mut steps = client.decide_commit(6, &mut locked);
+        let later = start + Duration::from_secs(2);
+        locked
+            .submit_commit(88, &mut steps, later, &mut |_| Ok(()))
+            .unwrap();
+        assert_eq!(locked.held_commits(88), 2, "merged");
+        locked.poll_fences(start + crate::fence::FENCE_BOUND + Duration::from_secs(1));
+        assert_eq!(locked.held_commits(88), 1, "the queued bound was renewed");
+        locked.poll_fences(later + crate::fence::FENCE_BOUND + Duration::from_secs(1));
+        assert_eq!(locked.held_commits(88), 0);
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The third expiry in a row reaches the client's configure worker,
+    /// which shuts its socket.
+    #[test]
+    fn the_configure_worker_shuts_the_socket_on_the_third_expiry() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-shutdown", 4096);
+        let subscription = runtime.lock().unwrap().subscribe(88).unwrap();
+        let (receiver, stop) = subscription.split();
+        let worker_runtime = Arc::clone(&runtime);
+        let configurations = Arc::clone(&client.configurations);
+        let outbound = Arc::clone(&client.outbound);
+        let deletes = Arc::clone(&client.pending_deletes);
+        let buffers = Arc::clone(&client.buffers);
+        let worker = thread::spawn(move || {
+            configure_worker(
+                receiver,
+                stop,
+                worker_runtime,
+                configurations,
+                outbound,
+                88,
+                deletes,
+                buffers,
+            )
+        });
+        let mut fences = Vec::new();
+        for _ in 0..crate::fence::MAX_FENCE_EXPIRIES {
+            fences.push(test_fence(&mut client));
+            attach_surface(&mut client, 6, 60).unwrap();
+            commit_surface_request(&mut client, 6);
+            let late = Instant::now() + crate::fence::FENCE_BOUND + Duration::from_secs(1);
+            runtime.lock().unwrap().poll_fences(late);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while !worker.is_finished() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker.is_finished(), "the worker ended the client");
+        worker.join().unwrap().unwrap();
+        assert!(client.outbound.lock().unwrap().disconnected);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A role-less surface's dmabuf commit waits for its fence like any
+    /// other, and a wl_subsurface given meanwhile shows it once it applies:
+    /// the queued role-less commit lands on the subsurface.
+    #[test]
+    fn a_roleless_dmabuf_waits_and_lands_on_a_new_subsurface() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-roleless", 4096);
+        let key = SurfaceKey {
+            client: 88,
+            object: 7,
+        };
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 7, 60).unwrap();
+        commit_surface_request(&mut client, 7);
+        assert_eq!(runtime.lock().unwrap().held_commits(88), 1, "held");
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        commit_surface_request(&mut client, 5);
+        assert_eq!(runtime.lock().unwrap().surface_size(key), None);
+        signal(&mut fence);
+        let mut locked = runtime.lock().unwrap();
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(locked.surface_size(key), Some((1, 1)));
+        assert_eq!(locked.leased_bytes(88), 4096);
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A role-less copy queued behind another surface's held commit, then
+    /// given a wl_subsurface, is the subsurface's contents when it
+    /// applies, and leaves no inactive reservation behind.
+    #[test]
+    fn a_queued_roleless_copy_lands_on_a_subsurface_given_meanwhile() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-roleless-shm", 4096);
+        let key = SurfaceKey {
+            client: 88,
+            object: 7,
+        };
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 7, 40).unwrap();
+        commit_surface_request(&mut client, 7);
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        commit_surface_request(&mut client, 5);
+        signal(&mut fence);
+        runtime.lock().unwrap().poll_fences(Instant::now());
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(key),
+            Some(&[0x21u8, 0x43, 0x65, 0][..])
+        );
+        // Destroying the wl_subsurface takes the copy back as inactive,
+        // which a stale reservation would refuse.
+        client
+            .dispatch(
+                request(31, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert_eq!(runtime.lock().unwrap().surface_size(key), None);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A queued role-less buffer survives the new subsurface's state-only
+    /// commit merging into it: the parent's commit applies the child's
+    /// cached input region, and the buffer still lands.
+    #[test]
+    fn a_queued_roleless_buffer_survives_its_subsurfaces_state_merge() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-roleless-merge", 4096);
+        let key = SurfaceKey {
+            client: 88,
+            object: 7,
+        };
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 7, 40).unwrap();
+        commit_surface_request(&mut client, 7);
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        let mut region = wire::Builder::new();
+        region.u32(0);
+        client
+            .dispatch(request(7, 5, region).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        commit_surface_request(&mut client, 7);
+        commit_surface_request(&mut client, 5);
+        assert_eq!(runtime.lock().unwrap().held_commits(88), 2);
+        signal(&mut fence);
+        runtime.lock().unwrap().poll_fences(Instant::now());
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(key),
+            Some(&[0x21u8, 0x43, 0x65, 0][..])
+        );
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A queued role-less null attach lands on the new subsurface too: the
+    /// copy the restore moved in goes.
+    #[test]
+    fn a_queued_roleless_detach_empties_a_subsurface_given_meanwhile() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-roleless-detach", 4096);
+        let key = SurfaceKey {
+            client: 88,
+            object: 7,
+        };
+        attach_surface(&mut client, 7, 40).unwrap();
+        commit_surface_request(&mut client, 7);
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 7, 0).unwrap();
+        commit_surface_request(&mut client, 7);
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        assert!(
+            runtime.lock().unwrap().surface_bytes(key).is_some(),
+            "restored"
+        );
+        commit_surface_request(&mut client, 5);
+        signal(&mut fence);
+        runtime.lock().unwrap().poll_fences(Instant::now());
+        assert_eq!(runtime.lock().unwrap().surface_size(key), None);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The mark ends with the role: after the wl_subsurface is destroyed, a
+    /// role-less commit is a copy the client keeps again, not the scene's.
+    #[test]
+    fn a_destroyed_subsurface_takes_role_less_commits_back() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-roleless-unmark", 4096);
+        let key = SurfaceKey {
+            client: 88,
+            object: 7,
+        };
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        client
+            .dispatch(
+                request(31, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        attach_surface(&mut client, 7, 41).unwrap();
+        commit_surface_request(&mut client, 7);
+        assert_eq!(runtime.lock().unwrap().surface_size(key), None);
+        assert!(matches!(
+            client.objects.get(&7),
+            Some(Object::Surface(SurfaceState {
+                inactive_contents: Some(_),
+                ..
+            }))
+        ));
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A role-less buffer still queued counts as committed for the xdg
+    /// role's check, as an applied one does.
+    #[test]
+    fn a_queued_roleless_buffer_refuses_an_xdg_role() {
+        let (mut client, _peer, _runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-roleless-xdg", 4096);
+        let _fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 7, 40).unwrap();
+        commit_surface_request(&mut client, 7);
+        client.insert(12, Object::XdgWmBase).unwrap();
+        let mut xdg_surface = wire::Builder::new();
+        xdg_surface.u32(13);
+        xdg_surface.u32(7);
+        assert!(client
+            .dispatch(request(12, 2, xdg_surface).unwrap(), &mut VecDeque::new())
+            .is_err());
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A role-less dmabuf whose fence passes its bound leaves the previous
+    /// copy, which a new wl_subsurface then shows.
+    #[test]
+    fn an_expired_roleless_dmabuf_keeps_the_previous_copy() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-roleless-expiry", 4096);
+        let key = SurfaceKey {
+            client: 88,
+            object: 7,
+        };
+        attach_surface(&mut client, 7, 40).unwrap();
+        commit_surface_request(&mut client, 7);
+        let _fence = test_fence(&mut client);
+        attach_surface(&mut client, 7, 60).unwrap();
+        commit_surface_request(&mut client, 7);
+        let late = Instant::now() + crate::fence::FENCE_BOUND + Duration::from_secs(1);
+        runtime.lock().unwrap().poll_fences(late);
+        assert_eq!(runtime.lock().unwrap().held_commits(88), 0);
+        assert_eq!(runtime.lock().unwrap().leased_bytes(88), 0, "given back");
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        client
+            .dispatch(
+                request(31, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        commit_surface_request(&mut client, 5);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(key),
+            Some(&[0x21u8, 0x43, 0x65, 0][..])
+        );
+        // It counted: two more role-less expiries make three in a row.
+        client
+            .insert(8, Object::Surface(SurfaceState::default()))
+            .unwrap();
+        for _ in 1..crate::fence::MAX_FENCE_EXPIRIES {
+            assert!(!runtime.lock().unwrap().take_disconnect(88));
+            let _fence = test_fence(&mut client);
+            attach_surface(&mut client, 8, 60).unwrap();
+            commit_surface_request(&mut client, 8);
+            let late = Instant::now() + crate::fence::FENCE_BOUND + Duration::from_secs(1);
+            runtime.lock().unwrap().poll_fences(late);
+        }
+        assert!(runtime.lock().unwrap().take_disconnect(88));
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
     }
