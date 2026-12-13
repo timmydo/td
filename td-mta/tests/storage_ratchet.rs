@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-//! Callers reach the storage backend through `src/storage.rs`. A file outside
-//! `src/postgres*` and `src/storage.rs` that still names a crate `postgres_*`
-//! module is listed here with the module and its reason, and the list only
-//! shrinks.
+//! Callers reach the storage backend through `src/storage.rs`. A file under
+//! `src/` that `skipped` does not cover and that still names a crate
+//! `postgres_*` module is listed here with the module and its reason, and the
+//! list only shrinks.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -155,7 +155,7 @@ fn violations(found: &[(String, String, usize)], specific: &[(&str, &str, &str)]
         out.push("a module is listed twice in POSTGRES_SPECIFIC".to_owned());
     }
     for (path, module, reason) in specific {
-        if reason.is_empty() {
+        if reason.trim().is_empty() {
             out.push(format!("{path}: {module} needs a reason"));
         }
     }
@@ -177,7 +177,7 @@ fn violations(found: &[(String, String, usize)], specific: &[(&str, &str, &str)]
 }
 
 #[test]
-fn list_violations_are_found_on_synthetic_lists() {
+fn list_violations_are_found_on_a_synthetic_list() {
     let found = |rows: &[(&str, &str)]| -> Vec<(String, String, usize)> {
         rows.iter()
             .map(|(path, module)| ((*path).to_owned(), (*module).to_owned(), 1))
@@ -205,6 +205,11 @@ fn list_violations_are_found_on_synthetic_lists() {
     let errors = violations(&found(&[("src/a.rs", "postgres_x")]), doubled);
     assert!(errors.contains(&"a module is listed twice in POSTGRES_SPECIFIC".to_owned()));
     assert!(errors.contains(&"src/a.rs: postgres_x needs a reason".to_owned()));
+    let blank = &[("src/a.rs", "postgres_x", " \t")][..];
+    assert_eq!(
+        violations(&found(&[("src/a.rs", "postgres_x")]), blank),
+        ["src/a.rs: postgres_x needs a reason"]
+    );
 }
 
 #[test]
