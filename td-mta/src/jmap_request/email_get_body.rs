@@ -169,7 +169,7 @@ pub(crate) fn write_with_evidence(
     selection: (&Selection, Options),
     clock: &dyn Clock,
     work: &mut Meter,
-    evidence: Option<&crate::postgres_mime_evidence::Evidence>,
+    evidence: Option<&crate::storage::mime_evidence::Evidence>,
 ) -> Result<(), Error> {
     let result = write_verified_inner(output, pin, limits, selection, clock, work, evidence);
     output.check()?;
@@ -259,11 +259,11 @@ fn write_verified_inner(
     selection: (&Selection, Options),
     clock: &dyn Clock,
     work: &mut Meter,
-    evidence: Option<&crate::postgres_mime_evidence::Evidence>,
+    evidence: Option<&crate::storage::mime_evidence::Evidence>,
 ) -> Result<(), Error> {
     output.check()?;
     pin.check_deadline().map_err(storage)?;
-    if pin.len() > crate::postgres_body::MAX_BODY_BYTES {
+    if pin.len() > crate::storage::body::MAX_BODY_BYTES {
         return Err(Error::StorageCapacity);
     }
     let (selected, options) = selection;

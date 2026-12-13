@@ -199,11 +199,11 @@ impl Worker<'_, '_, '_, '_, '_> {
     fn search_page(
         &mut self,
         view: &mut dyn super::MailRead,
-        query: crate::postgres_read::EmailQuery,
+        query: crate::storage::read::EmailQuery,
         search: &mut super::email_search::Search,
         limits: &crate::limits::Limits,
-    ) -> Result<(crate::postgres_read::EmailPage, u64), Error> {
-        use crate::postgres_read::EmailPage;
+    ) -> Result<(crate::storage::read::EmailPage, u64), Error> {
+        use crate::storage::read::EmailPage;
         let mut timer = crate::performance::Timer::start(crate::performance::Phase::JmapSearch);
         if search.matched() {
             let result = view.query(query);
@@ -227,7 +227,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             .ids
             .try_reserve_exact(query.limit)
             .map_err(|_| Error::StorageCapacity)?;
-        let pattern = if crate::postgres_search::compatible(limits) {
+        let pattern = if crate::storage::search::compatible(limits) {
             search.candidate_pattern()?
         } else {
             None
@@ -238,7 +238,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             self.check()?;
             super::email_search::charge(&mut work, clock.as_ref(), batch as u64)?;
             let page = view.search_candidates(
-                crate::postgres_read::EmailQuery {
+                crate::storage::read::EmailQuery {
                     position: offset,
                     limit: batch,
                     calculate_total: false,
@@ -252,7 +252,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             offset = offset
                 .checked_add(page.ids.len() as u64)
                 .ok_or(Error::StorageCapacity)?;
-            'candidates: for window in page.ids.chunks(crate::postgres_body::MAX_METADATA_IDS) {
+            'candidates: for window in page.ids.chunks(crate::storage::body::MAX_METADATA_IDS) {
                 view.prefetch_metadata(
                     self.budget,
                     window,
@@ -314,7 +314,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         arguments: Arguments,
         limits: &crate::limits::Limits,
     ) -> Result<Range<u64>, Error> {
-        use crate::postgres_read::{EmailQuery, EmailScope};
+        use crate::storage::read::{EmailQuery, EmailScope};
         self.check()?;
         let query = EmailQuery {
             scope: match arguments.mailbox {

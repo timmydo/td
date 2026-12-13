@@ -96,31 +96,31 @@ impl SubmissionCreator for Service {
             3 => self.clock.0.store(95, Ordering::Relaxed),
             4 => {
                 return Err(sending::Error::Input(
-                    crate::postgres_submission_input::Error::State,
+                    crate::storage::submission_input::Error::State,
                 ))
             }
             5 => {
                 return Err(sending::Error::Input(
-                    crate::postgres_submission_input::Error::Envelope(
+                    crate::storage::submission_input::Error::Envelope(
                         crate::submission_envelope::Error::NoRecipients,
                     ),
                 ))
             }
             6 => {
                 return Err(sending::Error::Input(
-                    crate::postgres_submission_input::Error::Envelope(
+                    crate::storage::submission_input::Error::Envelope(
                         crate::submission_envelope::Error::TooManyRecipients,
                     ),
                 ))
             }
             7 => {
                 return Err(sending::Error::Input(
-                    crate::postgres_submission_input::Error::Identity,
+                    crate::storage::submission_input::Error::Identity,
                 ))
             }
             8 => {
                 return Err(sending::Error::Input(
-                    crate::postgres_submission_input::Error::Envelope(
+                    crate::storage::submission_input::Error::Envelope(
                         crate::submission_envelope::Error::ForbiddenFrom,
                     ),
                 ))
@@ -134,17 +134,17 @@ impl SubmissionCreator for Service {
             11 => return Err(sending::Error::Admission(ports::Error::Capacity)),
             12 => {
                 return Err(sending::Error::Input(
-                    crate::postgres_submission_input::Error::Read(
-                        crate::postgres_read::Error::Connection(
-                            crate::postgres_probe::Error::Transport,
+                    crate::storage::submission_input::Error::Read(
+                        crate::storage::read::Error::Connection(
+                            crate::storage::probe::Error::Transport,
                         ),
                     ),
                 ))
             }
             13 | 14 => {
                 return Err(sending::Error::Input(
-                    crate::postgres_submission_input::Error::Read(
-                        crate::postgres_read::Error::Body(crate::postgres_body::Error::Read(
+                    crate::storage::submission_input::Error::Read(
+                        crate::storage::read::Error::Body(crate::storage::body::Error::Read(
                             if self.create_mode == 13 {
                                 ports::Error::Deadline
                             } else {
@@ -795,12 +795,12 @@ fn send_batch_rejects_update_and_destroy_first_calls_before_effects() {
 impl crate::jmap_request::dispatch::SubmissionCanceler for Service {
     fn cancel(
         &self,
-        input: crate::postgres_http_cancellations::Input,
+        input: crate::storage::http_cancellations::Input,
         meter: &mut Meter,
-    ) -> Result<crate::postgres_submission_cancel::Outcome, crate::postgres_http_cancellations::Error>
+    ) -> Result<crate::storage::submission_cancel::Outcome, crate::storage::http_cancellations::Error>
     {
         use crate::{
-            postgres_http_cancellations::Error as Http, postgres_submission_cancel as cancel,
+            storage::http_cancellations::Error as Http, storage::submission_cancel as cancel,
         };
         assert_eq!(input.account, ACCOUNT);
         assert_eq!(input.device, DEVICE);

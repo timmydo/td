@@ -210,6 +210,7 @@ pub mod smtp_storage;
 pub mod smtp_wire;
 pub mod spf;
 pub(crate) mod spf_dns;
+pub mod storage;
 pub mod store_fs;
 pub mod store_paths;
 pub mod sync;

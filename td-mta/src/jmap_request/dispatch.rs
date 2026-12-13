@@ -402,7 +402,7 @@ pub fn run_with_postgres_read<'state, 'c, 's, 'sr, 'a>(
     plan: response::Plan<'state>,
     retention: ResponseRetention<'c, 's, 'sr, 'a>,
     execution: ports::Deadline,
-    snapshot: &mut crate::postgres_read::Snapshot<'_>,
+    snapshot: &mut crate::storage::read::Snapshot<'_>,
     clock: &crate::clock::RuntimeClock,
     email_updates: bool,
 ) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
@@ -438,16 +438,16 @@ fn reborrow_read<'short, 'long: 'short>(
 }
 
 // One authenticated snapshot supplies every passive method in a read batch.
-trait MailRead: crate::email_response::Source<Error = crate::postgres_read::Error> {
+trait MailRead: crate::email_response::Source<Error = crate::storage::read::Error> {
     fn replica_inventory(
         &mut self,
-        cursor: Option<crate::postgres_read::ReplicaInventoryCursor>,
+        cursor: Option<crate::storage::read::ReplicaInventoryCursor>,
         maximum: usize,
-    ) -> Result<crate::postgres_read::ReplicaInventoryPage, Error>;
+    ) -> Result<crate::storage::read::ReplicaInventoryPage, Error>;
     fn replica_metadata(
         &mut self,
         id: crate::ids::EmailId,
-    ) -> Result<Option<crate::postgres_body::Metadata>, Error>;
+    ) -> Result<Option<crate::storage::body::Metadata>, Error>;
     fn prefetch_metadata(
         &mut self,
         admission: &dyn td_alloc::Reservations,
@@ -464,24 +464,24 @@ trait MailRead: crate::email_response::Source<Error = crate::postgres_read::Erro
     ) -> Result<bool, Error>;
     fn identity(&self) -> ports::ViewIdentity;
     fn check(&mut self) -> Result<(), Error>;
-    fn mailboxes(&mut self) -> Result<Vec<crate::postgres_mailboxes::Mailbox>, Error>;
+    fn mailboxes(&mut self) -> Result<Vec<crate::storage::mailboxes::Mailbox>, Error>;
     fn query(
         &mut self,
-        query: crate::postgres_read::EmailQuery,
-    ) -> Result<crate::postgres_read::EmailPage, Error>;
+        query: crate::storage::read::EmailQuery,
+    ) -> Result<crate::storage::read::EmailPage, Error>;
     fn search_candidates(
         &mut self,
-        query: crate::postgres_read::EmailQuery,
+        query: crate::storage::read::EmailQuery,
         pattern: Option<&str>,
-    ) -> Result<crate::postgres_read::EmailPage, Error>;
+    ) -> Result<crate::storage::read::EmailPage, Error>;
     fn query_submissions(
         &mut self,
-        query: crate::postgres_read::SubmissionQuery,
-    ) -> Result<crate::postgres_read::SubmissionPage, Error>;
+        query: crate::storage::read::SubmissionQuery,
+    ) -> Result<crate::storage::read::SubmissionPage, Error>;
     fn submission(
         &mut self,
         id: crate::ids::SubmissionId,
-    ) -> Result<Option<crate::postgres_read::SubmissionMetadata>, Error>;
+    ) -> Result<Option<crate::storage::read::SubmissionMetadata>, Error>;
     fn changes(
         &mut self,
         kind: crate::sync::DataType,
@@ -502,19 +502,19 @@ trait MailRead: crate::email_response::Source<Error = crate::postgres_read::Erro
         output: &mut dyn EmailOutput,
     ) -> Result<(), Error>;
 }
-impl MailRead for crate::postgres_read::Snapshot<'_> {
+impl MailRead for crate::storage::read::Snapshot<'_> {
     fn replica_inventory(
         &mut self,
-        cursor: Option<crate::postgres_read::ReplicaInventoryCursor>,
+        cursor: Option<crate::storage::read::ReplicaInventoryCursor>,
         maximum: usize,
-    ) -> Result<crate::postgres_read::ReplicaInventoryPage, Error> {
+    ) -> Result<crate::storage::read::ReplicaInventoryPage, Error> {
         self.replica_inventory(cursor, maximum)
             .map_err(postgres_read_error)
     }
     fn replica_metadata(
         &mut self,
         id: crate::ids::EmailId,
-    ) -> Result<Option<crate::postgres_body::Metadata>, Error> {
+    ) -> Result<Option<crate::storage::body::Metadata>, Error> {
         self.email(id).map_err(postgres_read_error)
     }
 
@@ -564,7 +564,7 @@ impl MailRead for crate::postgres_read::Snapshot<'_> {
             self.check().map_err(postgres_read_error)?;
             return Ok(result);
         }
-        if metadata.body.length > crate::postgres_body::MAX_BODY_BYTES {
+        if metadata.body.length > crate::storage::body::MAX_BODY_BYTES {
             return Err(Error::StorageCapacity);
         }
         let turns = metadata.body.length.div_ceil(4096);
@@ -594,33 +594,33 @@ impl MailRead for crate::postgres_read::Snapshot<'_> {
     fn check(&mut self) -> Result<(), Error> {
         self.check().map_err(postgres_read_error)
     }
-    fn mailboxes(&mut self) -> Result<Vec<crate::postgres_mailboxes::Mailbox>, Error> {
+    fn mailboxes(&mut self) -> Result<Vec<crate::storage::mailboxes::Mailbox>, Error> {
         self.mailbox_listing().map_err(postgres_read_error)
     }
     fn query(
         &mut self,
-        query: crate::postgres_read::EmailQuery,
-    ) -> Result<crate::postgres_read::EmailPage, Error> {
+        query: crate::storage::read::EmailQuery,
+    ) -> Result<crate::storage::read::EmailPage, Error> {
         self.query_emails(query).map_err(postgres_read_error)
     }
     fn search_candidates(
         &mut self,
-        query: crate::postgres_read::EmailQuery,
+        query: crate::storage::read::EmailQuery,
         pattern: Option<&str>,
-    ) -> Result<crate::postgres_read::EmailPage, Error> {
+    ) -> Result<crate::storage::read::EmailPage, Error> {
         self.search_candidates(query, pattern)
             .map_err(postgres_read_error)
     }
     fn query_submissions(
         &mut self,
-        query: crate::postgres_read::SubmissionQuery,
-    ) -> Result<crate::postgres_read::SubmissionPage, Error> {
+        query: crate::storage::read::SubmissionQuery,
+    ) -> Result<crate::storage::read::SubmissionPage, Error> {
         self.query_submissions(query).map_err(postgres_read_error)
     }
     fn submission(
         &mut self,
         id: crate::ids::SubmissionId,
-    ) -> Result<Option<crate::postgres_read::SubmissionMetadata>, Error> {
+    ) -> Result<Option<crate::storage::read::SubmissionMetadata>, Error> {
         self.submission(id).map_err(postgres_read_error)
     }
     fn changes(
@@ -669,7 +669,7 @@ impl MailRead for crate::postgres_read::Snapshot<'_> {
                 && projection
                     .selection
                     .header_names()
-                    .all(|name| crate::postgres_summaries::field_index(name).is_some())
+                    .all(|name| crate::storage::summaries::field_index(name).is_some())
             {
                 if let Some(fields) = self
                     .summary(metadata, projection.limits.header_bytes)
@@ -677,7 +677,7 @@ impl MailRead for crate::postgres_read::Snapshot<'_> {
                 {
                     for name in projection.selection.header_names() {
                         let index =
-                            crate::postgres_summaries::field_index(name).ok_or(Error::State)?;
+                            crate::storage::summaries::field_index(name).ok_or(Error::State)?;
                         let bytes = fields.get(index).ok_or(Error::State)?;
                         for piece in [b",\"".as_slice(), name, b"\":".as_slice(), bytes.as_slice()]
                         {
@@ -751,7 +751,7 @@ impl MailRead for crate::postgres_read::Snapshot<'_> {
                     return Ok(());
                 }
             }
-            if metadata.body.length > crate::postgres_body::MAX_BODY_BYTES {
+            if metadata.body.length > crate::storage::body::MAX_BODY_BYTES {
                 return Err(Error::StorageCapacity);
             }
             let turns = metadata.body.length.div_ceil(4096);
@@ -826,8 +826,8 @@ fn projection_stop(stop: crate::admission::work::Stop) -> Error {
 }
 struct HeaderCapture<'a, 'b> {
     output: &'a mut dyn EmailOutput,
-    cache: Option<&'a mut crate::postgres_header_cache::Cache>,
-    capture: &'b mut Option<crate::postgres_header_cache::Capture>,
+    cache: Option<&'a mut crate::storage::header_cache::Cache>,
+    capture: &'b mut Option<crate::storage::header_cache::Capture>,
 }
 impl EmailOutput for HeaderCapture<'_, '_> {
     fn check(&mut self) -> Result<(), Error> {
@@ -844,23 +844,23 @@ impl EmailOutput for HeaderCapture<'_, '_> {
         Ok(())
     }
 }
-fn postgres_read_error(error: crate::postgres_read::Error) -> Error {
-    use crate::postgres_read::Error as Read;
+fn postgres_read_error(error: crate::storage::read::Error) -> Error {
+    use crate::storage::read::Error as Read;
     match error {
-        Read::Connection(crate::postgres_probe::Error::Deadline)
-        | Read::Mailboxes(crate::postgres_mailboxes::Error::Connection(
-            crate::postgres_probe::Error::Deadline,
+        Read::Connection(crate::storage::probe::Error::Deadline)
+        | Read::Mailboxes(crate::storage::mailboxes::Error::Connection(
+            crate::storage::probe::Error::Deadline,
         ))
-        | Read::Body(crate::postgres_body::Error::Connection(
-            crate::postgres_probe::Error::Deadline,
+        | Read::Body(crate::storage::body::Error::Connection(
+            crate::storage::probe::Error::Deadline,
         ))
-        | Read::Body(crate::postgres_body::Error::Read(ports::Error::Deadline)) => {
+        | Read::Body(crate::storage::body::Error::Read(ports::Error::Deadline)) => {
             Error::ExecutionDeadline
         }
         Read::Busy => Error::StorageBusy,
         Read::Capacity
-        | Read::Mailboxes(crate::postgres_mailboxes::Error::Capacity)
-        | Read::Body(crate::postgres_body::Error::Capacity) => Error::StorageCapacity,
+        | Read::Mailboxes(crate::storage::mailboxes::Error::Capacity)
+        | Read::Body(crate::storage::body::Error::Capacity) => Error::StorageCapacity,
         Read::Output(error) => mailbox_get::storage(error),
         Read::Changes(error) => object_changes::changes(error),
         _ => Error::Storage(ports::Error::Invalid),
@@ -1615,9 +1615,9 @@ pub(super) mod tests {
     #[test]
     fn postgres_deadline_classification_preserves_nested_mailbox_expiry() {
         assert_eq!(
-            postgres_read_error(crate::postgres_read::Error::Mailboxes(
-                crate::postgres_mailboxes::Error::Connection(
-                    crate::postgres_probe::Error::Deadline
+            postgres_read_error(crate::storage::read::Error::Mailboxes(
+                crate::storage::mailboxes::Error::Connection(
+                    crate::storage::probe::Error::Deadline
                 ),
             )),
             Error::ExecutionDeadline,
@@ -1626,17 +1626,17 @@ pub(super) mod tests {
     #[test]
     fn postgres_body_deadline_and_capacity_keep_their_classification() {
         for error in [
-            crate::postgres_body::Error::Connection(crate::postgres_probe::Error::Deadline),
-            crate::postgres_body::Error::Read(ports::Error::Deadline),
+            crate::storage::body::Error::Connection(crate::storage::probe::Error::Deadline),
+            crate::storage::body::Error::Read(ports::Error::Deadline),
         ] {
             assert_eq!(
-                postgres_read_error(crate::postgres_read::Error::Body(error)),
+                postgres_read_error(crate::storage::read::Error::Body(error)),
                 Error::ExecutionDeadline
             );
         }
         assert_eq!(
-            postgres_read_error(crate::postgres_read::Error::Body(
-                crate::postgres_body::Error::Capacity
+            postgres_read_error(crate::storage::read::Error::Body(
+                crate::storage::body::Error::Capacity
             )),
             Error::StorageCapacity
         );

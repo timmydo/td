@@ -3,7 +3,7 @@ use super::{push::Children, Error, Worker};
 use crate::{
     email_response::Stored,
     ids::EmailId,
-    postgres_read::{ReplicaInventoryCursor, MAX_REPLICA_INVENTORY_PAGE},
+    storage::read::{ReplicaInventoryCursor, MAX_REPLICA_INVENTORY_PAGE},
     sync::{DataState, DataType},
     wire,
 };
@@ -132,7 +132,7 @@ impl Worker<'_, '_, '_, '_, '_> {
     ) -> Result<Range<u64>, Error> {
         let mut timer =
             crate::performance::Timer::start(crate::performance::Phase::ReplicaMetadata);
-        let maximum = maximum.min(crate::postgres_body::MAX_METADATA_IDS);
+        let maximum = maximum.min(crate::storage::body::MAX_METADATA_IDS);
         let mut fields = Children::new(arguments, scan::Kind::Object)?;
         let (mut account, mut ids) = (None, None);
         while let Some(item) = fields.next(self)? {

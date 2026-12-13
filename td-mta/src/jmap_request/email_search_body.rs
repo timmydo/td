@@ -120,7 +120,7 @@ fn walk(
 ) -> Result<(), Error> {
     search.reset();
     pin.check_deadline().map_err(storage)?;
-    if pin.len() > crate::postgres_body::MAX_BODY_BYTES {
+    if pin.len() > crate::storage::body::MAX_BODY_BYTES {
         return Err(Error::StorageCapacity);
     }
     if limits.mime_parts == 0 {

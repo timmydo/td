@@ -264,8 +264,8 @@ impl Worker<'_, '_, '_, '_, '_> {
             if all {
                 match &mut view {
                     View::Postgres(view) => {
-                        let page = view.query(crate::postgres_read::EmailQuery {
-                            scope: crate::postgres_read::EmailScope::All,
+                        let page = view.query(crate::storage::read::EmailQuery {
+                            scope: crate::storage::read::EmailScope::All,
                             after: None,
                             before: None,
                             ascending: true,
@@ -308,10 +308,10 @@ impl Worker<'_, '_, '_, '_, '_> {
             let mut first = true;
             let mut ids = td_alloc::BudgetVec::with_capacity(
                 self.budget,
-                crate::postgres_body::MAX_METADATA_IDS,
+                crate::storage::body::MAX_METADATA_IDS,
             )
             .map_err(|_| Error::ResponseCapacity)?;
-            for window in requested.chunks_mut(crate::postgres_body::MAX_METADATA_IDS) {
+            for window in requested.chunks_mut(crate::storage::body::MAX_METADATA_IDS) {
                 ids.clear();
                 for id in window.iter().filter_map(|item| item.id) {
                     ids.try_push(id).map_err(|_| Error::ResponseCapacity)?;

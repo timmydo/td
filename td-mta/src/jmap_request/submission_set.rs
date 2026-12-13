@@ -6,8 +6,9 @@ use crate::{
     format::Sequence,
     ids::DeviceId,
     ports::{self, Clock},
-    postgres_http_submissions as sending, postgres_http_updates as filing,
-    postgres_submissions as submissions,
+    storage::http_submissions as sending,
+    storage::http_updates as filing,
+    storage::submissions,
     store_fs::{CommitError, EmailUpdateCompletion, EmailUpdateResult, UploadError},
     submission_request,
     sync::{DataState, DataType},
@@ -257,7 +258,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             }
             Err(
                 sending::Error::Publication(submissions::Error::State)
-                | sending::Error::Input(crate::postgres_submission_input::Error::State)
+                | sending::Error::Input(crate::storage::submission_input::Error::State)
                 | sending::Error::Admission(ports::Error::Conflict),
             ) if expected.is_some() => return Err(Error::StateMismatch),
             Err(error) => {
@@ -368,15 +369,15 @@ impl Worker<'_, '_, '_, '_, '_> {
 }
 fn creation_method_error(error: sending::Error) -> Option<Error> {
     use crate::{
-        postgres_probe::Error as Connection, postgres_read::Error as Read,
-        postgres_submission_input::Error as Input, submission_envelope::Error as Envelope,
+        storage::probe::Error as Connection, storage::read::Error as Read,
+        storage::submission_input::Error as Input, submission_envelope::Error as Envelope,
     };
     let port = match error {
         sending::Error::Admission(error)
         | sending::Error::Input(Input::Work(error) | Input::Envelope(Envelope::Policy(error)))
         | sending::Error::Publication(submissions::Error::Work(error)) => Some(error),
         sending::Error::Input(Input::Read(
-            Read::Output(error) | Read::Body(crate::postgres_body::Error::Read(error)),
+            Read::Output(error) | Read::Body(crate::storage::body::Error::Read(error)),
         )) => Some(error),
         _ => None,
     };
@@ -393,7 +394,7 @@ fn creation_method_error(error: sending::Error) -> Option<Error> {
     }
     match error {
         sending::Error::Input(Input::Read(
-            Read::Body(crate::postgres_body::Error::Connection(Connection::Deadline))
+            Read::Body(crate::storage::body::Error::Connection(Connection::Deadline))
             | Read::Connection(Connection::Deadline),
         ))
         | sending::Error::Publication(submissions::Error::Connection(Connection::Deadline)) => {
@@ -401,7 +402,7 @@ fn creation_method_error(error: sending::Error) -> Option<Error> {
         }
         sending::Error::Input(Input::Read(
             Read::Busy
-            | Read::Body(crate::postgres_body::Error::Connection(
+            | Read::Body(crate::storage::body::Error::Connection(
                 Connection::Transport | Connection::Database,
             ))
             | Read::Connection(Connection::Transport | Connection::Database),
@@ -411,7 +412,7 @@ fn creation_method_error(error: sending::Error) -> Option<Error> {
         )) => Some(Error::StorageBusy),
         sending::Error::Input(
             Input::Capacity
-            | Input::Read(Read::Capacity | Read::Body(crate::postgres_body::Error::Capacity)),
+            | Input::Read(Read::Capacity | Read::Body(crate::storage::body::Error::Capacity)),
         )
         | sending::Error::Publication(submissions::Error::Capacity) => Some(Error::StorageCapacity),
         _ => None,
@@ -423,14 +424,14 @@ fn write_creation_error(
     maximum: usize,
 ) -> Result<(), Error> {
     use crate::{
-        postgres_submission_input::Error as Input,
+        storage::submission_input::Error as Input,
         submission_envelope::{Error as Envelope, Field},
     };
     let (kind, properties) = match error {
         sending::Error::Publication(submissions::Error::Quota) => ("overQuota", None),
         sending::Error::Input(Input::Identity) => ("invalidProperties", Some("identityId")),
-        sending::Error::Input(Input::Read(crate::postgres_read::Error::Body(
-            crate::postgres_body::Error::Missing,
+        sending::Error::Input(Input::Read(crate::storage::read::Error::Body(
+            crate::storage::body::Error::Missing,
         ))) => ("invalidProperties", Some("emailId")),
         sending::Error::Input(Input::Envelope(Envelope::NoRecipients)) => ("noRecipients", None),
         sending::Error::Input(Input::Envelope(Envelope::ForbiddenFrom)) => ("forbiddenFrom", None),

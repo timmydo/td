@@ -1,7 +1,7 @@
 //! Bounded identity/time query used by td-mail's lost-send reconciliation.
 use super::{push::Children, Error, Worker};
 use crate::{
-    postgres_read::SubmissionQuery,
+    storage::read::SubmissionQuery,
     sync::{QueryState, QueryType},
     wire,
 };
@@ -18,7 +18,7 @@ impl Worker<'_, '_, '_, '_, '_> {
         let (mut account, mut identity, mut after, mut before) = (None, None, None, None);
         let (mut ascending, mut total) = (false, false);
         let (mut position, mut limit, mut include_limit) =
-            (0, page.min(crate::postgres_read::MAX_SUBMISSION_PAGE), true);
+            (0, page.min(crate::storage::read::MAX_SUBMISSION_PAGE), true);
         while let Some(item) = fields.next(self)? {
             match item.key.bytes() {
                 b"accountId" => account = Some(self.push_string(&item)?),

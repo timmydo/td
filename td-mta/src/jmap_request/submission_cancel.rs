@@ -2,7 +2,7 @@
 use super::{submission_set::states, Error, SubmissionAccess, Worker};
 use crate::{
     admission::work::Meter, bounded::TextBuffer, format::Sequence, ports,
-    postgres_http_cancellations as canceling, postgres_submission_cancel as changes,
+    storage::http_cancellations as canceling, storage::submission_cancel as changes,
     submission_request, sync::DataState, wire,
 };
 use std::{ops::Range, sync::Arc, time::Instant};
@@ -21,7 +21,7 @@ pub trait SubmissionCanceler {
 /// abort callback is idempotent and obeys the cancellation publisher contract.
 pub struct RouteCancellation<'a> {
     pub worker: &'a canceling::Cancellations<'a>,
-    pub claim: &'a crate::postgres_route_owners::Claim,
+    pub claim: &'a crate::storage::route_owners::Claim,
     pub generation: u64,
     pub close: Arc<dyn Fn(Instant) -> Result<(), changes::Error> + Send + Sync>,
 }
@@ -178,7 +178,7 @@ impl Worker<'_, '_, '_, '_, '_> {
     }
 }
 fn classify(error: canceling::Error, conditional: bool) -> Result<&'static str, Error> {
-    use crate::postgres_probe::Error as Connection;
+    use crate::storage::probe::Error as Connection;
     match error {
         canceling::Error::Publication(changes::Error::Indeterminate) => {
             Err(Error::ServerPartialFail)
