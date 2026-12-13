@@ -3,7 +3,7 @@ use super::*;
 use crate::object::{tree, Commit, Link, Tag};
 use core::ops::Range;
 
-const MAX_LINKS: usize = 1 << 23;
+pub(super) const MAX_LINKS: usize = 1 << 23;
 
 struct Node {
     id: Id,
@@ -20,12 +20,20 @@ enum State {
 
 #[derive(Default)]
 pub(super) struct Graph {
+    prior_links: usize,
     nodes: Vec<Node>,
     links: Vec<Link>,
     prefixes: Vec<usize>,
 }
 
 impl Graph {
+    pub(super) fn with_prior_links(prior_links: usize) -> Self {
+        Self {
+            prior_links,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn record(
         &mut self,
         admission: &impl Reservations,
@@ -36,7 +44,7 @@ impl Graph {
     ) -> Result<(), Error> {
         let start = self.links.len();
         let mut add = |link| {
-            if self.links.len() == MAX_LINKS {
+            if self.prior_links + self.links.len() >= MAX_LINKS {
                 return Err(Error::Limit);
             }
             push_in(admission, &mut self.links, link).map_err(Error::from)
@@ -90,12 +98,24 @@ impl Graph {
         Ok(i)
     }
 
-    pub(super) fn check(mut self, admission: &impl Reservations, tip: Id) -> Result<(), Error> {
+    pub(super) fn link_count(&self) -> usize {
+        self.prior_links + self.links.len()
+    }
+
+    pub(super) fn check(
+        mut self,
+        admission: &impl Reservations,
+        tip: Id,
+        prior: Option<&SnapshotIndex>,
+    ) -> Result<(), Error> {
+        let mut reached = prior.is_none();
         self.nodes.sort_unstable_by_key(|n| n.id);
-        let root = self.find(Link {
-            kind: Kind::Commit,
-            id: tip,
-        })?;
+        let root = self
+            .find(Link {
+                kind: Kind::Commit,
+                id: tip,
+            })
+            .map_err(|_| Error::Tip)?;
         let mut stack = Vec::new();
         push_in(admission, &mut stack, root)?;
         while let Some(&i) = stack.last() {
@@ -106,17 +126,30 @@ impl Graph {
                 stack.pop();
                 continue;
             };
-            let target = self.find(*self.links.get(edge).ok_or(Error::Missing)?)?;
+            let link = *self.links.get(edge).ok_or(Error::Missing)?;
+            if let Some(index) = prior {
+                if let Some(record) = index.find(link.id) {
+                    if link.kind != record.kind {
+                        return Err(Error::WrongKind);
+                    }
+                    // Only commit parents can reach a commit. Reaching the
+                    // old tip covers its entire previously verified closure.
+                    reached |= link.id == index.tip;
+                    continue;
+                }
+            }
+            let target = self.find(link)?;
             match self.nodes.get(target).ok_or(Error::Missing)?.state {
                 State::Done => {}
                 State::Visiting => return Err(Error::Cycle),
                 State::Fresh => push_in(admission, &mut stack, target)?,
             }
         }
-        if self
-            .nodes
-            .iter()
-            .any(|node| !matches!(node.state, State::Done))
+        if !reached
+            || self
+                .nodes
+                .iter()
+                .any(|node| !matches!(node.state, State::Done))
         {
             return Err(Error::Unreachable);
         }
@@ -145,7 +178,7 @@ mod tests {
         for &(kind, n, body) in extra {
             graph.record(a, Format::Sha1, id(n), kind, body)?;
         }
-        graph.check(a, id(1))
+        graph.check(a, id(1), None)
     }
 
     #[test]
@@ -172,7 +205,7 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(
-                graph.check(&a, id(1)),
+                graph.check(&a, id(1), None),
                 if cycle { Err(Error::Cycle) } else { Ok(()) }
             );
         }

@@ -18,7 +18,31 @@ impl std::fmt::Display for Hex<'_> {
     }
 }
 
-pub(super) struct Objects(File);
+pub(super) struct Objects {
+    packs: File,
+    root: File,
+}
+
+pub(super) struct Installed {
+    pub branch: (Id, Pack),
+    pub index: Option<Vec<u8>>,
+}
+
+enum Slot<'a> {
+    Root(&'a [u8; 32]),
+    Branch(&'a str),
+}
+
+impl std::fmt::Display for Slot<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Root(digest) => write!(f, "verified-root-{}", Hex(*digest)),
+            Self::Branch(name) => {
+                write!(f, "verified-ref-{}", Hex(&Sha256::digest(name.as_bytes())))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Pack {
@@ -80,7 +104,55 @@ impl Objects {
         if !path.symlink_metadata()?.is_dir() {
             return Err(invalid());
         }
-        Ok(Self(directory(path)?))
+        Ok(Self {
+            packs: directory(path)?,
+            root,
+        })
+    }
+
+    fn read_index(
+        &self,
+        admission: &impl Reservations,
+        base: &Head,
+        name: &str,
+    ) -> Result<pack::CachedIndex, Failure> {
+        let (slot, digest) = match &base.envelope {
+            None => (Slot::Root(&base.digest), base.digest),
+            Some(e) => (Slot::Branch(name), e.checksum),
+        };
+        let mut buf = [0; 128];
+        let path = Path::new(
+            format_into(
+                &mut buf,
+                format_args!("/proc/self/fd/{}/{slot}", self.root.as_raw_fd()),
+            )
+            .map_err(|_| invalid())?,
+        );
+        let (mut file, meta) = td_fs::open_real_file(path, "verified index")?;
+        if meta.len() > pack::SnapshotIndex::MAX_SIZE as u64 {
+            return Err(invalid().into());
+        }
+        let mut bytes =
+            td_alloc::filled_vec(admission, meta.len() as usize, 0).map_err(pack::Error::from)?;
+        file.read_exact(&mut bytes)?;
+        crate::require_eof(file)?;
+        Ok(pack::CachedIndex { digest, bytes })
+    }
+
+    fn save_index(&self, slot: Slot<'_>, bytes: &[u8]) -> io::Result<()> {
+        let mut buf = [0; 96];
+        let leaf = format_into(&mut buf, format_args!("{slot}")).map_err(|_| invalid())?;
+        td_fs::replace_stream(
+            &self.root,
+            leaf.as_ref(),
+            0o600,
+            |f| f.write_all(bytes),
+            |stage, dest| fs::rename(stage, dest),
+        )
+    }
+
+    pub fn cache_branch(&self, name: &str, bytes: &[u8]) {
+        let _ = self.save_index(Slot::Branch(name), bytes);
     }
 
     fn open_pack(&self, digest: &[u8; 32]) -> Result<(File, u64), Failure> {
@@ -88,7 +160,7 @@ impl Objects {
         let path = Path::new(
             format_into(
                 &mut name,
-                format_args!("/proc/self/fd/{}/{}", self.0.as_raw_fd(), Hex(digest)),
+                format_args!("/proc/self/fd/{}/{}", self.packs.as_raw_fd(), Hex(digest)),
             )
             .map_err(|_| invalid())?,
         );
@@ -202,24 +274,44 @@ impl Objects {
         self.install_pack(admission, tip, &bytes)
     }
 
-    pub fn install_pack(
+    fn install_pack(
         &self,
         admission: &impl Reservations,
         tip: td_git::Tip<'_>,
         bytes: &[u8],
     ) -> Result<(Id, Pack), Failure> {
-        tip.verify_snapshot(admission, bytes, hash)?;
-        self.store_verified(tip, bytes)
+        let index = tip.snapshot_index(admission, bytes, hash)?;
+        self.store_root(admission, tip, bytes, index)
     }
 
-    pub fn extend_pack(
+    fn store_root(
         &self,
         admission: &impl Reservations,
-        base: Head,
+        tip: td_git::Tip<'_>,
+        bytes: &[u8],
+        index: pack::SnapshotIndex,
+    ) -> Result<(Id, Pack), Failure> {
+        let (id, pack) = self.store_verified(tip, bytes)?;
+        // Index publication is optional. The next advance can rebuild it.
+        let bytes = index.encode(admission, &pack.digest, Sha256::digest)?;
+        let _ = self.save_index(Slot::Root(&pack.digest), &bytes);
+        Ok((id, pack))
+    }
+
+    pub fn receive_pack(
+        &self,
+        admission: &impl Reservations,
+        base: Option<Head>,
         tip: td_git::Tip<'_>,
         incoming: &[u8],
-    ) -> Result<(Id, Pack), Failure> {
-        let bytes = tip.extend_snapshot(
+    ) -> Result<Installed, Failure> {
+        let Some(base) = base else {
+            return Ok(Installed {
+                branch: self.install_pack(admission, tip, incoming)?,
+                index: None,
+            });
+        };
+        let (bytes, index) = tip.extend_snapshot(
             admission,
             base.id,
             incoming,
@@ -230,11 +322,19 @@ impl Objects {
                     td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
                 file.read_exact(&mut snapshot)?;
                 crate::require_eof(file)?;
-                Ok(snapshot)
+                let cache = match self.read_index(admission, &base, tip.reference()) {
+                    Ok(cache) => Some(cache),
+                    Err(Failure::Io(_)) => None,
+                    Err(e) => return Err(e),
+                };
+                Ok((snapshot, cache))
             },
         )?;
         if base.parts.len() == MAX_INCREMENTS {
-            return self.store_verified(tip, &bytes);
+            return Ok(Installed {
+                branch: self.store_root(admission, tip, &bytes, index)?,
+                index: None,
+            });
         }
         let width = tip.format().width();
         let mut trailer = [0; 32];
@@ -248,13 +348,18 @@ impl Objects {
             trailer,
             checksum: Sha256::digest(&bytes),
         };
+        drop(bytes);
+        let encoded = index.encode(admission, &envelope.checksum, Sha256::digest)?;
         let (id, mut pack) = self.store_verified(tip, incoming)?;
         pack.extension = Some(Extension {
             root: base.digest,
             series: base.series,
             envelope,
         });
-        Ok((id, pack))
+        Ok(Installed {
+            branch: (id, pack),
+            index: Some(encoded),
+        })
     }
 
     fn store_verified(&self, tip: td_git::Tip<'_>, bytes: &[u8]) -> Result<(Id, Pack), Failure> {
@@ -267,7 +372,7 @@ impl Objects {
         };
         match self.verified(&digest, pack::MAX_PACK, None) {
             Ok((_, size)) if size == pack.size => {
-                self.0.sync_all()?;
+                self.packs.sync_all()?;
                 return Ok((id, pack));
             }
             Ok(_) => return Err(invalid().into()),
@@ -278,7 +383,7 @@ impl Objects {
         let leaf =
             format_into(&mut buf, format_args!("{}", Hex(&digest))).map_err(|_| invalid())?;
         let placed = td_fs::replace_stream(
-            &self.0,
+            &self.packs,
             leaf.as_ref(),
             0o600,
             |f| f.write_all(bytes),
@@ -295,7 +400,7 @@ impl Objects {
             }
             other => other?,
         }
-        self.0.sync_all()?;
+        self.packs.sync_all()?;
         Ok((id, pack))
     }
 
@@ -338,7 +443,10 @@ mod tests {
     #[test]
     fn enforce_snapshot_size_digests_and_read_boundaries() {
         let dir = TempDir::new("forge-parts").unwrap();
-        let objects = Objects(File::open(dir.path()).unwrap());
+        let objects = Objects {
+            packs: File::open(dir.path()).unwrap(),
+            root: File::open(dir.path()).unwrap(),
+        };
         let save = |body: &[u8]| {
             let raw = [&[0; 12][..], body, &[0; 20]].concat();
             let digest = Sha256::digest(&raw);

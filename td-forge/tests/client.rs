@@ -170,14 +170,21 @@ fn git_output(dir: &Path, args: &[&str], db: &Path) -> std::process::Output {
 const RECEIVE: &str = r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/work/topic"#;
 const UPLOAD_TOPIC: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/work/topic"#;
 
+fn repo_entry(root: &Path, prefix: &str) -> std::path::PathBuf {
+    fs::read_dir(root.join("repo"))
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|e| {
+            e.file_name()
+                .as_encoded_bytes()
+                .starts_with(prefix.as_bytes())
+        })
+        .unwrap()
+        .path()
+}
+
 fn packs(root: &Path) -> Vec<std::path::PathBuf> {
-    let objects = fs::read_dir(root.join("repo"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    fs::read_dir(objects)
+    fs::read_dir(repo_entry(root, "objects-"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect()
@@ -392,6 +399,8 @@ fn push_new_topic_then_advance_and_clone_it() {
         assert_eq!(forge(&["ref-log", "repo"]), before);
         git_run(root, &["push", RECEIVE, &url, topic], db.run());
         let initial = packs(root);
+        let root_index = repo_entry(root, "verified-root-");
+        let original_index = fs::read(&root_index).unwrap();
         let first = git(root, &["rev-parse", "HEAD"]);
         let first = first.trim();
         let mut changed = data;
@@ -405,8 +414,12 @@ fn push_new_topic_then_advance_and_clone_it() {
             .unwrap();
         let second = git(root, &["rev-parse", "HEAD"]);
         let second = second.trim();
+        let index = repo_entry(root, "verified-ref-");
+        assert_ne!(fs::read(&index).unwrap(), original_index);
+        fs::write(&index, &original_index).unwrap();
         git(root, &["commit", "--allow-empty", "-m", "later"]);
         git_run(root, &["push", "--no-thin", RECEIVE, &url, topic], db.run());
+        assert_ne!(fs::read(&index).unwrap(), original_index);
         git_run(root, &["push", RECEIVE, &url, topic], db.run());
         let stored: u64 = packs(root)
             .iter()
@@ -1331,12 +1344,7 @@ fn atomic_branch_batches_feed_a_pinned_clone() {
         ))
         .unwrap();
         assert!(remote.contains(&format!("{second}\t{child}\n")));
-        let objects = fs::read_dir(root.join("repo"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
+        let objects = repo_entry(root, "objects-");
         assert_eq!(fs::read_dir(&objects).unwrap().count(), 2);
         for pack in fs::read_dir(&objects).unwrap() {
             fs::write(pack.unwrap().path(), b"damage").unwrap();

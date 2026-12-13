@@ -105,10 +105,8 @@ pub(crate) fn receive(
         return Err(invalid().into());
     }
 
-    let installed = read_pack(admission, input, pack::MAX_PACK).and_then(|bytes| match base {
-        Some(head) => objects.extend_pack(admission, head, tip, &bytes),
-        None => objects.install_pack(admission, tip, &bytes),
-    });
+    let installed = read_pack(admission, input, pack::MAX_PACK)
+        .and_then(|bytes| objects.receive_pack(admission, base, tip, &bytes));
     let new = match installed {
         Ok(pack) => pack,
         Err(e) => {
@@ -119,9 +117,15 @@ pub(crate) fn receive(
     let edit = Change {
         name,
         old,
-        new: Some(new),
+        new: Some(new.branch),
     };
-    finish(&mut out, name, publish(admission, ready, format, &[edit]))
+    let outcome = publish(admission, ready, format, &[edit]);
+    if outcome.is_ok() {
+        if let Some(bytes) = new.index {
+            objects.cache_branch(name, &bytes);
+        }
+    }
+    finish(&mut out, name, outcome)
 }
 
 fn finish(out: &mut impl Write, name: &str, outcome: Result<(), Failure>) -> Result<(), Failure> {

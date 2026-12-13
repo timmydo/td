@@ -236,7 +236,7 @@ for success before resuming with the version 3 client.
 
 Writers check names, leases and the proposed namespace against a
 consistent snapshot of at most 1,024 live branches. They disconnect
-while checking each complete graph. Only the raw Git pack goes on disk,
+while checking each complete graph. Store each raw Git pack
 under its lowercase SHA-256 in either Git format. Identical packs share
 one file. Writers sync the file before linking it without replacement,
 verify an existing file before reuse and sync the directory before
@@ -285,6 +285,39 @@ before advertising. A fetch pins at most 65 files. After 64 increments
 the next advance stores a complete pack and resets the series, as does
 any replacement through `update-refs`.
 
+### Verified snapshot indexes
+
+An advance can reuse the typed closure of the exact snapshot it
+extends. Keep these derived files in the operator-only repository
+directory alongside `objects-<store id>`. Protect them as trusted
+verifier output. Never accept an index from a client. Its checksum
+detects damage but anyone who can rewrite the file can forge it.
+Fetch, backup and recovery need only the database and raw packs.
+
+- `verified-root-<pack SHA-256>` covers a complete pack, shared by
+  forks that still point to it.
+- `verified-ref-<SHA-256 of full ref name>` is one replaceable file
+  per extended branch name, covering the combined pack. A fork of an
+  extended branch normally starts cold.
+
+Write by atomic rename. Replace a branch index only after a confirmed
+database commit. Propagate allocation failures before committing.
+A failed or racing cache write, a restore,
+a missing file or a stale or damaged index can cost a full rebuild on
+the next advance. None can authorize a ref update. These files may be
+removed, including those left after deletion or checkpointing. The
+cache has no collection policy yet.
+
+Version 1 begins with `tdgit`, two zero bytes and byte 1. Store the
+complete pack's SHA-256, the branch tip in its Git format, three
+big-endian u32s (remaining inflated bytes, remaining DEFLATE blocks,
+links used) and a big-endian u64 (remaining reconstructed bytes).
+For each pack entry in ascending object ID order store its raw ID,
+resolved Git type byte (1 through 4) and big-endian u32 offset in the
+complete pack. Finish with SHA-256 of all preceding bytes. Derive
+the exact length from the verified pack header and hash format.
+Change the version when verification rules invalidate prior results.
+
 ### Local topic pushes
 
 `td-forge receive-pack REF REPO` accepts creation or fast-forward of one
@@ -329,8 +362,8 @@ objects, including thin packs whose reference deltas use objects in the
 advertised pack. No other branch supplies bases. Check the incoming
 header and trailer before reading the stored pack. Check its SHA-256
 and Git trailer, and enforce both counts and entry boundaries separately.
-Offset deltas must point inside their own input. Resolve both sets of
-entries together under the limits of a single snapshot. Reject duplicate
+Offset deltas must point inside their own input. Apply the limits of
+a single snapshot across both sets of entries. Reject duplicate
 IDs, including a sender resending an object from the old snapshot.
 
 Require the old commit in the stored input and the new commit in the
@@ -338,9 +371,19 @@ incoming one. Exact closure from the new commit must include every old
 object. A commit can reach another commit only through parents, so even
 a forced push cannot replace history. Keep the compressed entries in
 order, append the new entries after the old ones and write a combined
-count and checksum. This preserves relative delta offsets. Each update
-still assembles and verifies the full history in memory even when very
-little crosses the wire.
+count and checksum. This preserves relative delta offsets.
+
+Check the raw files and combined pack on every advance. On an index
+miss verify the old closure in full first. Resolve new entries with
+just the old bases needed by reference deltas, following both kinds
+of delta and decoding each shared ancestor once per resolution.
+Reconstructing these bases must fit within the work already charged
+to the old snapshot. Apply the usual depth and chain byte limits
+through the old and new entries together. Match links into the old
+closure by ID and type. Reaching the old tip proves reachability of
+the entire old closure. Walk every new object from the new tip.
+The receiver still assembles and hashes the complete pack in memory
+and writes a complete index for each advance.
 
 Thin pushes can extend a delta chain across revisions. If the combined
 depth would exceed 64, retry with `git push --no-thin` to keep the new
@@ -612,7 +655,8 @@ The report gives per-operation wall time including process startup,
 client and server work, plus median milliseconds and the forge/Git
 ratio. Values above one mean the forge took longer. Store setup and
 td-db startup are outside the measurements. The forge pack sizes
-measure received pack payloads, excluding protocol overhead. The runs
+measure received pack payloads, excluding protocol overhead. Report
+the retained root and topic index sizes separately. The runs
 share host caches and load. Repeat on an idle host before drawing
 conclusions. `TD_FORGE_BENCH_ROUNDS` takes an odd count from 1 to 31
 and defaults to 3. Without an input repository the test skips the

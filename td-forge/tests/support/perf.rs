@@ -174,6 +174,12 @@ fn trial(
             m - n,
             stored() - m
         );
+        let cache = |prefix| super::repo_entry(root, prefix).metadata().unwrap().len();
+        println!(
+            "  retained index bytes: root {}, topic {}",
+            cache("verified-root-"),
+            cache("verified-ref-")
+        );
     }
     times.measure("up-to-date-push", || push(last, TOPIC));
     times.measure("fetch", || {

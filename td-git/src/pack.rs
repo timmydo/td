@@ -6,7 +6,10 @@ use td_std::vec::Vec;
 
 mod graph;
 mod index;
+mod snapshot;
 pub use index::Index;
+use snapshot::Limits;
+pub use snapshot::{CachedIndex, SnapshotIndex};
 
 pub const MAX_PACK: usize = 256 << 20;
 const MAX_ENTRIES: usize = 500_000;
@@ -161,6 +164,7 @@ fn base_offset(input: &mut &[u8], offset: usize) -> Result<usize, Error> {
     offset.checked_sub(distance).ok_or(Error::Delta)
 }
 
+#[derive(Clone, Copy)]
 struct Inflation {
     bytes: usize,
     blocks: usize,
@@ -251,42 +255,34 @@ struct Section<'a> {
 fn entries(
     admission: &impl Reservations,
     format: Format,
-    sections: &[Section<'_>],
+    section: Section<'_>,
+    start: usize,
+    remaining: &mut Inflation,
 ) -> Result<Vec<Entry>, Error> {
-    let count = sections.iter().map(|s| s.count).sum::<usize>();
-    if count > MAX_ENTRIES {
-        return Err(Error::Limit);
-    }
-    let mut remaining = Inflation::new();
-    let mut entries = with_capacity_in(admission, count)?;
-    let mut start = 12;
-    for section in sections {
-        let mut input = section.data;
-        for _ in 0..section.count {
-            let before = input;
-            let offset = start + (section.data.len() - input.len());
-            let (base, data) = entry(admission, format, &mut input, offset, &mut remaining)?;
-            // Only REF_DELTA may refer outside its original pack.
-            if matches!(base, Base::Offset(at) if at < start) {
-                return Err(Error::Delta);
-            }
-            let packed = before
-                .get(..before.len() - input.len())
-                .ok_or(Error::Framing)?;
-            let item = Entry {
-                offset,
-                base,
-                data,
-                crc: crc32::crc32(packed),
-            };
-            push_in(admission, &mut entries, item)?;
+    let mut entries = with_capacity_in(admission, section.count)?;
+    let mut input = section.data;
+    for _ in 0..section.count {
+        let before = input;
+        let offset = start + (section.data.len() - input.len());
+        let (base, data) = entry(admission, format, &mut input, offset, remaining)?;
+        // Only REF_DELTA may refer outside its original pack.
+        if matches!(base, Base::Offset(at) if at < start) {
+            return Err(Error::Delta);
         }
-        if !input.is_empty() {
-            return Err(Error::Framing);
-        }
-        start += section.data.len();
+        let packed = before
+            .get(..before.len() - input.len())
+            .ok_or(Error::Framing)?;
+        let item = Entry {
+            offset,
+            base,
+            data,
+            crc: crc32::crc32(packed),
+        };
+        push_in(admission, &mut entries, item)?;
     }
-    entries.sort_unstable_by_key(|entry| entry.base);
+    if !input.is_empty() {
+        return Err(Error::Framing);
+    }
     Ok(entries)
 }
 
@@ -383,6 +379,8 @@ struct Resolver<'a, A, H> {
     scratch: Vec<u8>,
     objects: Vec<Object>,
     remaining: u64,
+    split: usize,
+    old_remaining: u64,
 }
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
@@ -400,11 +398,15 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
         if self.objects.len() >= entries.len() {
             return Err(Error::Duplicate);
         }
-        self.remaining = self
-            .remaining
+        let offset = item.offset;
+        let remaining = if offset < self.split {
+            &mut self.old_remaining
+        } else {
+            &mut self.remaining
+        };
+        *remaining = remaining
             .checked_sub(data.len() as u64)
             .ok_or(Error::Limit)?;
-        let offset = item.offset;
         let id = identify(
             self.admission,
             &mut self.scratch,
@@ -413,7 +415,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
             kind,
             data,
         )?;
-        if let Some(graph) = &mut self.graph {
+        if let Some(graph) = self.graph.as_mut().filter(|_| offset >= self.split) {
             graph.record(self.admission, self.format, id, kind, data)?;
         }
         push_in(
@@ -481,32 +483,75 @@ impl Tip<'_> {
         pack: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Vec<Object>, Error> {
-        let mut graph = graph::Graph::default();
         let section = self.section(pack, &hash)?;
-        let objects = self.resolve(admission, &[section], hash, Some(&mut graph))?;
-        graph.check(
-            admission,
-            Id::from_hex(self.format, self.id).ok_or(Error::Tip)?,
-        )?;
+        let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        self.verify_section(admission, section, tip, &hash, None, &mut Limits::default())
+    }
+
+    /// Verify a complete branch and retain its typed closure and budgets.
+    pub fn snapshot_index(
+        self,
+        admission: &impl Reservations,
+        pack: &[u8],
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<SnapshotIndex, Error> {
+        let section = self.section(pack, &hash)?;
+        let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        self.build_index(admission, section, tip, &hash)
+    }
+
+    fn build_index(
+        self,
+        admission: &impl Reservations,
+        section: Section<'_>,
+        tip: Id,
+        hash: &impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<SnapshotIndex, Error> {
+        let mut limits = Limits::default();
+        let objects = self.verify_section(admission, section, tip, hash, None, &mut limits)?;
+        let mut index = SnapshotIndex {
+            tip,
+            limits,
+            records: Vec::new(),
+        };
+        index.include(admission, objects)?;
+        Ok(index)
+    }
+
+    fn verify_section(
+        self,
+        admission: &impl Reservations,
+        section: Section<'_>,
+        tip: Id,
+        hash: &impl Fn(Format, &[u8]) -> Id,
+        base: Option<(&SnapshotIndex, Section<'_>)>,
+        limits: &mut Limits,
+    ) -> Result<Vec<Object>, Error> {
+        let mut graph = graph::Graph::with_prior_links(limits.links);
+        let objects = self.resolve(admission, section, hash, Some(&mut graph), base, limits)?;
+        limits.links = graph.link_count();
+        graph.check(admission, tip, base.map(|(index, _)| index))?;
         Ok(objects)
     }
 
-    /// Extend a previously verified, immutable snapshot of `old` with
-    /// one possibly thin pack. Return a verified self-contained pack.
-    /// Check the incoming envelope before requesting the old pack.
-    /// The loader receives the maximum allowed size of that pack.
-    /// The two inputs share all decode and graph limits.
+    /// Extend an immutable snapshot with a possibly thin pack. Check the
+    /// incoming envelope before loading the old pack. The loader receives
+    /// its maximum size and must check its SHA-256 before supplying a cache.
+    /// With a cache, `hash` must also support SHA-256 even for SHA-1 packs.
     pub fn extend_snapshot<E: From<Error>>(
         self,
         admission: &impl Reservations,
         old: Id,
         incoming: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
-        load: impl FnOnce(usize) -> Result<Vec<u8>, E>,
-    ) -> Result<Vec<u8>, E> {
+        load: impl FnOnce(usize) -> Result<(Vec<u8>, Option<CachedIndex>), E>,
+    ) -> Result<(Vec<u8>, SnapshotIndex), E> {
+        if old.as_bytes().len() != self.format.width() {
+            return Err(Error::Tip.into());
+        }
         let extra = self.section(incoming, &hash)?;
-        let snapshot = load(MAX_PACK - extra.data.len())?;
-        Ok(self.merge_sections(admission, old, snapshot, extra, hash)?)
+        let (snapshot, cache) = load(MAX_PACK - extra.data.len())?;
+        Ok(self.merge_sections(admission, old, snapshot, extra, hash, cache)?)
     }
 
     fn merge_sections(
@@ -516,28 +561,38 @@ impl Tip<'_> {
         mut snapshot: Vec<u8>,
         extra: Section<'_>,
         hash: impl Fn(Format, &[u8]) -> Id,
-    ) -> Result<Vec<u8>, Error> {
+        cache: Option<CachedIndex>,
+    ) -> Result<(Vec<u8>, SnapshotIndex), Error> {
         if snapshot.len() > MAX_PACK - extra.data.len() {
             return Err(Error::Limit);
         }
         let base = self.section(&snapshot, &hash)?;
-        let new = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
-        let mut graph = graph::Graph::default();
-        let objects = self.resolve(admission, &[base, extra], &hash, Some(&mut graph))?;
-        let split = 12 + base.data.len();
-        if !objects
-            .iter()
-            .any(|o| o.offset < split && o.id == old && o.kind == Kind::Commit)
-            || !objects.iter().any(|o| o.offset >= split && o.id == new)
-        {
-            return Err(Error::Tip);
+        let count = base.count + extra.count;
+        if count > MAX_ENTRIES {
+            return Err(Error::Limit);
         }
-        // The old commit must be reachable. Only commit parents can
-        // reach another commit from a branch root (gitlinks are external).
-        graph.check(admission, new)?;
-        let count = u32::try_from(objects.len()).map_err(|_| Error::Limit)?;
-        drop(objects);
-
+        let count = count as u32;
+        let new = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        let mut index = match cache
+            .map(|c| SnapshotIndex::decode(admission, old, base, &c.digest, &c.bytes, &hash))
+        {
+            Some(Ok(index)) => index,
+            Some(Err(Error::Allocation)) => return Err(Error::Allocation),
+            _ => self.build_index(admission, base, old, &hash)?,
+        };
+        let mut limits = index.limits;
+        let objects = self.verify_section(
+            admission,
+            extra,
+            new,
+            &hash,
+            Some((&index, base)),
+            &mut limits,
+        )?;
+        index.tip = new;
+        index.limits = limits;
+        index.include(admission, objects)?;
+        let split = 12 + base.data.len();
         // Moving all entries together preserves OFS_DELTA distances.
         td_alloc::reserve_vec_exact(admission, &mut snapshot, extra.data.len())?;
         snapshot.truncate(split);
@@ -551,7 +606,7 @@ impl Tip<'_> {
             return Err(Error::Checksum);
         }
         extend_from_slice_in(admission, &mut snapshot, trailer.as_bytes())?;
-        Ok(snapshot)
+        Ok((snapshot, index))
     }
 
     /// Check a self-contained pack and index it by object ID. The caller
@@ -564,7 +619,19 @@ impl Tip<'_> {
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Vec<Object>, Error> {
         let section = self.section(pack, &hash)?;
-        self.resolve(admission, &[section], hash, None)
+        let objects = self.resolve(
+            admission,
+            section,
+            &hash,
+            None,
+            None,
+            &mut Limits::default(),
+        )?;
+        let id = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        if !objects.iter().any(|o| o.id == id && o.kind == Kind::Commit) {
+            return Err(Error::Tip);
+        }
+        Ok(objects)
     }
 
     fn section<'a>(
@@ -589,11 +656,24 @@ impl Tip<'_> {
     fn resolve(
         self,
         admission: &impl Reservations,
-        sections: &[Section<'_>],
-        hash: impl Fn(Format, &[u8]) -> Id,
+        section: Section<'_>,
+        hash: &impl Fn(Format, &[u8]) -> Id,
         graph: Option<&mut graph::Graph>,
+        base: Option<(&SnapshotIndex, Section<'_>)>,
+        limits: &mut Limits,
     ) -> Result<Vec<Object>, Error> {
-        let entries = entries(admission, self.format, sections)?;
+        let split = 12 + base.map_or(0, |(_, old)| old.data.len());
+        let mut entries = entries(
+            admission,
+            self.format,
+            section,
+            split,
+            &mut limits.inflation,
+        )?;
+        if let Some((index, old)) = base {
+            index.add_bases(admission, self.format, old, &mut entries)?;
+        }
+        entries.sort_unstable_by_key(|entry| entry.base);
         let count = entries.len();
         let mut resolver = Resolver {
             admission,
@@ -602,13 +682,16 @@ impl Tip<'_> {
             format: self.format,
             scratch: Vec::new(),
             objects: with_capacity_in(admission, count)?,
-            remaining: MAX_RECONSTRUCTED,
+            remaining: limits.remaining,
+            split,
+            old_remaining: MAX_RECONSTRUCTED - limits.remaining,
         };
         for entry in &entries {
             if let Base::Whole(kind) = entry.base {
                 resolver.visit(&entries, entry, kind, &entry.data, 0, MAX_CHAIN_BYTES)?;
             }
         }
+        limits.remaining = resolver.remaining;
         let mut objects = resolver.objects;
         if objects.len() != count {
             return Err(Error::Delta);
@@ -620,9 +703,18 @@ impl Tip<'_> {
         {
             return Err(Error::Duplicate);
         }
-        let id = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
-        if !objects.iter().any(|o| o.id == id && o.kind == Kind::Commit) {
-            return Err(Error::Tip);
+        if let Some((index, _)) = base {
+            for object in &objects {
+                let record = index.find(object.id);
+                if object.offset < split {
+                    if !record.is_some_and(|r| r.offset == object.offset && r.kind == object.kind) {
+                        return Err(Error::Index);
+                    }
+                } else if record.is_some() {
+                    return Err(Error::Duplicate);
+                }
+            }
+            objects.retain(|object| object.offset >= split);
         }
         Ok(objects)
     }
@@ -736,8 +828,9 @@ mod tests {
         let extend = |a: &Alloc, old, pack: &[u8]| {
             TIP.extend_snapshot(a, old, pack, digest, |limit| {
                 assert_eq!(limit, MAX_PACK - (pack.len() - 32));
-                Ok::<_, Error>(snapshot.clone())
+                Ok::<_, Error>((snapshot.clone(), None))
             })
+            .map(|(pack, _)| pack)
         };
         assert_eq!(
             TIP.verify_snapshot(&a, &thin, digest).unwrap_err(),
@@ -775,14 +868,17 @@ mod tests {
             ..TIP
         };
         assert_eq!(
-            rewind.extend_snapshot(&a, old, &thin, digest, |_| Ok(snapshot.clone())),
+            rewind
+                .extend_snapshot(&a, old, &thin, digest, |_| Ok((snapshot.clone(), None)))
+                .map(|(pack, _)| pack),
             Err(Error::Tip)
         );
         let mut damaged = thin.clone();
         *damaged.last_mut().unwrap() ^= 1;
         for (invalid, error) in [(&damaged, Error::Checksum), (&pack(0, &[]), Error::Framing)] {
             assert_eq!(
-                TIP.extend_snapshot(&a, old, invalid, digest, |_| Err(Error::Read)),
+                TIP.extend_snapshot(&a, old, invalid, digest, |_| Err(Error::Read))
+                    .map(|(pack, _)| pack),
                 Err(error)
             );
         }
@@ -794,6 +890,189 @@ mod tests {
             }
         });
         assert!(success.is_some_and(|n| n > 0));
+    }
+
+    #[test]
+    fn cached_push_reuses_the_typed_closure_and_charges_only_new_entries() {
+        use core::cell::Cell;
+        let a = Alloc::UNLIMITED;
+        let old = Id::Sha1([2; 20]);
+        let previous = Tip {
+            id: &old.to_string(),
+            ..TIP
+        };
+        let commit = |tree: u8, parents: &str| {
+            format!(
+                "tree {}\n{parents}author T <a> 1 +0000\ncommitter T <a> 2 +0000\n\n",
+                Id::Sha1([tree; 20])
+            )
+        };
+        let mut data = Vec::new();
+        whole(&mut data, 1, commit(3, "").as_bytes());
+        let tree = |id: u8| [b"100644 f\0".as_slice(), &[id; 20]].concat();
+        let mut files = tree(4);
+        files.extend(b"100644 g\0");
+        files.extend([5; 20]);
+        files.extend(b"100644 h\0");
+        files.extend([8; 20]);
+        whole(&mut data, 2, &files);
+        let start = data.len();
+        whole(&mut data, 3, b"a");
+        data.extend([0x66, (data.len() - start) as u8]);
+        data.extend(stream(&[1, 2, 0x90, 1, 1, b'b']));
+        data.push(0x76);
+        data.extend([5; 20]);
+        data.extend(stream(&[2, 3, 0x90, 2, 1, b'd']));
+        let base = pack(5, &data);
+        let mut extra = vec![0x76];
+        extra.extend([5; 20]);
+        extra.extend(stream(&[2, 3, 0x90, 2, 1, b'c']));
+        extra.push(0x76);
+        extra.extend([8; 20]);
+        extra.extend(stream(&[3, 4, 0x90, 3, 1, b'e']));
+        let mut new_files = tree(6);
+        new_files.extend(b"100644 h\0");
+        new_files.extend([10; 20]);
+        whole(&mut extra, 2, &new_files);
+        let parent = format!("parent {old}\n");
+        whole(&mut extra, 1, commit(7, &parent).as_bytes());
+        let incoming = pack(4, &extra);
+        let old_hashes = Cell::new(0);
+        let digest = |format: Format, bytes: &[u8]| {
+            if format == Format::Sha256 {
+                return Id::Sha256([8; 32]);
+            }
+            let n = match bytes {
+                b"blob 1\0a" => 4,
+                b"blob 2\0ab" => 5,
+                b"blob 3\0abc" => 6,
+                b"blob 3\0abd" => 8,
+                b"blob 4\0abde" => 10,
+                _ if bytes.starts_with(b"blob 1\0") => *bytes.last().unwrap(),
+                _ if bytes.starts_with(b"tree ") && bytes.ends_with(&[10]) => 7,
+                _ if bytes.starts_with(b"tree ") => 3,
+                _ if bytes.starts_with(b"commit ") && bytes.ends_with(commit(3, "").as_bytes()) => {
+                    old_hashes.set(old_hashes.get() + 1);
+                    2
+                }
+                _ if bytes.starts_with(b"commit ") => 1,
+                _ => 9,
+            };
+            Id::Sha1([n; 20])
+        };
+        let mut index = previous.snapshot_index(&a, &base, digest).unwrap();
+        let encode = |index: &SnapshotIndex| index.encode(&a, &[7; 32], |_| [8; 32]).unwrap();
+        let cached = |bytes, pack: &[u8]| {
+            TIP.extend_snapshot(&a, old, pack, digest, |_| {
+                Ok::<_, Error>((
+                    base.clone(),
+                    Some(CachedIndex {
+                        bytes,
+                        digest: [7; 32],
+                    }),
+                ))
+            })
+        };
+        old_hashes.set(0);
+        let (full, fast) = cached(encode(&index), &incoming).unwrap();
+        assert_eq!(old_hashes.get(), 0);
+        let rebuilt = TIP.snapshot_index(&a, &full, digest).unwrap();
+        assert_eq!(encode(&fast), encode(&rebuilt));
+        assert_eq!(
+            TIP.extend_snapshot(&a, Id::Sha256([2; 32]), &incoming, digest, |_| Err(
+                Error::Read
+            ))
+            .err(),
+            Some(Error::Tip)
+        );
+        struct Refuse(Cell<usize>);
+        impl Reservations for Refuse {
+            fn admit_allocation(&self) -> Result<(), td_alloc::Error> {
+                self.0.set(self.0.get() + 1);
+                Err(td_alloc::Error)
+            }
+        }
+        let refuse = Refuse(Cell::new(0));
+        assert_eq!(
+            TIP.extend_snapshot(&refuse, old, &incoming, digest, |_| {
+                Ok::<_, Error>((
+                    base.clone(),
+                    Some(CachedIndex {
+                        bytes: encode(&index),
+                        digest: [7; 32],
+                    }),
+                ))
+            })
+            .err(),
+            Some(Error::Allocation)
+        );
+        assert_eq!(refuse.0.get(), 1);
+        let mut duplicate = Vec::new();
+        whole(&mut duplicate, 3, b"a");
+        assert_eq!(
+            cached(encode(&index), &pack(1, &duplicate)).err(),
+            Some(Error::Duplicate)
+        );
+
+        // The old REF and OFS already cost two levels. At the limit
+        // resolution succeeds and the missing new tip is diagnosed.
+        let mut chain = vec![0x74];
+        chain.extend([8; 20]);
+        chain.extend(stream(&[3, 1, 1, 11]));
+        let mut last = 0;
+        for depth in 4..=MAX_DEPTH + 1 {
+            let offset = chain.len();
+            chain.extend([0x64, (offset - last) as u8]);
+            chain.extend(stream(&[1, 1, 1, depth + 8]));
+            last = offset;
+            if depth >= MAX_DEPTH {
+                let error = if depth == MAX_DEPTH {
+                    Error::Tip
+                } else {
+                    Error::Limit
+                };
+                assert_eq!(
+                    cached(encode(&index), &pack(u32::from(depth - 2), &chain)).err(),
+                    Some(error)
+                );
+            }
+        }
+        for (tree, parents, error) in [
+            (4, parent.as_str(), Error::WrongKind),
+            (3, "", Error::Unreachable),
+            (6, parent.as_str(), Error::Missing),
+        ] {
+            let mut data = Vec::new();
+            whole(
+                &mut data,
+                1,
+                format!("{}new", commit(tree, parents)).as_bytes(),
+            );
+            assert_eq!(cached(encode(&index), &pack(1, &data)).err(), Some(error));
+        }
+        for i in 0..4 {
+            let mut bad = encode(&index);
+            match i {
+                0 => *bad.last_mut().unwrap() ^= 1,
+                1 => *bad.get_mut(8).unwrap() ^= 1,
+                2 => *bad.get_mut(40).unwrap() ^= 1,
+                _ => bad.clear(),
+            }
+            old_hashes.set(0);
+            assert_eq!(cached(bad, &incoming).unwrap().0, full);
+            assert_eq!(old_hashes.get(), 1);
+        }
+        let initial = index.limits;
+        for i in 0..4 {
+            index.limits = initial;
+            match i {
+                0 => index.limits.remaining = 0,
+                1 => index.limits.links = graph::MAX_LINKS,
+                2 => index.limits.inflation.blocks = 0,
+                _ => index.limits.inflation.bytes = 0,
+            }
+            assert_eq!(cached(encode(&index), &incoming).err(), Some(Error::Limit));
+        }
     }
 
     #[test]
