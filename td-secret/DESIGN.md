@@ -1247,8 +1247,10 @@ stock seat assignment; all token activity waits for the normal service
 readiness and jailed mail's locked refusal. Only this selected test image
 and explicit command-line opt-ins admit the fixture. Its selector is explicitly provisioned with the PCR 11 policy specified in
 `td-install/DESIGN.md`. Before token setup the second kernel independently
-encodes its actual deployment ID and `/proc/cmdline` and checks the resulting
-PCR through the TPM. The host requires exactly one selector measurement
+encodes its actual deployment ID and its `/proc/cmdline` less one leading
+copy of the image kernel's built-in arguments and their space, which Linux
+prepends at every entry (a line without them is refused), and checks the
+resulting PCR through the TPM. The host requires exactly one selector measurement
 receipt and one successful post-kexec check per boot. The fixture never
 extends PCR 11; the real verified selector owns that extension. Different
 phase arguments yield different expected PCR values across cold boots.

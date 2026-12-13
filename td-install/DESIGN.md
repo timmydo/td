@@ -1612,7 +1612,11 @@ one zero byte, the 64 lowercase ASCII bytes of the verified manifest ID,
 a big-endian u32 byte count, and the exact final kexec command line without
 its terminating NUL. The ID binds kernel, initramfs and root payload hashes;
 the command line includes the chosen deployment and any bookkeeping warning.
-Whitespace and argument order are significant. All boot decisions, including
+Whitespace and argument order are significant. The deployment kernel's
+`/proc/cmdline` is not that line: Linux prepends the kernel's built-in
+arguments and a space to it, as it did to the selector's own line, so
+whatever predicts PCR 11 from a booted system strips one copy first. All
+boot decisions, including
 read-only recovery, pass through this same handoff with already verified
 kernel/initramfs descriptors. No payload pathname is reopened
 for measurement or kexec.

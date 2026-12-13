@@ -2,6 +2,10 @@
 use super::*;
 
 const INPUT_READY: &str = "/run/td-secret-system-input-ready";
+/// The image kernel's built-in arguments (recipes/src/shared.rs,
+/// `efi_default_cmdline`, whose test pins this copy).
+const BUILTIN_CMDLINE: &str =
+    "initrd=/EFI/BOOT/INITRD console=tty0 console=ttyS0,115200 rdinit=/init panic=-1";
 const VALUE: &[u8] = b"system fixture credential";
 const REPLACEMENT: &[u8] = b"acknowledged replacement credential";
 const CONFIG: &str = "/home/tester/.config/td-mail/config.toml";
@@ -355,7 +359,14 @@ fn qemu_installed_system_secret_lifecycle() {
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap();
     // Independently encode the selector event from the booted kernel's own
     // arguments. No fixture extends PCR 11 or imports the producer codec.
-    let measured_cmdline = cmdline.strip_suffix('\n').unwrap();
+    // Linux prepends the image's built-in arguments at every entry, so this
+    // kexec'd kernel's line is that prefix and then the line td-boot
+    // measured and handed to kexec.
+    let measured_cmdline = cmdline
+        .strip_suffix('\n')
+        .and_then(|line| line.strip_prefix(BUILTIN_CMDLINE))
+        .and_then(|line| line.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("command line lacks the built-in arguments: {cmdline:?}"));
     let deployments: Vec<_> = measured_cmdline
         .split_ascii_whitespace()
         .filter_map(|token| token.strip_prefix("td.deployment="))

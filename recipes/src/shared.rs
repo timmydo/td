@@ -3719,6 +3719,13 @@ mod tests {
         // command line after kexec carries it twice inside td-boot's and the
         // kernel's 2048-byte bounds; keep both copies within an eighth.
         assert!(2 * line.len() < 2048 / 8, "{} bytes", line.len());
+        // The system secret guest strips one copy before it recomputes
+        // the selector's PCR 11 event from its own command line.
+        assert!(
+            include_str!("../../td-secret/src/system_vm.rs")
+                .contains(&format!("const BUILTIN_CMDLINE: &str =\n    \"{line}\";\n")),
+            "td-secret/src/system_vm.rs BUILTIN_CMDLINE is not {line:?}"
+        );
     }
 
     #[test]
