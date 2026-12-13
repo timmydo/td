@@ -3,6 +3,9 @@ use crate::buffer::{
     SHM_BYTES_PER_PIXEL,
 };
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
+use crate::commit::{
+    self, Attached, CommitEffect, CommitStep, SubsurfaceStep, SurfaceAction, SurfaceStep, Target,
+};
 use crate::configure::{Configure, ConfigureTracker, ToplevelState, ViewStatus};
 use crate::keyboard::{KeyboardEvent, KeyboardSnapshot, XKB_KEYMAP};
 use crate::layout::ViewLayout;
@@ -269,7 +272,7 @@ struct Pool {
 }
 
 #[derive(Clone)]
-struct Buffer {
+pub(crate) struct Buffer {
     serial: u64,
     file: Arc<File>,
     pool_charge: Arc<AtomicUsize>,
@@ -281,6 +284,20 @@ struct Buffer {
 }
 
 impl Buffer {
+    /// What tells this buffer apart from a later one given the same object
+    /// id, which a release has to be addressed by.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> usize {
+        self.height
+    }
+
     /// What holding a copy of this buffer would cost, from the geometry the
     /// client declared and BEFORE the copy exists — the reservation has to be
     /// refusable without first allocating what it would refuse.
@@ -506,6 +523,16 @@ struct CachedSurfaceCommit {
     pending_buffer: Option<PendingBuffer>,
     pending_input_region: Option<Option<SharedInputRegion>>,
     frame_callbacks: Vec<u32>,
+}
+
+/// The pending state one commit applies to a surface: the surface's own,
+/// or a synchronized child's cache when its parent's commit applies it.
+struct PendingCommit {
+    buffer: Option<PendingBuffer>,
+    input_region: Option<Option<SharedInputRegion>>,
+    frame_callbacks: Vec<u32>,
+    /// An empty region reads the whole buffer.
+    damage: DamageRegion,
 }
 
 #[derive(Clone)]
@@ -928,6 +955,9 @@ struct Client {
     /// `objects` and reserved for delete_id. The runtime decides at its end
     /// whether each is answered now or held for its paint.
     committed_callbacks: Vec<u32>,
+    /// Storage for the commit transaction being decided and applied,
+    /// empty between commits and kept for the next.
+    commit_steps: Vec<CommitStep>,
     /// Pending stack per parent surface, bottom to top. `None` is the parent
     /// itself; child entries name wl_surface objects rather than protocol ids.
     subsurface_stacks: BTreeMap<u32, Vec<Option<u32>>>,
@@ -2406,6 +2436,89 @@ impl ReadSpan {
     }
 }
 
+/// The single buffer-ingestion point, for the surfaces the scene shows.
+/// A buffer of the surface's current geometry and format is read into
+/// the bytes the scene already holds (`Runtime::refill_surface`); any
+/// other is copied into storage of its own by `copy_new`, which the
+/// cursor and role-less surfaces, held outside the scene, use alone.
+/// Only the rectangles the commit damaged are read into a refilled
+/// snapshot, which holds the frame they were drawn against; a commit
+/// that named no damage is read whole.
+pub(crate) fn copy_buffer(
+    buffer: &Buffer,
+    damage: &DamageRegion,
+    runtime: &mut Runtime,
+    key: SurfaceKey,
+) -> Result<Contents, String> {
+    let clipped = damage.clipped(buffer.width, buffer.height);
+    // Rectangles that overlap would be read twice; past the buffer's
+    // own area, one whole read costs less.
+    let area = u64::try_from(buffer.width)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(buffer.height).unwrap_or(u64::MAX));
+    let damaged = clipped
+        .rects()
+        .iter()
+        .fold(0u64, |sum, rect| sum.saturating_add(rect.area()));
+    let region = if damage.is_empty() || damaged >= area {
+        DamageRegion::whole(buffer.width, buffer.height)
+    } else {
+        clipped
+    };
+    let read = runtime.refill_surface(key, buffer.width, buffer.height, buffer.format, |pixels| {
+        read_buffer(buffer, pixels, &region)
+    });
+    if let Some(read) = read {
+        read?;
+        return Ok(Contents::Refilled(region));
+    }
+    copy_new(buffer).map(Contents::Copied)
+}
+
+pub(crate) fn copy_new(buffer: &Buffer) -> Result<Surface, String> {
+    let total = buffer
+        .width
+        .checked_mul(SHM_BYTES_PER_PIXEL)
+        .and_then(|row| row.checked_mul(buffer.height))
+        .ok_or_else(|| "surface size overflow".to_string())?;
+    let mut pixels = vec![0; total];
+    let whole = DamageRegion::whole(buffer.width, buffer.height);
+    read_buffer(buffer, &mut pixels, &whole)?;
+    // Not the only place a snapshot is built — `selftest` builds a
+    // one-pixel one — which is exactly why the constructor re-checks the
+    // packing this read just produced rather than this site being
+    // trusted to have got it right.
+    Ok(Surface::shm(ShmSnapshot::new(
+        buffer.width,
+        buffer.height,
+        pixels,
+        buffer.format,
+    )?))
+}
+
+/// `region`'s pixels of the buffer, into the same places in `pixels`,
+/// which holds the buffer's rows tightly packed and which its callers
+/// size to the buffer exactly. The compositor's one read of client
+/// memory.
+fn read_buffer(buffer: &Buffer, pixels: &mut [u8], region: &DamageRegion) -> Result<(), String> {
+    for rect in region.rects() {
+        let span = ReadSpan::of(buffer, rect)
+            .ok_or_else(|| "wl_shm damage escapes its buffer".to_string())?;
+        for index in 0..span.reads {
+            let read = span
+                .read(index)
+                .and_then(|(source, target)| Some((source, pixels.get_mut(target)?)));
+            let (source, destination) =
+                read.ok_or_else(|| "wl_shm read escapes its surface".to_string())?;
+            buffer
+                .file
+                .read_exact_at(destination, source)
+                .map_err(|e| format!("read wl_shm at {source}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 fn request(object: u32, opcode: u16, builder: wire::Builder) -> Result<wire::Message, String> {
     let mut encoded = builder.message(object, opcode)?;
@@ -2485,6 +2598,7 @@ impl Client {
             objects,
             deferred_outbound: None,
             committed_callbacks: Vec::new(),
+            commit_steps: Vec::new(),
             subsurface_stacks: BTreeMap::new(),
             runtime,
             keymap,
@@ -2561,11 +2675,17 @@ impl Client {
             .count()
     }
 
+    /// Unmap a surface whose role object went. A commit decided for that
+    /// role applies nothing after this.
     fn unmap_surface(&mut self, surface: u32) -> Result<(), String> {
         let runtime = Arc::clone(&self.runtime);
         let mut runtime = runtime
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?;
+        runtime.retire_surface(SurfaceKey {
+            client: self.id,
+            object: surface,
+        });
         self.unmap_surface_with_runtime(surface, &mut runtime)
     }
 
@@ -3558,6 +3678,12 @@ impl Client {
         let mut runtime = runtime
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?;
+        // Reached when the popup object goes or td takes the menu down
+        // outside a commit: a commit decided before applies nothing to it.
+        runtime.retire_surface(SurfaceKey {
+            client: self.id,
+            object: surface,
+        });
         self.unmap_popup_with_runtime(surface, &mut runtime)
     }
 
@@ -4549,94 +4675,6 @@ impl Client {
         )
     }
 
-    /// The single buffer-ingestion point, for the surfaces the scene shows.
-    /// A buffer of the surface's current geometry and format is read into
-    /// the bytes the scene already holds (`Runtime::refill_surface`); any
-    /// other is copied into storage of its own by `copy_new`, which the
-    /// cursor and role-less surfaces, held outside the scene, use alone.
-    /// Only the rectangles the commit damaged are read into a refilled
-    /// snapshot, which holds the frame they were drawn against; a commit
-    /// that named no damage is read whole.
-    fn copy_buffer(
-        buffer: &Buffer,
-        damage: &DamageRegion,
-        runtime: &mut Runtime,
-        key: SurfaceKey,
-    ) -> Result<Contents, String> {
-        let clipped = damage.clipped(buffer.width, buffer.height);
-        // Rectangles that overlap would be read twice; past the buffer's
-        // own area, one whole read costs less.
-        let area = u64::try_from(buffer.width)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(u64::try_from(buffer.height).unwrap_or(u64::MAX));
-        let damaged = clipped
-            .rects()
-            .iter()
-            .fold(0u64, |sum, rect| sum.saturating_add(rect.area()));
-        let region = if damage.is_empty() || damaged >= area {
-            DamageRegion::whole(buffer.width, buffer.height)
-        } else {
-            clipped
-        };
-        let read =
-            runtime.refill_surface(key, buffer.width, buffer.height, buffer.format, |pixels| {
-                Self::read_buffer(buffer, pixels, &region)
-            });
-        if let Some(read) = read {
-            read?;
-            return Ok(Contents::Refilled(region));
-        }
-        Self::copy_new(buffer).map(Contents::Copied)
-    }
-
-    fn copy_new(buffer: &Buffer) -> Result<Surface, String> {
-        let total = buffer
-            .width
-            .checked_mul(SHM_BYTES_PER_PIXEL)
-            .and_then(|row| row.checked_mul(buffer.height))
-            .ok_or_else(|| "surface size overflow".to_string())?;
-        let mut pixels = vec![0; total];
-        let whole = DamageRegion::whole(buffer.width, buffer.height);
-        Self::read_buffer(buffer, &mut pixels, &whole)?;
-        // Not the only place a snapshot is built — `selftest` builds a
-        // one-pixel one — which is exactly why the constructor re-checks the
-        // packing this read just produced rather than this site being
-        // trusted to have got it right.
-        Ok(Surface::shm(ShmSnapshot::new(
-            buffer.width,
-            buffer.height,
-            pixels,
-            buffer.format,
-        )?))
-    }
-
-    /// `region`'s pixels of the buffer, into the same places in `pixels`,
-    /// which holds the buffer's rows tightly packed and which its callers
-    /// size to the buffer exactly. The compositor's one read of client
-    /// memory.
-    fn read_buffer(
-        buffer: &Buffer,
-        pixels: &mut [u8],
-        region: &DamageRegion,
-    ) -> Result<(), String> {
-        for rect in region.rects() {
-            let span = ReadSpan::of(buffer, rect)
-                .ok_or_else(|| "wl_shm damage escapes its buffer".to_string())?;
-            for index in 0..span.reads {
-                let read = span
-                    .read(index)
-                    .and_then(|(source, target)| Some((source, pixels.get_mut(target)?)));
-                let (source, destination) =
-                    read.ok_or_else(|| "wl_shm read escapes its surface".to_string())?;
-                buffer
-                    .file
-                    .read_exact_at(destination, source)
-                    .map_err(|e| format!("read wl_shm at {source}: {e}"))?;
-            }
-        }
-        Ok(())
-    }
-
     fn subsurface_parent(&self, surface: u32) -> Option<u32> {
         let Object::Surface(SurfaceState {
             role: Some(SurfaceRole::Subsurface(object)),
@@ -4767,16 +4805,21 @@ impl Client {
         self.resources
             .observe_cached_commits(cached_commits.saturating_add(usize::from(!was_committed)));
         if let Some(PendingBuffer::Buffer { object, buffer, .. }) = previous {
-            self.give_back_buffer(object, &buffer)?;
+            self.give_back_buffer(object, buffer.serial)?;
         }
         self.objects.insert(surface, Object::Surface(state));
         Ok(())
     }
 
-    fn apply_cached_subsurface_with_runtime(
+    /// Decide a synchronized child's cached commit into `steps`, as its
+    /// parent's commit (or the end of its synchronized mode) applies it.
+    /// The child's own pending state, authored after the cached commit,
+    /// stays pending.
+    fn build_cached_subsurface(
         &mut self,
         surface: u32,
-        runtime: &mut Runtime,
+        runtime: &Runtime,
+        steps: &mut Vec<CommitStep>,
     ) -> Result<bool, String> {
         let object = match self.objects.get(&surface) {
             Some(Object::Surface(SurfaceState {
@@ -4795,42 +4838,37 @@ impl Client {
             Some(Object::Subsurface { cached, .. }) if cached.committed => std::mem::take(cached),
             _ => return Ok(false),
         };
-        let Some(Object::Surface(mut state)) = self.objects.get(&surface).cloned() else {
+        let Some(Object::Surface(state)) = self.objects.get(&surface).cloned() else {
             // Past the check above, so this cache may hold a buffer, and it
             // is out of the subsurface: dropping it here would keep a
             // client's buffer without ever giving it back.
             self.release_cached_commit(&mut cached)?;
             return Ok(false);
         };
-        let next_pending_buffer = state.pending_buffer.take();
-        let next_pending_input_region = state.pending_input_region.take();
-        let next_frame_callbacks = std::mem::take(&mut state.frame_callbacks);
-        let next_pending_damage = std::mem::take(&mut state.pending_damage);
-        state.pending_buffer = cached.pending_buffer;
-        state.pending_input_region = cached.pending_input_region;
-        state.frame_callbacks = cached.frame_callbacks;
-        // An empty region reads the whole buffer.
-        state.pending_damage = if cached.read_whole {
-            DamageRegion::default()
-        } else {
-            cached.pending_damage
+        let commit = PendingCommit {
+            buffer: cached.pending_buffer,
+            input_region: cached.pending_input_region,
+            frame_callbacks: cached.frame_callbacks,
+            // An empty region reads the whole buffer.
+            damage: if cached.read_whole {
+                DamageRegion::default()
+            } else {
+                cached.pending_damage
+            },
         };
-        let applied = self.commit_surface_with_runtime(surface, state, runtime);
-        if let Some(Object::Surface(current)) = self.objects.get_mut(&surface) {
-            current.pending_buffer = next_pending_buffer;
-            current.pending_input_region = next_pending_input_region;
-            current.frame_callbacks = next_frame_callbacks;
-            current.pending_damage = next_pending_damage;
-        }
-        applied?;
+        self.build_surface_commit(surface, state, commit, runtime, steps)?;
         Ok(true)
     }
 
-    fn apply_subsurface_parent_commit_with_runtime(
+    /// Decide a parent commit's subsurface state into `steps`: the child
+    /// edges, positions and stack, then every synchronized child's cached
+    /// commit and, beneath it, that child's own children.
+    fn build_subsurface_parent_commit(
         &mut self,
         parent: u32,
         forced_sync: bool,
-        runtime: &mut Runtime,
+        runtime: &Runtime,
+        steps: &mut Vec<CommitStep>,
     ) -> Result<(), String> {
         let children: Vec<(u32, u32, i32, i32, bool)> = self
             .direct_subsurface_children(parent)
@@ -4851,22 +4889,17 @@ impl Client {
         if children.is_empty() && !self.subsurface_stacks.contains_key(&parent) {
             return Ok(());
         }
-        let parent_key = SurfaceKey {
+        let key = |object| SurfaceKey {
             client: self.id,
-            object: parent,
+            object,
         };
         let child_state: Vec<(SurfaceKey, i32, i32)> = children
             .iter()
-            .map(|(_, surface, x, y, _)| {
-                (
-                    SurfaceKey {
-                        client: self.id,
-                        object: *surface,
-                    },
-                    *x,
-                    *y,
-                )
-            })
+            .map(|(_, surface, x, y, _)| (key(*surface), *x, *y))
+            .collect();
+        let generations = child_state
+            .iter()
+            .map(|(child, _, _)| runtime.surface_generation(*child))
             .collect();
         let stack = self
             .subsurface_stacks
@@ -4874,14 +4907,17 @@ impl Client {
             .cloned()
             .unwrap_or_else(|| vec![None])
             .into_iter()
-            .map(|entry| {
-                entry.map(|surface| SurfaceKey {
-                    client: self.id,
-                    object: surface,
-                })
-            })
+            .map(|entry| entry.map(key))
             .collect();
-        runtime.configure_subsurfaces(parent_key, &child_state, stack)?;
+        steps.push(CommitStep::Subsurfaces(SubsurfaceStep {
+            parent: Target {
+                key: key(parent),
+                generation: runtime.surface_generation(key(parent)),
+            },
+            children: child_state,
+            generations,
+            stack,
+        }));
         for (object, surface, x, y, synchronized) in children {
             if let Some(Object::Subsurface {
                 position,
@@ -4893,8 +4929,8 @@ impl Client {
                 *pending_position = None;
             }
             if forced_sync || synchronized {
-                self.apply_cached_subsurface_with_runtime(surface, runtime)?;
-                self.apply_subsurface_parent_commit_with_runtime(surface, true, runtime)?;
+                self.build_cached_subsurface(surface, runtime, steps)?;
+                self.build_subsurface_parent_commit(surface, true, runtime, steps)?;
             }
         }
         Ok(())
@@ -4957,7 +4993,7 @@ impl Client {
     /// lifetime indistinguishable by grep from the three that have nothing to
     /// do with buffers.
     ///
-    /// The serial check is why this is a function and not eight copies of a
+    /// The serial check is why this is one function and not a copy of a
     /// `matches!`. A client may destroy its `wl_buffer` while td still holds
     /// the copy it took, and may then be handed that object id again for
     /// something else; releasing on the id alone would address a stranger.
@@ -4968,10 +5004,12 @@ impl Client {
     /// reached the screen, so it holds nothing about the release.
     ///
     /// td gives a client's buffer back the moment it stops needing the
-    /// bytes. The eight callers are four ways of reaching that moment:
+    /// bytes. Every release comes here — a commit step's
+    /// `CommitEffect::GiveBack`, a replaced cached buffer, and
+    /// `release_cached_commit` — and reaches that moment one of five ways:
     ///
     /// - it copied them, so the pixels are td's and the client's are free —
-    ///   the ordinary commit path, and most of the eight;
+    ///   the ordinary commit path;
     /// - it looked and declined to keep them. An oversized cursor is refused
     ///   and released in the same breath, and a popup whose parent has gone
     ///   is taken down rather than drawn; the client is told instead of left
@@ -4979,18 +5017,16 @@ impl Client {
     /// - a newer commit replaced a cached one before it applied;
     /// - the surface or the subsurface went away, which is every caller of
     ///   `release_cached_commit` — the `wl_subsurface.destroy` and
-    ///   `destroy_surface` paths, and the unreachable missing-surface arm
-    ///   this commit added.
+    ///   `destroy_surface` paths, and the unreachable missing-surface arm;
+    /// - a decided commit step found its surface gone when it applied.
     ///
-    /// The cursor site is BOTH of the first two, which is why counting sites
-    /// per case gets it wrong: `copy_new` sits inside the size check and
-    /// the release sits outside it.
+    /// The cursor step is BOTH of the first two: `copy_new` sits inside the
+    /// size check and the release sits outside it.
     ///
-    /// The last case is why "released at commit" was never quite the rule —
-    /// a teardown releases a cached buffer too, which the subsurface section
-    /// of `DESIGN.md` already said. What holds across all four is that td
-    /// decides at the moment it acts: nothing waits on an answer from
-    /// outside.
+    /// "Released at commit" was never quite the rule — a teardown releases
+    /// a cached buffer too, which the subsurface section of `DESIGN.md`
+    /// says. What holds across all five is that td decides at the moment
+    /// it acts: nothing waits on an answer from outside.
     ///
     /// td does hold a buffer in one place. A synchronized subsurface's waits
     /// in `cached.pending_buffer` from its own commit until td applies,
@@ -5022,10 +5058,10 @@ impl Client {
     ///   drops it for that same reason. It is why `destroy_surface` releases
     ///   the frame callbacks and the cached commit beside it but not this.
     /// - a `wl_buffer` whose object the client already destroyed, above.
-    fn give_back_buffer(&mut self, object: u32, buffer: &Buffer) -> Result<(), String> {
+    fn give_back_buffer(&mut self, object: u32, serial: u64) -> Result<(), String> {
         if matches!(
             self.objects.get(&object),
-            Some(Object::Buffer(current)) if current.serial == buffer.serial
+            Some(Object::Buffer(current)) if current.serial == serial
         ) {
             self.send(object, WL_BUFFER_RELEASE, wire::Builder::new())?;
         }
@@ -5034,7 +5070,7 @@ impl Client {
 
     fn release_cached_commit(&mut self, cached: &mut CachedSurfaceCommit) -> Result<(), String> {
         if let Some(PendingBuffer::Buffer { object, buffer, .. }) = cached.pending_buffer.take() {
-            self.give_back_buffer(object, &buffer)?;
+            self.give_back_buffer(object, buffer.serial)?;
         }
         self.release_frame_callbacks(&mut cached.frame_callbacks)
     }
@@ -5065,14 +5101,20 @@ impl Client {
             if let Some(stack) = parent.and_then(|parent| self.subsurface_stacks.get_mut(&parent)) {
                 stack.retain(|entry| *entry != Some(surface));
             }
-            let retained = self
-                .runtime
-                .lock()
-                .map_err(|_| "runtime lock poisoned".to_string())?
-                .take_subsurface(SurfaceKey {
+            let retained = {
+                let key = SurfaceKey {
                     client: self.id,
                     object: surface,
-                })?;
+                };
+                let mut runtime = self
+                    .runtime
+                    .lock()
+                    .map_err(|_| "runtime lock poisoned".to_string())?;
+                // The role that put it in the scene is gone: a commit
+                // decided for that role applies nothing.
+                runtime.retire_surface(key);
+                runtime.take_subsurface(key)?
+            };
             if retained.is_none() {
                 self.clear_surface_charge(surface);
             }
@@ -5118,10 +5160,13 @@ impl Client {
             }
             self.release_cached_commit(&mut cached)?;
             self.clear_surface_charge(surface);
-            runtime.remove_subsurface(SurfaceKey {
+            let key = SurfaceKey {
                 client: self.id,
                 object: surface,
-            })?;
+            };
+            // An orphan is inert: nothing decided for its old edge applies.
+            runtime.retire_surface(key);
+            runtime.remove_subsurface(key)?;
         }
         Ok(())
     }
@@ -5307,7 +5352,40 @@ impl Client {
         }
     }
 
-    fn commit_surface(&mut self, id: u32, state: SurfaceState) -> Result<(), String> {
+    fn commit_surface(&mut self, id: u32, mut state: SurfaceState) -> Result<(), String> {
+        let commit = PendingCommit {
+            buffer: state.pending_buffer.take(),
+            input_region: state.pending_input_region.take(),
+            frame_callbacks: std::mem::take(&mut state.frame_callbacks),
+            damage: std::mem::take(&mut state.pending_damage),
+        };
+        self.run_surface_transaction(|client, runtime, steps| {
+            client.build_surface_commit(id, state, commit, runtime, steps)?;
+            if let Some(Object::Surface(current)) = client.objects.get_mut(&id) {
+                current.pending_buffer = None;
+                current.pending_input_region = None;
+                current.pending_damage = DamageRegion::default();
+                current.frame_callbacks.clear();
+            }
+            client.build_subsurface_parent_commit(id, false, runtime, steps)
+        })
+    }
+
+    fn apply_cached_subsurface_transaction(&mut self, surface: u32) -> Result<(), String> {
+        self.run_surface_transaction(|client, runtime, steps| {
+            client.build_cached_subsurface(surface, runtime, steps)?;
+            client.build_subsurface_parent_commit(surface, false, runtime, steps)
+        })
+    }
+
+    /// One commit transaction under one hold of the runtime lock. `build`
+    /// decides it, `commit::apply` applies it, and the scene settles once.
+    /// What the application owes this client is sent after the lock is
+    /// released.
+    fn run_surface_transaction(
+        &mut self,
+        build: impl FnOnce(&mut Client, &Runtime, &mut Vec<CommitStep>) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.begin_deferred_outbound()?;
         let shared = Arc::clone(&self.runtime);
         let mut runtime = match shared.lock() {
@@ -5328,11 +5406,16 @@ impl Client {
             self.discard_deferred_outbound();
             return Err(error);
         }
-        let operation = self
-            .commit_surface_with_runtime(id, state, &mut runtime)
-            .and_then(|()| {
-                self.apply_subsurface_parent_commit_with_runtime(id, false, &mut runtime)
-            });
+        // The client's own storage, reused from commit to commit.
+        let mut steps = std::mem::take(&mut self.commit_steps);
+        let client = self.id;
+        let operation = build(self, &runtime, &mut steps).and_then(|()| {
+            commit::apply(&mut runtime, client, &mut steps, &mut |effect| {
+                self.take_commit_effect(effect)
+            })
+        });
+        steps.clear();
+        self.commit_steps = steps;
         let settle = runtime.finish_compound_commit().and_then(|()| {
             if operation.is_ok() {
                 runtime.finish_client_commit(self.id, number)
@@ -5344,41 +5427,24 @@ impl Client {
         self.finish_surface_transaction(operation, settle)
     }
 
-    fn apply_cached_subsurface_transaction(&mut self, surface: u32) -> Result<(), String> {
-        self.begin_deferred_outbound()?;
-        let shared = Arc::clone(&self.runtime);
-        let mut runtime = match shared.lock() {
-            Ok(runtime) => runtime,
-            Err(_) => {
-                self.discard_deferred_outbound();
-                return Err("runtime lock poisoned".to_string());
-            }
-        };
-        let number = match runtime.begin_client_commit(self.id) {
-            Ok(number) => number,
-            Err(error) => {
-                self.discard_deferred_outbound();
-                return Err(error);
-            }
-        };
-        if let Err(error) = runtime.begin_compound_commit() {
-            self.discard_deferred_outbound();
-            return Err(error);
-        }
-        let operation = self
-            .apply_cached_subsurface_with_runtime(surface, &mut runtime)
-            .and_then(|_| {
-                self.apply_subsurface_parent_commit_with_runtime(surface, false, &mut runtime)
-            });
-        let settle = runtime.finish_compound_commit().and_then(|()| {
-            if operation.is_ok() {
-                runtime.finish_client_commit(self.id, number)
-            } else {
+    /// What an applied commit step owes this client, taken in the order
+    /// the application produced it.
+    fn take_commit_effect(&mut self, effect: CommitEffect<'_>) -> Result<(), String> {
+        match effect {
+            CommitEffect::GiveBack { object, serial } => self.give_back_buffer(object, serial),
+            CommitEffect::Dropped(dropped) => self.release_dropped(dropped),
+            CommitEffect::Dismiss(surface) => self.dismiss_popup(surface),
+            CommitEffect::Inactive { surface, contents } => {
+                if let Some(Object::Surface(state)) = self.objects.get_mut(&surface) {
+                    state.inactive_contents = Some(Arc::new(contents));
+                }
                 Ok(())
             }
-        });
-        drop(runtime);
-        self.finish_surface_transaction(operation, settle)
+            CommitEffect::Callbacks(callbacks) => {
+                self.committed_callbacks.append(callbacks);
+                Ok(())
+            }
+        }
     }
 
     fn destroy_surface(&mut self, surface: u32, mut state: SurfaceState) -> Result<(), String> {
@@ -5396,6 +5462,10 @@ impl Client {
             return Err(error);
         }
         let operation = (|| {
+            runtime.forget_surface(SurfaceKey {
+                client: self.id,
+                object: surface,
+            });
             self.release_frame_callbacks(&mut state.frame_callbacks)?;
             if let Some(SurfaceRole::Subsurface(object)) = state.role {
                 self.retire_subsurface_surface_with_runtime(surface, object, &mut runtime)?;
@@ -5416,21 +5486,41 @@ impl Client {
         Ok(())
     }
 
-    fn commit_surface_with_runtime(
+    /// Decide one surface's commit into `steps`: every refusal the commit can
+    /// meet, the client's charge for what it attached, and what it does to
+    /// the scene, which `commit::apply` carries out. `state` is the surface
+    /// as it stands; `commit` is the pending state being applied, the
+    /// surface's own or a synchronized child's cache.
+    fn build_surface_commit(
         &mut self,
         id: u32,
         mut state: SurfaceState,
-        runtime: &mut Runtime,
+        commit: PendingCommit,
+        runtime: &Runtime,
+        steps: &mut Vec<CommitStep>,
     ) -> Result<(), String> {
-        let input_region_changed = if let Some(region) = state.pending_input_region.take() {
+        let PendingCommit {
+            buffer: pending_buffer,
+            input_region: pending_input_region,
+            mut frame_callbacks,
+            damage,
+        } = commit;
+        let key = SurfaceKey {
+            client: self.id,
+            object: id,
+        };
+        let target = Target {
+            key,
+            generation: runtime.surface_generation(key),
+        };
+        let input_region_changed = if let Some(region) = pending_input_region {
             state.input_region = region;
             true
         } else {
             false
         };
         let input_region = state.input_region.clone();
-        let damage = state.pending_damage;
-        let attaching_buffer = matches!(state.pending_buffer, Some(PendingBuffer::Buffer { .. }));
+        let attaching_buffer = matches!(pending_buffer, Some(PendingBuffer::Buffer { .. }));
         let was_mapped = self.mapped_charges.contains_key(&id);
         let cursor = state.role == Some(SurfaceRole::Cursor);
         let subsurface = matches!(state.role, Some(SurfaceRole::Subsurface(_)));
@@ -5506,14 +5596,14 @@ impl Client {
                             Some(Object::XdgPopup { parent: None, .. })
                         ) {
                             // Submenus FIRST, as at every other dismissal
-                            // site: the protocol takes popups down topmost
-                            // first, and a submenu may be mapped over a menu
-                            // that is not. Telling this one first would put a
-                            // parent ahead of its child on the wire and leave
-                            // a client that obeys the event it heard unable
-                            // to destroy the popup it was told about.
-                            self.unmap_popup_with_runtime(id, runtime)?;
-                            self.dismiss_popup(id)?;
+                            // site; `SurfaceAction::PopupDismiss` keeps that
+                            // order.
+                            self.clear_surface_charge(id);
+                            steps.push(CommitStep::Surface(SurfaceStep {
+                                target,
+                                action: SurfaceAction::PopupDismiss { attached: None },
+                                callbacks: Vec::new(),
+                            }));
                         } else {
                             // Inviting it back ends the dismissal. The flag
                             // answers "can this hold a grab now", and a menu td
@@ -5627,11 +5717,12 @@ impl Client {
                     })
                 });
             }
-            // Taken after the refusals above and pushed after the pixels below,
-            // so it is spent only by a commit that is going to happen and
-            // applied only once the pixels it describes are the scene's. A crop
-            // applied before the buffer it was measured against would draw one
-            // frame of the previous buffer through the new window's bounds.
+            // Taken after the refusals above and applied with the pixels
+            // below, so it is spent only by a commit that is going to happen
+            // and applied only once the pixels it describes are the scene's.
+            // A crop applied before the buffer it was measured against would
+            // draw one frame of the previous buffer through the new window's
+            // bounds.
             //
             // An ORPHAN is the one commit that happens and applies nothing, so
             // it does not spend one either: `get_popup` carries a pending
@@ -5647,135 +5738,90 @@ impl Client {
             }
         }
         if !cursor && !(is_popup && popup.is_none()) {
-            if let Some(PendingBuffer::Buffer { buffer, .. }) = &state.pending_buffer {
+            if let Some(PendingBuffer::Buffer { buffer, .. }) = &pending_buffer {
                 require_surface_dimensions(buffer, runtime.width(), runtime.height())?;
             }
         }
-        if let Some(pending) = state.pending_buffer {
-            let ceiling = client_surface_ceiling(runtime.output().dimensions);
-            let key = SurfaceKey {
-                client: self.id,
-                object: id,
-            };
-            // What the attach asked to move by. It travels WITH the contents
-            // rather than in a call of its own, so one commit is one repaint —
-            // and because for a cursor the two are the same statement: the
+        let ceiling = client_surface_ceiling(runtime.output().dimensions);
+        let action = match pending_buffer {
+            None => {
+                if let (Some(placement), true) = (popup, input_region_changed || geometry.is_some())
+                {
+                    SurfaceAction::PopupState {
+                        placement,
+                        input_region: input_region_changed.then(|| input_region.clone()),
+                        geometry,
+                    }
+                } else if input_region_changed && subsurface {
+                    SurfaceAction::SubsurfaceInput {
+                        input_region: input_region.clone(),
+                    }
+                } else if (input_region_changed || geometry.is_some())
+                    && !cursor
+                    && !is_popup
+                    && !inactive_contents
+                {
+                    // No buffer, so the state this commit carries is whichever
+                    // of the two arrived — the geometry alone being the
+                    // ordinary opening sequence, set on the empty commit
+                    // before the first frame.
+                    SurfaceAction::TileState {
+                        input_region: input_region_changed.then(|| input_region.clone()),
+                        geometry,
+                    }
+                } else {
+                    SurfaceAction::Nothing
+                }
+            }
+            // What the attach asked to move by travels WITH the contents
+            // rather than in a call of its own, so one commit is one repaint
+            // — and because for a cursor the two are the same statement: the
             // offset moves the image, and moving the hotspot is how a cursor
-            // says that.
-            let offset = match &pending {
-                PendingBuffer::Detach { offset } => *offset,
-                PendingBuffer::Buffer { offset, .. } => *offset,
-            };
-            if inactive_contents {
-                match pending {
-                    PendingBuffer::Detach { .. } => {
-                        runtime.detach_inactive_surface(key);
-                        self.clear_surface_charge(id);
-                        state.inactive_contents = None;
-                    }
-                    PendingBuffer::Buffer { object, buffer, .. } => {
-                        let charge = buffer.declared_charge()?;
-                        let prior = self
-                            .mapped_charges
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(BufferCharge::none);
-                        let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
-                        let surface = Self::copy_new(&buffer)?;
-                        runtime.replace_inactive_surface(key, charge)?;
-                        self.resources.observe_copied(next);
-                        state.inactive_contents = Some(Arc::new(surface));
-                        self.mapped_charges.insert(id, charge);
-                        self.mapped_total = next;
-                        self.give_back_buffer(object, &buffer)?;
-                    }
-                }
-            } else if cursor {
-                match pending {
-                    // A cursor surface with its buffer taken away has no
-                    // image to be, so td's own cross stands. Deliberately NOT
-                    // read as "hide": a client asking for no cursor says so
-                    // with a null SURFACE, which cannot be confused with a
-                    // client between two frames of an animated one.
-                    PendingBuffer::Detach { .. } => runtime.detach_cursor(key, offset)?,
-                    PendingBuffer::Buffer { object, buffer, .. } => {
-                        // The dimension bound is applied HERE rather than at
-                        // the scene, because `copy_new` allocates and
-                        // reads the whole image: refusing it afterwards
-                        // bounds what is RETAINED and not what is spent, so
-                        // every connected client could make td materialise a
-                        // buffer of full output size at once. The scene
-                        // checks again on what it keeps; this is what stops
-                        // the copy from happening at all.
-                        if buffer.width <= MAX_CURSOR_DIMENSION
-                            && buffer.height <= MAX_CURSOR_DIMENSION
-                        {
-                            let image = Self::copy_new(&buffer)?;
-                            runtime.commit_cursor(key, image, offset)?;
-                        } else {
-                            // Still a REPLACEMENT: the surface's contents are
-                            // now something td will not draw, so the frame it
-                            // held is one the client has superseded.
-                            runtime.detach_cursor(key, offset)?;
+            // says that. A tile, popup and subsurface ignore it.
+            Some(PendingBuffer::Detach { offset }) => {
+                if inactive_contents {
+                    self.clear_surface_charge(id);
+                    state.inactive_contents = None;
+                    SurfaceAction::InactiveDetach
+                } else if cursor {
+                    SurfaceAction::CursorDetach { offset }
+                } else if subsurface {
+                    self.clear_surface_charge(id);
+                    SurfaceAction::SubsurfaceDetach
+                } else {
+                    // A popup or tile whose pixels go: its configure state
+                    // machine starts over, and the scene takes it down.
+                    if was_mapped {
+                        if let Some(configure) = &xdg_configure {
+                            configure
+                                .lock()
+                                .map_err(|_| "XDG configure tracker lock poisoned".to_string())?
+                                .unmap()?;
                         }
-                        // Released whether or not the image was KEPT. A
-                        // cursor over the scene's bound is refused, and a
-                        // client left waiting on the buffer it would have
-                        // reused is a client that stops drawing — a worse
-                        // failure than the cursor it asked for not appearing.
-                        self.give_back_buffer(object, &buffer)?;
+                    }
+                    self.clear_surface_charge(id);
+                    if is_popup {
+                        SurfaceAction::PopupUnmap
+                    } else {
+                        SurfaceAction::TileUnmap { geometry }
                     }
                 }
-            } else if subsurface {
-                match pending {
-                    PendingBuffer::Detach { .. } => {
-                        self.clear_surface_charge(id);
-                        runtime.detach_subsurface(key)?;
-                    }
-                    PendingBuffer::Buffer { object, buffer, .. } => {
-                        let charge = buffer.declared_charge()?;
-                        let prior = self
-                            .mapped_charges
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(BufferCharge::none);
-                        let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
-                        let contents = Self::copy_buffer(&buffer, &damage, runtime, key)?;
-                        self.resources.observe_copied(next);
-                        runtime.commit_subsurface_contents(
-                            key,
-                            Some(contents),
-                            Some(input_region.clone()),
-                        )?;
-                        self.mapped_charges.insert(id, charge);
-                        self.mapped_total = next;
-                        self.give_back_buffer(object, &buffer)?;
-                    }
-                }
-            } else if is_popup {
-                // A popup is neither tiled nor counted against the layout: it
-                // floats over its parent where the client's own rules put it.
-                // Its BYTES are still the client's, since the ceiling is about
-                // what one connection can make td hold rather than about
-                // windows.
-                match (pending, popup) {
-                    (PendingBuffer::Detach { .. }, _) => {
-                        if was_mapped {
-                            if let Some(configure) = xdg_configure {
-                                configure
-                                    .lock()
-                                    .map_err(|_| "XDG configure tracker lock poisoned".to_string())?
-                                    .unmap()?;
-                            }
-                        }
-                        self.unmap_popup_with_runtime(id, runtime)?;
-                    }
+            }
+            Some(PendingBuffer::Buffer {
+                object,
+                buffer,
+                offset,
+            }) => {
+                let attached = Attached { object, buffer };
+                if cursor {
+                    SurfaceAction::CursorBuffer { attached, offset }
+                } else if is_popup && popup.is_none() {
                     // The parent surface is gone, so there is nowhere to put
-                    // this. Taken DOWN rather than left as it was: the menu is
-                    // no longer on screen and its pixels are no longer the
+                    // this. Taken DOWN rather than left as it was: the menu
+                    // is no longer on screen and its pixels are no longer the
                     // client's to be charged for. Not an error either — the
-                    // client broke nothing by closing a window with a menu up.
-                    // It IS told, though. Reaching this arm takes a popup
+                    // client broke nothing by closing a window with a menu
+                    // up. It IS told, though. Reaching this arm takes a popup
                     // configured and ACKNOWLEDGED while its parent was still
                     // there, orphaned after: an initial commit with the edge
                     // already broken is dismissed above instead, and a popup
@@ -5783,150 +5829,89 @@ impl Client {
                     // so its next attach is refused rather than declined
                     // here. That leaves this the only moment such a popup
                     // can be told, and the buffer it painted the only one
-                    // this arm has to give back.
-                    (PendingBuffer::Buffer { object, buffer, .. }, None) => {
-                        // The tracker is reset by the dismissal below,
-                        // and this commit is the only one that can do it:
-                        // clearing the bytes leaves `was_mapped` false
-                        // from here on, so the detach path's own reset
-                        // would never fire for this surface afterwards.
-                        self.unmap_popup_with_runtime(id, runtime)?;
-                        // AFTER the submenus `unmap_popup` just dismissed,
-                        // which hang above this one: the protocol's order is
-                        // topmost first whichever call the popups came from.
-                        self.dismiss_popup(id)?;
-                        self.give_back_buffer(object, &buffer)?;
+                    // this arm has to give back. The dismissal resets the
+                    // tracker, and this commit is the only one that can do
+                    // it: clearing the bytes leaves `was_mapped` false from
+                    // here on, so the detach path's own reset would never
+                    // fire for this surface afterwards.
+                    self.clear_surface_charge(id);
+                    SurfaceAction::PopupDismiss {
+                        attached: Some(attached),
                     }
-                    (PendingBuffer::Buffer { object, buffer, .. }, Some(placement)) => {
-                        let charge = buffer.declared_charge()?;
-                        let prior = self
-                            .mapped_charges
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(BufferCharge::none);
-                        let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
-                        let contents = Self::copy_buffer(&buffer, &damage, runtime, key)?;
-                        self.resources.observe_copied(next);
-                        runtime.commit_popup_contents(
-                            key,
-                            Some(contents),
-                            placement,
-                            Some(input_region.clone()),
-                            geometry,
-                        )?;
-                        self.mapped_charges.insert(id, charge);
-                        self.mapped_total = next;
-                        // Pixels are up, which is what `invalid_grab` dates
-                        // from. Recorded on the popup OBJECT rather than read
-                        // back off the charge ledger, which an unmap clears.
+                } else {
+                    // The client's charge is taken here, before the copy
+                    // that would spend it: a popup's or subsurface's BYTES
+                    // are the client's like a tile's, since the ceiling is
+                    // about what one connection can make td hold rather than
+                    // about windows.
+                    let charge = attached.buffer.declared_charge()?;
+                    let prior = self
+                        .mapped_charges
+                        .get(&id)
+                        .copied()
+                        .unwrap_or_else(BufferCharge::none);
+                    let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
+                    self.resources.observe_copied(next);
+                    self.mapped_charges.insert(id, charge);
+                    self.mapped_total = next;
+                    if inactive_contents {
+                        SurfaceAction::InactiveBuffer { attached, charge }
+                    } else if subsurface {
+                        SurfaceAction::SubsurfaceBuffer {
+                            attached,
+                            damage,
+                            input_region: input_region.clone(),
+                        }
+                    } else if let Some(placement) = popup {
+                        // Pixels are committed, which is what `invalid_grab`
+                        // dates from. Recorded on the popup OBJECT rather
+                        // than read back off the charge ledger, which an
+                        // unmap clears.
                         if let Some(Object::XdgPopup { mapped_once, .. }) =
                             popup_object_id.and_then(|popup| self.objects.get_mut(&popup))
                         {
                             *mapped_once = true;
                         }
-                        self.give_back_buffer(object, &buffer)?;
-                    }
-                }
-            } else {
-                // A TILE ignores the offset, and that is the answer rather
-                // than an omission: the tile fixes where the window is and the
-                // geometry names which part of the buffer fills it, so shifting
-                // the contents on top would move a window inside its own tile
-                // and leave a gap at the edge it moved from.
-                match pending {
-                    PendingBuffer::Detach { .. } => {
-                        if was_mapped {
-                            if let Some(configure) = xdg_configure {
-                                configure
-                                    .lock()
-                                    .map_err(|_| "XDG configure tracker lock poisoned".to_string())?
-                                    .unmap()?;
-                            }
-                        }
-                        self.unmap_surface_with_runtime(id, runtime)?;
-                        // The one commit shape where the geometry is applied on
-                        // its own, and it needs no atomicity: a surface with no
-                        // pixels is drawn nowhere and aimed at by nothing, so
-                        // the unmap and the crop cannot be told apart from
-                        // outside whichever order they land in.
-                        if geometry.is_some() {
-                            runtime.set_window_geometry(key, geometry)?;
-                        }
-                    }
-                    PendingBuffer::Buffer { object, buffer, .. } => {
-                        let charge = buffer.declared_charge()?;
-                        let prior = self
-                            .mapped_charges
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(BufferCharge::none);
-                        let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
-                        let contents = Self::copy_buffer(&buffer, &damage, runtime, key)?;
-                        self.resources.observe_copied(next);
-                        runtime.apply_contents(
-                            key,
-                            Some(contents),
-                            Some(input_region.clone()),
+                        SurfaceAction::PopupBuffer {
+                            attached,
+                            damage,
+                            placement,
+                            input_region: input_region.clone(),
                             geometry,
-                        )?;
-                        self.mapped_charges.insert(id, charge);
-                        self.mapped_total = next;
-                        self.give_back_buffer(object, &buffer)?;
+                        }
+                    } else {
+                        // A TILE ignores the offset, and that is the answer
+                        // rather than an omission: the tile fixes where the
+                        // window is and the geometry names which part of the
+                        // buffer fills it, so shifting the contents on top
+                        // would move a window inside its own tile and leave
+                        // a gap at the edge it moved from.
+                        SurfaceAction::TileBuffer {
+                            attached,
+                            damage,
+                            input_region: input_region.clone(),
+                            geometry,
+                        }
                     }
                 }
             }
-        } else if let (Some(placement), true) = (popup, input_region_changed || geometry.is_some())
-        {
-            runtime.commit_popup(
-                SurfaceKey {
-                    client: self.id,
-                    object: id,
-                },
-                None,
-                placement,
-                input_region_changed.then(|| input_region.clone()),
-                geometry,
-            )?;
-        } else if input_region_changed && subsurface {
-            runtime.commit_subsurface(
-                SurfaceKey {
-                    client: self.id,
-                    object: id,
-                },
-                None,
-                Some(input_region.clone()),
-            )?;
-        } else if (input_region_changed || geometry.is_some())
-            && !cursor
-            && !is_popup
-            && !inactive_contents
-        {
-            // No buffer, so the state this commit carries is whichever of the
-            // two arrived — the geometry alone being the ordinary opening
-            // sequence, set on the empty commit before the first frame.
-            runtime.apply_commit(
-                SurfaceKey {
-                    client: self.id,
-                    object: id,
-                },
-                None,
-                input_region_changed.then(|| input_region.clone()),
-                geometry,
-            )?;
-        }
-        for callback in state.frame_callbacks {
-            self.objects.remove(&callback);
-            self.reserve_delete(callback)?;
-            self.committed_callbacks.push(callback);
+        };
+        for callback in &frame_callbacks {
+            self.objects.remove(callback);
+            self.reserve_delete(*callback)?;
         }
         if let Some(Object::Surface(current)) = self.objects.get_mut(&id) {
-            current.pending_buffer = None;
-            current.pending_input_region = None;
-            current.pending_damage = DamageRegion::default();
             current.input_region = input_region;
-            current.frame_callbacks.clear();
             current.inactive_contents = state.inactive_contents;
         }
+        if matches!(action, SurfaceAction::Nothing) && frame_callbacks.is_empty() {
+            return Ok(());
+        }
+        steps.push(CommitStep::Surface(SurfaceStep {
+            target,
+            action,
+            callbacks: std::mem::take(&mut frame_callbacks),
+        }));
         Ok(())
     }
 
@@ -6077,7 +6062,15 @@ impl Client {
                         version,
                         ..SurfaceState::default()
                     };
-                    self.insert(surface, Object::Surface(state))
+                    self.insert(surface, Object::Surface(state))?;
+                    self.runtime
+                        .lock()
+                        .map_err(poisoned("runtime lock poisoned"))?
+                        .register_surface(SurfaceKey {
+                            client: self.id,
+                            object: surface,
+                        });
+                    Ok(())
                 }
                 1 => {
                     let region = args.u32()?;
@@ -8596,6 +8589,50 @@ pub fn probe_application(
 
 #[cfg(test)]
 mod tests {
+    impl Client {
+        /// Decide and apply one surface's own commit under a lock the test
+        /// already holds, without the subsurface parent half.
+        fn commit_surface_with_runtime(
+            &mut self,
+            id: u32,
+            mut state: SurfaceState,
+            runtime: &mut Runtime,
+        ) -> Result<(), String> {
+            let commit = PendingCommit {
+                buffer: state.pending_buffer.take(),
+                input_region: state.pending_input_region.take(),
+                frame_callbacks: std::mem::take(&mut state.frame_callbacks),
+                damage: std::mem::take(&mut state.pending_damage),
+            };
+            let mut steps = Vec::new();
+            self.build_surface_commit(id, state, commit, runtime, &mut steps)?;
+            self.apply_test_steps(steps, runtime)
+        }
+
+        /// Decide and apply a synchronized child's cached commit alone.
+        fn apply_cached_subsurface_with_runtime(
+            &mut self,
+            surface: u32,
+            runtime: &mut Runtime,
+        ) -> Result<bool, String> {
+            let mut steps = Vec::new();
+            let applied = self.build_cached_subsurface(surface, runtime, &mut steps)?;
+            self.apply_test_steps(steps, runtime)?;
+            Ok(applied)
+        }
+
+        fn apply_test_steps(
+            &mut self,
+            mut steps: Vec<CommitStep>,
+            runtime: &mut Runtime,
+        ) -> Result<(), String> {
+            let client = self.id;
+            commit::apply(runtime, client, &mut steps, &mut |effect| {
+                self.take_commit_effect(effect)
+            })
+        }
+    }
+
     #[test]
     fn connection_rejection_diagnostics_bound_a_flood_and_count_suppressed_errors() {
         let start = Instant::now();
@@ -14856,7 +14893,7 @@ mod tests {
             let region = damage.clipped(width, height);
             let before: Vec<u8> = (0..width * height * 4).map(|_| next(256) as u8).collect();
             let mut pixels = before.clone();
-            Client::read_buffer(&buffer, &mut pixels, &region).unwrap();
+            read_buffer(&buffer, &mut pixels, &region).unwrap();
             for y in 0..height {
                 for x in 0..width {
                     let inside = region.rects().iter().any(|rect| {
@@ -15437,6 +15474,223 @@ mod tests {
             .iter()
             .any(|message| (message.object, message.opcode) == (40, WL_BUFFER_RELEASE)));
 
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    fn frame(client: &mut Client, surface: u32, callback: u32) {
+        let mut body = wire::Builder::new();
+        body.u32(callback);
+        client
+            .dispatch(request(surface, 3, body).unwrap(), &mut VecDeque::new())
+            .unwrap();
+    }
+
+    /// A compound commit answers in the order it applies: every buffer
+    /// given back, parent before child before grandchild, and only then the
+    /// frame callbacks in that same order, each followed by its delete_id.
+    #[test]
+    fn a_compound_commit_gives_back_and_answers_in_application_order() {
+        let (mut client, mut peer, _runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("compound-order");
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        get_subsurface(&mut client, 31, 7, 6).unwrap();
+        for (surface, buffer, callback) in [(7, 42, 52), (6, 41, 51)] {
+            attach_surface(&mut client, surface, buffer).unwrap();
+            frame(&mut client, surface, callback);
+            commit_surface_request(&mut client, surface);
+        }
+        assert!(drain_messages(&mut peer).is_empty());
+        attach_surface(&mut client, 5, 40).unwrap();
+        frame(&mut client, 5, 50);
+        commit_surface_request(&mut client, 5);
+        let events: Vec<(u32, u16)> = receive_messages(&mut peer, 9)
+            .iter()
+            .map(|event| (event.object, event.opcode))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (40, WL_BUFFER_RELEASE),
+                (41, WL_BUFFER_RELEASE),
+                (42, WL_BUFFER_RELEASE),
+                (50, WL_CALLBACK_DONE),
+                (1, 1),
+                (51, WL_CALLBACK_DONE),
+                (1, 1),
+                (52, WL_CALLBACK_DONE),
+                (1, 1),
+            ]
+        );
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    impl Client {
+        /// Decide surface `id`'s pending commit into steps without applying.
+        fn decide_commit(&mut self, id: u32, runtime: &Runtime) -> Vec<CommitStep> {
+            let Some(Object::Surface(mut state)) = self.objects.get(&id).cloned() else {
+                panic!("no surface {id}");
+            };
+            let commit = PendingCommit {
+                buffer: state.pending_buffer.take(),
+                input_region: state.pending_input_region.take(),
+                frame_callbacks: std::mem::take(&mut state.frame_callbacks),
+                damage: std::mem::take(&mut state.pending_damage),
+            };
+            let mut steps = Vec::new();
+            self.build_surface_commit(id, state, commit, runtime, &mut steps)
+                .unwrap();
+            self.build_subsurface_parent_commit(id, false, runtime, &mut steps)
+                .unwrap();
+            steps
+        }
+    }
+
+    /// A step decided for a surface that went before it applied draws
+    /// nothing, and the client is still owed what td accepted: the buffer
+    /// back and the frame callback answered.
+    #[test]
+    fn a_step_for_a_retired_surface_applies_nothing_and_still_answers() {
+        let (mut client, mut peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("stale-step");
+        let child = SurfaceKey {
+            client: 88,
+            object: 6,
+        };
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        // Desynchronized, so its commit is its own.
+        client
+            .dispatch(
+                request(30, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        commit_surface_request(&mut client, 5);
+        let _ = drain_messages(&mut peer);
+        attach_surface(&mut client, 6, 40).unwrap();
+        frame(&mut client, 6, 50);
+        let mut locked = runtime.lock().unwrap();
+        let steps = client.decide_commit(6, &locked);
+        locked.retire_surface(child);
+        client.apply_test_steps(steps, &mut locked).unwrap();
+        assert_eq!(locked.surface_bytes(child), None, "a retired step drew");
+        drop(locked);
+        client.release_committed_callbacks().unwrap();
+        let events: Vec<(u32, u16)> = receive_messages(&mut peer, 3)
+            .iter()
+            .map(|event| (event.object, event.opcode))
+            .collect();
+        assert_eq!(
+            events,
+            [(40, WL_BUFFER_RELEASE), (50, WL_CALLBACK_DONE), (1, 1)]
+        );
+
+        // The same commit decided against the current generation draws.
+        attach_surface(&mut client, 6, 41).unwrap();
+        let mut locked = runtime.lock().unwrap();
+        let steps = client.decide_commit(6, &locked);
+        client.apply_test_steps(steps, &mut locked).unwrap();
+        assert_eq!(
+            locked.surface_bytes(child),
+            Some(&[0x76u8, 0x54, 0x32, 0][..])
+        );
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A departed client's transaction applies nothing; a parent that went
+    /// configures no children; a child that went is left out of its
+    /// parent's configuration while its siblings are placed.
+    #[test]
+    fn a_transaction_checks_its_client_parent_and_children_before_applying() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("stale-parent");
+        let key = |object| SurfaceKey { client: 88, object };
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        for surface in [6, 7] {
+            attach_surface(&mut client, surface, 40).unwrap();
+            commit_surface_request(&mut client, surface);
+        }
+
+        // The parent retired: neither child is associated.
+        let mut locked = runtime.lock().unwrap();
+        let steps = client.decide_commit(5, &locked);
+        locked.retire_surface(key(5));
+        client.apply_test_steps(steps, &mut locked).unwrap();
+        assert_eq!(locked.subsurface_root(key(6)), Some(key(6)));
+        assert_eq!(locked.subsurface_root(key(7)), Some(key(7)));
+
+        // One child retired: only its sibling is associated.
+        let steps = client.decide_commit(5, &locked);
+        locked.retire_surface(key(6));
+        client.apply_test_steps(steps, &mut locked).unwrap();
+        assert_eq!(locked.subsurface_root(key(6)), Some(key(6)));
+        assert_eq!(locked.subsurface_root(key(7)), Some(key(5)));
+
+        // The client gone: nothing at all.
+        attach_surface(&mut client, 7, 41).unwrap();
+        let before = locked.surface_bytes(key(7)).map(<[u8]>::to_vec);
+        let steps = client.decide_commit(7, &locked);
+        locked.unregister_client_resources(88);
+        client.apply_test_steps(steps, &mut locked).unwrap();
+        assert_eq!(locked.surface_bytes(key(7)).map(<[u8]>::to_vec), before);
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The subsurface roads that take a surface, or the role that put it in
+    /// the scene, away each move the generation a decided step is checked
+    /// against; creating a surface stamps one; destroying one or the
+    /// client's registration going drops it.
+    #[test]
+    fn each_retirement_moves_the_surface_generation() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("retirements");
+        let generation = |object| {
+            runtime
+                .lock()
+                .unwrap()
+                .surface_generation(SurfaceKey { client: 88, object })
+        };
+        // wl_compositor.create_surface stamps a generation.
+        client.insert(2, Object::Compositor { version: 4 }).unwrap();
+        let mut create = wire::Builder::new();
+        create.u32(8);
+        client
+            .dispatch(request(2, 0, create).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        assert_ne!(generation(8), 0);
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        get_subsurface(&mut client, 31, 7, 6).unwrap();
+        let (five, six, seven) = (generation(5), generation(6), generation(7));
+        // wl_subsurface.destroy retires the child's role.
+        client
+            .dispatch(
+                request(30, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert_ne!(generation(6), six);
+        let six = generation(6);
+        get_subsurface(&mut client, 32, 6, 5).unwrap();
+        // Destroying a parent orphans its child, and drops its own.
+        client
+            .dispatch(
+                request(6, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert_ne!(generation(6), six);
+        assert_eq!(generation(6), 0);
+        assert_ne!(generation(7), seven);
+        assert_eq!(generation(5), five);
+        // The client's registration takes the rest with it.
+        runtime.lock().unwrap().unregister_client_resources(88);
+        assert_eq!((generation(7), generation(8)), (0, 0));
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
     }
@@ -18941,7 +19195,7 @@ mod tests {
         client.insert(7, Object::Buffer(taken.clone())).unwrap();
 
         // Still the buffer td took: told.
-        client.give_back_buffer(7, &taken).unwrap();
+        client.give_back_buffer(7, taken.serial).unwrap();
         let sent = drain_messages(&mut peer);
         assert_eq!(sent.len(), 1);
         assert_eq!(
@@ -18956,12 +19210,12 @@ mod tests {
             ..taken.clone()
         };
         client.objects.insert(7, Object::Buffer(reused));
-        client.give_back_buffer(7, &taken).unwrap();
+        client.give_back_buffer(7, taken.serial).unwrap();
         assert!(drain_messages(&mut peer).is_empty());
 
         // The id names nothing at all.
         client.objects.remove(&7);
-        client.give_back_buffer(7, &taken).unwrap();
+        client.give_back_buffer(7, taken.serial).unwrap();
         assert!(drain_messages(&mut peer).is_empty());
 
         fs::remove_file(pool_path).unwrap();
@@ -18969,7 +19223,7 @@ mod tests {
     }
 
     /// The `committed` guard on the take in
-    /// `apply_cached_subsurface_with_runtime`. An uncommitted cache is left
+    /// `build_cached_subsurface`. An uncommitted cache is left
     /// in its subsurface instead of taken and dropped, so a buffer inside
     /// one waits for whatever ends the hold, listed once in `DESIGN.md`'s
     /// subsurface section, rather than vanishing.
@@ -19650,6 +19904,44 @@ mod tests {
         client: 88,
         object: 6,
     };
+
+    /// The xdg roads: a destroyed xdg_popup retires its surface, and a
+    /// destroyed toplevel retires its own and, through the take-down's
+    /// cascade, its menu's.
+    #[test]
+    fn xdg_role_destruction_and_cascades_retire_surface_generations() {
+        let generation =
+            |runtime: &Arc<Mutex<Runtime>>, key| runtime.lock().unwrap().surface_generation(key);
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            mapped_popup("retire-popup");
+        let menu = generation(&runtime, POPUP_KEY);
+        client
+            .dispatch(
+                request(14, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert_ne!(generation(&runtime, POPUP_KEY), menu);
+        let _ = fs::remove_file(&framebuffer_path);
+        let _ = fs::remove_file(&pool_path);
+
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            mapped_popup("retire-toplevel");
+        let (window, menu) = (
+            generation(&runtime, POPUP_PARENT_KEY),
+            generation(&runtime, POPUP_KEY),
+        );
+        client
+            .dispatch(
+                request(10, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert_ne!(generation(&runtime, POPUP_PARENT_KEY), window);
+        assert_ne!(generation(&runtime, POPUP_KEY), menu, "the cascade");
+        let _ = fs::remove_file(&framebuffer_path);
+        let _ = fs::remove_file(&pool_path);
+    }
 
     /// A popup's buffer floats over its parent rather than joining the
     /// arrangement. A menu that entered the layout would take half the screen
@@ -21619,6 +21911,13 @@ mod tests {
             answered.contains(&(63, WL_BUFFER_RELEASE)),
             "an orphaned menu kept the buffer it was given: {answered:?}"
         );
+        // The take-down is told before the buffer is given back, as the
+        // commit applied them.
+        let told = answered
+            .iter()
+            .position(|m| *m == (62, XDG_POPUP_POPUP_DONE));
+        let released = answered.iter().position(|m| *m == (63, WL_BUFFER_RELEASE));
+        assert!(told < released, "{answered:?}");
 
         let _ = fs::remove_file(&framebuffer_path);
         let _ = fs::remove_file(&pool_path);

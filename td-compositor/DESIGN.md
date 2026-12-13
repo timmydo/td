@@ -2049,6 +2049,56 @@ positioned reads, so client mutation after commit cannot race the renderer.
 The compositor never maps client memory. ARGB8888 follows Wayland's
 premultiplied-alpha rule.
 
+**A commit is a transaction.** The client's dispatch thread DECIDES a
+`wl_surface.commit` and `commit.rs` APPLIES it. Deciding is every check
+the commit can fail — the retired role, the configure gate, the dimension
+bound — and the client's buffer charge, taken against its ceiling before
+anything is copied, together with the client-side state the commit moves:
+the configure tracker a null attach resets, the pending geometry it
+spends, the popup configure it sends, the frame callbacks it reserves for
+delete_id. What it does to the scene is recorded as `CommitStep`s, in
+storage the client reuses from commit to commit: the committed surface's
+steps, then each subsurface parent's configuration followed by the
+synchronized children it applies, depth first, decided whole before any
+of it applies. `commit::apply` takes the runtime and not the client. It
+reads the buffer (`copy_buffer`, below), changes the scene, and hands back
+what the client is owed as `CommitEffect`s, in the order the application
+produced them: a buffer to give back, the menus a take-down cascaded over,
+the surface's own popup dismissed, a role-less surface's copy, frame
+callbacks. On the dispatch thread those are taken in the same call, so the
+wire order is the application order:
+`a_compound_commit_gives_back_and_answers_in_application_order` pins it
+for a parent, child and grandchild. What can still fail while applying is
+a read of the client's pool, a scene ceiling or an effect the client
+cannot take (a send, a configure tracker at its ceiling), and each ends
+the client.
+
+Deciding whole first has one consequence a ceiling can see. A null attach
+on a window refunds the menus its take-down cascades over when it
+APPLIES, since only the scene knows how far a cascade reaches, so a
+synchronized child's cached buffer decided in the same transaction is
+charged against a total that still counts those menus. A client at its
+ceiling can be refused there.
+
+Each step names its surface by key AND generation. The runtime stamps a
+generation from one counter when a `wl_surface` is created
+(`Runtime::register_surface`) and stamps a new one
+(`Runtime::retire_surface`) whenever the role that put the surface in the
+scene goes, or td takes it down outside a commit: a destroyed
+`wl_subsurface`, a child orphaned by its parent's destruction, a toplevel
+or popup object destroyed, a menu taken down for a grab with nothing to
+hang from or by the operator's press, and every menu a take-down cascades
+over. A destroyed `wl_surface` drops its entry (`Runtime::forget_surface`),
+and a client's registration drops the rest, so the table holds one entry
+per live surface. A step whose surface moved since it was decided, or
+whose client is gone, applies nothing to the scene and still gives its
+buffer back and hands its frame callbacks on; a subsurface configuration
+skips a parent that moved and leaves out of its positions and its stack
+each child that did. What deciding did on the client's side stands for a
+skipped step — its charge among it. While a transaction is decided and
+applied under one hold of the runtime lock nothing can move between the
+two, and the check is what keeps a transaction applied later honest.
+
 A tile, popup or subsurface whose new buffer has the geometry and format
 of the snapshot the scene already shows is read into that snapshot's
 bytes in place (`Runtime::refill_surface`, `Surface::refill_target`), so
@@ -2273,8 +2323,9 @@ a client's few huge ones and refuse its many small ones, which is the wrong
 way round for memory.
 
 **One place decides that a buffer's lifetime is over.** `give_back_buffer`
-sends `wl_buffer.release`, and eight call sites that each carried their own
-copy of the same serial check now call it. That check is what makes the
+sends `wl_buffer.release`, and every release reaches it: a commit step's
+`CommitEffect::GiveBack`, a cached buffer a later child commit replaces,
+and `release_cached_commit`. Its serial check is what makes the
 release address the right object: a client may destroy its `wl_buffer` while
 td still holds the copy it took, and the id it frees is immediately reusable,
 so releasing on the id alone would tell some later object its pixels are free
@@ -2304,48 +2355,33 @@ The commit is the line, not whether td drew with the buffer.
 either, because a commit is what put it there; stating the rule as "a buffer
 the compositor used" would make these two look inconsistent when they are not.
 
-Two paths gave nothing back and should have.
-`apply_cached_subsurface_with_runtime` took the cached commit out of its
-subsurface and then returned early if it
-turned out not to be committed, dropping any buffer inside it; it was safe
-only because the one writer sets `committed` in the same block that installs
-the buffer, an invariant nothing enforced. It no longer takes what it will not
-use. Past that check the surface lookup could still fail with the cache
-already taken and a buffer plausibly in it, so that path releases the cache
-instead of dropping it.
-
-Neither LEAK was reachable, but they are unreachable for different reasons and
-only one of them is testable. The uncommitted arm is live code — every parent
-commit over a synchronized child that has not cached one runs it — and what
-cannot occur is an uncommitted cache with a buffer in it; a test can construct
-that state directly, and
+A synchronized child's cache is taken out of its subsurface only when it
+is committed, so a cache that never was keeps any buffer in it for
+whatever ends the hold;
 `an_uncommitted_cache_keeps_its_buffer_instead_of_being_taken_and_dropped`
-does. Restoring the shape it replaced — an unconditional take followed by
-`if !cached.committed { return }` — reds it on the buffer being gone from the
-cache; dropping the condition instead of moving it reds it on the cache being
-applied rather than left. The second path cannot be entered at all: nothing
-removes the surface between the role lookup and the lookup that fails, so no
-test can reach it and none is claimed. Both were
-worth closing while the release path was being made one thing, because after
-dmabuf a dropped buffer stops being a protocol discourtesy and becomes
-retained GPU memory.
+pins that by constructing the state, which the one writer never produces
+over the wire. Past that check a surface lookup that failed with the cache
+taken would release the cache rather than drop it; nothing removes the
+surface between the two lookups, so no test reaches that arm. After dmabuf
+a dropped buffer stops being a protocol discourtesy and becomes retained
+GPU memory.
 
 This is NOT `applications/hardware-rendering.md`'s leases row. Leases
 and completion have not landed, and td still gives a client's buffer
-back the moment it stops needing the bytes. The eight callers are four
-ways of reaching that moment: it copied them, so the pixels are td's; it
-looked and declined to keep them, which is an oversized cursor refused
-or a popup taken down because its parent has gone; a newer commit
-replaced a cached one before it applied; or the surface or subsurface
-went away, which is every caller of `release_cached_commit` — the
-`wl_subsurface.destroy` and `destroy_surface` paths, and the unreachable
-missing-surface arm this commit added. The cursor site is both of the
-first two — `copy_new` sits inside the size check and the release
-sits outside it — which is why counting sites per case gets it wrong.
+back the moment it stops needing the bytes, in one of five ways: it
+copied them, so the pixels are td's; it looked and declined to keep them,
+which is an oversized cursor refused or a popup taken down because its
+parent has gone; a newer commit replaced a cached one before it applied;
+the surface or subsurface went away, which is every caller of
+`release_cached_commit` — the `wl_subsurface.destroy` and
+`destroy_surface` paths, and the missing-surface arm above; or a decided
+step found its surface gone when it applied. The cursor step is both of
+the first two — `copy_new` sits inside the size check and the release
+sits outside it.
 
 "Released at commit" was therefore never quite the rule: a teardown releases a
 cached buffer too, which the subsurface section above already stated. What
-holds across all four is that td decides at the moment it acts, and nothing
+holds across all five is that td decides at the moment it acts, and nothing
 waits on an answer from outside. td does hold a buffer in one place — a
 synchronized subsurface's waits in `cached.pending_buffer` from its own commit
 until td applies, replaces or discards it, bounded at 128 per client by

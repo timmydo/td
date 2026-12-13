@@ -1491,7 +1491,7 @@ td-compositor/src/proc_status.rs	allocation-macro	1
 td-compositor/src/runtime.rs	allocating-conversion	37
 td-compositor/src/runtime.rs	allocation-macro	21
 td-compositor/src/runtime.rs	heap-owner	14
-td-compositor/src/runtime.rs	unchecked-growth-or-clone	68
+td-compositor/src/runtime.rs	unchecked-growth-or-clone	69
 td-compositor/src/scene.rs	allocating-constructor	1
 td-compositor/src/scene.rs	allocating-conversion	14
 td-compositor/src/scene.rs	allocation-macro	1
@@ -1505,7 +1505,7 @@ td-compositor/src/secret_client.rs	allocation-macro	25
 td-compositor/src/secret_client.rs	heap-owner	1
 td-compositor/src/secret_client.rs	unchecked-growth-or-clone	17
 td-compositor/src/server.rs	allocating-constructor	4
-td-compositor/src/server.rs	allocating-conversion	214
+td-compositor/src/server.rs	allocating-conversion	213
 td-compositor/src/server.rs	allocation-macro	268
 td-compositor/src/server.rs	heap-owner	27
 td-compositor/src/server.rs	unchecked-growth-or-clone	106

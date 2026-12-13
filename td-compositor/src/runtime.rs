@@ -922,6 +922,13 @@ pub struct Runtime {
             Option<crate::quit_target::Target>,
         ),
     >,
+    /// Each live surface's generation, stamped from `next_surface_generation`
+    /// when it is created and again when its scene role goes
+    /// (`retire_surface`). An entry goes with its surface
+    /// (`forget_surface`) and a client's with its registration, so the
+    /// table is bounded by the clients' live objects.
+    surface_generations: BTreeMap<SurfaceKey, u64>,
+    next_surface_generation: u64,
     /// The window a press picked up, held until the button is released.
     /// Nothing in the pointer model carries it: neither press a drag begins
     /// with is delivered, so no client is told any of this.
@@ -1178,6 +1185,8 @@ impl Runtime {
             compound_settle: None,
             application_ready: None,
             client_resources: BTreeMap::new(),
+            surface_generations: BTreeMap::new(),
+            next_surface_generation: 1,
             dragging: None,
             launcher_button: false,
             pointer_in_margin: false,
@@ -1286,6 +1295,53 @@ impl Runtime {
     pub(crate) fn unregister_client_resources(&mut self, client: u64) {
         self.client_resources.remove(&client);
         self.headless_commits.remove(&client);
+        self.surface_generations
+            .retain(|key, _| key.client != client);
+    }
+
+    /// Whether `client` is still connected, which a commit transaction
+    /// asks before it applies.
+    pub(crate) fn client_registered(&self, client: u64) -> bool {
+        self.client_resources.contains_key(&client)
+    }
+
+    /// The generation a commit step records for `key`, 0 for a key the
+    /// runtime holds none for.
+    pub(crate) fn surface_generation(&self, key: SurfaceKey) -> u64 {
+        self.surface_generations.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Whether `target` still names the surface its step was decided for.
+    pub(crate) fn surface_is(&self, target: crate::commit::Target) -> bool {
+        self.surface_generation(target.key) == target.generation
+    }
+
+    /// A new `wl_surface`: a generation no earlier surface on the key had.
+    pub(crate) fn register_surface(&mut self, key: SurfaceKey) {
+        self.retire_surface(key);
+    }
+
+    /// The role that put the surface `key` in the scene went, or td took
+    /// it down outside a commit: a step decided before applies nothing.
+    pub(crate) fn retire_surface(&mut self, key: SurfaceKey) {
+        let generation = self.next_surface_generation;
+        self.next_surface_generation = generation.wrapping_add(1).max(1);
+        self.surface_generations.insert(key, generation);
+    }
+
+    /// The menus a take-down cascaded over left the scene without a commit
+    /// of theirs: a step decided for one before applies nothing.
+    fn retire_cascade(&mut self, dropped: &[SurfaceKey]) {
+        for key in dropped {
+            self.retire_surface(*key);
+        }
+    }
+
+    /// The `wl_surface` named `key` was destroyed. Its entry goes with it,
+    /// so the table holds one entry per live surface; every generation a
+    /// step recorded for it is one no later surface on the key is given.
+    pub(crate) fn forget_surface(&mut self, key: SurfaceKey) {
+        self.surface_generations.remove(&key);
     }
 
     pub(crate) fn set_launcher_authority(&mut self, available: bool) {
@@ -2568,6 +2624,11 @@ impl Runtime {
     }
 
     #[cfg(test)]
+    pub(crate) fn subsurface_root(&self, key: SurfaceKey) -> Option<SurfaceKey> {
+        self.scene.subsurface_root(key)
+    }
+
+    #[cfg(test)]
     pub(crate) fn surface_bytes(&self, key: SurfaceKey) -> Option<&[u8]> {
         self.scene.surface(key)?.linear_bytes()
     }
@@ -2961,6 +3022,7 @@ impl Runtime {
     /// account of these pixels has to give back.
     pub fn unmap_popup(&mut self, key: SurfaceKey) -> Result<Vec<SurfaceKey>, String> {
         let (drawn, dropped) = self.scene.unmap_popup(key);
+        self.retire_cascade(&dropped);
         // `drawn` alone, and the descendants need no second condition: a
         // popup resolves its position by walking placements up to a visible
         // TILE, so a chain that passes through a surface with no placement
@@ -3723,6 +3785,7 @@ impl Runtime {
         self.portal_dialogs.remove(&key);
         self.forget_foreign_surface(key);
         let (mut layout_changed, dropped) = self.scene.remove(key);
+        self.retire_cascade(&dropped);
         for (child, parent) in reparented {
             layout_changed |= self.scene.place_toplevel(child, parent);
         }
@@ -3734,6 +3797,7 @@ impl Runtime {
         self.forget_drag(|dragged| dragged == key);
         let reparented = self.reparent_around_unmap(key);
         let (mut layout_changed, dropped) = self.scene.unmap(key);
+        self.retire_cascade(&dropped);
         for (child, parent) in reparented {
             layout_changed |= self.scene.place_toplevel(child, parent);
         }
@@ -7783,6 +7847,9 @@ impl Runtime {
             // module's unmap is one a later caller can break without ever
             // touching this file.
             self.scene.release_grab(*key);
+            // Taken down without a commit of its client's: a step decided
+            // for it before applies nothing.
+            self.retire_surface(*key);
             // The CASCADE is the scene's answer rather than this caller's: a
             // menu taken down takes its submenus with it, and those are owed
             // the event just as much. Reversed because the scene answers a

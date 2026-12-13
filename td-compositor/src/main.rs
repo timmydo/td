@@ -98,6 +98,7 @@ mod buffer;
 mod client;
 mod client_resources;
 mod clock;
+mod commit;
 mod configure;
 mod conn;
 mod control;
@@ -1356,6 +1357,7 @@ mod confinement {
         ("client.rs", include_str!("client.rs")),
         ("client_resources.rs", include_str!("client_resources.rs")),
         ("clock.rs", include_str!("clock.rs")),
+        ("commit.rs", include_str!("commit.rs")),
         ("configure.rs", include_str!("configure.rs")),
         ("conn.rs", include_str!("conn.rs")),
         ("control.rs", include_str!("control.rs")),

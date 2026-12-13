@@ -47,6 +47,10 @@ const MODULES: &[(&str, &str)] = &[
     ),
     ("clock", include_str!("../../../td-compositor/src/clock.rs")),
     (
+        "commit",
+        include_str!("../../../td-compositor/src/commit.rs"),
+    ),
+    (
         "configure",
         include_str!("../../../td-compositor/src/configure.rs"),
     ),
