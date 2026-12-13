@@ -556,6 +556,161 @@ IRQ level changes, queue resets and frame delivery serialize on the same
 bus lock. The receive thread never accesses guest RAM. Oversized datagrams,
 congestion, and missing RX buffers can drop frames.
 
+## User network
+
+`--net user` gives the guest outbound IPv4 through the host's own
+sockets, without root, a TAP device or packet forwarding: a monitor
+thread terminates the guest's TCP and UDP and opens ordinary host
+connections on its behalf. The guest can therefore reach exactly what
+the unprivileged account running td-vmm can reach, from that account's
+network namespace; it gains no address of its own on any host network,
+and nothing on the host can connect into it. In a sandbox with network
+access off the guest reaches that namespace's loopback and nothing else.
+
+The virtio-net function, its queues, the receive thread and the
+one-frame staging described in "Isolated guest network" are unchanged:
+the NIC's wire is one end of a private Unix datagram socketpair the
+monitor creates, one Ethernet frame per datagram, and the other end
+belongs to the router thread. Every frame the guest transmits crosses
+the wire; no reply is produced on the vCPU. The NIC accepts from the
+wire only frames from the router's MAC to the guest's MAC or to
+broadcast, of any type, so broadcast DHCP replies arrive. The router
+never touches guest RAM, the bus lock or an IRQ line; it only sends and
+receives frames on its end, so its pace reaches the guest only through
+the socketpair's buffer and the receive thread's staging, either of
+which can drop a frame.
+
+The segment is 10.0.2.0/24. The guest's MAC is `02:54:44:00:00:02`. The
+router is the DHCP server at 10.0.2.2: DHCP (UDP from port 68 to port
+67, broadcast or to 10.0.2.2) is answered before any destination
+mapping, leasing 10.0.2.15 for one hour with router 10.0.2.2 and DNS
+server 10.0.2.3. A reply goes broadcast, or unicast to the guest when
+its request names 10.0.2.15 as ciaddr, as a renewal does (RFC 2131,
+4.1). The router answers ARP for 10.0.2.2 and 10.0.2.3 with
+`02:54:44:00:00:01`, and only for those; it ignores other ARP, IPv6 and
+every frame not from the guest's MAC to its MAC or broadcast. IPv4 must
+be unfragmented with a valid header checksum, and apart from DHCP it
+must come from 10.0.2.15.
+
+The host resolver is `--dns IPV4[:PORT]` (port 53 by default, port 0
+refused) when given, or else the first IPv4 `nameserver` in the host's
+`/etc/resolv.conf`, read once at start, following its link; IPv6
+nameservers are skipped. A missing file or one with no IPv4 nameserver
+starts the network with no resolver: 10.0.2.3 is then refused like any
+unlisted destination, and everything else works. `--dns` requires
+`--net user`.
+
+Destinations map as follows; anything not listed is refused (TCP RST,
+UDP dropped):
+
+- 10.0.2.2 is the host's loopback: a connection to 10.0.2.2:PORT is a
+  host connection to 127.0.0.1:PORT. This is the address td's VM feed
+  and the stock application manager already name (`td-vm/DESIGN.md`).
+- 10.0.2.3 port 53 is the host resolver, over UDP and TCP; the router
+  relays bytes and does not parse DNS.
+- A unicast IPv4 address outside 10.0.2.0/24, 0.0.0.0/8, 127.0.0.0/8 and
+  224.0.0.0/3 is itself: the router connects to it from the host.
+
+Port 0 is refused everywhere.
+
+**UDP.** A guest datagram to an allowed destination opens, or reuses, a
+host `UdpSocket` bound to an ephemeral port and connected to the mapped
+destination, keyed by the guest's source port and destination. Replies
+from that peer return to the guest as datagrams from the original
+destination; a host datagram larger than the 1472 bytes a frame carries
+is dropped, not truncated. A host error on a binding's socket, sending
+or receiving, loses that datagram and leaves the binding to its idle
+expiry. A binding idle for 60 seconds closes. The
+table holds 64 bindings; a new one when it is full replaces the binding
+idle longest, so resolvers that use a fresh port per query do not lock
+it.
+
+**TCP.** The router is the guest's TCP peer. A SYN to an allowed
+destination takes a connection slot in a connecting state and starts a
+host connection on a short-lived connect thread with a 10-second
+timeout, so the router never blocks on it; a repeated SYN for the same
+connection is ignored while it connects. Success answers SYN-ACK;
+failure, or a connect thread that cannot start, answers RST. A repeated
+SYN while the SYN-ACK is unacknowledged gets the SYN-ACK again. A guest
+reset while connecting keeps the slot until the connect thread has
+returned, so the number of connect threads never exceeds the slots; the
+thread's stream is then closed with no SYN-ACK or reset, and a new SYN
+on that connection meanwhile is reset. The router offers MSS 1460, no
+window scaling, no SACK and no timestamps, takes the guest's MSS option
+clamped to 64..1460 (536 when absent), and advertises a 65535-byte
+window, closed to zero while the host socket refuses the guest's bytes
+(below). The router reads nothing from the host and sends no data or
+FIN until the guest has acknowledged the SYN-ACK; before then a reset
+closes the connection, another segment without an ACK is dropped, and a
+wrong ACK is answered with a reset at that acknowledgement, keeping the
+slot. The acknowledging segment's own data and FIN are taken as on an
+established connection, so losing a bare handshake ACK costs nothing. A
+SYN on a synchronized connection, closing or not, gets a challenge ACK
+(RFC 5961), so a guest that lost its own reset sends it again.
+
+Guest data is taken in order. A segment whose first unseen byte is the
+next expected one, including a retransmission overlapping bytes already
+taken, has its new bytes written to the host socket, and only the bytes
+the host socket took are acknowledged; the router buffers none. When the
+host socket takes less than a segment's new bytes the router advertises
+a zero window, so the guest holds back and probes instead of counting
+the bytes lost; the window opens again when the host socket takes a
+segment whole, or 200 ms after it closed, when the router offers it
+with an unsolicited acknowledgement and closes it again if the host is
+still full. Every segment that
+carries data or a FIN, or does not start at the next expected byte
+(before it or after it), is answered with the current acknowledgement.
+A guest FIN is taken only once every byte before it has been; it
+half-closes the host socket for writing.
+
+Host data is read into the connection's 32 KiB send buffer and sent in
+MSS-sized segments within the guest's advertised window. Unacknowledged
+data, SYN-ACK and FIN are resent from the oldest unacknowledged sequence
+number after a retransmission timeout of 200 ms doubling to 3.2 s;
+twelve consecutive timeouts reset the connection. While the guest
+advertises a zero window with data waiting, a one-byte probe goes at the
+same intervals; probes do not count toward the reset, since only the
+guest can hold its window shut, but an unacknowledged FIN with no data
+behind it does. A reopened window ends the probe timer and its backoff.
+A host end of file becomes a FIN once the buffer
+drains and the guest's window has room for it past the data sent; with
+nothing held it goes even into a zero window. The connection closes once
+both FINs are acknowledged, on either side's reset, or on a host error,
+which resets it toward the guest. A connection the guest has not been
+heard on for 120 seconds, with nothing in flight, gets one keepalive a
+sequence number behind each interval: a live socket acknowledges it,
+and a socket the guest has dropped (an orphaned half-close that timed
+out) answers with a reset, which frees the slot. A segment for no
+connection, other than a reset, is answered with a reset. At most 256
+connections exist; a SYN beyond that is reset.
+
+**No ICMP.** Echo requests and other ICMP are dropped: unprivileged
+ping sockets depend on the host's `net.ipv4.ping_group_range`, and no
+consumer needs them.
+
+**Bounds and threads.** Frame storage is the 1514-byte maximum; the
+router holds one inbound and one outbound frame. The 256 TCP send
+buffers are one 8 MiB `td_alloc::Buffer` reserved under a `Budget` when
+the router starts, and the connection and binding tables are fixed
+arrays; nothing grows per packet. Host sockets are non-blocking. The
+router thread blocks on the wire with a 10 ms timeout only when the
+previous pass did no work, otherwise it looks at the wire and every host
+socket again at once, and it runs TCP timers and UDP expiry each pass.
+A batch of up to 32 queued guest frames is read before the host
+sockets; the wire is non-blocking only for those reads, and every send
+to it, replies to those frames included, blocks for at most 100 ms
+before the frame is dropped. A frame so lost ends that pass's sending:
+the remaining connections and bindings send nothing until the next
+pass, while host reads, reaping finished connect threads and UDP expiry
+go on; a host error found then resets the connection on the next pass
+that can send. The next pass starts after the slot that filled the wire
+(otherwise one slot further on), and UDP and TCP take turns going
+first, so no flow is always the one that fills it. A SYN-ACK or probe
+lost this way goes again on the next pass without backing off. Connect
+threads only connect and hand the
+stream back through their join handle. When the VM stops, the router
+and its sockets close with the process.
+
 ## Integration tier design
 
 The runner interface is a machine description owned by td. Each integration
@@ -667,8 +822,12 @@ The optional TPM state is too, beside which the monitor derives only
 `STATE.new`, opens the containing directory to sync it, and reads
 `/dev/random` for a new TPM's seeds. The optional side file is an empty
 regular file the caller named, opened for appending and locked without
-following a link. Virtio, NVMe, AHCI and USB storage use
-positioned reads and writes on the memory file. The playback timer serves
+following a link. With `--net user` the monitor reads
+`/etc/resolv.conf` once unless `--dns` is given, and the router thread
+and its connect threads open host TCP and UDP sockets through `std`,
+adding no raw call. Virtio, NVMe, AHCI and USB
+storage use positioned reads and writes on the memory file. The
+playback timer serves
 the transmit queue and the pointer receiver serves the event queue
 concurrently with guest execution. Other queues run on vCPU exits. The
 display worker reads only the direct-boot framebuffer aperture or the
