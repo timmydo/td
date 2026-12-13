@@ -3,37 +3,7 @@
 use crate::wire::{Cursor, Message};
 use crate::{CELL_HEIGHT, CELL_WIDTH};
 
-/// Pairs completed semantic clicks using caller-supplied monotonic time.
-#[derive(Clone, Copy, Debug)]
-pub struct DoubleClick<I> {
-    previous: Option<(I, u64, i64, i64)>,
-}
-impl<I> Default for DoubleClick<I> {
-    fn default() -> Self {
-        Self { previous: None }
-    }
-}
-impl<I: Copy + Eq> DoubleClick<I> {
-    pub fn cancel(&mut self) {
-        self.previous = None;
-    }
-    pub fn completed(&mut self, id: I, now_ns: u64, x: i64, y: i64) -> bool {
-        let paired = self.previous.is_some_and(|(previous, at, px, py)| {
-            previous == id
-                && now_ns
-                    .checked_sub(at)
-                    .is_some_and(|elapsed| elapsed <= 500_000_000)
-                && x.abs_diff(px) <= 4
-                && y.abs_diff(py) <= 4
-        });
-        self.previous = if paired {
-            None
-        } else {
-            Some((id, now_ns, x, y))
-        };
-        paired
-    }
-}
+pub use td_draw::pointer::DoubleClick;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {

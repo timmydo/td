@@ -3588,7 +3588,8 @@ pixels untouched.
 
 ## Completed double clicks
 
-`pointer::DoubleClick<I>` pairs completed semantic clicks on the same opaque
+`pointer::DoubleClick<I>`, reexported from the no_std `td_draw::pointer`
+module, pairs completed semantic clicks on the same opaque
 identity within 500 milliseconds and four logical pixels per axis. The
 caller supplies monotonic nanoseconds and logical coordinates; the helper
 reads no clock and allocates nothing. Backward time, excessive delay,

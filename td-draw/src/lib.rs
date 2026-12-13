@@ -5,6 +5,7 @@
 mod buffer;
 pub mod hint;
 pub mod palette;
+pub mod pointer;
 pub mod prose;
 pub mod readback;
 mod runs;
