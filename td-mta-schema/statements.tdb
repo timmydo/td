@@ -3530,7 +3530,7 @@ command route_receipts_expire(account bytes(16), route text(64))
 -- own route and destination: an exists over a join of the next newer
 -- three times by route_health_receipts_route, each join's first row.
 -- The row's route, destination and revision fix and bound its first
--- source's walk as parameters would, which reads at most 4 rows: the
+-- source's walk as parameters would, which reads at most 3 rows: the
 -- first newer row's chain is whole when any is, and when none is, at
 -- most three newer rows exist: by the index, two visits each and the
 -- cursor's end, 7. A route's repair receipts have distinct

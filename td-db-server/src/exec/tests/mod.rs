@@ -1888,8 +1888,9 @@ command take_between(a u32, lo u32, hi u32) for r {
 /// to its end through P probes is whole at N + P by the primary key and
 /// 2N + P by an index; one visit fewer cuts a query and aborts a
 /// command. A full unique key's get is never cut by a scan, and a probe
-/// whose encoded bounds meet or cross opens no cursor; one whose bounds
-/// admit no key only by its type's encoding spends its end.
+/// whose encoded bounds cross, or meet with either excluded, opens no
+/// cursor; one whose bounds admit no key only by its type's encoding
+/// spends its end.
 #[test]
 fn a_scan_counts_visits_at_its_edges() {
     let s = schema(SCANS);
@@ -1969,9 +1970,9 @@ fn a_scan_counts_visits_at_its_edges() {
             // encodes short of the upper (00 00 01 against 00 00 01
             // 00): no key between, but the bytes do not meet.
             ("between", vec![u(1), u(255), u(256)], vec![(vec![], 1)]),
-            // Encoded bounds that cross or meet (11's exclusive lower
-            // bound encodes as 12, u32::MAX's as the next prefix): no
-            // cursor, no visit.
+            // Encoded bounds that cross, or meet with either excluded
+            // (11's exclusive lower bound encodes as 12, u32::MAX's as
+            // the next prefix): no cursor, no visit.
             ("between", vec![u(1), u(10), u(5)], vec![(vec![], 0)]),
             ("between", vec![u(1), u(11), u(12)], vec![(vec![], 0)]),
             ("from_to", vec![u(1), u(5), u(5)], vec![(vec![], 0)]),
@@ -2002,7 +2003,8 @@ fn a_scan_counts_visits_at_its_edges() {
         assert_eq!(o, Outcome::Aborted(Abort::Budget { call: 0 }));
         let (o, _) = command(e, &mut ex, "r", &[(st("take_less"), &[u(2)], &[])]);
         assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
-        // And opens no cursor for encoded bounds that meet or cross.
+        // And opens no cursor for encoded bounds that cross, or meet with
+        // either excluded.
         for (lo, hi, visits) in [(12, 20, 1), (255, 256, 1), (10, 5, 0), (11, 12, 0)] {
             let a = [u(1), u(lo), u(hi)];
             let (o, _) = command(e, &mut ex, "r", &[(st("take_between"), &a, &[])]);

@@ -2307,11 +2307,12 @@ The compiler rejects any statement it cannot bound. For each `select`,
    page), not its rows, as section 12 counts them: a row read by the
    primary key is one, whether its residuals keep it or not, an index
    entry and the row it names two, and each probe's cursor end one.
-   A probe whose encoded bounds meet or cross (`b > 10 and b < 5`,
-   `b >= 5 and b < 5`, or over integers `b > 11 and b < 12`, whose
-   lower bound encodes as 12's key) opens no cursor and spends
-   nothing. Any other probe spends its end though no row lies within
-   its bounds, even one whose bounds admit no key only by its type's
+   A probe whose encoded bounds cross, or meet with either excluded
+   (`b > 10 and b < 5`, `b >= 5 and b < 5`, or over integers
+   `b > 11 and b < 12`, whose lower bound encodes as 12's key) opens
+   no cursor and spends nothing. Any other probe spends its end
+   though no row lies within its bounds, even one whose bounds admit
+   no key only by its type's
    encoding (`b > 255 and b < 256` over `u32` spends one); a plan's
    visits are an upper bound either way. So a walk that reads its N rows
    to the end through P probes is whole at M = N + P by the primary key
@@ -2559,10 +2560,11 @@ server's to check before either runs.
   on a new row forgets the verdicts it holds beneath. A select's guard
   is planned before its sources, its `exists` outside every source's
   range, so its verdict holds across their rows. A probe wholly
-  before a position is skipped, as is any whose encoded bounds meet
-  or cross (rule 4). A position narrows its walk's range and never
-  widens it, so a walk whose prefix or bounds an outer row's columns
-  give resumes within those that row gives on the page. A page that
+  before a position is skipped, as is any whose encoded bounds cross,
+  or meet with either excluded (rule 4). A position narrows its
+  walk's range and never widens it, so a walk whose prefix or bounds
+  an outer row's columns give resumes within those that row gives on
+  the page. A page that
   yields no row and returns the continuation it was given (with none
   given, one of no position) would be this page again: it fails
   `Budget`, a row needing more than a page's scans or storage reads. No

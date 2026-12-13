@@ -211,8 +211,10 @@ impl core::error::Error for Error {}
 /// lookup. Arithmetic saturates; a saturated bound is over every limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bounds {
-    /// Rows reached through cursors and point lookups: an index entry
-    /// and the row it names count as one; foreign key checks included.
+    /// Visits by cursors and point lookups (`DESIGN.md` §12): a row
+    /// one, an index entry and its row two, a cursor's end one, as §13
+    /// rule 4 counts a walk; passes over a statement's own deletes,
+    /// write conflict probes and foreign key checks included.
     pub visits: u64,
     /// Table rows put or deleted.
     pub row_writes: u64,
@@ -224,8 +226,9 @@ pub struct Bounds {
     pub log_bytes: u64,
     /// Blob references gained and lost.
     pub blob_changes: u64,
-    /// Foreign key checks queued for the transaction's end, each one
-    /// visit, counted in `visits` too.
+    /// Foreign key checks queued for the transaction's end, each up to
+    /// two visits (the parent's get, then the child row's get or the
+    /// child path's first step), counted in `visits` too.
     pub fk_checks: u64,
     pub result_rows: u64,
     pub result_bytes: u64,
