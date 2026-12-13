@@ -1394,8 +1394,9 @@ caller's scratch. On refusal the body is unread and the handler is skipped.
 Only complete reads reach the handler. `run` supplies one vector per session.
 `run_reusing` takes both input scratch and a caller reply string.
 It clears the reply before each callback. The handler controls reply
-growth. All paths check the reply length before writing the header
-and body separately.
+growth. The no_std codec's `frame_parts` checks the reply length
+and returns a header and the borrowed bytes for separate writes.
+The worker's `OwnedFrame` uses the same check before retaining a reply.
 EOF between frames ends the session
 normally; a partial header, a zero or over-ceiling length, a short body
 or a reply the frame encoder refuses is an error that ends it. The runner

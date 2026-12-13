@@ -31,6 +31,12 @@ impl Decoder {
     }
 }
 
+/// Check the wire length and borrow the payload for a two-part write.
+pub fn frame_parts(payload: &[u8]) -> Result<([u8; 4], &[u8])> {
+    let header = crate::frame::header(payload.len(), MAX_FRAME)?;
+    Ok((header, payload))
+}
+
 /// A complete control frame with a separate header for vectored writes.
 /// Both payload length and retained capacity are bounded by MAX_FRAME.
 pub struct OwnedFrame {
@@ -44,13 +50,13 @@ impl OwnedFrame {
         if payload.capacity() > MAX_FRAME {
             return Self::copy_in(admission, &payload);
         }
-        let header = crate::frame::header(payload.len(), MAX_FRAME)?;
+        let (header, _) = frame_parts(&payload)?;
         Ok(Self { header, payload })
     }
 
     /// Validate the length before requesting storage.
     pub fn copy_in(admission: &dyn td_alloc::Reservations, payload: &[u8]) -> Result<Self> {
-        let header = crate::frame::header(payload.len(), MAX_FRAME)?;
+        let (header, payload) = frame_parts(payload)?;
         let mut bytes =
             td_alloc::filled_vec(admission, payload.len(), 0).map_err(|_| Error::Limit)?;
         if bytes.capacity() > MAX_FRAME {
@@ -86,7 +92,7 @@ pub fn append_frame(
     out: &mut Vec<u8>,
     payload: &[u8],
 ) -> Result<()> {
-    let header = crate::frame::header(payload.len(), MAX_FRAME)?;
+    let (header, payload) = frame_parts(payload)?;
     let len = header
         .len()
         .checked_add(payload.len())
@@ -126,6 +132,18 @@ pub(super) fn append_bytes(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_frame_parts_pin_the_length_and_keep_the_original_bytes() {
+        assert_eq!(frame_parts(b""), Err(Error::Protocol));
+        let mut bytes = vec![0xab; MAX_FRAME];
+        let (header, payload) = frame_parts(&bytes).unwrap();
+        assert_eq!(header, (MAX_FRAME as u32).to_be_bytes());
+        assert_eq!(payload.as_ptr(), bytes.as_ptr());
+        assert_eq!(payload.len(), MAX_FRAME);
+        bytes.push(0);
+        assert_eq!(frame_parts(&bytes), Err(Error::Limit));
+    }
 
     #[test]
     fn owned_frames_bound_retained_bytes_and_only_reserve_for_copies() {

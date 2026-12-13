@@ -3,10 +3,10 @@
 //! consumer's handler. The runner owns no state and never reads past the
 //! frame it was told about; EOF between frames ends the session normally.
 
-use crate::control::{Error, MAX_FRAME};
+use crate::control::Error;
 use std::io::{self, Read, Write};
+use td_encoding::control::frame_parts;
 use td_encoding::control::replay::{read_in, ReadError};
-use td_encoding::frame;
 
 pub fn run(
     input: &mut impl Read,
@@ -86,14 +86,13 @@ fn read_frames(
 }
 
 fn send(output: &mut impl Write, reply: &str) -> io::Result<()> {
-    // The owned refusal path can have exhausted even diagnostic storage.
-    if reply.is_empty() {
-        return Err(io::ErrorKind::Other.into());
-    }
-    let header = frame::header(reply.len(), MAX_FRAME)
-        .map_err(|error| io::Error::other(Error::from(error)))?;
+    let (header, body) = frame_parts(reply.as_bytes()).map_err(|error| match error {
+        // An empty reply may mean even diagnostic storage was exhausted.
+        Error::Protocol => io::Error::from(io::ErrorKind::Other),
+        Error::Limit => io::Error::other(error),
+    })?;
     output.write_all(&header)?;
-    output.write_all(reply.as_bytes())?;
+    output.write_all(body)?;
     output.flush()
 }
 
@@ -101,7 +100,7 @@ fn send(output: &mut impl Write, reply: &str) -> io::Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::control::{envelope, frame, ok, Decoder, Refusal};
+    use crate::control::{envelope, frame, ok, Decoder, Refusal, MAX_FRAME};
 
     fn echo(payload: &[u8]) -> String {
         match envelope::<Error>(payload) {
