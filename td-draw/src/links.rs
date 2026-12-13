@@ -7,12 +7,12 @@
 //! byte, and a run of link bytes longer than that is no link, so a press
 //! costs the same in a huge line as in a short one.
 
-use std::ops::Range;
+use core::ops::Range;
 
 /// The most bytes a link runs to either side of the byte pressed.
 pub const MAX_BYTES: usize = 8192;
 
-const SCHEMES: [&[u8]; 2] = [b"https://", b"http://"];
+const SCHEMES: &[&[u8]] = &[b"https://", b"http://"];
 
 /// Whether `byte` ends a link.
 pub fn stop(byte: u8) -> bool {
@@ -92,6 +92,7 @@ fn within(run: &[u8]) -> Option<Range<usize>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

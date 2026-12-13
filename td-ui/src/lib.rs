@@ -94,7 +94,7 @@ mod font_data;
 pub mod hint;
 pub use td_keyboard::{keyboard, repeat, xkb};
 pub mod keys;
-pub mod links;
+pub use td_draw::links;
 pub mod list_model;
 pub mod menus;
 pub mod messages;

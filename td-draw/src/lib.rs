@@ -4,6 +4,7 @@
 
 mod buffer;
 pub mod hint;
+pub mod links;
 pub mod palette;
 pub mod pointer;
 pub mod prose;

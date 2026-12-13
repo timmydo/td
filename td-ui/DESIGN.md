@@ -3608,7 +3608,8 @@ A Control-press on a link opens it in the browser in td-editor's
 documents, in td-mail's messages and in td-news's articles,
 which each shows in the editor's pane (td-news's log cuts its lines at
 the pane's width, so it follows none), and in td-term's grid. The rule
-and the launch are the toolkit's so the programs agree.
+lives in the no_std `td_draw::links` module. The toolkit reexports it
+as `links` and owns the launch so all programs agree.
 `links::at` finds the link over the byte under the pointer: an
 `http://` or `https://` scheme with at least one byte after it, running
 to the next ASCII whitespace or `<>])"'` backtick, trailing `.,;:!?`

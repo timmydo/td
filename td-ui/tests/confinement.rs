@@ -48,7 +48,6 @@ const PURE: &[&str] = &[
     "finder.rs",
     "hint.rs",
     "keys.rs",
-    "links.rs",
     "list_model.rs",
     "menus.rs",
     "messages.rs",
@@ -406,6 +405,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
             assert!(compact.contains("modsys;"), "the raw module is declared");
             assert!(!compact.contains("pubmodsys"), "the raw module is private");
             assert!(compact.contains("pubmodwayland;"));
+            assert!(compact.contains("pubusetd_draw::links;"));
             assert!(!compact.contains("modpty;"), "the PTY is td-pty's");
             for terminal in ["vt", "vt_keys", "vt_render", "vt_terminfo"] {
                 assert!(compact.contains(&format!("pubmod{terminal};")));
