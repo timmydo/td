@@ -3,9 +3,9 @@
 -- accounts, devices and configuration, then 4c's rest of JMAP's reads
 -- and writes, then 4d's queue in two parts (outbound attempts and route
 -- health; the queue's lifecycle and uploads), then 4e's ACME, service
--- materials, application log and maintenance. Each names the td-mta
--- function and PostgreSQL it replaces. A PostgreSQL
--- publication (lock, receipt lookup, policy and
+-- materials, application log and maintenance, then its recovery release
+-- and capacity counts. Each names the td-mta function and PostgreSQL it
+-- replaces. A PostgreSQL publication (lock, receipt lookup, policy and
 -- device check, state compare, write) becomes a snapshot read of the
 -- queries here, the checks in td-mta, and one Txn whose first call is
 -- publish_begin: its guards hold the snapshot's policy, device and
@@ -66,6 +66,7 @@ abort missing = 11;
 abort expiry_hold = 12;
 abort rate_limited = 13;
 abort epoch = 14;
+abort barrier = 15;
 
 -- ---- snapshot reads every publication starts from ---------------------
 
@@ -4318,9 +4319,10 @@ query cancel_recipients(account bytes(16), submission bytes(16))
 -- CannotUnsend for a recipient Accepted, uncertain or at
 -- AcceptancePossible; `changed` a recipient not yet canceled); the
 -- statement holds CannotUnsend's rows absent (Integrity) and the
--- recipients as many as recipient_count (Integrity, PostgreSQL's row
--- count). Then `UPDATE td_mta.submission_attempts a SET active=false
--- WHERE .. AND active AND (NOT $3 OR NOT EXISTS(.. route_owners o ..
+-- recipients as many as recipient_count and none at an ordinal past
+-- it (Integrity, PostgreSQL's row count, as submission_expire holds).
+-- Then `UPDATE td_mta.submission_attempts a SET active=false WHERE ..
+-- AND active AND (NOT $3 OR NOT EXISTS(.. route_owners o ..
 -- current owner) OR EXISTS(.. recipients r .. AND (r.state<>2 OR
 -- r.phase<>1)))`, $3 `frontend`, whose one candidate is the route's
 -- active attempt, read before the recipients change as PostgreSQL read
@@ -4339,6 +4341,10 @@ command submission_cancel(account bytes(16), next u64, submission bytes(16),
     let total = select count(*) from recipients
         where account = $account and submission_id = $submission limit 1000;
     require one accounts where id = $account and total = expected
+        else integrity;
+    require none recipients
+        where account = $account and submission_id = $submission
+            and ordinal >= expected
         else integrity;
     require none recipients
         where account = $account and submission_id = $submission
@@ -4405,8 +4411,10 @@ command recipients_cancel(account bytes(16), next u64, submission bytes(16),
 -- VALUES($1,..,$10)`, completed_at the submission's completion or else
 -- the clock (plan.completed_at). receipt()'s pairs are required:
 -- `changed` 0 at next == old, or the whole count at old + 1, and old
--- above 0; a change, every recipient written at `next` (Integrity).
--- Returns the receipt's completed_at, the Outcome's.
+-- above 0; a change, every recipient written at `next`; no change,
+-- every recipient already canceled, as snapshot::reserve plans none
+-- only then (Integrity). Returns the receipt's completed_at, the
+-- Outcome's.
 command cancel_receipt_add(account bytes(16), next u64, operation bytes(16),
                            digest bytes(32), submission bytes(16),
                            recipients u16, changed u16, old u64)
@@ -4422,6 +4430,11 @@ command cancel_receipt_add(account bytes(16), next u64, operation bytes(16),
     require none recipients
         where account = $account and submission_id = $submission
             and changed != $next and $changed != 0
+        scan 1001
+        else integrity;
+    require none recipients
+        where account = $account and submission_id = $submission
+            and state != 6 and $changed = 0
         scan 1001
         else integrity;
     delete from submission_cancel_receipts
@@ -5297,4 +5310,361 @@ command receive_notice(account bytes(16), old u64, generation u64,
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, next, 2, 1, 2, $mailbox);
     return next, now();
+}
+
+-- ---- recovery release (postgres_recovery) ----------------------------------
+--
+-- release() was one PostgreSQL transaction under the exclusive
+-- migration lock, rewriting up to 1,000,000 rows. Here it is the
+-- owner's sequence of Txns while runtime_barrier stays raised, each
+-- guarded as release() checked: the old epoch (Epoch), then the
+-- barrier's row (Integrity, as blocked() reads it), then the barrier
+-- raised (Barrier, a new abort). No service writes while it is raised,
+-- as each refuses at its runtime admission (runtime_admission), so the
+-- owner's snapshot holds across them. td-mta reads in a snapshot: no
+-- active device (recovery_active_devices, ActiveCredentials); every
+-- account's sequence above 0 (recovery_accounts; floor <= sequence is
+-- the table's check); every pending recipient's submission open and
+-- unnotified (recovery_pending, Integrity). Then recovery_quarantine
+-- calls for each submission with pending recipients, 256 of them a
+-- call, a recovery_account call an account, and recovery_release,
+-- which renews the epoch and lowers the barrier only once nothing is
+-- left to clean. A release cut short leaves the barrier raised, the
+-- old epoch and every submission it had not finished open; run again,
+-- each step finds only what is left, so the report's counts are the
+-- run's. PostgreSQL's bound on each rewritten relation before any
+-- mutation (`count(*) .. LIMIT maximum_rows+1`, Capacity) bounded its
+-- one transaction; each Txn here is bounded by its plan, so the bound
+-- has no counterpart and maximum_rows is not read.
+
+-- `SELECT EXISTS(SELECT 1 FROM td_mta.devices WHERE revoked_at IS NULL)`,
+-- across every account by the primary key: a row is ActiveCredentials.
+-- A page cut by its scan continues by token.
+query recovery_active_devices() for owner {
+    select account, id from devices
+    where revoked_at is null
+    limit 1 scan 4096
+}
+
+-- The invalid test's `EXISTS(SELECT 1 FROM td_mta.accounts WHERE
+-- sequence=decode(repeat('00',8),'hex') OR floor>sequence)`, and the
+-- accounts the release walks: pages by id from `after` inclusive.
+query recovery_accounts(after bytes(16)) for owner {
+    select id, sequence from accounts where id >= $after
+    order by key limit 4096
+}
+
+-- The invalid test's `EXISTS(SELECT 1 FROM td_mta.recipients r JOIN
+-- td_mta.submissions s .. WHERE (r.state IN (1,2,3) OR (r.state=7 AND
+-- r.next_attempt_at IS NOT NULL)) AND (s.completed_at IS NOT NULL OR
+-- s.notification<>0))`, and the quarantine's WHERE: an account's
+-- pending recipients by recipients_pending, from (`after`, `ordinal`)
+-- inclusive, with their submission's completion and notification.
+-- td-mta refuses Integrity on a completed or notified one, and counts
+-- the rows (`SELECT count(*) FROM quarantined`) and their submissions
+-- (`completed`). A page cut by its storage reads continues by token.
+query recovery_pending(account bytes(16), after bytes(16), ordinal u32)
+        for owner {
+    select r.submission_id, r.ordinal, s.completed_at, s.notification
+    from recipients as r using recipients_pending
+        join submissions as s
+            on s.account = r.account and s.id = r.submission_id
+    where r.account = $account
+        and (r.state in (1, 2, 3)
+            or (r.state = 7 and r.next_attempt_at is not null))
+        and (r.submission_id, r.ordinal) >= ($after, $ordinal)
+    order by key limit 4096
+}
+
+-- The quarantine for one submission: `UPDATE td_mta.recipients SET
+-- state=7,uncertain=1,phase=CASE WHEN attempt_count=0 THEN 0 ELSE 4 END,
+-- next_attempt_at=NULL,reason=10,diagnostic='Restored backup: delivery
+-- outcome unknown; automatic resend disabled' WHERE state IN (1,2,3) OR
+-- (state=7 AND next_attempt_at IS NOT NULL)` and `UPDATE
+-- td_mta.submissions s SET completed_at=$1,notification=1 WHERE
+-- EXISTS(quarantined ..)`, $1 the plan's utc_ms. 256 recipients a call
+-- from ordinal `first`, as recipients_cancel: 1,000 would plan past
+-- 4 MiB of log at the table's widest row (gap 6). It reads by the
+-- primary key, as it changes recipients_pending's predicate, its scan
+-- one past a submission's 1,000 ordinals: a command reaching its scan
+-- aborts. The submission must be open and unnotified (Integrity, the
+-- snapshot's check), and it is completed only by the call that leaves
+-- none of its recipients pending, as submission_expire's count does:
+-- an earlier batch leaves it open, so a release cut short between
+-- batches resumes on a submission the check still admits. A pending
+-- recipient must remain from `first` (stale): td-mta calls on from the
+-- last ordinal returned while a call returns 256, and from the next
+-- pending ordinal its snapshot read. Returns the ordinals quarantined,
+-- which td-mta counts; it counts the submission completed at the call
+-- that takes the last pending ordinal its snapshot read.
+command recovery_quarantine(epoch bytes(16), account bytes(16),
+                            submission bytes(16), first u32, utc time)
+        for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one runtime_barrier where singleton = true else integrity;
+    require one runtime_barrier where singleton = true and blocked
+        else barrier;
+    require one submissions where account = $account and id = $submission
+            and completed_at is null and notification = 0
+        else integrity;
+    require one recipients using recipients_pending
+        where account = $account and submission_id = $submission
+            and ordinal >= $first
+            and (state in (1, 2, 3)
+                or (state = 7 and next_attempt_at is not null))
+        else stale;
+    let quarantined = update recipients
+        set state = 7, uncertain = true,
+            phase = case when attempt_count = 0 then 0 else 4 end,
+            next_attempt_at = null, reason = 10,
+            diagnostic = 'Restored backup: delivery outcome unknown; automatic resend disabled'
+        where account = $account and submission_id = $submission
+            and ordinal >= $first
+            and (state in (1, 2, 3)
+                or (state = 7 and next_attempt_at is not null))
+        limit 256 scan 1001
+        returning ordinal;
+    let pending = select count(*) from recipients using recipients_pending
+        where account = $account and submission_id = $submission
+            and (state in (1, 2, 3)
+                or (state = 7 and next_attempt_at is not null))
+        limit 1000;
+    update submissions set completed_at = $utc, notification = 1
+        where account = $account and id = $submission and pending = 0;
+    return quarantined;
+}
+
+-- The release's per-account rewrites: `UPDATE td_mta.submission_attempts
+-- SET active=false WHERE active` (attempt_claim holds an account to
+-- 1,024 attempts); `UPDATE td_mta.route_owners SET owner_boot=NULL,
+-- operation=NULL,expires_at=NULL WHERE owner_boot IS NOT NULL` (route
+-- claims hold 1,024 owners); `DELETE FROM
+-- td_mta.attempt_final_reservations` (one an attempt); `UPDATE
+-- td_mta.accounts SET floor=sequence`. The account must exist at a
+-- sequence above 0 (Integrity). Each capped write is followed by a
+-- check that it left nothing (Integrity): a restored store past a cap
+-- is refused, not left half rewritten (a scan reached aborts Budget,
+-- also a refusal).
+command recovery_account(epoch bytes(16), account bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one runtime_barrier where singleton = true else integrity;
+    require one runtime_barrier where singleton = true and blocked
+        else barrier;
+    require one accounts where id = $account and sequence > 0
+        else integrity;
+    update submission_attempts set active = false
+        where account = $account and active
+        limit 1024 scan 1025;
+    require none submission_attempts using active_route_attempt
+        where account = $account and active
+        else integrity;
+    update route_owners set owner_boot = null, operation = null,
+            expires_at = null
+        where account = $account and owner_boot is not null
+        limit 1024 scan 1025;
+    require none route_owners
+        where account = $account and owner_boot is not null
+        scan 1025
+        else integrity;
+    delete from attempt_final_reservations where account = $account
+        limit 1024;
+    require none attempt_final_reservations where account = $account
+        else integrity;
+    update accounts set floor = sequence where id = $account;
+}
+
+-- The release's last writes: `UPDATE td_mta.queue_expiry_progress SET
+-- published_at=NULL WHERE singleton=true`, `UPDATE
+-- td_mta.schema_migrations SET store_epoch=$1` (store_identity's one
+-- row) and `UPDATE td_mta.runtime_barrier SET blocked=false WHERE
+-- singleton=true AND blocked=true`, under the old epoch (Epoch) and the
+-- barrier (BarrierRequired). A new epoch equal to the old or all zeros
+-- is release()'s Input, Integrity here. The steps before it must have
+-- finished (Integrity): no pending recipient, no active attempt and no
+-- reservation in the store, each one probe of its index or key.
+-- Route owners have no index on owner_boot; recovery_account's check
+-- holds each account's.
+command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one runtime_barrier where singleton = true else integrity;
+    require one runtime_barrier where singleton = true and blocked
+        else barrier;
+    require one store_identity
+        where singleton = true and $new_epoch != $epoch
+            and $new_epoch != x'00000000000000000000000000000000'
+        else integrity;
+    require one queue_expiry_progress where singleton = true
+        else integrity;
+    require none recipients using recipients_pending
+        where state in (1, 2, 3) or (state = 7 and next_attempt_at is not null)
+        else integrity;
+    require none submission_attempts using active_route_attempt where active
+        else integrity;
+    require none attempt_final_reservations else integrity;
+    update queue_expiry_progress set published_at = null
+        where singleton = true;
+    update store_identity set epoch = $new_epoch where singleton = true;
+    update runtime_barrier set blocked = false where singleton = true;
+}
+
+-- ---- the capacity report (postgres_capacity::database) -----------------------
+--
+-- inspect()'s bounded counts, the owner's, read in one snapshot:
+-- `SELECT count(*) FROM (SELECT 1 FROM td_mta.T WHERE account=$1 LIMIT
+-- cap+1) bounded`, as a count with the same limit (DESIGN.md 13, rule
+-- 7), so cap+1 still tells exhausted from over the cap; a swept table's
+-- live rows (postgres_receipt_expiry::live and its siblings: `.. AND
+-- created_at>=now-retention`) take the cutoff td-mta computes from the
+-- store clock and the table's retention, a residual whose page, cut by
+-- its scan or storage reads, continues by token with its running
+-- count. route_health and route_health_receipts are 4d's occupancy
+-- reads (route_health_keys, route_receipt_operations). The relation
+-- size and connection metrics (`pg_total_relation_size`,
+-- `pg_stat_activity`, `max_connections`) have no counterpart a role may
+-- read (gap 26).
+
+-- `SELECT a.id,u.body_bytes,.. FROM td_mta.accounts a LEFT JOIN
+-- td_mta.account_usage u .. ORDER BY a.id LIMIT 17`, its usage 4a's
+-- account_usage a row (an account without one failed PostgreSQL's
+-- read of a null as well); a 17th row is td-mta's refusal.
+query capacity_accounts() for owner {
+    select id from accounts order by key limit 17
+}
+
+-- The six HTTP write receipt ledgers' live rows.
+query capacity_upload_receipts(account bytes(16), cutoff time) for owner {
+    select count(*) from upload_receipts
+    where account = $account and created_at >= $cutoff
+    limit 1025 scan 4096
+}
+
+query capacity_draft_receipts(account bytes(16), cutoff time) for owner {
+    select count(*) from draft_receipts
+    where account = $account and created_at >= $cutoff
+    limit 1025 scan 4096
+}
+
+query capacity_submission_receipts(account bytes(16), cutoff time)
+        for owner {
+    select count(*) from submission_receipts
+    where account = $account and send_at >= $cutoff
+    limit 1025 scan 4096
+}
+
+query capacity_flag_receipts(account bytes(16), cutoff time) for owner {
+    select count(*) from flag_receipts
+    where account = $account and created_at >= $cutoff
+    limit 1025 scan 4096
+}
+
+query capacity_mailbox_create_receipts(account bytes(16), cutoff time)
+        for owner {
+    select count(*) from mailbox_create_receipts
+    where account = $account and created_at >= $cutoff
+    limit 1025 scan 4096
+}
+
+query capacity_cancel_receipts(account bytes(16), cutoff time) for owner {
+    select count(*) from submission_cancel_receipts
+    where account = $account and created_at >= $cutoff
+    limit 1025 scan 4096
+}
+
+-- MAX_MAILBOXES 256.
+query capacity_mailboxes(account bytes(16)) for owner {
+    select count(*) from mailboxes where account = $account limit 257
+}
+
+-- DEVICE_RECORDS 320 inside REVOKED_RETENTION_MS: `revoked_at IS NULL
+-- OR revoked_at>=now-$2`.
+query capacity_devices(account bytes(16), cutoff time) for owner {
+    select count(*) from devices
+    where account = $account
+        and (revoked_at is null or revoked_at >= $cutoff)
+    limit 321 scan 4096
+}
+
+-- DEVICE_CAPACITY 256 active.
+query capacity_active_devices(account bytes(16)) for owner {
+    select count(*) from devices
+    where account = $account and revoked_at is null
+    limit 257 scan 4096
+}
+
+query capacity_attempts(account bytes(16)) for owner {
+    select count(*) from submission_attempts where account = $account
+    limit 1025
+}
+
+query capacity_route_owners(account bytes(16)) for owner {
+    select count(*) from route_owners where account = $account limit 1025
+}
+
+-- postgres_route_owners::RECEIPT_RETENTION_MS on `expires_at`.
+query capacity_route_owner_receipts(account bytes(16), cutoff time)
+        for owner {
+    select count(*) from route_owner_receipts
+    where account = $account and expires_at >= $cutoff
+    limit 1025 scan 4096
+}
+
+-- The claims every reserved ledger adds.
+query capacity_reservations(account bytes(16)) for owner {
+    select count(*) from attempt_final_reservations
+    where account = $account limit 1025
+}
+
+-- postgres_attempt_phases refuses phases 2 and 3 at 2,048.
+query capacity_phase_receipts(account bytes(16)) for owner {
+    select count(*) from attempt_phase_receipts where account = $account
+    limit 2049
+}
+
+query capacity_rcpt_receipts(account bytes(16)) for owner {
+    select count(*) from attempt_rcpt_receipts where account = $account
+    limit 1025
+}
+
+query capacity_command_receipts(account bytes(16)) for owner {
+    select count(*) from attempt_command_receipts where account = $account
+    limit 1025
+}
+
+query capacity_acceptance_receipts(account bytes(16)) for owner {
+    select count(*) from attempt_acceptance_receipts
+    where account = $account limit 1025
+}
+
+query capacity_refusal_receipts(account bytes(16)) for owner {
+    select count(*) from attempt_refusal_receipts where account = $account
+    limit 1025
+}
+
+query capacity_recovery_receipts(account bytes(16)) for owner {
+    select count(*) from attempt_recovery_receipts
+    where account = $account limit 1025
+}
+
+-- postgres_queue_expiry::RECEIPT_RETENTION_MS on `published_at`.
+query capacity_expiry_receipts(account bytes(16), cutoff time) for owner {
+    select count(*) from submission_expiry_receipts
+    where account = $account and published_at >= $cutoff
+    limit 1025 scan 4096
+}
+
+-- The database's `count(.., "config_selection_receipts", None, 1024)`.
+query capacity_selection_receipts() for owner {
+    select count(*) from config_selection_receipts limit 1025
+}
+
+-- `count(.., "application_logs", None, 65536)`: past a count's 4,096
+-- (DESIGN.md 13, rule 3), the slots in pages of 4,096 from `after`
+-- inclusive, which td-mta counts. slot is the table's u16 key, so it
+-- holds at most 65,536 rows and never passes PostgreSQL's cap.
+query capacity_log_slots(after u16) for owner {
+    select slot from application_logs where slot >= $after
+    order by key limit 4096
 }

@@ -10,6 +10,7 @@ mod hard;
 mod jmap;
 mod lifecycle;
 mod queue;
+mod recovery;
 mod service;
 mod statements;
 

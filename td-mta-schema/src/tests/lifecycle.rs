@@ -2286,6 +2286,19 @@ fn a_cancel_s_guards_refuse_and_apply_nothing() {
         seeds.extend(one(0x92, 1, 7, true, Some(0xA9), 4, Some(NOW)));
         seeds.extend(one(0x93, 1, 2, false, Some(0xA9), 3, None));
         seeds.extend(one(0x94, 2, 1, false, None, 0, Some(NOW)));
+        // Two recipients of recipient_count 2, one at ordinal 2.
+        seeds.extend(one(0x98, 2, 1, false, None, 0, Some(NOW)));
+        seeds.push(recipient(
+            id(0x98),
+            2,
+            1,
+            false,
+            None,
+            0,
+            Some(NOW),
+            None,
+            0,
+        ));
         ok(m.txn(e, OWNER, &seeds));
         let call = |m: &Mta<'_>, i: u16, n: &str| End::Refused(i, m.code(n));
         let base = || cancel_txn(10, 0x61, id(SUB), true, 3, &[0]);
@@ -2310,6 +2323,11 @@ fn a_cancel_s_guards_refuse_and_apply_nothing() {
             (
                 "recipients short of recipient_count",
                 cancel_txn(10, 0x61, id(0x94), true, 2, &[0]),
+                call(m, 1, "integrity"),
+            ),
+            (
+                "a recipient at an ordinal past recipient_count",
+                cancel_txn(10, 0x61, id(0x98), true, 2, &[0]),
                 call(m, 1, "integrity"),
             ),
             (
@@ -2355,6 +2373,14 @@ fn a_cancel_s_guards_refuse_and_apply_nothing() {
                 vec![
                     begin_front(10, false),
                     cancel_receipt_call(10, 0x61, sub.clone(), 3, 3, 10),
+                ],
+                call(m, 1, "integrity"),
+            ),
+            (
+                "no change receipted over recipients not canceled",
+                vec![
+                    begin_front(10, false),
+                    cancel_receipt_call(10, 0x61, sub.clone(), 3, 0, 10),
                 ],
                 call(m, 1, "integrity"),
             ),

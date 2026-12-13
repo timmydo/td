@@ -629,9 +629,16 @@ impl<'s> Mta<'s> {
             uploads: &[],
         };
         let (types, _) = result_types(self.s, st);
+        // A query's count is its bare `u32`, emitted by the last page.
+        let count = matches!(self.s.statements()[usize::from(st)].body,
+            Body::Query(sel) if self.s.selects()[sel as usize].count);
         let mut rows = vec![];
         let d = self.ex.query(&snap, role, &call, cont, &mut |r| {
-            rows.push(decode_row(&types, r).0);
+            rows.push(if count {
+                vec![V::U(u64::from(u32::from_le_bytes(r.try_into().unwrap())))]
+            } else {
+                decode_row(&types, r).0
+            });
             Ok(())
         })?;
         Ok((d, rows, self.ex.continuation().to_vec()))
