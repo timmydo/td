@@ -17,7 +17,7 @@ use td_vtpm::{Tpm, RESPONSE_MAX, STATE_MAX};
 
 /// O_NOFOLLOW and O_NONBLOCK: a symlink is refused and a FIFO cannot
 /// stall the open before the regular-file check.
-const NO_FOLLOW_OR_BLOCK: i32 = 0o400000 | 0o4000;
+pub(super) const NO_FOLLOW_OR_BLOCK: i32 = 0o400000 | 0o4000;
 
 /// Host entropy and a monotonic clock. A failed entropy read is
 /// remembered and stops the machine, never answered with weak bytes.

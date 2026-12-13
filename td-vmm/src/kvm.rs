@@ -346,6 +346,7 @@ pub(super) fn execute(
     endpoints: crate::endpoint::Endpoints<'_>,
     mut tpm: Option<crate::tpm::Device>,
     acpi: bool,
+    side: Option<File>,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -493,7 +494,7 @@ pub(super) fn execute(
     let shared = SharedBus {
         bus: std::sync::Mutex::new(bus),
         power: &crate::firmware::POWER,
-        serial: crate::serial::Port::default(),
+        serial: crate::serial::Port::with_side(side),
         keyboard: key_socket
             .as_ref()
             .map(|_| crate::keyboard::Keyboard::default()),
@@ -858,6 +859,11 @@ fn run_cpu(
                                     &mut console,
                                     |level| set_irq(vm, [4, u32::from(level)]),
                                 )?;
+                            }
+                            0x2f8..=0x2ff => {
+                                shared.serial.side(port, direction == 0, value, |level| {
+                                    set_irq(vm, [3, u32::from(level)])
+                                })?;
                             }
                             0x70 if direction == 1 => clock_select = *value & 0x7f,
                             0x71 if direction == 0 => {

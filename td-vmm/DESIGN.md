@@ -89,6 +89,24 @@ A nonempty FIFO below its programmed trigger reports the receive
 timeout interrupt immediately. Output still goes to standard output.
 Serial input works independently of the paired Ethernet link.
 
+With `--side-serial FILE`, COM2 exists at 0x2f8 with IRQ 3: the same
+UART model as COM1, transmit only, each byte appended to `FILE` as
+the guest writes it to the transmitter. It is a private channel for a
+host test: Linux names it ttyS1, and the guest's console is ttyS0.
+Under `--ovmf`, that firmware leaves COM2 out of its console is a
+property of the pinned OVMF build (its boot manager names only COM1),
+not of the monitor, so a host test that relies on it checks that the
+file holds what its guest sent and nothing else. `FILE` must be an
+empty regular file the caller created;
+the monitor opens it without following a symlink, blocking on a FIFO
+or becoming its controlling terminal, refuses any other file or one
+with contents, so no stale byte is read as the guest's, and locks it
+so no second monitor appends. Without the flag no UART answers at
+0x2f8 and Linux finds no ttyS1 there. Each byte is in the file before
+the vCPU runs on, so the file holds everything the UART has
+transmitted; a guest that must know its bytes arrived waits for its
+tty to drain, as closing the port does.
+
 ## UEFI boot
 
 With a sandbox KVM grant and the code, variables template and disk available
@@ -598,7 +616,9 @@ vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file.
 The optional TPM state is too, beside which the monitor derives only
 `STATE.new`, opens the containing directory to sync it, and reads
-`/dev/random` for a new TPM's seeds. Virtio, NVMe, AHCI and USB storage use
+`/dev/random` for a new TPM's seeds. The optional side file is an empty
+regular file the caller named, opened for appending and locked without
+following a link. Virtio, NVMe, AHCI and USB storage use
 positioned reads and writes on the memory file. The playback timer serves
 the transmit queue and the pointer receiver serves the event queue
 concurrently with guest execution. Other queues run on vCPU exits. The

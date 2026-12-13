@@ -31,7 +31,8 @@ aligned PCI BAR between the end of low RAM and the IOAPIC. Disabling or
 relocating the BAR removes the old slot before a new one is registered.
 The video mapping also outlives the VM. The VMX identity map is at
 0xff7fc000 and the three TSS pages start at 0xff7fd000, below either
-supported ROM. The monitor drives COM1 IRQ 4 and the shared virtio
+supported ROM. The monitor drives COM1 IRQ 4, the optional COM2 side
+port's IRQ 3 from the vCPU thread, and the shared virtio
 interrupt on IRQ 11. Under the bus lock, the playback clock reads
 bounded descriptor and sample ranges through the RAM file, publishes the
 used entry, then tests interrupt suppression and updates IRQ 11. The

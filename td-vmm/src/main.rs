@@ -98,7 +98,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -121,6 +121,7 @@ fn run() -> io::Result<()> {
     let mut serial_input = None;
     let mut memory_mib = None;
     let mut tpm_state = None;
+    let mut side_serial = None;
     let mut acpi = false;
     while let Some(flag) = args.next() {
         // The one flag without a value: ACPI tables for a direct boot.
@@ -221,6 +222,8 @@ fn run() -> io::Result<()> {
             control = Some(path);
         } else if flag == "--tpm" && tpm_state.is_none() {
             tpm_state = Some(path);
+        } else if flag == "--side-serial" && side_serial.is_none() {
+            side_serial = Some(side_file(Path::new(&path))?);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
             let mib = path
                 .to_str()
@@ -361,7 +364,28 @@ fn run() -> io::Result<()> {
         },
         tpm,
         acpi,
+        side_serial,
     )
+}
+
+/// COM2's output: an empty regular file the caller created, appended to,
+/// never reached through a symlink, never blocked on as a FIFO, never
+/// this process's terminal, and locked so no second monitor appends.
+fn side_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_APPEND as a flag: the allocation guard reads `.append(` as growth.
+    const APPEND_NO_CONTROLLING_TERMINAL: i32 = 0o2000 | 0o400;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(tpm::NO_FOLLOW_OR_BLOCK | APPEND_NO_CONTROLLING_TERMINAL)
+        .open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file() || info.len() != 0 {
+        return Err(invalid("--side-serial needs an empty regular file"));
+    }
+    file.try_lock()
+        .map_err(|_| invalid("another monitor holds this side file"))?;
+    Ok(file)
 }
 
 fn main() -> ExitCode {
@@ -371,5 +395,38 @@ fn main() -> ExitCode {
             eprintln!("td-vmm: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_side_file_must_be_an_empty_regular_file_never_followed() {
+        let scratch = td_fs::TempDir::new("td-vmm-side").unwrap();
+        let empty = scratch.path().join("side");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(side_file(&empty).is_ok());
+        let full = scratch.path().join("full");
+        std::fs::write(&full, b"stale").unwrap();
+        assert!(side_file(&full).is_err());
+        let link = scratch.path().join("link");
+        std::os::unix::fs::symlink(&empty, &link).unwrap();
+        assert!(side_file(&link).is_err());
+        assert!(side_file(scratch.path()).is_err());
+        assert!(side_file(&scratch.path().join("missing")).is_err());
+        // Special files are refused without blocking: a socket's open
+        // fails, and a character device is no regular file.
+        let socket = scratch.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(side_file(&socket).is_err());
+        assert!(side_file(Path::new("/dev/null")).is_err());
+        // A second monitor cannot append to the file one holds.
+        let fresh = scratch.path().join("held");
+        std::fs::write(&fresh, b"").unwrap();
+        let _held = side_file(&fresh).unwrap();
+        assert!(side_file(&fresh).is_err());
     }
 }

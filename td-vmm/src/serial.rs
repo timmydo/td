@@ -1,4 +1,5 @@
-//! COM1 with an optional host input stream paced by the guest receiver.
+//! COM1 with an optional host input stream; COM2 decodes the same
+//! registers by port offset (`Uart` matches `port & 7`).
 use std::io::{self, Write};
 #[derive(Default)]
 pub(super) struct Uart {
@@ -20,7 +21,7 @@ impl Uart {
             && ((self.thre && self.ier & 2 != 0) || (self.received != 0 && self.ier & 1 != 0))
     }
     pub(super) fn read(&mut self, port: u16) -> u8 {
-        match port - 0x3f8 {
+        match port & 7 {
             0 if self.lcr & 128 != 0 => self.dll,
             1 if self.lcr & 128 != 0 => self.dlm,
             0 if self.received != 0 => {
@@ -60,7 +61,7 @@ impl Uart {
         }
     }
     pub(super) fn write(&mut self, port: u16, value: u8, out: &mut impl Write) -> io::Result<()> {
-        match port - 0x3f8 {
+        match port & 7 {
             0 if self.lcr & 128 != 0 => self.dll = value,
             1 if self.lcr & 128 != 0 => self.dlm = value,
             0 => {
@@ -99,12 +100,44 @@ impl Uart {
 pub(super) struct Port {
     uart: std::sync::Mutex<Uart>,
     space: std::sync::Condvar,
+    /// COM2, present only as the caller's side file: transmit only, and
+    /// reached only from the vCPU thread.
+    side: std::sync::Mutex<Option<(Uart, std::fs::File)>>,
 }
 impl Port {
+    pub(super) fn with_side(side: Option<std::fs::File>) -> Self {
+        Self {
+            side: std::sync::Mutex::new(side.map(|file| (Uart::default(), file))),
+            ..Self::default()
+        }
+    }
     fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, Uart>> {
         self.uart
             .lock()
             .map_err(|_| crate::invalid("serial lock poisoned"))
+    }
+    /// A COM2 register access: each transmitted byte is appended to the
+    /// side file before this returns. Without one, nothing answers.
+    pub(super) fn side(
+        &self,
+        port: u16,
+        read: bool,
+        value: &mut u8,
+        line: impl FnOnce(bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut side = self
+            .side
+            .lock()
+            .map_err(|_| crate::invalid("side serial lock poisoned"))?;
+        let Some((uart, file)) = side.as_mut() else {
+            return Ok(());
+        };
+        if read {
+            *value = uart.read(port);
+        } else {
+            uart.write(port, *value, file)?;
+        }
+        line(uart.irq())
     }
     pub(super) fn port(
         &self,
@@ -195,6 +228,27 @@ mod tests {
         assert_eq!(uart.read(0x3fd), 0x60);
         assert_eq!(uart.read(0x3fa), 0xc2);
         assert!(!uart.irq());
+        Ok(())
+    }
+
+    #[test]
+    fn com2_decodes_the_same_registers_at_its_own_base() -> io::Result<()> {
+        let mut uart = Uart::default();
+        let mut output = Vec::new();
+        uart.write(0x2ff, 0x5a, &mut output)?;
+        assert_eq!(uart.read(0x2ff), 0x5a);
+        uart.write(0x2fb, 0x80, &mut output)?;
+        uart.write(0x2f8, 1, &mut output)?;
+        assert_eq!(uart.read(0x2f8), 1);
+        uart.write(0x2fb, 3, &mut output)?;
+        uart.write(0x2fc, 8, &mut output)?;
+        uart.write(0x2f9, 2, &mut output)?;
+        assert!(uart.irq());
+        for byte in b"42" {
+            uart.write(0x2f8, *byte, &mut output)?;
+        }
+        assert_eq!(output, b"42");
+        assert_eq!(uart.read(0x2fd), 0x60);
         Ok(())
     }
 }
