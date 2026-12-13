@@ -171,11 +171,16 @@ impl EntryModel {
     /// An empty entry holding at most `limit` bytes, reserved now; a limit
     /// past `MAX_LIMIT` or one the allocator refuses is `Limit`.
     pub fn new(limit: usize) -> Result<Self, Refusal> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(limit, &admission)
+    }
+
+    pub fn new_in(limit: usize, admission: &dyn td_alloc::Reservations) -> Result<Self, Refusal> {
         if limit > MAX_LIMIT {
             return Err(Refusal::Limit);
         }
-        let mut text = String::new();
-        text.try_reserve_exact(limit).map_err(|_| Refusal::Limit)?;
+        let bytes = td_alloc::with_capacity_in(admission, limit).map_err(|_| Refusal::Limit)?;
+        let text = String::from_utf8(bytes).map_err(|_| Refusal::Limit)?;
         Ok(Self {
             text,
             limit,
@@ -191,7 +196,12 @@ impl EntryModel {
     /// motions move by lines. Painting several lines is the consumer's;
     /// `TextEntry` paints one.
     pub fn lines(limit: usize) -> Result<Self, Refusal> {
-        let mut entry = Self::new(limit)?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::lines_in(limit, &admission)
+    }
+
+    pub fn lines_in(limit: usize, admission: &dyn td_alloc::Reservations) -> Result<Self, Refusal> {
+        let mut entry = Self::new_in(limit, admission)?;
         entry.lines = true;
         Ok(entry)
     }
@@ -588,6 +598,30 @@ fn scrub_tail(text: &mut String, before: usize) {
 mod tests {
     use super::*;
     use crate::raster::{Rect, Scale, Surface};
+
+    #[test]
+    fn admission_reserves_the_whole_entry_before_typing() {
+        let none = td_alloc::Alloc::new(0);
+        assert!(EntryModel::new_in(0, &none).is_ok());
+        assert!(matches!(EntryModel::new_in(3, &none), Err(Refusal::Limit)));
+        assert!(matches!(
+            EntryModel::lines_in(3, &none),
+            Err(Refusal::Limit)
+        ));
+        let one = td_alloc::Alloc::new(1);
+        assert!(matches!(
+            EntryModel::lines_in(MAX_LIMIT + 1, &one),
+            Err(Refusal::Limit)
+        ));
+        let mut area = EntryModel::lines_in(3, &one).unwrap();
+        let initial = area.text.capacity();
+        assert_eq!(area.set_text("é\n"), Ok(Outcome::Changed));
+        assert_eq!(area.text.capacity(), initial);
+        assert_eq!(area.paste("!"), Err(Refusal::Limit));
+        assert_eq!(area.text(), "é\n");
+        assert!(EntryModel::new(3).is_ok());
+        assert!(EntryModel::lines(3).is_ok());
+    }
 
     fn typed(limit: usize, text: &str) -> EntryModel {
         let mut entry = EntryModel::new(limit).unwrap();

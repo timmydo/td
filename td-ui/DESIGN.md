@@ -697,8 +697,9 @@ The toolkit owns the display connection and theme file paths.
   paper alone.
 - `entry_model`: `EntryModel`, the editing state a `TextEntry` paints:
   text bounded at a byte `limit`, at most `MAX_LIMIT` (1 MiB) and
-  reserved by `new`, so no edit reallocates, with the caret, the
-  selection anchor and the first shown column in character columns.
+  reserved at construction so no edit reallocates. `new_in` and `lines_in`
+  take a caller reservation policy. The caret, selection anchor and first
+  shown column count characters.
   `act` takes an `Action` (`Move` by a `Motion` with `extend`,
   `SelectAll`, `Backspace`, `Delete`, `DeleteWordLeft`,
   `DeleteWordRight`, `Insert`) and answers `Changed`, `Moved` when the

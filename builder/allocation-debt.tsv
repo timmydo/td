@@ -4047,7 +4047,6 @@ td-ui/src/editor_model.rs	heap-owner	2
 td-ui/src/editor_model.rs	unchecked-growth-or-clone	14
 td-ui/src/editor_render.rs	allocating-conversion	2
 td-ui/src/entry_model.rs	allocating-conversion	7
-td-ui/src/entry_model.rs	direct-reservation	1
 td-ui/src/entry_model.rs	heap-owner	1
 td-ui/src/entry_model.rs	unchecked-growth-or-clone	1
 td-ui/src/face.rs	heap-owner	1
