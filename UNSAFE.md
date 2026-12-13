@@ -18,7 +18,8 @@ engine crate (the shared `engine` lib and
 
 Each target-side exception is a standalone crate OUTSIDE the
 `builder`/`recipes`/`engine` workspace with a scoped `#[allow]` around
-its recorded raw Linux boundary, or around td-primitives' and td-math's
+its recorded raw Linux boundary, or around td-primitives', td-math's and
+td-dmabuf-copy's
 CPU instructions or td-alloc's checked storage (the crate itself
 `#![deny(unsafe_code)]`s).
 Per crate:
@@ -97,6 +98,11 @@ Per crate:
   instruction for three value-pinned calls that make and check a btrfs
   store file no-copy-on-write.
 - [`td-math`](unsafe/td-math.md) computes scalar square roots in SSE registers.
+- [`td-dmabuf-copy`](unsafe/td-dmabuf-copy.md), td-compositor's copy
+  helper, confines itself with seccomp through one syscall instruction,
+  adopts the descriptors a request carries at one site, and owns a
+  read-only mapping of a client dmabuf that lends no slice: it copies
+  out through raw pointers and SSE4.1 streaming loads.
 
 The host-only `td-vm-registrar` binary in `td-vm` has one separately
 recorded account-authentication surface,
@@ -245,6 +251,7 @@ one.
 | [`td-pty`](unsafe/td-pty.md) | `ioctl(2)` with five value-pinned PTY and two termios requests, `setsid(2)` for a PTY child, `rt_sigprocmask(2)` and `rt_sigtimedwait(2)` over one compiled relay signal set; plus one scoped adoption of the slave and one scoped pre-exec hook |
 | [`td-db-server`](unsafe/td-db-server.md) | `fstatfs(2)`, and `ioctl(2)` pinned to `FS_IOC_GETFLAGS` and to `FS_IOC_SETFLAGS` adding only `FS_NOCOW_FL`, each on a borrowed store `File` |
 | [`td-math`](unsafe/td-math.md) | Scalar x86_64 SSE2 square roots |
+| [`td-dmabuf-copy`](unsafe/td-dmabuf-copy.md) | `write(2)` on its socket, `recvmsg(2)`, `mmap(2)`/`munmap(2)` pinned to a read-only shared mapping of a received dmabuf, `ioctl(2)` with one value-pinned request (`DMA_BUF_IOCTL_SYNC`), `prctl(2)` pinned to `PR_SET_NO_NEW_PRIVS`, `seccomp(2)` with one operation and no flags; plus one received-descriptor adoption, one read-only mapping that lends no slice, and SSE4.1 streaming loads through it |
 
 Each surface's full record is its own file under `unsafe/`, named for
 its crate. The host-only records are `unsafe/td-vm-registrar.md`,

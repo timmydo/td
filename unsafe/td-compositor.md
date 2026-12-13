@@ -403,11 +403,12 @@ It is a separate CLASS rather than one more syscall on an existing one.
 Every other surface on the roster is a syscall-instruction one-shot: the
 unsafe begins at the instruction and ends when it returns, and what
 returns is a number that safe code then owns. td-profiler's perf ring
-(`unsafe/td-profiler.md`) is the
-other rostered mapping and it is not this shape either — `Ring` copies
+(`unsafe/td-profiler.md`) and td-dmabuf-copy's dmabuf reader
+(`unsafe/td-dmabuf-copy.md`) are the
+other rostered mappings and neither is this shape — each copies
 bytes out before they leave the module, so no pointer and no borrowed
 region escapes `sys.rs`, which is exactly why "owns the pointer accesses
-into the perf ring mapping" is enough to describe it. A scanout target
+into the mapping" is enough to describe them. A scanout target
 inverts that. The mapping IS the destination: the renderer writes pixels
 INTO it, so a slice over kernel-owned memory must cross a module
 boundary and stay valid while the frame is drawn. Neither "one

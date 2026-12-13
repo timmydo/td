@@ -771,7 +771,8 @@ the helper, not the compositor.
   the memfd. It reports completion on its socket.
 - **How the compositor reads the result.** The compositor reads the
   memfd with `pread` into the surface's snapshot, as it reads shm pools
-  today. That is two copies per frame.
+  today. That is two copies per frame beside the helper's pass through
+  a small cached buffer.
 - **Bounds.** A copy that does not complete within its bound ends that
   client's helper. The compositor marks the client's buffer unreadable,
   respawns the helper, and disconnects a client that causes this
@@ -781,10 +782,11 @@ the helper, not the compositor.
   reach this path at all.
 - **Fast reads.** Linear buffers are write-combined, so uncached reads
   are slow. The helper copies through raw pointers with SSE4.1
-  streaming loads into the cached memfd, never through a slice over the
-  mapping, because the client can still write that memory. That is a
-  new unsafe shape: the helper's crate and its `UNSAFE.md` entry are
-  created by the landing that builds it.
+  streaming loads into a cached buffer it writes to the memfd, never
+  through a slice over the mapping, because the client can still write
+  that memory. That is a
+  new unsafe shape, the crate `td-dmabuf-copy` with its own `UNSAFE.md`
+  entry (`td-dmabuf-copy/DESIGN.md`).
 - **Migration.** amdgpu's CPU-access hook can migrate the buffer into
   GTT, and the client's next submission may move it back.
 - **Measurement.** The cost per frame on both machines at native

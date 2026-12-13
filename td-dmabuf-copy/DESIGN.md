@@ -1,0 +1,98 @@
+# td-dmabuf-copy
+
+td-compositor's copy helper: the process that reads a client's linear
+dmabuf for CPU composition, so that the compositor never maps client
+memory. `applications/hardware-rendering.md`, "CPU composition of GPU
+buffers", is the plan this crate implements; this document is its
+contract. Its `unsafe` is recorded in `unsafe/td-dmabuf-copy.md`.
+
+## Why a separate process
+
+A mapping of a client dmabuf can fault with `SIGBUS`, and
+`DMA_BUF_IOCTL_SYNC` waits without a bound for the client's GPU work,
+including work the client submits after committing the buffer. Either
+would stop the compositor, which is DRM master and hosts the trusted
+path. In this process either ends or stalls one client's helper, which
+the compositor bounds, kills and respawns.
+
+## How it runs
+
+The compositor spawns one helper per client with dmabuf surfaces, as its
+own account, with a cleared environment, standard input a Unix socket to
+the compositor, standard output closed and standard error the
+compositor's. The helper confines itself before it reads anything: no
+new privileges, then a seccomp allow-list (`filter.rs`) that kills the
+process on any call outside it. Sharing the compositor's account, that
+filter is its isolation: it has no network and no filesystem call, and
+reaches only the descriptors it is handed.
+
+The allow-list is the loop's calls and the runtime's beneath them:
+`write` (the reply), `close`, `lseek`, `pwrite64`, `munmap`,
+`recvmsg`, `exit_group`; `brk`, `mremap` and `madvise` for glibc's
+allocator; `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn` and
+`sigaltstack` for std's `SIGBUS` handler, its alternate stack and glibc's
+abort path.
+`ioctl` is admitted only with `DMA_BUF_IOCTL_SYNC`, `fcntl` only with
+`F_GETFD` (std's debug build asks it of each descriptor it closes), and
+`mmap` only without `PROT_EXEC`; both words of a checked argument are
+compared. The x86-64 architecture is required and the x32 numbering
+refused. The filter does not confine `mmap` to reading: that the
+dmabuf mapping is read-only is the source's, pinned by the confinement
+test.
+
+## The request
+
+`wire.rs` is the one definition, mounted by path in td-compositor. A
+request is a fixed 280-byte record — `MAGIC`, width, height, offset,
+stride, a count, and sixteen rectangles — sent with exactly two
+descriptors, the dmabuf and the compositor's destination memfd. The
+destination is packed `width * 4` bytes a row, `width * height * 4` in
+all, and sealed against shrinking and growing by the compositor. The
+reply is one byte: zero, or the `Refusal` that stopped the copy.
+
+For each request the helper measures both descriptors with `lseek`,
+checks the request against them (`Request::check`: a non-zero size, a
+stride no narrower than a row, every row inside the dmabuf, the
+destination exactly packed, each rectangle non-empty and inside the
+image), maps the whole dmabuf `PROT_READ`/`MAP_SHARED`, issues
+`DMA_BUF_IOCTL_SYNC` start for reading, copies each rectangle's rows into
+the destination at their packed positions, and issues sync end. A
+descriptor that is not a dma-buf maps but refuses the sync, so it is
+refused as `Sync` before anything is copied. A record that does not
+decode is refused as `Request`; one that carries more than two
+descriptors, or whose control data was truncated, ends the helper, as a
+peer that is not the compositor would. The compositor closing its end
+ends the helper.
+
+What the helper cannot check is the compositor's obligation: that the
+destination is sealed against resizing (its filter admits no `F_GET_SEALS`
+to read them), and that the compositor reads it only by position, since
+measuring with `lseek` moves both descriptors' shared file offsets.
+
+## Reading write-combined memory
+
+A linear dmabuf is typically write-combined, so ordinary loads are
+uncached and slow. The helper reads through raw pointers with SSE4.1
+`movntdqa` streaming loads for each row's 16-byte-aligned middle and
+byte loads for its ends, into a 16 KiB stack buffer, which it writes to
+the destination with `pwrite`. It never forms a slice over the mapping,
+because the client can still write that memory while it is read. A CPU
+without SSE4.1 reads by byte.
+
+## Testing
+
+Host tests cover the request codec and checks, the filter (interpreted
+over its own instructions: the roster admitted, other calls, other
+`ioctl` requests, executable mappings, another architecture and the x32
+numbering killed), the copy over a mapping of an ordinary file, streamed
+and not, from an offset and padded stride, and the confinement contract.
+The built helper is run as the compositor runs it: confined, it refuses a
+record carrying no descriptors and ends cleanly when its socket closes.
+Sending descriptors from a host test needs a `sendmsg` this crate does
+not carry, so the descriptor path — the control-message parser, the
+adoption, and every call after it under the filter — and the copy of a
+real dma-buf, its sync and its bound run in the QEMU boot check.
+
+The copy is one `pwrite` per row per 16 KiB and one mapping per
+request: correctness first, measured with the rest of the path
+(`applications/hardware-rendering.md`, "Measurement").
