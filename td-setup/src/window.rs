@@ -85,8 +85,8 @@ struct Window {
     /// as shown, and not before `SETTLE` has passed.
     shown: Option<(Page, Steps, u64)>,
     shown_review: Option<[u8; 32]>,
-    /// The wheel's motion within the pointer's current frame.
-    wheel: pointer::Wheel,
+    /// None discards the rest of a refused wheel frame.
+    wheel: Option<pointer::Wheel>,
 }
 
 /// A button the pointer can press: a step button, or a completion
@@ -1442,7 +1442,7 @@ impl Window {
             pressed: None,
             shown: None,
             shown_review: None,
-            wheel: pointer::Wheel::default(),
+            wheel: Some(pointer::Wheel::default()),
         })
     }
 
@@ -1594,21 +1594,24 @@ impl Window {
             }
             pointer::Event::Leave(_) => {
                 self.pressed = None;
-                self.wheel = pointer::Wheel::default();
+                self.wheel = Some(pointer::Wheel::default());
             }
             pointer::Event::Axis(..)
             | pointer::Event::Discrete(..)
             | pointer::Event::Source(_)
             | pointer::Event::Stop(_) => {
-                // A frame past the wheel's budget is dropped whole.
-                if self.wheel.update(event).is_err() {
-                    self.wheel = pointer::Wheel::default();
+                if self
+                    .wheel
+                    .as_mut()
+                    .is_some_and(|wheel| wheel.try_update(event).is_err())
+                {
+                    self.wheel = None;
                 }
             }
             // The wheel scrolls only an open chooser list, and not under
             // the key list.
             pointer::Event::Frame => {
-                let (rows, _) = self.wheel.frame();
+                let (rows, _) = self.wheel.get_or_insert_default().frame();
                 let draft = &mut self.front.wizard.draft;
                 if rows != 0
                     && !self.key_list.is_open()
@@ -4488,6 +4491,14 @@ mod tests {
         window.pointer(at(100, 17 * 24 + 5));
         press(&mut window);
         assert!(window.front.wizard.draft.is_open());
+        // The 257th event refuses the frame. A later event in that
+        // same frame must not start scrolling the list again.
+        window.dirty = false;
+        for _ in 0..258 {
+            window.pointer(pointer::Event::Discrete(0, 1));
+        }
+        window.pointer(pointer::Event::Frame);
+        assert!(!window.dirty, "over-budget frame scrolled the chooser");
         // The wheel scrolls it; Escape closes it and stays on the page.
         for event in [pointer::Event::Axis(0, 3 * 16 * 256), pointer::Event::Frame] {
             window.pointer(event);
