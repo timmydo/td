@@ -1,4 +1,4 @@
-//! The guest legs of `qemu-boot-encrypted` (td-install/ENCRYPTION.md
+//! The guest legs of `native-boot-encrypted` (td-install/ENCRYPTION.md
 //! "Selector release") that need a key the installed system never
 //! shows: the recovery key, which the host carries in this leg's initramfs only, and
 //! the volume key, which this process takes from luks into RAM to
@@ -11,22 +11,6 @@ use super::encrypted::{
 use super::*;
 use installation_protocol::{scrub, RecoveryDigits, RECOVERY_DIGITS};
 
-/// The private port the installation leg sends the key shown over:
-/// the virtio serial port the host names `ORACLE_SIDE_PORT`, found by
-/// that name, since nothing here makes the `/dev/virtio-ports` links.
-pub(super) fn key_channel() -> Result<PathBuf, String> {
-    let class = Path::new("/sys/class/virtio-ports");
-    let entries =
-        fs::read_dir(class).map_err(|error| format!("list {}: {error}", class.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("list {}: {error}", class.display()))?;
-        let name = read(&entry.path().join("name"), 256)?;
-        if name.trim_ascii() == ORACLE_SIDE_PORT.as_bytes() {
-            return Ok(Path::new("/dev").join(entry.file_name()));
-        }
-    }
-    Err(format!("no virtio port is named {ORACLE_SIDE_PORT}"))
-}
 /// The volume key's length: AES-XTS with a 512-bit key.
 const VOLUME_KEY_BYTES: usize = 64;
 /// A RAM directory of the initramfs root for td-luks's key file.

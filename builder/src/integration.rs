@@ -1,9 +1,9 @@
 //! Post-landing PostgreSQL and hardware-accelerated system checks.
 
 use crate::native_tests::{
-    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_HOTPLUG, NATIVE_INSTALL,
-    NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MEDIA,
-    NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
+    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_HOTPLUG,
+    NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_LOGIN,
+    NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -106,6 +106,11 @@ const STEPS: &[Step] = &[
         name: NATIVE_INSTALL_ENCRYPTED,
         argv: &[],
         proves: "the installation service chooses storage by its own probes under td's TPM: unencrypted without a TPM, a display or a keyboard, and device-bound LUKS2 with the recovery key acknowledged when all are present, with no key on the disk or console and a power cut leaving the seeded table's ranges zero",
+    },
+    Step {
+        name: NATIVE_BOOT_ENCRYPTED,
+        argv: &[],
+        proves: "the installed selector releases a device-bound volume under td's TPM: the default wizard and the first-boot transition, power cuts on each transition commit, the live medium capping release, constructed header states, and changed boot chains and a fresh TPM reaching recovery with the key typed, with neither key on any disk copy or console",
     },
     Step {
         name: NATIVE_SYSTEM,
@@ -402,6 +407,7 @@ mod tests {
             NATIVE_LIVE,
             NATIVE_INSTALL_SYSTEM,
             NATIVE_INSTALL_ENCRYPTED,
+            NATIVE_BOOT_ENCRYPTED,
             NATIVE_LOGIN,
         ] {
             assert!(note.contains(name), "{note}");

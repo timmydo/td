@@ -138,6 +138,15 @@ ciphertext and table, that no key text appears, and that a power cut
 before the acknowledgement leaves the seeded table's ranges zero
 (td-install/DESIGN.md). Run it with
 `td-recipe-eval native-install-encrypted /absolute/path/to/td-vmm`. The
+`native-boot-encrypted` step installs device-bound again under one TPM
+state, the recovery key carried out over td-vmm's COM2, then boots the
+installed selector through the same firmware and TPM: the default
+wizard, the first-boot transition, power cuts on its commits, the live
+medium, constructed header states, and changed boot chains and a fresh
+TPM that reach recovery, where the host types the key; every disk copy
+and console is searched for both keys
+(td-install/encryption/acceptance-evidence.md). Run it with
+`td-recipe-eval native-boot-encrypted /absolute/path/to/td-vmm`. The
 `native-boot-system` step runs the transactional desktop boots on KVM,
 including the two physical-input Firefox sessions and the capture of the
 first session's audio. Its application feed is a private guest on the

@@ -17,7 +17,7 @@ that index lists.
    paths are reachable through a forged header by anyone who can write
    the disk, so every selector commit tests that forged headers fail
    closed. A commit that changes the shipped selector or deployment
-   initramfs runs `check integration` by hand, and `qemu-boot-encrypted`
+   initramfs runs `check integration` by hand, and `native-boot-encrypted`
    keeps passing unchanged on device-bound headers. Its commits, in
    order:
    - **8h, the combined oracle.** The host's virtual FIDO2 authenticator

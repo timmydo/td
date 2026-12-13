@@ -439,10 +439,6 @@ pub(crate) const SYSTEM_GUEST_MEMORY_MIB: &str = "2048";
 pub(crate) const QEMU_USER_NETDEV: &str = "user,id=net0";
 pub(crate) const QEMU_USER_NET_DEVICE: &str = "virtio-net-pci,netdev=net0";
 const POLL: Duration = Duration::from_millis(200);
-/// A power-cut boot's poll: the kill should land as close after its
-/// marker as the host allows, since the guest keeps committing meanwhile.
-/// Metadata-only td-luks commits can complete between 5 ms polls.
-const CUT_POLL: Duration = Duration::from_micros(100);
 const WATCH_POLL: Duration = Duration::from_millis(5);
 /// One QMP exchange's bound, which only a hung QEMU should reach. QEMU
 /// answers its monitor from the main loop that also scans the display out,
@@ -544,8 +540,6 @@ const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 /// panicking cannot balloon memory or turn the poll loop quadratic. The marker is
 /// latched the moment it is seen, so trimming older bytes never loses it.
 const CAP: usize = 256 * 1024;
-/// How long a marker kill waits for an empty side channel to fill.
-const SIDE_CHANNEL_GRACE: Duration = Duration::from_secs(10);
 /// How long a display lost after the guest's last screen, once the
 /// guest's persistent shutdown marker is seen, waits for QEMU's own exit
 /// to account for it.
@@ -1853,7 +1847,6 @@ fn boot_system_once(
             capture_firefox_audio,
             audio_switch: None,
             tpm_socket: None,
-            side_channel: None,
             answers: None,
             cut: false,
             keep_console: None,
@@ -1897,7 +1890,6 @@ fn boot_failed_target_once(
             capture_firefox_audio: false,
             audio_switch: None,
             tpm_socket: None,
-            side_channel: None,
             answers: None,
             cut: false,
             keep_console: None,
@@ -3438,7 +3430,6 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
                 hotplug: false,
             }),
             tpm_socket: None,
-            side_channel: None,
             answers: None,
             cut: false,
             keep_console: None,
@@ -3447,7 +3438,6 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
             screen: None,
             shell: Some(&steps),
         },
-        runner.scratch_dir(),
         boot_timeout(),
     )?;
     println!(
@@ -3711,7 +3701,6 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner, vmm: &Path) -> Resul
                 hotplug: true,
             }),
             tpm_socket: None,
-            side_channel: None,
             answers: None,
             cut: false,
             keep_console: None,
@@ -3720,7 +3709,6 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner, vmm: &Path) -> Resul
             screen: None,
             shell: Some(&steps),
         },
-        runner.scratch_dir(),
         boot_timeout(),
     )?;
     println!(
@@ -3815,7 +3803,6 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
             capture_firefox_audio: false,
             audio_switch: None,
             tpm_socket: None,
-            side_channel: None,
             answers: None,
             cut: false,
             keep_console: None,
@@ -5437,13 +5424,9 @@ struct BootPlan<'a> {
     capture_firefox_audio: bool,
     /// Two native playback captures (`AudioSwitch`).
     audio_switch: Option<AudioSwitch<'a>>,
-    /// Private swtpm control socket; never a host TPM passthrough.
+    /// Under QEMU the private swtpm control socket; under td-vmm the state
+    /// file of td's own TPM, a missing one a new TPM. Never a host TPM.
     tpm_socket: Option<&'a Path>,
-    /// A file QEMU writes the guest's virtio serial port named
-    /// `ORACLE_SIDE_PORT` to: a channel only the oracle reads, never the
-    /// console, and one firmware does not write to as it does every ISA
-    /// serial port. The file must not exist yet.
-    side_channel: Option<&'a Path>,
     /// What the display must come to show once the target marker is seen; a
     /// marker kill waits for it, and a boot that ends without it fails.
     screen: Option<ScreenExpect<'a>>,
@@ -5451,14 +5434,14 @@ struct BootPlan<'a> {
     /// and the greeter are seen; a marker kill waits for every report, and
     /// a boot that ends without them fails.
     shell: Option<&'a [serial_shell::ShellStep]>,
-    /// Typed at console prompts as they arrive, over the same serial
-    /// socket the shell uses; the marker kill waits for the last.
+    /// td-vmm only: typed at console prompts as they arrive, on the serial
+    /// line or the VT (`AnswerLine`); the marker kill waits for the last.
     answers: Option<&'a serial_shell::ConsoleAnswers<'a>>,
-    /// The marker is a power cut: poll at `CUT_POLL` to catch short
-    /// metadata commit windows, rather than at the ordinary interval.
+    /// td-vmm only: the marker is a power cut, which td-vmm makes itself
+    /// at the marker's line (`--cut-at`).
     cut: bool,
-    /// A path, which must not exist yet, for QEMU to write the whole raw
-    /// console to instead of the boot's scratch, so that it outlives the
+    /// td-vmm only: a path, which must not exist yet, the boot's whole
+    /// console log is copied to, created private, so that it outlives the
     /// boot for a caller that must scan every byte. The caller removes it.
     keep_console: Option<&'a Path>,
     /// Display checks the guest asks for on its console and waits for on
@@ -5850,19 +5833,7 @@ fn boot_source(
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = create_scratch_dir(scratch_base, &SEQ)?;
     let _scratch = Scratch { dir: dir.clone() };
-    let console_path = match plan.keep_console {
-        // Created here, exclusively, empty and private: no stale marker.
-        Some(path) => {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(|error| format!("create the console {}: {error}", path.display()))?;
-            path.to_path_buf()
-        }
-        None => dir.join("console.log"),
-    };
+    let console_path = dir.join("console.log");
     let diag_path = dir.join("diag.log");
     let firefox_audio_path = plan
         .capture_firefox_audio
@@ -5938,38 +5909,29 @@ fn boot_source(
     if plan.screens.is_some_and(|steps| steps.wake.is_some()) {
         return Err("only td-vmm suspends a guest the host wakes".into());
     }
-    // Answers typed on the VT go through QMP's keyboard, and nothing is
-    // typed on the serial line, which is then a plain file.
-    let vt_answers = plan
-        .answers
-        .is_some_and(|answers| answers.line == serial_shell::AnswerLine::Vt);
-    if vt_answers && (input || plan.screen.is_some()) {
-        return Err("answers on the VT need the keyboard and QMP to themselves".into());
-    }
-    let serial_answers = plan.answers.is_some() && !vt_answers;
-    // Only td-vmm leaves out the display or the keyboard.
+    // Only td-vmm leaves out the display or the keyboard, types console
+    // answers, cuts power at a line or keeps the console for its caller.
     if plan.devices != Devices::ALL {
         return Err("a machine without the display or the keyboard needs td-vmm".into());
     }
-    let qmp_scratch = if input
-        || plan.screen.is_some()
-        || plan.shell.is_some()
-        || plan.answers.is_some()
-        || plan.screens.is_some()
-    {
-        Some(Scratch {
-            dir: create_qmp_scratch_dir(&env::temp_dir(), &QMP_SEQ)?,
-        })
-    } else {
-        None
-    };
+    if plan.answers.is_some() || plan.cut || plan.keep_console.is_some() {
+        return Err("console answers, a power cut and a kept console need td-vmm".into());
+    }
+    let qmp_scratch =
+        if input || plan.screen.is_some() || plan.shell.is_some() || plan.screens.is_some() {
+            Some(Scratch {
+                dir: create_qmp_scratch_dir(&env::temp_dir(), &QMP_SEQ)?,
+            })
+        } else {
+            None
+        };
     let qmp_path = qmp_scratch
         .as_ref()
-        .filter(|_| input || plan.screen.is_some() || vt_answers || plan.screens.is_some())
+        .filter(|_| input || plan.screen.is_some() || plan.screens.is_some())
         .map(|scratch| scratch.dir.join("qmp.sock"));
     let serial_path = qmp_scratch
         .as_ref()
-        .filter(|_| plan.shell.is_some() || serial_answers || plan.screens.is_some())
+        .filter(|_| plan.shell.is_some() || plan.screens.is_some())
         .map(|scratch| scratch.dir.join("tty.sock"));
     // Every non-audit oracle disables audit initialization explicitly. Merely
     // leaving the kernel's audit state off still permits unconditional seccomp
@@ -6037,25 +5999,6 @@ fn boot_source(
         None => {
             cmd.args(["-serial", &serial]);
         }
-    }
-    if let Some(path) = plan.side_channel {
-        // Created here, exclusively and private, so QEMU's open finds this
-        // file and no other.
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| format!("create the side channel {}: {error}", path.display()))?;
-        cmd.arg("-chardev").arg(format!(
-            "file,id=oracle-side,path={}",
-            path.display().to_string().replace(',', ",,")
-        ));
-        cmd.args(["-device", "virtio-serial-pci,id=oracle-side-bus"]);
-        cmd.arg("-device").arg(format!(
-            "virtserialport,bus=oracle-side-bus.0,chardev=oracle-side,name={}",
-            install::protocol::ORACLE_SIDE_PORT
-        ));
     }
     match source {
         BootSource::Direct { kernel, initramfs }
@@ -6230,13 +6173,9 @@ fn boot_source(
         .zip(qmp_path.clone())
         .map(|(expect, path)| ScreenWatch::new(expect, path));
     let mut shell = plan.shell.map(serial_shell::SerialShell::new);
-    let mut responder = plan
-        .answers
-        .map(|answers| serial_shell::ConsoleResponder::new(answers, CAP));
     let mut screens = plan.screens.zip(qmp_path.clone()).map(|(steps, path)| {
         guest_screens::ScreenSteps::new(steps, guest_screens::Display::qmp(path), CAP)
     });
-    let mut vt_typist = qmp_path.clone().filter(|_| vt_answers).map(VtTypist::new);
     let mut setup_input = match (source, qmp_path) {
         (BootSource::LiveSetup { script, .. }, Some(path)) => {
             let capture = path.with_file_name("attention.ppm");
@@ -6248,7 +6187,6 @@ fn boot_source(
     };
     let mut end;
     let mut marker_killed = false;
-    let mut marker_seen_at: Option<Instant> = None;
     let mut restart_asked = None;
     loop {
         if let Err(error) = drain_console(
@@ -6348,25 +6286,6 @@ fn boot_source(
                 ));
             }
         }
-        // On the VT when the plan says so, else on the serial line.
-        let answered = match (responder.as_mut(), vt_typist.as_mut(), serial_port.as_mut()) {
-            (Some(responder), Some(typist), _) => {
-                responder.poll(&mut |reply| typist.type_line(reply), &buf)
-            }
-            (Some(responder), None, Some(port)) => {
-                responder.poll(&mut |reply| port.answer(reply), &buf)
-            }
-            _ => Ok(()),
-        };
-        if let Err(error) = answered {
-            let _ = child.kill();
-            let _ = child.wait();
-            let console = String::from_utf8_lossy(&buf);
-            return Err(format!(
-                "{error}. Last serial output:\n{}",
-                tail(&console, 80)
-            ));
-        }
         if let (Some(steps), Some(port)) = (screens.as_mut(), serial_port.as_mut()) {
             // A capture lost after the guest's last request is QEMU's own
             // exit when QEMU has already exited, or, once the guest's
@@ -6396,24 +6315,10 @@ fn boot_source(
                 ));
             }
         }
-        // The marker kill waits for the display, the shell and the answers,
-        // and briefly for the side channel: QEMU drains the guest's virtio
-        // queue on its own schedule, so a write the guest made before its
-        // marker may not have reached the file yet.
-        if evidence.target && marker_seen_at.is_none() {
-            marker_seen_at = Some(Instant::now());
-        }
-        let draining = plan.side_channel.is_some_and(|path| {
-            fs::metadata(path).map_or(true, |meta| meta.len() == 0)
-                && marker_seen_at.is_some_and(|seen| seen.elapsed() < SIDE_CHANNEL_GRACE)
-        });
+        // The marker kill waits for the display, the shell and the answers.
         let waits = screen.as_ref().is_some_and(|watch| !watch.seen)
             || shell.as_ref().is_some_and(|controller| !controller.done())
-            || responder
-                .as_ref()
-                .is_some_and(|responder| !responder.done())
-            || screens.as_ref().is_some_and(|steps| !steps.done())
-            || draining;
+            || screens.as_ref().is_some_and(|steps| !steps.done());
         if evidence.target && plan.kill_on_marker && !waits {
             let sent = child.kill().is_ok();
             marker_killed = child
@@ -6471,13 +6376,7 @@ fn boot_source(
         let watching = screens
             .as_ref()
             .is_some_and(guest_screens::ScreenSteps::watching);
-        thread::sleep(if plan.cut {
-            CUT_POLL
-        } else if watching {
-            WATCH_POLL
-        } else {
-            POLL
-        });
+        thread::sleep(if watching { WATCH_POLL } else { POLL });
     }
 
     // Drain all final bytes qemu flushed before it was reaped. A marker-killed
@@ -7410,11 +7309,17 @@ fn validate_boot_plan_tokens(extra_append: &str) -> Result<(), String> {
 /// can arrive between a program's line and its newline, and Linux 7.3's threaded
 /// 8250 console appears to make that routine. A record opens with a letter,
 /// unlike a further field, a suffix or a digit running a value on, and has ": "
-/// or ", " in it. A value that runs on in letters and then meets a record cannot
-/// be told from this; that takes a wrong value and a splice at once.
+/// or ", " in it, or a kernel key:value field (a colon then a digit). A value
+/// that runs on in letters and then meets a record cannot be told from this;
+/// that takes a wrong value and a splice at once.
 fn is_kernel_record(tail: &[u8]) -> bool {
     tail.first().is_some_and(u8::is_ascii_alphabetic)
-        && tail.windows(2).any(|pair| pair == b": " || pair == b", ")
+        && tail.windows(2).any(|pair| match pair {
+            [b':', b' '] | [b',', b' '] => true,
+            // The kernel's key:value fields, as swapon's notice prints them.
+            [b':', digit] => digit.is_ascii_digit(),
+            _ => false,
+        })
 }
 
 /// Whether a console line reports exactly `marker`, with or without a kernel
@@ -9694,46 +9599,9 @@ fn download_is_armed(phase: PhysicalInputPhase, evidence: &ConsoleEvidence) -> b
         && evidence.td_firefox_download_armed
 }
 
-/// Types console answers on the guest's VT through QMP key events to its
-/// PS/2 keyboard, one key at a time, `VT_KEY_PACE` apart so that the
-/// controller's small queue never overflows.
-struct VtTypist {
-    path: PathBuf,
-    qmp: Option<Qmp>,
-}
-
-/// The gap after each key a `VtTypist` or the wizard's key entry presses.
+/// The gap after each key a native VT answer or the wizard's key entry
+/// presses, so the PS/2 controller's small queue never overflows.
 const VT_KEY_PACE: Duration = Duration::from_millis(50);
-
-impl VtTypist {
-    fn new(path: PathBuf) -> Self {
-        Self { path, qmp: None }
-    }
-
-    /// `line`'s keys and then Return.
-    fn type_line(&mut self, line: &[u8]) -> Result<(), String> {
-        let keys = line
-            .iter()
-            .map(|byte| setup_input::console_key(*byte))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("an answer escapes the VT's typed set")?;
-        if self.qmp.is_none() {
-            self.qmp = Some(Qmp::connect_until(
-                &self.path,
-                qmp_deadline(QMP_IO_TIMEOUT)?,
-            )?);
-        }
-        let qmp = self
-            .qmp
-            .as_mut()
-            .ok_or("QMP disappeared before the VT's answer")?;
-        for key in keys.into_iter().chain(["ret"]) {
-            qmp.press_until(key, qmp_deadline(QMP_IO_TIMEOUT)?)?;
-            thread::sleep(VT_KEY_PACE);
-        }
-        Ok(())
-    }
-}
 
 struct Qmp {
     stream: UnixStream,
@@ -10386,6 +10254,11 @@ mod tests {
             (
                 "TD-SHUTDOWN-OKBuffer I/O error on dev sr1, logical block 66, async page read",
                 "TD-SHUTDOWN-OK",
+            ),
+            (
+                "TD-HOSTNAME-READY td-qemu-installedAdding 2002580k swap on /dev/zram0.  \
+                 Priority:100 extents:1 across:2002580k SS",
+                "TD-HOSTNAME-READY td-qemu-installed",
             ),
         ] {
             assert!(reports_marker(line, marker), "{line}");
@@ -15784,7 +15657,6 @@ mod tests {
             capture_firefox_audio: false,
             audio_switch: None,
             tpm_socket: None,
-            side_channel: None,
             answers: None,
             cut: false,
             keep_console: None,
@@ -15868,7 +15740,6 @@ mod tests {
                 capture_firefox_audio: false,
                 audio_switch: None,
                 tpm_socket: None,
-                side_channel: None,
                 answers: (other == "answers").then_some(&answers),
                 cut: false,
                 keep_console: None,

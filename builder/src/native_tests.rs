@@ -19,6 +19,7 @@ pub(crate) const NATIVE_LIVE: &str = "native-boot-live";
 pub(crate) const NATIVE_MEDIA: &str = "native-boot-media";
 pub(crate) const NATIVE_INSTALL: &str = "native-install";
 pub(crate) const NATIVE_INSTALL_ENCRYPTED: &str = "native-install-encrypted";
+pub(crate) const NATIVE_BOOT_ENCRYPTED: &str = "native-boot-encrypted";
 pub(crate) const NATIVE_SERVER: &str = "native-boot-server";
 pub(crate) const NATIVE_ADMIN: &str = "native-admin-update";
 pub(crate) const NATIVE_ROLLBACK: &str = "native-deploy-rollback";
@@ -36,6 +37,7 @@ pub(crate) const NATIVE_BOOTS: &[&str] = &[
     NATIVE_AUDIO,
     NATIVE_INSTALL_SYSTEM,
     NATIVE_INSTALL_ENCRYPTED,
+    NATIVE_BOOT_ENCRYPTED,
     NATIVE_HOTPLUG,
     NATIVE_LOGIN,
 ];

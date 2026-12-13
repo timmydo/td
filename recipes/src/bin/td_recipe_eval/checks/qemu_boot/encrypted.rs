@@ -5,9 +5,8 @@
 //! when the machine has the TPM, a display device and a keyboard. It boots
 //! pinned OVMF on KVM through td-vmm, and each TPM leg gets a fresh td TPM
 //! (td-vtpm) from its own state file, never a host TPM. The installed
-//! system is not booted: `qemu-boot-encrypted` proves selector release.
-//! Its bench and host checks are shared with that command, which still
-//! boots under qemu and swtpm.
+//! system is not booted: `native-boot-encrypted` proves selector release.
+//! Its bench and host checks are shared with that command.
 use super::install::{self, protocol, LiveInstaller, TargetDisk};
 use super::*;
 use td_engine::allocation::Alloc;
@@ -27,14 +26,13 @@ const ENCRYPTION_SECTOR: u64 = 4096;
 const GPT_ENTRY_BYTES: u64 = 128 * 128;
 const RECOVERY_DIGITS: usize = 48;
 
-/// What every device-bound leg builds once: the machine it boots on (the
-/// host's qemu, or td-vmm) with its firmware, the system deployment the
-/// fixture installs, the fixture's live medium parts and the encrypted
-/// target's capacity, in a scratch directory removed when the bench is
-/// dropped.
+/// What every device-bound leg builds once: td-vmm with the pinned OVMF,
+/// the system deployment the fixture installs, the fixture's live medium
+/// parts and the encrypted target's capacity, in a scratch directory
+/// removed when the bench is dropped.
 pub(super) struct Bench<'a> {
     admission: &'a Alloc,
-    monitor: Monitor<'a>,
+    pub(super) vmm: &'a Path,
     pub(super) code: PathBuf,
     pub(super) vars_template: PathBuf,
     pub(super) timeout: Duration,
@@ -53,23 +51,9 @@ pub(super) struct Bench<'a> {
     pub(super) scratch: Scratch,
 }
 
-/// The machine the legs boot on: the host's qemu, or td-vmm with the
-/// pinned OVMF.
-enum Monitor<'a> {
-    Qemu(String),
-    Native(&'a Path),
-}
-
 impl<'a> Bench<'a> {
-    /// The bench for td-vmm at `vmm`, or for the host's qemu without one.
-    pub(super) fn new(
-        runner: &RecipeCheckRunner<'a>,
-        vmm: Option<&'a Path>,
-    ) -> Result<Self, String> {
-        let monitor = match vmm {
-            Some(vmm) => Monitor::Native(vmm),
-            None => Monitor::Qemu(find_qemu()?),
-        };
+    /// The bench for td-vmm at `vmm`.
+    pub(super) fn new(runner: &RecipeCheckRunner<'a>, vmm: &'a Path) -> Result<Self, String> {
         let timeout = install::installation_timeout(
             env::var("TD_QEMU_BOOT_TIMEOUT_SECS").ok().as_deref(),
             1800,
@@ -78,10 +62,7 @@ impl<'a> Bench<'a> {
         let scratch = Scratch {
             dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
         };
-        let (code, vars_template) = match &monitor {
-            Monitor::Qemu(qemu) => efi::firmware(qemu)?,
-            Monitor::Native(_) => native_server::firmware(runner, &scratch.dir)?,
-        };
+        let (code, vars_template) = native_server::firmware(runner, &scratch.dir)?;
         let (_, selector, source) = build_system(runner)?;
         let LiveInstaller {
             kernel,
@@ -115,7 +96,7 @@ impl<'a> Bench<'a> {
             .ok_or("encrypted installation capacity overflow")?;
         Ok(Self {
             admission: runner.admission,
-            monitor,
+            vmm,
             code,
             vars_template,
             timeout,
@@ -188,18 +169,9 @@ impl<'a> Bench<'a> {
 
     pub(super) fn host(&self) -> Host<'_> {
         Host {
-            monitor: &self.monitor,
+            vmm: self.vmm,
             code: &self.code,
-            scratch: &self.scratch.dir,
             timeout: self.timeout,
-        }
-    }
-
-    /// The host's qemu, for the legs that still boot under it.
-    pub(super) fn qemu(&self) -> Result<&str, String> {
-        match &self.monitor {
-            Monitor::Qemu(qemu) => Ok(qemu),
-            Monitor::Native(_) => Err("this leg needs the host's qemu".into()),
         }
     }
 }
@@ -210,7 +182,7 @@ impl<'a> Bench<'a> {
 /// device or a keyboard; the device-bound installation acknowledged and
 /// verified; and a power cut in the recovery-key phase.
 pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
-    let bench = Bench::new(runner, Some(vmm))?;
+    let bench = Bench::new(runner, vmm)?;
     let scratch = &bench.scratch;
     let (capacity, payload_bytes, id) = (bench.capacity, bench.payload_bytes, &bench.id);
     let medium = |phase: &str| bench.medium(phase, Vec::new());
@@ -296,9 +268,10 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             &vars,
             &target,
             protocol::ENCRYPTED_END_MARKER,
-            Some(&state),
-            None,
-            None,
+            install::native::Private {
+                tpm: Some(&state),
+                ..Default::default()
+            },
             devices,
         )?;
         save_console(runner, leg, &result)?;
@@ -392,26 +365,24 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
          cryptsetup line one of td-install's, format and add-key among them; no Btrfs or staged \
          plaintext in a data segment that started zeroed (no erasure claim); a power cut before \
          the acknowledgement leaves the seeded table's ranges zero. The installed system is not \
-         booted: qemu-boot-encrypted proves selector release"
+         booted: native-boot-encrypted proves selector release"
     );
     Ok(())
 }
 
-/// What every leg's boot shares: the machine (qemu or td-vmm), its firmware code, the
-/// scratch directory and the deadline.
+/// What every leg's boot shares: td-vmm, its firmware code and the
+/// deadline.
 pub(super) struct Host<'a> {
-    monitor: &'a Monitor<'a>,
+    vmm: &'a Path,
     pub(super) code: &'a Path,
-    pub(super) scratch: &'a Path,
     pub(super) timeout: Duration,
 }
 
 impl Host<'_> {
     /// One firmware boot of `iso` as optical media, `target` the virtio
-    /// installation disk and `tpm` the TPM, if any: the emulator's socket
-    /// under qemu, td's TPM's state file under td-vmm. The runner's own
-    /// failures (a deadline, a console read) carry the console's last
-    /// lines, so they are redacted here, as nowhere else.
+    /// installation disk and `tpm` td's TPM's state file, if any. The
+    /// runner's own failures (a deadline, a console read) carry the
+    /// console's last lines, so they are redacted here, as nowhere else.
     fn boot(
         &self,
         admission: &Alloc,
@@ -421,22 +392,15 @@ impl Host<'_> {
         marker: &str,
         tpm: Option<&Path>,
     ) -> Result<BootResult, String> {
-        self.boot_with(
-            admission,
-            iso,
-            vars,
-            target,
-            marker,
+        let private = install::native::Private {
             tpm,
-            None,
-            None,
-            Devices::ALL,
-        )
+            ..Default::default()
+        };
+        self.boot_with(admission, iso, vars, target, marker, private, Devices::ALL)
     }
 
-    /// `boot`, the guest's private virtio port written to `side_channel`
-    /// and the whole raw console to `console` (`BootPlan::keep_console`),
-    /// both under qemu only.
+    /// `boot` with the console devices `devices` and `private`'s files:
+    /// the TPM, the guest's COM2 side file and the whole console kept.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn boot_with(
         &self,
@@ -445,33 +409,24 @@ impl Host<'_> {
         vars: &Path,
         target: &TargetDisk,
         marker: &str,
-        tpm: Option<&Path>,
-        side_channel: Option<&Path>,
-        console: Option<&Path>,
+        private: install::native::Private<'_>,
         devices: Devices,
     ) -> Result<BootResult, String> {
-        let mut plan = install::plan(iso, true, marker);
         let source = BootSource::Firmware {
             code: self.code,
             vars,
             attachment: FirmwareAttachment::Optical,
             installation_target: Some(target),
         };
-        match self.monitor {
-            Monitor::Qemu(qemu) => {
-                plan.tpm_socket = tpm;
-                plan.side_channel = side_channel;
-                plan.keep_console = console;
-                plan.devices = devices;
-                boot_source(admission, qemu, source, plan, self.scratch, self.timeout)
-            }
-            Monitor::Native(_) if side_channel.is_some() || console.is_some() => {
-                Err("td-vmm has no side channel or kept console".into())
-            }
-            Monitor::Native(vmm) => {
-                install::native::boot(admission, vmm, source, plan, self.timeout, devices, tpm)
-            }
-        }
+        install::native::boot(
+            admission,
+            self.vmm,
+            source,
+            install::plan(iso, true, marker),
+            self.timeout,
+            devices,
+            private,
+        )
         .map_err(|error| redacted(&error))
     }
 }
@@ -927,7 +882,7 @@ fn text(bytes: &[u8], range: std::ops::Range<usize>) -> Result<&str, String> {
         .map_err(|_| "non-UTF-8 text field".to_string())
 }
 
-/// The written image, read on the host after QEMU is gone. Complete: the
+/// The written image, read on the host after td-vmm is gone. Complete: the
 /// protective MBR and both GPT copies, an ESP of the fixed layout and the
 /// volume after it. Cut: both table ranges zero. Either way the volume
 /// carries the LUKS2 header ENCRYPTION.md formats, and, complete, its data

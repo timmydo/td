@@ -1546,7 +1546,7 @@ and the oracle that shows it.
      `TD-LOGIN-DIRECTORY-OK`, a marker of its own outside the flag boot
      health reads, so the oracles that require it (`qemu-boot-system`,
      `native-install-system` and
-     `qemu-boot-encrypted`) see the directory while a damaged one still
+     `native-boot-encrypted`) see the directory while a damaged one still
      boots healthy. It changes every boot, so its landing runs `check
      integration` by hand.
    - C2, landed: the read-only `td-secret inspect-login --uid 1000`

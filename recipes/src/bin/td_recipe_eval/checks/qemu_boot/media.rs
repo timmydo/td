@@ -114,7 +114,6 @@ mod tests {
                     capture_firefox_audio: false,
                     audio_switch: None,
                     tpm_socket: None,
-                    side_channel: None,
                     answers: None,
                     cut: false,
                     keep_console: None,

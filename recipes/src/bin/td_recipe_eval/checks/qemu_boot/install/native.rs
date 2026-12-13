@@ -1,5 +1,5 @@
 //! Boot the installer fixture through pinned OVMF on KVM.
-use super::super::native_console::{boot_to_marker, error, AfterMarker};
+use super::super::native_console::{boot_to_marker, boot_to_marker_kept, error, AfterMarker};
 use super::*;
 use td_engine::allocation::Alloc;
 
@@ -15,6 +15,33 @@ fn source_args(attachment: FirmwareAttachment) -> Option<&'static [&'static str]
     }
 }
 
+/// A boot's private files: td's own TPM's state (a missing file is a new
+/// TPM), and where its private output goes beside the console, the
+/// guest's COM2 (`--side-serial`) and a copy of the whole console. Each
+/// output path must not exist yet; it is created here, exclusively and
+/// private.
+#[derive(Clone, Copy, Default)]
+pub(in super::super) struct Private<'a> {
+    pub(in super::super) tpm: Option<&'a Path>,
+    pub(in super::super) side: Option<&'a Path>,
+    pub(in super::super) console: Option<&'a Path>,
+}
+
+fn create_private(admission: &Alloc, path: &Path) -> Result<File, String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| {
+            td_engine::allocation::format_in(
+                admission,
+                format_args!("create private boot output {}: {e}", path.display()),
+            )
+            .unwrap_or_default()
+        })
+}
+
 pub(in super::super) fn boot(
     admission: &Alloc,
     vmm: &Path,
@@ -22,7 +49,7 @@ pub(in super::super) fn boot(
     plan: BootPlan<'_>,
     timeout: Duration,
     console: Devices,
-    tpm: Option<&Path>,
+    private: Private<'_>,
 ) -> Result<BootResult, String> {
     let BootSource::Firmware {
         code,
@@ -134,16 +161,32 @@ pub(in super::super) fn boot(
         None
     };
     // td's own TPM: a missing state file is a new one.
-    if let Some(state) = tpm {
+    if let Some(state) = private.tpm {
         command.arg("--tpm").arg(state);
     }
-    boot_to_marker(
-        admission,
-        command,
-        plan.target_marker,
-        timeout,
-        AfterMarker::RequirePowerCut,
-    )
+    if let Some(side) = private.side {
+        create_private(admission, side)?;
+        command.arg("--side-serial").arg(side);
+    }
+    // The kept console is td-vmm's raw output, whole: every byte, the
+    // ones after the marker included, not the capture's checked text.
+    match private.console {
+        Some(path) => boot_to_marker_kept(
+            admission,
+            command,
+            plan.target_marker,
+            timeout,
+            AfterMarker::RequirePowerCut,
+            &mut create_private(admission, path)?,
+        ),
+        None => boot_to_marker(
+            admission,
+            command,
+            plan.target_marker,
+            timeout,
+            AfterMarker::RequirePowerCut,
+        ),
+    }
 }
 
 pub(super) fn boot_writable_source(

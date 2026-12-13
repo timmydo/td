@@ -1160,10 +1160,10 @@ mod named_dirs_tests {
     /// modules the screen oracles draw the compositor's chrome text and
     /// td-setup's recovery key with. Only `qemu_boot/update.rs` and
     /// `live.rs`, which serve `qemu-boot-live`, and `recovery_screen.rs` and
-    /// `encrypted_boot.rs`, which serve `qemu-boot-encrypted`, may name
-    /// them. Both are commands rather than recipe checks, run on demand
-    /// outside the integration tier as their own `td-recipe-eval` verbs,
-    /// and qemu_boot is a boot harness no recipe check runs
+    /// `encrypted_boot.rs`, which serve `native-boot-encrypted`, may name
+    /// them. Both are commands rather than recipe checks, run as their own
+    /// `td-recipe-eval` verbs (native-boot-encrypted as an integration
+    /// step), and qemu_boot is a boot harness no recipe check runs
     /// (`no_recipe_check_runs_a_boot_harness`), so no check scope is owed.
     /// The primary-account codec and signed-delivery TempDir guard use
     /// the same explicitly fingerprinted host-only mounting contract.

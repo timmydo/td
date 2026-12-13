@@ -48,15 +48,15 @@ pub const ENCRYPTED_MARKER: &str = "TD-INSTALL-ENCRYPTED-WRITTEN";
 /// A bare line after either encrypted leg's last record, on which the host
 /// stops: the records before it, which carry arguments, are then whole.
 pub const ENCRYPTED_END_MARKER: &str = "TD-INSTALL-ENCRYPTED-END";
-// qemu-boot-encrypted's guest evidence (td-install/ENCRYPTION.md
+// native-boot-encrypted's guest evidence (td-install/ENCRYPTION.md
 // "Selector release"). No record carries a key's bytes or anything
 // derived from them.
 /// The installed leg's recovery key went to the host over the private
 /// second serial port, never the console.
 pub const ENCRYPTED_KEY_SENT_MARKER: &str = "TD-INSTALL-ENCRYPTED-KEY-SENT";
-/// The virtio serial port's name the key shown travels over: firmware
-/// writes its console to every ISA serial port, never to a virtio one.
-pub const ORACLE_SIDE_PORT: &str = "td.oracle-side";
+/// The port the key shown travels over: td-vmm's COM2, present only when
+/// the host attaches its side file, and never the console (ttyS0).
+pub const ORACLE_SIDE_TTY: &str = "/dev/ttyS1";
 /// Where the host places the recovery key in a leg's initramfs, and the
 /// artifacts it asks the inspection leg to search.
 pub const ORACLE_RECOVERY_KEY: &str = "oracle/recovery-key";

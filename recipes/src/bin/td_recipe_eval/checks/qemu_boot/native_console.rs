@@ -147,11 +147,77 @@ pub(super) fn boot_to_marker_then(
 /// guest as `end` says. The evidence latches at the last marker.
 pub(super) fn boot_through_markers(
     admission: &Alloc,
+    command: Command,
+    markers: &[&str],
+    timeout: Duration,
+    end: AfterMarker,
+    after: impl FnMut(usize, Instant) -> Result<(), String>,
+) -> Result<BootResult, String> {
+    boot_through_markers_kept(admission, command, markers, timeout, end, after, None)
+}
+
+/// `boot_to_marker`, with td-vmm's whole raw console also written to
+/// `keep` once the guest is reaped: every byte the capture read, then
+/// what td-vmm wrote after the marker until its output closed.
+pub(super) fn boot_to_marker_kept(
+    admission: &Alloc,
+    command: Command,
+    marker: &str,
+    timeout: Duration,
+    end: AfterMarker,
+    keep: &mut File,
+) -> Result<BootResult, String> {
+    boot_through_markers_kept(
+        admission,
+        command,
+        &[marker],
+        timeout,
+        end,
+        |_, _| Ok(()),
+        Some(keep),
+    )
+}
+
+/// Writes td-vmm's raw console to `keep`: `read`, then the rest of
+/// `serial` until td-vmm, reaped, closes it.
+fn keep_raw(
+    admission: &Alloc,
+    serial: &mut UnixStream,
+    read: &[u8],
+    keep: &mut File,
+) -> Result<(), String> {
+    keep.write_all(read)
+        .map_err(|e| error(admission, "keep native console", e))?;
+    serial
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| error(admission, "serial timeout", e))?;
+    let mut chunk = [0; 8192];
+    let mut rest = 0usize;
+    loop {
+        let n = match serial.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(error(admission, "drain native console", e)),
+        };
+        rest = rest.saturating_add(n);
+        if rest > SERIAL_BYTES {
+            return Err(error(admission, "native console after the marker", rest));
+        }
+        keep.write_all(chunk.get(..n).unwrap_or_default())
+            .map_err(|e| error(admission, "keep native console", e))?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn boot_through_markers_kept(
+    admission: &Alloc,
     mut command: Command,
     markers: &[&str],
     timeout: Duration,
     end: AfterMarker,
     mut after: impl FnMut(usize, Instant) -> Result<(), String>,
+    keep: Option<&mut File>,
 ) -> Result<BootResult, String> {
     let last = *markers.last().ok_or("a native boot needs a marker")?;
     let mut bytes =
@@ -200,6 +266,9 @@ pub(super) fn boot_through_markers(
         AfterMarker::AllowReset => guest.stop_or_reset(),
     }
     .map_err(|e| error(admission, "reap guest at marker", e))?;
+    if let Some(keep) = keep {
+        keep_raw(admission, &mut serial, &bytes, keep)?;
+    }
     let mut evidence = ConsoleEvidence::default();
     latch_console_evidence_from(&mut evidence, &bytes, marker.as_bytes(), true);
     let console =

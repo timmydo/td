@@ -5,10 +5,9 @@ authentication and recovery policy and the index of parts; read it
 first. A quoted section name in these parts names the part or section
 that index lists.
 
-Use disposable virtual disks and a software TPM: the installation oracle
-runs on td-vmm with td's own TPM (td-vtpm), and the boot oracle on QEMU
-with the host's swtpm. No test touches an operator's disk or enrolls
-their hardware.
+Use disposable virtual disks and a software TPM: the installation and
+boot oracles run on td-vmm with td's own TPM (td-vtpm). No test touches
+an operator's disk or enrolls their hardware.
 
 For the device-bound tier, install under UEFI firmware that measures into
 that software TPM; each oracle's firmware must attach it. Require a real
@@ -63,31 +62,34 @@ recovery-key phase leaves both table ranges zero; its storage-choice
 legs follow below. The installed system is not booted: its release is
 the boot oracle's.
 
-The boot oracle, `td-recipe-eval qemu-boot-encrypted --tpm
-/absolute/path/to/swtpm`, is outside the integration tier and
-an unprovisioned host gap without `--tpm`. Its legs are the device-bound
-requirements above, except the no-TPM disclosure, which `qemu-boot-live`
-proves by installing (`native-install-encrypted`'s no-TPM leg reviews and
+The boot oracle, `td-recipe-eval native-boot-encrypted
+/absolute/path/to/td-vmm`, is the integration tier's step after
+`native-install-encrypted`. Its legs are the device-bound requirements
+above, except the no-TPM disclosure, which `qemu-boot-live` proves by
+installing (`native-install-encrypted`'s no-TPM leg reviews and
 withdraws); `qemu-boot-live`, which attaches no TPM, also keeps proving
-the live selector's skip. A fresh swtpm state stands in for a cleared or
-different TPM: a cleared TPM's new storage primary seed has the same
-effect on these policies, since no protector sealed under the old
-primary loads. There is no test-only selector build: the oracle boots
-the selector td ships. The unseal after the cap is the deployment
-initramfs's defence-in-depth attempt ("Boot and authority boundaries").
+the live selector's skip. A fresh TPM state file, which td-vmm
+manufactures as a new TPM, stands in for a cleared or different TPM: a
+cleared TPM's new storage primary seed has the same effect on these
+policies, since no protector sealed under the old primary loads. There
+is no test-only selector build: the oracle boots the selector td ships.
+The unseal after the cap is the deployment initramfs's defence-in-depth
+attempt ("Boot and authority boundaries").
 
 It installs as `native-install-encrypted`'s installed leg does, with one
-difference: after the guest's checks it writes the recovery key to a
-virtio serial port that only the host reads, never to the console.
-Firmware writes its own console to every ISA serial port, so the channel
-is not one. The host keeps the key in memory and deletes the port's
-file. Every later boot runs the same firmware code from a fresh copy of
-the variable template. Unless a leg says otherwise, it runs under the
-installed machine's swtpm state with only the installed disk, or a copy
-of it, attached. The exceptions are these: the live leg attaches its
-medium over USB; the fresh-TPM leg runs under a new swtpm state; the
-header-state and inspection guests boot a fixture ISO beside the disk;
-and the inspection guests attach no TPM.
+difference: after the guest's checks it writes the recovery key's
+digits to td-vmm's COM2 (`/dev/ttyS1`), which exists only when the host
+attaches its private side file and is never the console. The host
+requires that file to hold exactly the 48 digits, so nothing else,
+firmware output included, reached it; it keeps the key in memory and
+deletes the file. Every later boot runs the same firmware code from a
+fresh copy of the variable template. Unless a leg says otherwise, it
+runs under the installed machine's TPM state with only the installed
+disk, or a copy of it, attached. The exceptions are these: the live leg
+attaches its medium over USB; the fresh-TPM leg runs under a new TPM
+state; the header-state and inspection guests boot a fixture ISO beside
+the disk; and the inspection guests attach no TPM. The installed
+system's boots attach no sound device.
 
 - **First boot.** It must print the first-boot token's release, the cap,
   the six transition commits in plan order, and the volume opened with
@@ -103,21 +105,20 @@ and the inspection guests attach no TPM.
   The data segment must hold neither a plaintext marker nor the file's
   contents.
 - **Interrupted transition.** Four legs boot copies of the disk as
-  installed. The host kills qemu when the console reports the keyslot,
-  token, test and destroy commits (steps 2 to 5), polling the console
-  every 5 ms in these boots. The header is read as td-luks and td's
-  reader read it: the newer checksum-valid copy, with a torn copy or one
-  a write behind reported. Each cut must leave exactly its own commit's
-  state (the token and test commits leave the same header). The guest
-  keeps committing until the kill lands, so a cut that leaves a later
-  state interrupted nothing. It is a miss, never a pass: the leg tries
-  again on a fresh copy, up to three attempts in all, and fails if
-  none lands. The next boot must finish a transition and bring the
-  system up with one device-bound token on a keyslot other than 0.
+  installed. td-vmm cuts power itself (`--cut-at`) at the newline of
+  the console line reporting the keyslot, token, test or destroy commit
+  (steps 2 to 5), before the guest runs on. The header is read as
+  td-luks and td's reader read it: the newer checksum-valid copy, with a
+  torn copy or one a write behind reported. Each cut must leave exactly
+  its own commit's state (the token and test commits leave the same
+  header); a later state means the cut was not exact and fails the leg
+  at once. The next boot must finish a transition and bring the system
+  up with one device-bound token on a keyslot other than 0.
 - **Live medium.** The production live medium boots on the installed
-  machine, with the same swtpm and the installed disk attached. It must
-  cap PCR 12 before booting its own deployment, with no release line,
-  and leave both header copies byte for byte unchanged.
+  machine, with the same TPM state and the installed disk attached
+  read-only. It must cap PCR 12 before booting its own deployment, with
+  no release line, and the live system then reports its health; the
+  disk must come back byte for byte unchanged.
 - **Constructed header states.** A guest booted with the recovery key in
   its initramfs uses td-luks on the converged volume to build three
   states:
@@ -137,7 +138,7 @@ and the inspection guests attach no TPM.
   - a firmware boot entry carrying a load option, which the selector
     kernel's printed command line must show (and every other leg's
     must not);
-  - a fresh swtpm state.
+  - a fresh TPM state.
   Each must refuse the device-bound token (by policy, or at load for the
   fresh TPM), close the cap, release nothing and reach the recovery
   flow. The host answers its secret-line prompts over the serial
@@ -164,18 +165,26 @@ and the inspection guests attach no TPM.
   read-only opened volume's plaintext, and not in those consoles. The
   volume key never leaves that guest's RAM. The interrupted,
   header-state and changed legs run the same guest, without the
-  consoles, over each disk copy they booted, a missed cut's included,
+  consoles, over each disk copy they booted,
   before deleting it.
 
-Every console is captured whole: the host creates a private file empty,
-QEMU writes every console byte to it with no cap, and the host reads,
-removes and scans it as raw bytes. That creation and the absent cap make
-the capture whole; the boot loop's bounded text tail, read from the same
-file, serves only diagnostics and the leg's line checks, and requiring
-the capture to hold that tail is a sanity guard rather than proof. The
-final inspection guest's own console is checked only for the recovery
-key, since the volume key never leaves that guest's RAM for the host to
-look for.
+Every console is captured whole. In the installed system's boots and
+the wizard's live session, td-vmm writes each console byte as it is
+transmitted to a log file the host created, under a byte ceiling that
+fails the boot rather than truncating it, and at the boot's end the
+host copies the log to a private file it creates exclusively. In the
+boots of a fixture medium (installation, reinstall, header states,
+inspection) and of the live medium on the installed machine, the host
+writes every byte td-vmm sent on its console socket, those after the
+marker included until td-vmm's output closes, to a private file it
+creates exclusively; a console over the capture's ceiling fails the
+boot. The host reads, removes and scans each file as raw bytes. Those
+writes and the ceilings make the capture whole; the boot loop's bounded
+text tail serves only diagnostics and the leg's line checks, and
+requiring the capture to hold that tail is a sanity guard rather than
+proof. The final inspection guest's own console is checked only for the
+recovery key, since the volume key never leaves that guest's RAM for
+the host to look for.
 Each capture is checked for the recovery key before the host keeps it:
 its digits alone, and its groups joined by hyphens or by spaces. Each
 medium that carried the key is deleted when its boot ends, and the
@@ -212,10 +221,14 @@ run over fixture sysfs trees (a bound and an unbound fbcon, a dummy
 console alone, key bitmaps with and without each needed bit, interior
 zero words, over-long and malformed attributes).
 
-- **Default wizard.** `qemu-boot-encrypted` has a leg that boots the
-  production live medium over USB with the swtpm, a display device and
-  the PS/2 keyboard attached, and drives td-setup with physical keys as
-  `qemu-boot-live` does. The review must name device-bound storage, its
+- **Default wizard.** `native-boot-encrypted` has a leg that boots the
+  production live medium as optical media with td's TPM, a display
+  device and the PS/2 keyboard attached, and drives td-setup with
+  physical keys as `native-boot-live` does. The default wizard from
+  USB media is a known gap: td-vmm's live wizard driver attaches the
+  medium as optical media, and `native-install` covers installation
+  from USB media. The review must name
+  device-bound storage, its
   evidence line the disclosure set its page shows
   (`disclosure=device-bound`; td-setup's review tests pin each set's
   text), and td-authd's consent summary the same storage. It first opens
@@ -228,7 +241,7 @@ zero words, over-long and malformed attributes).
   then close by itself within 30 seconds (td-compositor/DESIGN.md
   "Physical installation confirmation"). The completion page must then
   show the key. The host learns the key only from that page's pixels, by
-  QMP `screendump`, never from a console or an evidence line. Its
+  td-vmm's screen socket, never from a console or an evidence line. Its
   reference glyphs are the ten digits drawn by td-ui's own rasterizer
   (`Face` over the `jetbrains-mono-nerd-font` recipe's face, in the
   style and cell size the page draws the key in), as `qemu-boot-live`
@@ -261,14 +274,14 @@ zero words, over-long and malformed attributes).
   with the reviewed identity and no LUKS2 header. The no-TPM leg
   withdraws its review and leaves its disk unchanged. Each leg's TPM
   state is removed with its disk.
-- **Recovery on the VT.** The changed-initramfs leg attaches a display
-  device and answers its three secret-line prompts and the reseal
-  question on the VT, through QMP key events to the PS/2 keyboard
-  (`input-send-event`), typing nothing on the serial line. Its serial
+- **Recovery on the VT.** Every installed boot has td-vmm's display
+  device and PS/2 keyboard. The changed-initramfs leg answers its three
+  secret-line prompts and the reseal question on the VT, as scan codes
+  through td-vmm's keyboard socket, typing nothing on the serial line. Its serial
   capture must hold the entry line and every prompt, which shows the
   serial line was offered each, and never the key. The other
   changed-chain legs answer on the serial line with the VT idle.
-- **Prefix.** Every `qemu-boot-encrypted` leg passes with `console=tty0`
+- **Prefix.** Every `native-boot-encrypted` leg passes with `console=tty0`
   in the built-in prefix, its serial capture and typing unchanged.
 For the protected tier, require a real encrypted read/write roundtrip and
 reboot persistence; wrong PIN, missing token and changed boot measurements
@@ -287,7 +300,7 @@ Increment 8's evidence, by sub-increment:
 
 - **8h.** `td-recipe-eval qemu-boot-protected --tpm
   /absolute/path/to/swtpm`, outside the integration tier and an
-  unprovisioned host gap without `--tpm`, as `qemu-boot-encrypted` is.
+  unprovisioned host gap without `--tpm`.
   Its FIDO2 tokens are host-side virtual authenticators attached through
   QEMU's `usb-redir` device to a socket the host serves, speaking the
   usbredir protocol for one USB HID FIDO device each, so the shipped
@@ -300,7 +313,7 @@ Increment 8's evidence, by sub-increment:
   holds each virtual credential's secrets, it can compute every
   hmac-secret output and derived passphrase, and it searches for them
   as it searches for the recovery key. It installs device-bound as
-  `qemu-boot-encrypted` does, seeds an enrolled login record as
+  `native-boot-encrypted` does, seeds an enrolled login record as
   `login-desktop` does, attaches a display, and runs these legs:
   - **Upgrade, TPM primary.** Phase 1 through its own path
     ("Re-encrypting upgrade", Phase 1: td-authd's physical consent,

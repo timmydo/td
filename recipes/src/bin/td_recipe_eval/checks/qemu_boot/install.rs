@@ -48,6 +48,16 @@ impl TargetDisk {
         image_fingerprint(&self.path)
     }
 
+    /// The same image, attached read-only (`--install-target-ro`).
+    pub(super) fn read_only_view(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            read_only: true,
+            sector_size: self.sector_size,
+            bus: self.bus,
+        }
+    }
+
     pub(super) fn seed_preservation_canaries(&self) -> Result<(), String> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -365,7 +375,7 @@ impl Machine<'_> {
             plan,
             timeout,
             Devices::NONE,
-            None,
+            native::Private::default(),
         )
     }
 }
@@ -1893,7 +1903,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
             plan(&iso, true, protocol::INSTALL_MARKER),
             timeout,
             Devices::ALL,
-            None,
+            native::Private::default(),
         )?;
         println!(
             "   [native-install-system] {name} installation elapsed: {:.2}s",
@@ -2207,7 +2217,6 @@ pub(super) fn cold_boots_inner(
                 installation_target: decoy.as_ref(),
             },
             boot_plan,
-            scratch,
             timeout,
         )?;
         println!(
@@ -2224,10 +2233,7 @@ pub(super) fn cold_boots_inner(
             &device,
             installed,
             count == 1 && previous.is_none(),
-            match monitor {
-                native_live::Monitor::Qemu(_) => "virtio_gpu",
-                native_live::Monitor::Native(_) => "simpledrm",
-            },
+            "simpledrm",
         )?;
         if let Some(previous) = previous {
             require_same_identity(previous, &result, "before reinstall", "after reinstall")?;
@@ -2325,14 +2331,27 @@ fn validate_installed_system(
 }
 
 /// The healthy `installed` system, its volume on `device`, with a fresh
-/// machine identity when `fresh` and a kept one otherwise.
-pub(super) fn validate_installed_as(
+/// machine identity when `fresh` and a kept one otherwise, on QEMU's
+/// virtio GPU, as the shared fixtures report it.
+#[cfg(test)]
+fn validate_installed_as(
     result: &BootResult,
     device: &str,
     installed: &Installed<'_>,
     fresh: bool,
 ) -> Result<(), String> {
     validate_installed_display(result, device, installed, fresh, "virtio_gpu")
+}
+
+/// `validate_installed_as` on td-vmm, whose display Linux drives with
+/// simpledrm.
+pub(super) fn validate_installed_native(
+    result: &BootResult,
+    device: &str,
+    installed: &Installed<'_>,
+    fresh: bool,
+) -> Result<(), String> {
+    validate_installed_display(result, device, installed, fresh, "simpledrm")
 }
 
 fn validate_installed_display(
@@ -2646,7 +2665,6 @@ pub(super) fn plan<'a>(path: &'a Path, read_only: bool, marker: &'a str) -> Boot
         capture_firefox_audio: false,
         audio_switch: None,
         tpm_socket: None,
-        side_channel: None,
         answers: None,
         cut: false,
         keep_console: None,

@@ -5,10 +5,28 @@ use native_server::{child, Guest};
 use std::os::unix::net::UnixDatagram;
 use td_engine::allocation::Alloc;
 
+/// td-vmm's exit status when it cuts power at its `--cut-at` line
+/// (td-vmm/DESIGN.md).
+const VMM_CUT_EXIT: i32 = 3;
+/// How long td-vmm may take to exit once the host has seen the cut line:
+/// it exits on the line's newline, so only scheduling delays it.
+const CUT_EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// The td-vmm arguments that make a cut plan's power cut land at its
+/// marker line.
+fn cut_args<'a>(cut: bool, marker: &'a str) -> Option<[&'a str; 2]> {
+    cut.then_some(["--cut-at", marker])
+}
+
+/// Whether td-vmm's exit is the cut a cut plan asked for: status 3 once
+/// the marker's line is on the console.
+fn cut_landed(cut: bool, marker_seen: bool, code: Option<i32>) -> bool {
+    cut && marker_seen && code == Some(VMM_CUT_EXIT)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Monitor<'a> {
     Native(&'a Path),
-    Qemu(&'a str),
 }
 
 impl Monitor<'_> {
@@ -17,11 +35,9 @@ impl Monitor<'_> {
         admission: &Alloc,
         source: BootSource<'_>,
         plan: BootPlan<'_>,
-        scratch: &Path,
         timeout: Duration,
     ) -> Result<BootResult, String> {
         match self {
-            Self::Qemu(qemu) => boot_source(admission, qemu, source, plan, scratch, timeout),
             Self::Native(vmm) => boot(admission, vmm, source, plan, timeout, None),
         }
     }
@@ -167,6 +183,16 @@ pub(super) fn boot(
     if plan.devices.display && plan.devices.keyboard {
         command.args(["--pointer", "pointer"]);
     }
+    // td's own TPM: a missing state file is a new one.
+    if let Some(state) = plan.tpm_socket {
+        command.arg("--tpm").arg(state);
+    }
+    // A power cut on a commit line lands in td-vmm itself, at the line's
+    // newline, before the guest runs on: no host poll can race it.
+    if let Some(args) = cut_args(plan.cut, plan.target_marker) {
+        command.args(args);
+    }
+    let mut cut_seen_at: Option<Instant> = None;
     let start = Instant::now();
     let end = start
         .checked_add(timeout)
@@ -207,6 +233,9 @@ pub(super) fn boot(
         )),
         None => None,
     };
+    let mut responder = plan
+        .answers
+        .map(|answers| serial_shell::ConsoleResponder::new(answers, CAP));
     let mut display = match plan.screen {
         Some(expect) => {
             let mut watch = ScreenWatch::native(expect, child(admission, sockets, "screen")?);
@@ -300,6 +329,34 @@ pub(super) fn boot(
                 &bytes,
             )?;
         }
+        // Typed on the VT through the PS/2 keyboard when the plan says so,
+        // else on the serial line; prompts are read from the console.
+        if let (Some(responder), Some(answers)) = (&mut responder, plan.answers) {
+            responder.poll(
+                &mut |reply| match answers.line {
+                    serial_shell::AnswerLine::Serial => {
+                        let reply = std::str::from_utf8(reply)
+                            .map_err(|e| error(admission, "native serial answer", e))?;
+                        native_input::line(admission, &tx, &serial, reply, end)
+                    }
+                    serial_shell::AnswerLine::Vt => {
+                        for byte in reply.iter().chain(b"\n") {
+                            let key = match byte {
+                                b'\n' => Some("ret"),
+                                byte => setup_input::console_key(*byte),
+                            }
+                            .ok_or_else(|| {
+                                error(admission, "native VT answer", "a byte it cannot type")
+                            })?;
+                            native_input::key(admission, &tx, &keyboard, &[key], end)?;
+                            std::thread::sleep(VT_KEY_PACE);
+                        }
+                        Ok(())
+                    }
+                },
+                &bytes,
+            )?;
+        }
         if let Some(display) = &mut display {
             if evidence.target && display.until.is_none() {
                 display.until = Some(
@@ -353,13 +410,31 @@ pub(super) fn boot(
             if status.success() && !plan.kill_on_marker {
                 return Ok(true);
             }
+            // td-vmm's own power cut, once the marker's line is whole.
+            if cut_landed(plan.cut, evidence.target, status.code()) {
+                return Ok(false);
+            }
             return Err(error(admission, "native desktop exited early", status));
         }
+        // A cut plan's td-vmm exits on its own at the marker; the exit
+        // above judges it, and one that does not come soon fails.
+        if plan.cut && evidence.target {
+            let seen = *cut_seen_at.get_or_insert_with(Instant::now);
+            if seen.elapsed() > CUT_EXIT_GRACE {
+                return Err(error(
+                    admission,
+                    "td-vmm did not cut power at its line",
+                    plan.target_marker,
+                ));
+            }
+        }
         if plan.kill_on_marker
+            && !plan.cut
             && evidence.target
             && display.as_ref().is_none_or(|d| d.seen)
             && shell.as_ref().is_none_or(|s| s.done())
             && screens.as_ref().is_none_or(|s| s.done())
+            && responder.as_ref().is_none_or(|r| r.done())
         {
             guest
                 .stop()
@@ -373,10 +448,19 @@ pub(super) fn boot(
     if result.as_ref().is_err_and(String::is_empty) {
         return Err(String::new());
     }
-    // Kept on every outcome but a refused allocation, and best-effort, so
-    // a failed copy never replaces the boot's own error.
+    // Kept on every outcome but a refused allocation, created exclusively
+    // and private, and best-effort, so a failed copy never replaces the
+    // boot's own error.
     if let Some(keep) = plan.keep_console {
-        if let Err(e) = fs::copy(&log, keep) {
+        let kept = File::open(&log).and_then(|mut from| {
+            let mut to = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(keep)?;
+            std::io::copy(&mut from, &mut to)
+        });
+        if let Err(e) = kept {
             eprintln!("keep native console {}: {e}", keep.display());
         }
     }
@@ -441,4 +525,24 @@ pub(super) fn boot(
             None => FirefoxAudioCapture::NotRequested,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_plan_hands_td_vmm_its_marker_and_takes_status_3_as_the_cut() {
+        assert_eq!(
+            cut_args(true, "td-boot: transition step 2/6"),
+            Some(["--cut-at", "td-boot: transition step 2/6"])
+        );
+        assert_eq!(cut_args(false, "marker"), None);
+        assert!(cut_landed(true, true, Some(VMM_CUT_EXIT)));
+        // Not before the marker, not another status, not without a cut.
+        assert!(!cut_landed(true, false, Some(VMM_CUT_EXIT)));
+        assert!(!cut_landed(true, true, Some(0)));
+        assert!(!cut_landed(true, true, None));
+        assert!(!cut_landed(false, true, Some(VMM_CUT_EXIT)));
+    }
 }

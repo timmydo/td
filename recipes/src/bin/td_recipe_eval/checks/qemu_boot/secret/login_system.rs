@@ -598,7 +598,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
                 capture_firefox_audio: false,
                 audio_switch: None,
                 tpm_socket: None,
-                side_channel: None,
                 answers: None,
                 cut: false,
                 keep_console: Some(&console),

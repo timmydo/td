@@ -116,11 +116,6 @@ impl SerialPort {
         self.send_bytes(line.as_bytes())
     }
 
-    /// A console answer: `line` and a newline.
-    pub(super) fn answer(&mut self, line: &[u8]) -> Result<(), String> {
-        self.send_bytes(line)
-    }
-
     /// `line` and a newline, straight from the caller's buffer.
     fn send_bytes(&mut self, line: &[u8]) -> Result<(), String> {
         self.input
@@ -290,8 +285,8 @@ pub(super) struct ConsoleAnswers<'a> {
 pub(super) enum AnswerLine {
     /// On the serial line, through its socket.
     Serial,
-    /// On the VT, through QMP key events to the PS/2 keyboard; nothing is
-    /// typed on the serial line, which is then a plain file.
+    /// On the VT, as scan codes through td-vmm's PS/2 keyboard socket;
+    /// nothing is typed on the serial line.
     Vt,
 }
 

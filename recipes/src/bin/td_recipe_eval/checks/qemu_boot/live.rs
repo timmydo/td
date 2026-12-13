@@ -105,7 +105,6 @@ pub(super) struct LiveRun<'a> {
     pub(super) wizard: &'a Wizard<'a>,
     pub(super) tpm_socket: Option<&'a Path>,
     pub(super) keep_console: Option<&'a Path>,
-    pub(super) scratch: &'a Path,
     pub(super) label: &'a str,
 }
 
@@ -142,7 +141,6 @@ pub(super) fn drive_wizard(admission: &Alloc, run: &LiveRun<'_>) -> Result<BootR
             capture_firefox_audio: false,
             audio_switch: None,
             tpm_socket: run.tpm_socket,
-            side_channel: None,
             answers: None,
             cut: false,
             keep_console: run.keep_console,
@@ -151,7 +149,6 @@ pub(super) fn drive_wizard(admission: &Alloc, run: &LiveRun<'_>) -> Result<BootR
             screen: None,
             shell: None,
         },
-        run.scratch,
         timeout,
     )?;
     println!(
@@ -251,7 +248,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             wizard: &LIVE_WIZARD,
             tpm_socket: None,
             keep_console: None,
-            scratch: &scratch.dir,
             label: "native-boot-live",
         },
     )?;
@@ -308,7 +304,6 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             wizard: &reinstall_wizard,
             tpm_socket: None,
             keep_console: None,
-            scratch: &scratch.dir,
             label: "native-reinstall-live",
         },
     )?;

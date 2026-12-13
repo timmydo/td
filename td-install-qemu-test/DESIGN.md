@@ -2,7 +2,7 @@
 
 This crate is a diagnostic PID-1 program for `td-recipe-eval native-install`
 and the live installation phases of `native-install-system`,
-`native-install-encrypted` and `qemu-boot-encrypted`.
+`native-install-encrypted` and `native-boot-encrypted`.
 It is built from source through the ordinary Rust recipe graph and is never packed
 in the system or graphical installer profile. It adds no user-facing device
 admission or account configuration. In
@@ -66,11 +66,9 @@ The installer polls for thirty seconds among /dev/sr0 (optical) and
 /dev/sda or /dev/sdb (USB), excluding the selected installation target.
 When the serial identifies another disk than /dev/vda as the destination
 and /dev/vda is read-only, the fixture also checks /dev/vda for the raw
-hybrid medium. Under QEMU, as the encrypted installer commands run it, an
-empty default CD-ROM appears: /dev/sr1 during optical boots
-(outside this candidate list) and /dev/sr0 during USB boots. A read-only
-block-device open must succeed; Linux ENOMEDIUM (123) skips an empty drive
-even when the driver publishes a placeholder capacity. ENXIO (6) also
+hybrid medium. A read-only block-device open must succeed; Linux
+ENOMEDIUM (123) skips an empty drive even when the driver publishes a
+placeholder capacity. ENXIO (6) also
 retries within the same deadline: USB can publish its node before the block
 driver accepts opens. A permanently absent/unready source still times out,
 and no install step runs before successful read-only access. Other open
@@ -694,22 +692,21 @@ The protector secret never leaves td-install, so the fixture cannot
 search for it; the argument and environment checks are its evidence.
 Sampling may miss a short-lived process, which is why it is not proof
 that no other process carried the key, and the installed system is not
-booted here; `qemu-boot-encrypted` boots it.
+booted here; `native-boot-encrypted` boots it.
 
 ### Selector release legs
 
-`qemu-boot-encrypted` (td-install/DESIGN.md, ENCRYPTION.md "Acceptance
+`native-boot-encrypted` (td-install/DESIGN.md, ENCRYPTION.md "Acceptance
 evidence", "Selector release") uses three more phases.
 
 **`install-encrypted-key`** runs `install-encrypted` and then, after
-every check, writes the recovery key's 48 digits and a newline to
-the virtio serial port named `td.oracle-side`, found under
-`/sys/class/virtio-ports` and opened without becoming its controlling
-terminal. Firmware writes its console to every ISA serial port, so the
-channel is not one. The host
-backs that port with a private file. The fixture scrubs its copy and
-reports `TD-INSTALL-ENCRYPTED-KEY-SENT`. The key never reaches the
-console.
+every check, writes the recovery key's 48 digits, with no newline, to
+`/dev/ttyS1`, opened without becoming its controlling terminal: td-vmm's
+COM2, which exists only when the host attaches its private side file
+(td-vmm/DESIGN.md, `--side-serial`) and is never the console. A newline
+would leave the tty as CR LF; closing waits for the port to drain. The
+fixture scrubs its copy and reports `TD-INSTALL-ENCRYPTED-KEY-SENT`. The
+key never reaches the console.
 
 The two later phases mount the source and the verified root's store as
 the installation phases do, so td-luks is td's. Each reads the

@@ -42,7 +42,7 @@ const MAX_SAMPLE_BYTES: u64 = 4096;
 /// in the recovery-key phase, the key sent and not acknowledged, for the
 /// host's power cut. With `channel`, the key acknowledged then goes to the
 /// host over that private serial port, never the console, for the
-/// installed system's oracle (`qemu-boot-encrypted`).
+/// installed system's oracle (`native-boot-encrypted`).
 pub(super) fn install(device: &str, cut: bool, channel: Option<&Path>) -> Result<(), String> {
     let media = mount_source(device)?;
     let (deployment, id) = source_deployment()?;
@@ -419,22 +419,19 @@ fn reinstall(
     )
 }
 
-/// The 48 digits and a newline, in one write, to `channel`: a port only
-/// the host reads, opened without becoming this process's terminal.
+/// The 48 digits alone, in one write, to `channel`: a port only the host
+/// reads, opened without becoming this process's terminal. No newline,
+/// which the tty's output processing would send as CR LF; closing waits
+/// for the UART to drain, so the host has every byte before the marker.
+/// The key's own bytes are written: no copy is made to scrub.
 fn send_key(channel: &Path, key: &RecoveryDigits) -> Result<(), String> {
     const O_NOCTTY: i32 = 0o400;
-    let mut line = Box::new([b'\n'; RECOVERY_DIGITS + 1]);
-    if let Some(digits) = line.get_mut(..RECOVERY_DIGITS) {
-        digits.copy_from_slice(key.as_bytes());
-    }
-    let sent = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .write(true)
         .custom_flags(O_NOCTTY)
         .open(channel)
-        .and_then(|mut port| port.write_all(&line[..]).and_then(|()| port.flush()))
-        .map_err(|error| format!("send the recovery key over {}: {error}", channel.display()));
-    installation_protocol::scrub(&mut line[..]);
-    sent
+        .and_then(|mut port| port.write_all(key.as_bytes()).and_then(|()| port.flush()))
+        .map_err(|error| format!("send the recovery key over {}: {error}", channel.display()))
 }
 
 /// Writes back and then drops the clean page cache, so the scan that

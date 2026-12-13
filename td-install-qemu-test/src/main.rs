@@ -2023,7 +2023,7 @@ fn run() -> Result<(), String> {
         b"install-encrypted\n" => encrypted::install(&target()?, false, None),
         b"install-encrypted-cut\n" => encrypted::install(&target()?, true, None),
         b"install-encrypted-key\n" => {
-            encrypted::install(&target()?, false, Some(&encrypted_boot::key_channel()?))
+            encrypted::install(&target()?, false, Some(Path::new(ORACLE_SIDE_TTY)))
         }
         b"encrypted-inspect\n" => encrypted_boot::inspect(&target()?),
         b"encrypted-reinstall\n" => encrypted::reinstall_booted(&target()?),

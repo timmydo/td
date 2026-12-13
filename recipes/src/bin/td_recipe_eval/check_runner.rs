@@ -808,35 +808,6 @@ pub fn qemu_admin_update_cli(admission: &allocation::Alloc, args: &[String]) -> 
     crate::checks::qemu_boot::update::admin::public::run(&runner, &public)
 }
 
-/// Install a device-bound system under the pinned swtpm, then boot it
-/// through the same firmware and TPM and drive the boot oracle's legs
-/// (td-install/encryption/acceptance-evidence.md). Outside the integration
-/// tier; without `--tpm` it is a host gap.
-pub fn qemu_boot_encrypted_cli(
-    admission: &allocation::Alloc,
-    args: &[String],
-) -> Result<(), String> {
-    let tpm = crate::checks::qemu_boot::encrypted_boot::options(args)?.ok_or_else(|| {
-        format!(
-            "{HOST_GAP}qemu-boot-encrypted needs the pinned swtpm: \
-             --tpm /absolute/path/to/swtpm"
-        )
-    })?;
-    oracle_host(true)?;
-    let targets = crate::checks::qemu_boot::encrypted_boot::TARGETS;
-    ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|error| format!("current dir: {error}"))?;
-    let name = scratch_name("qemu-boot-encrypted", &["system-x86-64"]);
-    let runner = RecipeCheckRunner::new(admission, root, &name)?
-        .with_streamed_progress()
-        .with_allowed_builds(oracle_reach(targets)?);
-    if let Err(error) = crate::warm::preflight(&runner, targets) {
-        eprintln!("   [warm] {error} — continuing; the build reports what it cannot resolve");
-    }
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::encrypted_boot::run(&runner, &tpm)
-}
-
 /// Boot a native integration fixture with the specified td-vmm.
 pub fn native_boot_cli(
     admission: &allocation::Alloc,
@@ -962,6 +933,15 @@ pub fn native_boot_cli(
                     "ovmf-test-firmware",
                 ],
                 crate::checks::qemu_boot::encrypted::run,
+            ),
+            "native-boot-encrypted" => (
+                &[
+                    "system-x86-64",
+                    "td-install-qemu-test",
+                    "ovmf-test-firmware",
+                    "jetbrains-mono-nerd-font",
+                ],
+                crate::checks::qemu_boot::encrypted_boot::run,
             ),
             _ => {
                 return Err(command_diagnostic(
@@ -11393,7 +11373,6 @@ chmod 755 '{}'
             "bundle_cli",
             "bundle_usage",
             "parse_bundle_args",
-            "qemu_boot_encrypted_cli",
             "qemu_boot_net_cli",
             "native_boot_cli",
             "qemu_admin_update_cli",
@@ -11604,7 +11583,7 @@ chmod 755 '{}'
             }
             seen += 1;
         }
-        assert!(seen >= 6, "{seen} boot commands");
+        assert!(seen >= 5, "{seen} boot commands");
     }
 
     /// A nested build counts once, at the outermost call; the phases print

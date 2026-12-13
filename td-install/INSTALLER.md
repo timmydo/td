@@ -1363,7 +1363,7 @@ review execute last named, and the phase, failure 6, the key or an
 acknowledgement reported of any other review ends the connection.
 td-authd shows either storage on its consent summary, so the live wizard
 reaches the completion page's display and acknowledgement on a machine
-with both probes, as `qemu-boot-encrypted`'s wizard leg proves.
+with both probes, as `native-boot-encrypted`'s wizard leg proves.
 
 ### Storage choice
 

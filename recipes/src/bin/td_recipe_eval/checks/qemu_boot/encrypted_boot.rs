@@ -1,15 +1,15 @@
-//! `td-recipe-eval qemu-boot-encrypted --tpm /absolute/path/to/swtpm`:
-//! td-install/encryption/acceptance-evidence.md's boot oracle, outside the
-//! integration tier. It installs a device-bound system as `native-install-encrypted`
-//! does, onto a disposable disk under firmware measuring into the pinned
-//! swtpm, then boots the selector td ships from that disk through the same
-//! firmware and the same TPM state, and drives every leg of "Acceptance
-//! evidence" but the no-TPM disclosure. Without `--tpm` it is an
-//! unprovisioned host gap.
+//! `td-recipe-eval native-boot-encrypted /absolute/path/to/td-vmm`:
+//! td-install/encryption/acceptance-evidence.md's boot oracle. It installs
+//! a device-bound system as `native-install-encrypted` does, onto a
+//! disposable disk under pinned OVMF on KVM through td-vmm, measuring into
+//! td's own TPM (td-vtpm) from a private state file, then boots the
+//! selector td ships from that disk through the same firmware and the same
+//! TPM state, and drives every leg of "Acceptance evidence" but the no-TPM
+//! disclosure.
 //!
-//! The recovery key leaves the installation guest over a second serial
-//! port only the host reads, never the console; the host carries it into
-//! the two guest legs that need it, in their initramfs, and removes each
+//! The recovery key leaves the installation guest over td-vmm's COM2, a
+//! side file only the host reads, never the console; the host carries it
+//! into the guest legs that need it, in their initramfs, and removes each
 //! medium once its boot ends. Every console is checked for the key before
 //! it is kept.
 use super::encrypted::{self, Bench, HeaderState, HeaderToken};
@@ -21,10 +21,7 @@ use super::setup_input::KeyCell;
 use super::*;
 use td_engine::allocation::Alloc;
 
-/// What this oracle builds: the system and the guest fixture.
-pub(crate) const TARGETS: &[&str] = &["system-x86-64", "td-install-qemu-test"];
-
-const LABEL: &str = "qemu-boot-encrypted";
+const LABEL: &str = "native-boot-encrypted";
 const RECOVERY_DIGITS: usize = 48;
 /// The installed selector's halt, which ends every refused boot.
 const HALTED: &str = "td-boot: halted; only a platform reset leaves this";
@@ -80,18 +77,6 @@ pub(super) const LIVE_DEPLOYMENT_PREFIX: &str = "td-boot: live deployment ";
 /// entry; the EFI stub measures it into PCR 9.
 const LOAD_OPTION: &str = "td.oracle-load-option=1";
 
-pub(crate) fn options(args: &[String]) -> Result<Option<PathBuf>, String> {
-    match args {
-        [] => Ok(None),
-        [flag, path] if flag == "--tpm" && Path::new(path).is_absolute() => {
-            Ok(Some(PathBuf::from(path)))
-        }
-        _ => {
-            Err("usage: td-recipe-eval qemu-boot-encrypted [--tpm /absolute/path/to/swtpm]".into())
-        }
-    }
-}
-
 /// A first-boot transition commit the host cuts power on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Commit {
@@ -138,7 +123,7 @@ enum Change {
     Initramfs,
     /// A firmware boot entry with a load option: PCR 9.
     LoadOption,
-    /// A fresh swtpm state: a new storage primary seed, as a cleared or
+    /// A fresh TPM state file: a new storage primary seed, as a cleared or
     /// different TPM has.
     FreshTpm,
 }
@@ -252,21 +237,21 @@ impl Drop for RecoveryKey {
 }
 
 impl RecoveryKey {
-    /// The private serial port's whole content: exactly the digits and a
-    /// newline.
+    /// The guest's COM2's whole content: exactly the 48 digits, nothing
+    /// before them (firmware wrote nothing there) and nothing after.
     fn from_channel(mut bytes: Vec<u8>) -> Result<Self, String> {
-        let parsed = match bytes.strip_suffix(b"\n") {
-            Some(digits)
-                if digits.len() == RECOVERY_DIGITS && digits.iter().all(u8::is_ascii_digit) =>
-            {
-                let mut key = Box::new([0; RECOVERY_DIGITS]);
-                key.copy_from_slice(digits);
-                Ok(Self(key))
+        // Copied straight into the key's own box: no unscrubbed copy.
+        let parsed = if bytes.len() == RECOVERY_DIGITS && bytes.iter().all(u8::is_ascii_digit) {
+            let mut key = Self(Box::new([0; RECOVERY_DIGITS]));
+            for (slot, byte) in key.0.iter_mut().zip(&bytes) {
+                *slot = *byte;
             }
-            _ => Err(format!(
-                "the private serial port carried {} bytes, not the 48 digits and a newline",
+            Ok(key)
+        } else {
+            Err(format!(
+                "the guest's COM2 carried {} bytes, not the 48 digits alone",
                 bytes.len()
-            )),
+            ))
         };
         bytes.fill(0);
         std::hint::black_box(&bytes);
@@ -643,7 +628,7 @@ fn transition_states() -> Vec<HeaderState> {
 enum Cut {
     /// On that step's own state; steps 3 and 4 leave the same one.
     Landed,
-    /// On a later step's state: the guest committed on before the kill.
+    /// On a later step's state: the cut was not exact.
     Late(usize),
     /// Before the step, or in no state of the plan.
     Unknown,
@@ -662,9 +647,6 @@ fn cut_lands(state: &HeaderState, step: usize) -> Cut {
         .find(|(_, each)| *each == state)
         .map_or(Cut::Unknown, |(index, _)| Cut::Late(index))
 }
-
-/// How many times a cut that landed past its own commit is tried again.
-const CUT_ATTEMPTS: usize = 3;
 
 /// The selector kernel's command line as it printed it: the first
 /// `Kernel command line:` notice, after any printk time stamp. The kernel
@@ -685,7 +667,7 @@ fn console_path(bench: &Bench, leg: &str) -> PathBuf {
     bench.scratch.dir.join(format!("{leg}.console"))
 }
 
-/// The whole raw console QEMU wrote to `path`, which is then removed: it
+/// The whole raw console a boot kept at `path`, which is then removed: it
 /// may hold what the scans look for.
 fn take_console(path: &Path) -> Result<Vec<u8>, String> {
     let read = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()));
@@ -966,13 +948,30 @@ struct Extra<'b> {
     cut: bool,
 }
 
+/// One machine's TPM: a private directory created exclusively in the
+/// bench's scratch, removed with this value, and the state file td-vmm
+/// keeps td's TPM in there, a new TPM until the first boot writes it.
+struct Tpm {
+    scratch: Scratch,
+    state: PathBuf,
+}
+
+impl Tpm {
+    fn new(bench: &Bench) -> Result<Self, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let scratch = Scratch {
+            dir: create_scratch_dir(&bench.scratch.dir, &SEQ)?,
+        };
+        let state = scratch.dir.join("tpm.state");
+        Ok(Self { scratch, state })
+    }
+}
+
 /// Everything the legs share once the installation is done.
 struct Machine<'a> {
     bench: &'a Bench<'a>,
-    tpm: &'a Path,
-    /// The installed machine's TPM state, kept across its boots; a short
-    /// private path, for the emulator's socket.
-    state: Scratch,
+    /// The installed machine's TPM, kept across its boots.
+    tpm: Tpm,
     uuid: String,
     key: RecoveryKey,
     /// The whole raw consoles of every boot, the installation's first,
@@ -984,10 +983,6 @@ struct Machine<'a> {
 }
 
 impl Machine<'_> {
-    fn emulator(&self, state: &Path, case: &str) -> Result<secret::Emulator, String> {
-        secret::Emulator::start(self.tpm, state, case)
-    }
-
     /// Checks a boot's whole raw console, every byte as captured, for the
     /// recovery key in each form and for key-shaped text, keeps it for the
     /// inspection's volume-key search, and saves the tail redacted.
@@ -1013,16 +1008,16 @@ impl Machine<'_> {
         .map_err(|error| format!("save the {leg} console: {error}"))
     }
 
-    /// One firmware boot of the installed `disk` under the TPM state in
-    /// `state`, stopped at `marker`: a full system boot when `system`
-    /// (its memory and sound device, and the account's serial shell running
+    /// One firmware boot of the installed `disk` under the TPM state file
+    /// `tpm`, stopped at `marker`: a full system boot when
+    /// `system` (its memory, and the account's serial shell running
     /// `steps`), the selector alone otherwise.
     #[allow(clippy::too_many_arguments)]
     fn boot_installed(
         &self,
         admission: &Alloc,
         disk: &TargetDisk,
-        state: &Path,
+        tpm: &Path,
         leg: &str,
         marker: &str,
         system: bool,
@@ -1034,12 +1029,10 @@ impl Machine<'_> {
         if extra.load_option {
             efi::boot_entry(&vars, "td-oracle", LOAD_OPTION)?;
         }
-        let emulator = self.emulator(state, leg)?;
         let mut plan = install::target_plan(disk, marker);
-        plan.tpm_socket = Some(emulator.socket.as_path());
+        plan.tpm_socket = Some(tpm);
         if system {
             plan.mem = install::INSTALLED_SYSTEM_MEMORY_MIB;
-            plan.audio = true;
         }
         plan.shell = steps;
         // A boot that types nothing ends at once on a recovery prompt
@@ -1053,9 +1046,9 @@ impl Machine<'_> {
         plan.cut = extra.cut;
         plan.keep_console = Some(console.as_path());
         println!("   [{LABEL}] {leg}");
-        let booted = boot_source(
+        let booted = native_live::boot(
             admission,
-            self.bench.qemu()?,
+            self.bench.vmm,
             BootSource::Firmware {
                 code: &self.bench.code,
                 vars: &vars,
@@ -1063,17 +1056,14 @@ impl Machine<'_> {
                 installation_target: None,
             },
             plan,
-            &self.bench.scratch.dir,
             self.bench.timeout,
+            None,
         )
-        .map_err(|error| {
-            encrypted::redacted(&emulator.diagnostic(&format!("{error}{}", firmware_tpm(&error))))
-        });
+        .map_err(|error| encrypted::redacted(&format!("{error}{}", firmware_tpm(&error))));
         // The console goes whatever the boot did.
         let raw = take_console(&console);
         let result = booted?;
         let raw = raw?;
-        emulator.finish()?;
         encrypted::remove(&vars)?;
         println!(
             "   [{LABEL}] {leg} elapsed: {:.2}s",
@@ -1096,9 +1086,8 @@ impl Machine<'_> {
 /// The legs in `LEGS`' order. Every disk is a fresh image in the bench's
 /// scratch; the interrupted legs boot copies of the disk as installed, and
 /// the header-state and changed legs copies of it after its second boot.
-pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> {
-    secret::verify_swtpm(tpm)?;
-    let bench = Bench::new(runner, None)?;
+pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    let bench = Bench::new(runner, vmm)?;
     let started = Instant::now();
     let mut installed: Option<(TargetDisk, TargetDisk)> = None;
     let mut machine: Option<Machine<'_>> = None;
@@ -1107,13 +1096,13 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
         let leg_started = Instant::now();
         let outcome = match (*leg, machine.as_mut(), installed.as_ref()) {
             (Leg::Install, _, _) => {
-                let (disk, made) = install_leg(runner, &bench, tpm)?;
+                let (disk, made) = install_leg(runner, &bench)?;
                 let pristine = disk.copy_to(&bench.scratch.dir, "pristine.img")?;
                 installed = Some((disk, pristine));
                 machine = Some(made);
                 "installed device-bound, the key said kept".to_string()
             }
-            (Leg::Wizard, _, _) => wizard(runner, &bench, tpm)?,
+            (Leg::Wizard, _, _) => wizard(runner, &bench)?,
             (Leg::FirstBoot, Some(machine), Some((disk, _))) => {
                 first_boot(runner, machine, disk, "first-boot")?
             }
@@ -1141,7 +1130,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, tpm: &Path) -> Result<(), String> 
         summary.push(format!("{leg:?}: {outcome}"));
     }
     println!(
-        "PASS: {} legs in {:.0}s under the pinned swtpm; {}",
+        "PASS: {} legs in {:.0}s under td-vmm and td's TPM; {}",
         LEGS.len(),
         started.elapsed().as_secs_f64(),
         summary.join("; ")
@@ -1156,13 +1145,13 @@ const FACE_RECIPE: &str = "jetbrains-mono-nerd-font";
 const ZONE_SEEK: &str = "europe/lon";
 
 /// The default wizard's leg (ENCRYPTION.md "Acceptance evidence"): the
-/// production live medium over USB on a machine with the
-/// swtpm, a display device and the PS/2 keyboard, its wizard driven with
-/// physical keys to a review naming device-bound storage and consent to
-/// the same; the recovery key read only from the completion page's pixels
-/// and said kept; then the installed disk's first and second boots with
-/// nothing typed, under the same TPM state.
-fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<String, String> {
+/// production live medium as optical media on a machine with td's TPM, a
+/// display device and the PS/2 keyboard, its wizard driven with physical
+/// keys to a review naming device-bound storage and consent to the same;
+/// the recovery key read only from the completion page's pixels and said
+/// kept; then the installed disk's first and second boots with nothing
+/// typed, under the same TPM state.
+fn wizard(runner: &RecipeCheckRunner, bench: &Bench) -> Result<String, String> {
     runner.prepare_recipe_target(FACE_RECIPE)?;
     let face_out = runner.build_plan(FACE_RECIPE)?;
     let face_dir = runner
@@ -1173,10 +1162,7 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
         crate::face_file::REGULAR,
     )?)?);
     let key: KeyCell = std::rc::Rc::default();
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let state = Scratch {
-        dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-    };
+    let tpm = Tpm::new(bench)?;
     let dir = bench.scratch.dir.join("wizard");
     fs::create_dir(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let medium = build_iso::live_medium(
@@ -1196,7 +1182,6 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
     let disk = TargetDisk::with_capacity(&bench.scratch.dir, "wizard.img", bench.capacity)?;
     let vars = bench.vars("wizard")?;
     let console = console_path(bench, "wizard");
-    let emulator = secret::Emulator::start(tpm, &state.dir, "wizard")?;
     let wizard = live::Wizard {
         username: protocol::USERNAME,
         hostname: protocol::HOSTNAME,
@@ -1207,28 +1192,26 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
             key: std::rc::Rc::clone(&key),
         },
     };
-    println!("   [{LABEL}] the default wizard under swtpm, with a display and keyboard");
+    println!("   [{LABEL}] the default wizard under td's TPM, with a display and keyboard");
     let driven = live::drive_wizard(
         runner.admission,
         &live::LiveRun {
-            monitor: super::native_live::Monitor::Qemu(bench.qemu()?),
+            monitor: native_live::Monitor::Native(bench.vmm),
             code: &bench.code,
             vars: &vars,
             iso: &iso,
             target: &disk,
             wizard: &wizard,
-            tpm_socket: Some(emulator.socket.as_path()),
+            tpm_socket: Some(&tpm.state),
             keep_console: Some(&console),
-            scratch: &bench.scratch.dir,
             label: LABEL,
         },
     )
-    .map_err(|error| encrypted::redacted(&emulator.diagnostic(&error)));
+    .map_err(|error| encrypted::redacted(&error));
     drop(wizard);
     let raw = take_console(&console);
     let result = driven?;
     let raw = raw?;
-    emulator.finish()?;
     encrypted::remove(&iso)?;
     encrypted::remove(&vars)?;
     let digits = key
@@ -1251,7 +1234,6 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
     let mut machine = Machine {
         bench,
         tpm,
-        state,
         uuid,
         key,
         consoles: raw,
@@ -1273,45 +1255,38 @@ fn wizard(runner: &RecipeCheckRunner, bench: &Bench, tpm: &Path) -> Result<Strin
 
 /// The installation, as `native-install-encrypted`'s installed leg checks it,
 /// under the machine's TPM state, the key acknowledged then sent to the host
-/// over the private serial port. Returns the disk and the machine.
+/// over the guest's COM2. Returns the disk and the machine.
 fn install_leg<'a>(
     runner: &RecipeCheckRunner,
     bench: &'a Bench<'a>,
-    tpm: &'a Path,
 ) -> Result<(TargetDisk, Machine<'a>), String> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let state = Scratch {
-        dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-    };
+    let tpm = Tpm::new(bench)?;
     let iso = bench.medium("install-encrypted-key", Vec::new())?;
     let disk = TargetDisk::with_capacity(&bench.scratch.dir, "installed.img", bench.capacity)?;
     encrypted::seed_table(&disk.path, bench.capacity)?;
     let vars = bench.vars("install")?;
-    let channel = state.dir.join("key-channel");
+    let channel = tpm.scratch.dir.join("key-channel");
     let console = console_path(bench, "install");
-    let emulator = secret::Emulator::start(tpm, &state.dir, "install")?;
     println!(
-        "   [{LABEL}] installing {} bytes device-bound under swtpm",
+        "   [{LABEL}] installing {} bytes device-bound under td's TPM",
         bench.payload_bytes
     );
-    let booted = bench
-        .host()
-        .boot_with(
-            runner.admission,
-            &iso,
-            &vars,
-            &disk,
-            protocol::ENCRYPTED_END_MARKER,
-            Some(emulator.socket.as_path()),
-            Some(&channel),
-            Some(&console),
-            Devices::ALL,
-        )
-        .map_err(|error| encrypted::redacted(&emulator.diagnostic(&error)));
+    let booted = bench.host().boot_with(
+        runner.admission,
+        &iso,
+        &vars,
+        &disk,
+        protocol::ENCRYPTED_END_MARKER,
+        install::native::Private {
+            tpm: Some(&tpm.state),
+            side: Some(&channel),
+            console: Some(&console),
+        },
+        Devices::ALL,
+    );
     // The channel and the console are read and removed whatever the boot
     // did.
-    let sent = install::read(&channel);
-    encrypted::remove(&channel)?;
+    let sent = take_console(&channel);
     let raw = take_console(&console);
     let result = booted?;
     let raw = raw?;
@@ -1322,7 +1297,7 @@ fn install_leg<'a>(
     }
     encrypted::require_no_key_text(&String::from_utf8_lossy(&raw))?;
     let (uuid, mapped) = encrypted::validate_installation(&result, bench.capacity, &bench.id)
-        .map_err(|error| encrypted::redacted(&emulator.diagnostic(&error)))?;
+        .map_err(|error| encrypted::redacted(&error))?;
     let sent_lines = result
         .console
         .lines()
@@ -1331,7 +1306,6 @@ fn install_leg<'a>(
     if sent_lines != 1 {
         return Err("the installation did not report the key sent once".into());
     }
-    emulator.finish()?;
     encrypted::remove(&iso)?;
     encrypted::remove(&vars)?;
     fs::write(
@@ -1363,7 +1337,6 @@ fn install_leg<'a>(
         Machine {
             bench,
             tpm,
-            state,
             uuid,
             key,
             consoles: raw,
@@ -1410,7 +1383,7 @@ fn first_boot(
     let (result, result_raw) = machine.boot_installed(
         runner.admission,
         disk,
-        &machine.state.dir,
+        &machine.tpm.state,
         leg,
         SYSTEM_BOOT_SUCCESS_MARKER,
         true,
@@ -1428,7 +1401,7 @@ fn first_boot(
         &[(1, "device-bound")],
         "first boot",
     )?;
-    install::validate_installed_as(&result, &volume_device(disk), &machine.installed(), true)?;
+    install::validate_installed_native(&result, &volume_device(disk), &machine.installed(), true)?;
     machine.home_inode = Some(install::reported_home_inode(&result.console, &nonce)?);
     machine.host_key = result.evidence.host_key.clone();
     let state = encrypted::image_header(&disk.path, &machine.uuid)?;
@@ -1461,7 +1434,7 @@ fn second_boot(
     let (result, result_raw) = machine.boot_installed(
         runner.admission,
         disk,
-        &machine.state.dir,
+        &machine.tpm.state,
         leg,
         SYSTEM_BOOT_SUCCESS_MARKER,
         true,
@@ -1481,7 +1454,7 @@ fn second_boot(
         &[(1, "device-bound")],
         "second boot",
     )?;
-    install::validate_installed_as(&result, &volume_device(disk), &machine.installed(), false)?;
+    install::validate_installed_native(&result, &volume_device(disk), &machine.installed(), false)?;
     let state = encrypted::image_header(&disk.path, &machine.uuid)?;
     if state != converged() {
         return Err(format!(
@@ -1524,17 +1497,14 @@ fn reinstall(
     }
     let old_kernel = esp_file(&disk.path, "BOOTX64.EFI")?;
     let old_selector = esp_file(&disk.path, "INITRD")?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let fresh = if fresh_tpm {
-        Some(Scratch {
-            dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-        })
+        Some(Tpm::new(machine.bench)?)
     } else {
         None
     };
     let state = fresh
         .as_ref()
-        .map_or(machine.state.dir.as_path(), |fresh| fresh.dir.as_path());
+        .map_or(machine.tpm.state.as_path(), |fresh| fresh.state.as_path());
     let state = state.to_path_buf();
     let iso = machine.bench.medium(
         "encrypted-reinstall",
@@ -1553,24 +1523,24 @@ fn reinstall(
     )?;
     let vars = machine.bench.vars(leg)?;
     let console = console_path(machine.bench, leg);
-    let emulator = machine.emulator(&state, leg)?;
     let booted = machine.bench.host().boot_with(
         runner.admission,
         &iso,
         &vars,
         &disk,
         protocol::ENCRYPTED_END_MARKER,
-        Some(emulator.socket.as_path()),
-        None,
-        Some(&console),
+        install::native::Private {
+            tpm: Some(&state),
+            side: None,
+            console: Some(&console),
+        },
         Devices::ALL,
     );
     // The disposable medium holds the key and goes even on a guest failure.
     encrypted::remove(&iso)?;
     let raw = take_console(&console);
-    let result = booted.map_err(|error| encrypted::redacted(&emulator.diagnostic(&error)))?;
+    let result = booted?;
     let raw = raw?;
-    emulator.finish()?;
     encrypted::remove(&vars)?;
     machine.keep(runner, leg, &result, &raw)?;
     let marker = format!("TD-ENCRYPTED-REINSTALL-OK {}", machine.uuid);
@@ -1643,7 +1613,7 @@ fn reinstall(
             &[(1, "device-bound")],
             &name,
         )?;
-        install::validate_installed_as(
+        install::validate_installed_native(
             &result,
             &volume_device(&disk),
             &machine.installed(),
@@ -1666,72 +1636,61 @@ fn interrupted(
     pristine: &TargetDisk,
     commit: Commit,
 ) -> Result<String, String> {
-    let name = format!("cut-{}", commit.name());
-    let mut misses = Vec::new();
-    let mut landed = None;
-    for attempt in 1..=CUT_ATTEMPTS {
-        let leg = format!("{name}-{attempt}");
-        let disk = pristine.copy_to(&machine.bench.scratch.dir, &format!("{leg}.img"))?;
-        let (result, result_raw) = machine.boot_installed(
-            runner.admission,
-            &disk,
-            &machine.state.dir,
-            &leg,
-            commit.line(),
-            false,
-            None,
-            Extra {
-                cut: true,
-                ..Extra::default()
-            },
-        )?;
-        machine.keep(runner, &leg, &result, &result_raw)?;
-        // The commit was reported, so the cut landed after it; the lines
-        // that reached the console before the cut are the plan's, in order.
-        let lines = release_lines(&result.console, &|line| {
-            super::reports_marker(line, commit.line())
-        })
-        .ok_or_else(|| format!("{leg}: the commit line never arrived"))?;
-        let mut expected = vec![FIRST_BOOT_RELEASED, CAP_CLOSED];
-        expected.extend_from_slice(FIRST_BOOT_STEPS.get(..commit.step()).unwrap_or_default());
-        if !super::reports_markers(&lines, &expected) || !result.marker_killed {
+    let leg = format!("cut-{}", commit.name());
+    let name = &leg;
+    let disk = pristine.copy_to(&machine.bench.scratch.dir, &format!("{leg}.img"))?;
+    let (result, result_raw) = machine.boot_installed(
+        runner.admission,
+        &disk,
+        &machine.tpm.state,
+        &leg,
+        commit.line(),
+        false,
+        None,
+        Extra {
+            cut: true,
+            ..Extra::default()
+        },
+    )?;
+    machine.keep(runner, &leg, &result, &result_raw)?;
+    // td-vmm cut at the commit's line; the lines that reached the console
+    // before it are the plan's, in order.
+    let lines = release_lines(&result.console, &|line| {
+        super::reports_marker(line, commit.line())
+    })
+    .ok_or_else(|| format!("{leg}: the commit line never arrived"))?;
+    let mut expected = vec![FIRST_BOOT_RELEASED, CAP_CLOSED];
+    expected.extend_from_slice(FIRST_BOOT_STEPS.get(..commit.step()).unwrap_or_default());
+    if !super::reports_markers(&lines, &expected) || !result.marker_killed {
+        return Err(format!(
+            "{leg}: the cut boot reported {lines:#?}, not {expected:#?}, or was not cut"
+        ));
+    }
+    // td-vmm cuts before the guest runs on, so only the commit's own state
+    // passes: a later one means the cut was not exact.
+    let (left, torn) = encrypted::image_header_after_cut(&disk.path, &machine.uuid)?;
+    match cut_lands(&left, commit.step()) {
+        Cut::Landed => {}
+        Cut::Late(step) => {
             return Err(format!(
-                "{leg}: the cut boot reported {lines:#?}, not {expected:#?}, or was not cut"
-            ));
+                "{leg}: the cut on step {}'s line left step {step}'s state",
+                commit.step()
+            ))
         }
-        let (left, torn) = encrypted::image_header_after_cut(&disk.path, &machine.uuid)?;
-        match cut_lands(&left, commit.step()) {
-            Cut::Landed => {
-                landed = Some((leg, disk, left, torn));
-                break;
-            }
-            // Nothing was interrupted at this commit: a miss, tried again.
-            Cut::Late(step) => {
-                misses.push(format!("attempt {attempt} landed after step {step}"));
-                retire_copy(runner, machine, &disk, &leg)?;
-            }
-            Cut::Unknown => {
-                return Err(format!(
-                    "{leg}: the cut left {}, which is no state at or after step {}",
-                    left.describe(),
-                    commit.step()
-                ))
-            }
+        Cut::Unknown => {
+            return Err(format!(
+                "{leg}: the cut left {}, which is no state at or after step {}",
+                left.describe(),
+                commit.step()
+            ))
         }
     }
-    let (leg, disk, left, torn) = landed.ok_or_else(|| {
-        format!(
-            "{name}: no cut in {CUT_ATTEMPTS} attempts left step {}'s own state: {}",
-            commit.step(),
-            misses.join("; ")
-        )
-    })?;
     // The next boot completes what the cut left, and boots the system.
     let resumed = format!("{leg}-resumed");
     let (completed, completed_raw) = machine.boot_installed(
         runner.admission,
         &disk,
-        &machine.state.dir,
+        &machine.tpm.state,
         &resumed,
         SYSTEM_BOOT_SUCCESS_MARKER,
         true,
@@ -1768,16 +1727,11 @@ fn interrupted(
     }
     let searched = retire_copy(runner, machine, &disk, &leg)?;
     Ok(format!(
-        "cut on step {}'s own state ({}{}{}); the next boot ran {} steps [{}] and booted the \
+        "cut on step {}'s own state ({}{}); the next boot ran {} steps [{}] and booted the \
          system on {}; {searched}",
         commit.step(),
         left.describe(),
         torn.map(|note| format!("; {note}")).unwrap_or_default(),
-        if misses.is_empty() {
-            String::new()
-        } else {
-            format!("; after {} late: {}", misses.len(), misses.join(", "))
-        },
         steps.len(),
         steps.join("; "),
         header.describe()
@@ -1790,6 +1744,10 @@ fn live(
     disk: &TargetDisk,
 ) -> Result<String, String> {
     let before = header_bytes(&disk.path)?;
+    let whole = disk.fingerprint()?;
+    // The live system runs a whole userspace beside the installed disk: it
+    // is attached read-only, and must come back byte for byte.
+    let attached = disk.read_only_view();
     let dir = machine.bench.scratch.dir.join("live");
     fs::create_dir(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
     let medium = build_iso::live_medium(
@@ -1806,30 +1764,34 @@ fn live(
         &medium.payloads,
     )?;
     let vars = machine.bench.vars("live")?;
-    let emulator = machine.emulator(&machine.state.dir, "live")?;
     let console = console_path(machine.bench, "live");
-    let mut plan = install::plan(&iso, true, LIVE_DEPLOYMENT_PREFIX);
-    plan.tpm_socket = Some(emulator.socket.as_path());
-    plan.keep_console = Some(console.as_path());
     println!("   [{LABEL}] the live medium on the installed machine");
-    let booted = boot_source(
+    let booted = install::native::boot(
         runner.admission,
-        machine.bench.qemu()?,
+        machine.bench.vmm,
         BootSource::Firmware {
             code: &machine.bench.code,
             vars: &vars,
             attachment: FirmwareAttachment::Usb,
-            installation_target: Some(disk),
+            installation_target: Some(&attached),
         },
-        plan,
-        &machine.bench.scratch.dir,
+        // The native console matches whole lines, and the handoff line
+        // carries the medium's random volume: the boot runs on to the live
+        // system's health line, and the checks below read every td-boot
+        // line before it.
+        install::plan(&iso, true, SYSTEM_BOOT_SUCCESS_MARKER),
         machine.bench.timeout,
+        Devices::ALL,
+        install::native::Private {
+            tpm: Some(&machine.tpm.state),
+            side: None,
+            console: Some(&console),
+        },
     )
-    .map_err(|error| encrypted::redacted(&emulator.diagnostic(&error)));
+    .map_err(|error| encrypted::redacted(&error));
     let raw = take_console(&console);
     let result = booted?;
     let raw = raw?;
-    emulator.finish()?;
     machine.keep(runner, "live", &result, &raw)?;
     let lines = td_boot_lines(&result.console);
     let capped = matches!(lines.as_slice(), [capping, closed, ..]
@@ -1853,11 +1815,14 @@ fn live(
     if header_bytes(&disk.path)? != before {
         return Err("the live boot changed the installed volume's header".into());
     }
+    if disk.fingerprint()? != whole {
+        return Err("the live boot changed the installed disk".into());
+    }
     encrypted::remove(&vars)?;
     fs::remove_dir_all(&dir).map_err(|error| format!("remove {}: {error}", dir.display()))?;
     Ok(format!(
         "live selector capped PCR 12 before booting deployment {}; no td token released and the \
-         installed header unchanged",
+         installed disk, attached read-only, unchanged byte for byte",
         medium.id
     ))
 }
@@ -1878,7 +1843,6 @@ fn headers(
     )?;
     let vars = machine.bench.vars("headers-guest")?;
     let console = console_path(machine.bench, "headers-guest");
-    let emulator = machine.emulator(&machine.state.dir, "headers-guest")?;
     println!("   [{LABEL}] a guest builds orphan and superseded header states");
     let booted = machine.bench.host().boot_with(
         runner.admission,
@@ -1886,17 +1850,18 @@ fn headers(
         &vars,
         &disk,
         protocol::ENCRYPTED_END_MARKER,
-        Some(emulator.socket.as_path()),
-        None,
-        Some(&console),
+        install::native::Private {
+            tpm: Some(&machine.tpm.state),
+            side: None,
+            console: Some(&console),
+        },
         Devices::ALL,
     );
     // The medium carried the key: it goes whatever the boot did.
     encrypted::remove(&iso)?;
     let raw = take_console(&console);
-    let result = booted.map_err(|error| encrypted::redacted(&emulator.diagnostic(&error)))?;
+    let result = booted?;
     let raw = raw?;
-    emulator.finish()?;
     encrypted::remove(&vars)?;
     machine.keep(runner, "headers-guest", &result, &raw)?;
     let built = result
@@ -1917,7 +1882,7 @@ fn headers(
     let (booted, booted_raw) = machine.boot_installed(
         runner.admission,
         &disk,
-        &machine.state.dir,
+        &machine.tpm.state,
         "headers-boot",
         SYSTEM_BOOT_SUCCESS_MARKER,
         true,
@@ -1967,7 +1932,6 @@ fn changed(
 ) -> Result<String, String> {
     let name = change.name();
     let disk = installed.copy_to(&machine.bench.scratch.dir, &format!("{name}.img"))?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut fresh = None;
     match change {
         Change::SelectorImage => change_esp_file(
@@ -1979,17 +1943,13 @@ fn changed(
             change_esp_file(&disk.path, &["EFI", "BOOT", "INITRD"], change_cpio_mtime)?
         }
         Change::LoadOption => {}
-        Change::FreshTpm => {
-            fresh = Some(Scratch {
-                dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-            });
-        }
+        Change::FreshTpm => fresh = Some(Tpm::new(machine.bench)?),
     }
     let load_option = change == Change::LoadOption;
     let before = header_bytes(&disk.path)?;
     let state = fresh
         .as_ref()
-        .map_or(machine.state.dir.as_path(), |fresh| fresh.dir.as_path())
+        .map_or(machine.tpm.state.as_path(), |fresh| fresh.state.as_path())
         .to_path_buf();
     let answers = recovery_answers(&machine.key, change.reseals())?;
     let typed = ConsoleAnswers {
@@ -2028,7 +1988,7 @@ fn changed(
              {LOAD_OPTION} exactly when the leg wrote it"
         ));
     }
-    install::validate_installed_as(
+    install::validate_installed_native(
         &recovered,
         &volume_device(&disk),
         &machine.installed(),
@@ -2098,7 +2058,7 @@ fn changed(
         &[(token, "device-bound")],
         &next,
     )?;
-    install::validate_installed_as(
+    install::validate_installed_native(
         &unattended,
         &volume_device(&disk),
         &machine.installed(),
@@ -2184,9 +2144,10 @@ fn inspect_disk(
         &vars,
         disk,
         protocol::ENCRYPTED_END_MARKER,
-        None,
-        None,
-        Some(&console),
+        install::native::Private {
+            console: Some(&console),
+            ..Default::default()
+        },
         Devices::ALL,
     );
     encrypted::remove(&iso)?;
@@ -2239,23 +2200,6 @@ mod tests {
     use super::*;
 
     const UUID: &str = "5a5a5a5a-5a5a-405a-805a-5a5a5a5a5a5a";
-
-    #[test]
-    fn options_need_an_absolute_emulator_or_nothing() {
-        assert_eq!(options(&[]).unwrap(), None);
-        assert_eq!(
-            options(&["--tpm".into(), "/tmp/swtpm".into()]).unwrap(),
-            Some(PathBuf::from("/tmp/swtpm"))
-        );
-        for args in [
-            vec!["--tpm"],
-            vec!["--tpm", "swtpm"],
-            vec!["x", "/tmp/swtpm"],
-        ] {
-            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
-            assert!(options(&args).is_err());
-        }
-    }
 
     /// The installation comes first and the inspection last; the second
     /// boot follows the first; every commit and change runs once.
@@ -2556,8 +2500,7 @@ mod tests {
         assert_eq!(damm(b"12345"), Some(9));
         assert_eq!(damm(b"123459"), Some(0));
         assert_eq!(damm(b"12a45"), None);
-        let key =
-            RecoveryKey::from_channel(format!("{}\n", "123459".repeat(8)).into_bytes()).unwrap();
+        let key = RecoveryKey::from_channel("123459".repeat(8).into_bytes()).unwrap();
         let wrong = key.wrong().unwrap();
         assert_ne!(wrong, key.display());
         assert!(wrong.starts_with(b"12346"));
@@ -2568,7 +2511,7 @@ mod tests {
         assert_eq!(&wrong[GROUP_DIGITS..], &key.display()[GROUP_DIGITS..]);
         // The largest value wraps within 16 bits.
         let high = RecoveryKey::from_channel(
-            format!("65535{}{}\n", damm(b"65535").unwrap(), "123459".repeat(7)).into_bytes(),
+            format!("65535{}{}", damm(b"65535").unwrap(), "123459".repeat(7)).into_bytes(),
         )
         .unwrap();
         assert!(high.wrong().unwrap().starts_with(b"00000"));
@@ -2640,18 +2583,19 @@ mod tests {
 
     #[test]
     fn the_recovery_key_channel_holds_exactly_the_digits() {
-        let key =
-            RecoveryKey::from_channel(format!("{}\n", "123456".repeat(8)).into_bytes()).unwrap();
+        let key = RecoveryKey::from_channel("123456".repeat(8).into_bytes()).unwrap();
         assert!(key.found_in(format!("x{}y", "123456".repeat(8)).as_bytes()));
         assert!(key.found_in(["123456"; 8].join("-").as_bytes()));
         assert!(key.found_in(["123456"; 8].join(" ").as_bytes()));
         assert!(!key.found_in("123456".repeat(7).as_bytes()));
         for bad in [
-            "123456".repeat(8),
-            format!("{}\n", "123456".repeat(7)),
-            format!("{}0\n", "123456".repeat(8)),
-            format!("{}a\n", "12345".repeat(9)),
-            format!("{}\n\n", "123456".repeat(8)),
+            format!("{}\n", "123456".repeat(8)),
+            format!("{}\r\n", "123456".repeat(8)),
+            "123456".repeat(7),
+            format!("{}0", "123456".repeat(8)),
+            format!("x{}", "123456".repeat(8)),
+            format!("{}a", "12345".repeat(9)),
+            String::new(),
         ] {
             assert!(RecoveryKey::from_channel(bad.into_bytes()).is_err());
         }

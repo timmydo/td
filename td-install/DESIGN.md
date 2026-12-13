@@ -2326,17 +2326,20 @@ the mapping and claims no erasure. A cut leg powers the guest off in the
 phase after the key was sent: the host finds the seeded table's ranges
 zero and the header with both keyslots. Every console the host saves or
 prints has key-shaped text redacted, after the check that refuses it.
-This oracle does not boot the installed system; `qemu-boot-encrypted`
+This oracle does not boot the installed system; `native-boot-encrypted`
 does. td-install-qemu-test/DESIGN.md "Device-bound installation" owns
 the guest's side.
 
-`td-recipe-eval qemu-boot-encrypted --tpm /absolute/path/to/swtpm` is
-selector release's oracle (ENCRYPTION.md "Acceptance evidence"). It
-sits outside the integration tier, and without `--tpm` it is an
-unprovisioned host gap (exit 69). It installs as the installed leg above
-does, from the `install-encrypted-key` phase, which writes the recovery
-key to a virtio serial port backed by a mode-0600 host file. The host
-reads that file once and removes it. It then boots the installed disk,
+`td-recipe-eval native-boot-encrypted /absolute/path/to/td-vmm` is
+selector release's oracle (ENCRYPTION.md "Acceptance evidence"), the
+integration tier's step after `native-install-encrypted`. It boots
+pinned OVMF on KVM through td-vmm, measuring into td's own TPM from a
+private state file kept across the installed machine's boots. It
+installs as the installed leg above does, from the
+`install-encrypted-key` phase, which writes the recovery key's digits to
+td-vmm's COM2, backed by a mode-0600 host file the host creates
+(`--side-serial`). The host requires exactly the 48 digits there, reads
+the file once and removes it. It then boots the installed disk,
 or a copy of it, through the same firmware code (ENCRYPTION.md names
 the legs that change the TPM state or the attachments), under
 `TD_QEMU_BOOT_TIMEOUT_SECS` (1800 seconds by default) for each boot. The
@@ -2345,8 +2348,10 @@ legs, in order:
 1. first boot;
 2. second boot;
 3. four power cuts on transition commits, each on a copy of the disk
-   as installed, a cut that lands past its own commit tried again;
-4. the live medium on the installed machine;
+   as installed, which td-vmm lands at the commit's console line
+   (`--cut-at`); a cut that leaves a later state fails;
+4. the live medium on the installed machine, the installed disk
+   attached read-only and required unchanged;
 5. constructed header states;
 6. a changed selector image, initramfs or load option, and a fresh TPM,
    each on a copy of the converged disk. Each reaches the recovery flow,
@@ -2364,9 +2369,9 @@ Under ENCRYPTION.md "Activation" ("Acceptance evidence"), the guest's
 service runs with no storage operand, for there is none, so its no-TPM
 leg expects an unencrypted review rather than a refusal, and legs
 without a display device or without a keyboard expect one too;
-`qemu-boot-encrypted` runs the default wizard's leg first, on its own
+`native-boot-encrypted` runs the default wizard's leg first, on its own
 machine, and its changed-initramfs leg answers recovery on the VT
-through QMP key events with nothing typed on the serial line.
+through td-vmm's keyboard socket with nothing typed on the serial line.
 
 The negative controls are payloads that do not match their manifests,
 as above: a verifier that returns success passes none of them.
