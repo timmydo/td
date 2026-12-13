@@ -12,6 +12,7 @@ use crate::face::{Face, Sizing};
 use crate::font::Font;
 use crate::raster::{self, Scale, Surface};
 use crate::vt::{Attributes, Cell, Color, Terminal, Underline};
+use td_std::prelude::*;
 
 pub const BYTES_PER_PIXEL: usize = 4;
 
@@ -521,7 +522,7 @@ impl Ink {
         let mut foreground = palette.resolve(attributes.foreground, palette.foreground());
         let mut background = palette.resolve(attributes.background, palette.background());
         if attributes.inverse {
-            std::mem::swap(&mut foreground, &mut background);
+            core::mem::swap(&mut foreground, &mut background);
         }
         // Faint dims what is actually drawn, so it follows the exchange
         // rather than preceding it; inverse-and-faint otherwise brightens.
@@ -849,7 +850,7 @@ pub fn render_changed(
     (width, height): (usize, usize),
     held: bool,
     drawn: &mut Drawn,
-) -> Result<Option<Vec<std::ops::Range<usize>>>, String> {
+) -> Result<Option<Vec<core::ops::Range<usize>>>, String> {
     let admission = td_alloc::Alloc::UNLIMITED;
     render_changed_in(
         &admission,
@@ -878,7 +879,7 @@ pub fn render_changed_in(
     (width, height): (usize, usize),
     held: bool,
     drawn: &mut Drawn,
-) -> Result<Option<Vec<std::ops::Range<usize>>>, String> {
+) -> Result<Option<Vec<core::ops::Range<usize>>>, String> {
     let (cell_width, cell_height) = cell_size(font, outline.as_deref());
     let rows = snapshot.rows().min(height.div_ceil(cell_height.max(1)));
     let columns = snapshot.columns().min(width.div_ceil(cell_width.max(1)));
@@ -925,7 +926,7 @@ pub fn render_changed_in(
             }
         }
     }
-    let mut changed: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut changed: Vec<core::ops::Range<usize>> = Vec::new();
     if !whole {
         let moved = |row: usize| {
             cursor != drawn.cursor

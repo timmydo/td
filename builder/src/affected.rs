@@ -3250,11 +3250,11 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_preflight!("td-pty/src/lib.rs", "cargo-test");
     assert_target!("td-pty/src/sys.rs", "recipe-checks");
     assert_preflight!("td-pty/src/sys.rs", "cargo-test");
-    assert_target!("td-ui/src/vt_render.rs", "recipe-checks");
-    assert_preflight!("td-ui/src/vt_render.rs", "cargo-test");
+    assert_target!("td-widgets/src/vt_render.rs", "recipe-checks");
+    assert_preflight!("td-widgets/src/vt_render.rs", "cargo-test");
     // Rendered goldens route like the terminal corpus.
-    assert_target!("td-ui/spec/vt_render/renditions.ppm", "check");
-    assert_preflight!("td-ui/spec/vt_render/renditions.ppm", "cargo-test");
+    assert_target!("td-widgets/spec/vt_render/renditions.ppm", "check");
+    assert_preflight!("td-widgets/spec/vt_render/renditions.ppm", "cargo-test");
     assert_target!("td-widgets/spec/vt/input.term", "check");
     assert_preflight!("td-widgets/spec/vt/input.term", "cargo-test");
     assert_target!("td-ui/tools/import-libvterm.rs", "check");

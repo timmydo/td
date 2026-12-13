@@ -22,7 +22,7 @@ Permissive terms, which ask that the notice travel with the code.
 | `td-primitives/src/chacha20_poly1305.rs` (Poly1305's limbs and finish) | the 64/64/3-bit representation and its reduction, after the 64-bit path of `crypto/poly1305/poly1305.c`, expressed here with Rust's 128-bit arithmetic | OpenSSL, Copyright 2015-2021 The OpenSSL Project Authors, the code by Andy Polyakov | Apache-2.0 ([LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)) |
 | `td-primitives/src/mlkem768.rs` (the reductions, NTT constants and CBD) | the structure and names of `fqmul`, `montgomery_reduce` and `barrett_reduce`, the zeta table's centered Montgomery form and the CBD popcount, after the `ref` implementation; td's algorithm text is FIPS 203 | pq-crystals Kyber | CC0-1.0 |
 | `td-json/src/lib.rs` (the `json!` macro family) | token-muncher macro | serde_json, by Erick Tryzelaar and David Tolnay | MIT, the arm td takes of serde_json's MIT OR Apache-2.0 ([LICENSES/MIT-serde_json.txt](LICENSES/MIT-serde_json.txt)) |
-| `td-ui/src/vt_render.rs` (`BASE`, the default ink pair, `WORD_DELIMITERS`) | default palette, colours and word delimiters | foot, Copyright (c) 2019 Daniel Eklöf | MIT ([LICENSES/MIT-foot.txt](LICENSES/MIT-foot.txt)) |
+| `td-widgets/src/vt_render.rs` (`BASE`, the default ink pair, `WORD_DELIMITERS`) | default palette, colours and word delimiters | foot, Copyright (c) 2019 Daniel Eklöf | MIT ([LICENSES/MIT-foot.txt](LICENSES/MIT-foot.txt)) |
 
 ## Shipped data
 

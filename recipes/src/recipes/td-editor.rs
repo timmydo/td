@@ -112,8 +112,6 @@ mod tests {
             ]
         );
         let toolkit = include_str!("../../../td-ui/src/lib.rs");
-        // The shared test encoder is in td-font, already staged for td-ui.
-        let toolkit = toolkit.replace("#[path = \"../../td-font/tests/fonts/mod.rs\"]", "");
         let mounts: Vec<&str> = toolkit
             .lines()
             .filter_map(|line| line.trim().strip_prefix("#[path = \"../../"))

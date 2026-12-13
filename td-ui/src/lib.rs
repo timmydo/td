@@ -116,7 +116,7 @@ pub use td_widgets::tree_table;
 pub use td_widgets::typeface;
 pub use td_widgets::vt;
 pub use td_widgets::vt_keys;
-pub mod vt_render;
+pub use td_widgets::vt_render;
 pub use td_widgets::vt_terminfo;
 pub mod wayland;
 pub mod window;
@@ -124,16 +124,6 @@ pub mod window;
 #[path = "../../td-compositor/src/wire.rs"]
 pub mod wire;
 pub mod xdg;
-
-#[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
-#[path = "../../td-font/tests/fonts/mod.rs"]
-mod test_fonts;
 
 #[cfg(test)]
 mod tests {

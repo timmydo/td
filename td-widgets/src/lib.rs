@@ -51,6 +51,7 @@ mod tree_table_paint;
 pub mod typeface;
 pub mod vt;
 pub mod vt_keys;
+pub mod vt_render;
 pub mod vt_terminfo;
 
 #[cfg(test)]

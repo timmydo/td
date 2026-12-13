@@ -55,8 +55,6 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 "rights.rs",
                 "sys.rs",
                 "theme_file.rs",
-                "vt_render.rs",
-                "vt_render_spec.rs",
                 "viewer.rs",
                 "wayland.rs",
                 "window.rs",
@@ -122,9 +120,8 @@ fn source_inventory_and_shared_mounts_are_closed() {
         assert_eq!(
             compact.matches("#[path=").count(),
             match name.as_str() {
-                "lib.rs" => 3,
+                "lib.rs" => 2,
                 "control_worker.rs" => 1,
-                "vt_render.rs" => 1,
                 _ => 0,
             },
             "source paths in {name}"
@@ -133,35 +130,6 @@ fn source_inventory_and_shared_mounts_are_closed() {
             assert!(
                 compact.contains("#[cfg(test)]#[path=\"../../td-fs/src/temp_dir.rs\"]modtemp_dir;")
             );
-        }
-        if name == "vt_render_spec.rs" {
-            assert!(!compact.contains("#[cfg(test)]"));
-        }
-        if name == "vt_render.rs" {
-            let production = text
-                .strip_suffix("#[cfg(test)]\n#[path = \"vt_render_spec.rs\"]\nmod spec;\n")
-                .unwrap();
-            assert!(!production.contains("\n#[cfg(test)]\n"));
-            for ambient in [
-                "std::env",
-                "std::fs",
-                "std::net",
-                "std::process",
-                "std::time",
-                "std::os",
-                "std::io",
-                "Instant",
-                "SystemTime",
-                "include_str!",
-                "include_bytes!",
-                "#[path",
-                "mod ",
-            ] {
-                assert!(
-                    !production.contains(ambient),
-                    "ambient access `{ambient}` in terminal module {name}"
-                );
-            }
         }
         assert_eq!(
             text.matches(".pop_descriptor()").count(),
@@ -301,17 +269,6 @@ fn source_inventory_and_shared_mounts_are_closed() {
             }
         }
         if name == "lib.rs" {
-            assert!(text.contains(
-                r#"#[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
-#[path = "../../td-font/tests/fonts/mod.rs"]
-mod test_fonts;"#
-            ));
             assert!(compact.starts_with("#![deny(unsafe_code)]"));
             assert!(!compact.contains("#![allow("));
             assert!(compact.contains("modsys;"), "the raw module is declared");
@@ -319,8 +276,7 @@ mod test_fonts;"#
             assert!(compact.contains("pubmodwayland;"));
             assert!(compact.contains("pubusetd_draw::links;"));
             assert!(!compact.contains("modpty;"), "the PTY is td-pty's");
-            assert!(compact.contains("pubmodvt_render;"));
-            for terminal in ["vt", "vt_keys", "vt_terminfo"] {
+            for terminal in ["vt", "vt_keys", "vt_render", "vt_terminfo"] {
                 assert!(compact.contains(&format!("pubusetd_widgets::{terminal};")));
             }
             for module in ["prose", "raster", "text", "typeface"] {

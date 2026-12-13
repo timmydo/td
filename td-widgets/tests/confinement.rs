@@ -3,12 +3,19 @@
 #![allow(clippy::unwrap_used)]
 
 /// Keep the terminal's private specification mount and the capability
-/// tests out of production. Only the corpus can read fixture files.
+/// tests out of production. Only the two specs can read fixtures.
 fn terminal_source(name: &str, source: &str) -> String {
     const SPEC: &str = "#[cfg(test)]\n#[path = \"vt_spec.rs\"]\nmod spec;\n";
     const HASH: &str =
         "#[allow(dead_code)]\n#[path = \"../../engine/src/sha256.rs\"]\nmod migration_sha256;";
     const TEST: &str = "#[cfg(test)]\n#[allow(\n    clippy::unwrap_used,\n    clippy::expect_used,\n    clippy::indexing_slicing,\n    clippy::panic\n)]\n";
+    if name == "vt_render_spec.rs" {
+        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!compact.contains("#[cfg("));
+        let image = r#"include_bytes!(concat!("../spec/vt_render/", $name, ".ppm"))"#;
+        assert!(source.contains(image));
+        return source.replacen(image, "", 1);
+    }
     if name == "vt_spec.rs" {
         assert!(source.contains(HASH));
         let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
@@ -19,10 +26,11 @@ fn terminal_source(name: &str, source: &str) -> String {
     assert!(!production
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .any(|word| word == "mod"));
-    if name == "vt.rs" {
-        assert!(source.ends_with(SPEC));
+    if matches!(name, "vt.rs" | "vt_render.rs") {
+        let spec = SPEC.replace("vt_spec.rs", &name.replace(".rs", "_spec.rs"));
+        assert!(source.ends_with(&spec));
         assert_eq!(
-            source.strip_suffix(SPEC).unwrap().trim_end(),
+            source.strip_suffix(&spec).unwrap().trim_end(),
             production.trim_end()
         );
         return production.to_owned();
@@ -121,15 +129,19 @@ mod test_fonts;"#;
         }
         if matches!(
             name.as_str(),
-            "vt.rs" | "vt_keys.rs" | "vt_terminfo.rs" | "vt_spec.rs"
+            "vt.rs"
+                | "vt_keys.rs"
+                | "vt_terminfo.rs"
+                | "vt_spec.rs"
+                | "vt_render.rs"
+                | "vt_render_spec.rs"
         ) {
             source = terminal_source(&name, &source);
         }
-        if name != "vt_spec.rs" {
-            assert!(
-                !source.contains("vt_spec"),
-                "{name} reaches the terminal specification"
-            );
+        for spec in ["vt_spec", "vt_render_spec"] {
+            if name != format!("{spec}.rs") {
+                assert!(!source.contains(spec), "{name} reaches {spec}");
+            }
         }
         let mut compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         if name == "lib.rs" {
@@ -169,7 +181,9 @@ mod test_fonts;"#;
             "include!(",
             "#[path",
         ] {
-            if name == "vt_spec.rs" && matches!(forbidden, "std::fs" | "include_str!") {
+            if (name == "vt_spec.rs" && matches!(forbidden, "std::fs" | "include_str!"))
+                || (name == "vt_render_spec.rs" && forbidden == "std::fs")
+            {
                 continue;
             }
             assert!(!compact.contains(forbidden), "{name} contains {forbidden}");
@@ -269,6 +283,8 @@ mod test_fonts;"#;
             "typeface.rs",
             "vt.rs",
             "vt_keys.rs",
+            "vt_render.rs",
+            "vt_render_spec.rs",
             "vt_spec.rs",
             "vt_terminfo.rs"
         ]

@@ -2,15 +2,15 @@
 
 td-term is td's terminal: one Wayland window over one PTY, a standalone
 program built on td's shared UI toolkit (`td-ui/DESIGN.md`). The no_std
-td-widgets library owns the VT parser and model, keyboard chord encoder
-and terminfo codec. The toolkit reexports them and supplies the renderer
+td-widgets library owns the VT parser and model, renderer, keyboard chord encoder
+and terminfo codec. The toolkit reexports them
 so another td-owned program can embed a terminal. The PTY, its threads
 and bounded input queue live in td-pty, shared by programs and tests
 that need a terminal device without a window. This crate holds what
 makes them one terminal program: the window and its readiness, the child's
 session policy, the pointer and clipboard gestures, and the readiness socket.
 This document is the normative contract for the terminal as a whole,
-including the terminal modules in td-widgets and td-ui and the PTY
+including the terminal modules in td-widgets and the PTY
 in td-pty. The root `AGENTS.md` and `DEVELOPMENT.md` still govern changes and submission.
 The raw surface beneath the PTY is `unsafe/td-pty.md`'s; td-term itself forbids
 `unsafe`.
@@ -59,7 +59,7 @@ The implementation has four separable layers:
 
 The parser and model are `td_ui::vt`, the renderer `td_ui::vt_render`, the
 keyboard encoder with its scrollback viewport `td_ui::vt_keys`, and the
-terminfo entry `td_ui::vt_terminfo`. The toolkit reexports the model,
+terminfo entry `td_ui::vt_terminfo`. The toolkit reexports the model, renderer,
 keyboard encoder and terminfo codec from the no_std `td-widgets`
 library. The adapters are `td_pty` (the device,
 the child, the reader, writer and waiter threads, and the bounded input
@@ -1569,8 +1569,8 @@ module, which embeds every file above; an inventory test holds the embedded
 list to the directory.
 
 The visual oracle is two-tiered, and only the lower tier is built. Goldens
-that pin the renderer itself live in `td-ui/spec/vt_render/`, driven by native
-Rust fixtures in `td-ui/src/vt_render_spec.rs` that name a snapshot, a
+that pin the renderer itself live in `td-widgets/spec/vt_render/`, driven by native
+Rust fixtures in `td-widgets/src/vt_render_spec.rs` that name a snapshot, a
 surface size, focus, and a cursor directly; they are what the renderer's own
 landing proves. The upper tier -- a corpus case rendering its own final grid
 through an `expect ppm` statement -- does not exist yet. A corpus case cannot

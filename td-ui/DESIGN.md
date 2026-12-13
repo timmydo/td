@@ -154,12 +154,12 @@ bounded read; the italic and bold italic styles (`Face::with_slant`,
 (`vt_render::render_with`), which draws through a face fitted to its grid
 (see "td-term" below).
 
-The toolkit reexports the terminal model and parser (`vt`), keyboard
-and pointer encoder (`vt_keys`) and terminfo codec (`vt_terminfo`) from
-the no_std `td-widgets` crate. The native corpus lives beside that
-crate under `td-widgets/spec/vt`. The toolkit owns the libvterm importer
-`td-ui-import-libvterm` and the renderer (`vt_render`) with its PPM
-goldens under `spec/vt_render`. The PTY with its reader, writer and
+The toolkit reexports the terminal model and parser (`vt`), renderer
+(`vt_render`), keyboard and pointer encoder (`vt_keys`) and terminfo
+codec (`vt_terminfo`) from the no_std `td-widgets` crate. The native
+corpus and PPM goldens live under `td-widgets/spec/vt` and
+`td-widgets/spec/vt_render`. The toolkit owns the libvterm importer
+`td-ui-import-libvterm`. The PTY with its reader, writer and
 waiter threads is td-pty's (`UNSAFE.md`
 §29), so that programs and tests needing only a terminal device do not
 depend on the toolkit. The `mail`,
@@ -1034,7 +1034,8 @@ The toolkit owns the display connection and theme file paths.
   `Out` or back to `Start` by `ZOOM_STEP`, foot's half a point), `ppm`
   and `from_ppm`,
   `BYTES_PER_PIXEL`, and `selftest`. Pure; its specification,
-  `vt_render_spec.rs`, holds the goldens under `spec/vt_render`.
+  `td-widgets/src/vt_render_spec.rs`, checks the goldens under
+  `td-widgets/spec/vt_render`.
 - `vt_keys`: `action(chord, modes, viewing)`, which routes one chord as the
   keymap spells it to `Action::Bytes` with a bounded `Sequence`,
   `Action::Scroll` with a `Scroll`, or `Action::Silent`; `sequence`, the
@@ -2504,11 +2505,11 @@ session call or signal mask, that no production module calls the test
 support (the client's `unconfigure` and `input_mut`), and that the client is the toolkit's one
 consumer of a received right, through the pinned keymap reader with its
 format, size and regular-file checks and the send that hands its right on.
-For the terminal it pins the three public reexports and `vt_render`,
-the absence of a PTY module, and the renderer's purity and exact
-specification mount. Prose cache and renderer tests share a single
-test-only font encoder mount. The widget confinement suite pins the model,
-key encoder and terminfo codec to the same rule. No environment,
+For the terminal the toolkit pins all four public reexports and the
+absence of a PTY module. Prose cache and renderer tests share one
+test-only font encoder mount in td-widgets. The widget confinement
+suite pins the renderer and model to their exact specification mounts
+and checks all four modules for purity. No environment,
 filesystem, network, process, clock, I/O, embedded file, path mount
 or nested module enters their production code. The model mounts
 `vt_spec.rs` only in tests, and only that specification mounts the
