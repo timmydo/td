@@ -2927,7 +2927,9 @@ aligned with it, a word wider than that at its width; at least
 `MIN_WRAP` columns are left, below which the list clips it. Every list
 ends with `window`, the window's own `F1` and `F12`.
 
-`Help` is the list's state, whether it is open and its first shown line.
+The toolkit reexports `Help`, `Step` and `CHORD` from the no_std
+`td_keyboard::help` module. `Help` tracks whether the list is open and
+its first shown line.
 `Escape`, `q`, `?` (the help key of the programs that have one) and
 `CHORD` close it; `j`, `Down`, `k`, `Up`, `PageDown`, space (the
 keymap's `" "`), `PageUp`, `Home`, `g`, `End` and `G` scroll it, held so

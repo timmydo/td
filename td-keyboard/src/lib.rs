@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod help;
 pub mod keyboard;
 pub mod repeat;
 pub mod shortcuts;

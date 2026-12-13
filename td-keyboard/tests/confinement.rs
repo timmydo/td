@@ -35,6 +35,7 @@ fn production_sources_have_no_host_or_embedded_keymap() {
     assert_eq!(
         files,
         [
+            "help.rs",
             "keyboard.rs",
             "lib.rs",
             "repeat.rs",
