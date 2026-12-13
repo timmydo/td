@@ -15,6 +15,12 @@ clippy-all-targets = true
 # an engine's preallocation; four at once fit the test memory ceiling.
 test-args = "--test-threads=4"
 gate-test-args = "-- --test-threads=4"
+# The load harness (tests/load) serves a store over role sockets, which
+# the server checks as td-fs does: every ancestor root's or the test
+# user's and written by no group or other. The check host's identity
+# map shows root's directories as the overflow UID, and the default
+# trusted root's `/` and `/tmp` are mode 1777.
+trusted-test-root = "private"
 
 [dev-dependencies]
 td-alloc = { path = "../td-alloc" }
@@ -23,7 +29,16 @@ td-db-client = { path = "../td-db-client" }
 td-db-plan = { path = "../td-db-plan" }
 td-db-server = { path = "../td-db-server" }
 td-db-types = { path = "../td-db-types" }
+td-fs = { path = "../td-fs" }
 td-primitives = { path = "../td-primitives" }
+
+# td-db at td-mta's shape and load: a production-shaped store and the
+# mixed workload; a small run by default, scaled by its environment
+# (tests/load/main.rs).
+[[test]]
+name = "load"
+path = "tests/load/main.rs"
+harness = false
 
 [lints.rust]
 unsafe_code = "forbid"

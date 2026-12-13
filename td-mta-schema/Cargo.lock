@@ -66,6 +66,7 @@ dependencies = [
  "td-db-plan",
  "td-db-server",
  "td-db-types",
+ "td-fs",
  "td-primitives",
 ]
 
