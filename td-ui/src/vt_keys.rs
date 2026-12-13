@@ -664,19 +664,25 @@ pub fn selftest() -> Result<(), String> {
     let application = Modes {
         application_cursor: true,
     };
-    let found =
-        |chord: &str, modes: Modes| sequence(chord, modes).map(|found| found.as_slice().to_vec());
-    if found("a", escape).as_deref() != Some(b"a")
-        || found("C-c", escape).as_deref() != Some(&[0x03][..])
-        || found("M-a", escape).as_deref() != Some(&[ESC, b'a'][..])
-        || found("Up", escape).as_deref() != Some(b"\x1b[A")
-        || found("Up", application).as_deref() != Some(b"\x1bOA")
-        || found("S-Left", escape).as_deref() != Some(b"\x1b[1;2D")
-        || found("C-M-S-Left", application).as_deref() != Some(b"\x1b[1;8D")
+    let encodes = |chord: &str, modes: Modes, expected: &[u8]| {
+        sequence(chord, modes).is_some_and(|found| found.as_slice() == expected)
+    };
+    if !encodes("a", escape, b"a")
+        || !encodes("C-c", escape, &[0x03])
+        || !encodes("M-a", escape, &[ESC, b'a'])
+        || !encodes("Up", escape, b"\x1b[A")
+        || !encodes("Up", application, b"\x1bOA")
+        || !encodes("S-Left", escape, b"\x1b[1;2D")
+        || !encodes("C-M-S-Left", application, b"\x1b[1;8D")
         || action("S-PageUp", None, escape, false) != Action::Scroll(Scroll::Back)
         || action("End", None, escape, true) != Action::Scroll(Scroll::Bottom)
     {
-        return Err("keyboard encoder selftest translated a chord wrongly".into());
+        let admission = td_alloc::Alloc::UNLIMITED;
+        return Err(td_alloc::string_in(
+            &admission,
+            "keyboard encoder selftest translated a chord wrongly",
+        )
+        .unwrap_or_default());
     }
     Ok(())
 }
@@ -685,6 +691,11 @@ pub fn selftest() -> Result<(), String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_encoder_check_covers_the_chord_table() {
+        assert_eq!(selftest(), Ok(()));
+    }
 
     fn reported(
         event: Pointer,
