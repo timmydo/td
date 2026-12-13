@@ -500,6 +500,7 @@ pub(super) fn execute(
         consumed: std::sync::Condvar::new(),
         pointer_changed: std::sync::Condvar::new(),
         sound_changed: std::sync::Condvar::new(),
+        storage_changed: std::sync::Condvar::new(),
         stopped: std::sync::atomic::AtomicBool::new(false),
     };
     let mem = &ram.1;
@@ -537,6 +538,23 @@ pub(super) fn execute(
             std::thread::Builder::new().spawn_scoped(scope, || {
                 if let Err(e) = shared.hotplug(socket, &vm) {
                     eprintln!("td-vmm: PCIe hotplug: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
+        if shared.lock()?.has_virtio_disk() {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                let served = crate::virtio::serve_storage(
+                    &shared.bus,
+                    &shared.storage_changed,
+                    &shared.stopped,
+                    mem,
+                    |level| set_irq(&vm, level),
+                );
+                // As the other workers do: the vCPU thread holds standard
+                // output, so its unflushed console tail is lost here.
+                if let Err(e) = served {
+                    eprintln!("td-vmm: storage worker: {e}");
                     std::process::exit(1);
                 }
             })?;
@@ -580,6 +598,7 @@ impl Drop for StopReceivers<'_> {
             .store(true, std::sync::atomic::Ordering::Release);
         self.0.consumed.notify_all();
         self.0.sound_changed.notify_all();
+        self.0.storage_changed.notify_all();
     }
 }
 
@@ -590,6 +609,8 @@ struct SharedBus {
     consumed: std::sync::Condvar,
     pointer_changed: std::sync::Condvar,
     sound_changed: std::sync::Condvar,
+    /// A disk queue notified, or the storage worker done with one.
+    storage_changed: std::sync::Condvar,
     stopped: std::sync::atomic::AtomicBool,
     /// Whether the guest is suspended, shared with the control socket.
     power: &'static crate::firmware::Power,
@@ -782,7 +803,12 @@ fn run_cpu(
                         word.fill(0xff);
                     }
                     {
-                        let mut bus = shared.lock()?;
+                        let mut bus = crate::virtio::wait_for_storage(
+                            shared.lock()?,
+                            &shared.storage_changed,
+                            port,
+                            direction == 0,
+                        )?;
                         let pending = bus.pending();
                         let before = bus.irq();
                         let deadline = bus.sound_deadline();
@@ -810,6 +836,9 @@ fn run_cpu(
                         }
                         if pending {
                             shared.consumed.notify_one();
+                        }
+                        if bus.disk_kicked() {
+                            shared.storage_changed.notify_all();
                         }
                     }
                     if let Some((platform, _)) = &mut firmware {

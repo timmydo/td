@@ -39,7 +39,17 @@ clock only borrows file descriptors. The registered mapping and the vCPU
 descriptor remain on the vCPU thread. The optional pointer receiver
 writes complete virtio-input events into bounds-checked guest buffers
 through the RAM file under that same lock. It borrows the VM descriptor
-for IRQ 11 and never receives the vCPU. The optional PCIe slot receiver
+for IRQ 11 and never receives the vCPU. The storage worker serves a
+notified virtio disk queue: under the bus lock it copies the queue's
+ring and cursor and duplicates the disk's descriptor, then reads
+descriptors, transfers sectors and writes used entries through the RAM
+file's positioned I/O with the lock released, and under the lock again
+stores the cursor and drives IRQ 11 through the borrowed VM descriptor.
+It never receives the vCPU or the registered mapping, and takes a queue
+only while the driver is ready and bus mastering is on. The vCPU thread
+waits, releasing the lock, before a reset or queue move of a disk the
+worker is serving and before a write to that disk's PCI command
+register. The optional PCIe slot receiver
 updates slot presence and drives IRQ 10 under the bus lock. It has no
 access to guest memory or the vCPU. The optional i8042 keyboard uses IRQ 1.
 Its receive thread can change that line under the same controller lock

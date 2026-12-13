@@ -261,6 +261,24 @@ Virtio capacity and request offsets still count 512-byte sectors. Reads
 and writes must start and end on a logical sector boundary.
 The optical drive retains its own geometry.
 
+A virtio disk's requests run on a storage worker thread, not the vCPU.
+The queue notify only marks the queue. The worker takes the ring and
+cursor under the bus lock, then serves every posted request, including
+FLUSH's `fdatasync`, with the lock released, so the guest keeps running
+while the host disk is slow. It writes the cursor back and raises the
+interrupt under the lock again. A flush on a busy host can take
+seconds; on the vCPU thread it stopped the whole single-CPU guest and
+broke the guest's own deadlines. The worker takes a queue only while
+the driver reports DRIVER_OK and the device may master the bus, and
+starts each search after the disk it last took, so one busy disk cannot
+starve the other. The vCPU waits for the worker before a driver write
+that resets the disk or moves its queue, and before a PCI command write
+that could clear its bus mastering or I/O decode, so no request touches
+guest memory after the driver withdrew either. One worker serves both
+disks in turn, each pass over a duplicated descriptor, and runs only
+when a virtio disk is attached. NVMe, AHCI, USB storage and the virtio
+optical drive still serve requests on the vCPU thread.
+
 `--install-bus nvme` presents the installer target, and a `--disk-ro` or
 `--disk-rw` disk ahead of it, as NVMe controllers in the same PCI slots.
 A virtio installation source stays virtio. Linux probes NVMe controllers
@@ -574,7 +592,7 @@ requesting a stop. The guest has no access to this host endpoint.
 Only `src/kvm.rs` can enter the kernel through raw calls, adopt a newly
 created descriptor, or borrow a mapping as bytes. It opens the fixed
 `/dev/kvm` path without following its final link, verifies character
-device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock and the link, PCIe slot, keyboard, pointer and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
+device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock, the storage worker and the link, PCIe slot, keyboard, pointer and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 both descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file.

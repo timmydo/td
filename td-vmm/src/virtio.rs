@@ -32,6 +32,82 @@ struct Device {
     negotiated: u32,
     status: u8,
     irq: bool,
+    /// A disk's queue notified since the storage worker last took it.
+    kicked: bool,
+    /// The storage worker serves this disk's queue with the bus unlocked.
+    busy: bool,
+}
+
+/// A disk queue taken by the storage worker: its ring and cursor as the
+/// bus held them, the features the driver negotiated, and the disk over
+/// its own descriptor, so requests, a flush included, run with the bus
+/// unlocked and the vCPU running.
+pub(super) struct DiskWork {
+    slot: usize,
+    queue: Queue,
+    negotiated: u32,
+    disk: Block,
+}
+
+/// The storage worker: serves notified disk queues until `stopped`,
+/// which the monitor sets under the bus lock before waking `changed`.
+/// Each queue is taken under the lock, served with it released, and
+/// handed back under it; `irq` drives a changed interrupt level.
+pub(super) fn serve_storage(
+    bus: &std::sync::Mutex<Bus>,
+    changed: &std::sync::Condvar,
+    stopped: &std::sync::atomic::AtomicBool,
+    mem: &File,
+    mut irq: impl FnMut([u32; 2]) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::sync::atomic::Ordering;
+    let poisoned = || invalid("virtio bus lock poisoned");
+    let mut guard = bus.lock().map_err(|_| poisoned())?;
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(mut work) = guard.take_disk_work()? else {
+            guard = changed.wait(guard).map_err(|_| poisoned())?;
+            continue;
+        };
+        drop(guard);
+        let interrupt = work.run(mem)?;
+        guard = bus.lock().map_err(|_| poisoned())?;
+        let before = guard.irq();
+        guard.finish_disk_work(&work, interrupt);
+        if before != guard.irq() {
+            irq(guard.irq())?;
+        }
+        changed.notify_all();
+    }
+}
+
+/// The vCPU side: before a port access the storage worker must finish
+/// first, waits for it with the lock released. The worker outlives the
+/// vCPU loop, and a worker error ends the process, so it always finishes.
+pub(super) fn wait_for_storage<'a>(
+    mut guard: std::sync::MutexGuard<'a, Bus>,
+    changed: &std::sync::Condvar,
+    port: u16,
+    read: bool,
+) -> io::Result<std::sync::MutexGuard<'a, Bus>> {
+    while guard.waits_for_storage(port, read) {
+        guard = changed
+            .wait(guard)
+            .map_err(|_| invalid("virtio bus lock poisoned"))?;
+    }
+    Ok(guard)
+}
+
+impl DiskWork {
+    /// Serves every request posted so far; whether the driver wants the
+    /// interrupt.
+    pub(super) fn run(&mut self, mem: &File) -> io::Result<bool> {
+        let (disk, negotiated) = (&self.disk, self.negotiated);
+        self.queue
+            .drain(mem, QUEUE, |chain| disk.request(mem, chain, negotiated))
+    }
 }
 #[derive(Clone, Copy, Default)]
 struct Queue {
@@ -50,6 +126,9 @@ pub(super) struct Bus {
     pub(super) boot_order: Option<&'static crate::firmware::BootOrder>,
     incoming: [u8; network::MAX_PACKET],
     pending: usize,
+    /// The slot after the disk the storage worker last took, where its
+    /// next search starts, so a busy disk cannot starve another.
+    next_disk: usize,
     slots: [Option<Device>; 3],
     pub(super) pointer: Option<crate::pointer::Device>,
     pub(super) port_slot: Option<crate::pcie::Port>,
@@ -229,6 +308,7 @@ impl Bus {
             boot_order,
             incoming: [0; network::MAX_PACKET],
             pending: 0,
+            next_disk: 0,
             slots: [
                 primary.and_then(|medium| {
                     Some(Device::new(
@@ -276,8 +356,79 @@ impl Bus {
         self.pending != 0
     }
 
-    // A receive thread can wake a halted vCPU. Only the vCPU thread
-    // touches descriptor rings, when it exits to inspect the interrupt.
+    /// Whether a disk queue waits for the storage worker.
+    pub(super) fn disk_kicked(&self) -> bool {
+        self.slots.iter().flatten().any(|d| d.kicked && !d.busy)
+    }
+
+    /// Whether any virtio slot holds a disk, so the storage worker runs.
+    pub(super) fn has_virtio_disk(&self) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|d| matches!(d.backend, Backend::Disk(_)))
+    }
+
+    /// The next notified disk queue, taken for the storage worker, searched
+    /// from the slot after the last one taken.
+    pub(super) fn take_disk_work(&mut self) -> io::Result<Option<DiskWork>> {
+        let count = self.slots.len();
+        for step in 0..count {
+            let slot = (self.next_disk + step) % count;
+            if let Some(Some(device)) = self.slots.get_mut(slot) {
+                if let Some(work) = device.take_disk(slot)? {
+                    self.next_disk = (slot + 1) % count;
+                    return Ok(Some(work));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The storage worker's queue back in its device.
+    pub(super) fn finish_disk_work(&mut self, work: &DiskWork, interrupt: bool) {
+        if let Some(Some(device)) = self.slots.get_mut(work.slot) {
+            device.finish_disk(work, interrupt);
+        }
+    }
+
+    /// Whether this port access must wait for the storage worker: a write
+    /// that resets a disk the worker is serving or moves its queue, which
+    /// would leave the worker's ring and cursor stale, or a PCI command
+    /// write that could clear its bus mastering or I/O decode, after which
+    /// the guest expects no more DMA from it.
+    pub(super) fn waits_for_storage(&self, port: u16, read: bool) -> bool {
+        if read {
+            return false;
+        }
+        if (0xcfc..=0xcff).contains(&port) {
+            let offset = (self.address & 0xfc) + u32::from(port - 0xcfc);
+            let first = if self.firmware { 2 } else { 1 };
+            let slot = match self.address & 0x80ffff00 {
+                slot @ (0x80000800 | 0x80001000 | 0x80001800 | 0x80002000) => {
+                    (((slot >> 11) & 0x1f) as usize).checked_sub(first)
+                }
+                _ => None,
+            };
+            return matches!(offset, 4..=5)
+                && slot
+                    .and_then(|index| self.slots.get(index))
+                    .is_some_and(|d| d.as_ref().is_some_and(|d| d.busy));
+        }
+        self.slots.iter().flatten().any(|d| {
+            let base = d.bar & !u32::from(BAR_SIZE - 1);
+            d.busy
+                && d.command & 1 != 0
+                && u32::from(port)
+                    .checked_sub(base)
+                    .is_some_and(|offset| matches!(offset, 8..=11 | 18))
+        })
+    }
+
+    // A receive thread can wake a halted vCPU. It never touches the
+    // network's descriptor rings: the vCPU thread does, when it exits to
+    // inspect the interrupt. The pointer, sound and storage workers serve
+    // their own devices' rings.
     pub(super) fn stage(&mut self, frame: &[u8]) {
         let Some(Some(device)) = self.slots.last() else {
             return;
@@ -500,8 +651,49 @@ impl Device {
             negotiated: 0,
             status: 0,
             irq: false,
+            kicked: false,
+            busy: false,
         }
     }
+
+    /// The disk queue for the storage worker, once notified and not
+    /// already being served.
+    fn take_disk(&mut self, slot: usize) -> io::Result<Option<DiskWork>> {
+        let Backend::Disk(disk) = &self.backend else {
+            return Ok(None);
+        };
+        if !self.kicked || self.busy {
+            return Ok(None);
+        }
+        self.kicked = false;
+        // Only a driver that is ready and lets the device master the bus
+        // gets DMA; a notify left from before either was withdrawn is
+        // dropped.
+        if self.status & 0xc4 != 4 || self.command & 4 == 0 {
+            return Ok(None);
+        }
+        let Some(queue) = self.queues.first().copied().filter(|q| q.pfn != 0) else {
+            return Ok(None);
+        };
+        let work = DiskWork {
+            slot,
+            queue,
+            negotiated: self.negotiated,
+            disk: disk.duplicate()?,
+        };
+        self.busy = true;
+        Ok(Some(work))
+    }
+
+    /// The worker's cursor back in the queue, and its interrupt raised.
+    fn finish_disk(&mut self, work: &DiskWork, interrupt: bool) {
+        self.busy = false;
+        if let Some(queue) = self.queues.first_mut() {
+            queue.cursor = work.queue.cursor;
+        }
+        self.irq |= interrupt;
+    }
+
     fn config(&mut self, offset: usize, word: &mut [u8], read: bool) -> io::Result<()> {
         if !read {
             match (offset, word.len()) {
@@ -599,6 +791,7 @@ impl Device {
                     if self.status == 0 {
                         self.negotiated = 0;
                         self.irq = false;
+                        self.kicked = false;
                         self.queues = [Queue::default(); 3];
                         self.queue_select = 0;
                     }
@@ -620,9 +813,10 @@ impl Device {
             (Backend::Optical(drive), 2) => {
                 self.irq |= request.drain(mem, QUEUE, |chain| drive.request(mem, chain))?;
             }
-            (Backend::Disk(disk), 0) => {
-                self.irq |= rx.drain(mem, QUEUE, |c| disk.request(mem, c, self.negotiated))?
-            }
+            // The storage worker serves the disk: a request, a flush above
+            // all, can take seconds on a busy host, and the vCPU would stop
+            // the guest for all of it.
+            (Backend::Disk(_), 0) => self.kicked = true,
             (Backend::Network(nic), 1) => {
                 let mut frame = [0; network::MAX_PACKET];
                 let mut reply = [0; network::MAX_PACKET];
@@ -817,6 +1011,303 @@ pub(super) fn value(b: &[u8]) -> io::Result<u32> {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The disk queue's notify and the storage worker's steps, in order.
+    fn serve(device: &mut Device, mem: &File) -> io::Result<()> {
+        device.command |= 5;
+        device.status = 4;
+        device.notify(0, mem)?;
+        let Some(mut work) = device.take_disk(0)? else {
+            return Ok(());
+        };
+        let result = work.run(mem);
+        device.finish_disk(&work, *result.as_ref().unwrap_or(&false));
+        result.map(|_| ())
+    }
+
+    /// One read of the disk's only sector posted on a queue at page 1.
+    fn post_read(mem: &File) -> io::Result<()> {
+        let table = 4096u64;
+        for (index, (addr, len, flags, next)) in [
+            (0x4000u64, 16u32, 1u16, 1u16),
+            (0x5000, 512, 3, 2),
+            (0x4010, 1, 2, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = table + index as u64 * 16;
+            mem.write_all_at(&addr.to_le_bytes(), entry)?;
+            mem.write_all_at(&len.to_le_bytes(), entry + 8)?;
+            mem.write_all_at(&flags.to_le_bytes(), entry + 12)?;
+            mem.write_all_at(&next.to_le_bytes(), entry + 14)?;
+        }
+        mem.write_all_at(&[255], 0x4010)?;
+        mem.write_all_at(&1u16.to_le_bytes(), table + u64::from(QUEUE) * 16 + 2)
+    }
+
+    /// A disk notify on the vCPU thread does no I/O: it only marks the
+    /// queue for the storage worker, which takes it once, serves it with
+    /// its own descriptor and hands back the cursor and interrupt. A
+    /// reset clears a notify the worker has not taken.
+    #[test]
+    fn a_disk_notify_leaves_its_requests_to_the_storage_worker() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-storage-worker")?;
+        let image = dir.path().join("disk");
+        fs::write(&image, [0x5a; 512])?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        mem.set_len(65536)?;
+        let mut device = Device::new(Backend::Disk(Block::open(&image, true)?), 0xc001);
+        device.queues[0].pfn = 1;
+        device.command = 5;
+        device.status = 4;
+        post_read(&mem)?;
+        assert!(device.take_disk(0)?.is_none(), "nothing notified");
+        device.notify(0, &mem)?;
+        assert!(device.kicked && !device.irq);
+        assert_eq!(read_at::<1>(&mem, 0x4010)?, [255], "no I/O at the notify");
+        let mut work = device.take_disk(0)?.ok_or_else(|| invalid("no work"))?;
+        assert!(device.busy && !device.kicked);
+        // A notify while it is served waits for the next take.
+        device.notify(0, &mem)?;
+        assert!(device.take_disk(0)?.is_none(), "taken twice");
+        let interrupt = work.run(&mem)?;
+        assert_eq!(read_at::<1>(&mem, 0x4010)?, [0]);
+        assert_eq!(read_at::<4>(&mem, 0x5000)?, [0x5a; 4]);
+        device.finish_disk(&work, interrupt);
+        assert!(!device.busy && device.irq);
+        // The cursor came back: the same request is not served again.
+        let mut again = device.take_disk(0)?.ok_or_else(|| invalid("no rerun"))?;
+        mem.write_all_at(&[255], 0x4010)?;
+        assert!(!again.run(&mem)?);
+        assert_eq!(read_at::<1>(&mem, 0x4010)?, [255]);
+        device.finish_disk(&again, false);
+        // A reset drops a notify not yet taken.
+        device.command = 5;
+        device.status = 4;
+        device.notify(0, &mem)?;
+        device.register(18, &mut [0], false, &mem)?;
+        assert!(!device.kicked && device.take_disk(0)?.is_none());
+        Ok(())
+    }
+
+    /// While the worker serves a disk, the vCPU waits before a write that
+    /// resets it or moves its queue, and only then.
+    #[test]
+    fn a_reset_or_queue_move_waits_for_the_storage_worker() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-storage-wait")?;
+        let image = dir.path().join("disk");
+        fs::write(&image, [0; 512])?;
+        let mut bus = Bus::new(Some(Medium::Disk(Block::open(&image, true)?)), None, None)?;
+        let base = {
+            let Some(Some(device)) = bus.slots.first_mut() else {
+                return Err(invalid("no disk slot"));
+            };
+            device.command = 5;
+            device.status = 4;
+            device.queues[0].pfn = 1;
+            device.kicked = true;
+            (device.bar & !u32::from(BAR_SIZE - 1)) as u16
+        };
+        assert!(bus.disk_kicked());
+        assert!(!bus.waits_for_storage(base + 18, false), "not yet taken");
+        let work = bus.take_disk_work()?.ok_or_else(|| invalid("no work"))?;
+        assert!(!bus.disk_kicked());
+        for offset in [8, 18] {
+            assert!(bus.waits_for_storage(base + offset, false), "{offset}");
+            assert!(!bus.waits_for_storage(base + offset, true), "read {offset}");
+        }
+        for offset in [0, 14, 16, 19] {
+            assert!(!bus.waits_for_storage(base + offset, false), "{offset}");
+        }
+        // The disk's PCI command register, which can clear bus mastering
+        // or I/O decode, waits too; its other registers and other
+        // functions do not.
+        bus.address = 0x80000804;
+        assert!(bus.waits_for_storage(0xcfc, false));
+        assert!(bus.waits_for_storage(0xcfd, false));
+        assert!(!bus.waits_for_storage(0xcfc, true));
+        bus.address = 0x80000810;
+        assert!(!bus.waits_for_storage(0xcfc, false), "BAR");
+        bus.address = 0x80001004;
+        assert!(!bus.waits_for_storage(0xcfc, false), "another slot");
+        bus.address = 0x80000804;
+        bus.finish_disk_work(&work, true);
+        assert!(!bus.waits_for_storage(base + 18, false));
+        assert!(!bus.waits_for_storage(0xcfc, false));
+        assert_eq!(bus.irq()[1], 1);
+        Ok(())
+    }
+
+    /// The worker takes a queue only from a driver that is ready and lets
+    /// the device master the bus, dropping a notify that outlived either.
+    #[test]
+    fn the_storage_worker_needs_driver_ok_and_bus_mastering() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-storage-master")?;
+        let image = dir.path().join("disk");
+        fs::write(&image, [0; 512])?;
+        let mut device = Device::new(Backend::Disk(Block::open(&image, true)?), 0xc001);
+        device.queues[0].pfn = 1;
+        for (command, status) in [(1, 4), (5, 0), (5, 0x84), (5, 0x44)] {
+            device.command = command;
+            device.status = status;
+            device.kicked = true;
+            assert!(device.take_disk(0)?.is_none(), "{command} {status}");
+            assert!(!device.kicked && !device.busy);
+        }
+        device.command = 5;
+        device.status = 4;
+        device.kicked = true;
+        assert!(device.take_disk(0)?.is_some());
+        Ok(())
+    }
+
+    /// A busy disk cannot starve the other: each take starts after the
+    /// slot last taken.
+    #[test]
+    fn the_storage_worker_takes_disks_in_turn() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("td-vmm-storage-turn")?;
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        fs::write(&first, [0; 512])?;
+        fs::write(&second, [0; 512])?;
+        let mut bus = Bus::new(
+            Some(Medium::Disk(Block::open(&first, true)?)),
+            Some(Companion::InstallTarget(Block::install_target(
+                &second, true,
+            )?)),
+            None,
+        )?;
+        let disks: Vec<usize> = bus
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.as_ref()
+                    .is_some_and(|d| matches!(d.backend, Backend::Disk(_)))
+            })
+            .map(|(slot, _)| slot)
+            .collect();
+        assert_eq!(disks.len(), 2, "two disks");
+        let kick = |bus: &mut Bus| {
+            for device in bus.slots.iter_mut().flatten() {
+                device.command = 5;
+                device.status = 4;
+                device.queues[0].pfn = 1;
+                device.kicked = true;
+            }
+        };
+        let mut served = Vec::new();
+        for _ in 0..4 {
+            kick(&mut bus);
+            let work = bus.take_disk_work()?.ok_or_else(|| invalid("no work"))?;
+            served.push(work.slot);
+            bus.finish_disk_work(&work, false);
+        }
+        assert_eq!(served, [disks.as_slice(), disks.as_slice()].concat());
+        Ok(())
+    }
+
+    /// Threaded: a reset on the vCPU side blocks while the worker serves
+    /// the disk and proceeds once it hands the queue back, the interrupt
+    /// raised by the request and then lowered by the reset; and the real
+    /// worker loop serves a notified request, raises IRQ 11 and stops.
+    #[test]
+    fn the_vcpu_waits_for_the_worker_and_the_worker_serves_and_stops() -> io::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Condvar, Mutex};
+        let dir = td_fs::TempDir::new("td-vmm-storage-threads")?;
+        let image = dir.path().join("disk");
+        fs::write(&image, [0x5a; 512])?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        mem.set_len(65536)?;
+        let mut bus = Bus::new(Some(Medium::Disk(Block::open(&image, true)?)), None, None)?;
+        let base = {
+            let Some(Some(device)) = bus.slots.first_mut() else {
+                return Err(invalid("no disk slot"));
+            };
+            device.command = 5;
+            device.status = 4;
+            device.queues[0].pfn = 1;
+            device.kicked = true;
+            (device.bar & !u32::from(BAR_SIZE - 1)) as u16
+        };
+        post_read(&mem)?;
+        let mut work = bus.take_disk_work()?.ok_or_else(|| invalid("no work"))?;
+        let (bus, changed, stopped) = (Mutex::new(bus), Condvar::new(), AtomicBool::new(false));
+        let reset = AtomicBool::new(false);
+        std::thread::scope(|scope| -> io::Result<()> {
+            let vcpu = scope.spawn(|| -> io::Result<()> {
+                let guard = bus.lock().map_err(|_| invalid("poisoned"))?;
+                let mut guard = wait_for_storage(guard, &changed, base + 18, false)?;
+                guard.port(base + 18, &mut [0], false, &mem)?;
+                reset.store(true, Ordering::Release);
+                Ok(())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!reset.load(Ordering::Acquire), "the reset did not wait");
+            let interrupt = work.run(&mem)?;
+            {
+                let mut guard = bus.lock().map_err(|_| invalid("poisoned"))?;
+                guard.finish_disk_work(&work, interrupt);
+                assert_eq!(guard.irq()[1], 1, "the request's interrupt");
+                changed.notify_all();
+            }
+            vcpu.join().map_err(|_| invalid("vCPU thread panicked"))??;
+            Ok(())
+        })?;
+        assert!(reset.load(Ordering::Acquire));
+        assert_eq!(read_at::<1>(&mem, 0x4010)?, [0]);
+        {
+            let guard = bus.lock().map_err(|_| invalid("poisoned"))?;
+            assert_eq!(guard.irq()[1], 0, "the reset lowers it");
+        }
+        // The worker loop itself: a notify through the BAR, served on the
+        // worker's thread, its interrupt driven, then a stop.
+        let mem = File::create_new(dir.path().join("ram2"))?;
+        mem.set_len(65536)?;
+        post_read(&mem)?;
+        let levels = Mutex::new(Vec::new());
+        std::thread::scope(|scope| -> io::Result<()> {
+            let worker = scope.spawn(|| {
+                serve_storage(&bus, &changed, &stopped, &mem, |level| {
+                    levels.lock().map_err(|_| invalid("poisoned"))?.push(level);
+                    Ok(())
+                })
+            });
+            {
+                let mut guard = bus.lock().map_err(|_| invalid("poisoned"))?;
+                for (offset, value) in [(18u16, 0u32), (8, 1), (18, 4)] {
+                    let mut word = value.to_le_bytes();
+                    let width = if offset == 18 { 1 } else { 4 };
+                    let word = word.get_mut(..width).ok_or_else(|| invalid("width"))?;
+                    guard.port(base + offset, word, false, &mem)?;
+                }
+                let mut word = 0u16.to_le_bytes();
+                guard.port(base + 16, &mut word, false, &mem)?;
+                assert!(guard.disk_kicked());
+                changed.notify_all();
+            }
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while read_at::<1>(&mem, 0x4010)? != [0] {
+                assert!(std::time::Instant::now() < until, "the worker never served");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            {
+                let _guard = bus.lock().map_err(|_| invalid("poisoned"))?;
+                stopped.store(true, Ordering::Release);
+                changed.notify_all();
+            }
+            worker.join().map_err(|_| invalid("worker panicked"))??;
+            Ok(())
+        })?;
+        assert_eq!(
+            *levels.lock().map_err(|_| invalid("poisoned"))?,
+            [[u32::from(IRQ), 1]]
+        );
+        Ok(())
+    }
+
     #[test]
     fn downstream_mmio_requires_an_open_bridge_window() -> io::Result<()> {
         let root = td_fs::TempDir::new("td-vmm-bridge-mmio")?;
@@ -1159,7 +1650,7 @@ mod tests {
         }
         mem.write_all_at(&[255], status)?;
         mem.write_all_at(&1u16.to_le_bytes(), table + u64::from(QUEUE) * 16 + 2)?;
-        device.notify(0, &mem)?;
+        serve(&mut device, &mem)?;
         assert_eq!(read_at::<1>(&mem, status)?, [0]);
         assert_eq!(
             read_at::<11>(&mem, data + u64::from(size) - 512)?,
@@ -1184,12 +1675,12 @@ mod tests {
         mem.write_all_at(&1u16.to_le_bytes(), avail + 2)?;
         // Descriptor zero links back to itself.
         mem.write_all_at(&1u16.to_le_bytes(), table + 12)?;
-        assert!(device.notify(0, &mem).is_err());
+        assert!(serve(&mut device, &mem).is_err());
         mem.write_all_at(&0u16.to_le_bytes(), table + 12)?;
         mem.write_all_at(&u64::MAX.to_le_bytes(), table)?;
-        assert!(device.notify(0, &mem).is_err());
+        assert!(serve(&mut device, &mem).is_err());
         mem.write_all_at(&(QUEUE + 1).to_le_bytes(), avail + 2)?;
-        assert!(device.notify(0, &mem).is_err());
+        assert!(serve(&mut device, &mem).is_err());
         assert_eq!(fs::read(&disk)?, [0xaa; 512]);
         Ok(())
     }

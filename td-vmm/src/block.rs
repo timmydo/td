@@ -98,6 +98,17 @@ impl Block {
     pub(super) fn set_seed_id(&mut self) {
         self.id = b"td-vmm-disk000000001";
     }
+    /// The same disk over a duplicated descriptor, for the storage worker
+    /// to serve requests with while the bus stays free.
+    pub(super) fn duplicate(&self) -> io::Result<Self> {
+        Ok(Self {
+            disk: self.disk.try_clone()?,
+            size: self.size,
+            writable: self.writable,
+            sector_size: self.sector_size,
+            id: self.id,
+        })
+    }
     pub(super) fn request(
         &self,
         mem: &File,
