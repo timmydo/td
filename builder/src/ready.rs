@@ -161,7 +161,10 @@ pub fn main(
     hosted: bool,
     forward: impl FnOnce(&[String]) -> ExitCode,
 ) -> ExitCode {
-    run_at(affected::resolve_root(), args, hosted, forward)
+    run_at(affected::resolve_root(), args, hosted, |request| {
+        affected::automatic_cache_gc(&affected::resolve_root());
+        forward(request)
+    })
 }
 
 fn run_at(

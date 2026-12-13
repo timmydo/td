@@ -668,14 +668,570 @@ fn sweep_inner(repo: &Path, days: u64, dry: bool, fetch: bool, proc: &Path) -> i
     Ok(())
 }
 
+// Idle compiler caches do not need a proof of landing. Their owning
+// worktrees and every Git ref stay in place.
+mod cargo_cache {
+    use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+    use td_engine::allocation;
+
+    const MIN_IDLE: Duration = Duration::from_secs(48 * 3600);
+    const INTERVAL: Duration = Duration::from_secs(24 * 3600);
+    const TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n\
+        # This file is a cache directory tag created by cargo.";
+
+    fn child(admission: &allocation::Alloc, root: &Path, name: &str) -> io::Result<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let path = root.as_os_str().as_encoded_bytes();
+        let capacity = path.len().saturating_add(1).saturating_add(name.len());
+        let mut bytes =
+            allocation::with_capacity_in(admission, capacity).map_err(io::Error::other)?;
+        allocation::extend_from_slice_in(admission, &mut bytes, path).map_err(io::Error::other)?;
+        allocation::push_in(admission, &mut bytes, b'/').map_err(io::Error::other)?;
+        allocation::extend_from_slice_in(admission, &mut bytes, name.as_bytes())
+            .map_err(io::Error::other)?;
+        Ok(std::ffi::OsString::from_vec(bytes).into())
+    }
+
+    fn directory(path: &Path) -> bool {
+        path.symlink_metadata().is_ok_and(|m| m.is_dir())
+    }
+
+    fn regular(path: &Path) -> bool {
+        path.symlink_metadata().is_ok_and(|m| m.is_file())
+    }
+
+    fn open_file(path: &Path) -> io::Result<fs::File> {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32)
+            .open(path)?;
+        if !lock.metadata()?.is_file() {
+            return Err(io::Error::other("not a file"));
+        }
+        Ok(lock)
+    }
+
+    fn hold(path: &Path) -> io::Result<GcLock> {
+        let lock = open_file(path)?;
+        lock.try_lock().map_err(io::Error::other)?;
+        Ok(GcLock(lock))
+    }
+
+    fn old(path: &Path, now: SystemTime, idle: Duration) -> io::Result<bool> {
+        Ok(now.duration_since(last_change(path)?).unwrap_or_default() >= idle)
+    }
+
+    // Inspect a finalized rustc incremental session. A new file kind
+    // or an interrupted build is left for rustc.
+    fn session(
+        admission: &allocation::Alloc,
+        path: &Path,
+        now: SystemTime,
+        idle: Duration,
+        dry: bool,
+    ) -> io::Result<u64> {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return Ok(0);
+        };
+        let Some((prefix, suffix)) = name.rsplit_once('-') else {
+            return Ok(0);
+        };
+        let Some((stamp, nonce)) = prefix.strip_prefix("s-").and_then(|s| s.split_once('-')) else {
+            return Ok(0);
+        };
+        if suffix == "working"
+            || [stamp, nonce, suffix]
+                .iter()
+                .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            || !directory(path)
+        {
+            return Ok(0);
+        }
+        let mut buf = [0; 256];
+        let Ok(file) = allocation::format_into(&mut buf, format_args!("{prefix}.lock")) else {
+            return Ok(0);
+        };
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing session parent"))?;
+        let Ok(_session) = hold(&child(admission, parent, file)?) else {
+            return Ok(0);
+        };
+        let mut bytes = 0u64;
+        let mut graph = false;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                return Ok(0);
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Ok(0);
+            };
+            match name {
+                "dep-graph.bin" => graph = true,
+                "work-products.bin"
+                | "query-cache.bin"
+                | "thin-lto-past-keys.bin"
+                | "metadata.rmeta" => (),
+                s if s.ends_with(".o") || s.ends_with(".pre-lto.bc") => (),
+                _ => return Ok(0),
+            }
+            bytes = bytes.saturating_add(entry.metadata()?.blocks().saturating_mul(512));
+        }
+        if !graph || !old(path, now, idle)? {
+            return Ok(0);
+        }
+        if !dry {
+            fs::remove_dir_all(path)?;
+        }
+        Ok(bytes)
+    }
+
+    // Cargo rebuilds a missing output even when its fingerprint exists.
+    // Require rustc's matching dep-info and keep hard links to named binaries.
+    fn artifacts(
+        admission: &allocation::Alloc,
+        debug: &Path,
+        now: SystemTime,
+        idle: Duration,
+        dry: bool,
+    ) -> io::Result<u64> {
+        use std::io::Read;
+        let deps = child(admission, debug, "deps")?;
+        if !directory(&deps) || !old(&deps, now, idle)? {
+            return Ok(0);
+        }
+        let mut bytes = 0u64;
+        for entry in fs::read_dir(&deps)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let Some(name) = file.to_str() else { continue };
+            let (stem, magic) = if let Some(lib) = name.strip_suffix(".rlib") {
+                (lib.strip_prefix("lib"), b"!<ar")
+            } else if let Some(lib) = name.strip_suffix(".rmeta") {
+                (lib.strip_prefix("lib"), b"rust")
+            } else {
+                (Some(name), b"\x7fELF")
+            };
+            let Some((krate, hash)) = stem.and_then(|s| s.rsplit_once('-')) else {
+                continue;
+            };
+            if krate.is_empty()
+                || !krate
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || hash.len() != 16
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            let mut buf = [0; 256];
+            let Ok(info) = allocation::format_into(&mut buf, format_args!("{krate}-{hash}.d"))
+            else {
+                continue;
+            };
+            if !regular(&child(admission, &deps, info)?) {
+                continue;
+            }
+            let path = entry.path();
+            let mut file = open_file(&path)?;
+            let meta = file.metadata()?;
+            let mut header = [0; 4];
+            if meta.nlink() != 1 || file.read_exact(&mut header).is_err() || &header != magic {
+                continue;
+            }
+            if !dry {
+                fs::remove_file(path)?;
+            }
+            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+        }
+        Ok(bytes)
+    }
+
+    fn prune(
+        admission: &allocation::Alloc,
+        root: &Path,
+        now: SystemTime,
+        idle: Duration,
+        dry: bool,
+    ) -> io::Result<u64> {
+        let target = child(admission, root, "target")?;
+        if !directory(root) || !directory(&target) {
+            return Ok(0);
+        }
+        let tag = child(admission, &target, "CACHEDIR.TAG")?;
+        use std::io::Read;
+        let mut header = [0; TAG.len()];
+        if !regular(&tag) || open_file(&tag)?.read_exact(&mut header).is_err() || header != TAG {
+            return Ok(0);
+        }
+        let debug = child(admission, &target, "debug")?;
+        let inc = child(admission, &debug, "incremental")?;
+        if !directory(&debug) {
+            return Ok(0);
+        }
+        let Ok(_cargo) = hold(&child(admission, &debug, ".cargo-lock")?) else {
+            return Ok(0);
+        };
+        let Ok(_build) = hold(&child(admission, &debug, ".cargo-build-lock")?) else {
+            return Ok(0);
+        };
+        let Ok(_artifacts) = hold(&child(admission, &debug, ".cargo-artifact-lock")?) else {
+            return Ok(0);
+        };
+        let mut bytes = artifacts(admission, &debug, now, idle, dry)?;
+        if !directory(&inc) {
+            return Ok(bytes);
+        }
+        for krate in fs::read_dir(inc)? {
+            let krate = krate?;
+            if krate.file_type()?.is_dir() {
+                for item in fs::read_dir(krate.path())? {
+                    bytes =
+                        bytes.saturating_add(session(admission, &item?.path(), now, idle, dry)?);
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn scan(
+        admission: &allocation::Alloc,
+        repo: &Path,
+        row: &Worktree,
+        common: &Path,
+        idle: Duration,
+        dry: bool,
+    ) -> io::Result<u64> {
+        let root = &row.path;
+        if row.primary
+            || row.locked
+            || !directory(root)
+            || !regular(&child(admission, root, ".git")?)
+        {
+            return Ok(0);
+        }
+        let canonical = fs::canonicalize(root)?;
+        if canonical != *root || repo.starts_with(root) {
+            return Ok(0);
+        }
+        let now = SystemTime::now();
+        let runs = child(admission, root, ".td-build-cache/runs")?;
+        if runs.try_exists()? && fs::read_dir(runs)?.next().is_some() {
+            return Ok(0);
+        }
+        let admin = fs::canonicalize(text(root, &["rev-parse", "--absolute-git-dir"])?)?;
+        if admin.parent() != Some(child(admission, common, "worktrees")?.as_path())
+            || !old(&admin, now, idle)?
+            || !git(
+                root,
+                &[
+                    "ls-files",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "-z",
+                    "--",
+                    "target",
+                    ":(glob)td-*/target/**",
+                    "net/target",
+                ],
+            )?
+            .is_empty()
+            || !regular(&child(admission, root, "Cargo.toml")?)
+        {
+            return Ok(0);
+        }
+        let current = worktrees(repo)?
+            .into_iter()
+            .any(|r| r.path == *root && !r.locked && r.head == row.head);
+        if !current {
+            return Ok(0);
+        }
+        let mut bytes = prune(admission, root, now, idle, dry)?;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == "net" || name.as_encoded_bytes().starts_with(b"td-") {
+                let path = entry.path();
+                if directory(&path)
+                    && regular(&child(admission, &path, "Cargo.toml")?)
+                    && child(admission, &path, ".git")?
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    bytes = bytes.saturating_add(prune(admission, &path, now, idle, dry)?);
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn sweep(repo: &Path, days: u64, dry: bool, automatic: bool) -> io::Result<()> {
+        let idle = Duration::from_secs(
+            days.checked_mul(86400)
+                .ok_or_else(|| io::Error::other("idle days overflow"))?,
+        );
+        if idle < MIN_IDLE {
+            return Err(io::Error::other("Cargo caches need at least two idle days"));
+        }
+        let repo = fs::canonicalize(repo)?;
+        let common = fs::canonicalize(text(
+            &repo,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?)?;
+        let _lock = GcLock::take(&common)?;
+        let admission = allocation::Alloc::UNLIMITED;
+        let stamp = child(&admission, &common, "td-cargo-cache-gc")?;
+        if automatic
+            && stamp
+                .symlink_metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .is_some_and(|t| t.elapsed().unwrap_or_default() < INTERVAL)
+        {
+            return Ok(());
+        }
+        let mut total = 0u64;
+        let mut failed = false;
+        for row in worktrees(&repo)? {
+            match scan(&admission, &repo, &row, &common, idle, dry) {
+                Ok(0) => (),
+                Ok(bytes) => {
+                    total = total.saturating_add(bytes);
+                    eprintln!(
+                        "Cargo cache GC: {} {bytes} bytes in {}",
+                        if dry { "would prune" } else { "pruned" },
+                        row.path.display()
+                    );
+                }
+                Err(e) => {
+                    failed = true;
+                    eprintln!(
+                        "Cargo cache GC: stopped scanning {}: {e}",
+                        row.path.display()
+                    );
+                }
+            }
+        }
+        eprintln!("Cargo cache GC: {total} bytes of cache blocks (dry run: {dry})");
+        if failed {
+            return Err(io::Error::other("incomplete Cargo cache sweep"));
+        }
+        if automatic {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32)
+                .open(stamp)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("invalid Cargo cache timestamp"));
+            }
+            file.set_modified(SystemTime::now())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #![allow(clippy::unwrap_used)]
+        use super::*;
+        use crate::test_temp::TempDir;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn only_finalized_idle_cargo_sessions_are_pruned() {
+            let root = TempDir::new("td-cargo-cache").unwrap();
+            let debug = root.join("target/debug");
+            let inc = debug.join("incremental");
+            let owner = inc.join("some_crate-123");
+            let session = owner.join("s-abc-def-ghi");
+            fs::create_dir_all(&session).unwrap();
+            fs::write(session.join("dep-graph.bin"), [1; 8192]).unwrap();
+            let lock = owner.join("s-abc-def.lock");
+            fs::write(&lock, []).unwrap();
+            for name in [".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"] {
+                fs::write(debug.join(name), []).unwrap();
+            }
+            let now = SystemTime::now();
+            let future = now + MIN_IDLE + Duration::from_secs(60);
+            let admission = allocation::Alloc::UNLIMITED;
+            let collect = |dry| prune(&admission, &root, future, MIN_IDLE, dry).unwrap();
+            assert_eq!(collect(false), 0);
+            fs::write(root.join("target/CACHEDIR.TAG"), TAG).unwrap();
+            assert!(prune(&allocation::Alloc::new(0), &root, future, MIN_IDLE, false).is_err());
+            assert_eq!(prune(&admission, &root, now, MIN_IDLE, false).unwrap(), 0);
+            for file in [
+                lock,
+                debug.join(".cargo-build-lock"),
+                debug.join(".cargo-lock"),
+                debug.join(".cargo-artifact-lock"),
+            ] {
+                let _held = hold(&file).unwrap();
+                assert_eq!(collect(false), 0);
+            }
+            fs::write(session.join("notes"), "mine").unwrap();
+            assert_eq!(collect(false), 0);
+            fs::remove_file(session.join("notes")).unwrap();
+            symlink("/dev/null", session.join("bad.o")).unwrap();
+            assert_eq!(collect(false), 0);
+            fs::remove_file(session.join("bad.o")).unwrap();
+            let saved = debug.join("elsewhere");
+            fs::rename(&inc, &saved).unwrap();
+            symlink(&saved, &inc).unwrap();
+            assert_eq!(collect(false), 0);
+            fs::remove_file(&inc).unwrap();
+            fs::rename(&saved, &inc).unwrap();
+            let working = owner.join("s-abc-def-working");
+            fs::rename(&session, &working).unwrap();
+            assert_eq!(collect(false), 0);
+            fs::rename(&working, &session).unwrap();
+            let bytes = collect(true);
+            assert!(bytes > 0);
+            assert!(session.exists());
+            assert_eq!(collect(false), bytes);
+            assert!(!session.exists());
+            assert!(debug.join(".cargo-lock").exists());
+        }
+
+        #[test]
+        fn debug_deps_need_matching_cargo_names_headers_and_idle_time() {
+            let root = TempDir::new("td-cargo-deps").unwrap();
+            let debug = root.join("target/debug");
+            let deps = debug.join("deps");
+            fs::create_dir_all(&deps).unwrap();
+            fs::write(root.join("target/CACHEDIR.TAG"), TAG).unwrap();
+            for name in [".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"] {
+                fs::write(debug.join(name), []).unwrap();
+            }
+            let test = deps.join("unit_test-0123456789abcdef");
+            let lib = deps.join("libunit_test-0123456789abcdef.rlib");
+            let meta = deps.join("libunit_test-0123456789abcdef.rmeta");
+            let other = deps.join("unit_test-0123456789abcdee");
+            let linked = debug.join("unit_test");
+            fs::write(&test, b"\x7fELFtest").unwrap();
+            fs::write(&lib, b"!<arch>\n").unwrap();
+            fs::write(&meta, b"rustmetadata").unwrap();
+            fs::write(&other, b"\x7fELFtest").unwrap();
+            let now = SystemTime::now();
+            let future = now + MIN_IDLE + Duration::from_secs(60);
+            let collect = |time, dry| {
+                prune(&allocation::Alloc::UNLIMITED, &root, time, MIN_IDLE, dry).unwrap()
+            };
+            assert_eq!(collect(future, false), 0);
+            fs::write(deps.join("unit_test-0123456789abcdef.d"), []).unwrap();
+            fs::write(deps.join("unit_test-0123456789abcdee.d"), []).unwrap();
+            fs::hard_link(&other, &linked).unwrap();
+            let unknown = deps.join("notes-0123456789abcdef");
+            fs::write(&unknown, "untouched").unwrap();
+            fs::write(deps.join("notes-0123456789abcdef.d"), []).unwrap();
+            let symlinked = deps.join("libnotes-0123456789abcdef.rlib");
+            symlink(&lib, &symlinked).unwrap();
+            assert_eq!(collect(now, false), 0);
+            let bytes = collect(future, true);
+            assert!(test.exists() && lib.exists() && meta.exists());
+            {
+                let _lock = hold(&debug.join(".cargo-lock")).unwrap();
+                assert_eq!(collect(future, false), 0);
+            }
+            assert_eq!(collect(future, false), bytes);
+            assert!(!test.exists() && !lib.exists() && !meta.exists());
+            assert!(
+                other.exists() && linked.exists() && unknown.exists() && symlinked.is_symlink()
+            );
+        }
+
+        #[test]
+        fn linked_worktree_must_be_idle_unlocked_and_ignore_the_cache() {
+            let (_root, repo, row, _, _) = super::super::tests::fixture();
+            let common = repo.join(".git");
+            let tree = &row.path;
+            let admission = allocation::Alloc::UNLIMITED;
+            let probe =
+                |from: &Path| scan(&admission, from, &row, &common, Duration::ZERO, true).unwrap();
+            let krate = tree.join("td-example");
+            let debug = krate.join("target/debug");
+            let owner = debug.join("incremental/example-123");
+            let session = owner.join("s-abc-def-ghi");
+            fs::create_dir_all(&session).unwrap();
+            fs::write(tree.join("Cargo.toml"), []).unwrap();
+            fs::write(krate.join("Cargo.toml"), []).unwrap();
+            fs::write(krate.join("target/CACHEDIR.TAG"), TAG).unwrap();
+            fs::write(session.join("dep-graph.bin"), [1; 8192]).unwrap();
+            fs::write(owner.join("s-abc-def.lock"), []).unwrap();
+            for name in [".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"] {
+                fs::write(debug.join(name), []).unwrap();
+            }
+            fs::write(tree.join(".gitignore"), "target/\n").unwrap();
+            assert!(probe(&repo) > 0);
+            assert_eq!(probe(tree), 0);
+            assert_eq!(
+                scan(&admission, &repo, &row, &common, MIN_IDLE, true).unwrap(),
+                0
+            );
+            git(&repo, &["worktree", "lock", tree.to_str().unwrap()]).unwrap();
+            assert_eq!(probe(&repo), 0);
+            git(&repo, &["worktree", "unlock", tree.to_str().unwrap()]).unwrap();
+            let runs = tree.join(".td-build-cache/runs");
+            fs::create_dir_all(&runs).unwrap();
+            fs::write(runs.join("active"), []).unwrap();
+            assert_eq!(probe(&repo), 0);
+            fs::remove_file(runs.join("active")).unwrap();
+            assert!(probe(&repo) > 0);
+            symlink("missing", krate.join(".git")).unwrap();
+            assert_eq!(probe(&repo), 0);
+            fs::remove_file(krate.join(".git")).unwrap();
+            fs::rename(&krate, tree.join("net")).unwrap();
+            assert!(probe(&repo) > 0);
+            fs::rename(tree.join("net"), &krate).unwrap();
+            git(tree, &["add", "-f", "td-example/target/CACHEDIR.TAG"]).unwrap();
+            assert_eq!(probe(&repo), 0);
+            assert!(session.exists());
+            let stamp = common.join("td-cargo-cache-gc");
+            automatic_cache_gc(&repo);
+            assert!(!stamp.exists());
+            git(&repo, &["config", "--local", "td.cargoCacheGC", "true"]).unwrap();
+            automatic_cache_gc(&repo);
+            let first = last_change(&stamp).unwrap();
+            automatic_cache_gc(tree);
+            assert_eq!(last_change(&stamp).unwrap(), first);
+        }
+
+        #[test]
+        fn cache_sweep_never_accepts_a_short_idle_period() {
+            assert!(sweep(Path::new("."), 1, true, false).is_err());
+            assert!(sweep(Path::new("."), u64::MAX, true, false).is_err());
+        }
+    }
+}
+
+pub(crate) fn automatic_cache_gc(repo: &Path) {
+    if text(
+        repo,
+        &["config", "--local", "--bool", "--get", "td.cargoCacheGC"],
+    )
+    .is_ok_and(|v| v == "true")
+    {
+        if let Err(e) = cargo_cache::sweep(repo, 2, false, true) {
+            eprintln!("Cargo cache GC: {e}");
+        }
+    }
+}
+
 pub fn cli(args: &[String]) -> ExitCode {
     let run = || -> io::Result<()> {
         let mut days = DEFAULT_IDLE_DAYS;
+        let mut cache_only = false;
         let mut dry = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--dry-run" if !dry => dry = true,
+                "--cargo-cache-only" if !cache_only => cache_only = true,
                 "--idle-days" => {
                     days = args
                         .next()
@@ -685,10 +1241,13 @@ pub fn cli(args: &[String]) -> ExitCode {
                 }
                 _ => {
                     return Err(io::Error::other(
-                        "usage: td-builder worktree-gc [--idle-days N] [--dry-run]",
+                        "usage: td-builder worktree-gc [--cargo-cache-only] [--idle-days N] [--dry-run]",
                     ))
                 }
             }
+        }
+        if cache_only {
+            return cargo_cache::sweep(&std::env::current_dir()?, days, dry, false);
         }
         sweep(&std::env::current_dir()?, days, dry, true)
     };
@@ -708,7 +1267,7 @@ mod tests {
     use crate::test_temp::TempDir;
     use std::os::unix::fs::symlink;
 
-    fn fixture() -> (TempDir, PathBuf, Worktree, PathBuf, String) {
+    pub(super) fn fixture() -> (TempDir, PathBuf, Worktree, PathBuf, String) {
         let root = TempDir::new("td-worktree-gc-test").unwrap();
         let repo = root.join("repo");
         let tree = root.join("tree with spaces");

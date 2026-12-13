@@ -158,3 +158,51 @@ inputs, and the checkout's dirty and untracked files are included
 exactly as tracked ones are — a build reads what is on disk now, not the
 last commit. Editing `DESIGN.md` alone selects no checks; the profiler
 design is the exception and retains its runtime-contract checks.
+
+# Idle Cargo caches
+
+A linked checkout can retain its history and still release old compiler
+caches. To preview eligible files across the local repository, run
+
+```text
+td-builder worktree-gc --cargo-cache-only --idle-days 2 --dry-run
+```
+
+Omit `--dry-run` for a one-time sweep. This mode does not fetch, remove
+worktrees or require a landing. The default age is seven days. Two days
+is the minimum. The reported sum of file blocks can exceed the physical
+space reclaimed where files share storage.
+
+To enable a sweep with a two-day idle threshold at most once a day in
+this clone, run `git config --local td.cargoCacheGC true`. Disable it
+with `git config --local --unset td.cargoCacheGC`. The first local
+`ready` with selected checks attempts it before forwarding to the check
+host. A busy repository GC lock or a cleanup error leaves the checks
+running. After a complete sweep a timestamp in the common Git directory
+suppresses further automatic sweeps for 24 hours across worktrees.
+There is no timer or background process.
+
+The sweep skips primary, invoking and Git-locked checkouts, worktrees
+with recorded runs or recent private Git metadata, and trees with tracked
+or nonignored files in the target paths. Worktrees must be registered
+under their canonical paths. Rolling and unlanded branches are eligible.
+The sweep looks only under Cargo-tagged `target/debug` at the root, in
+`net` and in top-level `td-*` crates. It requires all three lock files
+used by the host Cargo (.cargo-lock, .cargo-build-lock and
+.cargo-artifact-lock) and takes their locks without waiting. A missing
+lock file skips that target. Both modification and inode change times
+must be old enough.
+
+- In `incremental` it takes the completed rustc session lock without
+  waiting and leaves sessions with unfamiliar entries in place.
+- When the whole `deps` directory is idle it removes hashed executables,
+  rlibs and metadata with matching compiler dep-info and file headers.
+  Symlinks and files with multiple hard links are excluded.
+
+Named debug binaries outside `deps`, release outputs, source files,
+Git history and review logs stay in place. The next build of an affected
+crate may need to recompile it.
+
+Use this in trusted development checkouts. The locks coordinate with
+builds. They cannot protect against a writer replacing a directory during
+the sweep. Lock a worktree with Git to reserve its caches.

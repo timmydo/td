@@ -29,6 +29,8 @@
 mod no_std;
 mod source_reads;
 
+pub(crate) use crate::worktree_gc::automatic_cache_gc;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use td_engine::allocation;
