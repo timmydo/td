@@ -429,6 +429,11 @@ fn main() {
                 die_runner(&e);
             }
         }
+        Some("record-eventlog") => {
+            if let Err(e) = check_runner::record_eventlog_cli(&admission, args.get(2..).unwrap_or(&[])) {
+                die_runner(&e);
+            }
+        }
         Some("qemu-remote-desktop") => {
             if let Err(error) = check_runner::qemu_remote_desktop_cli(&admission, args.get(2..).unwrap_or(&[])) {
                 die_runner(&error);
@@ -553,7 +558,7 @@ fn main() {
                 die(&e);
             }
         }
-        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|qemu-admin-update|native-remote-desktop|qemu-remote-desktop|qemu-update|qemu-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
+        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|qemu-admin-update|native-remote-desktop|qemu-remote-desktop|qemu-update|qemu-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
     }
 }
 

@@ -315,7 +315,7 @@ pub(super) fn copy_input(source: &Path, destination: &Path) -> Result<(), String
     out.sync_all().map_err(|e| e.to_string())
 }
 
-fn write_disk(
+pub(super) fn write_disk(
     installer: &Path,
     path: &Path,
     boot_files: Option<(&Path, &Path)>,

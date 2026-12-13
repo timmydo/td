@@ -5,6 +5,7 @@ pub(crate) mod build_iso;
 pub(crate) mod efi;
 pub(crate) mod encrypted;
 pub(crate) mod encrypted_boot;
+pub(crate) mod eventlog;
 mod feed;
 pub(crate) mod guest_screens;
 pub(crate) mod install;

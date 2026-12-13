@@ -1,10 +1,17 @@
-//! Prediction tests over logs OVMF recorded under swtpm
-//! (`tests/eventlog/README`), and refusals built from them.
+//! Prediction tests over logs OVMF recorded under td-vmm with td's TPM,
+//! which has one bank, and over the retired QEMU and swtpm recordings,
+//! which carry four (`tests/eventlog/README`); and refusals built from
+//! them.
 use super::*;
 
 const A: &[u8] = include_bytes!("../tests/eventlog/ovmf-a.log");
 const B: &[u8] = include_bytes!("../tests/eventlog/ovmf-b.log");
 const RECORD: &str = include_str!("../tests/eventlog/ovmf.txt");
+/// SHA-1, SHA-256, SHA-384 and SHA-512 digests in every event, as a
+/// hardware TPM with several banks logs.
+const QEMU_A: &[u8] = include_bytes!("../tests/eventlog/qemu-a.log");
+const QEMU_B: &[u8] = include_bytes!("../tests/eventlog/qemu-b.log");
+const QEMU_RECORD: &str = include_str!("../tests/eventlog/qemu.txt");
 
 fn hex(text: &str) -> [u8; 32] {
     assert_eq!(text.len(), 64, "{text}");
@@ -21,8 +28,8 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     hash.finalize()
 }
 
-fn recorded(chain: &str, key: &str) -> [u8; 32] {
-    let lines: Vec<&str> = RECORD
+fn recorded_in(record: &str, chain: &str, key: &str) -> [u8; 32] {
+    let lines: Vec<&str> = record
         .lines()
         .filter_map(|line| line.strip_prefix(&format!("{chain} {key} ")))
         .collect();
@@ -30,19 +37,31 @@ fn recorded(chain: &str, key: &str) -> [u8; 32] {
     hex(lines[0])
 }
 
-fn read(chain: &str) -> Pcrs {
+fn read_in(record: &str, chain: &str) -> Pcrs {
     Pcrs {
-        pcr4: recorded(chain, "pcr4"),
-        pcr7: recorded(chain, "pcr7"),
-        pcr9: recorded(chain, "pcr9"),
+        pcr4: recorded_in(record, chain, "pcr4"),
+        pcr7: recorded_in(record, chain, "pcr7"),
+        pcr9: recorded_in(record, chain, "pcr9"),
     }
 }
 
-fn chain(name: &str) -> Chain {
+fn chain_in(record: &str, name: &str) -> Chain {
     Chain {
-        application: recorded(name, "application"),
-        initrd: recorded(name, "initrd"),
+        application: recorded_in(record, name, "application"),
+        initrd: recorded_in(record, name, "initrd"),
     }
+}
+
+fn recorded(chain: &str, key: &str) -> [u8; 32] {
+    recorded_in(RECORD, chain, key)
+}
+
+fn read(chain: &str) -> Pcrs {
+    read_in(RECORD, chain)
+}
+
+fn chain(name: &str) -> Chain {
+    chain_in(RECORD, name)
 }
 
 /// An event to encode, owning its data.
@@ -187,8 +206,9 @@ fn the_logs_measure_the_recorded_chains() {
 
 /// td-boot's Authenticode digest of the kernel these logs were recorded
 /// with is the one OVMF measured. The kernel is not committed: run with
-/// TD_BOOT_RECORDED_KERNEL naming the bzImage `tests/eventlog/README`
-/// names; chain b's kernel is it with 512 zero bytes appended.
+/// TD_BOOT_RECORDED_KERNEL naming the bzImage `td-recipe-eval
+/// record-eventlog` leaves beside the logs (`tests/eventlog/README`);
+/// chain b's kernel is it with 512 zero bytes appended.
 #[test]
 #[ignore = "needs the recorded kernel, named by TD_BOOT_RECORDED_KERNEL"]
 fn authenticode_agrees_with_ovmf_over_the_recorded_kernel() {
@@ -462,44 +482,85 @@ fn a_log_without_sha_256_is_refused() {
     log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
     log.extend_from_slice(&spec);
     assert_eq!(parse(&log).unwrap_err(), Refusal::NoSha256);
-    // An event with no SHA-256 digest in a log that lists SHA-256.
-    let algorithms = parse(A).unwrap().algorithms;
-    if let Some((id, size)) = algorithms
+    // An event with no SHA-256 digest in a log that lists SHA-256 among
+    // other banks.
+    let (id, size) = parse(QEMU_A)
+        .unwrap()
+        .algorithms
         .iter()
         .find(|(id, _)| *id != TPM_ALG_SHA256)
         .copied()
-    {
-        let mut log = header(A).to_vec();
-        log.extend_from_slice(&4u32.to_le_bytes());
-        log.extend_from_slice(&EV_SEPARATOR.to_le_bytes());
-        log.extend_from_slice(&1u32.to_le_bytes());
-        log.extend_from_slice(&id.to_le_bytes());
-        log.extend_from_slice(&vec![0; size]);
-        log.extend_from_slice(&4u32.to_le_bytes());
-        log.extend_from_slice(&[0; 4]);
-        assert_eq!(parse(&log).unwrap_err(), Refusal::NoSha256);
-    }
+        .expect("the QEMU recording lists banks besides SHA-256");
+    let mut log = header(QEMU_A).to_vec();
+    log.extend_from_slice(&4u32.to_le_bytes());
+    log.extend_from_slice(&EV_SEPARATOR.to_le_bytes());
+    log.extend_from_slice(&1u32.to_le_bytes());
+    log.extend_from_slice(&id.to_le_bytes());
+    log.extend_from_slice(&vec![0; size]);
+    log.extend_from_slice(&4u32.to_le_bytes());
+    log.extend_from_slice(&[0; 4]);
+    assert_eq!(parse(&log).unwrap_err(), Refusal::NoSha256);
 }
 
 #[test]
 fn a_truncated_log_is_refused_at_every_cut() {
-    let boundaries = parse(A).unwrap().events.len();
-    let mut whole = 0;
-    for cut in 1..A.len() {
-        match parse(&A[..cut]) {
-            Ok(_) => whole += 1,
-            Err(Refusal::Truncated) => {}
-            Err(other) => panic!("cut {cut}: {other:?}"),
+    for (log, record) in [(A, RECORD), (QEMU_A, QEMU_RECORD)] {
+        let boundaries = parse(log).unwrap().events.len();
+        let mut whole = 0;
+        for cut in 1..log.len() {
+            match parse(&log[..cut]) {
+                Ok(_) => whole += 1,
+                Err(Refusal::Truncated) => {}
+                Err(other) => panic!("cut {cut}: {other:?}"),
+            }
         }
+        // A cut at an event boundary leaves a whole, shorter log, which the
+        // rules or the replay then refuse.
+        assert_eq!(whole, boundaries);
+        let last = log.len() - 1;
+        assert_eq!(
+            predict(
+                &log[..last],
+                &read_in(record, "a"),
+                &chain_in(record, "a"),
+                &chain_in(record, "b")
+            ),
+            Err(Refusal::Truncated)
+        );
     }
-    // A cut at an event boundary leaves a whole, shorter log, which the
-    // rules or the replay then refuse.
-    assert_eq!(whole, boundaries);
-    let last = A.len() - 1;
-    assert_eq!(
-        predict(&A[..last], &read("a"), &chain("a"), &chain("b")),
-        Err(Refusal::Truncated)
-    );
+}
+
+#[test]
+fn the_td_vmm_recordings_have_one_bank_and_the_qemu_recordings_four() {
+    assert_eq!(parse(A).unwrap().algorithms, [(TPM_ALG_SHA256, 32)]);
+    let banks = parse(QEMU_A).unwrap().algorithms;
+    assert!(banks
+        .iter()
+        .map(|(id, _)| *id)
+        .eq([0x0004, TPM_ALG_SHA256, 0x000c, 0x000d]));
+}
+
+#[test]
+fn logs_with_several_banks_replay_and_predict_over_sha_256() {
+    let (a, b) = (read_in(QEMU_RECORD, "a"), read_in(QEMU_RECORD, "b"));
+    let (chain_a, chain_b) = (chain_in(QEMU_RECORD, "a"), chain_in(QEMU_RECORD, "b"));
+    for (log, read, chain) in [(QEMU_A, &a, &chain_a), (QEMU_B, &b, &chain_b)] {
+        assert_eq!(predict(log, read, chain, chain), Ok(*read));
+        assert_eq!(replay(&events(log)), *read);
+        let list = events(log);
+        let application = &list[position(&list, 4, EV_EFI_BOOT_SERVICES_APPLICATION)];
+        assert_eq!(application.sha256, chain.application);
+        let initrd = &list[position(&list, 9, EV_EVENT_TAG)];
+        assert_eq!(initrd.data, INITRD_EVENT);
+        assert_eq!(initrd.sha256, chain.initrd);
+    }
+    assert_eq!(predict(QEMU_A, &a, &chain_a, &chain_b), Ok(b));
+    assert_eq!(predict(QEMU_B, &b, &chain_b, &chain_a), Ok(a));
+    // Re-encoded with zeros in the other banks, the log still predicts:
+    // only its SHA-256 digests count.
+    let zeroed = encode(QEMU_A, &events(QEMU_A));
+    assert_ne!(zeroed, QEMU_A);
+    assert_eq!(predict(&zeroed, &a, &chain_a, &chain_b), Ok(b));
 }
 
 #[test]

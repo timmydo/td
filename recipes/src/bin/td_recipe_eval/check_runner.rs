@@ -933,6 +933,55 @@ pub fn native_boot_cli(
                 ))
             }
         };
+    native_fixture(admission, command, targets, |runner| match case {
+        Some(name) => crate::checks::qemu_boot::secret::run(runner, Path::new(vmm), Some(name)),
+        None => run(runner, Path::new(vmm)),
+    })
+}
+
+/// `td-recipe-eval record-eventlog TD-VMM OUT-DIR` records the TPM event
+/// logs td-boot's prediction tests replay (`td-boot/tests/eventlog/README`)
+/// into the new directory OUT-DIR.
+pub fn record_eventlog_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
+    let [vmm, out] = args else {
+        return Err(command_diagnostic(
+            admission,
+            &["usage: record-eventlog TD-VMM OUT-DIR"],
+        ));
+    };
+    // Refused before anything is built or booted.
+    let path = Path::new(out);
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(command_diagnostic(
+            admission,
+            &["record-eventlog: OUT-DIR already exists"],
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(command_diagnostic(
+            admission,
+            &["record-eventlog: OUT-DIR's parent is not a directory"],
+        ));
+    }
+    native_fixture(
+        admission,
+        "record-eventlog",
+        &["linux-x86-64", "td-install", "ovmf-test-firmware"],
+        |runner| crate::checks::qemu_boot::eventlog::record(runner, Path::new(vmm), Path::new(out)),
+    )
+}
+
+/// Builds `targets` under the run's ladder lock and runs `run` on KVM.
+fn native_fixture(
+    admission: &allocation::Alloc,
+    command: &str,
+    targets: &[&str],
+    run: impl FnOnce(&RecipeCheckRunner) -> Result<(), String>,
+) -> Result<(), String> {
     crate::checks::accel::require_native_kvm(admission)?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
@@ -951,10 +1000,7 @@ pub fn native_boot_cli(
         crate::warm::preflight(&runner, targets)?;
     }
     let _lock = lock_ladder_for_run(&runner)?;
-    match case {
-        Some(name) => crate::checks::qemu_boot::secret::run(&runner, Path::new(vmm), Some(name)),
-        None => run(&runner, Path::new(vmm)),
-    }
+    run(&runner)
 }
 
 /// `td-recipe-eval qemu-boot-net [system-x86-64]` — the networking proof. It
@@ -9929,7 +9975,7 @@ chmod 755 '{}'
             "only a whole-ladder operation may acquire the ladder exclusively"
         );
         for harness in [
-            "native_boot_cli",
+            "native_fixture",
             "qemu_boot_net_cli",
             "run_cli",
             "server_image_cli",
@@ -11363,10 +11409,12 @@ chmod 755 '{}'
             "native_boot_cli",
             "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
+            "record_eventlog_cli",
             "run_cli",
             "server_image_cli",
             "native_desktop_cli",
             // Called from those commands alone.
+            "native_fixture",
             "oracle_host",
         ]
         .into_iter()

@@ -1,39 +1,69 @@
 TPM event logs OVMF recorded, for td-boot's prediction tests
 (src/eventlog_tests.rs; td-install/ENCRYPTION.md "Prediction").
 
-    ovmf-a.log   chain a's log, as Linux presents it in securityfs
+    ovmf-a.log   chain a's log under td-vmm and td's TPM, as Linux
+                 presents it in securityfs
     ovmf-b.log   chain b's log
     ovmf.txt     per chain: SHA-256 PCRs 4, 7 and 9 as read in the guest,
                  the kernel file's SHA-256, its Authenticode SHA-256
                  (`application`) and the INITRD's SHA-256
-    record.py    the host fixture that recorded them
+    qemu-a.log   chain a's log under QEMU and swtpm, recorded by the
+    qemu-b.log   retired host tool; same layout as above
+    qemu.txt
 
-record.py booted each chain under the host's QEMU 10.2.1 with its bundled
-edk2-stable202408 firmware (edk2-x86_64-code.fd, a fresh copy of
-edk2-i386-vars.fd, so Secure Boot off), q35, KVM and swtpm 0.10.1 on
-tpm-tis, a fresh TPM state per boot, the way the encrypted oracles attach
-it; the ESP was a vvfat directory holding EFI/BOOT/BOOTX64.EFI and
-EFI/BOOT/INITRD. Its arguments were
+td's TPM (td-vtpm) has one PCR bank, so every event in ovmf-*.log carries a
+SHA-256 digest alone. swtpm had four, and the qemu-*.log events carry
+SHA-1, SHA-256, SHA-384 and SHA-512 digests, as a hardware TPM with several
+banks logs. The tests replay and predict over both, and refuse
+an event without SHA-256 in the four-bank log.
 
-    KERNEL         a system-x86-64 build's deployment/bzImage: td's
-                   shipped linux-x86-64 7.1.4, with the module-free LSM
-                   framework that registers securityfs ("Prediction"),
-                   SHA-256 f51896d4...1f26e441
-    SELECTOR_CPIO  the same build's boot/selector-initramfs.cpio
+Recording under td-vmm. From the repository root, with td-vmm built:
 
-so each log was read from /sys/kernel/security/tpm0/binary_bios_measurements
-by the kernel td ships.
+    target/release/td-recipe-eval record-eventlog /absolute/path/to/td-vmm OUT-DIR
+
+builds linux-x86-64 (Linux 7.3.1; ovmf.txt's chain a kernel-sha256 is
+3fa89bbc...42fe0a0), td-install and ovmf-test-firmware, QEMU 10.2.1's
+bundled edk2-stable202408 firmware (pc-bios/edk2-x86_64-code.fd and
+edk2-i386-vars.fd, so Secure Boot off). It boots each chain under td-vmm
+on KVM: `--ovmf` with a fresh copy of the variables, td-install's EFI
+layout on a read-only disk holding the chain's kernel as
+EFI/BOOT/BOOTX64.EFI and its EFI/BOOT/INITRD, and a fresh td-vtpm state
+(`--tpm`). Each INITRD is linux-x86-64's initramfs followed by an archive
+whose /init mounts securityfs and prints the log and the PCRs on the serial
+console, so each log was read from
+/sys/kernel/security/tpm0/binary_bios_measurements by the kernel td ships,
+with the module-free LSM framework that registers securityfs ("Prediction").
+OUT-DIR must not exist; it appears only once both chains have recorded,
+holding the three ovmf files and chain a's kernel as bzImage. Only the
+three files are committed here.
 
 Chain b is chain a with 512 zero bytes after the kernel, which Authenticode
 hashes, and 512 after the initramfs, which the kernel's unpacker skips. The
 same firmware and variables give the same PCR 7, and a's log with b's
-digests substituted predicts b's PCR 4 and PCR 9 exactly.
+digests substituted predicts b's PCR 4 and PCR 9 exactly. PCR 7 is the same
+in both recordings: the firmware and its variables are the same image.
 
-record.py writes the `application` digests from the logs' one PCR 4
-boot-application event each; td-boot's own Authenticode code gives the same digests over the
-kernel and its padded copy (the ignored test
+A second recording of the same kernel and initramfs reproduces ovmf.txt byte
+for byte. The logs' bytes differ only in event data no tested PCR replays:
+td-install gives each disk fresh GPT GUIDs, which PCR 5's GPT event and the
+boot application's device path carry.
+
+The command writes the `application` digests from the logs' one PCR 4
+boot-application event each; td-boot's own Authenticode code gives the same
+digests over the kernel and its padded copy (the ignored test
 `authenticode_agrees_with_ovmf_over_the_recorded_kernel`, run with
-TD_BOOT_RECORDED_KERNEL naming that bzImage). The kernel is not committed.
+TD_BOOT_RECORDED_KERNEL naming a recording's bzImage). A fresh recording's
+bzImage serves while linux-x86-64 still builds the kernel whose digest
+ovmf.txt names; otherwise the logs are re-recorded with it. A new kernel or
+initramfs changes PCRs 4 and 9 but not what the tests prove, so the logs
+need re-recording only when the firmware or the prediction rules change.
+
+The QEMU recording booted system-x86-64's deployment bzImage (Linux 7.1.4,
+SHA-256 f51896d4...1f26e441) and its selector initramfs under the host's
+qemu-system-x86_64 10.2.1 with the same firmware, q35 and swtpm 0.10.1 on
+tpm-tis, from a vvfat ESP. That tool is gone; those files are kept, never
+re-recorded, for the banks td's TPM does not have. Their kernel is not
+kept, so the Authenticode test reads only the td-vmm recording.
 
 No hardware machine's log is recorded here yet. A hardware log goes beside
 these with its own README entry naming the machine and firmware version, and

@@ -150,7 +150,9 @@ The update takes one of two forms:
   efivarfs. Replaying with the staged files' digests in
   those events gives the predicted PCR 4 and PCR 9; PCR 7 keeps its
   value. td-boot's `eventlog.rs` and `authenticode.rs` hold this, tested
-  over logs OVMF recorded under swtpm (`td-boot/tests/eventlog`); no
+  over logs OVMF recorded under td-vmm with td's one-bank TPM and,
+  for several banks, earlier under QEMU and swtpm
+  (`td-boot/tests/eventlog`); no
   hardware machine's log is recorded yet. The kernel pins `SECURITYFS`,
   which `TCG_TPM` only implies, and `SECURITY`: Linux 7.2 registers
   securityfs from the LSM framework's initcall alone. The LSM framework
