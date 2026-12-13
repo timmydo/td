@@ -520,7 +520,9 @@ pub struct LedgerRow {
 }
 
 impl LedgerRow {
-    fn encode(&self) -> [u8; LEDGER_LEN] {
+    /// The row's value as the ledger stores it, under the key
+    /// `version` big endian; an export carries the same bytes.
+    pub fn encode(&self) -> [u8; LEDGER_LEN] {
         let mut v = [0u8; LEDGER_LEN];
         let _ = put(&mut v, 0, &self.source);
         let _ = put(&mut v, 32, &self.program);

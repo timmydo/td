@@ -4455,8 +4455,8 @@ ordinary insert path so every index and constraint is rebuilt and
 checked; the new store has a new epoch and the export's `now_ms` as its
 clock floor (section 16). Receipts are not exported; the new epoch makes
 every earlier operation resolve as `Forgotten` (section 12). As built
-(`td_db::export` the framing and its reader, the server's executor the
-tables' part, `td_db_server::logical` the commands):
+(`td_db::export` the framing, its encoder and its reader, the server's
+executor the tables' part, `td_db_server::logical` the commands):
 
 *The export stream*, integers little endian but in the bodies the
 state digest hashes, which are its own bytes, big endian:
@@ -4505,7 +4505,28 @@ own bytes in its order, so the state digest is SHA-256 over its tag,
 without the schema. The writer digests the snapshot first, for the
 header, then writes it, digesting what it writes, and refuses the
 export if the two differ; a row that does not decode refuses it as it
-refuses the digest. Two exports of one commit are the same bytes; of
+refuses the digest. The writer's side of these rules is one encoder,
+`td_db::export::Encoder`: fed the header, the source, the ledger rows,
+each table's frame and formats, its canonical rows in key order, and
+each blob's head and bytes in id order, it writes the frames in their
+order, packs the rows, splits the data and places the index from the
+blobs' lengths. Being the only writer, it refuses whatever the reader
+would, before writing it: a header whose source is not the one given
+or whose schema is not one, ledger rows other than the header's count
+or out of order, a table or formats frame that does not decode,
+tables out of name order, a row that does not decode as its columns,
+blobs out of id order, named by no row or whose bytes are not their
+id's in the canonical split; then, before the blobs' end frame, blob
+references other than the rows' and a state digest other than the
+header's (a refusal of its own, `STATE_MISMATCH`, so a caller tells
+its two passes' disagreement from a sink's failure), and before the
+trailer an index other than the blobs'. The cost is the reader's: each
+row decoded and each blob hashed once more. The server's executor feeds it from a
+snapshot; a converter from another store (td-mta-pg2db, from td-mta's
+PostgreSQL schema) feeds it from that store, so that no second writer
+of the format exists. A ledger row's value is
+`td_db_server::catalog::LedgerRow::encode`'s, the bytes the ledger
+stores. Two exports of one commit are the same bytes; of
 two commits with one state, their headers differ in `commit_seq` and
 `now_ms`, and so every link and the SHA-256. The link is unkeyed
 (section 4): it finds damage, not a forger. Memory: an executor, a

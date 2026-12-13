@@ -306,6 +306,524 @@ fn blobs_are_found_by_the_index() {
     );
 }
 
+/// `fs`'s stream, written through the [`Encoder`] instead of frame by
+/// frame: rows a row at a time, blob data in `split`-byte pieces, or
+/// through `piece` when `split` is 0.
+fn encoded(fs: &(Frames, u64), split: usize) -> Result<Vec<u8>, crate::error::Error> {
+    encoded_with(fs, split, |_| {})
+}
+
+/// [`encoded`], the index fed the blobs as `index` leaves them.
+fn encoded_with(
+    fs: &(Frames, u64),
+    split: usize,
+    index: impl FnOnce(&mut Vec<([u8; 32], u64)>),
+) -> Result<Vec<u8>, crate::error::Error> {
+    let mut out = Vec::new();
+    let mut sink = |b: &[u8]| {
+        out.extend_from_slice(b);
+        Ok(())
+    };
+    let header = &fs.0[0].1;
+    let h = Header {
+        store_id: header[12..28].try_into().unwrap(),
+        store_epoch: header[28..44].try_into().unwrap(),
+        commit_seq: u64::from_le_bytes(header[44..52].try_into().unwrap()),
+        now_ms: i64::from_le_bytes(header[52..60].try_into().unwrap()),
+        version: u64::from_le_bytes(header[60..68].try_into().unwrap()),
+        digest: header[68..100].try_into().unwrap(),
+        state: header[100..132].try_into().unwrap(),
+        source_len: u32::from_le_bytes(header[132..136].try_into().unwrap()),
+        ledger_rows: u32::from_le_bytes(header[136..140].try_into().unwrap()),
+    };
+    let mut scratch = vec![0u8; BODY_MAX];
+    let mut e = Encoder::new(&mut sink, &mut scratch, &h, SOURCE)?;
+    let mut cols: &[(&str, Type, bool)] = &[];
+    let mut last: &[u8] = &[];
+    let mut blobs: Vec<([u8; 32], u64)> = Vec::new();
+    let mut ends = 0;
+    for (k, b) in &fs.0[1..] {
+        match *k {
+            KIND_SOURCE => {}
+            KIND_LEDGER => e.ledger(&b[..8], &b[8..])?,
+            KIND_TABLE => {
+                cols = if b[3] == b'a' { &COLS_A } else { &COLS_B };
+                last = b;
+            }
+            KIND_FORMATS => {
+                let f = Formats::parse(b, cols.len()).unwrap();
+                e.table(last, f.format, (0..f.len()).map(|i| f.since(i).unwrap()))?;
+            }
+            KIND_ROWS => {
+                // Split the frame back into its rows.
+                let mut at = 0;
+                while at < b.len() {
+                    let start = at;
+                    at += 1;
+                    for (_, ty, nullable) in cols {
+                        at += digest::decode_value(*ty, *nullable, &b[at..]).unwrap().1;
+                    }
+                    e.row(&b[start..at])?;
+                }
+            }
+            KIND_END => {
+                match ends {
+                    0 | 1 => e.table_end()?,
+                    2 => e.tables_end()?,
+                    _ => e.blobs_end()?,
+                }
+                ends += 1;
+            }
+            KIND_BLOB => {
+                let id: [u8; 32] = b[1..33].try_into().unwrap();
+                let length = u64::from_be_bytes(b[33..41].try_into().unwrap());
+                e.blob(
+                    &id,
+                    length,
+                    u64::from_be_bytes(b[41..49].try_into().unwrap()),
+                )?;
+                blobs.push((id, length));
+            }
+            KIND_DATA if split == 0 => {
+                e.piece()?.copy_from_slice(b);
+                e.commit()?;
+            }
+            KIND_DATA => {
+                for p in b.chunks(split) {
+                    e.data(p)?;
+                }
+            }
+            _ => return Err(crate::error::Error::Invalid("a frame of another kind")),
+        }
+    }
+    index(&mut blobs);
+    for (id, length) in &blobs {
+        e.index(id, *length)?;
+    }
+    let made = e.finish()?;
+    assert_eq!(made.bytes, out.len() as u64);
+    Ok(out)
+}
+
+#[test]
+fn the_encoder_writes_the_stream_a_writer_frames() {
+    let large = big();
+    let blobs: [&[u8]; 3] = [b"one", &large, b""];
+    let fs = frames(&blobs);
+    let want = write(&fs, |_| {});
+    for split in [0, 1, 4096, 65_537, DATA_MAX] {
+        assert_eq!(encoded(&fs, split).unwrap(), want, "split {split}");
+    }
+    // A header naming another state is refused before the index.
+    let mut other = fs.clone();
+    other.0[0].1[100] ^= 1;
+    assert_eq!(
+        encoded(&other, 0).unwrap_err(),
+        crate::error::Error::Invalid(STATE_MISMATCH)
+    );
+    // Frames out of their place are refused, as are data past a blob.
+    let mut sink = |_: &[u8]| Ok(());
+    let mut scratch = vec![0u8; BODY_MAX];
+    let h = Header {
+        store_id: [0; 16],
+        store_epoch: [0; 16],
+        commit_seq: 0,
+        now_ms: 0,
+        version: 0,
+        digest: [0; 32],
+        state: [0; 32],
+        source_len: 0,
+        ledger_rows: 0,
+    };
+    let mut e = Encoder::new(&mut sink, &mut scratch, &h, b"").unwrap();
+    assert!(e.row(b"\x01").is_err());
+    e.tables_end().unwrap();
+    assert!(e.table(b"", 0, []).is_err());
+    e.blob(&[1; 32], 2, 1).unwrap();
+    assert!(e.data(b"abc").is_err());
+    assert!(e.blobs_end().is_err());
+    assert!(Encoder::new(&mut |_| Ok(()), &mut [0u8; 16], &h, b"").is_err());
+}
+
+/// Rows past one frame and blobs past one index frame: the encoder
+/// packs and places them as a writer does, and the stream reads back.
+#[test]
+fn the_encoder_packs_many_rows_and_indexes_many_blobs() {
+    let many = many(6000);
+    let blobs: Vec<&[u8]> = many.iter().map(|v| &v[..]).collect();
+    let fs = frames(&blobs);
+    assert!(fs.0.iter().filter(|(k, _)| *k == KIND_ROWS).count() >= 2);
+    let want = write(&fs, |_| {});
+    let got = encoded(&fs, 3).unwrap();
+    assert_eq!(got, want);
+    let s = read_all(&got).unwrap();
+    assert_eq!((s.counts.blobs, s.counts.rows), (6000, 6000));
+    // No blob: the index begins where the trailer lies.
+    let none = frames(&[]);
+    let got = encoded(&none, 0).unwrap();
+    assert_eq!(got, write(&none, |_| {}));
+    let s = read_all(&got).unwrap();
+    assert_eq!(
+        s.counts.index_at,
+        got.len() as u64 - (HEAD + TRAILER_LEN + LINK) as u64
+    );
+}
+
+type Fed<'a> = &'a mut dyn FnMut(&mut Encoder<'_, '_>) -> Result<(), crate::error::Error>;
+
+/// What an encoder over header `h` and `source` makes of the calls `f`
+/// makes: the first refusal.
+fn fed(h: &Header, source: &[u8], f: Fed<'_>) -> Result<(), crate::error::Error> {
+    let mut sink = |_: &[u8]| Ok(());
+    let mut scratch = vec![0u8; BODY_MAX];
+    let mut e = Encoder::new(&mut sink, &mut scratch, h, source)?;
+    f(&mut e)
+}
+
+fn schema_header(ledger_rows: u32) -> Header {
+    Header {
+        store_id: [1; 16],
+        store_epoch: [2; 16],
+        commit_seq: 0,
+        now_ms: 0,
+        version: 3,
+        digest: sha256(SOURCE),
+        state: [0; 32],
+        source_len: SOURCE.len() as u32,
+        ledger_rows,
+    }
+}
+
+/// Past the header and its one ledger row, at table `a`'s rows.
+fn at_rows(e: &mut Encoder<'_, '_>) -> Result<(), crate::error::Error> {
+    e.ledger(&3u64.to_be_bytes(), &[0; 102])?;
+    e.table(&table("a", &COLS_A), 1, [0, 0, 1])
+}
+
+/// Past table `a`, with no row, at the blobs.
+fn at_blobs(e: &mut Encoder<'_, '_>) -> Result<(), crate::error::Error> {
+    at_rows(e)?;
+    e.table_end()?;
+    e.tables_end()
+}
+
+/// The bytes an encoder over `h` and `source` writes before `f`'s
+/// calls end, and how they end.
+fn written(h: &Header, source: &[u8], f: Fed<'_>) -> (usize, Result<(), crate::error::Error>) {
+    let mut n = 0usize;
+    let mut sink = |b: &[u8]| {
+        n += b.len();
+        Ok(())
+    };
+    let mut scratch = vec![0u8; BODY_MAX];
+    let r = match Encoder::new(&mut sink, &mut scratch, h, source) {
+        Ok(mut e) => f(&mut e),
+        Err(e) => Err(e),
+    };
+    (n, r)
+}
+
+/// A refusal writes nothing of the call refused: a table whose formats
+/// do not fit is refused before its table frame, and a state other
+/// than the header's before the blobs' end frame, so a sink's own
+/// refusal of that frame is not mistaken for it.
+#[test]
+fn the_encoder_refuses_before_it_writes() {
+    let h = schema_header(1);
+    let frame = |len: usize| HEAD + len + LINK;
+    let (n, r) = written(&h, SOURCE, &mut |e| {
+        e.ledger(&3u64.to_be_bytes(), &[0; 102])?;
+        e.table(&table("a", &COLS_A), 1, [0, 0])
+    });
+    assert!(r.is_err());
+    assert_eq!(n, frame(HEADER_LEN) + frame(SOURCE.len()) + frame(8 + 102));
+    let empty = Header {
+        version: 0,
+        digest: [0; 32],
+        source_len: 0,
+        ledger_rows: 0,
+        state: [9; 32],
+        ..h
+    };
+    let (n, r) = written(&empty, b"", &mut |e| {
+        e.tables_end()?;
+        e.blobs_end()
+    });
+    assert_eq!(r, Err(crate::error::Error::Invalid(STATE_MISMATCH)));
+    assert_eq!(n, frame(HEADER_LEN) + frame(1));
+    // The sink's refusal of the blobs' end frame is its own.
+    let mut bytes = 0;
+    let mut sink = |b: &[u8]| {
+        bytes += b.len();
+        if bytes > frame(HEADER_LEN) + frame(1) {
+            Err(crate::error::Error::Invalid("the sink"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut scratch = vec![0u8; BODY_MAX];
+    let mut c = Canon::new(STATE_TAG);
+    c.u64(0);
+    c.bytes(&[0; 32]);
+    c.bytes(END);
+    c.bytes(END);
+    let right = Header {
+        state: c.finish(),
+        ..empty
+    };
+    let mut e = Encoder::new(&mut sink, &mut scratch, &right, b"").unwrap();
+    e.tables_end().unwrap();
+    assert_eq!(e.blobs_end(), Err(crate::error::Error::Invalid("the sink")));
+}
+
+/// Every input the reader refuses the encoder refuses, before it
+/// writes it, at the first call that can tell.
+#[test]
+fn the_encoder_refuses_what_the_reader_refuses() {
+    use crate::error::Error::Invalid;
+    let h = schema_header(1);
+    let no = |m: &'static str| Err(Invalid(m));
+    let nov = |m: &'static str| -> Result<Vec<u8>, _> { Err(Invalid(m)) };
+    let none = &mut |_: &mut Encoder<'_, '_>| Ok(());
+    // The header and its source.
+    let mut other = h;
+    other.digest[0] ^= 1;
+    assert_eq!(
+        fed(&other, SOURCE, none),
+        no("a source other than the header's digest")
+    );
+    assert_eq!(
+        fed(&h, b"store x", none),
+        no("a header whose source is not the one given")
+    );
+    let mut bare = h;
+    bare.version = 0;
+    assert_eq!(
+        fed(&bare, SOURCE, none),
+        no("a header whose schema is not one")
+    );
+    let big_source = vec![b' '; SOURCE_MAX + 1];
+    let mut huge = h;
+    huge.source_len = big_source.len() as u32;
+    assert_eq!(
+        fed(&huge, &big_source, none),
+        no("a schema source past 1 MiB")
+    );
+    // The ledger: the header's count, keys a version, ascending.
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| e.table(
+            &table("a", &COLS_A),
+            1,
+            [0, 0, 1]
+        )),
+        no("an export's frame out of its place")
+    );
+    assert_eq!(
+        fed(&schema_header(0), SOURCE, &mut |e| e
+            .ledger(&3u64.to_be_bytes(), &[])),
+        no("an export's frame out of its place")
+    );
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| e.ledger(&[3; 4], &[])),
+        no("a ledger key other than a version")
+    );
+    assert_eq!(
+        fed(&schema_header(2), SOURCE, &mut |e| {
+            e.ledger(&3u64.to_be_bytes(), &[])?;
+            e.ledger(&3u64.to_be_bytes(), &[])
+        }),
+        no("ledger rows out of order")
+    );
+    // Tables: frames that decode, formats of their columns, names in
+    // order, none in a store without a schema.
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            e.ledger(&3u64.to_be_bytes(), &[])?;
+            e.table(b"\x01", 1, [])
+        }),
+        no("a table frame that does not decode")
+    );
+    for (format, since) in [(1, vec![0, 0]), (1, vec![0, 2, 0]), (1, vec![1, 0, 1])] {
+        assert_eq!(
+            fed(&h, SOURCE, &mut |e| {
+                e.ledger(&3u64.to_be_bytes(), &[])?;
+                e.table(&table("a", &COLS_A), format, since.iter().copied())
+            }),
+            no("a formats frame of another shape"),
+            "{since:?}"
+        );
+    }
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            e.ledger(&3u64.to_be_bytes(), &[])?;
+            e.table(&table("b", &COLS_B), 0, [0])?;
+            e.table_end()?;
+            e.table(&table("a", &COLS_A), 1, [0, 0, 1])
+        }),
+        no("tables out of name order")
+    );
+    let empty = Header {
+        version: 0,
+        digest: [0; 32],
+        source_len: 0,
+        ledger_rows: 0,
+        ..h
+    };
+    assert_eq!(
+        fed(&empty, b"", &mut |e| e.table(
+            &table("a", &COLS_A),
+            1,
+            [0, 0, 1]
+        )),
+        no("a table of a store without a schema")
+    );
+    // Rows: whole, marked, decoding as the table's columns.
+    let good = row(&COLS_A, &[Value::Uint(1), Value::Null, Value::Null]);
+    for (bad, why) in [
+        (vec![], "a row without its marker"),
+        (
+            [&[2u8][..], &good[1..]].concat(),
+            "a row without its marker",
+        ),
+        (
+            good[..good.len() - 1].to_vec(),
+            "a row's value that does not decode",
+        ),
+        (
+            [&good[..], &[0]].concat(),
+            "a row with bytes past its values",
+        ),
+    ] {
+        assert_eq!(
+            fed(&h, SOURCE, &mut |e| {
+                at_rows(e)?;
+                e.row(&bad)
+            }),
+            no(why),
+            "{bad:?}"
+        );
+    }
+    // Blobs: ids ascending, named, their bytes their id's in the
+    // canonical split.
+    let one = sha256(b"one");
+    let two = sha256(b"two");
+    let (lo, hi, hi_bytes) = if one < two {
+        (one, two, b"two")
+    } else {
+        (two, one, b"one")
+    };
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            at_blobs(e)?;
+            e.blob(&sha256(b""), 0, 1)?;
+            e.blob(&sha256(b""), 0, 1)
+        }),
+        no("blobs out of id order")
+    );
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            at_blobs(e)?;
+            e.blob(&hi, 3, 1)?;
+            e.data(hi_bytes)?;
+            e.blob(&lo, 3, 1)
+        }),
+        no("blobs out of id order")
+    );
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            at_blobs(e)?;
+            e.blob(&one, 3, 0)
+        }),
+        no("a blob no row names")
+    );
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            at_blobs(e)?;
+            e.blob(&one, 0, 1)
+        }),
+        no("a blob whose bytes are not its id's")
+    );
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            at_blobs(e)?;
+            e.blob(&one, 3, 1)?;
+            e.data(b"owe")
+        }),
+        no("a blob whose bytes are not its id's")
+    );
+    // A short frame mid-blob, through either path.
+    let long = sha256(&vec![5u8; DATA_MAX + 1]);
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            at_blobs(e)?;
+            e.blob(&long, DATA_MAX as u64 + 1, 1)?;
+            e.data(&[5; 10])?;
+            e.commit()
+        }),
+        no("a commit of no piece")
+    );
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            at_blobs(e)?;
+            e.blob(&long, DATA_MAX as u64 + 1, 1)?;
+            e.data(&[5; 10])?;
+            e.piece().map(|_| ())
+        }),
+        no("a piece after part of one")
+    );
+    assert_eq!(
+        fed(&h, SOURCE, &mut |e| {
+            at_blobs(e)?;
+            e.blob(&long, DATA_MAX as u64 + 1, 1)?;
+            e.piece()?;
+            e.data(&[5; 10])
+        }),
+        no("data into a lent piece")
+    );
+    // The heads count a blob otherwise than the rows name it.
+    let mut fs = frames(&[b"one"]);
+    for (k, b) in fs.0.iter_mut() {
+        if *k == KIND_BLOB {
+            b[48] = 2;
+        }
+    }
+    assert_eq!(encoded(&fs, 0), nov("blob references other than the rows'"));
+    // A blob's bytes changed: not its id's.
+    let mut fs = frames(&[b"one"]);
+    for (k, b) in fs.0.iter_mut() {
+        if *k == KIND_DATA {
+            b[0] ^= 1;
+        }
+    }
+    assert_eq!(encoded(&fs, 1), nov("a blob whose bytes are not its id's"));
+    assert_eq!(encoded(&fs, 0), nov("a blob whose bytes are not its id's"));
+    // The index: each blob, in order, its length its own.
+    let large = big();
+    let fs = frames(&[b"one", &large, b""]);
+    assert_eq!(
+        encoded_with(&fs, 0, |b| b.swap(0, 1)),
+        nov("an index other than the blobs'")
+    );
+    assert_eq!(
+        encoded_with(&fs, 0, |b| b[0].1 += 1),
+        nov("an index other than the blobs'")
+    );
+    assert_eq!(
+        encoded_with(&fs, 0, |b| {
+            b.pop();
+        }),
+        nov("an index short of the blobs")
+    );
+    assert_eq!(
+        encoded_with(&fs, 0, |b| b.push(b[0])),
+        nov("an index past the blobs")
+    );
+    // The fixture itself, every way, reads back.
+    for split in [0, 1, DATA_MAX] {
+        read_all(&encoded(&fs, split).unwrap()).unwrap();
+    }
+}
+
 /// The refusal of `b`; one accepted fails, showing its summary.
 fn refused(b: &[u8]) -> ExportError {
     read_all(b).unwrap_err()

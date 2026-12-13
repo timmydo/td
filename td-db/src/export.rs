@@ -1,7 +1,8 @@
 //! Logical export (DESIGN.md §17): a store's logical state at one
 //! snapshot as a canonical stream of chained frames, read back by
-//! `verify-export` and `import`. The executor that knows the schema
-//! writes the tables' part; this module holds the framing, the
+//! `verify-export` and `import`. This module holds the framing, the
+//! [`Encoder`] every writer of a stream feeds (the server's executor,
+//! which knows the schema, and converters from other stores), the
 //! reader that checks a stream as it comes, and random access to its
 //! blobs by their index.
 //!
@@ -313,6 +314,530 @@ impl<'s> Writer<'s> {
         self.frame(KIND_TRAILER, &b)?;
         Ok(sha)
     }
+}
+
+/// Where an [`Encoder`] stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Ledger,
+    Tables,
+    Rows,
+    Blobs,
+    Index,
+}
+
+/// What a whole encoded stream held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Encoded {
+    /// Frames, the trailer included, and bytes.
+    pub frames: u64,
+    pub bytes: u64,
+    pub counts: Counts,
+    pub sha256: [u8; 32],
+}
+
+/// [`Encoder::blobs_end`]'s refusal of a stream whose content is not
+/// the state its header names: the one refusal that says the feeder's
+/// two passes disagree, not that its input was malformed.
+pub const STATE_MISMATCH: &str = "an export's content is not the state its header names";
+
+/// The writer's side of the stream's content (DESIGN.md §17), over a
+/// [`Writer`]: the frames in their order, the rows packed into frames
+/// as [`read`] requires, blob data split at [`DATA_MAX`], the index's
+/// offsets placed from the blobs' lengths, and the state digest
+/// recomputed from what it writes and held to the header's. Whoever
+/// knows the state feeds it: the server's executor from a snapshot,
+/// a converter from another store.
+///
+/// It refuses, before writing it, everything [`read`] refuses that one
+/// call can show: a header whose schema is not one or whose source is
+/// not the one given, ledger rows other than the header's count or out
+/// of key order, a table frame or formats frame that does not decode,
+/// tables out of name order, a row that does not decode as its table's
+/// columns, blobs out of id order or named by no row, data in another
+/// split or not hashing to its blob's id. What only the whole stream
+/// shows it refuses at the first call that can: blob references other
+/// than the rows' and a state other than the header's at
+/// [`Encoder::blobs_end`], before the blobs' end frame; an index other
+/// than the blobs' at [`Encoder::finish`], before the trailer. A
+/// refusal leaves the stream unfinished; its bytes are not an export.
+/// `body` is the frame scratch, at least [`BODY_MAX`] bytes; nothing
+/// else is held.
+pub struct Encoder<'s, 'b> {
+    w: Writer<'s>,
+    check: Canon,
+    state: [u8; 32],
+    body: &'b mut [u8],
+    used: usize,
+    counts: Counts,
+    stage: Stage,
+    /// Whether the store has a schema (a version), so tables.
+    schema: bool,
+    /// Ledger rows still owed, and the last one's key.
+    ledger_left: u32,
+    last_key: Option<u64>,
+    /// The last table's name, for their order, and its column types,
+    /// which its rows decode as.
+    last_table: ([u8; NAME_MAX], usize, bool),
+    types: [(Type, bool); TABLE_COLUMNS],
+    ncols: usize,
+    /// The current blob: its id, its bytes still owed, their hash, and
+    /// whether its scratch is lent by [`Encoder::piece`].
+    blob: [u8; 32],
+    left: u64,
+    blob_sha: Sha256,
+    lent: bool,
+    last_blob: Option<[u8; 32]>,
+    /// Blob references, the rows' and the blob heads', as sums of terms.
+    named: u128,
+    counted: u128,
+    /// The blobs' id-and-offset pairs as their frames lie and as the
+    /// index gives them.
+    by_blobs: Sha256,
+    by_index: Sha256,
+    /// Where the next blob's frame lies, as the index places it.
+    next_blob: u64,
+    indexed: u64,
+}
+
+impl<'s, 'b> Encoder<'s, 'b> {
+    /// Begin the stream: its header and the schema `source` in pieces.
+    /// `header`'s source length and digest must be `source`'s, and a
+    /// store without a schema (version 0) has no source and no ledger.
+    pub fn new(
+        sink: &'s mut dyn FnMut(&[u8]) -> Result<(), Error>,
+        body: &'b mut [u8],
+        header: &Header,
+        source: &[u8],
+    ) -> Result<Self, Error> {
+        if body.len() < BODY_MAX {
+            return Err(Error::Invalid("an export's scratch under a frame"));
+        }
+        if usize::try_from(header.source_len).ok() != Some(source.len()) {
+            return Err(Error::Invalid("a header whose source is not the one given"));
+        }
+        if source.len() > SOURCE_MAX {
+            return Err(Error::Invalid("a schema source past 1 MiB"));
+        }
+        let schema = header.version != 0;
+        if schema == source.is_empty()
+            || (!schema && (header.digest != [0; 32] || header.ledger_rows != 0))
+        {
+            return Err(Error::Invalid("a header whose schema is not one"));
+        }
+        if schema {
+            let mut h = Sha256::new();
+            h.update(source);
+            if h.finalize() != header.digest {
+                return Err(Error::Invalid("a source other than the header's digest"));
+            }
+        }
+        let mut check = Canon::new(STATE_TAG);
+        check.u64(header.version);
+        check.bytes(&header.digest);
+        let mut w = Writer::new(sink);
+        w.frame(KIND_HEADER, &header.encode())?;
+        for piece in source.chunks(BODY_MAX) {
+            w.frame(KIND_SOURCE, piece)?;
+        }
+        Ok(Self {
+            w,
+            check,
+            state: header.state,
+            body,
+            used: 0,
+            counts: Counts::default(),
+            stage: if header.ledger_rows > 0 {
+                Stage::Ledger
+            } else {
+                Stage::Tables
+            },
+            schema,
+            ledger_left: header.ledger_rows,
+            last_key: None,
+            last_table: ([0; NAME_MAX], 0, false),
+            types: [(Type::Bool, false); TABLE_COLUMNS],
+            ncols: 0,
+            blob: [0; 32],
+            left: 0,
+            blob_sha: Sha256::new(),
+            lent: false,
+            last_blob: None,
+            named: 0,
+            counted: 0,
+            by_blobs: Sha256::new(),
+            by_index: Sha256::new(),
+            next_blob: 0,
+            indexed: 0,
+        })
+    }
+
+    fn order(&self, want: Stage) -> Result<(), Error> {
+        if self.stage == want {
+            Ok(())
+        } else {
+            Err(Error::Invalid("an export's frame out of its place"))
+        }
+    }
+
+    /// A ledger row: its key, `version:u64` big endian, and its value;
+    /// as many as the header says, keys ascending.
+    pub fn ledger(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error> {
+        self.order(Stage::Ledger)?;
+        let k = match <[u8; 8]>::try_from(key) {
+            Ok(k) => u64::from_be_bytes(k),
+            Err(_) => return Err(Error::Invalid("a ledger key other than a version")),
+        };
+        if self.last_key.is_some_and(|last| last >= k) {
+            return Err(Error::Invalid("ledger rows out of order"));
+        }
+        let n = key.len().saturating_add(value.len());
+        let body = self
+            .body
+            .get_mut(..n)
+            .filter(|_| n <= BODY_MAX)
+            .ok_or(Error::Invalid("a ledger row past a frame"))?;
+        let (kd, vd) = body.split_at_mut(key.len());
+        kd.copy_from_slice(key);
+        vd.copy_from_slice(value);
+        self.w.frame(KIND_LEDGER, body)?;
+        self.last_key = Some(k);
+        self.ledger_left -= 1;
+        if self.ledger_left == 0 {
+            self.stage = Stage::Tables;
+        }
+        Ok(())
+    }
+
+    /// A table: its frame's body (the digest's own bytes), then its
+    /// formats frame of `format` and each column's `since`, in its
+    /// table frame's order. Both frames are checked before either is
+    /// written.
+    pub fn table(
+        &mut self,
+        table: &[u8],
+        format: u16,
+        since: impl IntoIterator<Item = u16>,
+    ) -> Result<(), Error> {
+        self.order(Stage::Tables)?;
+        if !self.schema {
+            return Err(Error::Invalid("a table of a store without a schema"));
+        }
+        let t = Table::parse(table).ok_or(Error::Invalid("a table frame that does not decode"))?;
+        let name = t.name.as_bytes();
+        let (prev, plen, any) = &self.last_table;
+        if *any && name <= prev.get(..*plen).unwrap_or_default() {
+            return Err(Error::Invalid("tables out of name order"));
+        }
+        let scratch = self
+            .body
+            .get_mut(..BODY_MAX)
+            .ok_or(Error::Invalid("a formats frame"))?;
+        let mut n = 0usize;
+        for f in core::iter::once(format).chain(since) {
+            scratch
+                .get_mut(n..n + 2)
+                .ok_or(Error::Invalid("a formats frame past a frame"))?
+                .copy_from_slice(&f.to_be_bytes());
+            n += 2;
+        }
+        let formats = scratch.get(..n).unwrap_or_default();
+        let ncols = t.columns().len();
+        if Formats::parse(formats, ncols).is_none() {
+            return Err(Error::Invalid("a formats frame of another shape"));
+        }
+        let mut last = [0u8; NAME_MAX];
+        last.get_mut(..name.len())
+            .ok_or(Error::Invalid("a table's name"))?
+            .copy_from_slice(name);
+        let mut types = [(Type::Bool, false); TABLE_COLUMNS];
+        for (d, c) in types.iter_mut().zip(t.columns()) {
+            *d = (c.ty, c.nullable);
+        }
+        self.w.frame(KIND_TABLE, table)?;
+        self.check.bytes(table);
+        self.counts.tables += 1;
+        self.w.frame(KIND_FORMATS, formats)?;
+        self.last_table = (last, name.len(), true);
+        self.types = types;
+        self.ncols = ncols;
+        self.used = 0;
+        self.stage = Stage::Rows;
+        Ok(())
+    }
+
+    fn flush_rows(&mut self) -> Result<(), Error> {
+        if self.used > 0 {
+            let body = self
+                .body
+                .get(..self.used)
+                .ok_or(Error::Invalid("a rows frame"))?;
+            self.w.frame(KIND_ROWS, body)?;
+            self.check.bytes(body);
+            self.used = 0;
+        }
+        Ok(())
+    }
+
+    /// A row of the last table in its canonical bytes: `01` and each
+    /// column's value (`digest::put_value`), in primary key order; it
+    /// must decode as the table's columns, exactly. Rows are packed
+    /// whole, a frame started only when the row would not fit the one
+    /// before.
+    pub fn row(&mut self, row: &[u8]) -> Result<(), Error> {
+        self.order(Stage::Rows)?;
+        if row.len() > BODY_MAX {
+            return Err(Error::Invalid("a row past a frame"));
+        }
+        if row.first() != Some(&1) {
+            return Err(Error::Invalid("a row without its marker"));
+        }
+        let mut at = 1usize;
+        let mut named = 0u128;
+        for &(ty, nullable) in self.types.iter().take(self.ncols) {
+            let rest = row.get(at..).unwrap_or_default();
+            let (v, n) = digest::decode_value(ty, nullable, rest)
+                .map_err(|_| Error::Invalid("a row's value that does not decode"))?;
+            if let Value::Blob(id) = v {
+                named = named.wrapping_add(ref_term(id));
+            }
+            at += n;
+        }
+        if at != row.len() {
+            return Err(Error::Invalid("a row with bytes past its values"));
+        }
+        if self.used + row.len() > BODY_MAX {
+            self.flush_rows()?;
+        }
+        self.body
+            .get_mut(self.used..self.used + row.len())
+            .ok_or(Error::Invalid("a rows frame"))?
+            .copy_from_slice(row);
+        self.used += row.len();
+        self.named = self.named.wrapping_add(named);
+        self.counts.rows += 1;
+        Ok(())
+    }
+
+    /// The last table's rows ended.
+    pub fn table_end(&mut self) -> Result<(), Error> {
+        self.order(Stage::Rows)?;
+        self.flush_rows()?;
+        self.w.frame(KIND_END, END)?;
+        self.check.bytes(END);
+        self.stage = Stage::Tables;
+        Ok(())
+    }
+
+    /// The tables ended; the blobs follow.
+    pub fn tables_end(&mut self) -> Result<(), Error> {
+        self.order(Stage::Tables)?;
+        self.w.frame(KIND_END, END)?;
+        self.check.bytes(END);
+        self.next_blob = self.w.offset();
+        self.stage = Stage::Blobs;
+        Ok(())
+    }
+
+    /// A blob, in id order, named by `refs` of the rows; its `length`
+    /// bytes follow by [`Encoder::data`] or [`Encoder::piece`].
+    pub fn blob(&mut self, id: &[u8; 32], length: u64, refs: u64) -> Result<(), Error> {
+        self.order(Stage::Blobs)?;
+        if self.left != 0 || self.used != 0 {
+            return Err(Error::Invalid("a blob before the last one's bytes"));
+        }
+        if self.last_blob.is_some_and(|l| l >= *id) {
+            return Err(Error::Invalid("blobs out of id order"));
+        }
+        if refs == 0 {
+            return Err(Error::Invalid("a blob no row names"));
+        }
+        if length == 0 && *id != empty_id() {
+            return Err(Error::Invalid("a blob whose bytes are not its id's"));
+        }
+        let body = blob_body(id, length, refs);
+        let at = self.w.offset();
+        self.w.frame(KIND_BLOB, &body)?;
+        pair(&mut self.by_blobs, id, at);
+        self.check.bytes(&body);
+        self.counted = self
+            .counted
+            .wrapping_add(ref_term(id).wrapping_mul(u128::from(refs)));
+        self.counts.blobs += 1;
+        self.counts.blob_bytes = self.counts.blob_bytes.saturating_add(length);
+        self.last_blob = Some(*id);
+        self.blob = *id;
+        self.blob_sha = Sha256::new();
+        self.left = length;
+        Ok(())
+    }
+
+    /// More of the current blob's bytes, in pieces of any size: framed
+    /// at [`DATA_MAX`], the last frame once the blob is whole. Not
+    /// mixed with [`Encoder::piece`].
+    pub fn data(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
+        self.order(Stage::Blobs)?;
+        if self.lent {
+            return Err(Error::Invalid("data into a lent piece"));
+        }
+        let owed = self.left.saturating_sub(self.used as u64);
+        if bytes.len() as u64 > owed {
+            return Err(Error::Invalid("a blob's data past its length"));
+        }
+        while !bytes.is_empty() {
+            let room = DATA_MAX - self.used;
+            let n = room.min(bytes.len());
+            let (piece, rest) = bytes.split_at(n);
+            self.body
+                .get_mut(self.used..self.used + n)
+                .ok_or(Error::Invalid("a data frame"))?
+                .copy_from_slice(piece);
+            self.used += n;
+            bytes = rest;
+            if self.used == DATA_MAX || self.used as u64 == self.left {
+                self.write_data()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The scratch for the current blob's next frame, exactly the bytes
+    /// it takes: [`DATA_MAX`] but the last. Filled, it is written by
+    /// [`Encoder::commit`]. Not mixed with a partly given
+    /// [`Encoder::data`].
+    pub fn piece(&mut self) -> Result<&mut [u8], Error> {
+        self.order(Stage::Blobs)?;
+        if self.used != 0 || self.lent {
+            return Err(Error::Invalid("a piece after part of one"));
+        }
+        if self.left == 0 {
+            return Err(Error::Invalid("a piece past a blob's length"));
+        }
+        let want = usize::try_from(self.left.min(DATA_MAX as u64)).unwrap_or(DATA_MAX);
+        self.used = want;
+        self.lent = true;
+        self.body
+            .get_mut(..want)
+            .ok_or(Error::Invalid("a data frame"))
+    }
+
+    /// Write the data frame [`Encoder::piece`] lent.
+    pub fn commit(&mut self) -> Result<(), Error> {
+        self.order(Stage::Blobs)?;
+        if !self.lent {
+            return Err(Error::Invalid("a commit of no piece"));
+        }
+        self.lent = false;
+        self.write_data()
+    }
+
+    /// The data frame in the scratch: a whole [`DATA_MAX`] or the
+    /// blob's last bytes, which with those before must hash to its id.
+    fn write_data(&mut self) -> Result<(), Error> {
+        let last = self.used as u64 == self.left;
+        if self.used == 0 || (self.used != DATA_MAX && !last) {
+            return Err(Error::Invalid("a blob's data in another split"));
+        }
+        let body = self
+            .body
+            .get(..self.used)
+            .ok_or(Error::Invalid("a data frame"))?;
+        self.blob_sha.update(body);
+        if last {
+            let sha = core::mem::replace(&mut self.blob_sha, Sha256::new()).finalize();
+            if sha != self.blob {
+                return Err(Error::Invalid("a blob whose bytes are not its id's"));
+            }
+        }
+        self.w.frame(KIND_DATA, body)?;
+        self.left -= self.used as u64;
+        self.used = 0;
+        Ok(())
+    }
+
+    /// The blobs ended. Their references must be the rows' and the
+    /// state digest of everything written the header's, else the
+    /// stream is refused before the blobs' end frame, the latter with
+    /// [`STATE_MISMATCH`].
+    pub fn blobs_end(&mut self) -> Result<(), Error> {
+        self.order(Stage::Blobs)?;
+        if self.left != 0 || self.used != 0 || self.lent {
+            return Err(Error::Invalid("a blob shorter than its length"));
+        }
+        if self.named != self.counted {
+            return Err(Error::Invalid("blob references other than the rows'"));
+        }
+        let mut check = core::mem::replace(&mut self.check, Canon::new(STATE_TAG));
+        check.bytes(END);
+        if check.finish() != self.state {
+            return Err(Error::Invalid(STATE_MISMATCH));
+        }
+        self.w.frame(KIND_END, END)?;
+        self.counts.index_at = self.w.offset();
+        self.stage = Stage::Index;
+        Ok(())
+    }
+
+    /// The index's next entry: each blob again in id order, with its
+    /// length, which places its frame.
+    pub fn index(&mut self, id: &[u8; 32], length: u64) -> Result<(), Error> {
+        self.order(Stage::Index)?;
+        if self.indexed >= self.counts.blobs {
+            return Err(Error::Invalid("an index past the blobs"));
+        }
+        let e = index_entry(id, self.next_blob);
+        self.body
+            .get_mut(self.used..self.used + ENTRY)
+            .ok_or(Error::Invalid("an index frame"))?
+            .copy_from_slice(&e);
+        pair(&mut self.by_index, id, self.next_blob);
+        self.used += ENTRY;
+        self.indexed += 1;
+        self.next_blob = self.next_blob.saturating_add(blob_frames_len(length));
+        if self.used == INDEX_ENTRIES * ENTRY {
+            self.flush_index()?;
+        }
+        Ok(())
+    }
+
+    fn flush_index(&mut self) -> Result<(), Error> {
+        if self.used > 0 {
+            let body = self
+                .body
+                .get(..self.used)
+                .ok_or(Error::Invalid("an index frame"))?;
+            self.w.frame(KIND_INDEX, body)?;
+            self.used = 0;
+        }
+        Ok(())
+    }
+
+    /// The trailer, once every blob is indexed where its frame lies:
+    /// what was written.
+    pub fn finish(mut self) -> Result<Encoded, Error> {
+        self.order(Stage::Index)?;
+        if self.indexed != self.counts.blobs {
+            return Err(Error::Invalid("an index short of the blobs"));
+        }
+        let by_blobs = core::mem::replace(&mut self.by_blobs, Sha256::new()).finalize();
+        let by_index = core::mem::replace(&mut self.by_index, Sha256::new()).finalize();
+        if by_blobs != by_index {
+            return Err(Error::Invalid("an index other than the blobs'"));
+        }
+        self.flush_index()?;
+        let sha256 = self.w.trailer(&self.counts)?;
+        Ok(Encoded {
+            frames: self.w.frames(),
+            bytes: self.w.offset(),
+            counts: self.counts,
+            sha256,
+        })
+    }
+}
+
+/// The empty blob's id.
+fn empty_id() -> [u8; 32] {
+    Sha256::new().finalize()
 }
 
 /// Why a stream was refused.

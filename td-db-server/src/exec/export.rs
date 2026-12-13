@@ -8,6 +8,11 @@
 //! written, and an export whose bytes are not the state the header
 //! names is refused: the same state yields the same bytes.
 //!
+//! The framing, the packing of rows and blob data into frames, the
+//! index's offsets and the check against the header's digest are
+//! `td_db::export::Encoder`'s, which a converter from another store
+//! shares.
+//!
 //! Memory: the state digest's, then a frame's body, a row's canonical
 //! bytes and a key and a row, from the caller's budget; the executor's
 //! own. Nothing grows with the store.
@@ -19,14 +24,10 @@ use td_alloc::{Budget, BudgetVec};
 use td_db::blob::{self, Head as BlobHead, BLOBS};
 use td_db::btree::{Budget as Rows, Direction, Start, Step};
 use td_db::db::Snapshot;
-use td_db::digest::{self, Canon, STATE_TAG};
+use td_db::digest;
 use td_db::engine::SCHEMA_LEDGER;
 use td_db::error::Error;
-use td_db::export::{
-    blob_body, blob_frames_len, index_entry, Counts, Header, Writer, BODY_MAX, DATA_MAX, END,
-    ENTRY, INDEX_ENTRIES, KIND_BLOB, KIND_DATA, KIND_END, KIND_FORMATS, KIND_HEADER, KIND_INDEX,
-    KIND_LEDGER, KIND_ROWS, KIND_SOURCE, KIND_TABLE,
-};
+use td_db::export::{Counts, Encoder, Header, BODY_MAX, STATE_MISMATCH};
 use td_db::io::{Clock, Storage};
 use td_db::key::KEY_MAX;
 use td_db::row::ROW_MAX;
@@ -97,19 +98,17 @@ pub fn table_frame(s: &Schema<'_>, t: u32, out: &mut [u8]) -> Option<usize> {
     (!o.over).then_some(o.len)
 }
 
-/// A bug guard: the bytes written are not the state digested.
-const ANOTHER_STATE: ExecError =
-    ExecError::Invalid("an export's tables are not the state it digested");
-
 fn store(e: Error) -> ExecError {
     ExecError::Store(e)
 }
 
-/// Write the export of `snap` to `sink` (DESIGN.md §17). `exec` is the
-/// store's schema's executor, none for a store without one; `of` names
-/// the store. `alive` is asked every [`ALIVE_ROWS`] rows and before each
-/// blob's piece and index entry; false ends it, refused. A row that
-/// does not decode refuses the export, as it refuses the state digest.
+/// Write the export of `snap` to `sink` (DESIGN.md §17), through
+/// `td_db::export::Encoder`, which packs the frames and holds what it
+/// writes to the header's state digest. `exec` is the store's schema's
+/// executor, none for a store without one; `of` names the store.
+/// `alive` is asked every [`ALIVE_ROWS`] rows and before each blob's
+/// piece and index entry; false ends it, refused. A row that does not
+/// decode refuses the export, as it refuses the state digest.
 pub fn export<S: Storage, C: Clock>(
     mut exec: Option<&mut Executor<'_>>,
     snap: &Snapshot<'_, S, C>,
@@ -157,51 +156,35 @@ pub fn export<S: Storage, C: Clock>(
         ledger_rows,
     };
     let mut fb = BudgetVec::filled(budget, BODY_MAX, 0u8).map_err(|_| super::ALLOC)?;
-    let mut w = Writer::new(sink);
-    w.frame(KIND_HEADER, &header.encode()).map_err(store)?;
-    for piece in source.chunks(BODY_MAX) {
-        w.frame(KIND_SOURCE, piece).map_err(store)?;
-    }
+    let mut w = Encoder::new(sink, &mut fb, &header, source).map_err(store)?;
     if exec.is_some() {
-        digest::each_row(snap, SCHEMA_LEDGER, |k, v| {
-            let n = k.len() + v.len();
-            let body = fb.get_mut(..n).ok_or(Error::Invalid("a ledger row"))?;
-            let (dk, dv) = body.split_at_mut(k.len());
-            dk.copy_from_slice(k);
-            dv.copy_from_slice(v);
-            w.frame(KIND_LEDGER, body)
-        })
-        .map_err(store)?;
+        digest::each_row(snap, SCHEMA_LEDGER, |k, v| w.ledger(k, v)).map_err(store)?;
     }
-    let mut check = Canon::new(STATE_TAG);
-    check.u64(version);
-    check.bytes(&schema_digest);
-    let mut c = Counts::default();
     if let Some(ex) = exec {
-        let (tables, rows) = ex.export_tables(snap, budget, alive, &mut w, &mut fb, &mut check)?;
-        c.tables = tables;
-        c.rows = rows;
+        ex.export_tables(snap, budget, alive, &mut w)?;
     }
-    w.frame(KIND_END, END).map_err(store)?;
-    check.bytes(END);
-    let blob_start = w.offset();
-    let (blobs, bytes) = export_blobs(snap, alive, &mut w, &mut fb, &mut check)?;
-    c.blobs = blobs;
-    c.blob_bytes = bytes;
-    w.frame(KIND_END, END).map_err(store)?;
-    check.bytes(END);
-    if check.finish() != state {
-        return Err(ANOTHER_STATE);
-    }
-    c.index_at = w.offset();
-    export_index(snap, blob_start, alive, &mut w, &mut fb)?;
-    let sha256 = w.trailer(&c).map_err(store)?;
+    w.tables_end().map_err(store)?;
+    export_blobs(snap, alive, &mut w)?;
+    w.blobs_end().map_err(|e| match e {
+        // A bug guard: the bytes written are not the state digested.
+        Error::Invalid(m) if m == STATE_MISMATCH => {
+            ExecError::Invalid("an export's tables are not the state it digested")
+        }
+        e => store(e),
+    })?;
+    each_blob(snap, |id, length, _| {
+        if !alive() {
+            return Err(STOPPED);
+        }
+        w.index(id, length).map_err(store)
+    })?;
+    let e = w.finish().map_err(store)?;
     Ok(Exported {
         header,
-        frames: w.frames(),
-        bytes: w.offset(),
-        counts: c,
-        sha256,
+        frames: e.frames,
+        bytes: e.bytes,
+        counts: e.counts,
+        sha256: e.sha256,
     })
 }
 
@@ -248,19 +231,15 @@ fn each_blob<S: Storage, C: Clock>(
     }
 }
 
-/// Each blob's frame and data, in id order: their count and bytes.
+/// Each blob's frame and data, in id order, a frame's piece read at a
+/// time into the encoder's scratch.
 fn export_blobs<S: Storage, C: Clock>(
     snap: &Snapshot<'_, S, C>,
     alive: &dyn Fn() -> bool,
-    w: &mut Writer<'_>,
-    fb: &mut [u8],
-    check: &mut Canon,
-) -> Result<(u64, u64), ExecError> {
-    let (mut n, mut bytes) = (0u64, 0u64);
+    w: &mut Encoder<'_, '_>,
+) -> Result<(), ExecError> {
     each_blob(snap, |id, length, refs| {
-        let body = blob_body(id, length, refs);
-        w.frame(KIND_BLOB, &body).map_err(store)?;
-        check.bytes(&body);
+        w.blob(id, length, refs).map_err(store)?;
         let reader = snap
             .blob(id)
             .map_err(store)?
@@ -270,56 +249,17 @@ fn export_blobs<S: Storage, C: Clock>(
             if !alive() {
                 return Err(STOPPED);
             }
-            let want = usize::try_from((length - at).min(DATA_MAX as u64)).unwrap_or(DATA_MAX);
-            let piece = fb.get_mut(..want).ok_or(super::ALLOC)?;
+            let piece = w.piece().map_err(store)?;
+            let want = piece.len();
             let got = reader.read(at, piece).map_err(store)?;
             if got != want {
                 return Err(ExecError::Invalid("a blob shorter than its head"));
             }
-            w.frame(KIND_DATA, piece).map_err(store)?;
+            w.commit().map_err(store)?;
             at += want as u64;
         }
-        n += 1;
-        bytes = bytes.saturating_add(length);
         Ok(())
-    })?;
-    Ok((n, bytes))
-}
-
-/// The index: each blob's id and the offset of its frame, which a blob
-/// of a given length places exactly, from `start`. `alive` is asked
-/// before each entry, as the blobs' pass asks it before each piece.
-fn export_index<S: Storage, C: Clock>(
-    snap: &Snapshot<'_, S, C>,
-    start: u64,
-    alive: &dyn Fn() -> bool,
-    w: &mut Writer<'_>,
-    fb: &mut [u8],
-) -> Result<(), ExecError> {
-    let mut at = start;
-    let mut used = 0usize;
-    each_blob(snap, |id, length, _| {
-        if !alive() {
-            return Err(STOPPED);
-        }
-        let e = index_entry(id, at);
-        fb.get_mut(used..used + ENTRY)
-            .ok_or(super::ALLOC)?
-            .copy_from_slice(&e);
-        used += ENTRY;
-        at = at.saturating_add(blob_frames_len(length));
-        if used == INDEX_ENTRIES * ENTRY {
-            w.frame(KIND_INDEX, fb.get(..used).unwrap_or_default())
-                .map_err(store)?;
-            used = 0;
-        }
-        Ok(())
-    })?;
-    if used > 0 {
-        w.frame(KIND_INDEX, fb.get(..used).unwrap_or_default())
-            .map_err(store)?;
-    }
-    Ok(())
+    })
 }
 
 /// A canonical row being written into a buffer.
@@ -342,23 +282,20 @@ impl Out<'_> {
 }
 
 impl Executor<'_> {
-    /// Each table in name order: its frame, its rows in primary key
-    /// order, a rows frame at a time in `fb`, and its end; digested into
-    /// `check` as written. The tables and rows.
+    /// Each table in name order to `w`: its frame and formats, its rows
+    /// in primary key order, and its end.
     fn export_tables<S: Storage, C: Clock>(
         &mut self,
         snap: &Snapshot<'_, S, C>,
         budget: &Budget,
         alive: &dyn Fn() -> bool,
-        w: &mut Writer<'_>,
-        fb: &mut [u8],
-        check: &mut Canon,
-    ) -> Result<(u64, u64), ExecError> {
+        w: &mut Encoder<'_, '_>,
+    ) -> Result<(), ExecError> {
         let s = self.s;
         let order = by_name(s, budget)?;
+        let mut canon = BudgetVec::filled(budget, CANON_ROW, 0u8).map_err(|_| super::ALLOC)?;
         let mut key = BudgetVec::filled(budget, KEY_MAX, 0u8).map_err(|_| super::ALLOC)?;
         let mut row = BudgetVec::filled(budget, ROW_MAX, 0u8).map_err(|_| super::ALLOC)?;
-        let mut canon = BudgetVec::filled(budget, CANON_ROW, 0u8).map_err(|_| super::ALLOC)?;
         let cx = Ctx {
             args: &Args::EMPTY,
             uploads: &[],
@@ -384,35 +321,24 @@ impl Executor<'_> {
             Fail::Sink(e) => e,
             _ => ExecError::Invalid("an export's read"),
         };
-        let (mut tables, mut rows) = (0u64, 0u64);
+        let mut rows = 0u64;
         for &t in order.iter() {
             let tbl = *s.tables().get(t as usize).ok_or(super::BAD)?;
             let tm = self.meta.table(t).map_err(fail)?;
-            // The table frame: the digest's own bytes.
-            let n = table_frame(s, t, fb).ok_or(super::BAD)?;
-            let body = fb.get(..n).ok_or(super::BAD)?;
-            w.frame(KIND_TABLE, body).map_err(store)?;
-            check.bytes(body);
-            tables += 1;
-            // Its row formats: the catalog's, not the digest's.
+            // The table frame, the digest's own bytes, and its row
+            // formats: the catalog's, not the digest's.
+            let n = table_frame(s, t, &mut canon).ok_or(super::BAD)?;
             let format = *self.c.formats().get(t as usize).ok_or(super::BAD)?;
-            let mut o = Out {
-                buf: &mut *fb,
-                len: 0,
-                over: false,
-            };
-            o.put(&format.to_be_bytes());
-            for col in tbl.columns.ids() {
-                let since = *self.c.since().get(col as usize).ok_or(super::BAD)?;
-                o.put(&since.to_be_bytes());
-            }
-            if o.over {
+            let since = self.c.since();
+            if tbl.columns.ids().any(|c| since.get(c as usize).is_none()) {
                 return Err(super::BAD);
             }
-            let n = o.len;
-            w.frame(KIND_FORMATS, fb.get(..n).ok_or(super::BAD)?)
+            let since = tbl
+                .columns
+                .ids()
+                .map(|c| since.get(c as usize).copied().unwrap_or(0));
+            w.table(canon.get(..n).ok_or(super::BAD)?, format, since)
                 .map_err(store)?;
-            let mut used = 0usize;
             let mut cur = a
                 .open(tm.tree, Direction::Forward, Start::Edge, Start::Edge)
                 .map_err(fail)?;
@@ -447,27 +373,12 @@ impl Executor<'_> {
                     return Err(ExecError::Invalid("a row past its canonical bound"));
                 }
                 let n = o.len;
-                if used + n > BODY_MAX {
-                    let body = fb.get(..used).ok_or(super::BAD)?;
-                    w.frame(KIND_ROWS, body).map_err(store)?;
-                    check.bytes(body);
-                    used = 0;
-                }
-                fb.get_mut(used..used + n)
-                    .ok_or(super::BAD)?
-                    .copy_from_slice(canon.get(..n).ok_or(super::BAD)?);
-                used += n;
+                w.row(canon.get(..n).ok_or(super::BAD)?).map_err(store)?;
             }
             a.close(cur);
-            if used > 0 {
-                let body = fb.get(..used).ok_or(super::BAD)?;
-                w.frame(KIND_ROWS, body).map_err(store)?;
-                check.bytes(body);
-            }
-            w.frame(KIND_END, END).map_err(store)?;
-            check.bytes(END);
+            w.table_end().map_err(store)?;
         }
         self.st.top = 0;
-        Ok((tables, rows))
+        Ok(())
     }
 }
