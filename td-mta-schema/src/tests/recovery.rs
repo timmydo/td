@@ -705,7 +705,6 @@ fn the_release_rewrites_what_postgres_rewrites() {
         assert_eq!(report, (6, 2));
         assert_eq!(release_port(m, e, OLD_EPOCH, NEW_EPOCH), Ok(report));
         assert_eq!(world(m, e), want);
-        let _ = db;
     });
 }
 
@@ -739,6 +738,15 @@ fn the_release_s_guards_refuse_and_apply_nothing() {
             (
                 "an all-zero new epoch",
                 vec![release(OLD_EPOCH, V::By(vec![0; 16]))],
+                refused(m, 0, "integrity"),
+            ),
+            (
+                "a negative utc, which release() refuses as Input",
+                vec![{
+                    let mut q = quarantine(OLD_EPOCH, ACCOUNT, sub.clone());
+                    q.1[4] = t(-1);
+                    q
+                }],
                 refused(m, 0, "integrity"),
             ),
             (

@@ -987,7 +987,9 @@ table replica_email_receipts {
 table replica_blob_identities {
     account bytes(16),
     id bytes(16),
-    length u32,
+    -- u64: replica_blob_add compares it with the blob's length, a u64
+    -- (map.rs WIDENED).
+    length u64,
     digest bytes(32),
     primary key (account, id),
     foreign key (account) references replica_accounts,

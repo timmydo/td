@@ -984,7 +984,7 @@ pub const TABLES: &[TableMap] = &[
         columns: &[
             c!("account", Same),
             c!("id", Same),
-            c!("length", U32),
+            c!("length", U64),
             c!("digest", Same),
         ],
         omitted: &[],
@@ -1112,6 +1112,9 @@ pub const WIDENED: &[(&str, &str, Width)] = &[
     // byte counts, and a search compares blob_search's with it.
     ("td_mta.blobs", "length", Width::U64),
     ("td_mta.blob_search", "body_length", Width::U64),
+    // replica_blob_add holds a reused body's identity to the blob's
+    // length, a u64.
+    ("td_mta.replica_blob_identities", "length", Width::U64),
     // blob_summaries' and blob_interpretations' body_length stay u32,
     // their own check's width: no statement compares them with
     // blobs.length or computes with them (td-mta compares them in

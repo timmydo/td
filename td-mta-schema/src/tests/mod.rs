@@ -11,6 +11,7 @@ mod jmap;
 mod lifecycle;
 mod queue;
 mod recovery;
+mod replica;
 mod service;
 mod statements;
 

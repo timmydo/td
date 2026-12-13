@@ -4,15 +4,15 @@
 -- and writes, then 4d's queue in two parts (outbound attempts and route
 -- health; the queue's lifecycle and uploads), then 4e's ACME, service
 -- materials, application log and maintenance, then its recovery release
--- and capacity counts. Each names the td-mta function and PostgreSQL it
--- replaces. A PostgreSQL publication (lock, receipt lookup, policy and
--- device check, state compare, write) becomes a snapshot read of the
--- queries here, the checks in td-mta, and one Txn whose first call is
--- publish_begin: its guards hold the snapshot's policy, device and
--- account sequence, so every later call of the Txn writes what the
--- snapshot decided. Every write of an account's mail rows advances its
--- sequence (its JMAP state), so an unchanged sequence is an unchanged
--- snapshot; each statement ported later must keep that.
+-- and capacity counts, then 4f's replica. Each names the td-mta function
+-- and PostgreSQL it replaces. A PostgreSQL publication (lock, receipt
+-- lookup, policy and device check, state compare, write) becomes a
+-- snapshot read of the queries here, the checks in td-mta, and one Txn
+-- whose first call is publish_begin: its guards hold the snapshot's
+-- policy, device and account sequence, so every later call of the Txn
+-- writes what the snapshot decided. Every write of an account's mail
+-- rows advances its sequence (its JMAP state), so an unchanged sequence
+-- is an unchanged snapshot; each statement ported later must keep that.
 --
 -- The write calls require `sequence = next`, which a call without a
 -- publish_begin naming the snapshot's sequence plus one fails. One
@@ -72,14 +72,17 @@ abort barrier = 15;
 
 -- postgres_mailboxes::list and every publication's
 -- `SELECT sequence,floor FROM td_mta.accounts WHERE id=$1 [FOR UPDATE]`.
-query account_state(account bytes(16)) for frontend, receive, relay, migadu, owner {
+query account_state(account bytes(16))
+        for frontend, receive, relay, migadu, owner, replica_publisher,
+            replica_reader {
     select sequence, floor from accounts where id = $account
 }
 
 -- `SELECT generation,version_id FROM td_mta.config_selection WHERE
 -- singleton=true FOR SHARE` (postgres_email_set, postgres_submissions,
 -- postgres_route_owners::lock_account_policy).
-query selection_state() for frontend, receive, relay, migadu, owner {
+query selection_state()
+        for frontend, receive, relay, migadu, owner, replica_reader {
     select generation, version_id from config_selection where singleton = true
 }
 
@@ -87,7 +90,8 @@ query selection_state() for frontend, receive, relay, migadu, owner {
 -- FROM td_mta.devices WHERE account=$1 AND id=$2 LIMIT 2`. td-mta checks
 -- the password against the snapshot; publish_begin holds the device
 -- unrevoked at commit.
-query device_credential(account bytes(16), device bytes(16)) for frontend, owner {
+query device_credential(account bytes(16), device bytes(16))
+        for frontend, owner, replica_reader {
     select salt, verifier, revoked_at from devices
     where account = $account and id = $device
 }
@@ -97,7 +101,7 @@ query device_credential(account bytes(16), device bytes(16)) for frontend, owner
 -- MAILBOXES' `selected` CTE: `SELECT id,name,parent_id,role,sort_order,
 -- subscribed,changed FROM td_mta.mailboxes WHERE account=$1 ORDER BY id
 -- LIMIT 257`.
-query mailbox_list(account bytes(16)) for frontend, owner {
+query mailbox_list(account bytes(16)) for frontend, owner, replica_reader {
     select id, name, parent_id, role, sort_order, subscribed, changed
     from mailboxes where account = $account
     order by key limit 257
@@ -117,7 +121,8 @@ query mailbox_list(account bytes(16)) for frontend, owner {
 -- rather than exists lookups beside each membership: 2.6 times fewer
 -- visits at production scale (the commit message has the numbers).
 query mailbox_tally(account bytes(16), seq u64, after_email bytes(16),
-                    after_mailbox bytes(16)) for frontend, owner {
+                    after_mailbox bytes(16))
+        for frontend, owner, replica_reader {
     select m.mailbox_id, m.email_id, e.thread_id,
         m.changed <= $seq and e.changed <= $seq and t.changed <= $seq
             as valid
@@ -130,7 +135,8 @@ query mailbox_tally(account bytes(16), seq u64, after_email bytes(16),
 }
 
 query keyword_tally(account bytes(16), after_email bytes(16),
-                    after_keyword text(255)) for frontend, owner {
+                    after_keyword text(255))
+        for frontend, owner, replica_reader {
     select email_id, keyword, changed from keywords
     where account = $account
         and (email_id, keyword) >= ($after_email, $after_keyword)
@@ -164,7 +170,8 @@ query flag_keywords(account bytes(16), ids [bytes(16); 256]) for frontend, owner
 -- td-mta's over the rows. Also the second query's affected mailboxes
 -- (WITH affected .. GROUP BY a.mailbox_id) and
 -- postgres_imports::reconcile's memberships of an email.
-query email_memberships(account bytes(16), ids [bytes(16); 15]) for frontend, owner {
+query email_memberships(account bytes(16), ids [bytes(16); 15])
+        for frontend, owner, replica_publisher {
     select e.id, m.mailbox_id, m.changed, b.changed as mailbox_changed
     from emails as e
         join memberships as m limit 257
@@ -324,7 +331,8 @@ command memberships_remove(account bytes(16), next u64, mailbox bytes(16),
 -- row_number() OVER (ORDER BY id)+$4-1,1,2,id`: td-mta passes the
 -- mailboxes in id order and `first`, the emails' change count.
 command mailboxes_touch(account bytes(16), next u64, first u32,
-                        mailboxes [bytes(16); 256]) for frontend, receive, owner {
+                        mailboxes [bytes(16); 256])
+        for frontend, receive, owner, replica_publisher {
     require one accounts where id = $account and sequence = $next else stale;
     for mailbox, n in $mailboxes {
         require one mailboxes where account = $account and id = mailbox
@@ -592,7 +600,7 @@ command recipients_add(account bytes(16), next u64, submission bytes(16),
 -- ORDER BY e.received_at ASC, e.id ASC: from (at, after) inclusive,
 -- td-mta passing the successor of the last row's key to continue.
 query email_page_asc(account bytes(16), at time, after bytes(16),
-                     upper time) for frontend, owner {
+                     upper time) for frontend, owner, replica_reader {
     select id, received_at, changed from emails using emails_received_asc
     where account = $account and (received_at, id) >= ($at, $after)
         and received_at <= $upper
@@ -600,7 +608,8 @@ query email_page_asc(account bytes(16), at time, after bytes(16),
 }
 
 query email_page_asc_in(account bytes(16), mailbox bytes(16), at time,
-                        after bytes(16), upper time) for frontend, owner {
+                        after bytes(16), upper time)
+        for frontend, owner, replica_reader {
     select e.id, e.received_at, e.changed, m.changed as membership_changed
     from emails as e using emails_received_asc
         join memberships as m
@@ -620,7 +629,7 @@ query email_page_asc_in(account bytes(16), mailbox bytes(16), at time,
 -- the last row's received_at past its id, then _desc from received_at
 -- less one.
 query email_page_desc(account bytes(16), upper time, lower time)
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select id, received_at, changed from emails using emails_received_order
     where account = $account and received_at <= $upper
         and received_at >= $lower
@@ -628,14 +637,14 @@ query email_page_desc(account bytes(16), upper time, lower time)
 }
 
 query email_page_desc_tie(account bytes(16), at time, after bytes(16))
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select id, received_at, changed from emails using emails_received_order
     where account = $account and received_at = $at and id > $after
     order by key limit 256 scan 4096
 }
 
 query email_page_desc_in(account bytes(16), mailbox bytes(16), upper time,
-                         lower time) for frontend, owner {
+                         lower time) for frontend, owner, replica_reader {
     select e.id, e.received_at, e.changed, m.changed as membership_changed
     from emails as e using emails_received_order
         join memberships as m
@@ -650,7 +659,8 @@ query email_page_desc_in(account bytes(16), mailbox bytes(16), upper time,
 }
 
 query email_page_desc_tie_in(account bytes(16), mailbox bytes(16), at time,
-                             after bytes(16)) for frontend, owner {
+                             after bytes(16))
+        for frontend, owner, replica_reader {
     select e.id, e.received_at, e.changed, m.changed as membership_changed
     from emails as e using emails_received_order
         join memberships as m
@@ -673,7 +683,7 @@ query email_page_desc_tie_in(account bytes(16), mailbox bytes(16), at time,
 -- mailbox order; td-mta groups them. An email with none has no row,
 -- where PostgreSQL's had empty arrays.
 query email_mailbox_prefixes(account bytes(16), ids [bytes(16); 16])
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select m.email_id, m.mailbox_id, m.changed, b.changed as mailbox_changed
     from emails as e
         join memberships as m limit 9
@@ -687,7 +697,7 @@ query email_mailbox_prefixes(account bytes(16), ids [bytes(16); 16])
 -- COLLATE "C")` over `.. LIMIT 9`; td-db's text order is bytewise, as
 -- COLLATE "C".
 query email_keyword_prefixes(account bytes(16), ids [bytes(16); 16])
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select k.email_id, k.keyword, k.changed
     from emails as e
         join keywords as k limit 9
@@ -775,7 +785,8 @@ query import_claims(account bytes(16), kind u8, locals [bytes(16); 256])
 -- Every text holding the term holds its prefix, so the candidates stay
 -- a superset that search_page verifies against the whole term.
 query search_candidate_blobs(account bytes(16), version u32,
-                             term text(4096)) for frontend, owner {
+                             term text(4096))
+        for frontend, owner, replica_reader {
     select blob_id from blob_search
     where account = $account and candidate_text contains $term
         and version = $version
@@ -783,7 +794,8 @@ query search_candidate_blobs(account bytes(16), version u32,
 }
 
 query search_candidates(account bytes(16), version u32, term text(4096),
-                        lower time, upper time) for frontend, owner {
+                        lower time, upper time)
+        for frontend, owner, replica_reader {
     select s.blob_id, e.id, e.received_at, e.changed
     from blob_search as s
         join blobs as b on b.account = s.account and b.id = s.blob_id
@@ -798,7 +810,7 @@ query search_candidates(account bytes(16), version u32, term text(4096),
 
 query search_candidates_in(account bytes(16), mailbox bytes(16),
                            version u32, term text(4096), lower time,
-                           upper time) for frontend, owner {
+                           upper time) for frontend, owner, replica_reader {
     select s.blob_id, e.id, e.received_at, e.changed,
         m.changed as membership_changed
     from blob_search as s
@@ -821,7 +833,8 @@ query search_candidates_in(account bytes(16), mailbox bytes(16),
 -- A blob's further emails after `after`, in id order: a page of 256
 -- continues from its last id.
 query search_blob_emails(account bytes(16), blob bytes(16), after bytes(16),
-                         lower time, upper time) for frontend, owner {
+                         lower time, upper time)
+        for frontend, owner, replica_reader {
     select id, received_at, changed from emails using emails_blob
     where account = $account and blob_id = $blob and id > $after
         and received_at >= $lower and received_at <= $upper
@@ -830,7 +843,7 @@ query search_blob_emails(account bytes(16), blob bytes(16), after bytes(16),
 
 query search_blob_emails_in(account bytes(16), mailbox bytes(16),
                             blob bytes(16), after bytes(16), lower time,
-                            upper time) for frontend, owner {
+                            upper time) for frontend, owner, replica_reader {
     select e.id, e.received_at, e.changed, m.changed as membership_changed
     from emails as e using emails_blob
         join memberships as m
@@ -849,7 +862,8 @@ query search_blob_emails_in(account bytes(16), mailbox bytes(16),
 -- successor of the last id) in id order. It reads every email of the
 -- account, as PostgreSQL's anti-join does.
 query search_unprepared(account bytes(16), version u32, after bytes(16),
-                        lower time, upper time) for frontend, owner {
+                        lower time, upper time)
+        for frontend, owner, replica_reader {
     select e.id, e.received_at, e.changed
     from emails as e
     where e.account = $account and e.id >= $after
@@ -865,7 +879,7 @@ query search_unprepared(account bytes(16), version u32, after bytes(16),
 
 query search_unprepared_in(account bytes(16), mailbox bytes(16),
                            version u32, after bytes(16), lower time,
-                           upper time) for frontend, owner {
+                           upper time) for frontend, owner, replica_reader {
     select e.id, e.received_at, e.changed, m.changed as membership_changed
     from emails as e
         join memberships as m
@@ -1076,7 +1090,7 @@ command receive_deliver(account bytes(16), old u64, generation u64,
 command receive_summaries(accounts [bytes(16); 16], email bytes(16),
                           blob bytes(16), version u32, length u32,
                           digest bytes(32), fields [bytes(..16384); 4])
-        for frontend, receive, owner {
+        for frontend, receive, owner, replica_publisher {
     for acct in $accounts {
         require one accounts
             where id = acct and exists(select id from emails as e
@@ -1102,7 +1116,7 @@ command receive_interpretations(accounts [bytes(16); 16], email bytes(16),
                                 digest bytes(32), header_bytes u32,
                                 part_table blob, chunk_hashes bytes(..32768),
                                 manifest bytes(32))
-        for frontend, receive, owner {
+        for frontend, receive, owner, replica_publisher {
     for acct in $accounts {
         require one accounts
             where id = acct and exists(select id from emails as e
@@ -1562,7 +1576,8 @@ command blobs_retire(account bytes(16), next u64, blobs [bytes(16); 16])
 -- rows: an `exists` in an insert's value compiles but does not run
 -- (gap 14).
 command threads_settle(account bytes(16), next u64, first u32,
-                       threads [bytes(16); 64]) for frontend, owner {
+                       threads [bytes(16); 64])
+        for frontend, owner, replica_publisher {
     require one accounts where id = $account and sequence = $next else stale;
     require one accounts
         where id = $account and ($first = 0 or exists(select operation
@@ -1642,7 +1657,7 @@ command mailbox_destroy(account bytes(16), next u64, mailbox bytes(16))
 -- (sequence, operation). A page that is not partial but holds 128 rows
 -- is not the end.
 query change_page(account bytes(16), kind u8, sequence u64, operation u32)
-        for frontend, relay, migadu, owner {
+        for frontend, relay, migadu, owner, replica_reader {
     select sequence, operation, action, object, kind from changes
         using changes_kind
     where account = $account and kind = $kind
@@ -1708,7 +1723,9 @@ command history_retire(after bytes(16)) for owner {
 -- every operation here compares with the epoch it was prepared under
 -- (Epoch). td-db's ledger numbers the versions (DESIGN.md 15); the
 -- epoch every PostgreSQL ledger row repeated is store_identity's row.
-query store_epoch() for frontend, receive, relay, migadu, acme, owner {
+query store_epoch()
+        for frontend, receive, relay, migadu, acme, owner, replica_publisher,
+            replica_reader {
     select epoch from store_identity where singleton = true
 }
 
@@ -1737,7 +1754,8 @@ command store_install(epoch bytes(16)) for owner {
 -- `SELECT inbox FROM td_mta.account_bootstraps WHERE account=$1 LIMIT
 -- 2`.
 query account_bootstrap(account bytes(16))
-        for frontend, receive, relay, migadu, owner {
+        for frontend, receive, relay, migadu, owner, replica_publisher,
+            replica_reader {
     select inbox from account_bootstraps where account = $account
 }
 
@@ -1870,7 +1888,7 @@ query device_list(account bytes(16)) for owner {
 -- and postgres_selection::publish's `SELECT checksum FROM
 -- td_mta.config_versions WHERE id=$1`.
 query config_version(id bytes(16))
-        for frontend, receive, relay, migadu, owner {
+        for frontend, receive, relay, migadu, owner, replica_reader {
     select length, checksum, content from config_versions where id = $id
 }
 
@@ -1946,7 +1964,7 @@ command selection_publish(operation bytes(16), digest bytes(32),
 -- blob. td-mta holds the kind (Kind), length and checksum (Integrity)
 -- as it did. A service's read, through the td_mta_service views over
 -- its bindings, is the service-material landing's.
-query material(id bytes(16)) for owner {
+query material(id bytes(16)) for owner, replica_reader {
     select kind, length, checksum, content from config_materials
     where id = $id
 }
@@ -2051,7 +2069,7 @@ query audit_blobs(account bytes(16), after bytes(16))
 -- chunk verified against its manifest, where with_verified_pin hashed
 -- the chunks; td-mta still holds the bytes to `length` and `digest`.
 query email_metadata(account bytes(16), ids [bytes(16); 16])
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select e.id, e.blob_id, e.thread_id, e.received_at, e.changed,
         b.length, b.digest, b.created_at, b.changed as blob_changed,
         t.changed as thread_changed, b.body
@@ -2075,7 +2093,7 @@ query email_metadata(account bytes(16), ids [bytes(16); 16])
 -- unexpired at the store clock it observed (PostgreSQL's
 -- clock_timestamp()), else Missing.
 query blob_read(account bytes(16), blob bytes(16))
-        for frontend, relay, migadu, owner {
+        for frontend, relay, migadu, owner, replica_publisher, replica_reader {
     select b.length, b.digest, b.created_at, b.changed, b.body,
         exists(select id from emails as e using emails_blob
             where e.account = b.account and e.blob_id = b.id) as by_email,
@@ -2086,7 +2104,7 @@ query blob_read(account bytes(16), blob bytes(16))
 }
 
 query blob_lease(account bytes(16), blob bytes(16))
-        for frontend, relay, migadu, owner {
+        for frontend, relay, migadu, owner, replica_reader {
     select device_id, expires_at, uses, changed from leases
     where account = $account and blob_id = $blob
 }
@@ -2102,7 +2120,7 @@ query blob_lease(account bytes(16), blob bytes(16))
 -- 13, rule 1). A field past 4,000 bytes with its key is held in td-db's
 -- overflow pages (td-db DESIGN.md 8).
 query summary_rows(account bytes(16), blobs [bytes(16); 16], version u32)
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select s.blob_id, s.body_length, s.body_digest, f.ordinal, f.field
     from blob_summaries as s
         join blob_summary_fields as f limit 4
@@ -2120,7 +2138,7 @@ query summary_rows(account bytes(16), blobs [bytes(16); 16], version u32)
 -- BlobRead of `fields`: the blob's length is its octet_length, as no
 -- statement reads a blob's length (gap 17). Its scan is summary_rows'.
 query search_descriptors(account bytes(16), blobs [bytes(16); 16],
-                         version u32) for frontend, owner {
+                         version u32) for frontend, owner, replica_reader {
     select blob_id, body_length, body_digest, fields, fields_digest
     from blob_search
     where account = $account and blob_id in $blobs and version = $version
@@ -2132,7 +2150,7 @@ query search_descriptors(account bytes(16), blobs [bytes(16); 16],
 -- td_mta.blob_interpretations WHERE account=$1 AND blob_id=$2 AND
 -- version=$3`; the part table is a blob td-mta reads by BlobRead.
 query interpretation(account bytes(16), blob bytes(16), version u32)
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select body_length, body_digest, header_bytes, part_table, chunk_hashes,
         manifest_digest
     from blob_interpretations
@@ -2148,7 +2166,8 @@ query interpretation(account bytes(16), blob bytes(16), version u32)
 -- after it, and takes the first $4 rows. The foreign key holds the
 -- mailbox.
 query email_mailboxes_after(account bytes(16), email bytes(16),
-                            after bytes(16)) for frontend, owner {
+                            after bytes(16))
+        for frontend, owner, replica_reader {
     select m.mailbox_id, m.changed, b.changed as mailbox_changed
     from memberships as m
         join mailboxes as b on b.account = m.account and b.id = m.mailbox_id
@@ -2164,7 +2183,8 @@ query email_mailboxes_after(account bytes(16), email bytes(16),
 -- holds len >= 1), since a 255-byte keyword's successor would not fit
 -- the parameter.
 query email_keywords_after(account bytes(16), email bytes(16),
-                           after text(255)) for frontend, owner {
+                           after text(255))
+        for frontend, owner, replica_reader {
     select keyword, changed from keywords
     where account = $account and email_id = $email and keyword > $after
     order by key limit 257
@@ -2179,7 +2199,7 @@ query email_keywords_after(account bytes(16), email bytes(16),
 -- them; an email with no row has no results, as a group of one
 -- unrecorded row did.
 query email_authentications(account bytes(16), ids [bytes(16); 16])
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select email_id, spf_result, spf_domain, spf_helo, dkim_complete,
         dmarc_result, dmarc_author, dmarc_policy_domain, dmarc_policy,
         dmarc_strict_spf, dmarc_strict_dkim, dmarc_aligned
@@ -2189,7 +2209,7 @@ query email_authentications(account bytes(16), ids [bytes(16); 16])
 }
 
 query email_signatures(account bytes(16), ids [bytes(16); 16])
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select email_id, ordinal, result, algorithm, domain, selector, key_bits
     from email_dkim_signatures
     where account = $account and email_id in $ids
@@ -2213,7 +2233,7 @@ query email_signatures(account bytes(16), ids [bytes(16); 16])
 -- count PostgreSQL's emails. A page cut by its scan or its storage
 -- reads continues by token.
 query email_total(account bytes(16), at time, after bytes(16), upper time)
-        for frontend, owner {
+        for frontend, owner, replica_reader {
     select received_at, id from emails using emails_received_asc
     where account = $account and (received_at, id) >= ($at, $after)
         and received_at <= $upper
@@ -2221,7 +2241,8 @@ query email_total(account bytes(16), at time, after bytes(16), upper time)
 }
 
 query email_total_in(account bytes(16), mailbox bytes(16), lower time,
-                     upper time, after bytes(16)) for frontend, owner {
+                     upper time, after bytes(16))
+        for frontend, owner, replica_reader {
     select m.email_id from memberships as m using memberships_mailbox
     where m.account = $account and m.mailbox_id = $mailbox
         and m.email_id >= $after
@@ -2241,12 +2262,13 @@ query email_total_in(account bytes(16), mailbox bytes(16), lower time,
 -- for none, and the last row's received_at and the successor of its id
 -- after it.
 query thread_state(account bytes(16), thread bytes(16))
-        for frontend, receive, relay, migadu, owner {
+        for frontend, receive, relay, migadu, owner, replica_publisher,
+            replica_reader {
     select changed from threads where account = $account and id = $thread
 }
 
 query thread_emails(account bytes(16), thread bytes(16), at time,
-                    after bytes(16)) for frontend, owner {
+                    after bytes(16)) for frontend, owner, replica_reader {
     select id, received_at, changed from emails using emails_thread_received
     where account = $account and thread_id = $thread
         and (received_at, id) >= ($at, $after)
@@ -2257,7 +2279,7 @@ query thread_emails(account bytes(16), thread bytes(16), at time,
 -- identity_id,send_at,changed FROM td_mta.submissions WHERE account=$1
 -- AND id=$2`.
 query submission_row(account bytes(16), submission bytes(16))
-        for frontend, relay, migadu, owner {
+        for frontend, relay, migadu, owner, replica_reader {
     select email_id, thread_id, identity_id, send_at, changed
     from submissions where account = $account and id = $submission
 }
@@ -2275,7 +2297,7 @@ query submission_row(account bytes(16), submission bytes(16))
 -- pages' rows (gap 5).
 query submission_page_asc(account bytes(16), identity bytes(16), at time,
                           after bytes(16), upper time)
-        for frontend, relay, migadu, owner {
+        for frontend, relay, migadu, owner, replica_reader {
     select id, send_at, changed from submissions using submissions_sent_asc
     where account = $account and identity_id = $identity
         and (send_at, id) >= ($at, $after) and send_at <= $upper
@@ -2283,7 +2305,8 @@ query submission_page_asc(account bytes(16), identity bytes(16), at time,
 }
 
 query submission_page_desc(account bytes(16), identity bytes(16), upper time,
-                           lower time) for frontend, relay, migadu, owner {
+                           lower time)
+        for frontend, relay, migadu, owner, replica_reader {
     select id, send_at, changed from submissions using submissions_sent_order
     where account = $account and identity_id = $identity
         and send_at <= $upper and send_at >= $lower
@@ -2292,7 +2315,7 @@ query submission_page_desc(account bytes(16), identity bytes(16), upper time,
 
 query submission_page_desc_tie(account bytes(16), identity bytes(16),
                                at time, after bytes(16))
-        for frontend, relay, migadu, owner {
+        for frontend, relay, migadu, owner, replica_reader {
     select id, send_at, changed from submissions using submissions_sent_order
     where account = $account and identity_id = $identity and send_at = $at
         and id > $after
@@ -4877,7 +4900,7 @@ command acme_publish(profile text(64), owner bytes(16), revision u64,
 -- active(), unscoped: `SELECT active_generation,chain,key,settings_hash
 -- FROM td_mta.acme_profiles WHERE profile=$1 AND active_generation>0`;
 -- no row is Conflict.
-query acme_active(profile text(64)) for acme, owner {
+query acme_active(profile text(64)) for acme, owner, replica_reader {
     select active_generation, chain, key, settings_hash
     from acme_profiles using acme_profiles_profile_key
     where profile = $profile and active_generation > 0
@@ -4886,7 +4909,7 @@ query acme_active(profile text(64)) for acme, owner {
 -- generations(), unscoped: `SELECT profile,active_generation FROM
 -- td_mta.acme_profiles ORDER BY profile LIMIT 17`; a 17th row is
 -- td-mta's Capacity.
-query acme_generations() for acme, owner {
+query acme_generations() for acme, owner, replica_reader {
     select profile, active_generation
     from acme_profiles using acme_profiles_profile_key
     order by key limit 17
@@ -5039,7 +5062,7 @@ command certificate_bindings_add(version bytes(16), login text(64),
 -- read()'s `SELECT suppressed,evicted,.. FROM td_mta.application_log_state
 -- WHERE singleton`, and write()'s state, read in the snapshot that
 -- decides each record's id and slot.
-query log_state() for frontend, receive, relay, migadu, owner {
+query log_state() for frontend, receive, relay, migadu, owner, replica_reader {
     select next_id, window_ms, used, suppressed, evicted
     from application_log_state where singleton = true
 }
@@ -5068,7 +5091,8 @@ query log_page(before u64) for frontend, receive, relay, migadu, owner {
 -- the minute's window, which restarts at the clock 60 s or more after
 -- it began (`now.saturating_sub(window) >= 60_000`), its count then 0.
 -- An empty batch runs this alone, as PostgreSQL's empty append swept.
-command log_sweep() for frontend, receive, relay, migadu, owner {
+command log_sweep()
+        for frontend, receive, relay, migadu, owner, replica_reader {
     let st = select case when now() > window_ms then now() else window_ms end
             as at,
             case when now() >= window_ms + 60000 then now()
@@ -5101,7 +5125,7 @@ command log_sweep() for frontend, receive, relay, migadu, owner {
 -- so td-mta's Written takes `stored` as the calls that returned true
 -- and `suppressed` as the rest.
 command log_record(id u64, slot u16, profile text(64), event text(1024))
-        for frontend, receive, relay, migadu, owner {
+        for frontend, receive, relay, migadu, owner, replica_reader {
     let st = select case when now() > window_ms then now() else window_ms end
             as at,
             case when now() >= window_ms + 60000 then now()
@@ -5150,7 +5174,9 @@ command log_record(id u64, slot u16, profile text(64), event text(1024))
 -- td_mta.runtime_barrier b WHERE m.version=1 AND b.singleton=true`) and
 -- maintenance's blocked() (`SELECT singleton,blocked FROM
 -- td_mta.runtime_barrier LIMIT 2`). Every login selects both tables.
-query runtime_admission() for frontend, receive, relay, migadu, acme, owner {
+query runtime_admission()
+        for frontend, receive, relay, migadu, acme, owner, replica_publisher,
+            replica_reader {
     select i.epoch, b.blocked
     from store_identity as i
         join runtime_barrier as b on b.singleton = true
@@ -5386,7 +5412,8 @@ query recovery_pending(account bytes(16), after bytes(16), ordinal u32)
 -- primary key, as it changes recipients_pending's predicate, its scan
 -- one past a submission's 1,000 ordinals: a command reaching its scan
 -- aborts. The submission must be open and unnotified (Integrity, the
--- snapshot's check), and it is completed only by the call that leaves
+-- snapshot's check) and the utc not negative (Integrity, release()'s
+-- Input), and it is completed only by the call that leaves
 -- none of its recipients pending, as submission_expire's count does:
 -- an earlier batch leaves it open, so a release cut short between
 -- batches resumes on a submission the check still admits. A pending
@@ -5404,7 +5431,7 @@ command recovery_quarantine(epoch bytes(16), account bytes(16),
     require one runtime_barrier where singleton = true and blocked
         else barrier;
     require one submissions where account = $account and id = $submission
-            and completed_at is null and notification = 0
+            and completed_at is null and notification = 0 and $utc >= 0
         else integrity;
     require one recipients using recipients_pending
         where account = $account and submission_id = $submission
@@ -5519,10 +5546,10 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
 -- store clock and the table's retention, a residual whose page, cut by
 -- its scan or storage reads, continues by token with its running
 -- count. route_health and route_health_receipts are 4d's occupancy
--- reads (route_health_keys, route_receipt_operations). The relation
--- size and connection metrics (`pg_total_relation_size`,
--- `pg_stat_activity`, `max_connections`) have no counterpart a role may
--- read (gap 26).
+-- reads (route_health_keys, route_reserved, route_receipt_operations).
+-- The relation size and connection metrics (`pg_total_relation_size`,
+-- `pg_stat_activity`, `max_connections`) have no counterpart a role
+-- may read (gap 26).
 
 -- `SELECT a.id,u.body_bytes,.. FROM td_mta.accounts a LEFT JOIN
 -- td_mta.account_usage u .. ORDER BY a.id LIMIT 17`, its usage 4a's
@@ -5665,4 +5692,807 @@ query capacity_selection_receipts() for owner {
 query capacity_log_slots(after u16) for owner {
     select slot from application_logs where slot >= $after
     order by key limit 4096
+}
+
+-- ---- the replica (landing 4f) ---------------------------------------------
+--
+-- td-mta's local account replica (REPLICATION.md): a second td-mta
+-- instance that copies selected accounts from a source over
+-- authenticated HTTPS into its own store and serves them read-only. It
+-- is not a standby, and td-db's log archive does not replace it: the
+-- archive copies a whole store under one epoch, device verifiers,
+-- configuration and every account included, where the replica keeps its
+-- own epoch, credentials, JMAP sequences and account selection. So its
+-- store is a second td-db store of this schema, and every PostgreSQL
+-- statement of postgres_replica_* and postgres_read_replication has a
+-- statement here or is td-mta's over these rows.
+--
+-- Roles. A replica's PostgreSQL logins are the owner, the publisher
+-- (the copy worker, postgres_runtime_access::replica_grants(false)) and
+-- the reader (the read-only JMAP service, replica_grants(true)); a
+-- replica store binds those three role sockets and no service role's.
+-- The publisher's grants were DML on every mail table and the reader's
+-- SELECT on every table, as PostgreSQL grants tables; td-db grants
+-- statements, so the two replica roles are named only on the statements
+-- their paths run, not on every statement their tables would cover:
+-- - both: each worker's qualification (lock_and_inspect's store_epoch;
+--   qualify_role's runtime_barrier read, runtime_admission;
+--   replica_source);
+-- - the publisher: its four jobs' reads and writes below and the 4a and
+--   4c statements apply and publish run;
+-- - the reader, `serve --read-only` (Mode::ReplicaRead), which runs the
+--   JMAP service's read paths with every write refused: startup's and
+--   reload's unscoped reads, the reader being no service login
+--   (postgres_acme::generations' acme_generations;
+--   postgres_runtime_profile::load's selection_state, config_version,
+--   material, postgres_profile_materials' acme_active for a managed
+--   certificate, and postgres_accounts::inspect's account_bootstrap for
+--   every account of the profile); a device's authentication
+--   (device_credential); the snapshot (account_state); Mailbox/get
+--   (mailbox_list, mailbox_tally, keyword_tally); Email/query (the
+--   email pages, email_total, the search candidates and descriptors);
+--   Email/get and TdReplica (email_metadata, the mailbox and keyword
+--   prefixes and the rest after them, summary_rows, interpretation,
+--   email_authentications, email_signatures); Thread/get (thread_state,
+--   thread_emails); the changes (change_page); a download (blob_read,
+--   blob_lease); EmailSubmission's reads, when SUBMISSION is admitted
+--   (submission_row and its pages); TdReplica/inventory; and
+--   application_log's for_replica_reader append (log_state, log_sweep,
+--   log_record).
+--   Not among them, checked against every call from serve.rs's
+--   ReplicaRead startup, reload and workers: filing_keywords
+--   (Mailbox/set and Email/set), the audits and log_page, which are the
+--   owner's administration (td-mta postgres).
+-- The service roles keep 4a's rule: every role whose service.rs grants
+-- cover a statement's tables, which for the replica_* tables is the
+-- owner's alone but replica_source, which every login reads.
+--
+-- Writes keep the guarded-Txn model. Each PostgreSQL job locked the
+-- account FOR UPDATE and read the copy progress under it; here td-mta
+-- reads the queries below in a snapshot and sends one Txn whose head is
+-- replica_apply_begin (an Email effect), replica_graph_begin (a mailbox
+-- graph) or replica_account_create (an account's initialization), or
+-- one replica_advance call (a page transition). The heads hold the
+-- account's sequence, the pending page's ticket and completion bitmap,
+-- and the receipts td-mta decided from; later calls assume the head
+-- (gap 11's facade rule). The bitmap's bits and the page's ids are
+-- td-mta's: td-db reads no bit of a bytes value, so the snapshot's
+-- bitmap is compared whole and td-mta's new one written, as
+-- PostgreSQL's `UPDATE .. SET done=$4` took td-mta's.
+
+role replica_publisher;
+role replica_reader;
+
+-- postgres_replica_source::initialize's Occupied and
+-- postgres_replica_apply's MissingMailbox.
+abort occupied = 30;
+abort missing_mailbox = 31;
+
+-- postgres_replica_source::read: `SELECT singleton,origin,source_epoch,
+-- protocol FROM td_mta.replica_source LIMIT 2`. Empty is primary mode;
+-- every login's qualification reads it (postgres_runtime_access::
+-- qualify refuses a bound store, qualify_replica and
+-- qualify_replica_reader an unbound one).
+query replica_source()
+        for frontend, receive, relay, migadu, acme, owner, replica_publisher,
+            replica_reader {
+    select singleton, origin, source_epoch, protocol from replica_source
+    where singleton = true
+}
+
+-- postgres_replica_source::initialize under the exclusive migration
+-- lock: `SELECT EXISTS(SELECT 1 FROM td_mta.accounts) OR EXISTS(SELECT
+-- 1 FROM td_mta.config_selection WHERE version_id IS NOT NULL) OR
+-- EXISTS(SELECT 1 FROM td_mta.acme_profiles)` (Occupied) and `INSERT
+-- INTO td_mta.replica_source(singleton,origin,source_epoch,protocol)
+-- VALUES(true,$1,$2,1)`. A binding read in the snapshot is td-mta's:
+-- the same is Ok and another Conflict; one made since is `stale`. The
+-- local epoch's difference from the source's and the origin's canonical
+-- form are td-mta's (Source::new), as they were.
+-- postgres_replica_source::grant has no statement: a replica's
+-- publisher and reader are its role sockets and these grants.
+command replica_source_bind(origin text(4096), epoch bytes(16)) for owner {
+    require none replica_source where singleton = true else stale;
+    require none accounts else occupied;
+    require none config_selection
+        where singleton = true and version_id is not null
+        else occupied;
+    require none acme_profiles else occupied;
+    insert replica_source (singleton, origin, source_epoch, protocol)
+        values (true, $origin, $epoch, 1);
+}
+
+-- postgres_replica_progress::read_snapshot: `SELECT a.seed_digest,
+-- a.body_limit,a.blob_limit,a.email_limit,a.receipt_limit,p.generation,
+-- p.email_cursor,p.mailbox_checkpoint,p.inventory_base,
+-- p.inventory_cursor,p.inventory_complete,p.email_count,p.receipt_count
+-- FROM td_mta.replica_accounts a JOIN td_mta.replica_progress p
+-- USING(account) WHERE a.account=$1`, the owner's inspect and every
+-- publisher job's read; postgres_replica_accounts::initialize's `SELECT
+-- seed_digest FROM td_mta.replica_accounts WHERE account=$1` too (both
+-- rows are written together).
+query replica_progress(account bytes(16)) for owner, replica_publisher {
+    select a.seed_digest, a.body_limit, a.blob_limit, a.email_limit,
+        a.receipt_limit, p.generation, p.email_cursor, p.mailbox_checkpoint,
+        p.inventory_base, p.inventory_cursor, p.inventory_complete,
+        p.email_count, p.receipt_count
+    from replica_accounts as a
+        join replica_progress as p on p.account = a.account
+    where a.account = $account
+}
+
+-- Its `SELECT generation,page,kind,observed,ids,done,next_cursor,
+-- next_state,more FROM td_mta.replica_pending WHERE account=$1`.
+query replica_pending(account bytes(16)) for owner, replica_publisher {
+    select generation, page, kind, observed, ids, done, next_cursor,
+        next_state, more
+    from replica_pending where account = $account
+}
+
+-- Progress::select_local_work: `SELECT e.id FROM td_mta.replica_pending
+-- p CROSS JOIN LATERAL generate_series(0,octet_length(p.ids)/16-1) AS n
+-- JOIN td_mta.emails e ON .. e.id=substring(p.ids FROM 16*n+1 FOR 16)
+-- WHERE p.account=$1 AND get_bit(p.done,n)=0 ORDER BY e.id LIMIT 16`.
+-- td-mta decodes the page's ids and bitmap from replica_pending and
+-- passes the unfinished ids; the probes run in key order, so the limit
+-- takes the first 16 present, as ORDER BY e.id LIMIT 16 did.
+query replica_local_emails(account bytes(16), ids [bytes(16); 1024])
+        for frontend, receive, relay, migadu, owner, replica_publisher {
+    select id from emails where account = $account and id in $ids
+    order by key limit 16
+}
+
+-- ---- an account's initialization (postgres_replica_accounts) --------------
+
+-- initialize's one transaction: `INSERT INTO td_mta.accounts(id,
+-- sequence,floor) VALUES($1,$2,$3) ON CONFLICT DO NOTHING` at 1 and 0,
+-- `INSERT INTO td_mta.replica_accounts(..) VALUES($1,true,$2,..)`,
+-- `INSERT INTO td_mta.replica_progress(..) VALUES($1,$2,$3,$4,$3,NULL,
+-- false,0,0)` (generation 1, the Email cursor and inventory base the
+-- seed's base, the mailbox checkpoint its graph's state), `INSERT INTO
+-- td_mta.account_usage VALUES($1,0,0,0,0,0)`, `INSERT INTO
+-- td_mta.account_bootstraps(account,inbox) VALUES($1,$2)` and
+-- initial_page's `INSERT INTO td_mta.replica_pending(..) VALUES($1,$2,
+-- $2,1,$3,$4,$5,$6,NULL,false)`. The graph follows in the same Txn: a
+-- replica_mailbox_put a mailbox (operations 1 to n, action 1, changed
+-- 1: the unnest's ordinality) and one replica_mailbox_receipts_present
+-- at the graph's state. An account there already is td-mta's, from the
+-- snapshot's account_state and replica_progress: Ok for the same seed
+-- digest, Conflict for another, Exists without a replica row; one made
+-- since is `stale`. The binding's equality with the seed's source is
+-- td-mta's too: a binding is never changed once made.
+command replica_account_create(account bytes(16), inbox bytes(16),
+                               seed_digest bytes(32), body_limit u64,
+                               blob_limit u64, email_limit u64,
+                               receipt_limit u64, base u64,
+                               mailbox_state u64, observed u64,
+                               ids bytes(..16384), done bytes(128),
+                               next_cursor text(153)?)
+        for owner {
+    require none accounts where id = $account else stale;
+    insert accounts (id, sequence, floor) values ($account, 1, 0);
+    insert replica_accounts (account, source, seed_digest, body_limit,
+            blob_limit, email_limit, receipt_limit)
+        values ($account, true, $seed_digest, $body_limit, $blob_limit,
+            $email_limit, $receipt_limit);
+    insert replica_progress (account, generation, email_cursor,
+            mailbox_checkpoint, inventory_base, inventory_cursor,
+            inventory_complete, email_count, receipt_count)
+        values ($account, 1, $base, $mailbox_state, $base, null, false, 0, 0);
+    insert account_usage (account, body_bytes, blob_count, upload_bytes,
+            queue_bytes, queue_submissions)
+        values ($account, 0, 0, 0, 0, 0);
+    insert account_bootstraps (account, inbox) values ($account, $inbox);
+    insert replica_pending (account, generation, page, kind, observed, ids,
+            done, next_cursor, next_state, more)
+        values ($account, 1, 1, 1, $observed, $ids, $done, $next_cursor,
+            null, false);
+}
+
+-- ---- the mailbox graph (postgres_replica_mailboxes::publish) --------------
+--
+-- Under the account lock publish read the progress, the bootstrap's
+-- Inbox, the newest receipt observation, the mailboxes with their
+-- receipts and references, and the present receipts; td-mta reads them
+-- here in a snapshot (replica_progress, account_bootstrap,
+-- replica_mailboxes, replica_mailbox_receipts) and decides the same
+-- changes, retained folders and checkpoint. The Txn: replica_graph_begin;
+-- a replica_mailbox_put or replica_mailbox_drop a change, in
+-- write_changes' order, operations from 1; replica_mailbox_receipts_absent
+-- for the present receipts the graph leaves out, when there are any;
+-- replica_mailbox_receipts_present for the graph's mailboxes. At most
+-- 256 changes of the graph and 256 removals bound it at 515 calls,
+-- within a Txn's 520; the largest graph publish builds is 514
+-- (the_largest_graph_is_one_txn). The Txn's 256 KiB frame bounds it
+-- further: a mailbox name may hold MAX_MAILBOX_NAME 1,024 bytes, and
+-- 238 such puts fill an initialization's frame, so a graph of long
+-- names may not encode at 256 mailboxes, or at far fewer changes when
+-- each also drops (gap 32). A graph is one atomic observation, so
+-- td-mta does not split it: a Txn its client cannot encode is
+-- td-mta's Capacity (a_graph_of_wide_names_is_bounded_by_the_frame).
+
+-- publish's `SELECT m.id,m.name,m.parent_id,m.role,m.sort_order,
+-- m.subscribed,m.changed,r.observed,r.present,EXISTS(SELECT 1 FROM
+-- td_mta.memberships x ..) FROM td_mta.mailboxes m LEFT JOIN
+-- td_mta.replica_mailbox_receipts r .. ORDER BY m.id LIMIT 257`
+-- without the LEFT JOIN, whose receipts replica_mailbox_receipts reads.
+query replica_mailboxes(account bytes(16))
+        for frontend, owner, replica_publisher {
+    select m.id, m.name, m.parent_id, m.role, m.sort_order, m.subscribed,
+        m.changed,
+        exists(select email_id from memberships as x using memberships_mailbox
+            where x.account = m.account and x.mailbox_id = m.id) as referenced
+    from mailboxes as m where m.account = $account
+    order by key limit 257
+}
+
+-- The account's mailbox receipts, from `after` inclusive (all zeros
+-- first, then the successor of the last id): the LEFT JOIN's rows,
+-- `SELECT observed FROM td_mta.replica_mailbox_receipts WHERE
+-- account=$1 ORDER BY observed DESC LIMIT 1` (their greatest) and
+-- `SELECT id .. WHERE account=$1 AND present ORDER BY id LIMIT 257`
+-- (those present), which td-mta takes from them in one snapshot.
+-- After every graph an account holds a receipt for a mailbox it has,
+-- at most 256.
+query replica_mailbox_receipts(account bytes(16), after bytes(16))
+        for owner, replica_publisher {
+    select id, observed, present from replica_mailbox_receipts
+    where account = $account and id >= $after
+    order by key limit 1024
+}
+
+-- The graph's guarded head: the account FOR UPDATE and its sequence as
+-- read, the progress's generation (Stale) and mailbox checkpoint as
+-- read, the newest receipt observation as read (a graph published
+-- since moves it), and `UPDATE td_mta.replica_progress SET
+-- mailbox_checkpoint=$2` with td-mta's checkpoint (the observation
+-- when no folder is retained, else the old one). With changes it
+-- advances the sequence by `old.checked_add(1)` (Capacity at u64::MAX;
+-- a replica holds no final reservations, so gap 19's headroom does not
+-- apply) and returns it; without, the sequence as read, after which
+-- only the receipt calls follow.
+command replica_graph_begin(account bytes(16), old u64, advance bool,
+                            generation u64, checkpoint u64, latest u64,
+                            new_checkpoint u64)
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $old else stale;
+    require one replica_progress
+        where account = $account and generation = $generation
+            and mailbox_checkpoint = $checkpoint
+        else stale;
+    require one replica_mailbox_receipts using replica_mailbox_observation
+        where account = $account and observed = $latest
+        else stale;
+    require none replica_mailbox_receipts using replica_mailbox_observation
+        where account = $account and observed > $latest
+        else stale;
+    require one accounts
+        where id = $account
+            and (not $advance or sequence <= 18446744073709551614)
+        else capacity;
+    update replica_progress set mailbox_checkpoint = $new_checkpoint
+        where account = $account;
+    let next = update accounts
+        set sequence = sequence + case when $advance then 1 else 0 end
+        where id = $account returning sequence;
+    return next;
+}
+
+-- write_changes' `INSERT INTO td_mta.mailboxes(..) SELECT .. FROM
+-- unnest(..) .. ON CONFLICT(account,id) DO UPDATE SET name=..,
+-- parent_id=..,role=..,sort_order=..,subscribed=..,changed=..` for one
+-- mailbox, and its row of `INSERT INTO td_mta.changes .. SELECT
+-- $1,$2,ordinality,1,action,id ..`: action 1 for a mailbox created, 2
+-- for one updated or a retained folder's role cleared. The operations
+-- run from 1 without a gap, in td-mta's order. Also initialize's
+-- mailbox and change rows, at sequence 1.
+command replica_mailbox_put(account bytes(16), next u64, operation u32,
+                            action u8, mailbox bytes(16), name text(1024),
+                            parent bytes(16)?, role text(64)?,
+                            sort_order u32, subscribed bool)
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts
+        where id = $account and $action in (1, 2) and $operation >= 1
+            and ($operation = 1 or exists(select operation
+                from changes as c where c.account = $account
+                    and c.sequence = $next and c.operation = $operation - 1))
+        else integrity;
+    insert mailboxes (account, id, name, parent_id, role, sort_order,
+            subscribed, changed)
+        values ($account, $mailbox, $name, $parent, $role, $sort_order,
+            $subscribed, $next)
+        on conflict update set name = $name, parent_id = $parent,
+            role = $role, sort_order = $sort_order, subscribed = $subscribed,
+            changed = $next;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, $operation, 1, $action, $mailbox);
+}
+
+-- write_changes' `DELETE FROM td_mta.mailboxes WHERE account=$1 AND
+-- id=ANY($2::bytea[])` (each row required, its count) for one mailbox,
+-- and its action 3 change row. Memberships and children of a dropped
+-- mailbox are refused by the foreign keys at commit, as PostgreSQL's
+-- deferred ones refused them.
+command replica_mailbox_drop(account bytes(16), next u64, operation u32,
+                             mailbox bytes(16))
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts
+        where id = $account and $operation >= 1
+            and ($operation = 1 or exists(select operation
+                from changes as c where c.account = $account
+                    and c.sequence = $next and c.operation = $operation - 1))
+        else integrity;
+    require one mailboxes where account = $account and id = $mailbox
+        else integrity;
+    delete from mailboxes where account = $account and id = $mailbox;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, $operation, 1, 3, $mailbox);
+}
+
+-- `UPDATE td_mta.replica_mailbox_receipts SET observed=$3,present=false
+-- WHERE account=$1 AND present AND NOT(id=ANY($2::bytea[]))`: td-mta
+-- names the present receipts the graph leaves out, each required
+-- present.
+command replica_mailbox_receipts_absent(account bytes(16), next u64,
+                                        observed u64,
+                                        mailboxes [bytes(16); 256])
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    for b in $mailboxes {
+        require one replica_mailbox_receipts
+            where account = $account and id = b and present
+            else integrity;
+        update replica_mailbox_receipts set observed = $observed,
+                present = false
+            where account = $account and id = b;
+    }
+}
+
+-- `INSERT INTO td_mta.replica_mailbox_receipts(account,id,observed,
+-- present) SELECT $1,id,$3,true FROM unnest($2::bytea[]) .. ON
+-- CONFLICT(account,id) DO UPDATE SET observed=EXCLUDED.observed,
+-- present=true` (initialize's plain INSERT is the same on a new
+-- account), then `DELETE FROM td_mta.replica_mailbox_receipts r WHERE
+-- account=$1 AND NOT present AND NOT EXISTS (SELECT FROM
+-- td_mta.mailboxes m ..)`: at that point the account's receipts are
+-- the graph's (at most 256), the retained folders' (with the graph, at
+-- most 256) and the dropped mailboxes' (at most 256), 768 rows.
+command replica_mailbox_receipts_present(account bytes(16), next u64,
+                                         observed u64,
+                                         mailboxes [bytes(16); 256])
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    for b in $mailboxes {
+        insert replica_mailbox_receipts (account, id, observed, present)
+            values ($account, b, $observed, true)
+            on conflict update set observed = $observed, present = true;
+    }
+    delete from replica_mailbox_receipts
+        where account = $account and not present
+            and not exists(select id from mailboxes as m
+                where m.account = $account
+                    and m.id = replica_mailbox_receipts.id)
+        limit 768 scan 769;
+}
+
+-- ---- a page transition (postgres_replica_transition::advance) -------------
+
+-- advance's writes after its checks, which td-mta makes over the
+-- snapshot's replica_progress and replica_pending (a matching retry
+-- writes nothing and sends no Txn): `UPDATE td_mta.replica_progress SET
+-- inventory_cursor=$2,inventory_complete=$3,email_cursor=$4`, `DELETE
+-- FROM td_mta.replica_email_receipts WHERE account=$1 AND id IN (SELECT
+-- id .. WHERE account=$1 AND NOT present AND observed<$2 ORDER BY
+-- observed,id LIMIT 1024)` by replica_absent_by_observation, and
+-- `UPDATE td_mta.replica_pending SET generation=$2,page=$3,..` to the
+-- next page of the same generation, its bitmap all zeros. The progress
+-- and the old page must be as read: generation, page and bitmap (every
+-- Email effect writes the bitmap), cursors and phase (Stale).
+command replica_advance(account bytes(16), generation u64, page u64,
+                        done bytes(128), cursor text(153)?, complete bool,
+                        email_cursor u64, new_cursor text(153)?,
+                        new_complete bool, new_email_cursor u64, kind u8,
+                        observed u64, ids bytes(..16384),
+                        next_cursor text(153)?, next_state u64?, more bool)
+        for replica_publisher, owner {
+    require one replica_progress
+        where account = $account and generation = $generation
+            and inventory_complete = $complete
+            and email_cursor = $email_cursor
+            and ((inventory_cursor is null and $cursor is null)
+                or inventory_cursor = $cursor)
+        else stale;
+    require one replica_pending
+        where account = $account and generation = $generation
+            and page = $page and done = $done
+        else stale;
+    update replica_progress set inventory_cursor = $new_cursor,
+            inventory_complete = $new_complete,
+            email_cursor = $new_email_cursor
+        where account = $account;
+    delete from replica_email_receipts using replica_absent_by_observation
+        where account = $account and not present
+            and observed < $new_email_cursor
+        limit 1024;
+    update replica_pending set page = $page + 1, kind = $kind,
+            observed = $observed, ids = $ids,
+            done = x'0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000',
+            next_cursor = $next_cursor, next_state = $next_state, more = $more
+        where account = $account;
+}
+
+-- ---- an Email effect (postgres_replica_apply::apply) ----------------------
+--
+-- Under the account lock apply read the progress and page, the
+-- effect's receipt, the email, its blob's identity and row, its thread
+-- and its memberships; td-mta reads them here in a snapshot
+-- (account_state, replica_progress, replica_pending,
+-- replica_email_receipt, replica_email, replica_blob_identity,
+-- blob_read, thread_state, email_memberships) and decides as apply did:
+-- the page's applied(), the receipt's Stale and Integrity, `changed`,
+-- the new bitmap, MissingBody (a new blob with no verified body: no
+-- Txn), the affected mailboxes. The Txn, as apply wrote:
+-- - replica_apply_begin, always;
+-- - replica_mailboxes_held for present mail (check_mailboxes);
+-- - a new blob: replica_blob_add;
+-- - present mail that changed: replica_email_put, replica_keywords for
+--   any keywords, and for a new blob 4a's receive_summaries and
+--   receive_interpretations when derive and the effect give them;
+-- - mail removed: replica_email_remove, then 4c's threads_settle at
+--   operation 1;
+-- - with a change, 4a's mailboxes_touch from operation 2 over the
+--   affected mailboxes (old memberships and new, at most 512, two
+--   calls).
+-- The email's, thread's and blob's rows that apply checked against
+-- `old` (Integrity) only change with the sequence, so the head's
+-- sequence holds td-mta's checks of them; the mailbox receipts change
+-- without it (a graph marks a folder absent), so replica_mailboxes_held
+-- re-tests them at commit.
+
+-- apply's `SELECT generation,observed,digest,present,identity FROM
+-- td_mta.replica_email_receipts WHERE account=$1 AND id=$2`.
+query replica_email_receipt(account bytes(16), email bytes(16))
+        for owner, replica_publisher {
+    select generation, observed, digest, present, identity
+    from replica_email_receipts where account = $account and id = $email
+}
+
+-- Its `SELECT blob_id,thread_id,received_at,changed FROM td_mta.emails
+-- WHERE account=$1 AND id=$2`.
+query replica_email(account bytes(16), email bytes(16))
+        for frontend, owner, replica_publisher {
+    select blob_id, thread_id, received_at, changed from emails
+    where account = $account and id = $email
+}
+
+-- blob()'s `SELECT length,digest FROM td_mta.replica_blob_identities
+-- WHERE account=$1 AND id=$2`; its `SELECT length,digest,changed FROM
+-- td_mta.blobs ..` is 4c's blob_read.
+query replica_blob_identity(account bytes(16), blob bytes(16))
+        for owner, replica_publisher {
+    select length, digest from replica_blob_identities
+    where account = $account and id = $blob
+}
+
+-- The effect's guarded head: the account FOR UPDATE and its sequence
+-- as read; the page's ticket (`UPDATE td_mta.replica_pending SET done=$4
+-- WHERE account=$1 AND generation=$2 AND page=$3`, Stale when no row)
+-- and its bitmap as read, then td-mta's; the receipt as read (none, or
+-- its observation `prior`, which every receipt write sets); for a new
+-- email the email and receipt counts' charge (charge(), Quota); for a
+-- removal their release (checked_sub, Integrity); `INSERT INTO
+-- td_mta.replica_email_receipts AS r(..) VALUES(..) ON
+-- CONFLICT(account,id) DO UPDATE SET generation=..,observed=..,
+-- digest=..,present=..,identity=COALESCE(r.identity,EXCLUDED.identity)`;
+-- `UPDATE td_mta.replica_progress SET email_count=$2,receipt_count=$3`
+-- by those charges (a collected blob's receipt is replica_email_remove's
+-- and a new blob's replica_blob_add's); and with a change `UPDATE
+-- td_mta.accounts SET sequence=$2`, old.checked_add(1) (Capacity at
+-- u64::MAX). Returns the sequence the Txn writes at.
+command replica_apply_begin(account bytes(16), old u64, advance bool,
+                            generation u64, page u64, done bytes(128),
+                            new_done bytes(128), email bytes(16),
+                            prior u64?, observed u64, digest bytes(32)?,
+                            present bool, identity bytes(40)?,
+                            created bool, destroyed bool)
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $old else stale;
+    require one replica_pending
+        where account = $account and generation = $generation
+            and page = $page and done = $done
+        else stale;
+    require none replica_email_receipts
+        where account = $account and id = $email and $prior is null
+        else stale;
+    require one accounts
+        where id = $account
+            and ($prior is null or exists(select id
+                from replica_email_receipts as r
+                where r.account = $account and r.id = $email
+                    and r.observed = $prior))
+        else stale;
+    require one accounts
+        where id = $account
+            and (not $advance or sequence <= 18446744073709551614)
+        else capacity;
+    require one replica_progress
+        where account = $account
+            and (not $created or exists(select account
+                from replica_accounts as l
+                where l.account = $account
+                    and replica_progress.email_count + 1 <= l.email_limit
+                    and replica_progress.receipt_count + 1 <= l.receipt_limit))
+        else quota;
+    require one replica_progress
+        where account = $account
+            and not ($created and $destroyed)
+            and (not $destroyed or (email_count >= 1 and receipt_count >= 1))
+        else integrity;
+    update replica_pending set done = $new_done where account = $account;
+    insert replica_email_receipts (account, id, generation, observed, digest,
+            present, identity)
+        values ($account, $email, $generation, $observed, $digest, $present,
+            $identity)
+        on conflict update set generation = $generation,
+            observed = $observed, digest = $digest, present = $present,
+            identity = coalesce(identity, $identity);
+    update replica_progress
+        set email_count = email_count + case when $created then 1 else 0 end
+                - case when $destroyed then 1 else 0 end,
+            receipt_count = receipt_count + case when $created then 1 else 0 end
+                - case when $destroyed then 1 else 0 end
+        where account = $account;
+    let next = update accounts
+        set sequence = sequence + case when $advance then 1 else 0 end
+        where id = $account returning sequence;
+    return next;
+}
+
+-- check_mailboxes: `SELECT count(*),COALESCE(bool_and(m.changed<=$3 AND
+-- r.present),false) FROM td_mta.mailboxes m JOIN
+-- td_mta.replica_mailbox_receipts r .. WHERE m.account=$1 AND
+-- m.id=ANY($2::bytea[])` against the count of td-mta's 1 to 256
+-- distinct mailboxes (MissingMailbox), each held at commit. It writes
+-- nothing.
+command replica_mailboxes_held(account bytes(16), old u64,
+                               mailboxes [bytes(16); 256])
+        for replica_publisher, owner {
+    for b in $mailboxes {
+        require one mailboxes
+            where account = $account and id = b and changed <= $old
+            else missing_mailbox;
+        require one replica_mailbox_receipts
+            where account = $account and id = b and present
+            else missing_mailbox;
+    }
+}
+
+-- Present mail that changed. An email there already (the snapshot's
+-- blob, thread and received time, Integrity): `DELETE FROM
+-- td_mta.memberships WHERE account=$1 AND email_id=$2`, the same of
+-- td_mta.keywords, `UPDATE td_mta.emails SET changed=$3`, and thread()'s
+-- UPDATE of an existing thread. A new one: thread()'s INSERT or UPDATE
+-- and `INSERT INTO td_mta.emails(account,id,blob_id,thread_id,
+-- received_at,origin,changed) VALUES($1,$2,$3,$4,$5,3,$6)`. Then
+-- relations()'s `INSERT INTO td_mta.memberships SELECT $1,$2,id,$4 FROM
+-- unnest($3::bytea[])` and history()'s rows (0,3,1|2,email) and
+-- (1,2,1|2,thread). An email holds at most 256 memberships (mailboxes()'s
+-- Capacity) and here 1,024 keywords, fewer of 255 bytes, which the
+-- Txn's 256 KiB frame bounds (946 beside the largest change's other
+-- calls; gap 30); more refuse Capacity, the frame's in td-mta.
+command replica_email_put(account bytes(16), next u64, email bytes(16),
+                          blob bytes(16), thread bytes(16), received time,
+                          new_email bool, new_thread bool,
+                          mailboxes [bytes(16); 256])
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts
+        where id = $account
+            and ($new_email or exists(select id from emails as e
+                where e.account = $account and e.id = $email
+                    and e.blob_id = $blob and e.thread_id = $thread
+                    and e.received_at = $received))
+        else integrity;
+    delete from memberships
+        where account = $account and email_id = $email and not $new_email
+        limit 256;
+    delete from keywords
+        where account = $account and email_id = $email and not $new_email
+        limit 1024;
+    require none memberships where account = $account and email_id = $email
+        else capacity;
+    require none keywords where account = $account and email_id = $email
+        else capacity;
+    update emails set changed = $next
+        where account = $account and id = $email and not $new_email;
+    let fresh = select id from accounts where id = $account and $new_thread;
+    for f in fresh {
+        insert threads (account, id, changed) values ($account, $thread, $next);
+    }
+    require one threads where account = $account and id = $thread
+        else integrity;
+    update threads set changed = $next
+        where account = $account and id = $thread and not $new_thread;
+    let created = select id from accounts where id = $account and $new_email;
+    for c in created {
+        insert emails (account, id, blob_id, thread_id, received_at, origin,
+                changed)
+            values ($account, $email, $blob, $thread, $received, 3, $next);
+    }
+    for b in $mailboxes {
+        insert memberships (account, email_id, mailbox_id, changed)
+            values ($account, $email, b, $next);
+    }
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 0, 3,
+            case when $new_email then 1 else 2 end, $email);
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 1, 2,
+            case when $new_thread then 1 else 2 end, $thread);
+}
+
+-- relations()'s `INSERT INTO td_mta.keywords SELECT $1,$2,keyword,$4
+-- FROM unnest($3::text[])` after replica_email_put; none is no call
+-- (gap 2). The email must be this Txn's (its changed the sequence) and
+-- hold no keyword yet: one call an email, so no Txn stores more than
+-- the 1,024 replica_email_put and replica_email_remove can delete
+-- (Capacity).
+command replica_keywords(account bytes(16), next u64, email bytes(16),
+                         keywords [text(255); 1024])
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one emails where account = $account and id = $email
+            and changed = $next
+        else integrity;
+    require none keywords where account = $account and email_id = $email
+        else capacity;
+    for k in $keywords {
+        insert keywords (account, email_id, keyword, changed)
+            values ($account, $email, k, $next);
+    }
+}
+
+-- Mail removed: the DELETEs of the email's memberships, keywords and
+-- anchors and of the email (one row, Integrity), the cascaded
+-- smtp_receipt_recipients, history()'s (0,3,3,email), and
+-- collect_blob's `DELETE FROM td_mta.blobs b WHERE .. AND NOT
+-- EXISTS(.. emails ..) AND NOT EXISTS(.. leases ..) AND NOT EXISTS(..
+-- submissions ..) RETURNING length` with `UPDATE td_mta.account_usage
+-- SET body_bytes=body_bytes-$2,blob_count=blob_count-1 WHERE .. AND
+-- body_bytes>=$2 AND blob_count>=1` (Integrity) and the collected
+-- body's receipt released (checked_sub, Integrity). The thread is 4c's
+-- threads_settle's, which keeps or deletes it as apply's EXISTS did.
+command replica_email_remove(account bytes(16), next u64, email bytes(16),
+                             blob bytes(16))
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one emails where account = $account and id = $email
+            and blob_id = $blob
+        else integrity;
+    delete from memberships where account = $account and email_id = $email
+        limit 256;
+    delete from keywords where account = $account and email_id = $email
+        limit 1024;
+    delete from thread_anchors using anchors_email
+        where account = $account and email_id = $email limit 1;
+    delete from smtp_receipt_recipients
+        where account = $account and email_id = $email limit 1000;
+    delete from emails where account = $account and id = $email;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 0, 3, 3, $email);
+    let gone = delete from blobs
+        where account = $account and id = $blob
+            and not exists(select id from emails as e using emails_blob
+                where e.account = $account and e.blob_id = $blob)
+            and not exists(select blob_id from leases as l
+                where l.account = $account and l.blob_id = $blob)
+            and not exists(select id from submissions as s
+                using submissions_blob
+                where s.account = $account and s.transmitted_blob_id = $blob)
+        returning length;
+    for g in gone {
+        require one account_usage
+            where account = $account and body_bytes >= g.length
+                and blob_count >= 1
+            else integrity;
+        update account_usage set body_bytes = body_bytes - g.length,
+                blob_count = blob_count - 1
+            where account = $account;
+        require one replica_progress
+            where account = $account and receipt_count >= 1
+            else integrity;
+        update replica_progress set receipt_count = receipt_count - 1
+            where account = $account;
+    }
+}
+
+-- blob()'s write of a body the store lacks: charge() against the
+-- account's replica limits [body_limit, blob_limit, 0, 0, 0] (admit()'s
+-- exception: a 0-byte body passes over its cap) and the receipt
+-- count's (Quota); a reused body's identity (`reserved`, the snapshot's
+-- identity row) as the effect's length and digest (Integrity), or
+-- write_blob's `INSERT INTO td_mta.blob_ids VALUES($1,$2) ON CONFLICT
+-- DO NOTHING` (Conflict) and `INSERT INTO
+-- td_mta.replica_blob_identities(account,id,length,digest) VALUES(..)`;
+-- write_reserved_blob's `INSERT INTO td_mta.blobs` (created at the
+-- store clock, as clock_timestamp(); its chunks are the body); and
+-- Usage::publish. Summaries and the interpretation follow as 4a's
+-- receive_summaries and receive_interpretations, after
+-- replica_email_put. The body's length is the caller's (gap 17).
+command replica_blob_add(account bytes(16), next u64, blob bytes(16),
+                         body blob, length u64, digest bytes(32),
+                         reserved bool)
+        for replica_publisher, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one account_usage
+        where account = $account
+            and exists(select account from replica_accounts as l
+                where l.account = $account
+                    and ($length = 0
+                        or account_usage.body_bytes + $length <= l.body_limit)
+                    and account_usage.blob_count + 1 <= l.blob_limit)
+        else quota;
+    require one replica_progress
+        where account = $account
+            and exists(select account from replica_accounts as l
+                where l.account = $account
+                    and replica_progress.receipt_count + 1 <= l.receipt_limit)
+        else quota;
+    require one accounts
+        where id = $account
+            and (not $reserved or exists(select id
+                from replica_blob_identities as r
+                where r.account = $account and r.id = $blob
+                    and r.length = $length and r.digest = $digest))
+        else integrity;
+    require none blob_ids where account = $account and id = $blob
+            and not $reserved
+        else conflict;
+    let fresh = select id from accounts where id = $account and not $reserved;
+    for f in fresh {
+        insert blob_ids (account, id) values ($account, $blob);
+        insert replica_blob_identities (account, id, length, digest)
+            values ($account, $blob, $length, $digest);
+    }
+    insert blobs (account, id, length, digest, created_at, changed, body)
+        values ($account, $blob, $length, $digest, now(), $next, $body);
+    update account_usage set body_bytes = body_bytes + $length,
+            blob_count = blob_count + 1
+        where account = $account;
+    update replica_progress set receipt_count = receipt_count + 1
+        where account = $account;
+}
+
+-- ---- the source's inventory (postgres_read_replication) -------------------
+--
+-- Snapshot::replica_inventory, TdReplica/inventory on a primary's
+-- frontend and on a replica's reader (the read-only Session admits it),
+-- in the snapshot whose account_state gives the observed state.
+-- TdReplica/metadata is 4c's email_metadata.
+
+-- The first page's upper bound: `SELECT id FROM td_mta.emails WHERE
+-- account=$1 ORDER BY id DESC LIMIT 1`.
+query replica_inventory_upper(account bytes(16))
+        for frontend, receive, relay, migadu, owner, replica_reader {
+    select id from emails where account = $account
+    order by key desc limit 1
+}
+
+-- `SELECT id,changed FROM td_mta.emails WHERE account=$1 AND id<=$2 AND
+-- ($3::bytea IS NULL OR id>$3) AND (changed<=$5 OR changed>$6) ORDER BY
+-- id LIMIT $4`, $4 at most MAX_REPLICA_INVENTORY_PAGE 256 and one: the
+-- ids in [`start`, `upper`], `start` all zeros for none and the
+-- successor of the cursor's `after` (td-mta answers an `after` of all
+-- ones, or one at `upper`, with no rows and no query), rows changed
+-- after the base and not after the observation left out. td-mta takes
+-- the first $4 rows. A page cut by its scan continues by token.
+query replica_inventory_page(account bytes(16), upper bytes(16),
+                             start bytes(16), base u64, current u64)
+        for frontend, receive, owner, replica_reader {
+    select id, changed from emails
+    where account = $account and id >= $start and id <= $upper
+        and (changed <= $base or changed > $current)
+    order by key limit 257 scan 4096
 }
