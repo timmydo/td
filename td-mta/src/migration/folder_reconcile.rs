@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     ids::{AccountId, InstanceId, StoreEpoch},
-    postgres_imports::mailbox_reconcile::{
+    storage::imports::mailbox_reconcile::{
         self as reconcile, Applied, Baseline, FolderFence, Plan,
     },
 };

@@ -16,12 +16,6 @@ const PENDING: &[&str] = &[
     "src/blob_structure.rs",
     "src/import_snapshot.rs",
     "src/jmap_session.rs",
-    "src/migration/deletions.rs",
-    "src/migration/folder_deletions.rs",
-    "src/migration/folder_reconcile.rs",
-    "src/migration/import.rs",
-    "src/migration/reconcile.rs",
-    "src/migration/unmapped.rs",
     "src/observability.rs",
     "src/queue_clock_evidence.rs",
 ];

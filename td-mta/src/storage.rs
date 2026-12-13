@@ -9,6 +9,7 @@ pub use crate::postgres_http_auth as http_auth;
 pub use crate::postgres_http_cancellations as http_cancellations;
 pub use crate::postgres_http_submissions as http_submissions;
 pub use crate::postgres_http_updates as http_updates;
+pub use crate::postgres_imports as imports;
 pub use crate::postgres_input as input;
 pub use crate::postgres_mailboxes as mailboxes;
 pub(crate) use crate::postgres_mime_evidence as mime_evidence;

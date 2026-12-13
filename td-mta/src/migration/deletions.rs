@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     ids::{AccountId, InstanceId, StoreEpoch},
-    postgres_imports::reconcile::deletion::{self, Applied, Baseline, Plan},
+    storage::imports::reconcile::deletion::{self, Applied, Baseline, Plan},
 };
 
 pub(super) fn run(

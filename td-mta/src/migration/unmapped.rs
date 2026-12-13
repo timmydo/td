@@ -4,7 +4,7 @@ use crate::{
     format::key::SourceKind,
     ids::{AccountId, InstanceId, StoreEpoch},
     import_snapshot::{Key, Mailbox},
-    postgres_imports as database,
+    storage::imports as database,
 };
 
 pub(super) fn run(
@@ -181,7 +181,7 @@ impl<'a> Folders<'a> {
                 }
                 let record = *self.by_id.get(id).ok_or("migration-missing-parent")?;
                 selected.insert(id, record.clone());
-                if selected.len() > crate::postgres_mailboxes::MAX_MAILBOXES {
+                if selected.len() > crate::storage::mailboxes::MAX_MAILBOXES {
                     return Err("migration-unrepresentable");
                 }
                 at = match field(record, "parentId")? {

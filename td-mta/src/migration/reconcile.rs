@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     ids::{AccountId, InstanceId, StoreEpoch},
-    postgres_imports::{
+    storage::imports::{
         self as database,
         reconcile::{self, Applied, Baseline, FolderFence, Plan},
     },

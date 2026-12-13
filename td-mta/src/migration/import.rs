@@ -3,8 +3,8 @@ use crate::{
     format::key::SourceKind,
     ids::{AccountId, InstanceId, StoreEpoch},
     import_snapshot::{self as snapshot, Key},
-    postgres_imports as database,
-    postgres_input::Loaded,
+    storage::imports as database,
+    storage::input::Loaded,
 };
 
 pub(super) fn run(
@@ -64,7 +64,7 @@ pub(super) fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(10)
 }
 pub(super) fn email_deadline(value: &snapshot::Email) -> Instant {
-    Instant::now() + crate::postgres_probe::import_duration(value.length)
+    Instant::now() + crate::storage::probe::import_duration(value.length)
 }
 pub(super) fn code(error: database::Error) -> &'static str {
     use database::Error as E;
@@ -98,7 +98,7 @@ pub(super) fn mailboxes(
     account: &[u8],
 ) -> Result<Vec<snapshot::Mailbox>> {
     let source = array(manifest, "mailboxes")?;
-    if source.len() > crate::postgres_mailboxes::MAX_MAILBOXES {
+    if source.len() > crate::storage::mailboxes::MAX_MAILBOXES {
         return Err("migration-unrepresentable");
     }
     let mut remaining: Vec<_> = source.iter().collect();
