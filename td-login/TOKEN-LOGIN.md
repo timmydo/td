@@ -1260,7 +1260,7 @@ test-only UHID binding presents in a guest as a hidraw FIDO device
 speaking CTAPHID, with keepalives within the 100 ms ceiling while the
 key works, UPNEEDED during a scripted touch ("UHID binding").
 
-Twelve `qemu-secret` login guests run without a TPM. Eleven of them run
+Twelve `native-secret` login guests run without a TPM. Eleven of them run
 the root worker's own operation over the production discovery, Session and HID worker with
 its operation lock, against those devices, with simulated root
 acknowledgements and both retained deployments taken to read this
@@ -1320,7 +1320,7 @@ A thirteenth TPM-free guest, `login-powercut` (`td-secret/DESIGN.md`,
 "Login power-cut guests"), boots twelve times on one disposable disk
 whose Btrfs `@var` holds the record and both persistent keys. Ten boots
 each make one write through the worker and are killed by the host, a
-SIGKILL of QEMU, at a store stage inside it: first enrollment at the
+SIGKILL of td-vmm, at a store stage inside it: first enrollment at the
 temporary's creation, its sync and the rename, an addition at the
 write, just before the rename and after the directory sync, and the
 removal of every key before the unlink, after it and after the
@@ -1342,7 +1342,7 @@ kernel's rename and unlink do not sync the Btrfs log, so a red there
 after a kernel bump is a premise to investigate before a store
 regression. The temporary's sync is tested too, since the synced
 temporary must survive whole; what cannot be shown on Btrfs is that a
-published record would be torn without it. A QEMU kill keeps the host's
+published record would be torn without it. A td-vmm kill keeps the host's
 page cache, so these guests prove crash consistency of the store's
 syncs, not that a sync reached stable media: a missing write-cache
 flush, torn or reordered sectors and host power loss are not covered,
@@ -1433,7 +1433,7 @@ and the oracle that shows it.
      every codec refusal; the virtual authenticator against the committed
      vectors; host child fixtures and the root session fixture driving
      `1b` and `1c` through the real paired Session.
-   - `qemu-secret`-style worker guests with simulated acknowledgements: both
+   - `native-secret`-style worker guests with simulated acknowledgements: both
      enrollment choices, addition to eight and refusal of a ninth, removal,
      unlock with each key; wrong PIN with a falling count, auth-blocked,
      blocked, unenrolled key, no key, two keys, denied presence, `alwaysUv`
@@ -1447,7 +1447,7 @@ and the oracle that shows it.
      and temporaries among them.
    - td-authd's supervision with `1b` and `1c` has landed: host child
      fixtures over scripted workers, and the root session fixture, the
-     `supervise-login` authority case of `qemu-secret`, against the
+     `supervise-login` authority case of `native-secret`, against the
      production worker's refusals. This increment is complete.
 3. **Compositor trusted PIN entry and lock surface**, driven by fixtures
    and not yet activated by a record; the compositor sends `1b` and `1c`.
@@ -1564,7 +1564,7 @@ and the oracle that shows it.
      and answering, the cache, the helper's pause while unreadable, the
      live boot, the hostname rules and the exact bytes on root's side,
      and every malformed `9a`, the connect-time and polled `1a` and `D`
-     over a list or none on the compositor's; `qemu-secret`'s
+     over a list or none on the compositor's; `native-secret`'s
      `supervise-login` case also reads `1a` through the production
      helper.
    - C4, landed: the tier marker's readers, not its writing (C10b):
@@ -1629,8 +1629,8 @@ and the oracle that shows it.
      oracle reaches the locked path, since the stock image is
      unenrolled: `login-desktop` (C8) and `native-login-system` (C11) do.
    - C8, landed: the `login-desktop` guest (below, and "Evidence"), a
-     twelfth `qemu-secret` login case that `td-recipe-eval qemu-secret
-     --case login-desktop` runs alone, whose host answers the display
+     twelfth `native-secret` login case that `td-recipe-eval native-secret
+     TD-VMM --case login-desktop` runs alone, whose host answers the display
      checks the guest asks for over ttyS0 (`td-secret/DESIGN.md`,
      "Login desktop guest").
    - C9, landed: `Super+l`, the attention screen's `L`, locking an open
@@ -1734,7 +1734,7 @@ and the oracle that shows it.
    build's version, since production td-authd refused every write until
    increment 5.
    - `login-desktop` (C8), increment 3's desktop guest: a diskless,
-     TPM-free `qemu-secret` login case in the desktop harness without
+     TPM-free `native-secret` login case in the desktop harness without
      its TPM measurement, with a UHID keyboard and a UHID key, and a
      record the worker enrolled before the paired generation starts.
      The first frame is the lock surface; the chord, the PIN typed on
@@ -1742,8 +1742,9 @@ and the oracle that shows it.
      authority and worker; a wrong PIN and a key not in the record stay
      locked; a damaged directory locks with its cause and its chord
      sends nothing; a restarted pair locks again, and an unenrolled one
-     does not. The host checks the framebuffer at each step with QMP
-     `screendump`: the lock surface's rows, the PIN step's prompt and
+     does not. The host checks the framebuffer at each step through
+     td-vmm's screen socket: the lock surface's rows, the PIN step's
+     prompt and
      the field's masks, no client pixel while locked, and the desktop
      once unlocked. Escape after the commit is the compositor's host
      tests' ("Evidence").

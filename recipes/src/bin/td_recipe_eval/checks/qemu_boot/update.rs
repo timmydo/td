@@ -2012,11 +2012,21 @@ pub(super) fn menu_slot(pixels: &[u8], text: &str) -> Result<Option<usize>> {
 }
 
 pub(super) fn menu_row_matches(pixels: &[u8], top: usize, text: &str) -> Result<bool> {
+    row_span_matches(pixels, top, text, 1280)
+}
+
+/// `menu_row_matches` over only the cells `text` occupies, for a row
+/// whose remainder the caller does not pin.
+pub(super) fn menu_row_starts_with(pixels: &[u8], top: usize, text: &str) -> Result<bool> {
+    row_span_matches(pixels, top, text, 24 + 12 * text.len())
+}
+
+fn row_span_matches(pixels: &[u8], top: usize, text: &str, width: usize) -> Result<bool> {
     if text.len() > 102 || top > 800 - 14 {
         return Err("menu row does not fit the display".into());
     }
     for y in 0..14 {
-        for x in 0usize..1280 {
+        for x in 0usize..width.min(1280) {
             let on = if let Some(column) = x.checked_sub(24) {
                 match text.as_bytes().get(column / 12) {
                     Some(character) if column % 12 < 10 => {

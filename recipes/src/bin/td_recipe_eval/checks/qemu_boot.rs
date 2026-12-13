@@ -1791,7 +1791,14 @@ impl SystemMachine<'_> {
     ) -> Result<BootResult, String> {
         let admission = self.runner.admission;
         if !feed::serves(true, plan.extra_append) {
-            return native_live::boot(admission, self.vmm, source, plan, boot_timeout(), None);
+            return native_live::boot(
+                admission,
+                self.vmm,
+                source,
+                plan,
+                boot_timeout(),
+                native_live::Machine::default(),
+            );
         }
         let root = release_delivery::fixture_temp::TempDir::new_in(scratch, "system-feed")
             .map_err(|e| native_console::error(admission, "create system feed fixture", e))?;
@@ -1806,7 +1813,10 @@ impl SystemMachine<'_> {
                 ..plan
             },
             boot_timeout(),
-            Some(link),
+            native_live::Machine {
+                link: Some(link),
+                ..Default::default()
+            },
         )
     }
 }
@@ -5424,8 +5434,8 @@ struct BootPlan<'a> {
     capture_firefox_audio: bool,
     /// Two native playback captures (`AudioSwitch`).
     audio_switch: Option<AudioSwitch<'a>>,
-    /// Under QEMU the private swtpm control socket; under td-vmm the state
-    /// file of td's own TPM, a missing one a new TPM. Never a host TPM.
+    /// The state file of td's own TPM under td-vmm, a missing one a new
+    /// TPM. Never a host TPM; a QEMU boot refuses it.
     tpm_socket: Option<&'a Path>,
     /// What the display must come to show once the target marker is seen; a
     /// marker kill waits for it, and a boot that ends without it fails.
@@ -5914,8 +5924,12 @@ fn boot_source(
     if plan.devices != Devices::ALL {
         return Err("a machine without the display or the keyboard needs td-vmm".into());
     }
-    if plan.answers.is_some() || plan.cut || plan.keep_console.is_some() {
-        return Err("console answers, a power cut and a kept console need td-vmm".into());
+    if plan.answers.is_some()
+        || plan.cut
+        || plan.keep_console.is_some()
+        || plan.tpm_socket.is_some()
+    {
+        return Err("console answers, a power cut, a kept console and a TPM need td-vmm".into());
     }
     let qmp_scratch =
         if input || plan.screen.is_some() || plan.shell.is_some() || plan.screens.is_some() {
@@ -6020,11 +6034,6 @@ fn boot_source(
             cmd.arg("-drive").arg(efi::pflash_arg(code, 0, true));
             cmd.arg("-drive").arg(efi::pflash_arg(vars, 1, false));
         }
-    }
-    if let Some(path) = plan.tpm_socket {
-        cmd.arg("-chardev").arg(tpm_chardev_arg(path));
-        cmd.args(["-tpmdev", "emulator,id=secret-tpm,chardev=secret-tpm"]);
-        cmd.args(["-device", "tpm-tis,tpmdev=secret-tpm"]);
     }
     if let Some(path) = qmp_path.as_deref() {
         cmd.arg("-qmp").arg(qmp_arg(path));
@@ -9020,19 +9029,6 @@ fn drive_arg_with_format(disk: &Path, read_only: bool, id: &str, format: &str) -
             escaped.push(b',');
         }
         escaped.push(b);
-    }
-    out.push(OsString::from_vec(escaped));
-    out
-}
-
-fn tpm_chardev_arg(path: &Path) -> OsString {
-    let mut out = OsString::from("socket,id=secret-tpm,path=");
-    let mut escaped = Vec::new();
-    for byte in path.as_os_str().as_bytes() {
-        if *byte == b',' {
-            escaped.push(b',');
-        }
-        escaped.push(*byte);
     }
     out.push(OsString::from_vec(escaped));
     out

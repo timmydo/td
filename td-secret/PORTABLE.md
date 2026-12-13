@@ -1537,7 +1537,7 @@ and locking after an uncertain save. Socket fixtures cover oversized frames
 and partial-frame disconnect. These are backend tests, not live hardware or
 end-to-end trusted desktop acceptance.
 
-The diskless `qemu-secret --case notebook-service` fixture launches the
+The diskless `native-secret TD-VMM --case notebook-service` guest launches the
 production worker through td-login as UID/GID 989. It checks heartbeat and empty-vault inspection replies, then observes
 process exit after closing the authority endpoint. It needs no TPM or token.
 

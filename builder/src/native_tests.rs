@@ -24,6 +24,8 @@ pub(crate) const NATIVE_SERVER: &str = "native-boot-server";
 pub(crate) const NATIVE_ADMIN: &str = "native-admin-update";
 pub(crate) const NATIVE_ROLLBACK: &str = "native-deploy-rollback";
 pub(crate) const NATIVE_LOGIN: &str = "native-login-system";
+pub(crate) const NATIVE_SECRET: &str = "native-secret";
+pub(crate) const NATIVE_SECRET_SYSTEM: &str = "native-secret-system";
 pub(crate) const NATIVE_BOOTS: &[&str] = &[
     NATIVE_SERVER,
     NATIVE_MEDIA,
@@ -40,6 +42,8 @@ pub(crate) const NATIVE_BOOTS: &[&str] = &[
     NATIVE_BOOT_ENCRYPTED,
     NATIVE_HOTPLUG,
     NATIVE_LOGIN,
+    NATIVE_SECRET,
+    NATIVE_SECRET_SYSTEM,
 ];
 
 /// The publisher uses the same checkout-built monitor as the integration tier.

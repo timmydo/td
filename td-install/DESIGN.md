@@ -1604,7 +1604,8 @@ kexec handoff. Its own rootfs must contain the regular, bounded file
 Absent configuration preserves the unenrolled development profile; malformed
 or unreadable configuration refuses boot. Neither the deployment volume nor
 a kernel command-line token enables or disables this policy. The stock
-selector has no such file. The full-system secret QEMU oracle provisions it
+selector has no such file. The full-system secret guest
+(`native-secret-system`) provisions it
 in its private selector.
 
 The version-1 event is the concatenation of `td/selector-deployment/v1`,

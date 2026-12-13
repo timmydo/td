@@ -7535,6 +7535,13 @@ fn shape_check(admission: &allocation::Alloc, sys: &SystemDef) -> String {
 mod tests {
     use super::*;
 
+    /// The system secret guest probes jailed mail as its account.
+    #[test]
+    fn the_system_secret_guest_names_the_mail_account() {
+        assert!(include_str!("../../../td-secret/src/system_vm.rs")
+            .contains(&format!("const MAIL_ACCOUNT: &str = \"tda{MAIL_UID}\";")));
+    }
+
     #[test]
     fn the_system_root_step_plan_admits_its_backing_before_returning_it() {
         let snapshot = |steps| {

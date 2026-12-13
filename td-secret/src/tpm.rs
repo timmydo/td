@@ -1264,7 +1264,7 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn qemu_guard(case: &str) {
+    fn vm_guard(case: &str) {
         assert!(
             std::fs::read_to_string("/proc/cmdline")
                 .unwrap()
@@ -1275,19 +1275,19 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string("/case").unwrap(), case);
     }
 
-    fn qemu_client() -> Client<Device> {
+    fn vm_client() -> Client<Device> {
         Client::new(Device::open().unwrap())
     }
 
-    pub(crate) fn qemu_boot_pcr_digest() -> [u8; 32] {
-        qemu_client().snapshot(Pcrs::parse("11").unwrap()).unwrap()
+    pub(crate) fn vm_boot_pcr_digest() -> [u8; 32] {
+        vm_client().snapshot(Pcrs::parse("11").unwrap()).unwrap()
     }
 
-    pub(crate) fn qemu_extend(digest: &[u8; 32]) {
-        qemu_client().0.extend_pcr(7, digest).unwrap();
+    pub(crate) fn vm_extend(digest: &[u8; 32]) {
+        vm_client().0.extend_pcr(7, digest).unwrap();
     }
 
-    fn qemu_disk(write: bool) -> File {
+    fn vm_disk(write: bool) -> File {
         let file = OpenOptions::new()
             .read(true)
             .write(write)
@@ -1298,15 +1298,15 @@ pub(crate) mod tests {
         file
     }
 
-    const QEMU_BINDING: [u8; 32] = [17; 32];
-    const QEMU_KEY: [u8; 32] = [42; 32];
-    const QEMU_DISK_MAGIC: &[u8; 8] = b"TDQTPM01";
+    const VM_BINDING: [u8; 32] = [17; 32];
+    const VM_KEY: [u8; 32] = [42; 32];
+    const VM_DISK_MAGIC: &[u8; 8] = b"TDQTPM01";
 
-    fn qemu_read_key() -> BoundKey {
-        let mut disk = qemu_disk(false);
+    fn vm_read_key() -> BoundKey {
+        let mut disk = vm_disk(false);
         let mut magic = [0; 8];
         disk.read_exact(&mut magic).unwrap();
-        assert_eq!(&magic, QEMU_DISK_MAGIC);
+        assert_eq!(&magic, VM_DISK_MAGIC);
         let mut length = [0; 4];
         disk.read_exact(&mut length).unwrap();
         let length = u32::from_be_bytes(length) as usize;
@@ -1314,10 +1314,10 @@ pub(crate) mod tests {
         let mut bytes = vec![0; length];
         disk.read_exact(&mut bytes).unwrap();
         let key = BoundKey::decode(&bytes).unwrap();
-        key.require_binding(1000, &QEMU_BINDING).unwrap();
-        qemu_extend(&[9; 32]);
+        key.require_binding(1000, &VM_BINDING).unwrap();
+        vm_extend(&[9; 32]);
         assert_eq!(
-            qemu_client().snapshot(Pcrs::parse("7").unwrap()).unwrap(),
+            vm_client().snapshot(Pcrs::parse("7").unwrap()).unwrap(),
             key.key.pcr_digest,
             "cold boot did not reproduce the fixture PCR state"
         );
@@ -1325,20 +1325,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable TPM and disk"]
-    fn qemu_device_seals_to_persistent_state() {
+    #[ignore = "requires native-secret with disposable TPM and disk"]
+    fn vm_device_seals_to_persistent_state() {
         use std::io::{Seek, SeekFrom};
-        qemu_guard("tpm-seal");
-        qemu_extend(&[9; 32]);
-        let sealed = qemu_client()
-            .seal_bound(1000, Pcrs::parse("7").unwrap(), &QEMU_KEY, &QEMU_BINDING)
+        vm_guard("tpm-seal");
+        vm_extend(&[9; 32]);
+        let sealed = vm_client()
+            .seal_bound(1000, Pcrs::parse("7").unwrap(), &VM_KEY, &VM_BINDING)
             .unwrap();
         assert_eq!(
-            qemu_client().unseal_bound(&sealed, &QEMU_BINDING).unwrap(),
-            QEMU_KEY
+            vm_client().unseal_bound(&sealed, &VM_BINDING).unwrap(),
+            VM_KEY
         );
         let encoded = sealed.encode().unwrap();
-        let mut disk = qemu_disk(true);
+        let mut disk = vm_disk(true);
         let mut empty = [0; 4096];
         disk.read_exact(&mut empty).unwrap();
         assert!(
@@ -1346,7 +1346,7 @@ pub(crate) mod tests {
             "fixture disk is not fresh"
         );
         disk.seek(SeekFrom::Start(0)).unwrap();
-        disk.write_all(QEMU_DISK_MAGIC).unwrap();
+        disk.write_all(VM_DISK_MAGIC).unwrap();
         disk.write_all(&u32::try_from(encoded.len()).unwrap().to_be_bytes())
             .unwrap();
         disk.write_all(&encoded).unwrap();
@@ -1354,44 +1354,40 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable TPM and disk"]
-    fn qemu_device_reopens_after_cold_boot() {
-        qemu_guard("tpm-reopen");
-        let sealed = qemu_read_key();
+    #[ignore = "requires native-secret with disposable TPM and disk"]
+    fn vm_device_reopens_after_cold_boot() {
+        vm_guard("tpm-reopen");
+        let sealed = vm_read_key();
         assert_eq!(
-            qemu_client().unseal_bound(&sealed, &QEMU_BINDING).unwrap(),
-            QEMU_KEY
+            vm_client().unseal_bound(&sealed, &VM_BINDING).unwrap(),
+            VM_KEY
         );
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable TPM and disk"]
-    fn qemu_device_refuses_changed_pcr() {
-        qemu_guard("tpm-pcr");
-        let sealed = qemu_read_key();
+    #[ignore = "requires native-secret with disposable TPM and disk"]
+    fn vm_device_refuses_changed_pcr() {
+        vm_guard("tpm-pcr");
+        let sealed = vm_read_key();
         assert_eq!(
-            qemu_client().unseal_bound(&sealed, &QEMU_BINDING).unwrap(),
-            QEMU_KEY
+            vm_client().unseal_bound(&sealed, &VM_BINDING).unwrap(),
+            VM_KEY
         );
-        qemu_extend(&[8; 32]);
+        vm_extend(&[8; 32]);
         assert_ne!(
-            qemu_client().snapshot(Pcrs::parse("7").unwrap()).unwrap(),
+            vm_client().snapshot(Pcrs::parse("7").unwrap()).unwrap(),
             sealed.key.pcr_digest
         );
-        let error = qemu_client()
-            .unseal_bound(&sealed, &QEMU_BINDING)
-            .unwrap_err();
+        let error = vm_client().unseal_bound(&sealed, &VM_BINDING).unwrap_err();
         assert!(error.starts_with("TPM command 0x17f refused:"), "{error}");
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable TPM and disk"]
-    fn qemu_device_refuses_another_tpm() {
-        qemu_guard("tpm-other");
-        let sealed = qemu_read_key();
-        let error = qemu_client()
-            .unseal_bound(&sealed, &QEMU_BINDING)
-            .unwrap_err();
+    #[ignore = "requires native-secret with disposable TPM and disk"]
+    fn vm_device_refuses_another_tpm() {
+        vm_guard("tpm-other");
+        let sealed = vm_read_key();
+        let error = vm_client().unseal_bound(&sealed, &VM_BINDING).unwrap_err();
         assert!(error.starts_with("TPM command 0x157 refused:"), "{error}");
     }
 }

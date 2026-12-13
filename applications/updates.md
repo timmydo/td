@@ -312,7 +312,7 @@ policy: a token left available to a walk-up attacker remains usable by
 that attacker. This is distinct from the hardware PIN disk/session policy
 in `td-install/ENCRYPTION.md`.
 
-The optional `qemu-secret-system --tpm` oracle boots a test-only system
+The `native-secret-system` integration step boots a test-only system
 variant through signed selection and verified kexec, using stock firstboot,
 service supervision and jailed mail for enrollment, credential replacement,
 cold second-token recovery and relocking. The test selector also
@@ -321,7 +321,7 @@ second kernel independently verifies that value. Enrollment still uses
 synthetic PCR 7, and authenticated firmware entry and update-safe
 release are not yet provided. The synthetic extension and UHID devices
 remain absent from the shipping system; see `td-secret/DESIGN.md` for
-the exact proof and limits. Its `--powercuts` mode kills QEMU with a
+the exact proof and limits. Its second sequence stops td-vmm with a
 submitted write awaiting consent and after an acknowledged replacement,
 then requires cold locked startup, no ready request, fresh recovery
 consent and the correct old/new credential. The first cut follows the

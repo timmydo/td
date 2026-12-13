@@ -1,5 +1,5 @@
 //! Test-only Linux UHID devices for the guest oracles (td-secret/DESIGN.md,
-//! "HID through the QEMU guest kernel"): the event codec the scripted
+//! "HID through the guest kernel"): the event codec the scripted
 //! fixtures and the desktop keyboard share, and `Plugged`, which presents a
 //! `fido_virtual` key as a USB FIDO hidraw device speaking CTAPHID. It is
 //! plain file I/O on `/dev/uhid`; nothing here is compiled into the program.

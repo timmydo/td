@@ -38,8 +38,30 @@ impl Monitor<'_> {
         timeout: Duration,
     ) -> Result<BootResult, String> {
         match self {
-            Self::Native(vmm) => boot(admission, vmm, source, plan, timeout, None),
+            Self::Native(vmm) => boot(admission, vmm, source, plan, timeout, Machine::default()),
         }
+    }
+}
+
+/// What a direct boot adds beyond its plan: the private network link,
+/// td's TPM over a state file, and ACPI for a guest that powers off. A
+/// suspending plan or a TPM brings ACPI by itself.
+#[derive(Default)]
+pub(super) struct Machine<'a> {
+    pub(super) link: Option<UnixDatagram>,
+    pub(super) tpm: Option<&'a Path>,
+    pub(super) acpi: bool,
+}
+
+/// td's own TPM over a state file, from the machine or the plan, never
+/// both: a missing state file is a new one.
+fn tpm_state<'a>(
+    machine: Option<&'a Path>,
+    plan: Option<&'a Path>,
+) -> Result<Option<&'a Path>, String> {
+    match (machine, plan) {
+        (Some(_), Some(_)) => Err("a boot names two TPM state files".into()),
+        (machine, plan) => Ok(machine.or(plan)),
     }
 }
 
@@ -49,8 +71,10 @@ pub(super) fn boot(
     source: BootSource<'_>,
     plan: BootPlan<'_>,
     timeout: Duration,
-    link: Option<UnixDatagram>,
+    machine: Machine<'_>,
 ) -> Result<BootResult, String> {
+    let Machine { link, tpm, acpi } = machine;
+    let tpm = tpm_state(tpm, plan.tpm_socket)?;
     // The same closed token plans the QEMU path keeps: among them, the PDF
     // open evidence never shares a boot with Firefox's keyboard input.
     validate_boot_plan_tokens(plan.extra_append)?;
@@ -59,7 +83,9 @@ pub(super) fn boot(
     let mut directory = [0; native_console::FD_PATH_BYTES];
     let sockets = endpoints.sockets(&mut directory)?;
     let mut command = Command::new(vmm);
-    let disk = plan.disk.as_ref().ok_or("native desktop requires a disk")?;
+    // Only a direct boot runs without a disk.
+    let disk = plan.disk.as_ref();
+    let required = || disk.ok_or("native desktop requires a disk");
     let screen = child(admission, sockets, "screen")?;
     let keyboard = child(admission, sockets, "keyboard")?;
     let serial = child(admission, sockets, "serial")?;
@@ -91,7 +117,7 @@ pub(super) fn boot(
                 .arg(code)
                 .arg(copy)
                 .arg("--cdrom-ro")
-                .arg(disk.path)
+                .arg(required()?.path)
                 .arg("--install-target")
                 .arg(&target.path);
             let file = OpenOptions::new()
@@ -122,7 +148,7 @@ pub(super) fn boot(
                     ))
                 }
             }
-            command.arg("--install-target").arg(disk.path);
+            command.arg("--install-target").arg(required()?.path);
             None
         }
         BootSource::Direct { kernel, initramfs }
@@ -136,11 +162,20 @@ pub(super) fn boot(
                 File::create_new(&decoy)
                     .and_then(|f| f.set_len(1024 * 1024))
                     .map_err(|e| error(admission, "create preceding disk", e))?;
-                command.arg("--disk-ro").arg(decoy).arg("--install-target");
-            } else {
-                command.arg("--disk-rw");
+                command
+                    .arg("--disk-ro")
+                    .arg(decoy)
+                    .arg("--install-target")
+                    .arg(required()?.path);
+            } else if let Some(disk) = disk {
+                command
+                    .arg(if disk.read_only {
+                        "--disk-ro"
+                    } else {
+                        "--disk-rw"
+                    })
+                    .arg(disk.path);
             }
-            command.arg(disk.path);
             if let Some(audio) = &plan.audio_switch {
                 command
                     .arg("--sound")
@@ -158,8 +193,11 @@ pub(super) fn boot(
             if link.is_some() {
                 command.args(["--net", "feed-guest"]);
             }
+            if wakes || acpi || tpm.is_some() {
+                command.arg("--acpi");
+            }
             if wakes {
-                command.args(["--acpi", "--control", "control"]);
+                command.args(["--control", "control"]);
             }
             None
         }
@@ -183,8 +221,7 @@ pub(super) fn boot(
     if plan.devices.display && plan.devices.keyboard {
         command.args(["--pointer", "pointer"]);
     }
-    // td's own TPM: a missing state file is a new one.
-    if let Some(state) = plan.tpm_socket {
+    if let Some(state) = tpm {
         command.arg("--tpm").arg(state);
     }
     // A power cut on a commit line lands in td-vmm itself, at the line's
@@ -530,6 +567,18 @@ pub(super) fn boot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A boot takes its TPM state from the machine or the plan, so td-vmm
+    /// gets `--tpm` once; naming it in both is refused before any spawn.
+    #[test]
+    fn a_boot_takes_one_tpm_state_file() {
+        let machine = Path::new("/scratch/machine.tpm");
+        let plan = Path::new("/scratch/plan.tpm");
+        assert_eq!(tpm_state(None, None), Ok(None));
+        assert_eq!(tpm_state(Some(machine), None), Ok(Some(machine)));
+        assert_eq!(tpm_state(None, Some(plan)), Ok(Some(plan)));
+        assert!(tpm_state(Some(machine), Some(plan)).is_err());
+    }
 
     #[test]
     fn a_cut_plan_hands_td_vmm_its_marker_and_takes_status_3_as_the_cut() {

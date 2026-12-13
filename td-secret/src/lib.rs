@@ -399,7 +399,7 @@ mod confinement {
         assert_eq!(fingerprint(include_str!("frames.rs")), 0xfc5f01f8e2193d8d);
         assert_eq!(
             fingerprint(include_str!("login_operation.rs")),
-            0x7be38a0c43f62487
+            0x9575f08e8a2dea5c
         );
         assert_eq!(
             fingerprint(include_str!("write_operation.rs")),

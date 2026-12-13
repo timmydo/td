@@ -1057,7 +1057,7 @@ impl Machine<'_> {
             },
             plan,
             self.bench.timeout,
-            None,
+            native_live::Machine::default(),
         )
         .map_err(|error| encrypted::redacted(&format!("{error}{}", firmware_tpm(&error))));
         // The console goes whatever the boot did.

@@ -216,8 +216,8 @@ pub(crate) mod vm_tests {
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable guest HID and TPM devices"]
-    fn qemu_hid_assertion_uses_production_worker_and_guest_tpm() {
+    #[ignore = "requires native-secret with disposable guest HID and TPM devices"]
+    fn vm_hid_assertion_uses_production_worker_and_guest_tpm() {
         guard("fido-hid");
         assert!(Device::discover().unwrap().is_empty());
         let (response, key, challenge) = assertion_fixture();
@@ -256,8 +256,8 @@ pub(crate) mod vm_tests {
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable guest HID devices"]
-    fn qemu_hid_keepalives_cannot_extend_the_worker_deadline() {
+    #[ignore = "requires native-secret with disposable guest HID devices"]
+    fn vm_hid_keepalives_cannot_extend_the_worker_deadline() {
         guard("fido-deadline");
         assert!(Device::discover().unwrap().is_empty());
         let (response, _, challenge) = assertion_fixture();
@@ -465,7 +465,7 @@ pub(crate) mod vm_tests {
         use crate::fido_metadata::{Metadata, Recovery, Role};
         use crate::tpm::{Client, Device as Tpm, Pcrs};
         assert!(Device::discover().unwrap().is_empty());
-        crate::tpm::tests::qemu_extend(&[9; 32]);
+        crate::tpm::tests::vm_extend(&[9; 32]);
         let primary_token = VirtualCredential::new(42);
         let primary = primary_token.enroll(None);
         // Replugging the same virtual token must not bypass recovery exclusion.
@@ -554,15 +554,15 @@ pub(crate) mod vm_tests {
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable guest HID devices"]
-    fn qemu_hid_enrolls_unrecoverable_and_unseals_with_a_fresh_assertion() {
+    #[ignore = "requires native-secret with disposable guest HID devices"]
+    fn vm_hid_enrolls_unrecoverable_and_unseals_with_a_fresh_assertion() {
         guard("fido-enroll-single");
         enrollment_and_release(false);
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable guest HID devices"]
-    fn qemu_hid_enrolls_recovery_and_refuses_replays_and_wrong_keys() {
+    #[ignore = "requires native-secret with disposable guest HID devices"]
+    fn vm_hid_enrolls_recovery_and_refuses_replays_and_wrong_keys() {
         guard("fido-enroll-recovery");
         enrollment_and_release(true);
     }
@@ -983,7 +983,7 @@ pub(crate) mod vm_tests {
     fn private_operations(second: bool) {
         use crate::consent::Role;
         prepare_operation_store();
-        crate::tpm::tests::qemu_extend(&[9; 32]);
+        crate::tpm::tests::vm_extend(&[9; 32]);
         let primary = VirtualCredential::new(42);
         let recovery = second.then(|| VirtualCredential::new(43));
         enroll_worker(&primary, recovery.as_ref());
@@ -1026,15 +1026,15 @@ pub(crate) mod vm_tests {
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable guest HID devices"]
-    fn qemu_private_workers_enroll_unlock_write_and_cancel_without_recovery() {
+    #[ignore = "requires native-secret with disposable guest HID devices"]
+    fn vm_private_workers_enroll_unlock_write_and_cancel_without_recovery() {
         guard("fido-operations-single");
         private_operations(false);
     }
 
     #[test]
-    #[ignore = "requires qemu-secret --tpm with disposable guest HID devices"]
-    fn qemu_private_workers_enroll_unlock_and_write_with_recovery() {
+    #[ignore = "requires native-secret with disposable guest HID devices"]
+    fn vm_private_workers_enroll_unlock_and_write_with_recovery() {
         guard("fido-operations-recovery");
         private_operations(true);
     }
@@ -1103,7 +1103,7 @@ pub(crate) mod vm_tests {
             });
         }
 
-        const APP_TEST: &str = "fido_device::vm_tests::desktop::qemu_application_portal_client";
+        const APP_TEST: &str = "fido_device::vm_tests::desktop::vm_application_portal_client";
         const RUNTIME: &str = "/td/store/0123456789abcdfghijklmnpqrsvwxyz-empty-runtime-1";
 
         fn directory(path: impl AsRef<Path>, owner: u32, mode: u32) {
@@ -1425,7 +1425,7 @@ pub(crate) mod vm_tests {
 
         #[test]
         #[ignore = "test-only application entry for the disposable desktop portal guest"]
-        fn qemu_application_portal_client() {
+        fn vm_application_portal_client() {
             assert_eq!(fs::metadata("/proc/self").unwrap().uid(), 1000);
             assert!(!Path::new("/var/lib/td/secrets").exists());
             assert!(!Path::new("/run/td-secret").exists());
@@ -1740,8 +1740,8 @@ pub(crate) mod vm_tests {
         }
 
         #[test]
-        #[ignore = "requires qemu-secret --tpm with a disposable desktop and HID devices"]
-        fn qemu_compositor_enrolls_unlocks_and_authorizes_public_credential_write() {
+        #[ignore = "requires native-secret with a disposable desktop and HID devices"]
+        fn vm_compositor_enrolls_unlocks_and_authorizes_public_credential_write() {
             guard("fido-desktop");
             desktop_roundtrip(false, false);
         }
@@ -1772,7 +1772,7 @@ pub(crate) mod vm_tests {
             }
             setup(false);
             setup_portal(false);
-            crate::tpm::tests::qemu_extend(&[9; 32]);
+            crate::tpm::tests::vm_extend(&[9; 32]);
             let token = if persistent {
                 persistent_token(true, false)
             } else {
@@ -2107,29 +2107,29 @@ pub(crate) mod vm_tests {
         }
 
         #[test]
-        #[ignore = "requires qemu-secret --tpm with disposable persistent disk"]
-        fn qemu_desktop_creates_persistent_store() {
+        #[ignore = "requires native-secret with disposable persistent disk"]
+        fn vm_desktop_creates_persistent_store() {
             guard("fido-cold-create");
             desktop_roundtrip(true, false);
         }
 
         #[test]
-        #[ignore = "requires qemu-secret --tpm after the persistent creation guest"]
-        fn qemu_desktop_reopens_persistent_store_locked() {
+        #[ignore = "requires native-secret after the persistent creation guest"]
+        fn vm_desktop_reopens_persistent_store_locked() {
             guard("fido-cold-reopen");
             cold_reopen(false);
         }
 
         #[test]
-        #[ignore = "requires qemu-secret --tpm with a disposable recovery-policy disk"]
-        fn qemu_desktop_creates_persistent_recovery_store() {
+        #[ignore = "requires native-secret with a disposable recovery-policy disk"]
+        fn vm_desktop_creates_persistent_recovery_store() {
             guard("fido-cold-recovery-create");
             desktop_roundtrip(true, true);
         }
 
         #[test]
-        #[ignore = "requires qemu-secret --tpm after recovery-policy creation"]
-        fn qemu_desktop_recovers_persistent_store_without_primary() {
+        #[ignore = "requires native-secret after recovery-policy creation"]
+        fn vm_desktop_recovers_persistent_store_without_primary() {
             guard("fido-cold-recovery-reopen");
             cold_reopen(true);
         }
@@ -2155,7 +2155,7 @@ pub(crate) mod vm_tests {
             setup(true);
             setup_portal(true);
             assert_eq!(sealed_bytes(), before, "reopen setup rewrote the store");
-            crate::tpm::tests::qemu_extend(&[9; 32]);
+            crate::tpm::tests::vm_extend(&[9; 32]);
             let token = persistent_token(false, recovery);
             let prior = fs::read(format!("{COLD_STATE}/challenges")).unwrap();
             assert_eq!(prior.len(), if recovery { 7 * 32 } else { 5 * 32 });

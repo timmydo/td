@@ -4400,7 +4400,7 @@ mod tests {
         assert_eq!(fixture.bytes(), Some(bytes));
     }
 
-    /// The qemu-secret login guests, which share this module's root and keys.
+    /// The native-secret login guests, which share this module's root and keys.
     mod vm {
         include!("login_vm.rs");
     }

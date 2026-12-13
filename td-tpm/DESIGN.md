@@ -359,7 +359,7 @@ refusing a private area the TPM will not load, `load` owning its handle
 and `last_refusal` naming a refused Load until the next command and
 nothing after a transport error, and extend then read. td-secret's tests pin
 the complete seal and unseal command stream against a scripted TPM and
-its persisted envelope bytes, and its pinned-emulator and QEMU guest
+its persisted envelope bytes, and its pinned-emulator and td-vmm guest
 oracles exercise this client against a TPM.
 
 The salted and PIN-authorized sessions' unit tests pin, against
@@ -414,7 +414,8 @@ td-vtpm follows the reference implementation, libtpms, wherever td
 relies on a behaviour (td-vtpm/DESIGN.md says where and how); the
 session formulas and five replies match an independent Python model
 byte for byte (`tests/session_vectors.txt`); and td-protector's and
-td-secret's ignored oracles still run against the pinned swtpm.
+td-secret's ignored host oracles still run against the pinned swtpm;
+td-secret's guests run against td-vtpm under td-vmm.
 
 td-tpm's oracles seal and unseal with the right PIN in a salted
 session; refuse a wrong PIN with 0x98e and raise the counter, which an

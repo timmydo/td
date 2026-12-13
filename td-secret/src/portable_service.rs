@@ -431,8 +431,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the disposable notebook-service QEMU guest"]
-    fn qemu_reserved_identity_serves() {
+    #[ignore = "requires the disposable notebook-service guest"]
+    fn vm_reserved_identity_serves() {
         use std::os::fd::OwnedFd;
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixStream;

@@ -1,7 +1,10 @@
-// Included only beneath the ignored root/QEMU desktop tests.
+// Included only beneath the ignored root guest desktop tests.
 use super::*;
 
 const INPUT_READY: &str = "/run/td-secret-system-input-ready";
+/// The image runs mail as its own account (recipes system-x86-64.rs,
+/// `MAIL_UID`), whose delegated cgroup holds the jailed instance.
+const MAIL_ACCOUNT: &str = "tda65537";
 /// The image kernel's built-in arguments (recipes/src/shared.rs,
 /// `efi_default_cmdline`, whose test pins this copy).
 const BUILTIN_CMDLINE: &str =
@@ -9,70 +12,85 @@ const BUILTIN_CMDLINE: &str =
 const VALUE: &[u8] = b"system fixture credential";
 const REPLACEMENT: &[u8] = b"acknowledged replacement credential";
 const CONFIG: &str = "/home/tester/.config/td-mail/config.toml";
-const STRIDE: usize = 1280 * 4;
-const ATTENTION_BACKGROUND: &[u8] = &[0x28, 0x20, 0x18];
+/// The host's request and answer words on the console (recipes
+/// fixtures/secret_vm.rs, SYSTEM_SCREEN and SYSTEM_SHOWN).
+const SCREEN: &str = "TD-SECRET-SCREEN";
+const SHOWN: &str = "TD-SECRET-SHOWN";
+/// The kexec'd kernel's PCR 11 readback, on the console (recipes
+/// fixtures/secret_vm.rs, SYSTEM_PCR_VERIFIED).
+const PCR_VERIFIED: &str = "TD-SECRET-SYSTEM-PCR-VERIFIED";
 
-fn notice_pixels() -> Vec<u8> {
-    use std::os::unix::fs::FileExt;
-    let mut pixels = vec![0; STRIDE * 14];
-    // The full-system QEMU output is fixed at 1280x800, with 32-bit pixels.
-    File::open("/dev/fb0")
-        .unwrap()
-        .read_exact_at(&mut pixels, (STRIDE * 312) as u64)
-        .unwrap();
-    pixels
+/// The host, which checks the display when the guest asks: the
+/// compositor scans out through KMS, which nothing in the guest can read.
+struct Host {
+    console: File,
+    tty: File,
+    /// Unfinished console input: the host's lines are short.
+    pending: [u8; 512],
+    len: usize,
 }
 
-fn notice(text: &str) {
-    // Independent bitmap expectations for the visible 5x7 status face.
-    let glyphs: Vec<[u8; 7]> = text
-        .bytes()
-        .map(|byte| match byte {
-            b' ' => [0; 7],
-            b':' => [0, 4, 4, 0, 4, 4, 0],
-            b'A' => [14, 17, 17, 31, 17, 17, 17],
-            b'C' => [14, 17, 16, 16, 16, 17, 14],
-            b'D' => [30, 17, 17, 17, 17, 17, 30],
-            b'E' => [31, 16, 16, 30, 16, 16, 31],
-            b'F' => [31, 16, 16, 30, 16, 16, 16],
-            b'H' => [17, 17, 17, 31, 17, 17, 17],
-            b'I' => [14, 4, 4, 4, 4, 4, 14],
-            b'K' => [17, 18, 20, 24, 20, 18, 17],
-            b'L' => [16, 16, 16, 16, 16, 16, 31],
-            b'M' => [17, 27, 21, 21, 17, 17, 17],
-            b'N' => [17, 25, 21, 19, 17, 17, 17],
-            b'O' => [14, 17, 17, 17, 17, 17, 14],
-            b'P' => [30, 17, 17, 30, 16, 16, 16],
-            b'R' => [30, 17, 17, 30, 20, 18, 17],
-            b'S' => [15, 16, 16, 14, 1, 1, 30],
-            b'T' => [31, 4, 4, 4, 4, 4, 4],
-            b'U' => [17, 17, 17, 17, 17, 17, 14],
-            b'V' => [17, 17, 17, 17, 17, 10, 4],
-            b'Y' => [17, 17, 10, 4, 4, 4, 4],
-            _ => panic!("unsupported notice glyph"),
-        })
-        .collect();
-    wait(&format!("visible attention notice {text}"), || {
-        let pixels = notice_pixels();
-        glyphs.iter().enumerate().all(|(column, glyph)| {
-            glyph.iter().enumerate().all(|(row, bits)| {
-                (0..6).all(|x| {
-                    let at = row * 2 * STRIDE + (24 + column * 12 + x * 2) * 4;
-                    let ink = x < 5 && bits & (1 << (4 - x)) != 0;
-                    &pixels[at..at + 3]
-                        == if ink {
-                            &[255, 255, 255]
-                        } else {
-                            ATTENTION_BACKGROUND
-                        }
-                })
-            })
-        })
-    });
-    eprintln!("system visible notice: {text}");
+impl Host {
+    fn open() -> Self {
+        // Not a controlling terminal, and never blocking past the deadline.
+        Self {
+            console: OpenOptions::new().write(true).open("/dev/console").unwrap(),
+            tty: OpenOptions::new()
+                .read(true)
+                .custom_flags(0o400 | 0o4000)
+                .open("/dev/ttyS0")
+                .unwrap(),
+            pending: [0; 512],
+            len: 0,
+        }
+    }
+
+    /// Asks the host to see screen `name` and waits for its answer.
+    fn screen(&mut self, name: &str) {
+        // A line of its own, in one write: the host reads finished lines.
+        let request = format!("\n{SCREEN} {name}\n");
+        self.console.write_all(request.as_bytes()).unwrap();
+        self.console.flush().unwrap();
+        let answer = format!("{SHOWN} {name}");
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            match self.tty.read(&mut self.pending[self.len..]) {
+                Ok(count) => self.len += count,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("read ttyS0: {error}"),
+            }
+            while let Some(end) = self.pending[..self.len]
+                .iter()
+                .position(|byte| *byte == b'\n')
+            {
+                let line = self.pending[..end].trim_ascii();
+                if line == answer.as_bytes() {
+                    self.pending.copy_within(end + 1..self.len, 0);
+                    self.len -= end + 1;
+                    eprintln!("system screen shown: {name}");
+                    return;
+                }
+                assert!(
+                    !line.starts_with(SHOWN.as_bytes()),
+                    "{:?} answered {name:?}",
+                    String::from_utf8_lossy(line)
+                );
+                self.pending.copy_within(end + 1..self.len, 0);
+                self.len -= end + 1;
+            }
+            // A line longer than the buffer is no answer.
+            if self.len == self.pending.len() {
+                self.len = 0;
+            }
+            assert!(Instant::now() < deadline, "no answer to screen {name:?}");
+        }
+    }
 }
 
-fn select(keyboard: &mut Keyboard, key: u8) {
+/// The attention menu, then `key` on it.
+fn select(keyboard: &mut Keyboard, host: &mut Host, key: u8) {
     assert!(
         fs::read_dir("/sys/class/input").unwrap().any(|entry| {
             let path = entry.unwrap().path();
@@ -90,26 +108,20 @@ fn select(keyboard: &mut Keyboard, key: u8) {
     keyboard.report(5, 0);
     keyboard.report(5, 0x29);
     keyboard.report(0, 0);
-    notice("U: UPDATE FROM TRUSTED MAIN");
+    host.screen("menu");
     keyboard.key(key);
 }
 
 /// `key` on the credential store's screen, which `V` opens.
-fn store(keyboard: &mut Keyboard, key: u8) {
-    select(keyboard, 0x19); // V.
-    notice("CREDENTIAL STORE");
+fn store(keyboard: &mut Keyboard, host: &mut Host, key: u8) {
+    select(keyboard, host, 0x19); // V.
+    host.screen("store");
     keyboard.key(key);
 }
 
-fn close(keyboard: &mut Keyboard) {
-    use std::os::unix::fs::FileExt;
+fn close(keyboard: &mut Keyboard, host: &mut Host) {
     keyboard.close();
-    let framebuffer = File::open("/dev/fb0").unwrap();
-    wait("attention display closed", || {
-        let mut pixel = [0; 3];
-        framebuffer.read_exact_at(&mut pixel, 0).unwrap();
-        pixel != ATTENTION_BACKGROUND
-    });
+    host.screen("closed");
 }
 
 fn system_wait(label: &str, mut done: impl FnMut() -> bool) {
@@ -166,8 +178,8 @@ fn restart_mail(locked: bool) {
     ready(&["mail"]);
     let output = Command::new("/bin/td-login")
         .args([
-            "exec-as",
-            "tester",
+            "exec-service-as",
+            MAIL_ACCOUNT,
             "--",
             "/bin/td-jail",
             "--probe-process-token",
@@ -219,23 +231,37 @@ fn queue_write(recovery: bool, value: &[u8]) -> Process {
     client
 }
 
-fn finish_write(client: &mut Process, keyboard: &mut Keyboard) {
-    select(keyboard, 0x1a); // W.
+fn finish_write(client: &mut Process, keyboard: &mut Keyboard, host: &mut Host) {
+    select(keyboard, host, 0x1a); // W.
     let mut status = None;
     wait("system write finished", || {
         status = client.exited();
         status.is_some()
     });
     assert!(status.unwrap().success());
-    notice("CREDENTIAL STORED");
+    host.screen("stored");
+}
+
+/// `parts` on the console in one write, so no other writer joins them.
+fn console_line(parts: &[&str]) {
+    let mut line = [0; 128];
+    let mut len = 0;
+    for part in parts {
+        line[len..len + part.len()].copy_from_slice(part.as_bytes());
+        len += part.len();
+    }
+    OpenOptions::new()
+        .write(true)
+        .open("/dev/console")
+        .unwrap()
+        .write_all(&line[..len])
+        .unwrap();
 }
 
 fn cut(phase: &str) -> ! {
     // This exact boundary goes straight to the host; libtest must never finish.
     // No sync/unmount after the acknowledged store write can mask its durability.
-    let mut console = OpenOptions::new().write(true).open("/dev/console").unwrap();
-    writeln!(console, "TD-SECRET-SYSTEM-CUT {phase}").unwrap();
-    console.flush().unwrap();
+    console_line(&["TD-SECRET-SYSTEM-CUT ", phase, "\n"]);
     loop {
         thread::sleep(Duration::from_secs(1));
     }
@@ -322,20 +348,6 @@ impl Drop for SystemDiagnostics {
             return;
         }
         eprintln!("system status: {}", service(&["status"]));
-        let pixels = notice_pixels();
-        for row in 0..7 {
-            let line: String = (0..250)
-                .map(|column| {
-                    let at = row * 2 * STRIDE + (24 + column * 2) * 4;
-                    if pixels[at..at + 3] == [255, 255, 255] {
-                        '#'
-                    } else {
-                        ' '
-                    }
-                })
-                .collect();
-            eprintln!("attention pixels: {line}");
-        }
         for path in [
             "/run/td-portal.log",
             "/run/desktop-set.log",
@@ -352,8 +364,8 @@ impl Drop for SystemDiagnostics {
 }
 
 #[test]
-#[ignore = "requires the test-only full system image and retained QEMU TPM/disk"]
-fn qemu_installed_system_secret_lifecycle() {
+#[ignore = "requires the test-only full system image and retained td-vmm TPM/disk"]
+fn vm_installed_system_secret_lifecycle() {
     guard("fido-system");
     let _diagnostics = SystemDiagnostics;
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap();
@@ -381,11 +393,12 @@ fn qemu_installed_system_secret_lifecycle() {
     extension.extend_from_slice(&crate::crypto::digest(&event));
     let expected_pcr = crate::crypto::digest(&extension);
     assert_eq!(
-        crate::tpm::tests::qemu_boot_pcr_digest(),
+        crate::tpm::tests::vm_boot_pcr_digest(),
         crate::crypto::digest(&expected_pcr),
         "booted arguments/deployment do not match selector PCR 11"
     );
-    eprintln!("\nsystem selector PCR verified after kexec");
+    // Straight to the host, as a cut boot never prints its test log.
+    console_line(&["\n", PCR_VERIFIED, "\n"]);
     let phases: Vec<_> = cmdline
         .split_ascii_whitespace()
         .filter_map(|token| token.strip_prefix("td.secret-system="))
@@ -485,29 +498,26 @@ fn qemu_installed_system_secret_lifecycle() {
         "mail",
         "news",
     ]);
-    assert_eq!(
-        fs::read_to_string("/sys/class/graphics/fb0/virtual_size")
-            .unwrap()
-            .trim(),
-        "1280,800"
-    );
-    assert_eq!(
-        fs::read_to_string("/sys/class/graphics/fb0/bits_per_pixel")
-            .unwrap()
-            .trim(),
-        "32"
-    );
-    assert_eq!(
-        fs::read_to_string("/sys/class/graphics/fb0/stride")
-            .unwrap()
-            .trim(),
-        STRIDE.to_string()
-    );
+    // With no login key enrolled the serial greeter logs tester in on
+    // ttyS0, and that shell would read the host's answers; this fixture
+    // proves nothing about the console.
+    service(&["stop", "greeter"]);
+    system_wait("the serial greeter stopped", || {
+        service(&["status"])
+            .lines()
+            .any(|line| line.starts_with("greeter stopped "))
+    });
+    // printk reaches ttyS0 beneath the tty layer and could land inside a
+    // request line; only a panic's KERN_EMERG still does.
+    fs::write("/proc/sys/kernel/printk", b"1\n").unwrap();
+    let levels = fs::read_to_string("/proc/sys/kernel/printk").unwrap();
+    assert_eq!(levels.split_whitespace().next(), Some("1"), "{levels}");
+    let mut host = Host::open();
     system_wait("initial locked mail refusal", || receipt_count(true) > 0);
     assert_eq!(receipt_count(false), 0);
     no_release();
     // Synthetic PCR extension exists only in this explicit, non-shipping fixture.
-    crate::tpm::tests::qemu_extend(&[9; 32]);
+    crate::tpm::tests::vm_extend(&[9; 32]);
     let token = persistent_token(!recover, recover);
     let requests = Arc::new(AtomicUsize::new(0));
     let expected: &[u8] = if phase == "cut-written" {
@@ -522,7 +532,7 @@ fn qemu_installed_system_secret_lifecycle() {
     restart_mail(true);
     assert_eq!(requests.load(Ordering::SeqCst), 0);
     if !recover {
-        store(&mut keyboard, 0x08); // E.
+        store(&mut keyboard, &mut host, 0x08); // E.
         wait("primary proof request", || {
             requests.load(Ordering::SeqCst) == 3
         });
@@ -536,13 +546,13 @@ fn qemu_installed_system_secret_lifecycle() {
         wait("system enrollment", || {
             store::user_path(1000).join("sealed").exists()
         });
-        notice("STORE ENROLLED");
+        host.screen("enrolled");
         no_release();
         assert_eq!(second_hid.finish(), (3, 0));
         wait("second token removal", || {
             Device::discover().unwrap().len() == 1
         });
-        close(&mut keyboard);
+        close(&mut keyboard, &mut host);
     } else {
         let hashes = match phase {
             "cut-written" => 7,
@@ -553,13 +563,13 @@ fn qemu_installed_system_secret_lifecycle() {
             fs::read(format!("{COLD_STATE}/challenges")).unwrap().len(),
             hashes * 32
         );
-        select(&mut keyboard, 0x1a); // A previous boot's request cannot survive.
-        notice("NO READY");
+        select(&mut keyboard, &mut host, 0x1a); // A previous boot's request cannot survive.
+        host.screen("no-ready");
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         no_release();
-        close(&mut keyboard);
+        close(&mut keyboard, &mut host);
     }
-    store(&mut keyboard, if recover { 0x17 } else { 0x18 }); // T or U.
+    store(&mut keyboard, &mut host, if recover { 0x17 } else { 0x18 }); // T or U.
     released(if written {
         REPLACEMENT
     } else if recover {
@@ -567,15 +577,15 @@ fn qemu_installed_system_secret_lifecycle() {
     } else {
         b"replace-me\n"
     });
-    notice("SECRETS UNLOCKED");
+    host.screen("unlocked");
     restart_mail(false);
     if !recover {
-        close(&mut keyboard);
+        close(&mut keyboard, &mut host);
         let before = sealed_bytes();
         let mut client = queue_write(false, VALUE);
         assert_eq!(sealed_bytes(), before);
         assert_eq!(requests.load(Ordering::SeqCst), 5);
-        finish_write(&mut client, &mut keyboard);
+        finish_write(&mut client, &mut keyboard, &mut host);
         released(VALUE);
         restart_mail(false);
     }
@@ -586,12 +596,12 @@ fn qemu_installed_system_secret_lifecycle() {
             "recovery changed the persistent bundle"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 2);
-        close(&mut keyboard);
+        close(&mut keyboard, &mut host);
         let mut client = queue_write(true, REPLACEMENT);
         assert_eq!(sealed_bytes(), initial);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         if phase == "cut-written" {
-            finish_write(&mut client, &mut keyboard);
+            finish_write(&mut client, &mut keyboard, &mut host);
             released(REPLACEMENT);
             assert_ne!(sealed_bytes(), initial);
         } else {
@@ -601,7 +611,7 @@ fn qemu_installed_system_secret_lifecycle() {
         cut(phase);
     }
     let bundle = sealed_bytes();
-    close(&mut keyboard);
+    close(&mut keyboard, &mut host);
     service(&["restart", "wayland"]);
     ready(&["wayland"]);
     no_release();

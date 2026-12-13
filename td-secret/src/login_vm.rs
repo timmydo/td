@@ -1,4 +1,4 @@
-// The qemu-secret login guests (td-secret/DESIGN.md, "Login-key worker
+// The native-secret login guests (td-secret/DESIGN.md, "Login-key worker
 // guests"), included into login_operation's tests for their root and keys.
 // Each runs the worker's own `operate` over `Physical`: Device::discover,
 // Session::open and each session's production HID worker with its
@@ -349,8 +349,8 @@ fn a_swap_follows_the_worker_through_the_old_key_and_the_empty_port() {
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_unlocks_each_key_and_refuses_wrong_pins_strangers_and_counts() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_unlocks_each_key_and_refuses_wrong_pins_strangers_and_counts() {
     guard("login-unlock");
     prepare();
     let keys = [Key::new(1), Key::new(2)];
@@ -431,8 +431,8 @@ fn qemu_login_worker_unlocks_each_key_and_refuses_wrong_pins_strangers_and_count
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_blocks_after_three_wrong_pins_until_the_key_is_reinserted() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_blocks_after_three_wrong_pins_until_the_key_is_reinserted() {
     guard("login-blocked");
     prepare();
     let key = Key::new(6);
@@ -503,8 +503,8 @@ fn qemu_login_worker_blocks_after_three_wrong_pins_until_the_key_is_reinserted()
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_enrolls_one_key_whose_record_unlocks_and_is_then_removed() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_enrolls_one_key_whose_record_unlocks_and_is_then_removed() {
     guard("login-enroll-one");
     prepare();
     let key = blank("enroll-one");
@@ -541,8 +541,8 @@ fn qemu_login_worker_enrolls_one_key_whose_record_unlocks_and_is_then_removed() 
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_enrolls_two_keys_across_a_swap_of_devices() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_enrolls_two_keys_across_a_swap_of_devices() {
     guard("login-enroll-two");
     prepare();
     let (primary, backup) = (blank("enroll-primary"), blank("enroll-backup"));
@@ -596,8 +596,8 @@ fn qemu_login_worker_enrolls_two_keys_across_a_swap_of_devices() {
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_adds_a_key_across_a_swap_and_removes_the_authorizing_one() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_adds_a_key_across_a_swap_and_removes_the_authorizing_one() {
     guard("login-add-remove");
     prepare();
     let first = Key::new(30);
@@ -654,8 +654,8 @@ fn qemu_login_worker_adds_a_key_across_a_swap_and_removes_the_authorizing_one() 
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_waits_through_keepalives_for_a_slow_touch() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_waits_through_keepalives_for_a_slow_touch() {
     guard("login-keepalive");
     prepare();
     let key = Key::new(50);
@@ -694,8 +694,8 @@ fn qemu_login_worker_waits_through_keepalives_for_a_slow_touch() {
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_refuses_a_key_whose_credprotect_default_fails_the_probe() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_refuses_a_key_whose_credprotect_default_fails_the_probe() {
     guard("login-probe");
     prepare();
     let key = Virtual::new(
@@ -725,8 +725,8 @@ fn qemu_login_worker_refuses_a_key_whose_credprotect_default_fails_the_probe() {
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_ends_on_denied_presence_always_uv_and_a_list_too_small() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_ends_on_denied_presence_always_uv_and_a_list_too_small() {
     guard("login-refusals");
     prepare();
     let denied = Script {
@@ -868,8 +868,8 @@ fn qemu_login_worker_ends_on_denied_presence_always_uv_and_a_list_too_small() {
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_never_unlocks_a_tampered_record_or_a_stale_signature() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_never_unlocks_a_tampered_record_or_a_stale_signature() {
     guard("login-verify");
     prepare();
     let (key, other) = (Key::new(82), Key::new(83));
@@ -919,8 +919,8 @@ fn qemu_login_worker_never_unlocks_a_tampered_record_or_a_stale_signature() {
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_refuses_a_changed_record_or_an_unshared_version_without_writing() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_refuses_a_changed_record_or_an_unshared_version_without_writing() {
     guard("login-changed");
     prepare();
     let (one, two, other) = (Key::new(84), Key::new(85), Key::new(86));
@@ -1083,8 +1083,8 @@ fn qemu_login_worker_refuses_a_changed_record_or_an_unshared_version_without_wri
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest and UHID"]
-fn qemu_login_worker_adds_keys_to_eight_and_refuses_a_ninth_before_any_token() {
+#[ignore = "requires native-secret with a disposable guest and UHID"]
+fn vm_login_worker_adds_keys_to_eight_and_refuses_a_ninth_before_any_token() {
     guard("login-eight");
     prepare();
     let first = Key::new(87);
@@ -1163,7 +1163,7 @@ fn qemu_login_worker_adds_keys_to_eight_and_refuses_a_ninth_before_any_token() {
 // login-desktop (td-secret/DESIGN.md, "Login desktop guest"): the
 // production compositor and td-authd paired over a record this worker
 // enrolled, root simulated, through a UHID key and a UHID keyboard. The
-// host checks the display through QMP at each step the guest names
+// host checks the display through td-vmm at each step the guest names
 // (recipes/src/fixtures/secret_vm.rs, LOGIN_DESKTOP_SCREENS), and the
 // guest acts only once the host has seen it.
 
@@ -1185,7 +1185,7 @@ const SHOWN: &str = "TD-LOGIN-SHOWN";
 /// The name the lock surface shows above the account's.
 const HOSTNAME: &str = "td-login-desktop";
 const FRAMEBUFFER: &str = "/dev/fb0";
-/// QEMU's fixed output: 1280x800 at 32 bits.
+/// td-vmm's fixed output: 1280x800 at 32 bits.
 const STRIDE: usize = 1280 * 4;
 /// Magenta, which no compositor paints: the screen a generation replaces.
 const BLANK: [u8; 4] = [0xff, 0x00, 0xff, 0];
@@ -1476,8 +1476,8 @@ fn uncut(reduced: crate::cutover::Reduced) {
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest, UHID and the paired desktop"]
-fn qemu_login_desktop_starts_every_generation_locked_and_unlocks_with_the_key() {
+#[ignore = "requires native-secret with a disposable guest, UHID and the paired desktop"]
+fn vm_login_desktop_starts_every_generation_locked_and_unlocks_with_the_key() {
     guard("login-desktop");
     quiet_kernel_console();
     let _diagnostics = Diagnostics;
@@ -2214,8 +2214,8 @@ fn the_ledger_round_trips_and_refuses_what_it_did_not_write() {
 }
 
 #[test]
-#[ignore = "requires qemu-secret with a disposable guest, disk and UHID"]
-fn qemu_login_record_survives_power_cuts_inside_its_writes() -> Result<(), String> {
+#[ignore = "requires native-secret with a disposable guest, disk and UHID"]
+fn vm_login_record_survives_power_cuts_inside_its_writes() -> Result<(), String> {
     guard("login-powercut");
     let phase = phase()?;
     if phase == "setup" {

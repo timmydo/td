@@ -30,115 +30,115 @@ pub const CASES: &[(&str, &str)] = &[
 /// Private notebook service startup, without a TPM or security key.
 pub const NOTEBOOK_CASES: &[(&str, &str)] = &[(
     "notebook-service",
-    "portable::service::tests::qemu_reserved_identity_serves",
+    "portable::service::tests::vm_reserved_identity_serves",
 )];
 pub const TPM_CASES: &[(&str, &str)] = &[
     (
         "tpm-seal",
-        "tpm::tests::qemu_device_seals_to_persistent_state",
+        "tpm::tests::vm_device_seals_to_persistent_state",
     ),
     (
         "tpm-reopen",
-        "tpm::tests::qemu_device_reopens_after_cold_boot",
+        "tpm::tests::vm_device_reopens_after_cold_boot",
     ),
-    ("tpm-pcr", "tpm::tests::qemu_device_refuses_changed_pcr"),
-    ("tpm-other", "tpm::tests::qemu_device_refuses_another_tpm"),
+    ("tpm-pcr", "tpm::tests::vm_device_refuses_changed_pcr"),
+    ("tpm-other", "tpm::tests::vm_device_refuses_another_tpm"),
 ];
 pub const FIDO_CASES: &[(&str, &str)] = &[
     (
         "fido-hid",
-        "fido_device::vm_tests::qemu_hid_assertion_uses_production_worker_and_guest_tpm",
+        "fido_device::vm_tests::vm_hid_assertion_uses_production_worker_and_guest_tpm",
     ),
     (
         "fido-deadline",
-        "fido_device::vm_tests::qemu_hid_keepalives_cannot_extend_the_worker_deadline",
+        "fido_device::vm_tests::vm_hid_keepalives_cannot_extend_the_worker_deadline",
     ),
     (
         "fido-enroll-single",
-        "fido_device::vm_tests::qemu_hid_enrolls_unrecoverable_and_unseals_with_a_fresh_assertion",
+        "fido_device::vm_tests::vm_hid_enrolls_unrecoverable_and_unseals_with_a_fresh_assertion",
     ),
     (
         "fido-enroll-recovery",
-        "fido_device::vm_tests::qemu_hid_enrolls_recovery_and_refuses_replays_and_wrong_keys",
+        "fido_device::vm_tests::vm_hid_enrolls_recovery_and_refuses_replays_and_wrong_keys",
     ),
     (
         "fido-operations-single",
-        "fido_device::vm_tests::qemu_private_workers_enroll_unlock_write_and_cancel_without_recovery",
+        "fido_device::vm_tests::vm_private_workers_enroll_unlock_write_and_cancel_without_recovery",
     ),
     (
         "fido-operations-recovery",
-        "fido_device::vm_tests::qemu_private_workers_enroll_unlock_and_write_with_recovery",
+        "fido_device::vm_tests::vm_private_workers_enroll_unlock_and_write_with_recovery",
     ),
     (
         "fido-desktop",
-        "fido_device::vm_tests::desktop::qemu_compositor_enrolls_unlocks_and_authorizes_public_credential_write",
+        "fido_device::vm_tests::desktop::vm_compositor_enrolls_unlocks_and_authorizes_public_credential_write",
     ),
     (
         "fido-cold-create",
-        "fido_device::vm_tests::desktop::qemu_desktop_creates_persistent_store",
+        "fido_device::vm_tests::desktop::vm_desktop_creates_persistent_store",
     ),
     (
         "fido-cold-reopen",
-        "fido_device::vm_tests::desktop::qemu_desktop_reopens_persistent_store_locked",
+        "fido_device::vm_tests::desktop::vm_desktop_reopens_persistent_store_locked",
     ),
     (
         "fido-cold-recovery-create",
-        "fido_device::vm_tests::desktop::qemu_desktop_creates_persistent_recovery_store",
+        "fido_device::vm_tests::desktop::vm_desktop_creates_persistent_recovery_store",
     ),
     (
         "fido-cold-recovery-reopen",
-        "fido_device::vm_tests::desktop::qemu_desktop_recovers_persistent_store_without_primary",
+        "fido_device::vm_tests::desktop::vm_desktop_recovers_persistent_store_without_primary",
     ),
 ];
 /// The login worker over UHID virtual keys; these guests need no TPM.
 pub const LOGIN_CASES: &[(&str, &str)] = &[
     (
         "login-unlock",
-        "login_operation::tests::vm::qemu_login_worker_unlocks_each_key_and_refuses_wrong_pins_strangers_and_counts",
+        "login_operation::tests::vm::vm_login_worker_unlocks_each_key_and_refuses_wrong_pins_strangers_and_counts",
     ),
     (
         "login-blocked",
-        "login_operation::tests::vm::qemu_login_worker_blocks_after_three_wrong_pins_until_the_key_is_reinserted",
+        "login_operation::tests::vm::vm_login_worker_blocks_after_three_wrong_pins_until_the_key_is_reinserted",
     ),
     (
         "login-enroll-one",
-        "login_operation::tests::vm::qemu_login_worker_enrolls_one_key_whose_record_unlocks_and_is_then_removed",
+        "login_operation::tests::vm::vm_login_worker_enrolls_one_key_whose_record_unlocks_and_is_then_removed",
     ),
     (
         "login-enroll-two",
-        "login_operation::tests::vm::qemu_login_worker_enrolls_two_keys_across_a_swap_of_devices",
+        "login_operation::tests::vm::vm_login_worker_enrolls_two_keys_across_a_swap_of_devices",
     ),
     (
         "login-add-remove",
-        "login_operation::tests::vm::qemu_login_worker_adds_a_key_across_a_swap_and_removes_the_authorizing_one",
+        "login_operation::tests::vm::vm_login_worker_adds_a_key_across_a_swap_and_removes_the_authorizing_one",
     ),
     (
         "login-keepalive",
-        "login_operation::tests::vm::qemu_login_worker_waits_through_keepalives_for_a_slow_touch",
+        "login_operation::tests::vm::vm_login_worker_waits_through_keepalives_for_a_slow_touch",
     ),
     (
         "login-probe",
-        "login_operation::tests::vm::qemu_login_worker_refuses_a_key_whose_credprotect_default_fails_the_probe",
+        "login_operation::tests::vm::vm_login_worker_refuses_a_key_whose_credprotect_default_fails_the_probe",
     ),
     (
         "login-refusals",
-        "login_operation::tests::vm::qemu_login_worker_ends_on_denied_presence_always_uv_and_a_list_too_small",
+        "login_operation::tests::vm::vm_login_worker_ends_on_denied_presence_always_uv_and_a_list_too_small",
     ),
     (
         "login-verify",
-        "login_operation::tests::vm::qemu_login_worker_never_unlocks_a_tampered_record_or_a_stale_signature",
+        "login_operation::tests::vm::vm_login_worker_never_unlocks_a_tampered_record_or_a_stale_signature",
     ),
     (
         "login-changed",
-        "login_operation::tests::vm::qemu_login_worker_refuses_a_changed_record_or_an_unshared_version_without_writing",
+        "login_operation::tests::vm::vm_login_worker_refuses_a_changed_record_or_an_unshared_version_without_writing",
     ),
     (
         "login-eight",
-        "login_operation::tests::vm::qemu_login_worker_adds_keys_to_eight_and_refuses_a_ninth_before_any_token",
+        "login_operation::tests::vm::vm_login_worker_adds_keys_to_eight_and_refuses_a_ninth_before_any_token",
     ),
     (
         LOGIN_DESKTOP,
-        "login_operation::tests::vm::qemu_login_desktop_starts_every_generation_locked_and_unlocks_with_the_key",
+        "login_operation::tests::vm::vm_login_desktop_starts_every_generation_locked_and_unlocks_with_the_key",
     ),
 ];
 /// The paired desktop over a record the worker enrolled: a login case
@@ -180,7 +180,7 @@ pub const LOGIN_DESKTOP_SCREENS: &[&str] = &[
 /// booted once per phase, in this order, on one disposable disk.
 pub const LOGIN_CUT_CASE: (&str, &str) = (
     "login-powercut",
-    "login_operation::tests::vm::qemu_login_record_survives_power_cuts_inside_its_writes",
+    "login_operation::tests::vm::vm_login_record_survives_power_cuts_inside_its_writes",
 );
 pub const LOGIN_CUT: &str = "TD-LOGIN-CUT";
 /// A clean setup, ten boots each checking the cut before it and then cut
@@ -216,7 +216,7 @@ pub fn login_cut_phase(cmdline: &str) -> Result<&str, String> {
 }
 
 pub const SYSTEM_TEST: &str =
-    "fido_device::vm_tests::desktop::system::qemu_installed_system_secret_lifecycle";
+    "fido_device::vm_tests::desktop::system::vm_installed_system_secret_lifecycle";
 pub const SYSTEM_PASS: &str = "TD-SECRET-SYSTEM-PASS";
 pub const SYSTEM_CUT: &str = "TD-SECRET-SYSTEM-CUT";
 pub const SYSTEM_PHASES: &[&str] = &[
@@ -226,6 +226,35 @@ pub const SYSTEM_PHASES: &[&str] = &[
     "cut-written",
     "recover-written",
 ];
+
+/// The system guest asks the host to see the attention display as
+/// `SCREEN NAME` on its console and waits on ttyS0 for `SHOWN NAME`: the
+/// compositor scans out through KMS, which the guest cannot read.
+pub const SYSTEM_SCREEN: &str = "TD-SECRET-SCREEN";
+pub const SYSTEM_SHOWN: &str = "TD-SECRET-SHOWN";
+/// The kexec'd kernel's check of the selector's PCR 11, which the guest
+/// writes to its console itself: a cut boot never prints its test log.
+pub const SYSTEM_PCR_VERIFIED: &str = "TD-SECRET-SYSTEM-PCR-VERIFIED";
+
+/// The attention screens one system phase asks for, in its order. A
+/// recovery boot first finds no write ready on W; creation enrolls on
+/// the store's E; every phase unlocks on the store's T or U; creation and
+/// the written cut then store a write on W; each close of the display is
+/// `closed`.
+pub fn system_screens(phase: &str) -> &'static [&'static str] {
+    match phase {
+        "create" => &[
+            "menu", "store", "enrolled", "closed", "menu", "store", "unlocked", "closed", "menu",
+            "stored", "closed",
+        ],
+        "cut-written" => &[
+            "menu", "no-ready", "closed", "menu", "store", "unlocked", "closed", "menu", "stored",
+        ],
+        _ => &[
+            "menu", "no-ready", "closed", "menu", "store", "unlocked", "closed",
+        ],
+    }
+}
 
 pub fn system_phase(cmdline: &str) -> Result<&str, String> {
     let mut phases = cmdline

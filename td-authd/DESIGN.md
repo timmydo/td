@@ -3256,13 +3256,13 @@ this does not authorize its request or force a prompt.
 
 ## Focused credential authority VM checks
 
-`cargo run --release --manifest-path recipes/Cargo.toml --bin
-td-recipe-eval -- qemu-secret` builds the target kernel, production
+`td-recipe-eval native-secret /absolute/path/to/td-vmm`, a step of
+`td-builder check integration`, builds the target kernel, production
 `td-secret` and `td-init`, and the separate `td-secret-vm-test` artifact.
 That artifact contains the source-built authority test executable and a
-Rust fixture init; it is not an input to the distribution image. Host QEMU
-is an execution oracle only, as for `qemu-boot-system`, and is required.
-This command runs outside the host-free recipe-check sandbox.
+Rust fixture init; it is not an input to the distribution image. td-vmm,
+built from the checkout, is the execution oracle, on KVM. This command
+runs outside the host-free recipe-check sandbox.
 
 Five fresh, diskless guests exercise the existing root-only cases:
 public `td-secret set` descriptor intake for both token roles, refusal of
@@ -3296,11 +3296,11 @@ answers, its supervision of the worker through an unlock, and its
 starting no worker when the chord on a damaged directory's lock surface
 sends nothing (`td-secret/DESIGN.md`, "Login desktop guest").
 
-The optional `qemu-secret --tpm /absolute/path/to/swtpm` mode adds four
-TPM device cases and the eleven HID guests `td-secret/DESIGN.md`
-describes to those checks, fifteen more guests. It uses the existing
-pinned host emulator and private raw fixture disks, with cold reopen and
-changed PCR/different-TPM refusals specified there. These additional
+The same command adds four TPM device cases and the eleven HID guests
+`td-secret/DESIGN.md` describes to those checks, fifteen more guests.
+They use td's own TPM, which td-vmm presents, and private raw fixture
+disks, with cold reopen and changed PCR/different-TPM refusals
+specified there. These additional
 tests do not replace the authority's token-consent boundary.
 
 ## Consent for a locally built system
@@ -5024,7 +5024,7 @@ their narrowing at the first step, a receipt judged at one reading of
 the clock, and the defensive late receipt ending as TIMEOUT through the
 Session with the generation going on. The ignored root fixture
 `session::tests::root_login_supervision_meets_the_production_worker`,
-qemu-secret's `supervise-login` authority case, runs the production
+native-secret's `supervise-login` authority case, runs the production
 worker through the real Session in the disposable root VM: a missing
 login directory's typed refusal before any baseline, NO RECORD from an
 unenrolled baseline for an unlock and an addition, and a one-key

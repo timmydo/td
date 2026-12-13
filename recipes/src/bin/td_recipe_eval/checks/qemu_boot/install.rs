@@ -1988,7 +1988,10 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
                 },
                 app_plan,
                 app_timeout,
-                Some(link),
+                native_live::Machine {
+                    link: Some(link),
+                    ..Default::default()
+                },
             )?;
             validate_installed_display(
                 &result,

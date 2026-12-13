@@ -154,7 +154,7 @@ same isolated link. The `native-remote-desktop` step boots a second
 guest with the viewer, its headless compositor and the pinned OpenSSH
 client. It checks the enrolled machine's physical lock and secure
 attention while the viewer edits files and exchanges clipboard contents
-across the private link. The last step, `native-login-system`, boots the
+across the private link. The `native-login-system` step boots the
 TPM-free test-only system once per login phase on one disposable volume
 (`td-secret/DESIGN.md`, "Login system guest"). It checks each screen the
 guest names through td-vmm's display and answers on ttyS0. On `locked`
@@ -163,7 +163,20 @@ seconds and wakes it over the control socket. After the wake it admits
 desktop frames only until the lock palette first shows, then only the
 lock palette, and it requires the lock surface itself before the guest's
 first input. Run it directly with
-`td-recipe-eval native-login-system /absolute/path/to/td-vmm`.
+`td-recipe-eval native-login-system /absolute/path/to/td-vmm`. The
+`native-secret` step boots the credential authority, login-key worker,
+paired login desktop, TPM and HID guests, each in a fresh diskless or
+one-disk guest that powers off through ACPI, and the login record's
+power-cut sequence on one disposable disk; the TPM guests share td's
+TPM through one td-vmm state file, and `tpm-other` has a second
+(`td-secret/DESIGN.md`, "TPM through the guest device"). Run it with
+`td-recipe-eval native-secret /absolute/path/to/td-vmm`; a trailing
+`--case NAME` runs one guest alone. The last step,
+`native-secret-system`, boots the full test system under td's TPM in
+two sequences, each on a fresh volume and TPM: creation and recovery,
+then creation and two boots stopped around a write before a recovery
+(`td-secret/DESIGN.md`, "Full deployment lifecycle"). Run it with
+`td-recipe-eval native-secret-system /absolute/path/to/td-vmm`.
 Each step has a banner saying what it proves,
 its outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its

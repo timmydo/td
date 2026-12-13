@@ -607,7 +607,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
                 shell: None,
             },
             PHASE_TIMEOUT,
-            None,
+            native_live::Machine::default(),
         )?;
         phase_result(&result, phase)?;
         woken_as_asked(runner.admission, &result, &order, phase)?;

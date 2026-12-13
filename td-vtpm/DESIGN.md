@@ -8,8 +8,11 @@ firmware and a guest kernel send at boot and td's objects, sessions,
 policies, lockout hierarchy, signatures and contexts (below). td-vmm
 presents it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"),
 `native-install-encrypted` installs onto it and `native-boot-encrypted`
-boots the installed selector against it (td-install/DESIGN.md), and
-td-tpm's client oracle runs against it in process (td-tpm/DESIGN.md).
+boots the installed selector against it (td-install/DESIGN.md),
+td-secret's direct-boot guests and full system guest
+(`native-secret`, `native-secret-system`, td-secret/DESIGN.md) seal,
+measure and recover through it, and td-tpm's client oracle runs
+against it in process (td-tpm/DESIGN.md).
 It implements only the part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1
 to 3) that td, its firmware and its kernel use, and answers anything
 else as unimplemented.

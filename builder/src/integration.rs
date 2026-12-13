@@ -3,7 +3,8 @@
 use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_HOTPLUG,
     NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_LOGIN,
-    NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
+    NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SECRET, NATIVE_SECRET_SYSTEM,
+    NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -128,6 +129,16 @@ const STEPS: &[Step] = &[
         name: NATIVE_LOGIN,
         argv: &[],
         proves: "the full TPM-free system enrolls, unlocks, relocks, refuses and recovers its login keys across every phase, survives a power cut after publication, and is locked in the same generation after td-vmm wakes it from suspend to RAM",
+    },
+    Step {
+        name: NATIVE_SECRET,
+        argv: &[],
+        proves: "the credential authority, login-key worker, paired login desktop, FIDO token workers, compositor and portal, and TPM-bound secret store pass in fresh guests under td's TPM: sealing survives a cold boot and refuses a changed PCR or another TPM, and the login record survives a power cut at every write stage",
+    },
+    Step {
+        name: NATIVE_SECRET_SYSTEM,
+        argv: &[],
+        proves: "the full test system measures its selector into td's TPM across kexec, enrolls and writes a credential through secure attention, recovers cold with only the second token, and keeps old or new credentials and asks fresh recovery consent after power cuts around a write",
     },
 ];
 
@@ -409,6 +420,8 @@ mod tests {
             NATIVE_INSTALL_ENCRYPTED,
             NATIVE_BOOT_ENCRYPTED,
             NATIVE_LOGIN,
+            NATIVE_SECRET,
+            NATIVE_SECRET_SYSTEM,
         ] {
             assert!(note.contains(name), "{note}");
         }

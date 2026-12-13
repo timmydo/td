@@ -1,4 +1,4 @@
-use super::guest_screens::{GuestScreens, Screen};
+use super::guest_screens::{Check, GuestScreens, Screen};
 use super::*;
 use td_engine::cpio::{Entry, Kind};
 
@@ -23,20 +23,13 @@ pub(crate) const TARGETS: &[&str] = &[
 
 pub(crate) const SYSTEM_TARGETS: &[&str] = &["system-secret-vm-test", "td-btrfs"];
 
-pub(crate) fn system_options(args: &[String]) -> Result<(PathBuf, bool), String> {
-    let (args, powercuts) = match args.split_last() {
-        Some((flag, rest)) if flag == "--powercuts" => (rest, true),
-        _ => (args, false),
-    };
-    options(args)
-        .ok()
-        .flatten()
-        .map(|path| (path, powercuts))
-        .ok_or_else(|| {
-            "usage: td-recipe-eval qemu-secret-system --tpm /absolute/path/to/swtpm [--powercuts]"
-                .into()
-        })
-}
+/// The system guest's two sequences, each on its own fresh volume and
+/// TPM: a clean creation and recovery, and a creation whose next two
+/// boots are cut around a write before a recovery from what survived.
+const SYSTEM_SEQUENCES: &[&[&str]] = &[
+    &["create", "recover"],
+    &["create", "cut-queued", "cut-written", "recover-written"],
+];
 
 fn system_result(result: &BootResult, phase: &str, cut: bool) -> Result<(), String> {
     let cut_marker = format!("{} {phase}", fixture::SYSTEM_CUT);
@@ -77,13 +70,7 @@ fn system_result(result: &BootResult, phase: &str, cut: bool) -> Result<(), Stri
     Ok(())
 }
 
-pub(crate) fn run_system(
-    runner: &RecipeCheckRunner,
-    tpm: &Path,
-    powercuts: bool,
-) -> Result<(), String> {
-    verify_swtpm(tpm)?;
-    let qemu = find_qemu()?;
+pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let system = output(runner, "system-secret-vm-test")?;
     let deployment = system.join("deployment");
     let (kernel, _, _) = verify_deployment(&deployment)?;
@@ -113,114 +100,131 @@ pub(crate) fn run_system(
     append_initramfs(runner.admission, &initramfs, length, &policy)?;
 
     let (mkfs, btrfs) = build_btrfs_tools(runner)?;
-    let volume = scratch.dir.join("secret-system.btrfs");
-    create_persistent_volume(
-        &deployment,
-        &mkfs,
-        &btrfs,
-        &volume,
-        &identity,
-        VolumePurpose::Fixture,
-    )?;
     let id = crate::sha256::sha256_file(&deployment.join("manifest"))
         .map_err(|e| format!("hash system fixture manifest: {e}"))?;
-    let phases: &[&str] = if powercuts {
-        &["create", "cut-queued", "cut-written", "recover-written"]
-    } else {
-        &["create", "recover"]
-    };
-    for phase in phases {
-        let cut = phase.starts_with("cut-");
-        let emulator = Emulator::start(tpm, &scratch.dir, phase)?;
-        let tokens = format!("td.hid-fixture=1 td.secret-system={phase}");
-        let marker = if cut {
-            format!("{} {phase}", fixture::SYSTEM_CUT)
-        } else {
-            format!("secret-fixture: {}", fixture::SYSTEM_PASS)
-        };
-        println!("[qemu-secret-system] {phase}: stock firstboot and supervised desktop");
-        let result = boot_with_timeout(
-            runner.admission,
-            &qemu,
-            &kernel,
-            &initramfs,
-            BootPlan {
-                disk: Some(BootDisk::new(&volume, false)),
-                mem: SYSTEM_GUEST_MEMORY_MIB,
-                target_marker: &marker,
-                kill_on_marker: cut,
-                extra_append: &tokens,
-                user_net: false,
-                audio: true,
-                physical_input: None,
-                capture_firefox_audio: false,
-                audio_switch: None,
-                tpm_socket: Some(&emulator.socket),
-                answers: None,
-                cut: false,
-                keep_console: None,
-                screens: None,
-                devices: Devices::ALL,
-                screen: None,
-                shell: None,
-            },
-            runner.scratch_dir(),
-            Duration::from_secs(600),
-        )
-        .map_err(|e| emulator.diagnostic(&e))?;
-        fs::write(
-            runner
-                .scratch_dir()
-                .join(format!("secret-system-{phase}.log")),
-            &result.console,
-        )
-        .map_err(|e| format!("save system fixture console: {e}"))?;
-        system_result(&result, phase, cut).map_err(|error| emulator.diagnostic(&error))?;
-        require_selected_deployment(
-            &result,
-            td_boot_protocol::SELECTED_CURRENT_MARKER,
-            &id,
-            phase,
+    for (sequence, phases) in SYSTEM_SEQUENCES.iter().enumerate() {
+        // Each sequence starts from a fresh volume and a new TPM, whose
+        // state td-vmm keeps in this file across the sequence's boots.
+        let volume = scratch.dir.join(format!("secret-system-{sequence}.btrfs"));
+        let tpm = scratch.dir.join(format!("secret-system-{sequence}.tpm"));
+        create_persistent_volume(
+            &deployment,
+            &mkfs,
+            &btrfs,
+            &volume,
+            &identity,
+            VolumePurpose::Fixture,
         )?;
-        if result
+        for phase in *phases {
+            system_phase(
+                runner, vmm, &kernel, &initramfs, &volume, &tpm, &btrfs, &id, sequence, phase,
+            )?;
+        }
+    }
+    println!("PASS: full deployment firstboot, secure-attention enrollment and named write, jailed mail receipt, generation relocking, and cold recovery with only the second token; verified selector PCR 11 across kexec, all under td's TPM; synthetic enrollment PCR 7 and UHID fixtures, no authenticated-firmware or physical-presence claim");
+    println!("PASS: td-vmm stopped abruptly after an unconsented submitted write and after an acknowledged write; cold locked startup, no ready request, old/new credential preservation and fresh recovery consent; host storage and td's TPM state retained, no host-power-loss or torn-sector claim");
+    Ok(())
+}
+
+/// One boot of the system guest's sequence: a cut phase ends on its
+/// word with td-vmm stopped, any other in an orderly power-off.
+#[allow(clippy::too_many_arguments)]
+fn system_phase(
+    runner: &RecipeCheckRunner,
+    vmm: &Path,
+    kernel: &Path,
+    initramfs: &Path,
+    volume: &Path,
+    tpm: &Path,
+    btrfs: &Path,
+    id: &str,
+    sequence: usize,
+    phase: &str,
+) -> Result<(), String> {
+    let cut = phase.starts_with("cut-");
+    let tokens = format!("td.hid-fixture=1 td.secret-system={phase}");
+    let marker = if cut {
+        format!("{} {phase}", fixture::SYSTEM_CUT)
+    } else {
+        format!("secret-fixture: {}", fixture::SYSTEM_PASS)
+    };
+    println!("[native-secret-system] {phase}: stock firstboot and supervised desktop");
+    // Kept whether or not the phase passes.
+    let console = runner
+        .scratch_dir()
+        .join(format!("secret-system-{sequence}-{phase}.log"));
+    // The attention screens the guest asks for, checked through td-vmm's
+    // display; refused captures are kept beside the console.
+    let plan = GuestScreens {
+        prompt: fixture::SYSTEM_SCREEN,
+        answer: fixture::SYSTEM_SHOWN,
+        screens: SYSTEM_CHECKS,
+        order: fixture::system_screens(phase),
+        keep: Some(runner.scratch_dir()),
+        wake: None,
+    };
+    let result = native_live::boot(
+        runner.admission,
+        vmm,
+        BootSource::Direct { kernel, initramfs },
+        BootPlan {
+            disk: Some(BootDisk::new(volume, false)),
+            mem: SYSTEM_GUEST_MEMORY_MIB,
+            target_marker: &marker,
+            kill_on_marker: cut,
+            extra_append: &tokens,
+            user_net: false,
+            audio: true,
+            physical_input: None,
+            capture_firefox_audio: false,
+            audio_switch: None,
+            tpm_socket: None,
+            answers: None,
+            cut: false,
+            keep_console: Some(&console),
+            screens: Some(&plan),
+            devices: Devices::ALL,
+            screen: None,
+            shell: None,
+        },
+        Duration::from_secs(600),
+        native_live::Machine {
+            tpm: Some(tpm),
+            ..Default::default()
+        },
+    )?;
+    system_result(&result, phase, cut)?;
+    require_selected_deployment(
+        &result,
+        td_boot_protocol::SELECTED_CURRENT_MARKER,
+        id,
+        phase,
+    )?;
+    if result
+        .console
+        .lines()
+        .filter(|line| line.starts_with("td-boot: TD-BOOT-MEASURED-PCR11 "))
+        .count()
+        != 1
+        || result
             .console
             .lines()
-            .filter(|line| line.starts_with("td-boot: TD-BOOT-MEASURED-PCR11 "))
+            .filter(|line| super::reports_marker(line, fixture::SYSTEM_PCR_VERIFIED))
             .count()
             != 1
-            || result
-                .console
-                .lines()
-                .filter(|line| {
-                    super::reports_marker(
-                        line,
-                        "secret-fixture: system selector PCR verified after kexec",
-                    )
-                })
-                .count()
-                != 1
-        {
-            return Err(format!(
-                "system secret {phase} lacks selector measurement/readback evidence"
-            ));
-        }
-
-        if !cut {
-            validate_persistent_shutdown(&result, phase)?;
-        }
-        emulator.finish()?;
-        if !cut {
-            check_persistent_volume(&btrfs, &volume)?;
-        }
-        println!(
-            "[qemu-secret-system] {phase} passed in {:.2}s",
-            result.elapsed.as_secs_f64()
-        );
+    {
+        return Err(format!(
+            "system secret {phase} lacks selector measurement/readback evidence"
+        ));
     }
-    println!("PASS: full deployment firstboot, secure-attention enrollment and named write, jailed mail receipt, generation relocking, and cold recovery with only the second token; verified selector PCR 11 across kexec; synthetic enrollment PCR 7 and UHID fixtures, no authenticated-firmware or physical-presence claim");
-    if powercuts {
-        println!("PASS: abrupt QEMU cuts with an unconsented submitted write and an acknowledged write; cold locked startup, no ready request, old/new credential preservation and fresh recovery consent; host storage and TPM emulator retained, no host-power-loss or torn-sector claim");
+    if !cut {
+        validate_persistent_shutdown(&result, phase)?;
+        check_persistent_volume(btrfs, volume)?;
     }
+    println!(
+        "[native-secret-system] {phase} passed in {:.2}s",
+        result.elapsed.as_secs_f64()
+    );
     Ok(())
 }
 
@@ -230,19 +234,20 @@ fn output(runner: &RecipeCheckRunner, name: &str) -> Result<PathBuf, String> {
     runner.ladder_out_from(&log, name)
 }
 
+/// Every guest, in order.
+pub(crate) fn run_all(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    run(runner, vmm, None)
+}
+
 pub(crate) fn run(
     runner: &RecipeCheckRunner,
-    tpm: Option<&Path>,
+    vmm: &Path,
     only: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(executable) = tpm {
-        verify_swtpm(executable)?;
-    }
     if let Some(name) = only {
-        selected(name, tpm.is_some())?;
+        selected(name)?;
     }
     let chosen = |name: &str| only.is_none_or(|only| only == name);
-    let qemu = find_qemu()?;
     let (kernel, base) = build_kernel(runner)?;
     let tests = output(runner, "td-secret-vm-test")?;
     let secret = output(runner, "td-secret")?;
@@ -267,7 +272,7 @@ pub(crate) fn run(
         ("td-portal", "bin/td-portal"),
         ("td-jail", "bin/td-jail"),
     ];
-    for (name, destination) in paired.iter().chain(portal.iter().filter(|_| tpm.is_some())) {
+    for (name, destination) in paired.iter().chain(portal.iter()) {
         let built = output(runner, name)?;
         files.push((destination, built.join("bin").join(name)));
     }
@@ -285,52 +290,14 @@ pub(crate) fn run(
     if base.len() % 4 != 0 {
         return Err("base initramfs is not four-byte aligned".into());
     }
+    // The disks and TPM states the TPM guests share, this run's alone.
     static TPM_SEQ: AtomicU64 = AtomicU64::new(0);
-    let tpm_scratch = tpm
-        .map(|_| create_qmp_scratch_dir(&env::temp_dir(), &TPM_SEQ).map(|dir| Scratch { dir }))
-        .transpose()?;
-    let tpm_disk = tpm_scratch
-        .as_ref()
-        .map(|scratch| {
-            let path = scratch.dir.join("sealed.img");
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| format!("create TPM fixture disk: {e}"))?;
-            file.set_len(1_048_576)
-                .map_err(|e| format!("size TPM fixture disk: {e}"))?;
-            Ok::<_, String>(path)
-        })
-        .transpose()?;
-    let store_disk = tpm_scratch
-        .as_ref()
-        .map(|scratch| {
-            let path = scratch.dir.join("store.img");
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| format!("create persistent store fixture disk: {e}"))?;
-            file.set_len(256 * 1024 * 1024)
-                .map_err(|e| format!("size persistent store fixture disk: {e}"))?;
-            Ok::<_, String>(path)
-        })
-        .transpose()?;
-    let recovery_disk = tpm_scratch
-        .as_ref()
-        .map(|scratch| {
-            let path = scratch.dir.join("recovery-store.img");
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| format!("create recovery store fixture disk: {e}"))?;
-            file.set_len(256 * 1024 * 1024)
-                .map_err(|e| format!("size recovery store fixture disk: {e}"))?;
-            Ok::<_, String>(path)
-        })
-        .transpose()?;
+    let tpm_scratch = Scratch {
+        dir: create_qmp_scratch_dir(&env::temp_dir(), &TPM_SEQ)?,
+    };
+    let tpm_disk = fixture_disk(&tpm_scratch.dir, "sealed.img", 1_048_576)?;
+    let store_disk = fixture_disk(&tpm_scratch.dir, "store.img", 256 * 1024 * 1024)?;
+    let recovery_disk = fixture_disk(&tpm_scratch.dir, "recovery-store.img", 256 * 1024 * 1024)?;
     let cases = fixture::CASES
         .iter()
         .chain(fixture::LOGIN_CASES)
@@ -340,7 +307,6 @@ pub(crate) fn run(
             fixture::TPM_CASES
                 .iter()
                 .chain(fixture::FIDO_CASES)
-                .filter(|_| tpm.is_some())
                 .map(|case| (case, true)),
         )
         .filter(|((name, _), _)| chosen(name));
@@ -354,14 +320,18 @@ pub(crate) fn run(
         keep: Some(&keep),
         wake: None,
     };
+    let primary = tpm_scratch.dir.join("primary.tpm");
+    let other = tpm_scratch.dir.join("other.tpm");
     for ((name, test), is_tpm) in cases {
-        let emulator = match (is_tpm, tpm, tpm_scratch.as_ref()) {
-            (true, Some(executable), Some(scratch)) => {
-                Some(Emulator::start(executable, &scratch.dir, name)?)
+        // One TPM for the TPM guests, so a later one opens what an
+        // earlier one sealed; `tpm-other` alone has another.
+        let tpm = is_tpm.then(|| {
+            if *name == "tpm-other" {
+                other.as_path()
+            } else {
+                primary.as_path()
             }
-            (false, _, _) => None,
-            _ => return Err("missing TPM fixture configuration".into()),
-        };
+        });
         let archive = case_archive(runner, &base, &contents, name)?;
         let desktop = *name == fixture::LOGIN_DESKTOP;
         if desktop {
@@ -374,60 +344,41 @@ pub(crate) fn run(
             }
             fs::create_dir_all(&keep).map_err(|e| format!("create {}: {e}", keep.display()))?;
         }
-        println!("[qemu-secret] {name}: {test}");
-        let result = boot_with_timeout(
-            runner.admission,
-            &qemu,
+        println!("[native-secret] {name}: {test}");
+        let disk = if name.starts_with("fido-cold-recovery-") {
+            Some(BootDisk::new(&recovery_disk, false))
+        } else if name.starts_with("fido-cold-") {
+            Some(BootDisk::new(&store_disk, false))
+        } else if name.starts_with("tpm-") {
+            Some(BootDisk::new(&tpm_disk, *name != "tpm-seal"))
+        } else {
+            None
+        };
+        let tokens = if name.starts_with("fido-")
+            || name.starts_with("login-")
+            || name.starts_with("notebook-")
+        {
+            "td.hid-fixture=1"
+        } else if is_tpm {
+            "td.tpm-fixture=1"
+        } else {
+            "td.operation-fixture=1 td.write-intake-fixture=1"
+        };
+        let result = case_boot(
+            runner,
+            vmm,
             &kernel,
             &archive,
-            BootPlan {
-                disk: if name.starts_with("fido-cold-recovery-") {
-                    recovery_disk
-                        .as_deref()
-                        .map(|path| BootDisk::new(path, false))
-                } else if name.starts_with("fido-cold-") {
-                    store_disk.as_deref().map(|path| BootDisk::new(path, false))
-                } else {
-                    tpm_disk
-                        .as_deref()
-                        .filter(|_| name.starts_with("tpm-"))
-                        .map(|path| BootDisk::new(path, *name != "tpm-seal"))
-                },
-                mem: "512",
-                target_marker: fixture::PASS,
-                kill_on_marker: false,
-                extra_append: if name.starts_with("fido-")
-                    || name.starts_with("login-")
-                    || name.starts_with("notebook-")
-                {
-                    "td.hid-fixture=1"
-                } else if is_tpm {
-                    "td.tpm-fixture=1"
-                } else {
-                    "td.operation-fixture=1 td.write-intake-fixture=1"
-                },
-                user_net: false,
-                audio: false,
-                physical_input: None,
-                capture_firefox_audio: false,
-                audio_switch: None,
-                tpm_socket: emulator.as_ref().map(|emulator| emulator.socket.as_path()),
-                answers: None,
+            CaseBoot {
+                disk,
+                marker: fixture::PASS,
                 cut: false,
-                keep_console: None,
+                tokens,
                 screens: desktop.then_some(&desktop_screens),
-                devices: Devices::ALL,
-                screen: None,
-                shell: None,
+                tpm,
+                timeout: Duration::from_secs(if desktop { 300 } else { 180 }),
             },
-            runner.scratch_dir(),
-            Duration::from_secs(if desktop { 300 } else { 180 }),
-        )
-        .map_err(|error| {
-            emulator
-                .as_ref()
-                .map_or_else(|| error.clone(), |tpm| tpm.diagnostic(&error))
-        })?;
+        )?;
         if !result.evidence.target
             || !result.exited_clean
             || result.evidence.kernel_panic
@@ -436,43 +387,35 @@ pub(crate) fn run(
                 .lines()
                 .any(|line| line.starts_with(fixture::FAIL))
         {
-            let error = format!(
+            return Err(format!(
                 "secret VM {name} failed: {}\n{}",
                 result.reason,
                 tail(&result.console, 80)
-            );
-            return Err(emulator
-                .as_ref()
-                .map_or_else(|| error.clone(), |tpm| tpm.diagnostic(&error)));
-        }
-        if let Some(emulator) = emulator {
-            emulator.finish()?;
+            ));
         }
         println!(
-            "[qemu-secret] {name} passed in {:.2}s",
+            "[native-secret] {name} passed in {:.2}s",
             result.elapsed.as_secs_f64()
         );
     }
     if let Some(name) = only {
         if name == fixture::LOGIN_CUT_CASE.0 {
-            run_powercuts(runner, &qemu, &kernel, &base, &contents)?;
+            run_powercuts(runner, vmm, &kernel, &base, &contents)?;
         }
         println!("PASS: the selected secret guest {name} alone; no other guest ran");
         return Ok(());
     }
-    run_powercuts(runner, &qemu, &kernel, &base, &contents)?;
+    run_powercuts(runner, vmm, &kernel, &base, &contents)?;
     println!("PASS: secret authority VM cases ({} fresh guests); credential intake, inspection, relocking and login-worker supervision; no token or TPM release claim", fixture::CASES.len());
     println!("PASS: login-key worker over UHID virtual keys ({} fresh guests); production discovery, HID worker and operation lock for unlock, one- and two-key enrollment, addition and removal; additions to eight and a ninth refused; wrong PIN, PIN AUTH BLOCKED until reinsertion, PIN BLOCKED, no key, two keys, a stranger key, denied presence, alwaysUv, a list too small and a credProtect probe refusal; a tampered verifier or public key and a stale signature; a record changed before token I/O or at the commit and an unshared record version, with no write; keepalives through a slow touch; simulated root acknowledgements and tier marker, no TPM, physical-presence or YubiKey claim", fixture::LOGIN_CASES.len() - 1);
-    println!("PASS: login-desktop over a record the worker enrolled, the production compositor and authority checked through QMP captures: after a blank screen only blank or lock pixels are captured until the lock surface with its hostname and username, at boot and after a restart; a wrong PIN stays locked; while locked every capture shows only lock pixels; a key not in the record is refused at identify; the UHID key and its PIN typed on a UHID keyboard unlock to the client's window; a damaged directory locks and its chord shows the cause with no worker started; unenrolled starts unlocked; sampled captures and simulated root at enrollment, no physical-presence or YubiKey claim");
-    println!("PASS: login record across abrupt QEMU kills ({} cold boots of one disposable Btrfs @var); cuts at every publication and removal stage and after a commit leave the old record or the whole new one, an unlink done or not, synced temporaries removed by the next write, and a rename or unlink before its directory sync lost; persistent virtual keys unlock whichever record survived; guest crash only, host storage retained, no host-power-loss, write-cache flush or torn-sector claim", fixture::LOGIN_CUT_PHASES.len());
-    if tpm.is_some() {
-        println!("PASS: TPM guest device, persistent sealed key, cold reopen, changed PCR and different TPM refusal; fixture measurements only, no FIDO2 or measured-deployment claim");
-        println!("PASS: virtual credential creation, proof, recovery exclusion and both recovery policies; fresh assertion before TPM unseal, replay and wrong-key refusal; no physical presence or session-release claim");
-        println!("PASS: guest HID discovery, production worker, signed fixture assertion and challenge refusal through the TPM, keepalive deadline and worker cleanup; no physical USB or token presence claim");
-        println!("PASS: production private enrollment, unlock and named-write workers; both recovery policies, commit cancellation, locked writes and credential readback; simulated parent acknowledgements, no desktop or physical-presence claim");
-        println!("PASS: production compositor attention, root authority, public sealed-descriptor credential write and generation relocking through virtual keyboard/token devices; jailed application portal retrieval, application isolation and locked refusal; no physical-presence claim");
-        println!("PASS: cold Btrfs @var credential-store reopen with retained TPM state under both recovery policies; unchanged bundle, locked jailed retrieval, fresh primary or recovery assertion and per-application readback with the primary token absent during recovery; no power-loss or physical-presence claim");
-    }
+    println!("PASS: login-desktop over a record the worker enrolled, the production compositor and authority checked through td-vmm's screen captures: after a blank screen only blank or lock pixels are captured until the lock surface with its hostname and username, at boot and after a restart; a wrong PIN stays locked; while locked every capture shows only lock pixels; a key not in the record is refused at identify; the UHID key and its PIN typed on a UHID keyboard unlock to the client's window; a damaged directory locks and its chord shows the cause with no worker started; unenrolled starts unlocked; sampled captures and simulated root at enrollment, no physical-presence or YubiKey claim");
+    println!("PASS: login record across td-vmm stopped abruptly ({} cold boots of one disposable Btrfs @var); cuts at every publication and removal stage and after a commit leave the old record or the whole new one, an unlink done or not, synced temporaries removed by the next write, and a rename or unlink before its directory sync lost; persistent virtual keys unlock whichever record survived; guest crash only, host storage retained, no host-power-loss, write-cache flush or torn-sector claim", fixture::LOGIN_CUT_PHASES.len());
+    println!("PASS: td-vtpm guest device behind td-vmm, persistent sealed key, cold reopen, changed PCR and different TPM refusal; fixture measurements only, no FIDO2 or measured-deployment claim");
+    println!("PASS: virtual credential creation, proof, recovery exclusion and both recovery policies; fresh assertion before TPM unseal, replay and wrong-key refusal; no physical presence or session-release claim");
+    println!("PASS: guest HID discovery, production worker, signed fixture assertion and challenge refusal through the TPM, keepalive deadline and worker cleanup; no physical USB or token presence claim");
+    println!("PASS: production private enrollment, unlock and named-write workers; both recovery policies, commit cancellation, locked writes and credential readback; simulated parent acknowledgements, no desktop or physical-presence claim");
+    println!("PASS: production compositor attention, root authority, public sealed-descriptor credential write and generation relocking through virtual keyboard/token devices; jailed application portal retrieval, application isolation and locked refusal; no physical-presence claim");
+    println!("PASS: cold Btrfs @var credential-store reopen with retained TPM state under both recovery policies; unchanged bundle, locked jailed retrieval, fresh primary or recovery assertion and per-application readback with the primary token absent during recovery; no power-loss or physical-presence claim");
     Ok(())
 }
 
@@ -567,12 +510,12 @@ fn is_cut(phase: &str) -> bool {
     !matches!(phase, "setup" | "final")
 }
 
-/// One guest, booted once per phase on one fresh disk. Each cut phase is
-/// killed with SIGKILL when the guest names it, inside or just after its
-/// write; the next boot finds what the disk kept.
+/// One guest, booted once per phase on one fresh disk. Each cut phase
+/// stops td-vmm with SIGKILL when the guest names it, inside or just
+/// after its write; the next boot finds what the disk kept.
 fn run_powercuts(
     runner: &RecipeCheckRunner,
-    qemu: &str,
+    vmm: &Path,
     kernel: &Path,
     base: &[u8],
     contents: &[(&str, Vec<u8>)],
@@ -581,13 +524,7 @@ fn run_powercuts(
     let scratch = Scratch {
         dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
     };
-    let disk = scratch.dir.join("login.img");
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&disk)
-        .and_then(|file| file.set_len(256 * 1024 * 1024))
-        .map_err(|e| format!("create login power-cut disk: {e}"))?;
+    let disk = fixture_disk(&scratch.dir, "login.img", 256 * 1024 * 1024)?;
     let (name, test) = fixture::LOGIN_CUT_CASE;
     let archive = case_archive(runner, base, contents, name)?;
     for phase in fixture::LOGIN_CUT_PHASES {
@@ -598,34 +535,21 @@ fn run_powercuts(
             fixture::PASS.to_string()
         };
         let tokens = format!("td.hid-fixture=1 td.login-cut={phase}");
-        println!("[qemu-secret] {name} {phase}: {test}");
-        let result = boot_with_timeout(
-            runner.admission,
-            qemu,
+        println!("[native-secret] {name} {phase}: {test}");
+        let result = case_boot(
+            runner,
+            vmm,
             kernel,
             &archive,
-            BootPlan {
+            CaseBoot {
                 disk: Some(BootDisk::new(&disk, false)),
-                mem: "512",
-                target_marker: &marker,
-                kill_on_marker: cut,
-                extra_append: &tokens,
-                user_net: false,
-                audio: false,
-                physical_input: None,
-                capture_firefox_audio: false,
-                audio_switch: None,
-                tpm_socket: None,
-                screen: None,
-                shell: None,
-                answers: None,
-                cut: false,
-                keep_console: None,
+                marker: &marker,
+                cut,
+                tokens: &tokens,
                 screens: None,
-                devices: Devices::ALL,
+                tpm: None,
+                timeout: Duration::from_secs(180),
             },
-            runner.scratch_dir(),
-            Duration::from_secs(180),
         )?;
         fs::write(
             runner
@@ -636,11 +560,81 @@ fn run_powercuts(
         .map_err(|e| format!("save login power-cut console: {e}"))?;
         powercut_result(&result, phase)?;
         println!(
-            "[qemu-secret] {name} {phase} passed in {:.2}s",
+            "[native-secret] {name} {phase} passed in {:.2}s",
             result.elapsed.as_secs_f64()
         );
     }
     Ok(())
+}
+
+/// A sparse, zeroed disk of `len` bytes, new in `dir`.
+fn fixture_disk(dir: &Path, name: &str, len: u64) -> Result<PathBuf, String> {
+    let path = dir.join(name);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|file| file.set_len(len))
+        .map_err(|e| format!("create fixture disk {name}: {e}"))?;
+    Ok(path)
+}
+
+/// What differs between the secret guests' boots.
+struct CaseBoot<'a> {
+    disk: Option<BootDisk<'a>>,
+    marker: &'a str,
+    /// Stop td-vmm on the marker rather than wait for the power-off.
+    cut: bool,
+    tokens: &'a str,
+    screens: Option<&'a GuestScreens<'a>>,
+    /// td-vtpm's state file, for a guest with a TPM.
+    tpm: Option<&'a Path>,
+    timeout: Duration,
+}
+
+/// One diskless-or-one-disk guest beneath td-vmm with ACPI, which ends
+/// in the guest's power-off, or for a cut, with td-vmm stopped.
+fn case_boot(
+    runner: &RecipeCheckRunner,
+    vmm: &Path,
+    kernel: &Path,
+    archive: &Path,
+    case: CaseBoot<'_>,
+) -> Result<BootResult, String> {
+    native_live::boot(
+        runner.admission,
+        vmm,
+        BootSource::Direct {
+            kernel,
+            initramfs: archive,
+        },
+        BootPlan {
+            disk: case.disk,
+            mem: "512",
+            target_marker: case.marker,
+            kill_on_marker: case.cut,
+            extra_append: case.tokens,
+            user_net: false,
+            audio: false,
+            physical_input: None,
+            capture_firefox_audio: false,
+            audio_switch: None,
+            tpm_socket: None,
+            answers: None,
+            cut: false,
+            keep_console: None,
+            screens: case.screens,
+            devices: Devices::ALL,
+            screen: None,
+            shell: None,
+        },
+        case.timeout,
+        native_live::Machine {
+            link: None,
+            tpm: case.tpm,
+            acpi: true,
+        },
+    )
 }
 
 // login-desktop's screens (td-secret/DESIGN.md, "Login desktop guest"),
@@ -955,6 +949,74 @@ fn unlocked(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
     Ok(desktop(pixels, arguments)? && titled >= 1000)
 }
 
+// The system guest's attention screens (td-secret/DESIGN.md, "Full
+// deployment lifecycle"): the display open on the attention ground with
+// the named notice as its first row below the title, or closed.
+
+/// The attention display open with `text` as its first row, the whole
+/// row or, for a notice that carries more, its start.
+fn attention_shows(
+    pixels: &[u8],
+    arguments: &[&str],
+    text: &str,
+    whole_row: bool,
+) -> Result<bool, String> {
+    bare(arguments)?;
+    whole(pixels)?;
+    Ok(pixels.get(..3) == Some(&GROUND[..])
+        && if whole_row {
+            super::update::menu_row_matches(pixels, CHROME_TOP + CHROME_PITCH, text)?
+        } else {
+            super::update::menu_row_starts_with(pixels, CHROME_TOP + CHROME_PITCH, text)?
+        })
+}
+
+/// The attention display gone: its ground no longer fills the corner.
+fn attention_closed(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
+    bare(arguments)?;
+    whole(pixels)?;
+    Ok(pixels.get(..3) != Some(&GROUND[..]))
+}
+
+fn system_menu(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
+    attention_shows(pixels, arguments, "U: UPDATE FROM TRUSTED MAIN", true)
+}
+fn system_store(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
+    attention_shows(pixels, arguments, "CREDENTIAL STORE", true)
+}
+fn system_enrolled(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
+    attention_shows(pixels, arguments, "STORE ENROLLED", false)
+}
+fn system_no_ready(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
+    attention_shows(pixels, arguments, "NO READY", false)
+}
+fn system_unlocked(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
+    attention_shows(pixels, arguments, "SECRETS UNLOCKED", true)
+}
+fn system_stored(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
+    attention_shows(pixels, arguments, "CREDENTIAL STORED", true)
+}
+
+/// Each name `fixture::system_screens` orders and its check.
+const SYSTEM_CHECKS: &[Screen<'static>] = &[
+    system_check("menu", &system_menu),
+    system_check("store", &system_store),
+    system_check("enrolled", &system_enrolled),
+    system_check("no-ready", &system_no_ready),
+    system_check("unlocked", &system_unlocked),
+    system_check("stored", &system_stored),
+    system_check("closed", &attention_closed),
+];
+
+/// A screen with nothing to hold once answered.
+const fn system_check(name: &'static str, check: Check<'static>) -> Screen<'static> {
+    Screen {
+        name,
+        check,
+        then: None,
+    }
+}
+
 /// Each screen's check, and what holds from it until the next is
 /// accepted: while locked, only lock pixels, the next screen asked for or
 /// not; after an unlock, no lock pixel until the next blank. The touch
@@ -1019,28 +1081,17 @@ fn login_desktop_screens() -> Vec<Screen<'static>> {
     ]
 }
 
-pub(crate) fn options(args: &[String]) -> Result<Option<PathBuf>, String> {
+const USAGE: &str = "usage: td-recipe-eval native-secret TD-VMM [--case NAME]";
+
+/// The one guest a trailing `--case NAME` selects, or every guest.
+pub(crate) fn selection(args: &[String]) -> Result<(&str, Option<&str>), String> {
     match args {
-        [] => Ok(None),
-        [flag, path] if flag == "--tpm" && Path::new(path).is_absolute() => {
-            Ok(Some(PathBuf::from(path)))
+        [vmm] => Ok((vmm, None)),
+        [vmm, flag, name] if flag == "--case" => {
+            selected(name)?;
+            Ok((vmm, Some(name)))
         }
         _ => Err(USAGE.into()),
-    }
-}
-
-const USAGE: &str =
-    "usage: td-recipe-eval qemu-secret [--tpm /absolute/path/to/swtpm] [--case NAME]";
-
-/// `options`, and the one guest a trailing `--case NAME` selects.
-pub(crate) fn selection(args: &[String]) -> Result<(Option<PathBuf>, Option<String>), String> {
-    match args {
-        [rest @ .., flag, name] if flag == "--case" => {
-            let tpm = options(rest)?;
-            selected(name, tpm.is_some())?;
-            Ok((tpm, Some(name.clone())))
-        }
-        _ => Ok((options(args)?, None)),
     }
 }
 
@@ -1054,154 +1105,26 @@ const DEPENDENT: &[(&str, &str)] = &[
     ("fido-cold-recovery-reopen", "fido-cold-recovery-create"),
 ];
 
-/// A guest name `--case` may select: a TPM guest only with `--tpm`, and
-/// no guest that depends on an earlier one.
-fn selected(name: &str, tpm: bool) -> Result<(), String> {
+/// A guest name `--case` may select: no guest that depends on an
+/// earlier one.
+fn selected(name: &str) -> Result<(), String> {
     if let Some((_, first)) = DEPENDENT.iter().find(|(case, _)| *case == name) {
         return Err(format!(
-            "secret guest {name} opens what {first} leaves and cannot run alone; run qemu-secret --tpm without --case"
+            "secret guest {name} opens what {first} leaves and cannot run alone; run native-secret without --case"
         ));
     }
-    let plain = fixture::CASES
+    let known = fixture::CASES
         .iter()
         .chain(fixture::LOGIN_CASES)
         .chain(fixture::NOTEBOOK_CASES)
+        .chain(fixture::TPM_CASES)
+        .chain(fixture::FIDO_CASES)
         .chain(std::iter::once(&fixture::LOGIN_CUT_CASE))
         .any(|(case, _)| *case == name);
-    let needs_tpm = fixture::TPM_CASES
-        .iter()
-        .chain(fixture::FIDO_CASES)
-        .any(|(case, _)| *case == name);
-    match (plain, needs_tpm, tpm) {
-        (true, _, _) | (_, true, true) => Ok(()),
-        (_, true, false) => Err(format!("secret guest {name} needs --tpm")),
-        _ => Err(format!("no secret guest is named {name}; {USAGE}")),
-    }
-}
-
-pub(super) fn verify_swtpm(executable: &Path) -> Result<(), String> {
-    let version = Command::new(executable)
-        .arg("--version")
-        .output()
-        .map_err(|e| format!("run swtpm version check: {e}"))?;
-    if !version.status.success() || !version.stdout.starts_with(b"TPM emulator version 0.10.1,") {
-        return Err("TPM oracle requires the documented pinned swtpm 0.10.1".into());
-    }
-    Ok(())
-}
-
-pub(super) struct Emulator {
-    child: std::process::Child,
-    pub(super) socket: PathBuf,
-    log: PathBuf,
-}
-
-impl Emulator {
-    pub(super) fn start(executable: &Path, root: &Path, case: &str) -> Result<Self, String> {
-        let state = if case == "tpm-other" {
-            "other"
-        } else {
-            "primary"
-        };
-        fs::create_dir_all(root.join(state)).map_err(|e| format!("create TPM state: {e}"))?;
-        // Short private paths use QMP's existing Unix-socket length/ownership policy.
-        let socket = root.join("tpm.sock");
-        match fs::remove_file(&socket) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("retire TPM control socket: {e}")),
-        }
-        let log_path = root.join(format!("{case}.log"));
-        let log = File::create(&log_path).map_err(|e| format!("create TPM log: {e}"))?;
-        let errors = log.try_clone().map_err(|e| format!("clone TPM log: {e}"))?;
-        let pid_name = format!("{case}.pid");
-        let pid_path = root.join(&pid_name);
-        let child = Command::new(executable)
-            .args(["socket", "--tpm2", "--tpmstate"])
-            .arg(format!("dir={state},mode=0600"))
-            .args(["--ctrl", "type=unixio,path=tpm.sock,mode=0600,terminate"])
-            .arg("--pid")
-            .arg(format!("file={pid_name}"))
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(errors)
-            .spawn()
-            .map_err(|e| format!("start swtpm: {e}"))?;
-        let mut emulator = Self {
-            child,
-            socket,
-            log: log_path,
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = emulator
-                .child
-                .try_wait()
-                .map_err(|e| format!("poll swtpm: {e}"))?
-            {
-                return Err(
-                    emulator.diagnostic(&format!("swtpm exited before socket readiness: {status}"))
-                );
-            }
-            // swtpm 0.10.1 writes its PID after listen; bind alone is too early.
-            let mut pid = String::new();
-            let listening = File::open(&pid_path)
-                .and_then(|file| file.take(32).read_to_string(&mut pid))
-                .is_ok()
-                && pid.trim().parse::<u32>().ok() == Some(emulator.child.id());
-            if listening
-                && fs::symlink_metadata(&emulator.socket).is_ok_and(|meta| {
-                    use std::os::unix::fs::FileTypeExt;
-                    meta.file_type().is_socket()
-                })
-            {
-                return Ok(emulator);
-            }
-            if Instant::now() >= deadline {
-                return Err(emulator.diagnostic("swtpm socket readiness timed out"));
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    pub(super) fn diagnostic(&self, message: &str) -> String {
-        let mut bytes = Vec::new();
-        match File::open(&self.log).and_then(|file| file.take(65_536).read_to_end(&mut bytes)) {
-            Ok(_) => format!(
-                "{message}\nswtpm log (first 64 KiB):\n{}",
-                String::from_utf8_lossy(&bytes)
-            ),
-            Err(error) => format!("{message}; could not read swtpm log: {error}"),
-        }
-    }
-
-    pub(super) fn finish(mut self) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = self
-                .child
-                .try_wait()
-                .map_err(|e| format!("wait swtpm: {e}"))?
-            {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(self.diagnostic(&format!("swtpm failed: {status}")))
-                };
-            }
-            if Instant::now() >= deadline {
-                return Err(self.diagnostic("swtpm did not exit after guest shutdown"));
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-impl Drop for Emulator {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    if known {
+        Ok(())
+    } else {
+        Err(format!("no secret guest is named {name}; {USAGE}"))
     }
 }
 
@@ -1210,24 +1133,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_options_and_guest_phases_reject_ambiguous_cuts() {
-        let args = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            system_options(&args(&["--tpm", "/tmp/swtpm"])).unwrap(),
-            (PathBuf::from("/tmp/swtpm"), false)
-        );
-        assert_eq!(
-            system_options(&args(&["--tpm", "/tmp/swtpm", "--powercuts"])).unwrap(),
-            (PathBuf::from("/tmp/swtpm"), true)
-        );
-        for values in [
-            vec![],
-            vec!["--powercuts"],
-            vec!["--tpm", "relative", "--powercuts"],
-            vec!["--tpm", "/tmp/swtpm", "--powercuts", "--powercuts"],
-        ] {
-            assert!(system_options(&args(&values)).is_err());
+    fn system_sequences_and_guest_phases_reject_ambiguous_cuts() {
+        // Each sequence creates on its fresh volume and TPM; every phase
+        // the guest knows runs, and a cut is followed by a boot.
+        let mut seen = std::collections::BTreeSet::new();
+        for sequence in SYSTEM_SEQUENCES {
+            assert_eq!(sequence.first(), Some(&"create"));
+            assert!(!sequence.last().unwrap().starts_with("cut-"));
+            for phase in *sequence {
+                assert!(fixture::SYSTEM_PHASES.contains(phase), "{phase}");
+                seen.insert(*phase);
+            }
         }
+        assert_eq!(seen.len(), fixture::SYSTEM_PHASES.len());
         for phase in fixture::SYSTEM_PHASES {
             assert_eq!(
                 fixture::system_phase(&format!("console=ttyS0 td.secret-system={phase}")).unwrap(),
@@ -1292,24 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn tpm_options_require_an_explicit_absolute_emulator() {
-        assert_eq!(options(&[]).unwrap(), None);
-        assert_eq!(
-            options(&["--tpm".into(), "/tmp/swtpm".into()]).unwrap(),
-            Some(PathBuf::from("/tmp/swtpm"))
-        );
-        for args in [
-            vec!["--tpm"],
-            vec!["--tpm", "swtpm"],
-            vec!["--tpm", "/tmp/swtpm", "extra"],
-            vec!["--other", "/tmp/swtpm"],
-        ] {
-            assert!(options(&args.into_iter().map(str::to_string).collect::<Vec<_>>()).is_err());
-        }
-        assert_eq!(
-            tpm_chardev_arg(Path::new("/tmp/a,b.sock")),
-            OsString::from("socket,id=secret-tpm,path=/tmp/a,,b.sock")
-        );
+    fn the_tpm_guests_name_their_tests() {
         let source = include_str!("../../../../../../td-secret/src/tpm.rs");
         let names: std::collections::BTreeSet<_> =
             fixture::TPM_CASES.iter().map(|(name, _)| name).collect();
@@ -1347,9 +1248,9 @@ mod tests {
         for (name, test) in fixture::LOGIN_CASES {
             let function = test.strip_prefix("login_operation::tests::vm::").unwrap();
             assert!(
-                function.starts_with("qemu_login_worker_")
+                function.starts_with("vm_login_worker_")
                     || (*name == fixture::LOGIN_DESKTOP
-                        && function.starts_with("qemu_login_desktop_"))
+                        && function.starts_with("vm_login_desktop_"))
             );
             let body = source.split(&format!("fn {function}() {{")).nth(1).unwrap();
             assert!(
@@ -1576,6 +1477,66 @@ mod tests {
         ] {
             assert_eq!(source.matches(&pin).count(), 1, "{pin}");
         }
+    }
+
+    /// The system guest asks for exactly the screens the host checks, in
+    /// the host's words, and reads nothing of the display itself.
+    #[test]
+    fn the_system_guest_asks_the_host_for_each_attention_screen() {
+        let guest = include_str!("../../../../../../td-secret/src/system_vm.rs");
+        assert!(guest.contains(&format!(
+            "const SCREEN: &str = \"{}\";",
+            fixture::SYSTEM_SCREEN
+        )));
+        assert!(guest.contains(&format!(
+            "const SHOWN: &str = \"{}\";",
+            fixture::SYSTEM_SHOWN
+        )));
+        assert!(guest.contains(&format!(
+            "const PCR_VERIFIED: &str = \"{}\";",
+            fixture::SYSTEM_PCR_VERIFIED
+        )));
+        assert!(!guest.contains("/dev/fb0") && !guest.contains("graphics/fb0"));
+        let checks = SYSTEM_CHECKS;
+        let checked: Vec<&str> = checks.iter().map(|screen| screen.name).collect();
+        for phase in fixture::SYSTEM_PHASES {
+            for name in fixture::system_screens(phase) {
+                assert!(checked.contains(name), "{phase}: {name}");
+            }
+        }
+        for name in &checked {
+            assert!(
+                guest.contains(&format!("host.screen(\"{name}\")")),
+                "{name}"
+            );
+        }
+        assert_eq!(guest.matches("host.screen(\"").count(), checked.len());
+    }
+
+    /// A notice shows only on the open attention display as its first
+    /// row's start; closed is any frame without the ground in the corner.
+    #[test]
+    fn system_attention_screens_read_the_first_row_and_the_corner() {
+        let menu = chrome_frame(&[
+            (CHROME_TOP, "TD SECURE ATTENTION"),
+            (CHROME_TOP + CHROME_PITCH, "U: UPDATE FROM TRUSTED MAIN"),
+            (CHROME_TOP + 2 * CHROME_PITCH, "V: CREDENTIAL STORE"),
+        ]);
+        assert!(system_menu(&menu, &[]).unwrap());
+        assert!(!system_store(&menu, &[]).unwrap());
+        assert!(!attention_closed(&menu, &[]).unwrap());
+        assert!(system_menu(&menu, &["extra"]).is_err());
+        let stored = chrome_frame(&[(CHROME_TOP + CHROME_PITCH, "CREDENTIAL STORED")]);
+        assert!(system_stored(&stored, &[]).unwrap());
+        // A whole-row notice is not taken for another it begins.
+        assert!(!system_store(&stored, &[]).unwrap());
+        let enrolled = chrome_frame(&[(CHROME_TOP + CHROME_PITCH, "STORE ENROLLED TWO KEYS")]);
+        assert!(system_enrolled(&enrolled, &[]).unwrap());
+        let mut desktop = menu.clone();
+        desktop[..3].copy_from_slice(&BAR_GROUND);
+        assert!(attention_closed(&desktop, &[]).unwrap());
+        assert!(!system_menu(&desktop, &[]).unwrap());
+        assert!(system_menu(&menu[..3], &[]).is_err());
     }
 
     /// Chrome rows drawn from the compositor's own 5x7 glyphs, doubled
@@ -1866,39 +1827,32 @@ mod tests {
     }
 
     #[test]
-    fn qemu_secret_selects_one_guest_by_name() {
+    fn native_secret_selects_one_guest_by_name() {
         let args = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(selection(&args(&[])).unwrap(), (None, None));
-        assert_eq!(
-            selection(&args(&["--case", "login-desktop"])).unwrap(),
-            (None, Some("login-desktop".into()))
-        );
-        assert_eq!(
-            selection(&args(&["--tpm", "/tmp/swtpm", "--case", "fido-desktop"])).unwrap(),
-            (
-                Some(PathBuf::from("/tmp/swtpm")),
-                Some("fido-desktop".into())
-            )
-        );
-        assert_eq!(
-            selection(&args(&["--case", "login-powercut"])).unwrap(),
-            (None, Some("login-powercut".into()))
-        );
+        let vmm = args(&["td-vmm"]);
+        assert_eq!(selection(&vmm).unwrap(), ("td-vmm", None));
+        for name in ["login-desktop", "fido-desktop", "login-powercut"] {
+            assert_eq!(
+                selection(&args(&["td-vmm", "--case", name])).unwrap(),
+                ("td-vmm", Some(name))
+            );
+        }
         for values in [
-            &["--case", "fido-desktop"][..],
-            &["--case", "nothing"],
-            &["--case"],
-            &["--case", "login-desktop", "--tpm", "/tmp/swtpm"],
+            &[][..],
+            &["td-vmm", "--case", "nothing"],
+            &["td-vmm", "--case"],
+            &["--case", "login-desktop"],
+            &["td-vmm", "--case", "login-desktop", "extra"],
+            &["td-vmm", "--tpm", "/tmp/swtpm"],
         ] {
             assert!(selection(&args(values)).is_err(), "{values:?}");
         }
         // A guest that opens what an earlier one left cannot run alone;
         // the guest that leaves it can.
         for (dependent, first) in DEPENDENT {
-            let error =
-                selection(&args(&["--tpm", "/tmp/swtpm", "--case", dependent])).unwrap_err();
+            let error = selection(&args(&["td-vmm", "--case", dependent])).unwrap_err();
             assert!(error.contains(first), "{error}");
-            assert!(selection(&args(&["--tpm", "/tmp/swtpm", "--case", first])).is_ok());
+            assert!(selection(&args(&["td-vmm", "--case", first])).is_ok());
         }
         // Every guest that opens a disk an earlier one wrote is named.
         let opened: Vec<&str> = fixture::TPM_CASES

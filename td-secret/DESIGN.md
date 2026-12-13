@@ -163,7 +163,7 @@ The selected PCR must be nonzero, and the selection and composite digest
 travel in the sealed object. This checks that measurements exist,
 **not what measured components they represent**. The operator must establish
 that the platform's measurement chain covers the intended firmware and boot
-path. The current QEMU direct-kernel deployment path does not establish a
+path. The current direct-kernel deployment path does not establish a
 measured-deployment policy. It remains unenrolled; TPM presence alone never
 enrolls it. The previous console `seal` and `release` commands are removed.
 Legacy TPM-only bundles are accepted only as locked migration inputs to
@@ -920,46 +920,47 @@ backend selection, failed enrollment, master rotation and interrupted
 cleanup. A normal cargo pass with those tests ignored is not TPM
 integration evidence.
 
-### TPM through the QEMU guest device
+### TPM through the guest device
 
-`td-recipe-eval qemu-secret --tpm /absolute/path/to/swtpm` requires the
-same pinned host swtpm described above and adds four cold TPM guest boots
-and the eleven HID guests below to the authority checks. The host starts a
-private software TPM control socket and attaches QEMU's emulated TIS device; there is no host TPM
-passthrough. The source-built test executable calls the unchanged
-`Device::open` and `Client` implementations through `/dev/tpmrm0`.
+`td-recipe-eval native-secret /absolute/path/to/td-vmm`, a step of
+`td-builder check integration` (INTEGRATION.md), runs four cold TPM
+guest boots and the eleven HID guests below with the authority checks.
+td-vmm presents td's own TPM (td-vtpm) behind its TIS interface, its
+state in a private host file (`td-vmm/DESIGN.md`); there is no host TPM
+passthrough and no emulator process. The source-built test executable
+calls the unchanged `Device::open` and `Client` implementations through
+`/dev/tpmrm0`.
 `td-recipe-eval native-install-encrypted` and `native-boot-encrypted`
-(td-install/ENCRYPTION.md "Acceptance evidence") need no emulator:
-td-vmm presents td's own TPM (td-vtpm) to a UEFI firmware boot whose
-measurements reach it. The installation oracle's TPM is fresh for each
-leg; the boot oracle keeps one state across the installed machine's
+(td-install/ENCRYPTION.md "Acceptance evidence") need no emulator
+either: td-vmm presents td's own TPM (td-vtpm) to a UEFI firmware boot
+whose measurements reach it. The installation oracle's TPM is fresh for
+each leg; the boot oracle keeps one state across the installed machine's
 installation and boots, as a machine's TPM would, and uses a fresh state
 only in its fresh-TPM leg.
 
 The sealing guest extends SHA-256 PCR 7 with a fixed fixture measurement,
 seals a known fixture key with a metadata binding, verifies immediate
 unseal, and persists only the encoded sealed object on a fresh one-MiB
-raw disk. Subsequent guests receive that disk read-only. Both QEMU and
-swtpm restart between cases; the next two cases retain the first TPM's
-state directory. Cold reopen must reproduce the fixture PCR state and
-recover the key. The PCR-change case first recovers it, then extends PCR
-7 again and requires a TPM PolicyPCR refusal. The final case uses a fresh
-TPM state directory, proves the PCR state still matches, and requires a
-TPM Load refusal for the transplanted object. Transport errors cannot
-stand in for those expected TPM command refusals.
+raw disk. Subsequent guests receive that disk read-only. td-vmm restarts
+between cases; the next two cases retain the first TPM's state file.
+Cold reopen must reproduce the fixture PCR state and recover the key.
+The PCR-change case first recovers it, then extends PCR 7 again and
+requires a TPM PolicyPCR refusal. The final case uses a fresh TPM state
+file, proves the PCR state still matches, and requires a TPM Load
+refusal for the transplanted object. Transport errors cannot stand in
+for those expected TPM command refusals.
 
 Every guest requires its one-test passing summary, fixture marker, and
-clean exit within 180 seconds. Emulator startup and shutdown each have a
-ten-second deadline; failure includes bounded emulator diagnostics.
-Private disk, sockets and TPM state are removed on ordinary completion or
-failure. This proves the guest device transport, sealed-object persistence
+an orderly ACPI power-off within 180 seconds. Private disks and TPM
+state are removed on ordinary completion or failure. This proves the
+guest device transport, sealed-object persistence
 and TPM/PCR binding. The key and measurements are fixtures; it does not
 prove a measured deployment, FIDO2 presence, session authorization or a
 credential-store write. The stock deployment remains unenrolled.
 
-### HID through the QEMU guest kernel
+### HID through the guest kernel
 
-The same optional command runs eleven further isolated guests using a
+The same command runs eleven further isolated guests using a
 test-only virtual token created through Linux
 [UHID](https://docs.kernel.org/hid/uhid.html). The fixture requires its
 kernel opt-in and exact case selector before opening `/dev/uhid`, then
@@ -1105,7 +1106,8 @@ through `td-login exec-service-as`, paired with the production root
 `td-authd terminal-serve`. The authority runs the real firstboot reservation
 check against a disposable root-owned account table and matching ledger.
 The compositor loads the normal immutable application policy, uses the
-QEMU framebuffer, and opens the guest evdev devices after session preparation.
+framebuffer td-vmm presents, and opens the guest evdev devices after session
+preparation.
 The fixture assigns those device nodes to the compositor just as trusted
 seat setup does; the FIDO hidraw node remains root-only.
 
@@ -1219,26 +1221,27 @@ then the same mail/news scope and relock checks as the primary-policy boot.
 This checks desktop enrollment and cold recovery through the public portal;
 it does not claim that a recovery token can replace a lost TPM seed.
 
-This proves orderly cold persistence and desktop release in QEMU. The fixture
+This proves orderly cold persistence and desktop release in a guest. The fixture
 regenerates immutable account/package scaffolding, not a full installed
 system deployment; it does not exercise the system image's firstboot path.
-The virtual token and sealed store share an emulator, so this does not prove
+The virtual token and sealed store share one guest, so this does not prove
 independent physical devices, token presence, TPM seed recovery, changed-PCR
 migration, rollback resistance or abrupt power-loss behavior. The independent
 worker guests continue to cover both recovery policies.
 
 
-### Full deployment QEMU lifecycle
+### Full deployment lifecycle
 
-`td-recipe-eval qemu-secret-system --tpm /absolute/path/to/swtpm` uses the
-same pinned emulator and a separate `system-secret-vm-test` image. That
+`td-recipe-eval native-secret-system /absolute/path/to/td-vmm`, a step
+of `td-builder check integration`, boots a separate
+`system-secret-vm-test` image under td-vmm with td's TPM. That
 recipe derives the stock system recipe, adds the source-built test output
 with its debug companions before object indexing, and adds one fixture
 service. The only change to an existing service is ordering seat assignment
 after the fixture keyboard is enumerated. The shipping system closure has
 no test executable, fixture service or synthetic PCR writer.
 
-Two fresh QEMU processes boot the same deployment through the normal
+Two fresh td-vmm processes boot the same deployment through the normal
 selector, verified kexec, read-only EROFS root and persistent Btrfs @var.
 The fixture runs beneath stock td-svc after successful firstboot, without
 rewriting account tables, application configuration, store setup, broker,
@@ -1251,7 +1254,9 @@ encodes its actual deployment ID and its `/proc/cmdline` less one leading
 copy of the image kernel's built-in arguments and their space, which Linux
 prepends at every entry (a line without them is refused), and checks the
 resulting PCR through the TPM. The host requires exactly one selector measurement
-receipt and one successful post-kexec check per boot. The fixture never
+receipt and one successful post-kexec check per boot, which the fixture
+writes to the console itself as `TD-SECRET-SYSTEM-PCR-VERIFIED`, since a
+cut boot never prints its test log. The fixture never
 extends PCR 11; the real verified selector owns that extension. Different
 phase arguments yield different expected PCR values across cold boots.
 Application-secret enrollment still uses the separate synthetic PCR 7
@@ -1270,14 +1275,22 @@ the store's exact credential bytes are checked separately. Restarting the
 stock compositor/authority pair must relock and make a fresh mail launch
 receive the locked refusal again.
 
-The fixture checks its fixed 1280x800, 32-bit framebuffer geometry and
-matches independent bitmap expectations for the visible attention menu,
-enrollment, unlock and stored notices. It waits for the overlay to disappear
-before a new chord, and verifies the keyboard remains enumerated. Store
-publication alone is not a completion-screen barrier. Key publication
-precedes test-side store admission so observation cannot steal the worker's
-exclusive store lock. Only this root test reads the private framebuffer;
-no application capture or consent shortcut is added.
+The compositor scans out through KMS, which nothing in the guest can
+read, so the host checks the display: the fixture writes `TD-SECRET-SCREEN
+NAME` on its console and waits on ttyS0 for `TD-SECRET-SHOWN NAME`,
+having first stopped the stock serial greeter, whose auto-login shell
+would read those answers (the fixture makes no console claim). The
+host takes the names in each phase's order (`system_screens` in the
+fixture) and captures td-vmm's display until that name's check accepts a
+whole 1280x800 frame: the attention menu, the credential store, and the
+enrolled, no-write-ready, unlocked and stored notices, each the open
+attention display's first row below its title drawn in the compositor's
+own glyphs, or `closed`, the attention ground gone from the corner. The
+fixture asks for `closed` before each new chord, and verifies the keyboard
+remains enumerated. Store publication alone is not a completion-screen
+barrier. Key publication precedes test-side store admission so
+observation cannot steal the worker's exclusive store lock. No
+application capture or consent shortcut is added.
 
 The recovery boot connects only the enrolled second device, requires the
 same encrypted bundle, mail configuration, durable identity ledger and
@@ -1287,7 +1300,7 @@ retrieval.
 Both boots require exact CTAP sequences and nonzero, globally fresh
 challenges; each cold boot starts with no release. The runner requires one
 successful ignored test, the exact supervised result line, the selected
-deployment ID, clean QEMU exit, stock persistent shutdown and an
+deployment ID, td-vmm's clean exit, stock persistent shutdown and an
 offline Btrfs check. The private disposable volume and TPM state live under
 `TMPDIR` (the ordinary temporary directory by default), separate from the
 persistent build cache. The owner removes that scratch on completion or
@@ -1295,8 +1308,9 @@ error. Each guest has a 600-second outer limit. This is a
 full-system credential lifecycle fixture; it does not substitute for the
 separate general system, Firefox, abrupt-power-loss or physical-device gates.
 
-Adding `--powercuts` selects four boots on the same disposable deployment,
-volume and TPM state. The creation boot establishes and orderly-shuts-down
+The same command then runs a second sequence of four boots on a fresh
+disposable volume and TPM state, which it keeps across those four boots.
+The creation boot establishes and orderly-shuts-down
 the baseline above. A recovery boot queues `td-secret set --recovery`
 without selecting W, verifies the live pending client, unchanged bundle and
 no write assertion, then parks for a host cut. The client prompt requires root's admission acknowledgement, so the cut
@@ -1324,7 +1338,7 @@ The challenge ledger is fsynced before each token response so freshness
 evidence survives the cuts. No test-side persistent sync, fixture metadata
 update, or shutdown follows the acknowledged replacement: its durability
 depends on the store's existing file-fsync/rename/directory-fsync path.
-Host storage and the TPM emulator remain alive across QEMU termination.
+Host storage and td-vtpm's state file remain across td-vmm's termination.
 This proves those two guest-crash boundaries, not host power loss, torn
 sectors, interruption inside publication, lost-success-reply reconciliation,
 or durable authentication-policy rollback resistance. No shipped worker
@@ -1671,7 +1685,7 @@ sees an unlinked inode, a renaming writer running alongside, the exact
 argv, and admission before the UID or any read. The root startup
 admission itself is `operation::startup`'s, shared and not re-proved
 here. td-authd's tests play the helper with child fixtures, and
-`qemu-secret`'s `supervise-login` root case runs the production helper
+`native-secret`'s `supervise-login` root case runs the production helper
 over a damaged record through `1a`.
 
 ## Token-authorized named write backend
@@ -2672,8 +2686,8 @@ pins; safe code cannot observe freed memory.
 
 ### Login-key worker guests
 
-`td-recipe-eval qemu-secret` runs twelve more fresh, diskless login
-guests, with or without `--tpm`, since none needs a TPM: the eleven here
+`td-recipe-eval native-secret` runs twelve more fresh, diskless login
+guests without a TPM, since none needs one: the eleven here
 and `login-desktop` (below). Each boots the same kernel
 and fixture init as the authority cases with `td.hid-fixture=1`, selects
 one ignored test of `login_vm.rs`, a module of the worker's tests, and
@@ -2742,14 +2756,15 @@ unlock under the production td-authd.
 4's C8 desktop guest: the paired production compositor and td-authd over
 a record this worker enrolled, through a UHID keyboard and a UHID key,
 with no TPM, no persistent disk and no portal.
-`td-recipe-eval qemu-secret --case login-desktop` runs it alone, on KVM
-as every boot oracle does; `--case NAME` selects any one guest, a TPM
-guest only beside `--tpm`, but not one that opens the disk or TPM state
-an earlier guest of the run leaves (`tpm-reopen`, `tpm-pcr`,
+`td-recipe-eval native-secret /absolute/path/to/td-vmm --case
+login-desktop` runs it alone, on KVM as every boot oracle does;
+`--case NAME` selects any one guest, but not one that opens the disk or
+TPM state an earlier guest of the run leaves (`tpm-reopen`, `tpm-pcr`,
 `tpm-other`, `fido-cold-reopen`, `fido-cold-recovery-reopen`), which it
-refuses. Like the other secret guests it is run by
-hand and is in neither `check` nor `check integration`. Its one ignored
-test, `qemu_login_desktop_starts_every_generation_locked_and_unlocks_with_the_key`
+refuses. Like the other secret guests it runs in `check integration`,
+not `check`. Its display is td-vmm's direct-boot framebuffer, read
+through td-vmm's screen socket. Its one ignored
+test, `vm_login_desktop_starts_every_generation_locked_and_unlocks_with_the_key`
 in `login_vm.rs`, holds the one-test passing summary within a
 300-second bound. The guest carries the production `td-authd`,
 `td-firstboot`, `td-login` and `td-compositor`, which the plain command
@@ -2799,8 +2814,8 @@ so a probe could otherwise land inside a request or any other line the
 host checks, and the host reads no other kernel line of these guests. The
 host (`guest_screens.rs`, beside the boot oracles) takes the request
 from a finished console line, requires the names in
-`LOGIN_DESKTOP_SCREENS`' order, captures the display through QMP
-`screendump` until that name's check accepts a whole 1280x800 capture,
+`LOGIN_DESKTOP_SCREENS`' order, captures the display through td-vmm's
+screen socket until that name's check accepts a whole 1280x800 capture,
 within 60 seconds, and only then types the answer into the serial
 socket, so the guest acts on nothing the host has not seen. A screen
 given arguments it does not take is refused at once. A screen may hold
@@ -2874,7 +2889,7 @@ The same command then boots one more TPM-free guest, `login-powercut`,
 twelve times in order on one fresh 256 MiB raw disk, each boot naming
 its phase as `td.login-cut=PHASE`, which the fixture init requires to be
 exactly one listed phase. Its one ignored test,
-`qemu_login_record_survives_power_cuts_inside_its_writes`, runs the
+`vm_login_record_survives_power_cuts_inside_its_writes`, runs the
 worker as the guests above do, with the record at the production
 `/var/lib/td/login/1000` on a Btrfs `@var` subvolume of that disk,
 mounted with production's `nosuid,nodev` and `commit=300`. Two
@@ -2885,8 +2900,8 @@ first saves a ledger, the record's old and new digests and the
 publication's temporary name, durably in that fixture directory, then
 calls the store's `publish_at` or `remove_at`; at the boot's stage the
 hook writes `TD-LOGIN-CUT PHASE` to `/dev/console` and parks without
-returning, and the host, seeing the line, SIGKILLs QEMU, as
-`qemu-secret-system --powercuts` does. A boot cut after its write
+returning, and the host, seeing the line, SIGKILLs td-vmm, as
+`native-secret-system`'s cut boots do. A boot cut after its write
 commits names its phase once the worker has sent its success frame and
 exited `operate`.
 
@@ -2934,9 +2949,10 @@ from then until the kill is refused before it writes anything and puts
 a failure line on the console, which fails the cut. No key request is
 expected then, since every token session ends before the commit round.
 
-The host kill ends QEMU, not the host: every write the guest's block
-layer submitted and QEMU completed is in the host's page cache, since
-the disk uses QEMU's default writeback cache, and survives. What the
+The host kill ends td-vmm, not the host: every write the guest's block
+layer submitted and td-vmm completed is in the host's page cache, since
+td-vmm writes the disk file in place and syncs it only on the guest's
+flush, and survives. What the
 guest had not yet submitted is lost; I/O submitted but not completed at
 the kill may land or not. With `commit=300` an unsynced change stays in
 guest memory: Btrfs commits its running transaction every 300 seconds,
@@ -2979,7 +2995,7 @@ whole, which it would not without that sync. What the guests cannot show
 is that a published record would be torn without it, since a Btrfs
 directory sync may log the renamed file's contents with its name. Nor
 can a kill show that a sync reached stable media: the host keeps its
-page cache and QEMU's flushes to the host file are never put to the
+page cache and td-vmm's flushes to the host file are never put to the
 test, so a missing cache flush, reordered or torn sectors and host power
 loss are outside it. Production mounts `@var` with the default 30-second
 commit, which only narrows a window the store never relies on.

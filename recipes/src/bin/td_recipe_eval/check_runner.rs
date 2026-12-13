@@ -675,37 +675,6 @@ fn reject_unsafe_clear_target(lw: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Run the explicitly selected credential authority cases in fresh root VMs.
-pub fn qemu_secret_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
-    let (tpm, only) = crate::checks::qemu_boot::secret::selection(args)?;
-    let targets = crate::checks::qemu_boot::secret::TARGETS;
-    crate::checks::accel::headless_from_env()?;
-    ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let name = scratch_name("qemu-secret", targets);
-    let runner = RecipeCheckRunner::new(admission, root, &name)?.with_streamed_progress();
-    warm_operator_inputs(&runner, targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::secret::run(&runner, tpm.as_deref(), only.as_deref())
-}
-
-/// Exercise credentials through the full test-only deployment and stock services.
-pub fn qemu_secret_system_cli(
-    admission: &allocation::Alloc,
-    args: &[String],
-) -> Result<(), String> {
-    let (tpm, powercuts) = crate::checks::qemu_boot::secret::system_options(args)?;
-    let targets = crate::checks::qemu_boot::secret::SYSTEM_TARGETS;
-    crate::checks::accel::headless_from_env()?;
-    ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let name = scratch_name("qemu-secret-system", targets);
-    let runner = RecipeCheckRunner::new(admission, root, &name)?.with_streamed_progress();
-    warm_operator_inputs(&runner, targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::secret::run_system(&runner, &tpm, powercuts)
-}
-
 /// A host oracle's needs, checked before it builds anything: no host qemu,
 /// no KVM (`accel::headless_from_env`), or (for a UEFI boot) no firmware
 /// the host search finds, is a host gap the integration tier counts apart,
@@ -835,6 +804,7 @@ pub fn native_boot_cli(
         "qemu-boot-kexec" => Some(("native-boot-kexec", "kexec-spike-x86-64")),
         _ => None,
     };
+    let mut case = None;
     let (command, vmm) = if let Some((native, stem)) = legacy {
         if args.len() > 1 || args.first().is_some_and(|arg| arg != stem) {
             return Err(command_diagnostic(
@@ -843,6 +813,11 @@ pub fn native_boot_cli(
             ));
         }
         (native, "td-vmm")
+    } else if command == "native-secret" {
+        // Its one optional selection: `--case NAME` runs that guest alone.
+        let (vmm, only) = crate::checks::qemu_boot::secret::selection(args)?;
+        case = only;
+        (command, vmm)
     } else if let [vmm] = args {
         (command, vmm.as_str())
     } else {
@@ -918,6 +893,14 @@ pub fn native_boot_cli(
                 crate::checks::qemu_boot::secret::SYSTEM_TARGETS,
                 crate::checks::qemu_boot::secret::login_system::run,
             ),
+            "native-secret" => (
+                crate::checks::qemu_boot::secret::TARGETS,
+                crate::checks::qemu_boot::secret::run_all,
+            ),
+            "native-secret-system" => (
+                crate::checks::qemu_boot::secret::SYSTEM_TARGETS,
+                crate::checks::qemu_boot::secret::run_system,
+            ),
             "native-deploy-rollback" => (
                 &["system-x86-64", "td-btrfs"],
                 crate::checks::qemu_boot::update::run_deploy_rollback,
@@ -961,14 +944,17 @@ pub fn native_boot_cli(
         .with_allowed_builds(oracle_reach(targets)?);
     if matches!(
         command,
-        "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec"
+        "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-secret"
     ) {
         warm_operator_inputs(&runner, targets);
     } else {
         crate::warm::preflight(&runner, targets)?;
     }
     let _lock = lock_ladder_for_run(&runner)?;
-    run(&runner, Path::new(vmm))
+    match case {
+        Some(name) => crate::checks::qemu_boot::secret::run(&runner, Path::new(vmm), Some(name)),
+        None => run(&runner, Path::new(vmm)),
+    }
 }
 
 /// `td-recipe-eval qemu-boot-net [system-x86-64]` — the networking proof. It
@@ -11377,8 +11363,6 @@ chmod 755 '{}'
             "native_boot_cli",
             "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
-            "qemu_secret_cli",
-            "qemu_secret_system_cli",
             "run_cli",
             "server_image_cli",
             "native_desktop_cli",
@@ -11583,7 +11567,7 @@ chmod 755 '{}'
             }
             seen += 1;
         }
-        assert!(seen >= 5, "{seen} boot commands");
+        assert!(seen >= 3, "{seen} boot commands");
     }
 
     /// A nested build counts once, at the outermost call; the phases print
