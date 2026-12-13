@@ -4299,6 +4299,10 @@ the reference renderer and "Embedding the document view". This section
 holds the toolkit's side. Find's history, `editor_search`, followed (see
 the vault-document bullet below).
 
+The text codec's `insertion_in`, `decode_in` and `encode_in` take a
+reservation policy. Each needs at most one allocation for its result.
+Refusal returns `Limit`. Empty output costs no reservation.
+
 - All eleven modules are pure in the confinement test's sense: no
   environment, filesystem, network, process, clock or I/O access, and at
   most one test module, at the file's tail. Files, the clock, spelling,

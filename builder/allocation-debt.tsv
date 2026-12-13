@@ -4055,9 +4055,6 @@ td-ui/src/editor_render.rs	allocating-conversion	2
 td-ui/src/editor_render.rs	allocation-macro	1
 td-ui/src/editor_render.rs	heap-owner	1
 td-ui/src/editor_search.rs	allocating-conversion	3
-td-ui/src/editor_text.rs	allocating-constructor	1
-td-ui/src/editor_text.rs	allocating-conversion	1
-td-ui/src/editor_text.rs	unchecked-growth-or-clone	3
 td-ui/src/entry_model.rs	allocating-conversion	7
 td-ui/src/entry_model.rs	direct-reservation	1
 td-ui/src/entry_model.rs	heap-owner	1

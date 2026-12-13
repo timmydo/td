@@ -38,20 +38,43 @@ pub fn validate(text: &str) -> Result<()> {
 /// Insertion fragments may contain interior BOM scalars. The transaction
 /// checks the resulting document's first scalar, even after a deletion.
 pub fn insertion(text: &str) -> Result<String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    insertion_in(text, &admission)
+}
+
+pub fn insertion_in(text: &str, admission: &dyn td_alloc::Reservations) -> Result<String> {
     if text.len() > MAX_FILE_BYTES {
         return Err(Error::Limit);
     }
-    let normalized = text.replace("\r\n", "\n");
-    if normalized
-        .chars()
-        .any(|c| (c <= '\u{1f}' && c != '\n' && c != '\t') || c == '\u{7f}')
-    {
-        return Err(Error::InvalidText);
+    let mut bytes = text.bytes();
+    let mut size = text.len();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\r' if bytes.next() == Some(b'\n') => size -= 1,
+            b'\t' | b'\n' => {}
+            0..=31 | 127 => return Err(Error::InvalidText),
+            _ => {}
+        }
+    }
+    let mut normalized = String::new();
+    td_alloc::reserve_string_in(admission, &mut normalized, size).map_err(|_| Error::Limit)?;
+    for part in text.split_inclusive('\r') {
+        td_alloc::push_str_in(
+            admission,
+            &mut normalized,
+            part.strip_suffix('\r').unwrap_or(part),
+        )
+        .map_err(|_| Error::Limit)?;
     }
     Ok(normalized)
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Decoded> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    decode_in(bytes, &admission)
+}
+
+pub fn decode_in(bytes: &[u8], admission: &dyn td_alloc::Reservations) -> Result<Decoded> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(Error::Limit);
     }
@@ -60,11 +83,10 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let crlf = input.matches("\r\n").count();
     let newlines = input.bytes().filter(|&b| b == b'\n').count();
-    if crlf != 0 && crlf != newlines {
+    if input.starts_with('\u{feff}') || (crlf != 0 && crlf != newlines) {
         return Err(Error::InvalidText);
     }
-    let text = insertion(input)?;
-    validate(&text)?;
+    let text = insertion_in(input, admission)?;
     Ok(Decoded {
         text,
         format: Format {
@@ -92,6 +114,15 @@ pub fn encoded_len(bytes: usize, newlines: usize, format: Format) -> Result<usiz
 }
 
 pub fn encode(text: &str, format: Format) -> Result<Vec<u8>> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    encode_in(text, format, &admission)
+}
+
+pub fn encode_in(
+    text: &str,
+    format: Format,
+    admission: &dyn td_alloc::Reservations,
+) -> Result<Vec<u8>> {
     validate(text)?;
     let size = encoded_len(
         text.len(),
@@ -101,15 +132,16 @@ pub fn encode(text: &str, format: Format) -> Result<Vec<u8>> {
     if size > MAX_FILE_BYTES {
         return Err(Error::Limit);
     }
-    let mut bytes = Vec::with_capacity(size);
+    let mut bytes = td_alloc::with_capacity_in(admission, size).map_err(|_| Error::Limit)?;
     if format.bom {
-        bytes.extend_from_slice(b"\xef\xbb\xbf");
+        td_alloc::extend_from_slice_in(admission, &mut bytes, b"\xef\xbb\xbf")
+            .map_err(|_| Error::Limit)?;
     }
     for byte in text.bytes() {
         if byte == b'\n' && format.ending == LineEnding::CrLf {
-            bytes.push(b'\r');
+            td_alloc::push_in(admission, &mut bytes, b'\r').map_err(|_| Error::Limit)?;
         }
-        bytes.push(byte);
+        td_alloc::push_in(admission, &mut bytes, byte).map_err(|_| Error::Limit)?;
     }
     Ok(bytes)
 }

@@ -851,3 +851,38 @@ fn profiles_translate_the_chords_the_shared_keymap_spells() {
         Action::Request("save")
     ));
 }
+
+#[test]
+fn the_codec_admits_each_buffer_once_and_rejects_bad_input_first() {
+    let none = td_alloc::Alloc::new(0);
+    let original = "\u{feff}λ\r\n\r\nx".as_bytes();
+    assert_eq!(text::decode_in(original, &none), Err(Error::Limit));
+    assert_eq!(
+        text::decode_in("\u{feff}\u{feff}".as_bytes(), &none),
+        Err(Error::InvalidText)
+    );
+    assert_eq!(
+        text::insertion_in("x\r\r\n", &none),
+        Err(Error::InvalidText)
+    );
+    assert_eq!(text::decode_in(b"x\r\ny\n", &none), Err(Error::InvalidText));
+    assert_eq!(
+        text::insertion_in("a\r\nb\n", &td_alloc::Alloc::new(1)).unwrap(),
+        "a\nb\n"
+    );
+    assert_eq!(text::decode_in(b"", &none).unwrap().text, "");
+    assert!(text::encode_in("", text::Format::default(), &none)
+        .unwrap()
+        .is_empty());
+    let admission = td_alloc::Alloc::new(1);
+    let decoded = text::decode_in(original, &admission).unwrap();
+    assert_eq!(decoded.text, "λ\n\nx");
+    assert_eq!(
+        text::encode_in(&decoded.text, decoded.format, &admission),
+        Err(Error::Limit)
+    );
+    assert_eq!(
+        text::encode_in(&decoded.text, decoded.format, &td_alloc::Alloc::new(1)).unwrap(),
+        original
+    );
+}
