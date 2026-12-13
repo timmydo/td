@@ -47,14 +47,14 @@ fn bounded(text: &str, at: usize, bound: usize) -> Option<Range<usize>> {
     let before = bytes.get(floor..at)?;
     let start = match before.iter().rposition(|&b| stop(b)) {
         Some(offset) => floor + offset + 1,
-        None if floor == 0 => 0,
+        None if before.len() <= bound => 0,
         None => return None,
     };
     let ceiling = at.saturating_add(bound.saturating_add(2)).min(bytes.len());
     let after = bytes.get(at..ceiling)?;
     let end = match after.iter().position(|&b| stop(b)) {
         Some(offset) => at + offset,
-        None if ceiling == bytes.len() => ceiling,
+        None if after.len() <= bound.saturating_add(1) => ceiling,
         None => return None,
     };
     let link = within(bytes.get(start..end)?)?;
@@ -181,6 +181,22 @@ mod tests {
         ] {
             assert!(!whole(text), "{text}");
         }
+    }
+
+    #[test]
+    fn the_scan_bound_holds_at_both_ends_of_the_text() {
+        let scheme = "https://";
+        let exact = format!("{scheme}{}", "a".repeat(MAX_BYTES + 1 - scheme.len()));
+        let over = format!("{exact}x");
+        for index in [0, exact.len() - 1] {
+            assert_eq!(at(&exact, index), Some(0..exact.len()));
+        }
+        for index in [0, over.len() - 1] {
+            assert_eq!(at(&over, index), None, "{index}");
+            assert_eq!(around(&over, index), Some(0..over.len()));
+        }
+        assert_eq!(at(&over, 1), Some(0..over.len()));
+        assert!(whole(&over));
     }
 
     #[test]
