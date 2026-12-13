@@ -59,19 +59,19 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-fn copy_text(text: &str, limit: usize) -> Result<String, Error> {
+fn copy_text(
+    text: &str,
+    limit: usize,
+    admission: &dyn td_alloc::Reservations,
+) -> Result<String, Error> {
     if text.len() > limit {
         return Err(Error::Limit);
     }
     if text.chars().any(char::is_control) {
         return Err(Error::InvalidText);
     }
-    let mut owned = String::new();
-    owned
-        .try_reserve_exact(text.len())
-        .map_err(|_| Error::Allocation)?;
-    owned.push_str(text);
-    Ok(owned)
+    let bytes = td_alloc::copy_vec(admission, text.as_bytes()).map_err(|_| Error::Allocation)?;
+    String::from_utf8(bytes).map_err(|_| Error::InvalidText)
 }
 
 /// What an entry is: a folder the finder can descend into, or a file.
@@ -96,12 +96,23 @@ pub struct Entry {
 }
 impl Entry {
     pub fn new(name: &str, meta: &str, kind: Kind, enabled: bool) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(name, meta, kind, enabled, &admission)
+    }
+
+    pub fn new_in(
+        name: &str,
+        meta: &str,
+        kind: Kind,
+        enabled: bool,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
         if name.is_empty() {
             return Err(Error::InvalidText);
         }
         Ok(Self {
-            name: copy_text(name, NAME_BYTES)?,
-            meta: copy_text(meta, META_BYTES)?,
+            name: copy_text(name, NAME_BYTES, admission)?,
+            meta: copy_text(meta, META_BYTES, admission)?,
             kind,
             enabled,
             marked: false,
@@ -149,10 +160,20 @@ pub struct Listing {
 }
 impl Listing {
     pub fn new(path: &str, entries: Vec<Entry>, truncated: bool) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(path, entries, truncated, &admission)
+    }
+
+    pub fn new_in(
+        path: &str,
+        entries: Vec<Entry>,
+        truncated: bool,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
         if path.is_empty() {
             return Err(Error::InvalidText);
         }
-        let path = copy_text(path, PATH_BYTES)?;
+        let path = copy_text(path, PATH_BYTES, admission)?;
         if entries.len() > ENTRIES {
             return Err(Error::Limit);
         }
@@ -300,13 +321,23 @@ impl Controller {
         rect: Rect,
         select: Option<&str>,
     ) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(listing, choose, surface, rect, select, &admission)
+    }
+
+    pub fn new_in(
+        listing: Listing,
+        choose: Choose,
+        surface: Surface,
+        rect: Rect,
+        select: Option<&str>,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
         let (filter, list) = Self::layout(surface, rect)?;
         let mut note = String::new();
-        note.try_reserve_exact(NOTE_BYTES)
+        td_alloc::reserve_string_in(admission, &mut note, NOTE_BYTES)
             .map_err(|_| Error::Allocation)?;
-        let mut shown = Vec::new();
-        shown
-            .try_reserve_exact(listing.entries.len())
+        let shown = td_alloc::with_capacity_in(admission, listing.entries.len())
             .map_err(|_| Error::Allocation)?;
         let mut finder = Self {
             listing,
@@ -430,11 +461,19 @@ impl Controller {
     /// the selection lands on the entry named `select` when it is listed
     /// (the folder an ascent came from), else the first.
     pub fn set_listing(&mut self, listing: Listing, select: Option<&str>) -> Result<(), Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.set_listing_in(listing, select, &admission)
+    }
+
+    pub fn set_listing_in(
+        &mut self,
+        listing: Listing,
+        select: Option<&str>,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<(), Error> {
         // The room is found before anything changes, so a refusal leaves
         // the finder showing the listing it had.
-        let mut shown = Vec::new();
-        shown
-            .try_reserve_exact(listing.entries.len())
+        let shown = td_alloc::with_capacity_in(admission, listing.entries.len())
             .map_err(|_| Error::Allocation)?;
         self.shown = shown;
         self.listing = listing;

@@ -4069,8 +4069,7 @@ td-ui/src/face.rs	unchecked-growth-or-clone	2
 td-ui/src/face_file.rs	allocating-conversion	12
 td-ui/src/face_file.rs	allocation-macro	7
 td-ui/src/face_file.rs	unchecked-growth-or-clone	5
-td-ui/src/finder.rs	direct-reservation	4
-td-ui/src/finder.rs	unchecked-growth-or-clone	3
+td-ui/src/finder.rs	unchecked-growth-or-clone	2
 td-ui/src/messages.rs	allocating-conversion	2
 td-ui/src/messages.rs	direct-reservation	10
 td-ui/src/messages.rs	heap-owner	6

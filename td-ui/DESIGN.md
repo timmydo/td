@@ -3427,6 +3427,10 @@ most 4096 entries, 1024-byte names, 16-byte metas, a 4096-byte path and
 one MiB of name and meta text between the entries, all control-free,
 refused before capture. `storage_bytes` on the listing and the
 controller exposes the retained capacities for consumer accounting.
+The `new_in` constructors admit text copies, note space and shown indices
+through one caller policy. The consumer supplies the entry vector.
+`set_listing_in` reserves before changing the listing, so a refusal keeps
+the previous folder, query, note and selection.
 
 `finder::Controller` lays a path row, a filter `TextEntry`, the entries as
 a `List` and a status row inside one rectangle: four `ROW`s and twenty

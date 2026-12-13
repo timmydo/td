@@ -989,3 +989,44 @@ fn a_mark_is_painted_as_the_star_prefix_and_goes_with_its_listing() {
         assert_eq!(row(&f, 4), "  notes.txt1 KiB");
     }
 }
+
+#[test]
+fn capture_and_replacement_share_admission_and_refusal_preserves_the_view() {
+    for attempts in 0..=5 {
+        let admission = td_alloc::Alloc::new(attempts);
+        let result = Entry::new_in("écho", "1 KiB", Kind::File, true, &admission)
+            .and_then(|entry| Listing::new_in("/old", vec![entry], false, &admission))
+            .and_then(|listing| {
+                Controller::new_in(
+                    listing,
+                    Choose::Folder,
+                    surface(1),
+                    rect(1),
+                    None,
+                    &admission,
+                )
+            });
+        if attempts < 5 {
+            assert!(matches!(result, Err(Error::Allocation)));
+            continue;
+        }
+        let mut finder = result.unwrap();
+        assert_eq!(typed(&mut finder, "ch"), [Outcome::Changed; 2]);
+        finder.set_note("retry").unwrap();
+        assert_eq!(
+            finder.set_listing_in(listing(), None, &admission),
+            Err(Error::Allocation)
+        );
+        assert_eq!(finder.listing().path(), "/old");
+        assert_eq!(finder.query(), "ch");
+        assert_eq!(finder.note(), "retry");
+        assert_eq!(finder.shown(), &[0]);
+        assert_eq!(finder.selected_entry().unwrap().name(), "écho");
+        let empty = Listing::new("/empty", vec![], false).unwrap();
+        finder.set_listing_in(empty, None, &admission).unwrap();
+        assert_eq!(finder.listing().path(), "/empty");
+        assert_eq!(finder.query(), "");
+        assert_eq!(finder.note(), "");
+        assert!(finder.shown().is_empty());
+    }
+}
