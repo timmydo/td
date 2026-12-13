@@ -1,0 +1,748 @@
+//! CPU composition of client dmabufs: the compositor's side of the copy
+//! helper (td-dmabuf-copy/DESIGN.md; applications/hardware-rendering.md,
+//! "CPU composition of GPU buffers").
+//!
+//! The compositor never maps client memory. A dmabuf surface's copy is a
+//! job the runtime queues (`Runtime::dmabuf_contents`) and a per-client
+//! worker thread runs: it takes the job under the runtime lock, has a
+//! `Copier` copy the damaged rows into the surface's sealed memfd with no
+//! lock held, and delivers the result under the lock
+//! (`Runtime::finish_copy`), which reads the copied rows into the surface's
+//! snapshot by position. In production the copier is `ProcessCopier`: one
+//! `td-dmabuf-copy` process per client, spawned when its first copy is
+//! asked for, bounded by `COPY_BOUND`, and killed, reaped and spawned again
+//! after a copy it did not finish.
+
+use crate::buffer::{DamageRegion, DmabufBuffer, LeaseToken, SHM_BYTES_PER_PIXEL};
+use crate::copy_wire::{CopyRect, Refusal, Request, MAX_RECTS, REPLY_OK, REQUEST_BYTES};
+use crate::runtime::Runtime;
+use crate::scene::SurfaceKey;
+use crate::sys;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// A damage region's rectangles are a request's, one for one.
+const _: () = assert!(crate::buffer::MAX_DAMAGE_RECTS == MAX_RECTS);
+
+/// How long one copy may take, from its request to the helper's reply. A
+/// copy past it ends the client's helper; it is a hang's bound, not a
+/// frame budget.
+pub(crate) const COPY_BOUND: Duration = Duration::from_secs(1);
+
+/// Copies of one surface in a row the helper did not finish for the
+/// client's buffer, after which the client is disconnected, as other
+/// budget violations are.
+pub(crate) const MAX_COPY_FAILURES: u8 = 3;
+
+/// The helper's file name, beside the compositor's own executable.
+const HELPER: &str = "td-dmabuf-copy";
+
+/// Starts a client's copy worker: the client, and the wake the runtime
+/// signals when it queues a copy. The worker ends when the wake's sender
+/// goes, with the client's registration.
+pub(crate) type CopyWorkers = Box<dyn FnMut(u64, Receiver<()>) -> Result<(), &'static str> + Send>;
+
+/// Why a copy did not finish. `Copy` and without text, so a failure on a
+/// worker allocates nothing (td-alloc/DESIGN.md).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CopyFailure {
+    /// The job's geometry does not fit the request, or its dmabuf has no
+    /// plane.
+    Request,
+    /// The helper could not be started.
+    Spawn(ErrorKind),
+    /// The request could not be sent: the helper is gone or not reading.
+    Send(ErrorKind),
+    /// The helper ended before it answered.
+    Ended,
+    /// No answer within the bound.
+    Bound,
+    /// The answer could not be read.
+    Read(ErrorKind),
+    /// The helper refused, with its reply byte.
+    Refused(u8),
+}
+
+impl fmt::Display for CopyFailure {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CopyFailure::Request => out.write_str("the job does not describe its dmabuf"),
+            CopyFailure::Spawn(kind) => write!(out, "spawn the copy helper: {kind}"),
+            CopyFailure::Send(kind) => write!(out, "send the copy request: {kind}"),
+            CopyFailure::Ended => out.write_str("the copy helper ended"),
+            CopyFailure::Bound => out.write_str("the copy helper did not answer in time"),
+            CopyFailure::Read(kind) => write!(out, "read the copy reply: {kind}"),
+            CopyFailure::Refused(reply) => {
+                write!(out, "the copy helper refused: {}", describe(*reply))
+            }
+        }
+    }
+}
+
+impl CopyFailure {
+    /// Whether the client's buffer is at fault: a helper that did not
+    /// answer in its bound, ended, stopped reading or refused, which a
+    /// client's dmabuf can cause. A helper td could not start (another
+    /// client can exhaust descriptors or processes) and a job td could not
+    /// encode are td's, and count against nobody.
+    pub(crate) fn is_clients(self) -> bool {
+        match self {
+            CopyFailure::Send(_)
+            | CopyFailure::Ended
+            | CopyFailure::Bound
+            | CopyFailure::Read(_)
+            | CopyFailure::Refused(_) => true,
+            CopyFailure::Request | CopyFailure::Spawn(_) => false,
+        }
+    }
+}
+
+/// One copy a worker runs: the dmabuf the surface showed when the job was
+/// taken, under a clone of its lease, so the lease outlives the copy
+/// (applications/hardware-rendering.md, "Leases"), the surface's memfd,
+/// and the rectangles to copy, clipped to the buffer.
+pub(crate) struct CopyJob {
+    pub(crate) key: SurfaceKey,
+    /// The surface's copy stream when the job was taken; a landing for an
+    /// older one is dropped (`Runtime::finish_copy`).
+    pub(crate) ticket: u64,
+    pub(crate) buffer: Arc<DmabufBuffer>,
+    pub(crate) lease: Option<Arc<LeaseToken>>,
+    pub(crate) destination: Arc<File>,
+    pub(crate) region: DamageRegion,
+    pub(crate) whole: bool,
+}
+
+impl CopyJob {
+    /// The helper's request for this job: the plane's layout and the
+    /// region's rectangles, at most `MAX_RECTS`, which is the damage
+    /// region's own bound.
+    pub(crate) fn request(&self) -> Result<Request, CopyFailure> {
+        let (_, offset, stride) = self.buffer.linear_plane().ok_or(CopyFailure::Request)?;
+        let word = |value: usize| u32::try_from(value).map_err(|_| CopyFailure::Request);
+        let coordinate = |value: i64| u32::try_from(value).map_err(|_| CopyFailure::Request);
+        if self.region.rects().len() > MAX_RECTS {
+            return Err(CopyFailure::Request);
+        }
+        let mut rects = [CopyRect::default(); MAX_RECTS];
+        let mut count = 0u32;
+        for (slot, rect) in rects.iter_mut().zip(self.region.rects()) {
+            *slot = CopyRect {
+                x0: coordinate(rect.x0)?,
+                y0: coordinate(rect.y0)?,
+                x1: coordinate(rect.x1)?,
+                y1: coordinate(rect.y1)?,
+            };
+            count = count.saturating_add(1);
+        }
+        Ok(Request {
+            width: word(self.buffer.width())?,
+            height: word(self.buffer.height())?,
+            offset,
+            stride,
+            count,
+            rects,
+        })
+    }
+}
+
+/// What a worker asks of a copy: `job`'s rectangles of its dmabuf, written
+/// at their packed positions into its destination, or why not.
+pub(crate) trait Copier: Send {
+    fn copy(&mut self, job: &CopyJob) -> Result<(), CopyFailure>;
+}
+
+/// A surface's copy destination: a memfd of `width * 4 * height` bytes,
+/// sealed against shrinking and growing (`sys::sealed_memfd`). It lives as
+/// long as the surface keeps that geometry; td reads it only by position,
+/// since the helper's `lseek` moves the shared offset.
+pub(crate) fn destination(width: usize, height: usize) -> Result<File, String> {
+    let bytes = width
+        .checked_mul(SHM_BYTES_PER_PIXEL)
+        .and_then(|row| row.checked_mul(height))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or("copy destination size overflow")?;
+    sys::sealed_memfd(bytes)
+}
+
+/// The runtime's copy state for one client (`Runtime::take_copy_job`).
+#[derive(Default)]
+pub(crate) struct ClientCopies {
+    /// The worker's wake, once its worker is started.
+    pub(crate) wake: Option<SyncSender<()>>,
+    pub(crate) surfaces: BTreeMap<SurfaceKey, SurfaceCopy>,
+    /// The surface last given a job, so the next is taken after it in
+    /// turn and no surface's stream of copies starves another's.
+    pub(crate) last: Option<SurfaceKey>,
+    /// Failed copies of destroyed surfaces whose runs were open, which a
+    /// copy the helper completed for any surface of the client ends:
+    /// destroying a failing surface does not start its count over.
+    pub(crate) orphaned_failures: u8,
+}
+
+/// One surface's copies: at most one in flight and one pending. The entry
+/// lives as long as the `wl_surface`; its memfd and pending copy only while
+/// the surface shows a dmabuf (`Runtime::prune_copies`).
+pub(crate) struct SurfaceCopy {
+    pub(crate) ticket: u64,
+    pub(crate) destination: Option<Destination>,
+    /// Copies of this surface in a row the helper did not finish for the
+    /// client's buffer (`CopyFailure::is_clients`); a copy of this surface
+    /// the helper completed ends the run, landed or not, and nothing else
+    /// does.
+    pub(crate) failures: u8,
+    /// A run of td's own failures for this surface is under way, already
+    /// logged.
+    pub(crate) td_failing: bool,
+    /// The damage the next copy reads, the union of every commit since
+    /// the last copy was taken.
+    pub(crate) pending: Option<DamageRegion>,
+    /// The next copy reads the whole buffer: a fence expired, a copy
+    /// failed, or the snapshot does not hold the frame the damage was
+    /// drawn against.
+    pub(crate) whole: bool,
+    pub(crate) in_flight: bool,
+}
+
+impl SurfaceCopy {
+    pub(crate) fn new(ticket: u64) -> SurfaceCopy {
+        SurfaceCopy {
+            ticket,
+            destination: None,
+            failures: 0,
+            td_failing: false,
+            pending: None,
+            whole: true,
+            in_flight: false,
+        }
+    }
+}
+
+pub(crate) struct Destination {
+    pub(crate) file: Arc<File>,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+/// What a worker's turn found. It lives on the stack for one turn, so the
+/// job is held by value.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum CopyTake {
+    Job(CopyJob),
+    /// Nothing to copy until the runtime wakes the worker.
+    Idle,
+    /// The client is gone: the worker ends.
+    Gone,
+}
+
+/// A worker's life: take a job, copy it with no lock held, deliver it;
+/// wait for a wake when there is none. Ends with the client, or with a
+/// poisoned runtime lock.
+pub(crate) fn run_worker(
+    runtime: &Mutex<Runtime>,
+    client: u64,
+    wake: &Receiver<()>,
+    copier: &mut dyn Copier,
+) -> Result<(), &'static str> {
+    loop {
+        match copy_once(runtime, client, copier)? {
+            Turn::Copied => {}
+            Turn::Idle => {
+                if wake.recv().is_err() {
+                    return Ok(());
+                }
+            }
+            Turn::Gone => return Ok(()),
+        }
+    }
+}
+
+/// What one turn of a worker did.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Turn {
+    Copied,
+    Idle,
+    Gone,
+}
+
+/// One turn: the next job, copied and delivered.
+pub(crate) fn copy_once(
+    runtime: &Mutex<Runtime>,
+    client: u64,
+    copier: &mut dyn Copier,
+) -> Result<Turn, &'static str> {
+    let taken = runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned")?
+        .take_copy_job(client);
+    let job = match taken {
+        CopyTake::Job(job) => job,
+        CopyTake::Idle => return Ok(Turn::Idle),
+        CopyTake::Gone => return Ok(Turn::Gone),
+    };
+    let copied = copier.copy(&job);
+    runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned")?
+        .finish_copy(client, job, copied);
+    Ok(Turn::Copied)
+}
+
+/// The production workers: one thread per client running a
+/// `ProcessCopier` over the helper beside this executable. The thread
+/// holds the runtime until the client is gone.
+pub(crate) fn process_workers(runtime: &Arc<Mutex<Runtime>>) -> Result<CopyWorkers, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("locate the compositor's executable: {error}"))?;
+    let helper = executable
+        .parent()
+        .ok_or("the compositor's executable has no directory")?
+        .join(HELPER);
+    let weak = Arc::downgrade(runtime);
+    Ok(Box::new(move |client, wake| {
+        let runtime = weak.upgrade().ok_or("the runtime is gone")?;
+        let mut copier = ProcessCopier::new(Executable(helper.clone()), COPY_BOUND);
+        std::thread::Builder::new()
+            .name(format!("td-dmabuf-copy-{client}"))
+            .spawn(move || {
+                if let Err(error) = run_worker(&runtime, client, &wake, &mut copier) {
+                    eprintln!("td-compositor: client {client} copy worker: {error}");
+                }
+            })
+            .map(drop)
+            .map_err(|_| "the copy worker's thread could not start")
+    }))
+}
+
+/// How a `ProcessCopier` starts and ends its helper: the seam host tests
+/// stand a peer of their own in, with no host program.
+pub(crate) trait Launcher: Send {
+    type Process: Send;
+    /// Start a helper whose standard input is `socket`.
+    fn launch(&mut self, socket: OwnedFd) -> std::io::Result<Self::Process>;
+    /// Kill and reap it, after its socket was closed.
+    fn end(process: Self::Process);
+}
+
+/// The helper program at a path, run as the design runs it: a process of
+/// the compositor's own account with a cleared environment, standard input
+/// its socket, standard output `/dev/null` and standard error the
+/// compositor's.
+pub(crate) struct Executable(PathBuf);
+
+impl Launcher for Executable {
+    type Process = Child;
+
+    fn launch(&mut self, socket: OwnedFd) -> std::io::Result<Child> {
+        Command::new(&self.0)
+            .env_clear()
+            .stdin(Stdio::from(socket))
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+    }
+
+    fn end(mut child: Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// One client's helper process and the bound on each of its copies.
+pub(crate) struct ProcessCopier<L: Launcher> {
+    launcher: L,
+    bound: Duration,
+    helper: Option<(L::Process, UnixStream)>,
+}
+
+impl<L: Launcher> ProcessCopier<L> {
+    pub(crate) fn new(launcher: L, bound: Duration) -> ProcessCopier<L> {
+        ProcessCopier {
+            launcher,
+            bound,
+            helper: None,
+        }
+    }
+
+    /// Kill and reap the helper; the next copy spawns another.
+    fn end(&mut self) {
+        if let Some((process, socket)) = self.helper.take() {
+            drop(socket);
+            L::end(process);
+        }
+    }
+
+    /// The time left before `deadline`, or `Bound` once none is.
+    fn left(deadline: Instant) -> Result<Duration, CopyFailure> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(CopyFailure::Bound);
+        }
+        Ok(left)
+    }
+
+    /// One request and its reply, all within the bound: the sends and the
+    /// read each wait at most what is left of it, and an interrupted read
+    /// does not start it again.
+    fn request(&mut self, job: &CopyJob) -> Result<(), CopyFailure> {
+        let deadline = Instant::now()
+            .checked_add(self.bound)
+            .ok_or(CopyFailure::Bound)?;
+        if self.helper.is_none() {
+            let spawn = |error: std::io::Error| CopyFailure::Spawn(error.kind());
+            let (ours, theirs) = UnixStream::pair().map_err(spawn)?;
+            let process = self.launcher.launch(OwnedFd::from(theirs)).map_err(spawn)?;
+            self.helper = Some((process, ours));
+        }
+        let (_, socket) = self.helper.as_ref().ok_or(CopyFailure::Ended)?;
+        let (plane, _, _) = job.buffer.linear_plane().ok_or(CopyFailure::Request)?;
+        let record = job.request()?.encode();
+        // Two sends, each with one descriptor, in the request's order: the
+        // helper fills one record across reads and takes descriptors in
+        // the order they arrive.
+        let (head, tail) = record.split_at(REQUEST_BYTES / 2);
+        for (part, descriptor) in [
+            (head, plane.as_raw_fd()),
+            (tail, job.destination.as_raw_fd()),
+        ] {
+            socket
+                .set_write_timeout(Some(Self::left(deadline)?))
+                .map_err(|error| CopyFailure::Send(error.kind()))?;
+            sys::send_with_fd(socket, part, descriptor)
+                .map_err(|error| CopyFailure::Send(error.kind()))?;
+        }
+        let mut reply = [0u8; 1];
+        loop {
+            socket
+                .set_read_timeout(Some(Self::left(deadline)?))
+                .map_err(|error| CopyFailure::Read(error.kind()))?;
+            match (&*socket).read(&mut reply) {
+                Ok(0) => return Err(CopyFailure::Ended),
+                Ok(_) => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    return Err(CopyFailure::Bound);
+                }
+                Err(error) => return Err(CopyFailure::Read(error.kind())),
+            }
+        }
+        match reply {
+            [REPLY_OK] => Ok(()),
+            [refusal] => Err(CopyFailure::Refused(refusal)),
+        }
+    }
+}
+
+/// A reply byte, named.
+fn describe(reply: u8) -> &'static str {
+    const NAMED: &[(Refusal, &str)] = &[
+        (Refusal::Request, "request"),
+        (Refusal::Size, "size"),
+        (Refusal::Map, "map"),
+        (Refusal::Sync, "sync"),
+        (Refusal::Write, "write"),
+    ];
+    NAMED
+        .iter()
+        .find(|(refusal, _)| *refusal as u8 == reply)
+        .map_or("unknown", |(_, name)| name)
+}
+
+impl<L: Launcher> Copier for ProcessCopier<L> {
+    fn copy(&mut self, job: &CopyJob) -> Result<(), CopyFailure> {
+        let copied = self.request(job);
+        if copied.is_err() {
+            self.end();
+        }
+        copied
+    }
+}
+
+impl<L: Launcher> Drop for ProcessCopier<L> {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+#[cfg(test)]
+pub(crate) use tests::FileCopier;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::{DamageRect, DmabufBuffer};
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+
+    /// The host tests' copier: the dmabuf's plane is a regular file, read
+    /// by position and written into the destination by position, as the
+    /// helper does through its mapping. `fail` refuses that many copies
+    /// first, as a helper would refuse the client's buffer; `unstarted`
+    /// fails that many as a helper td could not start; `failing` refuses
+    /// every copy of one surface.
+    #[derive(Default)]
+    pub(crate) struct FileCopier {
+        pub(crate) fail: usize,
+        pub(crate) unstarted: usize,
+        pub(crate) failing: Option<SurfaceKey>,
+        pub(crate) copies: usize,
+    }
+
+    impl Copier for FileCopier {
+        fn copy(&mut self, job: &CopyJob) -> Result<(), CopyFailure> {
+            if self.unstarted > 0 {
+                self.unstarted -= 1;
+                return Err(CopyFailure::Spawn(ErrorKind::WouldBlock));
+            }
+            if self.fail > 0 || self.failing == Some(job.key) {
+                self.fail = self.fail.saturating_sub(1);
+                return Err(CopyFailure::Refused(crate::copy_wire::Refusal::Sync as u8));
+            }
+            let (plane, offset, stride) = job.buffer.linear_plane().unwrap();
+            let source = File::from(plane.try_clone().unwrap());
+            let width = job.buffer.width();
+            for rect in job.region.rects() {
+                let (x0, x1) = (rect.x0 as usize, rect.x1 as usize);
+                let mut row = vec![0u8; (x1 - x0) * 4];
+                for y in rect.y0 as usize..rect.y1 as usize {
+                    let from = offset as usize + y * stride as usize + x0 * 4;
+                    source.read_exact_at(&mut row, from as u64).unwrap();
+                    let to = (y * width + x0) * 4;
+                    job.destination.write_all_at(&row, to as u64).unwrap();
+                }
+            }
+            self.copies += 1;
+            Ok(())
+        }
+    }
+
+    fn job(region: DamageRegion) -> (crate::temp_dir::TempDir, CopyJob) {
+        let dir = crate::temp_dir::TempDir::new("td-copier").unwrap();
+        let path = dir.path().join("plane");
+        File::create(&path)
+            .unwrap()
+            .write_all(&[7u8; 2 * 2 * 4])
+            .unwrap();
+        let buffer = DmabufBuffer::over_file(2, 2, File::open(&path).unwrap());
+        let job = CopyJob {
+            key: SurfaceKey {
+                client: 1,
+                object: 2,
+            },
+            ticket: 0,
+            buffer: Arc::new(buffer),
+            lease: None,
+            destination: Arc::new(destination(2, 2).unwrap()),
+            region,
+            whole: true,
+        };
+        (dir, job)
+    }
+
+    /// The destination is exactly the packed image and keeps that size:
+    /// its seals refuse growing and shrinking, and writing still works.
+    #[test]
+    fn a_destination_is_sealed_against_resizing() {
+        let file = destination(3, 2).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 24);
+        assert!(file.set_len(25).is_err(), "grew");
+        assert!(file.set_len(23).is_err(), "shrank");
+        file.write_all_at(&[1, 2, 3, 4], 20).unwrap();
+        let mut back = [0u8; 4];
+        file.read_exact_at(&mut back, 20).unwrap();
+        assert_eq!(back, [1, 2, 3, 4]);
+        assert_eq!(file.metadata().unwrap().len(), 24);
+    }
+
+    /// A request names the plane's layout and the region's rectangles.
+    #[test]
+    fn a_job_asks_for_its_regions_rectangles() {
+        let mut region = DamageRegion::default();
+        region.add(DamageRect {
+            x0: 1,
+            y0: 0,
+            x1: 2,
+            y1: 2,
+        });
+        let (_dir, job) = job(region);
+        let request = job.request().unwrap();
+        assert_eq!((request.width, request.height), (2, 2));
+        assert_eq!((request.offset, request.stride), (0, 8));
+        assert_eq!(
+            request.rects(),
+            [CopyRect {
+                x0: 1,
+                y0: 0,
+                x1: 2,
+                y1: 2,
+            }]
+        );
+        assert_eq!(request.check(16, 16), Ok(()));
+    }
+
+    /// How the test's helper behaves: a thread holding the helper's end of
+    /// the socket, standing in for the program.
+    #[derive(Clone, Copy)]
+    enum Peer {
+        /// Reads requests and never answers, until its socket closes.
+        Stall,
+        /// Closes its socket at once.
+        End,
+        /// Answers each request with this byte after this long.
+        Answer(u8, Duration),
+    }
+
+    /// A launcher the test owns, counting what it starts; `refuse` fails
+    /// that many launches first, as an exhausted descriptor table would.
+    struct TestLauncher {
+        peer: Peer,
+        launched: Arc<std::sync::atomic::AtomicUsize>,
+        refuse: usize,
+    }
+
+    impl TestLauncher {
+        fn new(peer: Peer) -> TestLauncher {
+            TestLauncher {
+                peer,
+                launched: Arc::default(),
+                refuse: 0,
+            }
+        }
+    }
+
+    impl Launcher for TestLauncher {
+        type Process = std::thread::JoinHandle<()>;
+
+        fn launch(&mut self, socket: OwnedFd) -> std::io::Result<Self::Process> {
+            if self.refuse > 0 {
+                self.refuse -= 1;
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.launched
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let peer = self.peer;
+            let mut socket = UnixStream::from(socket);
+            Ok(std::thread::spawn(move || {
+                let mut record = [0u8; REQUEST_BYTES];
+                match peer {
+                    Peer::End => {}
+                    Peer::Stall => while socket.read(&mut record).is_ok_and(|read| read > 0) {},
+                    Peer::Answer(reply, after) => {
+                        while socket.read_exact(&mut record).is_ok() {
+                            std::thread::sleep(after);
+                            if socket.write_all(&[reply]).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }))
+        }
+
+        fn end(process: Self::Process) {
+            process.join().unwrap();
+        }
+    }
+
+    /// A helper that never answers is bounded, killed and reaped; one that
+    /// ends answers nothing; either way the next copy spawns another. One
+    /// that answers in time is kept for the next copy.
+    #[test]
+    fn a_helper_that_does_not_answer_is_ended_and_spawned_again() {
+        let (_dir, job) = job(DamageRegion::whole(2, 2));
+        let stall = TestLauncher::new(Peer::Stall);
+        let launched = Arc::clone(&stall.launched);
+        let mut stalled = ProcessCopier::new(stall, Duration::from_millis(100));
+        let started = Instant::now();
+        assert_eq!(stalled.copy(&job), Err(CopyFailure::Bound));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(stalled.helper.is_none(), "ended and reaped");
+        assert_eq!(stalled.copy(&job), Err(CopyFailure::Bound));
+        assert_eq!(launched.load(std::sync::atomic::Ordering::Relaxed), 2);
+        // Ending before it answers: the request finds no reader, or the
+        // reply finds the socket closed or reset under the unread request.
+        let mut ended = ProcessCopier::new(TestLauncher::new(Peer::End), Duration::from_secs(5));
+        assert!(matches!(
+            ended.copy(&job),
+            Err(CopyFailure::Ended | CopyFailure::Send(_) | CopyFailure::Read(_))
+        ));
+        assert!(ended.helper.is_none());
+        // A refusal ends it too; an answer keeps it.
+        let refuse = TestLauncher::new(Peer::Answer(Refusal::Sync as u8, Duration::ZERO));
+        let mut refused = ProcessCopier::new(refuse, Duration::from_secs(5));
+        assert_eq!(
+            refused.copy(&job),
+            Err(CopyFailure::Refused(Refusal::Sync as u8))
+        );
+        assert!(refused.helper.is_none());
+        let answer = TestLauncher::new(Peer::Answer(REPLY_OK, Duration::ZERO));
+        let launched = Arc::clone(&answer.launched);
+        let mut answered = ProcessCopier::new(answer, Duration::from_secs(5));
+        assert_eq!(answered.copy(&job), Ok(()));
+        assert_eq!(answered.copy(&job), Ok(()));
+        assert_eq!(launched.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // A helper td cannot start is a failure of td's, not a panic.
+        let mut busy = TestLauncher::new(Peer::Stall);
+        busy.refuse = 1;
+        let mut unstarted = ProcessCopier::new(busy, Duration::from_secs(1));
+        assert_eq!(
+            unstarted.copy(&job),
+            Err(CopyFailure::Spawn(ErrorKind::WouldBlock))
+        );
+        assert!(!CopyFailure::Spawn(ErrorKind::WouldBlock).is_clients());
+    }
+
+    /// The bound is one deadline for the whole request: an answer later
+    /// than it is a failure even though no single wait reached it, and the
+    /// time left is never more than the bound.
+    #[test]
+    fn the_bound_is_one_deadline_for_the_request() {
+        let (_dir, job) = job(DamageRegion::whole(2, 2));
+        let late = TestLauncher::new(Peer::Answer(REPLY_OK, Duration::from_millis(300)));
+        let mut copier = ProcessCopier::new(late, Duration::from_millis(150));
+        assert_eq!(copier.copy(&job), Err(CopyFailure::Bound));
+        let past = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            ProcessCopier::<TestLauncher>::left(past),
+            Err(CopyFailure::Bound)
+        );
+        let ahead = Instant::now() + Duration::from_millis(50);
+        assert!(ProcessCopier::<TestLauncher>::left(ahead).unwrap() <= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_failure_is_named() {
+        assert_eq!(describe(Refusal::Sync as u8), "sync");
+        assert_eq!(describe(0xff), "unknown");
+        assert_eq!(
+            CopyFailure::Refused(Refusal::Size as u8).to_string(),
+            "the copy helper refused: size"
+        );
+        assert_eq!(
+            CopyFailure::Bound.to_string(),
+            "the copy helper did not answer in time"
+        );
+        for clients in [
+            CopyFailure::Bound,
+            CopyFailure::Ended,
+            CopyFailure::Refused(1),
+            CopyFailure::Send(ErrorKind::BrokenPipe),
+            CopyFailure::Read(ErrorKind::ConnectionReset),
+        ] {
+            assert!(clients.is_clients(), "{clients}");
+        }
+        assert!(!CopyFailure::Request.is_clients());
+    }
+}

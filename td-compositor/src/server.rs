@@ -6135,9 +6135,10 @@ impl Client {
                     // about what one connection can make td hold rather than
                     // about windows.
                     // A copy costs td's own bytes, taken from the geometry
-                    // the client declared; a dmabuf costs none of them and
-                    // is charged its device memory by the lease that holds
-                    // it, once however many surfaces show it.
+                    // the client declared; a dmabuf costs the snapshot CPU
+                    // composition holds of it here, and its device memory
+                    // to the lease that holds it, once however many
+                    // surfaces show it.
                     let charge = match &mut attached.buffer {
                         AttachedBuffer::Shm(buffer) => buffer.declared_charge()?,
                         AttachedBuffer::Dmabuf {
@@ -6160,7 +6161,7 @@ impl Client {
                             if fence.is_none() {
                                 *fence = self.export_fence(buffer)?;
                             }
-                            BufferCharge::none()
+                            buffer.composition_charge()
                         }
                     };
                     let prior = self
@@ -6175,7 +6176,6 @@ impl Client {
                     if inactive_contents {
                         SurfaceAction::InactiveBuffer {
                             attached,
-                            charge,
                             input_region: input_region.as_ref().map(Arc::clone),
                         }
                     } else if subsurface {
@@ -16921,6 +16921,641 @@ mod tests {
         assert_eq!(locked.surface_size(key), Some((1, 1)));
         assert_eq!(locked.leased_bytes(88), 4096);
         drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A dmabuf over a regular file holding `pixels`, `width` by `height`,
+    /// as wl_buffer `object`: the file stands in for its memory, which the
+    /// test copier reads.
+    fn insert_pixel_dmabuf(
+        client: &mut Client,
+        object: u32,
+        width: usize,
+        height: usize,
+        pixels: &[u8],
+    ) -> u64 {
+        let dir = crate::temp_dir::TempDir::new("td-dmabuf-pixels").unwrap();
+        let path = dir.path().join("plane");
+        fs::write(&path, pixels).unwrap();
+        let dmabuf = DmabufObject::new(DmabufBuffer::over_file(
+            width,
+            height,
+            File::open(&path).unwrap(),
+        ));
+        let serial = dmabuf.serial;
+        client.insert(object, Object::Dmabuf(dmabuf)).unwrap();
+        serial
+    }
+
+    /// `count` pixels, each naming itself from `seed`.
+    fn pixels(seed: u8, count: usize) -> Vec<u8> {
+        (0..count)
+            .flat_map(|index| [seed, index as u8, seed ^ 0x5a, 0])
+            .collect()
+    }
+
+    use crate::copier::Turn;
+
+    fn copy_turn(runtime: &Mutex<Runtime>, copier: &mut crate::copier::FileCopier) -> Turn {
+        crate::copier::copy_once(runtime, 88, copier).unwrap()
+    }
+
+    /// A dmabuf surface shows nothing of its own until its copy lands, then
+    /// its pixels; the copy is the whole buffer, into a sealed memfd of the
+    /// packed image, and nothing is copied twice.
+    #[test]
+    fn a_dmabuf_surface_shows_its_copied_pixels() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-lands", 4096);
+        let first = pixels(1, 4);
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &first);
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        let mut copier = crate::copier::FileCopier::default();
+        assert_eq!(runtime.lock().unwrap().surface_bytes(CHILD), None);
+        assert_eq!(
+            runtime.lock().unwrap().copy_pending(CHILD).map(|p| p.1),
+            Some(true)
+        );
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(first.as_slice())
+        );
+        assert_eq!(
+            runtime.lock().unwrap().copy_destination(CHILD),
+            Some((2, 2, 16))
+        );
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Idle);
+        assert_eq!(copier.copies, 1);
+        // The snapshot and the memfd are td's memory: the client's
+        // per-surface charge and the scene's ledger count both, beside the
+        // lease's device bytes.
+        assert_eq!(client.mapped_charges.get(&6).unwrap().host_bytes(), 32);
+        assert_eq!(
+            runtime.lock().unwrap().scene_surface_charge().host_bytes(),
+            8 * 8 * 4 + 32
+        );
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// Later copies read only what each commit damaged into the snapshot,
+    /// which shows the last copy meanwhile; commits made while a copy is
+    /// pending coalesce into one copy of the newest buffer over the union
+    /// of their damage.
+    #[test]
+    fn later_copies_read_their_damage_and_coalesce() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-damage", 4096);
+        let mut copier = crate::copier::FileCopier::default();
+        let first = pixels(1, 4);
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &first);
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        copy_turn(&runtime, &mut copier);
+
+        let second = pixels(2, 4);
+        insert_pixel_dmabuf(&mut client, 62, 2, 2, &second);
+        attach_surface(&mut client, 6, 62).unwrap();
+        damage_surface(&mut client, 2, [0, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        // The last copy stands until this one lands.
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(first.as_slice())
+        );
+        copy_turn(&runtime, &mut copier);
+        let after_second = patched(&first, &second, 2, &[[0, 0, 1, 1]]);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(after_second.as_slice())
+        );
+
+        // Two commits before the worker's next turn: one copy, of the
+        // newest buffer, over both commits' damage.
+        let third = pixels(3, 4);
+        let fourth = pixels(4, 4);
+        insert_pixel_dmabuf(&mut client, 63, 2, 2, &third);
+        insert_pixel_dmabuf(&mut client, 64, 2, 2, &fourth);
+        attach_surface(&mut client, 6, 63).unwrap();
+        damage_surface(&mut client, 2, [1, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 6, 64).unwrap();
+        damage_surface(&mut client, 2, [1, 1, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        let (pending, whole) = runtime.lock().unwrap().copy_pending(CHILD).unwrap();
+        assert!(!whole);
+        assert_eq!(pending.rects().len(), 2);
+        copy_turn(&runtime, &mut copier);
+        assert_eq!(copier.copies, 3);
+        let expected = patched(&after_second, &fourth, 2, &[[1, 0, 2, 1], [1, 1, 2, 2]]);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(expected.as_slice())
+        );
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Idle);
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A buffer of another size starts over: nothing carried, a whole copy
+    /// into a new memfd of the new size.
+    #[test]
+    fn a_new_geometry_copies_whole_into_a_new_destination() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-geometry", 4096);
+        let mut copier = crate::copier::FileCopier::default();
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &pixels(1, 4));
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        copy_turn(&runtime, &mut copier);
+        let wide = pixels(5, 3);
+        insert_pixel_dmabuf(&mut client, 62, 3, 1, &wide);
+        attach_surface(&mut client, 6, 62).unwrap();
+        damage_surface(&mut client, 2, [0, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(runtime.lock().unwrap().surface_bytes(CHILD), None);
+        assert_eq!(
+            runtime.lock().unwrap().copy_pending(CHILD).map(|p| p.1),
+            Some(true)
+        );
+        copy_turn(&runtime, &mut copier);
+        assert_eq!(
+            runtime.lock().unwrap().copy_destination(CHILD),
+            Some((3, 1, 12))
+        );
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(wide.as_slice())
+        );
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A copy that fails leaves the last snapshot, makes the next copy
+    /// read the whole buffer and asks for it at once; a copy that lands
+    /// ends the run, and three failures in a row disconnect the client.
+    #[test]
+    fn failed_copies_read_whole_next_and_three_disconnect() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-fails", 4096);
+        let mut copier = crate::copier::FileCopier::default();
+        let first = pixels(1, 4);
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &first);
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        copy_turn(&runtime, &mut copier);
+
+        let second = pixels(2, 4);
+        insert_pixel_dmabuf(&mut client, 62, 2, 2, &second);
+        attach_surface(&mut client, 6, 62).unwrap();
+        damage_surface(&mut client, 2, [0, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        copier.fail = 1;
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+        assert_eq!(runtime.lock().unwrap().copy_failures(CHILD), 1);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(first.as_slice())
+        );
+        assert_eq!(
+            runtime.lock().unwrap().copy_pending(CHILD).map(|p| p.1),
+            Some(true)
+        );
+        let crate::copier::CopyTake::Job(job) = runtime.lock().unwrap().take_copy_job(88) else {
+            panic!("the failed copy is asked again");
+        };
+        assert!(job.whole);
+        assert_eq!(job.region, DamageRegion::whole(2, 2));
+        let copied = crate::copier::Copier::copy(&mut copier, &job);
+        runtime.lock().unwrap().finish_copy(88, job, copied);
+        assert_eq!(runtime.lock().unwrap().copy_failures(CHILD), 0);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(second.as_slice())
+        );
+
+        copier.fail = 3;
+        insert_pixel_dmabuf(&mut client, 63, 2, 2, &pixels(3, 4));
+        attach_surface(&mut client, 6, 63).unwrap();
+        commit_surface_request(&mut client, 6);
+        for failed in 1..=3u8 {
+            assert!(!runtime.lock().unwrap().take_disconnect(88));
+            assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+            assert_eq!(runtime.lock().unwrap().copy_failures(CHILD), failed);
+        }
+        assert!(runtime.lock().unwrap().take_disconnect(88));
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(second.as_slice())
+        );
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A replaced dmabuf's lease waits for the copy reading it: the paint
+    /// without it is on glass at once on fbdev, and the buffer still goes
+    /// back only once the copy in flight has finished, landing nowhere.
+    #[test]
+    fn a_replaced_dmabufs_lease_waits_for_its_copy() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-lease", 4096);
+        let serial = insert_pixel_dmabuf(&mut client, 61, 2, 2, &pixels(1, 4));
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        let crate::copier::CopyTake::Job(job) = runtime.lock().unwrap().take_copy_job(88) else {
+            panic!("a copy is pending");
+        };
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.leased_bytes(88), 16, "held by the copy");
+        assert!(locked.take_lease_releases(88).is_empty());
+        locked.finish_copy(88, job, Ok(()));
+        assert_eq!(locked.leased_bytes(88), 0);
+        assert_eq!(
+            locked
+                .take_lease_releases(88)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(61, serial)]
+        );
+        // The shm buffer that replaced it stands; the copy landed nowhere.
+        assert_eq!(
+            locked.surface_bytes(CHILD),
+            Some(&[0x21u8, 0x43, 0x65, 0][..])
+        );
+        assert_eq!(locked.copy_pending(CHILD), None);
+        drop(locked);
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A second desynchronized subsurface, 7 on 5, beside the fixture's 6.
+    fn second_subsurface(client: &mut Client) -> SurfaceKey {
+        get_subsurface(client, 31, 7, 5).unwrap();
+        client
+            .dispatch(
+                request(31, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        commit_surface_request(client, 5);
+        SurfaceKey {
+            client: 88,
+            object: 7,
+        }
+    }
+
+    /// A surface that stops showing a dmabuf lets go of its memfd at once,
+    /// so a client cycling dmabufs and copies across its surfaces leaves
+    /// no destination behind, and its charge goes with it.
+    #[test]
+    fn a_surface_showing_a_copy_again_lets_go_of_its_destination() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-prune", 4096);
+        let other = second_subsurface(&mut client);
+        let mut copier = crate::copier::FileCopier::default();
+        for round in 0..2u32 {
+            for (surface, object) in [(6, 61 + round * 2), (7, 62 + round * 2)] {
+                insert_pixel_dmabuf(&mut client, object, 2, 2, &pixels(1, 4));
+                attach_surface(&mut client, surface, object).unwrap();
+                commit_surface_request(&mut client, surface);
+            }
+            while copy_turn(&runtime, &mut copier) == Turn::Copied {}
+            assert_eq!(runtime.lock().unwrap().copy_destinations(88), 2);
+            assert_eq!(client.mapped_charges.get(&6).unwrap().host_bytes(), 32);
+            for surface in [6, 7] {
+                attach_surface(&mut client, surface, 40).unwrap();
+                commit_surface_request(&mut client, surface);
+            }
+            assert_eq!(runtime.lock().unwrap().copy_destinations(88), 0);
+            assert_eq!(client.mapped_charges.get(&6).unwrap().host_bytes(), 4);
+            assert_eq!(runtime.lock().unwrap().copy_pending(other), None);
+        }
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The run of failed copies is a surface's: a client whose one surface
+    /// always fails is disconnected after three, however many copies of its
+    /// other surface land meanwhile, and nothing is asked after that.
+    #[test]
+    fn one_failing_surface_disconnects_its_client_beside_a_healthy_one() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-run", 4096);
+        let other = second_subsurface(&mut client);
+        let mut copier = crate::copier::FileCopier {
+            failing: Some(CHILD),
+            ..Default::default()
+        };
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &pixels(1, 4));
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        for (round, object) in [(1u8, 62), (2, 63), (3, 64)] {
+            insert_pixel_dmabuf(&mut client, object, 2, 2, &pixels(2, 4));
+            attach_surface(&mut client, 7, object).unwrap();
+            commit_surface_request(&mut client, 7);
+            // In turn: the failing surface, then the healthy one.
+            assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+            assert_eq!(runtime.lock().unwrap().copy_failures(CHILD), round);
+            if round < 3 {
+                assert!(!runtime.lock().unwrap().take_disconnect(88));
+                assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+                assert!(runtime.lock().unwrap().surface_bytes(other).is_some());
+            }
+        }
+        assert_eq!(copier.copies, 2);
+        assert_eq!(runtime.lock().unwrap().copy_pending(CHILD), None);
+        assert!(runtime.lock().unwrap().take_disconnect(88));
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A destroyed surface's open run stays the client's: a client that
+    /// destroys each surface after its buffer fails once is disconnected
+    /// on the third, and a copy the helper completes ends the tally.
+    #[test]
+    fn destroying_failing_surfaces_does_not_start_the_count_over() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-destroyed", 4096);
+        let mut copier = crate::copier::FileCopier::default();
+        let mut cycle = |object: u32, fail: usize, copier: &mut crate::copier::FileCopier| {
+            insert_pixel_dmabuf(&mut client, object, 2, 2, &pixels(1, 4));
+            attach_surface(&mut client, 6, object).unwrap();
+            commit_surface_request(&mut client, 6);
+            copier.fail = fail;
+            assert_eq!(copy_turn(&runtime, copier), Turn::Copied);
+            // The wl_surface's destruction, as the runtime sees it.
+            runtime.lock().unwrap().forget_surface(CHILD);
+        };
+        cycle(61, 1, &mut copier);
+        cycle(62, 1, &mut copier);
+        // A completed copy ends the tally.
+        cycle(63, 0, &mut copier);
+        cycle(64, 1, &mut copier);
+        cycle(65, 1, &mut copier);
+        assert!(!runtime.lock().unwrap().take_disconnect(88));
+        cycle(66, 1, &mut copier);
+        assert!(runtime.lock().unwrap().take_disconnect(88));
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A helper td could not start, or a memfd it could not make, is td's
+    /// failure: not counted against the client and not asked again until
+    /// the surface's next commit; the worker goes on to the next surface in
+    /// the same turn.
+    #[test]
+    fn tds_own_failures_count_against_nobody_and_wait_for_a_commit() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-tds", 4096);
+        let other = second_subsurface(&mut client);
+        let mut copier = crate::copier::FileCopier {
+            unstarted: 1,
+            ..Default::default()
+        };
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &pixels(1, 4));
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+        assert_eq!(runtime.lock().unwrap().copy_failures(CHILD), 0);
+        assert_eq!(runtime.lock().unwrap().copy_pending(CHILD), None);
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Idle);
+        insert_pixel_dmabuf(&mut client, 62, 2, 2, &pixels(2, 4));
+        attach_surface(&mut client, 6, 62).unwrap();
+        damage_surface(&mut client, 2, [0, 0, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(
+            runtime.lock().unwrap().copy_pending(CHILD).map(|p| p.1),
+            Some(true)
+        );
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(pixels(2, 4).as_slice())
+        );
+
+        // Both surfaces pending, served in turn after the last one served
+        // (6), so 7 first: its memfd is refused, and 6 is copied in the
+        // same turn while 7 waits for its next commit.
+        insert_pixel_dmabuf(&mut client, 63, 3, 1, &pixels(3, 3));
+        attach_surface(&mut client, 6, 63).unwrap();
+        commit_surface_request(&mut client, 6);
+        insert_pixel_dmabuf(&mut client, 64, 2, 2, &pixels(4, 4));
+        attach_surface(&mut client, 7, 64).unwrap();
+        commit_surface_request(&mut client, 7);
+        runtime.lock().unwrap().refuse_copy_destinations(1);
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(pixels(3, 3).as_slice())
+        );
+        assert_eq!(runtime.lock().unwrap().surface_bytes(other), None);
+        assert_eq!(runtime.lock().unwrap().copy_pending(other), None);
+        assert_eq!(runtime.lock().unwrap().copy_failures(other), 0);
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Idle);
+        insert_pixel_dmabuf(&mut client, 65, 2, 2, &pixels(5, 4));
+        attach_surface(&mut client, 7, 65).unwrap();
+        commit_surface_request(&mut client, 7);
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(other),
+            Some(pixels(5, 4).as_slice())
+        );
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// Damage wholly outside the buffer copies nothing: the snapshot stands.
+    #[test]
+    fn damage_outside_the_buffer_queues_no_copy() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-outside", 4096);
+        let mut copier = crate::copier::FileCopier::default();
+        let first = pixels(1, 4);
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &first);
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        copy_turn(&runtime, &mut copier);
+        insert_pixel_dmabuf(&mut client, 62, 2, 2, &pixels(2, 4));
+        attach_surface(&mut client, 6, 62).unwrap();
+        damage_surface(&mut client, 2, [10, 10, 1, 1]).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(runtime.lock().unwrap().copy_pending(CHILD), None);
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Idle);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(first.as_slice())
+        );
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A copy in flight lands in the dmabuf that replaced its own, whose
+    /// damage was drawn against it, but not after a copy's buffer came in
+    /// between: the stream started over, and its pixels would be stale.
+    #[test]
+    fn a_copy_in_flight_lands_only_in_its_own_stream() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-stream", 4096);
+        let first = pixels(1, 1);
+        insert_pixel_dmabuf(&mut client, 61, 1, 1, &first);
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        let crate::copier::CopyTake::Job(job) = runtime.lock().unwrap().take_copy_job(88) else {
+            panic!("a copy is pending");
+        };
+        let mut copier = crate::copier::FileCopier::default();
+        let copied = crate::copier::Copier::copy(&mut copier, &job);
+        // A copy, then a dmabuf again, shown with the copy's pixels.
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        insert_pixel_dmabuf(&mut client, 62, 1, 1, &pixels(2, 1));
+        attach_surface(&mut client, 6, 62).unwrap();
+        commit_surface_request(&mut client, 6);
+        let shm = [0x21u8, 0x43, 0x65, 0];
+        runtime.lock().unwrap().finish_copy(88, job, copied);
+        assert_eq!(runtime.lock().unwrap().surface_bytes(CHILD), Some(&shm[..]));
+
+        // Within one stream it lands: the next dmabuf's damage was drawn
+        // against the frame in flight.
+        let crate::copier::CopyTake::Job(job) = runtime.lock().unwrap().take_copy_job(88) else {
+            panic!("a copy is pending");
+        };
+        let copied = crate::copier::Copier::copy(&mut copier, &job);
+        insert_pixel_dmabuf(&mut client, 63, 1, 1, &pixels(3, 1));
+        attach_surface(&mut client, 6, 63).unwrap();
+        commit_surface_request(&mut client, 6);
+        runtime.lock().unwrap().finish_copy(88, job, copied);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(pixels(2, 1).as_slice())
+        );
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A role-less dmabuf shown through a new wl_subsurface is copied
+    /// whole from then on, and its inactive reservation is what it costs.
+    #[test]
+    fn a_restored_roleless_dmabuf_is_copied() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-roleless", 4096);
+        let key = SurfaceKey {
+            client: 88,
+            object: 7,
+        };
+        let mut copier = crate::copier::FileCopier::default();
+        let image = pixels(6, 4);
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &image);
+        attach_surface(&mut client, 7, 61).unwrap();
+        commit_surface_request(&mut client, 7);
+        assert_eq!(
+            runtime.lock().unwrap().copy_pending(key),
+            None,
+            "nothing shows it"
+        );
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        assert_eq!(runtime.lock().unwrap().surface_size(key), Some((2, 2)));
+        assert_eq!(runtime.lock().unwrap().surface_bytes(key), None);
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(key),
+            Some(image.as_slice())
+        );
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The snapshot counts against the client's own ceiling: a dmabuf whose
+    /// snapshot would carry the client past it is refused as a copy that
+    /// size would be, in td's own bytes.
+    #[test]
+    fn a_dmabufs_snapshot_counts_against_the_client_ceiling() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-ceiling", 4096);
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &pixels(1, 4));
+        let output = runtime.lock().unwrap().output().dimensions;
+        let limit = client_surface_ceiling(output).host_bytes;
+        client.mapped_total = BufferCharge::shm(limit - 8);
+        attach_surface(&mut client, 6, 61).unwrap();
+        let refused = client
+            .dispatch(
+                request(6, 6, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            format!(
+                "client surfaces need {} bytes, exceeding {limit}",
+                limit + 24
+            )
+        );
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The worker thread copies what the runtime queues and ends with its
+    /// client.
+    #[test]
+    fn a_copy_worker_copies_on_its_thread_and_ends_with_its_client() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-worker", 4096);
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::clone(&workers);
+        let shared = Arc::downgrade(&runtime);
+        runtime
+            .lock()
+            .unwrap()
+            .set_copy_workers(Box::new(move |client, wake| {
+                let runtime = shared.upgrade().unwrap();
+                started.lock().unwrap().push(std::thread::spawn(move || {
+                    let mut copier = crate::copier::FileCopier::default();
+                    crate::copier::run_worker(&runtime, client, &wake, &mut copier)
+                }));
+                Ok(())
+            }));
+        let image = pixels(7, 4);
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &image);
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.lock().unwrap().surface_bytes(CHILD).is_none() {
+            assert!(Instant::now() < deadline, "the worker never copied");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(image.as_slice())
+        );
+        // A second commit wakes the same worker rather than starting one.
+        insert_pixel_dmabuf(&mut client, 62, 2, 2, &pixels(8, 4));
+        attach_surface(&mut client, 6, 62).unwrap();
+        commit_surface_request(&mut client, 6);
+        runtime.lock().unwrap().unregister_client_resources(88);
+        let handles = std::mem::take(&mut *workers.lock().unwrap());
+        assert_eq!(handles.len(), 1);
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        drop(runtime);
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
     }

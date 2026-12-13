@@ -16,7 +16,7 @@
 //! its buffer back and hands its frame callbacks on, which is what the client
 //! was owed for a commit td accepted.
 
-use crate::buffer::{BufferCharge, Contents, DamageRegion, DmabufBuffer, LeaseToken, Surface};
+use crate::buffer::{Contents, DamageRegion, DmabufBuffer, LeaseToken, Surface};
 use crate::runtime::Runtime;
 use crate::scene::{
     PopupPlacement, SharedInputRegion, SurfaceKey, WindowGeometry, MAX_CURSOR_DIMENSION,
@@ -66,7 +66,8 @@ impl Attached {
     }
 
     /// What a placement that shows the buffer holds: a copy, refilled in
-    /// place when it can be, or the dmabuf under its lease.
+    /// place when it can be, or the dmabuf under its lease with a copy of
+    /// its damage queued for CPU composition.
     fn contents(
         &self,
         damage: &DamageRegion,
@@ -76,12 +77,7 @@ impl Attached {
         match &self.buffer {
             AttachedBuffer::Shm(buffer) => copy_buffer(buffer, damage, runtime, key),
             AttachedBuffer::Dmabuf { buffer, lease, .. } => {
-                // Shown whole, so a whole read an expiry owed is paid.
-                runtime.take_read_whole(key);
-                Ok(Contents::Copied(Surface::dmabuf(
-                    Arc::clone(buffer),
-                    lease.as_ref().map(Arc::clone),
-                )))
+                Ok(runtime.dmabuf_contents(key, buffer, lease.as_ref(), damage))
             }
         }
     }
@@ -147,10 +143,10 @@ pub(crate) enum SurfaceAction {
     /// A role-less or retired surface's contents taken away.
     InactiveDetach,
     /// A role-less or retired surface's contents, charged to the scene's
-    /// inactive reservation and kept by the client.
+    /// inactive reservation as the surface they become, and kept by the
+    /// client.
     InactiveBuffer {
         attached: Attached,
-        charge: BufferCharge,
         /// The surface's whole input region, for a commit that lands on a
         /// subsurface given meanwhile.
         input_region: Option<SharedInputRegion>,
@@ -326,11 +322,11 @@ fn apply_surface(
                 contents: None,
             })?;
         }
-        SurfaceAction::InactiveBuffer {
-            attached, charge, ..
-        } => {
+        SurfaceAction::InactiveBuffer { attached, .. } => {
             let contents = attached.surface()?;
-            runtime.replace_inactive_surface(key, charge)?;
+            // What the surface costs, which its restore checks against: a
+            // dmabuf's device bytes counted beside its snapshot.
+            runtime.replace_inactive_surface(key, contents.charge())?;
             sink(CommitEffect::Inactive {
                 surface: key.object,
                 contents: Some(contents),
@@ -1038,7 +1034,6 @@ mod tests {
         damage.add(crate::buffer::DamageRect::from_request(0, 0, 1, 1));
         let roleless = || SurfaceAction::InactiveBuffer {
             attached: dmabuf(40),
-            charge: BufferCharge::none(),
             input_region: None,
         };
         let (merged, replaced) = merged_action(

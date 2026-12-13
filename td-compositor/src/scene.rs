@@ -1220,8 +1220,8 @@ impl Scene {
         held.saturating_add(charge).fits(BufferCeiling {
             host_bytes: MAX_CURSOR_BYTES_PER_CLIENT,
             // A cursor is drawn from linear bytes, and a dmabuf has none
-            // without a mapping, so a dmabuf cursor is refused like an
-            // oversized one: td's cross stands.
+            // until a copy lands, which a cursor never gets, so a dmabuf
+            // cursor is refused like an oversized one: td's cross stands.
             device_bytes: 0,
         })
     }
@@ -1304,10 +1304,12 @@ impl Scene {
         let key = self.drawn_cursor_key()?;
         match self.drawn_cursor()? {
             DrawnCursor::Image { image, .. } => {
-                // Evidence must describe what the renderer DREW. A buffer it
-                // cannot read draws nothing — `draw_surface` returns before
-                // its first row — so reporting the dimensions would publish a
-                // cursor that is not on the screen. This closes that one way
+                // Evidence must describe what the renderer DREW. A buffer
+                // with no bytes would be drawn as `draw_surface`'s
+                // placeholder, not the client's image, so reporting the
+                // dimensions would publish a cursor that is not on the
+                // screen; a dmabuf cursor is declined before it gets here in
+                // any case. This closes that one way
                 // of not being drawn, not every way: a cursor clipped off the
                 // output is still reported, as it was before.
                 image.linear_bytes()?;
@@ -1659,6 +1661,20 @@ impl Scene {
     /// The surface `key` currently shows, if it has pixels.
     pub(crate) fn surface(&self, key: SurfaceKey) -> Option<&Surface> {
         self.surfaces.get(&key)
+    }
+
+    /// The same, to read a dmabuf's landed copy into its snapshot or move
+    /// that snapshot to the dmabuf replacing it. Neither changes what the
+    /// surface is charged: a dmabuf's charge counts its snapshot whether or
+    /// not one has landed.
+    pub(crate) fn surface_mut(&mut self, key: SurfaceKey) -> Option<&mut Surface> {
+        self.surfaces.get_mut(&key)
+    }
+
+    /// What the scene's surfaces and inactive reservations are charged.
+    #[cfg(test)]
+    pub(crate) fn surface_charge(&self) -> BufferCharge {
+        self.surface_charge
     }
 
     /// Store a subsurface frame without introducing a layout leaf. Its parent
@@ -5203,20 +5219,32 @@ fn draw_surface(
     let Some((source_y_start, visible_rows)) = visible_span(y, draw_height, height) else {
         return;
     };
-    // Where the renderer reads a buffer's BYTES. A kind that has none without
-    // a mapping draws nothing rather than being assumed readable:
-    // applications/hardware-rendering.md's dmabuf is not advertised in the software phase, so this
-    // cannot be reached today, and it is what keeps a later variant from painting a window's worth
-    // of whatever the frame already held.
-    let Some(pixels) = surface.linear_bytes() else {
-        return;
-    };
-    let opacity = surface.opacity();
     let Ok(column) =
         usize::try_from(x.saturating_add(i64::try_from(source_x_start).unwrap_or(i64::MAX)))
     else {
         return;
     };
+    // Where the renderer reads a buffer's BYTES. A dmabuf whose first copy
+    // has not landed has none, and is drawn as a placeholder in the band
+    // colour over its visible rectangle rather than assumed readable or
+    // left showing whatever the frame already held
+    // (applications/hardware-rendering.md, "Unreadable clients").
+    let Some(pixels) = surface.linear_bytes() else {
+        let Ok(first_row) =
+            usize::try_from(y.saturating_add(i64::try_from(source_y_start).unwrap_or(i64::MAX)))
+        else {
+            return;
+        };
+        for target_y in first_row..first_row.saturating_add(visible_rows) {
+            if let Some(target) = frame_span(frame, stride, column, target_y, visible_columns) {
+                for pixel in target.as_chunks_mut::<4>().0 {
+                    *pixel = TITLE_UNFOCUSED;
+                }
+            }
+        }
+        return;
+    };
+    let opacity = surface.opacity();
     // The crop's first visible column, in bytes of a source row.
     let first_byte = from
         .x
@@ -7590,6 +7618,38 @@ mod tests {
         }
     }
 
+    /// A dmabuf whose first copy has not landed is drawn as a placeholder in
+    /// the band colour over its visible rectangle, never as whatever the
+    /// frame held; once a copy lands, its pixels are drawn.
+    #[test]
+    fn a_dmabuf_without_a_copy_draws_a_placeholder_until_one_lands() {
+        let mut scene = Scene::new();
+        let key = SurfaceKey {
+            client: 1,
+            object: 1,
+        };
+        scene
+            .commit(key, Surface::dmabuf_for_test(100, 100, 40_000))
+            .unwrap();
+        let width = 120usize;
+        let height = 80 + BAR_HEIGHT;
+        let stride = width * 4;
+        let mut frame = vec![0xa5; stride * height];
+        scene.render(&mut frame, width, height, stride);
+        let inside = GAP + TITLE_HEIGHT;
+        assert_eq!(tiled(&frame, stride, 60, inside), TITLE_UNFOCUSED);
+        assert_eq!(tiled(&frame, stride, 60, inside + 40), TITLE_UNFOCUSED);
+        let (slot, bytes) = scene
+            .surface_mut(key)
+            .unwrap()
+            .snapshot_target(100, 100)
+            .unwrap();
+        *slot = Some([9, 8, 7, 0].repeat(bytes / 4));
+        scene.render(&mut frame, width, height, stride);
+        assert_eq!(tiled(&frame, stride, 60, inside), [9, 8, 7, 0]);
+        assert_eq!(tiled(&frame, stride, 60, inside + 40), [9, 8, 7, 0]);
+    }
+
     /// An output with nothing committed to it, so every pixel below the bar
     /// is background and whatever the pointer paints is the only thing there.
     fn bare_output() -> (Scene, Vec<u8>, usize, usize, usize) {
@@ -7745,12 +7805,13 @@ mod tests {
         assert_eq!(pixel(&frame, stride, 40, 60), CROSS);
     }
 
-    /// The scene bounds copies by td's own memory and only COUNTS dmabufs:
-    /// device memory is bounded by the runtime's leases, once per held
-    /// buffer, which a per-surface total would count twice for a buffer on
-    /// two surfaces. A scene full of copies still holds a dmabuf.
+    /// The scene bounds td's own memory — copies, and the snapshots of the
+    /// dmabufs it composites on the CPU — and only COUNTS dmabufs' device
+    /// bytes: device memory is bounded by the runtime's leases, once per
+    /// held buffer, which a per-surface total would count twice for a
+    /// buffer on two surfaces.
     #[test]
-    fn the_scene_bounds_copies_and_counts_dmabufs() {
+    fn the_scene_bounds_copies_and_snapshots_and_counts_dmabufs() {
         let mut scene = Scene::new();
         let key = SurfaceKey {
             client: 1,
@@ -7760,9 +7821,14 @@ mod tests {
             client: 2,
             object: 1,
         };
-        // A stand-in for copies filling the host ceiling: committing 128 MiB
-        // of real surfaces would test nothing more.
-        scene.surface_charge = BufferCharge::shm(MAX_SCENE_BYTES);
+        let third = SurfaceKey {
+            client: 3,
+            object: 1,
+        };
+        // A stand-in for copies filling the host ceiling but for two 8x8
+        // dmabufs' snapshots and destinations: committing 128 MiB of real
+        // surfaces would test nothing more.
+        scene.surface_charge = BufferCharge::shm(MAX_SCENE_BYTES - 1024);
         scene
             .commit(key, Surface::dmabuf_for_test(8, 8, MAX_SCENE_DEVICE_BYTES))
             .unwrap();
@@ -7774,26 +7840,34 @@ mod tests {
             MAX_SCENE_DEVICE_BYTES + 256
         );
         assert_eq!(scene.surface_charge.host_bytes(), MAX_SCENE_BYTES);
-        let refused = scene
-            .commit(other, surface([1, 2, 3, 0], 1, 1))
-            .unwrap_err();
-        assert_eq!(
-            refused,
+        let full = |needed: usize| {
             format!(
                 "scene surfaces need {} bytes, exceeding {MAX_SCENE_BYTES}",
-                MAX_SCENE_BYTES + 4
+                MAX_SCENE_BYTES + needed
             )
-        );
+        };
+        let refused = scene
+            .commit(third, surface([1, 2, 3, 0], 1, 1))
+            .unwrap_err();
+        assert_eq!(refused, full(4));
+        // A dmabuf's snapshot and destination are refused as td's bytes,
+        // as a copy is.
+        let refused = scene
+            .commit(third, Surface::dmabuf_for_test(1, 1, 4096))
+            .unwrap_err();
+        assert_eq!(refused, full(8));
         // The ledger returns what the scene stops holding as a surface.
         // The copies above were a stand-in charge; only the dmabufs are held.
-        scene.surface_charge = BufferCharge::dmabuf(MAX_SCENE_DEVICE_BYTES + 256);
+        scene.surface_charge = BufferCharge::dmabuf(MAX_SCENE_DEVICE_BYTES + 256)
+            .checked_add(BufferCharge::composition(1024))
+            .unwrap();
         scene.commit(key, surface([1, 2, 3, 0], 8, 8)).unwrap();
         assert_eq!(
             (
                 scene.surface_charge.host_bytes(),
                 scene.surface_charge.device_bytes()
             ),
-            (256, 256)
+            (768, 256)
         );
         scene.remove_client(2);
         assert_eq!(scene.surface_charge, BufferCharge::shm(256));

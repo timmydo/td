@@ -24,7 +24,24 @@ const SYS_GETSOCKOPT: usize = 55;
 const SYS_FCNTL: usize = 72;
 const SYS_FSTATFS: usize = 138;
 const SYS_CLOCK_GETTIME: usize = 228;
+const SYS_MEMFD_CREATE: usize = 319;
 const CLOCK_MONOTONIC: i32 = 1;
+
+/// The copy helper's destination (`copier.rs`): a memfd that closes on
+/// exec and admits seals, named for the helper it is handed to.
+const MFD_CLOEXEC: usize = 0x1;
+const MFD_ALLOW_SEALING: usize = 0x2;
+/// Never executable, and sealed so: the destination holds pixels.
+const MFD_NOEXEC_SEAL: usize = 0x8;
+const MEMFD_NAME: &[u8] = b"td-dmabuf-copy\0";
+/// `fcntl(2)`'s `F_ADD_SEALS`, admitted with one seal set only: no
+/// shrinking, no growing, no further seals. Not against writing, which the
+/// helper's copy is.
+const F_ADD_SEALS: usize = 1033;
+const F_SEAL_SEAL: usize = 0x1;
+const F_SEAL_SHRINK: usize = 0x2;
+const F_SEAL_GROW: usize = 0x4;
+const SIZE_SEALS: usize = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
 
 /// The only `fcntl(2)` commands this crate may issue. They temporarily make
 /// one clipboard destination nonblocking so a receiver cannot park the
@@ -380,7 +397,10 @@ fn close_raw(fd: RawFd) -> Result<(), String> {
 }
 
 fn fcntl(fd: RawFd, command: usize, argument: usize, operation: &str) -> Result<usize, String> {
-    if !matches!(command, F_GETFL | F_SETFL) {
+    if !matches!(
+        (command, argument),
+        (F_GETFL, _) | (F_SETFL, _) | (F_ADD_SEALS, SIZE_SEALS)
+    ) {
         return Err(format!(
             "{operation}: refusing unreviewed fcntl command {command:#x}"
         ));
@@ -411,6 +431,28 @@ pub fn make_nonblocking(file: &impl AsRawFd) -> Result<usize, String> {
 pub fn restore_status_flags(file: &impl AsRawFd, flags: usize) -> Result<(), String> {
     fcntl(file.as_raw_fd(), F_SETFL, flags, "restore F_SETFL")?;
     Ok(())
+}
+
+/// A memfd of exactly `bytes`, sealed against shrinking, growing and any
+/// further seal: the copy helper's destination, which the helper may write
+/// but neither of them may resize. The kernel installs the descriptor;
+/// `ReceivedFd` adopts it, as it adopts one SCM_RIGHTS installed.
+pub fn sealed_memfd(bytes: u64) -> Result<File, String> {
+    let raw = syscall5(
+        SYS_MEMFD_CREATE,
+        MEMFD_NAME.as_ptr() as usize,
+        MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL,
+        0,
+        0,
+        0,
+    );
+    let memfd = errno_result(raw, "memfd_create")?;
+    let memfd = RawFd::try_from(memfd).map_err(|_| "memfd_create: invalid descriptor")?;
+    let file = ReceivedFd::adopt(memfd)?.into_file();
+    file.set_len(bytes)
+        .map_err(|error| format!("size the copy destination: {error}"))?;
+    fcntl(file.as_raw_fd(), F_ADD_SEALS, SIZE_SEALS, "F_ADD_SEALS")?;
+    Ok(file)
 }
 
 /// The one `ioctl(2)` entry point. It refuses any request outside the reviewed
@@ -2397,9 +2439,10 @@ impl ReceivedFd {
     pub fn into_file(self) -> File {
         let owned = ManuallyDrop::new(self);
         // SAFETY: `ReceivedFd::adopt` accepted one live descriptor the kernel
-        // installed for this process — by SCM_RIGHTS, or as an exported sync
-        // file — this consumes its sole owner, and `ManuallyDrop` prevents the
-        // raw close path from running after `File` assumes that ownership.
+        // installed for this process — by SCM_RIGHTS, as an exported sync
+        // file, or as a new memfd — this consumes its sole owner, and
+        // `ManuallyDrop` prevents the raw close path from running after
+        // `File` assumes that ownership.
         unsafe { File::from_raw_fd(owned.fd) }
     }
 }

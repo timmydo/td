@@ -637,8 +637,8 @@ keeps one reference-counted handle per dmabuf.
   has finished: the paint that renders the scene without it is on glass
   (for KMS, the flip that replaced it has completed), the `td-gpu`
   submission that sampled it has signalled, and the copy helper's copy
-  is done. The first is built; the other two arrive with their
-  placements.
+  is done. The first and the last are built; the `td-gpu` one arrives
+  with `td-gpu`.
 - `give_back_buffer` decides every release on the client's dispatch
   thread; a lease's is sent by the client's configure worker with the
   same serial check, since the dispatch thread may be blocked on a

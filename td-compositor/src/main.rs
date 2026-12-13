@@ -105,6 +105,15 @@ mod commit;
 mod configure;
 mod conn;
 mod control;
+mod copier;
+// The copy helper's request, one definition with td-dmabuf-copy's: the
+// compositor encodes what the helper decodes.
+#[allow(dead_code, reason = "the helper's half: decode and check")]
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-dmabuf-copy/src/wire.rs"
+)]
+mod copy_wire;
 mod drm;
 mod fence;
 mod filter;
@@ -626,6 +635,7 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
     }
     let runtime = Arc::new(Mutex::new(runtime));
     start_fence_waiter(&runtime)?;
+    start_copy_workers(&runtime)?;
     // Before the first paint, so the flip it queues has a reader: a
     // completion that arrived first would wait in the card's queue, but a
     // reader that failed to start must stop the compositor before it draws.
@@ -834,6 +844,22 @@ fn start_fence_waiter(runtime: &Arc<Mutex<Runtime>>) -> Result<(), String> {
             }
         })
         .map_err(|error| format!("start the fence waiter: {error}"))?;
+    Ok(())
+}
+
+/// The copy workers' starter (`copier.rs`), before any client connects:
+/// each client with a dmabuf surface gets a worker and a helper beside this
+/// executable when its first copy is queued. An executable td cannot
+/// locate leaves dmabuf surfaces their placeholder, logged, rather than
+/// stopping the compositor.
+fn start_copy_workers(runtime: &Arc<Mutex<Runtime>>) -> Result<(), String> {
+    match copier::process_workers(runtime) {
+        Ok(workers) => runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?
+            .set_copy_workers(workers),
+        Err(error) => eprintln!("td-compositor: no dmabuf copies: {error}"),
+    }
     Ok(())
 }
 
@@ -1352,6 +1378,7 @@ mod confinement {
         "allocation.rs",
         "app_policy.rs",
         "atlas.rs",
+        "copy_wire.rs",
         "coverage.rs",
         "crc32.rs",
         "deflate.rs",
@@ -1389,6 +1416,11 @@ mod confinement {
         ("configure.rs", include_str!("configure.rs")),
         ("conn.rs", include_str!("conn.rs")),
         ("control.rs", include_str!("control.rs")),
+        ("copier.rs", include_str!("copier.rs")),
+        (
+            "copy_wire.rs",
+            include_str!("../../td-dmabuf-copy/src/wire.rs"),
+        ),
         (
             "coverage.rs",
             include_str!("../../td-coverage/src/coverage.rs"),
@@ -1730,9 +1762,10 @@ fn syscall5(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     pub fn into_file(self) -> File {
         let owned = ManuallyDrop::new(self);
         // SAFETY: `ReceivedFd::adopt` accepted one live descriptor the kernel
-        // installed for this process — by SCM_RIGHTS, or as an exported sync
-        // file — this consumes its sole owner, and `ManuallyDrop` prevents the
-        // raw close path from running after `File` assumes that ownership.
+        // installed for this process — by SCM_RIGHTS, as an exported sync
+        // file, or as a new memfd — this consumes its sole owner, and
+        // `ManuallyDrop` prevents the raw close path from running after
+        // `File` assumes that ownership.
         unsafe { File::from_raw_fd(owned.fd) }
     }"#;
         let syscall6_body = r#"#[allow(unsafe_code)]
@@ -1800,10 +1833,11 @@ unsafe impl Send for MappedRegion {}"#;
             "const SYS_FCNTL: usize = 72;",
             "const SYS_FSTATFS: usize = 138;",
             "const SYS_CLOCK_GETTIME: usize = 228;",
+            "const SYS_MEMFD_CREATE: usize = 319;",
         ] {
             assert!(SYS.contains(syscall), "{syscall}");
         }
-        assert_eq!(occurrences(SYS, "const SYS_"), 11);
+        assert_eq!(occurrences(SYS, "const SYS_"), 12);
         for (name, source) in OTHER {
             if *name == "allocation.rs" {
                 assert!(source.starts_with("#![forbid(unsafe_code)]\n"));
@@ -1829,12 +1863,18 @@ unsafe impl Send for MappedRegion {}"#;
         ));
         assert_eq!(production(SYS).matches("ReceivedFd::adopt(fd)").count(), 1);
         assert_eq!(production(SYS).matches("ReceivedFd::into_file").count(), 1);
-        // The exported sync file is the one other descriptor `ReceivedFd`
-        // adopts, through the same `into_file`.
-        assert_eq!(production(SYS).matches("ReceivedFd::adopt(").count(), 2);
+        // The exported sync file and the copy helper's memfd are the other
+        // descriptors `ReceivedFd` adopts, through the same `into_file`.
+        assert_eq!(production(SYS).matches("ReceivedFd::adopt(").count(), 3);
         assert_eq!(
             production(SYS)
                 .matches("Ok(ReceivedFd::adopt(export.fd)?.into_file())")
+                .count(),
+            1
+        );
+        assert_eq!(
+            production(SYS)
+                .matches("let file = ReceivedFd::adopt(memfd)?.into_file();")
                 .count(),
             1
         );
@@ -1856,16 +1896,35 @@ unsafe impl Send for MappedRegion {}"#;
         ));
     }
 
+    /// Two file-status commands, and `F_ADD_SEALS` with one seal set: the
+    /// copy helper's destination may be neither shrunk nor grown nor sealed
+    /// further, and stays writable. The guard refuses any other seal
+    /// argument, so a caller cannot compose a write seal or leave one out.
     #[test]
-    fn the_fcntl_surface_is_two_pinned_file_status_commands() {
+    fn the_fcntl_surface_is_two_file_status_commands_and_one_seal_set() {
         for command in [
             "const F_GETFL: usize = 3;",
             "const F_SETFL: usize = 4;",
             "const O_NONBLOCK: usize = 0o4000;",
+            "const F_ADD_SEALS: usize = 1033;",
+            "const F_SEAL_SEAL: usize = 0x1;",
+            "const F_SEAL_SHRINK: usize = 0x2;",
+            "const F_SEAL_GROW: usize = 0x4;",
+            "const SIZE_SEALS: usize = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;",
         ] {
             assert!(SYS.contains(command), "{command}");
         }
-        let guard = "    if !matches!(command, F_GETFL | F_SETFL) {";
+        assert!(!SYS.contains("F_SEAL_WRITE"));
+        assert!(!SYS.contains("F_GET_SEALS"));
+        assert_eq!(occurrences(production(SYS), "F_ADD_SEALS"), 5);
+        assert_eq!(
+            occurrences(
+                production(SYS),
+                "fcntl(file.as_raw_fd(), F_ADD_SEALS, SIZE_SEALS, \"F_ADD_SEALS\")?;"
+            ),
+            1
+        );
+        let guard = "    if !matches!(\n        (command, argument),\n        (F_GETFL, _) | (F_SETFL, _) | (F_ADD_SEALS, SIZE_SEALS)\n    ) {";
         let entry = r#"    errno_result(
         syscall5(SYS_FCNTL, fd as usize, command, argument, 0, 0),
         operation,
@@ -2566,7 +2625,25 @@ unsafe impl Send for MappedRegion {}"#;
             MAP_SHARED,
             fd as usize,
             offset,"#;
-        assert_eq!(occurrences(SYS, "syscall5("), 12);
+        assert_eq!(occurrences(SYS, "syscall5("), 13);
+        // The copy helper's destination: one memfd, named, closing on exec
+        // and admitting seals, with no caller-supplied flag.
+        assert_eq!(occurrences(SYS, "SYS_MEMFD_CREATE"), 2);
+        assert_eq!(
+            occurrences(
+                SYS,
+                "    let raw = syscall5(\n        SYS_MEMFD_CREATE,\n        MEMFD_NAME.as_ptr() as usize,\n        MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL,\n        0,\n        0,\n        0,\n    );"
+            ),
+            1
+        );
+        for pinned in [
+            "const MFD_CLOEXEC: usize = 0x1;",
+            "const MFD_ALLOW_SEALING: usize = 0x2;",
+            "const MFD_NOEXEC_SEAL: usize = 0x8;",
+            "const MEMFD_NAME: &[u8] = b\"td-dmabuf-copy\\0\";",
+        ] {
+            assert_eq!(occurrences(SYS, pinned), 1, "{pinned}");
+        }
         assert_eq!(occurrences(SYS, "SYS_FSTATFS"), 2);
         assert!(SYS.contains("let mut words = [0_u64; 15];\n    let result = syscall5(\n        SYS_FSTATFS,\n        directory.as_raw_fd() as usize,\n        words.as_mut_ptr() as usize,\n        0,\n        0,\n        0,"));
         // The definition and the ONE call. `mmap` is the only six-argument
@@ -2876,6 +2953,15 @@ pub struct MappedRegion {
         let bar = production(include_str!("bar.rs"));
         assert_eq!(occurrences(bar, "sys::"), 1);
         assert!(bar.contains("crate::sys::available_kib(&directory)"));
+        // The copy helper's request and its destination: the two sends of
+        // one request, and the memfd, nothing else.
+        let copier = production(include_str!("copier.rs"));
+        assert_eq!(occurrences(copier, "sys::"), 3);
+        assert_eq!(
+            occurrences(copier, "sys::send_with_fd(socket, part, descriptor)"),
+            1
+        );
+        assert_eq!(occurrences(copier, "sys::sealed_memfd(bytes)"), 1);
         for (name, source) in
             std::iter::once(("main.rs", production_main)).chain(OTHER.iter().copied())
         {
@@ -2884,6 +2970,7 @@ pub struct MappedRegion {
                 "client.rs"
                     | "bar.rs"
                     | "conn.rs"
+                    | "copier.rs"
                     | "server.rs"
                     | "input.rs"
                     | "drm.rs"
@@ -3049,7 +3136,11 @@ pub struct MappedRegion {
         // Scan every family against every module, including other admitted
         // syscall users. The union of the module roster is not confinement.
         const FAMILIES: &[(&[&str], &[&str])] = &[
-            (TRANSPORT, &["client.rs", "conn.rs", "server.rs"]),
+            (
+                TRANSPORT,
+                &["client.rs", "conn.rs", "copier.rs", "server.rs"],
+            ),
+            (&["sys::sealed_memfd("], &["copier.rs"]),
             (PEER_AUTH, &["server.rs", "session.rs", "quit_target.rs"]),
             (&["sys::peer_pidfd("], &["quit_target.rs"]),
             (ABSOLUTE, &["input.rs"]),

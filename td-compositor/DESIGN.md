@@ -2262,24 +2262,28 @@ end, because the answer changes a type the ceilings construct.
 A dmabuf answers in its own namespace. Its width and height are the image's;
 its `format` is the fourcc, for diagnostics; `pixel_is_opaque` and `opacity`
 read the fourcc, so `XRGB8888` is opaque and `ARGB8888` blends unless its
-alpha is `u8::MAX`; it has no linear bytes and nothing to refill, even for a
-copy whose `wl_shm` number happens to equal the fourcc.
+alpha is `u8::MAX`; its linear bytes are the last copy the copy helper made
+of it, once one has landed (below), and it has nothing to refill, even for
+a copy whose `wl_shm` number happens to equal the fourcc.
 
 Three questions are asked of the buffer rather than computed from its
-fields. Linear CPU bytes, which a dmabuf has only through a mapping, return an
-`Option`, and four production readers ask. None takes the empty path in
-production, because nothing constructs a dmabuf; what the split records is
-which of them WILL once one is committed. Three will. `draw_surface` draws
-nothing, which is what `applications/hardware-rendering.md`'s refusal to
-advertise dmabuf before a CPU composition fallback exists means in code.
-The application content scan says nothing AND drops any count it stored
-for the buffer that was replaced, since a retained count would be read
-as current. `drawn_cursor_image` reports no cursor, because published
-evidence must describe what was drawn. The fourth, `surface_rgb_at`,
-would still not be reached even then: its only caller is the diagnostic
-sampling below the content scan's own check, so a buffer that got that
-far is already known readable. Its own `?` is defensive against a caller
-that does not exist yet.
+fields. Linear CPU bytes, which a dmabuf has only once a copy has landed,
+return an `Option`, and four production readers ask. Three take the empty
+path for a dmabuf whose first copy has not landed. `draw_surface` draws a
+placeholder in the band colour (`TITLE_UNFOCUSED`) over the surface's
+visible rectangle, never whatever the frame already held
+(`applications/hardware-rendering.md`, "Unreadable clients"). The
+application content scan says nothing AND drops any count it stored for
+the buffer that was replaced, since a retained count would be read as
+current; it is asked again of the snapshot when a copy lands, as a
+copy's commit asks it. `drawn_cursor_image`
+reports no cursor, because published evidence must describe what was
+drawn; a dmabuf cursor is declined before that in any case. The fourth,
+`surface_rgb_at`, is not reached for a buffer without bytes: its only
+caller is the diagnostic sampling below the content scan's own check, so
+a buffer that got that far is already known readable. Its own `?` is
+defensive against a caller that does not exist yet.
+
 
 Opacity is the second question. `pixel_is_opaque` answers per kind instead of
 each caller comparing a raw format number against a `wl_shm` enumerant, which
@@ -2351,8 +2355,10 @@ The application-readiness evidence is fed FROM a charge rather than
 denominated in one: `observe_copied` takes a `BufferCharge` and splits it
 into two independent high-waters, because the largest total a client ever
 held and the most buffers it ever held are separate facts and a pair taken
-together would report neither. Both describe copies: `host_bytes` and
-`copies` leave a dmabuf out, so it never reads as a copied buffer. Ledgers
+together would report neither. `host_bytes` counts what td holds in its
+own memory, copies and the CPU composition of dmabufs alike; `copies`
+leaves a dmabuf out, composition and all, so it never reads as a copied
+buffer. Ledgers
 over things that are not buffers stay in bytes and should: the `wl_shm`
 pool total against `MAX_CLIENT_SHM_BYTES`, the deferred-event byte ledger,
 the fbdev device's own size at open, and a demo client sizing its own
@@ -2364,14 +2370,16 @@ preserve.
 A charge carries TWO quantities per kind, which is
 `applications/hardware-rendering.md`'s fourth row read literally — per
 buffer type and per outstanding lifetime: `shm_bytes` and `shm_held` for
-copies, `dmabuf_bytes` and `dmabuf_held` for dmabufs. `host_bytes` is how
-much of td's own address space is held, which a dmabuf adds nothing to;
-`device_bytes` is how much client device memory td holds, each dmabuf's
-whole allocation counted once per held buffer; `copies` is how many copies
-are held (tests also ask `held`, the count across both kinds). A count is
-not derivable from the bytes: a
-thousand one-pixel cursors and one window can weigh the same and are not
-the same problem.
+copies, `dmabuf_bytes` and `dmabuf_held` for dmabufs, and beside them
+`composition_bytes`, what CPU composition of a dmabuf holds in td's
+memory — its snapshot and its copy destination — which is no holding of
+its own. `host_bytes` is how much of td's own address space is held,
+copies and composition together, which a dmabuf's allocation adds
+nothing to; `device_bytes` is how much client device memory td holds, each
+dmabuf's whole allocation counted once per held buffer; `copies` is how
+many copies are held (tests also ask `held`, the count across both kinds).
+A count is not derivable from the bytes: a thousand one-pixel cursors and
+one window can weigh the same and are not the same problem.
 
 Ceilings do not compare a total. Each names its limit PER RESOURCE, as a
 `BufferCeiling` struct literal, and `BufferCharge::fits` destructures both
@@ -2380,8 +2388,9 @@ every ceiling site until its author says what that ceiling allows of it.
 The four sites state their device limits:
 
 - the scene's surface total and its inactive-surface reservations, which
-  share one ledger, bound copies alone and only count device bytes: a
-  per-surface total would count a dmabuf shown on two surfaces twice.
+  share one ledger, bound td's own bytes — copies and the snapshots and
+  memfds of dmabufs — and only count device bytes: a per-surface total
+  would count a dmabuf shown on two surfaces twice.
   Device memory across every client is bounded where each held buffer is
   charged once, by the runtime's leases (`Runtime::lease_dmabuf`), at
   `MAX_SCENE_DEVICE_BYTES` (512 MiB): four times what the scene may copy,
@@ -2390,9 +2399,9 @@ The four sites state their device limits:
   at UHD. On the target APUs device memory is ordinary RAM ("Device
   memory" in `applications/hardware-rendering.md`);
 - the per-client cursor allowance allows none. A cursor is drawn from
-  linear bytes, and a dmabuf has none without a mapping, so a dmabuf cursor
-  is declined as an oversized one is, given back at once from a commit,
-  and td's cross stands;
+  linear bytes when it is committed, and a dmabuf has none until a copy
+  lands, so a dmabuf cursor is declined as an oversized one is, given back
+  at once from a commit, and td's cross stands;
 - the per-client buffer ceiling, `client_surface_ceiling`, allows four
   output-sized buffers (`CLIENT_OUTPUT_DMABUFS`, each capped at
   `MAX_UI_FRAME_BYTES`) beside the `MAX_UI_FRAME_BYTES` allowance for
@@ -2400,15 +2409,16 @@ The four sites state their device limits:
   pitch, height and page padding. Four is one buffer in each state the
   lease rule holds a dmabuf in: current, awaiting its fence, queued behind
   that, and replaced but awaiting the flip that replaced it. Its host half
-  is checked against the client's per-surface copies, its device half
-  against the client's leases.
+  is checked against the client's per-surface copies and compositions, its
+  device half against the client's leases.
 
 A refusal names the resource that ran out (`BufferCharge::exceeded`): td's
 own bytes without a qualifier, and first when both ran out; a dmabuf's as
 `device bytes`.
 
-That is the decision no accessor can make on a ceiling's behalf. A dmabuf
-occupies no compositor memory and some quantity of device memory: a ceiling
+That is the decision no accessor can make on a ceiling's behalf. A dmabuf's
+allocation occupies no compositor memory and some quantity of device
+memory: a ceiling
 that summed the two would add different things, and one that kept counting
 only compositor bytes would be unbounded in the resource that actually ran
 out. A single `host_bytes()` total compared against a number would have
@@ -2430,7 +2440,18 @@ holding.
 
 A dmabuf's charge has one path too, `BufferCharge::dmabuf`, from the size
 the importer measured, which `DmabufBuffer::charge` answers, and one
-ledger: the lease that holds it, not the surface that shows it.
+ledger: the lease that holds it, not the surface that shows it. Its CPU
+composition has one, `BufferCharge::composition` of twice the packed
+image, `2 * width * 4 * height` — the snapshot and the memfd the copy
+helper copies into, each the packed image — which
+`DmabufBuffer::composition_charge` answers: the client's per-surface
+charge takes it when the commit is decided, and the scene's ledger takes
+it with the device bytes in `Surface::charge`. It is charged whether or
+not a copy has landed, so a landing never grows a ledger, and a dmabuf
+whose composition would carry the client or the scene past its host
+limit is refused as a copy that size is. The memfd goes as soon as the
+surface stops showing a dmabuf (below), so the charge and the memory
+leave together.
 
 **A dmabuf is leased.** This is `applications/hardware-rendering.md`'s
 leases row. A commit step that will place a client's dmabuf on a tile,
@@ -2445,16 +2466,20 @@ until it applies, then the surface that shows the buffer
 role-less surface's copy the client keeps. Nothing else holds one — a
 pending attach or a synchronized child's cache is the client's state, not
 td's holding, and is given back like a copy's buffer when a commit
-replaces or discards it. The surface's own per-client copy charge for a
-dmabuf is none, so replacing a copy with a dmabuf refunds the copy.
+replaces or discards it — and a copy in flight (below), which holds a
+clone until the copy helper's copy of the buffer is done. The surface's
+own per-client charge for a dmabuf is its composition, so replacing a copy
+with a dmabuf of another size changes the client's host charge by the
+difference.
 
 A lease ends in two steps. When no token is left — every surface that
-showed the buffer was replaced, unmapped or destroyed, and no step holds it
-— the lease records the paint that first renders the scene without it
-(`current_epoch`); once that paint is on glass no frame in flight still
-shows the buffer, the lease's charge is returned and the buffer goes to the
-client's configure worker to give back. The runtime looks for both after
-every compound commit, every cursor commit and every paint that lands, and
+showed the buffer was replaced, unmapped or destroyed, no step holds it,
+and no copy of it is in flight — the lease records the paint that first
+renders the scene without it (`current_epoch`); once that paint is on
+glass no frame in flight still shows the buffer, the lease's charge is
+returned and the buffer goes to the client's configure worker to give
+back. The runtime looks for both after every compound commit, every
+cursor commit, every paint that lands and every copy that finishes, and
 a destroyed role-less surface lets go of its copy inside its own
 transaction, so a buffer whose last holder went is noticed by the settle
 that let it go. A buffer committed again before its lease ended is held
@@ -2478,6 +2503,107 @@ orphaned popup, or a synchronized child's cache that a later commit
 replaces — is given back at once there, even while a lease holds it for
 another surface. The protocol leaves release undefined for a buffer
 attached to several surfaces; td answers each attachment on its own.
+
+**A dmabuf is composited on the CPU.** This is
+`applications/hardware-rendering.md`'s "CPU composition of GPU buffers":
+td never maps a client's dmabuf; the copy helper, `td-dmabuf-copy`
+(`td-dmabuf-copy/DESIGN.md`), copies it into a memfd td owns, and td reads
+that by position into the surface's snapshot, which the renderer draws as
+it draws a copy's bytes (`copier.rs`).
+
+- **Queueing.** Where a dmabuf enters the scene — a tile, popup or
+  subsurface step (`Runtime::dmabuf_contents`), a role-less commit landing
+  on a subsurface given meanwhile, and a role-less copy restored by a new
+  `wl_subsurface` — a copy of it is queued with the step's damage. A
+  surface has at most one copy in flight and one pending: a later commit
+  joins the pending one, its damage unioned with it, and the worker copies
+  whatever dmabuf the surface shows when it takes the job, so the newest
+  buffer is the one copied. Damage wholly outside the buffer queues
+  nothing.
+- **What a copy reads.** Its damage, clipped to the buffer, against the
+  snapshot the surface already holds. It reads the whole buffer when the
+  commit named no damage or damage as large as the buffer, when an
+  expired fence owes a whole read (`Runtime::take_read_whole`), when the
+  surface had no snapshot of the same geometry to carry over, and after a
+  failed copy.
+- **What is shown meanwhile.** A dmabuf replacing a surface of the same
+  geometry takes over its pixels — a dmabuf's snapshot moved, a copy's
+  bytes duplicated once — and shows them until its own copy lands, so a
+  client whose copy is outstanding or failed shows its last copied
+  snapshot. With none, the renderer draws the placeholder above.
+- **A copy in flight** for the dmabuf a new one replaces lands in the new
+  one, since the new buffer's damage was drawn against that frame; once a
+  copy's buffer or a detach has come between, the surface's stream starts
+  over (a new ticket) and a landing from the old one is dropped, as is a
+  landing on a surface of another geometry.
+- **The worker.** One thread per client with dmabuf surfaces, started
+  when its first copy is queued (`Runtime::set_copy_workers` holds the
+  starter), takes a job under the runtime lock, copies with no lock held,
+  and delivers under the lock (`Runtime::finish_copy`): the copied rows
+  are read from the memfd into the snapshot — a snapshot allocated for a
+  whole copy if the surface has none — that damage is repainted, and the
+  application readiness scan is asked of the new pixels, as a copy's
+  commit asks it. It serves the client's surfaces in turn, the next after
+  the last one served; a surface it cannot serve (its memfd refused, its
+  pending damage empty) gives up its pending copy and the next surface is
+  served in the same turn. It takes nothing while the client's disconnect
+  is asked for and not yet taken by the configure worker; a commit
+  decided after the worker took it, before the socket closes, may be
+  copied once more, which costs one copy of a client about to go. It ends
+  when the client's registration goes, with its wake.
+- **The helper.** `ProcessCopier` spawns `td-dmabuf-copy` from the
+  compositor's own directory (`std::env::current_exe`) when its first
+  copy is asked for, as the compositor's own account, with a cleared
+  environment, standard input one end of a socket pair, standard output
+  `/dev/null` and standard error the compositor's. A request goes in two
+  sends, each carrying one descriptor — the dmabuf's plane, then the
+  memfd — and `COPY_BOUND` (1 s) is one deadline for the whole request:
+  each send and the read of the one-byte reply wait at most what is left
+  of it, and an interrupted read does not start it again. An answer past
+  it, the helper ending, or a refusal kills and reaps the helper, which
+  the client's next copy spawns again. Starting the helper goes through a
+  `Launcher`, which host tests stand a peer of their own in for. A
+  compositor that cannot locate its own executable logs it and leaves
+  dmabuf surfaces their placeholder.
+- **Failures are the client's or td's.** A helper that did not answer in
+  time, ended, stopped reading or refused (`CopyFailure::is_clients`) is
+  the client's buffer at fault: the surface keeps its last snapshot, its
+  next copy reads whole and is asked at once, and `MAX_COPY_FAILURES` (3)
+  such failures in a row disconnect the client through its configure
+  worker, as an expired fence's run does. The run is the surface's: only
+  a copy of that surface the helper completed ends it, whether or not it
+  still landed, so a healthy surface beside a failing one does not hold
+  the client up, and it survives the surface showing a copy in between.
+  A surface destroyed with its run open leaves that run in a per-client
+  tally which a completed copy of any surface ends; the tally reaching
+  `MAX_COPY_FAILURES` disconnects the client too, so destroying failing
+  surfaces does not start the count over, and a run continued across a
+  destroyed surface is not logged again. A failure is not asked again
+  while the disconnect is pending. A helper td could not start (another
+  client can exhaust descriptors or processes), a memfd td could not
+  create, and a landing td could not make (the snapshot's allocation,
+  the read back) are td's: not counted against the client and not asked again at once;
+  the surface's next copy reads whole when its next commit asks for it.
+  Each run is logged once, at its first failure.
+- **The memfd.** One per surface, `width * 4 * height` bytes, sealed
+  against shrinking, growing and further seals, not against writing,
+  and never executable (`sys::sealed_memfd`), kept while the surface
+  shows a dmabuf of an unchanged geometry and replaced when the geometry
+  changes. It goes, with any pending copy, as soon as the surface stops
+  showing a dmabuf — a copy committed, a detach, an unmap, the role gone
+  (`Runtime::prune_copies`, after every compound commit, cursor commit,
+  landed paint and finished copy, and before a worker takes a job). td
+  reads it only by position, since the helper's `lseek` moves the shared
+  offset; only the copied rectangles are read, so what the memfd holds
+  elsewhere never reaches a snapshot.
+- **The lease.** A job holds a clone of its buffer's lease token until it
+  finishes, so a replaced dmabuf is given back only once the copy reading
+  it is done; the leases are looked at after every copy that finishes.
+- **Cost.** The snapshot and the memfd are td's memory, charged as above.
+- **Measurement.** A landing reads its rectangles back and, for a first
+  or whole copy, the whole image under the runtime lock, as a refill of a
+  copy does; what that costs per frame at native resolution belongs to
+  `applications/hardware-rendering.md`'s "Measurement".
 
 **Holdings are counted, not capped.** `fits` discards `shm_held` and
 `dmabuf_held`, deliberately. Every copy is released at commit, so a client's
@@ -4882,7 +5008,8 @@ MappedRegion`, which lets the KMS backend live in the lock-shared runtime.
 The `syscall5` body carries:
 
 - sendmsg(2), to send the demo client's wl_shm descriptor, the server's XKB
-  keymap descriptor, or a test request;
+  keymap descriptor, a test request, or the copy helper's request with a
+  dmabuf plane and its memfd, one descriptor a send, from `copier.rs`;
 - recvmsg(2), to receive wl_shm pool descriptors or the demo client's XKB
   keymap descriptor;
 - close(2), to release discarded raw descriptors or owned clipboard endpoints;
@@ -4893,7 +5020,15 @@ The `syscall5` body carries:
   connector of a public Wayland client alongside its peer UID;
 - fcntl(2), with only `F_GETFL` and `F_SETFL`, to add `O_NONBLOCK` while one
   clipboard source writes and restore the destination's prior status, and
-  to make the fence waiter's wake pipe non-blocking;
+  to make the fence waiter's wake pipe non-blocking; and with `F_ADD_SEALS`
+  admitted only with the one seal set `F_SEAL_SHRINK | F_SEAL_GROW |
+  F_SEAL_SEAL`, to seal the copy helper's destination against resizing;
+- memfd_create(2), with the fixed name `td-dmabuf-copy` and fixed flags
+  `MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL` (never executable),
+  for that destination, from `copier.rs` alone through
+  `sys::sealed_memfd`; the descriptor the kernel
+  installs is adopted by the same `ReceivedFd::into_file` as an SCM_RIGHTS
+  one;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
   CLOCK_MONOTONIC, the twenty-two DRM requests below, and

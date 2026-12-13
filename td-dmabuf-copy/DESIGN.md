@@ -17,14 +17,14 @@ the compositor bounds, kills and respawns.
 
 ## How it runs
 
-The compositor spawns one helper per client with dmabuf surfaces, as its
-own account, with a cleared environment, standard input a Unix socket to
-the compositor, standard output closed and standard error the
-compositor's. The helper confines itself before it reads anything: no
-new privileges, then a seccomp allow-list (`filter.rs`) that kills the
-process on any call outside it. Sharing the compositor's account, that
-filter is its isolation: it has no network and no filesystem call, and
-reaches only the descriptors it is handed.
+The compositor spawns one helper per client with dmabuf surfaces, as the
+compositor's own account, with a cleared environment, standard input a
+Unix socket to the compositor, standard output `/dev/null` and standard
+error the compositor's. The helper confines itself before it reads
+anything: no new privileges, then a seccomp allow-list (`filter.rs`) that
+kills the process on any call outside it. Sharing the compositor's
+account, that filter is its isolation: it has no network and no
+filesystem call, and reaches only the descriptors it is handed.
 
 The allow-list is the loop's calls and the runtime's beneath them:
 `write` (the reply), `close`, `lseek`, `pwrite64`, `munmap`,
@@ -48,7 +48,10 @@ stride, a count, and sixteen rectangles — sent with exactly two
 descriptors, the dmabuf and the compositor's destination memfd. The
 destination is packed `width * 4` bytes a row, `width * height * 4` in
 all, and sealed against shrinking and growing by the compositor. The
-reply is one byte: zero, or the `Refusal` that stopped the copy.
+compositor sends the record in two halves, the dmabuf with the first and
+the destination with the second; the helper fills one record across reads
+and takes descriptors in the order they arrive. The reply is one byte:
+zero, or the `Refusal` that stopped the copy.
 
 For each request the helper measures both descriptors with `lseek`,
 checks the request against them (`Request::check`: a non-zero size, a
@@ -67,7 +70,10 @@ ends the helper.
 What the helper cannot check is the compositor's obligation: that the
 destination is sealed against resizing (its filter admits no `F_GET_SEALS`
 to read them), and that the compositor reads it only by position, since
-measuring with `lseek` moves both descriptors' shared file offsets.
+measuring with `lseek` moves both descriptors' shared file offsets. The
+compositor meets both (`td-compositor/DESIGN.md`, "A dmabuf is composited
+on the CPU"), and bounds each request, killing and respawning a helper that
+does not answer.
 
 ## Reading write-combined memory
 

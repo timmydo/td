@@ -60,6 +60,15 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-compositor/src/control.rs"),
     ),
     (
+        "copier",
+        include_str!("../../../td-compositor/src/copier.rs"),
+    ),
+    // The copy helper's request, one file with the helper's own.
+    (
+        "copy_wire",
+        include_str!("../../../td-dmabuf-copy/src/wire.rs"),
+    ),
+    (
         "coverage",
         include_str!("../../../td-coverage/src/coverage.rs"),
     ),
@@ -286,6 +295,29 @@ const PULSE: &[(&str, &str)] = &[
     ),
 ];
 
+/// td-dmabuf-copy, the copy helper the compositor spawns from its own
+/// directory for CPU composition of client dmabufs: staged at the crate's
+/// own path and built beside the compositor as `bin/td-dmabuf-copy`.
+const DMABUF_COPY_MAIN: &str = "td-dmabuf-copy/src/main.rs";
+const DMABUF_COPY: &[(&str, &str)] = &[
+    (
+        DMABUF_COPY_MAIN,
+        include_str!("../../../td-dmabuf-copy/src/main.rs"),
+    ),
+    (
+        "td-dmabuf-copy/src/filter.rs",
+        include_str!("../../../td-dmabuf-copy/src/filter.rs"),
+    ),
+    (
+        "td-dmabuf-copy/src/sys.rs",
+        include_str!("../../../td-dmabuf-copy/src/sys.rs"),
+    ),
+    (
+        "td-dmabuf-copy/src/wire.rs",
+        include_str!("../../../td-dmabuf-copy/src/wire.rs"),
+    ),
+];
+
 /// td-std, the heap facade the mounted DEFLATE and PNG encoders, td-font's
 /// sfnt reader, td-coverage's rasterizer, atlas and face, the wire codec and the Unifont reader (and,
 /// in the session tests, td-inflate's gzip.rs) name their types through:
@@ -338,12 +370,18 @@ pub fn recipe() -> Recipe {
         "{src}/td-disks/src",
         "{src}/td-pulse/src",
         "{src}/td-std/src",
+        "{src}/td-dmabuf-copy/src",
     ] {
         steps.push(Step::MkDir {
             path: directory.into(),
         });
     }
-    for (name, source) in STAGED_FILES.iter().chain(PULSE).chain(STD) {
+    for (name, source) in STAGED_FILES
+        .iter()
+        .chain(PULSE)
+        .chain(STD)
+        .chain(DMABUF_COPY)
+    {
         steps.push(Step::WriteFile {
             path: format!("{{src}}/{name}"),
             content: (*source).into(),
@@ -462,6 +500,32 @@ pub fn recipe() -> Recipe {
             ],
         )
         .env("SOURCE_DATE_EPOCH", "1"),
+        // The copy helper, beside the compositor that spawns it from its own
+        // directory (td-dmabuf-copy/DESIGN.md, "How it runs").
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--edition",
+                "2021",
+                "--crate-name",
+                "td_dmabuf_copy",
+                "-C",
+                "opt-level=s",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-C",
+                "panic=abort",
+                "-o",
+                "{out}/bin/td-dmabuf-copy",
+                "{src}/td-dmabuf-copy/src/main.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
         Step::Symlink {
             target: "td-compositor".into(),
             link: "{out}/bin/td-ui-demo".into(),
@@ -479,6 +543,7 @@ pub fn recipe() -> Recipe {
                 "{out}/bin/td-compositor".into(),
                 "{out}/bin/td-ui-demo".into(),
                 "{out}/bin/td-ctl".into(),
+                "{out}/bin/td-dmabuf-copy".into(),
             ],
             exec: true,
         },
@@ -524,6 +589,7 @@ pub fn recipe() -> Recipe {
             "{out}/bin/td-compositor",
             "{out}/bin/td-ui-demo",
             "{out}/bin/td-ctl",
+            "{out}/bin/td-dmabuf-copy",
         ]),
     ]);
 
@@ -756,6 +822,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The copy helper is staged whole — its root and every module it
+    /// declares, as the files on disk — built static with panic=abort into
+    /// the compositor's own bin, required and asserted static, before the
+    /// debug split; the compositor mounts the helper's own request file.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn recipe_builds_the_copy_helper_beside_the_compositor() {
+        let main = DMABUF_COPY
+            .iter()
+            .find_map(|(path, source)| (*path == DMABUF_COPY_MAIN).then_some(*source))
+            .unwrap();
+        let mut declared: Vec<String> = main
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("mod ")?.strip_suffix(';'))
+            .map(|name| format!("td-dmabuf-copy/src/{name}.rs"))
+            .chain(std::iter::once(DMABUF_COPY_MAIN.to_string()))
+            .collect();
+        let mut staged: Vec<String> = DMABUF_COPY
+            .iter()
+            .map(|(path, _)| (*path).to_string())
+            .collect();
+        declared.sort_unstable();
+        staged.sort_unstable();
+        assert_eq!(staged, declared);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for (path, source) in DMABUF_COPY {
+            assert_eq!(
+                std::fs::read_to_string(root.join(path)).unwrap(),
+                *source,
+                "{path}"
+            );
+        }
+        let wire = MODULES
+            .iter()
+            .find_map(|(name, source)| (*name == "copy_wire").then_some(*source))
+            .unwrap();
+        assert_eq!(
+            wire,
+            std::fs::read_to_string(root.join("td-dmabuf-copy/src/wire.rs")).unwrap()
+        );
+        let steps = recipe().steps.unwrap_or_default();
+        let build = steps
+            .iter()
+            .position(|step| match step {
+                Step::Run { argv, .. } => argv.iter().any(|arg| arg == "{out}/bin/td-dmabuf-copy"),
+                _ => false,
+            })
+            .unwrap();
+        let Step::Run { argv, .. } = &steps[build] else {
+            unreachable!()
+        };
+        assert!(argv
+            .iter()
+            .any(|arg| arg == "{src}/td-dmabuf-copy/src/main.rs"));
+        for pair in [
+            ["-C", "panic=abort"],
+            ["-C", "target-feature=+crt-static"],
+            ["--target", "x86_64-unknown-linux-gnu"],
+        ] {
+            assert!(argv.windows(2).any(|window| window == pair), "{pair:?}");
+        }
+        let required = steps
+            .iter()
+            .position(|step| {
+                matches!(step, Step::Require { paths, .. }
+                    if paths.iter().any(|path| path == "{out}/bin/td-dmabuf-copy"))
+            })
+            .unwrap();
+        assert!(build < required);
+        let split = steps
+            .iter()
+            .position(|step| matches!(step, Step::SplitDebugTree { root, .. } if root == "{out}"))
+            .unwrap();
+        assert!(build < split);
+        assert!(steps.iter().skip(split).any(|step| matches!(
+            step,
+            Step::AssertStatic { paths } if paths.iter().any(|path| path == "{out}/bin/td-dmabuf-copy")
+        )));
     }
 
     /// td-pulse is staged whole: every module its root declares, and the

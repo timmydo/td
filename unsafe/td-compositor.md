@@ -13,7 +13,9 @@ in `td-compositor/src/sys.rs` carries `recvmsg(2)` for wl_shm, clipboard
 and demo-client keymap SCM_RIGHTS reception, `close(2)` for discarded
 raw descriptors and owned clipboard endpoints, and `sendmsg(2)` for the
 td-native demo client's wl_shm pool descriptor, the server's wl_keyboard
-keymap descriptor, and the transport selftest. Stable Rust exposes no
+keymap descriptor, the transport selftest, and the copy helper's request
+(`copier.rs`: the record in two sends, the dmabuf plane with the first
+and the destination memfd with the second). Stable Rust exposes no
 stable ancillary-data API. The bounded parser records the first content
 or policy refusal, including an unsupported kind, invalid rights-payload
 width, or negative descriptor, but continues over valid framing. Any
@@ -55,9 +57,24 @@ nor a safe wrapper for this option. It also carries `fcntl(2)` with only
 destination, then restores the exact prior status word. This closes the
 indefinite-write denial of service without holding a registry lock
 across I/O; another command, caller, or flag is an amendment here. The
-surface also carries `ioctl(2)`. The compositor owns no terminal, and
-its allow-list refuses PTY requests like any other. Two requests serve
-the ABSOLUTE pointer: `EVIOCGABS(ABS_X)`/`EVIOCGABS(ABS_Y)`
+one other command is `F_ADD_SEALS=1033`, and the guard admits it only
+with the argument `F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL` (0x2|0x4|0x1):
+`sys::sealed_memfd` seals the copy helper's destination so neither it
+nor the helper can resize it, and no seal can be added after; writing
+stays open, since the helper's copy writes it. The memfd itself is
+x86-64 `memfd_create(2)` (319) through the same `syscall5` body, with
+the name fixed to a static NUL-terminated `td-dmabuf-copy` and the
+flags fixed to `MFD_CLOEXEC|MFD_ALLOW_SEALING|MFD_NOEXEC_SEAL`
+(0x1|0x2|0x8, so the memfd is never executable); the kernel installs the
+descriptor and returns its number, which `ReceivedFd::adopt`
+and its one `into_file` take ownership of as of one SCM_RIGHTS
+installed, before it is sized with `File::set_len` and sealed. Only
+`copier.rs` calls `sealed_memfd`. The helper cannot read seals (its
+filter admits no `F_GET_SEALS`), so the sealing is the compositor's
+obligation, which a host test checks by growing and shrinking the
+result. The surface also carries `ioctl(2)`. The compositor owns no
+terminal, and its allow-list refuses PTY requests like any other. Two
+requests serve the ABSOLUTE pointer: `EVIOCGABS(ABS_X)`/`EVIOCGABS(ABS_Y)`
 (0x80184540/0x80184541), reached only from `input.rs`. A tablet reports
 a position in its own units, so mapping one to a screen needs the
 device's declared range, and nothing but this ioctl reports it — `/sys`
@@ -371,10 +388,12 @@ normative UI-stack specification. Its confinement tests pin the allow
 count, assembly body, syscall numbers, callers, and absence of unsafe
 from every other module; adding another syscall or scoped allow is an
 amendment there AND here. The syscall families are pinned to their
-modules: transport to `client.rs`/`conn.rs`/`server.rs`, absolute axis
+modules: transport to `client.rs`/`conn.rs`/`server.rs` and, for the
+copy helper's request alone, `copier.rs`, absolute axis
 queries and evdev clock selection to `input.rs`, peer authentication to
 `server.rs` and `session.rs`, DRM to `drm.rs`, the dmabuf fence export to
-`server.rs`, `poll` to `fence.rs` (which also makes its wake pipe
+`server.rs`, the copy destination's memfd to `copier.rs`, `poll` to
+`fence.rs` (which also makes its wake pipe
 non-blocking, the one module beside `conn.rs` to reach that wrapper), and
 the monotonic cutoff
 to `runtime.rs`. The runtime has two total `sys::` references to the
