@@ -20,8 +20,9 @@
 //! display keeps the frame the guest went to sleep with across the
 //! suspension and the wake. Pixels cannot tell a settling frame composed
 //! before the sleep from one painted after the wake: the host checks
-//! that the hold shows and then holds, not when a settling frame was
-//! composed.
+//! that the hold shows and then holds, and the login-system guest asks
+//! the compositor's `resume-state` whether any client frame was
+//! submitted before the lock.
 
 use super::update::{ppm, read_capture};
 use super::{qmp_deadline, qmp_json_path, Qmp, QMP_IO_TIMEOUT};
@@ -60,7 +61,7 @@ pub(super) struct Screen<'a> {
 /// seen, for a frame the guest composed before it slept whose flip
 /// completes after the wake (td-compositor/DESIGN.md). Pixels cannot
 /// show when a settling frame was composed, so one painted after the
-/// wake passes too.
+/// wake passes here; the guest's `resume-state` check refuses it.
 pub(super) struct Wake<'a> {
     pub(super) after: &'a str,
     pub(super) holds: Holds<'a>,

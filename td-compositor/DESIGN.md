@@ -8923,9 +8923,15 @@ excluded from every selection, confirmation and field below.
    main runs after each landing, and run by hand before landing any
    change to suspend detection and on toolchain bumps. It shows the lock
    surface before the first post-wake input and nothing but the lock
-   after it first shows; it does not tell a pre-suspend frame from one
-   painted after the resume, so "no new client frame between the resume
-   and the lock" has no system-level guard.
+   after it first shows, and its guest then reads `resume-state` and
+   requires the suspend counted and no client frame submitted while its
+   lock was owed, the system-level guard for "no new client frame
+   between the resume and the lock". The count is taken below the gate
+   in the repaint, the one place the backend paints, so it guards the
+   gate; the confinement tests pin that order and that the gate samples
+   the clocks, which is what makes detection precede a paint. The guard
+   is passive: it counts what was painted, and nothing in the guest
+   forces a client commit inside the wake window.
    On x86 without a TSC that runs in S3 the kernel measures
    sleep with the RTC at one-second resolution, so only suspends longer
    than about three seconds are certain to be detected; TOKEN-LOGIN.md

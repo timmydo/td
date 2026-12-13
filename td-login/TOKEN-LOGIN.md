@@ -1764,7 +1764,9 @@ and the oracle that shows it.
      After the wake the host admits desktop frames (td-vmm's simpledrm
      framebuffer is guest RAM, and a flip queued before the suspend may
      complete after it) until the lock first shows, then only lock
-     pixels, without telling a pre-suspend frame from a fresh one; and
+     pixels, which cannot tell a pre-suspend frame from a fresh one, so
+     the guest then requires the compositor's `resume-state` to count the
+     suspend and no client frame submitted before its lock; and
      the lock surface itself shows before the chord, which
      the guest asks for over ttyS0 as soon as the wake returns; the
      unavailable state, with

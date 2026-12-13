@@ -493,9 +493,10 @@ fn phase_result(result: &BootResult, phase: &str) -> Result<(), String> {
 
 /// After the wake and until the lock first shows: any desktop frame, for
 /// the one the guest composed before it slept, whose queued flip may
-/// complete after the wake (td-compositor/DESIGN.md). Whether it was
-/// composed before the sleep is not checked; the guest's `locked`
-/// request then requires the lock surface before any input.
+/// complete after the wake (td-compositor/DESIGN.md). Pixels do not say
+/// when it was composed; the guest's `locked` request then requires the
+/// lock surface before any input, and its `resume-state` check no client
+/// frame submitted before the lock.
 fn settling_desktop(pixels: &[u8]) -> Result<bool, String> {
     desktop(pixels, &[])
 }
@@ -901,6 +902,17 @@ mod tests {
         // so a resume that leaves the desktop unlocked fails.
         let asked = after.find("host.screen(\"locked\", &[]);").unwrap();
         assert!(asked < after.find("keyboard.").unwrap());
+        // Once the lock shows, and before any input, the compositor's
+        // count: this suspend, and no client frame before its lock.
+        let counted = after
+            .find("assert_eq!(\n        resume_state(),\n        (resumes + 1, 0),")
+            .unwrap();
+        assert!(asked < counted && counted < after.find("keyboard.").unwrap());
+        assert!(suspend
+            .split("fs::write(\"/sys/power/state\", b\"mem\").unwrap();")
+            .next()
+            .unwrap()
+            .contains("let (resumes, _) = resume_state();"));
         let order = fixture::login_system_screens("locked");
         assert_eq!(
             order.get(order.len() - 2..),

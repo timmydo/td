@@ -164,7 +164,9 @@ it suspends the guest to RAM, waits for td-vmm's report, holds it for 10
 seconds and wakes it over the control socket. After the wake it admits
 desktop frames only until the lock palette first shows, then only the
 lock palette, and it requires the lock surface itself before the guest's
-first input. Run it directly with
+first input; the guest then requires the compositor's `resume-state` to
+count the suspend and no client frame submitted before its lock. Run it
+directly with
 `td-recipe-eval native-login-system /absolute/path/to/td-vmm`. The
 `native-secret` step boots the credential authority, login-key worker,
 paired login desktop, TPM and HID guests, each in a fresh diskless or

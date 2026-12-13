@@ -295,6 +295,35 @@ fn compositor() -> Option<u32> {
     }
 }
 
+/// The compositor's `resume-state`, asked as the session's user over its
+/// control socket: the suspends its generation has seen and the client
+/// frames it submitted while the last one's lock was owed.
+fn resume_state() -> (u64, u64) {
+    let output = Command::new("/bin/td-login")
+        .args(["exec-as", "tester", "--", "/bin/td-ctl", "--socket"])
+        .args([CONTROL_SOCKET, "resume-state"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "resume-state: {}: {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply = String::from_utf8(output.stdout).unwrap();
+    let counts = reply
+        .strip_suffix('\n')
+        .and_then(|line| line.strip_prefix("resumes "))
+        .and_then(|rest| rest.split_once(" frames "))
+        .and_then(|(resumes, frames)| Some((resumes.parse().ok()?, frames.parse().ok()?)));
+    counts.unwrap_or_else(|| panic!("resume-state: {reply:?}"))
+}
+
+/// The compositor's control socket, which answers `td-ctl` for the
+/// session's user.
+const CONTROL_SOCKET: &str = "/run/td-compositor/1000/td-control";
+
 /// The authority's live login workers.
 fn workers(authority: u32) -> Vec<u32> {
     processes()
@@ -1732,10 +1761,12 @@ fn suspensions() -> u64 {
 /// suspended, holds it and wakes it. simpledrm's framebuffer is guest
 /// RAM, so the display keeps the desktop it slept with; after the wake
 /// the host admits desktop frames (for one composed before the sleep)
-/// only until the lock first shows, then only lock pixels. The guest asks for
-/// `locked` as soon as it wakes, which must show before any input. The
-/// chord's first report is the keyboard's first input after the wake, and it
-/// starts the boot's one login worker since before the suspend, which
+/// only until the lock first shows, then only lock pixels. The guest
+/// asks for `locked` as soon as it wakes, which must show before any
+/// input, and then the compositor's `resume-state`, which must count
+/// this suspend and no client frame submitted before its lock. The
+/// chord's first report is the keyboard's first input after the wake,
+/// and it starts the boot's one login worker since before the suspend, which
 /// the chord does only on a locked session, under the same compositor
 /// and authority: the session was locked when the first post-wake input
 /// was routed, in the same generation.
@@ -1756,6 +1787,7 @@ fn suspend(host: &mut Host, keyboard: &mut Keyboard, key: &Virtual) {
         .unwrap()
         .contains("[deep]"));
     let before = suspensions();
+    let (resumes, _) = resume_state();
     host.screen("asleep", &[]);
     assert!(workers(asleep_authority).is_empty(), "a live login worker");
     assert_eq!(recorder.workers(), 0, "a login worker before the suspend");
@@ -1764,6 +1796,14 @@ fn suspend(host: &mut Host, keyboard: &mut Keyboard, key: &Virtual) {
     // The lock surface itself, seen before any input: the request goes
     // over ttyS0, so the chord is still the first input after the wake.
     host.screen("locked", &[]);
+    // The compositor saw this suspend, and submitted no client frame
+    // between it and the lock (td-compositor/DESIGN.md item 7). Asked
+    // over the control socket, which is not input.
+    assert_eq!(
+        resume_state(),
+        (resumes + 1, 0),
+        "the suspend seen, and no client frame before its lock"
+    );
     // The whole chord in one report, so one evdev frame and one batch:
     // hid-input reports the modifier usages before the key array, so
     // Ctrl and Alt are held when Escape is read.

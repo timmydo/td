@@ -3139,9 +3139,13 @@ the compositor composed before the sleep may still reach it, as a flip
 queued before the suspend can complete after it (td-compositor/DESIGN.md).
 The host admits any desktop frame after the wake until the lock palette
 first shows, and from then on only the lock palette. Pixels cannot show
-when a frame was composed, so a desktop freshly painted after the wake
-and followed by the lock would pass: this oracle does not check that no
-client frame is painted between the resume and the lock. Before the chord, as soon as the
+when a frame was composed, so the guest asks the compositor instead:
+once the lock shows it reads `td-ctl resume-state` as the session's
+user and requires this suspend counted and no client frame submitted
+while its lock was owed (td-compositor/DESIGN.md, "Session lock and
+login-key entry" item 7). That count is passive: the desktop then is
+an idle terminal and the status bar, and nothing forces a client commit
+inside the wake window. Before the chord, as soon as the
 sleep write returns, the guest asks for `locked` over ttyS0, which is not
 input, so the lock surface itself must show before any input and a
 resume that leaves the desktop unlocked fails within the screen's 60
