@@ -118,6 +118,7 @@ pub mod filter;"#;
             "charts.rs",
             "chrome.rs",
             "confirmations.rs",
+            "digits.rs",
             "editor.rs",
             "editor_clipboard.rs",
             "editor_dialog.rs",

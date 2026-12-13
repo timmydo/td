@@ -7,6 +7,7 @@
 pub mod charts;
 pub mod chrome;
 pub mod confirmations;
+mod digits;
 pub mod editor;
 pub mod editor_clipboard;
 pub mod editor_dialog;

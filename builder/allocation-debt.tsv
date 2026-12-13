@@ -4277,7 +4277,6 @@ td-widgets/src/editor_fill.rs	unchecked-growth-or-clone	5
 td-widgets/src/editor_model.rs	allocating-conversion	4
 td-widgets/src/editor_model.rs	heap-owner	2
 td-widgets/src/editor_model.rs	unchecked-growth-or-clone	14
-td-widgets/src/editor_render.rs	allocating-conversion	2
 td-widgets/src/entry_model.rs	allocating-conversion	7
 td-widgets/src/entry_model.rs	heap-owner	1
 td-widgets/src/entry_model.rs	unchecked-growth-or-clone	1

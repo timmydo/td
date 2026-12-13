@@ -4308,6 +4308,8 @@ error before the model changes.
 transfer buffer. A refused reservation returns `Limit`.
 The scene formats the status into fixed inline storage sized for the
 longest profile and line ending, with room for both decimal positions.
+The gutter measures and emits line numbers with the same allocation-free
+decimal iterator the finder uses for entry counts.
 `History::find_in` admits the next history entry and search command
 before dispatch. Refusal leaves the selection and wrap state intact.
 `Close` keeps up to 64 captured revisions and their discard decisions

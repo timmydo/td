@@ -9,6 +9,7 @@
 //! here reads a file, a clock or the environment.
 
 use crate::chrome::{Field, Item, List, TextEntry, ROW};
+use crate::digits::Digits;
 use crate::filter;
 use td_draw::palette::{BORDER, CHROME, INK, LINE_NUMBER};
 use td_draw::{text_run, Draw, GlyphStyle, Primitive, Rect, Surface};
@@ -899,32 +900,6 @@ fn fill(rect: Rect, color: u32, damage: Rect, sink: &mut dyn FnMut(Draw)) {
             clip: area,
             primitive: Primitive::Fill { rect: area, color },
         });
-    }
-}
-
-/// A number's decimal digits as characters, without allocating.
-struct Digits {
-    value: usize,
-    divisor: usize,
-}
-impl Digits {
-    fn new(value: usize) -> Self {
-        let mut divisor = 1;
-        while value / divisor >= 10 {
-            divisor *= 10;
-        }
-        Self { value, divisor }
-    }
-}
-impl Iterator for Digits {
-    type Item = char;
-    fn next(&mut self) -> Option<char> {
-        if self.divisor == 0 {
-            return None;
-        }
-        let digit = (self.value / self.divisor) % 10;
-        self.divisor /= 10;
-        char::from_digit(digit as u32, 10)
     }
 }
 

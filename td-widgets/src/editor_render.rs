@@ -2,6 +2,7 @@
 //! the deterministic draw stream a `td_ui::raster::Raster` paints.
 
 use crate::chrome::{self, Bar, Block, Status, Strip};
+use crate::digits::Digits;
 use crate::editor_error::{Error, Result};
 use crate::editor_keys::Profile;
 use crate::editor_layout::{
@@ -14,7 +15,6 @@ use td_draw::palette::{
 };
 use td_draw::{text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Scrollbar, Surface};
 use td_font::prose::Scale;
-use td_std::string::ToString;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Geometry {
@@ -156,7 +156,7 @@ impl Geometry {
     }
     /// A gutter wide enough for `lines` line numbers, or none.
     pub fn with_line_numbers(mut self, lines: Option<usize>) -> Self {
-        self.gutter_columns = lines.map_or(0, |n| n.to_string().len().max(2) + 1);
+        self.gutter_columns = lines.map_or(0, |n| Digits::new(n).len().max(2) + 1);
         self
     }
     pub fn gutter(self) -> Rect {
@@ -628,13 +628,14 @@ impl<'a> Scene<'a> {
                 .enumerate()
             {
                 if index >= self.view.origin.row && first {
-                    let label = number.to_string();
+                    let label = Digits::new(number);
+                    let width = label.len();
                     let s = self.geometry.scale.value();
                     self.label(
-                        label.chars(),
+                        label,
                         (
                             gutter.x + i64::from(gutter.width)
-                                - ((label.len() + 1) * CELL_WIDTH * s) as i64,
+                                - ((width + 1) * CELL_WIDTH * s) as i64,
                             gutter.y + ((index - self.view.origin.row) * CELL_HEIGHT * s) as i64,
                         ),
                         gutter,
