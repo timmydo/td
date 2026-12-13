@@ -181,8 +181,8 @@ buffers cost, per kind"). A ceiling that summed host and device bytes
 would add different things; one that kept counting only host bytes
 would be unbounded in the resource that ran out, and neither is a
 decision an accessor can make for it. The cap per outstanding lifetime
-is that device limit once leases charge what they hold, not a count of
-holdings: what an outstanding lease costs is memory.
+is that device limit, which leases charge once per held buffer, not a
+count of holdings: what an outstanding lease costs is memory.
 
 The output-backend row: `td-compositor/src/output.rs` holds
 `OutputBackend`, implemented by fbdev's `Framebuffer` and by the KMS
@@ -338,20 +338,23 @@ encoder cannot drive, and it is silent, because ids are small integers
 too. A test pins the distinction on a list whose ids and indexes
 deliberately disagree.
 
-The leases row is not built: there are no leases and no completion, and td still
-gives a buffer back the moment it stops needing the bytes — because it
+The leases row: a dmabuf committed to a tile, popup, subsurface or
+role-less surface is leased by the runtime rather than given back at its
+commit. The commit
+step and every surface that shows the buffer hold a token of the lease;
+when none is left the lease waits for the paint that renders the scene
+without the buffer to be on glass, then returns its device charge and
+hands the buffer to the client's configure worker to give back. A copy is
+still given back the moment td stops needing the bytes — because it
 copied them, because it declined to keep them, because a newer commit
-replaced them, or because the surface or subsurface went away. td does
-already hold one uncopied: a synchronized subsurface's buffer waits from
-its own commit until td applies, replaces or discards it, so a client's
-buffer already crosses that gap without anything calling it a lease.
-`td-compositor/DESIGN.md`'s subsurface section is the one place the ends
-of that hold are listed. td still decides the moment itself, in one
-function, `give_back_buffer`, so the dmabuf answer has one place to go.
-After dmabuf a dropped buffer stops being a protocol discourtesy and
-becomes retained GPU memory. `td-compositor/DESIGN.md` carries the
-serial check the release sites share and the three paths that
-deliberately release nothing.
+replaced them, or because the surface or subsurface went away — and a
+synchronized subsurface's uncopied buffer still waits in its cache, which
+is the client's state and holds no lease. `give_back_buffer` decides a
+release on the dispatch thread and the worker's `give_back_from_worker`
+makes the same serial check against the client's shared buffer
+registrations. `td-compositor/DESIGN.md` ("A dmabuf is leased") carries
+the design, the serial check the release sites share and the three paths
+that deliberately release nothing.
 
 Three seams are already right and must stay: `Scene::render` is pure
 bytes-in-bytes-out and needs nothing; the output backends
@@ -612,16 +615,24 @@ keeps one reference-counted handle per dmabuf.
 
 **Leases.** This is the leases row (see "The software-phase seams").
 
-- A dmabuf is held while it is the surface's current or pending buffer.
+- A dmabuf is held while it is the surface's current or pending buffer:
+  every commit step that will place it and every surface that shows it
+  holds a token of its lease.
 - After it is replaced, it is held until every placement that read it
-  has finished: the flip that replaced it has completed, the `td-gpu`
+  has finished: the paint that renders the scene without it is on glass
+  (for KMS, the flip that replaced it has completed), the `td-gpu`
   submission that sampled it has signalled, and the copy helper's copy
-  is done.
-- `give_back_buffer` remains the one release function.
+  is done. The first is built; the other two arrive with their
+  placements.
+- `give_back_buffer` decides every release on the client's dispatch
+  thread; a lease's is sent by the client's configure worker with the
+  same serial check, since the dispatch thread may be blocked on a
+  client that sends nothing.
 - The per-lifetime cap is device memory. `BufferCharge` carries
   `device_bytes`, each dmabuf's size, and each of the four ceiling sites
   states its device limit (`td-compositor/DESIGN.md`, "What buffers
-  cost, per kind"). Leases charge each held buffer once, until they end.
+  cost, per kind"). Leases charge each held buffer once, until they end,
+  however many surfaces show it.
 
 ## Atomic KMS and planes
 

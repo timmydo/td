@@ -24,7 +24,9 @@
 //! The one question a dmabuf cannot answer without a mapping — give me linear
 //! CPU bytes — says so in its return type rather than by convention.
 
+use std::ops::Deref;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use crate::output::{Fourcc, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888};
 
@@ -459,10 +461,32 @@ pub enum SurfaceBuffer {
     /// Client bytes copied out of a `wl_shm` pool. td owns the copy, so the
     /// client's buffer is released at commit and its lifetime ends there.
     Shm(ShmSnapshot),
-    /// A client's GPU buffer, which td holds rather than copies. Nothing
-    /// constructs one before `zwp_linux_dmabuf_v1` is advertised.
-    #[allow(dead_code)]
-    Dmabuf(DmabufBuffer),
+    /// A client's GPU buffer, which td holds rather than copies, with the
+    /// lease that holds it. Nothing constructs one over the wire before
+    /// `zwp_linux_dmabuf_v1` is advertised.
+    Dmabuf(HeldDmabuf),
+}
+
+/// What holds a client's dmabuf for td. Every surface that shows the
+/// buffer, and every commit step that will, keeps a clone; the runtime's
+/// lease on the buffer ends once the last one is gone and the paint that
+/// stopped showing it is on glass (`Runtime::lease_dmabuf`).
+pub struct LeaseToken;
+
+/// A dmabuf as a surface holds it: the buffer, shared with every other
+/// holder of the same client buffer, and the lease token, when the runtime
+/// leased it.
+pub struct HeldDmabuf {
+    buffer: Arc<DmabufBuffer>,
+    _lease: Option<Arc<LeaseToken>>,
+}
+
+impl Deref for HeldDmabuf {
+    type Target = DmabufBuffer;
+
+    fn deref(&self) -> &DmabufBuffer {
+        &self.buffer
+    }
 }
 
 /// What a committed buffer became: a surface of its own, or new bytes in
@@ -499,11 +523,14 @@ impl Surface {
         }
     }
 
-    /// A surface holding a client's dmabuf.
-    #[allow(dead_code)]
-    pub fn dmabuf(buffer: DmabufBuffer) -> Surface {
+    /// A surface holding a client's dmabuf, and the lease's token for as
+    /// long as the surface lives.
+    pub fn dmabuf(buffer: Arc<DmabufBuffer>, lease: Option<Arc<LeaseToken>>) -> Surface {
         Surface {
-            buffer: SurfaceBuffer::Dmabuf(buffer),
+            buffer: SurfaceBuffer::Dmabuf(HeldDmabuf {
+                buffer,
+                _lease: lease,
+            }),
         }
     }
 
@@ -651,19 +678,43 @@ impl Surface {
     /// over `/dev/null`: the descriptor is held and never read.
     #[cfg(test)]
     pub(crate) fn dmabuf_for_test(width: usize, height: usize, device_bytes: usize) -> Surface {
+        Surface::dmabuf(
+            Arc::new(DmabufBuffer::for_test(width, height, device_bytes)),
+            None,
+        )
+    }
+}
+
+impl DmabufBuffer {
+    /// A packed XRGB8888 dmabuf in an allocation of `device_bytes`, over
+    /// `/dev/null`: the descriptor is held and never read.
+    #[cfg(test)]
+    pub(crate) fn for_test(width: usize, height: usize, device_bytes: usize) -> DmabufBuffer {
         let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
         let stride = u32::try_from(width * SHM_BYTES_PER_PIXEL).unwrap();
         let plane = DmabufPlane::new(fd, 0, stride, u64::try_from(device_bytes).unwrap());
-        Surface::dmabuf(
-            DmabufBuffer::new(
-                width,
-                height,
-                DRM_FORMAT_XRGB8888,
-                DRM_FORMAT_MOD_LINEAR,
-                [Some(plane), None, None, None],
-            )
-            .unwrap(),
+        DmabufBuffer::new(
+            width,
+            height,
+            DRM_FORMAT_XRGB8888,
+            DRM_FORMAT_MOD_LINEAR,
+            [Some(plane), None, None, None],
         )
+        .unwrap()
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// What holding this dmabuf costs: its whole allocation, in device
+    /// memory.
+    pub fn charge(&self) -> BufferCharge {
+        BufferCharge::dmabuf(self.device_bytes)
     }
 }
 
@@ -967,7 +1018,7 @@ mod tests {
             one(plane(0, 32, 4096)),
         )
         .unwrap();
-        let surface = Surface::dmabuf(buffer);
+        let surface = Surface::dmabuf(Arc::new(buffer), None);
         let charge = surface.charge();
         assert_eq!(charge, BufferCharge::dmabuf(4096));
         assert_eq!(charge.host_bytes(), 0);
@@ -1014,7 +1065,9 @@ mod tests {
                 DRM_FORMAT_MOD_LINEAR,
                 one(plane(0, 12, 24)),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
+            None,
         );
         let mut alpha = Surface::dmabuf(
             dmabuf(
@@ -1024,7 +1077,9 @@ mod tests {
                 DRM_FORMAT_MOD_LINEAR,
                 one(plane(0, 12, 24)),
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
+            None,
         );
         assert_eq!((opaque.width(), opaque.height()), (3, 2));
         assert_eq!(opaque.format(), DRM_FORMAT_XRGB8888.value());

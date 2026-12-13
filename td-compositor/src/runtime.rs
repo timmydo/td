@@ -1,4 +1,4 @@
-use crate::buffer::{BufferCharge, Contents, DamageRegion, Surface};
+use crate::buffer::{BufferCeiling, BufferCharge, Contents, DamageRegion, LeaseToken, Surface};
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::configure::ConfigureTracker;
 use crate::control::ControlSnapshot;
@@ -20,7 +20,7 @@ use crate::pointer::{
 };
 use crate::scene::{
     BandPress, CursorIdentity, CursorRequest, Fraction, PlaneCursor, PopupConstraint,
-    PopupPlacement, Scene, SharedInputRegion, SurfaceKey, WindowGeometry,
+    PopupPlacement, Scene, SharedInputRegion, SurfaceKey, WindowGeometry, MAX_SCENE_DEVICE_BYTES,
 };
 use crate::screenshot::{Capture, Destination, Job, ScreenshotAction};
 use std::io::Write;
@@ -34,6 +34,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+/// Client dmabufs td holds at once for one client. Device memory is what
+/// the client's ceiling bounds; this bounds the table, since a dmabuf can be
+/// a single page.
+pub(crate) const MAX_CLIENT_LEASES: usize = 64;
+
+/// One held client dmabuf: applications/hardware-rendering.md's lease.
+/// Held while any surface shows the buffer or any commit step will
+/// (`LeaseToken`), then until the paint that stopped showing it is on
+/// glass, and given back then.
+struct Lease {
+    object: u32,
+    serial: u64,
+    token: std::sync::Weak<LeaseToken>,
+    charge: BufferCharge,
+    /// The first paint without the buffer, once nothing holds it.
+    due: Option<u64>,
+}
+
+/// `charge` plus what `leases` hold, refused only on overflow.
+fn lease_total<'a>(
+    leases: impl Iterator<Item = &'a Lease>,
+    charge: BufferCharge,
+) -> Result<BufferCharge, String> {
+    let mut total = charge;
+    for lease in leases {
+        total = total
+            .checked_add(lease.charge)
+            .ok_or_else(|| "dmabuf lease accounting overflow".to_string())?;
+    }
+    Ok(total)
+}
 
 pub(crate) const MAX_PENDING_KEYBOARD_DELIVERIES: usize = 64;
 pub(crate) const MIN_APPLICATION_CONTENT_PIXELS: usize = 4_096;
@@ -929,6 +961,12 @@ pub struct Runtime {
     /// table is bounded by the clients' live objects.
     surface_generations: BTreeMap<SurfaceKey, u64>,
     next_surface_generation: u64,
+    /// Each client's held dmabufs (`lease_dmabuf`), at most
+    /// `MAX_CLIENT_LEASES` a client.
+    leases: BTreeMap<u64, Vec<Lease>>,
+    /// Buffers whose leases ended, waiting for the client's configure
+    /// worker to give them back.
+    lease_releases: BTreeMap<u64, VecDeque<(u32, u64)>>,
     /// The window a press picked up, held until the button is released.
     /// Nothing in the pointer model carries it: neither press a drag begins
     /// with is delivered, so no client is told any of this.
@@ -1187,6 +1225,8 @@ impl Runtime {
             client_resources: BTreeMap::new(),
             surface_generations: BTreeMap::new(),
             next_surface_generation: 1,
+            leases: BTreeMap::new(),
+            lease_releases: BTreeMap::new(),
             dragging: None,
             launcher_button: false,
             pointer_in_margin: false,
@@ -1297,6 +1337,9 @@ impl Runtime {
         self.headless_commits.remove(&client);
         self.surface_generations
             .retain(|key, _| key.client != client);
+        // A departed client is owed nothing back.
+        self.leases.remove(&client);
+        self.lease_releases.remove(&client);
     }
 
     /// Whether `client` is still connected, which a commit transaction
@@ -1342,6 +1385,125 @@ impl Runtime {
     /// step recorded for it is one no later surface on the key is given.
     pub(crate) fn forget_surface(&mut self, key: SurfaceKey) {
         self.surface_generations.remove(&key);
+    }
+
+    /// Hold a client's dmabuf for a commit that will place it, charging its
+    /// device bytes once per buffer however many surfaces show it. A buffer
+    /// already leased — shown elsewhere, or replaced and waiting for the
+    /// paint that stopped showing it — is held again without a second
+    /// charge, and a lease that was ending stops ending, so nothing is given
+    /// back for it.
+    ///
+    /// Refused past `MAX_CLIENT_LEASES` buffers, past the client's own
+    /// device ceiling, or past `MAX_SCENE_DEVICE_BYTES` across every client.
+    pub(crate) fn lease_dmabuf(
+        &mut self,
+        client: u64,
+        object: u32,
+        serial: u64,
+        charge: BufferCharge,
+        ceiling: BufferCeiling,
+    ) -> Result<Arc<LeaseToken>, String> {
+        let leases = self.leases.entry(client).or_default();
+        if let Some(lease) = leases.iter_mut().find(|lease| lease.serial == serial) {
+            lease.due = None;
+            lease.object = object;
+            if let Some(token) = lease.token.upgrade() {
+                return Ok(token);
+            }
+            let token = Arc::new(LeaseToken);
+            lease.token = Arc::downgrade(&token);
+            return Ok(token);
+        }
+        if leases.len() >= MAX_CLIENT_LEASES {
+            return Err(format!(
+                "client exceeded the {MAX_CLIENT_LEASES} held-dmabuf limit"
+            ));
+        }
+        let client_total = lease_total(leases.iter(), charge)?;
+        let scene_total = lease_total(self.leases.values().flatten(), charge)?;
+        let scene = BufferCeiling {
+            host_bytes: usize::MAX,
+            device_bytes: MAX_SCENE_DEVICE_BYTES,
+        };
+        for (total, ceiling, holder) in [
+            (client_total, ceiling, "client"),
+            (scene_total, scene, "scene"),
+        ] {
+            if !total.fits(ceiling) {
+                let (needed, kind, limit) = total.exceeded(ceiling);
+                return Err(format!(
+                    "{holder} surfaces need {needed}{kind} bytes, exceeding {limit}"
+                ));
+            }
+        }
+        // A lease that ended and whose release the worker has not taken
+        // yet: the buffer is busy again, so that release is not owed.
+        if let Some(releases) = self.lease_releases.get_mut(&client) {
+            releases.retain(|(_, released)| *released != serial);
+        }
+        let token = Arc::new(LeaseToken);
+        self.leases.entry(client).or_default().push(Lease {
+            object,
+            serial,
+            token: Arc::downgrade(&token),
+            charge,
+            due: None,
+        });
+        Ok(token)
+    }
+
+    /// What `client`'s leases hold, which its device ceiling bounds.
+    #[cfg(test)]
+    pub(crate) fn leased_bytes(&self, client: u64) -> usize {
+        self.leases.get(&client).map_or(0, |leases| {
+            leases.iter().map(|lease| lease.charge.device_bytes()).sum()
+        })
+    }
+
+    /// Notice every lease nothing holds any more, and end those whose paint
+    /// is on glass: the paint that first rendered the scene without the
+    /// buffer, so no frame in flight still shows it. Their buffers go to
+    /// the client's configure worker to give back.
+    fn collect_leases(&mut self) {
+        let due = self.current_epoch();
+        let on_glass = self.on_glass;
+        let mut ended = false;
+        for (client, leases) in &mut self.leases {
+            let mut released = false;
+            leases.retain_mut(|lease| {
+                if lease.token.strong_count() > 0 {
+                    lease.due = None;
+                    return true;
+                }
+                if *lease.due.get_or_insert(due) > on_glass {
+                    return true;
+                }
+                let releases = self.lease_releases.entry(*client).or_default();
+                if !releases.contains(&(lease.object, lease.serial)) {
+                    releases.push_back((lease.object, lease.serial));
+                }
+                released = true;
+                false
+            });
+            ended |= released;
+        }
+        self.leases.retain(|_, leases| !leases.is_empty());
+        if ended {
+            // Coalesced: a full channel means a wake is already owed.
+            for client in self.lease_releases.keys() {
+                if let Some(subscriber) = self.subscribers.get(client) {
+                    let _ = subscriber.wake.try_send(());
+                }
+            }
+        }
+    }
+
+    /// The buffers whose leases ended, for the configure worker to give
+    /// back: each as the object it was attached as and the serial that
+    /// proves the id still names it.
+    pub(crate) fn take_lease_releases(&mut self, client: u64) -> VecDeque<(u32, u64)> {
+        self.lease_releases.remove(&client).unwrap_or_default()
     }
 
     pub(crate) fn set_launcher_authority(&mut self, available: bool) {
@@ -1935,6 +2097,7 @@ impl Runtime {
         self.presented.publish(epoch);
         self.publish_presented_evidence();
         self.wake_paced_callbacks();
+        self.collect_leases();
     }
 
     /// A completed flip supplies its own pacing. Between flips, use the
@@ -3067,6 +3230,9 @@ impl Runtime {
         offset: (i32, i32),
     ) -> Result<(), String> {
         let contents = self.scene.commit_cursor(key, image);
+        // A cursor declines a dmabuf, so a role-less surface's leased one
+        // promoted here may have just lost its last holder.
+        self.collect_leases();
         if self.scene.offset_cursor(key, offset) || contents {
             self.repaint()?;
             self.publish_application_cursor()?;
@@ -3173,6 +3339,9 @@ impl Runtime {
         } else {
             Ok(())
         };
+        // After the paint is requested, so a buffer this transaction stopped
+        // showing waits for the paint that renders the scene without it.
+        self.collect_leases();
         if let Err(error) = painted {
             failures.push(error);
         }
@@ -9700,6 +9869,88 @@ mod tests {
             .iter()
             .filter(|call| matches!(call, crate::drm::testing::CrtcCall::Flip { .. }))
             .count()
+    }
+
+    /// A lease nothing holds ends with the paint that stopped showing its
+    /// buffer, not before: on a queued backend that is the flip's
+    /// completion. Held again before then, it does not end at all.
+    #[test]
+    fn a_lease_ends_when_the_paint_without_its_buffer_is_on_glass() {
+        let (chain, _log) = crate::drm::testing::chain(120, 80);
+        let mut runtime = Runtime::new(chain);
+        runtime
+            .register_client_resources(1, Arc::new(ClientResourceHighWater::default()))
+            .unwrap();
+        let key = SurfaceKey {
+            client: 1,
+            object: 1,
+        };
+        let ceiling = BufferCeiling {
+            host_bytes: usize::MAX,
+            device_bytes: usize::MAX,
+        };
+        let buffer = Arc::new(crate::buffer::DmabufBuffer::for_test(8, 8, 4096));
+        let show = |runtime: &mut Runtime, serial| {
+            let token = runtime
+                .lease_dmabuf(1, 60, serial, buffer.charge(), ceiling)
+                .unwrap();
+            runtime.begin_compound_commit().unwrap();
+            runtime
+                .commit(key, Surface::dmabuf(Arc::clone(&buffer), Some(token)))
+                .unwrap();
+            runtime.finish_compound_commit().unwrap();
+        };
+        let replace = |runtime: &mut Runtime, color| {
+            runtime.begin_compound_commit().unwrap();
+            runtime.commit(key, surface(color)).unwrap();
+            runtime.finish_compound_commit().unwrap();
+        };
+        show(&mut runtime, 7);
+        let first = crate::drm::FIRST_FLIP;
+        runtime.output_event(OutputEvent::Presented(first)).unwrap();
+        assert_eq!(runtime.leased_bytes(1), 4096);
+
+        replace(&mut runtime, [1, 2, 3, 0]);
+        assert!(runtime.take_lease_releases(1).is_empty(), "before its flip");
+        assert_eq!(runtime.leased_bytes(1), 4096);
+        runtime
+            .output_event(OutputEvent::Presented(first.next()))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .take_lease_releases(1)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(60, 7)]
+        );
+        assert_eq!(runtime.leased_bytes(1), 0);
+
+        // Shown, replaced, and shown again before the replacing flip lands:
+        // the buffer is busy throughout and nothing is given back.
+        show(&mut runtime, 8);
+        runtime
+            .output_event(OutputEvent::Presented(first.next().next()))
+            .unwrap();
+        replace(&mut runtime, [4, 5, 6, 0]);
+        show(&mut runtime, 8);
+        for frame in [
+            first.next().next().next(),
+            first.next().next().next().next(),
+        ] {
+            runtime.output_event(OutputEvent::Presented(frame)).unwrap();
+        }
+        assert!(runtime.take_lease_releases(1).is_empty());
+        assert_eq!(runtime.leased_bytes(1), 4096);
+
+        // Ended, and committed again before the worker took the release:
+        // the release is no longer owed.
+        replace(&mut runtime, [7, 8, 9, 0]);
+        let next = first.next().next().next().next().next();
+        runtime.output_event(OutputEvent::Presented(next)).unwrap();
+        assert_eq!(runtime.leased_bytes(1), 0);
+        show(&mut runtime, 8);
+        assert!(runtime.take_lease_releases(1).is_empty());
+        assert_eq!(runtime.leased_bytes(1), 4096);
     }
 
     /// One flip at a time. A paint requested while one is in flight is OWED,

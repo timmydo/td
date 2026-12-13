@@ -1,10 +1,11 @@
 use crate::buffer::{
-    BufferCeiling, BufferCharge, Contents, DamageRect, DamageRegion, ShmSnapshot, Surface,
-    SHM_BYTES_PER_PIXEL,
+    BufferCeiling, BufferCharge, Contents, DamageRect, DamageRegion, DmabufBuffer, ShmSnapshot,
+    Surface, SHM_BYTES_PER_PIXEL,
 };
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::commit::{
-    self, Attached, CommitEffect, CommitStep, SubsurfaceStep, SurfaceAction, SurfaceStep, Target,
+    self, Attached, AttachedBuffer, CommitEffect, CommitStep, SubsurfaceStep, SurfaceAction,
+    SurfaceStep, Target,
 };
 use crate::configure::{Configure, ConfigureTracker, ToplevelState, ViewStatus};
 use crate::keyboard::{KeyboardEvent, KeyboardSnapshot, XKB_KEYMAP};
@@ -330,6 +331,58 @@ enum PendingBuffer {
         buffer: Buffer,
         offset: (i32, i32),
     },
+    Dmabuf {
+        object: u32,
+        buffer: DmabufObject,
+        offset: (i32, i32),
+    },
+}
+
+impl PendingBuffer {
+    /// Whether this attaches a buffer, of either kind, rather than detaching.
+    fn attaches(&self) -> bool {
+        !matches!(self, PendingBuffer::Detach { .. })
+    }
+
+    /// The attached buffer's width and height.
+    fn dimensions(&self) -> Option<(usize, usize)> {
+        match self {
+            PendingBuffer::Detach { .. } => None,
+            PendingBuffer::Buffer { buffer, .. } => Some((buffer.width, buffer.height)),
+            PendingBuffer::Dmabuf { buffer, .. } => {
+                Some((buffer.buffer.width(), buffer.buffer.height()))
+            }
+        }
+    }
+
+    /// The buffer a commit would have to give back, as its object and serial.
+    fn attached_buffer(&self) -> Option<(u32, u64)> {
+        match self {
+            PendingBuffer::Detach { .. } => None,
+            PendingBuffer::Buffer { object, buffer, .. } => Some((*object, buffer.serial)),
+            PendingBuffer::Dmabuf { object, buffer, .. } => Some((*object, buffer.serial)),
+        }
+    }
+}
+
+/// A client's dmabuf `wl_buffer`: the buffer, shared by every commit and
+/// surface that holds it, and the serial a release is addressed by.
+/// Nothing creates one over the wire while `zwp_linux_dmabuf_v1` is not
+/// advertised.
+#[derive(Clone)]
+pub(crate) struct DmabufObject {
+    serial: u64,
+    buffer: Arc<DmabufBuffer>,
+}
+
+impl DmabufObject {
+    #[cfg(test)]
+    fn new(buffer: DmabufBuffer) -> DmabufObject {
+        DmabufObject {
+            serial: NEXT_BUFFER_SERIAL.fetch_add(1, Ordering::Relaxed),
+            buffer: Arc::new(buffer),
+        }
+    }
 }
 
 /// The role object an xdg_surface has been given. It is the whole of what
@@ -546,6 +599,9 @@ enum Object {
     Shm,
     Pool(Pool),
     Buffer(Buffer),
+    /// A dmabuf `wl_buffer`, which only tests construct.
+    #[allow(dead_code)]
+    Dmabuf(DmabufObject),
     Surface(SurfaceState),
     Callback,
     Output {
@@ -958,6 +1014,8 @@ struct Client {
     /// Storage for the commit transaction being decided and applied,
     /// empty between commits and kept for the next.
     commit_steps: Vec<CommitStep>,
+    /// This client's live `wl_buffer`s, for its configure worker's releases.
+    buffers: BufferRegistrations,
     /// Pending stack per parent surface, bottom to top. `None` is the parent
     /// itself; child entries name wl_surface objects rather than protocol ids.
     subsurface_stacks: BTreeMap<u32, Vec<Option<u32>>>,
@@ -1125,6 +1183,7 @@ fn configure_worker(
     outbound: Arc<Mutex<Outbound>>,
     client: u64,
     pending_deletes: PendingDeletes,
+    buffers: BufferRegistrations,
 ) -> Result<(), String> {
     let mut deadline: Option<Instant> = None;
     loop {
@@ -1138,7 +1197,7 @@ fn configure_worker(
         if disconnected || stop.is_stopped() {
             return Ok(());
         }
-        let (snapshot, (shown, next_deadline), closing) = {
+        let (snapshot, (shown, next_deadline), closing, released) = {
             let mut runtime = runtime
                 .lock()
                 .map_err(|_| "runtime lock poisoned".to_string())?;
@@ -1146,8 +1205,13 @@ fn configure_worker(
                 runtime.layout_snapshot(),
                 runtime.take_presented_callbacks(client, Instant::now()),
                 runtime.close_requested(client),
+                runtime.take_lease_releases(client),
             )
         };
+        // The buffers whose leases ended, given back outside the lock.
+        for (object, serial) in released {
+            give_back_from_worker(&outbound, &buffers, object, serial)?;
+        }
         deadline = next_deadline;
         let configurations = configurations
             .lock()
@@ -1593,6 +1657,42 @@ fn send_reserved_delete_id(
     } else {
         Err(format!("object {id} deletion reservation disappeared"))
     }
+}
+
+/// Each live `wl_buffer` object of a client, by id, with the serial of the
+/// buffer it names: what lets a thread other than the dispatch thread
+/// address a release. The dispatch thread drops an entry before it
+/// retires the id.
+type BufferRegistrations = Arc<Mutex<BTreeMap<u32, u64>>>;
+
+/// `wl_buffer.release` from the configure worker, for a buffer whose lease
+/// ended: `give_back_buffer`'s serial check, against the registrations.
+///
+/// OUTBOUND FIRST, then the registrations, for `dismiss_from_seat`'s
+/// reason: `remove_object` drops the registration and then sends
+/// `delete_id` through this same outbound, so while this hold lasts no id
+/// can be retired, and a registration still naming the serial proves the
+/// id still names the buffer. The registrations are never held across a
+/// lock that waits on them.
+fn give_back_from_worker(
+    outbound: &Arc<Mutex<Outbound>>,
+    buffers: &BufferRegistrations,
+    object: u32,
+    serial: u64,
+) -> Result<(), String> {
+    let message = wire::Builder::new().message(object, WL_BUFFER_RELEASE)?;
+    let mut outbound = outbound
+        .lock()
+        .map_err(|_| "Wayland outbound lock poisoned".to_string())?;
+    let current = buffers
+        .lock()
+        .map_err(|_| "buffer registration lock poisoned".to_string())?
+        .get(&object)
+        .copied();
+    if current != Some(serial) {
+        return Ok(());
+    }
+    outbound.send(&message)
 }
 
 /// Tell a client one of its menus is over, on the SEAT's thread — the only
@@ -2349,20 +2449,17 @@ fn require_shm_usage(usage: ShmUsage) -> Result<(), String> {
 }
 
 fn require_surface_dimensions(
-    buffer: &Buffer,
+    width: usize,
+    height: usize,
     output_width: usize,
     output_height: usize,
 ) -> Result<(), String> {
     let maximum_width = output_width.saturating_mul(MAX_SURFACE_OUTPUT_MULTIPLIER);
     let maximum_height = output_height.saturating_mul(MAX_SURFACE_OUTPUT_MULTIPLIER);
-    if buffer.width > maximum_width || buffer.height > maximum_height {
+    if width > maximum_width || height > maximum_height {
         return Err(format!(
-            "committed wl_shm surface {}x{} exceeds the {}x scale-1 output bound {}x{}",
-            buffer.width,
-            buffer.height,
-            MAX_SURFACE_OUTPUT_MULTIPLIER,
-            maximum_width,
-            maximum_height
+            "committed surface {}x{} exceeds the {}x scale-1 output bound {}x{}",
+            width, height, MAX_SURFACE_OUTPUT_MULTIPLIER, maximum_width, maximum_height
         ));
     }
     Ok(())
@@ -2599,6 +2696,7 @@ impl Client {
             deferred_outbound: None,
             committed_callbacks: Vec::new(),
             commit_steps: Vec::new(),
+            buffers: Arc::new(Mutex::new(BTreeMap::new())),
             subsurface_stacks: BTreeMap::new(),
             runtime,
             keymap,
@@ -2918,7 +3016,10 @@ impl Client {
         let message = builder.message(object, opcode)?;
         if let Some(deferred) = self.deferred_outbound.as_mut() {
             let buffer_release = opcode == WL_BUFFER_RELEASE
-                && matches!(self.objects.get(&object), Some(Object::Buffer(_)));
+                && matches!(
+                    self.objects.get(&object),
+                    Some(Object::Buffer(_) | Object::Dmabuf(_))
+                );
             let next_events = deferred
                 .messages
                 .len()
@@ -3865,7 +3966,11 @@ impl Client {
         };
         let surface = *surface;
         if let Some(Object::Surface(state)) = self.objects.get(&surface) {
-            if matches!(state.pending_buffer, Some(PendingBuffer::Buffer { .. })) {
+            if state
+                .pending_buffer
+                .as_ref()
+                .is_some_and(PendingBuffer::attaches)
+            {
                 return Ok(true);
             }
         }
@@ -3883,8 +3988,16 @@ impl Client {
         if id <= 1 {
             return Err(format!("refusing to delete reserved object {id}"));
         }
-        if self.objects.remove(&id).is_none() {
-            return Err(format!("object {id} does not exist"));
+        let removed = self
+            .objects
+            .remove(&id)
+            .ok_or_else(|| format!("object {id} does not exist"))?;
+        // Before the id is retired: see `give_back_from_worker`.
+        if matches!(removed, Object::Buffer(_) | Object::Dmabuf(_)) {
+            self.buffers
+                .lock()
+                .map_err(poisoned("buffer registration lock poisoned"))?
+                .remove(&id);
         }
         self.delete_id(id)
     }
@@ -4386,6 +4499,18 @@ impl Client {
         } else {
             None
         };
+        let serial = match &object {
+            Object::Buffer(Buffer { serial, .. }) | Object::Dmabuf(DmabufObject { serial, .. }) => {
+                Some(*serial)
+            }
+            _ => None,
+        };
+        if let Some(serial) = serial {
+            self.buffers
+                .lock()
+                .map_err(poisoned("buffer registration lock poisoned"))?
+                .insert(id, serial);
+        }
         self.objects.insert(id, object);
         self.resources.observe_objects(self.objects.len());
         if let Some(usage) = shm {
@@ -4765,19 +4890,23 @@ impl Client {
                 "client exceeded the {MAX_CACHED_SUBSURFACE_COMMITS} cached subsurface-commit limit"
             ));
         }
-        if let Some(PendingBuffer::Buffer { buffer, .. }) = &state.pending_buffer {
+        if let Some((width, height)) = state
+            .pending_buffer
+            .as_ref()
+            .and_then(PendingBuffer::dimensions)
+        {
             let runtime = self
                 .runtime
                 .lock()
                 .map_err(|_| "runtime lock poisoned".to_string())?;
-            require_surface_dimensions(buffer, runtime.width(), runtime.height())?;
+            require_surface_dimensions(width, height, runtime.width(), runtime.height())?;
         }
         let replacement = state.pending_buffer.take();
         // A detach, or a buffer naming no damage, leaves nothing a later
         // buffer's damage can be read against.
         let read_whole = match &replacement {
             Some(PendingBuffer::Detach { .. }) => true,
-            Some(PendingBuffer::Buffer { .. }) => state.pending_damage.is_empty(),
+            Some(_) => state.pending_damage.is_empty(),
             None => false,
         };
         let previous = {
@@ -4804,8 +4933,8 @@ impl Client {
         };
         self.resources
             .observe_cached_commits(cached_commits.saturating_add(usize::from(!was_committed)));
-        if let Some(PendingBuffer::Buffer { object, buffer, .. }) = previous {
-            self.give_back_buffer(object, buffer.serial)?;
+        if let Some((object, serial)) = previous.and_then(|pending| pending.attached_buffer()) {
+            self.give_back_buffer(object, serial)?;
         }
         self.objects.insert(surface, Object::Surface(state));
         Ok(())
@@ -4818,7 +4947,7 @@ impl Client {
     fn build_cached_subsurface(
         &mut self,
         surface: u32,
-        runtime: &Runtime,
+        runtime: &mut Runtime,
         steps: &mut Vec<CommitStep>,
     ) -> Result<bool, String> {
         let object = match self.objects.get(&surface) {
@@ -4867,7 +4996,7 @@ impl Client {
         &mut self,
         parent: u32,
         forced_sync: bool,
-        runtime: &Runtime,
+        runtime: &mut Runtime,
         steps: &mut Vec<CommitStep>,
     ) -> Result<(), String> {
         let children: Vec<(u32, u32, i32, i32, bool)> = self
@@ -5039,12 +5168,12 @@ impl Client {
     /// `set_desync_ends_the_hold_and_gives_the_cached_buffer_back` pins.
     /// Every entry on that list is td deciding.
     ///
-    /// applications/hardware-rendering.md's leases row is where that stops being true. A
-    /// dmabuf is never copied, so nothing is freed by copying it, and its
-    /// release waits on the GPU or the flip — an answer td does not have at
-    /// the moment the protocol event arrives. When a lease exists, this is
-    /// the function that chooses — which is the whole reason for making it
-    /// one function while the choice is still this narrow.
+    /// A leased dmabuf is where that stops being true: it is never copied,
+    /// and its release waits for the paint that stopped showing it, an
+    /// answer td does not have when the protocol event arrives. The lease
+    /// ends on the runtime's side, and `give_back_from_worker` sends the
+    /// release with this function's serial check made against the shared
+    /// registrations.
     ///
     /// Three paths deliberately give nothing back, recorded here rather than
     /// left scattered, because "no release" is a decision too:
@@ -5061,7 +5190,8 @@ impl Client {
     fn give_back_buffer(&mut self, object: u32, serial: u64) -> Result<(), String> {
         if matches!(
             self.objects.get(&object),
-            Some(Object::Buffer(current)) if current.serial == serial
+            Some(Object::Buffer(Buffer { serial: current, .. }) | Object::Dmabuf(DmabufObject { serial: current, .. }))
+                if *current == serial
         ) {
             self.send(object, WL_BUFFER_RELEASE, wire::Builder::new())?;
         }
@@ -5069,8 +5199,13 @@ impl Client {
     }
 
     fn release_cached_commit(&mut self, cached: &mut CachedSurfaceCommit) -> Result<(), String> {
-        if let Some(PendingBuffer::Buffer { object, buffer, .. }) = cached.pending_buffer.take() {
-            self.give_back_buffer(object, buffer.serial)?;
+        // A cached dmabuf has no lease yet: only a commit step takes one.
+        if let Some((object, serial)) = cached
+            .pending_buffer
+            .take()
+            .and_then(|pending| pending.attached_buffer())
+        {
+            self.give_back_buffer(object, serial)?;
         }
         self.release_frame_callbacks(&mut cached.frame_callbacks)
     }
@@ -5384,7 +5519,7 @@ impl Client {
     /// released.
     fn run_surface_transaction(
         &mut self,
-        build: impl FnOnce(&mut Client, &Runtime, &mut Vec<CommitStep>) -> Result<(), String>,
+        build: impl FnOnce(&mut Client, &mut Runtime, &mut Vec<CommitStep>) -> Result<(), String>,
     ) -> Result<(), String> {
         self.begin_deferred_outbound()?;
         let shared = Arc::clone(&self.runtime);
@@ -5409,7 +5544,7 @@ impl Client {
         // The client's own storage, reused from commit to commit.
         let mut steps = std::mem::take(&mut self.commit_steps);
         let client = self.id;
-        let operation = build(self, &runtime, &mut steps).and_then(|()| {
+        let operation = build(self, &mut runtime, &mut steps).and_then(|()| {
             commit::apply(&mut runtime, client, &mut steps, &mut |effect| {
                 self.take_commit_effect(effect)
             })
@@ -5466,6 +5601,12 @@ impl Client {
                 client: self.id,
                 object: surface,
             });
+            // Inside the transaction, so a lease its copy held is collected
+            // by this settle rather than the next.
+            drop(state.inactive_contents.take());
+            if let Some(Object::Surface(current)) = self.objects.get_mut(&surface) {
+                drop(current.inactive_contents.take());
+            }
             self.release_frame_callbacks(&mut state.frame_callbacks)?;
             if let Some(SurfaceRole::Subsurface(object)) = state.role {
                 self.retire_subsurface_surface_with_runtime(surface, object, &mut runtime)?;
@@ -5496,7 +5637,7 @@ impl Client {
         id: u32,
         mut state: SurfaceState,
         commit: PendingCommit,
-        runtime: &Runtime,
+        runtime: &mut Runtime,
         steps: &mut Vec<CommitStep>,
     ) -> Result<(), String> {
         let PendingCommit {
@@ -5520,7 +5661,7 @@ impl Client {
             false
         };
         let input_region = state.input_region.clone();
-        let attaching_buffer = matches!(pending_buffer, Some(PendingBuffer::Buffer { .. }));
+        let attaching_buffer = pending_buffer.as_ref().is_some_and(PendingBuffer::attaches);
         let was_mapped = self.mapped_charges.contains_key(&id);
         let cursor = state.role == Some(SurfaceRole::Cursor);
         let subsurface = matches!(state.role, Some(SurfaceRole::Subsurface(_)));
@@ -5738,8 +5879,10 @@ impl Client {
             }
         }
         if !cursor && !(is_popup && popup.is_none()) {
-            if let Some(PendingBuffer::Buffer { buffer, .. }) = &pending_buffer {
-                require_surface_dimensions(buffer, runtime.width(), runtime.height())?;
+            if let Some((width, height)) =
+                pending_buffer.as_ref().and_then(PendingBuffer::dimensions)
+            {
+                require_surface_dimensions(width, height, runtime.width(), runtime.height())?;
             }
         }
         let ceiling = client_surface_ceiling(runtime.output().dimensions);
@@ -5807,12 +5950,31 @@ impl Client {
                     }
                 }
             }
-            Some(PendingBuffer::Buffer {
-                object,
-                buffer,
-                offset,
-            }) => {
-                let attached = Attached { object, buffer };
+            Some(pending @ (PendingBuffer::Buffer { .. } | PendingBuffer::Dmabuf { .. })) => {
+                let (object, buffer, offset) = match pending {
+                    PendingBuffer::Buffer {
+                        object,
+                        buffer,
+                        offset,
+                    } => (object, AttachedBuffer::Shm(buffer), offset),
+                    PendingBuffer::Dmabuf {
+                        object,
+                        buffer,
+                        offset,
+                    } => (
+                        object,
+                        AttachedBuffer::Dmabuf {
+                            serial: buffer.serial,
+                            buffer: buffer.buffer,
+                            lease: None,
+                        },
+                        offset,
+                    ),
+                    PendingBuffer::Detach { .. } => {
+                        return Err(format!("wl_surface {id} attached nothing"))
+                    }
+                };
+                let mut attached = Attached { object, buffer };
                 if cursor {
                     SurfaceAction::CursorBuffer { attached, offset }
                 } else if is_popup && popup.is_none() {
@@ -5844,7 +6006,27 @@ impl Client {
                     // are the client's like a tile's, since the ceiling is
                     // about what one connection can make td hold rather than
                     // about windows.
-                    let charge = attached.buffer.declared_charge()?;
+                    // A copy costs td's own bytes, taken from the geometry
+                    // the client declared; a dmabuf costs none of them and
+                    // is charged its device memory by the lease that holds
+                    // it, once however many surfaces show it.
+                    let charge = match &mut attached.buffer {
+                        AttachedBuffer::Shm(buffer) => buffer.declared_charge()?,
+                        AttachedBuffer::Dmabuf {
+                            serial,
+                            buffer,
+                            lease,
+                        } => {
+                            *lease = Some(runtime.lease_dmabuf(
+                                self.id,
+                                object,
+                                *serial,
+                                buffer.charge(),
+                                ceiling,
+                            )?);
+                            BufferCharge::none()
+                        }
+                    };
                     let prior = self
                         .mapped_charges
                         .get(&id)
@@ -6147,7 +6329,7 @@ impl Client {
                     message.opcode
                 )),
             },
-            Object::Buffer(_) => match message.opcode {
+            Object::Buffer(_) | Object::Dmabuf(_) => match message.opcode {
                 0 => {
                     args.finish()?;
                     self.remove_object(message.object)
@@ -6184,19 +6366,23 @@ impl Client {
                     state.pending_buffer = if buffer == 0 {
                         Some(PendingBuffer::Detach { offset })
                     } else {
-                        let buffer_state = match self.objects.get(&buffer).cloned() {
-                            Some(Object::Buffer(buffer_state)) => buffer_state,
+                        match self.objects.get(&buffer).cloned() {
+                            Some(Object::Buffer(buffer_state)) => Some(PendingBuffer::Buffer {
+                                object: buffer,
+                                buffer: buffer_state,
+                                offset,
+                            }),
+                            Some(Object::Dmabuf(dmabuf)) => Some(PendingBuffer::Dmabuf {
+                                object: buffer,
+                                buffer: dmabuf,
+                                offset,
+                            }),
                             _ => {
                                 return Err(format!(
                                     "surface attach references non-buffer {buffer}"
                                 ))
                             }
-                        };
-                        Some(PendingBuffer::Buffer {
-                            object: buffer,
-                            buffer: buffer_state,
-                            offset,
-                        })
+                        }
                     };
                     self.objects.insert(message.object, Object::Surface(state));
                     Ok(())
@@ -6709,7 +6895,10 @@ impl Client {
                         return Err(format!("wl_surface {surface} already has a role"));
                     }
                     if state.inactive_contents.is_some()
-                        || matches!(state.pending_buffer, Some(PendingBuffer::Buffer { .. }))
+                        || state
+                            .pending_buffer
+                            .as_ref()
+                            .is_some_and(PendingBuffer::attaches)
                     {
                         return self.fail_protocol_on(
                             message.object,
@@ -7644,6 +7833,7 @@ fn serve_client_with_access(
     let outbound = Arc::clone(&client.outbound);
     let worker_outbound = Arc::clone(&outbound);
     let configure_deletes = Arc::clone(&client.pending_deletes);
+    let configure_buffers = Arc::clone(&client.buffers);
     let configure_thread = match thread::Builder::new()
         .name(format!("wayland-configure-{id}"))
         .spawn(move || {
@@ -7655,6 +7845,7 @@ fn serve_client_with_access(
                 worker_outbound,
                 id,
                 configure_deletes,
+                configure_buffers,
             );
             if let Err(error) = &result {
                 eprintln!("td-compositor: client {id} configure: {error}");
@@ -15528,7 +15719,7 @@ mod tests {
 
     impl Client {
         /// Decide surface `id`'s pending commit into steps without applying.
-        fn decide_commit(&mut self, id: u32, runtime: &Runtime) -> Vec<CommitStep> {
+        fn decide_commit(&mut self, id: u32, runtime: &mut Runtime) -> Vec<CommitStep> {
             let Some(Object::Surface(mut state)) = self.objects.get(&id).cloned() else {
                 panic!("no surface {id}");
             };
@@ -15571,7 +15762,7 @@ mod tests {
         attach_surface(&mut client, 6, 40).unwrap();
         frame(&mut client, 6, 50);
         let mut locked = runtime.lock().unwrap();
-        let steps = client.decide_commit(6, &locked);
+        let steps = client.decide_commit(6, &mut locked);
         locked.retire_surface(child);
         client.apply_test_steps(steps, &mut locked).unwrap();
         assert_eq!(locked.surface_bytes(child), None, "a retired step drew");
@@ -15589,7 +15780,7 @@ mod tests {
         // The same commit decided against the current generation draws.
         attach_surface(&mut client, 6, 41).unwrap();
         let mut locked = runtime.lock().unwrap();
-        let steps = client.decide_commit(6, &locked);
+        let steps = client.decide_commit(6, &mut locked);
         client.apply_test_steps(steps, &mut locked).unwrap();
         assert_eq!(
             locked.surface_bytes(child),
@@ -15617,14 +15808,14 @@ mod tests {
 
         // The parent retired: neither child is associated.
         let mut locked = runtime.lock().unwrap();
-        let steps = client.decide_commit(5, &locked);
+        let steps = client.decide_commit(5, &mut locked);
         locked.retire_surface(key(5));
         client.apply_test_steps(steps, &mut locked).unwrap();
         assert_eq!(locked.subsurface_root(key(6)), Some(key(6)));
         assert_eq!(locked.subsurface_root(key(7)), Some(key(7)));
 
         // One child retired: only its sibling is associated.
-        let steps = client.decide_commit(5, &locked);
+        let steps = client.decide_commit(5, &mut locked);
         locked.retire_surface(key(6));
         client.apply_test_steps(steps, &mut locked).unwrap();
         assert_eq!(locked.subsurface_root(key(6)), Some(key(6)));
@@ -15633,7 +15824,7 @@ mod tests {
         // The client gone: nothing at all.
         attach_surface(&mut client, 7, 41).unwrap();
         let before = locked.surface_bytes(key(7)).map(<[u8]>::to_vec);
-        let steps = client.decide_commit(7, &locked);
+        let steps = client.decide_commit(7, &mut locked);
         locked.unregister_client_resources(88);
         client.apply_test_steps(steps, &mut locked).unwrap();
         assert_eq!(locked.surface_bytes(key(7)).map(<[u8]>::to_vec), before);
@@ -15695,6 +15886,238 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
+    /// Surface 6 as a desynchronized subsurface of the mapped surface 5, so
+    /// each of its commits applies on its own, and a dmabuf `wl_buffer` of
+    /// `bytes` at object 60.
+    fn dmabuf_fixture(
+        label: &str,
+        bytes: usize,
+    ) -> (
+        Client,
+        UnixStream,
+        Arc<Mutex<Runtime>>,
+        PathBuf,
+        PathBuf,
+        u64,
+    ) {
+        let (mut client, mut peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture(label);
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        client
+            .dispatch(
+                request(30, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        commit_surface_request(&mut client, 5);
+        let dmabuf = DmabufObject::new(DmabufBuffer::for_test(1, 1, bytes));
+        let serial = dmabuf.serial;
+        client.insert(60, Object::Dmabuf(dmabuf)).unwrap();
+        let _ = drain_messages(&mut peer);
+        (client, peer, runtime, framebuffer_path, pool_path, serial)
+    }
+
+    /// A committed dmabuf is not given back at its commit: its lease holds
+    /// it while a surface shows it and charges its device bytes. Replaced,
+    /// it is given back once the paint without it is on glass — which an
+    /// fbdev paint is when it returns — through the configure worker.
+    #[test]
+    fn a_committed_dmabuf_is_leased_until_the_paint_that_replaced_it() {
+        let (mut client, mut peer, runtime, framebuffer_path, pool_path, serial) =
+            dmabuf_fixture("dmabuf-lease", 4096);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert!(drain_messages(&mut peer).is_empty(), "released at commit");
+        assert_eq!(runtime.lock().unwrap().leased_bytes(88), 4096);
+        assert!(runtime.lock().unwrap().take_lease_releases(88).is_empty());
+
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        let events: Vec<(u32, u16)> = drain_messages(&mut peer)
+            .iter()
+            .map(|event| (event.object, event.opcode))
+            .collect();
+        assert_eq!(events, [(40, WL_BUFFER_RELEASE)]);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.leased_bytes(88), 0);
+        assert_eq!(
+            locked
+                .take_lease_releases(88)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(60, serial)]
+        );
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// One dmabuf shown on two surfaces is one holding: charged once, and
+    /// still held while either shows it.
+    #[test]
+    fn one_dmabuf_on_two_surfaces_is_charged_once() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, serial) =
+            dmabuf_fixture("dmabuf-twice", 4096);
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        client
+            .dispatch(
+                request(31, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        commit_surface_request(&mut client, 5);
+        for surface in [6, 7] {
+            attach_surface(&mut client, surface, 60).unwrap();
+            commit_surface_request(&mut client, surface);
+        }
+        assert_eq!(runtime.lock().unwrap().leased_bytes(88), 4096);
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.leased_bytes(88), 4096, "surface 7 still shows it");
+        assert!(locked.take_lease_releases(88).is_empty());
+        drop(locked);
+        attach_surface(&mut client, 7, 41).unwrap();
+        commit_surface_request(&mut client, 7);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.leased_bytes(88), 0);
+        assert_eq!(
+            locked
+                .take_lease_releases(88)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(60, serial)]
+        );
+        drop(locked);
+
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The client's device ceiling bounds what its leases hold, and a
+    /// departed client's leases go with it, owing nothing.
+    #[test]
+    fn leases_are_bounded_by_the_device_ceiling_and_end_with_the_client() {
+        let output = OutputDimensions {
+            width: 80,
+            height: crate::scene::least_output_height(8),
+        };
+        let limit = client_device_limit(output);
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("dmabuf-ceiling", limit);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(runtime.lock().unwrap().leased_bytes(88), limit);
+        client
+            .insert(
+                61,
+                Object::Dmabuf(DmabufObject::new(DmabufBuffer::for_test(1, 1, 4))),
+            )
+            .unwrap();
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        client
+            .dispatch(
+                request(31, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        attach_surface(&mut client, 7, 61).unwrap();
+        let error = client
+            .dispatch(
+                request(7, 6, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap_err();
+        assert!(error.contains("device bytes"), "{error}");
+        runtime.lock().unwrap().unregister_client_resources(88);
+        assert_eq!(runtime.lock().unwrap().leased_bytes(88), 0);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A role-less surface's copy of a dmabuf holds its lease, and
+    /// destroying the surface ends it in the destroying transaction: given
+    /// back with no later commit or paint.
+    #[test]
+    fn destroying_a_roleless_surface_ends_the_lease_its_copy_held() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, serial) =
+            dmabuf_fixture("dmabuf-roleless", 4096);
+        attach_surface(&mut client, 7, 60).unwrap();
+        commit_surface_request(&mut client, 7);
+        assert_eq!(runtime.lock().unwrap().leased_bytes(88), 4096);
+        client
+            .dispatch(
+                request(7, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.leased_bytes(88), 0);
+        assert_eq!(
+            locked
+                .take_lease_releases(88)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(60, serial)]
+        );
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+    /// A cursor is drawn from linear bytes, so a dmabuf committed to one is
+    /// declined as an oversized image is: never leased, given back at once,
+    /// and the cross stands.
+    #[test]
+    fn a_dmabuf_cursor_is_given_back_at_once_and_never_leased() {
+        let (mut client, mut peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("dmabuf-cursor", 4096);
+        client
+            .insert(
+                8,
+                Object::Surface(SurfaceState {
+                    role: Some(SurfaceRole::Cursor),
+                    ..SurfaceState::default()
+                }),
+            )
+            .unwrap();
+        attach_surface(&mut client, 8, 60).unwrap();
+        commit_surface_request(&mut client, 8);
+        let events: Vec<(u32, u16)> = drain_messages(&mut peer)
+            .iter()
+            .map(|event| (event.object, event.opcode))
+            .collect();
+        assert_eq!(events, [(60, WL_BUFFER_RELEASE)]);
+        assert_eq!(runtime.lock().unwrap().leased_bytes(88), 0);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The worker's release names the buffer only while the id still does:
+    /// a destroyed `wl_buffer`, or its id given to another buffer, is told
+    /// nothing.
+    #[test]
+    fn a_worker_release_is_sent_only_while_the_id_names_the_buffer() {
+        let (mut client, mut peer, _runtime, framebuffer_path, pool_path, serial) =
+            dmabuf_fixture("dmabuf-registry", 4096);
+        give_back_from_worker(&client.outbound, &client.buffers, 60, serial).unwrap();
+        give_back_from_worker(&client.outbound, &client.buffers, 60, serial + 1).unwrap();
+        let events: Vec<(u32, u16)> = drain_messages(&mut peer)
+            .iter()
+            .map(|event| (event.object, event.opcode))
+            .collect();
+        assert_eq!(events, [(60, WL_BUFFER_RELEASE)]);
+        client
+            .dispatch(
+                request(60, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        let _ = drain_messages(&mut peer);
+        give_back_from_worker(&client.outbound, &client.buffers, 60, serial).unwrap();
+        assert!(drain_messages(&mut peer).is_empty());
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
     #[test]
     fn unroled_contents_replace_detach_and_gain_subsurface_visibility() {
         let (mut client, mut peer, runtime, framebuffer_path, pool_path) =
@@ -17310,6 +17733,7 @@ mod tests {
                 outbound,
                 88,
                 deletes,
+                Arc::new(Mutex::new(BTreeMap::new())),
             )
         });
 
@@ -17991,6 +18415,7 @@ mod tests {
                 outbound,
                 1,
                 deletes,
+                Arc::new(Mutex::new(BTreeMap::new())),
             )
         });
         {

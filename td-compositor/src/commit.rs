@@ -16,12 +16,13 @@
 //! its buffer back and hands its frame callbacks on, which is what the client
 //! was owed for a commit td accepted.
 
-use crate::buffer::{BufferCharge, DamageRegion};
+use crate::buffer::{BufferCharge, Contents, DamageRegion, DmabufBuffer, LeaseToken, Surface};
 use crate::runtime::Runtime;
 use crate::scene::{
     PopupPlacement, SharedInputRegion, SurfaceKey, WindowGeometry, MAX_CURSOR_DIMENSION,
 };
 use crate::server::{copy_buffer, copy_new, Buffer};
+use std::sync::Arc;
 
 /// A surface as one step saw it when it was decided.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,12 +31,69 @@ pub(crate) struct Target {
     pub(crate) generation: u64,
 }
 
-/// A client buffer a step reads and then gives back, addressed by the
-/// object id the client attached it as.
+/// A client buffer a step places, addressed by the object id the client
+/// attached it as.
 #[derive(Clone)]
 pub(crate) struct Attached {
     pub(crate) object: u32,
-    pub(crate) buffer: Buffer,
+    pub(crate) buffer: AttachedBuffer,
+}
+
+#[derive(Clone)]
+pub(crate) enum AttachedBuffer {
+    /// Read when the step applies, and given back then.
+    Shm(Buffer),
+    /// Held, never read. With a lease, the lease gives it back once
+    /// nothing shows it; without one (a cursor's, which td declines) the
+    /// step gives it back when it applies.
+    Dmabuf {
+        serial: u64,
+        buffer: Arc<DmabufBuffer>,
+        lease: Option<Arc<LeaseToken>>,
+    },
+}
+
+impl Attached {
+    pub(crate) fn serial(&self) -> u64 {
+        match &self.buffer {
+            AttachedBuffer::Shm(buffer) => buffer.serial(),
+            AttachedBuffer::Dmabuf { serial, .. } => *serial,
+        }
+    }
+
+    /// What a placement that shows the buffer holds: a copy, refilled in
+    /// place when it can be, or the dmabuf under its lease.
+    fn contents(
+        &self,
+        damage: &DamageRegion,
+        runtime: &mut Runtime,
+        key: SurfaceKey,
+    ) -> Result<Contents, String> {
+        match &self.buffer {
+            AttachedBuffer::Shm(buffer) => copy_buffer(buffer, damage, runtime, key),
+            AttachedBuffer::Dmabuf { buffer, lease, .. } => Ok(Contents::Copied(Surface::dmabuf(
+                Arc::clone(buffer),
+                lease.as_ref().map(Arc::clone),
+            ))),
+        }
+    }
+
+    /// The buffer as a surface of its own, for a holder outside the scene.
+    fn surface(&self) -> Result<Surface, String> {
+        match &self.buffer {
+            AttachedBuffer::Shm(buffer) => copy_new(buffer),
+            AttachedBuffer::Dmabuf { buffer, lease, .. } => Ok(Surface::dmabuf(
+                Arc::clone(buffer),
+                lease.as_ref().map(Arc::clone),
+            )),
+        }
+    }
+
+    /// Whether the client is owed the buffer back as soon as the step
+    /// applies, which is true of everything but a leased dmabuf.
+    fn returned_on_apply(&self) -> bool {
+        !matches!(self.buffer, AttachedBuffer::Dmabuf { lease: Some(_), .. })
+    }
 }
 
 /// One step of a commit transaction. A transaction is its steps in
@@ -216,11 +274,10 @@ fn apply_surface(
 ) -> Result<(), String> {
     let key = step.target.key;
     if !current || !runtime.surface_is(step.target) {
+        // A leased dmabuf goes back when its token, dropped with this step,
+        // leaves its lease with no holder.
         if let Some(attached) = step.action.attached() {
-            sink(CommitEffect::GiveBack {
-                object: attached.object,
-                serial: attached.buffer.serial(),
-            })?;
+            give_back(attached, sink)?;
         }
         return sink(CommitEffect::Callbacks(&mut step.callbacks));
     }
@@ -228,7 +285,7 @@ fn apply_surface(
         SurfaceAction::Nothing => {}
         SurfaceAction::InactiveDetach => runtime.detach_inactive_surface(key),
         SurfaceAction::InactiveBuffer { attached, charge } => {
-            let contents = copy_new(&attached.buffer)?;
+            let contents = attached.surface()?;
             runtime.replace_inactive_surface(key, charge)?;
             sink(CommitEffect::Inactive {
                 surface: key.object,
@@ -247,17 +304,21 @@ fn apply_surface(
             // because `copy_new` allocates and reads the whole image:
             // refusing it afterwards bounds what is RETAINED and not what is
             // spent. The scene checks again on what it keeps; this is what
-            // stops the copy from happening at all.
-            if attached.buffer.width() <= MAX_CURSOR_DIMENSION
-                && attached.buffer.height() <= MAX_CURSOR_DIMENSION
-            {
-                let image = copy_new(&attached.buffer)?;
-                runtime.commit_cursor(key, image, offset)?;
-            } else {
+            // stops the copy from happening at all. A cursor is drawn from
+            // linear bytes, so a dmabuf is declined as an oversized image
+            // is.
+            match &attached.buffer {
+                AttachedBuffer::Shm(buffer)
+                    if buffer.width() <= MAX_CURSOR_DIMENSION
+                        && buffer.height() <= MAX_CURSOR_DIMENSION =>
+                {
+                    let image = copy_new(buffer)?;
+                    runtime.commit_cursor(key, image, offset)?;
+                }
                 // Still a REPLACEMENT: the surface's contents are now
                 // something td will not draw, so the frame it held is one
                 // the client has superseded.
-                runtime.detach_cursor(key, offset)?;
+                _ => runtime.detach_cursor(key, offset)?,
             }
             // Released whether or not the image was KEPT. A client left
             // waiting on the buffer it would have reused is a client that
@@ -271,7 +332,7 @@ fn apply_surface(
             damage,
             input_region,
         } => {
-            let contents = copy_buffer(&attached.buffer, &damage, runtime, key)?;
+            let contents = attached.contents(&damage, runtime, key)?;
             runtime.commit_subsurface_contents(key, Some(contents), Some(input_region))?;
             give_back(&attached, sink)?;
         }
@@ -299,7 +360,7 @@ fn apply_surface(
             input_region,
             geometry,
         } => {
-            let contents = copy_buffer(&attached.buffer, &damage, runtime, key)?;
+            let contents = attached.contents(&damage, runtime, key)?;
             runtime.commit_popup_contents(
                 key,
                 Some(contents),
@@ -331,7 +392,7 @@ fn apply_surface(
             input_region,
             geometry,
         } => {
-            let contents = copy_buffer(&attached.buffer, &damage, runtime, key)?;
+            let contents = attached.contents(&damage, runtime, key)?;
             runtime.apply_contents(key, Some(contents), Some(input_region), geometry)?;
             give_back(&attached, sink)?;
         }
@@ -343,10 +404,14 @@ fn apply_surface(
     sink(CommitEffect::Callbacks(&mut step.callbacks))
 }
 
+/// The buffer back, now, unless a lease gives it back later.
 fn give_back(attached: &Attached, sink: &mut EffectSink<'_>) -> Result<(), String> {
+    if !attached.returned_on_apply() {
+        return Ok(());
+    }
     sink(CommitEffect::GiveBack {
         object: attached.object,
-        serial: attached.buffer.serial(),
+        serial: attached.serial(),
     })
 }
 

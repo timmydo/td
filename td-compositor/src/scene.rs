@@ -31,12 +31,12 @@ pub(crate) const TITLE_HEIGHT: usize = 20;
 const TITLE_TEXT_TOP: usize = (TITLE_HEIGHT - crate::text::CELL_HEIGHT) / 2;
 const TITLE_TEXT_LEFT: usize = 6;
 const MAX_SCENE_BYTES: usize = 128 * 1024 * 1024;
-/// Client dmabufs the scene may hold as surfaces, across every client: four
+/// Client dmabufs td may hold under lease, across every client: four
 /// times what it may copy, because holding one keeps a client's allocation
 /// alive rather than growing td's own memory. Each client is bounded first
-/// by `client_surface_total`; this bounds what all of them together make td
-/// keep.
-const MAX_SCENE_DEVICE_BYTES: usize = 4 * MAX_SCENE_BYTES;
+/// by its own ceiling; this bounds what all of them together make td keep,
+/// each buffer once however many surfaces show it (`Runtime::lease_dmabuf`).
+pub(crate) const MAX_SCENE_DEVICE_BYTES: usize = 4 * MAX_SCENE_BYTES;
 pub const MAX_INPUT_REGION_OPERATIONS: usize = 256;
 /// Longer than any title bar can show at any plausible width, and short
 /// enough that a client cannot spend the compositor's memory on one. Counted
@@ -1664,7 +1664,9 @@ impl Scene {
             .ok_or_else(|| "scene inactive charge accounting overflow".to_string())?;
         let ceiling = BufferCeiling {
             host_bytes: MAX_SCENE_BYTES,
-            device_bytes: MAX_SCENE_DEVICE_BYTES,
+            // Leases bound device memory, once per held buffer: a scene
+            // total would count a buffer shown on two surfaces twice.
+            device_bytes: usize::MAX,
         };
         if !next.fits(ceiling) {
             return Err(scene_ceiling_refusal(next, ceiling));
@@ -2098,7 +2100,9 @@ impl Scene {
             .ok_or_else(|| "scene charge accounting overflow".to_string())?;
         let ceiling = BufferCeiling {
             host_bytes: MAX_SCENE_BYTES,
-            device_bytes: MAX_SCENE_DEVICE_BYTES,
+            // Leases bound device memory, once per held buffer: a scene
+            // total would count a buffer shown on two surfaces twice.
+            device_bytes: usize::MAX,
         };
         if !next.fits(ceiling) {
             return Err(scene_ceiling_refusal(next, ceiling));
@@ -7615,10 +7619,12 @@ mod tests {
         assert_eq!(pixel(&frame, stride, 40, 60), CROSS);
     }
 
-    /// Held dmabufs are bounded by device memory and copies by td's own, each
-    /// by its own limit: a scene full of one still holds the other.
+    /// The scene bounds copies by td's own memory and only COUNTS dmabufs:
+    /// device memory is bounded by the runtime's leases, once per held
+    /// buffer, which a per-surface total would count twice for a buffer on
+    /// two surfaces. A scene full of copies still holds a dmabuf.
     #[test]
-    fn the_scene_bounds_dmabufs_and_copies_each_by_its_own_limit() {
+    fn the_scene_bounds_copies_and_counts_dmabufs() {
         let mut scene = Scene::new();
         let key = SurfaceKey {
             client: 1,
@@ -7634,19 +7640,14 @@ mod tests {
         scene
             .commit(key, Surface::dmabuf_for_test(8, 8, MAX_SCENE_DEVICE_BYTES))
             .unwrap();
-        assert_eq!(scene.surface_charge.device_bytes(), MAX_SCENE_DEVICE_BYTES);
-        assert_eq!(scene.surface_charge.host_bytes(), MAX_SCENE_BYTES);
-        // More of either is refused, naming the resource that ran out.
-        let refused = scene
+        scene
             .commit(other, Surface::dmabuf_for_test(8, 8, 256))
-            .unwrap_err();
+            .unwrap();
         assert_eq!(
-            refused,
-            format!(
-                "scene surfaces need {} device bytes, exceeding {MAX_SCENE_DEVICE_BYTES}",
-                MAX_SCENE_DEVICE_BYTES + 256
-            )
+            scene.surface_charge.device_bytes(),
+            MAX_SCENE_DEVICE_BYTES + 256
         );
+        assert_eq!(scene.surface_charge.host_bytes(), MAX_SCENE_BYTES);
         let refused = scene
             .commit(other, surface([1, 2, 3, 0], 1, 1))
             .unwrap_err();
@@ -7657,19 +7658,17 @@ mod tests {
                 MAX_SCENE_BYTES + 4
             )
         );
-        // An inactive reservation is inside the same device ceiling.
-        assert!(scene
-            .replace_inactive_surface(other, BufferCharge::dmabuf(1))
-            .is_err());
         // The ledger returns what the scene stops holding as a surface.
-        // The copies above were a stand-in charge; only the dmabuf is held.
-        scene.surface_charge = BufferCharge::dmabuf(MAX_SCENE_DEVICE_BYTES);
+        // The copies above were a stand-in charge; only the dmabufs are held.
+        scene.surface_charge = BufferCharge::dmabuf(MAX_SCENE_DEVICE_BYTES + 256);
         scene.commit(key, surface([1, 2, 3, 0], 8, 8)).unwrap();
-        assert_eq!(scene.surface_charge, BufferCharge::shm(256));
-        scene
-            .replace_inactive_surface(other, BufferCharge::dmabuf(MAX_SCENE_DEVICE_BYTES))
-            .unwrap();
-        assert_eq!(scene.surface_charge.device_bytes(), MAX_SCENE_DEVICE_BYTES);
+        assert_eq!(
+            (
+                scene.surface_charge.host_bytes(),
+                scene.surface_charge.device_bytes()
+            ),
+            (256, 256)
+        );
         scene.remove_client(2);
         assert_eq!(scene.surface_charge, BufferCharge::shm(256));
     }

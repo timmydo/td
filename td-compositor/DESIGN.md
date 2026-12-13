@@ -2264,23 +2264,28 @@ every ceiling site until its author says what that ceiling allows of it.
 The four sites state their device limits:
 
 - the scene's surface total and its inactive-surface reservations, which
-  share one ledger, allow `MAX_SCENE_DEVICE_BYTES` (512 MiB) across every
-  client: four times what they may copy, since a held dmabuf keeps a
-  client's allocation alive rather than growing td's own memory, and about
-  three clients' worth of the per-client limit at UHD. It is provisional:
-  on the target APUs device memory is ordinary RAM ("Device memory" in
-  `applications/hardware-rendering.md`), and the figure is revisited when
-  leases first charge what they hold;
+  share one ledger, bound copies alone and only count device bytes: a
+  per-surface total would count a dmabuf shown on two surfaces twice.
+  Device memory across every client is bounded where each held buffer is
+  charged once, by the runtime's leases (`Runtime::lease_dmabuf`), at
+  `MAX_SCENE_DEVICE_BYTES` (512 MiB): four times what the scene may copy,
+  since a held dmabuf keeps a client's allocation alive rather than growing
+  td's own memory, and about three clients' worth of the per-client limit
+  at UHD. On the target APUs device memory is ordinary RAM ("Device
+  memory" in `applications/hardware-rendering.md`);
 - the per-client cursor allowance allows none. A cursor is drawn from
   linear bytes, and a dmabuf has none without a mapping, so a dmabuf cursor
-  is refused as an oversized one is and td's cross stands;
+  is declined as an oversized one is, given back at once from a commit,
+  and td's cross stands;
 - the per-client buffer ceiling, `client_surface_ceiling`, allows four
   output-sized buffers (`CLIENT_OUTPUT_DMABUFS`, each capped at
   `MAX_UI_FRAME_BYTES`) beside the `MAX_UI_FRAME_BYTES` allowance for
   smaller surfaces the copied limit leaves, which also absorbs a driver's
   pitch, height and page padding. Four is one buffer in each state the
   lease rule holds a dmabuf in: current, awaiting its fence, queued behind
-  that, and replaced but awaiting the flip that replaced it.
+  that, and replaced but awaiting the flip that replaced it. Its host half
+  is checked against the client's per-surface copies, its device half
+  against the client's leases.
 
 A refusal names the resource that ran out (`BufferCharge::exceeded`): td's
 own bytes without a qualifier, and first when both ran out; a dmabuf's as
@@ -2308,24 +2313,71 @@ new one, so redrawing a surface at its current size is not a second
 holding.
 
 A dmabuf's charge has one path too, `BufferCharge::dmabuf`, from the size
-the importer measured, which `DmabufBuffer::new` keeps. Those per-surface
-ledgers are not yet the lease rule's: a replaced dmabuf that a lease still
-holds is charged by no ledger, and one buffer current on two surfaces is
-charged twice. Neither can occur while nothing constructs a dmabuf.
+the importer measured, which `DmabufBuffer::charge` answers, and one
+ledger: the lease that holds it, not the surface that shows it.
+
+**A dmabuf is leased.** This is `applications/hardware-rendering.md`'s
+leases row. A commit step that will place a client's dmabuf on a tile,
+popup or subsurface takes a lease on it while the commit is decided
+(`Runtime::lease_dmabuf`): one per client buffer, keyed by the buffer's
+serial, charged its device bytes once however many surfaces show it, and
+refused past `MAX_CLIENT_LEASES` (64) buffers a client, past the client's
+device ceiling and past `MAX_SCENE_DEVICE_BYTES` across every client. The
+lease hands out a `LeaseToken`, and every holder keeps a clone: the step
+until it applies, then the surface that shows the buffer
+(`SurfaceBuffer::Dmabuf` holds it beside the buffer), including a
+role-less surface's copy the client keeps. Nothing else holds one — a
+pending attach or a synchronized child's cache is the client's state, not
+td's holding, and is given back like a copy's buffer when a commit
+replaces or discards it. The surface's own per-client copy charge for a
+dmabuf is none, so replacing a copy with a dmabuf refunds the copy.
+
+A lease ends in two steps. When no token is left — every surface that
+showed the buffer was replaced, unmapped or destroyed, and no step holds it
+— the lease records the paint that first renders the scene without it
+(`current_epoch`); once that paint is on glass no frame in flight still
+shows the buffer, the lease's charge is returned and the buffer goes to the
+client's configure worker to give back. The runtime looks for both after
+every compound commit, every cursor commit and every paint that lands, and
+a destroyed role-less surface lets go of its copy inside its own
+transaction, so a buffer whose last holder went is noticed by the settle
+that let it go. A buffer committed again before its lease ended is held
+again on the same lease and nothing is given back for the holding that
+ended; one committed again after its lease ended but before the worker
+took the release has that release withdrawn. A release the worker has
+already taken is sent even if the buffer was committed again meanwhile,
+which can tell a client a buffer is free while td shows it; the client
+can only tear its own window by drawing into it, as it can by drawing
+into a committed buffer at any time. A departed client's leases go with
+its registration, owing nothing. The worker's release addresses the buffer
+by its object id only while that id still names the buffer's serial: the
+client's `wl_buffer` registrations are shared with it, the dispatch thread
+drops an entry before it retires the id, and the worker holds the outbound
+lock across the lookup and the send, as `dismiss_from_seat` does for a
+popup. `a_lease_ends_when_the_paint_without_its_buffer_is_on_glass` pins the
+two steps on a queued backend, and the withdrawn release.
+
+A dmabuf a client also commits where td declines it — to a cursor, an
+orphaned popup, or a synchronized child's cache that a later commit
+replaces — is given back at once there, even while a lease holds it for
+another surface. The protocol leaves release undefined for a buffer
+attached to several surfaces; td answers each attachment on its own.
 
 **Holdings are counted, not capped.** `fits` discards `shm_held` and
 `dmabuf_held`, deliberately. Every copy is released at commit, so a client's
 copies track its live surfaces and `MAX_OBJECTS` already bounds those. The
 lease rule holds a dmabuf for as long as a placement may read it, and what
 bounds those outstanding lifetimes is their device memory: a count of
-buffers would admit
-a client's few huge ones and refuse its many small ones, which is the wrong
-way round for memory.
+buffers as the ceiling would admit a client's few huge ones and refuse its
+many small ones, which is the wrong way round for memory.
+`MAX_CLIENT_LEASES` is a count, but of table entries, not a ceiling: it
+bounds what td stores for a client whose dmabufs are each a page.
 
 **One place decides that a buffer's lifetime is over.** `give_back_buffer`
-sends `wl_buffer.release`, and every release reaches it: a commit step's
-`CommitEffect::GiveBack`, a cached buffer a later child commit replaces,
-and `release_cached_commit`. Its serial check is what makes the
+sends every `wl_buffer.release` the dispatch thread decides — a commit
+step's `CommitEffect::GiveBack`, a cached buffer a later child commit
+replaces, and `release_cached_commit` — and `give_back_from_worker` makes
+the same check for a lease's, above. The serial check is what makes the
 release address the right object: a client may destroy its `wl_buffer` while
 td still holds the copy it took, and the id it frees is immediately reusable,
 so releasing on the id alone would tell some later object its pixels are free
@@ -2366,34 +2418,31 @@ surface between the two lookups, so no test reaches that arm. After dmabuf
 a dropped buffer stops being a protocol discourtesy and becomes retained
 GPU memory.
 
-This is NOT `applications/hardware-rendering.md`'s leases row. Leases
-and completion have not landed, and td still gives a client's buffer
-back the moment it stops needing the bytes, in one of five ways: it
-copied them, so the pixels are td's; it looked and declined to keep them,
-which is an oversized cursor refused or a popup taken down because its
-parent has gone; a newer commit replaced a cached one before it applied;
-the surface or subsurface went away, which is every caller of
-`release_cached_commit` — the `wl_subsurface.destroy` and
-`destroy_surface` paths, and the missing-surface arm above; or a decided
-step found its surface gone when it applied. The cursor step is both of
-the first two — `copy_new` sits inside the size check and the release
-sits outside it.
+Everything but a leased dmabuf is given back the moment td stops needing
+it, in one of five ways: it copied the bytes, so the pixels are td's; it
+looked and declined to keep them, which is an oversized or dmabuf cursor
+refused or a popup taken down because its parent has gone; a newer commit
+replaced a cached one before it applied; the surface or subsurface went
+away, which is every caller of `release_cached_commit` — the
+`wl_subsurface.destroy` and `destroy_surface` paths, and the
+missing-surface arm above; or a decided step found its surface gone when it
+applied. The cursor step is both of the first two — `copy_new` sits inside
+the size check and the release sits outside it.
 
 "Released at commit" was therefore never quite the rule: a teardown releases a
 cached buffer too, which the subsurface section above already stated. What
 holds across all five is that td decides at the moment it acts, and nothing
-waits on an answer from outside. td does hold a buffer in one place — a
-synchronized subsurface's waits in `cached.pending_buffer` from its own commit
-until td applies, replaces or discards it, bounded at 128 per client by
-`MAX_CACHED_SUBSURFACE_COMMITS` — and every end of that hold is td deciding.
-The subsurface section above enumerates them and is the only place that does;
-`set_desync_ends_the_hold_and_gives_the_cached_buffer_back` pins the one that
-is easiest to forget. What dmabuf adds is the first hold that ends on someone
-else's answer.
-
-What has changed is that there is one function to ask, which is where the
-dmabuf answer — release at flip, or when the GPU work finishes — will have to
-go.
+waits on an answer from outside. td does hold an uncopied buffer in one
+place — a synchronized subsurface's waits in `cached.pending_buffer` from
+its own commit until td applies, replaces or discards it, bounded at 128
+per client by `MAX_CACHED_SUBSURFACE_COMMITS` — and every end of that hold
+is td deciding. The subsurface section above enumerates them and is the
+only place that does;
+`set_desync_ends_the_hold_and_gives_the_cached_buffer_back` pins the one
+that is easiest to forget. A lease is the one hold that ends on an answer
+from outside, the paint landing, and its release is the worker's
+`give_back_from_worker`: `give_back_buffer`'s serial check made off the
+dispatch thread, against the shared registrations.
 
 An XDG toplevel becomes eligible to map only after the client performs the
 required empty initial wl_surface commit and acknowledges the resulting
