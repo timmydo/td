@@ -1551,10 +1551,11 @@ scratch to `readback::read_into`. It emits the scene once and returns text
 borrowing only the cell grid. Short prose storage returns `limit`.
 For variable amounts of prose, the no_std `Reader::read_with` fills
 caller slots and asks the caller to append only when those slots run
-out. `driven::TextScratch` retains both grids and the glyph slots for
-reuse. Each read overwrites the active prefixes and ignores unused
-slots. The controller supplies the reservation policy for this scratch
-and the result through `compose_with_reservations`.
+out. `td_draw::readback::TextScratch`, reexported by `driven`, retains
+both grids and the glyph slots in td-std vectors. Each read overwrites
+the active prefixes and ignores unused slots. The controller supplies
+the reservation policy for scratch and result through
+`compose_with_reservations`.
 The hosted text API returns UTF-8. The wire verb writes each scalar as hex
 into one complete reply allocation. The default allows unlimited attempts. A refused
 growth returns `limit` for the whole request.

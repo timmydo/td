@@ -26,3 +26,4 @@ indexing_slicing = "deny"
 td-alloc = { path = "../td-alloc" }
 td-font = { path = "../td-font" }
 td-pixels = { path = "../td-pixels" }
+td-std = { path = "../td-std" }

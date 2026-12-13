@@ -233,3 +233,54 @@ fn bounded_composition_capture_reuses_scratch_and_emits_once_per_read() {
     assert_eq!(empty.utf8_len(), 0);
     assert_eq!(scene.0.get(), 4);
 }
+
+#[test]
+fn retained_text_recovers_after_refused_growth_and_clears_unused_slots() {
+    use td_draw::readback::TextScratch;
+    use td_draw::{Composition, Draw, GlyphStyle, Primitive, Rect, TextFamily};
+    use td_font::prose::GeometryError;
+
+    struct Scene(usize, &'static str);
+    impl Composition for Scene {
+        fn surface(&self) -> Surface {
+            Surface::new(self.0, 16, Default::default()).unwrap()
+        }
+
+        fn emit(&self, clip: Rect, sink: &mut dyn FnMut(Draw)) {
+            for (column, scalar) in (0..).zip(self.1.chars()) {
+                sink(Draw {
+                    clip,
+                    primitive: Primitive::Glyph {
+                        x: column * 8,
+                        y: 0,
+                        scalar,
+                        style: GlyphStyle::regular(1, 0).with_family(TextFamily::Sans),
+                    },
+                });
+            }
+        }
+    }
+
+    let scene = Scene(16, "猫A");
+    let unlimited = td_alloc::Alloc::UNLIMITED;
+    for attempts in 0..3 {
+        let mut scratch = TextScratch::default();
+        assert_eq!(
+            scratch.read(&td_alloc::Alloc::new(attempts), &scene).err(),
+            Some(GeometryError::Limit)
+        );
+        let text = scratch.read(&unlimited, &scene).unwrap();
+        assert_eq!(text.encode_into(&mut [0; 4]).unwrap(), "猫A");
+    }
+    let mut scratch = TextScratch::default();
+    let none = td_alloc::Alloc::new(0);
+    scratch.read(&td_alloc::Alloc::new(3), &scene).unwrap();
+    assert_eq!(
+        scratch.read(&none, &Scene(8192, "")).err(),
+        Some(GeometryError::Limit)
+    );
+    for (scene, expected) in [(Scene(8, "B"), "B"), (Scene(16, ""), ""), (scene, "猫A")] {
+        let text = scratch.read(&none, &scene).unwrap();
+        assert_eq!(text.encode_into(&mut [0; 4]).unwrap(), expected);
+    }
+}

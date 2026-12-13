@@ -46,6 +46,7 @@ dependencies = [
  "td-alloc",
  "td-font",
  "td-pixels",
+ "td-std",
 ]
 
 [[package]]

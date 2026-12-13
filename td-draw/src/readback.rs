@@ -2,6 +2,35 @@
 
 use crate::{Composition, Draw, Primitive, Rect, Surface, TextFamily};
 use td_font::prose::{GeometryError, CELL_HEIGHT, CELL_WIDTH};
+use td_std::vec::Vec;
+
+/// Reusable storage for a single scene's text. Only growth needs admission.
+#[derive(Default)]
+pub struct TextScratch {
+    cells: Vec<char>,
+    paint: Vec<(usize, bool)>,
+    prose: Vec<ProseGlyph>,
+}
+
+impl TextScratch {
+    /// Overwrite scratch with one complete reading. Discard contents on error.
+    pub fn read(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        scene: &(impl Composition + ?Sized),
+    ) -> Result<Text<'_>, GeometryError> {
+        let layout = Grid::new(scene.surface())?;
+        let refused = |_| GeometryError::Limit;
+        td_alloc::resize_in(admission, &mut self.cells, layout.slots(), ' ').map_err(refused)?;
+        td_alloc::resize_in(admission, &mut self.paint, layout.slots(), (0, false))
+            .map_err(refused)?;
+        layout.reader(&mut self.cells, &mut self.paint)?.read_with(
+            |bounds, sink| scene.emit(bounds, sink),
+            &mut self.prose,
+            |entries, glyph| td_alloc::push_in(admission, entries, glyph).map_err(refused),
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Grid {

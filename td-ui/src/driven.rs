@@ -12,7 +12,7 @@
 
 use crate::control::{self, ErrorCode};
 use crate::raster::{self, Composition, Scale, Surface};
-use td_draw::readback::{Grid, ProseGlyph, Text};
+pub use td_draw::readback::TextScratch;
 use td_draw::XrgbBuffer;
 use td_encoding::control::driven::{self, Capture, Command, Readback, RgbFrame, Target};
 
@@ -227,34 +227,6 @@ pub fn text_in(
             .map_err(refused)?;
     }
     Ok((visible.grid().rows(), visible.grid().columns(), text))
-}
-
-/// Reusable storage for a single scene's text. Only growth needs admission.
-#[derive(Default)]
-pub struct TextScratch {
-    cells: Vec<char>,
-    paint: Vec<(usize, bool)>,
-    prose: Vec<ProseGlyph>,
-}
-
-impl TextScratch {
-    /// Overwrite scratch with one complete reading. Discard contents on error.
-    pub fn read(
-        &mut self,
-        admission: &dyn td_alloc::Reservations,
-        scene: &dyn Composition,
-    ) -> Result<Text<'_>, raster::Error> {
-        let layout = Grid::new(scene.surface())?;
-        let refused = |_| raster::Error::Limit;
-        td_alloc::resize_in(admission, &mut self.cells, layout.slots(), ' ').map_err(refused)?;
-        td_alloc::resize_in(admission, &mut self.paint, layout.slots(), (0, false))
-            .map_err(refused)?;
-        layout.reader(&mut self.cells, &mut self.paint)?.read_with(
-            |bounds, sink| scene.emit(bounds, sink),
-            &mut self.prose,
-            |entries, glyph| td_alloc::push_in(admission, entries, glyph).map_err(refused),
-        )
-    }
 }
 
 /// One painted frame: its surface and its pixels as tight RGB rows.
