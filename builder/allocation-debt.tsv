@@ -482,14 +482,14 @@ recipes/src/bin/td-recipe-eval.rs	allocating-conversion	3
 recipes/src/bin/td-recipe-eval.rs	allocation-macro	7
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-constructor	2
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-conversion	228
-recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	309
+recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	308
 recipes/src/bin/td_recipe_eval/check_runner.rs	unchecked-growth-or-clone	142
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocating-conversion	2
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocation-macro	8
 recipes/src/bin/td_recipe_eval/checks/basic.rs	allocating-conversion	1
 recipes/src/bin/td_recipe_eval/checks/basic.rs	allocation-macro	1
-recipes/src/bin/td_recipe_eval/checks/bundle.rs	allocating-conversion	39
-recipes/src/bin/td_recipe_eval/checks/bundle.rs	allocation-macro	73
+recipes/src/bin/td_recipe_eval/checks/bundle.rs	allocating-conversion	26
+recipes/src/bin/td_recipe_eval/checks/bundle.rs	allocation-macro	35
 recipes/src/bin/td_recipe_eval/checks/bundle.rs	unchecked-growth-or-clone	4
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocating-constructor	1
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocating-conversion	9
@@ -497,7 +497,7 @@ recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocation-macro	16
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	unchecked-growth-or-clone	7
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-constructor	10
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-conversion	224
-recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocation-macro	330
+recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocation-macro	329
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	direct-reservation	2
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	heap-owner	8
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	unchecked-growth-or-clone	53
@@ -580,9 +580,7 @@ recipes/src/bin/td_recipe_eval/checks/ssh_interop.rs	allocation-macro	5
 recipes/src/bin/td_recipe_eval/checks/tzdata.rs	allocating-conversion	11
 recipes/src/bin/td_recipe_eval/checks/tzdata.rs	allocation-macro	29
 recipes/src/bin/td_recipe_eval/checks/tzdata.rs	unchecked-growth-or-clone	1
-recipes/src/bin/td_recipe_eval/checks/vm_profile.rs	allocating-conversion	1
 recipes/src/bin/td_recipe_eval/checks/vm_profile.rs	allocation-macro	1
-recipes/src/bin/td_recipe_eval/checks/vm_profile.rs	unchecked-growth-or-clone	34
 recipes/src/bin/td_recipe_eval/gc_roots.rs	allocating-conversion	16
 recipes/src/bin/td_recipe_eval/gc_roots.rs	allocation-macro	20
 recipes/src/bin/td_recipe_eval/gc_roots.rs	unchecked-growth-or-clone	21

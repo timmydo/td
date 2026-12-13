@@ -39,11 +39,10 @@
 //!                         --iso a live medium, that admits
 //!                         NAME (default $USER) over SSH with the given keys
 //!                         (default the Ed25519 ~/.ssh/*.pub)
-//!   bundle [--out DIR] [--raw] [--zlib] [--force]
-//!                         build system-x86-64 and write a redistributable demo
-//!                         VM — the boot payloads plus a POSIX-sh `start`
-//!                         launcher — so the system can be tried on a machine
-//!                         that has qemu and has never built td
+//!   bundle [--out DIR] [--force]
+//!                         build system-x86-64 and write td-vm's template
+//!                         source: the boot payloads, a qcow2 volume and
+//!                         SHA256SUMS for `td-vm import`
 //!   warm [TARGET] [--flathub]
 //!                         fetch missing declared inputs (default
 //!                         system-x86-64), building nothing; `--flathub` also

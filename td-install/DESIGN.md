@@ -356,33 +356,6 @@ those keys readably. The `volume` and `format` commands carry none.
 Reinstall keeps the installed `@var`, and so its own saved networks, and
 carries none from the live session.
 
-### VM installations
-
-`td-recipe-eval bundle --installation --out DIR` creates a private VM
-installation. It builds the system, provisions the selector with the
-volume identity and publishes the initial deployment onto a fresh
-volume. The existing builder `userns-private` operation maps the seed's
-owner to numeric root while `mkfs.btrfs` reads it; no host privilege or
-first-boot ownership repair is required. Each installation receives a
-random version-4 UUID from the kernel random device, as `td-install
-new-volume-uuid` draws one, and 2 TiB of sparse virtual capacity for
-local builds.
-
-The installation output directory is pinned by descriptor, caller-owned 0700
-and empty apart from its private publication lease; the disk is 0600.
-The output's parent must already exist. One nonblocking lease covers path
-settlement, warming, building and publication. Publication rechecks emptiness,
-refuses existing destination files or a moved directory, and syncs its
-completed files and directory entries. This mode requires explicit
-`--out`, refuses `--force`, uses a distinct marker that demo replacement does
-not recognize, and generates a launcher that persists guest writes by
-default. It is not a redistributable release template. The default
-`bundle` remains a disposable demo.
-
-VM provisioning does not install an EFI boot stub, provide disk
-encryption, or authorize successor activation. The named, consent-bound
-update operation below authorizes successor activation.
-
 ### Offline reinstall
 
 `INSTALLER.md` "Reinstall while keeping personal files" defines the live
@@ -1328,9 +1301,9 @@ Other operations require exactly one canonical `td.volume=` token from
 installation retain the identity chosen by the selector.
 
 VM provisioning puts the same UUID in the selector and Btrfs formatter.
-Host-only provisioning profiles draw a random one per run, as VM
-installations do; those profiles' alternate disk fixtures retain that
-run's UUID and must not be attached together. Live installation
+Host-only provisioning profiles draw a random one per run; those
+profiles' alternate disk fixtures retain that run's UUID and must not be
+attached together. Live installation
 fixtures instead generate a fresh UUID inside the guest for every install
 and destructive reinstall. An installed volume retains its UUID across
 updates. Selector configuration is boot-source data, outside deployments

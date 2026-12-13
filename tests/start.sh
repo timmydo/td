@@ -207,14 +207,14 @@ test -z "$third" || {
 # forwarding its arguments verbatim rather than interpreting them.
 bundle_log=$work/bundle.log
 : > "$bundle_log"
-run_entry_point "$fixture" "$bundle_log" build-qcow --out /tmp/somewhere --raw
+run_entry_point "$fixture" "$bundle_log" build-qcow --out /tmp/somewhere --force
 
 bundle_first=$(sed -n '1p' "$bundle_log")
 bundle_second=$(sed -n '2p' "$bundle_log")
 bundle_third=$(sed -n '3p' "$bundle_log")
 
 assert_isolated_runner_build "$bundle_first" "$fixture" build-qcow
-test "$bundle_second" = "$ambient_target|wrong-target|$ambient_home|$fixture|run --release --manifest-path recipes/Cargo.toml --bin td-recipe-eval -- bundle --out /tmp/somewhere --raw" || {
+test "$bundle_second" = "$ambient_target|wrong-target|$ambient_home|$fixture|run --release --manifest-path recipes/Cargo.toml --bin td-recipe-eval -- bundle --out /tmp/somewhere --force" || {
     echo "FAIL: build-qcow did not exec the bundle build after bootstrapping: $bundle_second" >&2
     exit 1
 }

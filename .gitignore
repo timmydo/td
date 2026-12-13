@@ -52,9 +52,9 @@ target/
 # Claude Code session runtime state — session-specific, never versioned.
 .claude/scheduled_tasks.lock
 
-# Release bundles from `./build-qcow` and ISOs from `./build-iso` — host-local
-# build output, hundreds of MiB to GiB of images, never versioned. Upload them
-# to a release page instead.
+# td-vm template sources from `./build-qcow` and ISOs from `./build-iso` —
+# host-local build output, hundreds of MiB to GiB of images, never versioned.
+# ISOs go to a release page instead.
 /dist/
 
 # Python bytecode from host-side test helpers (td-boot/tests/eventlog).

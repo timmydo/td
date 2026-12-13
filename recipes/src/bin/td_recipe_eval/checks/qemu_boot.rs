@@ -591,7 +591,6 @@ const PERSISTENT_VOLUME_BYTES: u64 = td_engine::target_profile::DEPLOYMENT_DEBUG
 // Published desktops need room for private development stores and checkouts.
 // This is virtual capacity; untouched space remains sparse on the host.
 pub(crate) const PUBLISHED_VOLUME_BYTES: u64 = 256 * 1024 * 1024 * 1024;
-pub(crate) const INSTALLATION_VOLUME_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024;
 // A 64 MiB console needs 17 passes including EOF; allow seven EINTR retries.
 const FINAL_DRAIN_PASSES: usize = 24;
 
@@ -4242,17 +4241,15 @@ pub(crate) fn build_btrfs_tools(runner: &RecipeCheckRunner) -> Result<(PathBuf, 
 ///
 /// The distinction is real, not stylistic. A `Fixture` volume is a disposable
 /// oracle input on the build host and may carry whatever scaffolding makes an
-/// assertion mean something. A `Published` one is handed to strangers, so it
-/// carries no scaffolding and leaks nothing about the machine that built it.
-/// An `Installation` persists guest writes and gives a local build graph two
-/// TiB of sparse virtual capacity; it is never a redistributable template.
+/// assertion mean something. A `Published` one leaves the build host (td-vm's
+/// template source, a server disk image), so it carries no scaffolding and
+/// leaks nothing about the machine that built it.
 /// An `Image` is a `Published` volume sized to fill a disk image's volume
 /// partition (`server_image`), whose geometry the caller fixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VolumePurpose {
     Fixture,
     Published,
-    Installation,
     Image { bytes: u64 },
 }
 
@@ -4261,7 +4258,6 @@ impl VolumePurpose {
         match self {
             Self::Fixture => PERSISTENT_VOLUME_BYTES,
             Self::Published => PUBLISHED_VOLUME_BYTES,
-            Self::Installation => INSTALLATION_VOLUME_BYTES,
             Self::Image { bytes } => bytes,
         }
     }
@@ -4310,11 +4306,7 @@ pub(crate) fn create_release_volume(
         false,
         identity,
         None,
-        if identity.installation {
-            VolumePurpose::Installation
-        } else {
-            VolumePurpose::Published
-        },
+        VolumePurpose::Published,
         Some(source),
         None,
         None,
@@ -4384,9 +4376,6 @@ fn create_persistent_volume_layout(
     account: Option<&crate::checks::provisioned_account::ProvisionedAccount>,
     mut signed_delivery: Option<&mut release_delivery::Delivery>,
 ) -> Result<VolumeFixture, String> {
-    if identity.installation != (purpose == VolumePurpose::Installation) {
-        return Err("installation volume and identity must agree".into());
-    }
     let manifest = deployment.join("manifest");
     let deployment_id = crate::sha256::sha256_file(&manifest)
         .map_err(|e| format!("hash deployment manifest {}: {e}", manifest.display()))?;
@@ -4516,20 +4505,10 @@ fn create_persistent_volume_layout(
 
     // mkfs.btrfs grows this regular-file target to --byte-count; creating it
     // first keeps path and permission failures in this control plane.
-    if purpose == VolumePurpose::Installation {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(output)
-            .and_then(|file| file.set_permissions(fs::Permissions::from_mode(0o600)))
-            .map_err(|e| format!("create private installation volume: {e}"))?;
-    } else {
-        File::create(output)
-            .map_err(|e| format!("create persistent volume {}: {e}", output.display()))?;
-    }
+    File::create(output)
+        .map_err(|e| format!("create persistent volume {}: {e}", output.display()))?;
     // One identity binds selector and volume for every profile; independent
-    // installations and runs draw independent UUIDs.
+    // runs draw independent UUIDs.
     let status = identity
         .mkfs_command(mkfs)
         .args(["--rootdir"])
@@ -4680,8 +4659,6 @@ pub(crate) struct RunVolume {
     /// The builder that maps the seed's owner to guest root while mkfs reads
     /// it; none records the host owner.
     root_owner: Option<PathBuf>,
-    /// A private installation, whose volume persists guest writes.
-    installation: bool,
 }
 
 impl RunVolume {
@@ -4693,7 +4670,6 @@ impl RunVolume {
         Ok(Self {
             uuid: volume_uuid(bytes),
             root_owner: None,
-            installation: false,
         })
     }
 
@@ -4705,14 +4681,6 @@ impl RunVolume {
         Ok(Self {
             root_owner: Some(builder),
             ..Self::generate()?
-        })
-    }
-
-    /// One private installation outside the artifact graph, root-owned.
-    pub(crate) fn installation(builder: PathBuf) -> Result<Self, String> {
-        Ok(Self {
-            installation: true,
-            ..Self::generate_root_owned(builder)?
         })
     }
 
@@ -5230,11 +5198,10 @@ pub(crate) fn find_qemu() -> Result<String, String> {
 /// Locate one program from the host qemu installation: `PATH` first, then the
 /// standard host locations for a bare `PATH`.
 ///
-/// `Option`, not `Result`, because the two callers disagree about what absence
-/// MEANS. A missing `qemu-system-x86_64` ends a boot, and `find_qemu` turns
-/// this into that error. A missing `qemu-img` only costs a bundle its qcow2
-/// compression, so `checks/bundle.rs` reports the fallback and carries on —
-/// an error string here would have to be discarded to do that.
+/// `Option`, not `Result`, because each caller names its own absence: a
+/// missing `qemu-system-x86_64` ends a boot through `find_qemu`, and
+/// `checks/bundle.rs` and the update oracles say why they need `qemu-img` or
+/// `ssh-keygen`.
 pub(crate) fn find_qemu_tool(name: &str) -> Option<String> {
     if let Ok(path) = env::var("PATH") {
         for dir in path.split(':').filter(|d| !d.is_empty()) {
@@ -10382,15 +10349,11 @@ mod tests {
     }
 
     #[test]
-    fn only_an_installation_is_an_installation_volume() {
-        assert!(!RunVolume::generate().unwrap().installation);
+    fn a_root_owned_volume_names_the_builder_that_maps_its_owner() {
+        assert!(RunVolume::generate().unwrap().root_owner.is_none());
         let builder = PathBuf::from("/builder");
         let root_owned = RunVolume::generate_root_owned(builder.clone()).unwrap();
-        assert!(!root_owned.installation);
         assert_eq!(root_owned.root_owner.as_deref(), Some(builder.as_path()));
-        let installation = RunVolume::installation(builder.clone()).unwrap();
-        assert!(installation.installation);
-        assert_eq!(installation.root_owner.as_deref(), Some(builder.as_path()));
     }
 
     #[test]
@@ -12402,7 +12365,7 @@ mod tests {
     }
 
     /// The idle channel is oracle scaffolding and must never reach an artifact
-    /// handed to strangers.
+    /// that leaves the build host.
     #[test]
     fn only_a_fixture_volume_carries_the_idle_channel() {
         let seq = AtomicU64::new(9310);

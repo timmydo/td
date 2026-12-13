@@ -22,9 +22,12 @@ Git dispatcher and account-authenticated registrar binaries. `td-review` is
 a separate review tool; their integration is ordinary Git branches. The VM
 TUI owns its terminal helpers in `src/term.rs`, with no source or Cargo
 dependency on the review tool. It imports
-the existing `./build-qcow` bundle format, verifies and privately copies the
+the `./build-qcow` bundle format, verifies and privately copies the
 kernel, selector and disk, and creates one persistent qcow2 overlay per
-instance. It does not execute the bundle's launcher. The TUI offers import,
+instance. `./build-qcow` exists only as this import source: a kernel,
+selector initramfs, uncompressed qcow2 disk and `SHA256SUMS`, with no
+launcher, until td-vm's graphical backend runs on td-vmm. The TUI offers
+import,
 create, open, template listing, bounded log-tail viewing, refresh, confirmed
 force-stop, and confirmed deletion. Equivalent CLI commands are available.
 
@@ -307,9 +310,9 @@ linker and the image's `cc`, into that standard image; it carries no C
 compiler. Newly published
 bundles have a 256 GiB sparse disk and Btrfs filesystem, shared by the signed
 deployment and private writable `@var` state. Untouched capacity consumes no
-host space; writes grow each instance's overlay. Raw bundle publication across
-filesystems preserves zero chunks as holes, while still reading the full
-logical length. Boot/update fixtures retain their separate 14.375 GiB budget for
+host space; writes grow each instance's overlay. The bundle carries the disk
+as an uncompressed qcow2, which stores only allocated clusters. Boot/update
+fixtures retain their separate 14.375 GiB budget for
 three deployments with debug companions and application caches. Existing bundles and instances keep
 their original size; importing a new bundle does not resize them. This is
 working space, not a claim that every cold distribution build fits. The guest

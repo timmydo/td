@@ -1084,19 +1084,19 @@ pub fn run_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), Str
     crate::checks::run::run(&runner, lock)
 }
 
-/// `td-recipe-eval bundle [--out DIR] [--raw] [--zlib] [--force]` — build the
-/// distro and write a redistributable demo VM: the boot payloads plus a
-/// POSIX-sh `start`
-/// launcher, so somebody with qemu and no td checkout can boot the system
-/// without building the distribution first.
+/// `td-recipe-eval bundle [--out DIR] [--force]` — build the distro and write
+/// td-vm's template source: the boot payloads, the persistent volume as an
+/// uncompressed qcow2 and `SHA256SUMS`, which `td-vm import` verifies
+/// (td-vm/DESIGN.md).
 ///
 /// Sibling of `run_cli`, and deliberately NOT terminal-gated: `run` needs a
-/// terminal because it hands the guest one, and this boots nothing. It is the
-/// entry a release is cut from, which is exactly the case where an operator
-/// wants to background it or drive it from a script.
+/// terminal because it hands the guest one, and this boots nothing, so an
+/// operator may background it or drive it from a script.
 pub fn bundle_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
     const STEM: &str = "system-x86-64";
     let options = parse_bundle_args(args)?;
+    // The conversion's qemu-img, found before anything is fetched or built.
+    let qemu_img = crate::checks::bundle::qemu_img()?;
 
     // Provenance planning FIRST — before the runner exists, so a rejected graph
     // spawns no subprocess at all (re #469), matching every other host command.
@@ -1116,7 +1116,7 @@ pub fn bundle_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), 
     // would delete a good previous bundle and then spend the build
     // discovering the replacement is impossible, leaving the operator with
     // neither.
-    let private_out = crate::checks::bundle::ensure_out_dir(&runner, &options)?;
+    crate::checks::bundle::ensure_out_dir(&runner, &options)?;
     // Warm UNCONDITIONALLY, not through `warm_operator_inputs`, and treat a
     // failure as this command's failure.
     //
@@ -1128,7 +1128,7 @@ pub fn bundle_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), 
     // dying inside `build-plan` on an absent vendored crate directory, with a
     // message about a `td-builder check` the operator never asked for.
     //
-    // Asking for a bundle IS the consent, exactly as `warm_cli` argues for
+    // Asking for the directory IS the consent, exactly as `warm_cli` argues for
     // asking to warm, so this warms without the terminal gate. Fatal rather than
     // advisory because a cold declared input is not something the offline build
     // below can recover from: reporting it here costs seconds, and reporting it
@@ -1136,9 +1136,9 @@ pub fn bundle_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), 
     crate::warm::preflight(&runner, &targets)?;
     let lock = lock_ladder_for_run(&runner)?;
     // The lock goes to the callee: it releases it once the volume is built and
-    // before the qcow2 conversion, which reads only the private TMPDIR scratch
-    // the bundle staged out, guarded against the ladder as `run`'s is.
-    crate::checks::bundle::run(&runner, lock, &options, &source, private_out)
+    // before the qcow2 conversion and checksums, which read only the private
+    // TMPDIR scratch, guarded against the ladder as `run`'s is.
+    crate::checks::bundle::run(&runner, lock, &options, &source, &qemu_img)
 }
 
 /// `build-iso`: the signed system deployment on a bootable installation ISO
@@ -1205,16 +1205,13 @@ pub fn server_image_cli(admission: &allocation::Alloc, args: &[String]) -> Resul
 
 fn bundle_usage() -> String {
     format!(
-        "usage: bundle [--out DIR] [--raw] [--zlib] [--force] [--installation] [--source-origin URL] [--source-branch BRANCH]\n       \
+        "usage: bundle [--out DIR] [--force] [--source-origin URL] [--source-branch BRANCH]\n       \
+         writes td-vm's template source (kernel, selector initramfs, qcow2 disk,\n       \
+         SHA256SUMS) for `td-vm import`\n       \
          --source-origin URL  HTTPS origin (default https://github.com/timmydo/td.git)\n       \
          --source-branch BRANCH  select its tracking branch (default main)\n       \
-         --installation  create a private VM with its own signing key; requires --out\n\
-       \
-         --out DIR   where to write the bundle (default {})\n       \
-         --raw       ship the raw volume instead of converting it to qcow2\n       \
-         --zlib      compress with zlib, not zstd: ~14% larger, but readable\n       \
-         \x20           by any qemu rather than 5.1 and newer\n       \
-         --force     replace a bundle already in DIR\n       \
+         --out DIR   where to write it (default {})\n       \
+         --force     replace a directory this command wrote in DIR\n       \
          \n       \
          Needs several GiB free in TMPDIR: the volume is built there in full\n       \
          and only the finished files are moved into DIR.",
@@ -1228,19 +1225,13 @@ fn bundle_usage() -> String {
 /// otherwise every one of these errors costs a full distro build to reach.
 fn parse_bundle_args(args: &[String]) -> Result<crate::checks::bundle::BundleOptions, String> {
     let mut out: Option<PathBuf> = None;
-    let mut raw = false;
-    let mut zlib = false;
     let mut force = false;
-    let mut installation = false;
     let mut source_origin = None;
     let mut source_branch = None;
     let mut rest = args.iter();
     while let Some(argument) = rest.next() {
         match argument.as_str() {
-            "--raw" => raw = true,
-            "--zlib" => zlib = true,
             "--force" => force = true,
-            "--installation" => installation = true,
             "--source-origin" | "--source-branch" => {
                 let value = rest
                     .next()
@@ -1267,22 +1258,6 @@ fn parse_bundle_args(args: &[String]) -> Result<crate::checks::bundle::BundleOpt
             other => return Err(format!("unknown argument '{other}'\n{}", bundle_usage())),
         }
     }
-    // `--raw` and `--zlib` are not contradictory so much as one subsuming the
-    // other: a raw volume has no qcow2 to compress. Refused rather than
-    // silently ignored, because an operator who passed both believes the
-    // bundle is compressed.
-    if raw && zlib {
-        return Err(format!(
-            "--raw ships an uncompressed volume, so --zlib has nothing to compress; \
-             pass one or the other\n{}",
-            bundle_usage()
-        ));
-    }
-    if installation && (force || out.is_none()) {
-        return Err(
-            "--installation requires an explicit empty --out DIR and refuses --force".into(),
-        );
-    }
     use crate::checks::release_source::{upstream::Upstream, DEFAULT_BRANCH, DEFAULT_ORIGIN};
     let source_upstream = Upstream::new(
         source_origin.unwrap_or(DEFAULT_ORIGIN),
@@ -1290,10 +1265,7 @@ fn parse_bundle_args(args: &[String]) -> Result<crate::checks::bundle::BundleOpt
     )?;
     Ok(crate::checks::bundle::BundleOptions {
         out: out.unwrap_or_else(|| PathBuf::from(crate::checks::bundle::DEFAULT_OUT)),
-        raw,
-        zlib,
         force,
-        installation,
         source_upstream,
     })
 }
@@ -7083,31 +7055,23 @@ mod tests {
             default.out,
             PathBuf::from(crate::checks::bundle::DEFAULT_OUT)
         );
-        assert!(!default.installation);
-        assert!(!default.raw);
         assert!(!default.force);
 
-        assert!(!default.zlib, "zstd is the default: it is 12% smaller");
-
-        let full = parse(&["--out", "/tmp/td-vm", "--raw", "--force"]).expect("all three");
+        let full = parse(&["--out", "/tmp/td-vm", "--force"]).expect("both");
         assert_eq!(full.out, PathBuf::from("/tmp/td-vm"));
-        assert!(full.raw);
         assert!(full.force);
 
-        let installation = parse(&["--installation", "--out", "/tmp/private-vm"]).unwrap();
-        assert!(installation.installation);
-        assert!(parse(&["--installation"]).is_err());
-        assert!(parse(&["--installation", "--out", "/tmp/private-vm", "--force"]).is_err());
-
-        let compat = parse(&["--zlib"]).expect("the compatibility codec");
-        assert!(compat.zlib);
-        assert!(!compat.raw);
-
         // Order must not matter; nothing here is positional.
-        let reordered = parse(&["--force", "--raw", "--out", "/tmp/td-vm"]).expect("reordered");
+        let reordered = parse(&["--force", "--out", "/tmp/td-vm"]).expect("reordered");
         assert_eq!(reordered.out, full.out);
-        assert_eq!(reordered.raw, full.raw);
         assert_eq!(reordered.force, full.force);
+
+        // The launcher's options are gone with it: no image format choice and
+        // no private installation VM.
+        for retired in ["--raw", "--zlib", "--installation"] {
+            let error = parse(&[retired]).expect_err(retired);
+            assert!(error.contains("unknown argument"), "{retired}: {error}");
+        }
     }
 
     /// Every rejection names the usage, because the alternative to reading it
@@ -7133,11 +7097,6 @@ mod tests {
         // while looking like it built the named one.
         let error = parse(&["system-x86-64"]).expect_err("a bare stem");
         assert!(error.contains("unknown argument"), "{error}");
-
-        // A raw volume has no qcow2 to compress, so asking for both is an
-        // operator who thinks one of them took effect.
-        let error = parse(&["--raw", "--zlib"]).expect_err("both volume choices");
-        assert!(error.contains("nothing to compress"), "{error}");
 
         for bad in ["-o", "--raws", "--Force", ""] {
             let error = parse(&[bad]).expect_err(bad);

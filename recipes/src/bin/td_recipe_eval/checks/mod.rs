@@ -4,8 +4,8 @@ use crate::check_runner::RecipeCheckRunner;
 
 pub(crate) mod accel;
 mod basic;
-// bundle is NOT a CheckRunner variant either: it builds the distro and writes a
-// redistributable demo VM, which needs host qemu-img and a writable destination.
+// bundle is NOT a CheckRunner variant either: it builds the distro and writes
+// td-vm's template source, which needs host qemu-img and a writable destination.
 // Exposed as `td-recipe-eval bundle` (check_runner::bundle_cli).
 pub(crate) mod bundle;
 pub(crate) mod provisioned_account;

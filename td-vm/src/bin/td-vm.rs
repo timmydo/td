@@ -3192,7 +3192,7 @@ mod tests {
             .trim()
     }
 
-    fn platform_tokens(body: &str, profile: &str, boot: &str) -> Vec<String> {
+    fn platform_tokens(body: &str, boot: &str) -> Vec<String> {
         let mut tokens = Vec::new();
         let mut current = String::new();
         let mut quoted = false;
@@ -3204,7 +3204,6 @@ mod tests {
                 let token = current.trim();
                 if !token.is_empty() {
                     let resolved = match token {
-                        "MEMORY_FLAG" => constant(profile, token),
                         "SYSTEM_GUEST_MEMORY_MIB" | "QEMU_USER_NETDEV" | "QEMU_USER_NET_DEVICE" => {
                             constant(boot, token)
                         }
@@ -3229,7 +3228,7 @@ mod tests {
             .unwrap()
             .strip_suffix(']')
             .unwrap();
-        let mut result = platform_tokens(machine, profile, boot);
+        let mut result = platform_tokens(machine, boot);
         let body = profile
             .split_once("pub(crate) fn platform()")
             .unwrap()
@@ -3240,7 +3239,7 @@ mod tests {
             .split_once(']')
             .unwrap()
             .0;
-        let mut platform = platform_tokens(body, profile, boot).into_iter();
+        let mut platform = platform_tokens(body, boot).into_iter();
         while let Some(token) = platform.next() {
             if token == "-no-reboot" {
                 continue;
@@ -3353,10 +3352,19 @@ mod tests {
                 ("APPEND", "console=ttyS0 rdinit=/init"),
                 ("DISK_DEVICE", "virtio-blk-pci,drive=disk0"),
                 ("DRIVE_ID", "disk0"),
-                ("KERNEL_NAME", "bzImage"),
-                ("INITRD_NAME", "selector-initramfs.cpio"),
             ] {
                 assert_eq!(constant(profile, key).trim_matches('"'), expected);
+            }
+            // The names `stage_bundle` and `import` read are the ones
+            // `./build-qcow` writes.
+            let bundle = include_str!("../../../recipes/src/bin/td_recipe_eval/checks/bundle.rs");
+            for (key, expected) in [
+                ("KERNEL_NAME", "bzImage"),
+                ("INITRD_NAME", "selector-initramfs.cpio"),
+                ("DISK_NAME", "td-system.qcow2"),
+                ("CHECKSUMS_NAME", "SHA256SUMS"),
+            ] {
+                assert_eq!(constant(bundle, key).trim_matches('"'), expected);
             }
             assert!(!values.contains(&"-no-reboot".into()));
         }

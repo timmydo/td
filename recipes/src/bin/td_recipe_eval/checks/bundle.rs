@@ -1,61 +1,112 @@
-//! Build a self-contained, redistributable td demo VM.
+//! Build td-vm's template source: the boot payloads and a qcow2 persistent
+//! volume for `td-vm import`.
 //!
-//! `td-recipe-eval run` builds the distro and boots it immediately, which is
-//! the right tool for whoever has the checkout — and useless to everyone else,
-//! because the build compiles the whole distribution first. This produces
-//! the same boot as a DIRECTORY of prebuilt files plus a POSIX-sh launcher, so
-//! somebody with qemu and no td checkout can try the system in the time it
-//! takes to download it.
+//! `td-recipe-eval run` builds the distro and boots it at once. td-vm's
+//! graphical backend instead imports a directory of prebuilt files once and
+//! creates private overlays over that immutable template
+//! (td-vm/DESIGN.md, "Templates and isolated persistent state"). This writes
+//! that directory: the kernel, the selector initramfs naming the volume, the
+//! Btrfs volume holding the deployment as an uncompressed qcow2, and
+//! `SHA256SUMS`, which td-vm's import verifies.
 //!
-//! `--installation` creates a private VM with persistent writes; it is
-//! separate from the redistributable demo default.
+//! qcow2 rather than raw: the raw volume's logical size is
+//! `PUBLISHED_VOLUME_BYTES` (256 GiB, nearly all holes), and both this
+//! command's `SHA256SUMS` and td-vm's import hash a file's whole logical
+//! length, while td-vm's import copy keeps holes only where the filesystem
+//! clones. A qcow2 stores only allocated clusters. td-vm's import already
+//! needs `qemu-img`, so requiring it here adds no host tool to that flow;
+//! no compression, so no qemu-img version floor beyond qcow2 itself.
 //!
-//! Sibling of `checks/run.rs`: identical build, identical verification,
-//! and — through `checks/vm_profile.rs` — literally the
-//! same qemu argv. The difference is only where the boot happens. `run` boots
-//! private copies it deletes on exit; this writes the images somewhere durable
-//! and renders the launcher instead of spawning qemu at all.
-//!
-//! What it deliberately is NOT: a distribution channel. Nothing in td's recipe
-//! graph names a bundle, no build fetches one, and a bundle that is never
-//! published changes nothing about how td is built or updated (AGENTS.md
-//! principle 5 — updates are a git pull, not a package download). It is a
-//! convenience artifact for people evaluating td, and the shipped README says
-//! so in those words.
+//! Same build and verification as `checks/run.rs`; the difference is that the
+//! images are written somewhere durable instead of booted. Nothing boots
+//! here, and nothing here is a redistributable: no recipe names this
+//! directory, no build fetches it, and it stays a host-local input to td-vm
+//! until td-vm's graphical backend runs on td-vmm.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
 use std::process::Command;
 
 use crate::check_runner::RecipeCheckRunner;
 use crate::checks::qemu_boot::{
     build_btrfs_tools, create_release_volume, find_qemu_tool, provision_selector,
-    verify_deployment, verify_selector, RunVolume, PUBLISHED_VOLUME_BYTES, SYSTEM_GUEST_MEMORY_MIB,
+    verify_deployment, verify_selector, RunVolume,
 };
 use crate::checks::release_source::ReleaseSource;
-use crate::checks::vm_profile::{
-    self, Compression, DiskFormat, CHECKSUMS_NAME, INITRD_NAME, KERNEL_NAME, LAUNCHER_NAME,
-    README_NAME,
-};
 
-/// The distro image recipe a bundle ships; its closure pulls in the kernel.
+/// The distro image recipe the template carries; its closure pulls in the
+/// kernel.
 const SYSTEM: &str = "system-x86-64";
 
-/// Where a bundle goes when the operator does not say. Repo-relative and
-/// gitignored: a bundle is host-local build output, like a `target/` tree.
+/// Where the directory goes when the operator does not say. Repo-relative and
+/// gitignored: it is host-local build output, like a `target/` tree.
 pub(crate) const DEFAULT_OUT: &str = "dist/td-vm-x86-64";
 
-/// Proof that a directory is a bundle THIS tool wrote, and the only thing that
+/// The payload names td-vm's import reads (`td-vm/src/bin/td-vm.rs`,
+/// `stage_bundle`).
+const KERNEL_NAME: &str = "bzImage";
+const INITRD_NAME: &str = "selector-initramfs.cpio";
+const DISK_NAME: &str = "td-system.qcow2";
+const CHECKSUMS_NAME: &str = "SHA256SUMS";
+
+/// The raw volume, built in the scratch and converted to `DISK_NAME`.
+const RAW_NAME: &str = "td-system.img";
+
+/// Names an older version of this command wrote beside the current ones: a
+/// raw volume (its `--raw`), a launcher and a README. `--force` clears them
+/// from a marked directory, because td-vm refuses a directory holding both
+/// disk formats.
+const RETIRED_DISK_NAME: &str = RAW_NAME;
+const RETIRED_LAUNCHER_NAME: &str = "start";
+const RETIRED_README_NAME: &str = "README.md";
+
+/// Every file a finished directory consists of, in publication order.
+///
+/// ONE list, because it was previously three: the staging steps, the checksum
+/// targets, and the publish loop each spelled the names out, and two of them
+/// disagreed with what was actually on disk. `MARKER_NAME` goes FIRST so an
+/// interrupted publish leaves a directory that still identifies itself as this
+/// tool's and can be replaced with `--force`; `CHECKSUMS_NAME` goes last
+/// because it is computed from every name before it.
+const PUBLISHED_NAMES: &[&str] = &[
+    MARKER_NAME,
+    KERNEL_NAME,
+    INITRD_NAME,
+    DISK_NAME,
+    CHECKSUMS_NAME,
+];
+
+/// What `SHA256SUMS` covers: the payload td-vm's import verifies. Not itself,
+/// and NOT the marker, which is this tool's private claim on the directory.
+const CHECKSUM_TARGETS: &[&str] = &[KERNEL_NAME, INITRD_NAME, DISK_NAME];
+
+/// Every file this tool owns in `out`, including the retired names.
+///
+/// `--force` deletes exactly these, and NOTHING else: `out` is an
+/// operator-supplied path, and a recursive delete of one is a way to lose a
+/// home directory to a typo.
+const OWNED_NAMES: &[&str] = &[
+    MARKER_NAME,
+    KERNEL_NAME,
+    INITRD_NAME,
+    DISK_NAME,
+    CHECKSUMS_NAME,
+    RETIRED_DISK_NAME,
+    RETIRED_LAUNCHER_NAME,
+    RETIRED_README_NAME,
+];
+
+/// Proof that a directory is one THIS tool wrote, and the only thing that
 /// licenses `--force` to delete anything in it.
 ///
-/// Recognising a bundle by its file names alone is not safe: `README.md` and
-/// `start` are bundle names AND ordinary repository files, so `--force --out .`
-/// in a checkout would have deleted the tracked copies of both. A marker the
-/// operator could not have written by accident makes replacement provable
-/// rather than guessed.
+/// Recognising it by file names alone is not safe: `start` and `README.md`,
+/// names an older version wrote, are also ordinary repository files, so
+/// `--force --out .` in a checkout would have deleted the tracked copies of
+/// both. A marker the operator could not have written by accident makes
+/// replacement provable rather than guessed.
 const MARKER_NAME: &str = ".td-bundle";
 const MARKER_FORMAT: &str = "td-bundle-v1";
 
@@ -63,49 +114,22 @@ const MARKER_FORMAT: &str = "td-bundle-v1";
 #[derive(Debug, Clone)]
 pub(crate) struct BundleOptions {
     pub(crate) out: PathBuf,
-    /// Skip the qcow2 conversion and ship the sparse raw volume. For a host
-    /// with no `qemu-img`, and for anyone who would rather hand out a raw
-    /// image than depend on qcow2 at all.
-    pub(crate) raw: bool,
-    /// Compress with zlib instead of zstd: about 14% larger, readable by any
-    /// qemu that reads qcow2. For handing the bundle to someone whose qemu
-    /// predates 5.1.
-    pub(crate) zlib: bool,
-    /// Overwrite a bundle already in `out`.
+    /// Overwrite a directory this tool wrote earlier.
     pub(crate) force: bool,
-    /// A private VM disk that persists guest writes.
-    pub(crate) installation: bool,
     pub(crate) source_upstream: super::release_source::upstream::Upstream,
-}
-
-/// Every file a bundle owns, newest first in the order they are written.
-///
-/// `--force` deletes exactly these and the volume that is not being written,
-/// and NOTHING else: `out` is an operator-supplied path, and a recursive
-/// delete of one is a way to lose a home directory to a typo.
-fn bundle_files() -> Vec<&'static str> {
-    vec![
-        KERNEL_NAME,
-        INITRD_NAME,
-        DiskFormat::Qcow2(Compression::Zstd).file_name(),
-        DiskFormat::Raw.file_name(),
-        LAUNCHER_NAME,
-        README_NAME,
-        CHECKSUMS_NAME,
-        MARKER_NAME,
-    ]
 }
 
 /// `lock` is the ladder lock, held across the build and the volume creation —
 /// the mkfs.btrfs it execs lives in the ladder store, so releasing earlier
 /// would let a concurrent `clear-store` delete the tool mid-run. It is dropped
-/// before the qcow2 conversion, which reads only the bundle directory.
+/// before the qcow2 conversion, checksums and publication, which read only
+/// the scratch.
 pub(crate) fn run(
     runner: &RecipeCheckRunner,
     lock: std::fs::File,
     options: &BundleOptions,
     source: &ReleaseSource,
-    private_out: Option<PrivateOutput>,
+    qemu_img: &str,
 ) -> Result<(), String> {
     println!(
         "   [bundle] building the td distro ({SYSTEM}); its closure pulls in the kernel.\n            \
@@ -126,9 +150,7 @@ pub(crate) fn run(
     let (mkfs, btrfs) = build_btrfs_tools(runner)?;
 
     // The deployment id is the sha256 of the manifest bytes — the content
-    // identity td-boot recomputes at every verify. It is what a release page
-    // should name, because it is a claim about the bytes rather than a tag
-    // somebody chose.
+    // identity td-boot recomputes at every verify.
     let deployment_id = crate::sha256::sha256_file(&deployment.join("manifest"))
         .map_err(|e| format!("hash the deployment manifest: {e}"))?;
 
@@ -139,7 +161,7 @@ pub(crate) fn run(
     // and unconditionally remove `persistent-volume-seed` and
     // `selector-initramfs-trusted.cpio` beside the volume they are given.
     // Pointed at `out`, they would recursively delete anything already at those
-    // names — which are not bundle-owned, so `--force` never even had a say.
+    // names — which are not tool-owned, so `--force` never even had a say.
     // A scratch directory this run owns outright cannot collide with an
     // operator's data.
     let scratch = Scratch::new(runner.ladder_work_dir())?;
@@ -152,20 +174,14 @@ pub(crate) fn run(
     println!("   [bundle] including source commit {}", source.revision());
 
     println!("   [bundle] staging boot payloads");
-    let staged_kernel = scratch.dir.join(KERNEL_NAME);
-    copy_into(&bzimage, &staged_kernel)?;
+    copy_into(&bzimage, &scratch.dir.join(KERNEL_NAME))?;
 
-    // Each bundle draws its own volume UUID, which its selector names. An
-    // installation's files are guest root's, as an installed disk's are.
-    let identity = if options.installation {
-        RunVolume::installation(PathBuf::from(runner.builder_command().get_program()))?
-    } else {
-        RunVolume::generate()?
-    };
+    // Each directory draws its own volume UUID, which its selector names.
+    let identity = RunVolume::generate()?;
     // `provision_selector` names its output for the boot fixture that first
-    // needed it. The bundle publishes it under the name its launcher passes to
-    // `-initrd`, so rename rather than teach every reader two names for one
-    // file. Same directory, so this cannot cross a filesystem.
+    // needed it. Published under the name td-vm's import reads, so rename
+    // rather than teach every reader two names for one file. Same directory,
+    // so this cannot cross a filesystem.
     let provisioned = provision_selector(runner.admission, &selector, &scratch.dir, &identity)?;
     let staged_initrd = scratch.dir.join(INITRD_NAME);
     fs::rename(&provisioned, &staged_initrd).map_err(|e| {
@@ -177,7 +193,7 @@ pub(crate) fn run(
     })?;
 
     println!("   [bundle] creating the persistent Btrfs volume (this writes several GiB)");
-    let raw_volume = scratch.dir.join(DiskFormat::Raw.file_name());
+    let raw_volume = scratch.dir.join(RAW_NAME);
     create_release_volume(
         &deployment,
         &mkfs,
@@ -190,97 +206,31 @@ pub(crate) fn run(
     // The ladder is no longer needed: everything below reads only the scratch.
     drop(lock);
 
-    let format = if options.raw {
-        DiskFormat::Raw
-    } else {
-        let preferred = if options.zlib {
-            Compression::Zlib
-        } else {
-            Compression::Zstd
-        };
-        compress_volume(&raw_volume, &scratch.dir, preferred)?
-    };
+    convert_volume(qemu_img, &raw_volume, &scratch.dir.join(DISK_NAME))?;
 
-    let staged_disk = scratch.dir.join(format.file_name());
-    if options.installation {
-        fs::set_permissions(&staged_disk, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("protect installation disk: {e}"))?;
-    }
-    write_executable(
-        &scratch.dir.join(LAUNCHER_NAME),
-        (if options.installation {
-            vm_profile::launcher_script_mode(format, true)
-        } else {
-            vm_profile::launcher_script(format)
-        })
-        .as_bytes(),
-    )?;
-    fs::write(
-        scratch.dir.join(README_NAME),
-        if options.installation {
-            installation_readme(&deployment_id, format)
-        } else {
-            readme(&deployment_id, format)
-        },
-    )
-    .map_err(|e| format!("write the bundle README: {e}"))?;
     // Before `write_checksums` because `verify_staged` requires it, NOT because
-    // it is checksummed — `checksum_targets` deliberately excludes it, so that
-    // `sha256sum -c` succeeds for a downloader who fetched the files the README
-    // documents.
+    // it is checksummed — `CHECKSUM_TARGETS` deliberately excludes it.
     fs::write(
         scratch.dir.join(MARKER_NAME),
-        format!(
-            "{}\ndeployment={deployment_id}\n",
-            if options.installation {
-                "td-installation-v1"
-            } else {
-                MARKER_FORMAT
-            }
-        ),
+        format!("{MARKER_FORMAT}\ndeployment={deployment_id}\n"),
     )
     .map_err(|e| format!("write the bundle marker: {e}"))?;
-    verify_staged(&scratch.dir, format)?;
-    write_checksums(&scratch.dir, format)?;
+    verify_staged(&scratch.dir)?;
+    write_checksums(&scratch.dir)?;
     source.verify_checkout(runner.repo_root())?;
 
     // `out` was created before the build, so that an uncreatable one failed
     // fast. Only now, with every file finished, is it CLEARED and filled —
     // and re-created first if something removed it while the build ran.
-    let out = match &private_out {
-        Some(private) => {
-            private.check()?;
-            private.check_empty()?;
-            private.path()
-        }
-        None => open_out_dir(&options.out, options.force, runner.ladder_work_dir())?,
-    };
-    for name in published_names(format) {
-        if options.installation {
-            publish_private_file(&scratch.dir.join(name), &out.join(name))?;
-        } else {
-            move_into_place(&scratch.dir.join(name), &out.join(name))?;
-        }
+    let out = open_out_dir(&options.out, options.force, runner.ladder_work_dir())?;
+    for name in PUBLISHED_NAMES {
+        move_into_place(&scratch.dir.join(name), &out.join(name))?;
     }
-    let _ = (staged_kernel, staged_initrd, staged_disk);
-
-    if let Some(private) = private_out {
-        for name in published_names(format) {
-            fs::File::open(out.join(name))
-                .and_then(|f| f.sync_all())
-                .map_err(|e| format!("sync installation output {name}: {e}"))?;
-        }
-        private.finish()?;
-        println!("\n   [installation] wrote private VM {}\n                  run: {}/start\n                  deployment: {deployment_id}",
-            options.out.display(), options.out.display());
-        Ok(())
-    } else {
-        report(&out, format, &deployment_id)
-    }
+    report(&out, &deployment_id)
 }
 
-/// Settle the destination: refuse one that cannot receive a bundle, and create
-/// it if it does not exist yet. REMOVES NOTHING.
+/// Settle the destination: refuse one that cannot receive the directory, and
+/// create it if it does not exist yet. REMOVES NOTHING.
 ///
 /// The split from `open_out_dir` is about deletion, not about touching the
 /// filesystem at all. `bundle_cli` calls this before the warm so a bad `--out`
@@ -290,165 +240,15 @@ pub(crate) fn run(
 /// trying. It is not a full precondition check — an `--out` whose parent is
 /// writable succeeds here and can still fail later on space.
 /// What must NOT happen early is the clearing — that would destroy a perfectly
-/// good previous bundle and then spend an hour discovering the replacement
+/// good previous template and then spend an hour discovering the replacement
 /// cannot be built, leaving the operator with neither. So: create here, clear
 /// in `open_out_dir`, immediately before the finished files are moved in. The
 /// cost is an empty directory left behind by a later failure.
 pub(crate) fn ensure_out_dir(
     runner: &RecipeCheckRunner,
     options: &BundleOptions,
-) -> Result<Option<PrivateOutput>, String> {
-    if options.installation {
-        check_outside_ladder(&options.out, runner.ladder_work_dir())?;
-        PrivateOutput::open(&options.out).map(Some)
-    } else {
-        ensure_out_dir_under(&options.out, options.force, runner.ladder_work_dir())?;
-        Ok(None)
-    }
-}
-
-/// Keep private publication bound to the owned directory across a long build.
-pub(crate) struct PrivateOutput {
-    directory: fs::File,
-    original: PathBuf,
-    _lease: fs::File,
-}
-const INSTALLATION_LEASE: &str = ".td-installation.lock";
-impl PrivateOutput {
-    fn open(path: &Path) -> Result<Self, String> {
-        // Linux x86-64 safe-std open flags.
-        const PATH_ONLY: i32 = 0x200000;
-        const NONBLOCK: i32 = 0x800;
-        const NOFOLLOW: i32 = 0x20000;
-        let original: PathBuf = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map_err(|e| format!("current directory: {e}"))?
-                .join(path)
-        }
-        .components()
-        .collect();
-        let created = match fs::DirBuilder::new().mode(0o700).create(&original) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(e) => {
-                return Err(format!(
-                    "create private installation output {} (its parent must exist): {e}",
-                    original.display()
-                ))
-            }
-        };
-        let pinned = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(PATH_ONLY | NOFOLLOW)
-            .open(&original)
-            .map_err(|e| format!("pin installation output: {e}"))?;
-        let metadata = pinned
-            .metadata()
-            .map_err(|e| format!("inspect installation output: {e}"))?;
-        let uid = fs::metadata("/proc/self")
-            .map_err(|e| format!("read installer UID: {e}"))?
-            .uid();
-        if !metadata.is_dir()
-            || metadata.uid() != uid
-            || (!created && metadata.mode() & 0o7777 != 0o700)
-        {
-            return Err("installation output must be an owned 0700 directory".into());
-        }
-        let descriptor = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
-        if created {
-            fs::set_permissions(&descriptor, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("protect installation output: {e}"))?;
-        }
-        let directory =
-            fs::File::open(descriptor).map_err(|e| format!("open installation output: {e}"))?;
-        let root = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
-        let lease_path = root.join(INSTALLATION_LEASE);
-        let mut options = fs::OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(NOFOLLOW | NONBLOCK);
-        let lease = match options.create_new(true).open(&lease_path) {
-            Ok(file) => {
-                file.set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("protect installation lease: {e}"))?;
-                file
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => options
-                .create_new(false)
-                .open(&lease_path)
-                .map_err(|e| format!("open installation lease: {e}"))?,
-            Err(e) => return Err(format!("create installation lease: {e}")),
-        };
-        let metadata = lease
-            .metadata()
-            .map_err(|e| format!("inspect installation lease: {e}"))?;
-        if !metadata.is_file()
-            || metadata.uid() != uid
-            || metadata.nlink() != 1
-            || metadata.mode() & 0o7777 != 0o600
-        {
-            return Err("installation lease must be an owned single-link 0600 file".into());
-        }
-        lease
-            .try_lock()
-            .map_err(|e| format!("installation output is already in use: {e}"))?;
-        let output = Self {
-            directory,
-            original,
-            _lease: lease,
-        };
-        output.check()?;
-        output.check_empty()?;
-        Ok(output)
-    }
-    fn path(&self) -> PathBuf {
-        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
-    }
-    fn check(&self) -> Result<(), String> {
-        let held = self
-            .directory
-            .metadata()
-            .map_err(|e| format!("inspect held installation output: {e}"))?;
-        let now = fs::symlink_metadata(&self.original)
-            .map_err(|e| format!("inspect installation output name: {e}"))?;
-        if !now.is_dir()
-            || (now.dev(), now.ino()) != (held.dev(), held.ino())
-            || held.mode() & 0o7777 != 0o700
-        {
-            return Err("private installation output moved or changed permissions".into());
-        }
-        Ok(())
-    }
-    fn check_empty(&self) -> Result<(), String> {
-        for entry in
-            fs::read_dir(self.path()).map_err(|e| format!("read installation output: {e}"))?
-        {
-            let entry = entry.map_err(|e| format!("read installation output entry: {e}"))?;
-            if entry.file_name() != INSTALLATION_LEASE {
-                return Err(
-                    "installation output must be empty; choose a new --out directory".into(),
-                );
-            }
-        }
-        Ok(())
-    }
-    fn finish(&self) -> Result<(), String> {
-        self.check()?;
-        self.directory
-            .sync_all()
-            .map_err(|e| format!("sync installation output: {e}"))?;
-        let parent = self
-            .original
-            .parent()
-            .ok_or("installation output has no parent")?;
-        fs::File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| format!("sync installation output parent: {e}"))
-    }
+) -> Result<(), String> {
+    ensure_out_dir_under(&options.out, options.force, runner.ladder_work_dir())
 }
 
 /// `ensure_out_dir` with the ladder path passed in rather than read off a
@@ -461,8 +261,9 @@ fn ensure_out_dir_under(out: &Path, force: bool, ladder_work_dir: &Path) -> Resu
         // is invisible to `exists()`, so it was never listed, never cleared,
         // and `move_into_place`'s copy fallback would then follow it and write
         // the bundle's bytes to whatever it pointed at, outside `out`.
-        let existing: Vec<&str> = bundle_files()
-            .into_iter()
+        let existing: Vec<&str> = OWNED_NAMES
+            .iter()
+            .copied()
             .filter(|name| out.join(name).symlink_metadata().is_ok())
             .collect();
         if !existing.is_empty() {
@@ -559,7 +360,7 @@ fn open_out_dir(out: &Path, force: bool, ladder_work_dir: &Path) -> Result<PathB
     // first: `RecipeCheckRunner::new` creates the ladder tree before the
     // earlier call, so that guard was already live.
     ensure_out_dir_under(out, force, ladder_work_dir)?;
-    for name in bundle_files() {
+    for name in OWNED_NAMES {
         let path = out.join(name);
         // `remove_file` unlinks the link itself rather than its target, which
         // is what a symlink planted at a bundle name deserves.
@@ -677,28 +478,10 @@ fn move_into_place(from: &Path, to: &Path) -> Result<(), String> {
         }
     }
     // open_out_dir cleared the owned names; refuse a replacement at `to`.
-    // A bytewise copy would allocate a raw disk's entire virtual capacity.
+    // The copy keeps zero runs as holes, so no file grows past its data.
     copy_sparse_new(from, to)
         .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
     fs::remove_file(from).map_err(|e| format!("remove staged {}: {e}", from.display()))
-}
-
-fn publish_private_file(from: &Path, to: &Path) -> Result<(), String> {
-    // Both hard-link and exclusive-copy publication refuse an existing name.
-    match fs::hard_link(from, to) {
-        Ok(()) => {}
-        Err(error) if error.raw_os_error() == Some(18) => {
-            copy_sparse_new(from, to)
-                .map_err(|e| format!("copy private installation file: {e}"))?;
-        }
-        Err(error) => {
-            return Err(format!(
-                "publish private installation file {}: {error}",
-                to.display()
-            ))
-        }
-    }
-    fs::remove_file(from).map_err(|e| format!("remove staged installation file: {e}"))
 }
 
 /// Scan the private staged file, leaving all-zero chunks unallocated. This
@@ -776,118 +559,11 @@ fn canonical_parent(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Convert the raw volume to qcow2 and remove the raw one, returning the
-/// format the launcher must be rendered for.
-///
-/// A missing `qemu-img` is NOT an error: it is a qemu install without one
-/// optional tool, and a raw bundle boots identically — just larger. Report the
-/// fallback rather than refusing, because the operator asked for a bundle and
-/// this still is one.
-fn compress_volume(raw: &Path, out: &Path, preferred: Compression) -> Result<DiskFormat, String> {
-    let Some(qemu_img) = find_qemu_tool("qemu-img") else {
-        println!(
-            "   [bundle] qemu-img not found; shipping the raw {} volume. It boots the same \
-             and compresses well in transit, but the download is much larger.",
-            DiskFormat::Raw.file_name()
-        );
-        return Ok(DiskFormat::Raw);
-    };
-
-    let compression = match convert_once(&qemu_img, raw, out, preferred) {
-        Ok(()) => preferred,
-        // `--zlib` asked for zlib explicitly: there is nothing to fall back to,
-        // so the error is the answer.
-        Err(error) if preferred != Compression::Zstd => return Err(error),
-        // Retried, not diagnosed. The failure this fallback exists for is a
-        // qemu-img too old to WRITE zstd, and falling back keeps a bundle
-        // possible on such a host instead of ending the run after the whole
-        // build. But a full disk, an unreadable raw volume and an out-of-memory
-        // kill arrive here identically, and naming the old-qemu-img cause would
-        // send an operator to check a version that is fine. So report what
-        // actually happened, say what is being tried, and if zlib fails too,
-        // return BOTH errors — the zstd one is usually the informative half,
-        // and it was previously discarded.
-        Err(zstd_error) => {
-            println!(
-                "   [bundle] {qemu_img} could not write a zstd-compressed qcow2: \
-                 {zstd_error}\n            \
-                 Retrying with zlib, which every qemu reads — a qemu-img older than \
-                 {} cannot write zstd, and that is the usual reason. The bundle will \
-                 be roughly 14% larger. Any other cause will fail the retry too.",
-                DiskFormat::Qcow2(Compression::Zstd).minimum_qemu()
-            );
-            convert_once(&qemu_img, raw, out, Compression::Zlib).map_err(|zlib_error| {
-                format!(
-                    "compress the volume: zstd failed ({zstd_error}) and the zlib \
-                     fallback failed too ({zlib_error}). Pass --raw to ship the \
-                     uncompressed volume instead."
-                )
-            })?;
-            Compression::Zlib
-        }
-    };
-    fs::remove_file(raw).map_err(|e| format!("remove the raw volume {}: {e}", raw.display()))?;
-    Ok(DiskFormat::Qcow2(compression))
-}
-
-/// One `qemu-img convert` into the bundle's qcow2 path.
-///
-/// The destination is removed first: a failed convert leaves a partial file
-/// behind, and `qemu-img` would refuse the retry rather than overwrite it.
-fn convert_once(
-    qemu_img: &str,
-    raw: &Path,
-    out: &Path,
-    compression: Compression,
-) -> Result<(), String> {
-    let qcow2 = out.join(DiskFormat::Qcow2(compression).file_name());
-    match fs::remove_file(&qcow2) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "remove partial volume {}: {error}",
-                qcow2.display()
-            ))
-        }
-    }
-    println!(
-        "   [bundle] converting the volume to {} qcow2 with {qemu_img}",
-        match compression {
-            Compression::Zstd => "zstd-compressed",
-            Compression::Zlib => "zlib-compressed",
-        }
-    );
-    // `-c` compresses each cluster. The guest never writes to the shipped image
-    // — the launcher boots it with `snapshot=on` — so a read-mostly compressed
-    // image costs nothing at run time and cuts the download by two thirds.
-    let status = Command::new(qemu_img)
-        .args(["convert", "-c", "-O", "qcow2", "-o"])
-        .arg(compression.qemu_img_options())
-        .arg(raw)
-        .arg(&qcow2)
-        .status()
-        .map_err(|e| format!("spawn {qemu_img}: {e}"))?;
-    if status.success() {
-        return Ok(());
-    }
-    // A failed convert leaves a partial image behind. The retry path removes it
-    // on the way in, but a HARD failure would otherwise leave a truncated
-    // `td-system.qcow2` in the bundle directory — which the next run then
-    // refuses without `--force`, and which an operator could mistake for a
-    // finished artifact.
-    let _ = fs::remove_file(&qcow2);
-    Err(format!(
-        "{qemu_img} convert exited {status}; re-run with --zlib for maximum \
-         compatibility, or --raw to ship the raw volume"
-    ))
-}
-
 /// Copy a verified store payload into the staging directory.
 ///
 /// Store outputs are mode 0444 and `fs::copy` carries that across, which would
-/// leave a bundle nobody can delete without chmod first. Widen to 0644 — these
-/// are ordinary distributable files, not store contents.
+/// leave a directory nobody can delete without chmod first. Widen to 0644 — these
+/// are ordinary files, not store contents.
 fn copy_into(source: &Path, destination: &Path) -> Result<(), String> {
     fs::copy(source, destination).map_err(|e| {
         format!(
@@ -900,63 +576,53 @@ fn copy_into(source: &Path, destination: &Path) -> Result<(), String> {
         .map_err(|e| format!("set mode on {}: {e}", destination.display()))
 }
 
-/// Write `contents` to `path` as an executable file.
-fn write_executable(path: &Path, contents: &[u8]) -> Result<(), String> {
-    let mut file = fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    file.write_all(contents)
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    // Mode set AFTER the write, so a partially written launcher is never
-    // executable, and explicitly rather than by umask: a `start` that arrives
-    // without +x is the first thing a new user hits.
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("make {} executable: {e}", path.display()))
+/// Find the `qemu-img` the conversion runs.
+///
+/// Required, not optional: td-vm's import runs it on the same host, and a raw
+/// fallback would hand td-vm a 256 GiB logical file to hash and copy.
+/// `bundle_cli` resolves it before anything is fetched or built, so a host
+/// without one learns it in microseconds.
+pub(crate) fn qemu_img() -> Result<String, &'static str> {
+    find_qemu_tool("qemu-img").ok_or(
+        "qemu-img is required: td-vm's import reads the qcow2 volume `bundle` writes, \
+         and runs qemu-img itself",
+    )
 }
 
-/// Every file a finished bundle consists of, in publication order.
+/// Convert the raw volume to an uncompressed qcow2 beside it in the scratch,
+/// then unlink the raw one so its blocks are free before the checksums and a
+/// cross-filesystem publication copy; it is never published.
 ///
-/// ONE list, because it was previously three: the staging steps, the checksum
-/// targets, and the publish loop each spelled the names out, and two of them
-/// disagreed with what was actually on disk. `MARKER_NAME` goes FIRST so an
-/// interrupted publish leaves a directory that still identifies itself as this
-/// tool's and can be replaced with `--force`; `CHECKSUMS_NAME` goes last
-/// because it is computed from every name before it.
-fn published_names(format: DiskFormat) -> Vec<&'static str> {
-    vec![
-        MARKER_NAME,
-        KERNEL_NAME,
-        INITRD_NAME,
-        format.file_name(),
-        LAUNCHER_NAME,
-        README_NAME,
-        CHECKSUMS_NAME,
-    ]
-}
-
-/// What `SHA256SUMS` covers: the payload a downloader actually fetches.
-///
-/// Not itself, and NOT the marker. `.td-bundle` is this tool's private claim
-/// on the directory, not something anyone downloads: the README documents five
-/// files and tells the reader to run `sha256sum -c SHA256SUMS`, so listing a
-/// sixth, undocumented, dot-prefixed name there fails that command with
-/// `WARNING: 1 listed file could not be read` for everyone who fetched exactly
-/// what the README described. That reads as a corrupt download.
-fn checksum_targets(format: DiskFormat) -> Vec<&'static str> {
-    published_names(format)
-        .into_iter()
-        .filter(|name| *name != CHECKSUMS_NAME && *name != MARKER_NAME)
-        .collect()
+/// The source format is named rather than probed. The destination is removed
+/// on failure so a partial image never reaches `out`.
+fn convert_volume(qemu_img: &str, raw: &Path, qcow2: &Path) -> Result<(), String> {
+    println!("   [bundle] converting the volume to qcow2 with {qemu_img}");
+    let status = Command::new(qemu_img)
+        .args(["convert", "-f", "raw", "-O", "qcow2"])
+        .arg(raw)
+        .arg(qcow2)
+        .status()
+        .map_err(|e| format!("spawn {qemu_img}: {e}"))?;
+    if !status.success() {
+        let _ = fs::remove_file(qcow2);
+        return Err(format!("{qemu_img} convert exited {status}"));
+    }
+    // Best-effort: the scratch removes it on drop if this fails.
+    let _ = fs::remove_file(raw);
+    Ok(())
 }
 
 /// Prove every published file exists in the scratch before checksums are taken.
 ///
 /// The staging steps name their own outputs — `provision_selector` picks its
-/// own file name, `compress_volume` picks the format — so a name that drifts
-/// from `published_names` used to surface as an ENOENT from sha256 after the
-/// entire build, or not at all. This turns that into one error that names the
-/// missing file, at the moment the set is supposed to be complete.
-fn verify_staged(dir: &Path, format: DiskFormat) -> Result<(), String> {
-    let missing: Vec<&str> = published_names(format)
-        .into_iter()
+/// own file name — so a name that drifts from `PUBLISHED_NAMES` used to
+/// surface as an ENOENT from sha256 after the entire build, or not at all.
+/// This turns that into one error that names the missing file, at the moment
+/// the set is supposed to be complete.
+fn verify_staged(dir: &Path) -> Result<(), String> {
+    let missing: Vec<&str> = PUBLISHED_NAMES
+        .iter()
+        .copied()
         // Written by `write_checksums` itself, immediately after this.
         .filter(|name| *name != CHECKSUMS_NAME && !dir.join(name).is_file())
         .collect();
@@ -964,18 +630,18 @@ fn verify_staged(dir: &Path, format: DiskFormat) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "the bundle staged in {} is missing {}; a staging step and \
-         `published_names` disagree about the file name",
+        "the directory staged in {} is missing {}; a staging step and \
+         `PUBLISHED_NAMES` disagree about the file name",
         dir.display(),
         missing.join(", ")
     ))
 }
 
-/// Write `SHA256SUMS` in the exact format `sha256sum -c` reads: the lowercase
-/// digest, two spaces, and the file name.
-fn write_checksums(out: &Path, format: DiskFormat) -> Result<(), String> {
+/// Write `SHA256SUMS` in the exact format `sha256sum -c` and td-vm's import
+/// read: the lowercase digest, two spaces, and the file name.
+fn write_checksums(out: &Path) -> Result<(), String> {
     let mut text = String::new();
-    for name in checksum_targets(format) {
+    for name in CHECKSUM_TARGETS {
         let path = out.join(name);
         let digest = crate::sha256::sha256_file(&path)
             .map_err(|e| format!("hash {}: {e}", path.display()))?;
@@ -989,11 +655,10 @@ fn write_checksums(out: &Path, format: DiskFormat) -> Result<(), String> {
 
 /// Bytes as a short human figure for the summary. Nothing branches on it.
 ///
-/// Three units, because a bundle spans five orders of magnitude: a 5 KiB
-/// launcher beside a 600 MiB disk. Rounding the small files up to `1 MiB` — as
-/// a MiB-only version of this did — describes a shell script as a thousand
-/// times its size, right where an operator is checking that the download looks
-/// sane.
+/// Three units, because the directory spans several orders of magnitude: a
+/// checksum file of a few hundred bytes beside a multi-GiB disk. Rounding the
+/// small files up to `1 MiB` — as a MiB-only version of this did — overstates
+/// them by orders of magnitude, right where an operator checks the output.
 fn human_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
@@ -1009,198 +674,12 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
-/// The README that ships beside the images.
-fn installation_readme(deployment_id: &str, format: DiskFormat) -> String {
-    let disk = format.file_name();
-    format!("# td VM installation\n\nRun `./start` to boot. Guest writes persist in `{disk}`. The Btrfs volume\nprovides 2 TiB of sparse virtual capacity for local builds; physical disk\nusage grows as the guest writes.\n\nKeep this directory private: it is your machine's disk.\n\nDeployment: `{deployment_id}`\n\nThe source checkout is initialized at `~/src/td`. Inspect `git remote -v`\nand configure origin if absent. Run `git pull --ff-only` for new source,\nthen `./update` to build a successor. When prompted, press\nCtrl+Alt+Escape, then I. Review the deployment ID and press Enter to\napprove; Escape, or any other key pressed first, cancels.\nRestart to boot the installed system; the previous system is retained.\nUse `./update build` to build without installing.\n\n`SHA256SUMS` records the initial files; the disk changes after first boot.\nQEMU {} or newer is required. Use `TD_QEMU_ACCEL=tcg` for software emulation\nand `TD_VM_MEMORY` to set guest RAM in MiB.\n", format.minimum_qemu())
-}
-
-fn readme(deployment_id: &str, format: DiskFormat) -> String {
-    let disk = format.file_name();
-    let minimum_qemu = format.minimum_qemu();
-    let capacity = human_bytes(PUBLISHED_VOLUME_BYTES);
-    // Only the compressed formats pay a write-amplification cost, and the two
-    // of them pay different ones. A raw image is written in place, so claiming
-    // a cluster rewrite there would be a warning about nothing.
-    let persist_cost = match format {
-        DiskFormat::Qcow2(compression) => format!(
-            " It is also slower — the image is compressed in {} clusters, so \
-             each guest write decompresses and rewrites a whole cluster \
-             uncompressed, and the file grows much faster than the data \
-             written to it.",
-            compression.cluster_size_label()
-        ),
-        DiskFormat::Raw => String::new(),
-    };
-    format!(
-        "# td — bootable demo system (x86-64)\n\
-         \n\
-         A prebuilt td system and a launcher, so you can try td under QEMU without\n\
-         building it. Building td compiles the kernel and\n\
-         every td program in a pinned Debian build root with the upstream Rust\n\
-         toolchain, and imports Debian glibc and libgcc. This bundle takes a\n\
-         download.\n\
-         \n\
-         Deployment id: `{deployment_id}`\n\
-         \n\
-         That is the SHA-256 of the deployment manifest, which is td's content\n\
-         identity for a system: the boot path recomputes it every time it selects\n\
-         this deployment.\n\
-         \n\
-         ## What you need\n\
-         \n\
-         - QEMU {minimum_qemu} or newer (`qemu-system-x86_64`). Debian/Ubuntu:\n\
-         \x20 `qemu-system-x86`. Fedora: `qemu-system-x86`. Arch: `qemu-full`.\n\
-         \x20 macOS: `brew install qemu`. Check yours with `qemu-system-x86_64 --version`.\n\
-         - A couple of GiB free in your temporary directory for the throwaway\n\
-         \x20 overlay the guest writes to.\n\
-         - Optional but worth having: read/write access to `/dev/kvm` on an x86-64\n\
-         \x20 Linux host, usually membership in the `kvm` group. Without it QEMU\n\
-         \x20 emulates every instruction and the boot takes several times longer.\n\
-         \n\
-         ## Run it\n\
-         \n\
-         ```\n\
-         ./start\n\
-         ```\n\
-         \n\
-         The guest's serial console is wired to your terminal, so the shell you get\n\
-         is right there. If your host has a display, QEMU also opens a window on the\n\
-         graphical framebuffer.\n\
-         \n\
-         To shut down: type `exit` (or Ctrl-D) at the shell. The session wrapper\n\
-         tears the system down and QEMU exits. To force-quit QEMU at any moment:\n\
-         Ctrl-A then X.\n\
-         \n\
-         `./start --help` lists the few options. `TD_QEMU_ACCEL=tcg` forces software\n\
-         emulation even where hardware acceleration is available; `TD_VM_MEMORY=4096`\n\
-         raises the guest's RAM from its {SYSTEM_GUEST_MEMORY_MIB} MiB default.\n\
-         \n\
-         ## Your changes are thrown away by default\n\
-         \n\
-         `./start` boots with `snapshot=on`, so everything the guest writes lands in\n\
-         a temporary overlay QEMU deletes when it exits. `{disk}` is never\n\
-         modified, every boot starts from the same state, and the checksum below\n\
-         keeps matching.\n\
-         \n\
-         `./start --persist` writes into `{disk}` instead. That is a one-way\n\
-         door: the file no longer matches `{CHECKSUMS_NAME}`, and getting the\n\
-         pristine image back means downloading it again.{persist_cost} For\n\
-         anything beyond a look around, install td to a real disk rather than\n\
-         persisting into the demo image.\n\
-         \n\
-         ## What is in this directory\n\
-         \n\
-         | file | what it is |\n\
-         | --- | --- |\n\
-         | `{LAUNCHER_NAME}` | POSIX-sh launcher: finds QEMU, picks an accelerator, boots the system |\n\
-         | `{KERNEL_NAME}` | the Linux kernel, built from source by td |\n\
-         | `{INITRD_NAME}` | td's boot selector, naming this bundle's volume |\n\
-         | `{disk}` | a Btrfs volume: the deployment (td's userland, plus Firefox and its runtime) and an empty `@var` |\n\
-         | `{README_NAME}` | this file |\n\
-         | `{CHECKSUMS_NAME}` | SHA-256 of every file above |\n\
-         \n\
-         The disk and its Btrfs filesystem have {capacity} of virtual capacity,\n\
-         shared by the deployment and writable `@var` state. Empty space is\n\
-         sparse; host allocation grows as the guest writes. Copies of a raw\n\
-         image must preserve holes to retain that saving. For persistent\n\
-         development, import this clean bundle into `td-vm`, which creates\n\
-         private overlays and keeps the shared template unchanged.\n\
-         \n\
-         Verify what you downloaded:\n\
-         \n\
-         ```\n\
-         sha256sum -c {CHECKSUMS_NAME}\n\
-         ```\n\
-         \n\
-         ## Source checkout\n\
-         \n\
-         The disk includes the published commit and its Git history at\n\
-         `/run/td-volume/td/source/repository.bundle`, with its commit ID in\n\
-         the adjacent `revision` file. First boot creates `~/src/td` offline,\n\
-         preserving any existing checkout. Build from that checkout with:\n\
-         \n\
-         ```\n\
-         cd ~/src/td\n\
-         ./update build\n\
-         ```\n\
-         \n\
-         Inspect `git remote -v`; configure origin if absent, then use\n\
-         `git pull --ff-only` to get future changes.\n\
-         `td-update init` retries initialization. Building does not activate\n\
-         a deployment.\n\
-         Use a persistent VM disk to retain your checkout across restarts.\n\
-         Source is companion data covered by this download's disk checksum;\n\
-         it is outside the deployment and is never executed at boot.\n\
-         \n\
-         ## What actually happens when you boot it\n\
-         \n\
-         QEMU direct-boots the kernel with the selector initramfs. The selector\n\
-         verifies the deployment on the virtual disk against its manifest,\n\
-         kexecs it, and the deployment's own initramfs loop-mounts a\n\
-         read-only EROFS root, mounts the persistent `@var` subvolume plus a\n\
-         volatile `/run` and `/tmp`, and `switch_root`s into the real system.\n\
-         \n\
-         That is the same path a td installation takes on real hardware, minus the\n\
-         bootloader — there is no ESP here, because QEMU is loading the kernel\n\
-         directly.\n\
-         \n\
-         ## What you are running\n\
-         \n\
-         This is a demo image, configured for trying td rather than for keeping\n\
-         anything in. Specifically:\n\
-         \n\
-         - **`root` and `tester` have empty passwords, and the console auto-logs\n\
-         \x20 in as `tester`.** td's stated goal is passwordless-but-authorized\n\
-         \x20 login backed by a hardware token; that is not built yet, and this\n\
-         \x20 image is the honest current state. The guest gets NAT-only networking\n\
-         \x20 with no forwarded ports, so nothing outside your machine can reach it\n\
-         \x20 — but do not put anything private in it and do not expose it.\n\
-         - **It ships Firefox**, as a confined third-party application: a marked\n\
-         \x20 foreign payload that no part of td is built from, running behind td's\n\
-         \x20 namespace, seccomp, D-Bus, portal and Wayland boundaries. Everything\n\
-         \x20 else in the image is built from source.\n\
-         - **Two bundles built from the same tree are not byte-identical.** Each\n\
-         \x20 volume gets a freshly drawn UUID, which its selector names, so the\n\
-         \x20 volume differs every time. `{CHECKSUMS_NAME}` verifies THIS download;\n\
-         \x20 the deployment id above is the reproducible identity of what is inside\n\
-         \x20 it.\n\
-         \n\
-         ## Nothing here is signed\n\
-         \n\
-         td does not sign deployments: the selector checks that every payload\n\
-         matches the manifest, and the deployment id is that manifest's hash.\n\
-         That detects corruption, not who made the bundle. Check the download\n\
-         against `{CHECKSUMS_NAME}` and the checksums published beside it.\n\
-         \n\
-         ## This is a convenience artifact, not a distribution channel\n\
-         \n\
-         Nothing in td's build graph references this bundle. No recipe fetches it,\n\
-         no build depends on it, and deleting it changes nothing about how td is\n\
-         built. td's recipe graph is the distribution and updates are a `git pull`\n\
-         and a rebuild, not a package download. This exists so that evaluating td\n\
-         does not require first spending hours building it.\n\
-         \n\
-         ## Building it yourself\n\
-         \n\
-         ```\n\
-         git clone <the td repository>\n\
-         cd td\n\
-         ./start\n\
-         ```\n\
-         \n\
-         `./start` builds the distribution from source and boots exactly what this\n\
-         bundle boots — the launcher here is rendered from the same QEMU profile\n\
-         that command uses.\n"
-    )
-}
-
-/// The closing summary: what was written, how big it is, and the one command
-/// that puts it on a release page.
-fn report(out: &Path, format: DiskFormat, deployment_id: &str) -> Result<(), String> {
+/// The closing summary: what was written, how big it is, and the td-vm
+/// command that imports it.
+fn report(out: &Path, deployment_id: &str) -> Result<(), String> {
     let mut total = 0u64;
     println!("\n   [bundle] wrote {}", out.display());
-    for name in checksum_targets(format).into_iter().chain([CHECKSUMS_NAME]) {
+    for name in CHECKSUM_TARGETS.iter().chain(&[CHECKSUMS_NAME]) {
         let path = out.join(name);
         let size = fs::metadata(&path)
             .map_err(|e| format!("stat {}: {e}", path.display()))?
@@ -1209,27 +688,9 @@ fn report(out: &Path, format: DiskFormat, deployment_id: &str) -> Result<(), Str
         println!("            {:>10}  {name}", human_bytes(size));
     }
     println!("            {:>10}  total", human_bytes(total));
-    println!("\n   [bundle] deployment id {deployment_id}");
-    // The archive NAMES its members rather than taking `.`: `out` may be a
-    // directory the operator also keeps other things in, and `tar .` would
-    // publish whatever else is sitting there — unlisted in SHA256SUMS and
-    // possibly private.
-    let members = checksum_targets(format)
-        .into_iter()
-        .chain([CHECKSUMS_NAME])
-        .collect::<Vec<_>>()
-        .join(" ");
     println!(
-        "\n   [bundle] try it:      {}/{LAUNCHER_NAME}\n            \
-         publish it:  tar -C {} -czf td-vm-x86-64.tar.gz {members}\n            \
-         \x20            gh release create <tag> td-vm-x86-64.tar.gz\n            \
-         or upload those files individually as release assets.\n            \
-         \n            \
-         Before publishing: the volume contains Firefox, a third-party binary\n            \
-         td redistributes rather than builds. Putting it on a release page is a\n            \
-         different act from booting it locally, and the licensing and trademark\n            \
-         question is yours to answer. Nothing here has published anything.\n",
-        out.display(),
+        "\n   [bundle] deployment id {deployment_id}\n   \
+         [bundle] import it:  td-vm import NAME {}",
         out.display()
     );
     Ok(())
@@ -1250,97 +711,6 @@ mod tests {
         ));
         fs::create_dir_all(&base).expect("scratch");
         base
-    }
-
-    #[test]
-    fn private_publication_refuses_files_that_appear_during_build() {
-        let base = scratch("private-appeared");
-        let output = PrivateOutput::open(&base.join("private")).unwrap();
-        let destination = output.path().join("td-system.qcow2");
-        fs::write(&destination, b"owned disk").unwrap();
-        assert!(output.check_empty().is_err());
-        let staged = base.join("new-disk");
-        fs::write(&staged, b"new disk").unwrap();
-        assert!(publish_private_file(&staged, &destination).is_err());
-        assert_eq!(fs::read(destination).unwrap(), b"owned disk");
-        assert_eq!(fs::read(staged).unwrap(), b"new disk");
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn concurrent_private_installations_cannot_admit_the_same_output() {
-        let base = scratch("private-concurrent");
-        let path = base.join("private");
-        let contention = format!(
-            "installation output is already in use: {}",
-            fs::TryLockError::WouldBlock
-        );
-        let first = PrivateOutput::open(&path).unwrap();
-        let error = PrivateOutput::open(&path).err().unwrap();
-        assert_eq!(error, contention);
-        let inherited = first._lease.try_clone().unwrap();
-        drop(first);
-        let error = PrivateOutput::open(&path).err().unwrap();
-        assert_eq!(error, contention);
-        drop(inherited);
-        // A parallel process test can inherit the lease before its exec.
-        // Match the cache-lock test's allowance for gate scheduling delays.
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
-        const POLL: std::time::Duration = std::time::Duration::from_millis(10);
-        let started = std::time::Instant::now();
-        let retry = loop {
-            match PrivateOutput::open(&path) {
-                Ok(output) => break output,
-                Err(error) => {
-                    assert_eq!(error, contention);
-                    assert!(
-                        started.elapsed() < WAIT,
-                        "lease was not released after dropping local holders: {error}"
-                    );
-                    std::thread::sleep(POLL);
-                }
-            }
-        };
-        drop(retry);
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn private_output_refuses_exposed_nonempty_and_symlinked_destinations() {
-        use std::os::unix::fs::symlink;
-        let base = scratch("private-output");
-        let path = base.join("private");
-        let output = PrivateOutput::open(&path).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o700);
-        fs::write(output.path().join("owned"), b"retain").unwrap();
-        drop(output);
-        assert!(PrivateOutput::open(&path).is_err());
-        assert_eq!(fs::read(path.join("owned")).unwrap(), b"retain");
-        let link = base.join("link");
-        symlink(&path, &link).unwrap();
-        for suffix in ["", "/", "/."] {
-            let mut spelling = link.as_os_str().to_os_string();
-            spelling.push(suffix);
-            assert!(PrivateOutput::open(Path::new(&spelling)).is_err());
-        }
-        fs::remove_file(path.join("owned")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(PrivateOutput::open(&path).is_err());
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn private_publication_keeps_its_directory_when_the_name_is_replaced() {
-        let base = scratch("private-moved");
-        let path = base.join("private");
-        let output = PrivateOutput::open(&path).unwrap();
-        fs::rename(&path, base.join("moved")).unwrap();
-        fs::create_dir(&path).unwrap();
-        assert!(output.check().is_err());
-        fs::write(output.path().join("private-data"), b"held").unwrap();
-        assert_eq!(fs::read(base.join("moved/private-data")).unwrap(), b"held");
-        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1410,12 +780,13 @@ mod tests {
     /// costs microseconds rather than a whole climb — which requires actually
     /// attempting the creation, or `--out` on an unmounted path returns Ok here
     /// and fails hours later. But if that early call also CLEARED, `--force`
-    /// would delete a good published bundle in the first milliseconds and then
-    /// spend the build discovering the replacement cannot be made, leaving the
+    /// would delete a good template in the first milliseconds and then spend
+    /// the build discovering the replacement cannot be made, leaving the
     /// operator with neither. Create early, clear late.
     #[test]
     fn checking_a_destination_creates_it_but_removes_nothing() {
-        let base = scratch("check-pure");
+        let temp = crate::test_temp::TempDir::new("td-bundle-check-pure").expect("temp");
+        let base = temp.path();
         let ladder = base.join("ladder");
         fs::create_dir_all(&ladder).expect("ladder");
 
@@ -1430,13 +801,11 @@ mod tests {
         fs::write(base.join("a-file"), b"not a directory\n").expect("file");
         let error = ensure_out_dir_under(&blocked, false, &ladder)
             .expect_err("a destination that cannot be created must be refused early");
-        // Named, so the refusal has to come from the creation attempt. A bare
-        // is_err() would stay green if some earlier guard started rejecting it
-        // for an unrelated reason, which is how this case got missed before.
+        // Named, so the refusal has to come from the creation attempt.
         assert!(error.contains("create bundle directory"), "{error}");
 
-        // A previous bundle survives every check, including the --force one
-        // that later authorises its replacement.
+        // A previous directory survives every check, including the --force
+        // one that later authorises its replacement.
         let out = base.join("bundle");
         fs::create_dir_all(&out).expect("out");
         fs::write(
@@ -1444,26 +813,202 @@ mod tests {
             format!("{MARKER_FORMAT}\ndeployment=abc\n"),
         )
         .expect("marker");
-        fs::write(out.join(README_NAME), b"# old bundle\n").expect("readme");
+        fs::write(out.join(KERNEL_NAME), b"old kernel\n").expect("kernel");
 
         assert!(
             ensure_out_dir_under(&out, false, &ladder).is_err(),
-            "an existing bundle must need --force"
+            "an existing directory must need --force"
         );
         ensure_out_dir_under(&out, true, &ladder).expect("forced check");
         assert!(
-            out.join(README_NAME).is_file(),
-            "checking with --force destroyed the previous bundle"
+            out.join(KERNEL_NAME).is_file(),
+            "checking with --force destroyed the previous directory"
         );
 
         // Only opening it clears, and only then.
         let opened = open_out_dir(&out, true, &ladder).expect("open");
         assert_eq!(opened, out.canonicalize().expect("canonical"));
-        assert!(!out.join(README_NAME).exists(), "opening did not clear");
+        assert!(!out.join(KERNEL_NAME).exists(), "opening did not clear");
         assert!(open_out_dir(&fresh, false, &ladder).is_ok());
         assert!(fresh.is_dir());
+    }
 
-        let _ = fs::remove_dir_all(&base);
+    /// A directory is one set of names, spelled once.
+    ///
+    /// Scope, stated honestly: this pins the LIST's shape and proves
+    /// `verify_staged` names what is missing. It does NOT prove `run()` stages
+    /// under these names; the runtime `verify_staged(&scratch.dir)` call does,
+    /// during a real run.
+    #[test]
+    fn the_published_set_is_one_list_and_the_scratch_must_match_it() {
+        assert_eq!(
+            PUBLISHED_NAMES.first().copied(),
+            Some(MARKER_NAME),
+            "the marker must be published first, so an interrupted publish \
+             leaves a directory --force can still replace"
+        );
+        assert_eq!(
+            PUBLISHED_NAMES.last().copied(),
+            Some(CHECKSUMS_NAME),
+            "SHA256SUMS is computed from the names before it"
+        );
+        for name in PUBLISHED_NAMES {
+            assert!(
+                OWNED_NAMES.contains(name),
+                "{name} is published but --force cannot clear it"
+            );
+        }
+
+        let temp = crate::test_temp::TempDir::new("td-bundle-staged").expect("temp");
+        let base = temp.path();
+        let error = verify_staged(base).expect_err("empty scratch");
+        for name in PUBLISHED_NAMES {
+            if *name == CHECKSUMS_NAME {
+                continue;
+            }
+            assert!(error.contains(name), "{error} does not name {name}");
+            fs::write(base.join(name), b"x").expect("stage");
+        }
+        verify_staged(base).expect("fully staged");
+    }
+
+    /// td-vm's import verifies exactly the kernel, the selector initramfs and
+    /// the disk against `SHA256SUMS`: every published file but the marker and
+    /// the checksum file itself.
+    #[test]
+    fn the_checksums_cover_what_td_vm_imports() {
+        let expected: Vec<&str> = PUBLISHED_NAMES
+            .iter()
+            .copied()
+            .filter(|name| *name != MARKER_NAME && *name != CHECKSUMS_NAME)
+            .collect();
+        assert_eq!(CHECKSUM_TARGETS, expected.as_slice());
+        assert_eq!(CHECKSUM_TARGETS, [KERNEL_NAME, INITRD_NAME, DISK_NAME]);
+    }
+
+    /// The marker is what makes a replacement provable rather than guessed.
+    /// Without it, `--force --out .` in this very repository would delete the
+    /// tracked `README.md` and `start`, which an older version also wrote.
+    #[test]
+    fn a_directory_is_replaceable_only_with_this_tools_marker() {
+        let temp = crate::test_temp::TempDir::new("td-bundle-marker").expect("temp");
+        let base = temp.path();
+
+        // A directory that merely looks like one — the exact shape of a
+        // repository checkout, which carries both of these names.
+        fs::write(base.join(RETIRED_README_NAME), b"# some other project\n").expect("readme");
+        fs::write(base.join(RETIRED_LAUNCHER_NAME), b"#!/bin/sh\n").expect("start");
+        assert!(
+            !is_bundle_directory(base),
+            "file names alone must never license a delete"
+        );
+
+        // A marker with the wrong content is not this tool's marker — nor is
+        // the private-installation marker an older version wrote.
+        for foreign in ["something else\n", "td-installation-v1\ndeployment=abc\n"] {
+            fs::write(base.join(MARKER_NAME), foreign).expect("marker");
+            assert!(!is_bundle_directory(base), "{foreign:?}");
+        }
+
+        fs::write(
+            base.join(MARKER_NAME),
+            format!("{MARKER_FORMAT}\ndeployment=abc\n"),
+        )
+        .expect("marker");
+        assert!(is_bundle_directory(base));
+    }
+
+    /// `--force` may delete only files this tool owns or once wrote. `out` is
+    /// whatever the operator typed, and this list is the whole of what stands
+    /// between a mistyped `--out` and someone's home directory.
+    #[test]
+    fn force_only_ever_removes_files_this_tool_wrote() {
+        assert_eq!(
+            OWNED_NAMES,
+            [
+                MARKER_NAME,
+                KERNEL_NAME,
+                INITRD_NAME,
+                DISK_NAME,
+                CHECKSUMS_NAME,
+                "td-system.img",
+                "start",
+                "README.md",
+            ],
+            "a name was added without a decision about --force"
+        );
+    }
+
+    /// Replacing an older directory clears what it wrote beside today's names:
+    /// the raw disk a `--raw` run left, the launcher and the README. td-vm's
+    /// import refuses a directory holding both disk formats, so a leftover raw
+    /// disk beside the new qcow2 would make the directory unimportable. A
+    /// directory under the old private-installation marker is refused even
+    /// with `--force`, and an unowned file survives.
+    #[test]
+    fn force_clears_an_older_directory_but_nothing_unowned() {
+        let temp = crate::test_temp::TempDir::new("td-bundle-retired").expect("temp");
+        let ladder = temp.path().join("ladder");
+        fs::create_dir_all(&ladder).expect("ladder");
+
+        let out = temp.path().join("old");
+        fs::create_dir_all(&out).expect("out");
+        fs::write(
+            out.join(MARKER_NAME),
+            format!("{MARKER_FORMAT}\ndeployment=abc\n"),
+        )
+        .expect("marker");
+        for name in [
+            KERNEL_NAME,
+            INITRD_NAME,
+            RETIRED_DISK_NAME,
+            RETIRED_LAUNCHER_NAME,
+            RETIRED_README_NAME,
+            CHECKSUMS_NAME,
+        ] {
+            fs::write(out.join(name), b"old\n").expect("old file");
+        }
+        fs::write(out.join("notes.txt"), b"operator's own\n").expect("unowned");
+        open_out_dir(&out, true, &ladder).expect("replace");
+        for name in OWNED_NAMES {
+            assert!(
+                out.join(name).symlink_metadata().is_err(),
+                "{name} survived --force"
+            );
+        }
+        assert_eq!(
+            fs::read(out.join("notes.txt")).expect("unowned"),
+            b"operator's own\n"
+        );
+
+        let installation = temp.path().join("installation");
+        fs::create_dir_all(&installation).expect("installation");
+        fs::write(
+            installation.join(MARKER_NAME),
+            "td-installation-v1\ndeployment=abc\n",
+        )
+        .expect("marker");
+        fs::write(installation.join(RETIRED_DISK_NAME), b"private disk\n").expect("disk");
+        assert!(open_out_dir(&installation, true, &ladder).is_err());
+        assert_eq!(
+            fs::read(installation.join(RETIRED_DISK_NAME)).expect("kept"),
+            b"private disk\n"
+        );
+    }
+
+    #[test]
+    fn sizes_read_as_whole_units() {
+        assert_eq!(human_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
+        assert_eq!(human_bytes(250 * 1024 * 1024), "250 MiB");
+        // The checksum file lives down here. Reporting it in MiB rounded it
+        // up to `1 MiB`, overstating a tiny file by orders of magnitude.
+        assert_eq!(human_bytes(5445), "5 KiB");
+        assert_eq!(human_bytes(394), "1 KiB");
+        // A `0` beside a name reads as a file that failed to write.
+        assert_eq!(human_bytes(1), "1 KiB");
+        // The unit boundaries themselves, where an off-by-one shows up.
+        assert_eq!(human_bytes(1024 * 1024 - 1), "1023 KiB");
+        assert_eq!(human_bytes(1024 * 1024), "1 MiB");
     }
 
     /// The destination checks are cheap and knowable before anything is
@@ -1472,7 +1017,8 @@ mod tests {
     /// tree, where the next `clear-store` would delete the finished bundle.
     #[test]
     fn a_destination_that_can_never_work_is_rejected_and_never_created() {
-        let base = scratch("early");
+        let temp = crate::test_temp::TempDir::new("td-bundle-early").expect("temp");
+        let base = temp.path();
         let ladder = base.join("ladder");
         fs::create_dir_all(&ladder).expect("ladder");
 
@@ -1496,285 +1042,6 @@ mod tests {
         // ladder genuinely cannot contain anything.
         let absent = base.join("no-ladder-here");
         ensure_out_dir_under(&base.join("elsewhere"), false, &absent).expect("absent ladder");
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    /// A bundle is one set of names, spelled once.
-    ///
-    /// Scope, stated honestly: this pins the LIST's shape and proves
-    /// `verify_staged` names what is missing. It does NOT prove `run()` stages
-    /// under these names — it populates its fixture from `published_names`
-    /// itself, so that half is circular. What actually catches a staging step
-    /// that names its output something else is the runtime
-    /// `verify_staged(&scratch.dir, format)` call, which fires during a real
-    /// bundle run. Nothing cheap reaches `run()`'s staging, because reaching it
-    /// means climbing the ladder.
-    ///
-    /// The two defects behind this: the selector was staged as
-    /// `selector-initramfs-trusted.cpio` while everything downstream looked for
-    /// `selector-initramfs.cpio`, and the marker was hashed before it was
-    /// written. Each failed EVERY bundle, on the happy path, after the entire
-    /// build — and every test agreed with every other test while all of them
-    /// were wrong about the disk.
-    #[test]
-    fn the_published_set_is_one_list_and_the_scratch_must_match_it() {
-        for format in [
-            DiskFormat::Qcow2(Compression::Zstd),
-            DiskFormat::Qcow2(Compression::Zlib),
-            DiskFormat::Raw,
-        ] {
-            let names = published_names(format);
-            assert_eq!(
-                names.first().copied(),
-                Some(MARKER_NAME),
-                "the marker must be published first, so an interrupted publish \
-                 leaves a directory --force can still replace"
-            );
-            assert_eq!(
-                names.last().copied(),
-                Some(CHECKSUMS_NAME),
-                "SHA256SUMS is computed from the names before it"
-            );
-
-            // Everything published is something --force knows how to clear.
-            for name in &names {
-                assert!(
-                    bundle_files().contains(name),
-                    "{name} is published but bundle_files() cannot clear it"
-                );
-            }
-
-            // What a downloader verifies is exactly what the README documents:
-            // the marker is this tool's private business and listing it would
-            // fail `sha256sum -c` for anyone who fetched the documented files.
-            let checksums = checksum_targets(format);
-            assert!(!checksums.contains(&MARKER_NAME));
-            assert!(!checksums.contains(&CHECKSUMS_NAME));
-            assert_eq!(checksums.len(), names.len() - 2);
-
-            // And the staging invariant itself: a missing file is named, here,
-            // rather than surfacing as an ENOENT from sha256 after the climb.
-            let base = scratch("staged");
-            let error = verify_staged(&base, format).expect_err("empty scratch");
-            for name in &names {
-                if *name == CHECKSUMS_NAME {
-                    continue;
-                }
-                assert!(error.contains(name), "{error} does not name {name}");
-                fs::write(base.join(name), b"x").expect("stage");
-            }
-            verify_staged(&base, format).expect("fully staged");
-            let _ = fs::remove_dir_all(&base);
-        }
-    }
-
-    /// The marker is what makes a replacement provable rather than guessed.
-    /// Without it, `--force --out .` in this very repository would delete the
-    /// tracked `README.md` and `start`, because both are bundle file names.
-    #[test]
-    fn a_directory_is_replaceable_only_with_this_tools_marker() {
-        let base = std::env::temp_dir().join(format!(
-            "td-bundle-marker-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        fs::create_dir_all(&base).expect("scratch");
-
-        // A directory that merely looks like one — the exact shape of a
-        // repository checkout, which carries both of these names.
-        fs::write(base.join(README_NAME), b"# some other project\n").expect("readme");
-        fs::write(base.join(LAUNCHER_NAME), b"#!/bin/sh\n").expect("start");
-        assert!(
-            !is_bundle_directory(&base),
-            "bundle file names alone must never license a delete"
-        );
-
-        // A marker with the wrong content is not this tool's marker.
-        fs::write(base.join(MARKER_NAME), b"something else\n").expect("marker");
-        assert!(!is_bundle_directory(&base));
-
-        fs::write(
-            base.join(MARKER_NAME),
-            format!("{MARKER_FORMAT}\ndeployment=abc\n"),
-        )
-        .expect("marker");
-        assert!(is_bundle_directory(&base));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    /// The marker has to be a file the bundle actually writes and owns,
-    /// otherwise the check above can never pass for a real bundle — and it
-    /// must NOT be one a downloader is asked to verify. The README documents
-    /// five files and says to run `sha256sum -c SHA256SUMS`; a sixth,
-    /// undocumented, dot-prefixed entry makes that command report a missing
-    /// file and exit non-zero for everyone who fetched exactly what they were
-    /// told to, which reads as a corrupt download.
-    #[test]
-    fn the_marker_is_owned_by_the_bundle_but_not_checksummed() {
-        assert!(bundle_files().contains(&MARKER_NAME));
-        assert!(published_names(DiskFormat::Raw).contains(&MARKER_NAME));
-        assert!(!checksum_targets(DiskFormat::Raw).contains(&MARKER_NAME));
-    }
-
-    /// `--force` may delete only files a bundle owns. `out` is whatever the
-    /// operator typed, and this list is the whole of what stands between a
-    /// mistyped `--out` and someone's home directory.
-    #[test]
-    fn force_only_ever_removes_files_a_bundle_wrote() {
-        let owned = bundle_files();
-        for name in [
-            KERNEL_NAME,
-            INITRD_NAME,
-            LAUNCHER_NAME,
-            README_NAME,
-            CHECKSUMS_NAME,
-            "td-system.qcow2",
-            "td-system.img",
-        ] {
-            assert!(
-                owned.contains(&name),
-                "{name} is written but never replaced"
-            );
-        }
-        assert!(owned.contains(&MARKER_NAME));
-        assert_eq!(
-            owned.len(),
-            8,
-            "a name was added without a decision about --force"
-        );
-    }
-
-    /// Both volume names are removable regardless of which one is being
-    /// written: a `--raw` bundle over a qcow2 one that left its old disk
-    /// behind would ship two multi-hundred-MiB files and a `SHA256SUMS` that
-    /// names one of them.
-    #[test]
-    fn replacing_a_bundle_clears_the_other_disk_format() {
-        let owned = bundle_files();
-        assert!(owned.contains(&DiskFormat::Qcow2(Compression::Zstd).file_name()));
-        assert!(owned.contains(&DiskFormat::Raw.file_name()));
-    }
-
-    /// Every file a downloader fetches is checksummed, except the checksum
-    /// file itself (which cannot contain its own digest) and the marker (which
-    /// a downloader neither fetches nor is told about).
-    #[test]
-    fn the_checksum_list_covers_the_whole_bundle() {
-        for format in [
-            DiskFormat::Qcow2(Compression::Zstd),
-            DiskFormat::Qcow2(Compression::Zlib),
-            DiskFormat::Raw,
-        ] {
-            let listed = checksum_targets(format);
-            assert!(!listed.contains(&CHECKSUMS_NAME));
-            assert!(!listed.contains(&MARKER_NAME));
-            for name in [KERNEL_NAME, INITRD_NAME, LAUNCHER_NAME, README_NAME] {
-                assert!(listed.contains(&name), "{name} is shipped unchecksummed");
-            }
-            assert!(listed.contains(&format.file_name()));
-            // ...and only the disk that was actually written.
-            assert_eq!(listed.len(), 5, "{format:?}");
-
-            // What is checksummed is exactly what the README's table lists, so
-            // the verify command it prints succeeds on the files it describes.
-            let text = readme("abc123", format);
-            for name in &listed {
-                // The whole table ROW, not just a backticked name anywhere in
-                // the prose. A bare `contains` is satisfied by "start" inside
-                // "starts from the same state"; a backtick alone is satisfied
-                // by the initramfs being mentioned under "About the
-                // signature". Only the row proves the table lists the file.
-                assert!(
-                    text.contains(&format!("| `{name}` |")),
-                    "{name} is checksummed but the README's table never lists it"
-                );
-            }
-        }
-    }
-
-    /// The README names the disk the launcher will look for. A README that
-    /// tells the reader to check a file that is not there is a support ticket.
-    #[test]
-    fn the_readme_names_the_disk_that_shipped() {
-        for format in [DiskFormat::Qcow2(Compression::Zstd), DiskFormat::Raw] {
-            let text = readme("abc123", format);
-            assert!(text.contains(format.file_name()), "{format:?}");
-            let other = match format {
-                DiskFormat::Qcow2(_) => DiskFormat::Raw,
-                DiskFormat::Raw => DiskFormat::Qcow2(Compression::Zstd),
-            };
-            assert!(
-                !text.contains(other.file_name()),
-                "{format:?} README mentions the format that did not ship"
-            );
-            assert!(
-                text.contains("abc123"),
-                "the deployment id is the release's name"
-            );
-        }
-    }
-
-    /// The two claims the README makes that a reader would act on: writes are
-    /// discarded by default, and this is not something td's build depends on.
-    #[test]
-    fn the_readme_states_the_load_bearing_promises() {
-        let text = readme("abc123", DiskFormat::Qcow2(Compression::Zstd));
-        assert!(text.contains("snapshot=on"));
-        assert!(text.contains("--persist"));
-        assert!(text.contains("not a distribution channel"));
-        assert!(text.contains("git pull"));
-    }
-
-    /// An installation's README gives the update consent as it is: Enter
-    /// approves, and Escape or any other key pressed first cancels
-    /// (td-update/DESIGN.md).
-    #[test]
-    fn the_installation_readme_says_enter_approves_the_update() {
-        let text = installation_readme("abc123", DiskFormat::Raw);
-        assert!(text.contains("press Enter to\napprove"));
-        assert!(text.contains("Escape, or any other key pressed first, cancels"));
-        assert!(!text.contains("two digits"));
-    }
-
-    /// The README's stated qemu floor must match the image beside it. A bundle
-    /// that ships zstd and asks for 2.4 sends the reader to a qemu that opens
-    /// nothing, with an error about a compression type rather than a version.
-    #[test]
-    fn the_readme_states_the_floor_its_own_image_needs() {
-        let zstd = readme("abc123", DiskFormat::Qcow2(Compression::Zstd));
-        assert!(zstd.contains("QEMU 5.1 or newer"), "zstd README: {zstd}");
-
-        // Not 2.4: every launcher emits `-audiodev`, which is qemu 4.0, so the
-        // codec's own floor is not the floor a reader needs.
-        let zlib = readme("abc123", DiskFormat::Qcow2(Compression::Zlib));
-        assert!(zlib.contains("QEMU 4.0 or newer"), "zlib README: {zlib}");
-        assert!(!zlib.contains("5.1"));
-        assert!(!zlib.contains("2.4"));
-
-        let raw = readme("abc123", DiskFormat::Raw);
-        assert!(raw.contains("QEMU 4.0 or newer"));
-    }
-
-    #[test]
-    fn sizes_read_as_whole_units() {
-        assert_eq!(human_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
-        assert_eq!(human_bytes(250 * 1024 * 1024), "250 MiB");
-        // The launcher and the checksum file live down here. Reporting them in
-        // MiB rounded them up to `1 MiB`, overstating a 5 KiB script by three
-        // orders of magnitude in the one place an operator eyeballs the bundle.
-        assert_eq!(human_bytes(5445), "5 KiB");
-        assert_eq!(human_bytes(394), "1 KiB");
-        // Nothing in a bundle is genuinely zero-sized, and a `0` beside a name
-        // reads as a file that failed to write.
-        assert_eq!(human_bytes(1), "1 KiB");
-        // The unit boundaries themselves, where an off-by-one shows up.
-        assert_eq!(human_bytes(1024 * 1024 - 1), "1023 KiB");
-        assert_eq!(human_bytes(1024 * 1024), "1 MiB");
     }
 
     #[test]
