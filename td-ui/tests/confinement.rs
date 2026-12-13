@@ -32,7 +32,6 @@ const PURE: &[&str] = &[
     "editor.rs",
     "editor_clipboard.rs",
     "editor_dialog.rs",
-    "editor_fill.rs",
     "editor_keys.rs",
     "editor_layout.rs",
     "editor_model.rs",

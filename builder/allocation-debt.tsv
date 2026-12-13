@@ -4046,7 +4046,6 @@ td-ui/src/editor_clipboard.rs	unchecked-growth-or-clone	2
 td-ui/src/editor_dialog.rs	allocating-conversion	1
 td-ui/src/editor_dialog.rs	allocation-macro	1
 td-ui/src/editor_dialog.rs	unchecked-growth-or-clone	1
-td-ui/src/editor_fill.rs	unchecked-growth-or-clone	5
 td-ui/src/editor_model.rs	allocating-conversion	4
 td-ui/src/editor_model.rs	heap-owner	2
 td-ui/src/editor_model.rs	unchecked-growth-or-clone	14
@@ -4289,6 +4288,7 @@ td-webp/src/lib.rs	unchecked-growth-or-clone	4
 td-webp/src/lossless.rs	unchecked-growth-or-clone	7
 td-webp/src/vp8.rs	unchecked-growth-or-clone	4
 td-widgets/src/confirmations.rs	unchecked-growth-or-clone	4
+td-widgets/src/editor_fill.rs	unchecked-growth-or-clone	5
 td-widgets/src/finder.rs	unchecked-growth-or-clone	2
 td-widgets/src/keys.rs	allocating-constructor	1
 td-widgets/src/keys.rs	allocating-conversion	3

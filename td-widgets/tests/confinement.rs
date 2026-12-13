@@ -70,6 +70,7 @@ pub mod filter;"#;
             "chrome.rs",
             "confirmations.rs",
             "editor_error.rs",
+            "editor_fill.rs",
             "editor_text.rs",
             "finder.rs",
             "keys.rs",

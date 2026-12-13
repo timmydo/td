@@ -4280,9 +4280,9 @@ copy of a widget is an acceptable completion of this work.
 
 ## Editor core
 
-The toolkit reexports `editor_error` and `editor_text` from the no_std
-`td-widgets` crate. The geometry and control conversions use the original
-error types from `td-font` and `td-encoding`.
+The toolkit reexports `editor_error`, `editor_text` and `editor_fill`
+from the no_std `td-widgets` crate. The geometry and control conversions
+use the original error types from `td-font` and `td-encoding`.
 
 The document pane td-mail, td-news and td-review embed, and the td-pass
 notebook window is to embed, is td-editor's own editing core, moved here

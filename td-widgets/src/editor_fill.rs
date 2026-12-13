@@ -3,7 +3,8 @@
 
 use crate::editor_error::{Error, Result};
 use crate::editor_text::{self as text, MAX_FILE_BYTES};
-use std::ops::Range;
+use core::ops::Range;
+use td_std::string::String;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Edit {
