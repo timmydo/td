@@ -808,6 +808,20 @@ fn the_encoder_refuses_what_the_reader_refuses() {
         encoded_with(&fs, 0, |b| b[0].1 += 1),
         nov("an index other than the blobs'")
     );
+    // The last blob's length places only the blobs' end.
+    assert_eq!(
+        encoded_with(&fs, 0, |b| {
+            if let Some(last) = b.last_mut() {
+                last.1 += 1;
+            }
+        }),
+        nov("an index other than the blobs'")
+    );
+    let one = frames(&[b"one"]);
+    assert_eq!(
+        encoded_with(&one, 0, |b| b[0].1 = DATA_MAX as u64 + 1),
+        nov("an index other than the blobs'")
+    );
     assert_eq!(
         encoded_with(&fs, 0, |b| {
             b.pop();

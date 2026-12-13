@@ -4520,14 +4520,15 @@ id's in the canonical split; then, before the blobs' end frame, blob
 references other than the rows' and a state digest other than the
 header's (a refusal of its own, `STATE_MISMATCH`, so a caller tells
 its two passes' disagreement from a sink's failure), and before the
-trailer an index other than the blobs'. The cost is the reader's: each
-row decoded and each blob hashed once more. The server's executor feeds it from a
-snapshot; a converter from another store (td-mta-pg2db, from td-mta's
-PostgreSQL schema) feeds it from that store, so that no second writer
-of the format exists. A ledger row's value is
-`td_db_server::catalog::LedgerRow::encode`'s, the bytes the ledger
-stores. Two exports of one commit are the same bytes; of
-two commits with one state, their headers differ in `commit_seq` and
+trailer an index other than the blobs', each blob's length placing the
+next one's frame and the last one's the blobs' end frame. The cost is
+the reader's: each row decoded and each blob hashed once more. The
+server's executor feeds it from a snapshot; a converter from another
+store (td-mta-pg2db, from td-mta's PostgreSQL schema) feeds it from
+that store, so that no second writer of the format exists. A ledger
+row's value is `td_db_server::catalog::LedgerRow::encode`'s, the bytes
+the ledger stores. Two exports of one commit are the same bytes; of two
+commits with one state, their headers differ in `commit_seq` and
 `now_ms`, and so every link and the SHA-256. The link is unkeyed
 (section 4): it finds damage, not a forger. Memory: an executor, a
 frame, a canonical row (the key's bound, a row value's and five bytes

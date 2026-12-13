@@ -561,11 +561,11 @@ impl Scratch {
         let end = p.len() + suffix.len();
         s.buf
             .get_mut(..p.len())
-            .ok_or(Error::Plan("a store path past PATH_MAX"))?
+            .ok_or(Error::Argument("a --store path past PATH_MAX"))?
             .copy_from_slice(p);
         s.buf
             .get_mut(p.len()..end)
-            .ok_or(Error::Plan("a store path past PATH_MAX"))?
+            .ok_or(Error::Argument("a --store path past PATH_MAX"))?
             .copy_from_slice(suffix.as_bytes());
         s.len = end;
         Ok(s)

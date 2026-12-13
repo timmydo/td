@@ -395,8 +395,11 @@ pub struct Encoder<'s, 'b> {
     /// index gives them.
     by_blobs: Sha256,
     by_index: Sha256,
-    /// Where the next blob's frame lies, as the index places it.
+    /// Where the next blob's frame lies, as the index places it, and
+    /// where the blobs' end frame lies, which the last blob's length
+    /// must place it at.
     next_blob: u64,
+    blobs_end: u64,
     indexed: u64,
 }
 
@@ -468,6 +471,7 @@ impl<'s, 'b> Encoder<'s, 'b> {
             by_blobs: Sha256::new(),
             by_index: Sha256::new(),
             next_blob: 0,
+            blobs_end: 0,
             indexed: 0,
         })
     }
@@ -772,6 +776,7 @@ impl<'s, 'b> Encoder<'s, 'b> {
         if check.finish() != self.state {
             return Err(Error::Invalid(STATE_MISMATCH));
         }
+        self.blobs_end = self.w.offset();
         self.w.frame(KIND_END, END)?;
         self.counts.index_at = self.w.offset();
         self.stage = Stage::Index;
@@ -821,7 +826,9 @@ impl<'s, 'b> Encoder<'s, 'b> {
         }
         let by_blobs = core::mem::replace(&mut self.by_blobs, Sha256::new()).finalize();
         let by_index = core::mem::replace(&mut self.by_index, Sha256::new()).finalize();
-        if by_blobs != by_index {
+        // Each blob's length places the next one's frame, and the
+        // last one's the blobs' end.
+        if by_blobs != by_index || self.next_blob != self.blobs_end {
             return Err(Error::Invalid("an index other than the blobs'"));
         }
         self.flush_index()?;

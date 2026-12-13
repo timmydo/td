@@ -136,18 +136,28 @@ impl Table {
                 // The parent's key, the element's own columns before its
                 // ordinal.
                 let mut first = true;
-                for &j in self.key() {
-                    if let Some(Src::Col { pg, .. }) = self.cols.get(j) {
-                        if !first {
-                            out.put(", ")?;
+                for (&j, kc) in self.key().iter().zip(self.key_cols()) {
+                    match self.cols.get(j) {
+                        Some(Src::Col { pg, .. }) => {
+                            if !first {
+                                out.put(", ")?;
+                            }
+                            out.put(pg)?;
+                            if kc.descending {
+                                out.put(" DESC")?;
+                            }
+                            first = false;
                         }
-                        out.put(pg)?;
-                        first = false;
+                        // The array's order is the ordinal's.
+                        Some(Src::Ordinal) if kc.descending => {
+                            return Err(Error::Plan("a descending ordinal"));
+                        }
+                        _ => {}
                     }
                 }
             }
             Kind::Kept => {
-                for (i, &j) in self.key().iter().enumerate() {
+                for (i, (&j, kc)) in self.key().iter().zip(self.key_cols()).enumerate() {
                     if i > 0 {
                         out.put(", ")?;
                     }
@@ -160,6 +170,9 @@ impl Table {
                         }
                         Some(Src::SourceRef { .. }) => out.put(SOURCE_REF_SQL)?,
                         _ => return Err(Error::Plan("a key column no ordering reads")),
+                    }
+                    if kc.descending {
+                        out.put(" DESC")?;
                     }
                 }
             }
@@ -664,16 +677,19 @@ fn column_count(m: &'static TableMap) -> usize {
 pub fn check_source(src: &mut Source, s: &Schema<'static>, budget: &Budget) -> Result<bool, Error> {
     let n = map::TABLES.len();
     let mut seen = BudgetVec::filled(budget, n, 0usize)?;
-    let mut service = false;
+    // The schema present, its tables must all be: a present but
+    // incomplete service schema is refused, not read as absent.
+    let service = src.service()?;
     let mut failed: Option<Error> = None;
+    // A table of no columns still yields its row, the column null.
     src.query(
         "SELECT n.nspname || '.' || c.relname, a.attname, \
          pg_catalog.format_type(a.atttypid, a.atttypmod) \
          FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
-         WHERE n.nspname IN ('td_mta', 'td_mta_service') AND c.relkind IN ('r', 'p') \
+         LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
          AND a.attnum > 0 AND NOT a.attisdropped \
+         WHERE n.nspname IN ('td_mta', 'td_mta_service') AND c.relkind IN ('r', 'p') \
          ORDER BY 1, a.attnum",
         &[],
         &mut |r| {
@@ -682,16 +698,13 @@ pub fn check_source(src: &mut Source, s: &Schema<'static>, budget: &Budget) -> R
             }
             let bad = Error::Schema("a catalog row");
             let table: &str = r.get(0).map_err(|_| bad)?;
-            let column: &str = r.get(1).map_err(|_| bad)?;
-            let ty: &str = r.get(2).map_err(|_| bad)?;
+            let column: Option<&str> = r.get(1).map_err(|_| bad)?;
+            let ty: Option<&str> = r.get(2).map_err(|_| bad)?;
             let Some(i) = map::TABLES.iter().position(|m| m.pg() == table) else {
                 failed = Some(Error::Schema("a table the mapping does not know"));
                 return Ok(());
             };
             let m = map::TABLES.get(i).ok_or(bad)?;
-            if table.starts_with("td_mta_service.") {
-                service = true;
-            }
             if matches!(m, TableMap::Dropped { .. }) {
                 // Refused below as present, not as a column unknown.
                 if let Some(c) = seen.get_mut(i) {
@@ -699,6 +712,11 @@ pub fn check_source(src: &mut Source, s: &Schema<'static>, budget: &Budget) -> R
                 }
                 return Ok(());
             }
+            // A mapped table of no columns: none counted, so refused
+            // below as missing its columns.
+            let (Some(column), Some(ty)) = (column, ty) else {
+                return Ok(());
+            };
             match column_type(s, m, column) {
                 None => failed = Some(Error::Schema("a column the mapping does not know")),
                 Some(want) if !want.is_empty() && !want.contains(&ty) => {

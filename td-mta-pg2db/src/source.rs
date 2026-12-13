@@ -95,15 +95,14 @@ impl Source {
         Ok(rows.len())
     }
 
-    /// Whether the service schema, which td-mta's deployment makes, has
-    /// a table: `plan::check_source`'s rule, so that convert and compare
-    /// agree on when the service tables are empty.
+    /// Whether the service schema, which td-mta's deployment makes, is
+    /// there, as td-mta tells (`to_regnamespace`). Convert and compare
+    /// share the rule: absent, its tables are empty; present, convert
+    /// requires every one of them (`plan::check_source`).
     pub fn service(&mut self) -> Result<bool, Error> {
         let mut there = false;
         self.query(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = 'td_mta_service' AND c.relkind IN ('r', 'p'))",
+            "SELECT pg_catalog.to_regnamespace('td_mta_service') IS NOT NULL",
             &[],
             &mut |r| {
                 there = r

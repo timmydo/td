@@ -54,8 +54,11 @@ Before reading rows, convert holds the store to the mapping:
 - The database encoding is UTF8.
 
 `td_mta_service` (`material_bindings`, `certificate_bindings`) is made
-by td-mta-deploy, not the migrations. When the schema is absent those
-two tables convert empty and convert says so.
+by td-mta-deploy, not the migrations. When the schema is absent (as
+td-mta tells, `to_regnamespace`) those two tables convert empty and
+convert says so; a schema present without them is refused as
+incomplete. A table of no columns is held to the mapping like any
+other.
 
 ## The export
 
@@ -187,11 +190,10 @@ exact.
    aggregates and joins (the PostgreSQL test holds `COUNTS_SQL` to the
    text in `postgres_mailboxes.rs`), grouped by account and mailbox
    instead of one account's selected mailboxes, and without its
-   read-time
-   `valid` column, which needs a snapshot's sequence no stored row
-   carries. `mailbox_threads` is compared with the same joins grouped
-   by thread. So the counters are checked against what td-mta computed,
-   not against the converter's own rules.
+   read-time `valid` column, which needs a snapshot's sequence no
+   stored row carries. `mailbox_threads` is compared with the same
+   joins grouped by thread. So the counters are checked against what
+   td-mta computed, not against the converter's own rules.
 
 ## Memory
 
@@ -202,8 +204,10 @@ the frame, row and statement buffers (under 1 MiB, each taken once a
 pass and reused), a 1 MiB write buffer, and the blob list at 88 bytes
 a blob value until it is settled to one entry an id. td-postgres holds
 a result under its own session limits (`source::LIMITS`: at most
-256 MiB a result, a cursor batch being one), outside `--memory`. A
-body is streamed a page of 64 chunks at a time and never held whole.
+256 MiB a result, a cursor batch being one), outside `--memory`, and
+compare's read-back runs td-db-server's own exporter under that
+exporter's budget (`logical::EXPORT_BUDGET`), outside it too. A body
+is streamed a page of 64 chunks at a time and never held whole.
 
 ## Tests
 
@@ -223,21 +227,23 @@ body is streamed a page of 64 chunks at a time and never held whole.
   and requires identical bytes, verifies, imports, compares, then
   removes a membership (compare names `mailbox_counts` first), corrupts
   a body chunk in place (convert refuses and leaves no file), drops
-  the service schema (its two tables convert empty, and convert says
-  so), and drops ledger version 46 (convert refuses). Driving the td-mta
-  executable would tie this crate's tests to td-mta's; the store is made
-  through td-mta's SQL instead.
+  the service schema (its two tables convert empty, convert says so,
+  and the import of that export compares the same), makes an empty
+  service schema and then a stray table of no columns (convert refuses
+  each), and drops ledger version 46 (convert refuses). Driving the
+  td-mta executable would tie this crate's tests to td-mta's; the
+  store is made through td-mta's SQL instead.
 - What needs td-mta's own sources is checked there too, from the
   directory the step names in `TD_MTA_PG2DB_SOURCES` (td-mta's `src`, a
-  relative path taken from this crate's directory):
-  the migrations are read as `postgres_schema.rs`'s MIGRATIONS lists
-  them and held to `ledger::CHECKSUMS`, and `COUNTS_SQL` to MAILBOXES'
-  aggregates and joins, each a contiguous block in both texts. This crate's sources never spell td-mta's directory, and
-  its manifest never names td-mta: either would make it a reader of
-  td-mta in `td-builder affected-checks`, and every td-mta change would
-  select this crate's checks. A change to td-mta's migrations still
-  does, through td-mta-schema, which reads them and which this crate
-  depends on.
+  relative path taken from this crate's directory): the migrations are
+  read as `postgres_schema.rs`'s MIGRATIONS lists them and held to
+  `ledger::CHECKSUMS`, and `COUNTS_SQL` to MAILBOXES' aggregates and
+  joins, each a contiguous block in both texts. This crate's sources
+  never spell td-mta's directory, and its manifest never names td-mta:
+  either would make it a reader of td-mta in `td-builder
+  affected-checks`, and every td-mta change would select this crate's
+  checks. A change to td-mta's migrations still does, through
+  td-mta-schema, which reads them and which this crate depends on.
 
 ## Cutover
 

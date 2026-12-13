@@ -39,7 +39,8 @@ use td_primitives::sha::{Digest, Sha256};
 /// 88 bytes a blob value.
 pub const DEFAULT_MEMORY: usize = 1 << 30;
 
-/// The schema's parse and first catalog.
+/// The schema's parse; its plans and first catalog are charged to the
+/// run's budget.
 const SCHEMA_BUDGET: usize = 40 << 20;
 /// The output file's write buffer.
 const OUT_BUF: usize = 1 << 20;
@@ -1093,9 +1094,14 @@ fn blob_bytes(
             let mut found = 0usize;
             src.query(sql.as_str()?, params, &mut |r| {
                 found += 1;
+                // A null is no blob's bytes, the empty one's included.
                 let bytes = raw_bytes(&r, 0)
                     .map_err(|_| Error::Decode(t.name, "a blob's bytes"))?
-                    .unwrap_or_default();
+                    .ok_or(Error::Blob(
+                        t.name,
+                        "a blob whose bytes changed between the passes",
+                        0,
+                    ))?;
                 each(bytes)
             })?;
             if found != 1 {

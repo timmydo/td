@@ -10,7 +10,10 @@
 //! One case: convert twice (byte-identical), verify the export, import
 //! it, compare the store with PostgreSQL, then a membership removed
 //! (compare names the counters' difference), a body's chunk corrupted
-//! (convert refuses), and a ledger at version 45 (convert refuses).
+//! (convert refuses), the service schema dropped (convert says so, and
+//! its export imported compares the same), an empty service schema and
+//! a table of no columns (convert refuses each), and a ledger at
+//! version 45 (convert refuses).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -351,6 +354,23 @@ fn run_convert_lines(
     }
 }
 
+fn import(export: &Path, store: &Path) -> td_db_server::logical::Imported {
+    let (size, log) = td_db_server::logical::ImportOptions::default_size();
+    td_db_server::logical::import(
+        &td_db_server::logical::ImportOptions {
+            input: export,
+            store,
+            schema: None,
+            schema_path: None,
+            drop: "",
+            size,
+            log,
+        },
+        &mut |_| true,
+    )
+    .unwrap()
+}
+
 fn run_compare(server: &Server, store: &Path) -> (Result<compare::Compared, Error>, Vec<String>) {
     let mut lines = Vec::new();
     let r = compare::compare(&server.login(), store, 1 << 30, &mut |a| {
@@ -395,20 +415,7 @@ fn real_postgres_converts_imports_and_compares() {
 
     // Import: the store's state is the export's.
     let store = work.path().join("store");
-    let (size, log) = td_db_server::logical::ImportOptions::default_size();
-    let imported = td_db_server::logical::import(
-        &td_db_server::logical::ImportOptions {
-            input: &one,
-            store: &store,
-            schema: None,
-            schema_path: None,
-            drop: "",
-            size,
-            log,
-        },
-        &mut |_| true,
-    )
-    .unwrap();
+    let imported = import(&one, &store);
     assert_eq!(imported.summary.header.state, first.header.state);
     assert_eq!(imported.summary.counts.rows, 79);
 
@@ -479,6 +486,30 @@ fn real_postgres_converts_imports_and_compares() {
         converted.encoded.counts.rows,
         repaired.encoded.counts.rows - 3
     );
+    // compare too reads the absent schema's tables as empty.
+    let bare_store = work.path().join("bare-store");
+    import(&bare, &bare_store);
+    let (r, lines) = run_compare(&server, &bare_store);
+    let done = r.unwrap_or_else(|e| panic!("{e}: {lines:#?}"));
+    assert_eq!(done.tables, 65);
+    assert_eq!(done.rows, converted.encoded.counts.rows);
+    assert!(lines
+        .iter()
+        .any(|l| l == "material_bindings: 0 rows the same"));
+
+    // A service schema present without its tables is incomplete, not
+    // absent; a table of no columns is a table the mapping must know.
+    for (make, unmake) in [
+        ("CREATE SCHEMA td_mta_service", "DROP SCHEMA td_mta_service"),
+        ("CREATE TABLE td_mta.stray ()", "DROP TABLE td_mta.stray"),
+    ] {
+        server.batch(make);
+        let refused = work.path().join("refused.tdx");
+        let (e, _) = run_convert(&server, &refused).unwrap_err();
+        assert!(matches!(e, Error::Schema(_)), "{make}: {e}");
+        assert!(!refused.exists());
+        server.batch(unmake);
+    }
 
     // A store at another version is refused before anything is read.
     server.batch("DELETE FROM td_mta.schema_migrations WHERE version = 46");

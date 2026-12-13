@@ -397,7 +397,30 @@ fn compare_removes_only_the_scratch_it_made() {
     assert!(std::path::Path::new(&want).exists());
     // A path of PATH_MAX with its suffix is the bound.
     let long = std::path::PathBuf::from("/".repeat(4096 - want.len() + store.as_os_str().len()));
-    assert!(crate::compare::Scratch::of(&long).is_err());
+    assert!(matches!(
+        crate::compare::Scratch::of(&long),
+        Err(Error::Argument(_))
+    ));
+}
+
+/// A descending key column orders its statement descending, so the
+/// rows still come in td-db's key order.
+#[test]
+fn a_descending_key_orders_its_statement_descending() {
+    let cx = ctx();
+    let mut text = crate::source::Text::new(&cx.budget).unwrap();
+    let mut t = *cx
+        .plan
+        .tables
+        .iter()
+        .find(|t| t.name == "accounts")
+        .unwrap();
+    t.sql(&mut text).unwrap();
+    assert!(!text.as_str().unwrap().contains(" DESC"));
+    t.key_cols[0].descending = true;
+    t.sql(&mut text).unwrap();
+    let sql = text.as_str().unwrap();
+    assert!(sql.ends_with(" DESC"), "{sql}");
 }
 
 #[test]

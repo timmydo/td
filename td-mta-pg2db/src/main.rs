@@ -122,14 +122,44 @@ impl From<&'static str> for Fail {
 
 impl From<Error> for Fail {
     fn from(e: Error) -> Self {
-        Fail::Run(e)
+        match e {
+            Error::Argument(m) => Fail::Usage(m),
+            e => Fail::Run(e),
+        }
+    }
+}
+
+/// A command and the file it names.
+enum Command<'a> {
+    Convert(&'a Path),
+    Compare(&'a Path),
+}
+
+/// The command and its own flags, checked before any file is read.
+fn command(a: &Args) -> Result<Command<'_>, Fail> {
+    match a.command.to_str() {
+        Some("convert") => {
+            if a.store.is_some() {
+                return Err(Fail::Usage("convert takes no --store"));
+            }
+            Ok(Command::Convert(Path::new(
+                a.out.as_deref().ok_or("--out")?,
+            )))
+        }
+        Some("compare") => {
+            if a.out.is_some() {
+                return Err(Fail::Usage("compare takes no --out"));
+            }
+            Ok(Command::Compare(Path::new(
+                a.store.as_deref().ok_or("--store")?,
+            )))
+        }
+        _ => Err(Fail::Usage("an unknown command")),
     }
 }
 
 fn run(a: &Args) -> Result<(), Fail> {
-    if !matches!(a.command.to_str(), Some("convert" | "compare")) {
-        return Err(Fail::Usage("an unknown command"));
-    }
+    let cmd = command(a)?;
     let socket = Path::new(a.socket.as_deref().ok_or("--socket")?);
     let user = text(&a.user, "--user")?;
     let database = text(&a.database, "--database")?;
@@ -145,12 +175,8 @@ fn run(a: &Args) -> Result<(), Fail> {
     };
     let memory = a.memory.unwrap_or(convert::DEFAULT_MEMORY);
     let mut line = |args: std::fmt::Arguments<'_>| println!("{args}");
-    match a.command.to_str() {
-        Some("convert") => {
-            if a.store.is_some() {
-                return Err(Fail::Usage("convert takes no --store"));
-            }
-            let out = Path::new(a.out.as_deref().ok_or("--out")?);
+    match cmd {
+        Command::Convert(out) => {
             let c = convert::convert(&login, out, memory, &mut line)?;
             let mut hex = [0u8; 64];
             td_db::digest::hex(&c.header.state, &mut hex);
@@ -167,11 +193,7 @@ fn run(a: &Args) -> Result<(), Fail> {
             );
             Ok(())
         }
-        Some("compare") => {
-            if a.out.is_some() {
-                return Err(Fail::Usage("compare takes no --out"));
-            }
-            let store = Path::new(a.store.as_deref().ok_or("--store")?);
+        Command::Compare(store) => {
             let c = compare::compare(&login, store, memory, &mut line)?;
             println!(
                 "same: {} tables, {} rows, {} mailbox counters compared",
@@ -179,7 +201,6 @@ fn run(a: &Args) -> Result<(), Fail> {
             );
             Ok(())
         }
-        _ => Err(Fail::Usage("an unknown command")),
     }
 }
 
@@ -214,7 +235,29 @@ fn password(file: &[u8]) -> Result<&[u8], Fail> {
 
 #[cfg(test)]
 mod tests {
-    use super::{password, PASSWORD_MAX};
+    use super::{password, run, Args, Fail, PASSWORD_MAX};
+
+    /// A command missing its own file is a usage error before the
+    /// password file is read: no I/O error for a file never needed.
+    #[test]
+    fn a_command_is_checked_before_the_password_file_is_read() {
+        let some = |s: &str| Some(std::ffi::OsString::from(s));
+        let mut a = Args {
+            command: "convert".into(),
+            socket: some("/nonexistent/.s.PGSQL.5432"),
+            user: some("u"),
+            database: some("d"),
+            password_file: some("/nonexistent/password"),
+            out: None,
+            store: None,
+            memory: None,
+        };
+        assert!(matches!(run(&a), Err(Fail::Usage("--out"))));
+        a.command = "compare".into();
+        assert!(matches!(run(&a), Err(Fail::Usage("--store"))));
+        a.command = "help".into();
+        assert!(matches!(run(&a), Err(Fail::Usage("an unknown command"))));
+    }
 
     #[test]
     fn a_password_file_drops_one_newline_and_holds_its_bound() {

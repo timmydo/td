@@ -31,6 +31,8 @@ pub enum Error {
     Io(&'static str, std::io::ErrorKind),
     /// The mapping itself is inconsistent with the td-db schema: a bug.
     Plan(&'static str),
+    /// A command-line argument this tool cannot use, as it says.
+    Argument(&'static str),
     /// The comparison found a difference, said before this is returned.
     Differs,
 }
@@ -69,6 +71,7 @@ impl fmt::Display for Error {
             Error::Memory => f.write_str("the memory budget is spent: raise --memory"),
             Error::Io(what, k) => write!(f, "{what}: {k}"),
             Error::Plan(m) => write!(f, "the mapping does not fit the td-db schema: {m}"),
+            Error::Argument(m) => f.write_str(m),
             Error::Differs => f.write_str("the store differs from PostgreSQL"),
         }
     }
