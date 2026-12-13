@@ -59,11 +59,48 @@ command seed_email(account bytes(16), id bytes(16), thread bytes(16),
         values ($account, $id, $id, $thread, $received, 2, $changed);
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $id, $mailbox, $changed);
+    let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+            total, unread)
+        values ($account, $mailbox, $thread, 1, 1)
+        on conflict update set total = total + 1, unread = unread + 1
+        returning total, unread;
+    insert mailbox_counts (account, mailbox_id, total, unread, threads,
+            unread_threads)
+        values ($account, $mailbox, 1, 1, 1, 1)
+        on conflict update set total = total + 1, unread = unread + 1,
+            threads = threads + case when joined.total = 1 then 1 else 0 end,
+            unread_threads = unread_threads
+                + case when joined.unread = 1 then 1 else 0 end;
 }
 command seed_membership(account bytes(16), email bytes(16), mailbox bytes(16),
                         changed u64) for owner {
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $email, $mailbox, $changed);
+    let mail = select thread_id,
+            not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = $email
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = $email
+                    and d.keyword = '$draft') as unread
+        from emails where account = $account and id = $email;
+    let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+            total, unread)
+        values ($account, $mailbox, mail.thread_id, 1,
+            case when mail.unread then 1 else 0 end)
+        on conflict update set total = total + 1,
+            unread = unread + case when mail.unread then 1 else 0 end
+        returning total, unread;
+    insert mailbox_counts (account, mailbox_id, total, unread, threads,
+            unread_threads)
+        values ($account, $mailbox, 1, case when mail.unread then 1 else 0 end,
+            case when joined.total = 1 then 1 else 0 end,
+            case when mail.unread and joined.unread = 1 then 1 else 0 end)
+        on conflict update set total = total + 1,
+            unread = unread + case when mail.unread then 1 else 0 end,
+            threads = threads + case when joined.total = 1 then 1 else 0 end,
+            unread_threads = unread_threads
+                + case when mail.unread and joined.unread = 1 then 1 else 0 end;
 }
 command seed_thread_changed(account bytes(16), id bytes(16), changed u64)
         for owner {
@@ -71,8 +108,30 @@ command seed_thread_changed(account bytes(16), id bytes(16), changed u64)
 }
 command seed_keyword(account bytes(16), email bytes(16), keyword text(255),
                      changed u64) for owner {
+    let turned = select m.mailbox_id, e.thread_id
+        from memberships as m
+            join emails as e on e.account = m.account and e.id = m.email_id
+        where m.account = $account and m.email_id = $email
+            and $keyword in ('$seen', '$draft')
+            and not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = $email
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = $email
+                    and d.keyword = '$draft')
+        limit 256;
     insert keywords (account, email_id, keyword, changed)
         values ($account, $email, $keyword, $changed);
+    for r in turned {
+        let fewer = update mailbox_threads set unread = unread - 1
+            where account = $account and mailbox_id = r.mailbox_id
+                and thread_id = r.thread_id
+            returning unread;
+        update mailbox_counts set unread = unread - 1,
+                unread_threads = unread_threads
+                    - case when fewer = 0 then 1 else 0 end
+            where account = $account and mailbox_id = r.mailbox_id;
+    }
 }
 command seed_usage(account bytes(16), body u64, blobs u64, queue u64,
                    submissions u64) for owner {
@@ -107,8 +166,49 @@ command seed_import(account bytes(16), instance bytes(16), kind u8,
         values ($account, $instance, $kind, $ref, $source_account,
             $source_object, $local, $historical, $digest, 1);
 }
+-- MAILBOXES' `counts` CTE without its aggregates, which the tests
+-- fold into PostgreSQL's counts to hold mailbox_count_list to: two
+-- streams in email order, one row a membership of the account with its
+-- email's thread, and the account's `$seen` and `$draft` keyword rows,
+-- each paged by key from (`after_email`, the second column's
+-- successor). Emails and threads are inner joins: their foreign keys
+-- hold, so PostgreSQL's LEFT JOINs find them too.
+query mailbox_tally(account bytes(16), seq u64, after_email bytes(16),
+                    after_mailbox bytes(16))
+        for frontend, owner {
+    select m.mailbox_id, m.email_id, e.thread_id,
+        m.changed <= $seq and e.changed <= $seq and t.changed <= $seq
+            as valid
+    from memberships as m
+        join emails as e on e.account = m.account and e.id = m.email_id
+        join threads as t on t.account = e.account and t.id = e.thread_id
+    where m.account = $account
+        and (m.email_id, m.mailbox_id) >= ($after_email, $after_mailbox)
+    order by key limit 4096
+}
+query keyword_tally(account bytes(16), after_email bytes(16),
+                    after_keyword text(255))
+        for frontend, owner {
+    select email_id, keyword, changed from keywords
+    where account = $account
+        and (email_id, keyword) >= ($after_email, $after_keyword)
+        and keyword in ('$seen', '$draft')
+    order by key limit 4096 scan 4096
+}
+query dump_mailbox_counts(account bytes(16), after bytes(16)) for owner {
+    select mailbox_id, total, unread, threads, unread_threads
+    from mailbox_counts where account = $account and mailbox_id >= $after
+    order by key limit 4096
+}
+query dump_mailbox_threads(account bytes(16), after_mailbox bytes(16),
+                           after_thread bytes(16)) for owner {
+    select mailbox_id, thread_id, total, unread from mailbox_threads
+    where account = $account
+        and (mailbox_id, thread_id) >= ($after_mailbox, $after_thread)
+    order by key limit 4096
+}
 -- The tally as one stream with the keywords as exists lookups, which
--- mailbox_counts_at_scale measures against statements.tdb's two.
+-- mailbox_counts_at_scale measures against the two above.
 query tally_joined(account bytes(16), seq u64, after_email bytes(16),
                    after_mailbox bytes(16)) for frontend, owner {
     select m.mailbox_id, m.email_id, e.thread_id,
@@ -650,6 +750,9 @@ struct Planned {
     /// answers from it and plans nothing.
     receipt: Option<Vec<V>>,
     digest: V,
+    /// The publication's counts, which td-mta's fit holds to one Txn
+    /// (else it refuses the batch Capacity).
+    fit: crate::fit::FlagBatch,
 }
 
 /// The digest of a batch, as td-mta's request digest stands for it.
@@ -677,6 +780,7 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Updat
             calls: vec![],
             receipt: Some(r),
             digest,
+            fit: crate::fit::FlagBatch::default(),
         };
     }
     let sel = m.query(e, FRONTEND, "selection_state", &[]);
@@ -697,7 +801,7 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Updat
     let has = |email: u8, k: &str| words.iter().any(|r| r[0] == id(email) && r[1] == txt(k));
     let mut members: BTreeMap<V, Vec<V>> = BTreeMap::new();
     for chunk in requested.chunks(15) {
-        for r in m.query(e, FRONTEND, "email_memberships", &[acct(), ids(chunk)]) {
+        for r in m.all(e, FRONTEND, "email_memberships", &[acct(), ids(chunk)]) {
             assert!(r[2].u() <= old && r[3].u() <= old, "valid");
             members.entry(r[0].clone()).or_default().push(r[1].clone());
         }
@@ -717,6 +821,8 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Updat
     let mut adds: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
     let mut removes: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut affected: BTreeSet<Vec<u8>> = BTreeSet::new();
+    // An email whose `$seen` changes: its memberships after the moves.
+    let mut held: BTreeMap<u8, u64> = BTreeMap::new();
     for &(email, seen, flagged, mailbox) in updates {
         if !exist.contains_key(&id(email)) {
             results.push(2);
@@ -749,6 +855,7 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Updat
             for b in &mine {
                 affected.insert(b.by().to_vec());
             }
+            held.insert(email, if moved { 1 } else { mine.len() as u64 });
         }
         match seen {
             Some(true) => seen_add.push(email),
@@ -777,23 +884,11 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Updat
             a(id(device)),
         ],
     )];
+    let mut fit = crate::fit::FlagBatch::default();
     if advance {
         calls.push(("emails_touch", vec![acct(), u(next), ids(&changed)]));
-        for (keyword, set, add) in [
-            ("$seen", &seen_del, false),
-            ("$seen", &seen_add, true),
-            ("$flagged", &flag_del, false),
-            ("$flagged", &flag_add, true),
-        ] {
-            if !set.is_empty() {
-                let name = if add {
-                    "keywords_add"
-                } else {
-                    "keywords_remove"
-                };
-                calls.push((name, vec![acct(), u(next), s(keyword), ids(set)]));
-            }
-        }
+        // The membership calls, then the keyword calls, as
+        // publish_record orders its statements.
         for (b, emails) in &removes {
             calls.push((
                 "memberships_remove",
@@ -806,6 +901,48 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Updat
                 vec![acct(), u(next), a(id(*b)), ids(emails)],
             ));
         }
+        for (keyword, set, add) in [
+            ("$seen", &seen_del, false),
+            ("$seen", &seen_add, true),
+            ("$flagged", &flag_del, false),
+            ("$flagged", &flag_add, true),
+        ] {
+            let name = if add {
+                "keywords_add"
+            } else {
+                "keywords_remove"
+            };
+            // `$seen`'s calls filled in id order to 1,023 memberships.
+            let mut part: Vec<u8> = vec![];
+            let mut sum = 0;
+            let mut sorted = set.clone();
+            sorted.sort_unstable();
+            for x in sorted {
+                let n = if keyword == "$seen" { held[&x] } else { 0 };
+                if sum + n > crate::fit::KEYWORD_CALL_MEMBERSHIPS {
+                    calls.push((name, vec![acct(), u(next), s(keyword), ids(&part)]));
+                    fit.keyword_calls += 1;
+                    (part, sum) = (vec![], 0);
+                }
+                part.push(x);
+                sum += n;
+            }
+            if !part.is_empty() {
+                calls.push((name, vec![acct(), u(next), s(keyword), ids(&part)]));
+                fit.keyword_calls += 1;
+            }
+        }
+        fit.changed = changed.len() as u64;
+        fit.keyword_rows = [&seen_del, &seen_add, &flag_del, &flag_add]
+            .iter()
+            .map(|x| x.len() as u64)
+            .sum();
+        fit.seen_memberships = held.values().sum();
+        fit.removed = removes.values().map(|x| x.len() as u64).sum();
+        fit.added = adds.values().map(|x| x.len() as u64).sum();
+        fit.mailboxes = affected.len() as u64;
+        fit.mailboxes_left = removes.len() as u64;
+        fit.mailboxes_gained = adds.len() as u64;
         if !affected.is_empty() {
             let list = A::Arr(affected.iter().map(|b| V::By(b.clone())).collect());
             calls.push((
@@ -830,6 +967,7 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Updat
         calls,
         receipt: None,
         digest,
+        fit,
     }
 }
 
@@ -982,10 +1120,10 @@ fn flag_publication_writes_what_postgres_writes() {
 /// as one Txn with one sequence advance: each update moves its email
 /// from one of 256 mailboxes to the next, so that every mailbox loses
 /// an email and gains one, and sets or clears `$seen` or `$flagged`.
-/// That is publish_begin, emails_touch, four keyword calls, 256
-/// memberships_remove and 256 memberships_add calls, mailboxes_touch
-/// and flag_receipt_add: 520 calls, td-db's most. One call more is not
-/// a Txn a client sends.
+/// That is publish_begin, emails_touch, 256 memberships_remove and 256
+/// memberships_add calls, four keyword calls, mailboxes_touch and
+/// flag_receipt_add: 520 calls, td-db's most, and 4,354 rows by
+/// td-mta's fit (fit.rs). One call more is not a Txn a client sends.
 #[test]
 fn the_largest_flag_batch_is_one_txn() {
     with_fixture(|m, db, e, _| {
@@ -1062,6 +1200,23 @@ fn the_largest_flag_batch_is_one_txn() {
                 "emails_touch",
                 vec![acct(), u(next), A::Arr((0..N).map(mail).collect())],
             ),
+        ];
+        // The membership calls, then the keyword calls, as
+        // publish_record orders its statements: a moved email's `$seen`
+        // turns it in its target alone.
+        for i in 0..N {
+            calls.push((
+                "memberships_remove",
+                vec![acct(), u(next), a(ring(i)), A::Arr(vec![mail(i)])],
+            ));
+        }
+        for i in 0..N {
+            calls.push((
+                "memberships_add",
+                vec![acct(), u(next), a(ring(i + 1)), A::Arr(vec![mail(i)])],
+            ));
+        }
+        calls.extend([
             (
                 "keywords_remove",
                 vec![acct(), u(next), s("$seen"), emails(2)],
@@ -1075,19 +1230,7 @@ fn the_largest_flag_batch_is_one_txn() {
                 "keywords_add",
                 vec![acct(), u(next), s("$flagged"), emails(1)],
             ),
-        ];
-        for i in 0..N {
-            calls.push((
-                "memberships_remove",
-                vec![acct(), u(next), a(ring(i)), A::Arr(vec![mail(i)])],
-            ));
-        }
-        for i in 0..N {
-            calls.push((
-                "memberships_add",
-                vec![acct(), u(next), a(ring(i + 1)), A::Arr(vec![mail(i)])],
-            ));
-        }
+        ]);
         calls.push((
             "mailboxes_touch",
             vec![
@@ -1109,6 +1252,21 @@ fn the_largest_flag_batch_is_one_txn() {
             ],
         ));
         assert_eq!(calls.len(), td_db_client::wire::CALLS_MAX);
+        // td-mta's fit: 256 emails moved, 128 of them turning read or
+        // unread in their target, 256 keyword rows.
+        let fit = crate::fit::FlagBatch {
+            changed: N as u64,
+            keyword_rows: N as u64,
+            seen_memberships: N as u64 / 2,
+            removed: N as u64,
+            added: N as u64,
+            mailboxes: N as u64,
+            keyword_calls: 4,
+            mailboxes_left: N as u64,
+            mailboxes_gained: N as u64,
+        };
+        assert_eq!((fit.rows(), fit.calls()), (Some(4_354), Some(520)));
+        assert!(fit.fits());
 
         let before = dumps(m, e);
         let mut over = calls.clone();
@@ -1158,6 +1316,7 @@ fn the_largest_flag_batch_is_one_txn() {
             vec![V::U(next), V::U(op), V::U(1), V::U(2), ring(i)]
         }));
         assert_eq!(m.query(e, OWNER, "dump_changes", &acct1), want);
+        super::counters::assert_counted(m, e, &id(ACCOUNT), "the largest batch");
         assert_eq!(
             m.query(e, OWNER, "flag_receipt", &[acct(), a(id(1))]),
             [vec![
@@ -1168,6 +1327,181 @@ fn the_largest_flag_batch_is_one_txn() {
             ]]
         );
     });
+}
+
+/// The mailbox counts make a flag batch's row writes depend on its
+/// emails' memberships, and td-mta's fit (fit.rs) holds a batch to one
+/// Txn: 16 unread emails holding 3,303 memberships over 256 mailboxes,
+/// `$seen` set on all of them, are 8,192 rows by the fit and commit,
+/// as does clearing it; one membership more is refused by the fit; and
+/// 16 emails in each of 256 mailboxes, which td-mta must refuse
+/// Capacity, end Budget when sent, their `$seen` calls split as the fit
+/// splits them.
+#[test]
+fn a_flag_batch_fits_one_txn_by_its_memberships() {
+    with_fixture(|m, db, e, _| {
+        let acct = || a(id(ACCOUNT));
+        let ring: Vec<V> = (0..252u8)
+            .map(|i| {
+                let mut v = vec![0xB0; 16];
+                v[1] = i;
+                V::By(v)
+            })
+            .collect();
+        let boxes: Vec<(&str, Vec<A>)> = ring
+            .iter()
+            .map(|b| {
+                let args = vec![acct(), a(b.clone()), s("Ring"), null(), null(), u(1)];
+                ("seed_mailbox", args)
+            })
+            .collect();
+        ok(m.txn(e, OWNER, &boxes));
+        let mut all: Vec<V> = [INBOX, ARCHIVE, DRAFTS, EMPTY].map(id).to_vec();
+        all.extend(ring);
+        // Email k's j-th mailbox; it is seeded into its 0th.
+        let mailbox = |k: usize, j: usize| all[(13 * k + j) % all.len()].clone();
+        let mails: Vec<u8> = (0x40..0x50).collect();
+        let body = b"body";
+        let tk = upload(db, body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: None,
+        }];
+        let blob = V::Blob(td_db::checksum::sha256(body));
+        let calls: Vec<(&str, Vec<A>)> = mails
+            .iter()
+            .enumerate()
+            .map(|(k, &x)| {
+                let args = vec![
+                    acct(),
+                    a(id(x)),
+                    a(id(60)),
+                    t(1_000),
+                    a(mailbox(k, 0)),
+                    a(blob.clone()),
+                    u(9),
+                ];
+                ("seed_email", args)
+            })
+            .collect();
+        ok(m.txn_op(e, OWNER, [0; 16], &calls, &up));
+        // Memberships 1.. of email k up to `count(k)`, 256 calls a Txn.
+        let file = |m: &mut Mta<'_>,
+                    e: &mut Eng<'_>,
+                    from: &dyn Fn(usize) -> usize,
+                    to: &dyn Fn(usize) -> usize| {
+            let calls: Vec<(&str, Vec<A>)> = mails
+                .iter()
+                .enumerate()
+                .flat_map(|(k, &x)| (from(k)..to(k)).map(move |j| (k, x, j)))
+                .map(|(k, x, j)| {
+                    let args = vec![acct(), a(id(x)), a(mailbox(k, j)), u(9)];
+                    ("seed_membership", args)
+                })
+                .collect();
+            for chunk in calls.chunks(256) {
+                ok(m.txn(e, OWNER, chunk));
+            }
+        };
+        // 3,303 memberships: seven emails in 207 mailboxes, nine in 206.
+        let fitting = |k: usize| if k < 7 { 207 } else { 206 };
+        file(m, e, &|_| 1, &fitting);
+        let seen = |on: bool| -> Vec<Update> {
+            mails.iter().map(|&x| (x, Some(on), None, None)).collect()
+        };
+        let fit = crate::fit::FlagBatch {
+            changed: 16,
+            keyword_rows: 16,
+            seen_memberships: 3_303,
+            mailboxes: 256,
+            keyword_calls: 4,
+            ..Default::default()
+        };
+        assert_eq!((fit.rows(), fit.calls()), (Some(8_192), Some(8)));
+        for (op, on) in [(1, true), (2, false)] {
+            let p = plan_flags(m, e, DEVICE, op, &seen(on));
+            assert_eq!(p.fit, fit, "the fit's counts, $seen {on}");
+            assert!(p.fit.fits());
+            let names: Vec<&str> = p.calls.iter().map(|c| c.0).collect();
+            let word = if on {
+                "keywords_add"
+            } else {
+                "keywords_remove"
+            };
+            assert_eq!(names.iter().filter(|n| **n == word).count(), 4);
+            ok(m.txn(e, FRONTEND, &p.calls));
+            super::counters::assert_counted(m, e, &id(ACCOUNT), "the fitting batch");
+        }
+        // One membership more: 8,194 rows by the fit, refused Capacity.
+        file(m, e, &fitting, &|k| fitting(k) + usize::from(k == 0));
+        let p = plan_flags(m, e, DEVICE, 3, &seen(true));
+        assert_eq!(p.fit.seen_memberships, 3_304);
+        assert_eq!(p.fit.rows(), Some(8_194));
+        assert!(!p.fit.fits());
+        // Sixteen emails in each of 256 mailboxes: 4,096 memberships, six
+        // `$seen` calls of three emails' 768, 9,778 rows by the fit. Sent
+        // anyway, the Txn ends Budget, nothing applied.
+        file(m, e, &|k| fitting(k) + usize::from(k == 0), &|_| 256);
+        let p = plan_flags(m, e, DEVICE, 3, &seen(true));
+        assert_eq!(p.fit.seen_memberships, 4_096);
+        assert_eq!((p.fit.rows(), p.fit.keyword_calls), (Some(9_778), 6));
+        assert!(!p.fit.fits());
+        let before = dumps(m, e);
+        let end = m.txn(e, FRONTEND, &p.calls);
+        assert!(
+            matches!(&end, End::Other(o) if o.contains("Budget")),
+            "{end:?}"
+        );
+        assert_eq!(dumps(m, e), before);
+    });
+}
+
+/// The fit's sizes as fit.rs states them.
+#[test]
+fn flag_fit_sizes_are_fit_rs_s() {
+    use crate::fit::{FlagBatch, TXN_CALLS, TXN_ROW_WRITES};
+    assert_eq!(TXN_ROW_WRITES, td_db::txn::MAX_ROW_WRITES);
+    assert_eq!(TXN_CALLS, td_db_client::wire::CALLS_MAX as u64);
+    // 256 emails' `$seen`, no moves: 2,943 memberships fit, 2,944 not.
+    let flip = |held| FlagBatch {
+        changed: 256,
+        keyword_rows: 256,
+        seen_memberships: held,
+        mailboxes: 256,
+        keyword_calls: 4,
+        ..Default::default()
+    };
+    assert!(flip(2_943).fits() && !flip(2_944).fits());
+    // 256 emails each moved out of two mailboxes into a third, both
+    // keywords changed: 5,890 rows.
+    let moved = FlagBatch {
+        changed: 256,
+        keyword_rows: 512,
+        seen_memberships: 256,
+        removed: 512,
+        added: 256,
+        mailboxes: 256,
+        keyword_calls: 4,
+        mailboxes_left: 255,
+        mailboxes_gained: 1,
+    };
+    assert_eq!(moved.rows(), Some(5_890));
+    assert!(moved.fits());
+    // Calls: four keyword and 512 membership calls fit, 513 not.
+    let calls = |left| FlagBatch {
+        keyword_calls: 4,
+        mailboxes_left: left,
+        mailboxes_gained: 256,
+        ..Default::default()
+    };
+    assert!(calls(256).fits() && !calls(257).fits());
+    // Nothing overflows.
+    let huge = FlagBatch {
+        removed: u64::MAX,
+        ..Default::default()
+    };
+    assert_eq!(huge.rows(), None);
+    assert!(!huge.fits());
 }
 
 /// postgres_receipt_expiry::admit for flag receipts: at 1,024 live ones
@@ -2457,8 +2791,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ),
     ("device_credential", "frontend owner replica_reader"),
     ("mailbox_list", "frontend owner replica_reader"),
-    ("mailbox_tally", "frontend owner replica_reader"),
-    ("keyword_tally", "frontend owner replica_reader"),
+    ("mailbox_count_list", "frontend owner replica_reader"),
     ("emails_changed", "frontend owner"),
     ("flag_keywords", "frontend owner"),
     ("email_memberships", "frontend owner replica_publisher"),

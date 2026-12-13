@@ -41,16 +41,46 @@ command s7_lease(account bytes(16), blob bytes(16)) for owner {
     insert leases (account, blob_id, device_id, expires_at, uses, changed)
         values ($account, $blob, x'1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e', 0, 1, 1);
 }
+-- The seeds keep the mailbox counts as statements.tdb's statements do.
 command s7_keywords(account bytes(16), email bytes(16), changed u64,
                     keywords [text(255); 1024]) for owner {
     for k in $keywords {
+        -- Neither keyword the mailbox counts read.
+        require one accounts
+            where id = $account and k != '$seen' and k != '$draft'
+            else integrity;
         insert keywords (account, email_id, keyword, changed)
             values ($account, $email, k, $changed);
     }
 }
 command s7_unmember(account bytes(16), email bytes(16)) for owner {
-    delete from memberships where account = $account and email_id = $email
-        limit 256;
+    let mail = select thread_id,
+            not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = $email
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = $email
+                    and d.keyword = '$draft') as unread
+        from emails where account = $account and id = $email;
+    let unfiled = delete from memberships
+        where account = $account and email_id = $email limit 256
+        returning mailbox_id;
+    for g in unfiled {
+        let left = update mailbox_threads set total = total - 1,
+                unread = unread - case when mail.unread then 1 else 0 end
+            where account = $account and mailbox_id = g.mailbox_id
+                and thread_id = mail.thread_id
+            returning total, unread;
+        update mailbox_counts set total = total - 1,
+                unread = unread - case when mail.unread then 1 else 0 end,
+                threads = threads - case when left.total = 0 then 1 else 0 end,
+                unread_threads = unread_threads
+                    - case when mail.unread and left.unread = 0 then 1 else 0 end
+            where account = $account and mailbox_id = g.mailbox_id;
+        delete from mailbox_threads
+            where account = $account and mailbox_id = g.mailbox_id
+                and thread_id = mail.thread_id and left.total = 0;
+    }
 }
 command s7_done(account bytes(16), done bytes(128)) for owner {
     update replica_pending set done = $done where account = $account;
@@ -76,9 +106,35 @@ command s7_mailboxes(account bytes(16), changed u64, ids [bytes(16); 1024])
 }
 command s7_memberships(account bytes(16), email bytes(16), changed u64,
                        ids [bytes(16); 1024]) for owner {
+    let mail = select thread_id,
+            not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = $email
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = $email
+                    and d.keyword = '$draft') as unread
+        from emails where account = $account and id = $email;
     for x in $ids {
         insert memberships (account, email_id, mailbox_id, changed)
             values ($account, $email, x, $changed);
+        let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+                total, unread)
+            values ($account, x, mail.thread_id, 1,
+                case when mail.unread then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end
+            returning total, unread;
+        insert mailbox_counts (account, mailbox_id, total, unread, threads,
+                unread_threads)
+            values ($account, x, 1, case when mail.unread then 1 else 0 end,
+                case when joined.total = 1 then 1 else 0 end,
+                case when mail.unread and joined.unread = 1 then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end,
+                threads = threads + case when joined.total = 1 then 1 else 0 end,
+                unread_threads = unread_threads
+                    + case when mail.unread and joined.unread = 1 then 1
+                        else 0 end;
     }
 }
 command s7_mailbox_receipts(account bytes(16), observed u64, present bool,
@@ -2184,6 +2240,7 @@ fn an_email_effect_publishes_what_postgres_publishes() {
         m1.derived = true;
         ok(apply(m, db, e, &effect(0x40, 21, 0xD1, Some(m1.clone()))));
         let s1 = state(m, e, ACCT);
+        super::counters::assert_counted(m, e, &id(ACCT), "s1");
         let mut want = s0.clone();
         want.insert("accounts", vec![vec![V::U(2), V::U(0)]]);
         want.insert(
@@ -2265,6 +2322,7 @@ fn an_email_effect_publishes_what_postgres_publishes() {
         };
         ok(apply(m, db, e, &effect(0x40, 26, 0xD2, Some(m2.clone()))));
         let s2 = state(m, e, ACCT);
+        super::counters::assert_counted(m, e, &id(ACCT), "s2");
         let mut want = s1.clone();
         want.insert("accounts", vec![vec![V::U(3), V::U(0)]]);
         set_row(&mut want, "emails", 0, 6, V::U(3));
@@ -2293,6 +2351,7 @@ fn an_email_effect_publishes_what_postgres_publishes() {
         };
         ok(apply(m, db, e, &effect(0x41, 27, 0xD3, Some(m3.clone()))));
         let s3 = state(m, e, ACCT);
+        super::counters::assert_counted(m, e, &id(ACCT), "s3");
         let mut want = s2.clone();
         want.insert("accounts", vec![vec![V::U(4), V::U(0)]]);
         set_row(&mut want, "progress", 0, 6, V::U(2));
@@ -2320,6 +2379,7 @@ fn an_email_effect_publishes_what_postgres_publishes() {
         // identity.
         ok(apply(m, db, e, &effect(0x40, 28, 0xD4, None)));
         let s4 = state(m, e, ACCT);
+        super::counters::assert_counted(m, e, &id(ACCT), "s4");
         let mut want = s3.clone();
         want.insert("accounts", vec![vec![V::U(5), V::U(0)]]);
         set_row(&mut want, "progress", 0, 6, V::U(1));
@@ -2354,6 +2414,7 @@ fn an_email_effect_publishes_what_postgres_publishes() {
         // reservation and identity stay.
         ok(apply(m, db, e, &effect(0x41, 29, 0xD5, None)));
         let s5 = state(m, e, ACCT);
+        super::counters::assert_counted(m, e, &id(ACCT), "s5");
         let mut want = s4.clone();
         want.insert("accounts", vec![vec![V::U(6), V::U(0)]]);
         want.insert("usage", vec![vec![V::U(0); 5]]);
@@ -2389,6 +2450,7 @@ fn an_email_effect_publishes_what_postgres_publishes() {
         };
         ok(apply(m, db, e, &effect(0x40, 30, 0xD6, Some(m6.clone()))));
         let s6 = state(m, e, ACCT);
+        super::counters::assert_counted(m, e, &id(ACCT), "s6");
         let mut want = s5.clone();
         want.insert("accounts", vec![vec![V::U(7), V::U(0)]]);
         want.insert(
@@ -2425,6 +2487,7 @@ fn an_email_effect_publishes_what_postgres_publishes() {
         // An absence of an email never copied: a receipt, no change.
         ok(apply(m, db, e, &effect(0x42, 31, 0xD7, None)));
         let s7 = state(m, e, ACCT);
+        super::counters::assert_counted(m, e, &id(ACCT), "s7");
         let mut want = s6.clone();
         set_row(&mut want, "pending", 0, 5, bitmap(&[0, 1, 2]));
         want.get_mut("email_receipts").unwrap().push(vec![
@@ -2465,6 +2528,45 @@ fn an_email_effect_publishes_what_postgres_publishes() {
         );
         assert_eq!(none(m, e, &effect(0x49, 32, 0xD9, None)), Some("stale"));
         assert_eq!(state(m, e, ACCT), s7);
+    });
+}
+
+#[test]
+fn an_email_effect_keeps_the_counts() {
+    with_replica(|m, db, e, _| {
+        let counted = |m: &mut Mta<'_>, e: &Eng<'_>, what: &str| {
+            super::counters::assert_counted(m, e, &id(ACCT), what)
+        };
+        // Unread in two mailboxes, then moved while unread: the left
+        // mailboxes lose its unread count and thread.
+        let m1 = mail(0x60, 0x50, &[M_INBOX, M_ARCHIVE], &["work"], b"hello");
+        ok(apply(m, db, e, &effect(0x40, 21, 0xD1, Some(m1.clone()))));
+        counted(m, e, "unread in two");
+        let m2 = Mail {
+            mailboxes: vec![M_CHILD, M_INBOX],
+            body: None,
+            ..m1.clone()
+        };
+        ok(apply(m, db, e, &effect(0x40, 22, 0xD2, Some(m2.clone()))));
+        counted(m, e, "moved unread");
+        // Read by $seen, then by $draft alone, then unread again, each
+        // with a move.
+        let steps: [(&[u8], &[&str], u64, u8); 3] = [
+            (&[M_ARCHIVE], &["$seen"], 23, 0xD3),
+            (&[M_ARCHIVE, M_CHILD], &["$draft", "work"], 24, 0xD4),
+            (&[M_INBOX], &[], 25, 0xD5),
+        ];
+        for (boxes, words, observed, digest) in steps {
+            let next = Mail {
+                mailboxes: boxes.to_vec(),
+                keywords: words.iter().map(|k| k.to_string()).collect(),
+                ..m2.clone()
+            };
+            ok(apply(m, db, e, &effect(0x40, observed, digest, Some(next))));
+            counted(m, e, &format!("observation {observed}"));
+        }
+        ok(apply(m, db, e, &effect(0x40, 26, 0xD6, None)));
+        counted(m, e, "removed");
     });
 }
 
@@ -2887,6 +2989,7 @@ fn the_largest_effect_is_one_txn() {
         ));
         ok(send(m, db, e, &plan));
         let s1 = state(m, e, ACCT);
+        super::counters::assert_counted(m, e, &id(ACCT), "256 memberships");
         assert_eq!(s1["memberships"].len(), 256);
         assert_eq!(s1["keywords"].len(), 1024);
         // The change: the same calls apply() would send.
@@ -2922,6 +3025,7 @@ fn the_largest_effect_is_one_txn() {
         }
         ok(send(m, db, e, &plan));
         let s2 = state(m, e, ACCT);
+        super::counters::assert_counted(m, e, &id(ACCT), "256 others");
         assert_eq!(
             s2["memberships"],
             new_boxes

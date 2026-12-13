@@ -42,11 +42,39 @@ command s4_mailboxes(account bytes(16), ids [bytes(16); 1024]) for owner {
             values ($account, x, 'box', null, null, 0, true, 1);
     }
 }
+-- The membership seeds keep the mailbox counts as statements.tdb's
+-- statements do.
 command s4_memberships(account bytes(16), email bytes(16), changed u64,
                        mailboxes [bytes(16); 1024]) for owner {
     for x in $mailboxes {
         insert memberships (account, email_id, mailbox_id, changed)
             values ($account, $email, x, $changed);
+        let mail = select thread_id,
+                not exists(select keyword from keywords as s
+                    where s.account = $account and s.email_id = $email
+                        and s.keyword = '$seen')
+                and not exists(select keyword from keywords as d
+                    where d.account = $account and d.email_id = $email
+                        and d.keyword = '$draft') as unread
+            from emails where account = $account and id = $email;
+        let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+                total, unread)
+            values ($account, x, mail.thread_id, 1,
+                case when mail.unread then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end
+            returning total, unread;
+        insert mailbox_counts (account, mailbox_id, total, unread, threads,
+                unread_threads)
+            values ($account, x, 1, case when mail.unread then 1 else 0 end,
+                case when joined.total = 1 then 1 else 0 end,
+                case when mail.unread and joined.unread = 1 then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end,
+                threads = threads + case when joined.total = 1 then 1 else 0 end,
+                unread_threads = unread_threads
+                    + case when mail.unread and joined.unread = 1 then 1
+                        else 0 end;
     }
 }
 command s4_members(account bytes(16), mailbox bytes(16),
@@ -54,6 +82,32 @@ command s4_members(account bytes(16), mailbox bytes(16),
     for x in $emails {
         insert memberships (account, email_id, mailbox_id, changed)
             values ($account, x, $mailbox, 1);
+        let mail = select thread_id,
+                not exists(select keyword from keywords as s
+                    where s.account = $account and s.email_id = x
+                        and s.keyword = '$seen')
+                and not exists(select keyword from keywords as d
+                    where d.account = $account and d.email_id = x
+                        and d.keyword = '$draft') as unread
+            from emails where account = $account and id = x;
+        let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+                total, unread)
+            values ($account, $mailbox, mail.thread_id, 1,
+                case when mail.unread then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end
+            returning total, unread;
+        insert mailbox_counts (account, mailbox_id, total, unread, threads,
+                unread_threads)
+            values ($account, $mailbox, 1, case when mail.unread then 1 else 0 end,
+                case when joined.total = 1 then 1 else 0 end,
+                case when mail.unread and joined.unread = 1 then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end,
+                threads = threads + case when joined.total = 1 then 1 else 0 end,
+                unread_threads = unread_threads
+                    + case when mail.unread and joined.unread = 1 then 1
+                        else 0 end;
     }
 }
 command s4_auth(account bytes(16), email bytes(16), full bool) for owner {

@@ -9,6 +9,7 @@
 //! it in the tests, as the server does at `create`, and the tests run
 //! the statements in td-db's executor.
 
+pub mod fit;
 pub mod map;
 
 /// The td-db schema source: the tables, then the statements.

@@ -70,11 +70,37 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use td_db_client::schema::Schema;
 use td_fs::TempDir;
 
-/// The harness's statement beside td-mta's: the clock every logged
-/// Txn ends with, which the model replays it at.
+/// The harness's statements beside td-mta's: the clock every logged
+/// Txn ends with, which the model replays it at, and Mailbox/get's
+/// counts by paging, which td-mta no longer reads: every membership of
+/// the account with its email's thread, and the `$seen` and `$draft`
+/// keyword rows, each by key from (`after_email`, the second column's
+/// successor).
 const LOAD: &str = "
 command load_clock() for frontend, receive, relay, owner {
     return now();
+}
+query mailbox_tally(account bytes(16), seq u64, after_email bytes(16),
+                    after_mailbox bytes(16))
+        for frontend, owner {
+    select m.mailbox_id, m.email_id, e.thread_id,
+        m.changed <= $seq and e.changed <= $seq and t.changed <= $seq
+            as valid
+    from memberships as m
+        join emails as e on e.account = m.account and e.id = m.email_id
+        join threads as t on t.account = e.account and t.id = e.thread_id
+    where m.account = $account
+        and (m.email_id, m.mailbox_id) >= ($after_email, $after_mailbox)
+    order by key limit 4096
+}
+query keyword_tally(account bytes(16), after_email bytes(16),
+                    after_keyword text(255))
+        for frontend, owner {
+    select email_id, keyword, changed from keywords
+    where account = $account
+        and (email_id, keyword) >= ($after_email, $after_keyword)
+        and keyword in ('$seen', '$draft')
+    order by key limit 4096 scan 4096
 }
 ";
 

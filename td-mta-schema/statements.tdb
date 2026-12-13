@@ -108,41 +108,41 @@ query mailbox_list(account bytes(16)) for frontend, owner, replica_reader {
     order by key limit 257
 }
 
--- MAILBOXES' `counts` CTE without its aggregates, as two streams in
--- email order that td-mta merges: one row a membership of the account
--- with its email's thread, and the account's `$seen` and `$draft`
--- keyword rows. td-mta folds them per mailbox into count(*), the
--- unread count (neither keyword), count(DISTINCT thread_id) and the
--- unread threads, and bool_and(valid), valid being the joined rows'
--- changed at most `seq` and the email's keyword rows' too. Each pages
--- by key from (`after_email`, the second column's successor), a page
--- cut by its scan or storage reads continuing by token. Emails and
--- threads are inner joins: their foreign keys hold, so PostgreSQL's
--- LEFT JOINs find them too. The keywords are a stream of their own
--- rather than exists lookups beside each membership: 2.6 times fewer
--- visits at production scale (the commit message has the numbers).
-query mailbox_tally(account bytes(16), seq u64, after_email bytes(16),
-                    after_mailbox bytes(16))
+-- MAILBOXES' `counts` CTE: count(*), the unread count (neither `$seen`
+-- nor `$draft`), count(DISTINCT thread_id) and the threads with an
+-- unread email, per mailbox, kept in mailbox_counts by every statement
+-- that changes them (mail.tdb). A mailbox with no row has never held
+-- an email: coalesce's zeros.
+--
+-- MAILBOXES' bool_and(valid) held each joined row's changed at most the
+-- snapshot's sequence: a read-time check against a future-dated row.
+-- This read joins none of those rows, so the check is traded away for
+-- reading one row a mailbox. What keeps changed at most the sequence
+-- is the writers: every statement writes changed = $next only after
+-- publish_begin, receive_deliver or another head advanced
+-- accounts.sequence to $next in the same Txn (each requires sequence =
+-- $next), and a Txn commits whole.
+--
+-- How each statement keeps them, an email being unread when it holds
+-- neither keyword: a membership gained or lost (memberships_add and
+-- _remove, receive_deliver, receive_notice, notice_publish,
+-- draft_create, email_destroy and _wide, replica_email_put,
+-- replica_email_remove) moves its mailbox's total, its unread count
+-- when the email is unread, and its row of mailbox_threads; that row's
+-- first email and last move the thread count, and its unread count
+-- going 0 to 1 and back the unread thread count. An email turning read
+-- or unread (keywords_add and _remove of `$seen` or `$draft`,
+-- replica_keywords) moves the unread counts of each mailbox it is in.
+-- A mailbox's destroy cascades its row (mail.tdb). An email's thread
+-- never changes, and threads_settle deletes only empty threads. Every
+-- decrement requires its mailbox_counts row (else integrity) and finds
+-- its mailbox_threads row (else it aborts), so lost counter rows stop
+-- the Txn rather than drift.
+query mailbox_count_list(account bytes(16))
         for frontend, owner, replica_reader {
-    select m.mailbox_id, m.email_id, e.thread_id,
-        m.changed <= $seq and e.changed <= $seq and t.changed <= $seq
-            as valid
-    from memberships as m
-        join emails as e on e.account = m.account and e.id = m.email_id
-        join threads as t on t.account = e.account and t.id = e.thread_id
-    where m.account = $account
-        and (m.email_id, m.mailbox_id) >= ($after_email, $after_mailbox)
-    order by key limit 4096
-}
-
-query keyword_tally(account bytes(16), after_email bytes(16),
-                    after_keyword text(255))
-        for frontend, owner, replica_reader {
-    select email_id, keyword, changed from keywords
-    where account = $account
-        and (email_id, keyword) >= ($after_email, $after_keyword)
-        and keyword in ('$seen', '$draft')
-    order by key limit 4096 scan 4096
+    select mailbox_id, total, unread, threads, unread_threads
+    from mailbox_counts where account = $account
+    order by key limit 257
 }
 
 -- ---- Email/set flags and filing (postgres_email_set::publish_record) ----
@@ -271,22 +271,85 @@ command emails_touch(account bytes(16), next u64, emails [bytes(16); 256])
 }
 
 -- `INSERT INTO td_mta.keywords(account,email_id,keyword,changed) SELECT
--- $1,id,$3,$4 FROM unnest($2::bytea[])`.
+-- $1,id,$3,$4 FROM unnest($2::bytea[])`, and for `$seen` or `$draft`
+-- the mailbox counts (mailbox_count_list): each email that held neither
+-- turns read in every mailbox it is in, two counter rows each. Those
+-- memberships are read before the inserts: the emails' memberships,
+-- all of them, are fewer than 1,024 a call (else capacity). A flag
+-- publication runs its keyword calls after its membership calls, as
+-- publish_record does, so a moved email's are its target's one. td-mta
+-- fills each `$seen` call with emails in id order while their
+-- memberships (email_memberships, in its snapshot, after the batch's
+-- moves) total at most 1,023, and refuses the batch Capacity before
+-- sending unless the whole publication fits one Txn's calls and row
+-- writes: fit.rs FlagBatch, which counts these calls and their rows.
 command keywords_add(account bytes(16), next u64, keyword text(255),
                      emails [bytes(16); 256]) for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
+    let held = select count(*) from memberships
+        where account = $account and email_id in $emails
+            and $keyword in ('$seen', '$draft')
+        limit 1024;
+    require one accounts where id = $account and held < 1024 else capacity;
+    let turned = select m.mailbox_id, e.thread_id
+        from memberships as m
+            join emails as e on e.account = m.account and e.id = m.email_id
+        where m.account = $account and m.email_id in $emails
+            and $keyword in ('$seen', '$draft')
+            and not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = m.email_id
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = m.email_id
+                    and d.keyword = '$draft')
+        limit 1024 scan 1280;
     for email in $emails {
         insert keywords (account, email_id, keyword, changed)
             values ($account, email, $keyword, $next);
+    }
+    for r in turned {
+        let fewer = update mailbox_threads set unread = unread - 1
+            where account = $account and mailbox_id = r.mailbox_id
+                and thread_id = r.thread_id
+            returning unread;
+        require one mailbox_counts
+            where account = $account and mailbox_id = r.mailbox_id
+            else integrity;
+        update mailbox_counts set unread = unread - 1,
+                unread_threads = unread_threads
+                    - case when fewer = 0 then 1 else 0 end
+            where account = $account and mailbox_id = r.mailbox_id;
     }
 }
 
 -- `DELETE FROM td_mta.keywords WHERE account=$1 AND
 -- email_id=ANY($2::bytea[]) AND keyword=$3`, each row required as
--- publish_record's written count requires it.
+-- publish_record's written count requires it, and for `$seen` or
+-- `$draft` the mailbox counts: each email left holding neither turns
+-- unread in every mailbox it is in, its memberships read before the
+-- deletes, bounded and fitted as keywords_add's.
 command keywords_remove(account bytes(16), next u64, keyword text(255),
                         emails [bytes(16); 256]) for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
+    let held = select count(*) from memberships
+        where account = $account and email_id in $emails
+            and $keyword in ('$seen', '$draft')
+        limit 1024;
+    require one accounts where id = $account and held < 1024 else capacity;
+    let turned = select m.mailbox_id, e.thread_id
+        from memberships as m
+            join emails as e on e.account = m.account and e.id = m.email_id
+        where m.account = $account and m.email_id in $emails
+            and $keyword in ('$seen', '$draft')
+            and ($keyword = '$seen' or not exists(select keyword
+                from keywords as s
+                where s.account = $account and s.email_id = m.email_id
+                    and s.keyword = '$seen'))
+            and ($keyword = '$draft' or not exists(select keyword
+                from keywords as d
+                where d.account = $account and d.email_id = m.email_id
+                    and d.keyword = '$draft'))
+        limit 1024 scan 1280;
     for email in $emails {
         require one keywords
             where account = $account and email_id = email and keyword = $keyword
@@ -294,27 +357,73 @@ command keywords_remove(account bytes(16), next u64, keyword text(255),
         delete from keywords
             where account = $account and email_id = email and keyword = $keyword;
     }
+    for r in turned {
+        let more = update mailbox_threads set unread = unread + 1
+            where account = $account and mailbox_id = r.mailbox_id
+                and thread_id = r.thread_id
+            returning unread;
+        require one mailbox_counts
+            where account = $account and mailbox_id = r.mailbox_id
+            else integrity;
+        update mailbox_counts set unread = unread + 1,
+                unread_threads = unread_threads
+                    + case when more = 1 then 1 else 0 end
+            where account = $account and mailbox_id = r.mailbox_id;
+    }
 }
 
 -- `INSERT INTO td_mta.memberships(account,email_id,mailbox_id,changed)
 -- SELECT $1,id,target,$5 FROM unnest(..) WHERE insert_target`, one call
--- a target mailbox. A call is what pairs a mailbox with its emails, as
--- td-db cannot pair two arrays, so a flag publication takes one call a
--- mailbox gained and one a mailbox left beside its eight others: at
--- MAX_MAILBOXES 256 mailboxes each way, 520, a Txn's most (td-db
--- DESIGN.md 12), and the whole batch publishes as one Txn.
+-- a target mailbox, and the mailbox counts (mailbox_count_list). A
+-- call is what pairs a mailbox with its emails, as td-db cannot pair
+-- two arrays, so a flag publication takes one call a mailbox gained
+-- and one a mailbox left beside publish_begin, emails_touch,
+-- mailboxes_touch, flag_receipt_add and its keyword calls: four of
+-- those, one a keyword and direction, when no `$seen` call is split,
+-- and then MAX_MAILBOXES 256 mailboxes each way make 520, a Txn's most
+-- (td-db DESIGN.md 12). The whole batch publishes as one Txn: td-mta
+-- refuses Capacity a batch whose calls or row writes do not fit
+-- (fit.rs FlagBatch), never splitting it over Txns.
 command memberships_add(account bytes(16), next u64, mailbox bytes(16),
                         emails [bytes(16); 256]) for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
     for email in $emails {
         insert memberships (account, email_id, mailbox_id, changed)
             values ($account, email, $mailbox, $next);
+        let mail = select thread_id,
+                not exists(select keyword from keywords as s
+                    where s.account = $account and s.email_id = email
+                        and s.keyword = '$seen')
+                and not exists(select keyword from keywords as d
+                    where d.account = $account and d.email_id = email
+                        and d.keyword = '$draft') as unread
+            from emails where account = $account and id = email;
+        let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+                total, unread)
+            values ($account, $mailbox, mail.thread_id, 1,
+                case when mail.unread then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end
+            returning total, unread;
+        insert mailbox_counts (account, mailbox_id, total, unread, threads,
+                unread_threads)
+            values ($account, $mailbox, 1,
+                case when mail.unread then 1 else 0 end,
+                case when joined.total = 1 then 1 else 0 end,
+                case when mail.unread and joined.unread = 1 then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end,
+                threads = threads + case when joined.total = 1 then 1 else 0 end,
+                unread_threads = unread_threads
+                    + case when mail.unread and joined.unread = 1 then 1
+                        else 0 end;
     }
 }
 
 -- `DELETE FROM td_mta.memberships m USING unnest($2,$3) q(id,target)
 -- WHERE .. m.mailbox_id<>q.target`, one call a mailbox left: td-mta
--- reads the memberships in the snapshot, so it names each row.
+-- reads the memberships in the snapshot, so it names each row. And the
+-- mailbox counts, as memberships_add's.
 command memberships_remove(account bytes(16), next u64, mailbox bytes(16),
                            emails [bytes(16); 256]) for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
@@ -324,6 +433,31 @@ command memberships_remove(account bytes(16), next u64, mailbox bytes(16),
             else integrity;
         delete from memberships
             where account = $account and email_id = email and mailbox_id = $mailbox;
+        let mail = select thread_id,
+                not exists(select keyword from keywords as s
+                    where s.account = $account and s.email_id = email
+                        and s.keyword = '$seen')
+                and not exists(select keyword from keywords as d
+                    where d.account = $account and d.email_id = email
+                        and d.keyword = '$draft') as unread
+            from emails where account = $account and id = email;
+        let left = update mailbox_threads set total = total - 1,
+                unread = unread - case when mail.unread then 1 else 0 end
+            where account = $account and mailbox_id = $mailbox
+                and thread_id = mail.thread_id
+            returning total, unread;
+        require one mailbox_counts
+            where account = $account and mailbox_id = $mailbox
+            else integrity;
+        update mailbox_counts set total = total - 1,
+                unread = unread - case when mail.unread then 1 else 0 end,
+                threads = threads - case when left.total = 0 then 1 else 0 end,
+                unread_threads = unread_threads
+                    - case when mail.unread and left.unread = 0 then 1 else 0 end
+            where account = $account and mailbox_id = $mailbox;
+        delete from mailbox_threads
+            where account = $account and mailbox_id = $mailbox
+                and thread_id = mail.thread_id and left.total = 0;
     }
 }
 
@@ -978,7 +1112,8 @@ query thread_anchor(account bytes(16), message_id text(1004))
 -- Conflict) and blobs rows, created at the store clock; the thread
 -- INSERT or UPDATE; the email (origin 1, receipt_count the recipients
 -- counted); the INSERT INTO td_mta.smtp_receipt_recipients .. WITH
--- ORDINALITY; the membership; the anchor when the message has a
+-- ORDINALITY; the membership, with the mailbox counts of an unread
+-- email (mailbox_count_list); the anchor when the message has a
 -- Message-ID; the mailbox's changed unless created; the three change
 -- rows (`VALUES($1,$2,0,3,1,$3),($1,$2,1,2,$6,$4),($1,$2,2,1,$7,$5)`).
 -- Returns the new sequence and the creation time. A condition on
@@ -1069,6 +1204,18 @@ command receive_deliver(account bytes(16), old u64, generation u64,
     }
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $email, $mailbox, next);
+    let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+            total, unread)
+        values ($account, $mailbox, $thread, 1, 1)
+        on conflict update set total = total + 1, unread = unread + 1
+        returning total, unread;
+    insert mailbox_counts (account, mailbox_id, total, unread, threads,
+            unread_threads)
+        values ($account, $mailbox, 1, 1, 1, 1)
+        on conflict update set total = total + 1, unread = unread + 1,
+            threads = threads + case when joined.total = 1 then 1 else 0 end,
+            unread_threads = unread_threads
+                + case when joined.unread = 1 then 1 else 0 end;
     let anchored = select id from accounts
         where id = $account and $message_id is not null;
     for x in anchored {
@@ -1502,7 +1649,9 @@ query destroy_blob_emails(account bytes(16), blobs [bytes(16); 256],
 -- td_mta.emails ..`, the cascaded smtp_receipt_recipients, and `INSERT
 -- INTO td_mta.changes .. SELECT $1,$3,ordinality-1,3,3,id ..`, for 16
 -- emails a call from change ordinal `first`, the ordinals running on
--- from the calls before without a gap. Each email's rows are bounded
+-- from the calls before without a gap, and each membership's mailbox
+-- counts (mailbox_count_list), the email read or unread as its
+-- keywords say before they go. Each email's rows are bounded
 -- at 16 memberships, 16 keywords, one anchor and 16 receipt
 -- recipients, which td-mta knows from its snapshot (email_memberships,
 -- email_keywords, email_anchors, receipt_count); an email past them
@@ -1521,8 +1670,38 @@ command email_destroy(account bytes(16), next u64, first u32,
     for email, n in $emails {
         require one emails where account = $account and id = email
             else integrity;
-        delete from memberships where account = $account and email_id = email
-            limit 16;
+        let mail = select thread_id,
+                not exists(select keyword from keywords as s
+                    where s.account = $account and s.email_id = email
+                        and s.keyword = '$seen')
+                and not exists(select keyword from keywords as d
+                    where d.account = $account and d.email_id = email
+                        and d.keyword = '$draft') as unread
+            from emails where account = $account and id = email;
+        let unfiled = delete from memberships
+            where account = $account and email_id = email limit 16
+            returning mailbox_id;
+        for g in unfiled {
+            let left = update mailbox_threads set total = total - 1,
+                    unread = unread - case when mail.unread then 1 else 0 end
+                where account = $account and mailbox_id = g.mailbox_id
+                    and thread_id = mail.thread_id
+                returning total, unread;
+            require one mailbox_counts
+                where account = $account and mailbox_id = g.mailbox_id
+                else integrity;
+            update mailbox_counts set total = total - 1,
+                    unread = unread - case when mail.unread then 1 else 0 end,
+                    threads = threads
+                        - case when left.total = 0 then 1 else 0 end,
+                    unread_threads = unread_threads
+                        - case when mail.unread and left.unread = 0 then 1
+                            else 0 end
+                where account = $account and mailbox_id = g.mailbox_id;
+            delete from mailbox_threads
+                where account = $account and mailbox_id = g.mailbox_id
+                    and thread_id = mail.thread_id and left.total = 0;
+        }
         delete from keywords where account = $account and email_id = email
             limit 16;
         delete from thread_anchors using anchors_email
@@ -1537,7 +1716,8 @@ command email_destroy(account bytes(16), next u64, first u32,
 
 -- One email at td-mta's own bounds: 256 memberships (MAX_MAILBOXES),
 -- 256 keywords (apply_ids's Capacity past them), one anchor and the
--- 1,000 receipt recipients receipt_count allows.
+-- 1,000 receipt recipients receipt_count allows; its mailbox counts as
+-- email_destroy's.
 command email_destroy_wide(account bytes(16), next u64, first u32,
                            email bytes(16)) for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
@@ -1548,8 +1728,36 @@ command email_destroy_wide(account bytes(16), next u64, first u32,
         else integrity;
     require one emails where account = $account and id = $email
         else integrity;
-    delete from memberships where account = $account and email_id = $email
-        limit 256;
+    let mail = select thread_id,
+            not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = $email
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = $email
+                    and d.keyword = '$draft') as unread
+        from emails where account = $account and id = $email;
+    let unfiled = delete from memberships
+        where account = $account and email_id = $email limit 256
+        returning mailbox_id;
+    for g in unfiled {
+        let left = update mailbox_threads set total = total - 1,
+                unread = unread - case when mail.unread then 1 else 0 end
+            where account = $account and mailbox_id = g.mailbox_id
+                and thread_id = mail.thread_id
+            returning total, unread;
+        require one mailbox_counts
+            where account = $account and mailbox_id = g.mailbox_id
+            else integrity;
+        update mailbox_counts set total = total - 1,
+                unread = unread - case when mail.unread then 1 else 0 end,
+                threads = threads - case when left.total = 0 then 1 else 0 end,
+                unread_threads = unread_threads
+                    - case when mail.unread and left.unread = 0 then 1 else 0 end
+            where account = $account and mailbox_id = g.mailbox_id;
+        delete from mailbox_threads
+            where account = $account and mailbox_id = g.mailbox_id
+                and thread_id = mail.thread_id and left.total = 0;
+    }
     delete from keywords where account = $account and email_id = $email
         limit 256;
     delete from thread_anchors using anchors_email
@@ -1664,9 +1872,10 @@ query mailbox_destroy_state(account bytes(16), mailbox bytes(16))
 
 -- Its `DELETE FROM td_mta.mailboxes WHERE account=$1 AND id=$2` and
 -- `INSERT INTO td_mta.changes .. VALUES($1,$2,0,1,3,$3)`, after
--- publish_begin. A mailbox has no cascade: its dependents, children
--- and memberships, are refused rather than deleted, as td-mta's
--- results are; the requires hold them at commit.
+-- publish_begin. A mailbox's dependents, children and memberships,
+-- are refused rather than deleted, as td-mta's results are; the
+-- requires hold them at commit. Its one cascade is its mailbox_counts
+-- row (mail.tdb), its zeros once it holds no email.
 command mailbox_destroy(account bytes(16), next u64, mailbox bytes(16))
         for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
@@ -2636,7 +2845,8 @@ command draft_attachments(account bytes(16), next u64, device bytes(16),
 -- ([bytes, 1, 0, 0, 0]: admit's zero-byte exception kept), write_blob's
 -- blob_ids (ON CONFLICT DO NOTHING, else Conflict) and blobs rows, the
 -- thread INSERT or UPDATE, `INSERT INTO td_mta.emails(..) VALUES(..,
--- $5,2,$6)` received at the admission's clock, the membership, `$draft`
+-- $5,2,$6)` received at the admission's clock, the membership with the
+-- mailbox counts of a read email (mailbox_count_list), `$draft`
 -- and `$seen`, the anchor, the mailbox's changed and the three change
 -- rows `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,$6,$4),($1,$2,2,1,2,$5)`. The
 -- clock is the store's, one value a Txn, which draft_receipt_add stamps
@@ -2695,6 +2905,16 @@ command draft_create(account bytes(16), next u64, email bytes(16),
         values ($account, $email, $blob, $thread, now(), 2, $next);
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $email, $mailbox, $next);
+    let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+            total, unread)
+        values ($account, $mailbox, $thread, 1, 0)
+        on conflict update set total = total + 1
+        returning total;
+    insert mailbox_counts (account, mailbox_id, total, unread, threads,
+            unread_threads)
+        values ($account, $mailbox, 1, 0, 1, 0)
+        on conflict update set total = total + 1,
+            threads = threads + case when joined = 1 then 1 else 0 end;
     insert keywords (account, email_id, keyword, changed)
         values ($account, $email, '$draft', $next);
     insert keywords (account, email_id, keyword, changed)
@@ -4645,9 +4865,9 @@ command attempts_retire(account bytes(16), next u64,
 -- repeat. blobs_retire follows for the blobs: its body test reads queue
 -- bytes already released, as release() subtracted both at once. A
 -- call plans at 4,077 row writes at most (1,000 recipients and 1,024 of
--- each receipt kind), of a transaction's 4,096: td-mta's fit counts a
--- Txn's row writes and log, not only MAX_RECIPIENTS and MAX_BYTES
--- (gap 25).
+-- each receipt kind), of a statement's 4,096 and a transaction's
+-- 8,192: td-mta's fit counts a Txn's row writes and log, not only
+-- MAX_RECIPIENTS and MAX_BYTES (gap 25).
 command submission_retire(account bytes(16), next u64, submission bytes(16),
                           ordinal u32)
         for relay, migadu, owner {
@@ -4744,8 +4964,9 @@ query notice_recipients(account bytes(16), submission bytes(16), first u32)
 -- path's quotas or compact_caps, admit()'s zero-byte exception kept)
 -- and Usage::publish; write_blob's blob_ids (Conflict) and blobs rows;
 -- `INSERT INTO td_mta.threads VALUES($1,$2,$3)`, `INSERT INTO
--- td_mta.emails(..) VALUES($1,$2,$3,$4,$5,4,$6)`, the membership, the
--- anchor of `message_id`, the Inbox's changed and the change rows
+-- td_mta.emails(..) VALUES($1,$2,$3,$4,$5,4,$6)`, the membership (an
+-- unread email of a new thread in the mailbox counts, mailbox_count_list),
+-- the anchor of `message_id`, the Inbox's changed and the change rows
 -- `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,1,$4),($1,$2,2,1,2,$5)`; `UPDATE
 -- td_mta.submissions SET notification=2,notification_email_id=$3,
 -- changed=$4` and `INSERT INTO td_mta.changes VALUES($1,$2,3,5,2,$3)`.
@@ -4808,6 +5029,13 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
         values ($account, $email, $blob, $thread, $at, 4, $next);
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $email, $mailbox, $next);
+    insert mailbox_threads (account, mailbox_id, thread_id, total, unread)
+        values ($account, $mailbox, $thread, 1, 1);
+    insert mailbox_counts (account, mailbox_id, total, unread, threads,
+            unread_threads)
+        values ($account, $mailbox, 1, 1, 1, 1)
+        on conflict update set total = total + 1, unread = unread + 1,
+            threads = threads + 1, unread_threads = unread_threads + 1;
     insert thread_anchors (account, message_id, email_id, changed)
         values ($account, $message_id, $email, $next);
     update mailboxes set changed = $next
@@ -5309,13 +5537,14 @@ command blob_interpretation_add(account bytes(16), next u64, blob bytes(16),
 -- (the quotas plus one compact message, which td-mta passes; admit()'s
 -- zero-byte exception kept) and Usage::publish; write_blob's blob_ids
 -- (Conflict) and blobs rows; `INSERT INTO td_mta.threads VALUES($1,$2,
--- $3)`, the email (origin 4), the membership, the anchor, the Inbox's
--- changed and the change rows `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,1,$4),
--- ($1,$2,2,1,2,$5)`, all at the clock (clock_timestamp()). Returns the
--- new sequence and the clock. write_blob's summary and interpretation
--- are 4a's receive_summaries and receive_interpretations with the one
--- account, as receive may select the email's changed. receive's guards
--- read only receive's grants: the changes' (account, kind, object), the
+-- $3)`, the email (origin 4), the membership (counted as notice_publish
+-- counts it), the anchor, the Inbox's changed and the change rows
+-- `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,1,$4),($1,$2,2,1,2,$5)`, all at
+-- the clock (clock_timestamp()). Returns the new sequence and the
+-- clock. write_blob's summary and interpretation are 4a's
+-- receive_summaries and receive_interpretations with the one account,
+-- as receive may select the email's changed. receive's guards read
+-- only receive's grants: the changes' (account, kind, object), the
 -- blob_ids probe as receive_deliver's.
 command receive_notice(account bytes(16), old u64, generation u64,
                        version bytes(16), email bytes(16), thread bytes(16),
@@ -5368,6 +5597,13 @@ command receive_notice(account bytes(16), old u64, generation u64,
         values ($account, $email, $blob, $thread, now(), 4, next);
     insert memberships (account, email_id, mailbox_id, changed)
         values ($account, $email, $mailbox, next);
+    insert mailbox_threads (account, mailbox_id, thread_id, total, unread)
+        values ($account, $mailbox, $thread, 1, 1);
+    insert mailbox_counts (account, mailbox_id, total, unread, threads,
+            unread_threads)
+        values ($account, $mailbox, 1, 1, 1, 1)
+        on conflict update set total = total + 1, unread = unread + 1,
+            threads = threads + 1, unread_threads = unread_threads + 1;
     insert thread_anchors (account, message_id, email_id, changed)
         values ($account, $message_id, $email, next);
     update mailboxes set changed = next
@@ -5774,7 +6010,7 @@ query capacity_log_slots(after u16) for owner {
 --   certificate, and postgres_accounts::inspect's account_bootstrap for
 --   every account of the profile); a device's authentication
 --   (device_credential); the snapshot (account_state); Mailbox/get
---   (mailbox_list, mailbox_tally, keyword_tally); Email/query (the
+--   (mailbox_list, mailbox_count_list); Email/query (the
 --   email pages, email_total, the search candidates and descriptors);
 --   Email/get and TdReplica (email_metadata, the mailbox and keyword
 --   prefixes and the rest after them, summary_rows, interpretation,
@@ -6326,7 +6562,10 @@ command replica_mailboxes_held(account bytes(16), old u64,
 -- (1,2,1|2,thread). An email holds at most 256 memberships (mailboxes()'s
 -- Capacity) and here 1,024 keywords, fewer of 255 bytes, which the
 -- Txn's 256 KiB frame bounds (946 beside the largest change's other
--- calls; gap 30); more refuse Capacity, the frame's in td-mta.
+-- calls; gap 30); more refuse Capacity, the frame's in td-mta. The
+-- mailbox counts (mailbox_count_list) lose the old memberships as the
+-- old keywords had the email, and gain the new ones as unread, which
+-- the email is until replica_keywords.
 command replica_email_put(account bytes(16), next u64, email bytes(16),
                           blob bytes(16), thread bytes(16), received time,
                           new_email bool, new_thread bool,
@@ -6340,9 +6579,37 @@ command replica_email_put(account bytes(16), next u64, email bytes(16),
                     and e.blob_id = $blob and e.thread_id = $thread
                     and e.received_at = $received))
         else integrity;
-    delete from memberships
+    let mail = select
+            not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = $email
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = $email
+                    and d.keyword = '$draft') as unread
+        from emails where account = $account and id = $email and not $new_email;
+    let unfiled = delete from memberships
         where account = $account and email_id = $email and not $new_email
-        limit 256;
+        limit 256
+        returning mailbox_id;
+    for g in unfiled {
+        let left = update mailbox_threads set total = total - 1,
+                unread = unread - case when mail then 1 else 0 end
+            where account = $account and mailbox_id = g.mailbox_id
+                and thread_id = $thread
+            returning total, unread;
+        require one mailbox_counts
+            where account = $account and mailbox_id = g.mailbox_id
+            else integrity;
+        update mailbox_counts set total = total - 1,
+                unread = unread - case when mail then 1 else 0 end,
+                threads = threads - case when left.total = 0 then 1 else 0 end,
+                unread_threads = unread_threads
+                    - case when mail and left.unread = 0 then 1 else 0 end
+            where account = $account and mailbox_id = g.mailbox_id;
+        delete from mailbox_threads
+            where account = $account and mailbox_id = g.mailbox_id
+                and thread_id = $thread and left.total = 0;
+    }
     delete from keywords
         where account = $account and email_id = $email and not $new_email
         limit 1024;
@@ -6369,6 +6636,18 @@ command replica_email_put(account bytes(16), next u64, email bytes(16),
     for b in $mailboxes {
         insert memberships (account, email_id, mailbox_id, changed)
             values ($account, $email, b, $next);
+        let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+                total, unread)
+            values ($account, b, $thread, 1, 1)
+            on conflict update set total = total + 1, unread = unread + 1
+            returning total, unread;
+        insert mailbox_counts (account, mailbox_id, total, unread, threads,
+                unread_threads)
+            values ($account, b, 1, 1, 1, 1)
+            on conflict update set total = total + 1, unread = unread + 1,
+                threads = threads + case when joined.total = 1 then 1 else 0 end,
+                unread_threads = unread_threads
+                    + case when joined.unread = 1 then 1 else 0 end;
     }
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, $next, 0, 3,
@@ -6383,7 +6662,8 @@ command replica_email_put(account bytes(16), next u64, email bytes(16),
 -- (gap 2). The email must be this Txn's (its changed the sequence) and
 -- hold no keyword yet: one call an email, so no Txn stores more than
 -- the 1,024 replica_email_put and replica_email_remove can delete
--- (Capacity).
+-- (Capacity). With `$seen` or `$draft` among them the email turns read
+-- in each of its mailboxes' counts (mailbox_count_list).
 command replica_keywords(account bytes(16), next u64, email bytes(16),
                          keywords [text(255); 1024])
         for replica_publisher, owner {
@@ -6397,6 +6677,27 @@ command replica_keywords(account bytes(16), next u64, email bytes(16),
         insert keywords (account, email_id, keyword, changed)
             values ($account, $email, k, $next);
     }
+    let thread = select thread_id from emails
+        where account = $account and id = $email;
+    let turned = select mailbox_id from memberships
+        where account = $account and email_id = $email
+            and exists(select keyword from keywords as k
+                where k.account = $account and k.email_id = $email
+                    and k.keyword in ('$seen', '$draft'))
+        limit 256;
+    for r in turned {
+        let fewer = update mailbox_threads set unread = unread - 1
+            where account = $account and mailbox_id = r.mailbox_id
+                and thread_id = thread
+            returning unread;
+        require one mailbox_counts
+            where account = $account and mailbox_id = r.mailbox_id
+            else integrity;
+        update mailbox_counts set unread = unread - 1,
+                unread_threads = unread_threads
+                    - case when fewer = 0 then 1 else 0 end
+            where account = $account and mailbox_id = r.mailbox_id;
+    }
 }
 
 -- Mail removed: the DELETEs of the email's memberships, keywords and
@@ -6409,6 +6710,7 @@ command replica_keywords(account bytes(16), next u64, email bytes(16),
 -- body_bytes>=$2 AND blob_count>=1` (Integrity) and the collected
 -- body's receipt released (checked_sub, Integrity). The thread is 4c's
 -- threads_settle's, which keeps or deletes it as apply's EXISTS did.
+-- The mailbox counts lose the memberships as email_destroy's do.
 command replica_email_remove(account bytes(16), next u64, email bytes(16),
                              blob bytes(16))
         for replica_publisher, owner {
@@ -6416,8 +6718,36 @@ command replica_email_remove(account bytes(16), next u64, email bytes(16),
     require one emails where account = $account and id = $email
             and blob_id = $blob
         else integrity;
-    delete from memberships where account = $account and email_id = $email
-        limit 256;
+    let mail = select thread_id,
+            not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = $email
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = $email
+                    and d.keyword = '$draft') as unread
+        from emails where account = $account and id = $email;
+    let unfiled = delete from memberships
+        where account = $account and email_id = $email limit 256
+        returning mailbox_id;
+    for g in unfiled {
+        let left = update mailbox_threads set total = total - 1,
+                unread = unread - case when mail.unread then 1 else 0 end
+            where account = $account and mailbox_id = g.mailbox_id
+                and thread_id = mail.thread_id
+            returning total, unread;
+        require one mailbox_counts
+            where account = $account and mailbox_id = g.mailbox_id
+            else integrity;
+        update mailbox_counts set total = total - 1,
+                unread = unread - case when mail.unread then 1 else 0 end,
+                threads = threads - case when left.total = 0 then 1 else 0 end,
+                unread_threads = unread_threads
+                    - case when mail.unread and left.unread = 0 then 1 else 0 end
+            where account = $account and mailbox_id = g.mailbox_id;
+        delete from mailbox_threads
+            where account = $account and mailbox_id = g.mailbox_id
+                and thread_id = mail.thread_id and left.total = 0;
+    }
     delete from keywords where account = $account and email_id = $email
         limit 1024;
     delete from thread_anchors using anchors_email

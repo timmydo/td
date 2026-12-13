@@ -33,11 +33,40 @@ command s2_emails(account bytes(16), blob bytes(16), thread bytes(16),
             values ($account, x, $blob, $thread, $received, 2, $changed);
     }
 }
+-- The membership and keyword seeds keep the mailbox counts as
+-- statements.tdb's statements do.
 command s2_members(account bytes(16), mailbox bytes(16), changed u64,
                    ids [bytes(16); 1024]) for owner {
     for x in $ids {
         insert memberships (account, email_id, mailbox_id, changed)
             values ($account, x, $mailbox, $changed);
+        let mail = select thread_id,
+                not exists(select keyword from keywords as s
+                    where s.account = $account and s.email_id = x
+                        and s.keyword = '$seen')
+                and not exists(select keyword from keywords as d
+                    where d.account = $account and d.email_id = x
+                        and d.keyword = '$draft') as unread
+            from emails where account = $account and id = x;
+        let joined = insert mailbox_threads (account, mailbox_id, thread_id,
+                total, unread)
+            values ($account, $mailbox, mail.thread_id, 1,
+                case when mail.unread then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end
+            returning total, unread;
+        insert mailbox_counts (account, mailbox_id, total, unread, threads,
+                unread_threads)
+            values ($account, $mailbox, 1,
+                case when mail.unread then 1 else 0 end,
+                case when joined.total = 1 then 1 else 0 end,
+                case when mail.unread and joined.unread = 1 then 1 else 0 end)
+            on conflict update set total = total + 1,
+                unread = unread + case when mail.unread then 1 else 0 end,
+                threads = threads + case when joined.total = 1 then 1 else 0 end,
+                unread_threads = unread_threads
+                    + case when mail.unread and joined.unread = 1 then 1
+                        else 0 end;
     }
 }
 command s2_search(account bytes(16), blob bytes(16), version u32,
@@ -168,9 +197,34 @@ command s2_lease(account bytes(16), blob bytes(16), device bytes(16))
 }
 command s2_keywords(account bytes(16), email bytes(16),
                     keywords [text(255); 300]) for owner {
+    let mail = select thread_id,
+            not exists(select keyword from keywords as s
+                where s.account = $account and s.email_id = $email
+                    and s.keyword = '$seen')
+            and not exists(select keyword from keywords as d
+                where d.account = $account and d.email_id = $email
+                    and d.keyword = '$draft') as unread
+        from emails where account = $account and id = $email;
     for k in $keywords {
         insert keywords (account, email_id, keyword, changed)
             values ($account, $email, k, 5);
+    }
+    -- Unread before, read now.
+    let turned = select mailbox_id from memberships
+        where account = $account and email_id = $email and mail.unread
+            and exists(select keyword from keywords as k
+                where k.account = $account and k.email_id = $email
+                    and k.keyword in ('$seen', '$draft'))
+        limit 256;
+    for r in turned {
+        let fewer = update mailbox_threads set unread = unread - 1
+            where account = $account and mailbox_id = r.mailbox_id
+                and thread_id = mail.thread_id
+            returning unread;
+        update mailbox_counts set unread = unread - 1,
+                unread_threads = unread_threads
+                    - case when fewer = 0 then 1 else 0 end
+            where account = $account and mailbox_id = r.mailbox_id;
     }
 }
 command s2_retransmit(account bytes(16), submission bytes(16), blob bytes(16))
@@ -1409,6 +1463,10 @@ fn a_delivery_writes_what_postgres_writes() {
             ok(receive(m, db, e, &calls)),
             [vec![V::U(14), V::T(NOW)], vec![V::U(6), V::T(NOW)]]
         );
+        // A reply into a thread, Junk made, a fanout: each counted.
+        for acct in [ACCOUNT, SECOND] {
+            super::counters::assert_counted(m, e, &id(acct), "deliveries");
+        }
         for (acct, seq, rcpts) in [
             (ACCOUNT, 14, vec!["me@example.org"]),
             (SECOND, 6, vec!["you@example.org", "you2@example.org"]),

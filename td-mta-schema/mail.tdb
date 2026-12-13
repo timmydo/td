@@ -1064,3 +1064,47 @@ table certificate_bindings {
     profile text(64),
     primary key (login, profile),
 }
+
+-- ---- Mailbox/get's counts: td-db's own, no PostgreSQL table fills them ----
+--
+-- PostgreSQL computed a mailbox's counts at each read, aggregating over
+-- every membership of the account (postgres_mailboxes.rs MAILBOXES'
+-- `counts`): count(*), the unread emails (neither `$seen` nor
+-- `$draft`), count(DISTINCT thread_id) and the threads with an unread
+-- email in the mailbox. td-db has no aggregate, so the statements that
+-- change a membership, either keyword or an email keep these two
+-- tables exactly, and the converter computes them from the converted
+-- rows (map.rs DERIVED).
+
+-- One thread's emails in one mailbox and how many are unread. A row
+-- exists while the mailbox holds an email of the thread: its first
+-- email makes it and moves the mailbox's thread count, its last
+-- deletes it; its unread count going 0 to 1 and back moves the
+-- mailbox's unread thread count.
+table mailbox_threads {
+    account bytes(16),
+    mailbox_id bytes(16),
+    thread_id bytes(16),
+    total u32,
+    unread u32,
+    primary key (account, mailbox_id, thread_id),
+    foreign key (account, mailbox_id) references mailboxes,
+    check (unread <= total),
+}
+
+-- One mailbox's four counts, made by the first email filed into it and
+-- deleted with it; a mailbox without a row has never held one, and
+-- counts zeros.
+table mailbox_counts {
+    account bytes(16),
+    mailbox_id bytes(16),
+    total u32,
+    unread u32,
+    threads u32,
+    unread_threads u32,
+    primary key (account, mailbox_id),
+    foreign key (account, mailbox_id) references mailboxes
+        on delete cascade(1),
+    check (unread <= total and threads <= total),
+    check (unread_threads <= threads and unread_threads <= unread),
+}

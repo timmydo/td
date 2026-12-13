@@ -2162,6 +2162,7 @@ fn receive_s_notice_writes_what_write_notice_writes() {
         }
         let after: Vec<Vec<Vec<V>>> = dumps.iter().map(|(n, a)| m.all(e, OWNER, n, a)).collect();
         assert_eq!(after, want);
+        super::counters::assert_counted(m, e, &id(ACCOUNT), "a notice");
     });
 }
 

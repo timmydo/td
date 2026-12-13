@@ -3419,5 +3419,6 @@ fn a_failure_notice_publishes_what_postgres_publishes() {
             dump(m, e, "d2_usage"),
             [vec![V::U(1_004), V::U(12), V::U(0), V::U(0), V::U(0)]]
         );
+        super::counters::assert_counted(m, e, &id(ACCOUNT), "two notices");
     });
 }

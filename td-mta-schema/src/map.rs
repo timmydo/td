@@ -1,8 +1,9 @@
 //! Every table of td-mta's PostgreSQL schema [`SOURCE_VERSION`], and
 //! what it becomes in [`SCHEMA`]: kept as a table, merged into another
-//! table's column, collapsed into a singleton row, or dropped. The
-//! converter reads a PostgreSQL store through this mapping; the tests
-//! hold it to both schemas.
+//! table's column, collapsed into a singleton row, or dropped; and the
+//! td-db tables no PostgreSQL table fills, which the converter derives
+//! ([`DERIVED`]). The converter reads a PostgreSQL store through this
+//! mapping; the tests hold it to both schemas.
 //!
 //! Table names are PostgreSQL's, schema-qualified. Columns keep their
 //! PostgreSQL names unless an entry says otherwise. A PostgreSQL check
@@ -1091,6 +1092,38 @@ pub const ADDED_INDEXES: &[&str] = &[
     "submission_receipts_submission",
     "submission_cancel_receipts_submission",
     "submission_expiry_receipts_submission",
+];
+
+/// A td-db table no PostgreSQL table fills: td-db's statements keep it
+/// from other rows, and the converter computes it from the converted
+/// rows as `rule` says. Its columns, keys and checks are td-db's own.
+#[derive(Clone, Copy, Debug)]
+pub struct Derived {
+    pub tdb: &'static str,
+    pub rule: &'static str,
+}
+
+/// The derived tables: Mailbox/get's counts, which PostgreSQL computed
+/// at each read (td-mta's postgres_mailboxes.rs MAILBOXES, `counts`).
+/// An email is unread when it holds neither the `$seen` nor the
+/// `$draft` keyword. `mailbox_threads` before `mailbox_counts`, which
+/// is its sum. Keeping them makes a flag batch's row writes depend on
+/// its emails' memberships; [`crate::fit`] is the rule td-mta holds a
+/// batch to before it sends it.
+pub const DERIVED: &[Derived] = &[
+    Derived {
+        tdb: "mailbox_threads",
+        rule: "one row for each (account, mailbox_id, thread_id) that a \
+               membership's mailbox and its email's thread_id give: total \
+               the memberships, unread those whose email is unread",
+    },
+    Derived {
+        tdb: "mailbox_counts",
+        rule: "one row for each mailbox with a mailbox_threads row, none \
+               for another: total and unread the sums of its \
+               mailbox_threads rows', threads their count, unread_threads \
+               the count of those with unread above 0",
+    },
 ];
 
 /// Integer columns wider than their own check needs, because a

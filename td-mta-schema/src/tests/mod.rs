@@ -5,6 +5,7 @@
 //! cascades), and the validated td-db tree.
 
 mod accounts;
+mod counters;
 mod derived;
 mod exec;
 mod hard;
@@ -17,7 +18,8 @@ mod service;
 mod statements;
 
 use super::map::{
-    TableMap, Transform, Why, Width, ADDED_INDEXES, EXPLICIT_CASCADES, TABLES, UNCARRIED, WIDENED,
+    TableMap, Transform, Why, Width, ADDED_INDEXES, DERIVED, EXPLICIT_CASCADES, TABLES, UNCARRIED,
+    WIDENED,
 };
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +48,7 @@ fn schema_parses_and_plans() {
     }
     assert_eq!(s.store(), "mail");
     assert_eq!(s.version(), 1);
-    assert_eq!(s.tables().len(), 63);
+    assert_eq!(s.tables().len(), 65);
 }
 
 // ---- tokens: both schemas' expressions compare as token strings -------
@@ -220,6 +222,10 @@ fn tdb_tables(s: &Schema<'_>) -> BTreeMap<String, TdbTable> {
     };
     let mut out = BTreeMap::new();
     for t in s.tables() {
+        // A derived table has no PostgreSQL source to hold it to.
+        if DERIVED.iter().any(|d| d.tdb == s.text(t.name)) {
+            continue;
+        }
         let table = TdbTable {
             columns: s.columns()[t.columns.range()]
                 .iter()
@@ -1188,6 +1194,42 @@ fn every_column_maps_both_ways() {
         }
     }
     assert_eq!(filled, every, "each td-db column filled exactly once");
+}
+
+#[test]
+fn derived_tables_are_td_db_s_alone() {
+    let budget = budget();
+    let s = parsed(&budget);
+    let names: Vec<&str> = s.tables().iter().map(|t| s.text(t.name)).collect();
+    let derived: Vec<&str> = DERIVED.iter().map(|d| d.tdb).collect();
+    assert_eq!(derived, ["mailbox_threads", "mailbox_counts"]);
+    // The schema's last tables, and none a mapping fills.
+    assert_eq!(names[names.len() - derived.len()..], derived[..]);
+    for d in &derived {
+        assert!(!filled_by_a_mapping(d), "{d} is a mapping's");
+    }
+    // tdb_tables holds every other table, each a mapping's.
+    let held = tdb_tables(&s);
+    assert_eq!(held.len() + derived.len(), names.len());
+    for name in held.keys() {
+        assert!(filled_by_a_mapping(name), "{name} has no source");
+    }
+}
+
+/// Whether a mapping fills td-db table `tdb`.
+fn filled_by_a_mapping(tdb: &str) -> bool {
+    TABLES.iter().any(|m| match m {
+        TableMap::Kept {
+            tdb: t, columns, ..
+        } => {
+            *t == tdb
+                || columns
+                    .iter()
+                    .any(|c| matches!(c.how, Transform::Elements { table, .. } if table == tdb))
+        }
+        TableMap::Merged { into, .. } | TableMap::Collapsed { into, .. } => *into == tdb,
+        TableMap::Dropped { .. } => false,
+    })
 }
 
 /// The td-db table a PostgreSQL table's rows land in.
