@@ -241,14 +241,14 @@ pub fn system_phase(cmdline: &str) -> Result<&str, String> {
     Ok(phase)
 }
 
-/// qemu-login-system (td-secret/DESIGN.md, "Login system guest"): the
+/// native-login-system (td-secret/DESIGN.md, "Login system guest"): the
 /// full-system TPM-free login guest, its one test booted once per phase,
 /// in this order, on one disposable volume beneath the stock supervisor.
 pub const LOGIN_SYSTEM_TEST: &str =
-    "login_operation::tests::vm::system::qemu_login_system_locks_unlocks_and_refuses_on_a_full_system";
+    "login_operation::tests::vm::system::native_login_system_locks_unlocks_and_refuses_on_a_full_system";
 pub const LOGIN_SYSTEM_PASS: &str = "TD-LOGIN-SYSTEM-PASS";
 /// The guest's word that its enrollment's record is published, on which
-/// the host cuts its power: QEMU killed.
+/// the host cuts its power: td-vmm stopped.
 pub const LOGIN_SYSTEM_CUT: &str = "TD-LOGIN-SYSTEM-CUT";
 /// `seed` enrolls through the attention screen; `locked` is the enrolled
 /// machine's boot and its relocks; each damage named after `damaged-`
@@ -353,7 +353,7 @@ fn removal(screens: &mut Vec<&'static str>) {
 /// with `Super+l`, unlocks, relocks with `L`, unlocks, queues three
 /// updates, relocks by a killed compositor, restarts the pair with the
 /// state helper failing until it answers again, unlocks, and last
-/// suspends to RAM, after which its virtio-gpu card shows nothing more.
+/// suspends to RAM, asking after the wake for the lock surface.
 /// The later phases manage keys from an unlocked session; `unlocked`
 /// ends on its next generation's lock, and `cut` with its enrollment's
 /// last touch.
@@ -385,7 +385,7 @@ pub fn login_system_screens(phase: &str) -> Vec<&'static str> {
                 "locked",
             ]);
             screens.extend(UNLOCK);
-            screens.push("asleep");
+            screens.extend(["asleep", "locked"]);
         }
         "added" => {
             screens.extend(["blank", "locked"]);
@@ -600,9 +600,8 @@ fn main() -> std::process::ExitCode {
         if let Err(error) = system() {
             eprintln!("{FAIL}: {error}");
         }
-        // QEMU's S3 wake resets the q35 chipset, after which the guest's
-        // ACPI soft-off no longer powers it down; a reset still ends the
-        // login system's boots under -no-reboot.
+        // The login system's boots end in a reset, which ends td-vmm
+        // after a suspend and wake as before one.
         let end = match fs::read_to_string("/proc/cmdline") {
             Ok(cmdline) if login_system_phase(&cmdline).is_ok() => "reboot",
             _ => "poweroff",

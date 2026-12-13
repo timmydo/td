@@ -1,10 +1,17 @@
 use crate::types::{Recipe, Step};
 
-/// The stock session starts mail and news only on an oracle's boot, which
-/// this one is not (it carries no autotest token): the fixture restores the
-/// live-only gate on them and on the workspace switches around them, so its
-/// boot runs them as its credential clients (td-secret/DESIGN.md).
-const BOOT_STARTED: &[&str] = &["applications-workspace", "mail", "news", "shell-workspace"];
+/// The stock session starts mail, news and the terminal only on an
+/// oracle's boot, which this one is not (it carries no autotest token): the
+/// fixture restores the live-only gate on them and on the workspace switches
+/// around mail and news, so its boot runs mail and news as its credential
+/// clients and the login system guest finds its terminal (td-secret/DESIGN.md).
+const BOOT_STARTED: &[&str] = &[
+    "applications-workspace",
+    "mail",
+    "news",
+    "shell-workspace",
+    "terminal",
+];
 const ON_DEMAND_GATE: &str = "unless-exists=/run/td-applications-on-demand\n";
 const LIVE_GATE: &str = "unless-exists=/run/td-media\n";
 

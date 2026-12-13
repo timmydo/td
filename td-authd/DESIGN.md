@@ -4307,7 +4307,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    be read, and still refuses one built before C10b, which carries no
    marker; no machine enrolled before increment 5, and an unenrolled
    machine reads no marker. The full-system refusal, in
-   `qemu-login-system` (C11), depends on C10b's marked deployments.
+   `native-login-system` (C11), depends on C10b's marked deployments.
 9. **Session admission.** `td-install/ENCRYPTION.md`'s
    "Verified account handoff" owns the admission record and the rules
    td-authd applies to it. At an installed boot's Prepare, before the

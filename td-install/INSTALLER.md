@@ -1974,7 +1974,7 @@ form's `allowusers` lines. `-T` prints compiled constants,
 of who would be refused. The check's logins, with the desktop policy's
 root-owned paths redirected to test files, check that the owner's key
 authenticates before and after enrollment. Refusing other accounts is
-`qemu-login-system`'s (td-login/TOKEN-LOGIN.md, C11) and, for root, the
+`native-login-system`'s (td-login/TOKEN-LOGIN.md, C11) and, for root, the
 autotest boot health's `TD-ROOT-SSH-REFUSED`
 (`td-login/threat-model/real-image-proof.md`). The generated policy
 contains no secrets and is recreated on every boot, including deployment

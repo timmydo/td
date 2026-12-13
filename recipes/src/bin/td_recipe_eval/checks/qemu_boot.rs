@@ -5684,13 +5684,6 @@ enum BootSource<'a> {
         kernel: &'a Path,
         initramfs: &'a Path,
     },
-    /// A direct boot on a q35 machine whose ACPI offers suspend to RAM
-    /// (`ICH9-LPC.disable_s3=0`), for a guest that QMP `system_wakeup`
-    /// wakes.
-    Suspendable {
-        kernel: &'a Path,
-        initramfs: &'a Path,
-    },
     Firmware {
         code: &'a Path,
         vars: &'a Path,
@@ -5942,6 +5935,9 @@ fn boot_source(
             "guest screens cannot share QMP or the serial console with another controller".into(),
         );
     }
+    if plan.screens.is_some_and(|steps| steps.wake.is_some()) {
+        return Err("only td-vmm suspends a guest the host wakes".into());
+    }
     // Answers typed on the VT go through QMP's keyboard, and nothing is
     // typed on the serial line, which is then a plain file.
     let vt_answers = plan
@@ -6009,7 +6005,7 @@ fn boot_source(
     let mut cmd = Command::new(qemu);
     let q35 = matches!(
         source,
-        BootSource::Firmware { .. } | BootSource::LiveSetup { .. } | BootSource::Suspendable { .. }
+        BootSource::Firmware { .. } | BootSource::LiveSetup { .. }
     );
     cmd.args(["-M", if q35 { "q35" } else { "pc" }]);
     for name in accel.names {
@@ -6069,14 +6065,6 @@ fn boot_source(
                 .arg("-initrd")
                 .arg(initramfs)
                 .args(["-append", &append]);
-        }
-        BootSource::Suspendable { kernel, initramfs } => {
-            cmd.arg("-kernel")
-                .arg(kernel)
-                .arg("-initrd")
-                .arg(initramfs)
-                .args(["-append", &append])
-                .args(["-global", "ICH9-LPC.disable_s3=0"]);
         }
         BootSource::Firmware { code, vars, .. } => {
             cmd.arg("-drive").arg(efi::pflash_arg(code, 0, true));
@@ -6245,10 +6233,9 @@ fn boot_source(
     let mut responder = plan
         .answers
         .map(|answers| serial_shell::ConsoleResponder::new(answers, CAP));
-    let mut screens = plan
-        .screens
-        .zip(qmp_path.clone())
-        .map(|(steps, path)| guest_screens::ScreenSteps::new(steps, path, CAP));
+    let mut screens = plan.screens.zip(qmp_path.clone()).map(|(steps, path)| {
+        guest_screens::ScreenSteps::new(steps, guest_screens::Display::qmp(path), CAP)
+    });
     let mut vt_typist = qmp_path.clone().filter(|_| vt_answers).map(VtTypist::new);
     let mut setup_input = match (source, qmp_path) {
         (BootSource::LiveSetup { script, .. }, Some(path)) => {
@@ -6390,13 +6377,16 @@ fn boot_source(
             } else {
                 Duration::ZERO
             };
-            if let Err(error) = steps.poll(port, &buf).or_else(|error| {
-                if steps.lost_after_last() && exits_within(&mut child, grace) {
-                    Ok(())
-                } else {
-                    Err(error)
-                }
-            }) {
+            if let Err(error) = steps
+                .poll(&mut |line| port.send(line), &buf)
+                .or_else(|error| {
+                    if steps.lost_after_last() && exits_within(&mut child, grace) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })
+            {
                 let _ = child.kill();
                 let _ = child.wait();
                 let console = String::from_utf8_lossy(&buf);

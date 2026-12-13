@@ -482,7 +482,7 @@ recipes/src/bin/td-recipe-eval.rs	allocating-conversion	3
 recipes/src/bin/td-recipe-eval.rs	allocation-macro	7
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-constructor	2
 recipes/src/bin/td_recipe_eval/check_runner.rs	allocating-conversion	228
-recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	314
+recipes/src/bin/td_recipe_eval/check_runner.rs	allocation-macro	313
 recipes/src/bin/td_recipe_eval/check_runner.rs	unchecked-growth-or-clone	142
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocating-conversion	2
 recipes/src/bin/td_recipe_eval/checks/accel.rs	allocation-macro	8
@@ -518,7 +518,7 @@ recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted_boot.rs	heap-owner	2
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/encrypted_boot.rs	unchecked-growth-or-clone	21
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/feed.rs	allocating-conversion	3
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/feed.rs	allocation-macro	7
-recipes/src/bin/td_recipe_eval/checks/qemu_boot/guest_screens.rs	allocating-conversion	6
+recipes/src/bin/td_recipe_eval/checks/qemu_boot/guest_screens.rs	allocating-conversion	4
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/guest_screens.rs	allocation-macro	24
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	allocating-constructor	3
 recipes/src/bin/td_recipe_eval/checks/qemu_boot/install.rs	allocating-conversion	82

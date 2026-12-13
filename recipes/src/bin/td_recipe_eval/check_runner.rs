@@ -706,22 +706,6 @@ pub fn qemu_secret_system_cli(
     crate::checks::qemu_boot::secret::run_system(&runner, &tpm, powercuts)
 }
 
-/// The TPM-free login tier on the full test-only deployment, on KVM.
-pub fn qemu_login_system_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err("usage: td-recipe-eval qemu-login-system".into());
-    }
-    let targets = crate::checks::qemu_boot::secret::SYSTEM_TARGETS;
-    crate::checks::accel::headless_from_env()?;
-    ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    let name = scratch_name("qemu-login-system", targets);
-    let runner = RecipeCheckRunner::new(admission, root, &name)?.with_streamed_progress();
-    warm_operator_inputs(&runner, targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::secret::login_system::run(&runner)
-}
-
 /// A host oracle's needs, checked before it builds anything: no host qemu,
 /// no KVM (`accel::headless_from_env`), or (for a UEFI boot) no firmware
 /// the host search finds, is a host gap the integration tier counts apart,
@@ -959,6 +943,10 @@ pub fn native_boot_cli(
                 crate::checks::qemu_boot::media::run,
             ),
             "native-admin-update" => (ADMIN_TARGETS, crate::checks::qemu_boot::update::admin::run),
+            "native-login-system" => (
+                crate::checks::qemu_boot::secret::SYSTEM_TARGETS,
+                crate::checks::qemu_boot::secret::login_system::run,
+            ),
             "native-deploy-rollback" => (
                 &["system-x86-64", "td-btrfs"],
                 crate::checks::qemu_boot::update::run_deploy_rollback,
@@ -9315,7 +9303,7 @@ chmod 755 '{}'
             "qemu-install-system-system-x86-64-127470",
             "qemu-install-encrypted-system-x86-64-31642",
             "qemu-secret-system-system-secret-vm-test-8",
-            "qemu-login-system-system-secret-vm-test-10",
+            "qemu-boot-native-login-system-10",
             "warm-codex-4243",
             "bundle-system-x86-64-77",
             "gc-store-901",
@@ -11412,7 +11400,6 @@ chmod 755 '{}'
             "qemu_remote_desktop_cli",
             "qemu_secret_cli",
             "qemu_secret_system_cli",
-            "qemu_login_system_cli",
             "run_cli",
             "server_image_cli",
             "native_desktop_cli",
@@ -11617,7 +11604,7 @@ chmod 755 '{}'
             }
             seen += 1;
         }
-        assert!(seen >= 7, "{seen} boot commands");
+        assert!(seen >= 6, "{seen} boot commands");
     }
 
     /// A nested build counts once, at the outermost call; the phases print

@@ -2,8 +2,8 @@
 
 use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_HOTPLUG, NATIVE_INSTALL,
-    NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_MEDIA, NATIVE_REMOTE,
-    NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
+    NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MEDIA,
+    NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -118,6 +118,11 @@ const STEPS: &[Step] = &[
         name: NATIVE_REMOTE,
         argv: &[],
         proves: "a primary SSH viewer launches and edits behind an enrolled console lock, and pauses for physical secure attention",
+    },
+    Step {
+        name: NATIVE_LOGIN,
+        argv: &[],
+        proves: "the full TPM-free system enrolls, unlocks, relocks, refuses and recovers its login keys across every phase, survives a power cut after publication, and is locked in the same generation after td-vmm wakes it from suspend to RAM",
     },
 ];
 
@@ -397,6 +402,7 @@ mod tests {
             NATIVE_LIVE,
             NATIVE_INSTALL_SYSTEM,
             NATIVE_INSTALL_ENCRYPTED,
+            NATIVE_LOGIN,
         ] {
             assert!(note.contains(name), "{note}");
         }

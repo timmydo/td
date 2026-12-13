@@ -1,34 +1,35 @@
 //! Display checks a guest asks for by name. The guest writes `PROMPT NAME
 //! [ARGUMENT...]` on its console and waits on ttyS0; the host captures the
-//! display through QMP until that name's check accepts a capture, within
-//! `SCREEN_TIMEOUT`, and only then types `ANSWER NAME`, so the guest acts
-//! on nothing the host has not seen. A screen may also hold from its
-//! answer until the next screen is accepted: the host keeps capturing,
-//! as fast as QMP gives captures, whether or not the guest has asked for
-//! the next screen yet, and every capture meanwhile, the accepting one
-//! included, must satisfy it, so what the display shows between two steps
-//! is checked too, not only where it settles. A plan may also name one
-//! screen after whose answer the guest suspends to RAM: the host waits for
-//! QEMU to report it suspended, keeps it so for `SUSPEND_HOLD` and wakes
-//! it with `system_wakeup`. From the suspension until the next screen is
-//! accepted, or the boot ends, every capture must satisfy the wake's own
-//! hold, but for the capture taken while it slept, which is admitted only
-//! until the first capture after the wake that differs from it; and the
-//! wake's inactive output must show at least once after the wake.
+//! display, through QEMU's QMP or td-vmm's screen socket, until that name's
+//! check accepts a capture, within `SCREEN_TIMEOUT`, and only then types
+//! `ANSWER NAME`, so the guest acts on nothing the host has not seen. A
+//! screen may also hold from its answer until the next screen is accepted:
+//! the host keeps capturing, as fast as captures come, whether or not the
+//! guest has asked for the next screen yet, and every capture meanwhile,
+//! the accepting one included, must satisfy it, so what the display shows
+//! between two steps is checked too, not only where it settles.
 //!
-//! A suspension is also the one time a capture may be VGA's 720x400:
-//! virtio-gpu's freeze (Linux 7.3) resets QEMU's virtio-vga. Asleep that
-//! shows VGA's text memory, the early boot log, which no compositor writes.
-//! The wake's device reset leaves QEMU's own inactive frame at that size,
-//! and a capture of the text is admitted only as the capture taken asleep
-//! is.
+//! On td-vmm a plan may also name one screen after whose answer the guest
+//! suspends to RAM: the host waits for td-vmm to report the guest
+//! suspended, keeps it so for `SUSPEND_HOLD` and wakes it over the control
+//! socket. From the suspension until the next screen is accepted, or the
+//! boot ends, every capture must satisfy the wake's own hold, but for the
+//! capture taken while it slept and, after the wake, frames the wake
+//! names as settling (the desktop), both admitted only until the hold
+//! first shows after the wake. td-vmm's framebuffer is guest RAM, so the
+//! display keeps the frame the guest went to sleep with across the
+//! suspension and the wake. Pixels cannot tell a settling frame composed
+//! before the sleep from one painted after the wake: the host checks
+//! that the hold shows and then holds, not when a settling frame was
+//! composed.
 
-use super::serial_shell::SerialPort;
 use super::update::{ppm, read_capture};
 use super::{qmp_deadline, qmp_json_path, Qmp, QMP_IO_TIMEOUT};
 use std::fs;
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use td_engine::allocation::Alloc;
 
 /// How long a screen may take to show once the guest asks for it.
 pub(super) const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -36,57 +37,9 @@ pub(super) const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// and how long it may take to suspend once its screen is answered.
 pub(super) const SUSPEND_HOLD: Duration = Duration::from_secs(10);
 const SUSPEND_TIMEOUT: Duration = Duration::from_secs(60);
-
-const VGA_WIDTH: usize = 720;
-const VGA_BYTES: usize = VGA_WIDTH * 400 * 3;
-/// VGA's default text colour, which QEMU's inactive frame does not use.
-const VGA_TEXT: [u8; 3] = [0xa8, 0xa8, 0xa8];
-/// QEMU's inactive frame at VGA's size: black, and as many pixels of this
-/// colour as "Display output is not active." has, within its extent. Its
-/// glyphs are not compared.
-const VGA_INACTIVE: [u8; 3] = [0xaa, 0xaa, 0xaa];
-const VGA_INACTIVE_ROWS: std::ops::Range<usize> = 194..207;
-const VGA_INACTIVE_COLUMNS: std::ops::Range<usize> = 240..469;
-const VGA_INACTIVE_PIXELS: usize = 684;
-
-/// A capture's RGB pixels, if it is exactly a VGA-sized one.
-fn vga_frame(bytes: &[u8]) -> Option<&[u8]> {
-    bytes
-        .strip_prefix(b"P6\n720 400\n255\n")
-        .filter(|body| body.len() == VGA_BYTES)
-}
-
-/// Whether a VGA-sized capture is VGA's text: black and its text colour.
-fn vga_text(frame: &[u8]) -> bool {
-    let mut text = false;
-    for pixel in frame.chunks_exact(3) {
-        if pixel == VGA_TEXT {
-            text = true;
-        } else if pixel != [0; 3] {
-            return false;
-        }
-    }
-    text
-}
-
-/// Whether a VGA-sized capture has QEMU's inactive frame's colours, extent
-/// and pixel count, and nothing else.
-fn vga_inactive(frame: &[u8]) -> bool {
-    let mut text = 0_usize;
-    for (y, row) in frame.chunks_exact(VGA_WIDTH * 3).enumerate() {
-        for (x, pixel) in row.chunks_exact(3).enumerate() {
-            if pixel == VGA_INACTIVE
-                && VGA_INACTIVE_ROWS.contains(&y)
-                && VGA_INACTIVE_COLUMNS.contains(&x)
-            {
-                text += 1;
-            } else if pixel != [0; 3] {
-                return false;
-            }
-        }
-    }
-    text == VGA_INACTIVE_PIXELS
-}
+/// td-vmm's standard-error lines for a suspension and its resume.
+pub(super) const SUSPENDED: &str = "td-vmm: suspended to RAM";
+pub(super) const RESUMED: &str = "td-vmm: resumed from S3 at waking vector";
 
 /// Whether a 1280x800 capture's RGB pixels show a screen, given the
 /// arguments the guest named it with; arguments it does not take are an
@@ -103,11 +56,15 @@ pub(super) struct Screen<'a> {
 
 /// The screen after whose answer the guest suspends to RAM; what every
 /// capture from the suspension until the next screen is accepted must
-/// satisfy; and the output that must show at least once after the wake.
+/// satisfy; and what is admitted after the wake until that is first
+/// seen, for a frame the guest composed before it slept whose flip
+/// completes after the wake (td-compositor/DESIGN.md). Pixels cannot
+/// show when a settling frame was composed, so one painted after the
+/// wake passes too.
 pub(super) struct Wake<'a> {
     pub(super) after: &'a str,
     pub(super) holds: Holds<'a>,
-    pub(super) inactive: Holds<'a>,
+    pub(super) settling: Holds<'a>,
 }
 
 /// One boot's screens: the console words, what each name checks, the
@@ -128,16 +85,17 @@ struct Pending<'a> {
     until: Instant,
 }
 
-/// A suspension's display: the capture taken while the guest slept,
-/// admitted only until a capture after the wake differs from it; what
-/// every other capture must satisfy; and whether the wake has been sent
-/// and its inactive output seen since.
+/// A suspension's display: the capture taken while the guest slept; what
+/// every other capture must satisfy; what may settle after the wake
+/// until that is first seen; whether the wake has been sent; and whether
+/// the hold has shown since, after which neither the asleep capture nor
+/// a settling frame is admitted again.
 struct Suspension<'a> {
     asleep: Option<Vec<u8>>,
     holds: Holds<'a>,
-    inactive: Holds<'a>,
+    settling: Holds<'a>,
     woken: bool,
-    inactive_seen: bool,
+    held: bool,
 }
 
 impl<'a> Suspension<'a> {
@@ -145,72 +103,30 @@ impl<'a> Suspension<'a> {
         Self {
             asleep: Some(asleep.to_vec()),
             holds: wake.holds,
-            inactive: wake.inactive,
+            settling: wake.settling,
             woken: false,
-            inactive_seen: false,
+            held: false,
         }
     }
 
     fn judge(&mut self, pixels: &[u8]) -> Result<(), String> {
-        if self.asleep.as_deref() != Some(pixels) {
+        let refused = |error: String| format!("after the suspension: {error}");
+        // The hold first, so an asleep capture that is itself lock pixels
+        // still counts as the lock seen after the wake.
+        if (self.holds)(pixels).map_err(refused)? {
             if self.woken {
+                self.held = true;
                 self.asleep = None;
             }
-            match (self.holds)(pixels) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(
-                        "the display changed from its suspended capture to what its wake \
-                         does not admit"
-                            .into(),
-                    )
-                }
-                Err(error) => return Err(format!("after the suspension: {error}")),
-            }
-        }
-        // The asleep capture counts too when it is itself the inactive
-        // output.
-        if self.woken && (self.inactive)(pixels).map_err(|e| format!("after the wake: {e}"))? {
-            self.inactive_seen = true;
-        }
-        Ok(())
-    }
-
-    /// A VGA-sized capture, the card having been reset. Asleep, the text
-    /// or the inactive frame, which takes the place of the capture admitted
-    /// after the wake, so the desktop is not admitted past it. After the
-    /// wake, that capture until the display changes and then only the
-    /// inactive frame, which counts as the inactive output.
-    fn judge_vga(&mut self, frame: &[u8]) -> Result<(), String> {
-        let inactive = vga_inactive(frame);
-        if !self.woken {
-            if !inactive && !vga_text(frame) {
-                return Err("the reset card showed neither VGA's text nor QEMU's inactive frame while asleep".into());
-            }
-            self.asleep = Some(frame.to_vec());
             return Ok(());
         }
-        if self.asleep.as_deref() != Some(frame) {
-            self.asleep = None;
-            if !inactive {
-                return Err(
-                    "the display changed after the wake to a VGA frame that is not QEMU's \
-                     inactive output"
-                        .into(),
-                );
-            }
+        if self.asleep.as_deref() == Some(pixels) {
+            return Ok(());
         }
-        self.inactive_seen |= inactive;
-        Ok(())
-    }
-
-    /// Its end: the inactive output must have shown after the wake.
-    fn end(&self) -> Result<(), String> {
-        if self.inactive_seen {
-            Ok(())
-        } else {
-            Err("the display never showed its inactive output after the wake".into())
+        if self.woken && !self.held && (self.settling)(pixels).map_err(refused)? {
+            return Ok(());
         }
+        Err("the display changed from its suspended capture to what its wake does not admit".into())
     }
 }
 
@@ -247,9 +163,7 @@ impl<'a> Judge<'a> {
         let arguments: Vec<&str> = pending.arguments.iter().map(String::as_str).collect();
         match (screen.check)(pixels, &arguments) {
             Ok(true) => {
-                if let Some(suspension) = self.suspension.take() {
-                    suspension.end()?;
-                }
+                self.suspension = None;
                 self.pending = None;
                 self.holding = screen.then.map(|holds| (screen.name, holds));
                 Ok(Some(screen.name))
@@ -266,7 +180,7 @@ impl<'a> Judge<'a> {
 }
 
 /// A suspension under way: when the guest must have suspended by, and
-/// since when QEMU has reported it suspended.
+/// since when td-vmm has reported it suspended.
 struct Sleep {
     until: Instant,
     since: Option<Instant>,
@@ -282,7 +196,7 @@ impl Sleep {
         })
     }
 
-    /// One look at QEMU's run state: whether the guest is now due its
+    /// One look at the monitor's report: whether the guest is now due its
     /// wake. A guest not suspended by its deadline, or running again
     /// before it was woken, is a refusal.
     fn observe(&mut self, suspended: bool, now: Instant) -> Result<bool, String> {
@@ -302,12 +216,201 @@ impl Sleep {
     }
 }
 
-/// Answers the guest's screens in order, over QMP and the serial port.
+/// Where the host takes its captures and how it sees and ends a
+/// suspension: QEMU's QMP, which never suspends a guest here, or td-vmm's
+/// screen socket, its standard error and its control socket.
+pub(super) enum Display<'a> {
+    Qmp {
+        path: PathBuf,
+        capture: PathBuf,
+        qmp: Option<Qmp>,
+    },
+    Native {
+        admission: &'a Alloc,
+        screen: PathBuf,
+        control: PathBuf,
+        report: Report,
+        frame: Vec<u8>,
+    },
+}
+
+/// How long one native capture may take.
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most td-vmm may write to its standard error during one boot.
+pub(super) const REPORT_LIMIT: u64 = 1 << 20;
+
+/// td-vmm's standard error for one boot, scanned from where the last
+/// scan stopped: how many suspensions and resumes it has reported.
+pub(super) struct Report {
+    path: PathBuf,
+    offset: u64,
+    suspended: usize,
+    resumed: usize,
+}
+
+impl Report {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            offset: 0,
+            suspended: 0,
+            resumed: 0,
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The report within its ceiling.
+    pub(super) fn bounded(&self) -> std::io::Result<()> {
+        if fs::metadata(&self.path)?.len() > REPORT_LIMIT {
+            return Err(std::io::Error::other(
+                "td-vmm's standard error exceeded its 1 MiB ceiling",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Counts the whole lines written since the last scan.
+    fn scan(&mut self) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        self.bounded()?;
+        let mut file = fs::File::open(&self.path)?;
+        let mut chunk = [0u8; 4096];
+        loop {
+            file.seek(SeekFrom::Start(self.offset))?;
+            let read = file.read(&mut chunk)?;
+            let bytes = chunk.get(..read).unwrap_or_default();
+            let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+                // A line longer than the chunk is no report line: skip it.
+                if read == chunk.len() {
+                    self.offset += read as u64;
+                    continue;
+                }
+                return Ok(());
+            };
+            for line in bytes.get(..end).unwrap_or_default().split(|b| *b == b'\n') {
+                if line.starts_with(SUSPENDED.as_bytes()) {
+                    self.suspended += 1;
+                } else if line.starts_with(RESUMED.as_bytes()) {
+                    self.resumed += 1;
+                }
+            }
+            self.offset += end as u64 + 1;
+            if read < chunk.len() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// At most `REPORT_LIMIT` bytes of td-vmm's report, for a boot's result,
+/// cut at the last whole character so a cut through one, or a stray
+/// byte, never fails the boot.
+pub(super) fn report_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(REPORT_LIMIT)
+        .read_to_end(&mut bytes)?;
+    let valid = std::str::from_utf8(&bytes).map_or_else(|e| e.valid_up_to(), str::len);
+    bytes.truncate(valid);
+    String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData.into())
+}
+
+impl Display<'_> {
+    pub(super) fn qmp(path: PathBuf) -> Self {
+        let capture = path.with_file_name("guest-screen.ppm");
+        Self::Qmp {
+            path,
+            capture,
+            qmp: None,
+        }
+    }
+
+    /// One capture, its I/O bounded.
+    fn capture(&mut self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Qmp { path, capture, qmp } => {
+                let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+                if qmp.is_none() {
+                    *qmp = Some(Qmp::connect_until(path, deadline)?);
+                }
+                let filename = qmp_json_path(capture)?;
+                let result = qmp
+                    .as_mut()
+                    .ok_or("QMP controller disappeared before the screen capture")?
+                    .exchange_until(
+                        &format!(
+                            "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"
+                        ),
+                        deadline,
+                    );
+                if let Err(error) = result {
+                    *qmp = None;
+                    return Err(format!("capture the display: {error}"));
+                }
+                read_capture(capture)
+            }
+            Self::Native {
+                admission,
+                screen,
+                frame,
+                ..
+            } => {
+                let deadline = Instant::now()
+                    .checked_add(CAPTURE_TIMEOUT)
+                    .ok_or("capture deadline overflow")?;
+                super::native_console::screen(admission, screen, deadline, frame)
+                    .map_err(|error| format!("capture the display: {error}"))?;
+                Ok(std::mem::take(frame))
+            }
+        }
+    }
+
+    /// Gives a native capture's storage back for the next one.
+    fn recycle(&mut self, bytes: Vec<u8>) {
+        if let Self::Native { frame, .. } = self {
+            *frame = bytes;
+        }
+    }
+
+    /// Whether the monitor reports the guest suspended to RAM: td-vmm has
+    /// said more suspensions than resumes.
+    fn suspended(&mut self) -> Result<bool, String> {
+        let Self::Native { report, .. } = self else {
+            return Err("only td-vmm suspends a guest the host wakes".into());
+        };
+        report
+            .scan()
+            .map_err(|error| format!("read the monitor's report: {error}"))?;
+        Ok(report.suspended > report.resumed)
+    }
+
+    fn report(&self) -> Option<&Report> {
+        match self {
+            Self::Native { report, .. } => Some(report),
+            Self::Qmp { .. } => None,
+        }
+    }
+
+    /// Wakes the suspended guest.
+    fn wake(&self) -> Result<(), String> {
+        let Self::Native { control, .. } = self else {
+            return Err("only td-vmm suspends a guest the host wakes".into());
+        };
+        UnixDatagram::unbound()
+            .and_then(|socket| socket.send_to(b"wake", control))
+            .map(|_| ())
+            .map_err(|error| format!("wake the guest: {error}"))
+    }
+}
+
+/// Answers the guest's screens in order, over its display and console.
 pub(super) struct ScreenSteps<'a> {
     plan: &'a GuestScreens<'a>,
-    path: PathBuf,
-    capture: PathBuf,
-    qmp: Option<Qmp>,
+    display: Display<'a>,
     /// How many of `order` the guest has asked for, and the console offset
     /// past the last of them.
     next: usize,
@@ -320,13 +423,10 @@ pub(super) struct ScreenSteps<'a> {
 }
 
 impl<'a> ScreenSteps<'a> {
-    pub(super) fn new(plan: &'a GuestScreens<'a>, path: PathBuf, cap: usize) -> Self {
-        let capture = path.with_file_name("guest-screen.ppm");
+    pub(super) fn new(plan: &'a GuestScreens<'a>, display: Display<'a>, cap: usize) -> Self {
         Self {
             plan,
-            path,
-            capture,
-            qmp: None,
+            display,
             next: 0,
             from: 0,
             cap,
@@ -334,6 +434,11 @@ impl<'a> ScreenSteps<'a> {
             sleep: None,
             lost: false,
         }
+    }
+
+    /// td-vmm's report, on a native display.
+    pub(super) fn report(&self) -> Option<&Report> {
+        self.display.report()
     }
 
     /// Every screen asked for and answered, and no suspension under way.
@@ -352,8 +457,8 @@ impl<'a> ScreenSteps<'a> {
     }
 
     /// Whether every screen was answered and the last poll then could not
-    /// take a capture: the display was lost, as when QEMU exits after the
-    /// guest's last request, rather than judged.
+    /// take a capture: the display was lost, as when the monitor exits
+    /// after the guest's last request, rather than judged.
     pub(super) fn lost_after_last(&self) -> bool {
         self.lost && self.done()
     }
@@ -367,8 +472,13 @@ impl<'a> ScreenSteps<'a> {
     }
 
     /// One step: takes the guest's next request if it has made it, then
-    /// at most one capture, judged against what holds and what is asked.
-    pub(super) fn poll(&mut self, port: &mut SerialPort, console: &[u8]) -> Result<(), String> {
+    /// at most one capture, judged against what holds and what is asked;
+    /// `answer` types a line on the guest's console.
+    pub(super) fn poll(
+        &mut self,
+        answer: &mut dyn FnMut(&str) -> Result<(), String>,
+        console: &[u8],
+    ) -> Result<(), String> {
         if self.judge.pending.is_none() {
             self.take(console)?;
         }
@@ -377,7 +487,7 @@ impl<'a> ScreenSteps<'a> {
         }
         let now = Instant::now();
         let due = if self.sleep.is_some() {
-            let suspended = self.suspended()?;
+            let suspended = self.display.suspended()?;
             self.sleep
                 .as_mut()
                 .ok_or("the suspension disappeared")?
@@ -385,25 +495,21 @@ impl<'a> ScreenSteps<'a> {
         } else {
             false
         };
-        let captured = self.capture();
+        let captured = self.display.capture();
         self.lost = captured.is_err();
         let bytes = captured?;
-        let verdict = match vga_frame(&bytes) {
-            Some(frame) => self.judge_reset_card(frame),
-            None => {
-                let pixels = ppm(&bytes)?;
-                // The first capture once QEMU reports the guest suspended
-                // is the display as it slept.
-                if let (Some(Sleep { since: Some(_), .. }), None, Some(wake)) =
-                    (&self.sleep, &self.judge.suspension, &self.plan.wake)
-                {
-                    self.judge.suspension = Some(Suspension::new(pixels, wake));
-                }
-                self.judge.judge(pixels, now)
+        let verdict = ppm(&bytes).and_then(|pixels| {
+            // The first capture once td-vmm reports the guest suspended is
+            // the display as it slept.
+            if let (Some(Sleep { since: Some(_), .. }), None, Some(wake)) =
+                (&self.sleep, &self.judge.suspension, &self.plan.wake)
+            {
+                self.judge.suspension = Some(Suspension::new(pixels, wake));
             }
-        };
+            self.judge.judge(pixels, now)
+        });
         if due && verdict.is_ok() {
-            self.wake()?;
+            self.display.wake()?;
             self.sleep = None;
             self.judge
                 .suspension
@@ -411,7 +517,7 @@ impl<'a> ScreenSteps<'a> {
                 .ok_or("the suspension disappeared before its wake")?
                 .woken = true;
         }
-        match verdict {
+        let result = match verdict {
             Ok(Some(name)) => {
                 if self
                     .plan
@@ -421,35 +527,13 @@ impl<'a> ScreenSteps<'a> {
                 {
                     self.sleep = Some(Sleep::new(now)?);
                 }
-                port.send(&format!("{} {name}", self.plan.answer))
+                answer(&format!("{} {name}", self.plan.answer))
             }
             Ok(None) => Ok(()),
             Err(error) => Err(self.refused(&bytes, error)),
-        }
-    }
-
-    /// A VGA-sized capture: admitted only from the guest's going to sleep
-    /// on, which can reset the card before QEMU reports it suspended, and
-    /// only while no screen is asked for or holds, since none is drawn at
-    /// this size.
-    fn judge_reset_card(&mut self, frame: &[u8]) -> Result<Option<&'a str>, String> {
-        if self.judge.suspension.is_none() {
-            match (&self.sleep, &self.plan.wake) {
-                (Some(_), Some(wake)) => {
-                    self.judge.suspension = Some(Suspension::new(frame, wake));
-                }
-                _ => return Err("a VGA-sized capture outside a suspension".into()),
-            }
-        }
-        if self.judge.pending.is_some() || self.judge.holding.is_some() {
-            return Err("a VGA-sized capture while a screen is asked for or holds".into());
-        }
-        self.judge
-            .suspension
-            .as_mut()
-            .ok_or("the suspension disappeared")?
-            .judge_vga(frame)?;
-        Ok(None)
+        };
+        self.display.recycle(bytes);
+        result
     }
 
     /// After the boot: every screen answered, and no request the host can
@@ -472,9 +556,6 @@ impl<'a> ScreenSteps<'a> {
         }
         if self.sleep.is_some() {
             return Err("the boot ended with its suspension under way".into());
-        }
-        if let Some(suspension) = &self.judge.suspension {
-            suspension.end()?;
         }
         match self.plan.order.get(self.next) {
             Some(name) => Err(format!("the guest's screens stopped at {name:?}")),
@@ -537,63 +618,6 @@ impl<'a> ScreenSteps<'a> {
         Ok(())
     }
 
-    /// One QMP command's reply, the connection made on first use and
-    /// dropped on a failure, its I/O bounded.
-    fn query(&mut self, command: &str) -> Result<Vec<u8>, String> {
-        let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-        if self.qmp.is_none() {
-            self.qmp = Some(Qmp::connect_until(&self.path, deadline)?);
-        }
-        let result = self
-            .qmp
-            .as_mut()
-            .ok_or("QMP controller disappeared")?
-            .query_until(command, deadline);
-        if result.is_err() {
-            self.qmp = None;
-        }
-        result
-    }
-
-    /// Whether QEMU reports the guest suspended to RAM.
-    fn suspended(&mut self) -> Result<bool, String> {
-        let reply = self
-            .query(r#"{"execute":"query-status"}"#)
-            .map_err(|error| format!("query the guest's run state: {error}"))?;
-        Ok(suspended(&reply))
-    }
-
-    /// Wakes the suspended guest.
-    fn wake(&mut self) -> Result<(), String> {
-        self.query(r#"{"execute":"system_wakeup"}"#)
-            .map(|_| ())
-            .map_err(|error| format!("wake the guest: {error}"))
-    }
-
-    /// One capture, its QMP I/O bounded.
-    fn capture(&mut self) -> Result<Vec<u8>, String> {
-        let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-        if self.qmp.is_none() {
-            self.qmp = Some(Qmp::connect_until(&self.path, deadline)?);
-        }
-        let filename = qmp_json_path(&self.capture)?;
-        let result = self
-            .qmp
-            .as_mut()
-            .ok_or("QMP controller disappeared before the screen capture")?
-            .exchange_until(
-                &format!(
-                    "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"
-                ),
-                deadline,
-            );
-        if let Err(error) = result {
-            self.qmp = None;
-            return Err(format!("capture the display: {error}"));
-        }
-        read_capture(&self.capture)
-    }
-
     /// The refusal, after keeping the capture it judged.
     fn refused(&self, bytes: &[u8], error: String) -> String {
         let name = self.awaiting().unwrap_or("after-last");
@@ -606,15 +630,6 @@ impl<'a> ScreenSteps<'a> {
         });
         format!("{error}{}", kept.unwrap_or_default())
     }
-}
-
-/// Whether a `query-status` reply names the suspended run state.
-fn suspended(reply: &[u8]) -> bool {
-    let compact: String = String::from_utf8_lossy(reply)
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    compact.contains(r#""status":"suspended""#)
 }
 
 #[cfg(test)]
@@ -649,7 +664,7 @@ mod tests {
             keep: None,
             wake: None,
         };
-        let qmp = || PathBuf::from("/nonexistent/qmp");
+        let qmp = || Display::qmp(PathBuf::from("/nonexistent/qmp"));
         let mut steps = ScreenSteps::new(&plan, qmp(), 4096);
         assert_eq!(steps.awaiting(), Some("first"));
         steps.take(b"boot\nASK first a b").unwrap();
@@ -694,7 +709,7 @@ mod tests {
             keep: None,
             wake: None,
         };
-        let qmp = || PathBuf::from("/nonexistent/qmp");
+        let qmp = || Display::qmp(PathBuf::from("/nonexistent/qmp"));
         let console = b"ASK only\nSEEN only\n";
         let mut answered = ScreenSteps::new(&plan, qmp(), 4096);
         answered.take(console).unwrap();
@@ -828,27 +843,21 @@ mod tests {
             .observe(false, start + SUSPEND_TIMEOUT)
             .unwrap_err()
             .contains("did not suspend"));
-        assert!(suspended(
-            br#"{"return": {"status": "suspended", "singlestep": false, "running": false}}"#
-        ));
-        assert!(!suspended(
-            br#"{"return": {"status": "running", "singlestep": false, "running": true}}"#
-        ));
     }
 
     fn locked(pixels: &[u8]) -> Result<bool, String> {
         Ok(matches!(pixels.first(), Some(b'l' | b'i')))
     }
 
-    fn inactive(pixels: &[u8]) -> Result<bool, String> {
-        Ok(pixels.first() == Some(&b'i'))
+    fn desktop(pixels: &[u8]) -> Result<bool, String> {
+        Ok(pixels.first() == Some(&b'd'))
     }
 
     fn suspended_judge<'a>(woken: bool) -> Judge<'a> {
         let wake = Wake {
             after: "asleep",
             holds: &locked,
-            inactive: &inactive,
+            settling: &desktop,
         };
         let mut suspension = Suspension::new(b"d.", &wake);
         suspension.woken = woken;
@@ -858,16 +867,17 @@ mod tests {
         }
     }
 
-    /// While suspended, a capture is the one taken asleep or satisfies the
-    /// wake's hold. After the wake the asleep capture is admitted only
-    /// until a capture differs from it, so the desktop cannot come back.
+    /// Asleep, a capture is the one taken asleep or satisfies the wake's
+    /// hold. After the wake a frame composed before the sleep may still
+    /// settle until the hold first shows; from then on neither it nor the
+    /// asleep capture is admitted, so the desktop cannot come back.
     #[test]
-    fn the_asleep_capture_is_admitted_only_until_the_display_changes_after_the_wake() {
+    fn after_the_wake_the_desktop_may_settle_only_until_the_lock_shows() {
         let now = Instant::now();
         let mut judge = suspended_judge(false);
         assert_eq!(judge.judge(b"d.", now), Ok(None));
         assert_eq!(judge.judge(b"lx", now), Ok(None));
-        // Before the wake, a change does not end the exemption.
+        // Asleep, nothing settles and the lock does not end the exemption.
         assert_eq!(judge.judge(b"d.", now), Ok(None));
         assert!(judge
             .judge(b"d!", now)
@@ -875,250 +885,112 @@ mod tests {
             .contains("suspended capture"));
         let mut judge = suspended_judge(true);
         assert_eq!(judge.judge(b"d.", now), Ok(None));
+        // A later desktop frame settles; anything else is refused.
+        assert_eq!(judge.judge(b"d!", now), Ok(None));
+        assert!(judge.judge(b"x.", now).is_err());
+        let mut judge = suspended_judge(true);
+        assert_eq!(judge.judge(b"d!", now), Ok(None));
         assert_eq!(judge.judge(b"i.", now), Ok(None));
-        // Desktop, inactive, the identical desktop: refused.
+        // Once locked: the asleep capture and the desktop are refused.
         assert!(judge
             .judge(b"d.", now)
             .unwrap_err()
             .contains("suspended capture"));
-        let mut judge = suspended_judge(true);
+        assert!(judge.judge(b"d!", now).is_err());
         assert_eq!(judge.judge(b"l.", now), Ok(None));
-        assert!(judge.judge(b"d.", now).is_err());
-    }
-
-    /// One pixel of VGA's text.
-    fn vga_text_frame() -> Vec<u8> {
-        let mut frame = vec![0_u8; VGA_BYTES];
-        frame[(2 * VGA_WIDTH) * 3..(2 * VGA_WIDTH) * 3 + 3].copy_from_slice(&VGA_TEXT);
-        frame
-    }
-
-    /// The shape of QEMU's inactive frame, with positions and count literal
-    /// rather than the band and count constants it tests: 684 pixels, with
-    /// both corners of the extent measured from a capture, x 240..=468,
-    /// y 194..=206. The next test pins its colour.
-    fn vga_inactive_frame() -> Vec<u8> {
-        let mut frame = vec![0_u8; VGA_BYTES];
-        let mut light = |x: usize, y: usize| {
-            let at = (y * VGA_WIDTH + x) * 3;
-            frame[at..at + 3].copy_from_slice(&VGA_INACTIVE);
-        };
-        light(240, 194);
-        light(468, 206);
-        for n in 0..682 {
-            light(240 + n % 229, 195 + n / 229);
-        }
-        frame
-    }
-
-    /// Only exactly VGA's size is a VGA capture, and the two frames cannot
-    /// be read for each other: their colours differ, and the inactive
-    /// frame's text must lie in its band.
-    #[test]
-    fn a_vga_capture_is_exact_and_its_two_frames_are_distinct() {
-        let body = vec![0_u8; VGA_BYTES];
-        let capture = [b"P6\n720 400\n255\n".as_slice(), &body].concat();
-        assert_eq!(vga_frame(&capture), Some(body.as_slice()));
-        assert_eq!(vga_frame(&capture[..capture.len() - 1]), None);
-        assert_eq!(vga_frame(&[capture.as_slice(), &[0]].concat()), None);
-        assert_eq!(vga_frame(b"P6\n1280 800\n255\n"), None);
-
-        // The colours measured from captures, which the fixtures take as given.
-        assert_eq!(VGA_TEXT, [0xa8; 3]);
-        assert_eq!(VGA_INACTIVE, [0xaa; 3]);
-
-        let (text, inactive) = (vga_text_frame(), vga_inactive_frame());
-        assert!(vga_text(&text) && !vga_inactive(&text));
-        assert!(vga_inactive(&inactive) && !vga_text(&inactive));
-        // All black is neither: nothing shows that it is either frame.
-        assert!(!vga_text(&body) && !vga_inactive(&body));
-        // A pixel of another colour is neither: a guest picture is refused.
-        for mut frame in [vga_text_frame(), vga_inactive_frame()] {
-            frame[9] = 0x10;
-            assert!(!vga_text(&frame) && !vga_inactive(&frame));
-        }
-        // A pixel of QEMU's colour past any edge of its extent is not its
-        // frame, even with the count kept: the last pixel moves there.
-        let last = |frame: &mut [u8]| {
-            let at = (206 * VGA_WIDTH + 468) * 3;
-            frame[at..at + 3].fill(0);
-        };
-        for (x, y) in [(239, 200), (469, 200), (300, 193), (300, 207)] {
-            let mut moved = vga_inactive_frame();
-            last(&mut moved);
-            let at = (y * VGA_WIDTH + x) * 3;
-            moved[at..at + 3].copy_from_slice(&VGA_INACTIVE);
-            assert!(!vga_inactive(&moved), "({x}, {y})");
-        }
-        // The real frame's count, neither one fewer nor one more.
-        let mut fewer = vga_inactive_frame();
-        last(&mut fewer);
-        assert!(!vga_inactive(&fewer));
-        let mut more = vga_inactive_frame();
-        let black = (200 * VGA_WIDTH + 300) * 3;
-        more[black..black + 3].copy_from_slice(&VGA_INACTIVE);
-        assert!(!vga_inactive(&more));
-    }
-
-    /// The sequence Linux 7.3's freeze gives on QEMU's virtio-vga. Asleep:
-    /// its inactive frame, then VGA's text. After the wake: that text until
-    /// the display changes, then only QEMU's frame.
-    #[test]
-    fn the_reset_card_admits_vga_text_only_asleep_and_requires_the_inactive_frame_after() {
+        // An asleep capture that is itself lock pixels counts as the lock
+        // seen after the wake: the desktop no longer settles.
         let wake = Wake {
             after: "asleep",
             holds: &locked,
-            inactive: &inactive,
+            settling: &desktop,
         };
-        let (text, frame) = (vga_text_frame(), vga_inactive_frame());
-        let mut suspension = Suspension::new(b"d.", &wake);
-        assert_eq!(suspension.judge_vga(&text), Ok(()));
+        let mut suspension = Suspension::new(b"l.", &wake);
+        suspension.woken = true;
+        assert_eq!(suspension.judge(b"l."), Ok(()));
+        assert!(suspension.held);
+        assert!(suspension.judge(b"d!").is_err());
+    }
+
+    /// The report is read up to its ceiling and cut at a whole character,
+    /// so a cut through one cannot fail a boot that passed.
+    #[test]
+    fn the_report_is_cut_at_a_character_within_its_ceiling() {
+        let dir = crate::test_temp::TempDir::new("td-guest-screens-report").unwrap();
+        let path = dir.path().join("td-vmm.stderr");
+        let mut bytes = vec![b'a'; REPORT_LIMIT as usize - 1];
+        bytes.extend_from_slice("é".as_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let text = report_text(&path).unwrap();
+        assert_eq!(text.len(), REPORT_LIMIT as usize - 1, "cut mid-character");
+        fs::write(&path, "td-vmm: ok\n").unwrap();
+        assert_eq!(report_text(&path).unwrap(), "td-vmm: ok\n");
+    }
+
+    /// td-vmm's report counts the guest suspended while it has said more
+    /// suspensions than resumes, and the wake is one `wake` datagram to
+    /// the control socket; QMP neither suspends nor wakes.
+    #[test]
+    fn td_vmm_reports_the_suspension_and_takes_the_wake() {
+        let dir = crate::test_temp::TempDir::new("td-guest-screens-wake").unwrap();
+        let diagnostics = dir.path().join("td-vmm.stderr");
+        let control = dir.path().join("control");
+        let listener = UnixDatagram::bind(&control).unwrap();
+        let admission = Alloc::new(4096);
+        let mut display = Display::Native {
+            admission: &admission,
+            screen: dir.path().join("screen"),
+            control,
+            report: Report::new(diagnostics.clone()),
+            frame: Vec::new(),
+        };
+        assert!(display.suspended().is_err(), "no report yet");
+        let append = |text: &str| {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&diagnostics)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .unwrap();
+        };
+        append("td-vmm: virtio-blk ready\n");
+        assert_eq!(display.suspended(), Ok(false));
+        // Only whole lines count; the scan resumes where it stopped.
+        append("td-vmm: suspended");
+        assert_eq!(display.suspended(), Ok(false));
+        append(" to RAM\n");
+        assert_eq!(display.suspended(), Ok(true));
+        assert_eq!(display.suspended(), Ok(true), "counted once");
+        append(&format!("{RESUMED} 0x9a000\n"));
+        assert_eq!(display.suspended(), Ok(false));
+        let Some(report) = display.report() else {
+            panic!("a native display has a report");
+        };
+        assert_eq!(report.offset, fs::metadata(&diagnostics).unwrap().len());
+        assert!(report_text(&diagnostics).unwrap().contains(RESUMED));
+        display.wake().unwrap();
+        let mut record = [0; 16];
+        let n = listener.recv(&mut record).unwrap();
+        assert_eq!(&record[..n], b"wake");
+        // A report past its ceiling refuses, and reads stop there.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&diagnostics)
+            .and_then(|file| file.set_len(REPORT_LIMIT + 1))
+            .unwrap();
+        assert!(display.suspended().unwrap_err().contains("exceeded"));
         assert_eq!(
-            suspension.judge(b"d."),
-            Err(
-                "the display changed from its suspended capture to what its wake does not admit"
-                    .to_string()
-            )
+            report_text(&diagnostics).unwrap().len() as u64,
+            REPORT_LIMIT
         );
-        suspension.woken = true;
-        assert_eq!(suspension.judge_vga(&text), Ok(()));
-        assert!(suspension.end().is_err());
-        assert_eq!(suspension.judge_vga(&frame), Ok(()));
-        assert_eq!(suspension.end(), Ok(()));
-        // The text does not come back, nor the desktop at its own size.
-        assert!(suspension.judge_vga(&text).is_err());
-        assert!(suspension.judge(b"d.").is_err());
-
-        // QEMU's frame asleep is not the inactive output after the wake,
-        // until it shows after the wake.
-        let mut suspension = Suspension::new(b"d.", &wake);
-        assert_eq!(suspension.judge_vga(&frame), Ok(()));
-        suspension.woken = true;
-        assert!(suspension.end().is_err());
-        assert_eq!(suspension.judge_vga(&frame), Ok(()));
-        assert_eq!(suspension.end(), Ok(()));
-
-        // Woken, text the guest did not sleep on is refused.
-        let mut suspension = Suspension::new(b"d.", &wake);
-        suspension.woken = true;
-        assert!(suspension.judge_vga(&text).is_err());
-
-        // Asleep, a frame that is neither is refused.
-        let mut suspension = Suspension::new(b"d.", &wake);
-        let mut picture = vga_text_frame();
-        picture[9] = 0x10;
-        assert!(suspension.judge_vga(&picture).is_err());
-    }
-
-    /// A VGA-sized capture is refused outside a suspension, and where a
-    /// screen is asked for or holds, since none is drawn at that size.
-    #[test]
-    fn a_vga_capture_counts_only_from_the_guest_going_to_sleep() {
-        let check = shows(b'l');
-        let screen = Screen {
-            name: "next",
-            check: &check,
-            then: None,
-        };
-        let wake = Wake {
-            after: "asleep",
-            holds: &locked,
-            inactive: &inactive,
-        };
-        let screens: [Screen; 0] = [];
-        let with_wake = GuestScreens {
-            prompt: "ASK",
-            answer: "SEEN",
-            screens: &screens,
-            order: &[],
-            keep: None,
-            wake: Some(wake),
-        };
-        let frame = vga_inactive_frame();
-        let mut steps = ScreenSteps::new(&with_wake, PathBuf::from("unused"), 0);
-        assert!(steps
-            .judge_reset_card(&frame)
-            .unwrap_err()
-            .contains("outside a suspension"));
-
-        let now = Instant::now();
-        steps.sleep = Some(Sleep::new(now).unwrap());
-        assert_eq!(steps.judge_reset_card(&frame), Ok(None));
-        assert!(steps.judge.suspension.is_some());
-
-        ask(&mut steps.judge, &screen, &[]);
-        assert!(steps
-            .judge_reset_card(&frame)
-            .unwrap_err()
-            .contains("asked for or holds"));
-        steps.judge.pending = None;
-        assert_eq!(steps.judge_reset_card(&frame), Ok(None));
-        steps.judge.holding = Some(("held", &locked));
-        assert!(steps
-            .judge_reset_card(&frame)
-            .unwrap_err()
-            .contains("asked for or holds"));
-    }
-
-    /// After the wake the inactive output must show before the next screen
-    /// is accepted, or before the boot ends; acceptance ends the
-    /// suspension and the screen's own hold applies after it.
-    #[test]
-    fn the_inactive_output_must_show_after_the_wake() {
-        let a = shows(b'l');
-        let next = Screen {
-            name: "next",
-            check: &a,
-            then: None,
-        };
-        let now = Instant::now();
-        // Only the lock after the wake: the reset card is unshown.
-        let mut judge = suspended_judge(true);
-        ask(&mut judge, &next, &[]);
-        assert!(judge
-            .judge(b"l.", now)
-            .unwrap_err()
-            .contains("never showed its inactive output"));
-        // An asleep capture that is itself the inactive output counts
-        // once it shows after the wake.
-        let wake = Wake {
-            after: "asleep",
-            holds: &locked,
-            inactive: &inactive,
-        };
-        let mut asleep_inactive = Suspension::new(b"i.", &wake);
-        assert_eq!(asleep_inactive.judge(b"i."), Ok(()));
-        assert!(asleep_inactive.end().is_err());
-        asleep_inactive.woken = true;
-        assert_eq!(asleep_inactive.judge(b"i."), Ok(()));
-        assert_eq!(asleep_inactive.end(), Ok(()));
-        // Inactive output before the wake does not count.
-        let mut judge = suspended_judge(false);
-        assert_eq!(judge.judge(b"i.", now), Ok(None));
-        judge.suspension.as_mut().unwrap().woken = true;
-        ask(&mut judge, &next, &[]);
-        assert!(judge.judge(b"l.", now).is_err());
-        let mut judge = suspended_judge(true);
-        assert_eq!(judge.judge(b"i.", now), Ok(None));
-        ask(&mut judge, &next, &[]);
-        assert!(judge.judge(b"x.", now).is_err());
-        assert_eq!(judge.judge(b"l.", now), Ok(Some("next")));
-        assert!(judge.suspension.is_none());
-        assert_eq!(judge.judge(b"d!", now), Ok(None));
-        // At the boot's end, the same requirement.
-        let screens: [Screen; 0] = [];
-        let plan = GuestScreens {
-            prompt: "ASK",
-            answer: "SEEN",
-            screens: &screens,
-            order: &[],
-            keep: None,
-            wake: None,
-        };
-        let mut steps = ScreenSteps::new(&plan, PathBuf::from("/nonexistent/qmp"), 4096);
-        steps.judge = suspended_judge(true);
-        assert!(steps.finish(b"").unwrap_err().contains("inactive output"));
-        assert_eq!(steps.judge.judge(b"i.", now), Ok(None));
-        assert!(steps.finish(b"").is_ok());
+        let mut qmp = Display::qmp(PathBuf::from("/nonexistent/qmp"));
+        assert!(qmp.suspended().is_err());
+        assert!(qmp.wake().is_err());
+        assert!(qmp.report().is_none());
+        // The lines are td-vmm's own.
+        let monitor = include_str!("../../../../../../td-vmm/src/kvm.rs");
+        assert!(monitor.contains(&format!("\"{SUSPENDED}\"")));
+        assert!(monitor.contains(&format!("\"{RESUMED} {{vector:#x}}\"")));
     }
 }

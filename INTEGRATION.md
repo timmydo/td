@@ -145,7 +145,17 @@ same isolated link. The `native-remote-desktop` step boots a second
 guest with the viewer, its headless compositor and the pinned OpenSSH
 client. It checks the enrolled machine's physical lock and secure
 attention while the viewer edits files and exchanges clipboard contents
-across the private link. Each step has a banner saying what it proves,
+across the private link. The last step, `native-login-system`, boots the
+TPM-free test-only system once per login phase on one disposable volume
+(`td-secret/DESIGN.md`, "Login system guest"). It checks each screen the
+guest names through td-vmm's display and answers on ttyS0. On `locked`
+it suspends the guest to RAM, waits for td-vmm's report, holds it for 10
+seconds and wakes it over the control socket. After the wake it admits
+desktop frames only until the lock palette first shows, then only the
+lock palette, and it requires the lock surface itself before the guest's
+first input. Run it directly with
+`td-recipe-eval native-login-system /absolute/path/to/td-vmm`.
+Each step has a banner saying what it proves,
 its outcome and wall time, recorded in the check history as
 `integration:STEP` (`td-recipe-eval check-history integration`). On its
 own it runs only those steps; beside gate goals (`td-builder check check

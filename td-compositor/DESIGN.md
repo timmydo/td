@@ -8651,10 +8651,15 @@ excluded from every selection, confirmation and field below.
 
    This depends on `Instant` being `CLOCK_MONOTONIC` on Linux, which
    excludes suspended time; Rust documents whether `Instant` counts
-   suspend as unspecified. The QEMU S3 case of TOKEN-LOGIN.md's
-   increment 4 (`qemu-login-system`) is therefore the regression guard:
-   a manual oracle, run before landing any change to suspend detection
-   and on toolchain bumps, as `DEVELOPMENT.md` is to record with C11.
+   suspend as unspecified. The td-vmm S3 case of TOKEN-LOGIN.md's
+   increment 4 (`native-login-system`) is therefore the regression guard
+   for the resume lock: a step of `td-builder check integration`, which
+   main runs after each landing, and run by hand before landing any
+   change to suspend detection and on toolchain bumps. It shows the lock
+   surface before the first post-wake input and nothing but the lock
+   after it first shows; it does not tell a pre-suspend frame from one
+   painted after the resume, so "no new client frame between the resume
+   and the lock" has no system-level guard.
    On x86 without a TSC that runs in S3 the kernel measures
    sleep with the RTC at one-second resolution, so only suspends longer
    than about three seconds are certain to be detected; TOKEN-LOGIN.md

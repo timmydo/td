@@ -1,4 +1,4 @@
-// qemu-login-system (td-secret/DESIGN.md, "Login system guest"): the
+// native-login-system (td-secret/DESIGN.md, "Login system guest"): the
 // production system image's supervisor, firstboot, serial greeter, sshd,
 // boot health, compositor, td-authd and its login worker, through a UHID
 // keyboard and UHID keys, with no TPM. One test, booted once per phase on
@@ -1498,7 +1498,7 @@ fn cut(host: &mut Host, keyboard: &mut Keyboard) -> ! {
     console
         .write_all(format!("{CUT} cut\n").as_bytes())
         .unwrap();
-    // The host kills QEMU on that word; nothing more runs.
+    // The host stops td-vmm on that word; nothing more runs.
     let _held = (render, plugged);
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -1640,7 +1640,7 @@ fn update(host: &mut Host, keyboard: &mut Keyboard, bundle: &Path, id: &str, ref
             .contains(&format!("Update {id}{UPDATE_READY}"))
     });
     chord(keyboard);
-    host.screen("menu", &[]);
+    host.screen("menu", &["waiting"]);
     keyboard.key(KEY_I);
     if refused {
         host.screen("update-refused", &[]);
@@ -1728,11 +1728,13 @@ fn suspensions() -> u64 {
 }
 
 /// Suspend to RAM from the desktop with `key` plugged, the boot's last
-/// step: the host sees the desktop, waits for QEMU to report the guest
-/// suspended, holds it and wakes it. The freeze and the wake reset QEMU's
-/// virtio-vga and S3 recreates none of virtio-gpu's objects, so the host
-/// then admits only lock pixels or QEMU's inactive output, which it must
-/// see. The chord's first report is the keyboard's first input after the wake, and it
+/// step: the host sees the desktop, waits for td-vmm to report the guest
+/// suspended, holds it and wakes it. simpledrm's framebuffer is guest
+/// RAM, so the display keeps the desktop it slept with; after the wake
+/// the host admits desktop frames (for one composed before the sleep)
+/// only until the lock first shows, then only lock pixels. The guest asks for
+/// `locked` as soon as it wakes, which must show before any input. The
+/// chord's first report is the keyboard's first input after the wake, and it
 /// starts the boot's one login worker since before the suspend, which
 /// the chord does only on a locked session, under the same compositor
 /// and authority: the session was locked when the first post-wake input
@@ -1759,6 +1761,9 @@ fn suspend(host: &mut Host, keyboard: &mut Keyboard, key: &Virtual) {
     assert_eq!(recorder.workers(), 0, "a login worker before the suspend");
     let (up, now) = (uptime(), Instant::now());
     fs::write("/sys/power/state", b"mem").unwrap();
+    // The lock surface itself, seen before any input: the request goes
+    // over ttyS0, so the chord is still the first input after the wake.
+    host.screen("locked", &[]);
     // The whole chord in one report, so one evdev frame and one batch:
     // hid-input reports the modifier usages before the key array, so
     // Ctrl and Alt are held when Escape is read.
@@ -1781,7 +1786,7 @@ fn suspend(host: &mut Host, keyboard: &mut Keyboard, key: &Virtual) {
 }
 
 /// The compositor killed: from its frame's end the host holds lock
-/// pixels or QEMU's inactive output until its successor's generation
+/// pixels until its successor's generation
 /// shows the lock surface.
 fn killed(host: &mut Host) {
     let old = compositor().expect("one compositor");
@@ -1871,8 +1876,8 @@ impl Drop for SystemDiagnostics {
 }
 
 #[test]
-#[ignore = "requires qemu-login-system's full system image, volume and UHID"]
-fn qemu_login_system_locks_unlocks_and_refuses_on_a_full_system() {
+#[ignore = "requires native-login-system's full system image, volume and UHID"]
+fn native_login_system_locks_unlocks_and_refuses_on_a_full_system() {
     guard("fido-system");
     quiet_kernel_console();
     let _diagnostics = SystemDiagnostics;

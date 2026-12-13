@@ -721,7 +721,7 @@ conditions. The root key the refusal fixture seeds
 stays in the persistent authorization file as that evidence. Nothing
 else uses it; a later test that needs root in the guest uses a
 root-owned fixture unit in the test-only system image, as
-`qemu-login-system` does, whose fixture likewise finds a root key it
+`native-login-system` does, whose fixture likewise finds a root key it
 appends refused in both forms. The stock image has no root login at all.
 
 **The rollback window.** Root login is never re-enabled on a deployment

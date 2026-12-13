@@ -23,8 +23,8 @@ machine is until its owner enrolls, behaves as
 automatically and never locks, and it sees only increment 3's exclusion
 of a security key's own keyboard and increment 4's live exceptions
 (`Super+l` consumed, attention `L`, `D`'s text; "Increments").
-`qemu-login-system` shows the tier end to end on the full system image
-in QEMU over UHID virtual keys ("Evidence"); QEMU proves no USB
+`native-login-system` shows the tier end to end on the full system image
+under td-vmm over UHID virtual keys ("Evidence"); td-vmm proves no USB
 controller, YubiKey, lid switch or hardware suspend. The tier's
 acceptance evidence is the hardware record on a ThinkPad T430s
 ("Evidence"), which follows this increment: no document, UI or release
@@ -1350,7 +1350,7 @@ and I/O in flight at the kill may land or not. Firstboot's own
 temporary cleanup landed with increment 4's C1 and is tested on the
 host (`td-firstboot/src/login_directory.rs`).
 
-Since increment 5, `qemu-login-system` (`td-secret/DESIGN.md`, "Login
+Since increment 5, `native-login-system` (`td-secret/DESIGN.md`, "Login
 system guest") also drives key management through the attention screen,
 the host checking each step's prompt row by row against consent's own
 lines, including each disclosure's approval rows, before the guest
@@ -1379,7 +1379,7 @@ in both forms
 (`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`),
 not from this tier.
 
-QEMU proves protocol composition, td's state machine, the refusal paths,
+The guests prove protocol composition, td's state machine, the refusal paths,
 the trusted input and display path, relock on crash and resume, console
 revocation, SSH continuity and publication. It does not prove a USB controller,
 YubiKey firmware interoperability (PIN protocol, credential-ID length,
@@ -1581,7 +1581,7 @@ and the oracle that shows it.
      digest chain, the read sets over fixture volumes, request 19 on
      each state and marker and past its two-second budget, all over
      archives the tests build, and the compositor's text; the refusal
-     on a full system is `qemu-login-system`'s (C11). No boot archive
+     on a full system is `native-login-system`'s (C11). No boot archive
      changes.
    - C5, landed: td-login's console refusal through the shared predicate
      (`td-login/THREAT-MODEL.md#authentication-policy`), compiled into
@@ -1599,7 +1599,7 @@ and the oracle that shows it.
      further grace period, an unenrolled one returning, the hand-back's
      order (owner first, nothing written before a refused chown, a wrong
      read-back refused), the grant's writes and the recipe's staging;
-     the refusal on a full system is `qemu-login-system`'s (C11). It
+     the refusal on a full system is `native-login-system`'s (C11). It
      changes every boot's greeter path, so its landing runs `check
      integration` by hand.
    - Firstboot publishes the desktop SSH policy specified in "SSH".
@@ -1627,7 +1627,7 @@ and the oracle that shows it.
      positions and a 63-byte hostname's wrapping, the chord on each
      state, a state turned unenrolled while locked, and the pin. No
      oracle reaches the locked path, since the stock image is
-     unenrolled: `login-desktop` (C8) and `qemu-login-system` (C11) do.
+     unenrolled: `login-desktop` (C8) and `native-login-system` (C11) do.
    - C8, landed: the `login-desktop` guest (below, and "Evidence"), a
      twelfth `qemu-secret` login case that `td-recipe-eval qemu-secret
      --case login-desktop` runs alone, whose host answers the display
@@ -1654,7 +1654,7 @@ and the oracle that shows it.
      elsewhere than the menu and from a security key's own keyboard; a
      lock before and after an unlock's commit, with a key held; the
      menu's rows at 1280x800, 800x600 and 320x200; the sheet's row in
-     the paired profile alone; and the pin. `qemu-login-system` (C11)
+     the paired profile alone; and the pin. `native-login-system` (C11)
      drives `Super+l` and `L` on a full system.
    - C10, landed: a lid close and a resume (`td-compositor/DESIGN.md`,
      items 6 and 7), each locking through the evdev adapter's suspend
@@ -1688,8 +1688,8 @@ and the oracle that shows it.
      lock retaken, the monitor's period and its lock with every reader
      gone, both triggers during an unlock and a removal before and after
      the commit, and the pin. A real lid and
-     a real suspend are the hardware evidence's ("Evidence"); QEMU's
-     S3 is `qemu-login-system`'s (C11).
+     a real suspend are the hardware evidence's ("Evidence"); td-vmm's
+     S3 is `native-login-system`'s (C11).
    - C10b, landed, "login: deployments carry the tier marker": the
      system recipe writes the marker, listing the build's `READS`, into
      the deployment initramfs as "Deployments" places it, so every
@@ -1708,18 +1708,18 @@ and the oracle that shows it.
      deployment that carries the marker. Every deployment ID changes,
      since the initramfs does, so its landing runs `check integration`
      by hand.
-   - C11, landed, completing increment 4: the `qemu-login-system`
+   - C11, landed, completing increment 4: the `native-login-system`
      guest (below; `td-secret/DESIGN.md`, "Login system guest"), which
      depends on C10b's marked deployments: they are what its install
-     and refusal cases tell apart. `td-recipe-eval qemu-login-system`
+     and refusal cases tell apart. `td-recipe-eval native-login-system`
      boots the test-only system image once per phase on one disposable
      volume whose files are guest root's, as an installation's are, so
      the worker's production read of the retained deployments' markers
      sees this build's version. It changes no production behaviour:
-     the guest, its host oracle, a direct q35 boot with S3 for it, and
-     in the test-only image the fixture unit's longer readiness bound
-     and a reboot, not a power off, to end these boots, since the q35
-     chipset QEMU resets at the wake no longer powers down.
+     the guest, its host oracle, a td-vmm direct boot whose ACPI offers
+     S3 for it, and in the test-only image the fixture unit's longer
+     readiness bound, the terminal started without the autotest token,
+     and a reboot to end these boots.
 
    C7 lands only after the update-consent refusal (C4), the console
    refusal (C5) and the desktop SSH policy, so no build locks the
@@ -1747,23 +1747,26 @@ and the oracle that shows it.
      the field's masks, no client pixel while locked, and the desktop
      once unlocked. Escape after the commit is the compositor's host
      tests' ("Evidence").
-   - `qemu-login-system` (C11): a full-system, TPM-free guest on a
+   - `native-login-system` (C11): a full-system, TPM-free guest on a
      disposable volume: a cold boot whose first frame is the lock surface,
      whose serial greeter prints the exact refusal line and starts no
      shell, which boot health still accepts, and which each seeded key
      unlocks; `Super+l` and `L`, unlock, relock after killing the
-     compositor; suspend to RAM in a q35 machine with S3 enabled
-     (`ICH9-LPC.disable_s3=0`), held suspended at least 10 seconds and
-     woken over QMP `system_wakeup`, whose first post-wake input, the
+     compositor; suspend to RAM under td-vmm, whose ACPI offers S3,
+     held suspended at least 10 seconds once td-vmm reports it and
+     woken by `wake` on td-vmm's control socket, whose first post-wake
+     input, the
      chord, in one HID report, starts the boot's one login worker since
      before the suspend under the same compositor and authority, which
      the chord does only on a locked session: the session was locked
      when the first post-wake input was routed, in the same generation.
-     After the display's first change following the wake it shows only
-     lock pixels or QEMU's inactive output, which it must show: the
-     freeze and the wake reset QEMU's virtio-vga, and Linux 7.3.1's
-     virtio-gpu recreates its objects only after hibernation, not S3,
-     so the lock surface itself is not seen; the unavailable state, with
+     After the wake the host admits desktop frames (td-vmm's simpledrm
+     framebuffer is guest RAM, and a flip queued before the suspend may
+     complete after it) until the lock first shows, then only lock
+     pixels, without telling a pre-suspend frame from a fresh one; and
+     the lock surface itself shows before the chord, which
+     the guest asks for over ttyS0 as soon as the wake returns; the
+     unavailable state, with
      its screen text and the desktop SSH policy, for a wrong-mode,
      wrong-owner and non-directory `/var/lib/td/login` and for a record
      with the wrong mode, two links, truncated bytes or an unknown version,
@@ -1777,8 +1780,9 @@ and the oracle that shows it.
      its prompt, which is cancelled. The could-not-be-read case restarts
      the enrolled boot's pair with the helper failing, rather than
      booting with it.
-   - Both guests run by hand, on KVM only, in neither `check` nor
-     `check integration`.
+   - Both guests run on KVM only: `login-desktop` by hand, in neither
+     `check` nor `check integration`, and `native-login-system` as a step
+     of `check integration` (`INTEGRATION.md`) and by hand.
    - Compositor input tests replay recorded `SW_LID` events and clock gaps
      through the adapter; QEMU has no lid.
 
@@ -1818,7 +1822,7 @@ as "Enrollment requires elevation" above requires.
    the prerequisite, and its oracle uses the
    `applications/privilege-separation.md#elevation` operations; this
    activates the tier.
-   - Full-system QEMU: both enrollment choices through the attention
+   - Full-system td-vmm: both enrollment choices through the attention
      screen; enrollment in a boot whose serial session was logged in and
      runs a process that ignores TERM, and in which a primary SSH
      session is open, followed by observation that the SSH session survives, the serial containment
@@ -1893,7 +1897,7 @@ as "Enrollment requires elevation" above requires.
      Host child fixtures with a scripted td-svc cover the host-fixture
      items of the failure injection listed above. Its guest items, the
      authority killed between publication and restart and the cut
-     followed by a boot, are A5's. `qemu-login-system`'s seed phase ends
+     followed by a boot, are A5's. `native-login-system`'s seed phase ends
      its serial session with a cutover rather than its own `stop
      greeter`: the greeter is stopped only while the unenrolled screens
      need the line the host answers on, then started again, and after
@@ -1937,8 +1941,8 @@ as "Enrollment requires elevation" above requires.
        the compositor takes it as a protocol violation.
      - The documents' statements of what is implemented follow. None
        describes the tier as usable before the hardware evidence below.
-     - Its oracle is this item's full-system QEMU list, plus the
-       guest-side failure injection, as further `qemu-login-system`
+     - Its oracle is this item's full-system td-vmm list, plus the
+       guest-side failure injection, as further `native-login-system`
        phases that drive the attention screen, the host checking each
        disclosure's prompt on the screen before the guest approves it
        ("Evidence").

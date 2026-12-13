@@ -1,12 +1,12 @@
-//! `qemu-login-system` (td-secret/DESIGN.md, "Login system guest"): the
+//! `native-login-system` (td-secret/DESIGN.md, "Login system guest"): the
 //! TPM-free full-system login guest. The test-only system image boots
-//! once per phase on one disposable volume whose files are guest root's,
-//! on a q35 machine whose ACPI offers suspend to RAM, its one ignored test
+//! once per phase under td-vmm on one disposable volume whose files are
+//! guest root's, its ACPI offering suspend to RAM, its one ignored test
 //! asking for the display checks below over ttyS0, the guest approving
 //! each login disclosure with Enter once the host has seen it, and the
 //! host cuts the power of the phase that asks for a cut.
 
-use super::super::guest_screens::{Check, GuestScreens, Holds, Screen, Wake};
+use super::super::guest_screens::{Check, GuestScreens, Holds, Screen, Wake, RESUMED};
 use super::*;
 
 /// The lock surface's and the attention screen's rows for each cause the
@@ -14,8 +14,9 @@ use super::*;
 const RECORD: &[&str] = &["LOGIN KEY STATE UNAVAILABLE:", "RECORD DAMAGED"];
 const UNREADABLE: &[&str] = &["LOGIN KEY STATE UNAVAILABLE:", "STATE COULD NOT BE READ"];
 /// The attention menu, as the update oracle reads it from 276: its
-/// selections 36 apart. Nothing waits on this guest, so `W`, `I` and `H`
-/// are not drawn; `B` is where the selectors name a previous system
+/// selections 36 apart. No credential write waits on this guest, so `W`
+/// is not drawn; `I` is while an update the guest queued waits
+/// (`INSTALL`), and `B` where the selectors name a previous system
 /// (`ROLLBACK`).
 const MENU: &[&str] = &[
     "TD SECURE ATTENTION",
@@ -29,6 +30,8 @@ const MENU: &[&str] = &[
 ];
 /// `B`, below `L`, when a previous system exists.
 const ROLLBACK: &str = "B: ROLL BACK TO THE PREVIOUS SYSTEM";
+/// `I`, below `V`, while an installation waits.
+const INSTALL: &str = "I: REVIEW PENDING SYSTEM INSTALLATION";
 /// Every phase boots within this, its locked phase's steps included.
 const PHASE_TIMEOUT: Duration = Duration::from_secs(1800);
 
@@ -66,11 +69,14 @@ fn unreadable(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
     chrome(pixels, &attention(UNREADABLE))
 }
 
-fn menu_rows(rollback: bool) -> Vec<(usize, String)> {
-    let (above, below) = MENU.split_at(5);
-    above
+fn menu_rows(rollback: bool, install: bool) -> Vec<(usize, String)> {
+    let (title, rest) = MENU.split_at(3);
+    let (above, below) = rest.split_at(2);
+    title
         .iter()
         .copied()
+        .chain(install.then_some(INSTALL))
+        .chain(above.iter().copied())
         .chain(rollback.then_some(ROLLBACK))
         .chain(below.iter().copied())
         .enumerate()
@@ -78,10 +84,17 @@ fn menu_rows(rollback: bool) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// Exactly the menu's rows on the ground, `B` among them or not.
+/// `menu [waiting]`: exactly the menu's rows on the ground, `B` among them
+/// or not, and `I` exactly when the guest says an installation it queued
+/// waits.
 fn menu(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
-    bare(arguments)?;
-    Ok(menu_drawn(pixels, &menu_rows(false))? || menu_drawn(pixels, &menu_rows(true))?)
+    let install = match arguments {
+        [] => false,
+        ["waiting"] => true,
+        _ => return Err("menu takes only `waiting`".into()),
+    };
+    Ok(menu_drawn(pixels, &menu_rows(false, install))?
+        || menu_drawn(pixels, &menu_rows(true, install))?)
 }
 
 fn menu_drawn(pixels: &[u8], rows: &[(usize, String)]) -> Result<bool, String> {
@@ -123,42 +136,14 @@ fn install(booted: &str, pixels: &[u8], arguments: &[&str]) -> Result<bool, Stri
     super::super::update::prompt_pixels_match(pixels, id)
 }
 
-/// QEMU's own frame while no scanout is set, between a compositor's exit
-/// and its successor's first frame or as the guest's card resets for a
-/// suspend: black, and its grey "Display output is not active." in the
-/// 16-pixel text row from 384, within 128 pixels of the centre, so no guest
-/// pixel. After the wake QEMU shows the same frame at VGA's size, which
-/// guest_screens.rs reads.
-const INACTIVE: [u8; 3] = [0xaa, 0xaa, 0xaa];
-const INACTIVE_ROWS: std::ops::Range<usize> = 384..400;
-const INACTIVE_COLUMNS: std::ops::Range<usize> = 512..768;
-
-/// QEMU's inactive output: that frame and nothing else.
-fn inactive(pixels: &[u8]) -> Result<bool, String> {
-    let mut text = false;
-    for (y, row) in rows_of(pixels)?.enumerate() {
-        for (x, pixel) in row.chunks_exact(3).enumerate() {
-            if pixel == INACTIVE && INACTIVE_ROWS.contains(&y) && INACTIVE_COLUMNS.contains(&x) {
-                text = true;
-            } else if pixel != [0; 3] {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(text)
-}
-
-/// What may show while locked: the lock palette, or QEMU's inactive
-/// output.
-fn locked_or_inactive(pixels: &[u8]) -> Result<bool, String> {
-    Ok(blank_or_lock(pixels)? || inactive(pixels)?)
-}
-
 /// `killed`: the killed compositor's frame gone, its successor's not yet
-/// anything but the lock.
+/// anything but the lock. td-vmm's display is simpledrm's one framebuffer
+/// in guest RAM, which keeps the last frame drawn into it: there is no
+/// scanout to lose and no monitor frame of its own between two
+/// compositors, so what shows is the guest's and must be lock pixels.
 fn killed(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
     bare(arguments)?;
-    locked_or_inactive(pixels)
+    blank_or_lock(pixels)
 }
 
 /// The key-management screen the attention menu's `K` opens.
@@ -275,7 +260,7 @@ fn disclosure(pixels: &[u8], arguments: &[&str]) -> Result<bool, String> {
 /// its `K` screen to its end, across the cutover that follows a write,
 /// and its notice, which Escape leaves, holds nothing.
 fn login_system_checks(install: Check<'_>) -> Vec<Screen<'_>> {
-    let lock: Option<Holds<'static>> = Some(&locked_or_inactive);
+    let lock: Option<Holds<'static>> = Some(&blank_or_lock);
     vec![
         Screen {
             name: "blank",
@@ -442,7 +427,7 @@ fn logs_in(phase: &str) -> bool {
 }
 
 /// What one phase's console must show beside its screens: its pass line
-/// and QEMU's clean exit, or on the cut phase its cut word once, the kill
+/// and td-vmm's clean exit, or on the cut phase its cut word once, the kill
 /// and no pass or shutdown; boot health behind the lock; the serial
 /// greeter's one refusal line, and a login exactly where it logs in; and
 /// rootcheck's login directory marker on every boot but a damaged
@@ -479,9 +464,9 @@ fn phase_result(result: &BootResult, phase: &str) -> Result<(), String> {
         "the guest's test did not reach its end".to_string()
     } else if !ended {
         if cut {
-            "QEMU was not cut once on the guest's word, before any shutdown".into()
+            "td-vmm was not cut once on the guest's word, before any shutdown".into()
         } else {
-            "QEMU did not exit cleanly after the guest's reboot".into()
+            "td-vmm did not exit cleanly after the guest's reboot".into()
         }
     } else if !result.evidence.boot_success {
         format!("boot health did not complete ({SYSTEM_BOOT_SUCCESS_MARKER:?} absent)")
@@ -506,24 +491,54 @@ fn phase_result(result: &BootResult, phase: &str) -> Result<(), String> {
     ))
 }
 
-pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
-    if crate::checks::accel::headless_from_env()?.names != ["kvm"] {
-        return Err("qemu-login-system runs on KVM only".into());
+/// After the wake and until the lock first shows: any desktop frame, for
+/// the one the guest composed before it slept, whose queued flip may
+/// complete after the wake (td-compositor/DESIGN.md). Whether it was
+/// composed before the sleep is not checked; the guest's `locked`
+/// request then requires the lock surface before any input.
+fn settling_desktop(pixels: &[u8]) -> Result<bool, String> {
+    desktop(pixels, &[])
+}
+
+/// A phase that suspends must have been woken by td-vmm, which reports the
+/// vector it resumed at; a phase that does not must not have slept.
+fn woken_as_asked(
+    admission: &td_engine::allocation::Alloc,
+    result: &BootResult,
+    order: &[&str],
+    phase: &str,
+) -> Result<(), String> {
+    let asked = usize::from(order.contains(&"asleep"));
+    let resumed = result
+        .reason
+        .lines()
+        .filter(|line| line.starts_with(RESUMED))
+        .count();
+    if resumed == asked {
+        return Ok(());
     }
-    let qemu = find_qemu()?;
+    Err(td_engine::allocation::format_in(
+        admission,
+        format_args!(
+            "login system {phase}: td-vmm resumed the guest {resumed} times where the \
+             phase suspends {asked} times: {}",
+            ConsoleLines(last_lines(&result.reason, 20))
+        ),
+    )
+    .unwrap_or_default())
+}
+
+pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let system = output(runner, "system-secret-vm-test")?;
     let deployment = system.join("deployment");
     let (kernel, _, _) = verify_deployment(&deployment)?;
     let selector = verify_selector(&system.join("boot"))?;
     let builder = PathBuf::from(runner.builder_command().get_program());
     let identity = RunVolume::generate_root_owned(builder)?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let scratch = Scratch {
-        dir: create_qmp_scratch_dir(&env::temp_dir(), &SEQ)?,
-    };
-    let initramfs = provision_selector(runner.admission, &selector, &scratch.dir, &identity)?;
+    let initramfs =
+        provision_selector(runner.admission, &selector, runner.scratch_dir(), &identity)?;
     let (mkfs, btrfs) = build_btrfs_tools(runner)?;
-    let volume = scratch.dir.join("login-system.btrfs");
+    let volume = runner.scratch_dir().join("login-system.btrfs");
     create_persistent_volume(
         &deployment,
         &mkfs,
@@ -548,8 +563,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             keep: Some(&keep),
             wake: Some(Wake {
                 after: "asleep",
-                holds: &locked_or_inactive,
-                inactive: &inactive,
+                holds: &blank_or_lock,
+                settling: &settling_desktop,
             }),
         };
         let tokens = format!("td.hid-fixture=1 td.login-system={phase}");
@@ -559,15 +574,15 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
         } else {
             format!("secret-fixture: {} {phase}", fixture::LOGIN_SYSTEM_PASS)
         };
-        println!("[qemu-login-system] {phase}");
+        println!("[native-login-system] {phase}");
         // Kept whether or not the phase passes.
         let console = runner
             .scratch_dir()
             .join(format!("login-system-{phase}.log"));
-        let result = boot_source(
+        let result = native_live::boot(
             runner.admission,
-            &qemu,
-            BootSource::Suspendable {
+            vmm,
+            BootSource::Direct {
                 kernel: &kernel,
                 initramfs: &initramfs,
             },
@@ -592,10 +607,11 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
                 screen: None,
                 shell: None,
             },
-            runner.scratch_dir(),
             PHASE_TIMEOUT,
+            None,
         )?;
         phase_result(&result, phase)?;
+        woken_as_asked(runner.admission, &result, &order, phase)?;
         require_selected_deployment(
             &result,
             td_boot_protocol::SELECTED_CURRENT_MARKER,
@@ -609,7 +625,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
             check_persistent_volume(&btrfs, &volume)?;
         }
         println!(
-            "[qemu-login-system] {phase} passed in {:.2}s",
+            "[native-login-system] {phase} passed in {:.2}s",
             result.elapsed.as_secs_f64()
         );
     }
@@ -627,10 +643,11 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
          boot unlocked; completed a one-key enrollment's revocation in the generation after \
          its authority was killed between publication and restart; and after a power cut \
          right after an enrollment's publication booted with firstboot's enforced form; after \
-         QEMU S3 the session was locked when the first post-wake input was routed, in the same \
-         generation, and after its first change following the wake the display showed only \
-         QEMU's inactive output or lock pixels; UHID keys and keyboard, scripted presence, no \
-         lock surface seen after the wake (S3 recreates none of virtio-gpu's objects), no physical-presence, \
+         td-vmm's S3 the session was locked when the first post-wake input was routed, in the same \
+         generation, and after the wake the display showed the lock surface before any input \
+         and, once it first showed lock pixels, nothing else; UHID keys and keyboard, \
+         scripted presence, no \
+         physical-presence, \
          USB, lid, hardware suspend or YubiKey claim"
     );
     Ok(())
@@ -639,6 +656,45 @@ pub(crate) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// td-vmm resumes the guest once on the phase that suspends and never
+    /// on another; the refusal quotes the monitor's report.
+    #[test]
+    fn only_the_suspending_phase_is_woken_once() {
+        let admission = td_engine::allocation::Alloc::new(4096);
+        let report = |reason: String| BootResult {
+            evidence: ConsoleEvidence::default(),
+            exited_clean: true,
+            marker_killed: false,
+            reason,
+            console: String::new(),
+            elapsed: Duration::from_secs(1),
+            firefox_audio: FirefoxAudioCapture::NotRequested,
+        };
+        let woken = report(format!("td-vmm: suspended to RAM\n{RESUMED} 0x9a000\n"));
+        let twice = report(format!("{RESUMED} 0x9a000\n{RESUMED} 0x9a000\n"));
+        let unwoken = report("td-vmm: suspended to RAM\n".into());
+        let sleeps = ["desktop", "asleep"];
+        let stays = ["desktop"];
+        assert_eq!(
+            woken_as_asked(&admission, &woken, &sleeps, "locked"),
+            Ok(())
+        );
+        assert_eq!(woken_as_asked(&admission, &unwoken, &stays, "seed"), Ok(()));
+        assert!(woken_as_asked(&admission, &unwoken, &sleeps, "locked")
+            .unwrap_err()
+            .contains("resumed the guest 0 times"));
+        assert!(woken_as_asked(&admission, &woken, &stays, "seed").is_err());
+        assert!(woken_as_asked(&admission, &twice, &sleeps, "locked").is_err());
+        // The real guest asks for `asleep` on `locked` alone.
+        for phase in fixture::LOGIN_SYSTEM_PHASES {
+            assert_eq!(
+                fixture::login_system_screens(phase).contains(&"asleep"),
+                *phase == "locked",
+                "{phase}"
+            );
+        }
+    }
 
     /// The cut phase passes only on its own word once, the kill, no clean
     /// exit, panic, pass or shutdown, and the boot's other evidence.
@@ -777,44 +833,28 @@ mod tests {
         super::super::tests::chrome_frame(&rows)
     }
 
-    /// The system's lock surfaces carry its own hostname, each cause's rows
-    /// match only their own screen, and the menu has its nine rows.
+    /// Between two compositors, and while locked, only the lock palette may
+    /// show: simpledrm has no frame of its own, so a console's grey text
+    /// or any other pixel refuses, as a partial capture does.
     #[test]
-    fn a_lock_admits_its_palette_and_qemus_inactive_output_alone() {
+    fn a_killed_compositor_admits_the_lock_palette_alone() {
         let at = |x: usize, y: usize| (y * 1280 + x) * 3;
         let black = vec![0; 1280 * 800 * 3];
-        let mut output = black.clone();
-        // QEMU's text as captured: 520..=748 by 386..=398, and the band's
-        // corners.
-        for (x, y) in [(520, 386), (748, 398), (512, 384), (767, 399)] {
-            output[at(x, y)..at(x, y) + 3].copy_from_slice(&INACTIVE);
-        }
-        assert_eq!(inactive(&output), Ok(true));
-        assert_eq!(locked_or_inactive(&output), Ok(true));
+        assert_eq!(killed(&black, &[]), Ok(true));
         let lock = frame(&lock_surface_on("td", &[]));
-        assert_eq!(locked_or_inactive(&lock), Ok(true));
-        assert_eq!(inactive(&lock), Ok(false));
-        // Black alone is the lock palette's, not QEMU's output.
-        assert_eq!(inactive(&black), Ok(false));
-        for (x, y, colour) in [
-            (100, 390, INACTIVE),
-            (511, 390, INACTIVE),
-            (768, 390, INACTIVE),
-            (640, 383, INACTIVE),
-            (640, 400, INACTIVE),
-            (640, 390, [0xab, 0xaa, 0xaa]),
-        ] {
-            let mut other = output.clone();
-            other[at(x, y)..at(x, y) + 3].copy_from_slice(&colour);
-            assert_eq!(inactive(&other), Ok(false), "{x} {y}");
-            assert_eq!(locked_or_inactive(&other), Ok(false), "{x} {y}");
+        assert_eq!(killed(&lock, &[]), Ok(true));
+        for colour in [[0xaa, 0xaa, 0xaa], [0x12, 0x34, 0x56]] {
+            let mut other = black.clone();
+            other[at(640, 390)..at(640, 390) + 3].copy_from_slice(&colour);
+            assert_eq!(killed(&other, &[]), Ok(false), "{colour:?}");
         }
-        assert!(locked_or_inactive(&output[3..]).is_err());
+        assert!(killed(&black, &["extra"]).is_err());
+        assert!(killed(&black[3..], &[]).is_err());
     }
 
     /// From the first touch request to `release`, and from a killed
-    /// compositor to its successor's lock, only lock pixels or QEMU's
-    /// inactive output may show; `release` ends the hold, since the guest
+    /// compositor to its successor's lock, only lock pixels may show;
+    /// `release` ends the hold, since the guest
     /// completes the touch only after it.
     #[test]
     fn the_touch_and_kill_windows_hold_lock_pixels() {
@@ -858,6 +898,15 @@ mod tests {
             .find(|line| line.contains("keyboard."))
             .unwrap()
             .contains("keyboard.report(5, ESCAPE);"));
+        // The lock surface is asked for after the wake, before any input,
+        // so a resume that leaves the desktop unlocked fails.
+        let asked = after.find("host.screen(\"locked\", &[]);").unwrap();
+        assert!(asked < after.find("keyboard.").unwrap());
+        let order = fixture::login_system_screens("locked");
+        assert_eq!(
+            order.get(order.len() - 2..),
+            Some(&["asleep", "locked"][..])
+        );
     }
 
     #[test]
@@ -893,13 +942,21 @@ mod tests {
             assert_eq!(locked(&surface, &[]), Ok(false));
             assert!(blank_or_lock(&surface).unwrap() && blank_or_lock(&notice).unwrap());
         }
-        let drawable = menu_rows(false);
+        let drawable = menu_rows(false, false);
         let menu_frame = frame(&drawable);
         assert_eq!(menu(&menu_frame, &[]), Ok(true));
+        assert_eq!(menu(&menu_frame, &["waiting"]), Ok(false));
         // `B` below `L`, the rows under it one lower.
-        let rollback = menu_rows(true);
+        let rollback = menu_rows(true, false);
         assert_eq!(rollback.len(), drawable.len() + 1);
         assert_eq!(menu(&frame(&rollback), &[]), Ok(true));
+        // `I` below `V`, exactly when the guest says one waits.
+        let waiting = menu_rows(false, true);
+        assert_eq!(waiting[3], (CHROME_TOP + 3 * CHROME_PITCH, INSTALL.into()));
+        assert_eq!(waiting[4].1, "K: LOGIN KEYS");
+        assert_eq!(menu(&frame(&waiting), &["waiting"]), Ok(true));
+        assert_eq!(menu(&frame(&waiting), &[]), Ok(false));
+        assert_eq!(menu(&frame(&menu_rows(true, true)), &["waiting"]), Ok(true));
         let mut without_l = drawable.clone();
         without_l.retain(|(_, text)| !text.starts_with("L:"));
         assert_eq!(menu(&frame(&without_l), &[]), Ok(false));

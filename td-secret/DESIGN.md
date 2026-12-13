@@ -2688,7 +2688,7 @@ assert it. The record is the production `/var/lib/td/login/1000`, the
 directory made root's with mode 0700 as firstboot does. The departure
 from `run` is the versions: both retained deployments read this
 build's, standing for the tier markers `run` reads from the volume,
-which these diskless guests lack (`qemu-login-system` reads a real
+which these diskless guests lack (`native-login-system` reads a real
 volume's, "Login system guest"); `login-changed` also runs empty read
 sets,
 as a machine without marked deployments reads, and others that share no
@@ -2785,7 +2785,7 @@ the guest lacks and end the generation. After each generation the
 guest requires that record unchanged, naming the state that generation
 expected, and no cutover in td-authd's log. Since each generation is
 provisioned afresh, the guest exercises no change of state between
-generations within one boot; `qemu-login-system` does.
+generations within one boot; `native-login-system` does.
 
 The host checks the display. The guest writes `TD-LOGIN-SCREEN NAME
 [ARGUMENT...]` to `/dev/console` on a line of its own and waits on
@@ -2993,24 +2993,26 @@ temporary cleanup, which td-firstboot's host tests cover.
 
 ### Login system guest
 
-`qemu-login-system` is TOKEN-LOGIN.md increment 4's C11, extended by
+`native-login-system` is TOKEN-LOGIN.md increment 4's C11, extended by
 increment 5's A5: the login tier on the full system, with no TPM.
-`td-recipe-eval qemu-login-system` builds `system-secret-vm-test`, the
+`td-recipe-eval native-login-system TD-VMM` builds `system-secret-vm-test`, the
 production system image with the secret fixture's unit and test
 binaries, and boots it twenty-one times in order on one disposable
 volume, each boot naming its phase as
 `td.login-system=PHASE` beside `td.hid-fixture=1`; the fixture init
 requires exactly one listed phase and runs the one ignored test,
-`qemu_login_system_locks_unlocks_and_refuses_on_a_full_system` in
+`native_login_system_locks_unlocks_and_refuses_on_a_full_system` in
 `login_system_vm.rs`, beneath the stock supervisor, then asks td-svc to
-reboot through the unchanged persistent shutdown, which ends QEMU under
-`-no-reboot`, but for `cut`, whose power the host cuts: QEMU's S3 wake
-resets the q35 chipset, after which the guest's ACPI soft-off no longer
-powers the machine down. It runs by hand, on KVM only, and is in neither
-`check` nor `check integration`. Every boot is the stock firstboot,
+reboot through the unchanged persistent shutdown, whose reset ends
+td-vmm, but for `cut`, whose power the host cuts. It boots under td-vmm
+on KVM only, as a step of `td-builder check integration`, which main
+runs after a landing, and by hand. Every boot is the stock firstboot,
 serial greeter, sshd, boot health, seat, compositor, td-authd, terminal
-and the rest of the unit table; the test adds a UHID keyboard before the
-seat starts, which the fixture unit's readiness gates, and UHID keys.
+and the rest of the unit table; the image gates the terminal, like mail
+and news, on a live boot rather than on the autotest token these boots
+do not carry, since the guest waits for it. The test adds a UHID
+keyboard before the seat starts, which the fixture unit's readiness
+gates, and UHID keys.
 
 The volume is made as the boot oracles make theirs, but mkfs runs beneath
 `td-builder userns-private`, as an installation's does, so its files are
@@ -3018,18 +3020,22 @@ guest root's. That is what the worker's production read of the retained
 deployments needs: `Volume` with owner 0 over `/run/td-volume/td` gives this
 build's version only because the current deployment's files are root's, and
 the guest shows that the same read with another owner gives none. The
-machine is a direct-boot q35 with `ICH9-LPC.disable_s3=0`, so its ACPI
-offers S3.
+machine is a td-vmm direct boot with `--acpi` and a control socket, so
+its ACPI offers S3 (td-vmm/DESIGN.md), with the virtio disk, a silent
+sound card, td-vmm's keyboard, pointer and serial input, and its screen,
+simpledrm's one framebuffer in guest RAM.
 
 The host checks the display as for login-desktop (`guest_screens.rs`),
 with its `blank`, `blank-unlocked`, `pin`, `touch`, `unlocked` and
 `desktop` and these: the lock surfaces carry the image's
-hostname, `TD`, and each unavailable cause; the attention menu's rows;
+hostname, `TD`, and each unavailable cause; the attention menu's rows,
+with `I` exactly when the guest names it `menu waiting`, as it does once
+an update it queued waits;
 `UPDATE CANNOT READ LOGIN KEYS`; the trusted installation prompt for a
 named deployment, whose ID must be the booted manifest's as the host
 computes it; `release`, the touch request the guest names last before
-it completes the touch; `killed`, the lock palette or QEMU's inactive
-output once a compositor is killed; and `asleep`, the desktop the guest
+it completes the touch; `killed`, the lock palette once a compositor is
+killed; and `asleep`, the desktop the guest
 suspends from. Key management adds `keys`, the `K` screen's rows;
 `version-refused`, `eight`, `enrolled`, `added` and `removed`, each the
 attention screen showing exactly its notice; `removing COUNT
@@ -3043,24 +3049,18 @@ is such a prompt, ending with its `ENTER: APPROVE` and `ESC: CANCEL`
 rows, which the host checks whole; a second later the guest presses
 Enter.
 Every key-management screen holds the lock palette, since a cutover
-follows each write. Every hold of a lock screen admits the lock palette and
-QEMU's own frame for no scanout, black with its grey "Display output is
-not active." in the 16-pixel row from 384 within 128 pixels of the
-centre, which shows between a compositor's exit and its successor's
-first frame. Both touch requests hold that, and so does `killed`, until
-its successor's lock surface. After `asleep` is answered the host waits
-for QEMU to report the guest suspended, keeps it so for 10 seconds and
-sends `system_wakeup`. From the suspension to the end of the boot every
+follows each write. Every hold of a lock screen admits the lock palette
+alone. td-vmm's display is simpledrm's framebuffer, which keeps the last
+frame drawn into it: between a compositor's exit and its successor's
+first frame there is no scanout to lose and no monitor frame of its own,
+so what shows is the guest's. Both touch requests hold that, and so does
+`killed`, until its successor's lock surface. After `asleep` is answered
+the host waits for td-vmm to report on standard error that the guest is
+suspended to RAM, keeps it so for 10 seconds and sends `wake` to the
+control socket. From the suspension to the end of the boot every
 capture must be what a lock screen's hold admits, but for the capture
 taken while it slept, which is admitted only until the first capture
-after the wake that differs from it, so the desktop cannot return; and
-QEMU's inactive output must show at least once after the wake, so the
-reset card is observed, not assumed. A capture at VGA's 720x400 is
-admitted only from the guest's going to sleep on, and only while no
-screen is asked for or holds: asleep if it is VGA's text or QEMU's
-inactive frame, when it replaces the capture admitted after the wake;
-after the wake if it is that capture, until the first change, or that
-frame, the only VGA capture counted as the inactive output. Every
+after the wake that differs from it, so the desktop cannot return. Every
 enrolled or unavailable boot waits for the serial greeter's td-login to hold ttyS0 before it
 asks for a screen, since its getty flushes the line's input first.
 
@@ -3073,7 +3073,7 @@ asks for a screen, since its getty flushes the line's input first.
 | `added` | locked, desktop SSH; unlocked with the first key, which authorizes the addition of each of six new keys (`A`, its PIN step, the connect step, the swap, the new key's ceremony with its probe's touch, `added`) to eight in the record; `A` then shows `eight` with a key plugged, which receives no request |
 | `removed` | locked, desktop SSH; unlocked; the seven keys but the first removed, authorized by the second, behind the one-key disclosure; then, with the serial login held again, the last removed behind the remove-every-key disclosure: the record unlinked, the held login starts at once, the cutover record names the unenrolled form, `removed`, the desktop SSH policy |
 | `unlocked` | unenrolled as on `seed`, `blank-unlocked` and `desktop`; the desktop SSH policy; with a serial login held and an SSH session open and the cutover's `console-login-state` held by a wrapper bind-mounted over `/bin/td-firstboot`, one key enrolled: once the render begins the record is published, the cutover record removed, `sshd` and the greeter not restarted and both sessions alive; the authority is killed and the render released, and the next generation's check completes the revocation as on `seed`; it starts `locked` |
-| `cut` | locked; unlocked; the key removed behind its disclosure, back to unenrolled as on `removed`; another key enrolled with the render held: once the render begins, so the worker's write and directory sync are done, the record is published, the boot's cutover record removed and neither `sshd` nor the greeter restarted, the guest prints `TD-LOGIN-SYSTEM-CUT cut` and the host kills QEMU |
+| `cut` | locked; unlocked; the key removed behind its disclosure, back to unenrolled as on `removed`; another key enrolled with the render held: once the render begins, so the worker's write and directory sync are done, the record is published, the boot's cutover record removed and neither `sshd` nor the greeter restarted, the guest prints `TD-LOGIN-SYSTEM-CUT cut` and the host stops td-vmm |
 | `after-cut` | the whole new record; the boot's cutover record names the enforced form, which firstboot wrote in stage 1, and no reboot guard; `sshd` and the greeter started before the authority and not restarted, the record not rewritten; locked, desktop SSH, and an unlock with the new key |
 
 The causes, each made at the end of the boot before: the login
@@ -3132,19 +3132,38 @@ logged and live `login-operation` worker under td-authd, an unlock's
 desktop it opens the menu), and the compositor and authority are the
 ones from before the suspend: the session was locked when the first
 post-wake input was routed, in the same generation. Escape then ends
-the worker. The lock surface itself cannot be seen: Linux 7.3.1's
-virtio-gpu freeze resets QEMU's virtio-vga, the wake resets the machine's
-devices again, and the driver's restore recreates its objects only after
-hibernation, not S3. So asleep QEMU shows VGA's text memory, the early boot
-log, which no compositor writes, and after the wake its inactive output at
-that size, which the host requires, in place of any lock pixel. This is
-QEMU's card: nothing here says what a machine's own GPU shows after a wake.
-The suspend is the boot's last step, since the display does not return.
+the worker. simpledrm has no device state to lose across S3 and td-vmm
+keeps guest RAM, so the framebuffer holds the desktop the guest slept
+with until the compositor draws again. After the wake a desktop frame
+the compositor composed before the sleep may still reach it, as a flip
+queued before the suspend can complete after it (td-compositor/DESIGN.md).
+The host admits any desktop frame after the wake until the lock palette
+first shows, and from then on only the lock palette. Pixels cannot show
+when a frame was composed, so a desktop freshly painted after the wake
+and followed by the lock would pass: this oracle does not check that no
+client frame is painted between the resume and the lock. Before the chord, as soon as the
+sleep write returns, the guest asks for `locked` over ttyS0, which is not
+input, so the lock surface itself must show before any input and a
+resume that leaves the desktop unlocked fails within the screen's 60
+seconds. This is td-vmm's framebuffer: nothing here says what a
+machine's own GPU shows after a wake. The suspend is the boot's last
+step.
 
-The host requires, for each boot, the phase's pass line, QEMU's exit
+Holding the lock palette alone between a killed compositor and its
+successor assumes nothing else draws into simpledrm's framebuffer in
+that window. Should the kernel's framebuffer console redraw on the
+compositor's exit, its text would fail `killed`; that is a known risk,
+kept so that any pixel not the guest's lock fails. A capture is read
+from the framebuffer while the guest may be writing it, so one could
+mix a desktop and a lock frame, which neither the settling rule nor the
+lock hold admits: a flake risk, kept for the same reason.
+
+The host requires, for each boot, the phase's pass line, td-vmm's exit
 after the persistent shutdown marker (a capture lost after the last
-screen is forgiven only when QEMU has already exited, or exits within
-5 seconds once that marker is on the console), the selected current
+screen is forgiven only when td-vmm has already exited, or exits within
+5 seconds once that marker is on the console), td-vmm's report that it
+resumed the guest at its waking vector exactly once on `locked` and on
+no other boot, the selected current
 deployment, boot health's success marker, rootcheck's login directory
 marker except on a damaged directory's boots, and the serial greeter's
 exact refusal line once on every boot, with a greeting exactly on
@@ -3152,10 +3171,9 @@ exact refusal line once on every boot, with a greeting exactly on
 instead requires its cut word once, the kill on it and no pass line or
 shutdown, and its volume is left as the cut left it. This proves the
 tier's enrollment, addition, removal, cutover both ways, locked boot,
-unlocks, relocks and refusals on the full system in QEMU. It does not show
-`Super+l` or `L` on an unavailable session, or request 19's admission
-while the state could not be read. The keys and keyboard are UHID
-fixtures and presence is scripted; QEMU
-has no lid, its S3 is not a laptop's and leaves no display to see the
-resume's lock on, and there is no physical-presence, USB, firmware or
-YubiKey claim.
+unlocks, relocks and refusals on the full system under td-vmm. It does
+not show `Super+l` or `L` on an unavailable session, or request 19's
+admission while the state could not be read. The keys and keyboard are
+UHID fixtures and presence is scripted; td-vmm has no lid, its S3 is not
+a laptop's, and there is no physical-presence, USB, firmware or YubiKey
+claim.

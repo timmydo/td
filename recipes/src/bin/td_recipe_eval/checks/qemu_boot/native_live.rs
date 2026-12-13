@@ -48,6 +48,10 @@ pub(super) fn boot(
     let keyboard = child(admission, sockets, "keyboard")?;
     let serial = child(admission, sockets, "serial")?;
     let slot = child(admission, sockets, "pci-slot")?;
+    // A guest the host suspends and wakes needs ACPI's `\_S3`, which
+    // td-vmm offers only with a control socket to wake it through, and
+    // td-vmm's own report of the suspension on standard error.
+    let wakes = plan.screens.is_some_and(|steps| steps.wake.is_some());
     let audio_path = plan
         .capture_firefox_audio
         .then(|| child(admission, root, "firefox.wav"))
@@ -138,9 +142,11 @@ pub(super) fn boot(
             if link.is_some() {
                 command.args(["--net", "feed-guest"]);
             }
+            if wakes {
+                command.args(["--acpi", "--control", "control"]);
+            }
             None
         }
-        _ => return Err(error(admission, "native desktop", "requires firmware")),
     };
     let log = child(admission, root, "console")?;
     let output =
@@ -187,6 +193,20 @@ pub(super) fn boot(
         .split_ascii_whitespace()
         .any(|token| token == PDF_OPEN_CMDLINE_TOKEN);
     let mut shell = plan.shell.map(serial_shell::SerialShell::new);
+    let mut screens = match plan.screens {
+        Some(steps) => Some(guest_screens::ScreenSteps::new(
+            steps,
+            guest_screens::Display::Native {
+                admission,
+                screen: child(admission, sockets, "screen")?,
+                control: child(admission, sockets, "control")?,
+                report: guest_screens::Report::new(child(admission, root, "td-vmm.stderr")?),
+                frame: native_console::reserve_frame(admission)?,
+            },
+            CAP,
+        )),
+        None => None,
+    };
     let mut display = match plan.screen {
         Some(expect) => {
             let mut watch = ScreenWatch::native(expect, child(admission, sockets, "screen")?);
@@ -195,6 +215,12 @@ pub(super) fn boot(
         }
         None => None,
     };
+    // td-vmm's standard error becomes the report a suspending plan reads.
+    if let Some(report) = screens.as_ref().and_then(|s| s.report()).filter(|_| wakes) {
+        let file = File::create_new(report.path())
+            .map_err(|e| error(admission, "create native monitor report", e))?;
+        command.stderr(file);
+    }
     let mut guest = Guest(
         command
             .stdin(
@@ -285,6 +311,31 @@ pub(super) fn boot(
             }
             display.poll(admission, evidence.target)?;
         }
+        if let Some(steps) = &mut screens {
+            if let Some(report) = steps.report().filter(|_| wakes) {
+                report
+                    .bounded()
+                    .map_err(|e| error(admission, "native monitor report", e))?;
+            }
+            let answered = steps.poll(
+                &mut |line| native_input::line(admission, &tx, &serial, line, end),
+                &bytes,
+            );
+            if let Err(reason) = answered {
+                // A capture lost after the guest's last request is the
+                // monitor's own exit, at once or, once the guest's
+                // persistent shutdown marker is on the console, within the
+                // grace; the exit is judged below like any other.
+                let grace = if evidence.shutdown {
+                    SCREEN_EXIT_GRACE
+                } else {
+                    Duration::ZERO
+                };
+                if !(steps.lost_after_last() && exits_within(&mut guest.0, grace)) {
+                    return Err(reason);
+                }
+            }
+        }
         if Instant::now() >= end {
             return Err(error(
                 admission,
@@ -308,6 +359,7 @@ pub(super) fn boot(
             && evidence.target
             && display.as_ref().is_none_or(|d| d.seen)
             && shell.as_ref().is_none_or(|s| s.done())
+            && screens.as_ref().is_none_or(|s| s.done())
         {
             guest
                 .stop()
@@ -321,6 +373,24 @@ pub(super) fn boot(
     if result.as_ref().is_err_and(String::is_empty) {
         return Err(String::new());
     }
+    // Kept on every outcome but a refused allocation, and best-effort, so
+    // a failed copy never replaces the boot's own error.
+    if let Some(keep) = plan.keep_console {
+        if let Err(e) = fs::copy(&log, keep) {
+            eprintln!("keep native console {}: {e}", keep.display());
+        }
+    }
+    let report = match screens.as_ref().and_then(|s| s.report()).filter(|_| wakes) {
+        Some(report) => guest_screens::report_text(report.path())
+            .map_err(|e| error(admission, "read native monitor report", e)),
+        None => Ok(String::new()),
+    };
+    // The final drain's lines too: a request after the last answer, or one
+    // the display can no longer be checked for, fails.
+    let result = result.and_then(|reset| match screens.as_mut() {
+        Some(steps) => steps.finish(&bytes).map(|()| reset),
+        None => Ok(reset),
+    });
     let console = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => {
@@ -340,16 +410,27 @@ pub(super) fn boot(
             &mut reason,
             format_args!(": {}", ConsoleLines(last_lines(&console, 100))),
         );
+        // td-vmm's own report, on every failure path.
+        if let Ok(text) = report.as_deref().map(|text| last_lines(text, 20)) {
+            if !text.is_empty() {
+                let _ = td_engine::allocation::write_fmt_in(
+                    admission,
+                    &mut reason,
+                    format_args!("\ntd-vmm: {}", ConsoleLines(text)),
+                );
+            }
+        }
         reason
     })?;
     if let Some(shell) = &shell {
         shell.verify(&console)?;
     }
+    let reason = report?;
     Ok(BootResult {
         evidence,
         exited_clean: reset,
         marker_killed: !reset,
-        reason: String::new(),
+        reason,
         console,
         elapsed: start.elapsed(),
         firefox_audio: match audio_path.zip(ceiling) {
