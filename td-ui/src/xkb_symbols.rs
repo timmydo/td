@@ -10,6 +10,14 @@ pub(crate) struct Symbol {
     pub value: Option<u32>,
 }
 
+pub(crate) fn symbol_error(key: &str, name: &str, reason: &'static str) -> Diagnostic {
+    Diagnostic {
+        offset: 0,
+        item: format!("<{key}>:{name}"),
+        reason,
+    }
+}
+
 impl Symbol {
     pub fn parse(tokens: &[Token<'_>]) -> Result<Self> {
         let token = match tokens {
@@ -32,11 +40,7 @@ impl Symbol {
         }
     }
     pub fn error(&self, key: &str, reason: &'static str) -> Diagnostic {
-        Diagnostic {
-            offset: 0,
-            item: format!("<{key}>:{}", self.name),
-            reason,
-        }
+        symbol_error(key, &self.name, reason)
     }
     pub fn supported(&self) -> bool {
         self.value

@@ -4056,10 +4056,9 @@ td-ui/src/face_file.rs	allocation-macro	7
 td-ui/src/face_file.rs	unchecked-growth-or-clone	5
 td-ui/src/finder.rs	direct-reservation	4
 td-ui/src/finder.rs	unchecked-growth-or-clone	3
-td-ui/src/keyboard.rs	allocating-constructor	1
-td-ui/src/keyboard.rs	allocating-conversion	8
+td-ui/src/keyboard.rs	allocating-conversion	5
 td-ui/src/keyboard.rs	allocation-macro	1
-td-ui/src/keyboard.rs	unchecked-growth-or-clone	8
+td-ui/src/keyboard.rs	unchecked-growth-or-clone	4
 td-ui/src/keys.rs	allocating-constructor	1
 td-ui/src/keys.rs	allocating-conversion	3
 td-ui/src/keys.rs	allocation-macro	7

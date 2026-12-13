@@ -74,9 +74,26 @@ fn every_chord_the_maps_emit_is_spelled_as_the_key_list_spells_it() {
         let map = Keymap::parse(source).unwrap();
         for code in map.keycodes().collect::<Vec<_>>() {
             for mask in 0..256 {
-                let Ok(Some(stroke)) = map.translate(code, state(mask)) else {
+                let mut storage = [0xff; td_ui::keyboard::KEY_BYTES];
+                let ptr = storage.as_ptr();
+                let borrowed = map
+                    .translate_into(code, state(mask), &mut storage)
+                    .map_err(InputError::from);
+                let owned = map.translate(code, state(mask));
+                assert_eq!(
+                    borrowed
+                        .as_ref()
+                        .map(|stroke| stroke.map(|s| (s.chord, s.repeat, s.text))),
+                    owned.as_ref().map(|stroke| stroke.as_ref().map(|s| (
+                        s.chord.as_str(),
+                        s.repeat,
+                        s.text
+                    )))
+                );
+                let Ok(Some(stroke)) = owned else {
                     continue;
                 };
+                assert_eq!(borrowed.unwrap().unwrap().chord.as_ptr(), ptr);
                 let cell = if stroke.chord == " " {
                     td_ui::keys::SPACE.to_string()
                 } else {
@@ -494,6 +511,25 @@ fn unused_properties_and_symbols_never_become_physical_us_text() {
     assert_eq!(chord(&map, 2, 0), None);
     assert_eq!(chord(&map, 1, 0).as_deref(), Some("a"));
     let map = Keymap::parse(&source.replace("XF86AudioMute", "Multi_key")).unwrap();
+    let mut storage = [0; td_ui::keyboard::KEY_BYTES];
+    assert!(matches!(
+        map.translate_into(2, state(0), &mut storage),
+        Err(td_ui::keyboard::TranslationError::UnsupportedSymbol {
+            key: "B",
+            name: "Multi_key"
+        })
+    ));
+    assert!(matches!(
+        map.translate_into(
+            1,
+            Modifiers {
+                group: 1,
+                ..state(0)
+            },
+            &mut storage
+        ),
+        Err(td_ui::keyboard::TranslationError::UnsupportedState(_))
+    ));
     assert!(
         matches!(map.translate(2, state(0)), Err(InputError::UnsupportedSymbol(d)) if d.item.contains("Multi_key"))
     );

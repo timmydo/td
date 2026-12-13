@@ -32,7 +32,16 @@ pub struct Stroke {
     pub text: Option<char>,
 }
 
+pub use td_encoding::control::actions::KEY_BYTES;
 pub use td_encoding::control::driven::Held;
+
+/// A translated event whose chord borrows the caller's storage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StrokeRef<'a> {
+    pub chord: &'a str,
+    pub repeat: bool,
+    pub text: Option<char>,
+}
 
 /// Event-local refusal, not a failed keymap compilation. Adapters diagnose
 /// the event without invalidating the previously compiled keyboard map.
@@ -40,6 +49,30 @@ pub use td_encoding::control::driven::Held;
 pub enum InputError {
     UnsupportedState(Diagnostic),
     UnsupportedSymbol(Diagnostic),
+}
+
+/// A translation refusal that borrows names from the compiled map.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TranslationError<'a> {
+    UnsupportedState(&'static str),
+    UnsupportedSymbol { key: &'a str, name: &'a str },
+    ChordTooLong,
+}
+
+impl From<TranslationError<'_>> for InputError {
+    fn from(error: TranslationError<'_>) -> Self {
+        match error {
+            TranslationError::UnsupportedState(reason) => {
+                Self::UnsupportedState(syntax::error(reason))
+            }
+            TranslationError::UnsupportedSymbol { key, name } => {
+                Self::UnsupportedSymbol(symbols::symbol_error(key, name, "unsupported keysym"))
+            }
+            TranslationError::ChordTooLong => {
+                Self::UnsupportedSymbol(syntax::error("chord exceeds key bound"))
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for InputError {
@@ -255,12 +288,20 @@ impl Keymap {
         evdev: u32,
         modifiers: Modifiers,
     ) -> std::result::Result<Option<Selected<'_>>, InputError> {
+        self.lookup_ref(evdev, modifiers).map_err(Into::into)
+    }
+
+    fn lookup_ref(
+        &self,
+        evdev: u32,
+        modifiers: Modifiers,
+    ) -> std::result::Result<Option<Selected<'_>>, TranslationError<'_>> {
         let Some(key) = evdev.checked_add(8).and_then(|code| self.keys.get(&code)) else {
             return Ok(None);
         };
         let state = self
             .state(modifiers)
-            .map_err(InputError::UnsupportedState)?;
+            .map_err(TranslationError::UnsupportedState)?;
         let Some((symbol, selection)) = select(key, state) else {
             return Ok(None);
         };
@@ -285,7 +326,25 @@ impl Keymap {
         evdev: u32,
         modifiers: Modifiers,
     ) -> std::result::Result<Option<Stroke>, InputError> {
-        let Some(selected) = self.lookup(evdev, modifiers)? else {
+        let mut storage = [0; KEY_BYTES];
+        Ok(self
+            .translate_into(evdev, modifiers, &mut storage)?
+            .map(|stroke| Stroke {
+                chord: stroke.chord.to_owned(),
+                repeat: stroke.repeat,
+                text: stroke.text,
+            }))
+    }
+
+    /// Spell an admitted chord in the same bounded storage as a driven key.
+    /// A successful translation borrows only the written prefix.
+    pub fn translate_into<'a>(
+        &self,
+        evdev: u32,
+        modifiers: Modifiers,
+        storage: &'a mut [u8; KEY_BYTES],
+    ) -> std::result::Result<Option<StrokeRef<'a>>, TranslationError<'_>> {
+        let Some(selected) = self.lookup_ref(evdev, modifiers)? else {
             return Ok(None);
         };
         let state = modifiers.effective();
@@ -298,24 +357,22 @@ impl Keymap {
             return Ok(None);
         }
         let text = value.and_then(symbols::ascii);
-        let base = if let Some(mut c) = value.and_then(symbols::ascii) {
-            if control || alt {
-                if c.is_ascii_alphabetic() {
-                    c = c.to_ascii_lowercase();
-                    shift = state & self.role(Role::Shift) != 0;
-                }
-                if c == ' ' {
-                    "Space".to_owned()
-                } else {
-                    c.to_string()
-                }
-            } else {
+        let mut scalar = [0; 4];
+        let base: &str = if let Some(mut c) = text {
+            if !control && !alt {
                 shift = false;
-                c.to_string()
+            } else if c.is_ascii_alphabetic() {
+                c = c.to_ascii_lowercase();
+                shift = state & self.role(Role::Shift) != 0;
+            }
+            if (control || alt) && c == ' ' {
+                "Space"
+            } else {
+                c.encode_utf8(&mut scalar)
             }
         } else if let Some(command) = value.and_then(symbols::command) {
             shift |= value == Some(0xfe20);
-            command.to_owned()
+            command
         } else {
             let Some(key) = evdev.checked_add(8).and_then(|code| self.keys.get(&code)) else {
                 return Ok(None);
@@ -326,22 +383,24 @@ impl Keymap {
             if symbol.ignored() {
                 return Ok(None);
             }
-            return Err(InputError::UnsupportedSymbol(
-                symbol.error(&key.source.name, "unsupported keysym"),
-            ));
+            return Err(TranslationError::UnsupportedSymbol {
+                key: &key.source.name,
+                name: &symbol.name,
+            });
         };
-        let mut chord = String::with_capacity(16);
-        if control {
-            chord.push_str("C-");
-        }
-        if alt {
-            chord.push_str("M-");
-        }
-        if shift {
-            chord.push_str("S-");
-        }
-        chord.push_str(&base);
-        Ok(Some(Stroke {
+        let prefix = match (Held {
+            control,
+            alt,
+            shift,
+        })
+        .prefix()
+        {
+            "-" => "",
+            prefix => prefix,
+        };
+        let chord = td_alloc::format_into(storage, format_args!("{prefix}{base}"))
+            .map_err(|_| TranslationError::ChordTooLong)?;
+        Ok(Some(StrokeRef {
             chord,
             repeat: selected.repeat,
             text,
@@ -351,15 +410,13 @@ impl Keymap {
     fn role(&self, role: Role) -> u32 {
         self.roles.get(&role).copied().unwrap_or(0)
     }
-    fn state(&self, modifiers: Modifiers) -> Result<u32> {
+    fn state(&self, modifiers: Modifiers) -> std::result::Result<u32, &'static str> {
         if modifiers.group != 0 {
-            return Err(syntax::error("additional layout group is unsupported"));
+            return Err("additional layout group is unsupported");
         }
         let state = modifiers.effective();
         if state & !self.allowed != 0 {
-            return Err(syntax::error(
-                "unsupported modifier state (including AltGr/Super)",
-            ));
+            return Err("unsupported modifier state (including AltGr/Super)");
         }
         Ok(state)
     }

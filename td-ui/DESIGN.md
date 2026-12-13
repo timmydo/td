@@ -318,7 +318,11 @@ of its own files may name each module.
   the map refuses holds none), with its chord `prefix` (`C-M-S-` in that
   order, `-` for none) and the `parse` of one. The keyboard reexports
   `Held` from the no_std `td_encoding::control::driven` module.
-  The eight prefixes are static strings. No display,
+  The eight prefixes are static strings. `Keymap::translate_into`
+  writes to a caller's `KEY_BYTES` array and returns a `StrokeRef` over
+  the written prefix. A `TranslationError` borrows any key and symbol
+  names from the map. `translate` returns an owned chord or diagnostic.
+  No display,
   descriptor, environment, action execution or clock is accessed. The
   bounded lexical envelope and the compatibility target are the ones
   td-editor/DESIGN.md records under "Implemented keyboard compiler"; that
