@@ -25,6 +25,7 @@ mod cargo_lock;
 mod check_host;
 mod check_loop;
 mod check_memory;
+mod check_timing;
 mod crypto_api;
 mod crypto_build;
 mod crypto_isolated;
@@ -9020,14 +9021,12 @@ fn builds_nothing(verb_args: &[String]) -> bool {
     }
 }
 
-#[allow(clippy::indexing_slicing)] // grandfathered: pre-dates the rust-lint rules (AGENTS.md); remove when cleaned
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if let Some(why) = runtime_host_refusal(&args, stage0::HostFacts::read()) {
         eprintln!("td-builder: refused: {why}");
         return ExitCode::FAILURE;
     }
-    let admission = td_engine::allocation::Alloc::UNLIMITED;
     let applet = Path::new(args.first().map_or("", String::as_str))
         .file_name()
         .and_then(|n| n.to_str());
@@ -9041,6 +9040,16 @@ fn main() -> ExitCode {
     if let Some(code) = applet_code {
         return code;
     }
+    let command = args.get(1..).unwrap_or_default();
+    if let Some(verb) = check_host::timed_command(command) {
+        return check_timing::measure(verb, || dispatch(args));
+    }
+    dispatch(args)
+}
+
+#[allow(clippy::indexing_slicing)] // grandfathered: pre-dates the rust-lint rules (AGENTS.md); remove when cleaned
+fn dispatch(args: Vec<String>) -> ExitCode {
+    let admission = td_engine::allocation::Alloc::UNLIMITED;
     // Keep host scheduling in the dispatch: ready only owns branch validation.
     // Empty selections finish before admission or run-record creation.
     let early_exit: Option<ExitCode> = match args.get(1).map(String::as_str) {

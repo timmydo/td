@@ -483,7 +483,27 @@ pub(crate) fn should_forward_with_host_state(args: &[String], already_hosted: bo
     }
 }
 
+pub(crate) fn timed_command(args: &[String]) -> Option<&'static str> {
+    if !should_forward_with_host_state(args, false) {
+        return None;
+    }
+    match args.first()?.as_str() {
+        "ready" => Some("ready"),
+        "affected-checks" => Some("affected-checks"),
+        "check" if args.iter().any(|a| a == "integration") => Some("check integration"),
+        "check"
+            if !args
+                .iter()
+                .any(|a| matches!(a.as_str(), "list-gates" | "gate-timing-report")) =>
+        {
+            Some("check")
+        }
+        _ => None,
+    }
+}
+
 pub fn forward(args: &[String]) -> ExitCode {
+    let _span = crate::check_timing::start(crate::check_timing::Phase::Forward);
     let mut request = args.to_vec();
     if let Some(verb) = request.first_mut() {
         if verb == "build-with-budget" {
@@ -597,7 +617,7 @@ fn forward_inner(args: &[String]) -> Result<u8, String> {
     ));
     let mut stream = UnixStream::connect(&socket)
         .map_err(|e| format!("connect to {}: {e}", socket.display()))?;
-    let request = RunRequest {
+    let mut request = RunRequest {
         exe: pinned_exe_path,
         cwd: std::env::current_dir()
             .map_err(|e| format!("resolve current directory: {e}"))?
@@ -605,6 +625,9 @@ fn forward_inner(args: &[String]) -> Result<u8, String> {
         args: args.iter().map(OsString::from).collect(),
         env: std::env::vars_os().collect(),
     };
+    if let Some(id) = crate::check_timing::id() {
+        attach_timing_id(&mut request, id);
+    }
     if let Err(e) = write_run_request(&mut stream, &request) {
         // Submitting fails the same way reading does — the host can die
         // between the connect and the request, and a gate-run issues many
@@ -639,6 +662,36 @@ fn forward_inner(args: &[String]) -> Result<u8, String> {
     // "Dropped" rather than "died": a panicking worker drops the stream with
     // the host still serving, and that is one of the things this can mean.
     result.map_err(|e| describe_response_error(e, &runtime))
+}
+
+// A timing field must never push a valid request past the wire limits.
+fn attach_timing_id(request: &mut RunRequest, id: u128) {
+    use td_engine::allocation::{self, Alloc};
+    let key = crate::check_timing::ID_ENV;
+    request.env.retain(|(k, _)| k != key);
+    if request.env.len() >= MAX_ENVS {
+        return;
+    }
+    let bytes = CONTROL_PREFIX
+        + 8
+        + 8
+        + request.exe.len()
+        + request.cwd.len()
+        + request.args.iter().map(|a| 4 + a.len()).sum::<usize>()
+        + request
+            .env
+            .iter()
+            .map(|(k, v)| 8 + k.len() + v.len())
+            .sum::<usize>();
+    let admission = Alloc::UNLIMITED;
+    if let (Ok(k), Ok(v)) = (
+        allocation::string_in(&admission, key),
+        allocation::format_in(&admission, format_args!("{id}")),
+    ) {
+        if bytes + 8 + k.len() + v.len() <= MAX_REQUEST_BYTES {
+            let _ = allocation::push_in(&admission, &mut request.env, (k.into(), v.into()));
+        }
+    }
 }
 
 pub fn serve_cli(args: &[String]) -> ExitCode {
@@ -4116,6 +4169,71 @@ mod tests {
             text.contains(&format!("budget={}", 4 * check_memory::GIB)),
             "{text}"
         );
+    }
+
+    #[test]
+    fn check_timing_only_tracks_actual_runs() {
+        for args in [
+            &["ready"][..],
+            &["affected-checks", "--run"],
+            &["check", "--resume"],
+        ] {
+            assert_eq!(
+                timed_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+                Some(args[0])
+            );
+        }
+        for args in [
+            &["ready", "--record-only"][..],
+            &["check", "--help"],
+            &["check", "list-gates"],
+            &["check", "gate-timing-report"],
+            &["affected-checks", "--path", "x"],
+            &["gate-run"],
+        ] {
+            assert_eq!(
+                timed_command(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn check_timing_replaces_stale_ids_and_respects_request_limits() {
+        let mut request = RunRequest {
+            exe: "builder".into(),
+            cwd: "/".into(),
+            args: vec!["ready".into()],
+            env: vec![(crate::check_timing::ID_ENV.into(), "old".into())],
+        };
+        attach_timing_id(&mut request, 42);
+        assert_eq!(
+            request.env,
+            vec![(crate::check_timing::ID_ENV.into(), "42".into())]
+        );
+        request.env = vec![("K".into(), "v".into()); MAX_ENVS];
+        attach_timing_id(&mut request, 42);
+        assert_eq!(request.env.len(), MAX_ENVS);
+        request.env = vec![
+            ("K".into(), "x".repeat(MAX_FIELD_BYTES).into());
+            MAX_REQUEST_BYTES / MAX_FIELD_BYTES
+        ];
+        let n = request.env.len();
+        let extra = CONTROL_PREFIX
+            + 16
+            + request.exe.len()
+            + request.cwd.len()
+            + 4
+            + "ready".len()
+            + n * 9
+            + 8
+            + crate::check_timing::ID_ENV.len()
+            + 2;
+        request.env[0].1 = "x".repeat(MAX_FIELD_BYTES - extra).into();
+        attach_timing_id(&mut request, 420);
+        assert_eq!(request.env.len(), n);
+        attach_timing_id(&mut request, 42);
+        assert_eq!(request.env.len(), n + 1);
     }
 
     #[test]

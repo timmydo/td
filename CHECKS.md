@@ -7,6 +7,46 @@ main, share the per-user check host, and record the signals they send.
 Read it when a check ran or did not run unexpectedly, or before changing
 any of these mechanisms.
 
+# Measuring the check loop
+
+Run the usual `td-builder ready`, `td-builder affected-checks --run` or
+`td-builder check`. Look for `[check-time]` on stderr. Each process
+reports elapsed milliseconds at completion, including failures. The
+client's wall time is the end-to-end measurement from dispatch, excluding
+any initial Cargo build of td-builder. Queries, help and record-only runs
+are excluded.
+
+For history across worktrees use `tail -n 30 ~/.td/check-time.jsonl`.
+Each line carries the same run ID as stderr, the process start time
+(`at`, Unix seconds), command, role, success flag and timings. Group by
+`run` even when concurrent runs interleave. Compare like commands and
+separate successes from failures. In a typical ready run read the three
+rows from the outside in.
+
+- The client covers local validation, selection and forwarding.
+  Subtract the hosted ready wall time from `forward_ms` to estimate time
+  outside the hosted command, including queueing, startup, transport and
+  teardown. An empty local selection has no host row.
+- Hosted ready repeats validation and selection, then runs preflights
+  and the selected targets. Within `preflight_ms`, `cargo_setup_ms`
+  includes the worktree lock, journal lookup and scheduling.
+  `cargo_workers_ms` measures all parallel lanes together. Compare
+  `cargo_reused` with `cargo_selected` to distinguish warm and cold runs.
+  An early failure can leave selected commands unattempted.
+- Inside `targets_ms`, the hosted check reports provisioning of stage0
+  and the evaluator, warming inputs and computing the journal key, then
+  `gates_ms` for the sandbox. See the worktree's
+  `.td-build-cache/gate-timing/run-*.log` for individual gate spans and
+  the recipe-check history below for cache misses. Runs requesting the
+  post-landing tier use `check integration` as their command. Its
+  oracle time is included in wall time and broken down separately in
+  the recipe-check history.
+
+These spans nest. Adding them counts work multiple times. Zero can mean
+a skipped phase or less than a millisecond. History is best effort and
+append-only. Missing or unwritable HOME, interruptions and a host request
+at its environment limit can leave incomplete groups. No check reads it.
+
 # Reusing passes
 
 ## Gate verdict journal

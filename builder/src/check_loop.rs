@@ -968,17 +968,21 @@ fn run(args: &[String]) -> Result<i32, CheckError> {
         ))
         .into());
     }
+    use crate::check_timing::{start, Phase};
     if integration && goals.is_empty() {
+        let provision = start(Phase::Provision);
         // The tier alone runs no gate, so it provisions nothing the sandbox
         // needs: only the evaluator that drives the oracles.
         let placed =
             crate::stage0::recipe_eval_place(&root, &root.join(".td-build-cache/recipe-eval"));
+        drop(provision);
         return integration_tier(&root, placed);
     }
     if goals.is_empty() {
         goals.push("check".to_string());
     }
 
+    let provision = start(Phase::Provision);
     guard_netns_probe()?;
 
     // No guix process, no host tool and no userland: the loop PATH is empty,
@@ -1027,6 +1031,8 @@ fn run(args: &[String]) -> Result<i32, CheckError> {
             }
         }
     }
+    drop(provision);
+    let warm = start(Phase::Warm);
     // Best-effort and idempotent; the gates that intern these enforce their
     // presence. Only the heavy tiers have a consumer, and the header warm
     // resolves (and may build) td-feed before it can tell it has nothing to do.
@@ -1099,6 +1105,7 @@ fn run(args: &[String]) -> Result<i32, CheckError> {
         heavy_warms(&root, eval);
     }
 
+    drop(warm);
     let host_jobs = crate::check_memory::hosted_gate_capacity();
     let jobs = jobs_flag.map_or(host_jobs, |requested| requested.min(host_jobs));
 
@@ -1140,9 +1147,11 @@ fn run(args: &[String]) -> Result<i32, CheckError> {
         cmd.env(k, v);
     }
     crate::sandbox::die_with_parent(&mut cmd);
+    let gates = start(Phase::Gates);
     let st = cmd
         .status()
         .map_err(|e| fatal(&format!("could not start the loop sandbox: {e}")))?;
+    drop(gates);
     let code = st.code().unwrap_or(1);
     let _ = std::io::stdout().flush();
     if !integration {

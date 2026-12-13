@@ -3840,6 +3840,12 @@ fn run_self_check(root: &Path, targets: &[String], changed: &[String]) -> i32 {
         .arg("--resume")
         .args(targets)
         .current_dir(root);
+    if let Some(id) = crate::check_timing::id() {
+        let mut buf = [0; 40];
+        if let Ok(value) = allocation::format_into(&mut buf, format_args!("{id}")) {
+            cmd.env(crate::check_timing::ID_ENV, value);
+        }
+    }
     // The child's scope is this run's or none: one exported by the caller's
     // shell must not outlive a change that has left the roster.
     cmd.env_remove(crate::check_loop::CHECK_SCOPE_ENV);
@@ -3857,6 +3863,7 @@ fn run_self_check(root: &Path, targets: &[String], changed: &[String]) -> i32 {
 
 fn run_shell(root: &Path, script: &str) -> i32 {
     Command::new("sh")
+        .env_remove(crate::check_timing::ID_ENV)
         .arg("-c")
         .arg(script)
         .current_dir(root)
@@ -4042,8 +4049,10 @@ fn run_cargo_groups_on(
     shared: Option<&Path>,
     base: Option<u64>,
 ) -> i32 {
+    use crate::check_timing::{start, Phase};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
+    let setup = start(Phase::CargoSetup);
     // Held to the end of the run, in this worktree only, so a second run
     // here waits; without it nothing is reused or recorded.
     let local = root.join(".td-build-cache/preflight-verdicts");
@@ -4194,6 +4203,8 @@ fn run_cargo_groups_on(
     // A lane that finds no group left returns one borrowed grant, whichever
     // it is, so the lanes still running hold what they need beyond the base.
     let lane_grants = Mutex::new(lane_grants);
+    drop(setup);
+    let workers = start(Phase::CargoWorkers);
     std::thread::scope(|scope| {
         for _ in 0..width {
             let (next, codes, pen, groups, jobs) = (&next, &codes, &pen, &groups, &jobs);
@@ -4299,7 +4310,9 @@ fn run_cargo_groups_on(
             });
         }
     });
+    drop(workers);
     let reused = reused.load(Ordering::Relaxed);
+    crate::check_timing::cargo(cmds.len(), reused);
     if reused > 0 {
         println!(
             "affected-checks: {reused} of {} cargo command(s) reused from passes on this host \
@@ -4852,6 +4865,7 @@ fn run_shell_captured(root: &Path, script: &str, jobs: &str) -> (i32, Vec<u8>) {
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{script}"))
+        .env_remove(crate::check_timing::ID_ENV)
         .current_dir(root)
         .env("CARGO_BUILD_JOBS", jobs)
         .stdin(std::process::Stdio::null());
@@ -7313,6 +7327,8 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
         return RunOutcome::Complete(1);
     }
 
+    use crate::check_timing::{start, Phase};
+    let selection = start(Phase::Selection);
     // --- assemble the changed-path set ---
     let explicit = !explicit_paths.is_empty();
     let mut merge_base = String::new();
@@ -7418,8 +7434,10 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
         return RunOutcome::NeedsHost;
     }
 
+    drop(selection);
     // --- execute ---
     for pre in &sel.preflights {
+        let _span = start(Phase::Preflight);
         let code = run_preflight(admission, root, pre, &changed);
         if code != 0 {
             return RunOutcome::Complete(code as u8);
@@ -7429,6 +7447,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
     // Nothing escalates to the full loop: every diff runs its bounded selected
     // targets.
     if !sel.targets.is_empty() {
+        let _span = start(Phase::Targets);
         let code = run_self_check(root, &sel.targets, &changed);
         // EXIT_UNPROVISIONED is the loop's documented "nothing could run
         // here" machine signal. It is explained loudly here but PROPAGATED UNCHANGED —
