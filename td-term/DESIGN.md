@@ -282,6 +282,10 @@ The encoder checks every index, name and string-table size before
 offsets and the strings in source order. A storage refusal returns
 `EntryError::Storage` (an empty error in the String wrapper).
 
+The decoder `decode_in` checks section bounds before reserving its
+flag, number and string arrays. The decoded name and string values
+borrow the entry, including strings sharing a table offset.
+
 The encoder emits the legacy binary format rather than the 32-bit-number one,
 which exists to carry `pairs#65536`; this entry's largest number fits the
 signed 16-bit field, so the older format every reader understands is enough.

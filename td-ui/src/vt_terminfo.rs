@@ -261,11 +261,11 @@ pub struct Entry {
 /// The decoded form of a compiled entry: dense arrays exactly as the file
 /// declares them, so a test can see an index the source never mentioned.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Decoded {
-    pub names: String,
+pub struct Decoded<'a> {
+    pub names: &'a str,
     pub booleans: Vec<bool>,
     pub numbers: Vec<i16>,
-    pub strings: Vec<Option<Vec<u8>>>,
+    pub strings: Vec<Option<&'a [u8]>>,
 }
 
 fn index_of(table: &[&str], name: &str) -> Option<usize> {
@@ -559,119 +559,86 @@ pub fn compile_in(
     Ok(out)
 }
 
-fn read_i16(bytes: &[u8], at: usize) -> Result<i16, String> {
-    let end = at
-        .checked_add(2)
-        .ok_or_else(|| "offset overflow".to_string())?;
-    let slice = bytes
-        .get(at..end)
-        .ok_or_else(|| format!("entry truncated at {at}"))?;
-    let pair: [u8; 2] = slice
-        .try_into()
-        .map_err(|_| format!("entry truncated at {at}"))?;
-    Ok(i16::from_le_bytes(pair))
+fn read_i16(bytes: &[u8], at: usize) -> Result<i16, EntryError> {
+    let raw = bytes
+        .get(at..)
+        .and_then(|tail| tail.first_chunk::<2>())
+        .ok_or(EntryError::Invalid("truncated terminfo field"))?;
+    Ok(i16::from_le_bytes(*raw))
 }
 
-/// Decode a compiled entry. Bounds and counts are checked before any read, so
-/// a corrupt file is an error rather than a panic.
-pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
-    let magic = read_i16(bytes, 0)?;
-    if magic.to_le_bytes() != MAGIC.to_le_bytes() {
-        return Err(format!("magic {magic:#x} is not a terminfo entry"));
+/// Borrow names and string bodies from the compiled entry.
+pub fn decode(bytes: &[u8]) -> Result<Decoded<'_>, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    decode_in(&admission, bytes).map_err(EntryError::message)
+}
+
+/// Validate section boundaries before admitting the three slot arrays.
+pub fn decode_in<'a>(
+    admission: &impl td_alloc::Reservations,
+    bytes: &'a [u8],
+) -> Result<Decoded<'a>, EntryError> {
+    use EntryError::Invalid;
+    if read_i16(bytes, 0)?.to_le_bytes() != MAGIC.to_le_bytes() {
+        return Err(Invalid("not a terminfo entry"));
     }
-    let field = |slot: usize| -> Result<usize, String> {
-        let at = slot
-            .checked_mul(2)
-            .and_then(|scaled| scaled.checked_add(2))
-            .ok_or_else(|| "header offset overflow".to_string())?;
-        let raw = read_i16(bytes, at)?;
-        usize::try_from(raw).map_err(|_| format!("negative header field {slot}"))
-    };
-    let name_size = field(0)?;
-    let boolean_count = field(1)?;
-    let number_count = field(2)?;
-    let string_count = field(3)?;
-    let table_size = field(4)?;
+    let field =
+        |at| usize::try_from(read_i16(bytes, at)?).map_err(|_| Invalid("negative header field"));
+    let name_size = field(2)?;
+    let boolean_count = field(4)?;
+    let number_count = field(6)?;
+    let string_count = field(8)?;
+    let table_size = field(10)?;
 
-    let mut at: usize = 12;
-    let names_end = at
-        .checked_add(name_size)
-        .ok_or_else(|| "name section overflows".to_string())?;
-    let name_bytes = bytes
-        .get(at..names_end)
-        .ok_or_else(|| "entry truncated in its names".to_string())?;
-    let name_body = name_bytes
-        .split_last()
-        .and_then(|(last, body)| (*last == 0).then_some(body))
-        .ok_or_else(|| "the names section is not NUL-terminated".to_string())?;
-    let names = std::str::from_utf8(name_body)
-        .map_err(|_| "the names section is not UTF-8".to_string())?
-        .to_string();
-    at = names_end;
-
-    let flags_end = at
-        .checked_add(boolean_count)
-        .ok_or_else(|| "boolean section overflows".to_string())?;
-    let flag_bytes = bytes
-        .get(at..flags_end)
-        .ok_or_else(|| "entry truncated in its booleans".to_string())?;
-    let mut booleans = Vec::with_capacity(boolean_count);
-    for flag in flag_bytes {
+    // Each length is a nonnegative signed short. Only flags can end
+    // on an odd byte before the two-byte arrays.
+    let names_end = 12 + name_size;
+    let flags_end = names_end + boolean_count;
+    let numbers_at = flags_end + flags_end % 2;
+    let offsets_at = numbers_at + number_count * 2;
+    let table_at = offsets_at + string_count * 2;
+    let table = bytes
+        .get(table_at..table_at + table_size)
+        .ok_or(Invalid("truncated terminfo entry"))?;
+    let name_body = bytes
+        .get(12..names_end)
+        .and_then(|s| s.strip_suffix(&[0]))
+        .ok_or(Invalid("the names section is not NUL-terminated"))?;
+    let names =
+        core::str::from_utf8(name_body).map_err(|_| Invalid("the names section is not UTF-8"))?;
+    let flags = bytes
+        .get(names_end..flags_end)
+        .ok_or(Invalid("truncated booleans"))?;
+    let mut booleans = td_alloc::with_capacity_in(admission, boolean_count)?;
+    for flag in flags {
         match flag {
             0 => booleans.push(false),
             1 => booleans.push(true),
-            other => return Err(format!("boolean value {other} is neither absent nor set")),
+            _ => return Err(Invalid("boolean is neither absent nor set")),
         }
     }
-    at = flags_end;
-    if (name_size + boolean_count) % 2 == 1 {
-        at = at
-            .checked_add(1)
-            .ok_or_else(|| "padding overflows".to_string())?;
-    }
-
-    let step = |base: usize, slot: usize| -> Result<usize, String> {
-        slot.checked_mul(2)
-            .and_then(|scaled| base.checked_add(scaled))
-            .ok_or_else(|| "section offset overflow".to_string())
-    };
-    let mut numbers = Vec::with_capacity(number_count);
+    let mut numbers = td_alloc::with_capacity_in(admission, number_count)?;
     for slot in 0..number_count {
-        numbers.push(read_i16(bytes, step(at, slot)?)?);
+        numbers.push(read_i16(bytes, numbers_at + slot * 2)?);
     }
-    at = step(at, number_count)?;
-
-    let mut offsets = Vec::with_capacity(string_count);
+    let mut strings = td_alloc::with_capacity_in(admission, string_count)?;
     for slot in 0..string_count {
-        offsets.push(read_i16(bytes, step(at, slot)?)?);
-    }
-    at = step(at, string_count)?;
-
-    let table_end = at
-        .checked_add(table_size)
-        .ok_or_else(|| "string table overflows".to_string())?;
-    let table = bytes
-        .get(at..table_end)
-        .ok_or_else(|| "entry truncated in its string table".to_string())?;
-
-    let mut strings = Vec::with_capacity(string_count);
-    for offset in &offsets {
-        if *offset < 0 {
+        let offset = read_i16(bytes, offsets_at + slot * 2)?;
+        let Ok(start) = usize::try_from(offset) else {
             strings.push(None);
             continue;
-        }
-        let start = usize::try_from(*offset).map_err(|_| "bad string offset".to_string())?;
+        };
         let tail = table
             .get(start..)
-            .ok_or_else(|| format!("string offset {start} is past the table"))?;
+            .ok_or(Invalid("string offset is past the table"))?;
         let end = tail
             .iter()
             .position(|byte| *byte == 0)
-            .ok_or_else(|| format!("string at {start} is not NUL-terminated"))?;
+            .ok_or(Invalid("unterminated string capability"))?;
         let body = tail
             .get(..end)
-            .ok_or_else(|| format!("string at {start} is not readable"))?;
-        strings.push(Some(body.to_vec()));
+            .ok_or(Invalid("unreadable string capability"))?;
+        strings.push(Some(body));
     }
     Ok(Decoded {
         names,
@@ -713,7 +680,7 @@ pub fn selftest() -> Result<(), String> {
             Value::Bytes(bytes) => decoded
                 .strings
                 .get(capability.index)
-                .map(|decoded| decoded.as_deref() == Some(bytes.as_slice())),
+                .map(|decoded| *decoded == Some(bytes.as_slice())),
         };
         if found != Some(true) {
             return Err(format!(
@@ -864,7 +831,8 @@ mod tests {
     #[test]
     fn the_compiled_entry_decodes_back_to_its_source() {
         let entry = parsed();
-        let decoded = decode(&compile(&entry).unwrap()).unwrap();
+        let bytes = compile(&entry).unwrap();
+        let decoded = decode(&bytes).unwrap();
         assert_eq!(decoded.names, entry.names);
 
         let mut booleans = 0;
@@ -893,8 +861,8 @@ mod tests {
                 Value::Bytes(bytes) => {
                     strings += 1;
                     assert_eq!(
-                        decoded.strings.get(capability.index).and_then(Clone::clone),
-                        Some(bytes.clone()),
+                        decoded.strings.get(capability.index).copied().flatten(),
+                        Some(bytes.as_slice()),
                         "string {}",
                         capability.name
                     );
@@ -961,6 +929,29 @@ mod tests {
         // The name section is NUL-terminated and the numbers start even.
         assert_eq!(bytes.get(12 + names - 1), Some(&0));
         assert_eq!((12 + names + booleans + pad) % 2, 0);
+    }
+
+    #[test]
+    fn repeated_string_offsets_borrow_one_body() {
+        // Two slots at offset zero, one two-byte name, no flags or numbers.
+        let bytes = [
+            0x1a, 0x01, 2, 0, 0, 0, 0, 0, 2, 0, 2, 0, b't', 0, 0, 0, 0, 0, b'x', 0,
+        ];
+        let none = td_alloc::Alloc::new(0);
+        assert_eq!(decode_in(&none, &bytes), Err(EntryError::Storage));
+        let decoded = decode_in(&td_alloc::Alloc::new(1), &bytes).unwrap();
+        assert_eq!(decoded.strings.len(), 2);
+        for body in decoded.strings {
+            assert!(core::ptr::eq(body.unwrap(), bytes.get(18..19).unwrap()));
+        }
+        let complete = entry().unwrap();
+        for limit in 0..3 {
+            assert_eq!(
+                decode_in(&td_alloc::Alloc::new(limit), &complete),
+                Err(EntryError::Storage)
+            );
+        }
+        assert!(decode_in(&td_alloc::Alloc::new(3), &complete).is_ok());
     }
 
     #[test]
