@@ -324,7 +324,7 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "engine/src/sha256.rs",
-        "td-builder, td-recipe-eval, target-static td-boot, td-update and td-install (its live installation's ESP kernel check), td-authd, td-secret and the td-tpm client it, td-firstboot, td-boot and td-install link, the td-firstboot recipe, host td-vm, the td-compositor and td-ui terminal corpus verifiers/importers, and td-crypto's test-only ES256 oracle",
+        "td-builder, td-recipe-eval, target-static td-boot, td-update and td-install (its live installation's ESP kernel check), td-authd, td-secret and the td-tpm client it, td-firstboot, td-boot and td-install link, the td-firstboot recipe, host td-vm, the td-compositor Unifont importer and source checks, td-widgets terminal corpus verifier and td-ui libvterm importer, and td-crypto's test-only ES256 oracle",
     ),
     (
         "engine/src/flathub_app.rs",
@@ -2817,7 +2817,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         // include is never compiled and its file has no business in the target
         // tree. Collected first because the property is INHERITED — the includes
         // inside a test-only module are test-only too, however they are written
-        // there (td-compositor's `term_spec.rs` reaches `engine/src/sha256.rs`).
+        // there (td-widgets' `vt_spec.rs` reaches `engine/src/sha256.rs`).
         let mut test_only: Vec<String> = Vec::new();
         for path in &sources {
             let Ok(text) = std::fs::read_to_string(path) else {
@@ -3231,7 +3231,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-compositor/src/server.rs", "recipe-checks");
     assert_target!("td-compositor/src/sys.rs", "recipe-checks");
     assert_preflight!("td-compositor/src/sys.rs", "cargo-test");
-    // The compositor's record filter is shared source td-ui mounts.
+    // The compositor's record filter is shared source td-widgets mounts.
     assert_target!("td-compositor/src/reportable.rs", "recipe-checks");
     assert_preflight!("td-compositor/src/reportable.rs", "cargo-test");
     assert_target!("td-compositor/src/font.rs", "recipe-checks");
@@ -3240,29 +3240,29 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_preflight!("td-compositor/src/font_data.rs", "cargo-test");
     assert_target!("td-compositor/tools/import-unifont.rs", "recipe-checks");
     assert_preflight!("td-compositor/tools/import-unifont.rs", "cargo-test");
-    // td-term's terminal model, renderer and keyboard encoder live in td-ui
+    // td-term's model and key encoder live in td-widgets, its renderer in td-ui
     // and its PTY mechanism in td-pty, whose consumers' target recipes they
     // change; td-pty's crate root is the only caller of its confined
     // terminal ioctls.
-    assert_target!("td-ui/src/vt_keys.rs", "recipe-checks");
-    assert_preflight!("td-ui/src/vt_keys.rs", "cargo-test");
+    assert_target!("td-widgets/src/vt_keys.rs", "recipe-checks");
+    assert_preflight!("td-widgets/src/vt_keys.rs", "cargo-test");
     assert_target!("td-pty/src/lib.rs", "recipe-checks");
     assert_preflight!("td-pty/src/lib.rs", "cargo-test");
     assert_target!("td-pty/src/sys.rs", "recipe-checks");
     assert_preflight!("td-pty/src/sys.rs", "cargo-test");
     assert_target!("td-ui/src/vt_render.rs", "recipe-checks");
     assert_preflight!("td-ui/src/vt_render.rs", "cargo-test");
-    // Rendered goldens route like the terminal corpus beside them.
+    // Rendered goldens route like the terminal corpus.
     assert_target!("td-ui/spec/vt_render/renditions.ppm", "check");
     assert_preflight!("td-ui/spec/vt_render/renditions.ppm", "cargo-test");
-    assert_target!("td-ui/spec/vt/input.term", "check");
-    assert_preflight!("td-ui/spec/vt/input.term", "cargo-test");
+    assert_target!("td-widgets/spec/vt/input.term", "check");
+    assert_preflight!("td-widgets/spec/vt/input.term", "cargo-test");
     assert_target!("td-ui/tools/import-libvterm.rs", "check");
     assert_preflight!("td-ui/tools/import-libvterm.rs", "cargo-test");
-    assert_target!("td-ui/tools/libvterm-0.3.3.sources", "check");
-    assert_preflight!("td-ui/tools/libvterm-0.3.3.sources", "cargo-test");
-    assert_target!("td-ui/spec/vt/cursor.term", "check");
-    assert_preflight!("td-ui/spec/vt/cursor.term", "cargo-test");
+    assert_target!("td-widgets/tools/libvterm-0.3.3.sources", "check");
+    assert_preflight!("td-widgets/tools/libvterm-0.3.3.sources", "cargo-test");
+    assert_target!("td-widgets/spec/vt/cursor.term", "check");
+    assert_preflight!("td-widgets/spec/vt/cursor.term", "cargo-test");
     // The terminal itself is a static target recipe with a realized-output
     // check, routed as td-photo is.
     assert_target!("td-term/src/main.rs", "check");
@@ -11013,7 +11013,7 @@ mod tests {
         // The format check rides with the workspace.
         // td-mixer reads the toolkit for its panel, td-desktop for its viewer and
         // td-pdf-view for its window, with its native window case.
-        // td-widgets mounts the launcher filter and contributes test and clippy.
+        // td-widgets mounts the launcher and report filters and contributes test and clippy.
         let declared = names(&comp)
             .iter()
             .filter(|name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name).unwrap())

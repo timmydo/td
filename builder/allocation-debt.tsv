@@ -4081,9 +4081,6 @@ td-ui/src/theme_file.rs	allocation-macro	5
 td-ui/src/theme_file.rs	unchecked-growth-or-clone	1
 td-ui/src/typeface.rs	heap-owner	3
 td-ui/src/typeface.rs	unchecked-growth-or-clone	12
-td-ui/src/vt.rs	allocating-conversion	2
-td-ui/src/vt.rs	unchecked-growth-or-clone	11
-td-ui/src/vt_keys.rs	unchecked-growth-or-clone	6
 td-ui/src/vt_render.rs	allocating-constructor	1
 td-ui/src/vt_render.rs	allocating-conversion	8
 td-ui/src/vt_render.rs	allocation-macro	13
@@ -4092,13 +4089,6 @@ td-ui/src/vt_render_spec.rs	allocating-constructor	1
 td-ui/src/vt_render_spec.rs	allocating-conversion	32
 td-ui/src/vt_render_spec.rs	allocation-macro	42
 td-ui/src/vt_render_spec.rs	unchecked-growth-or-clone	51
-td-ui/src/vt_spec.rs	allocating-constructor	5
-td-ui/src/vt_spec.rs	allocating-conversion	39
-td-ui/src/vt_spec.rs	allocation-macro	105
-td-ui/src/vt_spec.rs	unchecked-growth-or-clone	62
-td-ui/src/vt_terminfo.rs	allocating-conversion	1
-td-ui/src/vt_terminfo.rs	allocation-macro	1
-td-ui/src/vt_terminfo.rs	unchecked-growth-or-clone	24
 td-ui/src/wayland.rs	allocating-constructor	2
 td-ui/src/wayland.rs	allocating-conversion	3
 td-ui/src/wayland.rs	allocation-macro	7
@@ -4294,3 +4284,13 @@ td-widgets/src/keys.rs	allocation-macro	1
 td-widgets/src/keys.rs	unchecked-growth-or-clone	6
 td-widgets/src/menus.rs	unchecked-growth-or-clone	5
 td-widgets/src/tree_table_model.rs	unchecked-growth-or-clone	2
+td-widgets/src/vt.rs	allocating-conversion	2
+td-widgets/src/vt.rs	unchecked-growth-or-clone	11
+td-widgets/src/vt_keys.rs	unchecked-growth-or-clone	6
+td-widgets/src/vt_spec.rs	allocating-constructor	5
+td-widgets/src/vt_spec.rs	allocating-conversion	39
+td-widgets/src/vt_spec.rs	allocation-macro	105
+td-widgets/src/vt_spec.rs	unchecked-growth-or-clone	62
+td-widgets/src/vt_terminfo.rs	allocating-conversion	1
+td-widgets/src/vt_terminfo.rs	allocation-macro	1
+td-widgets/src/vt_terminfo.rs	unchecked-growth-or-clone	24

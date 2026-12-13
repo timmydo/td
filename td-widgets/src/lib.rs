@@ -34,3 +34,6 @@ pub mod tree_table;
 mod tree_table_geometry;
 mod tree_table_model;
 mod tree_table_paint;
+pub mod vt;
+pub mod vt_keys;
+pub mod vt_terminfo;

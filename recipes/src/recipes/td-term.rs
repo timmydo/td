@@ -2,13 +2,12 @@ use crate::types::Recipe;
 
 /// td-term, the terminal (td-term/DESIGN.md), built as a TARGET recipe from
 /// the checkout's own trees. The crate depends on the shared UI toolkit
-/// `td-ui` by path, which carries the terminal model, renderer, keyboard
-/// encoder and terminfo compiler, and on `td-pty`, the PTY mechanism; td-ui
-/// mounts the
-/// compositor's font reader, its pinned Unifont face, its Wayland wire codec
-/// and its record filter by relative `#[path]` and embeds the licence notices
-/// under `td-compositor/assets`, so both sibling trees are staged beside
-/// td-term: the td-photo shape. td-fs, whose atomic replace installs the
+/// `td-ui` by path for the renderer and the terminal model, keyboard
+/// encoder and terminfo compiler it reexports from td-widgets, and on
+/// `td-pty` for the PTY. The toolkit mounts the compositor's font reader,
+/// pinned Unifont face and Wayland wire codec and embeds licence notices
+/// under `td-compositor/assets`. The widgets mount its record filter.
+/// td-fs, whose atomic replace installs the
 /// runtime terminfo entry and whose bounded read takes the status and
 /// passwd files, is staged too. Its lock lists only itself, td-alloc,
 /// td-fs, td-pty and td-ui with td-ui's td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and

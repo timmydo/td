@@ -11,6 +11,7 @@
 //! device, socket, clock or environment.
 
 use crate::vt::{MouseMode, MouseTracking};
+use td_std::string::String;
 
 /// Room for the longest sequence this profile emits — an Alt prefix before
 /// `CSI 24 ~`, or a modified cursor key `CSI 1 ; 8 D` — with slack.
@@ -688,7 +689,12 @@ pub fn selftest() -> Result<(), String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 mod tests {
     use super::*;
 

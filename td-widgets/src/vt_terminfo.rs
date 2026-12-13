@@ -12,6 +12,8 @@
 //! than as per-capability integers so the thing a reviewer checks is one list
 //! against ncurses' `Caps`, not a scatter of literals.
 
+use td_std::{format, string::String, vec::Vec};
+
 /// Boolean capabilities in ncurses `Caps` order.
 const BOOLEANS: &[&str] = &[
     "bw", "am", "xsb", "xhp", "xenl", "eo", "gn", "hc", "km", "hs", "in", "da", "db", "mir",
@@ -693,6 +695,12 @@ pub fn selftest() -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 mod tests {
     use super::*;
     use crate::vt_keys as keys;
@@ -1161,6 +1169,12 @@ mod tests {
 /// The last test refuses to let a capability share a case with another without
 /// appearing here.
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
 mod effects {
     use super::*;
     use crate::vt::Terminal;

@@ -12,7 +12,7 @@ license = "MIT"
 # td-alloc, td-coverage, td-draw, td-encoding, td-font, td-keyboard, td-pixels and td-widgets, and its confinement tests pin that.
 [workspace]
 
-# Regenerates and checks `spec/vt` from the pinned libvterm release; see
+# Regenerates and checks `../td-widgets/spec/vt` from the pinned libvterm release; see
 # the tool's usage.
 [[bin]]
 name = "td-ui-import-libvterm"

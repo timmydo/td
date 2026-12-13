@@ -3,8 +3,8 @@
 //! cells, cursor, modes, history and replies out. Nothing here reads a
 //! descriptor, clock or environment.
 
-use std::collections::VecDeque;
 use td_alloc::{Alloc, Reservations};
+use td_std::{collections::VecDeque, string::String, vec::Vec};
 
 /// The largest row or column count a grid may have.
 pub const MAX_DIMENSION: usize = 16_384;
@@ -224,17 +224,21 @@ impl History {
         let lines = VecDeque::from(td_alloc::with_capacity_in(admission, max_lines)?);
         let record_bytes = lines
             .capacity()
-            .saturating_mul(std::mem::size_of::<HistoryLine>());
+            .saturating_mul(core::mem::size_of::<HistoryLine>());
         let payload_budget = MAX_HISTORY_BYTES
             .saturating_sub(HISTORY_ALLOCATOR_MARGIN)
             .saturating_sub(record_bytes);
         let desired_cells = if enabled {
-            MAX_HISTORY_CELLS.min(payload_budget / std::mem::size_of::<Cell>())
+            MAX_HISTORY_CELLS.min(payload_budget / core::mem::size_of::<Cell>())
         } else {
             0
         };
         let arena = td_alloc::with_capacity_in(admission, desired_cells)?;
-        if arena.capacity().saturating_mul(std::mem::size_of::<Cell>()) > payload_budget {
+        if arena
+            .capacity()
+            .saturating_mul(core::mem::size_of::<Cell>())
+            > payload_budget
+        {
             return Err(td_alloc::Error);
         }
         let max_cells = arena.capacity().min(MAX_HISTORY_CELLS);
@@ -360,11 +364,11 @@ impl History {
     fn storage_bytes(&self) -> usize {
         self.arena
             .capacity()
-            .saturating_mul(std::mem::size_of::<Cell>())
+            .saturating_mul(core::mem::size_of::<Cell>())
             .saturating_add(
                 self.lines
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<HistoryLine>()),
+                    .saturating_mul(core::mem::size_of::<HistoryLine>()),
             )
     }
 
@@ -523,7 +527,7 @@ fn checked_cell_count(rows: usize, columns: usize) -> Result<usize, GridError> {
     }
     rows.checked_mul(columns)
         .filter(|&cells| {
-            cells <= MAX_SCREEN_CELLS && cells <= MAX_SCREEN_BYTES / std::mem::size_of::<Cell>()
+            cells <= MAX_SCREEN_CELLS && cells <= MAX_SCREEN_BYTES / core::mem::size_of::<Cell>()
         })
         .ok_or(GridError::Limit(rows, columns))
 }
@@ -649,7 +653,7 @@ impl Screen {
     }
 
     /// A default blank fills only the cells that can hold anything else.
-    fn blank_rows(&mut self, rows: std::ops::Range<usize>, attributes: Attributes) {
+    fn blank_rows(&mut self, rows: core::ops::Range<usize>, attributes: Attributes) {
         let blank = Cell::blank(attributes);
         for row in rows {
             let extent = if blank == DEFAULT_BLANK {
@@ -1558,14 +1562,14 @@ pub struct MouseMode {
 
 /// What one boundary in `reply_ends` costs, charged against td-term/DESIGN.md §2's reply
 /// ceiling beside the bytes it delimits.
-const REPLY_OVERHEAD: usize = std::mem::size_of::<usize>();
+const REPLY_OVERHEAD: usize = core::mem::size_of::<usize>();
 
 /// History reserves its arena and line index at construction. Cloning
 /// the live elements alone would lose that spare capacity.
 ///
 /// ```compile_fail
 /// fn needs_clone<T: Clone>() {}
-/// needs_clone::<td_ui::vt::Terminal>();
+/// needs_clone::<td_widgets::vt::Terminal>();
 /// ```
 #[derive(Debug, Eq, PartialEq)]
 pub struct Terminal {
@@ -1887,7 +1891,7 @@ impl Terminal {
     }
 
     pub fn take_bell(&mut self) -> bool {
-        std::mem::take(&mut self.bell_pending)
+        core::mem::take(&mut self.bell_pending)
     }
 
     pub fn history_cells(&self) -> usize {
@@ -2107,7 +2111,7 @@ impl Terminal {
     fn feed_byte(&mut self, byte: u8) {
         let mut pending = Some(byte);
         while let Some(current) = pending.take() {
-            let state = std::mem::replace(&mut self.parser, ParserState::Ground);
+            let state = core::mem::replace(&mut self.parser, ParserState::Ground);
             match state {
                 ParserState::Ground => {
                     if matches!(current, 0x00..=0x17 | 0x19 | 0x1c..=0x1f) {
@@ -2279,7 +2283,7 @@ impl Terminal {
 
     fn put_char(&mut self, scalar: char) {
         let attributes = Attributes {
-            prompt: std::mem::take(&mut self.prompt_pending),
+            prompt: core::mem::take(&mut self.prompt_pending),
             ..self.attributes
         };
         let history = self.records_history();
@@ -2415,7 +2419,7 @@ impl Terminal {
     /// hyperlink, 52, a clipboard write, or 133;A, a shell prompt's start, whatever parameters
     /// follow. Any other is ignored.
     fn dispatch_osc(&mut self, admission: &impl Reservations) {
-        let mut payload = std::mem::take(&mut self.osc);
+        let mut payload = core::mem::take(&mut self.osc);
         if let Some(text) = payload
             .strip_prefix(b"0;")
             .or_else(|| payload.strip_prefix(b"2;"))
@@ -2484,7 +2488,7 @@ impl Terminal {
             self.attributes.link = 0;
             return;
         }
-        let Ok(uri) = std::str::from_utf8(uri) else {
+        let Ok(uri) = core::str::from_utf8(uri) else {
             self.attributes.link = 0;
             return;
         };

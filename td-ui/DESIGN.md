@@ -155,14 +155,13 @@ bounded read; the italic and bold italic styles (`Face::with_slant`,
 (`vt_render::render_with`), which draws through a face fitted to its grid
 (see "td-term" below).
 
-Moved (increment 23): the terminal. td-term, once an argv[0]
-personality of the compositor multicall, is its own crate over the
-toolkit, and what another program could reuse to embed a terminal moved
-here out of the compositor: the VT parser and model (`vt`) with its
-native corpus under `spec/vt` and the libvterm importer
-`td-ui-import-libvterm`, the renderer (`vt_render`) with its PPM goldens
-under `spec/vt_render`, and the terminfo compiler (`vt_terminfo`). The
-PTY with its reader, writer and waiter threads is td-pty's (`UNSAFE.md`
+The toolkit reexports the terminal model and parser (`vt`), keyboard
+and pointer encoder (`vt_keys`) and terminfo codec (`vt_terminfo`) from
+the no_std `td-widgets` crate. The native corpus lives beside that
+crate under `td-widgets/spec/vt`. The toolkit owns the libvterm importer
+`td-ui-import-libvterm` and the renderer (`vt_render`) with its PPM
+goldens under `spec/vt_render`. The PTY with its reader, writer and
+waiter threads is td-pty's (`UNSAFE.md`
 §29), so that programs and tests needing only a terminal device do not
 depend on the toolkit. The `mail`,
 `news` and `web` jails allow neither the PTY's requests nor everything else this crate can call
@@ -980,7 +979,8 @@ The toolkit owns the display connection and theme file paths.
   `Controller::generation_for_test` is test support, public because a
   consumer's tests are another crate.
 - `vt`: `Terminal`, the terminal model with its byte-stream parser (`new`
-  at a grid, `feed`, `resize`, the `cell`, `row_text`, `cursor` and `mode`
+  and `new_in` at a grid, `feed`, `resize` and `resize_in`, `GridError`,
+  the `cell`, `row_text`, `row_text_in`, `cursor` and `mode`
   reads, `drain_replies` one borrowed reply at a time,
   `take_clipboard_write` for the latest bounded OSC 52 write (admission
   belongs to the adapter, per td-term §3), `ring` and
@@ -997,7 +997,7 @@ The toolkit owns the display connection and theme file paths.
   `MAX_QUERY`, `MouseMode` with `MouseTracking`, `Cell`, `Attributes`
   with its `Underline` style and underline color, `Color`,
   `MAX_DIMENSION`, and `selftest`. Pure; its specification,
-  `vt_spec.rs`, runs the native corpus under `spec/vt`.
+  `td-widgets/src/vt_spec.rs`, runs the corpus under `td-widgets/spec/vt`.
 - `vt_render`: `Palette` (`pinned`, foot's with its own default ink),
   `Snapshot` (`new` with focus and bell, `with_cursor`, `scrolled_back`,
   `with_selection`, `with_link`, a `Hover` ruled in black or white
@@ -1037,7 +1037,9 @@ The toolkit owns the display connection and theme file paths.
   knows chords, never keycodes, and cells, never pixels.
 - `vt_terminfo`: `parse` of the capability source into an `Entry` of
   `Capability` values, `compile` to the legacy binary format, `decode` back
-  to `Decoded`, `entry` (the compiled `td-term` entry), `INSTALL_PATH`
+  to `Decoded` borrowing its names and string bytes, `entry` (the compiled
+  `td-term` entry), their `parse_in`, `compile_in`, `decode_in` and
+  `entry_in` variants taking a reservation policy, `EntryError`, `INSTALL_PATH`
   (`share/terminfo/t/td-term`), and `selftest`. Pure.
 
 ## Driving
@@ -2443,8 +2445,8 @@ retired device); the editor keeps its transfer, request and control coverage
 and its reactions to the client's device and clipboard outcomes.
 
 The terminal's suites are its specification files and in-file tests,
-listed by obligation in `td-term/DESIGN.md` §6. `vt_spec.rs`, compiled
-only as `vt.rs`'s test module, runs the native corpus under `spec/vt`
+listed by obligation in `td-term/DESIGN.md` §6. In `td-widgets`, the model's
+private `vt_spec.rs` test module runs the native corpus under `spec/vt`
 against its generated `expectations.txt` overlay, checks the libvterm
 migration against its report and source manifest, and holds the model to
 chunking invariance, malformed-stream recovery, bounded replies and
@@ -2455,7 +2457,7 @@ the renderer to the exact PPM goldens under `spec/vt_render` and the
 structural rendition, palette, cursor, selection, bell and viewport
 oracles, writing an actual frame and a diff beneath the build's temporary
 output on a mismatch, and holds `render_with` to its outline oracles over
-fonts the tests encode (td-font's `tests/fonts`, mounted by path). `vt_keys.rs` pins
+fonts the tests encode (td-font's `tests/fonts`, mounted by path). `td-widgets/src/vt_keys.rs` pins
 the chord table and the viewport; and `vt_terminfo.rs` its capability
 order, binary layout, decoder refusals, key bytes and per-capability
 effects. td-pty's own tests cover the input queue and a real PTY.
@@ -2490,14 +2492,15 @@ session call or signal mask, that no production module calls the test
 support (the client's `unconfigure` and `input_mut`), and that the client is the toolkit's one
 consumer of a received right, through the pinned keymap reader with its
 format, size and regular-file checks and the send that hands its right on.
-For the terminal it pins `vt`, `vt_keys`, `vt_render` and `vt_terminfo`
-as public modules and that the crate declares no `pty`, `vt_keys` among
-the pure set, and `vt`,
-`vt_render` and `vt_terminfo` as pure production text -- no environment,
-filesystem, network, process, time, I/O, embedded file, path mount or nested
-module before the test tail -- whose tails are exactly their specification
-mounts (`vt_terminfo`'s two test modules), with the specifications test code
-throughout and `vt_spec.rs` mounting only the engine's SHA-256.
+For the terminal it pins the three public reexports and `vt_render`,
+the absence of a PTY module, and the renderer's purity and exact
+specification mount. The widget confinement suite pins the model,
+key encoder and terminfo codec to the same rule. No environment,
+filesystem, network, process, clock, I/O, embedded file, path mount
+or nested module enters their production code. The model mounts
+`vt_spec.rs` only in tests, and only that specification mounts the
+engine's SHA-256. The terminfo tests read the model source to check
+the graphics character map.
 
 `control`'s in-file tests are td-editor's framing tests moved: every frame
 split and single-byte delivery, truncation, zero/oversized/trailing frames,

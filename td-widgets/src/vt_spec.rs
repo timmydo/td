@@ -1,8 +1,15 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
 use super::*;
-use crate::keyboard::{Keymap, Modifiers};
 use crate::vt_keys as keys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
+use td_keyboard::keyboard::{Keymap, Modifiers};
 
 #[allow(dead_code)]
 #[path = "../../engine/src/sha256.rs"]

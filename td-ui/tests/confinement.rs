@@ -40,28 +40,7 @@ const PURE: &[&str] = &[
     "text.rs",
     "theme.rs",
     "typeface.rs",
-    "vt_keys.rs",
 ];
-
-/// The terminal model, its renderer and its terminfo entry: pure like
-/// `PURE`, but their tests are specification files mounted beside them
-/// (or, for terminfo, two test modules), so the production text is what
-/// precedes the first column-zero `#[cfg(test)]` and the tail is pinned
-/// exactly.
-const TERMINAL: [(&str, &str); 3] = [
-    (
-        "vt.rs",
-        "#[cfg(test)]\n#[path = \"vt_spec.rs\"]\nmod spec;\n",
-    ),
-    (
-        "vt_render.rs",
-        "#[cfg(test)]\n#[path = \"vt_render_spec.rs\"]\nmod spec;\n",
-    ),
-    ("vt_terminfo.rs", ""),
-];
-
-/// Specification files compiled only as those modules' tests.
-const TERMINAL_SPECS: &[&str] = &["vt_spec.rs", "vt_render_spec.rs"];
 
 #[test]
 fn source_inventory_and_shared_mounts_are_closed() {
@@ -84,6 +63,8 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 "rights.rs",
                 "sys.rs",
                 "theme_file.rs",
+                "vt_render.rs",
+                "vt_render_spec.rs",
                 "viewer.rs",
                 "wayland.rs",
                 "window.rs",
@@ -91,8 +72,6 @@ fn source_inventory_and_shared_mounts_are_closed() {
             ]
             .iter(),
         )
-        .chain(TERMINAL.iter().map(|(name, _)| name))
-        .chain(TERMINAL_SPECS.iter())
         .map(|name| name.to_string())
         .collect();
     let mut actual = BTreeSet::new();
@@ -162,10 +141,8 @@ fn source_inventory_and_shared_mounts_are_closed() {
             match name.as_str() {
                 "lib.rs" => 4,
                 "control_worker.rs" => 1,
-                // The two specifications, the engine's SHA-256 the model's
-                // specification checks the libvterm import with, and the
-                // fonts the renderer's outline oracles encode.
-                "vt.rs" | "vt_render.rs" | "vt_spec.rs" | "vt_render_spec.rs" => 1,
+                // The rendering specification and its outline fonts.
+                "vt_render.rs" | "vt_render_spec.rs" => 1,
                 _ => 0,
             },
             "source paths in {name}"
@@ -175,48 +152,15 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 compact.contains("#[cfg(test)]#[path=\"../../td-fs/src/temp_dir.rs\"]modtemp_dir;")
             );
         }
-        if name == "vt_spec.rs" {
-            assert!(compact.contains(
-                "#[allow(dead_code)]#[path=\"../../engine/src/sha256.rs\"]modmigration_sha256;"
-            ));
-        }
         if name == "vt_render_spec.rs" {
             assert!(compact.contains("#[path=\"../../td-font/tests/fonts/mod.rs\"]modfonts;"));
+            assert!(!compact.contains("#[cfg(test)]"));
         }
-        if TERMINAL_SPECS.contains(&name.as_str()) {
-            assert!(
-                !text.contains("#[cfg(test)]"),
-                "a specification is test code throughout: {name}"
-            );
-        }
-        if let Some((_, tail)) = TERMINAL.iter().find(|(file, _)| *file == name.as_str()) {
-            let (production, tests) = text
-                .split_once("\n#[cfg(test)]\n")
-                .unwrap_or((text.as_str(), ""));
-            if tail.is_empty() {
-                // Two tail test modules and nothing else at column zero.
-                let modules: Vec<&str> = tests
-                    .lines()
-                    .chain(["#[cfg(test)]"])
-                    .filter(|line| !line.is_empty() && !line.starts_with([' ', '}', '/']))
-                    .collect();
-                assert_eq!(
-                    modules,
-                    [
-                        "mod tests {",
-                        "#[cfg(test)]",
-                        "mod effects {",
-                        "#[cfg(test)]"
-                    ],
-                    "test tail of {name}"
-                );
-            } else {
-                assert_eq!(
-                    format!("#[cfg(test)]\n{tests}"),
-                    *tail,
-                    "test tail of {name}"
-                );
-            }
+        if name == "vt_render.rs" {
+            let production = text
+                .strip_suffix("#[cfg(test)]\n#[path = \"vt_render_spec.rs\"]\nmod spec;\n")
+                .unwrap();
+            assert!(!production.contains("\n#[cfg(test)]\n"));
             for ambient in [
                 "std::env",
                 "std::fs",
@@ -383,8 +327,9 @@ fn source_inventory_and_shared_mounts_are_closed() {
             assert!(compact.contains("pubmodwayland;"));
             assert!(compact.contains("pubusetd_draw::links;"));
             assert!(!compact.contains("modpty;"), "the PTY is td-pty's");
-            for terminal in ["vt", "vt_keys", "vt_render", "vt_terminfo"] {
-                assert!(compact.contains(&format!("pubmod{terminal};")));
+            assert!(compact.contains("pubmodvt_render;"));
+            for terminal in ["vt", "vt_keys", "vt_terminfo"] {
+                assert!(compact.contains(&format!("pubusetd_widgets::{terminal};")));
             }
             assert!(compact.contains("pubusetd_widgets::filter;"));
             assert!(compact.contains("pubusetd_widgets::reportable;"));

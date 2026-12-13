@@ -1393,7 +1393,7 @@ moved out of it, named from the repository root:
 | `td-term/src/app.rs` (was `term_client.rs`) | Reference for configure/ack, release, resize, clipboard and focus lifecycle over td-ui's client; do not fork the terminal loop into the editor. |
 | `td-ui/src/vt_render.rs` (was `render.rs`) | Reuse bounded glyph drawing and pixel-oracle approach, not terminal `Snapshot`/SGR data structures. |
 | `socket.rs` | Reference for explicit socket lifecycle and refusal of live endpoints; editor control must enforce its own path ownership. |
-| `keyboard.rs`, `td-ui/src/vt_keys.rs` (was `keys.rs`) | Reuse repeat/chord concepts and td test fixtures; terminal escape sequences and the fixed US keymap are not portable editor input. The editor gets the XKB compiler and repeat policy through `td-ui`. |
+| `keyboard.rs`, `td-widgets/src/vt_keys.rs` (was `keys.rs`) | Reuse repeat/chord concepts and td test fixtures; terminal escape sequences and the fixed US keymap are not portable editor input. The editor gets the XKB compiler and repeat policy through `td-ui`. |
 | `buffer.rs` | Compositor surface-storage and accounting design reference, not an editable text buffer. |
 | `ui.rs` | Reference for pure rendering and input models, not a toolkit or the editor's state model. |
 

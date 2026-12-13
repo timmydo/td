@@ -123,10 +123,10 @@ pub mod theme;
 pub mod theme_file;
 pub use td_widgets::tree_table;
 pub mod typeface;
-pub mod vt;
-pub mod vt_keys;
+pub use td_widgets::vt;
+pub use td_widgets::vt_keys;
 pub mod vt_render;
-pub mod vt_terminfo;
+pub use td_widgets::vt_terminfo;
 pub mod wayland;
 pub mod window;
 #[allow(clippy::new_without_default)]
