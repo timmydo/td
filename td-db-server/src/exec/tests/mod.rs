@@ -2012,6 +2012,139 @@ fn a_scan_counts_visits_at_its_edges() {
     });
 }
 
+const OUTER: &str = "store outer version 1;
+role r;
+table a { k u32, v u32, w u32, primary key (k), }
+table b { k u32, x u32, y u32, primary key (k, x), }
+command put_a(k u32, v u32, w u32) for r { insert a (k, v, w) values ($k, $v, $w); }
+command fill_b(k u32, xs [u32; 64]) for r {
+    for x in $xs { insert b (k, x, y) values ($k, x, x); } }
+query col() for r {
+    select k from a
+    where exists(select x from b where b.k = a.v and b.x > a.w and b.y + 0 > a.k scan 2)
+    limit 100 scan 50 }
+query param(k u32, v u32, w u32) for r {
+    select k from a
+    where k = $k
+        and exists(select x from b where b.k = $v and b.x > $w and b.y + 0 > $k scan 2) }
+query resid() for r {
+    select k from a
+    where exists(select x from b where b.k + 0 = a.v and b.x > a.w and b.y + 0 > a.k scan 8)
+    limit 100 scan 50 }
+command set_w(k u32, w u32) for r { update a set w = $w where k = $k; }
+query col_at(k u32) for r {
+    select k from a
+    where k = $k
+        and exists(select x from b where b.k = a.v and b.x > a.w and b.y + 0 > 9 scan 2) }
+";
+
+/// An `exists` correlated on its outer row's columns walks only the
+/// range they fix and bound, as one given them as parameters does, and
+/// cuts and resumes within it: the same rows as the parameter's form
+/// row by row and as the correlation written as a residual, in fewer
+/// visits than the residual's. Its outer row's bound moved while it is
+/// cut, the walk resumes within the range the row gives then: past
+/// the position, or from it.
+#[test]
+fn an_exists_on_outer_columns_walks_their_range_across_pages() {
+    let s = schema(OUTER);
+    let p = plans(&s);
+    with_store(|_, e| {
+        let cat = bootstrap(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
+        let st = |n: &str| s.statement(n).unwrap();
+        let us = |xs: &[u64]| MArg::A(xs.iter().map(|&x| O::Uint(x)).collect());
+        let mut b: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        b.insert(0, (0..13).collect());
+        b.insert(1, (0..13).collect());
+        b.insert(2, (0..6).collect());
+        for (k, xs) in &b {
+            let (o, _) = command(e, &mut ex, "r", &[(st("fill_b"), &[u(*k), us(xs)], &[])]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        }
+        let a: Vec<(u64, u64, u64)> = (1..=12).map(|k| (k, k % 3, k % 4)).collect();
+        for &(k, v, w) in &a {
+            let (o, _) = command(e, &mut ex, "r", &[(st("put_a"), &[u(k), u(v), u(w)], &[])]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        }
+        let want: Vec<u32> = a
+            .iter()
+            .filter(|&&(k, v, w)| b[&v].iter().any(|&x| x > w && x > k))
+            .map(|&(k, _, _)| k as u32)
+            .collect();
+        assert!(!want.is_empty() && want.len() < a.len(), "{want:?}");
+        // Every page of a query: its rows, pages and visits.
+        let mut paged = |name: &str, args: &[MArg]| {
+            let (mut rows, mut pages, mut work) = (vec![], 0, 0);
+            let mut cont: Option<Vec<u8>> = None;
+            loop {
+                let (d, got, next) =
+                    query(e, &mut ex, "r", st(name), args, cont.as_deref()).unwrap();
+                pages += 1;
+                work += d.work;
+                rows.extend(
+                    got.iter()
+                        .map(|r| u32::from_le_bytes(r[1..5].try_into().unwrap())),
+                );
+                if !d.partial {
+                    return (rows, pages, work);
+                }
+                assert!(pages < 400, "{name} makes no progress");
+                cont = Some(next);
+            }
+        };
+        let (rows, pages, col_work) = paged("col", &[]);
+        assert_eq!(rows, want);
+        // Each refused inner row is a visit of its scan of 2: the
+        // `exists` cuts its outer row many times and resumes past its
+        // last key within the outer row's range.
+        assert!(pages > a.len(), "{pages}");
+        let (rows, _, resid_work) = paged("resid", &[]);
+        assert_eq!(rows, want);
+        assert!(col_work < resid_work, "{col_work} {resid_work}");
+        let mut by_param = vec![];
+        for &(k, v, w) in &a {
+            let (rows, _, _) = paged("param", &[u(k), u(v), u(w)]);
+            by_param.extend(rows);
+        }
+        assert_eq!(by_param, want);
+        // Cut at x = 2 (or 6 from w = 4), w then raised past the
+        // position, past every row, or lowered below it; x > 9 admits.
+        // The resuming pages and their visits pin the range: from the
+        // raised bound, not the position, and from the position, not
+        // the lowered bound.
+        let moved = [
+            (30, 0, 11, true, 1, 2),
+            (31, 0, 12, false, 1, 2),
+            (32, 4, 0, true, 2, 6),
+        ];
+        for (k, w0, w1, found, want_pages, want_work) in moved {
+            let (o, _) = command(e, &mut ex, "r", &[(st("put_a"), &[u(k), u(1), u(w0)], &[])]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+            let (d, rows, cont) = query(e, &mut ex, "r", st("col_at"), &[u(k)], None).unwrap();
+            assert!(d.partial && rows.is_empty(), "{k}");
+            let (o, _) = command(e, &mut ex, "r", &[(st("set_w"), &[u(k), u(w1)], &[])]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+            let mut cont = Some(cont);
+            let (mut got, mut pages, mut work) = (vec![], 0, 0);
+            for _ in 0..20 {
+                let (d, rows, next) =
+                    query(e, &mut ex, "r", st("col_at"), &[u(k)], cont.as_deref()).unwrap();
+                got.extend(rows);
+                pages += 1;
+                work += d.work;
+                cont = d.partial.then_some(next);
+                if cont.is_none() {
+                    break;
+                }
+            }
+            assert!(cont.is_none(), "{k}");
+            assert_eq!(got.len(), usize::from(found), "{k}");
+            assert_eq!((pages, work), (want_pages, want_work), "{k}");
+        }
+    });
+}
+
 #[test]
 fn statements_allocate_nothing() {
     let memory = setup_budget();

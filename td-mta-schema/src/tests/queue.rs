@@ -2918,41 +2918,57 @@ fn route_receipt_expiry_deletes_what_postgres_deletes() {
                 ],
             ));
         }
+        // Another route's four at DEST, newer than all of ROUTE's.
+        for rev in 8..=11u8 {
+            seeds.push((
+                "s5_repair_receipt",
+                vec![
+                    acct(),
+                    a(id(0x39 + rev)),
+                    s("r2"),
+                    a(dest(DEST)),
+                    u(rev.into()),
+                ],
+            ));
+        }
         seeds.push((
             "s5_health_receipt",
             vec![acct(), a(id(0x20)), s(ROUTE), a(dest(DEST)), u(1), u(1)],
         ));
         ok(m.txn(e, OWNER, &seeds));
-        let expire = |n: u8, d: u8, rev: u64| {
-            (
-                "route_repair_receipt_expire",
-                vec![acct(), a(id(n)), s(ROUTE), a(dest(d)), u(rev)],
-            )
-        };
-        // A receipt named with what it no longer holds stays.
+        let expire = |n: u8| ("route_repair_receipt_expire", vec![acct(), a(id(n))]);
+        // Kept: a failure receipt, though six repair receipts of its
+        // route and destination are newer; two of ROUTE's newest four
+        // at DEST, though r2's four there are newer still; 0xD1's
+        // oldest, three newer at 0xD1 though six of the route's at DEST
+        // are; r2's oldest; and an operation of no receipt.
         let before = world_state(m, e);
-        for call in [
-            expire(1, DEST, 2),
-            expire(1, 0xD1, 1),
-            expire(0x20, DEST, 1),
-        ] {
-            ok(m.txn(e, RELAY, &[call]));
-            assert_eq!(world_state(m, e), before);
+        for n in [0x20, 7, 4, 0x11, 0x41, 0x30] {
+            ok(m.txn(e, RELAY, &[expire(n)]));
+            assert_eq!(world_state(m, e), before, "{n:#x}");
         }
-        // Newest first, as a snapshot's later receipts may be.
+        // Newest first, as a snapshot's later receipts may be: each
+        // judged by the row's own route, destination and revision.
         for rev in (1..=7u8).rev() {
-            ok(m.txn(e, RELAY, &[expire(rev, DEST, rev.into())]));
+            ok(m.txn(e, RELAY, &[expire(rev)]));
         }
         for rev in 1..=4u8 {
-            ok(m.txn(e, RELAY, &[expire(0x10 + rev, 0xD1, rev.into())]));
+            ok(m.txn(e, RELAY, &[expire(0x10 + rev)]));
+            ok(m.txn(e, RELAY, &[expire(0x40 + rev)]));
         }
         // `r.operation NOT IN (.. ORDER BY k.new_revision DESC LIMIT 4)`:
-        // revisions 1 to 3 of DEST go; 0xD1's four and the failure stay.
+        // revisions 1 to 3 of ROUTE's at DEST go; 0xD1's four, r2's and
+        // the failure stay.
         let after: Vec<V> = dump(m, e, "d5_health_receipts")
             .into_iter()
             .map(|r| r[0].clone())
             .collect();
-        let want: Vec<V> = (4..=7).chain(0x11..=0x14).chain([0x20]).map(id).collect();
+        let want: Vec<V> = (4..=7)
+            .chain(0x11..=0x14)
+            .chain([0x20])
+            .chain(0x41..=0x44)
+            .map(id)
+            .collect();
         assert_eq!(after, want);
     });
 }
@@ -3757,7 +3773,7 @@ fn the_attempt_discovery_reads_are_postgres_s() {
 }
 
 #[test]
-fn route_receipt_operations_carry_the_repair_expiry_s_arguments() {
+fn route_receipt_operations_carry_each_receipt_s_route_and_revision() {
     with_world(48, |m, _, e, _| {
         ok(m.txn(
             e,

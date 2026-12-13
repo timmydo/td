@@ -476,6 +476,88 @@ fn a_residual_exists_runs_over_its_lookups_probe_keys_and_search() {
     assert!(w("s3") > w("n3") + 65_000, "{} {}", w("s3"), w("n3"));
 }
 
+/// Inside an `exists`, a column of a row bound outside it is known
+/// before the inner lookup opens, as a parameter is (rule 1): it fixes
+/// the inner path's prefix and bounds its range, under a query's row, a
+/// join's earlier source, a lookup two levels out and a write's row
+/// alike. Written with its path column inside an expression (`b.k +
+/// 0 = a.v`) rather than alone, the same correlation fixes nothing and
+/// is a residual, which needs a scan and spends it.
+#[test]
+fn an_outer_column_narrows_an_exists_as_a_parameter_does() {
+    let src = "store x version 1;
+role r;
+table a { k u64, v u64, w u64, primary key (k), }
+table b { k u64, x u64, y u64, primary key (k, x), }
+query col(k u64) for r {
+    select k from a where k > $k
+        and exists(select x from b where b.k = a.v and b.x > a.w)
+    limit 4 scan 8 }
+query param(k u64, v u64, w u64) for r {
+    select k from a where k > $k
+        and exists(select x from b where b.k = $v and b.x > $w)
+    limit 4 scan 8 }
+query resid(k u64) for r {
+    select k from a where k > $k
+        and exists(select x from b where b.k + 0 = a.v and b.x > a.w scan 9)
+    limit 4 scan 8 }
+query joined(k u64) for r {
+    select a.k, c.k from a join a as c limit 2 scan 3 on c.k > a.k
+        and exists(select x from b where b.k = c.v and b.x > a.w)
+    where a.k = $k }
+query nested(k u64) for r {
+    select k from a where k = $k
+        and exists(select x from b where b.k = a.v
+            and exists(select x from b as d where d.k = a.w and d.x = b.y) scan 4) }
+command drop_col(k u64) for r {
+    delete from a where k = $k
+        and exists(select x from b where b.k = a.v and b.x > a.w); }
+";
+    let s = schema(src);
+    let p = plans(&s);
+    let visits = |name| plan_of(&s, &p, name).bounds.visits;
+    let col = explain(&s, &p, "col");
+    for want in [
+        "lookup b by primary key: rows 1, visits 1",
+        "fix k = a.v",
+        "from exclusive: b.x > a.w",
+    ] {
+        assert!(col.contains(want), "{want:?} not in\n{col}");
+    }
+    assert!(!col.contains("residual b."), "{col}");
+    // The parameter's form plans the inner lookup alike; it reads no
+    // row, so it is a guard run once.
+    let param = explain(&s, &p, "param");
+    assert!(
+        param.contains("lookup b by primary key: rows 1, visits 1"),
+        "{param}"
+    );
+    assert!(param.contains("guard exists"), "{param}");
+    // The outer walk's 8 visits, each judging its row by one get or
+    // cursor visit, against the residual form's scan of 9 each.
+    assert_eq!(visits("col"), 8 + 8);
+    assert_eq!(visits("resid"), 8 + 8 * 9);
+    let resid = explain(&s, &p, "resid");
+    assert!(resid.contains("residual (b.k + 0) = a.v"), "{resid}");
+    let joined = explain(&s, &p, "joined");
+    assert!(joined.contains("fix k = c.v"), "{joined}");
+    assert!(joined.contains("from exclusive: b.x > a.w"), "{joined}");
+    let nested = explain(&s, &p, "nested");
+    assert!(nested.contains("fix k = a.w"), "{nested}");
+    assert!(nested.contains("fix x = b.y"), "{nested}");
+    assert!(
+        nested.contains("lookup b as d by primary key, unique"),
+        "{nested}"
+    );
+    let drop = explain(&s, &p, "drop_col");
+    assert!(drop.contains("fix k = a.v"), "{drop}");
+    assert!(drop.contains("from exclusive: b.x > a.w"), "{drop}");
+    // Without its scan, the residual form is refused.
+    let unscanned = src.replace("b.x > a.w scan 9)", "b.x > a.w)");
+    let e = refused(&unscanned);
+    assert_eq!(e.kind, ErrorKind::Residual, "{e:?}");
+}
+
 /// A store to build refusing cases on.
 const BASE: &str = "store s version 1; role r; abort a = 1;
 table t { a bytes(16), b u32, c u64, d text(64)?, e blob,

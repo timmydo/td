@@ -2271,10 +2271,13 @@ The compiler rejects any statement it cannot bound. For each `select`,
 `update` and `delete`:
 
 1. The access path is the primary key, or the index `using` names. The
-   `where` clause must fix, by equality with parameters, outer values,
-   let and loop values or literals, a prefix of it, possibly empty,
-   optionally followed by a range or row comparison on the next columns;
-   there is no choice to make and no statistics: each column takes the
+   `where` clause must fix, by equality with parameters, outer values
+   (a column of a row bound before the lookup opens: an earlier source
+   of its select, or under an `exists` any lookup enclosing it, a
+   write's row among them), let and loop values or literals, a prefix
+   of it, possibly empty, optionally followed by a range or row
+   comparison on the next columns against such values; there is no
+   choice to make and no statistics: each column takes the
    first conjunct that fixes it, the range the first lower and the first
    upper bound. `c in (..)` or `c in $array` on a path column counts as
    equality: the lookup is one probe a value, sorted and deduplicated by
@@ -2557,15 +2560,18 @@ server's to check before either runs.
   is planned before its sources, its `exists` outside every source's
   range, so its verdict holds across their rows. A probe wholly
   before a position is skipped, as is any whose encoded bounds meet
-  or cross (rule 4). A page that yields no row and returns the
-  continuation it was given (with none given, one of no position)
-  would be this page again: it fails `Budget`, a row needing more than
-  a page's scans or storage reads. No two pages can alternate: an
-  `exists` decided keeps its verdict for as long as the rows it was
-  decided under, a guard's for the whole select, and a cut walk drops
-  the verdicts beneath it only once it has moved past their row, so
-  each page's continuation is the one given or past it in the walk's
-  order, every position or verdict at or after its given one.
+  or cross (rule 4). A position narrows its walk's range and never
+  widens it, so a walk whose prefix or bounds an outer row's columns
+  give resumes within those that row gives on the page. A page that
+  yields no row and returns the continuation it was given (with none
+  given, one of no position) would be this page again: it fails
+  `Budget`, a row needing more than a page's scans or storage reads. No
+  two pages can alternate: an `exists` decided keeps its verdict for as
+  long as the rows it was decided under, a guard's for the whole select,
+  and a cut walk drops the verdicts beneath it only once it has moved
+  past their row, so each page's continuation is the one given or past
+  it in the walk's order, every position or verdict at or after its
+  given one.
 - A continuation is the server's token: its payload closed by a tag,
   HMAC-SHA-256 under the 32-byte key the server draws when it starts,
   its first 16 bytes, over a format byte, the schema's digest (a
