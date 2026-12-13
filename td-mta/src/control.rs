@@ -40,7 +40,7 @@ impl Endpoint {
         control: &Control,
         finished: &AtomicBool,
         mailbox_access: bool,
-        queue: Option<&td_mta::postgres_relay_worker::QueueControl>,
+        queue: Option<&td_mta::storage::relay_worker::QueueControl>,
     ) -> io::Result<()> {
         let mut retry_at = Instant::now();
         while !finished.load(Ordering::Acquire) {
@@ -186,7 +186,7 @@ fn exchange_queue(
     stream: &mut UnixStream,
     control: &Control,
     mailbox_access: bool,
-    queue: Option<&td_mta::postgres_relay_worker::QueueControl>,
+    queue: Option<&td_mta::storage::relay_worker::QueueControl>,
 ) -> io::Result<()> {
     let start = Instant::now();
     let mut bytes = [0; 256];

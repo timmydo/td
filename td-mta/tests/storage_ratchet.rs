@@ -14,7 +14,6 @@ const PENDING: &[&str] = &[
     "src/acme_command.rs",
     "src/application_log.rs",
     "src/blob_structure.rs",
-    "src/control.rs",
     "src/import_snapshot.rs",
     "src/jmap_session.rs",
     "src/migration/deletions.rs",
@@ -25,7 +24,6 @@ const PENDING: &[&str] = &[
     "src/migration/unmapped.rs",
     "src/observability.rs",
     "src/queue_clock_evidence.rs",
-    "src/serve.rs",
 ];
 
 /// Files that name a module with no backend-neutral role, and why.

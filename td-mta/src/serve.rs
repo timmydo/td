@@ -97,28 +97,28 @@ fn run_once(
 ) -> Result<(), ConfigFailure> {
     let allocation = td_alloc::Alloc::UNLIMITED;
     let mode = if options.read_only {
-        td_mta::postgres_probe::Mode::ReplicaRead
+        td_mta::storage::probe::Mode::ReplicaRead
     } else {
-        td_mta::postgres_probe::Mode::Runtime
+        td_mta::storage::probe::Mode::Runtime
     };
     let clock = Arc::new(RuntimeClock::new());
-    let loaded = td_mta::postgres_input::Loaded::open(&options.connection, &options.profile)
+    let loaded = td_mta::storage::input::Loaded::open(&options.connection, &options.profile)
         .map_err(|error| config_failure("postgres", error.code()))?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut generations = td_mta::generations::GenerationSet::at_startup();
     let mut database = loaded.bootstrap.request();
     database.mode = mode;
-    let schema = match td_mta::postgres_schema::inspect(&database, until) {
+    let schema = match td_mta::storage::schema::inspect(&database, until) {
         Ok(schema) => schema,
-        Err(td_mta::postgres_schema::Error::Connection(
-            td_mta::postgres_probe::Error::Transport,
+        Err(td_mta::storage::schema::Error::Connection(
+            td_mta::storage::probe::Error::Transport,
         )) => return Err(config_failure("postgres", "connection")),
         Err(_) => return Err(config_failure("postgres", "runtime-qualification")),
     };
     let mut certificate_revisions =
-        td_mta::postgres_acme::generations(&database, until, schema.store_epoch)
+        td_mta::storage::acme::generations(&database, until, schema.store_epoch)
             .map_err(|_| config_failure("certificate", "database"))?;
-    let (published, retired) = td_mta::postgres_runtime_profile::load(
+    let (published, retired) = td_mta::storage::runtime_profile::load(
         &database,
         until,
         schema.store_epoch,
@@ -155,11 +155,11 @@ fn run_once(
     let policies = generations
         .current()
         .ok_or_else(|| config_failure("tls", "invariant"))?;
-    let slots = td_mta::postgres_read::ReadSlots::new(limits.storage_views)
+    let slots = td_mta::storage::read::ReadSlots::new(limits.storage_views)
         .map_err(|_| config_failure("postgres", "read-capacity"))?;
     // The process's only HTTP write owner: receipt sweeps rely on one owner
     // fencing each family's publications (POSTGRES.md section 217).
-    let http_pending = td_mta::postgres_http_updates::Pending::default();
+    let http_pending = td_mta::storage::http_updates::Pending::default();
     candidate
         .with_graph(|records, graph| {
             let view = records
@@ -352,7 +352,7 @@ fn run_once(
                 let responses = responses
                     .as_ref()
                     .ok_or_else(|| config_failure("https", "invariant"))?;
-                api_services.push(td_mta::postgres_http_api::Service {
+                api_services.push(td_mta::storage::http_api::Service {
                     memory: &request_memory,
                     loaded: &loaded,
                     binding,
@@ -369,7 +369,7 @@ fn run_once(
             }
             let authentication = if mailbox_access {
                 Some(
-                    td_mta::postgres_http_auth::Authentication::new(
+                    td_mta::storage::http_auth::Authentication::new(
                         &loaded,
                         &authentication_accounts,
                         clock.as_ref(),
@@ -427,8 +427,8 @@ fn run_once(
             }
             let storage = if binding.roles().receive() {
                 Some(
-                    td_mta::postgres_smtp_storage::Backend::new(
-                        td_mta::postgres_smtp_receiving::Receiving {
+                    td_mta::storage::smtp_storage::Backend::new(
+                        td_mta::storage::smtp_receiving::Receiving {
                             loaded: &loaded,
                             binding,
                             additional: &receiving_bindings,
@@ -482,7 +482,7 @@ fn run_once(
                 control.stop();
             }
             let finished = AtomicBool::new(false);
-            let queue_control = td_mta::postgres_relay_worker::QueueControl::default();
+            let queue_control = td_mta::storage::relay_worker::QueueControl::default();
             std::thread::scope(|scope| {
                 let _log_finish = LogFinish {
                     finished: &log_finished,
@@ -527,7 +527,7 @@ fn run_once(
                             let observation = (|| {
                                 let mut request = loaded.bootstrap.request();
                                 request.mode = mode;
-                                let selected = td_mta::postgres_selection::observe(
+                                let selected = td_mta::storage::selection::observe(
                                     &request,
                                     until,
                                     binding.epoch(),
@@ -541,14 +541,14 @@ fn run_once(
                                 {
                                     return Some(false);
                                 }
-                                if let Ok(mut revisions) = td_mta::postgres_acme::generations(
+                                if let Ok(mut revisions) = td_mta::storage::acme::generations(
                                     &request,
                                     until,
                                     binding.epoch(),
                                 ) {
                                     revisions.retain(|(name, _)| managed_names.contains(name));
                                     if revisions != certificate_revisions {
-                                        use td_mta::postgres_runtime_profile::Error;
+                                        use td_mta::storage::runtime_profile::Error;
                                         match published.refresh_certificates(
                                             &request,
                                             until,
@@ -622,7 +622,7 @@ fn run_once(
                     None
                 };
                 let relay_worker = if relay {
-                    let relay_service = td_mta::postgres_relay_worker::Worker {
+                    let relay_service = td_mta::storage::relay_worker::Worker {
                         queue: &queue_control,
                         request: &database,
                         profile: &published,
