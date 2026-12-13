@@ -231,7 +231,7 @@ fn an_install_writes_what_postgres_s_migrations_insert() {
             .map(|d| m.query(e, OWNER, d, &[]))
             .collect::<Vec<_>>()
         };
-        // The schema_migrations epoch and the five migrations' rows.
+        // The schema_migrations epoch and the four migrations' rows.
         let want = vec![
             vec![vec![V::B(true), id(EPOCH)]],
             vec![vec![V::U(0), V::N]],
@@ -1471,7 +1471,7 @@ fn usage_world(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) -> (Vec<Blob>, us
         })
         .collect();
     ok(m.txn(e, OWNER, &calls));
-    // A second submission of blob 0, and submissions of other blobs.
+    // A second submission of blob 0, and 39 submissions of blob 11.
     let more: Vec<V> = (0..40u16).map(|n| nid(0xF0, n)).collect();
     ok(m.txn(
         e,

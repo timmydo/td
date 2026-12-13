@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use td_db_server::exec::Upload;
 
 /// Seeding and inspection statements of these tests, beside `SEED`.
-const SEED2: &str = "
+pub(super) const SEED2: &str = "
 command s2_blob(account bytes(16), id bytes(16), length u64, body blob,
                 changed u64) for owner {
     insert blob_ids (account, id) values ($account, $id);

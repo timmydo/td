@@ -1055,6 +1055,9 @@ pub const TABLES: &[TableMap] = &[
 /// local object that imports' hashed key no longer orders, and
 /// `recipients_due` the relay's due scan, which reads a submission's
 /// earliest due recipient where PostgreSQL aggregates min().
+/// `emails_thread_received` and the two `submissions_sent_` indexes
+/// serve Thread/get's and EmailSubmission/query's orders, which
+/// PostgreSQL sorted.
 pub const ADDED_INDEXES: &[&str] = &[
     "config_selection_version_id_fk",
     "config_selection_receipts_version_id_fk",
@@ -1062,6 +1065,9 @@ pub const ADDED_INDEXES: &[&str] = &[
     "emails_received_asc",
     "imports_local",
     "recipients_due",
+    "emails_thread_received",
+    "submissions_sent_asc",
+    "submissions_sent_order",
 ];
 
 /// Integer columns wider than their own check needs, because a

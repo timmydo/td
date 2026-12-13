@@ -123,6 +123,9 @@ table emails {
     index emails_received_order (account, received_at desc, id),
     -- Ascending email pages in PostgreSQL's (received_at, id) order.
     index emails_received_asc (account, received_at, id),
+    -- A thread's emails in Thread/get's (received_at, id) order; the
+    -- primary key suffix orders ties by id.
+    index emails_thread_received (account, thread_id, received_at),
     check (origin >= 1 and origin <= 4),
     check (gateway is null or len(gateway) >= 1),
     check ((origin = 1 and peer_family is not null and peer_family in (4, 6)
@@ -210,6 +213,11 @@ table submissions {
     foreign key (account) references accounts,
     foreign key (account, transmitted_blob_id) references blobs,
     index submissions_blob (account, transmitted_blob_id),
+    -- EmailSubmission/query's pages of one identity, ORDER BY send_at
+    -- ASC and DESC, ties by id ascending in both (the primary key
+    -- suffix).
+    index submissions_sent_asc (account, identity_id, send_at),
+    index submissions_sent_order (account, identity_id, send_at desc),
     check (expires_at >= send_at),
     check (recipient_count >= 1 and recipient_count <= 1000),
     check (notification <= 2),
