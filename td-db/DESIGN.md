@@ -1590,6 +1590,17 @@ has 64 extents only when its upload found no larger free run; one
 uploaded into contiguous free blocks has one. Replay and the archive
 apply a record's ops without counting them.
 
+Table-row writes are sized for td-mta's largest replica effect, which
+publishes as one transaction for the same reasons: an email's 256
+memberships and 1,024 keywords replaced by as many others, the 512
+mailboxes touched, and the mailbox counts each membership gained or
+lost moves (two or three rows) and each it holds when its email turns
+read (two), some 5,400 rows: 8,192 a transaction. Planning holds a
+statement's own to 4,096 (section 13), so only several calls reach the
+transaction's. A row write's own cost is a count: its tree operations,
+log bytes and pinned pages are bounded and guarded as any write's, and
+nothing is allocated for it.
+
 Read-modify-write is a snapshot read, client computation, then a
 transaction whose commands begin with `require` guards on what was
 read, typically an account's sequence. A failed guard aborts with the
@@ -1745,7 +1756,7 @@ A drop reads a tree's leaves, for their overflow pages, only when its
 Bounds per transaction, counted as the program calls, so its record's
 receipt and blob-link operations are outside the counts and within the
 payload: 65,536 row visits; 256 storage reads, the directory's pages
-and values' overflow pages included; 4,096 table-row writes; 32,768
+and values' overflow pages included; 8,192 table-row writes; 32,768
 tree operations (every put,
 delete, creation and drop, a rewrite counted again); 4 MiB of log
 payload, counted per call from the record's fixed cost and once more
@@ -4869,6 +4880,7 @@ before it was set keep their binding.
 | Schema source | 1 MiB; names 64 B; literals 65,535 B |
 | Schema tree | 65,536 nodes a kind; nesting, height, chain operands 64 |
 | Row visits per statement | 65,536; a command's 65,535 |
+| Row writes per statement | 4,096 |
 | A migration command's visits | 65,534 |
 | A statement's working memory (section 13) | 256 KiB, the execution arena |
 | Probes a lookup makes | 1,024 |
@@ -4882,7 +4894,7 @@ before it was set keep their binding.
 | Row visits per transaction | 65,536 (section 12), a command's head get one |
 | Cursors a transaction holds open | 16 |
 | Calls per transaction | 520 |
-| Row writes / tree operations per transaction | 4,096 / 32,768 program calls; receipt and blob links outside |
+| Row writes / tree operations per transaction | 8,192 / 32,768 program calls; receipt and blob links outside |
 | Log payload per transaction / group | 4 MiB / 8 MiB |
 | Transactions per group | 64 |
 | Transaction result (receipt) | 16 KiB |

@@ -129,6 +129,8 @@ pub const CONTINUATION_MAX: usize =
 const _: () = assert!(CONTINUATION_MAX == td_db_client::wire::CONTINUATION_MAX);
 // A statement's planned blob changes are held to its transaction's.
 const _: () = assert!(td_db_plan::BLOB_CHANGES_MAX == td_db::blob::MAX_BLOB_CHANGES as u64);
+// A statement's planned row writes fit in its transaction's.
+const _: () = assert!(td_db_plan::ROW_WRITES_MAX <= td_db::txn::MAX_ROW_WRITES);
 
 /// A blob a call stores: the upload's claim (DESIGN.md §11), and the
 /// trigram set its connection extracted for a trigram index, sorted and

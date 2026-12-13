@@ -20,7 +20,7 @@ pub const MAX_VISITS: u64 = 65_536;
 /// Cache misses one transaction may take; the next is `Budget`.
 pub const MAX_READS: u64 = 256;
 /// Table rows one transaction may put or delete.
-pub const MAX_ROW_WRITES: u64 = 4_096;
+pub const MAX_ROW_WRITES: u64 = 8_192;
 /// Cursors one transaction may hold open at once.
 pub const MAX_CURSORS: usize = 16;
 

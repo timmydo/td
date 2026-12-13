@@ -4845,7 +4845,9 @@ fn archive_directories_clocks_and_marks_are_checked() {
 /// More than the rows of 850-byte pads an 8 KiB leaf holds: the stride
 /// at which each row a transaction updates is on a leaf of its own.
 const STRIDE: u32 = 10;
-/// Rows one transaction writes at most (DESIGN.md §18).
+/// Rows each of the test's transactions writes, four calls of 1,024
+/// (a statement writes 4,096 at most, a transaction 8,192, DESIGN.md
+/// §18): two such transactions in a group touch 8,192 leaves.
 const TXN_ROWS: u32 = 4096;
 
 const VL: &str = "store p version 1;

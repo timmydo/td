@@ -13470,7 +13470,9 @@ mod tests {
                 "{o:?}"
             );
         }
-        // Row writes, and tree operations of any kind.
+        // Row writes, and tree operations of any kind. A transaction's
+        // rows are td-mta's largest replica effect's (DESIGN.md §12).
+        assert_eq!(MAX_ROW_WRITES, 8_192);
         for (n, row, want) in [
             (MAX_ROW_WRITES, Write::Row, None),
             (MAX_ROW_WRITES + 1, Write::Row, Some(budget)),
