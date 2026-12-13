@@ -4076,7 +4076,7 @@ td-ui/src/typeface.rs	heap-owner	3
 td-ui/src/typeface.rs	unchecked-growth-or-clone	12
 td-ui/src/vt_render.rs	allocating-conversion	5
 td-ui/src/vt_render.rs	allocation-macro	6
-td-ui/src/vt_render.rs	unchecked-growth-or-clone	5
+td-ui/src/vt_render.rs	unchecked-growth-or-clone	1
 td-ui/src/vt_render_spec.rs	allocating-constructor	1
 td-ui/src/vt_render_spec.rs	allocating-conversion	32
 td-ui/src/vt_render_spec.rs	allocation-macro	42

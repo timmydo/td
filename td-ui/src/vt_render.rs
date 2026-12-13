@@ -811,10 +811,9 @@ fn paint_row(
 #[derive(Debug, Default)]
 pub struct Drawn {
     key: Option<Key>,
-    rows: Vec<Vec<(Cell, bool)>>,
+    cells: Vec<(Cell, bool)>,
     cursor: Option<(usize, usize, bool)>,
     bell: bool,
-    scratch: Vec<(Cell, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -845,6 +844,35 @@ pub fn render_changed(
     snapshot: &Snapshot,
     palette: &Palette,
     font: &Font,
+    outline: Option<&mut Face>,
+    pixels: &mut [u8],
+    (width, height): (usize, usize),
+    held: bool,
+    drawn: &mut Drawn,
+) -> Result<Option<Vec<std::ops::Range<usize>>>, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    render_changed_in(
+        &admission,
+        snapshot,
+        palette,
+        font,
+        outline,
+        pixels,
+        (width, height),
+        held,
+        drawn,
+    )
+}
+
+/// Like `render_changed`, with caller admission for the retained cells
+/// and returned bands. Refusal leaves the surface untouched and forces
+/// the next frame to repaint it in full.
+#[allow(clippy::too_many_arguments)]
+pub fn render_changed_in(
+    admission: &dyn td_alloc::Reservations,
+    snapshot: &Snapshot,
+    palette: &Palette,
+    font: &Font,
     mut outline: Option<&mut Face>,
     pixels: &mut [u8],
     (width, height): (usize, usize),
@@ -868,7 +896,19 @@ pub fn render_changed(
     // Forgotten until this frame is painted, so a failed paint is redrawn
     // whole.
     drawn.key = None;
+    let expected = width
+        .checked_mul(height)
+        .and_then(|count| count.checked_mul(BYTES_PER_PIXEL));
+    if expected != Some(pixels.len()) {
+        return Err(format!(
+            "surface {width}x{height} does not match its pixels"
+        ));
+    }
     if whole {
+        let count = rows.checked_mul(columns).ok_or_else(String::new)?;
+        drawn.cells.clear();
+        td_alloc::reserve_vec_exact(admission, &mut drawn.cells, count)
+            .map_err(|_| String::new())?;
         render_with(
             snapshot,
             palette,
@@ -878,43 +918,43 @@ pub fn render_changed(
             width,
             height,
         )?;
-        drawn.rows.resize_with(rows, Vec::new);
-        for (row, cells) in drawn.rows.iter_mut().enumerate() {
-            cells.clear();
-            cells.extend(
-                (0..columns)
-                    .map(|column| (snapshot.cell(row, column), snapshot.linked(row, column))),
-            );
+        for row in 0..rows {
+            for column in 0..columns {
+                let cell = (snapshot.cell(row, column), snapshot.linked(row, column));
+                td_alloc::push_in(admission, &mut drawn.cells, cell).map_err(|_| String::new())?;
+            }
         }
     }
     let mut changed: Vec<std::ops::Range<usize>> = Vec::new();
     if !whole {
-        let expected = width
-            .checked_mul(height)
-            .and_then(|count| count.checked_mul(BYTES_PER_PIXEL));
-        if expected != Some(pixels.len()) {
-            return Err(format!(
-                "surface {width}x{height} does not match its pixels"
-            ));
-        }
         let moved = |row: usize| {
             cursor != drawn.cursor
                 && (cursor.is_some_and(|(at, _, _)| at == row)
                     || drawn.cursor.is_some_and(|(at, _, _)| at == row))
         };
+        let mut remaining = drawn.cells.as_mut_slice();
         for row in 0..rows {
-            drawn.scratch.clear();
-            drawn.scratch.extend(
-                (0..columns)
-                    .map(|column| (snapshot.cell(row, column), snapshot.linked(row, column))),
-            );
-            let Some(cells) = drawn.rows.get_mut(row) else {
+            let Some((cells, rest)) = remaining.split_at_mut_checked(columns) else {
                 return Err("drawn rows do not match the grid".into());
             };
-            if *cells == drawn.scratch && !moved(row) {
+            remaining = rest;
+            let mut dirty = moved(row);
+            for (column, old) in cells.iter_mut().enumerate() {
+                let cell = (snapshot.cell(row, column), snapshot.linked(row, column));
+                if *old != cell {
+                    *old = cell;
+                    dirty = true;
+                }
+            }
+            if !dirty {
                 continue;
             }
-            std::mem::swap(cells, &mut drawn.scratch);
+            if changed.is_empty() {
+                // Adjacent rows coalesce. Admit even alternating dirty
+                // rows before painting the first one.
+                td_alloc::reserve_vec_exact(admission, &mut changed, rows.div_ceil(2))
+                    .map_err(|_| String::new())?;
+            }
             paint_row(
                 snapshot,
                 palette,
@@ -941,7 +981,8 @@ pub fn render_changed(
             let bottom = top.saturating_add(cell_height).min(height);
             match changed.last_mut() {
                 Some(last) if last.end == top => last.end = bottom,
-                _ => changed.push(top..bottom),
+                _ => td_alloc::push_in(admission, &mut changed, top..bottom)
+                    .map_err(|_| String::new())?,
             }
         }
     }

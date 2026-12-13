@@ -2761,6 +2761,44 @@ fn reference_lit(
         .is_some_and(|left| font.pixel(glyph, left, glyph_row))
 }
 
+#[test]
+fn repaint_admits_cells_and_bands_before_writing_pixels() {
+    use td_alloc::Alloc;
+    let a = terminal(5, 4, b"\x1b[?25l");
+    let b = terminal(5, 4, b"\x1b[?25la\r\n\r\nb\r\n\r\nc");
+    let first = Snapshot::new(&a, true, false);
+    let next = Snapshot::new(&b, true, false);
+    let (w, h) = surface(5, 4);
+    let mut drawn = Drawn::new();
+    let mut frames = td_alloc::filled_vec(&Alloc::new(1), w * h * BYTES_PER_PIXEL, 0).unwrap();
+    let pixels = frames.as_mut_slice();
+    macro_rules! repaint {
+        ($n:expr, $snapshot:expr) => {
+            render_changed_in(
+                &Alloc::new($n),
+                $snapshot,
+                palette(),
+                face(),
+                None,
+                pixels,
+                (w, h),
+                true,
+                &mut drawn,
+            )
+        };
+    }
+    assert_eq!(repaint!(0, &first), Err(String::new()));
+    assert!(pixels.iter().all(|p| *p == 0));
+    assert_eq!(repaint!(1, &first), Ok(None));
+    assert!(repaint!(0, &first).unwrap().unwrap().is_empty());
+    assert_eq!(repaint!(0, &next), Err(String::new()));
+    assert!(pixels == draw(&first, w, h));
+    assert_eq!(repaint!(0, &next), Ok(None));
+    assert!(pixels == draw(&next, w, h));
+    assert_eq!(repaint!(1, &first).unwrap().unwrap().len(), 3);
+    assert!(pixels == draw(&first, w, h));
+}
+
 /// Drawn over the frame it last drew, `render_changed` leaves exactly the
 /// frame `render_with` paints whole, and every pixel row that differs from
 /// the last frame lies in the bands it answers: across text, wide

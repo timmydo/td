@@ -1022,7 +1022,10 @@ The toolkit owns the display connection and theme file paths.
   rows whose cells, hovered links or cursor differ and answering their
   pixel rows, or the whole frame when the surface held none or its
   surface, cell, face (by `id`), palette or grid moved or the bell is
-  in this frame or the last; one `Drawn` serves one bitmap font,
+  in this frame or the last. One `Drawn` serves one bitmap font.
+  `render_changed_in` admits the flat cell cache and damage bands
+  before painting. Refusal invalidates the cache for a full redraw.
+  The renderer also exports
   `cell_size` (the cell a
   grid is laid on: the outline face's, else the bitmap font's), `Zoom`
   (an outline face with the sizing it started at, stepped `ZoomTo::In`,
