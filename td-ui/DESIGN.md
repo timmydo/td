@@ -2867,7 +2867,10 @@ rows from that table, and one whose bindings are code lists them beside
 it. Nothing checks a row against the program's bindings; `check` holds
 its spelling and style. The toolkit reexports `spelled`, `SPACE` and
 `WORDS` from `td_keyboard::shortcuts` so the grammar runs alongside
-the translator without a display or heap storage.
+the translator without a display or heap storage. The same module
+supplies `Row`, `row` and the section check. It streams diagnostics to
+the caller in row order. The toolkit's `check` and `check_style` collect
+them into their existing lists of strings.
 
 The spelling is the keymap's, so a key reads as the chord a program
 matches:

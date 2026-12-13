@@ -14,7 +14,8 @@ use crate::raster::{
     fill, text_run, Draw, GlyphStyle, Rect, Surface, ACCENT, BORDER, CHROME, PAPER, SELECTED,
 };
 use crate::{theme, CELL_WIDTH};
-pub use td_keyboard::shortcuts::{spelled, SPACE, WORDS};
+use td_keyboard::shortcuts;
+pub use td_keyboard::shortcuts::{row, spelled, Row, SPACE, WORDS};
 
 /// The chord that shows the key list, and hides it again.
 pub const CHORD: &str = "F1";
@@ -36,19 +37,6 @@ pub const TITLE_HINT: &str = "F1, q, Escape or a click closes";
 /// The narrowest description a wrapped row keeps: below it the
 /// description runs on and the list clips it.
 pub const MIN_WRAP: usize = 16;
-
-/// A key, or keys read together, and what it does. A row with empty keys
-/// is a sentence of prose, or with an empty description too a spacer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Row {
-    pub keys: &'static str,
-    pub what: &'static str,
-}
-
-/// A row from a `(keys, what)` pair, for a program's constant tables.
-pub const fn row((keys, what): (&'static str, &'static str)) -> Row {
-    Row { keys, what }
-}
 
 /// A titled block of rows: a view's keys, a mode's, the window's.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,9 +73,7 @@ pub fn window() -> Section {
 /// upper-case letter. A row with empty keys is prose, or with an empty
 /// description a spacer, and is held only to that first word.
 pub fn check(sections: &[Section]) -> Vec<String> {
-    checked(sections, |keys| {
-        (!spelled(keys)).then_some("keys not spelled as the keymap spells them")
-    })
+    checked(sections, shortcuts::keymap_problem)
 }
 
 /// `check` without the spelling, for a program whose rows show the
@@ -95,10 +81,7 @@ pub fn check(sections: &[Section]) -> Vec<String> {
 /// descriptions and titles as `check` holds them, and alternatives
 /// joined by a `/` with no space beside it.
 pub fn check_style(sections: &[Section]) -> Vec<String> {
-    checked(sections, |keys| {
-        (keys.contains(" /") || keys.contains("/ "))
-            .then_some("alternatives joined by a spaced `/`")
-    })
+    checked(sections, shortcuts::style_problem)
 }
 
 fn checked(
@@ -107,48 +90,11 @@ fn checked(
 ) -> Vec<String> {
     let mut out = Vec::new();
     for section in sections {
-        let title = section.title;
-        if !title.chars().next().is_some_and(char::is_uppercase) {
-            out.push(format!(
-                "section {title:?}: title does not start with an upper-case letter"
-            ));
-        }
-        for (index, row) in section.rows.iter().enumerate() {
-            let number = index + 1;
-            let keys = row.keys;
-            if letter_first(row.what) {
-                out.push(format!(
-                    "section {title:?} row {number} keys {keys:?}: description starts with \
-                     a one-letter word, a key or a variable the list would capitalise"
-                ));
-            }
-            if keys.is_empty() {
-                continue;
-            }
-            if let Some(problem) = keys_problem(keys) {
-                out.push(format!(
-                    "section {title:?} row {number} keys {keys:?}: {problem}"
-                ));
-            }
-            if row.what.trim().is_empty() {
-                out.push(format!(
-                    "section {title:?} row {number} keys {keys:?}: blank description"
-                ));
-            }
-        }
+        shortcuts::check(section.title, &section.rows, &keys_problem, |problem| {
+            out.push(format!("{problem}"));
+        });
     }
     out
-}
-
-/// Whether `what`'s first word is one letter other than `a` or `A`: a
-/// key's name or a variable, which `sentence` would capitalise.
-fn letter_first(what: &str) -> bool {
-    let first = what.split_whitespace().next().unwrap_or_default();
-    let mut chars = first.chars();
-    matches!(
-        (chars.next(), chars.next()),
-        (Some(c), None) if c.is_ascii_alphabetic() && !c.eq_ignore_ascii_case(&'a')
-    )
 }
 
 /// One line of the list: a section's title, or a row as text.
