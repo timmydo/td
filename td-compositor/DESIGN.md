@@ -2275,6 +2275,28 @@ such layers a paint; a render must therefore not depend on what the
 frame held before, which a test checks over two frames of noise. Cost is
 the third, and it has a part of its own below.
 
+`wl_surface.set_opaque_region` is honoured. The region is double-buffered
+surface state like the input region: copied at the request, cached by a
+synchronized child, merged behind a held commit, and carried by the
+commit step itself rather than by a role's action, so an expired fence
+still applies it. The scene keeps each surface's region for as long as
+the `wl_surface` lives, whatever role it plays, and measures every
+buffer it stores against it (`InputRegion::covers`, at the surface
+origin). A buffer the region covers answers `Opacity::Opaque` and
+`pixel_is_opaque` for every alpha, as an `XRGB8888` one does: an opaque
+region is the client's promise, and Wayland leaves the artifacts of a
+false one to its client. A region that covers only part of the buffer
+changes nothing, which is `applications/hardware-rendering.md`'s rule
+that a buffer is opaque when its format has no alpha or its region
+covers it. `covers` is exact, or answers "not covered" once deciding
+would take more than 64 pieces of undecided area; a refused answer only
+blends what could have been copied, and a buffer whose format has no
+alpha is not measured at all. The region's operations count against the
+client's region quota with its input regions, as the dispatch thread
+holds them: the region the scene still applies while newer ones wait in
+the client's held commits is outside that count, at most two regions a
+surface beyond it.
+
 `ShmSnapshot::new` re-checks that the bytes are exactly `width * 4 * height`,
 that neither dimension is zero, and that the format is one of the two. All
 three are invariants something else already relies on rather than

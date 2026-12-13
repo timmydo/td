@@ -513,6 +513,11 @@ pub enum Opacity {
 /// gains kinds.
 pub struct Surface {
     buffer: SurfaceBuffer,
+    /// The surface's opaque region covers the whole buffer
+    /// (`wl_surface.set_opaque_region`), which the scene sets whenever the
+    /// region or the buffer changes. An opaque region is the client's
+    /// promise, so a covered buffer composites as `XRGB8888` does.
+    opaque_cover: bool,
 }
 
 impl Surface {
@@ -520,6 +525,7 @@ impl Surface {
     pub fn shm(snapshot: ShmSnapshot) -> Surface {
         Surface {
             buffer: SurfaceBuffer::Shm(snapshot),
+            opaque_cover: false,
         }
     }
 
@@ -531,6 +537,7 @@ impl Surface {
                 buffer,
                 _lease: lease,
             }),
+            opaque_cover: false,
         }
     }
 
@@ -604,6 +611,9 @@ impl Surface {
     /// fourccs with the same layout, so this is not answering for a value it
     /// has not met.
     pub fn pixel_is_opaque(&self, alpha: u8) -> bool {
+        if self.opaque_cover {
+            return true;
+        }
         match &self.buffer {
             SurfaceBuffer::Shm(shm) => {
                 shm.format == SHM_XRGB8888 || (shm.format == SHM_ARGB8888 && alpha == u8::MAX)
@@ -620,6 +630,19 @@ impl Surface {
     /// pixel is opaque exactly when its alpha byte is `u8::MAX`; the test
     /// `opacity_answers_as_pixel_is_opaque_does` holds the two together.
     pub fn opacity(&self) -> Opacity {
+        if self.opaque_cover {
+            return Opacity::Opaque;
+        }
+        self.format_opacity()
+    }
+
+    /// Whether the format alone makes every pixel opaque, whatever the
+    /// opaque region says.
+    pub(crate) fn format_is_opaque(&self) -> bool {
+        self.format_opacity() == Opacity::Opaque
+    }
+
+    fn format_opacity(&self) -> Opacity {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) if shm.format == SHM_XRGB8888 => Opacity::Opaque,
             SurfaceBuffer::Shm(_) => Opacity::Alpha,
@@ -628,6 +651,12 @@ impl Surface {
             }
             SurfaceBuffer::Dmabuf(_) => Opacity::Alpha,
         }
+    }
+
+    /// Record whether the surface's opaque region covers this buffer. The
+    /// scene's to call, from the region it holds for the surface.
+    pub(crate) fn set_opaque_cover(&mut self, covered: bool) {
+        self.opaque_cover = covered;
     }
 
     /// The pixels, tightly packed, if this kind of buffer has any without a
@@ -888,9 +917,20 @@ mod tests {
 
     #[test]
     fn opacity_answers_as_pixel_is_opaque_does() {
-        for format in [SHM_XRGB8888, SHM_ARGB8888] {
-            let surface = Surface::from_shm_pixels(1, 1, vec![0; 4], format).unwrap();
+        for (format, covered) in [
+            (SHM_XRGB8888, false),
+            (SHM_ARGB8888, false),
+            (SHM_XRGB8888, true),
+            (SHM_ARGB8888, true),
+        ] {
+            let mut surface = Surface::from_shm_pixels(1, 1, vec![0; 4], format).unwrap();
+            surface.set_opaque_cover(covered);
             let opacity = surface.opacity();
+            // A covered buffer is opaque whatever its format.
+            assert_eq!(
+                opacity == Opacity::Opaque,
+                covered || format == SHM_XRGB8888
+            );
             for alpha in 0..=u8::MAX {
                 let by_opacity = match opacity {
                     Opacity::Opaque => true,

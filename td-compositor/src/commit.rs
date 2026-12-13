@@ -131,6 +131,11 @@ pub(crate) struct SurfaceStep {
     /// Removed from the client's objects and reserved for delete_id when the
     /// step was decided.
     pub(crate) callbacks: Vec<u32>,
+    /// The surface's opaque region, present only when the commit changed
+    /// it: surface state whatever role the surface plays, so it is the
+    /// step's rather than an action's, and an expired fence still applies
+    /// it.
+    pub(crate) opaque_region: Option<Option<SharedInputRegion>>,
 }
 
 /// What one surface's commit does to the scene, by role. Input regions in
@@ -289,6 +294,10 @@ fn apply_surface(
             give_back(attached, sink)?;
         }
         return sink(CommitEffect::Callbacks(&mut step.callbacks));
+    }
+    // Before the buffer is stored, so the buffer is measured against it.
+    if let Some(region) = step.opaque_region.take() {
+        runtime.set_opaque_region(key, region)?;
     }
     match step.action {
         SurfaceAction::Nothing => {}
@@ -553,6 +562,9 @@ pub(crate) fn merge(
                 let (merged, replaced) = merged_action(first, second);
                 x.action = merged;
                 x.callbacks.append(&mut y.callbacks);
+                if y.opaque_region.is_some() {
+                    x.opaque_region = y.opaque_region.take();
+                }
                 if let Some(replaced) = replaced {
                     give_back(&replaced, sink)?;
                 }

@@ -553,6 +553,12 @@ struct SurfaceState {
     pending_buffer: Option<PendingBuffer>,
     pending_input_region: Option<Option<SharedInputRegion>>,
     input_region: Option<SharedInputRegion>,
+    /// `set_opaque_region` since the last commit; `Some(None)` is the
+    /// empty region.
+    pending_opaque_region: Option<Option<SharedInputRegion>>,
+    /// The region the last commit applied, which the scene holds too; kept
+    /// here for the region quota.
+    opaque_region: Option<SharedInputRegion>,
     frame_callbacks: Vec<u32>,
     role: Option<SurfaceRole>,
     /// Current pixels before a role exists, or while a permanent subsurface
@@ -579,6 +585,7 @@ struct CachedSurfaceCommit {
     read_whole: bool,
     pending_buffer: Option<PendingBuffer>,
     pending_input_region: Option<Option<SharedInputRegion>>,
+    pending_opaque_region: Option<Option<SharedInputRegion>>,
     frame_callbacks: Vec<u32>,
 }
 
@@ -587,6 +594,7 @@ struct CachedSurfaceCommit {
 struct PendingCommit {
     buffer: Option<PendingBuffer>,
     input_region: Option<Option<SharedInputRegion>>,
+    opaque_region: Option<Option<SharedInputRegion>>,
     frame_callbacks: Vec<u32>,
     /// An empty region reads the whole buffer.
     damage: DamageRegion,
@@ -4959,6 +4967,9 @@ impl Client {
             if state.pending_input_region.is_some() {
                 cached.pending_input_region = state.pending_input_region.take();
             }
+            if state.pending_opaque_region.is_some() {
+                cached.pending_opaque_region = state.pending_opaque_region.take();
+            }
             cached.pending_damage.union(&state.pending_damage);
             cached.read_whole |= read_whole;
             state.pending_damage = DamageRegion::default();
@@ -5012,6 +5023,7 @@ impl Client {
         let commit = PendingCommit {
             buffer: cached.pending_buffer,
             input_region: cached.pending_input_region,
+            opaque_region: cached.pending_opaque_region,
             frame_callbacks: cached.frame_callbacks,
             // An empty region reads the whole buffer.
             damage: if cached.read_whole {
@@ -5551,6 +5563,7 @@ impl Client {
         let commit = PendingCommit {
             buffer: state.pending_buffer.take(),
             input_region: state.pending_input_region.take(),
+            opaque_region: state.pending_opaque_region.take(),
             frame_callbacks: std::mem::take(&mut state.frame_callbacks),
             damage: std::mem::take(&mut state.pending_damage),
         };
@@ -5559,6 +5572,7 @@ impl Client {
             if let Some(Object::Surface(current)) = client.objects.get_mut(&id) {
                 current.pending_buffer = None;
                 current.pending_input_region = None;
+                current.pending_opaque_region = None;
                 current.pending_damage = DamageRegion::default();
                 current.frame_callbacks.clear();
             }
@@ -5739,9 +5753,13 @@ impl Client {
         let PendingCommit {
             buffer: pending_buffer,
             input_region: pending_input_region,
+            opaque_region,
             mut frame_callbacks,
             damage,
         } = commit;
+        if let Some(region) = &opaque_region {
+            state.opaque_region = region.as_ref().map(Arc::clone);
+        }
         let key = SurfaceKey {
             client: self.id,
             object: id,
@@ -5840,6 +5858,9 @@ impl Client {
                                 target,
                                 action: SurfaceAction::PopupDismiss { attached: None },
                                 callbacks: Vec::new(),
+                                // The commit goes on, and its own step
+                                // carries the region.
+                                opaque_region: None,
                             }));
                         } else {
                             // Inviting it back ends the dismissal. The flag
@@ -6190,15 +6211,20 @@ impl Client {
         }
         if let Some(Object::Surface(current)) = self.objects.get_mut(&id) {
             current.input_region = input_region;
+            current.opaque_region = state.opaque_region;
             current.inactive_contents = state.inactive_contents;
         }
-        if matches!(action, SurfaceAction::Nothing) && frame_callbacks.is_empty() {
+        if matches!(action, SurfaceAction::Nothing)
+            && frame_callbacks.is_empty()
+            && opaque_region.is_none()
+        {
             return Ok(());
         }
         steps.push(CommitStep::Surface(SurfaceStep {
             target,
             action,
             callbacks: std::mem::take(&mut frame_callbacks),
+            opaque_region,
         }));
         Ok(())
     }
@@ -6222,9 +6248,18 @@ impl Client {
                     if let Some(Some(region)) = &surface.pending_input_region {
                         count(region);
                     }
+                    if let Some(region) = &surface.opaque_region {
+                        count(region);
+                    }
+                    if let Some(Some(region)) = &surface.pending_opaque_region {
+                        count(region);
+                    }
                 }
                 Object::Subsurface { cached, .. } => {
                     if let Some(Some(region)) = &cached.pending_input_region {
+                        count(region);
+                    }
+                    if let Some(Some(region)) = &cached.pending_opaque_region {
                         count(region);
                     }
                 }
@@ -6524,12 +6559,21 @@ impl Client {
                     self.objects.insert(message.object, Object::Surface(state));
                     Ok(())
                 }
+                // Copied at the request, as the input region is, so a later
+                // change to the wl_region does not reach it.
                 4 => {
                     let region = args.u32()?;
                     args.finish()?;
-                    if region != 0 && !matches!(self.objects.get(&region), Some(Object::Region(_)))
-                    {
-                        return Err(format!("surface references non-region {region}"));
+                    let pending = if region == 0 {
+                        Some(None)
+                    } else {
+                        match self.objects.get(&region) {
+                            Some(Object::Region(region)) => Some(Some(Arc::clone(region))),
+                            _ => return Err(format!("surface references non-region {region}")),
+                        }
+                    };
+                    if let Some(Object::Surface(current)) = self.objects.get_mut(&message.object) {
+                        current.pending_opaque_region = pending;
                     }
                     Ok(())
                 }
@@ -8900,6 +8944,7 @@ mod tests {
             let commit = PendingCommit {
                 buffer: state.pending_buffer.take(),
                 input_region: state.pending_input_region.take(),
+                opaque_region: state.pending_opaque_region.take(),
                 frame_callbacks: std::mem::take(&mut state.frame_callbacks),
                 damage: std::mem::take(&mut state.pending_damage),
             };
@@ -15834,6 +15879,7 @@ mod tests {
             let commit = PendingCommit {
                 buffer: state.pending_buffer.take(),
                 input_region: state.pending_input_region.take(),
+                opaque_region: state.pending_opaque_region.take(),
                 frame_callbacks: std::mem::take(&mut state.frame_callbacks),
                 damage: std::mem::take(&mut state.pending_damage),
             };
@@ -16185,6 +16231,280 @@ mod tests {
 
     fn signal(fence: &mut std::io::PipeWriter) {
         fence.write_all(b"x").unwrap();
+    }
+
+    /// An ARGB8888 buffer, 1x1 over the fixture pool's first pixel, whose
+    /// alpha byte is zero.
+    fn insert_argb_buffer(client: &mut Client, object: u32, pool_path: &Path) {
+        client
+            .insert(
+                object,
+                Object::Buffer(Buffer {
+                    serial: u64::from(object),
+                    file: Arc::new(File::open(pool_path).unwrap()),
+                    pool_charge: Arc::new(AtomicUsize::new(4)),
+                    offset: 0,
+                    width: 1,
+                    height: 1,
+                    stride: 4,
+                    format: SHM_ARGB8888,
+                }),
+            )
+            .unwrap();
+    }
+
+    fn set_opaque_region(client: &mut Client, surface: u32, region: u32) {
+        let mut body = wire::Builder::new();
+        body.u32(region);
+        client
+            .dispatch(request(surface, 4, body).unwrap(), &mut VecDeque::new())
+            .unwrap();
+    }
+
+    fn region_add(client: &mut Client, region: u32, rect: [i32; 4]) {
+        let mut body = wire::Builder::new();
+        for value in rect {
+            body.i32(value);
+        }
+        client
+            .dispatch(request(region, 1, body).unwrap(), &mut VecDeque::new())
+            .unwrap();
+    }
+
+    /// `set_opaque_region` is double-buffered state: copied at the request,
+    /// cached by a synchronized child until its parent commits, and an
+    /// ARGB8888 buffer it covers composites opaque. A region that does not
+    /// cover the buffer, or none, leaves it blending.
+    #[test]
+    fn an_opaque_region_covering_the_buffer_makes_it_opaque() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("opaque-region");
+        let child = SurfaceKey {
+            client: 88,
+            object: 6,
+        };
+        insert_argb_buffer(&mut client, 43, &pool_path);
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        commit_surface_request(&mut client, 5);
+        client
+            .insert(70, Object::Region(Arc::new(InputRegion::new())))
+            .unwrap();
+        region_add(&mut client, 70, [0, 0, 1, 1]);
+        attach_surface(&mut client, 6, 43).unwrap();
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        assert_eq!(
+            runtime.lock().unwrap().surface_opacity(child),
+            Some(crate::buffer::Opacity::Alpha)
+        );
+
+        // Synchronized: the child's commit caches the region.
+        set_opaque_region(&mut client, 6, 70);
+        // Copied at the request: a later change to the wl_region is not
+        // the surface's.
+        region_add(&mut client, 70, [5, 5, 1, 1]);
+        commit_surface_request(&mut client, 6);
+        assert_eq!(
+            runtime.lock().unwrap().surface_opacity(child),
+            Some(crate::buffer::Opacity::Alpha),
+            "applied before the parent's commit"
+        );
+        commit_surface_request(&mut client, 5);
+        assert_eq!(
+            runtime.lock().unwrap().surface_opacity(child),
+            Some(crate::buffer::Opacity::Opaque)
+        );
+
+        // A wider buffer the region does not cover blends again.
+        client
+            .insert(
+                44,
+                Object::Buffer(Buffer {
+                    serial: 44,
+                    file: Arc::new(File::open(&pool_path).unwrap()),
+                    pool_charge: Arc::new(AtomicUsize::new(8)),
+                    offset: 0,
+                    width: 2,
+                    height: 1,
+                    stride: 8,
+                    format: SHM_ARGB8888,
+                }),
+            )
+            .unwrap();
+        attach_surface(&mut client, 6, 44).unwrap();
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        assert_eq!(
+            runtime.lock().unwrap().surface_opacity(child),
+            Some(crate::buffer::Opacity::Alpha)
+        );
+        attach_surface(&mut client, 6, 43).unwrap();
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        assert_eq!(
+            runtime.lock().unwrap().surface_opacity(child),
+            Some(crate::buffer::Opacity::Opaque),
+            "the region outlives a buffer it did not cover"
+        );
+
+        // The empty region.
+        set_opaque_region(&mut client, 6, 0);
+        commit_surface_request(&mut client, 6);
+        commit_surface_request(&mut client, 5);
+        assert_eq!(
+            runtime.lock().unwrap().surface_opacity(child),
+            Some(crate::buffer::Opacity::Alpha)
+        );
+
+        // A role-less surface's region is surface state: its copy, moved
+        // into the scene by a new wl_subsurface, is measured against it.
+        set_opaque_region(&mut client, 7, 70);
+        attach_surface(&mut client, 7, 43).unwrap();
+        commit_surface_request(&mut client, 7);
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        commit_surface_request(&mut client, 5);
+        assert_eq!(
+            runtime.lock().unwrap().surface_opacity(SurfaceKey {
+                client: 88,
+                object: 7,
+            }),
+            Some(crate::buffer::Opacity::Opaque)
+        );
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A region change queued behind a held commit applies with it, and a
+    /// later state-only commit that merges into the queue keeps it.
+    #[test]
+    fn an_opaque_region_survives_a_merge_behind_a_held_commit() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("opaque-merge", 4096);
+        let other = SurfaceKey {
+            client: 88,
+            object: 7,
+        };
+        insert_argb_buffer(&mut client, 43, &pool_path);
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        client
+            .dispatch(
+                request(31, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        commit_surface_request(&mut client, 5);
+        attach_surface(&mut client, 7, 43).unwrap();
+        commit_surface_request(&mut client, 7);
+        client
+            .insert(70, Object::Region(Arc::new(InputRegion::new())))
+            .unwrap();
+        region_add(&mut client, 70, [0, 0, 1, 1]);
+
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        // Queued, then the region merged into it, then a state-only commit
+        // (its frame callback makes it a step) merged after it.
+        frame(&mut client, 7, 80);
+        commit_surface_request(&mut client, 7);
+        set_opaque_region(&mut client, 7, 70);
+        commit_surface_request(&mut client, 7);
+        frame(&mut client, 7, 81);
+        commit_surface_request(&mut client, 7);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.held_commits(88), 2);
+        assert_eq!(
+            locked.surface_opacity(other),
+            Some(crate::buffer::Opacity::Alpha)
+        );
+        signal(&mut fence);
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(
+            locked.surface_opacity(other),
+            Some(crate::buffer::Opacity::Opaque)
+        );
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// An expired fence strips only the buffer: the region its commit
+    /// changed still applies, so the surface's next buffer is measured
+    /// against it.
+    #[test]
+    fn an_expired_fence_still_applies_the_opaque_region() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("opaque-expiry", 4096);
+        let child = SurfaceKey {
+            client: 88,
+            object: 6,
+        };
+        insert_argb_buffer(&mut client, 43, &pool_path);
+        client
+            .insert(70, Object::Region(Arc::new(InputRegion::new())))
+            .unwrap();
+        region_add(&mut client, 70, [0, 0, 1, 1]);
+        let _fence = test_fence(&mut client);
+        set_opaque_region(&mut client, 6, 70);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        let late = Instant::now() + crate::fence::FENCE_BOUND + Duration::from_secs(1);
+        runtime.lock().unwrap().poll_fences(late);
+        assert_eq!(runtime.lock().unwrap().surface_size(child), None);
+        attach_surface(&mut client, 6, 43).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(
+            runtime.lock().unwrap().surface_opacity(child),
+            Some(crate::buffer::Opacity::Opaque)
+        );
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A destroyed wl_surface takes its region with it: a new surface on
+    /// the same id starts with none.
+    #[test]
+    fn a_destroyed_surface_forgets_its_opaque_region() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("opaque-destroy");
+        let key = SurfaceKey {
+            client: 88,
+            object: 7,
+        };
+        insert_argb_buffer(&mut client, 43, &pool_path);
+        client
+            .insert(70, Object::Region(Arc::new(InputRegion::new())))
+            .unwrap();
+        region_add(&mut client, 70, [0, 0, 1, 1]);
+        set_opaque_region(&mut client, 7, 70);
+        attach_surface(&mut client, 7, 43).unwrap();
+        commit_surface_request(&mut client, 7);
+        client
+            .dispatch(
+                request(7, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        client
+            .insert(7, Object::Surface(SurfaceState::default()))
+            .unwrap();
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        client
+            .dispatch(
+                request(31, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        commit_surface_request(&mut client, 5);
+        attach_surface(&mut client, 7, 43).unwrap();
+        commit_surface_request(&mut client, 7);
+        assert_eq!(
+            runtime.lock().unwrap().surface_opacity(key),
+            Some(crate::buffer::Opacity::Alpha)
+        );
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
     }
 
     /// A dmabuf commit whose fence has not signalled is held: nothing

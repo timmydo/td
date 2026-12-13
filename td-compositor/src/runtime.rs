@@ -1494,6 +1494,7 @@ impl Runtime {
     /// so the table holds one entry per live surface; every generation a
     /// step recorded for it is one no later surface on the key is given.
     pub(crate) fn forget_surface(&mut self, key: SurfaceKey) {
+        self.scene.forget_opaque_region(key);
         self.surface_generations.remove(&key);
         self.read_whole.retain(|owed| *owed != key);
     }
@@ -3256,6 +3257,11 @@ impl Runtime {
         self.scene.surface(key)?.linear_bytes()
     }
 
+    #[cfg(test)]
+    pub(crate) fn surface_opacity(&self, key: SurfaceKey) -> Option<crate::buffer::Opacity> {
+        Some(self.scene.surface(key)?.opacity())
+    }
+
     /// Hand `read` the bytes of `key`'s current surface when the copy it
     /// makes has the same geometry and format, so they are overwritten in
     /// place; `None` when the copy needs storage of its own. A dismissed
@@ -3431,6 +3437,21 @@ impl Runtime {
             self.settle(false)?;
         }
         Ok(surface)
+    }
+
+    /// A commit's new opaque region for `key`, before the commit's buffer
+    /// is stored, so the buffer is measured against it. Repaints when a
+    /// stored buffer's opacity changed, since an `ARGB8888` buffer the
+    /// region covers composites opaque.
+    pub fn set_opaque_region(
+        &mut self,
+        key: SurfaceKey,
+        region: Option<SharedInputRegion>,
+    ) -> Result<(), String> {
+        if self.scene.set_opaque_region(key, region) {
+            return self.settle(false);
+        }
+        Ok(())
     }
 
     pub fn replace_inactive_surface(

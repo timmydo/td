@@ -38,6 +38,9 @@ const MAX_SCENE_BYTES: usize = 128 * 1024 * 1024;
 /// each buffer once however many surfaces show it (`Runtime::lease_dmabuf`).
 pub(crate) const MAX_SCENE_DEVICE_BYTES: usize = 4 * MAX_SCENE_BYTES;
 pub const MAX_INPUT_REGION_OPERATIONS: usize = 256;
+/// Pieces of still-undecided area `InputRegion::covers` keeps before it
+/// answers "not covered" rather than keep working.
+const MAX_COVER_PIECES: usize = 64;
 /// Longer than any title bar can show at any plausible width, and short
 /// enough that a client cannot spend the compositor's memory on one. Counted
 /// in CHARACTERS rather than bytes so the truncation cannot split a UTF-8
@@ -365,6 +368,77 @@ impl InputRegion {
             height,
         });
         true
+    }
+
+    /// Whether the region covers every pixel of a `width` by `height`
+    /// buffer at the surface origin. Exact, or a refusal when the answer
+    /// would take more than `MAX_COVER_PIECES` pieces of uncovered area to
+    /// work out: a region is the client's hint, and a buffer read as not
+    /// covered is drawn correctly, only by blending.
+    ///
+    /// The operations are walked from the last: a later one decides every
+    /// pixel it touches. What is still undecided is a set of rectangles; a
+    /// subtraction meeting any of it leaves a pixel uncovered, an addition
+    /// decides what it overlaps as covered.
+    pub(crate) fn covers(&self, width: usize, height: usize) -> bool {
+        let (Ok(width), Ok(height)) = (i64::try_from(width), i64::try_from(height)) else {
+            return false;
+        };
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let mut front = [(0i64, 0i64, 0i64, 0i64); MAX_COVER_PIECES];
+        let mut back = [(0i64, 0i64, 0i64, 0i64); MAX_COVER_PIECES];
+        if let Some(first) = front.first_mut() {
+            *first = (0, 0, width, height);
+        }
+        let mut pieces = 1usize;
+        // Swapped by reference, so the walk copies no arrays.
+        let (mut undecided, mut next) = (&mut front, &mut back);
+        for operation in self.operations.iter().rev() {
+            let left = i64::from(operation.x);
+            let top = i64::from(operation.y);
+            let right = left.saturating_add(i64::from(operation.width));
+            let bottom = top.saturating_add(i64::from(operation.height));
+            let mut kept = 0usize;
+            for &(x0, y0, x1, y1) in undecided.get(..pieces).unwrap_or(&[]) {
+                let overlaps = left < x1 && right > x0 && top < y1 && bottom > y0;
+                if !overlaps {
+                    let Some(slot) = next.get_mut(kept) else {
+                        return false;
+                    };
+                    *slot = (x0, y0, x1, y1);
+                    kept += 1;
+                    continue;
+                }
+                if !operation.add {
+                    return false;
+                }
+                // What of the piece lies outside the addition: above,
+                // below, then left and right of it within its rows.
+                let (mid0, mid1) = (y0.max(top), y1.min(bottom));
+                for rest in [
+                    (x0, y0, x1, mid0),
+                    (x0, mid1, x1, y1),
+                    (x0, mid0, x1.min(left), mid1),
+                    (x0.max(right), mid0, x1, mid1),
+                ] {
+                    if rest.0 < rest.2 && rest.1 < rest.3 {
+                        let Some(slot) = next.get_mut(kept) else {
+                            return false;
+                        };
+                        *slot = rest;
+                        kept += 1;
+                    }
+                }
+            }
+            std::mem::swap(&mut undecided, &mut next);
+            pieces = kept;
+            if pieces == 0 {
+                return true;
+            }
+        }
+        false
     }
 
     fn contains(&self, x: i32, y: i32) -> bool {
@@ -843,6 +917,10 @@ pub struct Scene {
     pub(crate) viewport: Option<crate::desktop_viewport::Viewport>,
     surfaces: BTreeMap<SurfaceKey, Surface>,
     input_regions: BTreeMap<SurfaceKey, SharedInputRegion>,
+    /// Each surface's opaque region, for as long as the wl_surface lives:
+    /// surface state that outlasts a role and a buffer, so each buffer
+    /// stored is measured against it (`Surface::set_opaque_cover`).
+    opaque_regions: BTreeMap<SurfaceKey, SharedInputRegion>,
     /// What each toplevel says its own bounds are, for the surfaces whose
     /// clients have said. Its lifetime is the xdg_surface OBJECT's, like a
     /// title and unlike an input region: a client sets it once at startup and
@@ -983,6 +1061,7 @@ impl Scene {
             viewport: None,
             surfaces: BTreeMap::new(),
             input_regions: BTreeMap::new(),
+            opaque_regions: BTreeMap::new(),
             geometries: BTreeMap::new(),
             popups: BTreeMap::new(),
             popup_order: 0,
@@ -1699,6 +1778,8 @@ impl Scene {
                 "subsurface inactive charge reservation does not match its image".to_string(),
             );
         }
+        let mut surface = surface;
+        surface.set_opaque_cover(self.opaque_covers(key, &surface));
         self.surfaces.insert(key, surface);
         Ok(())
     }
@@ -2107,9 +2188,53 @@ impl Scene {
         if !next.fits(ceiling) {
             return Err(scene_ceiling_refusal(next, ceiling));
         }
+        let mut surface = surface;
+        surface.set_opaque_cover(self.opaque_covers(key, &surface));
         self.surfaces.insert(key, surface);
         self.surface_charge = next;
         Ok(is_new)
+    }
+
+    /// Whether `key`'s opaque region covers `surface`'s buffer. Not
+    /// measured for a buffer whose format has no alpha, where the answer
+    /// changes nothing.
+    fn opaque_covers(&self, key: SurfaceKey, surface: &Surface) -> bool {
+        self.opaque_regions.get(&key).is_some_and(|region| {
+            !surface.format_is_opaque() && region.covers(surface.width(), surface.height())
+        })
+    }
+
+    /// A commit's new opaque region for `key`, which holds whatever role
+    /// the surface plays or none; `None` is the protocol's empty region.
+    /// Answers whether a stored buffer's opacity changed.
+    pub fn set_opaque_region(
+        &mut self,
+        key: SurfaceKey,
+        region: Option<SharedInputRegion>,
+    ) -> bool {
+        match region {
+            Some(region) => self.opaque_regions.insert(key, region),
+            None => self.opaque_regions.remove(&key),
+        };
+        let Some(covered) = self
+            .surfaces
+            .get(&key)
+            .map(|surface| self.opaque_covers(key, surface))
+        else {
+            return false;
+        };
+        let Some(surface) = self.surfaces.get_mut(&key) else {
+            return false;
+        };
+        let before = surface.opacity();
+        surface.set_opaque_cover(covered);
+        before != surface.opacity()
+    }
+
+    /// The `wl_surface` named `key` was destroyed, and its opaque region
+    /// with it.
+    pub fn forget_opaque_region(&mut self, key: SurfaceKey) {
+        self.opaque_regions.remove(&key);
     }
 
     pub fn set_input_region(&mut self, key: SurfaceKey, region: Option<SharedInputRegion>) -> bool {
@@ -2409,6 +2534,7 @@ impl Scene {
             true
         });
         self.input_regions.retain(|key, _| key.client != client);
+        self.opaque_regions.retain(|key, _| key.client != client);
         self.geometries.retain(|key, _| key.client != client);
         self.popups.retain(|key, _| key.client != client);
         self.subsurfaces
@@ -8810,6 +8936,58 @@ mod tests {
         assert_eq!(scene.mapped_subsurface_root(content), Some(root));
         scene.detach_subsurface(middle);
         assert_eq!(scene.mapped_subsurface_root(content), None);
+    }
+
+    /// `covers` is exact over additions, subtractions and their order, and
+    /// answers "not covered" — blending, never wrong pixels — rather than
+    /// work past its bound.
+    #[test]
+    fn a_region_covers_a_buffer_exactly_or_says_it_does_not() {
+        let region = |operations: &[(bool, [i32; 4])]| {
+            let mut region = InputRegion::new();
+            for (add, [x, y, width, height]) in operations {
+                if *add {
+                    region.add(*x, *y, *width, *height);
+                } else {
+                    region.subtract(*x, *y, *width, *height);
+                }
+            }
+            region
+        };
+        assert!(region(&[(true, [0, 0, 10, 10])]).covers(10, 10));
+        assert!(region(&[(true, [-5, -5, 20, 20])]).covers(10, 10));
+        assert!(!region(&[(true, [0, 0, 10, 9])]).covers(10, 10));
+        assert!(!region(&[(true, [1, 0, 10, 10])]).covers(10, 10));
+        assert!(!InputRegion::new().covers(10, 10));
+        // Two additions tiling the buffer, in either order.
+        assert!(region(&[(true, [0, 0, 5, 10]), (true, [5, 0, 5, 10])]).covers(10, 10));
+        assert!(region(&[(true, [5, 0, 5, 10]), (true, [0, 0, 5, 10])]).covers(10, 10));
+        // A hole, then the same hole filled by a later addition.
+        let holed = [(true, [0, 0, 10, 10]), (false, [4, 4, 1, 1])];
+        assert!(!region(&holed).covers(10, 10));
+        let mut filled = holed.to_vec();
+        filled.push((true, [4, 4, 1, 1]));
+        assert!(region(&filled).covers(10, 10));
+        // A subtraction outside the buffer takes nothing from it.
+        assert!(region(&[(true, [0, 0, 10, 10]), (false, [10, 0, 5, 5])]).covers(10, 10));
+        // A subtraction a later addition entirely covers is overridden.
+        assert!(region(&[(false, [0, 0, 10, 10]), (true, [0, 0, 10, 10])]).covers(10, 10));
+        // A checkerboard of one-pixel additions needs more undecided pieces
+        // than the bound keeps: answered "not covered", though it covers.
+        // The light squares are added last, so they are walked first and
+        // leave the dark ones as scattered pieces.
+        let mut checkers = Vec::new();
+        for light in [false, true] {
+            for y in 0..12 {
+                for x in 0..12 {
+                    if ((x + y) % 2 == 0) == light {
+                        checkers.push((true, [x, y, 1, 1]));
+                    }
+                }
+            }
+        }
+        assert!(!region(&checkers).covers(12, 12));
+        assert!(region(&checkers).covers(2, 2), "small enough to decide");
     }
 
     #[test]
