@@ -304,6 +304,11 @@ pub fn recipe() -> Recipe {
             "{src}/td-tpm/src/session.rs",
             include_str!("../../../td-tpm/src/session.rs"),
         ),
+        // Named by lib.rs's #[path] for its tests; the rlib leaves it out.
+        (
+            "{src}/td-tpm/src/tests/emulator.rs",
+            include_str!("../../../td-tpm/src/tests/emulator.rs"),
+        ),
     ] {
         steps.push(Step::WriteFile {
             path: path.into(),

@@ -447,78 +447,44 @@ pub(crate) mod tests {
         }
     }
 
-    /// td's own TPM in process (td-vtpm/DESIGN.md): a TPM no other test
-    /// shares, driven by the host's entropy and a clock that stands still.
-    /// td-secret's recipe, which compiles these tests with rustc and stages
-    /// no td-vtpm, leaves it and its oracles out with `--cfg
-    /// td_secret_no_vtpm`.
+    /// td's own TPM in process, td-vtpm's host simulator (td-vtpm/DESIGN.md,
+    /// "On the host"): a TPM no other test shares. td-secret's recipe,
+    /// which compiles these tests with rustc and stages no td-vtpm, leaves
+    /// it and its oracles out with `--cfg td_secret_no_vtpm`.
     #[cfg(not(td_secret_no_vtpm))]
     mod emulator {
         use super::super::Client;
         use std::cell::RefCell;
-        use std::fs::File;
-        use std::io::Read;
         use std::rc::Rc;
         use td_tpm::Transport;
-        use td_vtpm::{Environment, Tpm, RESPONSE_MAX, STATE_MAX};
-
-        const STARTUP: u32 = 0x144;
-
-        struct Host;
-        impl Environment for Host {
-            fn random(&mut self, out: &mut [u8]) {
-                File::open("/dev/urandom")
-                    .and_then(|mut device| device.read_exact(out))
-                    .unwrap();
-            }
-
-            fn milliseconds(&mut self) -> u64 {
-                0
-            }
-        }
+        use td_vtpm::host::Simulator;
+        use td_vtpm::RESPONSE_MAX;
 
         /// A transport into an emulator's TPM.
-        pub(crate) struct InProcess(Rc<RefCell<Tpm>>);
+        pub(crate) struct InProcess(Rc<RefCell<Simulator>>);
         impl Transport for InProcess {
             fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
                 let mut response = [0; RESPONSE_MAX];
                 let len = self
                     .0
                     .borrow_mut()
-                    .execute(&mut Host, 0, command, &mut response);
+                    .execute(command, &mut response)
+                    .map_err(|e| e.to_string())?;
                 Ok(response[..len].to_vec())
             }
         }
 
-        pub(crate) struct Emulator(Rc<RefCell<Tpm>>);
+        pub(crate) struct Emulator(Rc<RefCell<Simulator>>);
         impl Emulator {
             /// A newly manufactured TPM, started.
             pub(crate) fn start() -> Self {
-                let emulator = Self(Rc::new(RefCell::new(Tpm::manufacture(&mut Host))));
-                emulator.startup();
-                emulator
+                Self(Rc::new(RefCell::new(Simulator::manufacture().unwrap())))
             }
 
-            fn startup(&self) {
-                let (_, out) = self
-                    .client()
-                    .0
-                    .call(STARTUP, &[], None, &[0, 0], false)
-                    .unwrap();
-                assert!(out.is_empty());
-            }
-
-            /// A power cycle: the TPM rebuilt from its non-volatile state
-            /// and started, its PCRs at reset. The cycle is orderly only
-            /// after the test's own TPM2_Shutdown.
-            pub(crate) fn restart(&self) {
-                {
-                    let mut tpm = self.0.borrow_mut();
-                    let mut state = [0; STATE_MAX];
-                    let len = tpm.save(&mut state).unwrap();
-                    *tpm = Tpm::restore(&state[..len]).unwrap();
-                }
-                self.startup();
+            /// A power cycle, its PCRs at reset; orderly only after the
+            /// test's own TPM2_Shutdown.
+            pub(crate) fn restart(&mut self) {
+                self.0.borrow_mut().restart().unwrap();
             }
 
             pub(crate) fn client(&self) -> Client<InProcess> {
@@ -1117,7 +1083,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg(not(td_secret_no_vtpm))]
     fn emulator_metadata_binding_survives_restart_and_refuses_substitution() {
-        let emulator = Emulator::start();
+        let mut emulator = Emulator::start();
         emulator.extend(&[7; 32]);
         let original = crypto::digest(b"test token metadata: primary A, recovery B, uid 1000");
         let key = emulator
@@ -1204,7 +1170,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg(not(td_secret_no_vtpm))]
     fn emulator_seals_reboots_and_refuses_changed_platform_or_tpm() {
-        let emulator = Emulator::start();
+        let mut emulator = Emulator::start();
         let pcrs = Pcrs::parse("7").unwrap();
         assert!(
             emulator.client().seal(1000, pcrs, &[42; 32]).is_err(),

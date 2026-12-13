@@ -1284,73 +1284,42 @@ mod tests {
         assert_ne!(*first.expose(), [0; SECRET_LEN]);
     }
 
-    /// td's own TPM in process (td-vtpm/DESIGN.md), the oracle these
-    /// `emulator_` tests run against with every `cargo test`: a TPM no
-    /// other test shares, driven by the host's entropy and a clock that
-    /// stands still.
+    /// td's own TPM in process, td-vtpm's host simulator (td-vtpm/DESIGN.md,
+    /// "On the host"), the oracle these `emulator_` tests run against with
+    /// every `cargo test`: a TPM no other test shares.
     pub(crate) mod emulator {
         use super::*;
-        use std::fs::File;
-        use td_vtpm::{Environment, Tpm, RESPONSE_MAX, STATE_MAX};
-
-        const STARTUP: u32 = 0x144;
-
-        struct Host;
-        impl Environment for Host {
-            fn random(&mut self, out: &mut [u8]) {
-                File::open("/dev/urandom")
-                    .and_then(|mut device| device.read_exact(out))
-                    .unwrap();
-            }
-
-            fn milliseconds(&mut self) -> u64 {
-                0
-            }
-        }
+        use td_vtpm::host::Simulator;
+        use td_vtpm::RESPONSE_MAX;
 
         /// A transport into an emulator's TPM.
-        pub(crate) struct InProcess(Rc<RefCell<Tpm>>);
+        pub(crate) struct InProcess(Rc<RefCell<Simulator>>);
         impl Transport for InProcess {
             fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
                 let mut response = [0; RESPONSE_MAX];
                 let len = self
                     .0
                     .borrow_mut()
-                    .execute(&mut Host, 0, command, &mut response);
+                    .execute(command, &mut response)
+                    .map_err(|e| e.to_string())?;
                 Ok(response[..len].to_vec())
             }
         }
 
-        /// A handle on one TPM; a clone is another handle on the same one.
+        /// A handle on one TPM; a clone is another handle on the same one,
+        /// as the release oracle's disk model needs.
         #[derive(Clone)]
-        pub(crate) struct Emulator(Rc<RefCell<Tpm>>);
+        pub(crate) struct Emulator(Rc<RefCell<Simulator>>);
         impl Emulator {
             /// A newly manufactured TPM, started.
             pub(crate) fn start() -> Self {
-                let emulator = Self(Rc::new(RefCell::new(Tpm::manufacture(&mut Host))));
-                emulator.startup();
-                emulator
-            }
-
-            fn startup(&self) {
-                let (_, out) = self
-                    .client()
-                    .call(STARTUP, &[], None, &[0, 0], false)
-                    .unwrap();
-                assert!(out.is_empty());
+                Self(Rc::new(RefCell::new(Simulator::manufacture().unwrap())))
             }
 
             /// A platform reset without an orderly shutdown, as a power
-            /// cut is: the TPM rebuilt from its non-volatile state and
-            /// started, its PCRs at reset.
+            /// cut is: its PCRs at reset.
             pub(crate) fn restart(&mut self) {
-                {
-                    let mut tpm = self.0.borrow_mut();
-                    let mut state = [0; STATE_MAX];
-                    let len = tpm.save(&mut state).unwrap();
-                    *tpm = Tpm::restore(&state[..len]).unwrap();
-                }
-                self.startup();
+                self.0.borrow_mut().restart().unwrap();
             }
 
             pub(crate) fn client(&self) -> Client<InProcess> {

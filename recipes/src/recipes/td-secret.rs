@@ -3,8 +3,13 @@ use crate::types::{Recipe, Step};
 const LIB_RS: &str = include_str!("../../../td-secret/src/lib.rs");
 const MAIN_RS: &str = include_str!("../../../td-secret/src/main.rs");
 /// The TPM 2.0 client crate td-secret depends on (td-tpm/DESIGN.md), its
-/// test-only emulator oracle included.
+/// test-only emulator oracle included: lib.rs names it by `#[path]`,
+/// though `--cfg td_tpm_no_vtpm` leaves it uncompiled here.
 const TPM_SOURCES: &[(&str, &str)] = &[
+    (
+        "{src}/td-tpm/src/tests/emulator.rs",
+        include_str!("../../../td-tpm/src/tests/emulator.rs"),
+    ),
     (
         "{src}/td-tpm/src/lib.rs",
         include_str!("../../../td-tpm/src/lib.rs"),

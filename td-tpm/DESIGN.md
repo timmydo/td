@@ -400,11 +400,13 @@ another command's not, and an authorization code from a command before
 the lockout one not typed as the lockout's.
 
 Oracles against td's own TPM, td-vtpm, run in process through the
-client's `Transport` with every `cargo test` (`emulator_tests.rs`;
-td-vtpm is a dev-dependency). Each starts a newly manufactured TPM, so
-no two share one; a restart is an orderly Shutdown, the TPM rebuilt
-from its saved state, and Startup; the host's entropy and a clock the
-test advances drive it, so the lockout tests pass time without waiting.
+client's `Transport` with every `cargo test` (`src/tests/emulator.rs`;
+td-vtpm is a dev-dependency), over td-vtpm's host simulator
+(td-vtpm/DESIGN.md, "On the host"). Each starts a newly manufactured
+TPM, so no two share one; a restart is an orderly Shutdown, the TPM
+rebuilt from its saved state, and Startup; the host's entropy and a
+clock the test advances drive it, so the lockout tests pass time
+without waiting.
 td-secret's recipe, which compiles these tests with rustc and stages
 no td-vtpm, leaves the module out with `--cfg td_tpm_no_vtpm`.
 

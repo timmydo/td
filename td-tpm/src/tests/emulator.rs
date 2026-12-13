@@ -5,12 +5,11 @@
 use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
-use td_vtpm::{Environment, Tpm, RESPONSE_MAX, STATE_MAX};
+use td_vtpm::host::Simulator;
+use td_vtpm::RESPONSE_MAX;
 
 use crate::lockout::{change_auth, Request};
 
-const STARTUP: u32 = 0x144;
-const SHUTDOWN: u32 = 0x145;
 const CLEAR_CONTROL: u32 = 0x127;
 /// TPM_RC_AUTH_UNAVAILABLE: a policy session for an empty authPolicy.
 const RC_AUTH_UNAVAILABLE: u32 = 0x12f;
@@ -21,29 +20,10 @@ const TD_PARAMETERS: DaParameters = DaParameters {
     lockout_recovery: 86400,
 };
 
-/// The host's entropy, and a clock in milliseconds the test advances, so
-/// the lockout tests pass time without waiting for it.
-struct Host(u64);
-impl Environment for Host {
-    fn random(&mut self, out: &mut [u8]) {
-        File::open("/dev/urandom")
-            .and_then(|mut device| device.read_exact(out))
-            .unwrap();
-    }
-
-    fn milliseconds(&mut self) -> u64 {
-        self.0
-    }
-}
-
-struct Shared {
-    tpm: Tpm,
-    host: Host,
-}
-
-/// A transport into the in-process TPM, recording every command code.
+/// A transport into the in-process TPM (td-vtpm's host simulator),
+/// recording every command code.
 struct InProcess {
-    shared: Rc<RefCell<Shared>>,
+    simulator: Rc<RefCell<Simulator>>,
     codes: Rc<RefCell<Vec<u32>>>,
 }
 impl Transport for InProcess {
@@ -53,49 +33,39 @@ impl Transport for InProcess {
                 .borrow_mut()
                 .push(u32::from_be_bytes(code.try_into().unwrap()));
         }
-        let mut shared = self.shared.borrow_mut();
-        let Shared { tpm, host } = &mut *shared;
         let mut response = [0u8; RESPONSE_MAX];
-        let len = tpm.execute(host, 0, command, &mut response);
+        let len = self
+            .simulator
+            .borrow_mut()
+            .execute(command, &mut response)
+            .map_err(|e| e.to_string())?;
         Ok(response[..len].to_vec())
     }
 }
 
 struct Emulator {
-    shared: Rc<RefCell<Shared>>,
+    simulator: Rc<RefCell<Simulator>>,
     codes: Rc<RefCell<Vec<u32>>>,
 }
 
 impl Emulator {
-    /// Passes `milliseconds` of TPM time.
+    /// Passes `milliseconds` of TPM time, so the lockout tests pass time
+    /// without waiting for it.
     fn advance(&self, milliseconds: u64) {
-        self.shared.borrow_mut().host.0 += milliseconds;
+        self.simulator.borrow_mut().advance(milliseconds);
     }
 
     /// A newly manufactured TPM, started: one no other test shares.
     fn start() -> Self {
-        let mut host = Host(0);
-        let tpm = Tpm::manufacture(&mut host);
-        let emulator = Self {
-            shared: Rc::new(RefCell::new(Shared { tpm, host })),
+        Self {
+            simulator: Rc::new(RefCell::new(Simulator::manufacture().unwrap())),
             codes: Rc::default(),
-        };
-        emulator.startup();
-        emulator
-    }
-
-    fn startup(&self) {
-        let (_, out) = self
-            .client()
-            .call(STARTUP, &[], None, &[0, 0], false)
-            .unwrap();
-        assert!(out.is_empty());
-        self.codes();
+        }
     }
 
     fn client(&self) -> Client<InProcess> {
         Client::new(InProcess {
-            shared: self.shared.clone(),
+            simulator: self.simulator.clone(),
             codes: self.codes.clone(),
         })
     }
@@ -108,18 +78,9 @@ impl Emulator {
     /// An orderly TPM2_Shutdown(CLEAR), then the TPM rebuilt from its
     /// saved state and started: a reboot, its PCRs at reset.
     fn restart(&mut self) {
-        let (_, out) = self
-            .client()
-            .call(SHUTDOWN, &[], None, &[0, 0], false)
-            .unwrap();
-        assert!(out.is_empty());
-        {
-            let mut shared = self.shared.borrow_mut();
-            let mut state = [0u8; STATE_MAX];
-            let len = shared.tpm.save(&mut state).unwrap();
-            shared.tpm = Tpm::restore(&state[..len]).unwrap();
-        }
-        self.startup();
+        let mut simulator = self.simulator.borrow_mut();
+        simulator.shutdown().unwrap();
+        simulator.restart().unwrap();
     }
 
     /// The fixture selector's measurements in PCRs 4 and 9.

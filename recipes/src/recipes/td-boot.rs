@@ -67,8 +67,8 @@ const TPM_AND_FIDO: &[(&str, &str)] = &[
         include_str!("../../../td-tpm/src/session.rs"),
     ),
     (
-        "{src}/td-tpm/src/emulator_tests.rs",
-        include_str!("../../../td-tpm/src/emulator_tests.rs"),
+        "{src}/td-tpm/src/tests/emulator.rs",
+        include_str!("../../../td-tpm/src/tests/emulator.rs"),
     ),
     (
         "{src}/td-fido/src/lib.rs",

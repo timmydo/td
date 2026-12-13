@@ -794,10 +794,10 @@ recipes/src/recipes/web.rs	allocation-macro	11
 recipes/src/recipes/zlib-x86-64.rs	allocation-macro	10
 recipes/src/recipes/zlib-x86-64.rs	unchecked-growth-or-clone	13
 recipes/src/shared.rs	allocating-constructor	1
-recipes/src/shared.rs	allocating-conversion	26
+recipes/src/shared.rs	allocating-conversion	25
 recipes/src/shared.rs	allocation-macro	40
 recipes/src/shared.rs	heap-owner	1
-recipes/src/shared.rs	unchecked-growth-or-clone	16
+recipes/src/shared.rs	unchecked-growth-or-clone	15
 recipes/src/source_closure.rs	allocating-conversion	14
 recipes/src/source_closure.rs	allocation-macro	1
 recipes/src/source_closure.rs	unchecked-growth-or-clone	10
@@ -3982,10 +3982,6 @@ td-tpm/src/auth.rs	allocating-constructor	3
 td-tpm/src/auth.rs	allocating-conversion	4
 td-tpm/src/auth.rs	unchecked-growth-or-clone	2
 td-tpm/src/device_pin.rs	heap-owner	1
-td-tpm/src/emulator_tests.rs	allocating-conversion	1
-td-tpm/src/emulator_tests.rs	allocation-macro	1
-td-tpm/src/emulator_tests.rs	heap-owner	1
-td-tpm/src/emulator_tests.rs	unchecked-growth-or-clone	9
 td-tpm/src/lib.rs	allocating-constructor	5
 td-tpm/src/lib.rs	allocating-conversion	14
 td-tpm/src/lib.rs	allocation-macro	7

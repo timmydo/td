@@ -1548,10 +1548,11 @@ bounded and cleared. No td-luks command exposes a volume key on standard
 output; export requires an exclusive destination file.
 
 The `emulator_` tests run with every `cargo test` against td's own TPM,
-td-vtpm, in process (a dev-dependency): each starts a newly
-manufactured TPM no other test shares, driven by the host's entropy and
-a clock that stands still, and a restart is a power cycle without an
-orderly shutdown, the TPM rebuilt from its saved state and started.
+td-vtpm, in process (a dev-dependency), over td-vtpm's host simulator
+(td-vtpm/DESIGN.md, "On the host"): each starts a newly manufactured
+TPM no other test shares, driven by the host's entropy and a clock
+that stands still, and a restart is a power cycle without an orderly
+shutdown, the TPM rebuilt from its saved state and started.
 
 PIN tests pin the codec's bounds (0, 5, 6, 63 and 64 bytes, the length
 judged before the bytes, every byte value at one offset, 0x1f and 0x7f

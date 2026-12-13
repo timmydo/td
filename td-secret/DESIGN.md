@@ -700,7 +700,7 @@ This is metadata integrity, not TPM validation of FIDO2 presence. The later
 caller must hash a domain-separated canonical representation of the complete
 UID, relying-party, enrolled-key and recovery policy; require the matching
 FIDO assertion on the trusted operation; and only then invoke unseal.
-The current oracle is the pinned software TPM; no particular hardware vendor
+The current oracle is td-vtpm, td's own software TPM; no particular hardware vendor
 is certified by this increment. A device refusing this published primary
 template fails closed, without selecting another parent. The persistent token protector below consumes this API; no console
 command or automatic boot release consumes it.
@@ -876,15 +876,17 @@ or trusted presentation demonstration.
 ## TPM validation
 
 The `emulator_` tests run with every `cargo test` against td's own TPM,
-td-vtpm, in process (a dev-dependency): each starts a newly
-manufactured TPM no other test shares, driven by the host's entropy and
-a clock that stands still, and never opens a hardware TPM. A restart is
-a power cycle, the TPM rebuilt from its saved state and started; it is
-orderly only after the test's own TPM2_Shutdown. The emulator helper
-lives in td-secret's test module over td-tpm's public client, which
-td-firstboot and td-portal also compile. td-secret's recipe, which
-compiles these tests with rustc and stages no td-vtpm, leaves the
-helper and its tests out with `--cfg td_secret_no_vtpm`.
+td-vtpm, in process (a dev-dependency), over td-vtpm's host simulator
+(td-vtpm/DESIGN.md, "On the host"): each starts a newly manufactured
+TPM no other test shares, driven by the host's entropy and a clock
+that stands still, and never opens a hardware TPM. A restart is a
+power cycle, the TPM rebuilt from its saved state and started; it is
+orderly only after the test's own TPM2_Shutdown. The emulator's
+transport lives in td-secret's test module over td-tpm's public
+client, which td-firstboot and td-portal also compile. td-secret's
+recipe, which compiles these tests with rustc and stages no td-vtpm,
+leaves the emulator's transport and its tests out with `--cfg
+td_secret_no_vtpm`.
 
 The emulator tests cover restart, changed PCRs, a different TPM,
 private-blob tampering, unmeasured-PCR refusal, and migration plus

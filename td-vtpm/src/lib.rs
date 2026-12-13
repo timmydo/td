@@ -13,6 +13,7 @@ mod crypto;
 #[path = "tests/execute.rs"]
 mod execute;
 mod hierarchy;
+pub mod host;
 #[cfg(test)]
 #[path = "tests/lockout.rs"]
 mod lockout;

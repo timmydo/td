@@ -480,7 +480,8 @@ pub(crate) fn assert_probe_link_checked(
 
 /// A direct-rustc recipe stages its sibling crates file by file, so a module
 /// added to one must be staged too or the recipe build fails: every file
-/// under each `crates/src` must be written at `{src}/CRATE/src/FILE`.
+/// under each `crates/src`, in subdirectories too, must be written at
+/// `{src}/CRATE/src/PATH`.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) fn assert_sibling_sources_staged(recipe: Recipe, crates: &[&str]) {
@@ -494,18 +495,25 @@ pub(crate) fn assert_sibling_sources_staged(recipe: Recipe, crates: &[&str]) {
         })
         .collect();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    for krate in crates {
-        let dir = root.join(krate).join("src");
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        for name in names {
-            assert!(name.ends_with(".rs"), "{krate}/src/{name} is not a file");
+    fn walk(dir: &std::path::Path, src: &std::path::Path, krate: &str, staged: &[String]) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, src, krate, staged);
+                continue;
+            }
+            let name = path.strip_prefix(src).unwrap().display();
+            assert!(
+                path.extension().is_some_and(|e| e == "rs"),
+                "{krate}/src/{name} is not Rust"
+            );
             let path = format!("{{src}}/{krate}/src/{name}");
             assert!(staged.contains(&path), "{path} is not staged");
         }
+    }
+    for krate in crates {
+        let src = root.join(krate).join("src");
+        walk(&src, &src, krate, &staged);
     }
 }
 

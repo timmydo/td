@@ -65,6 +65,30 @@ TPM, and nothing in td treats td-vtpm as evidence about the host.
 A power cut is the caller dropping the `Tpm` without `Shutdown`, or
 resetting it: the next `Startup` sees a non-orderly shutdown.
 
+## On the host
+
+`host::Simulator` is one TPM for the in-process oracles of td-tpm,
+td-protector and td-secret, which take td-vtpm as a dev-dependency, as
+td-firstboot and td-portal do because they compile td-secret's oracles
+by `#[path]`.
+`Simulator::manufacture` opens `/dev/urandom` for its entropy, makes a
+new TPM and sends `Startup(CLEAR)`; its clock starts at zero and moves
+only by `advance`, so a lockout test passes time without waiting.
+`execute` runs one command at locality 0 into the caller's
+`[u8; RESPONSE_MAX]`. A failed entropy read is sticky: that command and
+every later call answer `HostError::Entropy`, since the TPM may have
+drawn the zeros put in its place. `shutdown` sends `Shutdown(CLEAR)`;
+`restart` is a power cycle through `save` and `restore`, then
+`Startup(CLEAR)`, so every restart round-trips the persistent state
+format, and it is orderly only after `shutdown`. Errors are
+`HostError` values, never a panic, and the simulator adds no
+allocation of its own (the TPM beneath it boxes AES key schedules). It
+is not shared: a test that wants
+several handles on one TPM, or a transport that owns one, holds it in
+its own `Rc<RefCell<_>>`. Each caller's `td_tpm::Transport` over it is
+its own few lines, since td-vtpm does not depend on td-tpm and td-tpm
+takes td-vtpm only for its tests.
+
 ## Persistent state
 
 `save` writes, in order: the magic `TDVTPM`, a 16-bit format version

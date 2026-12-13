@@ -26,6 +26,7 @@ pub mod device_pin;
 // The in-process oracle against td-vtpm. td-secret's recipe compiles these
 // tests with rustc and no td-vtpm, and leaves it out with this cfg.
 #[cfg(all(test, not(td_tpm_no_vtpm)))]
+#[path = "tests/emulator.rs"]
 mod emulator_tests;
 mod lockout;
 mod session;
