@@ -1,10 +1,11 @@
 //! td-db at td-mta's production shape and load (the PostgreSQL-to-td-db
 //! plan's landing 5), harness-free: a generated production-shaped
 //! store built through td-mta's statements, a mixed workload over the
-//! server's role sockets, the Mailbox/get count timing that settles the
-//! plan's aggregate decision, commit and sync latency, and a crash soak
-//! that SIGKILLs the serving process under the workload, verifies the
-//! store and holds its state digest to a model of what committed.
+//! server's role sockets, Mailbox/get's counters timed and held to a
+//! recount by paging that ports PostgreSQL's aggregate, commit and sync
+//! latency, and a crash soak that SIGKILLs the serving process under
+//! the workload, verifies the store, holds its state digest to a model
+//! of what committed and its counters to the recount.
 //!
 //! The default run is small and quick, a smoke run whose timings mean
 //! nothing; the environment scales it:
@@ -72,7 +73,8 @@ use td_fs::TempDir;
 
 /// The harness's statements beside td-mta's: the clock every logged
 /// Txn ends with, which the model replays it at, and Mailbox/get's
-/// counts by paging, which td-mta no longer reads: every membership of
+/// counts by paging, the recount the counters are held to (td-mta reads
+/// the counters, mailbox_count_list): every membership of
 /// the account with its email's thread, and the `$seen` and `$draft`
 /// keyword rows, each by key from (`after_email`, the second column's
 /// successor).
@@ -395,6 +397,10 @@ fn load_phase(o: &Opts) {
     for l in stats.report("  ") {
         say(l);
     }
+    counted(
+        &mut ctx.conn(Role::Frontend).unwrap(),
+        &format!("seed {}: after the workload", o.seed),
+    );
     if let Some((rss, hwm)) = server.memory() {
         say(format!("server resident {}, peak {}", mib(rss), mib(hwm)));
     }
@@ -416,50 +422,76 @@ fn load_phase(o: &Opts) {
     ));
 }
 
-/// Mailbox/get by option 1 on a quiet writer: the mailbox list and
-/// every membership and read keyword paged inside one snapshot.
-fn mailbox_timing(o: &Opts, c: &mut conn::Conn<'_>) {
-    let mut times = Vec::with_capacity(o.samples);
-    let mut last = None;
-    for _ in 0..o.samples.max(1) {
-        let start = Instant::now();
-        c.begin().unwrap();
-        let seq = c
-            .rows("account_state", &[conn::by(&gen::ACCOUNT)])
-            .unwrap()
-            .first()
-            .and_then(|r| r.first())
-            .map_or(0, |v| v.u());
-        let t = mail::mailbox_get(c, seq).unwrap();
-        c.end().unwrap();
-        times.push(start.elapsed().as_nanos() as u64);
-        last = Some(t);
-    }
-    // Email/query held to the counts, in one snapshot, untimed.
-    c.begin().unwrap();
-    let seq = c
-        .rows("account_state", &[conn::by(&gen::ACCOUNT)])
+/// The account's sequence, in the caller's snapshot.
+fn account_seq(c: &mut conn::Conn<'_>) -> u64 {
+    c.rows("account_state", &[conn::by(&gen::ACCOUNT)])
         .unwrap()
         .first()
         .and_then(|r| r.first())
-        .map_or(0, |v| v.u());
-    let t = mail::mailbox_get(c, seq).unwrap();
-    walk(c, &t);
+        .map_or(0, |v| v.u())
+}
+
+/// The counters Mailbox/get reads held to the recount by paging that
+/// ports PostgreSQL's aggregate, in one snapshot; the recount.
+fn counted(c: &mut conn::Conn<'_>, what: &str) -> mail::Tally {
+    c.begin().unwrap();
+    let seq = account_seq(c);
+    let have = mail::mailbox_get(c).unwrap();
+    let want = mail::mailbox_recount(c, seq).unwrap();
     c.end().unwrap();
-    let s = summarize(&mut times);
-    say(line("Mailbox/get counts (option 1), quiet", &s));
-    if let Some(t) = last {
-        say(format!(
-            "  it pages {} memberships and {} read keyword rows in {} pages",
-            t.memberships, t.keywords, t.pages
-        ));
-        for (i, (name, _, _)) in gen::MAILBOXES.iter().enumerate() {
-            if let Some(c) = t.counts.get(&gen::mailbox(i)) {
-                say(format!(
-                    "  {name:<9} total {:>6} unread {:>5} threads {:>6} unread threads {:>5}",
-                    c.total, c.unread, c.threads, c.unread_threads
-                ));
-            }
+    assert_eq!(
+        have, want.counts,
+        "{what}: the counters are not the recount"
+    );
+    want
+}
+
+/// Mailbox/get on a quiet writer as td-mta reads it, the state and the
+/// counter rows in one snapshot; then the recount by paging it
+/// replaced, timed beside it, and the two held equal.
+fn mailbox_timing(o: &Opts, c: &mut conn::Conn<'_>) {
+    let mut times = Vec::with_capacity(o.samples);
+    for _ in 0..o.samples.max(1) {
+        let start = Instant::now();
+        c.begin().unwrap();
+        account_seq(c);
+        mail::mailbox_get(c).unwrap();
+        c.end().unwrap();
+        times.push(start.elapsed().as_nanos() as u64);
+    }
+    say(line(
+        "Mailbox/get counts (counters), quiet",
+        &summarize(&mut times),
+    ));
+    let mut times = Vec::new();
+    for _ in 0..o.samples.clamp(1, 20) {
+        let start = Instant::now();
+        c.begin().unwrap();
+        let seq = account_seq(c);
+        mail::mailbox_recount(c, seq).unwrap();
+        c.end().unwrap();
+        times.push(start.elapsed().as_nanos() as u64);
+    }
+    say(line(
+        "Mailbox/get counts by paging (the model), quiet",
+        &summarize(&mut times),
+    ));
+    let t = counted(c, &format!("seed {}: after generation", o.seed));
+    // Email/query held to the counts, in one snapshot, untimed.
+    c.begin().unwrap();
+    let counts = mail::mailbox_get(c).unwrap();
+    walk(c, counts.get(&gen::mailbox(0)).map_or(0, |c| c.total));
+    c.end().unwrap();
+    say(format!(
+        "  the recount pages {} memberships and {} read keyword rows in {} pages",
+        t.memberships, t.keywords, t.pages
+    ));
+    for (i, (name, _, _)) in gen::MAILBOXES.iter().enumerate() {
+        if let Some(c) = t.counts.get(&gen::mailbox(i)) {
+            say(format!(
+                "  {name:<9} total {:>6} unread {:>5} threads {:>6} unread threads {:>5}",
+                c.total, c.unread, c.threads, c.unread_threads
+            ));
         }
     }
 }
@@ -616,7 +648,10 @@ fn soak(
             panic!("seed {seed}, cycle {cycles}: {e}");
         }
         if let Some(f) = failure.lock().unwrap().take() {
-            panic!("seed {seed}, cycle {cycles}: the workload failed: {f}");
+            panic!(
+                "seed {seed}, cycle {cycles}: the workload failed: {f}\nthe server's log:\n{}",
+                server::tail(&fx.store.log)
+            );
         }
         let direct = cycles % 2 == 1;
         // The recovered store's last commit, before Resolve fences any
@@ -707,6 +742,10 @@ fn soak(
             m.applied,
             v.commit_seq
         );
+        counted(
+            &mut ctx.conn(Role::Frontend).unwrap(),
+            &format!("seed {seed}, cycle {cycles}: the recovered store"),
+        );
         if cycles % 10 == 1 || o.soak_seconds <= 30 {
             say(format!(
                 "soak cycle {cycles}: killed after {} ms, {} commits ({resolved} resolved committed of {} unknown), {}, store at commit {}, digest matches",
@@ -740,6 +779,10 @@ fn soak(
             server::tail(&fx.store.log)
         );
     }
+    counted(
+        &mut ctx.conn(Role::Frontend).unwrap(),
+        &format!("seed {seed}: after the soak"),
+    );
     assert!(
         server.stop(),
         "seed {seed}: the server did not stop cleanly; its log:\n{}",
@@ -800,9 +843,8 @@ fn stats_count(s: &Stats, what: &str) -> String {
 /// membership Mailbox/get counted, once each, newest first. A third of
 /// the generated messages share their receipt time with the one before,
 /// so pages end inside runs of ties.
-fn walk(c: &mut conn::Conn<'_>, t: &mail::Tally) {
+fn walk(c: &mut conn::Conn<'_>, total: u64) {
     let all = mail::email_query(c, gen::mailbox(0), 0, usize::MAX).unwrap();
-    let total = t.counts.get(&gen::mailbox(0)).map_or(0, |c| c.total);
     assert_eq!(
         all.len() as u64,
         total,

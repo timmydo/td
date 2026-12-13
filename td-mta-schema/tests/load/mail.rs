@@ -770,7 +770,29 @@ pub struct Counts {
     pub unread_threads: u64,
 }
 
-/// What a Mailbox/get by option 1 read.
+/// Mailbox/get with counts as td-mta reads them, in the caller's
+/// snapshot: the mailbox list and mailbox_count_list, the counter rows
+/// the statements keep. A listed mailbox without a counts row has
+/// never held an email and counts zeros.
+pub fn mailbox_get(c: &mut Conn<'_>) -> Result<BTreeMap<[u8; 16], Counts>, Fail> {
+    let mut counts: BTreeMap<[u8; 16], Counts> = c
+        .rows("mailbox_list", &[acct()])?
+        .iter()
+        .map(|r| (r[0].id(), Counts::default()))
+        .collect();
+    for r in c.rows("mailbox_count_list", &[acct()])? {
+        let row = Counts {
+            total: r[1].u(),
+            unread: r[2].u(),
+            threads: r[3].u(),
+            unread_threads: r[4].u(),
+        };
+        counts.insert(r[0].id(), row);
+    }
+    Ok(counts)
+}
+
+/// What the recount by paging read.
 pub struct Tally {
     pub counts: BTreeMap<[u8; 16], Counts>,
     pub memberships: u64,
@@ -778,11 +800,13 @@ pub struct Tally {
     pub pages: u64,
 }
 
-/// Mailbox/get with counts, option 1 of the plan's aggregates: in the
-/// caller's snapshot, the mailbox list, then every membership of the
-/// account with its email's thread and the `$seen` and `$draft`
-/// keyword rows, both in email order, paged by key, folded here.
-pub fn mailbox_get(c: &mut Conn<'_>, seq: u64) -> Result<Tally, Fail> {
+/// The counts recounted as PostgreSQL's aggregate counts them, the
+/// model the counters are held to (the harness's mailbox_tally and
+/// keyword_tally): in the caller's snapshot, the mailbox list, then
+/// every membership of the account with its email's thread and the
+/// `$seen` and `$draft` keyword rows, both in email order, paged by
+/// key, folded here.
+pub fn mailbox_recount(c: &mut Conn<'_>, seq: u64) -> Result<Tally, Fail> {
     let list = c.rows("mailbox_list", &[acct()])?;
     let mut pages = 1u64;
     // Keyword rows first: (email, seen-or-draft), in email order.
@@ -1428,13 +1452,19 @@ pub fn relay(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<bool, Fail>
         let ours = row[9].u() == g
             && row[7] == V::By(owner.0.to_vec())
             && row[8] == V::By(owner.1.to_vec());
+        // Counted only when their Txns committed.
         if ours && !ords.is_empty() && recips.iter().all(|r| r[1].u() == phase) {
-            stats.count("relay attempts resumed");
-            return advance(c, sh, stats, g, owner, att, sub, &ords, phase);
+            let done = advance(c, sh, stats, g, owner, att, sub, &ords, phase)?;
+            if done {
+                stats.count("relay attempts resumed");
+            }
+            return Ok(done);
         }
-        stats.count("relay attempts recovered");
-        recover(c, sh, stats, g, owner, att, &row, &recips)?;
-        return Ok(true);
+        let done = recover(c, sh, stats, g, owner, att, &row, &recips)?;
+        if done {
+            stats.count("relay attempts recovered");
+        }
+        return Ok(done);
     }
     c.end()?;
     let attempt = gen::id(0x5a, sh.next_attempt.fetch_add(1, Ordering::Relaxed));
@@ -1613,7 +1643,8 @@ fn advance(
 /// Recovery of an attempt a superseded owner left active (its lease
 /// lapsed while the server was down): its reservation consumed, its
 /// recipients back to retry at once, the attempt inactive, and the
-/// recovery's receipt, under the current owner.
+/// recovery's receipt, under the current owner. False, as `advance`'s,
+/// once the route is no longer this incarnation's: nothing committed.
 #[allow(clippy::too_many_arguments)]
 fn recover(
     c: &mut Conn<'_>,
@@ -1624,10 +1655,10 @@ fn recover(
     attempt: [u8; 16],
     row: &[V],
     recips: &[Vec<V>],
-) -> Result<(), Fail> {
+) -> Result<bool, Fail> {
     let sub = row[1].id();
     let operation = sh.op();
-    publish(c, stats, "relay recovery", |c| {
+    let done = publish(c, stats, "relay recovery", |c| {
         if !still_own(c, sh, g)? {
             return Ok(None);
         }
@@ -1700,12 +1731,13 @@ fn recover(
             ],
         )))
     })?;
-    Ok(())
+    Ok(done.is_some())
 }
 
 /// Retention: rotate the route's owner (so accepted attempts no longer
 /// await a route reset), then retire up to eight completed
-/// submissions with their attempts, receipts and bodies.
+/// submissions with their attempts, receipts and bodies: the longest
+/// prefix of the candidates whose attempts fit attempts_retire's 64.
 pub fn retire(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<(), Fail> {
     let Some(g) = own_route(c, sh, true)? else {
         return Ok(());
@@ -1723,9 +1755,11 @@ pub fn retire(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<(), Fail> 
         let mut blobs = Vec::new();
         for r in cands.iter().take(8) {
             let sub = r[0].id();
-            for a in c.rows("submission_attempt_ids", &[acct(), by(&sub)])? {
-                attempts.push(a[0].id());
+            let theirs = c.rows("submission_attempt_ids", &[acct(), by(&sub)])?;
+            if attempts.len() + theirs.len() > 64 {
+                break;
             }
+            attempts.extend(theirs.iter().map(|a| a[0].id()));
             subs.push(sub);
             let bl = r[3].id();
             if !blobs.contains(&bl) {
@@ -1733,7 +1767,7 @@ pub fn retire(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<(), Fail> 
             }
         }
         c.end()?;
-        if subs.is_empty() || attempts.len() > 64 {
+        if subs.is_empty() {
             return Ok(None);
         }
         let next = seq + 1;

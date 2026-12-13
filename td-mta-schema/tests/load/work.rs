@@ -139,13 +139,10 @@ fn reader(ctx: &Ctx<'_>, mix: Mix, seed: u64) -> Result<(), Fail> {
             c.end()?;
             "Email/get"
         } else if pick < 75 {
+            // The state Mailbox/get returns, and the counts.
             c.begin()?;
-            let seq = c
-                .rows("account_state", &[crate::conn::by(&gen::ACCOUNT)])?
-                .first()
-                .and_then(|r| r.first())
-                .map_or(0, |v| v.u());
-            mail::mailbox_get(&mut c, seq)?;
+            c.rows("account_state", &[crate::conn::by(&gen::ACCOUNT)])?;
+            mail::mailbox_get(&mut c)?;
             c.end()?;
             "Mailbox/get"
         } else if pick < 90 {
