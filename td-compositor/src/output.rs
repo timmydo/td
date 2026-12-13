@@ -37,10 +37,25 @@ impl Fourcc {
     pub fn code(self) -> [u8; 4] {
         self.0.to_le_bytes()
     }
+
+    /// The number DRM and `zwp_linux_dmabuf_v1` carry, for diagnostics.
+    pub fn value(self) -> u32 {
+        self.0
+    }
+
+    /// Any number as a fourcc, for tests that must name one td does not.
+    #[cfg(test)]
+    pub(crate) fn from_value(value: u32) -> Fourcc {
+        Fourcc(value)
+    }
 }
 
 /// `DRM_FORMAT_XRGB8888` — `fourcc_code('X', 'R', '2', '4')`.
 pub const DRM_FORMAT_XRGB8888: Fourcc = Fourcc(0x3432_5258);
+
+/// `DRM_FORMAT_ARGB8888` — `fourcc_code('A', 'R', '2', '4')`: XRGB8888's
+/// layout with the fourth byte honoured as alpha.
+pub const DRM_FORMAT_ARGB8888: Fourcc = Fourcc(0x3432_5241);
 
 /// What the caller knows about what changed since the last frame. Copied
 /// once a paint, so a region is carried by value.
@@ -1042,8 +1057,9 @@ mod tests {
     }
 
     #[test]
-    fn the_xrgb_fourcc_is_the_four_characters_it_names() {
+    fn each_fourcc_is_the_four_characters_it_names() {
         assert_eq!(&DRM_FORMAT_XRGB8888.code(), b"XR24");
+        assert_eq!(&DRM_FORMAT_ARGB8888.code(), b"AR24");
     }
 
     fn output_of(transform: OutputTransform, scale: u32) -> Output {

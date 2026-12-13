@@ -285,9 +285,10 @@ impl Buffer {
     /// client declared and BEFORE the copy exists — the reservation has to be
     /// refusable without first allocating what it would refuse.
     ///
-    /// `wl_shm` is the only kind td accepts, so this names `shm` outright. A
-    /// second kind arrives with its own path to a charge rather than borrowing
-    /// this one's arithmetic, which is the point of charging by kind.
+    /// `wl_shm` is the only kind a client can attach, so this names `shm`
+    /// outright. A dmabuf has its own path, `BufferCharge::dmabuf`, rather than
+    /// borrowing this one's arithmetic, which is the point of charging by
+    /// kind.
     fn declared_charge(&self) -> Result<BufferCharge, String> {
         let bytes = self
             .width
@@ -2171,18 +2172,48 @@ fn client_surface_limit(output: OutputDimensions) -> usize {
     MAX_UI_FRAME_BYTES + frame_bytes
 }
 
-/// This client's copied-buffer total after replacing one surface's charge,
-/// refused if it would exceed the ceiling.
+/// Output-sized dmabufs one client may make td hold at once. The lease rule
+/// (applications/hardware-rendering.md, "Accepting GPU buffers") holds a
+/// dmabuf while it is a surface's current buffer, while its commit awaits
+/// its fence or is queued behind that one, and after it is replaced until
+/// the flip that replaced it completes: four, so a fullscreen client's swap
+/// chain fits with one buffer in each of those states.
+const CLIENT_OUTPUT_DMABUFS: usize = 4;
+
+/// The device memory one client may make td hold: its swap chain at the
+/// output's size beside the same allowance the copied limit leaves for
+/// smaller surfaces, which also absorbs a driver's pitch, height and page
+/// padding, since a dmabuf is charged its whole allocation.
+fn client_device_limit(output: OutputDimensions) -> usize {
+    let frame_bytes = output
+        .width
+        .saturating_mul(output.height)
+        .saturating_mul(SHM_BYTES_PER_PIXEL)
+        .min(MAX_UI_FRAME_BYTES);
+    MAX_UI_FRAME_BYTES.saturating_add(frame_bytes.saturating_mul(CLIENT_OUTPUT_DMABUFS))
+}
+
+/// What one client's surfaces may hold, per kind, at this output's size.
+/// The per-client buffer ceiling, written here as the one literal that
+/// names it, so a new kind stops this compiling until its limit is stated.
+fn client_surface_ceiling(output: OutputDimensions) -> BufferCeiling {
+    BufferCeiling {
+        host_bytes: client_surface_limit(output),
+        device_bytes: client_device_limit(output),
+    }
+}
+
+/// This client's buffer total after replacing one surface's charge, refused
+/// if it would exceed `ceiling`.
 ///
 /// The ceiling names its limit PER KIND rather than passing a number, so a
 /// kind whose bytes are a card's cannot be admitted or refused by a bound on
-/// this process's address space. Adding one stops this function compiling
-/// until this ceiling's own limit for it is named.
+/// this process's address space.
 fn client_surface_total(
     current: BufferCharge,
     prior: BufferCharge,
     proposed: BufferCharge,
-    byte_limit: usize,
+    ceiling: BufferCeiling,
 ) -> Result<BufferCharge, String> {
     let retained = current
         .checked_sub(prior)
@@ -2190,12 +2221,10 @@ fn client_surface_total(
     let next = retained
         .checked_add(proposed)
         .ok_or_else(|| "client surface charge accounting overflow".to_string())?;
-    if !next.fits(BufferCeiling {
-        host_bytes: byte_limit,
-    }) {
+    if !next.fits(ceiling) {
+        let (needed, kind, limit) = next.exceeded(ceiling);
         return Err(format!(
-            "client surfaces need {} bytes, exceeding {byte_limit}",
-            next.host_bytes()
+            "client surfaces need {needed}{kind} bytes, exceeding {limit}"
         ));
     }
     Ok(next)
@@ -5623,7 +5652,7 @@ impl Client {
             }
         }
         if let Some(pending) = state.pending_buffer {
-            let byte_limit = client_surface_limit(runtime.output().dimensions);
+            let ceiling = client_surface_ceiling(runtime.output().dimensions);
             let key = SurfaceKey {
                 client: self.id,
                 object: id,
@@ -5651,8 +5680,7 @@ impl Client {
                             .get(&id)
                             .copied()
                             .unwrap_or_else(BufferCharge::none);
-                        let next =
-                            client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
+                        let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
                         let surface = Self::copy_new(&buffer)?;
                         runtime.replace_inactive_surface(key, charge)?;
                         self.resources.observe_copied(next);
@@ -5711,8 +5739,7 @@ impl Client {
                             .get(&id)
                             .copied()
                             .unwrap_or_else(BufferCharge::none);
-                        let next =
-                            client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
+                        let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
                         let contents = Self::copy_buffer(&buffer, &damage, runtime, key)?;
                         self.resources.observe_copied(next);
                         runtime.commit_subsurface_contents(
@@ -5777,8 +5804,7 @@ impl Client {
                             .get(&id)
                             .copied()
                             .unwrap_or_else(BufferCharge::none);
-                        let next =
-                            client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
+                        let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
                         let contents = Self::copy_buffer(&buffer, &damage, runtime, key)?;
                         self.resources.observe_copied(next);
                         runtime.commit_popup_contents(
@@ -5834,8 +5860,7 @@ impl Client {
                             .get(&id)
                             .copied()
                             .unwrap_or_else(BufferCharge::none);
-                        let next =
-                            client_surface_total(self.mapped_total, prior, charge, byte_limit)?;
+                        let next = client_surface_total(self.mapped_total, prior, charge, ceiling)?;
                         let contents = Self::copy_buffer(&buffer, &damage, runtime, key)?;
                         self.resources.observe_copied(next);
                         runtime.apply_contents(
@@ -22974,6 +22999,78 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
+    /// A client's dmabufs are bounded by device memory, beside and apart from
+    /// its copies: its swap chain at the output's size, four buffers deep,
+    /// plus the allowance for smaller surfaces the copied limit leaves.
+    #[test]
+    fn a_clients_dmabufs_are_bounded_by_device_memory_apart_from_its_copies() {
+        let hd = client_surface_ceiling(OutputDimensions {
+            width: 1920,
+            height: 1080,
+        });
+        let uhd = client_surface_ceiling(OutputDimensions {
+            width: 3840,
+            height: 2160,
+        });
+        let huge = client_surface_ceiling(OutputDimensions {
+            width: 16_384,
+            height: 16_384,
+        });
+        assert_eq!(hd.device_bytes, MAX_UI_FRAME_BYTES + 4 * 1920 * 1080 * 4);
+        assert_eq!(uhd.device_bytes, MAX_UI_FRAME_BYTES + 4 * 3840 * 2160 * 4);
+        assert_eq!(
+            huge.device_bytes,
+            5 * MAX_UI_FRAME_BYTES,
+            "a frame is capped"
+        );
+        // Copies to the host limit and dmabufs to the device limit at once.
+        let copies = BufferCharge::shm(hd.host_bytes);
+        let full = client_surface_total(
+            copies,
+            BufferCharge::none(),
+            BufferCharge::dmabuf(hd.device_bytes),
+            hd,
+        )
+        .unwrap();
+        assert_eq!(full.host_bytes(), hd.host_bytes);
+        assert_eq!(full.device_bytes(), hd.device_bytes);
+        let error = client_surface_total(full, BufferCharge::none(), BufferCharge::dmabuf(1), hd)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "client surfaces need {} device bytes, exceeding {}",
+                hd.device_bytes + 1,
+                hd.device_bytes
+            )
+        );
+        // The ledger arithmetic: what a caller hands back as `prior` is
+        // returned before the proposal is added, whatever the two kinds are.
+        let one = BufferCharge::dmabuf(8_192);
+        assert_eq!(
+            client_surface_total(one, one, BufferCharge::dmabuf(4_096), hd).unwrap(),
+            BufferCharge::dmabuf(4_096)
+        );
+        assert_eq!(
+            client_surface_total(one, one, BufferCharge::shm(4_096), hd).unwrap(),
+            BufferCharge::shm(4_096)
+        );
+        // Over both limits, the refusal names td's own bytes.
+        let both = BufferCharge::shm(hd.host_bytes + 1)
+            .checked_add(BufferCharge::dmabuf(hd.device_bytes + 1))
+            .unwrap();
+        let error =
+            client_surface_total(BufferCharge::none(), BufferCharge::none(), both, hd).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "client surfaces need {} bytes, exceeding {}",
+                hd.host_bytes + 1,
+                hd.host_bytes
+            )
+        );
+    }
+
     #[test]
     fn client_memory_and_connection_limits_fail_closed() {
         let hd_limit = client_surface_limit(OutputDimensions {
@@ -22986,23 +23083,41 @@ mod tests {
         });
         assert_eq!(hd_limit, 41_848_832);
         assert_eq!(uhd_limit, 66_732_032);
+        let hd = client_surface_ceiling(OutputDimensions {
+            width: 1920,
+            height: 1080,
+        });
+        let uhd = client_surface_ceiling(OutputDimensions {
+            width: 3840,
+            height: 2160,
+        });
+        assert_eq!(hd.host_bytes, hd_limit);
+        assert_eq!(uhd.host_bytes, uhd_limit);
         assert_eq!(
             client_surface_total(
                 BufferCharge::shm(uhd_limit),
                 BufferCharge::shm(4096),
                 BufferCharge::shm(4096),
-                uhd_limit,
+                uhd,
             )
             .unwrap(),
             BufferCharge::shm(uhd_limit)
         );
-        assert!(client_surface_total(
+        let error = client_surface_total(
             BufferCharge::shm(uhd_limit),
             BufferCharge::none(),
             BufferCharge::shm(1),
-            uhd_limit,
+            uhd,
         )
-        .is_err());
+        .unwrap_err();
+        // A refusal over td's own bytes names them without a qualifier.
+        assert_eq!(
+            error,
+            format!(
+                "client surfaces need {} bytes, exceeding {uhd_limit}",
+                uhd_limit + 1
+            )
+        );
         // Replacing a surface's buffer leaves ONE holding, not two. The four
         // commit paths all subtract the prior charge before adding the new
         // one, and a holding double-counted there would never be given back.
@@ -23011,7 +23126,7 @@ mod tests {
                 BufferCharge::shm(4_096),
                 BufferCharge::shm(4_096),
                 BufferCharge::shm(8_192),
-                hd_limit,
+                hd,
             )
             .unwrap(),
             BufferCharge::shm(8_192)

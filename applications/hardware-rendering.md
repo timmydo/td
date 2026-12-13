@@ -139,7 +139,7 @@ What to change now, while it is cheap — and nothing more:
 
 | today | change |
 |---|---|
-| a surface owns copied XRGB pixels | store a buffer abstraction; copied pixels become one variant (`ShmSnapshot`) beside a future `Dmabuf { planes, fourcc, modifier, fences }` |
+| a surface owns copied XRGB pixels | store a buffer abstraction; copied pixels become one variant (`ShmSnapshot`) beside `Dmabuf { planes, fourcc, modifier, fences }` |
 | **every buffer is released immediately** | introduce buffer leases and completion. This is the decision most likely to force invasive change: a dmabuf may not be released at commit — only when GPU work finishes or its scanout is replaced and the page-flip event arrives |
 | the renderer writes around `/dev/fb0` assumptions | put scanout behind an `OutputBackend` with `dimensions`/`supported_formats`/`begin_frame(damage)`/`present`/`poll_events`; define `paint` as *submit* (fbdev completes synchronously, KMS completes at flip) so no caller assumes pixels are on glass when it returns |
 | resource caps counted in CPU bytes | account per buffer type and per outstanding lifetime |
@@ -148,46 +148,41 @@ What to change now, while it is cheap — and nothing more:
 | `/dev/dri` simply absent | an explicit `devices=dri` policy branch, parsed and refused (`applications/jail.md`) |
 | software env vars | keep them strictly per runtime-major and removable (the table is compiled per runtime; see "Client drivers") |
 
-The buffer row: `td-compositor/src/buffer.rs` holds a `SurfaceBuffer` whose one
-variant is `ShmSnapshot`; linear CPU bytes and opacity are questions
-asked of the buffer rather than fields read off it, and
-`ShmSnapshot::new` holds the packing, non-zero-dimension and format
-invariants the renderer and that opacity rule rely on — the format one
-because a third `wl_shm` value would blend where it ought to draw
-opaque, a changed appearance with no error anywhere. The reach of that
-is exact and smaller than it sounds: adding a variant is a compile error
-at each accessor, not at each caller. The accounting row is the seam
-that makes a CALLER change.
+The buffer row: `td-compositor/src/buffer.rs` holds a `SurfaceBuffer`
+whose variants are `ShmSnapshot` and `Dmabuf`, a client's GPU buffer
+held by descriptor, which nothing constructs while dmabuf is not
+advertised. Linear CPU bytes and opacity are questions asked of the
+buffer rather than fields read off it. `ShmSnapshot::new` holds the
+packing, non-zero-dimension and format invariants the renderer and that
+opacity rule rely on — the format one because a third `wl_shm` value
+would blend where it ought to draw opaque, a changed appearance with no
+error anywhere — and `DmabufBuffer::new` holds the same rule over
+fourccs, admitting only linear `XRGB8888` and `ARGB8888` in one plane
+inside its dmabuf. The reach of that is exact and smaller than it
+sounds: adding a variant is a compile error at each accessor, not at
+each caller. The accounting row is the seam that makes a CALLER change.
 
-The accounting row, in its UNIT half. Nothing counts a surface's bytes.
+The accounting row. Nothing counts a surface's bytes.
 `Surface::charge` answers a `BufferCharge`, and the scene's surface
 total, its inactive-subsurface reservations, the per-client cursor
-allowance and the per-client copied-buffer ceiling each hold one and are
-each checked against a ceiling fed one — the four sites a second kind
-breaks. The readiness evidence's resource high-waters are split out of a
-charge rather than denominated in one. It carries two quantities per
-kind — `host_bytes` held and `held` buffers — per buffer type AND per
-outstanding lifetime, and the second is not derivable from the first.
+allowance and the per-client buffer ceiling each hold one and are each
+checked against a ceiling fed one. A charge carries two quantities per
+kind — bytes held and buffers held — per buffer type AND per outstanding
+lifetime, and the second is not derivable from the first. A dmabuf costs
+`device_bytes`, its whole allocation counted once per held buffer, and
+no host bytes. The readiness evidence's resource high-waters are split
+out of a charge rather than denominated in one.
 
-The row's other half, a CAP per outstanding lifetime, is not built and
-is the leases row's. Holdings are counted and reported; no ceiling bounds them.
-Today every copy is released at commit, so holdings track live surfaces
-and `MAX_OBJECTS` already bounds those: a cap loose enough to change
-nothing could not be tested, and one tight enough to fire would be new
-policy refusing clients that work now. The resource that will need
-bounding is an outstanding lease, which the leases row introduces — and a kind
-carrying a lifetime cost adds a field `fits` must name, so the leases row cannot
-skip the decision silently.
-
-The property that makes it a caller change: no ceiling compares a
-total. Each names its limit per kind as a `BufferCeiling` literal, and
-`fits` destructures both sides without `..`. Adding a `Dmabuf`'s fields
-breaks eight places inside `buffer.rs`; answering them there requires a
-`device_bytes` limit, which then breaks all four ceiling sites until
-each says what it allows of the new resource. A ceiling that summed host
-and device bytes would add different things; one that kept counting
-only host bytes would be unbounded in the resource that ran out, and
-neither is a decision an accessor can make for it.
+No ceiling compares a total. Each names its limit per resource as a
+`BufferCeiling` literal — `host_bytes` and `device_bytes` — and `fits`
+destructures both sides without `..`, so each of the four sites states
+what it allows of device memory (`td-compositor/DESIGN.md`, "What
+buffers cost, per kind"). A ceiling that summed host and device bytes
+would add different things; one that kept counting only host bytes
+would be unbounded in the resource that ran out, and neither is a
+decision an accessor can make for it. The cap per outstanding lifetime
+is that device limit once leases charge what they hold, not a count of
+holdings: what an outstanding lease costs is memory.
 
 The output-backend row: `td-compositor/src/output.rs` holds
 `OutputBackend`, implemented by fbdev's `Framebuffer` and by the KMS
@@ -564,6 +559,9 @@ exists:
 
 The buffer becomes `SurfaceBuffer::Dmabuf { planes, fourcc, modifier,
 fences }`, where `fences` is the sync file pending for its latest commit.
+That sync file is a commit's, not the buffer's, since a client may
+commit the same buffer again, so the pending commit carries it and
+`DmabufBuffer` holds the other three.
 
 The card-fd handle (`PRIME_FD_TO_HANDLE`) is taken only when a plane or
 `td-gpu` needs it. Importing the same dmabuf again returns the same
@@ -620,9 +618,10 @@ keeps one reference-counted handle per dmabuf.
   submission that sampled it has signalled, and the copy helper's copy
   is done.
 - `give_back_buffer` remains the one release function.
-- The per-lifetime cap lands here. `BufferCharge` gains `device_bytes`:
-  each dmabuf's size, counted once per held buffer. Each of the four
-  ceiling sites states its device limit per client.
+- The per-lifetime cap is device memory. `BufferCharge` carries
+  `device_bytes`, each dmabuf's size, and each of the four ceiling sites
+  states its device limit (`td-compositor/DESIGN.md`, "What buffers
+  cost, per kind"). Leases charge each held buffer once, until they end.
 
 ## Atomic KMS and planes
 

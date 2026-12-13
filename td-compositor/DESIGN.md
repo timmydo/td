@@ -2085,28 +2085,47 @@ row). A client that under-reports its damage leaves stale pixels in its
 own window only, which is what the protocol permits a compositor to do.
 
 What that copy becomes is a BUFFER rather than a pixel array. `buffer.rs`
-holds a `SurfaceBuffer` whose one variant today is `ShmSnapshot` — the copied
-bytes, their geometry, and the format the client declared — and the
-hardware-rendering landing `applications/hardware-rendering.md` plans
-adds `Dmabuf { planes, fourcc, modifier, fences }` beside it.
+holds a `SurfaceBuffer` with two variants: `ShmSnapshot` — the copied bytes,
+their geometry, and the format the client declared — and `DmabufBuffer`, the
+`Dmabuf { planes, fourcc, modifier, fences }` of
+`applications/hardware-rendering.md`: a client's GPU buffer held by its plane
+descriptors, never mapped. Its fence belongs to the commit that waits on it
+rather than to the buffer, which a client may commit again. Nothing
+constructs a dmabuf while `zwp_linux_dmabuf_v1` is not advertised; the
+variant exists so that every answer below is already written for it.
 
-What the enum buys while it has one variant, stated exactly, because the
-loose version of this claim is worth more than it is true. Every accessor
-answers by an exhaustive match, so adding a variant is a compile error inside
-`buffer.rs` at each accessor that must answer for it. It does NOT make every
-consumer revisit its assumptions: consumers see the answer, not the kind. The
-reach is therefore "the answers must be written", not "the callers must
-agree" — with one exception, the accounting at the end of this section,
-where a new kind owes an answer to each CEILING as well. The error chain
-still STARTS inside `buffer.rs`; what the accounting adds is that answering
-it there is not the end, because the answer changes a type the ceilings
-construct.
+`DmabufBuffer::new` checks what the accessors rely on, as `ShmSnapshot::new`
+does, and refuses with a `Copy` `DmabufRefusal` that allocates nothing: a
+non-zero size; the fourcc `XRGB8888` or `ARGB8888`, the two `pixel_is_opaque`
+is total over; the `LINEAR` modifier, the one layout CPU composition can
+read; exactly one plane, in the first of the protocol's four slots; and a
+stride no narrower than a row, with every row inside the dmabuf's size as the
+importer measured it. That roster widens only with a path that composites
+more, because advertising a format and failing to composite it is never
+acceptable.
+
+What the enum buys, stated exactly, because the loose version of this claim
+is worth more than it is true. Every accessor answers by an exhaustive match,
+so adding a variant is a compile error inside `buffer.rs` at each accessor
+that must answer for it. It does NOT make every consumer revisit its
+assumptions: consumers see the answer, not the kind. The reach is therefore
+"the answers must be written", not "the callers must agree" — with one
+exception, the accounting at the end of this section, where a new kind owes
+an answer to each CEILING as well. The error chain still STARTS inside
+`buffer.rs`; what the accounting adds is that answering it there is not the
+end, because the answer changes a type the ceilings construct.
+
+A dmabuf answers in its own namespace. Its width and height are the image's;
+its `format` is the fourcc, for diagnostics; `pixel_is_opaque` and `opacity`
+read the fourcc, so `XRGB8888` is opaque and `ARGB8888` blends unless its
+alpha is `u8::MAX`; it has no linear bytes and nothing to refill, even for a
+copy whose `wl_shm` number happens to equal the fourcc.
 
 Three questions are asked of the buffer rather than computed from its
 fields. Linear CPU bytes, which a dmabuf has only through a mapping, return an
-`Option`, and four production readers ask. None takes the empty path today,
-because the one variant always has bytes; what the split records is which of
-them WOULD once a second variant lands. Three would. `draw_surface` draws
+`Option`, and four production readers ask. None takes the empty path in
+production, because nothing constructs a dmabuf; what the split records is
+which of them WILL once one is committed. Three will. `draw_surface` draws
 nothing, which is what `applications/hardware-rendering.md`'s refusal to
 advertise dmabuf before a CPU composition fallback exists means in code.
 The application content scan says nothing AND drops any count it stored
@@ -2120,9 +2139,10 @@ that does not exist yet.
 
 Opacity is the second question. `pixel_is_opaque` answers per kind instead of
 each caller comparing a raw format number against a `wl_shm` enumerant, which
-a DRM fourcc would satisfy or fail by accident. `ShmSnapshot::new` admits
-only the two formats that rule is total over, so the predicate never meets a
-value it cannot answer for. `opacity` answers the same question once per
+a DRM fourcc would satisfy or fail by accident. `ShmSnapshot::new` and
+`DmabufBuffer::new` each admit only the two formats that rule is total over
+in their namespace, so the predicate never meets a value it cannot answer
+for. `opacity` answers the same question once per
 buffer, every pixel or those whose alpha is `u8::MAX`, so the renderer can
 copy an opaque row whole and blend only a row that needs it; a test holds
 the two answers together, and randomized tests hold the renderer's row
@@ -2154,43 +2174,67 @@ one.
 `Surface::charge` answers a `BufferCharge`, every BUFFER ledger holds one, and
 every buffer ceiling is fed one: the scene's surface total and its
 inactive-surface reservations, the per-client cursor allowance, the
-per-client copied-buffer ceiling `client_surface_total` enforces. What a
-ceiling BOUNDS is still a byte count named per kind — `BufferCeiling` carries
-`host_bytes` — so `MAX_SCENE_BYTES` and its neighbours keep their names, and
-prose naming the LIMIT stays right to call them byte ceilings. Prose about the
-MEASURED side drops the word, because that side is a charge: `fits` takes one,
-which is what stops a second kind being admitted by a limit that never named
-it. Both readings appear below and neither is stale. The
-application-readiness evidence is fed FROM a charge rather than denominated
-in one: `observe_copied` takes a `BufferCharge` and splits it into two
-independent high-waters, because the largest total a client ever held and the
-most buffers it ever held are separate facts and a pair taken together would
-report neither. Ledgers over things that are not buffers stay in bytes
-and should: the `wl_shm` pool total against `MAX_CLIENT_SHM_BYTES`, the
-deferred-event byte ledger, the fbdev device's own size at open, and a demo
-client sizing its own buffer all count one resource with no kind.
+per-client buffer ceiling `client_surface_total` enforces. What a ceiling
+BOUNDS is still a byte count named per resource — `BufferCeiling` carries
+`host_bytes` and `device_bytes` — so `MAX_SCENE_BYTES` and its neighbours
+keep their names, and prose naming the LIMIT stays right to call them byte
+ceilings. Prose about the MEASURED side drops the word, because that side is
+a charge: `fits` takes one, which is what stops a kind being admitted by a
+limit that never named it. Both readings appear below and neither is stale.
+The application-readiness evidence is fed FROM a charge rather than
+denominated in one: `observe_copied` takes a `BufferCharge` and splits it
+into two independent high-waters, because the largest total a client ever
+held and the most buffers it ever held are separate facts and a pair taken
+together would report neither. Both describe copies: `host_bytes` and
+`copies` leave a dmabuf out, so it never reads as a copied buffer. Ledgers
+over things that are not buffers stay in bytes and should: the `wl_shm`
+pool total against `MAX_CLIENT_SHM_BYTES`, the deferred-event byte ledger,
+the fbdev device's own size at open, and a demo client sizing its own
+buffer all count one resource with no kind.
 `Surface::resident_bytes` is deleted rather than kept beside the charge: a
 number that meant "bytes" is the thing being replaced, not a caller to
 preserve.
 
 A charge carries TWO quantities per kind, which is
 `applications/hardware-rendering.md`'s fourth row read literally — per
-buffer type and per outstanding lifetime. `host_bytes` is how much of
-td's own address space is held; `held` is how many buffers are held. The
-second is not derivable from the first, and it is what a lease-based
-release will be counted in when `applications/hardware-rendering.md`'s
-leases row lands: a thousand one-pixel cursors and one window can weigh
-the same and are not the same problem.
+buffer type and per outstanding lifetime: `shm_bytes` and `shm_held` for
+copies, `dmabuf_bytes` and `dmabuf_held` for dmabufs. `host_bytes` is how
+much of td's own address space is held, which a dmabuf adds nothing to;
+`device_bytes` is how much client device memory td holds, each dmabuf's
+whole allocation counted once per held buffer; `copies` is how many copies
+are held (tests also ask `held`, the count across both kinds). A count is
+not derivable from the bytes: a
+thousand one-pixel cursors and one window can weigh the same and are not
+the same problem.
 
-Ceilings do not compare a total. Each names its limit PER KIND, as a
+Ceilings do not compare a total. Each names its limit PER RESOURCE, as a
 `BufferCeiling` struct literal, and `BufferCharge::fits` destructures both
-sides without `..`. That is what carries this row out to the callers, in two
-steps that were checked on a scratch copy rather than argued. Adding
-`dmabuf_bytes` and `dmabuf_held` to the charge breaks eight places, all
-inside `buffer.rs`. Answering them there means giving `BufferCeiling` a
-`device_bytes` of its own — and that breaks all four ceiling sites, three in
-`scene.rs` and one in `server.rs`, each until its author says what that
-ceiling allows of the new resource.
+sides without `..`, so a new kind breaks `fits` and a new resource breaks
+every ceiling site until its author says what that ceiling allows of it.
+The four sites state their device limits:
+
+- the scene's surface total and its inactive-surface reservations, which
+  share one ledger, allow `MAX_SCENE_DEVICE_BYTES` (512 MiB) across every
+  client: four times what they may copy, since a held dmabuf keeps a
+  client's allocation alive rather than growing td's own memory, and about
+  three clients' worth of the per-client limit at UHD. It is provisional:
+  on the target APUs device memory is ordinary RAM ("Device memory" in
+  `applications/hardware-rendering.md`), and the figure is revisited when
+  leases first charge what they hold;
+- the per-client cursor allowance allows none. A cursor is drawn from
+  linear bytes, and a dmabuf has none without a mapping, so a dmabuf cursor
+  is refused as an oversized one is and td's cross stands;
+- the per-client buffer ceiling, `client_surface_ceiling`, allows four
+  output-sized buffers (`CLIENT_OUTPUT_DMABUFS`, each capped at
+  `MAX_UI_FRAME_BYTES`) beside the `MAX_UI_FRAME_BYTES` allowance for
+  smaller surfaces the copied limit leaves, which also absorbs a driver's
+  pitch, height and page padding. Four is one buffer in each state the
+  lease rule holds a dmabuf in: current, awaiting its fence, queued behind
+  that, and replaced but awaiting the flip that replaced it.
+
+A refusal names the resource that ran out (`BufferCharge::exceeded`): td's
+own bytes without a qualifier, and first when both ran out; a dmabuf's as
+`device bytes`.
 
 That is the decision no accessor can make on a ceiling's behalf. A dmabuf
 occupies no compositor memory and some quantity of device memory: a ceiling
@@ -2208,22 +2252,25 @@ constructor is what `Surface::charge` returns for the copy that resulted.
 That single-sources the HOLDING. The byte counts agree for a separate reason
 worth knowing: `ShmSnapshot::new` refuses a buffer whose length is not
 exactly the geometry the reservation was computed from, so the copy cannot
-weigh anything else. Every replacement subtracts the prior charge before
-adding the new one, so redrawing a surface at its current size is not a
-second holding.
+weigh anything else. The ledgers count what each surface holds now, and
+every replacement subtracts the surface's prior charge before adding the
+new one, so redrawing a surface at its current size is not a second
+holding.
 
-**What this does NOT do.** Holdings are counted and reported; nothing bounds
-them. `fits` discards `shm_held` and `BufferCeiling` carries no holding
-limit, deliberately: every copy is released at commit, so a client's holdings
-track its live surfaces and `MAX_OBJECTS` already bounds those. A cap loose
-enough to change no behaviour today could never be driven red by a test, and
-one tight enough to fire would be new policy refusing clients that work now —
-which an accounting change must not smuggle in. The quantity that needs its
-own bound is an outstanding LEASE, and
-`applications/hardware-rendering.md`'s leases row is where it arrives.
-What keeps that from being forgotten is the same `..`-free pattern: a
-kind with a lifetime cost adds a field `fits` must mention, so
-discarding it is a written decision rather than a default.
+A dmabuf's charge has one path too, `BufferCharge::dmabuf`, from the size
+the importer measured, which `DmabufBuffer::new` keeps. Those per-surface
+ledgers are not yet the lease rule's: a replaced dmabuf that a lease still
+holds is charged by no ledger, and one buffer current on two surfaces is
+charged twice. Neither can occur while nothing constructs a dmabuf.
+
+**Holdings are counted, not capped.** `fits` discards `shm_held` and
+`dmabuf_held`, deliberately. Every copy is released at commit, so a client's
+copies track its live surfaces and `MAX_OBJECTS` already bounds those. The
+lease rule holds a dmabuf for as long as a placement may read it, and what
+bounds those outstanding lifetimes is their device memory: a count of
+buffers would admit
+a client's few huge ones and refuse its many small ones, which is the wrong
+way round for memory.
 
 **One place decides that a buffer's lifetime is over.** `give_back_buffer`
 sends `wl_buffer.release`, and eight call sites that each carried their own

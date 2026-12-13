@@ -31,6 +31,12 @@ pub(crate) const TITLE_HEIGHT: usize = 20;
 const TITLE_TEXT_TOP: usize = (TITLE_HEIGHT - crate::text::CELL_HEIGHT) / 2;
 const TITLE_TEXT_LEFT: usize = 6;
 const MAX_SCENE_BYTES: usize = 128 * 1024 * 1024;
+/// Client dmabufs the scene may hold as surfaces, across every client: four
+/// times what it may copy, because holding one keeps a client's allocation
+/// alive rather than growing td's own memory. Each client is bounded first
+/// by `client_surface_total`; this bounds what all of them together make td
+/// keep.
+const MAX_SCENE_DEVICE_BYTES: usize = 4 * MAX_SCENE_BYTES;
 pub const MAX_INPUT_REGION_OPERATIONS: usize = 256;
 /// Longer than any title bar can show at any plausible width, and short
 /// enough that a client cannot spend the compositor's memory on one. Counted
@@ -416,6 +422,13 @@ pub(crate) const BUTTONS: [Presentation; 3] = [
     Presentation::Tabbed,
     Presentation::Split,
 ];
+
+/// Why `next` does not fit the scene's `ceiling`, naming the resource that
+/// ran out (`BufferCharge::exceeded`).
+fn scene_ceiling_refusal(next: BufferCharge, ceiling: BufferCeiling) -> String {
+    let (needed, kind, limit) = next.exceeded(ceiling);
+    format!("scene surfaces need {needed}{kind} bytes, exceeding {limit}")
+}
 
 /// A button's icon: what the container would LOOK like in that presentation,
 /// drawn from the same rectangles the layout would use. A stack is two
@@ -1127,6 +1140,10 @@ impl Scene {
             });
         held.saturating_add(charge).fits(BufferCeiling {
             host_bytes: MAX_CURSOR_BYTES_PER_CLIENT,
+            // A cursor is drawn from linear bytes, and a dmabuf has none
+            // without a mapping, so a dmabuf cursor is refused like an
+            // oversized one: td's cross stands.
+            device_bytes: 0,
         })
     }
 
@@ -1645,13 +1662,12 @@ impl Scene {
         let next = retained
             .checked_add(charge)
             .ok_or_else(|| "scene inactive charge accounting overflow".to_string())?;
-        if !next.fits(BufferCeiling {
+        let ceiling = BufferCeiling {
             host_bytes: MAX_SCENE_BYTES,
-        }) {
-            return Err(format!(
-                "scene surfaces need {} bytes, exceeding {MAX_SCENE_BYTES}",
-                next.host_bytes()
-            ));
+            device_bytes: MAX_SCENE_DEVICE_BYTES,
+        };
+        if !next.fits(ceiling) {
+            return Err(scene_ceiling_refusal(next, ceiling));
         }
         self.inactive_surface_charges.insert(key, charge);
         self.surface_charge = next;
@@ -2080,13 +2096,12 @@ impl Scene {
         let next = retained
             .checked_add(surface.charge())
             .ok_or_else(|| "scene charge accounting overflow".to_string())?;
-        if !next.fits(BufferCeiling {
+        let ceiling = BufferCeiling {
             host_bytes: MAX_SCENE_BYTES,
-        }) {
-            return Err(format!(
-                "scene surfaces need {} bytes, exceeding {MAX_SCENE_BYTES}",
-                next.host_bytes()
-            ));
+            device_bytes: MAX_SCENE_DEVICE_BYTES,
+        };
+        if !next.fits(ceiling) {
+            return Err(scene_ceiling_refusal(next, ceiling));
         }
         self.surfaces.insert(key, surface);
         self.surface_charge = next;
@@ -7576,6 +7591,87 @@ mod tests {
         assert!(scene.commit_cursor(cursor_key(7, CURSOR_SURFACE), surface(OTHER_INK, 4, 4)));
         scene.render(&mut frame, width, height, stride);
         assert_eq!(pixel(&frame, stride, 40, 60), OTHER_INK);
+    }
+
+    /// The cursor ceiling allows no device memory: a cursor is drawn from
+    /// linear bytes, and a dmabuf has none, so it is refused as an oversized
+    /// one is and the cross stands in its place.
+    #[test]
+    fn a_dmabuf_cursor_is_refused_and_the_cross_stands() {
+        let (mut scene, mut frame, width, height, stride) = bare_output();
+        scene.pointer_x = 40;
+        scene.pointer_y = 60;
+        scene.set_cursor(7, Some(aim(0, 0)));
+        assert!(scene.commit_cursor(cursor_key(7, CURSOR_SURFACE), surface(INK, 4, 4)));
+        assert!(scene.commit_cursor(
+            cursor_key(7, CURSOR_SURFACE),
+            Surface::dmabuf_for_test(4, 4, 64)
+        ));
+        assert!(!scene
+            .cursor_images
+            .contains_key(&cursor_key(7, CURSOR_SURFACE)));
+        assert_eq!(scene.cursor_charge, BufferCharge::none());
+        scene.render(&mut frame, width, height, stride);
+        assert_eq!(pixel(&frame, stride, 40, 60), CROSS);
+    }
+
+    /// Held dmabufs are bounded by device memory and copies by td's own, each
+    /// by its own limit: a scene full of one still holds the other.
+    #[test]
+    fn the_scene_bounds_dmabufs_and_copies_each_by_its_own_limit() {
+        let mut scene = Scene::new();
+        let key = SurfaceKey {
+            client: 1,
+            object: 1,
+        };
+        let other = SurfaceKey {
+            client: 2,
+            object: 1,
+        };
+        // A stand-in for copies filling the host ceiling: committing 128 MiB
+        // of real surfaces would test nothing more.
+        scene.surface_charge = BufferCharge::shm(MAX_SCENE_BYTES);
+        scene
+            .commit(key, Surface::dmabuf_for_test(8, 8, MAX_SCENE_DEVICE_BYTES))
+            .unwrap();
+        assert_eq!(scene.surface_charge.device_bytes(), MAX_SCENE_DEVICE_BYTES);
+        assert_eq!(scene.surface_charge.host_bytes(), MAX_SCENE_BYTES);
+        // More of either is refused, naming the resource that ran out.
+        let refused = scene
+            .commit(other, Surface::dmabuf_for_test(8, 8, 256))
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            format!(
+                "scene surfaces need {} device bytes, exceeding {MAX_SCENE_DEVICE_BYTES}",
+                MAX_SCENE_DEVICE_BYTES + 256
+            )
+        );
+        let refused = scene
+            .commit(other, surface([1, 2, 3, 0], 1, 1))
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            format!(
+                "scene surfaces need {} bytes, exceeding {MAX_SCENE_BYTES}",
+                MAX_SCENE_BYTES + 4
+            )
+        );
+        // An inactive reservation is inside the same device ceiling.
+        assert!(scene
+            .replace_inactive_surface(other, BufferCharge::dmabuf(1))
+            .is_err());
+        // The ledger returns what the scene stops holding as a surface.
+        // The copies above were a stand-in charge; only the dmabuf is held.
+        scene.surface_charge = BufferCharge::dmabuf(MAX_SCENE_DEVICE_BYTES);
+        scene.commit(key, surface([1, 2, 3, 0], 8, 8)).unwrap();
+        assert_eq!(scene.surface_charge, BufferCharge::shm(256));
+        scene
+            .replace_inactive_surface(other, BufferCharge::dmabuf(MAX_SCENE_DEVICE_BYTES))
+            .unwrap();
+        assert_eq!(scene.surface_charge.device_bytes(), MAX_SCENE_DEVICE_BYTES);
+        scene.remove_client(2);
+        assert_eq!(scene.surface_charge, BufferCharge::shm(256));
     }
 
     /// A client may hold several cursor surfaces at once — an animated

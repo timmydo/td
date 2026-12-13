@@ -66,7 +66,7 @@ impl ClientResourceHighWater {
         self.copied_shm_bytes
             .fetch_max(charge.host_bytes(), Ordering::Relaxed);
         self.copied_buffers
-            .fetch_max(charge.held(), Ordering::Relaxed);
+            .fetch_max(charge.copies(), Ordering::Relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> ClientResourceSnapshot {

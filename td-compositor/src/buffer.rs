@@ -1,27 +1,32 @@
 //! What td holds for one committed client image.
 //!
-//! A surface's contents are a BUFFER, not a pixel array. Today exactly one
-//! kind exists — `ShmSnapshot`, the client's bytes copied out of a wl_shm
-//! pool — and the hardware-rendering landing applications/hardware-rendering.md plans adds
-//! `Dmabuf { planes, fourcc, modifier, fences }` beside it, which td can
-//! neither read nor free the way it reads and frees a copy.
+//! A surface's contents are a BUFFER, not a pixel array, and there are two
+//! kinds: `ShmSnapshot`, the client's bytes copied out of a wl_shm pool, and
+//! `DmabufBuffer`, a client's GPU buffer held by descriptor, which td can
+//! neither read nor free the way it reads and frees a copy. Nothing
+//! constructs the second yet: `zwp_linux_dmabuf_v1` is not advertised until a
+//! CPU composition fallback can read one (applications/hardware-rendering.md,
+//! "The software-phase seams").
 //!
-//! The enum exists while it has one variant because the code around it must
-//! stop assuming there is only one. Every accessor here answers by an
-//! exhaustive `match`, so adding a variant is a compile error in THIS module
-//! at each accessor that has to answer for it. Be exact about the reach of
-//! that: consumers see the answer rather than the kind, so it forces the
-//! answers to be written, not the callers to be revisited.
+//! Every accessor here answers by an exhaustive `match`, so a third kind is a
+//! compile error in THIS module at each accessor that has to answer for it.
+//! Be exact about the reach of that: consumers see the answer rather than the
+//! kind, so it forces the answers to be written, not the callers to be
+//! revisited.
 //!
 //! The callers that genuinely must change are the CEILINGS, which cannot
 //! charge a card's memory in CPU bytes, and that seam is here too:
 //! `BufferCharge` is what every buffer ledger counts, and `BufferCeiling` is
 //! how each ceiling names its limit per kind. A ceiling is where the compile
-//! error for a second kind finally lands, after this module has been made to
+//! error for a new kind finally lands, after this module has been made to
 //! answer for it first.
 //!
 //! The one question a dmabuf cannot answer without a mapping — give me linear
 //! CPU bytes — says so in its return type rather than by convention.
+
+use std::os::fd::OwnedFd;
+
+use crate::output::{Fourcc, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888};
 
 /// wl_shm's `ARGB8888`, whose alpha is honoured when a surface is composited.
 pub const SHM_ARGB8888: u32 = 0;
@@ -109,24 +114,154 @@ impl ShmSnapshot {
     }
 }
 
+/// `DRM_FORMAT_MOD_LINEAR`: rows laid out one after another at a stride,
+/// which is the only layout the CPU composition path can read.
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+/// How many planes `zwp_linux_buffer_params_v1` lets a buffer name. The
+/// protocol's limit, so the plane array's length is the invariant.
+pub const MAX_DMABUF_PLANES: usize = 4;
+
+/// One plane of a client's dmabuf: its descriptor, where its first row
+/// starts, how far apart rows are, and the dmabuf's own size as the
+/// importer measured it. td holds the descriptor and never maps it: a
+/// client still owns that memory (applications/hardware-rendering.md,
+/// "CPU composition of GPU buffers").
+pub struct DmabufPlane {
+    // Handed to the placements that read a dmabuf, as `modifier` below is.
+    #[allow(dead_code)]
+    fd: OwnedFd,
+    offset: u32,
+    stride: u32,
+    size: u64,
+}
+
+impl DmabufPlane {
+    // The importer that builds planes is `zwp_linux_buffer_params_v1`, which
+    // is not advertised before CPU composition can read a dmabuf.
+    #[allow(dead_code)]
+    pub fn new(fd: OwnedFd, offset: u32, stride: u32, size: u64) -> DmabufPlane {
+        DmabufPlane {
+            fd,
+            offset,
+            stride,
+            size,
+        }
+    }
+}
+
+/// Why a dmabuf's description was refused. `Copy` and without text, so a
+/// refusal allocates nothing (td-alloc/DESIGN.md).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmabufRefusal {
+    ZeroDimension,
+    /// Not XRGB8888 or ARGB8888, the two formats the opacity rule answers.
+    Format,
+    /// Not `DRM_FORMAT_MOD_LINEAR`.
+    Modifier,
+    /// The format's planes, no more and no fewer: one, in the first slot.
+    PlaneCount,
+    /// A row narrower than the image, or rows reaching past the dmabuf.
+    PlaneBounds,
+}
+
+/// A client's GPU buffer, held by descriptor: the
+/// `Dmabuf { planes, fourcc, modifier, fences }` of
+/// applications/hardware-rendering.md, "Accepting GPU buffers". The fence
+/// belongs to the commit that waits on it rather than to the buffer, which a
+/// client may commit again.
+///
+/// The constructor checks what the accessors rely on, as `ShmSnapshot::new`
+/// does: a non-zero size, a format `pixel_is_opaque` is total over, the one
+/// layout CPU composition can read, and planes whose rows lie inside their
+/// dmabufs. Advertising a format and failing to composite it is never
+/// acceptable, so this roster widens only with a path that composites more.
+///
+/// No derives, for `ShmSnapshot`'s reasons; `Clone` would also duplicate
+/// descriptors behind a `.`.
+pub struct DmabufBuffer {
+    width: usize,
+    height: usize,
+    fourcc: Fourcc,
+    // Read by the placements that consume a dmabuf: the copy helper, a
+    // plane and `td-gpu` (applications/hardware-rendering.md).
+    #[allow(dead_code)]
+    modifier: u64,
+    #[allow(dead_code)]
+    planes: [Option<DmabufPlane>; MAX_DMABUF_PLANES],
+    device_bytes: usize,
+}
+
+impl DmabufBuffer {
+    #[allow(dead_code)]
+    pub fn new(
+        width: usize,
+        height: usize,
+        fourcc: Fourcc,
+        modifier: u64,
+        planes: [Option<DmabufPlane>; MAX_DMABUF_PLANES],
+    ) -> Result<DmabufBuffer, DmabufRefusal> {
+        if width == 0 || height == 0 {
+            return Err(DmabufRefusal::ZeroDimension);
+        }
+        if fourcc != DRM_FORMAT_XRGB8888 && fourcc != DRM_FORMAT_ARGB8888 {
+            return Err(DmabufRefusal::Format);
+        }
+        if modifier != DRM_FORMAT_MOD_LINEAR {
+            return Err(DmabufRefusal::Modifier);
+        }
+        let [Some(plane), None, None, None] = &planes else {
+            return Err(DmabufRefusal::PlaneCount);
+        };
+        let size = usize::try_from(plane.size).map_err(|_| DmabufRefusal::PlaneBounds)?;
+        let row = width
+            .checked_mul(SHM_BYTES_PER_PIXEL)
+            .ok_or(DmabufRefusal::PlaneBounds)?;
+        let stride = usize::try_from(plane.stride).map_err(|_| DmabufRefusal::PlaneBounds)?;
+        let offset = usize::try_from(plane.offset).map_err(|_| DmabufRefusal::PlaneBounds)?;
+        if stride < row {
+            return Err(DmabufRefusal::PlaneBounds);
+        }
+        let end = stride
+            .checked_mul(height.saturating_sub(1))
+            .and_then(|rows| rows.checked_add(row))
+            .and_then(|span| span.checked_add(offset))
+            .ok_or(DmabufRefusal::PlaneBounds)?;
+        if end > size {
+            return Err(DmabufRefusal::PlaneBounds);
+        }
+        Ok(DmabufBuffer {
+            width,
+            height,
+            fourcc,
+            modifier,
+            planes,
+            // The dmabuf's size, not the image's: what the client made td
+            // hold is the whole allocation.
+            device_bytes: size,
+        })
+    }
+}
+
 /// What a set of buffers costs, kept PER KIND rather than as one number.
 ///
-/// applications/hardware-rendering.md's accounting row: counting CPU bytes is the wrong unit the
-/// moment a buffer lives on a card. A dmabuf occupies no compositor memory and
-/// some quantity of device memory, so a ceiling that added the two would be
-/// adding different things, and one that kept counting only compositor bytes
-/// would be unbounded in the resource that actually ran out.
+/// applications/hardware-rendering.md's accounting row: counting CPU bytes is
+/// the wrong unit the moment a buffer lives on a card. A dmabuf occupies no
+/// compositor memory and some quantity of device memory, so a ceiling that
+/// added the two would be adding different things, and one that kept counting
+/// only compositor bytes would be unbounded in the resource that actually ran
+/// out.
 ///
 /// Two quantities per kind, which is the row's "per buffer type and per
 /// outstanding lifetime": how much is held, and how many holdings there are.
 /// The second is not derivable from the first — a thousand one-pixel cursors
-/// and one window can cost the same bytes and are not the same problem — and
-/// it is what a lease-based release will be counted in when applications/hardware-rendering.md's
-/// leases row lands.
+/// and one window can cost the same bytes and are not the same problem.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BufferCharge {
     shm_bytes: usize,
     shm_held: usize,
+    dmabuf_bytes: usize,
+    dmabuf_held: usize,
 }
 
 impl BufferCharge {
@@ -142,6 +277,16 @@ impl BufferCharge {
         BufferCharge {
             shm_bytes: bytes,
             shm_held: 1,
+            ..BufferCharge::none()
+        }
+    }
+
+    /// One dmabuf holding: the dmabuf's size, counted once per held buffer.
+    pub fn dmabuf(bytes: usize) -> BufferCharge {
+        BufferCharge {
+            dmabuf_bytes: bytes,
+            dmabuf_held: 1,
+            ..BufferCharge::none()
         }
     }
 
@@ -153,23 +298,66 @@ impl BufferCharge {
         let BufferCharge {
             shm_bytes,
             shm_held: _,
+            dmabuf_bytes: _,
+            dmabuf_held: _,
         } = self;
         shm_bytes
     }
 
-    /// How many buffers this charge is holding, across every kind.
+    /// Bytes of client dmabufs td holds, which are none of td's own address
+    /// space.
+    pub fn device_bytes(self) -> usize {
+        let BufferCharge {
+            shm_bytes: _,
+            shm_held: _,
+            dmabuf_bytes,
+            dmabuf_held: _,
+        } = self;
+        dmabuf_bytes
+    }
+
+    /// How many copies this charge is holding: the readiness evidence's
+    /// copied-buffer count, which a dmabuf is not.
+    pub fn copies(self) -> usize {
+        let BufferCharge {
+            shm_bytes: _,
+            shm_held,
+            dmabuf_bytes: _,
+            dmabuf_held: _,
+        } = self;
+        shm_held
+    }
+
+    /// What a refusal under `ceiling` names: the bytes needed, the resource
+    /// (`""` for td's own bytes, `" device"` for a dmabuf's), and its limit.
+    /// td's own bytes come first, so a charge over both limits names them.
+    pub fn exceeded(self, ceiling: BufferCeiling) -> (usize, &'static str, usize) {
+        if self.host_bytes() > ceiling.host_bytes {
+            (self.host_bytes(), "", ceiling.host_bytes)
+        } else {
+            (self.device_bytes(), " device", ceiling.device_bytes)
+        }
+    }
+
+    /// How many buffers this charge is holding, across every kind. The
+    /// evidence reports copies alone (`copies`), so only tests ask this.
+    #[cfg(test)]
     pub fn held(self) -> usize {
         let BufferCharge {
             shm_bytes: _,
             shm_held,
+            dmabuf_bytes: _,
+            dmabuf_held,
         } = self;
-        shm_held
+        shm_held.saturating_add(dmabuf_held)
     }
 
     pub fn checked_add(self, other: BufferCharge) -> Option<BufferCharge> {
         Some(BufferCharge {
             shm_bytes: self.shm_bytes.checked_add(other.shm_bytes)?,
             shm_held: self.shm_held.checked_add(other.shm_held)?,
+            dmabuf_bytes: self.dmabuf_bytes.checked_add(other.dmabuf_bytes)?,
+            dmabuf_held: self.dmabuf_held.checked_add(other.dmabuf_held)?,
         })
     }
 
@@ -177,6 +365,8 @@ impl BufferCharge {
         Some(BufferCharge {
             shm_bytes: self.shm_bytes.checked_sub(other.shm_bytes)?,
             shm_held: self.shm_held.checked_sub(other.shm_held)?,
+            dmabuf_bytes: self.dmabuf_bytes.checked_sub(other.dmabuf_bytes)?,
+            dmabuf_held: self.dmabuf_held.checked_sub(other.dmabuf_held)?,
         })
     }
 
@@ -196,6 +386,8 @@ impl BufferCharge {
         BufferCharge {
             shm_bytes: self.shm_bytes.saturating_add(other.shm_bytes),
             shm_held: self.shm_held.saturating_add(other.shm_held),
+            dmabuf_bytes: self.dmabuf_bytes.saturating_add(other.dmabuf_bytes),
+            dmabuf_held: self.dmabuf_held.saturating_add(other.dmabuf_held),
         }
     }
 
@@ -204,36 +396,46 @@ impl BufferCharge {
         BufferCharge {
             shm_bytes: self.shm_bytes.saturating_sub(other.shm_bytes),
             shm_held: self.shm_held.saturating_sub(other.shm_held),
+            dmabuf_bytes: self.dmabuf_bytes.saturating_sub(other.dmabuf_bytes),
+            dmabuf_held: self.dmabuf_held.saturating_sub(other.dmabuf_held),
         }
     }
 
     /// Whether this charge fits under `ceiling`, every kind at once.
     ///
     /// Both sides are destructured without `..` deliberately, and that is
-    /// what carries applications/hardware-rendering.md's accounting row out to the callers. A
-    /// second kind adds a field to the charge, which stops THIS function compiling; answering for
-    /// it means giving `BufferCeiling` a limit of its own, which stops every BUFFER ceiling
-    /// compiling until its author says what that ceiling allows of the new resource. Ceilings over
-    /// things that are not buffers — a `wl_shm` pool's bytes, a deferred-event queue's — are
-    /// unaffected, and should be: they bound one resource that has no kind.
+    /// what carries applications/hardware-rendering.md's accounting row out
+    /// to the callers. A new kind adds a field to the charge, which stops THIS
+    /// function compiling; answering for it means giving `BufferCeiling` a
+    /// limit of its own, which stops every BUFFER ceiling compiling until its
+    /// author says what that ceiling allows of the new resource. Ceilings over
+    /// things that are not buffers — a `wl_shm` pool's bytes, a deferred-event
+    /// queue's — are unaffected, and should be: they bound one resource that
+    /// has no kind.
     ///
     /// An accessor returning one total could not do that: summing the fields
     /// would compile, and would quietly bound a card's memory in CPU bytes at
     /// every ceiling at once.
-    /// `shm_held` is discarded HERE and nowhere silently: no ceiling bounds
-    /// holdings today, because every copy is released at commit, so a
-    /// client's holdings track its live surfaces and `MAX_OBJECTS` already
-    /// bounds those. The quantity that needs a bound of its own is an
-    /// outstanding LEASE, which applications/hardware-rendering.md's leases row introduces. A kind
-    /// that carries a lifetime cost adds a field the pattern below must mention, so discarding it
-    /// stays a written decision rather than a default.
+    ///
+    /// The holdings are discarded HERE and nowhere silently. A copy is
+    /// released at its commit, so `shm_held` tracks live surfaces, which
+    /// `MAX_OBJECTS` already bounds. A dmabuf is held for as long as a
+    /// placement may read it, and what bounds those outstanding lifetimes is
+    /// their device memory, `dmabuf_bytes`: a count of buffers would admit a
+    /// client's few huge ones and refuse its many small ones, which is the
+    /// wrong way round for memory.
     pub fn fits(self, ceiling: BufferCeiling) -> bool {
         let BufferCharge {
             shm_bytes,
             shm_held: _,
+            dmabuf_bytes,
+            dmabuf_held: _,
         } = self;
-        let BufferCeiling { host_bytes } = ceiling;
-        shm_bytes <= host_bytes
+        let BufferCeiling {
+            host_bytes,
+            device_bytes,
+        } = ceiling;
+        shm_bytes <= host_bytes && dmabuf_bytes <= device_bytes
     }
 }
 
@@ -248,14 +450,19 @@ impl BufferCharge {
 pub struct BufferCeiling {
     /// Bytes of td's own address space this ceiling allows.
     pub host_bytes: usize,
+    /// Bytes of client dmabufs this ceiling lets td hold.
+    pub device_bytes: usize,
 }
 
-/// One committed client image, by kind. See the module comment for why this
-/// is an enum with a single variant.
+/// One committed client image, by kind. See the module comment.
 pub enum SurfaceBuffer {
     /// Client bytes copied out of a `wl_shm` pool. td owns the copy, so the
     /// client's buffer is released at commit and its lifetime ends there.
     Shm(ShmSnapshot),
+    /// A client's GPU buffer, which td holds rather than copies. Nothing
+    /// constructs one before `zwp_linux_dmabuf_v1` is advertised.
+    #[allow(dead_code)]
+    Dmabuf(DmabufBuffer),
 }
 
 /// What a committed buffer became: a surface of its own, or new bytes in
@@ -285,11 +492,18 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// The copied-pixel surface, which is every surface in the software
-    /// phase.
+    /// The copied-pixel surface.
     pub fn shm(snapshot: ShmSnapshot) -> Surface {
         Surface {
             buffer: SurfaceBuffer::Shm(snapshot),
+        }
+    }
+
+    /// A surface holding a client's dmabuf.
+    #[allow(dead_code)]
+    pub fn dmabuf(buffer: DmabufBuffer) -> Surface {
+        Surface {
+            buffer: SurfaceBuffer::Dmabuf(buffer),
         }
     }
 
@@ -309,36 +523,41 @@ impl Surface {
     pub fn width(&self) -> usize {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) => shm.width,
+            SurfaceBuffer::Dmabuf(dmabuf) => dmabuf.width,
         }
     }
 
     pub fn height(&self) -> usize {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) => shm.height,
+            SurfaceBuffer::Dmabuf(dmabuf) => dmabuf.height,
         }
     }
 
     /// What this surface costs, by kind.
     ///
-    /// The match is the cost table: a second variant does not compile until
-    /// it says what holding one costs. It reaches `BufferCharge` through the
+    /// The match is the cost table: a new variant does not compile until it
+    /// says what holding one costs. A copy reaches `BufferCharge` through the
     /// same constructor a pre-copy reservation does, which single-sources the
     /// HOLDING; the byte counts agree for a different reason, because
     /// `ShmSnapshot::new` refuses a buffer whose length is not exactly the
-    /// geometry the reservation was computed from.
+    /// geometry the reservation was computed from. A dmabuf costs its whole
+    /// allocation in device memory and none of td's own.
     pub fn charge(&self) -> BufferCharge {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) => BufferCharge::shm(shm.pixels.len()),
+            SurfaceBuffer::Dmabuf(dmabuf) => BufferCharge::dmabuf(dmabuf.device_bytes),
         }
     }
 
-    /// The format the client declared, as the number the client named. It is
-    /// for diagnostics and for the protocol, which speaks in exactly these
-    /// numbers. It is NOT the thing to compare when the question is really
-    /// about compositing — see `pixel_is_opaque`.
+    /// The format the client declared, as the number the client named: a
+    /// `wl_shm` enumerant or a DRM fourcc, which are different namespaces. It
+    /// is for diagnostics. It is NOT the thing to compare when the question
+    /// is really about compositing — see `pixel_is_opaque`.
     pub fn format(&self) -> u32 {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) => shm.format,
+            SurfaceBuffer::Dmabuf(dmabuf) => dmabuf.fourcc.value(),
         }
     }
 
@@ -350,17 +569,21 @@ impl Surface {
     /// a raw comparison against `SHM_ARGB8888` would read a fourcc as a
     /// `wl_shm` number and answer confidently in the wrong namespace — as it
     /// happens, one caller treating every dmabuf as opaque and another
-    /// treating none of them so. Here a second variant has to answer or it
-    /// does not compile.
+    /// treating none of them so. Here each variant answers in its own
+    /// namespace or it does not compile.
     ///
     /// Total by construction: `ShmSnapshot::new` admits only the two formats
-    /// a `wl_shm` buffer may declare, so this is not answering for a value it
-    /// has not met. Over those two it is exactly the pair of conditions the
-    /// renderer and the content scan each asked separately before.
+    /// a `wl_shm` buffer may declare, and `DmabufBuffer::new` only the two
+    /// fourccs with the same layout, so this is not answering for a value it
+    /// has not met.
     pub fn pixel_is_opaque(&self, alpha: u8) -> bool {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) => {
                 shm.format == SHM_XRGB8888 || (shm.format == SHM_ARGB8888 && alpha == u8::MAX)
+            }
+            SurfaceBuffer::Dmabuf(dmabuf) => {
+                dmabuf.fourcc == DRM_FORMAT_XRGB8888
+                    || (dmabuf.fourcc == DRM_FORMAT_ARGB8888 && alpha == u8::MAX)
             }
         }
     }
@@ -373,6 +596,10 @@ impl Surface {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) if shm.format == SHM_XRGB8888 => Opacity::Opaque,
             SurfaceBuffer::Shm(_) => Opacity::Alpha,
+            SurfaceBuffer::Dmabuf(dmabuf) if dmabuf.fourcc == DRM_FORMAT_XRGB8888 => {
+                Opacity::Opaque
+            }
+            SurfaceBuffer::Dmabuf(_) => Opacity::Alpha,
         }
     }
 
@@ -383,6 +610,7 @@ impl Surface {
     pub fn linear_bytes(&self) -> Option<&[u8]> {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) => Some(&shm.pixels),
+            SurfaceBuffer::Dmabuf(_) => None,
         }
     }
 
@@ -404,7 +632,7 @@ impl Surface {
             {
                 Some(&mut shm.pixels)
             }
-            SurfaceBuffer::Shm(_) => None,
+            SurfaceBuffer::Shm(_) | SurfaceBuffer::Dmabuf(_) => None,
         }
     }
 
@@ -415,7 +643,27 @@ impl Surface {
     pub fn linear_bytes_mut(&mut self) -> Option<&mut [u8]> {
         match &mut self.buffer {
             SurfaceBuffer::Shm(shm) => Some(&mut shm.pixels),
+            SurfaceBuffer::Dmabuf(_) => None,
         }
+    }
+
+    /// A packed XRGB8888 dmabuf surface in an allocation of `device_bytes`,
+    /// over `/dev/null`: the descriptor is held and never read.
+    #[cfg(test)]
+    pub(crate) fn dmabuf_for_test(width: usize, height: usize, device_bytes: usize) -> Surface {
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        let stride = u32::try_from(width * SHM_BYTES_PER_PIXEL).unwrap();
+        let plane = DmabufPlane::new(fd, 0, stride, u64::try_from(device_bytes).unwrap());
+        Surface::dmabuf(
+            DmabufBuffer::new(
+                width,
+                height,
+                DRM_FORMAT_XRGB8888,
+                DRM_FORMAT_MOD_LINEAR,
+                [Some(plane), None, None, None],
+            )
+            .unwrap(),
+        )
     }
 }
 
@@ -654,19 +902,247 @@ mod tests {
         // would leave this at one, and that is the fail-open shape.
         assert_eq!(over.held(), 2);
         assert!(!over.fits(BufferCeiling {
-            host_bytes: 32 * 1024 * 1024
+            host_bytes: 32 * 1024 * 1024,
+            device_bytes: usize::MAX,
         }));
         // Where a caller can answer an error, it gets one instead.
         assert_eq!(brim.checked_add(surface.charge()), None);
+        // The same holds for device memory.
+        let card = BufferCharge::dmabuf(usize::MAX).saturating_add(BufferCharge::dmabuf(1));
+        assert_eq!(card.device_bytes(), usize::MAX);
+        assert_eq!(card.held(), 2);
+        assert!(!card.fits(BufferCeiling {
+            host_bytes: usize::MAX,
+            device_bytes: usize::MAX - 1,
+        }));
+        assert_eq!(
+            BufferCharge::dmabuf(usize::MAX).checked_add(BufferCharge::dmabuf(1)),
+            None
+        );
     }
 
     #[test]
     fn a_ceiling_bounds_host_memory_rather_than_a_total() {
         let surface = Surface::from_shm_pixels(2, 2, vec![0; 16], SHM_XRGB8888).unwrap();
         let charge = surface.charge();
-        assert!(charge.fits(BufferCeiling { host_bytes: 16 }));
-        assert!(!charge.fits(BufferCeiling { host_bytes: 15 }));
-        assert!(BufferCharge::none().fits(BufferCeiling { host_bytes: 0 }));
+        let host = |host_bytes| BufferCeiling {
+            host_bytes,
+            device_bytes: 0,
+        };
+        assert!(charge.fits(host(16)));
+        assert!(!charge.fits(host(15)));
+        assert!(BufferCharge::none().fits(host(0)));
+    }
+
+    /// A plane over `/dev/null`: the descriptor is held, never read, so any
+    /// open file stands in for a dmabuf.
+    fn plane(offset: u32, stride: u32, size: u64) -> DmabufPlane {
+        let fd = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        DmabufPlane::new(fd, offset, stride, size)
+    }
+
+    fn dmabuf(
+        width: usize,
+        height: usize,
+        fourcc: Fourcc,
+        modifier: u64,
+        planes: [Option<DmabufPlane>; MAX_DMABUF_PLANES],
+    ) -> Result<DmabufBuffer, DmabufRefusal> {
+        DmabufBuffer::new(width, height, fourcc, modifier, planes)
+    }
+
+    fn one(plane: DmabufPlane) -> [Option<DmabufPlane>; MAX_DMABUF_PLANES] {
+        [Some(plane), None, None, None]
+    }
+
+    #[test]
+    fn a_dmabuf_costs_device_memory_and_none_of_tds_own() {
+        // The dmabuf's own size, not the image's: 4x2 at a 32-byte stride in
+        // a 4096-byte allocation holds the whole allocation alive.
+        let buffer = dmabuf(
+            4,
+            2,
+            DRM_FORMAT_XRGB8888,
+            DRM_FORMAT_MOD_LINEAR,
+            one(plane(0, 32, 4096)),
+        )
+        .unwrap();
+        let surface = Surface::dmabuf(buffer);
+        let charge = surface.charge();
+        assert_eq!(charge, BufferCharge::dmabuf(4096));
+        assert_eq!(charge.host_bytes(), 0);
+        assert_eq!(charge.device_bytes(), 4096);
+        assert_eq!(charge.held(), 1);
+        // Each resource is bounded by its own limit and by no other: a
+        // ceiling with room for any number of copies holds no dmabuf, and one
+        // with room for the dmabuf holds no copy.
+        let ceiling = |host_bytes, device_bytes| BufferCeiling {
+            host_bytes,
+            device_bytes,
+        };
+        assert!(charge.fits(ceiling(0, 4096)));
+        assert!(!charge.fits(ceiling(usize::MAX, 4095)));
+        let copy = Surface::from_shm_pixels(2, 2, vec![0; 16], SHM_XRGB8888)
+            .unwrap()
+            .charge();
+        let both = charge.checked_add(copy).unwrap();
+        assert_eq!(both.host_bytes(), 16);
+        assert_eq!(both.device_bytes(), 4096);
+        assert_eq!(both.held(), 2);
+        assert!(both.fits(ceiling(16, 4096)));
+        assert!(!both.fits(ceiling(15, usize::MAX)));
+        assert!(!both.fits(ceiling(usize::MAX, 4095)));
+        // The readiness evidence counts copies, which a dmabuf is not.
+        assert_eq!(both.copies(), 1);
+        assert_eq!(charge.copies(), 0);
+        // A refusal names td's own bytes first, then the device's.
+        assert_eq!(both.exceeded(ceiling(15, 0)), (16, "", 15));
+        assert_eq!(both.exceeded(ceiling(16, 4095)), (4096, " device", 4095));
+        assert_eq!(both.checked_sub(charge), Some(copy));
+        assert_eq!(both.checked_sub(copy), Some(charge));
+        assert_eq!(copy.checked_sub(charge), None);
+        assert_eq!(copy.saturating_sub(both), BufferCharge::none());
+    }
+
+    #[test]
+    fn a_dmabuf_answers_every_accessor_in_its_own_namespace() {
+        let opaque = Surface::dmabuf(
+            dmabuf(
+                3,
+                2,
+                DRM_FORMAT_XRGB8888,
+                DRM_FORMAT_MOD_LINEAR,
+                one(plane(0, 12, 24)),
+            )
+            .unwrap(),
+        );
+        let mut alpha = Surface::dmabuf(
+            dmabuf(
+                3,
+                2,
+                DRM_FORMAT_ARGB8888,
+                DRM_FORMAT_MOD_LINEAR,
+                one(plane(0, 12, 24)),
+            )
+            .unwrap(),
+        );
+        assert_eq!((opaque.width(), opaque.height()), (3, 2));
+        assert_eq!(opaque.format(), DRM_FORMAT_XRGB8888.value());
+        assert_eq!(alpha.format(), DRM_FORMAT_ARGB8888.value());
+        assert_eq!(opaque.opacity(), Opacity::Opaque);
+        assert_eq!(alpha.opacity(), Opacity::Alpha);
+        for value in 0..=u8::MAX {
+            assert!(opaque.pixel_is_opaque(value));
+            assert_eq!(alpha.pixel_is_opaque(value), value == u8::MAX);
+        }
+        // No bytes without a mapping, and nothing to refill in place — not
+        // even for a copy whose wl_shm number happens to equal the fourcc.
+        assert!(opaque.linear_bytes().is_none());
+        assert!(alpha.linear_bytes_mut().is_none());
+        assert!(alpha
+            .refill_target(3, 2, DRM_FORMAT_ARGB8888.value())
+            .is_none());
+        assert!(alpha.refill_target(3, 2, SHM_ARGB8888).is_none());
+    }
+
+    #[test]
+    fn a_dmabuf_must_be_one_td_can_composite() {
+        let fits = |width, height, fourcc, modifier, planes| {
+            dmabuf(width, height, fourcc, modifier, planes).map(|_| ())
+        };
+        let linear = DRM_FORMAT_MOD_LINEAR;
+        let xrgb = DRM_FORMAT_XRGB8888;
+        // Exactly fitting: two 16-byte rows at a 16-byte stride in 32 bytes.
+        assert_eq!(fits(4, 2, xrgb, linear, one(plane(0, 16, 32))), Ok(()));
+        assert_eq!(
+            fits(4, 2, DRM_FORMAT_ARGB8888, linear, one(plane(0, 16, 32))),
+            Ok(())
+        );
+        assert_eq!(
+            fits(4, usize::MAX, xrgb, linear, one(plane(0, 16, u64::MAX))),
+            Err(DmabufRefusal::PlaneBounds),
+            "rows whose extent cannot be counted"
+        );
+        assert_eq!(
+            fits(
+                4,
+                2,
+                xrgb,
+                linear,
+                [None, None, Some(plane(0, 16, 32)), None]
+            ),
+            Err(DmabufRefusal::PlaneCount)
+        );
+        // A padded stride and an offset, still inside.
+        assert_eq!(fits(4, 2, xrgb, linear, one(plane(8, 20, 44))), Ok(()));
+        // The last row's padding is not required: 20 + 16 + 8 = 44 above.
+        assert_eq!(
+            fits(4, 2, xrgb, linear, one(plane(8, 20, 43))),
+            Err(DmabufRefusal::PlaneBounds)
+        );
+        assert_eq!(
+            fits(4, 2, xrgb, linear, one(plane(0, 15, 1 << 20))),
+            Err(DmabufRefusal::PlaneBounds),
+            "a stride narrower than a row"
+        );
+        assert_eq!(
+            fits(4, 2, xrgb, linear, one(plane(u32::MAX, u32::MAX, u64::MAX))),
+            Ok(()),
+            "a huge allocation is a matter for the ceilings, not the shape"
+        );
+        assert_eq!(
+            fits(usize::MAX, 2, xrgb, linear, one(plane(0, 16, 32))),
+            Err(DmabufRefusal::PlaneBounds),
+            "a row that cannot be counted"
+        );
+        assert_eq!(
+            fits(0, 2, xrgb, linear, one(plane(0, 16, 32))),
+            Err(DmabufRefusal::ZeroDimension)
+        );
+        assert_eq!(
+            fits(4, 0, xrgb, linear, one(plane(0, 16, 32))),
+            Err(DmabufRefusal::ZeroDimension)
+        );
+        // `wl_shm`'s XRGB8888 is 1; read as a fourcc it is nothing td knows.
+        assert_eq!(
+            fits(
+                4,
+                2,
+                Fourcc::from_value(SHM_XRGB8888),
+                linear,
+                one(plane(0, 16, 32))
+            ),
+            Err(DmabufRefusal::Format)
+        );
+        assert_eq!(
+            fits(4, 2, xrgb, 1 << 56, one(plane(0, 16, 32))),
+            Err(DmabufRefusal::Modifier),
+            "a tiled modifier"
+        );
+        assert_eq!(
+            fits(4, 2, xrgb, linear, [None, None, None, None]),
+            Err(DmabufRefusal::PlaneCount)
+        );
+        assert_eq!(
+            fits(
+                4,
+                2,
+                xrgb,
+                linear,
+                [Some(plane(0, 16, 32)), Some(plane(0, 16, 32)), None, None]
+            ),
+            Err(DmabufRefusal::PlaneCount)
+        );
+        assert_eq!(
+            fits(
+                4,
+                2,
+                xrgb,
+                linear,
+                [None, Some(plane(0, 16, 32)), None, None]
+            ),
+            Err(DmabufRefusal::PlaneCount)
+        );
     }
 
     #[test]

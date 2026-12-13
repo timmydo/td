@@ -1493,7 +1493,7 @@ td-compositor/src/runtime.rs	heap-owner	14
 td-compositor/src/runtime.rs	unchecked-growth-or-clone	68
 td-compositor/src/scene.rs	allocating-constructor	1
 td-compositor/src/scene.rs	allocating-conversion	14
-td-compositor/src/scene.rs	allocation-macro	2
+td-compositor/src/scene.rs	allocation-macro	1
 td-compositor/src/scene.rs	unchecked-growth-or-clone	26
 td-compositor/src/screenshot.rs	allocating-constructor	1
 td-compositor/src/screenshot.rs	allocating-conversion	3
