@@ -124,6 +124,15 @@ pub struct Model<I> {
 }
 impl<I: Copy + Ord> Model<I> {
     pub fn new(rows: &[Row<I>], columns: &[Column<'_>]) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(rows, columns, &admission)
+    }
+
+    pub fn new_in(
+        rows: &[Row<I>],
+        columns: &[Column<'_>],
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
         if rows.len() > ROWS || columns.len() > COLUMNS {
             return Err(Error::Limit);
         }
@@ -163,10 +172,8 @@ impl<I: Copy + Ord> Model<I> {
                 return Err(Error::InvalidColumn);
             }
         }
-        let mut index = Vec::new();
-        index
-            .try_reserve_exact(rows.len())
-            .map_err(|_| Error::Allocation)?;
+        let mut index =
+            td_alloc::with_capacity_in(admission, rows.len()).map_err(|_| Error::Allocation)?;
         index.extend(rows.iter().enumerate().map(|(index, row)| (row.id, index)));
         index.sort_unstable_by_key(|(id, _)| *id);
         if index.windows(2).any(|pair| {
@@ -207,21 +214,14 @@ impl<I: Copy + Ord> Model<I> {
                 deeper.fill(None);
             }
         }
-        let mut captured = Vec::new();
-        captured
-            .try_reserve_exact(rows.len())
-            .map_err(|_| Error::Allocation)?;
-        captured.extend_from_slice(rows);
-        let mut headings = Vec::new();
-        headings
-            .try_reserve_exact(columns.len())
-            .map_err(|_| Error::Allocation)?;
+        let captured = td_alloc::copy_vec(admission, rows).map_err(|_| Error::Allocation)?;
+        let mut headings =
+            td_alloc::with_capacity_in(admission, columns.len()).map_err(|_| Error::Allocation)?;
         for column in columns {
-            let mut title = String::new();
-            title
-                .try_reserve_exact(column.title.len())
+            // Short titles must fit the exact byte count charged above.
+            let bytes = td_alloc::copy_vec(admission, column.title.as_bytes())
                 .map_err(|_| Error::Allocation)?;
-            title.push_str(column.title);
+            let title = String::from_utf8(bytes).map_err(|_| Error::InvalidText)?;
             headings.push(Heading {
                 title,
                 minimum: column.minimum,

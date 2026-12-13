@@ -146,3 +146,21 @@ fn columns_and_owned_storage_are_bounded_before_copying() {
     assert_eq!(Model::new(&oversized, &COLUMNS).unwrap_err(), Error::Limit);
     assert_eq!(Cell::new(&"x".repeat(4096)).unwrap().text().len(), 4096);
 }
+
+#[test]
+fn shared_admission_covers_index_rows_headings_and_each_title() {
+    let rows = [row(7, None, 0)];
+    for attempts in 0..5 {
+        assert!(matches!(
+            Model::new_in(&rows, &COLUMNS, &td_alloc::Alloc::new(attempts)),
+            Err(Error::Allocation)
+        ));
+    }
+    let model = Model::new_in(&rows, &COLUMNS, &td_alloc::Alloc::new(5)).unwrap();
+    assert_eq!(model.find(7), Some(0));
+    assert!(Model::<u32>::new_in(&[], &COLUMNS, &td_alloc::Alloc::new(3)).is_ok());
+    assert!(matches!(
+        Model::new_in(&[rows[0], rows[0]], &COLUMNS, &td_alloc::Alloc::new(1)),
+        Err(Error::InvalidHierarchy)
+    ));
+}

@@ -3743,7 +3743,8 @@ and children beneath collapsed or leaf rows are refused. Synthetic roots
 have ordinary opaque IDs; the widget gives them no process authority.
 
 The model owns only row metadata, a sorted ID/index lookup and column
-headings. It reserves fallibly, sorts without allocation and exports
+headings. `Model::new_in` admits the index, rows, headings and each title
+through the caller's reservation policy. It sorts without allocation and exports
 capacity-based `storage_bytes()` including titles and inline model state,
 not allocator bookkeeping. Limits are 32769 visible rows, accommodating
 32768 processes plus a synthetic root, depth 256, 16 columns, 128-byte
