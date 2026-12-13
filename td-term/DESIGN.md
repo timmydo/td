@@ -178,6 +178,12 @@ once every 32-bit id is given there are no more. The id makes each cell
 4 bytes larger, so history's and the grid's byte budgets hold that many
 fewer cells.
 
+A refused OSC payload reservation drops the sequence through its
+terminator just as an overlong payload does. If the complete payload
+arrives but storage for a new title or clipboard write is refused, the
+previous value stays. A refused new link ends the active link without
+evicting a stored link or consuming an id.
+
 Resource ceilings are part of the model contract:
 
 - at most 32 CSI parameters;

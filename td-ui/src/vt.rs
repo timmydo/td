@@ -1608,7 +1608,7 @@ struct Link {
 
 /// OSC 52's canonical padded or unpadded base64, never a query or another
 /// selection target. MIME whitespace and nonzero trailing bits are refused.
-fn clipboard_text(encoded: &[u8]) -> Option<String> {
+fn clipboard_text(admission: &impl Reservations, encoded: &[u8]) -> Option<String> {
     let unpadded = encoded
         .strip_suffix(b"==")
         .or_else(|| encoded.strip_suffix(b"="))
@@ -1621,7 +1621,7 @@ fn clipboard_text(encoded: &[u8]) -> Option<String> {
     {
         return None;
     }
-    let mut bytes = Vec::with_capacity(unpadded.len() * 6 / 8);
+    let mut bytes = td_alloc::with_capacity_in(admission, unpadded.len() * 6 / 8).ok()?;
     let mut bits = 0u16;
     let mut count = 0;
     for byte in unpadded {
@@ -2159,7 +2159,10 @@ impl Terminal {
                     self.parser = ParserState::Ground;
                 }
                 ParserState::Csi(csi) => self.csi_byte(csi, current),
-                ParserState::String(kind) => self.string_byte(kind, current),
+                ParserState::String(kind) => {
+                    let admission = Alloc::UNLIMITED;
+                    self.string_byte(&admission, kind, current);
+                }
             }
         }
     }
@@ -2356,14 +2359,14 @@ impl Terminal {
 
     /// A string's byte. An OSC's payload is kept to its bound and acted
     /// on when BEL or ESC (the start of ST) ends it; CAN and SUB cancel it.
-    fn string_byte(&mut self, kind: StringKind, byte: u8) {
+    fn string_byte(&mut self, admission: &impl Reservations, kind: StringKind, byte: u8) {
         if matches!(byte, 0x18 | 0x1a) {
             self.parser = ParserState::Ground;
             return;
         }
         if matches!(byte, 0x07 | 0x1b) {
             if kind == StringKind::Osc && !self.osc_overflow {
-                self.dispatch_osc();
+                self.dispatch_osc(admission);
             }
             self.parser = if byte == 0x1b {
                 ParserState::Escape
@@ -2372,17 +2375,14 @@ impl Terminal {
             };
             return;
         }
-        if kind == StringKind::Osc {
+        if kind == StringKind::Osc && !self.osc_overflow {
             let limit = if self.osc.starts_with(b"52;") {
                 MAX_CLIPBOARD_OSC
             } else {
                 MAX_OSC
             };
-            if self.osc.len() < limit {
-                self.osc.push(byte);
-            } else {
-                self.osc_overflow = true;
-            }
+            self.osc_overflow = self.osc.len() >= limit
+                || td_alloc::push_in(admission, &mut self.osc, byte).is_err();
         }
         self.parser = ParserState::String(kind);
     }
@@ -2390,20 +2390,20 @@ impl Terminal {
     /// An OSC this profile acts on: 0 or 2, the window title, 8, a
     /// hyperlink, 52, a clipboard write, or 133;A, a shell prompt's start, whatever parameters
     /// follow. Any other is ignored.
-    fn dispatch_osc(&mut self) {
+    fn dispatch_osc(&mut self, admission: &impl Reservations) {
         let mut payload = std::mem::take(&mut self.osc);
         if let Some(text) = payload
             .strip_prefix(b"0;")
             .or_else(|| payload.strip_prefix(b"2;"))
         {
-            self.osc_title(text);
+            self.osc_title(admission, text);
         } else if let Some(rest) = payload.strip_prefix(b"8;") {
-            self.osc_link(rest);
+            self.osc_link(admission, rest);
         } else if let Some(encoded) = payload
             .strip_prefix(b"52;c;")
             .or_else(|| payload.strip_prefix(b"52;;"))
         {
-            if let Some(text) = clipboard_text(encoded) {
+            if let Some(text) = clipboard_text(admission, encoded) {
                 self.clipboard_write = Some(text);
             }
         } else if payload == b"133;A" || payload.starts_with(b"133;A;") {
@@ -2416,19 +2416,29 @@ impl Terminal {
     /// `OSC 0 ; text` or `OSC 2 ; text`: the window's title, malformed
     /// UTF-8 replaced by U+FFFD, cut to `MAX_TITLE` characters, each one a
     /// title would not show (`reportable`) a space. Empty text is no title.
-    fn osc_title(&mut self, text: &[u8]) {
-        let title: String = String::from_utf8_lossy(text)
-            .chars()
-            .take(MAX_TITLE)
-            .map(|character| {
-                if crate::reportable::reportable(character) {
-                    character
-                } else {
-                    ' '
-                }
-            })
-            .collect();
-        self.title = (!title.is_empty()).then_some(title);
+    fn osc_title(&mut self, admission: &impl Reservations, text: &[u8]) {
+        if text.is_empty() {
+            self.title = None;
+            return;
+        }
+        let mut title = String::new();
+        if td_alloc::reserve_string_in(admission, &mut title, 4 * MAX_TITLE).is_err() {
+            return;
+        }
+        let characters = text.utf8_chunks().flat_map(|chunk| {
+            chunk
+                .valid()
+                .chars()
+                .chain((!chunk.invalid().is_empty()).then_some('\u{fffd}'))
+        });
+        for character in characters.take(MAX_TITLE) {
+            title.push(if crate::reportable::reportable(character) {
+                character
+            } else {
+                ' '
+            });
+        }
+        self.title = Some(title);
     }
 
     /// `OSC 8 ; params ; URI`: the cells written after it are the link's,
@@ -2437,7 +2447,7 @@ impl Terminal {
     /// link. Two links with the same nonempty `id=` parameter, of at most
     /// `MAX_LINK_ID` bytes, and URI are one link, however far apart their
     /// cells were written.
-    fn osc_link(&mut self, rest: &[u8]) {
+    fn osc_link(&mut self, admission: &impl Reservations, rest: &[u8]) {
         let Some(split) = rest.iter().position(|&byte| byte == b';') else {
             return;
         };
@@ -2477,12 +2487,18 @@ impl Terminal {
             self.attributes.link = 0;
             return;
         };
+        // A refused new link must not lend the previous URI to later text.
+        self.attributes.link = 0;
+        let Ok(key) = td_alloc::copy_vec(admission, key) else {
+            return;
+        };
+        let Ok(uri) = td_alloc::string_in(admission, uri) else {
+            return;
+        };
+        if td_alloc::push_back(admission, &mut self.links, Link { id, key, uri }).is_err() {
+            return;
+        }
         self.next_link = next;
-        self.links.push_back(Link {
-            id,
-            key: key.to_vec(),
-            uri: uri.to_owned(),
-        });
         while self.links.len() > MAX_LINKS {
             self.links.pop_front();
         }

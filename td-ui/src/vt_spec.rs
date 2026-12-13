@@ -1661,6 +1661,42 @@ fn every_seed_case_is_independent_of_input_chunking() {
 }
 
 #[test]
+fn osc_refusal_preserves_complete_values_and_resynchronizes() {
+    let mut t = Terminal::new(1, 8).unwrap();
+    let none = Alloc::new(0);
+    t.feed(b"\x1b]");
+    t.string_byte(&none, StringKind::Osc, b'2');
+    t.feed(b"2;discarded\x07A");
+    assert_eq!(t.title(), None);
+    assert_eq!(t.row_text(0).unwrap(), "A       ");
+    t.feed(b"\x1b]2;kept\x07\x1b]52;c;YQ==\x07");
+    for payload in [b"2;new".as_slice(), b"52;c;Yg=="] {
+        t.osc.extend_from_slice(payload);
+        t.dispatch_osc(&none);
+    }
+    assert_eq!(t.title(), Some("kept"));
+    let malformed = b"a\xf0\x90\x80b\xff\xe0\x80\x80";
+    t.osc_title(&Alloc::new(1), malformed);
+    assert_eq!(t.title(), Some(String::from_utf8_lossy(malformed).as_ref()));
+    let wide = "🦀".repeat(MAX_TITLE);
+    t.osc_title(&Alloc::new(1), wide.as_bytes());
+    assert_eq!(t.title(), Some(wide.as_str()));
+    assert_eq!(t.take_clipboard_write().as_deref(), Some("a"));
+    for attempts in 0..3 {
+        t.osc_link(&Alloc::new(attempts), b"id=key;new");
+        assert_eq!(t.attributes.link, 0);
+        assert_eq!(t.next_link, 1);
+        assert!(t.links.is_empty());
+    }
+    t.osc_link(&Alloc::new(3), b"id=key;old");
+    t.osc_link(&none, b"id=key;new");
+    assert_eq!(t.attributes.link, 0);
+    assert_eq!(t.link(1), Some("old"));
+    t.osc_link(&none, b"id=key;old");
+    assert_eq!(t.attributes.link, 1);
+}
+
+#[test]
 fn grid_refusal_keeps_both_screens_and_history() {
     let none = Alloc::new(0);
     assert_eq!(Terminal::new_in(&none, 0, 1), Err(GridError::Empty));
