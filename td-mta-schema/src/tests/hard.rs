@@ -344,9 +344,40 @@ query d2_owners(account bytes(16)) for owner {
 }
 ";
 
+/// The destroy fit tests' seeds: an email of its own blob, and an
+/// authentication row with its four DKIM rows, its delete's most.
+const SEED_D: &str = "
+command d_email(account bytes(16), id bytes(16), thread bytes(16), body blob)
+        for owner {
+    insert blob_ids (account, id) values ($account, $id);
+    insert blobs (account, id, length, digest, created_at, changed, body)
+        values ($account, $id, 4,
+            x'5555555555555555555555555555555555555555555555555555555555555555',
+            0, 5, $body);
+    insert threads (account, id, changed) values ($account, $thread, 5)
+        on conflict ignore;
+    insert emails (account, id, blob_id, thread_id, received_at, origin,
+            changed)
+        values ($account, $id, $id, $thread, 1000, 2, 5);
+}
+command d_auth(account bytes(16), email bytes(16)) for owner {
+    insert email_authentication (account, email_id, spf_result, spf_helo,
+            dkim_complete, dmarc_result)
+        values ($account, $email, 'pass', false, true, 'none');
+    insert email_dkim_signatures (account, email_id, ordinal, result)
+        values ($account, $email, 0, 'pass');
+    insert email_dkim_signatures (account, email_id, ordinal, result)
+        values ($account, $email, 1, 'pass');
+    insert email_dkim_signatures (account, email_id, ordinal, result)
+        values ($account, $email, 2, 'fail');
+    insert email_dkim_signatures (account, email_id, ordinal, result)
+        values ($account, $email, 3, 'fail');
+}
+";
+
 /// The test schema: td-mta's, 4a's seeding statements and these.
 fn source() -> String {
-    let mut src = format!("{}{SEED}{SEED2}", crate::SCHEMA);
+    let mut src = format!("{}{SEED}{SEED2}{SEED_D}", crate::SCHEMA);
     for name in TRIGRAM {
         src.push_str(&small(name));
     }
@@ -3085,6 +3116,700 @@ fn destroy_past(
             o => panic!("{at}: {o:?}"),
         }
     }
+}
+
+// ---- the destroy fit (fit.rs DestroyBatch) ------------------------------
+
+/// A destroy td-mta planned from one snapshot: the Txn, and the counts
+/// its fit holds to one Txn (else it refuses the destroy Capacity).
+struct DestroyPlan {
+    calls: Calls,
+    fit: crate::fit::DestroyBatch,
+}
+
+/// td-mta's port of apply_ids's plan over one snapshot: destroy_rows,
+/// email_memberships, email_keywords and email_anchors read; then
+/// publish_begin, email_destroy 16 narrow emails a call and
+/// email_destroy_wide a wide one, the change ordinals in call order,
+/// mailboxes_touch, threads_settle 64 a call, blobs_retire 16 a call
+/// and flag_receipt_add.
+fn plan_destroy(m: &mut Mta<'_>, e: &Eng<'_>, emails: &[V]) -> DestroyPlan {
+    use crate::fit::{
+        destroys_wide, DestroyBatch, RETIRE_CALL_BLOBS, SETTLE_CALL_THREADS, TOUCH_CALL_MAILBOXES,
+    };
+    let acct = || a(id(ACCOUNT));
+    let old = m.query(e, FRONTEND, "account_state", &[acct()])[0][0].u();
+    let next = old + 1;
+    let found: BTreeMap<V, Vec<V>> = m
+        .all(e, FRONTEND, "destroy_rows", &[acct(), arr(emails)])
+        .into_iter()
+        .map(|r| (r[0].clone(), r))
+        .collect();
+    assert_eq!(found.len(), emails.len(), "every email found");
+    let mut members: BTreeMap<V, Vec<V>> = BTreeMap::new();
+    let mut words: BTreeMap<V, u64> = BTreeMap::new();
+    for chunk in emails.chunks(15) {
+        for r in m.all(e, FRONTEND, "email_memberships", &[acct(), arr(chunk)]) {
+            members.entry(r[0].clone()).or_default().push(r[1].clone());
+        }
+        for r in m.all(e, FRONTEND, "email_keywords", &[acct(), arr(chunk)]) {
+            *words.entry(r[0].clone()).or_default() += 1;
+        }
+    }
+    let anchors = m.all(e, FRONTEND, "email_anchors", &[acct(), arr(emails)]);
+    let mut fit = DestroyBatch {
+        emails: emails.len() as u64,
+        anchors: anchors.len() as u64,
+        ..Default::default()
+    };
+    let (mut narrow, mut wide) = (vec![], vec![]);
+    let mut pairs: BTreeSet<(V, V)> = BTreeSet::new();
+    let mut mailboxes: BTreeSet<V> = BTreeSet::new();
+    let (mut threads, mut blobs): (Vec<V>, Vec<V>) = (vec![], vec![]);
+    for x in emails {
+        let row = &found[x];
+        let (blob, thread) = (row[2].clone(), row[4].clone());
+        let recipients = if row[6] == V::N { 0 } else { row[6].u() };
+        let boxes = members.get(x).cloned().unwrap_or_default();
+        let keywords = words.get(x).copied().unwrap_or(0);
+        if destroys_wide(boxes.len() as u64, keywords, recipients) {
+            wide.push(x.clone());
+        } else {
+            narrow.push(x.clone());
+        }
+        fit.memberships += boxes.len() as u64;
+        fit.keywords += keywords;
+        fit.recipients += recipients;
+        for b in boxes {
+            pairs.insert((b.clone(), thread.clone()));
+            mailboxes.insert(b);
+        }
+        if !threads.contains(&thread) {
+            threads.push(thread);
+        }
+        if !blobs.contains(&blob) {
+            blobs.push(blob);
+        }
+    }
+    fit.wide = wide.len() as u64;
+    fit.mailbox_threads = pairs.len() as u64;
+    fit.mailboxes = mailboxes.len() as u64;
+    fit.threads = threads.len() as u64;
+    fit.blobs = blobs.len() as u64;
+    let mut calls = vec![begin(old)];
+    let mut first = 0u64;
+    for chunk in narrow.chunks(crate::fit::DESTROY_CALL_EMAILS as usize) {
+        calls.push(("email_destroy", vec![acct(), u(next), u(first), arr(chunk)]));
+        first += chunk.len() as u64;
+    }
+    for x in &wide {
+        calls.push((
+            "email_destroy_wide",
+            vec![acct(), u(next), u(first), a(x.clone())],
+        ));
+        first += 1;
+    }
+    let mailboxes: Vec<V> = mailboxes.into_iter().collect();
+    for chunk in mailboxes.chunks(TOUCH_CALL_MAILBOXES as usize) {
+        calls.push((
+            "mailboxes_touch",
+            vec![acct(), u(next), u(first), arr(chunk)],
+        ));
+        first += chunk.len() as u64;
+    }
+    for chunk in threads.chunks(SETTLE_CALL_THREADS as usize) {
+        calls.push((
+            "threads_settle",
+            vec![acct(), u(next), u(first), arr(chunk)],
+        ));
+        first += chunk.len() as u64;
+    }
+    for chunk in blobs.chunks(RETIRE_CALL_BLOBS as usize) {
+        calls.push(("blobs_retire", vec![acct(), u(next), arr(chunk)]));
+    }
+    calls.push((
+        "flag_receipt_add",
+        vec![
+            acct(),
+            u(next),
+            a(id(0xD0)),
+            a(bytes(0xD1, 32)),
+            u(old),
+            a(V::By(vec![1; emails.len()])),
+        ],
+    ));
+    assert_eq!(fit.calls(), Some(calls.len() as u64), "the fit's calls");
+    DestroyPlan { calls, fit }
+}
+
+/// `n` emails of their own threads and blobs, filed as `boxes` says
+/// (a mailbox and the indexes of its emails), and, when `derived`, each
+/// with an authentication row and four DKIM rows and its blob with all
+/// seven derived rows: what a destroy's delete cascades to at most. The
+/// usage counts the blobs.
+fn seed_destroy(
+    m: &mut Mta<'_>,
+    db: &SDb<'_>,
+    e: &mut Eng<'_>,
+    n: u16,
+    boxes: &[(V, std::ops::Range<u16>)],
+    derived: bool,
+) -> Vec<V> {
+    let acct = || a(id(ACCOUNT));
+    let emails: Vec<V> = (0..n).map(|i| nid(i, 0xD7)).collect();
+    let body: &[u8] = b"body";
+    let blob = V::Blob(td_db::checksum::sha256(body));
+    for (c, chunk) in emails.chunks(64).enumerate() {
+        let tk = upload(db, body);
+        let up = [Upload {
+            add: tk.add(),
+            trigrams: None,
+        }];
+        let calls: Calls = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let thread = nid((64 * c + i) as u16, 0x7C);
+                let args = vec![acct(), a(x.clone()), a(thread), a(blob.clone())];
+                ("d_email", args)
+            })
+            .collect();
+        ok(m.txn_op(e, OWNER, [0; 16], &calls, &up));
+    }
+    for (mailbox, range) in boxes {
+        let filed: Vec<V> = range
+            .clone()
+            .map(|i| emails[usize::from(i)].clone())
+            .collect();
+        for chunk in filed.chunks(256) {
+            let args = vec![acct(), a(mailbox.clone()), u(5), arr(chunk)];
+            ok(m.txn(e, OWNER, &[("s2_members", args)]));
+        }
+    }
+    if derived {
+        let (part, fields, text): (&[u8], &[u8], &[u8]) = (b"parts", b"fields", b"hello text");
+        let set = trigrams(text);
+        for chunk in emails.chunks(8) {
+            let pt = upload(db, part);
+            let ft = upload(db, fields);
+            let tt = upload(db, text);
+            let up = [
+                Upload {
+                    add: pt.add(),
+                    trigrams: None,
+                },
+                Upload {
+                    add: ft.add(),
+                    trigrams: None,
+                },
+                Upload {
+                    add: tt.add(),
+                    trigrams: Some(&set),
+                },
+            ];
+            let mut calls: Calls = vec![];
+            for x in chunk {
+                calls.push(("d_auth", vec![acct(), a(x.clone())]));
+                calls.push((
+                    "s2_derived",
+                    vec![
+                        acct(),
+                        a(x.clone()),
+                        a(V::Blob(td_db::checksum::sha256(part))),
+                    ],
+                ));
+                calls.push((
+                    "s2_search",
+                    vec![
+                        acct(),
+                        a(x.clone()),
+                        u(SEARCH_VERSION),
+                        u(4),
+                        a(digest(BODY_DIGEST)),
+                        a(V::Blob(td_db::checksum::sha256(fields))),
+                        a(V::Blob(td_db::checksum::sha256(text))),
+                    ],
+                ));
+            }
+            ok(m.txn_op(e, OWNER, [0; 16], &calls, &up));
+        }
+    }
+    let blobs = 6 + u64::from(n);
+    ok(m.txn(
+        e,
+        OWNER,
+        &[(
+            "seed_usage",
+            vec![acct(), u(4 * blobs), u(blobs), u(0), u(0)],
+        )],
+    ));
+    emails
+}
+
+/// 1,024 flag receipts past their 60 s, which flag_receipt_add deletes
+/// before its insert: the reserve fit.rs RECEIPT_ROWS holds.
+fn seed_expired_receipts(m: &mut Mta<'_>, e: &mut Eng<'_>) {
+    let ops: Vec<V> = (0..1024u16).map(|n| nid(n, 0xEE)).collect();
+    ok(m.txn(
+        e,
+        OWNER,
+        &[(
+            "seed_flag_receipts",
+            vec![a(id(ACCOUNT)), t(NOW - 60_001), A::Arr(ops)],
+        )],
+    ));
+}
+
+/// A destroy that reaches every reserve the fit holds is 8,192 rows by
+/// the fit, and as many by td-db, and commits: 256 emails of their own
+/// threads and blobs, each with its authentication's five rows and its
+/// blob's seven derived rows (1,024 blob changes, a Txn's most), one
+/// of them wide by its 18 keywords, holding 633 memberships over four
+/// mailboxes, 1,024 receipts expired. One keyword more is 8,193 by the
+/// fit, refused; sent anyway, td-db ends it Budget, nothing applied.
+#[test]
+fn the_largest_fitting_destroy_commits() {
+    with_world(64, |m, db, e, _| {
+        let acct = || a(id(ACCOUNT));
+        let boxes = [
+            (id(INBOX), 0..256),
+            (id(ARCHIVE), 0..256),
+            (id(DRAFTS), 0..120),
+            (id(EMPTY), 0..1),
+        ];
+        let emails = seed_destroy(m, db, e, 256, &boxes, true);
+        let words: Vec<V> = (0..18).map(|n| txt(&format!("w{n:02}"))).collect();
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                (
+                    "s2_keywords",
+                    vec![acct(), a(emails[0].clone()), A::Arr(words)],
+                ),
+                (
+                    "s2_keywords",
+                    vec![acct(), a(emails[1].clone()), A::Arr(vec![txt("$flagged")])],
+                ),
+            ],
+        ));
+        seed_expired_receipts(m, e);
+        super::counters::assert_counted(m, e, &id(ACCOUNT), "seeded");
+        let fit = crate::fit::DestroyBatch {
+            emails: 256,
+            wide: 1,
+            memberships: 633,
+            mailbox_threads: 633,
+            keywords: 19,
+            mailboxes: 4,
+            threads: 256,
+            blobs: 256,
+            ..Default::default()
+        };
+        let p = plan_destroy(m, e, &emails);
+        assert_eq!(p.fit, fit);
+        assert_eq!(
+            (p.fit.rows(), p.fit.calls(), p.fit.blob_changes()),
+            (Some(8_193), Some(40), Some(1_024))
+        );
+        assert!(!p.fit.fits(), "one row past");
+        let before = state(m, e, ACCOUNT);
+        let counted = super::counters::stored(m, e, &id(ACCOUNT));
+        let end = m.txn(e, FRONTEND, &p.calls);
+        assert!(
+            matches!(&end, End::Other(o) if o.contains("Budget")),
+            "{end:?}"
+        );
+        assert_eq!(state(m, e, ACCOUNT), before);
+        assert_eq!(super::counters::stored(m, e, &id(ACCOUNT)), counted);
+
+        // Without email 1's keyword: 8,192 rows, and it commits.
+        let old = m.query(e, FRONTEND, "account_state", &[acct()])[0][0].u();
+        ok(m.txn(
+            e,
+            FRONTEND,
+            &[
+                begin(old),
+                (
+                    "keywords_remove",
+                    vec![acct(), u(old + 1), s("$flagged"), arr(&emails[1..2])],
+                ),
+            ],
+        ));
+        let p = plan_destroy(m, e, &emails);
+        assert_eq!(p.fit.rows(), Some(8_192));
+        assert!(p.fit.fits());
+        assert_eq!(ok(m.txn(e, FRONTEND, &p.calls)), [vec![V::U(old + 2)]]);
+        let left: Vec<V> = dump(m, e, "d2_emails", ACCOUNT)
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+        assert_eq!(left, [1, 2, 3, 4, 5, 6].map(id));
+        assert!(dump(m, e, "d2_dkim", ACCOUNT).is_empty());
+        assert!(dump(m, e, "d2_fields", ACCOUNT).is_empty());
+        assert!(dump(m, e, "d2_search", ACCOUNT).is_empty());
+        assert_eq!(m.query(e, OWNER, "dump_flag_receipts", &[acct()]).len(), 1);
+        super::counters::assert_counted(m, e, &id(ACCOUNT), "destroyed");
+    });
+}
+
+/// The counters review's example: 256 emails of their own threads, each
+/// in seven mailboxes, with nothing else, are 12,816 rows by the fit,
+/// which reserves their cascades and expired receipts, and refuses
+/// them; sent anyway, their 8,720 rows end Budget, nothing applied. 155
+/// of them fit (8,170 rows) and commit.
+#[test]
+fn a_destroy_of_emails_in_seven_mailboxes_is_refused() {
+    with_world(64, |m, db, e, _| {
+        let acct = || a(id(ACCOUNT));
+        let extra: Vec<V> = (0..3).map(|n| nid(n, 0xB7)).collect();
+        let made: Calls = extra
+            .iter()
+            .map(|b| {
+                let args = vec![acct(), a(b.clone()), s("Label"), null(), null(), u(1)];
+                ("seed_mailbox", args)
+            })
+            .collect();
+        ok(m.txn(e, OWNER, &made));
+        let mut seven: Vec<V> = [INBOX, ARCHIVE, DRAFTS, EMPTY].map(id).to_vec();
+        seven.extend(extra);
+        let boxes: Vec<(V, std::ops::Range<u16>)> =
+            seven.iter().map(|b| (b.clone(), 0..256)).collect();
+        let emails = seed_destroy(m, db, e, 256, &boxes, false);
+        let p = plan_destroy(m, e, &emails);
+        assert_eq!((p.fit.memberships, p.fit.mailbox_threads), (1_792, 1_792));
+        assert_eq!(p.fit.rows(), Some(12_816));
+        assert!(!p.fit.fits());
+        let before = state(m, e, ACCOUNT);
+        let end = m.txn(e, FRONTEND, &p.calls);
+        assert!(
+            matches!(&end, End::Other(o) if o.contains("Budget")),
+            "{end:?}"
+        );
+        assert_eq!(state(m, e, ACCOUNT), before);
+        let p = plan_destroy(m, e, &emails[..156]);
+        assert_eq!(p.fit.rows(), Some(8_216));
+        assert!(!p.fit.fits());
+        let p = plan_destroy(m, e, &emails[..155]);
+        assert_eq!(p.fit.rows(), Some(8_170));
+        assert!(p.fit.fits());
+        ok(m.txn(e, FRONTEND, &p.calls));
+        assert_eq!(dump(m, e, "d2_emails", ACCOUNT).len(), 6 + 101);
+        super::counters::assert_counted(m, e, &id(ACCOUNT), "155 destroyed");
+    });
+}
+
+/// The fit's sizes are the statements': each call's most by the fit is
+/// its planner's row-write bound (threads_settle's planner counting
+/// both of a thread's branches, of which one runs); its blob changes
+/// blobs_retire's; and how large a destroy of emails in one or two
+/// mailboxes fits.
+#[test]
+fn destroy_fit_sizes_are_the_planner_s() {
+    use crate::fit::{
+        destroys_wide, DestroyBatch, BLOB_CHANGES, DESTROY_CALL_EMAILS, DESTROY_KEYWORDS,
+        DESTROY_MEMBERSHIPS, DESTROY_RECIPIENTS, RECEIPT_ROWS, RETIRE_CALL_BLOBS,
+        SETTLE_CALL_THREADS, TOUCH_CALL_MAILBOXES, TXN_BLOB_CHANGES, TXN_CALLS, TXN_ROW_WRITES,
+    };
+    assert_eq!(TXN_BLOB_CHANGES, td_db::blob::MAX_BLOB_CHANGES as u64);
+    let src = source();
+    let sch = schema(&src);
+    let p = plans(&sch);
+    let bound = |name: &str| p.statement(sch.statement(name).unwrap()).unwrap().bounds;
+    // A batch's rows beside publish_begin's and the receipt's reserve.
+    let own = |b: DestroyBatch| b.rows().unwrap() - 1 - RECEIPT_ROWS;
+    assert_eq!(own(DestroyBatch::default()), 0);
+    assert_eq!(bound("publish_begin").row_writes, 1);
+    assert_eq!(bound("flag_receipt_add").row_writes, RECEIPT_ROWS);
+    // email_destroy: 16 emails at its bounds, a pair a membership.
+    let n = DESTROY_CALL_EMAILS;
+    let narrow = DestroyBatch {
+        emails: n,
+        memberships: n * DESTROY_MEMBERSHIPS,
+        mailbox_threads: n * DESTROY_MEMBERSHIPS,
+        keywords: n * DESTROY_KEYWORDS,
+        anchors: n,
+        recipients: n * DESTROY_RECIPIENTS,
+        ..Default::default()
+    };
+    assert_eq!(own(narrow), bound("email_destroy").row_writes);
+    // email_destroy_wide: td-mta's own bounds.
+    let wide = DestroyBatch {
+        emails: 1,
+        wide: 1,
+        memberships: 256,
+        mailbox_threads: 256,
+        keywords: 256,
+        anchors: 1,
+        recipients: 1_000,
+        ..Default::default()
+    };
+    assert_eq!(own(wide), bound("email_destroy_wide").row_writes);
+    let touch = DestroyBatch {
+        mailboxes: TOUCH_CALL_MAILBOXES,
+        ..Default::default()
+    };
+    assert_eq!(own(touch), bound("mailboxes_touch").row_writes);
+    let settle = DestroyBatch {
+        threads: SETTLE_CALL_THREADS,
+        ..Default::default()
+    };
+    assert_eq!(2 * own(settle), bound("threads_settle").row_writes);
+    let retire = DestroyBatch {
+        blobs: RETIRE_CALL_BLOBS,
+        ..Default::default()
+    };
+    assert_eq!(own(retire), bound("blobs_retire").row_writes);
+    assert_eq!(
+        retire.blob_changes(),
+        Some(bound("blobs_retire").blob_changes)
+    );
+    assert_eq!(BLOB_CHANGES * 256, TXN_BLOB_CHANGES);
+    // Calls never bind: 256 wide emails in 256 threads, mailboxes and
+    // blobs are 279.
+    let widest = DestroyBatch {
+        emails: 256,
+        wide: 256,
+        mailboxes: 256,
+        threads: 256,
+        blobs: 256,
+        ..Default::default()
+    };
+    assert_eq!(widest.calls(), Some(279));
+    assert!(widest.calls().unwrap() <= TXN_CALLS);
+    // `n` emails of their own threads and blobs, each in `k` of `k`
+    // mailboxes and with `x` keyword, anchor or recipient rows.
+    let filed = |n: u64, k: u64, x: u64| DestroyBatch {
+        emails: n,
+        memberships: n * k,
+        mailbox_threads: n * k,
+        keywords: n * x,
+        mailboxes: k,
+        threads: n,
+        blobs: n,
+        ..Default::default()
+    };
+    // One mailbox: 256 emails fit with five rows more each, not six.
+    assert_eq!(filed(256, 1, 5).rows(), Some(7_940));
+    assert!(filed(256, 1, 5).fits() && !filed(256, 1, 6).fits());
+    // Two: 256 with one more each, not two; 238 with four, not 239.
+    assert_eq!(filed(256, 2, 1).rows(), Some(7_942));
+    assert!(filed(256, 2, 1).fits() && !filed(256, 2, 2).fits());
+    assert_eq!(filed(238, 2, 4).rows(), Some(8_170));
+    assert!(filed(238, 2, 4).fits() && !filed(239, 2, 4).fits());
+    // The counters review's wide example: seven emails in 256
+    // mailboxes do not fit in seven threads, and fit in one.
+    let seven = |threads: u64| DestroyBatch {
+        emails: 7,
+        wide: 7,
+        memberships: 7 * 256,
+        mailbox_threads: threads * 256,
+        mailboxes: 256,
+        threads,
+        blobs: 7,
+        ..Default::default()
+    };
+    assert_eq!(
+        (seven(7).rows(), seven(1).rows()),
+        (Some(8_832), Some(7_284))
+    );
+    assert!(!seven(7).fits() && seven(1).fits());
+    // Nothing overflows, and more wide emails than emails is no fit.
+    let huge = DestroyBatch {
+        memberships: u64::MAX,
+        ..Default::default()
+    };
+    assert_eq!(huge.rows(), None);
+    assert!(!huge.fits());
+    let odd = DestroyBatch {
+        wide: 1,
+        ..Default::default()
+    };
+    assert_eq!(odd.calls(), None);
+    assert!(!odd.fits());
+    assert!(DestroyBatch::default().fits());
+    assert_eq!(filed(0, 0, 0).rows(), Some(1 + RECEIPT_ROWS));
+    assert!(filed(0, 0, 0).rows() < Some(TXN_ROW_WRITES));
+    // Counts no snapshot reads are no fit: past td-mta's 256 emails or
+    // mailboxes, or more threads, blobs or anchors than emails, or
+    // more pairs than memberships.
+    assert!(filed(256, 1, 0).shaped() && !filed(257, 1, 0).shaped());
+    let shapes = [
+        DestroyBatch {
+            mailboxes: 257,
+            ..filed(1, 1, 0)
+        },
+        DestroyBatch {
+            threads: 2,
+            ..filed(1, 1, 0)
+        },
+        DestroyBatch {
+            blobs: 2,
+            ..filed(1, 1, 0)
+        },
+        DestroyBatch {
+            anchors: 2,
+            ..filed(1, 1, 0)
+        },
+        DestroyBatch {
+            mailbox_threads: 2,
+            ..filed(1, 1, 0)
+        },
+    ];
+    for b in shapes {
+        assert!(b.rows().is_some_and(|r| r <= TXN_ROW_WRITES), "{b:?}");
+        assert!(!b.shaped() && !b.fits(), "{b:?}");
+    }
+    // An email is wide past any of email_destroy's bounds, not at them.
+    assert!(!destroys_wide(16, 16, 16));
+    assert!(destroys_wide(17, 0, 0) && destroys_wide(0, 17, 0) && destroys_wide(0, 0, 17));
+}
+
+/// A fitting destroy's tree operations stay within a Txn's 32,768, by
+/// the planner's bounds: each unit's operations (a row and its index
+/// entries, a trigram index's delete its parts, an update of no
+/// indexed column one) at each call's most equal the call's planned
+/// tree operations; then, given the row bound, the units td-mta caps
+/// at 256 (emails, their anchors, mailboxes, threads and blobs) at
+/// their caps and the rest at the highest operations a row of them,
+/// 32,340 at most. A schema change that costs a destroy more fails
+/// here. The planner's visits and log bytes cannot hold their margins
+/// (16 email_destroy calls alone plan 879,152 visits, each planned
+/// past its own deletes), which fit.rs gives as measured.
+#[test]
+fn a_fitting_destroy_s_tree_operations_are_within_a_txn_s() {
+    use crate::fit::{
+        DestroyBatch, DESTROY_CALL_EMAILS, DESTROY_EMAILS, DESTROY_KEYWORDS, DESTROY_MAILBOXES,
+        DESTROY_MEMBERSHIPS, DESTROY_RECIPIENTS, RECEIPT_ROWS, RETIRE_CALL_BLOBS,
+        SETTLE_CALL_THREADS, TOUCH_CALL_MAILBOXES, TXN_ROW_WRITES,
+    };
+    use td_db_client::schema::IndexKind;
+    let src = source();
+    let sch = schema(&src);
+    let p = plans(&sch);
+    let planned = |name: &str| {
+        p.statement(sch.statement(name).unwrap())
+            .unwrap()
+            .bounds
+            .tree_ops
+    };
+    // A row put or deleted: the row and its index entries.
+    let put = |table: &str| -> u64 {
+        let t = sch
+            .tables()
+            .iter()
+            .find(|t| sch.text(t.name) == table)
+            .unwrap();
+        let entries: u64 = sch.indexes()[t.indexes.range()]
+            .iter()
+            .map(|ix| match ix.kind {
+                IndexKind::Trigram => td_db_plan::TRIGRAM_DELETE_OPS,
+                _ => 1,
+            })
+            .sum();
+        1 + entries
+    };
+    let update = 1;
+    // (tree operations, rows by the fit, cap) a unit.
+    let rows = |b: DestroyBatch| b.rows().unwrap() - 1 - RECEIPT_ROWS;
+    let one = DestroyBatch::default();
+    let membership = (
+        put("memberships") + 2 * update,
+        rows(DestroyBatch {
+            memberships: 1,
+            ..one
+        }),
+    );
+    let pair = (
+        put("mailbox_threads"),
+        rows(DestroyBatch {
+            mailbox_threads: 1,
+            ..one
+        }),
+    );
+    let keyword = (put("keywords"), rows(DestroyBatch { keywords: 1, ..one }));
+    let anchor = (
+        put("thread_anchors"),
+        rows(DestroyBatch { anchors: 1, ..one }),
+    );
+    let recipient = (
+        put("smtp_receipt_recipients"),
+        rows(DestroyBatch {
+            recipients: 1,
+            ..one
+        }),
+    );
+    let email = (
+        put("emails")
+            + put("email_authentication")
+            + 4 * put("email_dkim_signatures")
+            + put("changes"),
+        rows(DestroyBatch { emails: 1, ..one }),
+    );
+    let mailbox = (
+        update + put("changes"),
+        rows(DestroyBatch {
+            mailboxes: 1,
+            ..one
+        }),
+    );
+    // Both branches, as the planner counts them.
+    let thread = (
+        update + put("threads") + 2 * put("changes"),
+        rows(DestroyBatch { threads: 1, ..one }),
+    );
+    let blob = (
+        put("blobs")
+            + update
+            + put("blob_summaries")
+            + 4 * put("blob_summary_fields")
+            + put("blob_interpretations")
+            + put("blob_search"),
+        rows(DestroyBatch { blobs: 1, ..one }),
+    );
+    let fixed = update + 1_024 * put("flag_receipts") + put("flag_receipts");
+    // Each call at its most is its planned tree operations.
+    let per_email = |m: u64, k: u64, r: u64| {
+        m * (membership.0 + pair.0) + k * keyword.0 + anchor.0 + r * recipient.0 + email.0
+    };
+    assert_eq!(
+        DESTROY_CALL_EMAILS * per_email(DESTROY_MEMBERSHIPS, DESTROY_KEYWORDS, DESTROY_RECIPIENTS),
+        planned("email_destroy")
+    );
+    assert_eq!(per_email(256, 256, 1_000), planned("email_destroy_wide"));
+    assert_eq!(TOUCH_CALL_MAILBOXES * mailbox.0, planned("mailboxes_touch"));
+    assert_eq!(SETTLE_CALL_THREADS * thread.0, planned("threads_settle"));
+    assert_eq!(RETIRE_CALL_BLOBS * blob.0, planned("blobs_retire"));
+    assert_eq!(
+        fixed,
+        planned("publish_begin") + planned("flag_receipt_add")
+    );
+    // The uncapped units' highest operations a row, n/d.
+    let mut ratio = (0, 1);
+    for (c, r) in [membership, pair, keyword, recipient] {
+        if c * ratio.1 > ratio.0 * r {
+            ratio = (c, r);
+        }
+    }
+    let (n, d) = ratio;
+    let room = TXN_ROW_WRITES - 1 - RECEIPT_ROWS;
+    let capped = [
+        (email, DESTROY_EMAILS),
+        (anchor, DESTROY_EMAILS),
+        (mailbox, DESTROY_MAILBOXES),
+        (thread, DESTROY_EMAILS),
+        (blob, DESTROY_EMAILS),
+    ];
+    let above: u64 = capped
+        .iter()
+        .map(|((c, r), cap)| cap * (c * d).saturating_sub(n * r))
+        .sum();
+    let most = fixed + (n * room + above) / d;
+    assert!(
+        most <= td_db::engine::MAX_TXN_OPS as u64,
+        "a fitting destroy takes {most} tree operations at most"
+    );
+    assert_eq!((ratio, blob, most), ((4, 3), (81, 9), 32_340));
 }
 
 #[test]

@@ -1090,8 +1090,9 @@ fn a_keyword_call_of_256_emails_walks_within_its_scan() {
     });
 }
 
-/// A decrement that finds no mailbox_counts row refuses `integrity`,
-/// nothing applied: a removal, a destroy, and an email turning read.
+/// A decrement or increment that finds no mailbox_counts row refuses
+/// `integrity`, nothing applied: a removal, a destroy, an email turning
+/// read, and email 1, `$seen` in the Inbox, turning unread.
 #[test]
 fn a_lost_counts_row_refuses_the_decrement() {
     with_world(|m, _, e| {
@@ -1106,6 +1107,7 @@ fn a_lost_counts_row_refuses_the_decrement() {
             members("memberships_remove", &id(INBOX), &[id(2)]),
             ("email_destroy", vec![acct(), u(0), arr(&[id(1)])]),
             kw("keywords_add", "$seen", &[id(2)]),
+            kw("keywords_remove", "$seen", &[id(1)]),
         ];
         for call in calls {
             let name = call.0;

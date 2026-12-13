@@ -1658,7 +1658,15 @@ query destroy_blob_emails(account bytes(16), blobs [bytes(16); 256],
 -- goes to email_destroy_wide, and one sent here anyway leaves rows the
 -- foreign key check refuses at commit. 16 a call keeps the planned
 -- visits within a command's 65,535: each delete's lookup is planned to
--- pass every delete the call made in its tree.
+-- pass every delete the call made in its tree. A membership writes
+-- four rows at most: its delete, its mailbox_threads and mailbox_counts
+-- updates, and the mailbox_threads delete at total 0, once a (mailbox,
+-- thread) pair. The whole destroy publishes as one Txn: td-mta refuses
+-- Capacity before sending a destroy whose row writes, calls or blob
+-- changes do not fit (fit.rs DestroyBatch, which counts these rows
+-- from its snapshot and reserves the authentication and derived rows
+-- the deletes cascade to and flag_receipt_add's expired receipts),
+-- never splitting it over Txns.
 command email_destroy(account bytes(16), next u64, first u32,
                       emails [bytes(16); 16]) for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;
@@ -1717,7 +1725,9 @@ command email_destroy(account bytes(16), next u64, first u32,
 -- One email at td-mta's own bounds: 256 memberships (MAX_MAILBOXES),
 -- 256 keywords (apply_ids's Capacity past them), one anchor and the
 -- 1,000 receipt recipients receipt_count allows; its mailbox counts as
--- email_destroy's.
+-- email_destroy's. One call an email past email_destroy's bounds, its
+-- rows and the call counted and fitted as email_destroy's (fit.rs
+-- DestroyBatch).
 command email_destroy_wide(account bytes(16), next u64, first u32,
                            email bytes(16)) for frontend, owner {
     require one accounts where id = $account and sequence = $next else stale;

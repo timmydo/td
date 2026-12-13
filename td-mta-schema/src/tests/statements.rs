@@ -1438,9 +1438,10 @@ fn a_flag_batch_fits_one_txn_by_its_memberships() {
         assert_eq!(p.fit.seen_memberships, 3_304);
         assert_eq!(p.fit.rows(), Some(8_194));
         assert!(!p.fit.fits());
-        // Sixteen emails in each of 256 mailboxes: 4,096 memberships, six
-        // `$seen` calls of three emails' 768, 9,778 rows by the fit. Sent
-        // anyway, the Txn ends Budget, nothing applied.
+        // Sixteen emails in each of 256 mailboxes: 4,096 memberships,
+        // five `$seen` calls of three emails' 768 and a sixth of one
+        // email's 256, 9,778 rows by the fit. Sent anyway, the Txn ends
+        // Budget, nothing applied.
         file(m, e, &|k| fitting(k) + usize::from(k == 0), &|_| 256);
         let p = plan_flags(m, e, DEVICE, 3, &seen(true));
         assert_eq!(p.fit.seen_memberships, 4_096);
