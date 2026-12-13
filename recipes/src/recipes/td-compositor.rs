@@ -78,6 +78,7 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-desktop-protocol/src/wire.rs"),
     ),
     ("drm", include_str!("../../../td-compositor/src/drm.rs")),
+    ("fence", include_str!("../../../td-compositor/src/fence.rs")),
     ("face", include_str!("../../../td-ui/src/face.rs")),
     ("face_file", include_str!("../../../td-ui/src/face_file.rs")),
     (

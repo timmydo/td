@@ -1,5 +1,5 @@
 use crate::buffer::BufferCharge;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ClientResourceSnapshot {
@@ -33,6 +33,10 @@ pub(crate) struct ClientResourceHighWater {
     deferred_bytes: AtomicUsize,
     copied_shm_bytes: AtomicUsize,
     copied_buffers: AtomicUsize,
+    /// Not a high-water: set while the runtime holds mail for the client's
+    /// dispatch thread (`Runtime::take_client_mail`), so the thread asks
+    /// for it before a request without taking the runtime lock every time.
+    pub(crate) mail_waiting: AtomicBool,
 }
 
 impl ClientResourceHighWater {

@@ -14,6 +14,7 @@ mod scm;
 pub use scm::{discard_received, recv_with_fds, send_prefix_with_fd, send_with_fd, ReceiveError};
 
 const SYS_CLOSE: usize = 3;
+const SYS_POLL: usize = 7;
 const SYS_MMAP: usize = 9;
 const SYS_MUNMAP: usize = 11;
 const SYS_IOCTL: usize = 16;
@@ -164,6 +165,21 @@ const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: usize = 0xc020_64b9;
 /// size and nothing else: `CursorCap` names the two capabilities. The
 /// cursor plane itself is driven by its own properties in atomic commits.
 const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;
+
+/// `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (0xc008_6202, 8-byte
+/// `dma_buf_export_sync_file`): the fences a client's dmabuf carries when
+/// it commits it, as one sync file the fence waiter polls. Asked for READ
+/// access, so the sync file signals once the client's writes are done.
+const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: usize = 0xc008_6202;
+const DMA_BUF_SYNC_READ: u32 = 1;
+
+/// The kernel's `struct dma_buf_export_sync_file`: flags in, a new sync
+/// file descriptor out.
+#[repr(C)]
+struct DmaBufExportSyncFile {
+    flags: u32,
+    fd: i32,
+}
 
 /// `DRM_CAP_CURSOR_WIDTH` and `DRM_CAP_CURSOR_HEIGHT`. The kernel answers 64
 /// for a driver that never set a size, so the plane's presence is read from
@@ -437,6 +453,7 @@ fn ioctl_checked(
             | DRM_IOCTL_MODE_GETPLANE
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
+            | DMA_BUF_IOCTL_EXPORT_SYNC_FILE
     ) {
         return Err(format!(
             "{operation}: refusing unreviewed ioctl request {request:#x}"
@@ -586,6 +603,73 @@ pub fn input_monotonic_clock(device: &impl AsRawFd) -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     raw_errno(raw).map_or(Ok(()), Err)
+}
+
+/// The sync file holding the fences a client's dmabuf carries now, for
+/// read access. The kernel installs a new descriptor and writes its number
+/// into the argument; `ReceivedFd` adopts it, as it adopts a descriptor
+/// SCM_RIGHTS installed, so it is closed exactly once.
+pub fn dma_buf_export_sync_file(dmabuf: &impl AsRawFd) -> Result<File, String> {
+    let mut export = DmaBufExportSyncFile {
+        flags: DMA_BUF_SYNC_READ,
+        fd: -1,
+    };
+    let raw = ioctl_checked(
+        dmabuf.as_raw_fd(),
+        DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
+        (&mut export as *mut DmaBufExportSyncFile) as usize,
+        "DMA_BUF_IOCTL_EXPORT_SYNC_FILE",
+    )?;
+    errno_result(raw, "DMA_BUF_IOCTL_EXPORT_SYNC_FILE")?;
+    Ok(ReceivedFd::adopt(export.fd)?.into_file())
+}
+
+/// One descriptor `poll` waits on, the kernel's 8-byte `struct pollfd`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x1;
+
+impl PollFd {
+    /// Wait for `file` to become readable: a sync file whose fences have
+    /// signalled, or a pipe with a byte in it.
+    pub fn readable(file: &impl AsRawFd) -> PollFd {
+        PollFd {
+            fd: file.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        }
+    }
+
+    /// Whether the last poll answered anything for this descriptor:
+    /// readable, or an error or hangup, which a waiter must not wait on
+    /// either.
+    pub fn answered(&self) -> bool {
+        self.revents != 0
+    }
+}
+
+/// `poll(2)` over `fds` for at most `timeout_ms` milliseconds (negative
+/// waits without a bound, zero answers at once), returning how many have
+/// an answer. An interrupted wait answers zero.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, String> {
+    let raw = syscall5(
+        SYS_POLL,
+        fds.as_mut_ptr() as usize,
+        fds.len(),
+        timeout_ms as isize as usize,
+        0,
+        0,
+    );
+    if raw == ERRNO_EINTR {
+        return Ok(0);
+    }
+    errno_result(raw, "poll")
 }
 
 /// Linux x86-64 struct statfs is fifteen native words, including its tail padding.
@@ -2312,9 +2396,10 @@ impl ReceivedFd {
     #[allow(unsafe_code)]
     pub fn into_file(self) -> File {
         let owned = ManuallyDrop::new(self);
-        // SAFETY: `ReceivedFd::adopt` accepted one live SCM_RIGHTS descriptor,
-        // this consumes its sole owner, and `ManuallyDrop` prevents the raw
-        // close path from running after `File` assumes that ownership.
+        // SAFETY: `ReceivedFd::adopt` accepted one live descriptor the kernel
+        // installed for this process — by SCM_RIGHTS, or as an exported sync
+        // file — this consumes its sole owner, and `ManuallyDrop` prevents the
+        // raw close path from running after `File` assumes that ownership.
         unsafe { File::from_raw_fd(owned.fd) }
     }
 }

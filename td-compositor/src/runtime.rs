@@ -1,5 +1,6 @@
 use crate::buffer::{BufferCeiling, BufferCharge, Contents, DamageRegion, LeaseToken, Surface};
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
+use crate::commit::CommitStep;
 use crate::configure::ConfigureTracker;
 use crate::control::ControlSnapshot;
 #[cfg(test)]
@@ -51,6 +52,88 @@ struct Lease {
     charge: BufferCharge,
     /// The first paint without the buffer, once nothing holds it.
     due: Option<u64>,
+}
+
+/// A client's commit transaction the runtime holds: for a fence one of its
+/// dmabufs carries, or behind an earlier held commit of the same client
+/// (`Runtime::submit_commit`).
+struct HeldCommit {
+    client: u64,
+    steps: Vec<CommitStep>,
+    /// When its fences have had `fence::FENCE_BOUND`, counted from the
+    /// commit that last brought it a fence.
+    deadline: Instant,
+}
+
+/// What a commit the runtime applied owes its client, routed to the
+/// thread that can deliver it (`Runtime::route_deferred`).
+enum DeferredEffect {
+    GiveBack(u32, u64),
+    Dismiss(SurfaceKey),
+    Refund(u32),
+    Inactive(u32, Option<Surface>),
+    Callbacks(Vec<u32>),
+}
+
+/// What a runtime-applied commit leaves for the client's dispatch thread,
+/// which owns the state it changes and takes it before its next request
+/// (`Runtime::take_client_mail`).
+pub(crate) enum ClientMail {
+    /// A menu a take-down cascaded over: its charge refunded.
+    Refund(u32),
+    /// A role-less surface's copy, which the client keeps, or none.
+    Inactive(u32, Option<Surface>),
+}
+
+/// Let go of each sync file in `steps` whose fences have signalled.
+fn clear_signalled(steps: &mut [CommitStep]) {
+    for step in steps {
+        if let Some((_, fence)) = step.fence_mut() {
+            if fence.as_deref().is_some_and(crate::fence::signalled) {
+                *fence = None;
+            }
+        }
+    }
+}
+
+/// A held commit's bound, from `now`.
+fn deadline_after(now: Instant) -> Instant {
+    now.checked_add(crate::fence::FENCE_BOUND).unwrap_or(now)
+}
+
+/// `commit::apply`'s sink for a commit the runtime applies.
+fn defer_effect(
+    effects: &mut Vec<DeferredEffect>,
+    client: u64,
+    effect: crate::commit::CommitEffect<'_>,
+) -> Result<(), String> {
+    use crate::commit::CommitEffect;
+    match effect {
+        CommitEffect::GiveBack { object, serial } => {
+            effects.push(DeferredEffect::GiveBack(object, serial));
+        }
+        // Refunded, then told topmost first, as the dispatch thread's own
+        // take-down does.
+        CommitEffect::Dropped(dropped) => {
+            for key in dropped.iter().filter(|key| key.client == client) {
+                effects.push(DeferredEffect::Refund(key.object));
+            }
+            for key in dropped.iter().rev() {
+                effects.push(DeferredEffect::Dismiss(*key));
+            }
+        }
+        CommitEffect::Dismiss(surface) => effects.push(DeferredEffect::Dismiss(SurfaceKey {
+            client,
+            object: surface,
+        })),
+        CommitEffect::Inactive { surface, contents } => {
+            effects.push(DeferredEffect::Inactive(surface, contents));
+        }
+        CommitEffect::Callbacks(callbacks) => {
+            effects.push(DeferredEffect::Callbacks(std::mem::take(callbacks)));
+        }
+    }
+    Ok(())
 }
 
 /// `charge` plus what `leases` hold, refused only on overflow.
@@ -967,6 +1050,21 @@ pub struct Runtime {
     /// Buffers whose leases ended, waiting for the client's configure
     /// worker to give them back.
     lease_releases: BTreeMap<u64, VecDeque<(u32, u64)>>,
+    /// Commit transactions waiting on a fence or behind one, in commit
+    /// order across every client (`submit_commit`).
+    held: Vec<HeldCommit>,
+    /// Surfaces whose next committed buffer is read whole: a fence expired
+    /// on the buffer its damage was drawn against.
+    read_whole: Vec<SurfaceKey>,
+    /// What runtime-applied commits left for each client's dispatch thread.
+    client_mail: BTreeMap<u64, Vec<ClientMail>>,
+    /// Effects of a runtime-applied commit, reused.
+    deferred_effects: Vec<DeferredEffect>,
+    /// Each client's run of fences that passed their bound.
+    fence_expiries: BTreeMap<u64, u8>,
+    /// Clients the runtime asked their configure workers to disconnect.
+    disconnects: BTreeSet<u64>,
+    fence_wake: Option<std::io::PipeWriter>,
     /// The window a press picked up, held until the button is released.
     /// Nothing in the pointer model carries it: neither press a drag begins
     /// with is delivered, so no client is told any of this.
@@ -1227,6 +1325,13 @@ impl Runtime {
             next_surface_generation: 1,
             leases: BTreeMap::new(),
             lease_releases: BTreeMap::new(),
+            held: Vec::new(),
+            read_whole: Vec::new(),
+            client_mail: BTreeMap::new(),
+            deferred_effects: Vec::new(),
+            fence_expiries: BTreeMap::new(),
+            disconnects: BTreeSet::new(),
+            fence_wake: None,
             dragging: None,
             launcher_button: false,
             pointer_in_margin: false,
@@ -1340,6 +1445,11 @@ impl Runtime {
         // A departed client is owed nothing back.
         self.leases.remove(&client);
         self.lease_releases.remove(&client);
+        self.held.retain(|held| held.client != client);
+        self.client_mail.remove(&client);
+        self.read_whole.retain(|key| key.client != client);
+        self.fence_expiries.remove(&client);
+        self.disconnects.remove(&client);
     }
 
     /// Whether `client` is still connected, which a commit transaction
@@ -1385,6 +1495,7 @@ impl Runtime {
     /// step recorded for it is one no later surface on the key is given.
     pub(crate) fn forget_surface(&mut self, key: SurfaceKey) {
         self.surface_generations.remove(&key);
+        self.read_whole.retain(|owed| *owed != key);
     }
 
     /// Hold a client's dmabuf for a commit that will place it, charging its
@@ -1504,6 +1615,355 @@ impl Runtime {
     /// proves the id still names it.
     pub(crate) fn take_lease_releases(&mut self, client: u64) -> VecDeque<(u32, u64)> {
         self.lease_releases.remove(&client).unwrap_or_default()
+    }
+
+    /// A client's decided commit transaction. A client's transactions
+    /// apply in commit order: one waits while a dmabuf in it carries a fence
+    /// that has not signalled, and every later one of the same client waits
+    /// behind it, on any surface. The first held is awaited and never
+    /// replaced; every later one merges into the one queued behind it
+    /// (`commit::merge`), so a client holds at most two whatever it commits.
+    /// Answers whether it applied now; what applying now or a merge owes
+    /// goes to `sink`, the client's own, and a held commit's effects go to
+    /// the client's threads when the fence waiter applies it.
+    pub(crate) fn submit_commit(
+        &mut self,
+        client: u64,
+        steps: &mut Vec<CommitStep>,
+        now: Instant,
+        sink: &mut crate::commit::EffectSink<'_>,
+    ) -> Result<bool, String> {
+        clear_signalled(steps);
+        let mut holding = self
+            .held
+            .iter()
+            .enumerate()
+            .filter(|(_, held)| held.client == client)
+            .map(|(index, _)| index);
+        let (awaited, queued) = (holding.next(), holding.next());
+        match (awaited, queued) {
+            (None, _) if !self.waits_on_fence(steps) => {
+                let leased = self.shows_dmabuf(steps);
+                crate::commit::apply(self, client, steps, sink)?;
+                if leased {
+                    self.fence_expiries.remove(&client);
+                }
+                return Ok(true);
+            }
+            (Some(_), Some(queued)) => {
+                let fenced = self.waits_on_fence(steps);
+                if let Some(queued) = self.held.get_mut(queued) {
+                    crate::commit::merge(&mut queued.steps, steps, sink)?;
+                    if fenced {
+                        queued.deadline = deadline_after(now);
+                    }
+                }
+                self.wake_fence_waiter();
+                return Ok(false);
+            }
+            _ => {}
+        }
+        self.held.push(HeldCommit {
+            client,
+            steps: std::mem::take(steps),
+            deadline: deadline_after(now),
+        });
+        self.wake_fence_waiter();
+        Ok(false)
+    }
+
+    /// Whether a transaction shows a client dmabuf on a surface still the
+    /// one it was decided for: applying it ends the client's run of
+    /// expired fences.
+    fn shows_dmabuf(&self, steps: &[CommitStep]) -> bool {
+        steps.iter().any(|step| {
+            step.shown_dmabuf()
+                .is_some_and(|target| self.surface_is(target))
+        })
+    }
+
+    /// Whether any step whose surface is still the one it was decided for
+    /// waits on a fence.
+    fn waits_on_fence(&self, steps: &mut [CommitStep]) -> bool {
+        steps.iter_mut().any(|step| {
+            step.fence_mut()
+                .is_some_and(|(target, fence)| fence.is_some() && self.surface_is(target))
+        })
+    }
+
+    /// The fence waiter's poll set: every held commit's outstanding sync
+    /// file, into `fences`, and the earliest bound among them.
+    pub(crate) fn fence_snapshot(
+        &mut self,
+        fences: &mut Vec<Arc<std::fs::File>>,
+    ) -> Option<Instant> {
+        fences.clear();
+        let mut deadline: Option<Instant> = None;
+        for held in &mut self.held {
+            let mut waiting = false;
+            for step in &mut held.steps {
+                if let Some((_, Some(fence))) = step.fence_mut() {
+                    waiting = true;
+                    if crate::allocation::push_in(
+                        &crate::allocation::Alloc::UNLIMITED,
+                        fences,
+                        Arc::clone(fence),
+                    )
+                    .is_err()
+                    {
+                        // Unpolled until the next snapshot; its bound
+                        // still applies.
+                        break;
+                    }
+                }
+            }
+            if waiting {
+                deadline = Some(deadline.map_or(held.deadline, |at| at.min(held.deadline)));
+            }
+        }
+        deadline
+    }
+
+    /// Clear every signalled sync file, then, per client in commit order,
+    /// apply the awaited commit once it waits on nothing — or, its bound
+    /// passed, with each unsignalled dmabuf left out — and go on to the one
+    /// queued behind it. Delivered by the fence waiter under the lock.
+    pub(crate) fn poll_fences(&mut self, now: Instant) {
+        for held in &mut self.held {
+            clear_signalled(&mut held.steps);
+        }
+        let mut index = 0;
+        while let Some(held) = self.held.get(index) {
+            let client = held.client;
+            let deadline = held.deadline;
+            let behind = self
+                .held
+                .iter()
+                .take(index)
+                .any(|earlier| earlier.client == client);
+            let mut steps = match self.held.get_mut(index) {
+                Some(held) if !behind => std::mem::take(&mut held.steps),
+                _ => {
+                    index += 1;
+                    continue;
+                }
+            };
+            let waiting = self.waits_on_fence(&mut steps);
+            if waiting && now < deadline {
+                if let Some(held) = self.held.get_mut(index) {
+                    held.steps = steps;
+                }
+                index += 1;
+                continue;
+            }
+            self.held.remove(index);
+            if waiting {
+                self.expire_fences(client, &mut steps);
+            } else if self.shows_dmabuf(&steps) {
+                self.fence_expiries.remove(&client);
+            }
+            self.apply_held(client, steps);
+            // The commit queued behind it is now this client's first: the
+            // walk starts over so it is asked in its turn.
+            index = 0;
+        }
+    }
+
+    /// A held commit applied by the runtime: one compound settle, and what
+    /// it owes the client routed to its threads. A failure is the client's
+    /// — a pool it shrank under the copy, a scene ceiling — and disconnects
+    /// it rather than the waiter.
+    fn apply_held(&mut self, client: u64, mut steps: Vec<CommitStep>) {
+        let mut effects = std::mem::take(&mut self.deferred_effects);
+        let started = self.begin_compound_commit();
+        let applied = started.and_then(|()| {
+            crate::commit::apply(self, client, &mut steps, &mut |effect| {
+                defer_effect(&mut effects, client, effect)
+            })
+        });
+        let settled = self.finish_compound_commit();
+        // A headless observer's number advances once per applied commit,
+        // however many merged into it, and the client stays not current
+        // while another of its commits is held.
+        let finished = match (&applied, &settled) {
+            (Ok(()), Ok(())) => self
+                .begin_client_commit(client)
+                .and_then(|number| self.finish_client_commit(client, number)),
+            _ => Ok(()),
+        };
+        if self.held.iter().any(|held| held.client == client) {
+            if let Some(state) = self.headless_commits.get_mut(&client) {
+                state.valid = false;
+            }
+        }
+        if let Err(error) = applied.and(settled).and(finished) {
+            eprintln!("td-compositor: client {client} held commit: {error}");
+            self.disconnect_client(client);
+        }
+        self.route_deferred(client, &mut effects);
+        self.deferred_effects = effects;
+    }
+
+    /// The bound passed with fences unsignalled: each step whose dmabuf
+    /// carries one keeps the surface's previous contents — its buffer goes
+    /// back through its lease, its state and callbacks still apply — and
+    /// the next buffer committed there is read whole, since its damage was
+    /// drawn against the frame that never applied. The client is counted;
+    /// `MAX_FENCE_EXPIRIES` in a row disconnect it.
+    fn expire_fences(&mut self, client: u64, steps: &mut [CommitStep]) {
+        for step in steps.iter_mut() {
+            let target = match step.fence_mut() {
+                Some((target, fence)) if fence.is_some() && self.surface_is(target) => target,
+                _ => continue,
+            };
+            if let CommitStep::Surface(step) = step {
+                step.action = step.action.without_buffer();
+            }
+            if self.read_whole.contains(&target.key) {
+                continue;
+            }
+            let _ = crate::allocation::push_in(
+                &crate::allocation::Alloc::UNLIMITED,
+                &mut self.read_whole,
+                target.key,
+            );
+        }
+        let expiries = self.fence_expiries.entry(client).or_insert(0);
+        *expiries = expiries.saturating_add(1);
+        if *expiries >= crate::fence::MAX_FENCE_EXPIRIES {
+            eprintln!(
+                "td-compositor: client {client} let {} fences in a row pass their bound",
+                crate::fence::MAX_FENCE_EXPIRIES
+            );
+            self.disconnect_client(client);
+        }
+    }
+
+    /// Whether the next buffer committed to `key` is read whole, which an
+    /// expired fence leaves owed. Asking answers once.
+    pub(crate) fn take_read_whole(&mut self, key: SurfaceKey) -> bool {
+        let before = self.read_whole.len();
+        self.read_whole.retain(|owed| *owed != key);
+        self.read_whole.len() != before
+    }
+
+    /// Effects of a runtime-applied commit, to the threads that can deliver
+    /// them: buffers to give back and frame callbacks to the configure
+    /// worker, menus taken down to the seat thread, refunds and role-less
+    /// copies to the dispatch thread's mail.
+    fn route_deferred(&mut self, client: u64, effects: &mut Vec<DeferredEffect>) {
+        let mut wake = false;
+        for effect in effects.drain(..) {
+            match effect {
+                DeferredEffect::GiveBack(object, serial) => {
+                    let releases = self.lease_releases.entry(client).or_default();
+                    if crate::allocation::push_back(
+                        &crate::allocation::Alloc::UNLIMITED,
+                        releases,
+                        (object, serial),
+                    )
+                    .is_err()
+                    {
+                        self.disconnect_client(client);
+                    }
+                    wake = true;
+                }
+                DeferredEffect::Dismiss(key) => {
+                    if let Some(popup) = self.record_dismissal(key) {
+                        self.queue_popup_done(key, popup);
+                    }
+                }
+                DeferredEffect::Refund(surface) => self.mail(client, ClientMail::Refund(surface)),
+                DeferredEffect::Inactive(surface, contents) => {
+                    self.mail(client, ClientMail::Inactive(surface, contents));
+                }
+                DeferredEffect::Callbacks(callbacks) => {
+                    self.hold_frame_callbacks(client, callbacks);
+                }
+            }
+        }
+        if wake {
+            self.wake_layout(client);
+        }
+    }
+
+    fn mail(&mut self, client: u64, mail: ClientMail) {
+        let queued = self.client_mail.entry(client).or_default();
+        if crate::allocation::push_in(&crate::allocation::Alloc::UNLIMITED, queued, mail).is_err() {
+            self.disconnect_client(client);
+            return;
+        }
+        if let Some((resources, _)) = self.client_resources.get(&client) {
+            resources.mail_waiting.store(true, Ordering::Release);
+        }
+    }
+
+    /// What runtime-applied commits left for `client`'s dispatch thread.
+    pub(crate) fn take_client_mail(&mut self, client: u64) -> Vec<ClientMail> {
+        if let Some((resources, _)) = self.client_resources.get(&client) {
+            resources.mail_waiting.store(false, Ordering::Release);
+        }
+        self.client_mail.remove(&client).unwrap_or_default()
+    }
+
+    /// Frame callbacks of a commit the runtime applied: held for the
+    /// configure worker until the paint that shows the commit is on glass.
+    fn hold_frame_callbacks(&mut self, client: u64, callbacks: Vec<u32>) {
+        if callbacks.is_empty() {
+            return;
+        }
+        let due = self.current_epoch();
+        self.paced_callbacks
+            .entry(client)
+            .or_default()
+            .extend(callbacks.into_iter().map(|callback| (due, callback)));
+        if due <= self.on_glass {
+            self.wake_layout(client);
+        }
+    }
+
+    /// Ask the client's configure worker to shut its socket, which ends
+    /// its dispatch thread and so the connection.
+    fn disconnect_client(&mut self, client: u64) {
+        self.disconnects.insert(client);
+        self.wake_layout(client);
+    }
+
+    /// Whether the runtime asked for `client` to be disconnected.
+    pub(crate) fn take_disconnect(&mut self, client: u64) -> bool {
+        self.disconnects.remove(&client)
+    }
+
+    /// Frame callbacks inside `client`'s held commits, which count against
+    /// its pending-callback bound.
+    pub(crate) fn held_frame_callbacks(&self, client: u64) -> usize {
+        self.held
+            .iter()
+            .filter(|held| held.client == client)
+            .flat_map(|held| held.steps.iter())
+            .map(CommitStep::callbacks)
+            .sum()
+    }
+
+    /// The fence waiter's wake: a byte down a non-blocking pipe, dropped
+    /// when the pipe is full, since a full pipe already owes a wake.
+    pub(crate) fn set_fence_wake(&mut self, wake: std::io::PipeWriter) {
+        self.fence_wake = Some(wake);
+    }
+
+    fn wake_fence_waiter(&mut self) {
+        if let Some(wake) = self.fence_wake.as_mut() {
+            let _ = wake.write(&[1]);
+        }
+    }
+
+    /// How many commits `client` has held, for tests.
+    #[cfg(test)]
+    pub(crate) fn held_commits(&self, client: u64) -> usize {
+        self.held
+            .iter()
+            .filter(|held| held.client == client)
+            .count()
     }
 
     pub(crate) fn set_launcher_authority(&mut self, available: bool) {

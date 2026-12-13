@@ -103,6 +103,7 @@ mod configure;
 mod conn;
 mod control;
 mod drm;
+mod fence;
 mod filter;
 mod font;
 mod font_data;
@@ -621,6 +622,7 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
         runtime.set_clock_wake(&frame_clock::CLOCK_WAKE);
     }
     let runtime = Arc::new(Mutex::new(runtime));
+    start_fence_waiter(&runtime)?;
     // Before the first paint, so the flip it queues has a reader: a
     // completion that arrived first would wait in the card's queue, but a
     // reader that failed to start must stop the compositor before it draws.
@@ -809,6 +811,29 @@ const FLIP_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// The reader also prints the boot's flip marker, once, after the first
 /// completion the runtime accepts, and outside the runtime lock. A marker it
 /// cannot write is logged, not fatal: the display is working.
+/// The fence waiter (`fence.rs`), before any client connects. An error
+/// from it ends the process, as the flip reader's does: a compositor that
+/// can no longer learn that a fence signalled would hold every such commit
+/// to its bound while looking alive.
+fn start_fence_waiter(runtime: &Arc<Mutex<Runtime>>) -> Result<(), String> {
+    let (reader, writer) = fence::wake_pipe()?;
+    runtime
+        .lock()
+        .map_err(|_| "runtime lock poisoned".to_string())?
+        .set_fence_wake(writer);
+    let waited = Arc::clone(runtime);
+    std::thread::Builder::new()
+        .name("td-fence-waiter".into())
+        .spawn(move || {
+            if let Err(error) = fence::run_waiter(waited, reader) {
+                eprintln!("td-compositor: fence waiter: {error}");
+                process::exit(1);
+            }
+        })
+        .map_err(|error| format!("start the fence waiter: {error}"))?;
+    Ok(())
+}
+
 fn start_flip_threads(
     mut flips: drm::FlipEvents,
     runtime: &Arc<Mutex<Runtime>>,
@@ -1375,6 +1400,7 @@ mod confinement {
             include_str!("../../td-desktop-protocol/src/wire.rs"),
         ),
         ("drm.rs", include_str!("drm.rs")),
+        ("fence.rs", include_str!("fence.rs")),
         ("face.rs", include_str!("../../td-ui/src/face.rs")),
         ("face_file.rs", include_str!("../../td-ui/src/face_file.rs")),
         ("filter.rs", include_str!("filter.rs")),
@@ -1700,9 +1726,10 @@ fn syscall5(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         let adoption_body = r#"    #[allow(unsafe_code)]
     pub fn into_file(self) -> File {
         let owned = ManuallyDrop::new(self);
-        // SAFETY: `ReceivedFd::adopt` accepted one live SCM_RIGHTS descriptor,
-        // this consumes its sole owner, and `ManuallyDrop` prevents the raw
-        // close path from running after `File` assumes that ownership.
+        // SAFETY: `ReceivedFd::adopt` accepted one live descriptor the kernel
+        // installed for this process — by SCM_RIGHTS, or as an exported sync
+        // file — this consumes its sole owner, and `ManuallyDrop` prevents the
+        // raw close path from running after `File` assumes that ownership.
         unsafe { File::from_raw_fd(owned.fd) }
     }"#;
         let syscall6_body = r#"#[allow(unsafe_code)]
@@ -1760,6 +1787,7 @@ unsafe impl Send for MappedRegion {}"#;
         assert_eq!(occurrences(SYS, "core::slice::from_raw_parts_mut("), 1);
         for syscall in [
             "const SYS_CLOSE: usize = 3;",
+            "const SYS_POLL: usize = 7;",
             "const SYS_MMAP: usize = 9;",
             "const SYS_MUNMAP: usize = 11;",
             "const SYS_IOCTL: usize = 16;",
@@ -1772,7 +1800,7 @@ unsafe impl Send for MappedRegion {}"#;
         ] {
             assert!(SYS.contains(syscall), "{syscall}");
         }
-        assert_eq!(occurrences(SYS, "const SYS_"), 10);
+        assert_eq!(occurrences(SYS, "const SYS_"), 11);
         for (name, source) in OTHER {
             if *name == "allocation.rs" {
                 assert!(source.starts_with("#![forbid(unsafe_code)]\n"));
@@ -1798,6 +1826,15 @@ unsafe impl Send for MappedRegion {}"#;
         ));
         assert_eq!(production(SYS).matches("ReceivedFd::adopt(fd)").count(), 1);
         assert_eq!(production(SYS).matches("ReceivedFd::into_file").count(), 1);
+        // The exported sync file is the one other descriptor `ReceivedFd`
+        // adopts, through the same `into_file`.
+        assert_eq!(production(SYS).matches("ReceivedFd::adopt(").count(), 2);
+        assert_eq!(
+            production(SYS)
+                .matches("Ok(ReceivedFd::adopt(export.fd)?.into_file())")
+                .count(),
+            1
+        );
         for (name, source) in OTHER {
             let expected = usize::from(matches!(*name, "client.rs" | "conn.rs" | "server.rs"));
             assert_eq!(
@@ -1912,7 +1949,7 @@ unsafe impl Send for MappedRegion {}"#;
     }
 
     /// `ioctl(2)`'s request number chooses the operation, so the roster is the
-    /// confinement: these twenty-five values and one allow-list.
+    /// confinement: these twenty-six values and one allow-list.
     ///
     /// Four DRM numbers READ a card. `DROP_MASTER` releases authority that
     /// opening a primary node granted without being asked, and `SET_MASTER`
@@ -1932,7 +1969,24 @@ unsafe impl Send for MappedRegion {}"#;
     /// landing that grows the roster hands the role to something it does not
     /// issue.
     #[test]
-    fn the_ioctl_surface_is_twenty_five_pinned_requests() {
+    fn the_ioctl_surface_is_twenty_six_pinned_requests() {
+        // The fence export: its value, its one fixed flag, its operand, and
+        // the one call, through `ioctl_checked`; and `poll`'s one call over
+        // the caller's slice and its length, each descriptor asked POLLIN.
+        for pinned in [
+            "const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: usize = 0xc008_6202;",
+            "const DMA_BUF_SYNC_READ: u32 = 1;",
+            "struct DmaBufExportSyncFile {\n    flags: u32,\n    fd: i32,\n}",
+            "        flags: DMA_BUF_SYNC_READ,\n        fd: -1,",
+            "struct PollFd {\n    fd: i32,\n    events: i16,\n    revents: i16,\n}",
+            "const POLLIN: i16 = 0x1;",
+            "            events: POLLIN,\n            revents: 0,",
+            "    let raw = syscall5(\n        SYS_POLL,\n        fds.as_mut_ptr() as usize,\n        fds.len(),\n        timeout_ms as isize as usize,\n        0,\n        0,\n    );",
+        ] {
+            assert_eq!(occurrences(SYS, pinned), 1, "{pinned}");
+        }
+        assert_eq!(occurrences(SYS, "DMA_BUF_IOCTL_EXPORT_SYNC_FILE,"), 1);
+        assert_eq!(occurrences(SYS, "SYS_POLL"), 2);
         for request in [
             "const EVIOCGABS_X: usize = 0x8018_4540;",
             "const EVIOCGABS_Y: usize = 0x8018_4541;",
@@ -2085,6 +2139,7 @@ unsafe impl Send for MappedRegion {}"#;
             | DRM_IOCTL_MODE_GETPLANE
             | DRM_IOCTL_MODE_OBJ_GETPROPERTIES
             | DRM_IOCTL_GET_CAP
+            | DMA_BUF_IOCTL_EXPORT_SYNC_FILE
     ) {"#;
         assert_eq!(occurrences(SYS, guard), 1);
         let entry = r#"    Ok(syscall5(SYS_IOCTL, fd as usize, request, argument, 0, 0))"#;
@@ -2111,7 +2166,7 @@ unsafe impl Send for MappedRegion {}"#;
         // Both entry points reach the SAME allow-list, and it is defined once.
         // This is the assertion that stops a second `syscall5(SYS_IOCTL, ..)`
         // growing beside the roster instead of behind it.
-        assert_eq!(occurrences(production_sys, "ioctl_checked("), 5);
+        assert_eq!(occurrences(production_sys, "ioctl_checked("), 6);
         // The quiet loop: one definition, plane discovery's seven calls (the
         // blob asks its length first), the atomic three's and `GET_CAP`'s
         // one. It issues through `ioctl_checked`, so it shares the one
@@ -2508,7 +2563,7 @@ unsafe impl Send for MappedRegion {}"#;
             MAP_SHARED,
             fd as usize,
             offset,"#;
-        assert_eq!(occurrences(SYS, "syscall5("), 11);
+        assert_eq!(occurrences(SYS, "syscall5("), 12);
         assert_eq!(occurrences(SYS, "SYS_FSTATFS"), 2);
         assert!(SYS.contains("let mut words = [0_u64; 15];\n    let result = syscall5(\n        SYS_FSTATFS,\n        directory.as_raw_fd() as usize,\n        words.as_mut_ptr() as usize,\n        0,\n        0,\n        0,"));
         // The definition and the ONE call. `mmap` is the only six-argument
@@ -2832,6 +2887,7 @@ pub struct MappedRegion {
                     | "session.rs"
                     | "quit_target.rs"
                     | "runtime.rs"
+                    | "fence.rs"
             ) {
                 continue;
             }
@@ -2997,11 +3053,13 @@ pub struct MappedRegion {
             (&["sys::drm_", "sys::parse_drm_event"], &["drm.rs"]),
             (
                 &["sys::make_nonblocking", "sys::restore_status_flags"],
-                &["conn.rs"],
+                &["conn.rs", "fence.rs"],
             ),
             (&["sys::input_monotonic_clock"], &["input.rs"]),
             (&["sys::monotonic_time"], &["runtime.rs"]),
             (&["sys::available_kib"], &["bar.rs"]),
+            (&["sys::poll(", "sys::PollFd"], &["fence.rs"]),
+            (&["sys::dma_buf_export_sync_file("], &["server.rs"]),
         ];
         for (name, source) in
             std::iter::once(("main.rs", production_main)).chain(OTHER.iter().copied())

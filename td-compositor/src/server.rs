@@ -4,8 +4,8 @@ use crate::buffer::{
 };
 use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::commit::{
-    self, Attached, AttachedBuffer, CommitEffect, CommitStep, SubsurfaceStep, SurfaceAction,
-    SurfaceStep, Target,
+    Attached, AttachedBuffer, CommitEffect, CommitStep, SubsurfaceStep, SurfaceAction, SurfaceStep,
+    Target,
 };
 use crate::configure::{Configure, ConfigureTracker, ToplevelState, ViewStatus};
 use crate::keyboard::{KeyboardEvent, KeyboardSnapshot, XKB_KEYMAP};
@@ -14,7 +14,7 @@ use crate::output::{Output, OutputDimensions};
 use crate::pointer::{PointerEvent, PointerSnapshot, RoutedPointerFrame};
 use crate::positioner::{Anchor, Gravity, Positioner, Rect as PositionerRect};
 use crate::runtime::{
-    ApplicationCursorEvidence, ApplicationEvidence, ChoiceAnswer, ChoiceRequest,
+    ApplicationCursorEvidence, ApplicationEvidence, ChoiceAnswer, ChoiceRequest, ClientMail,
     DataSourceIdentity, ForeignImportIdentity, KeyboardDelivery, KeyboardSubscriptionStop,
     PopupRegistration, PopupRegistrations, PortalChoiceIdentity, PortalDialogNotice,
     PortalManagerIdentity, Runtime, SelectionSource, SelectionUpdate, SubscriptionStop,
@@ -335,6 +335,10 @@ enum PendingBuffer {
         object: u32,
         buffer: DmabufObject,
         offset: (i32, i32),
+        /// Taken when a synchronized child caches the commit, so a parent
+        /// commit later waits on what the buffer carried when the child
+        /// committed it.
+        fence: Option<Arc<File>>,
     },
 }
 
@@ -1016,6 +1020,9 @@ struct Client {
     commit_steps: Vec<CommitStep>,
     /// This client's live `wl_buffer`s, for its configure worker's releases.
     buffers: BufferRegistrations,
+    /// Sync files a test stands in for the next dmabufs' fences.
+    #[cfg(test)]
+    test_fences: VecDeque<File>,
     /// Pending stack per parent surface, bottom to top. `None` is the parent
     /// itself; child entries name wl_surface objects rather than protocol ids.
     subsurface_stacks: BTreeMap<u32, Vec<Option<u32>>>,
@@ -1197,7 +1204,7 @@ fn configure_worker(
         if disconnected || stop.is_stopped() {
             return Ok(());
         }
-        let (snapshot, (shown, next_deadline), closing, released) = {
+        let (snapshot, (shown, next_deadline), closing, released, disconnect) = {
             let mut runtime = runtime
                 .lock()
                 .map_err(|_| "runtime lock poisoned".to_string())?;
@@ -1206,8 +1213,19 @@ fn configure_worker(
                 runtime.take_presented_callbacks(client, Instant::now()),
                 runtime.close_requested(client),
                 runtime.take_lease_releases(client),
+                runtime.take_disconnect(client),
             )
         };
+        // The runtime ended this client: fences it let pass their bound, or
+        // a held commit that failed. Shutting the socket ends its dispatch
+        // thread, which tears the connection down.
+        if disconnect {
+            outbound
+                .lock()
+                .map_err(|_| "Wayland outbound lock poisoned".to_string())?
+                .disconnect();
+            return Ok(());
+        }
         // The buffers whose leases ended, given back outside the lock.
         for (object, serial) in released {
             give_back_from_worker(&outbound, &buffers, object, serial)?;
@@ -2557,7 +2575,10 @@ pub(crate) fn copy_buffer(
         .rects()
         .iter()
         .fold(0u64, |sum, rect| sum.saturating_add(rect.area()));
-    let region = if damage.is_empty() || damaged >= area {
+    // An expired fence left the surface showing a frame this damage was
+    // not drawn against.
+    let whole = runtime.take_read_whole(key);
+    let region = if whole || damage.is_empty() || damaged >= area {
         DamageRegion::whole(buffer.width, buffer.height)
     } else {
         clipped
@@ -2697,6 +2718,8 @@ impl Client {
             committed_callbacks: Vec::new(),
             commit_steps: Vec::new(),
             buffers: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(test)]
+            test_fences: VecDeque::new(),
             subsurface_stacks: BTreeMap::new(),
             runtime,
             keymap,
@@ -2744,12 +2767,17 @@ impl Client {
                 .checked_add(retained)
                 .ok_or_else(|| "frame callback accounting overflow".to_string())?;
         }
-        // Committed but held for their paint: still this client's to bound.
-        let held = self
-            .runtime
-            .lock()
-            .map_err(|_| "runtime lock poisoned".to_string())?
-            .paced_frame_callbacks(self.id);
+        // Committed but held for their paint, or inside a held commit:
+        // still this client's to bound.
+        let held = {
+            let runtime = self
+                .runtime
+                .lock()
+                .map_err(|_| "runtime lock poisoned".to_string())?;
+            runtime
+                .paced_frame_callbacks(self.id)
+                .saturating_add(runtime.held_frame_callbacks(self.id))
+        };
         callbacks
             .checked_add(held)
             .ok_or_else(|| "frame callback accounting overflow".to_string())
@@ -4901,7 +4929,14 @@ impl Client {
                 .map_err(|_| "runtime lock poisoned".to_string())?;
             require_surface_dimensions(width, height, runtime.width(), runtime.height())?;
         }
-        let replacement = state.pending_buffer.take();
+        let mut replacement = state.pending_buffer.take();
+        // The fences the buffer carries as the child commits it, which its
+        // parent's commit waits on when it applies the cache.
+        if let Some(PendingBuffer::Dmabuf { buffer, fence, .. }) = &mut replacement {
+            if fence.is_none() {
+                *fence = self.export_fence(&buffer.buffer)?;
+            }
+        }
         // A detach, or a buffer naming no damage, leaves nothing a later
         // buffer's damage can be read against.
         let read_whole = match &replacement {
@@ -5198,6 +5233,28 @@ impl Client {
         Ok(())
     }
 
+    /// The sync file of the fences a client's dmabuf carries as it is
+    /// committed (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`). Tests stand a pipe in
+    /// for it, which is readable once they write to it, as a sync file is
+    /// once its fences signal.
+    fn export_fence(&mut self, buffer: &DmabufBuffer) -> Result<Option<Arc<File>>, String> {
+        // A test stands a pipe in for the sync file, or commits a buffer
+        // carrying no fence; host tests reach the kernel's export only for
+        // its refusal (`sys` tests).
+        #[cfg(test)]
+        if let Some(fence) = self.test_fences.pop_front() {
+            return Ok(Some(Arc::new(fence)));
+        }
+        #[cfg(test)]
+        if self.test_fences.is_empty() {
+            return Ok(None);
+        }
+        let source = buffer
+            .fence_source()
+            .ok_or_else(|| "dmabuf has no plane to export fences from".to_string())?;
+        sys::dma_buf_export_sync_file(source).map(|fence| Some(Arc::new(fence)))
+    }
+
     fn release_cached_commit(&mut self, cached: &mut CachedSurfaceCommit) -> Result<(), String> {
         // A cached dmabuf has no lease yet: only a commit step takes one.
         if let Some((object, serial)) = cached
@@ -5421,6 +5478,9 @@ impl Client {
         let mut runtime = shared
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?;
+        // Under this hold, so a copy the runtime applied is the one restored.
+        let mail = runtime.take_client_mail(self.id);
+        self.apply_runtime_mail(mail);
         self.restore_inactive_subsurface(surface, &mut runtime)
     }
 
@@ -5541,25 +5601,61 @@ impl Client {
             self.discard_deferred_outbound();
             return Err(error);
         }
+        // Under the same hold that decides this commit, so everything the
+        // runtime applied before it reaches this thread's state first.
+        let mail = runtime.take_client_mail(self.id);
+        self.apply_runtime_mail(mail);
         // The client's own storage, reused from commit to commit.
         let mut steps = std::mem::take(&mut self.commit_steps);
         let client = self.id;
         let operation = build(self, &mut runtime, &mut steps).and_then(|()| {
-            commit::apply(&mut runtime, client, &mut steps, &mut |effect| {
+            runtime.submit_commit(client, &mut steps, Instant::now(), &mut |effect| {
                 self.take_commit_effect(effect)
             })
         });
         steps.clear();
         self.commit_steps = steps;
-        let settle = runtime.finish_compound_commit().and_then(|()| {
-            if operation.is_ok() {
-                runtime.finish_client_commit(self.id, number)
-            } else {
-                Ok(())
-            }
-        });
+        // A held commit is finished when the runtime applies it, so an
+        // observer never sees its number before its content.
+        let settle = runtime
+            .finish_compound_commit()
+            .and_then(|()| match operation {
+                Ok(true) => runtime.finish_client_commit(self.id, number),
+                _ => Ok(()),
+            });
         drop(runtime);
-        self.finish_surface_transaction(operation, settle)
+        self.finish_surface_transaction(operation.map(|_| ()), settle)
+    }
+
+    /// What commits the runtime applied left for this thread, taken before
+    /// each request: menus a take-down cascaded over have their charge
+    /// refunded, and a role-less surface keeps its copy. Asked only while
+    /// the runtime says some is waiting.
+    fn take_runtime_mail(&mut self) -> Result<(), String> {
+        if !self.resources.mail_waiting.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mail = self
+            .runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned".to_string())?
+            .take_client_mail(self.id);
+        self.apply_runtime_mail(mail);
+        Ok(())
+    }
+
+    /// Mail taken from the runtime, in the order its commits applied.
+    fn apply_runtime_mail(&mut self, mail: Vec<ClientMail>) {
+        for item in mail {
+            match item {
+                ClientMail::Refund(surface) => self.clear_surface_charge(surface),
+                ClientMail::Inactive(surface, contents) => {
+                    if let Some(Object::Surface(state)) = self.objects.get_mut(&surface) {
+                        state.inactive_contents = contents.map(Arc::new);
+                    }
+                }
+            }
+        }
     }
 
     /// What an applied commit step owes this client, taken in the order
@@ -5571,7 +5667,7 @@ impl Client {
             CommitEffect::Dismiss(surface) => self.dismiss_popup(surface),
             CommitEffect::Inactive { surface, contents } => {
                 if let Some(Object::Surface(state)) = self.objects.get_mut(&surface) {
-                    state.inactive_contents = Some(Arc::new(contents));
+                    state.inactive_contents = contents.map(Arc::new);
                 }
                 Ok(())
             }
@@ -5923,8 +6019,8 @@ impl Client {
             // says that. A tile, popup and subsurface ignore it.
             Some(PendingBuffer::Detach { offset }) => {
                 if inactive_contents {
+                    // The copy goes when the step applies, in order.
                     self.clear_surface_charge(id);
-                    state.inactive_contents = None;
                     SurfaceAction::InactiveDetach
                 } else if cursor {
                     SurfaceAction::CursorDetach { offset }
@@ -5961,12 +6057,14 @@ impl Client {
                         object,
                         buffer,
                         offset,
+                        fence,
                     } => (
                         object,
                         AttachedBuffer::Dmabuf {
                             serial: buffer.serial,
                             buffer: buffer.buffer,
                             lease: None,
+                            fence,
                         },
                         offset,
                     ),
@@ -6016,6 +6114,7 @@ impl Client {
                             serial,
                             buffer,
                             lease,
+                            fence,
                         } => {
                             *lease = Some(runtime.lease_dmabuf(
                                 self.id,
@@ -6024,6 +6123,13 @@ impl Client {
                                 buffer.charge(),
                                 ceiling,
                             )?);
+                            // The fences it carries as it is committed; a
+                            // synchronized child's were taken at its own
+                            // commit. A role-less surface shows nothing, so
+                            // its commit waits on none.
+                            if fence.is_none() && !inactive_contents {
+                                *fence = self.export_fence(buffer)?;
+                            }
                             BufferCharge::none()
                         }
                     };
@@ -6181,6 +6287,7 @@ impl Client {
     ) -> Result<(), String> {
         self.protocol_error_code = WL_DISPLAY_ERROR_IMPLEMENTATION;
         self.protocol_error_object = None;
+        self.take_runtime_mail()?;
         if matches!(self.objects.get(&message.object), Some(Object::Region(_))) {
             return self.dispatch_region(&message);
         }
@@ -6376,6 +6483,7 @@ impl Client {
                                 object: buffer,
                                 buffer: dmabuf,
                                 offset,
+                                fence: None,
                             }),
                             _ => {
                                 return Err(format!(
@@ -8818,7 +8926,7 @@ mod tests {
             runtime: &mut Runtime,
         ) -> Result<(), String> {
             let client = self.id;
-            commit::apply(runtime, client, &mut steps, &mut |effect| {
+            crate::commit::apply(runtime, client, &mut steps, &mut |effect| {
                 self.take_commit_effect(effect)
             })
         }
@@ -16061,6 +16169,458 @@ mod tests {
             [(60, serial)]
         );
         drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A pipe standing in for a dmabuf's sync file: the next dmabuf commit
+    /// waits on it, and writing to the returned end signals it.
+    fn test_fence(client: &mut Client) -> std::io::PipeWriter {
+        let (reader, writer) = std::io::pipe().unwrap();
+        client
+            .test_fences
+            .push_back(File::from(std::os::fd::OwnedFd::from(reader)));
+        writer
+    }
+
+    fn signal(fence: &mut std::io::PipeWriter) {
+        fence.write_all(b"x").unwrap();
+    }
+
+    /// A dmabuf commit whose fence has not signalled is held: nothing
+    /// reaches the scene, and its frame callback waits with it. When the
+    /// fence signals the runtime applies it.
+    #[test]
+    fn a_dmabuf_commit_waits_for_its_fence() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-hold", 4096);
+        let child = SurfaceKey {
+            client: 88,
+            object: 6,
+        };
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        frame(&mut client, 6, 50);
+        commit_surface_request(&mut client, 6);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.held_commits(88), 1);
+        assert_eq!(locked.surface_size(child), None, "shown before its fence");
+        assert_eq!(locked.held_frame_callbacks(88), 1);
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 1, "applied before its fence");
+        signal(&mut fence);
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(locked.surface_size(child), Some((1, 1)));
+        assert_eq!(locked.held_frame_callbacks(88), 0);
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A client's commits apply in order: a later commit waits behind the
+    /// held one, and one after that merges into it, giving back the buffer
+    /// it replaced unshown. The client's other surfaces wait behind it too.
+    #[test]
+    fn later_commits_queue_and_merge_behind_a_held_one() {
+        let (mut client, mut peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-queue", 4096);
+        let key = |object| SurfaceKey { client: 88, object };
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(runtime.lock().unwrap().held_commits(88), 2);
+        assert!(drain_messages(&mut peer).is_empty());
+        attach_surface(&mut client, 6, 41).unwrap();
+        commit_surface_request(&mut client, 6);
+        assert_eq!(runtime.lock().unwrap().held_commits(88), 2, "not merged");
+        let events: Vec<(u32, u16)> = drain_messages(&mut peer)
+            .iter()
+            .map(|event| (event.object, event.opcode))
+            .collect();
+        assert_eq!(events, [(40, WL_BUFFER_RELEASE)], "the replaced buffer");
+
+        // The same client's other surface waits behind it too: one FIFO,
+        // its commit merged into the queued one.
+        get_subsurface(&mut client, 31, 7, 5).unwrap();
+        client
+            .dispatch(
+                request(31, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        attach_surface(&mut client, 7, 42).unwrap();
+        commit_surface_request(&mut client, 7);
+        assert_eq!(runtime.lock().unwrap().surface_bytes(key(7)), None);
+        assert_eq!(runtime.lock().unwrap().held_commits(88), 2, "merged");
+
+        signal(&mut fence);
+        let mut locked = runtime.lock().unwrap();
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(
+            locked.surface_bytes(key(6)),
+            Some(&[0x76u8, 0x54, 0x32, 0][..])
+        );
+        assert_eq!(
+            locked.surface_bytes(key(7)),
+            Some(&[0x19u8, 0x87, 0x45, 0][..])
+        );
+        assert!(locked
+            .take_lease_releases(88)
+            .iter()
+            .any(|(object, _)| *object == 41));
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// Firefox's shape under a stalled fence: a window committing a child
+    /// subsurface and itself every frame while the child's first dmabuf
+    /// waits. Every later commit merges into the one queued commit, so the
+    /// client holds two however long the stall, is never disconnected,
+    /// and every frame callback is kept and answered once it applies.
+    #[test]
+    fn commits_merge_under_a_stalled_fence_and_never_disconnect() {
+        let (mut client, mut peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-stall", 4096);
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        let _ = drain_messages(&mut peer);
+        let frames = 40u32;
+        for round in 0..frames {
+            attach_surface(&mut client, 6, 40 + round % 2).unwrap();
+            frame(&mut client, 6, 100 + 2 * round);
+            commit_surface_request(&mut client, 6);
+            frame(&mut client, 5, 101 + 2 * round);
+            commit_surface_request(&mut client, 5);
+            let locked = runtime.lock().unwrap();
+            assert_eq!(locked.held_commits(88), 2);
+            assert_eq!(
+                locked.held_frame_callbacks(88),
+                2 * usize::try_from(round + 1).unwrap()
+            );
+        }
+        // Each replaced shm buffer was given back as it was merged away.
+        let released = drain_messages(&mut peer)
+            .iter()
+            .filter(|event| event.opcode == WL_BUFFER_RELEASE)
+            .count();
+        assert_eq!(released, usize::try_from(frames - 1).unwrap());
+        assert!(!runtime.lock().unwrap().take_disconnect(88));
+        signal(&mut fence);
+        let mut locked = runtime.lock().unwrap();
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(locked.held_frame_callbacks(88), 0);
+        assert_eq!(
+            locked.paced_frame_callbacks(88),
+            2 * usize::try_from(frames).unwrap()
+        );
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// An expired fence applies the rest of its transaction: the parent's
+    /// own commit and its child configuration apply, the child keeps what
+    /// it showed, the dmabuf goes back through its lease, and the child's
+    /// next buffer is read whole. A role-less parent's copy reaches its
+    /// dispatch thread as mail.
+    #[test]
+    fn an_expired_fence_applies_the_rest_of_its_transaction() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("fence-expiry-rest");
+        let child = SurfaceKey {
+            client: 88,
+            object: 6,
+        };
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        client
+            .insert(
+                60,
+                Object::Dmabuf(DmabufObject::new(DmabufBuffer::for_test(1, 1, 4096))),
+            )
+            .unwrap();
+        let _fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 5, 40).unwrap();
+        commit_surface_request(&mut client, 5);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.held_commits(88), 1);
+        let late = Instant::now() + crate::fence::FENCE_BOUND + Duration::from_secs(1);
+        locked.poll_fences(late);
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(
+            locked.surface_size(child),
+            None,
+            "the expired buffer showed"
+        );
+        assert_eq!(
+            locked.subsurface_root(child),
+            Some(SurfaceKey {
+                client: 88,
+                object: 5
+            })
+        );
+        assert_eq!(locked.leased_bytes(88), 0);
+        assert!(locked.take_read_whole(child));
+        drop(locked);
+        // The role-less parent's copy arrives before its next request.
+        frame(&mut client, 7, 70);
+        assert!(matches!(
+            client.objects.get(&5),
+            Some(Object::Surface(SurfaceState {
+                inactive_contents: Some(_),
+                ..
+            }))
+        ));
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// One FIFO per client across a popup and its parent: the parent's
+    /// commit made while the menu's dmabuf waits applies after it.
+    #[test]
+    fn a_parent_commit_waits_behind_its_held_popup() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) = mapped_popup("fence-popup");
+        client
+            .insert(
+                60,
+                Object::Dmabuf(DmabufObject::new(DmabufBuffer::for_test(1, 1, 4096))),
+            )
+            .unwrap();
+        let mut fence = test_fence(&mut client);
+        let mut attach = wire::Builder::new();
+        attach.u32(60);
+        attach.i32(0);
+        attach.i32(0);
+        client
+            .dispatch(request(6, 1, attach).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        commit_surface_request(&mut client, 6);
+        frame(&mut client, 5, 71);
+        commit(&mut client).unwrap();
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.held_commits(88), 2);
+        assert_eq!(locked.held_frame_callbacks(88), 1, "the parent's waits");
+        signal(&mut fence);
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(locked.held_frame_callbacks(88), 0);
+        drop(locked);
+        let _ = fs::remove_file(&framebuffer_path);
+        let _ = fs::remove_file(&pool_path);
+    }
+
+    /// "In a row" means it: a dmabuf commit that applies — at once, its
+    /// fence already signalled — ends the run, so two expiries, a good
+    /// frame and two more disconnect no one.
+    #[test]
+    fn an_applied_dmabuf_commit_ends_the_run_of_expired_fences() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-run", 4096);
+        let mut fences = Vec::new();
+        let mut expire = |client: &mut Client| {
+            fences.push(test_fence(client));
+            attach_surface(client, 6, 60).unwrap();
+            commit_surface_request(client, 6);
+            let late = Instant::now() + crate::fence::FENCE_BOUND + Duration::from_secs(1);
+            runtime.lock().unwrap().poll_fences(late);
+        };
+        expire(&mut client);
+        expire(&mut client);
+        // No fence stands in, so this one applies at once.
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        expire(&mut client);
+        expire(&mut client);
+        assert!(!runtime.lock().unwrap().take_disconnect(88));
+        expire(&mut client);
+        assert!(runtime.lock().unwrap().take_disconnect(88));
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A queued null attach survives a later change of state alone: the
+    /// surface's latest buffer is none, so it applies emptied.
+    #[test]
+    fn a_queued_null_attach_survives_a_later_state_only_commit() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-detach", 4096);
+        let child = SurfaceKey {
+            client: 88,
+            object: 6,
+        };
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        attach_surface(&mut client, 6, 0).unwrap();
+        commit_surface_request(&mut client, 6);
+        let mut region = wire::Builder::new();
+        region.u32(0);
+        client
+            .dispatch(request(6, 5, region).unwrap(), &mut VecDeque::new())
+            .unwrap();
+        commit_surface_request(&mut client, 6);
+        signal(&mut fence);
+        let mut locked = runtime.lock().unwrap();
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(locked.surface_size(child), None, "the null attach was lost");
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// Under headless automation a commit queued behind a held one applies
+    /// without breaking the client's commit numbering, and the client is
+    /// not current while one of its commits is held.
+    #[test]
+    fn headless_numbering_counts_applied_commits_not_held_ones() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture_mode("fence-headless", true);
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        client
+            .dispatch(
+                request(30, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        commit_surface_request(&mut client, 5);
+        client
+            .insert(
+                60,
+                Object::Dmabuf(DmabufObject::new(DmabufBuffer::for_test(1, 1, 4096))),
+            )
+            .unwrap();
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        for buffer in [40, 41] {
+            attach_surface(&mut client, 6, buffer).unwrap();
+            commit_surface_request(&mut client, 6);
+        }
+        signal(&mut fence);
+        let mut locked = runtime.lock().unwrap();
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert!(
+            !locked.take_disconnect(88),
+            "a held commit broke the numbering"
+        );
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+    /// A synchronized child's dmabuf holds its parent's commit: the fence
+    /// is taken at the child's commit and the parent's commit, which
+    /// applies the cache, waits on it.
+    #[test]
+    fn a_held_synchronized_child_holds_its_parents_commit() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("fence-sync");
+        let child = SurfaceKey {
+            client: 88,
+            object: 6,
+        };
+        get_subsurface(&mut client, 30, 6, 5).unwrap();
+        client
+            .insert(
+                60,
+                Object::Dmabuf(DmabufObject::new(DmabufBuffer::for_test(1, 1, 4096))),
+            )
+            .unwrap();
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        frame(&mut client, 5, 51);
+        commit_surface_request(&mut client, 5);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.held_commits(88), 1);
+        assert_eq!(locked.surface_size(child), None);
+        signal(&mut fence);
+        locked.poll_fences(Instant::now());
+        assert_eq!(locked.held_commits(88), 0);
+        assert_eq!(locked.surface_size(child), Some((1, 1)));
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A fence that does not signal within its bound leaves the surface as it
+    /// was, its callbacks still answered and its lease ended. Three in a
+    /// row ask the configure worker to disconnect the client, and a
+    /// departed client's held commits go with it.
+    #[test]
+    fn fences_past_their_bound_leave_the_surface_and_three_disconnect() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-expiry", 4096);
+        let child = SurfaceKey {
+            client: 88,
+            object: 6,
+        };
+        let mut fences = Vec::new();
+        for round in 0..crate::fence::MAX_FENCE_EXPIRIES {
+            fences.push(test_fence(&mut client));
+            attach_surface(&mut client, 6, 60).unwrap();
+            frame(&mut client, 6, 50 + u32::from(round));
+            commit_surface_request(&mut client, 6);
+            let mut locked = runtime.lock().unwrap();
+            assert!(!locked.take_disconnect(88));
+            let late = Instant::now() + crate::fence::FENCE_BOUND + Duration::from_secs(1);
+            locked.poll_fences(late);
+            assert_eq!(locked.held_commits(88), 0);
+            assert_eq!(
+                locked.surface_size(child),
+                None,
+                "an expired commit applied"
+            );
+            assert_eq!(locked.paced_frame_callbacks(88), usize::from(round) + 1);
+        }
+        assert!(runtime.lock().unwrap().take_disconnect(88));
+
+        fences.push(test_fence(&mut client));
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        let mut locked = runtime.lock().unwrap();
+        assert_eq!(locked.held_commits(88), 1);
+        locked.unregister_client_resources(88);
+        assert_eq!(locked.held_commits(88), 0);
+        drop(locked);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The waiter's own wait: a real `poll` over the held sync file wakes
+    /// when it signals and the commit applies.
+    #[test]
+    fn the_fence_waiter_applies_a_commit_when_its_fence_signals() {
+        // The kernel's export, reachable on a host only for its refusal: a
+        // descriptor that is not a dma-buf has no fences to export.
+        let not_a_dmabuf = File::open("/dev/null").unwrap();
+        let refused = sys::dma_buf_export_sync_file(&not_a_dmabuf).unwrap_err();
+        assert!(
+            refused.contains("DMA_BUF_IOCTL_EXPORT_SYNC_FILE"),
+            "{refused}"
+        );
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("fence-waiter", 4096);
+        let (wake, writer) = crate::fence::wake_pipe().unwrap();
+        runtime.lock().unwrap().set_fence_wake(writer);
+        let mut fence = test_fence(&mut client);
+        attach_surface(&mut client, 6, 60).unwrap();
+        commit_surface_request(&mut client, 6);
+        signal(&mut fence);
+        let (mut fences, mut polled) = (Vec::new(), Vec::new());
+        crate::fence::wait_once(&runtime, &wake, &mut fences, &mut polled).unwrap();
+        assert_eq!(runtime.lock().unwrap().held_commits(88), 0);
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
     }

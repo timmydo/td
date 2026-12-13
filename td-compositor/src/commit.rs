@@ -22,6 +22,7 @@ use crate::scene::{
     PopupPlacement, SharedInputRegion, SurfaceKey, WindowGeometry, MAX_CURSOR_DIMENSION,
 };
 use crate::server::{copy_buffer, copy_new, Buffer};
+use std::fs::File;
 use std::sync::Arc;
 
 /// A surface as one step saw it when it was decided.
@@ -50,6 +51,9 @@ pub(crate) enum AttachedBuffer {
         serial: u64,
         buffer: Arc<DmabufBuffer>,
         lease: Option<Arc<LeaseToken>>,
+        /// The sync file of the fences the buffer carried when it was
+        /// committed, until it has signalled.
+        fence: Option<Arc<File>>,
     },
 }
 
@@ -71,10 +75,14 @@ impl Attached {
     ) -> Result<Contents, String> {
         match &self.buffer {
             AttachedBuffer::Shm(buffer) => copy_buffer(buffer, damage, runtime, key),
-            AttachedBuffer::Dmabuf { buffer, lease, .. } => Ok(Contents::Copied(Surface::dmabuf(
-                Arc::clone(buffer),
-                lease.as_ref().map(Arc::clone),
-            ))),
+            AttachedBuffer::Dmabuf { buffer, lease, .. } => {
+                // Shown whole, so a whole read an expiry owed is paid.
+                runtime.take_read_whole(key);
+                Ok(Contents::Copied(Surface::dmabuf(
+                    Arc::clone(buffer),
+                    lease.as_ref().map(Arc::clone),
+                )))
+            }
         }
     }
 
@@ -91,7 +99,7 @@ impl Attached {
 
     /// Whether the client is owed the buffer back as soon as the step
     /// applies, which is true of everything but a leased dmabuf.
-    fn returned_on_apply(&self) -> bool {
+    pub(crate) fn returned_on_apply(&self) -> bool {
         !matches!(self.buffer, AttachedBuffer::Dmabuf { lease: Some(_), .. })
     }
 }
@@ -201,10 +209,11 @@ pub(crate) enum CommitEffect<'a> {
     Dropped(&'a [SurfaceKey]),
     /// This surface's own popup taken down: told after its submenus.
     Dismiss(u32),
-    /// A role-less surface's copied contents, which the client keeps.
+    /// A role-less surface's copied contents, which the client keeps, or
+    /// none after a null attach: delivered in the order they applied.
     Inactive {
         surface: u32,
-        contents: crate::buffer::Surface,
+        contents: Option<crate::buffer::Surface>,
     },
     /// Frame callbacks of an applied step, for the runtime to pace.
     Callbacks(&'a mut Vec<u32>),
@@ -283,13 +292,19 @@ fn apply_surface(
     }
     match step.action {
         SurfaceAction::Nothing => {}
-        SurfaceAction::InactiveDetach => runtime.detach_inactive_surface(key),
+        SurfaceAction::InactiveDetach => {
+            runtime.detach_inactive_surface(key);
+            sink(CommitEffect::Inactive {
+                surface: key.object,
+                contents: None,
+            })?;
+        }
         SurfaceAction::InactiveBuffer { attached, charge } => {
             let contents = attached.surface()?;
             runtime.replace_inactive_surface(key, charge)?;
             sink(CommitEffect::Inactive {
                 surface: key.object,
-                contents,
+                contents: Some(contents),
             })?;
             give_back(&attached, sink)?;
         }
@@ -417,7 +432,7 @@ fn give_back(attached: &Attached, sink: &mut EffectSink<'_>) -> Result<(), Strin
 
 impl SurfaceAction {
     /// The buffer the step would read and give back, if it holds one.
-    fn attached(&self) -> Option<&Attached> {
+    pub(crate) fn attached(&self) -> Option<&Attached> {
         match self {
             SurfaceAction::InactiveBuffer { attached, .. }
             | SurfaceAction::CursorBuffer { attached, .. }
@@ -434,6 +449,481 @@ impl SurfaceAction {
             | SurfaceAction::PopupState { .. }
             | SurfaceAction::TileUnmap { .. }
             | SurfaceAction::TileState { .. } => None,
+        }
+    }
+}
+
+impl SurfaceAction {
+    fn attached_mut(&mut self) -> Option<&mut Attached> {
+        match self {
+            SurfaceAction::InactiveBuffer { attached, .. }
+            | SurfaceAction::CursorBuffer { attached, .. }
+            | SurfaceAction::SubsurfaceBuffer { attached, .. }
+            | SurfaceAction::PopupBuffer { attached, .. }
+            | SurfaceAction::TileBuffer { attached, .. } => Some(attached),
+            SurfaceAction::PopupDismiss { attached } => attached.as_mut(),
+            _ => None,
+        }
+    }
+}
+
+impl CommitStep {
+    /// The surface a step shows a client dmabuf on — a tile, popup or
+    /// subsurface placement under lease — which a role-less surface's or a
+    /// cursor's never is.
+    pub(crate) fn shown_dmabuf(&self) -> Option<Target> {
+        let CommitStep::Surface(step) = self else {
+            return None;
+        };
+        match &step.action {
+            SurfaceAction::TileBuffer { attached, .. }
+            | SurfaceAction::PopupBuffer { attached, .. }
+            | SurfaceAction::SubsurfaceBuffer { attached, .. }
+                if matches!(
+                    attached.buffer,
+                    AttachedBuffer::Dmabuf { lease: Some(_), .. }
+                ) =>
+            {
+                Some(step.target)
+            }
+            _ => None,
+        }
+    }
+
+    /// The step's surface and the sync file its dmabuf still waits on.
+    pub(crate) fn fence_mut(&mut self) -> Option<(Target, &mut Option<Arc<File>>)> {
+        let CommitStep::Surface(step) = self else {
+            return None;
+        };
+        let target = step.target;
+        match &mut step.action.attached_mut()?.buffer {
+            AttachedBuffer::Dmabuf { fence, .. } => Some((target, fence)),
+            AttachedBuffer::Shm(_) => None,
+        }
+    }
+
+    /// Frame callbacks the step carries.
+    pub(crate) fn callbacks(&self) -> usize {
+        match self {
+            CommitStep::Surface(step) => step.callbacks.len(),
+            CommitStep::Subsurfaces(_) => 0,
+        }
+    }
+}
+
+/// Merge a later transaction into the queued one, per surface, as
+/// Wayland's pending state merges. Each later surface step folds into the
+/// queued step for the same surface — the latest state wins (buffer,
+/// input region, geometry, placement), a replaced buffer is given back
+/// unshown (a leased dmabuf when its token goes with it) and the later
+/// buffer's damage is read against the frame before both, frame callbacks
+/// accumulate — and a later subsurface configuration replaces the queued
+/// one for its parent. A step with no queued counterpart, or one after a
+/// popup's dismissal, which must still be told, is kept after the others.
+/// The result holds at most one step per surface and configuration per
+/// parent, beside dismissals. `later` is left empty.
+pub(crate) fn merge(
+    queued: &mut Vec<CommitStep>,
+    later: &mut Vec<CommitStep>,
+    sink: &mut EffectSink<'_>,
+) -> Result<(), String> {
+    for step in later.drain(..) {
+        match step {
+            CommitStep::Surface(mut y) => {
+                let earlier = queued.iter_mut().find_map(|step| match step {
+                    CommitStep::Surface(x)
+                        if x.target == y.target
+                            && !matches!(x.action, SurfaceAction::PopupDismiss { .. }) =>
+                    {
+                        Some(x)
+                    }
+                    _ => None,
+                });
+                let Some(x) = earlier else {
+                    crate::allocation::push_in(
+                        &crate::allocation::Alloc::UNLIMITED,
+                        queued,
+                        CommitStep::Surface(y),
+                    )
+                    .map_err(|_| "queued commit storage refused".to_string())?;
+                    continue;
+                };
+                let first = std::mem::replace(&mut x.action, SurfaceAction::Nothing);
+                let second = std::mem::replace(&mut y.action, SurfaceAction::Nothing);
+                let (merged, replaced) = merged_action(first, second);
+                x.action = merged;
+                x.callbacks.append(&mut y.callbacks);
+                if let Some(replaced) = replaced {
+                    give_back(&replaced, sink)?;
+                }
+            }
+            CommitStep::Subsurfaces(y) => {
+                let earlier = queued.iter_mut().find(
+                    |step| matches!(step, CommitStep::Subsurfaces(x) if x.parent == y.parent),
+                );
+                match earlier {
+                    Some(x) => *x = CommitStep::Subsurfaces(y),
+                    None => crate::allocation::push_in(
+                        &crate::allocation::Alloc::UNLIMITED,
+                        queued,
+                        CommitStep::Subsurfaces(y),
+                    )
+                    .map_err(|_| "queued commit storage refused".to_string())?,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `merge`'s rule over two actions of one placement: the action that
+/// results, and the queued buffer a later one replaced.
+fn merged_action(x: SurfaceAction, y: SurfaceAction) -> (SurfaceAction, Option<Attached>) {
+    use SurfaceAction::{
+        Nothing, PopupBuffer, PopupState, SubsurfaceBuffer, SubsurfaceInput, TileBuffer, TileState,
+    };
+    // The damage a later buffer is read with: against the frame before the
+    // queued one too, which was never read; empty reads it whole.
+    let read_with = |earlier: &DamageRegion, later: &mut DamageRegion| {
+        if earlier.is_empty() || later.is_empty() {
+            *later = DamageRegion::default();
+        } else {
+            later.union(earlier);
+        }
+    };
+    match (x, y) {
+        (x, Nothing) => (x, None),
+        (Nothing, y) => (y, None),
+        (
+            TileBuffer {
+                attached: replaced,
+                damage: earlier,
+                geometry: old,
+                ..
+            },
+            TileBuffer {
+                attached,
+                mut damage,
+                input_region,
+                geometry,
+            },
+        ) => {
+            read_with(&earlier, &mut damage);
+            (
+                TileBuffer {
+                    attached,
+                    damage,
+                    input_region,
+                    geometry: geometry.or(old),
+                },
+                Some(replaced),
+            )
+        }
+        (
+            TileState { geometry: old, .. },
+            TileBuffer {
+                attached,
+                damage,
+                input_region,
+                geometry,
+            },
+        ) => (
+            TileBuffer {
+                attached,
+                damage,
+                input_region,
+                geometry: geometry.or(old),
+            },
+            None,
+        ),
+        (
+            TileBuffer {
+                attached,
+                damage,
+                input_region: old_region,
+                geometry: old,
+            },
+            TileState {
+                input_region,
+                geometry,
+            },
+        ) => (
+            TileBuffer {
+                attached,
+                damage,
+                input_region: input_region.unwrap_or(old_region),
+                geometry: geometry.or(old),
+            },
+            None,
+        ),
+        (
+            TileState {
+                input_region: old_region,
+                geometry: old,
+            },
+            TileState {
+                input_region,
+                geometry,
+            },
+        ) => (
+            TileState {
+                input_region: input_region.or(old_region),
+                geometry: geometry.or(old),
+            },
+            None,
+        ),
+        (
+            PopupBuffer {
+                attached: replaced,
+                damage: earlier,
+                geometry: old,
+                ..
+            },
+            PopupBuffer {
+                attached,
+                mut damage,
+                placement,
+                input_region,
+                geometry,
+            },
+        ) => {
+            read_with(&earlier, &mut damage);
+            (
+                PopupBuffer {
+                    attached,
+                    damage,
+                    placement,
+                    input_region,
+                    geometry: geometry.or(old),
+                },
+                Some(replaced),
+            )
+        }
+        (
+            PopupState { geometry: old, .. },
+            PopupBuffer {
+                attached,
+                damage,
+                placement,
+                input_region,
+                geometry,
+            },
+        ) => (
+            PopupBuffer {
+                attached,
+                damage,
+                placement,
+                input_region,
+                geometry: geometry.or(old),
+            },
+            None,
+        ),
+        (
+            PopupBuffer {
+                attached,
+                damage,
+                input_region: old_region,
+                geometry: old,
+                ..
+            },
+            PopupState {
+                placement,
+                input_region,
+                geometry,
+            },
+        ) => (
+            PopupBuffer {
+                attached,
+                damage,
+                placement,
+                input_region: input_region.unwrap_or(old_region),
+                geometry: geometry.or(old),
+            },
+            None,
+        ),
+        (
+            PopupState {
+                input_region: old_region,
+                geometry: old,
+                ..
+            },
+            PopupState {
+                placement,
+                input_region,
+                geometry,
+            },
+        ) => (
+            PopupState {
+                placement,
+                input_region: input_region.or(old_region),
+                geometry: geometry.or(old),
+            },
+            None,
+        ),
+        (
+            SubsurfaceBuffer {
+                attached: replaced,
+                damage: earlier,
+                ..
+            },
+            SubsurfaceBuffer {
+                attached,
+                mut damage,
+                input_region,
+            },
+        ) => {
+            read_with(&earlier, &mut damage);
+            (
+                SubsurfaceBuffer {
+                    attached,
+                    damage,
+                    input_region,
+                },
+                Some(replaced),
+            )
+        }
+        (SubsurfaceInput { .. }, y @ SubsurfaceBuffer { .. }) => (y, None),
+        (
+            SubsurfaceBuffer {
+                attached, damage, ..
+            },
+            SubsurfaceInput { input_region },
+        ) => (
+            SubsurfaceBuffer {
+                attached,
+                damage,
+                input_region,
+            },
+            None,
+        ),
+        (SubsurfaceInput { .. }, y @ SubsurfaceInput { .. }) => (y, None),
+        // Any other pair: the later action is the surface's latest state.
+        // A queued buffer it replaces goes back; a later buffer after a
+        // queued null attach is read whole, since its client drew it for
+        // a surface it had emptied; a tile's geometry carries.
+        (x, y) => {
+            let emptied = matches!(
+                x,
+                SurfaceAction::TileUnmap { .. }
+                    | SurfaceAction::PopupUnmap
+                    | SurfaceAction::SubsurfaceDetach
+                    | SurfaceAction::InactiveDetach
+                    | SurfaceAction::CursorDetach { .. }
+            );
+            // A later change of state alone leaves a queued null attach in
+            // place: the surface's latest buffer is still none. A tile's
+            // later geometry rides on the unmap.
+            if emptied
+                && matches!(
+                    y,
+                    TileState { .. } | PopupState { .. } | SubsurfaceInput { .. }
+                )
+            {
+                return match (x, y) {
+                    (SurfaceAction::TileUnmap { geometry: old }, TileState { geometry, .. }) => (
+                        SurfaceAction::TileUnmap {
+                            geometry: geometry.or(old),
+                        },
+                        None,
+                    ),
+                    (x, _) => (x, None),
+                };
+            }
+            let old_geometry = match &x {
+                TileState { geometry, .. } | SurfaceAction::TileUnmap { geometry } => *geometry,
+                _ => None,
+            };
+            let replaced = match x {
+                TileBuffer { attached, .. }
+                | PopupBuffer { attached, .. }
+                | SubsurfaceBuffer { attached, .. }
+                | SurfaceAction::InactiveBuffer { attached, .. }
+                | SurfaceAction::CursorBuffer { attached, .. } => Some(attached),
+                _ => None,
+            };
+            let y = match y {
+                TileBuffer {
+                    attached,
+                    damage,
+                    input_region,
+                    geometry,
+                } => TileBuffer {
+                    attached,
+                    damage: if emptied {
+                        DamageRegion::default()
+                    } else {
+                        damage
+                    },
+                    input_region,
+                    geometry: geometry.or(old_geometry),
+                },
+                PopupBuffer {
+                    attached,
+                    damage,
+                    placement,
+                    input_region,
+                    geometry,
+                } => PopupBuffer {
+                    attached,
+                    damage: if emptied {
+                        DamageRegion::default()
+                    } else {
+                        damage
+                    },
+                    placement,
+                    input_region,
+                    geometry,
+                },
+                SubsurfaceBuffer {
+                    attached,
+                    damage,
+                    input_region,
+                } => SubsurfaceBuffer {
+                    attached,
+                    damage: if emptied {
+                        DamageRegion::default()
+                    } else {
+                        damage
+                    },
+                    input_region,
+                },
+                SurfaceAction::TileUnmap { geometry } => SurfaceAction::TileUnmap {
+                    geometry: geometry.or(old_geometry),
+                },
+                other => other,
+            };
+            (y, replaced)
+        }
+    }
+}
+
+impl SurfaceAction {
+    /// The action with its buffer left out — the surface keeps its previous
+    /// contents — and its state kept: what an expired fence leaves.
+    pub(crate) fn without_buffer(&mut self) -> SurfaceAction {
+        match std::mem::replace(self, SurfaceAction::Nothing) {
+            SurfaceAction::TileBuffer {
+                input_region,
+                geometry,
+                ..
+            } => SurfaceAction::TileState {
+                input_region: Some(input_region),
+                geometry,
+            },
+            SurfaceAction::PopupBuffer {
+                placement,
+                input_region,
+                geometry,
+                ..
+            } => SurfaceAction::PopupState {
+                placement,
+                input_region: Some(input_region),
+                geometry,
+            },
+            SurfaceAction::SubsurfaceBuffer { input_region, .. } => {
+                SurfaceAction::SubsurfaceInput { input_region }
+            }
+            other => other,
         }
     }
 }

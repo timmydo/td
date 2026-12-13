@@ -323,7 +323,7 @@ rather than believed, since the kernel copies a connector's mode and encoder
 arrays all-or-nothing.
 
 The request roster is enforced in code, not only in a test — one
-allow-list refuses anything outside the twenty-five before any entry
+allow-list refuses anything outside the twenty-six before any entry
 point issues the syscall. Received Wayland descriptors preserve the
 exact open-file description installed by SCM_RIGHTS. Reopening a regular
 file checks inode permissions again and can fail across the
@@ -373,7 +373,10 @@ from every other module; adding another syscall or scoped allow is an
 amendment there AND here. The syscall families are pinned to their
 modules: transport to `client.rs`/`conn.rs`/`server.rs`, absolute axis
 queries and evdev clock selection to `input.rs`, peer authentication to
-`server.rs` and `session.rs`, DRM to `drm.rs`, and the monotonic cutoff
+`server.rs` and `session.rs`, DRM to `drm.rs`, the dmabuf fence export to
+`server.rs`, `poll` to `fence.rs` (which also makes its wake pipe
+non-blocking, the one module beside `conn.rs` to reach that wrapper), and
+the monotonic cutoff
 to `runtime.rs`. The runtime has two total `sys::` references to the
 same monotonic-clock wrapper: one after ordinary-screen restoration and
 one after complete trusted-prompt presentation. Session policy has one
@@ -443,9 +446,9 @@ mapping, and a class nobody named is a class somebody adds quietly.
   memory, can fault a reader with `SIGBUS`, and can hold
   `DMA_BUF_IOCTL_SYNC` without a bound. The copy helper that
   `applications/hardware-rendering.md` specifies therefore maps it, and
-  owns that unsafe shape in its own roster entry. This crate's future
-  dmabuf requests (`PRIME_FD_TO_HANDLE`, `GEM_CLOSE`,
-  `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`) are value-pinned `ioctl` requests,
+  owns that unsafe shape in its own roster entry. This crate's other
+  dmabuf requests (`PRIME_FD_TO_HANDLE`, `GEM_CLOSE`) will be
+  value-pinned `ioctl` requests,
   not a widening of the entry point. They are listed there so the count
   is right when they arrive rather than discovered in a diff.
 
@@ -488,6 +491,28 @@ build on it as a constraint.
 
 Refusing `mmap` forever is the one way td could paint itself out of
 hardware rendering.
+
+The fence waiter (`fence.rs`) issues x86-64 `poll(2)` (7) through the same
+`syscall5` body, over a caller's slice of `PollFd`, the kernel's 8-byte
+`struct pollfd` (`#[repr(C)]` `i32` descriptor, `i16` events, `i16`
+revents), each for `POLLIN` only, with the slice's own length and a
+millisecond timeout. The kernel writes only the `revents` fields inside
+that slice. Every descriptor in it is one the waiter keeps alive for the
+call: its wake pipe, and an `Arc` clone of each held commit's sync file.
+An interrupted poll answers zero. `fence::signalled` asks one sync file
+with a zero timeout.
+
+A commit exports a client dmabuf's fences with the twenty-sixth request,
+`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (0xc008_6202), through `ioctl_checked`
+on the dmabuf's own plane descriptor, with an 8-byte
+`dma_buf_export_sync_file` (`u32` flags fixed to `DMA_BUF_SYNC_READ`, `i32`
+descriptor out). The kernel installs the sync file and writes its number
+into the operand; `ReceivedFd::adopt` and its one `into_file` take
+ownership of it exactly as of a descriptor SCM_RIGHTS installed, so it is
+closed once. Only `server.rs` calls the export. On a host the only
+descriptors a test has are not dma-bufs, so host tests reach its refusal
+alone; its success path runs in the QEMU boot check once the dmabuf
+protocol is advertised (`applications/hardware-rendering.md`, "Testing").
 
 The trusted evdev profile selects `CLOCK_MONOTONIC` with the additional
 `EVIOCSCLOCKID` request `0x400445a0`. Its operand is one live four-byte

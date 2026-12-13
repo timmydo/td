@@ -576,25 +576,38 @@ keeps one reference-counted handle per dmabuf.
 **Fences.** Firefox and Mesa use implicit sync, so td does not advertise
 `linux-drm-syncobj`. The compositor never waits on a fence:
 
-- **Waiting.** At commit it exports the buffer's fence with
-  `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`. A sync file cannot be read, only
-  polled, so one fence-waiter thread `poll(2)`s every pending sync file.
-  It delivers each one that signals to the runtime under the runtime
-  lock, as the flip reader delivers completions. `poll` is a new entry
-  in the compositor's syscall roster.
-- **Pending commits.** Per surface, commits apply in order. At most two
-  are held: the one whose fence is being awaited, and one queued behind
-  it.
+- **Waiting.** When a commit is decided it exports the buffer's fence
+  with `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (a synchronized child's at the
+  child's own commit). A commit is a transaction the client's dispatch
+  thread decides and the runtime applies (`td-compositor/DESIGN.md`, "A
+  commit is a transaction"); one whose sync file has not signalled is
+  held by the runtime. A sync file cannot be read, only polled, so one
+  fence-waiter thread `poll(2)`s every held sync file and delivers to the
+  runtime under the runtime lock, as the flip reader delivers
+  completions; the runtime applies each held commit that waits on
+  nothing and hands its releases and frame callbacks to the client's
+  configure worker. `poll` and the export are entries in the
+  compositor's syscall and request rosters.
+- **Pending commits.** A client's commits apply in commit order, one
+  queue per client: while one waits on a fence, every later commit of the
+  same client waits behind it, on any surface, so one slow fence delays
+  that client's other surfaces and popups and never another client's. At
+  most two are held per client: the one whose fence is being awaited, and
+  one queued behind it.
   - The awaited commit is never replaced, so a client whose fences are
     slower than its commit interval is still shown.
-  - Any later commit, whether shm, dmabuf or state-only, merges into the
-    queued one, as Wayland's pending state does. Its damage and frame
-    callbacks accumulate, so no callback is lost.
-  - A queued buffer is released without being shown only when a later
-    commit attaches a different buffer. A state-only commit never drops
-    it.
-  - A synchronized subsurface's held commit holds its parent's apply,
-    as its cached state does today.
+  - Every later commit, whether shm, dmabuf, state-only or a window with
+    its subsurfaces, merges into the queued one per surface, as Wayland's
+    pending state does: the latest state of each surface wins, its damage
+    and frame callbacks accumulate, so no callback is lost. The queue is
+    bounded by the client's surfaces, and a client is never disconnected
+    for committing faster than its fences.
+  - A queued buffer is released without being shown when a later commit
+    attaches a different buffer, or when its own fence passes the bound.
+    A state-only commit never drops it.
+  - A synchronized subsurface's held commit holds its parent's apply:
+    the parent's commit, which applies the child's cache, waits on the
+    child's fence.
   - Frame callbacks are answered when the commit carrying them has
     applied and its paint is on glass.
 - **Planes.** Every atomic commit that includes a client plane carries
@@ -608,10 +621,12 @@ keeps one reference-counted handle per dmabuf.
   signalled. If amdgpu's command submission still applies implicit sync
   to an imported buffer, a client rendering again after commit can delay
   `td-gpu`'s submission ("td-gpu", "Failure").
-- **The bound.** A fence that has not signalled within a bound (a few
-  seconds, fixed when built) leaves the previous content in place. A
-  client that keeps doing that is disconnected, as other budget
-  violations are.
+- **The bound.** When a held commit's fences have not all signalled
+  within 3 s, the rest of the commit applies: each surface whose buffer's
+  fence is still out keeps its previous content, its buffer is given back,
+  and its next buffer is read whole. Three such expiries in a row, with no
+  dmabuf commit applying between them, disconnect the client, as other
+  budget violations are.
 
 **Leases.** This is the leases row (see "The software-phase seams").
 

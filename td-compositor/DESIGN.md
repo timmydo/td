@@ -2080,6 +2080,78 @@ synchronized child's cached buffer decided in the same transaction is
 charged against a total that still counts those menus. A client at its
 ceiling can be refused there.
 
+**A commit can wait, and then the runtime applies it.** A decided
+transaction goes to `Runtime::submit_commit`. A dmabuf step's fence is the
+sync file `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` exports from the buffer when the
+commit is decided — a synchronized child's when the child commits, so its
+parent's commit, which applies the cache, waits on what the buffer carried
+then; a role-less surface's commit waits on none, since nothing shows it.
+A sync file already signalled when the commit is submitted holds nothing.
+
+A client's transactions apply in commit order, one queue per client. One
+whose dmabuf carries an unsignalled fence is held (`HeldCommit`), and
+every later transaction of the same client waits behind it, on whatever
+surface — so one slow fence delays the same client's other surfaces and
+popups, never another client's. The first held is awaited and never
+replaced. Every later one merges into the one queued behind it
+(`commit::merge`), as Wayland's pending state merges, per surface: the
+latest state wins — buffer, input region, geometry, placement, a parent's
+child positions and stack — a buffer it replaces is given back unshown (a
+leased dmabuf through its lease), a later buffer is read against the frame
+before both (whole after a queued null attach), and frame callbacks
+accumulate; a popup's dismissal stays in the queue to be told. Configure
+acknowledgements, serials and the client-side state a commit moves were
+taken when each commit was decided, in order. So a client holds at most
+two transactions whatever it commits, each with at most one step per
+surface and configuration per parent (beside popup dismissals): the queue
+is bounded by the surfaces the client commits to while it waits, which
+is at most two fence bounds, and no client is disconnected for
+committing faster than its fences. The client's dispatch thread goes
+back to reading; it is never the thread that applies a held commit,
+because a client that sends nothing never reaches it. A role-less
+surface's copy follows the order its commits apply in, so while a null
+attach to one waits behind a held commit, giving that surface a
+subsurface role restores the copy the client already let go of, shown
+until the surface's next commit replaces it.
+
+The fence waiter (`fence.rs`) is one thread. It takes the poll set from
+the runtime under its lock — every held commit's outstanding sync file,
+and the earliest bound among them — polls them with no lock held beside a
+wake pipe the runtime writes when it holds a commit, and delivers under
+the lock (`Runtime::poll_fences`), as the page-flip reader delivers
+completions. For each client the runtime applies the awaited commit once
+it waits on nothing, inside one compound settle, then asks the same of
+the one queued behind it. What a runtime-applied commit owes goes where
+it can be delivered: buffers to give back and frame callbacks to the
+client's configure worker (the lease release queue, and the paced
+callbacks due with the paint that shows the commit), menus a take-down
+cascaded over to the seat thread, recorded and told as a press's
+dismissal is, and the dispatch thread's own state — those menus' charges
+refunded, a role-less surface's copy — as mail it takes before its next
+request (`Runtime::take_client_mail`). A headless observer's commit number
+advances when a held commit applies, not when it is submitted. A held
+step whose surface moved since it was decided applies as a stale one, and
+a stale step's fence holds nothing.
+
+**The fence bound is policy.** When a held commit's fences have not all
+signalled within `FENCE_BOUND` (3 s) — counted again from each commit that
+merges a fence into it — the commit applies anyway, without each buffer
+whose fence is still out: that surface keeps what it showed, its state and
+callbacks apply, the buffer goes back through its lease, and the next
+buffer committed there is read whole, since its damage was drawn against
+the frame that never applied. Nothing the dispatch thread decided is
+rolled back — so the client's per-surface copy charge stays what the
+dmabuf commit set it to, none, while the surface keeps a previous copy;
+the scene's own ceiling still bounds that copy. The queued commit's
+bound runs while it waits behind the awaited one. The client is counted;
+`MAX_FENCE_EXPIRIES` (3) in a row — any dmabuf commit that applies on a
+shown surface, at once or after waiting, ends the run —
+and the runtime asks the client's configure worker to shut its socket, as
+other budget violations end a client. A held commit that fails to apply (a
+pool shrunk under its copy, a scene ceiling) ends the client the same way.
+A departed client's held commits and mail go with its registration. Frame
+callbacks inside held commits count against the client's 256 pending.
+
 Each step names its surface by key AND generation. The runtime stamps a
 generation from one counter when a `wl_surface` is created
 (`Runtime::register_surface`) and stamps a new one
@@ -4776,10 +4848,16 @@ The `syscall5` body carries:
 - getsockopt(2) with fixed `SOL_SOCKET/SO_PEERPIDFD` to pin the original
   connector of a public Wayland client alongside its peer UID;
 - fcntl(2), with only `F_GETFL` and `F_SETFL`, to add `O_NONBLOCK` while one
-  clipboard source writes and restore the destination's prior status;
+  clipboard source writes and restore the destination's prior status, and
+  to make the fence waiter's wake pipe non-blocking;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
-  CLOCK_MONOTONIC, and the twenty-two DRM requests below;
+  CLOCK_MONOTONIC, the twenty-two DRM requests below, and
+  `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, which a commit issues on a client's
+  dmabuf for the sync file the fence waiter polls;
+- poll(2), from `fence.rs` alone — the waiter's wait over held sync
+  files and its wake pipe, and a zero-timeout check of a sync file when a
+  commit is submitted or delivered;
 - clock_gettime(2), fixed to CLOCK_MONOTONIC for the attention cutoff; and
 - munmap(2), for an owned dumb-buffer mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
@@ -5332,7 +5410,7 @@ matrix also rejects a wrong-family call from an otherwise admitted module,
 and aliases cannot bypass it. The extracted connection is crate-visible,
 so its naming roster is separately pinned to `client.rs` and `conn.rs`.
 
-`ioctl(2)` carries twenty-five value-pinned requests. One allow-list refuses
+`ioctl(2)` carries twenty-six value-pinned requests. One allow-list refuses
 any other value before the ordinary, bounded-retry or quiet DRM entry point
 issues the syscall. Tests pin each value, the shared guard, all three entry
 points, and each wrapper's operand shape. Two values also pin a length: the

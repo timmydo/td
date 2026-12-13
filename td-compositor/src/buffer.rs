@@ -711,6 +711,12 @@ impl DmabufBuffer {
         self.height
     }
 
+    /// The first plane's descriptor, which carries the buffer's fences:
+    /// what a commit exports its sync file from.
+    pub fn fence_source(&self) -> Option<&OwnedFd> {
+        self.planes.first()?.as_ref().map(|plane| &plane.fd)
+    }
+
     /// What holding this dmabuf costs: its whole allocation, in device
     /// memory.
     pub fn charge(&self) -> BufferCharge {
