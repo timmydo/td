@@ -197,6 +197,14 @@ fn set_irq(vm: &File, irq: [u32; 2]) -> io::Result<()> {
     Ok(())
 }
 
+/// Lowers and raises a line still asserted, the fresh edge an
+/// edge-triggered 8259 needs to interrupt for a function still pending
+/// after the guest acknowledged another (`virtio::reedge`).
+fn reassert(vm: &File, [line, _]: [u32; 2]) -> io::Result<()> {
+    set_irq(vm, [line, 0])?;
+    set_irq(vm, [line, 1])
+}
+
 fn set_cpu(kvm: &File, cpu: &File, boot: &Boot) -> io::Result<()> {
     #[repr(C)]
     struct CpuId {
@@ -821,6 +829,7 @@ fn run_cpu(
                         )?;
                         let pending = bus.pending();
                         let before = bus.irq();
+                        let sources = bus.sources();
                         let deadline = bus.sound_deadline();
                         let slot_irq = bus.slot_irq();
                         bus.port(port, word, direction == 0, mem)?;
@@ -843,6 +852,8 @@ fn run_cpu(
                         let irq = bus.irq();
                         if irq != before {
                             set_irq(vm, irq)?;
+                        } else if crate::virtio::reedge(sources, bus.sources()) {
+                            reassert(vm, irq)?;
                         }
                         if pending {
                             shared.consumed.notify_one();
@@ -935,6 +946,7 @@ fn run_cpu(
                 {
                     let mut bus = shared.lock()?;
                     let before = bus.irq();
+                    let sources = bus.sources();
                     let deadline = bus.sound_deadline();
                     bus.sound_access(addr, data, write != 0, mem)?;
                     bus.storage_access(addr, data, write != 0, mem)?;
@@ -947,8 +959,11 @@ fn run_cpu(
                     if bus.sound_deadline() != deadline {
                         shared.sound_changed.notify_one();
                     }
-                    if before != bus.irq() {
-                        set_irq(vm, bus.irq())?;
+                    let irq = bus.irq();
+                    if irq != before {
+                        set_irq(vm, irq)?;
+                    } else if crate::virtio::reedge(sources, bus.sources()) {
+                        reassert(vm, irq)?;
                     }
                 }
                 if let Some((platform, vars)) = &mut firmware {

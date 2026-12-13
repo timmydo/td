@@ -91,6 +91,12 @@ impl<B: Backend<N>, const N: usize> Function<B, N> {
         self.command & 0x400 == 0 && self.irq
     }
 
+    /// A completion's interrupt, for the shared line's tests.
+    #[cfg(test)]
+    pub(super) fn raise(&mut self) {
+        self.irq = true;
+    }
+
     pub(super) fn config(
         &mut self,
         offset: usize,

@@ -512,20 +512,37 @@ impl Bus {
     }
 
     pub(super) fn irq(&self) -> [u32; 2] {
-        let asserted = self.slots.iter().flatten().any(|d| {
-            d.command & 0x400 == 0
-                && (d.irq || (matches!(d.backend, Backend::Network(_)) && self.pending()))
-        });
-        [
-            u32::from(IRQ),
-            u32::from(
-                asserted
-                    || self.pointer.as_ref().is_some_and(|p| p.interrupt())
-                    || self.sound.iter().flatten().any(|s| s.interrupt())
-                    || self.storage.iter().flatten().any(|c| c.interrupt())
-                    || self.usb.as_ref().is_some_and(|c| c.interrupt()),
-            ),
-        ]
+        [u32::from(IRQ), u32::from(self.sources() != 0)]
+    }
+
+    /// The functions asserting the shared line, one bit each: the line is
+    /// high exactly while any is set.
+    pub(super) fn sources(&self) -> u64 {
+        let mut bits = 0;
+        let mut next = 1;
+        let mut source = |on: bool| {
+            if on {
+                bits |= next;
+            }
+            next <<= 1;
+        };
+        // Every slot, sound card and controller has its bit whether present
+        // or not, so a source's bit never moves between two samples.
+        for d in &self.slots {
+            source(d.as_ref().is_some_and(|d| {
+                d.command & 0x400 == 0
+                    && (d.irq || (matches!(d.backend, Backend::Network(_)) && self.pending()))
+            }));
+        }
+        source(self.pointer.as_ref().is_some_and(|p| p.interrupt()));
+        for s in &self.sound {
+            source(s.as_ref().is_some_and(|s| s.interrupt()));
+        }
+        for c in &self.storage {
+            source(c.as_ref().is_some_and(|c| c.interrupt()));
+        }
+        source(self.usb.as_ref().is_some_and(|c| c.interrupt()));
+        bits
     }
 
     pub(super) fn port(
@@ -971,6 +988,15 @@ pub(super) struct Descriptor {
     pub(super) addr: u64,
     pub(super) len: u32,
     pub(super) flags: u16,
+}
+
+/// Whether a guest access that took the shared line's sources from `before`
+/// to `after` needs the line lowered and raised again. Without firmware to
+/// program the ELCR, a guest on the 8259 sees IRQ 11 edge-triggered: once
+/// it acknowledges one function while another still holds the line, no
+/// further edge comes and the other function's interrupt is lost for good.
+pub(super) fn reedge(before: u64, after: u64) -> bool {
+    after != 0 && before & !after != 0
 }
 
 pub(super) fn checked(ram_size: u64, addr: u64, n: usize) -> io::Result<()> {
@@ -1495,6 +1521,60 @@ mod tests {
         assert!(!bus.pending());
         assert_eq!(read_at::<2>(&mem, 0x2002)?, [1, 0]);
         assert_eq!(read_at::<64>(&mem, 0x4000 + network::HEADER as u64)?, frame);
+        Ok(())
+    }
+
+    /// The line falls when the last function is acknowledged, and needs a
+    /// fresh edge only when one is acknowledged while another holds it.
+    #[test]
+    fn an_acknowledgement_leaving_another_function_pending_reasserts() {
+        assert!(!reedge(0, 0));
+        assert!(!reedge(0b01, 0b01));
+        assert!(!reedge(0b01, 0));
+        assert!(!reedge(0, 0b01));
+        assert!(!reedge(0b01, 0b11));
+        assert!(reedge(0b11, 0b10));
+        assert!(reedge(0b01, 0b10));
+    }
+
+    /// Two functions share IRQ 11: the guest reading the network's ISR
+    /// clears its source while the sound card's stays, so the line stays
+    /// high and must be re-edged for a guest on the 8259.
+    #[test]
+    fn a_shared_line_keeps_the_other_functions_interrupt() -> io::Result<()> {
+        use std::os::unix::net::UnixDatagram;
+        let (a, b) = UnixDatagram::pair()?;
+        let server = network::Nic::paired(a, false)?;
+        let client = network::Nic::paired(b, true)?;
+        let mut frame = [0; 64];
+        store(&mut frame, 0, server.mac())?;
+        store(&mut frame, 6, client.mac())?;
+        let dir = td_fs::TempDir::new("td-vmm-shared-line")?;
+        let mem = File::create_new(dir.path().join("ram"))?;
+        mem.set_len(1 << 16)?;
+        let mut bus = Bus::new(None, None, Some(server))?;
+        bus.port(0xcf8, &mut 0x80001804u32.to_le_bytes(), false, &mem)?;
+        bus.port(0xcfc, &mut 5u16.to_le_bytes(), false, &mem)?;
+        bus.port(0xc088, &mut 1u32.to_le_bytes(), false, &mem)?;
+        bus.port(0xc092, &mut [4], false, &mem)?;
+        mem.write_all_at(&0x4000u64.to_le_bytes(), 0x1000)?;
+        mem.write_all_at(&128u32.to_le_bytes(), 0x1008)?;
+        mem.write_all_at(&2u16.to_le_bytes(), 0x100c)?;
+        mem.write_all_at(&1u16.to_le_bytes(), 0x1802)?;
+        let mut card = crate::sound::Device::new(None, 0x10000000, 0xe0000000)?;
+        card.raise();
+        bus.sound = [Some(card), None];
+        bus.stage(&frame);
+        let before = bus.sources();
+        assert_eq!(before.count_ones(), 2);
+        assert_eq!(bus.irq(), [11, 1]);
+        let mut isr = [0];
+        bus.port(0xc093, &mut isr, true, &mem)?;
+        assert_eq!(isr, [1]);
+        let after = bus.sources();
+        assert_eq!(after.count_ones(), 1);
+        assert_eq!(bus.irq(), [11, 1], "the sound card still holds the line");
+        assert!(reedge(before, after));
         Ok(())
     }
 

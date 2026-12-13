@@ -190,7 +190,13 @@ back the configuration ports at 0xcf8. Its memory
 windows are the legacy VGA range and the hole from the end of low RAM to
 0xfebfffff. Its `_PRT` routes every slot's INTA through INTD to global
 line 11. There is no MADT, so Linux keeps the 8259 PIC and programs IRQ 11
-level-triggered from the routing table.
+level-triggered from the routing table. A direct boot without `--acpi`
+has no routing table, and its guest keeps IRQ 11 edge-triggered: there,
+once the guest acknowledges one function while another still asserts the
+line, no further edge would come and that function's interrupt would be
+lost for good, so after any guest access that clears one source while
+another remains, the monitor lowers and raises the line. A level-triggered
+guest sees at most a spurious interrupt from it.
 
 A direct boot has the same tables only with `--acpi`, since no firmware
 runs the loader: the monitor applies its commands itself, placing the
