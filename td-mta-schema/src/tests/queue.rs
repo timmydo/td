@@ -6,7 +6,7 @@ use super::exec::*;
 use super::hard::SEED2;
 use super::statements::*;
 
-const SEED5: &str = "
+pub(super) const SEED5: &str = "
 command s5_sequence(account bytes(16), sequence u64) for owner {
     update accounts set sequence = $sequence where id = $account;
 }
@@ -773,6 +773,15 @@ fn a_phase_publication_writes_what_postgres_writes() {
                 V::U(14)
             ]]
         );
+        assert_eq!(
+            m.query(
+                e,
+                RELAY,
+                "attempt_acceptance_receipt",
+                &[acct(), a(id(ATT)), u(4)]
+            ),
+            [vec![digest(4), V::U(2), V::U(13), V::U(14)]]
+        );
         assert_eq!(dump(m, e, "d5_rcpt_receipts"), [vec![id(ATT), V::U(6)]]);
         assert_eq!(
             m.query(
@@ -1381,6 +1390,18 @@ fn phase_receipts_are_capped_as_postgres_caps_them() {
             let got = m.txn(e, RELAY, &calls);
             if *admitted {
                 ok(got);
+                // The receipt as receipt() reads it back, by its phase.
+                let read = add.trim_end_matches("_add");
+                assert_eq!(
+                    m.query(e, RELAY, read, &[acct(), a(id(ATT)), u(*phase)]),
+                    [vec![digest(*phase as u8), V::U(1), V::U(11), V::U(12)]],
+                    "{read}"
+                );
+                if *seed == "s5_command_receipts" {
+                    assert!(m
+                        .query(e, RELAY, read, &[acct(), a(id(ATT)), u(8)])
+                        .is_empty());
+                }
             } else {
                 assert_eq!(got, End::Refused(1, m.code("capacity")), "{add} {n}");
                 assert_eq!(world_state(m, e), before);

@@ -1,7 +1,8 @@
 -- td-mta's statements: landing 4a's, the shapes whose td-db form was
 -- least certain, in two parts (the second from search on), then 4b's
 -- accounts, devices and configuration, then 4c's rest of JMAP's reads
--- and writes. Each names the td-mta function and PostgreSQL it
+-- and writes, then 4d's queue in two parts (outbound attempts and route
+-- health; the queue's lifecycle and uploads). Each names the td-mta function and PostgreSQL it
 -- replaces. A PostgreSQL
 -- publication (lock, receipt lookup, policy and
 -- device check, state compare, write) becomes a snapshot read of the
@@ -62,6 +63,7 @@ abort quota = 9;
 abort not_due = 10;
 abort missing = 11;
 abort expiry_hold = 12;
+abort rate_limited = 13;
 
 -- ---- snapshot reads every publication starts from ---------------------
 
@@ -3778,4 +3780,966 @@ command route_owner_receipt_add(account bytes(16), route text(64),
             generation, claimed_at, expires_at)
         values ($account, $operation, $digest, $generation, now(),
             now() + 30000);
+}
+
+-- ---- the queue's lifecycle and uploads (slice 4d, second part) ------------
+--
+-- postgres_uploads' publication and lease reclamation,
+-- postgres_submissions' receipts, postgres_queue_expiry with
+-- postgres_queue_candidates' Expiry scan and
+-- postgres_final_capacity::expiry_subset, postgres_submission_cancel,
+-- postgres_submission_retention and postgres_failure_notice. A frontend
+-- write begins with 4a's publish_begin, a relay write with relay_begin
+-- or relay_hold, and every later call assumes its head (gap 11's facade
+-- rule). td-mta decides from the snapshot what PostgreSQL decided under
+-- its locks; the account's sequence holds that snapshot for each write
+-- here, as every write that could undo a decision advances it (an
+-- attempt's deactivation or reclamation, a route reset and an owner's
+-- takeover, which do not, only widen what retention may take).
+
+-- ---- uploads (postgres_uploads) --------------------------------------------
+
+-- postgres_uploads::receipt: `SELECT request_digest,blob_id,length,
+-- created_at,expires_at,old_sequence,new_sequence FROM
+-- td_mta.upload_receipts WHERE account=$1 AND operation=$2 LIMIT 2`.
+query upload_receipt(account bytes(16), operation bytes(16))
+        for frontend, owner {
+    select request_digest, blob_id, length, created_at, expires_at,
+        old_sequence, new_sequence
+    from upload_receipts where account = $account and operation = $operation
+}
+
+-- reclaim's `SELECT l.blob_id,b.length FROM td_mta.leases l JOIN
+-- td_mta.blobs b .. WHERE l.account=$1 AND l.expires_at<=$2 ORDER BY
+-- l.expires_at,l.blob_id LIMIT $3`, RECLAIM_LEASES 64, by the new
+-- leases_expiry; the leases' foreign key holds the blob. td-mta takes
+-- the first that fit RECLAIM_BYTES, as reclaim's loop does.
+query expired_leases(account bytes(16), at time)
+        for frontend, relay, migadu, owner {
+    select l.blob_id, l.expires_at, b.length
+    from leases as l using leases_expiry
+        join blobs as b on b.account = l.account and b.id = l.blob_id
+    where l.account = $account and l.expires_at <= $at
+    order by key limit 64
+}
+
+-- reclaim's writes for the leases td-mta's snapshot took: each lease
+-- still expired at the commit's clock (stale otherwise, where reclaim's
+-- DELETE count was Integrity under its lock) is deleted
+-- (`DELETE FROM td_mta.leases WHERE account=$1 AND blob_id=ANY($2)`),
+-- its blob's length leaves upload_bytes (one lease a body, so its whole
+-- length), and the blob retires as blobs_retire retires one
+-- (retire_blobs and release): deleted when no email, lease or submission
+-- reaches it, its length and count released. release()'s guards run a
+-- blob at a time: upload bytes fall before body bytes, so body less
+-- upload never falls and body less queue falls to the batch's value,
+-- and each step's test holds when the batch's does. No sequence:
+-- retention calls it after relay_hold, the frontend's refused upload
+-- after publish_begin with `advance` false (the quota's commit of the
+-- reclaimed batch).
+command lease_reclaim(account bytes(16), blobs [bytes(16); 16])
+        for frontend, relay, migadu, owner {
+    for blob in $blobs {
+        require one leases
+            where account = $account and blob_id = blob
+                and expires_at <= now()
+            else stale;
+        delete from leases where account = $account and blob_id = blob;
+        let size = select length from blobs
+            where account = $account and id = blob;
+        require one account_usage
+            where account = $account and upload_bytes >= size
+            else integrity;
+        update account_usage set upload_bytes = upload_bytes - size
+            where account = $account;
+        let gone = delete from blobs
+            where account = $account and id = blob
+                and not exists(select id from emails as e using emails_blob
+                    where e.account = $account and e.blob_id = blob)
+                and not exists(select blob_id from leases as l
+                    where l.account = $account and l.blob_id = blob)
+                and not exists(select id from submissions as s
+                    using submissions_blob
+                    where s.account = $account and s.transmitted_blob_id = blob)
+            returning length;
+        for g in gone {
+            require one account_usage
+                where account = $account and body_bytes >= g.length
+                    and blob_count >= 1
+                    and body_bytes - g.length >= upload_bytes
+                    and body_bytes - g.length >= queue_bytes
+                else integrity;
+            update account_usage set body_bytes = body_bytes - g.length,
+                    blob_count = blob_count - 1
+                where account = $account;
+        }
+    }
+}
+
+-- publish()'s writes after publish_begin (and lease_reclaim when the
+-- snapshot's expired_leases found any, as reclaim ran before the charge
+-- in PostgreSQL's transaction): the charge [bytes, 1, bytes, 0, 0]
+-- against the body, blob and upload caps (admit()'s zero-byte exception
+-- kept) and Usage::publish, write_blob's blob_ids (ON CONFLICT DO
+-- NOTHING, else Conflict) and blobs rows created at the store clock,
+-- and `INSERT INTO td_mta.leases VALUES($1,$2,$3,$4,3,$5)`: the
+-- device's lease until the clock plus `ttl` (upload_expiry_seconds in
+-- milliseconds), three uses. Returns the creation and expiry times.
+-- write_blob's summaries and interpretation are not here: 4a's
+-- receive_summaries and receive_interpretations guard on an email,
+-- which an upload has not (the blob landing's calls, as
+-- submission_publish's).
+command upload_publish(account bytes(16), next u64, device bytes(16),
+                       blob bytes(16), body blob, bytes u64,
+                       digest bytes(32), ttl time, body_cap u64,
+                       blob_cap u64, upload_cap u64)
+        for frontend, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    -- admit(): a charge of 0 bytes passes even over its cap.
+    require one account_usage
+        where account = $account
+            and ($bytes = 0 or body_bytes + $bytes <= $body_cap)
+            and blob_count + 1 <= $blob_cap
+            and ($bytes = 0 or upload_bytes + $bytes <= $upload_cap)
+        else quota;
+    update account_usage set body_bytes = body_bytes + $bytes,
+            blob_count = blob_count + 1, upload_bytes = upload_bytes + $bytes
+        where account = $account;
+    require none blob_ids where account = $account and id = $blob
+        else conflict;
+    insert blob_ids (account, id) values ($account, $blob);
+    insert blobs (account, id, length, digest, created_at, changed, body)
+        values ($account, $blob, $bytes, $digest, now(), $next, $body);
+    insert leases (account, blob_id, device_id, expires_at, uses, changed)
+        values ($account, $blob, $device, now() + $ttl, 3, $next);
+    return now(), now() + $ttl;
+}
+
+-- publish()'s last writes: postgres_receipt_expiry::admit for Uploads
+-- (receipts past 60 s go, then at most MAX_RECEIPTS 1,024 live ones)
+-- and `INSERT INTO td_mta.upload_receipts VALUES(..)`, created at the
+-- store clock upload_publish's blob took and expiring with the lease it
+-- wrote, which the call reads. An upload always advances the sequence
+-- (receipt() refuses old + 1 != new as Integrity).
+command upload_receipt_add(account bytes(16), next u64, operation bytes(16),
+                           digest bytes(32), blob bytes(16), length u32,
+                           old u64)
+        for frontend, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts where id = $account and $old + 1 = $next
+        else integrity;
+    require one leases
+        where account = $account and blob_id = $blob and changed = $next
+        else integrity;
+    delete from upload_receipts
+        where account = $account and created_at < now() - 60000
+        limit 1024 scan 1025;
+    let live = select count(*) from upload_receipts where account = $account
+        limit 1024;
+    require one accounts where id = $account and live < 1024 else capacity;
+    let ends = select expires_at from leases
+        where account = $account and blob_id = $blob;
+    insert upload_receipts (account, operation, request_digest, blob_id,
+            length, created_at, expires_at, old_sequence, new_sequence)
+        values ($account, $operation, $digest, $blob, $length, now(), ends,
+            $old, $next);
+}
+
+-- ---- submission receipts (postgres_submissions) ----------------------------
+
+-- postgres_submissions::receipt: `SELECT request_digest,submission_id,
+-- blob_id,length,send_at,expires_at,old_sequence,new_sequence FROM
+-- td_mta.submission_receipts WHERE account=$1 AND operation=$2 LIMIT 2`.
+query submission_receipt(account bytes(16), operation bytes(16))
+        for frontend, owner {
+    select request_digest, submission_id, blob_id, length, send_at,
+        expires_at, old_sequence, new_sequence
+    from submission_receipts
+    where account = $account and operation = $operation
+}
+
+-- publish()'s last writes, after submission_publish: admit for
+-- Submissions (`DELETE .. WHERE account=$1 AND send_at<$2`, receipts
+-- past 60 s, then at most MAX_RECEIPTS 1,024 live ones) and `INSERT
+-- INTO td_mta.submission_receipts VALUES(..)` with the submission's
+-- send and expiry times, which submission_publish wrote at the store
+-- clock (admit's sample was sendAt) and the call reads, the submission
+-- required as this Txn published it (its blob, changed `next`).
+command submission_receipt_add(account bytes(16), next u64,
+                               operation bytes(16), digest bytes(32),
+                               submission bytes(16), blob bytes(16),
+                               length u32, old u64)
+        for frontend, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts where id = $account and $old + 1 = $next
+        else integrity;
+    require one submissions
+        where account = $account and id = $submission
+            and transmitted_blob_id = $blob and changed = $next
+        else integrity;
+    delete from submission_receipts
+        where account = $account and send_at < now() - 60000
+        limit 1024 scan 1025;
+    let live = select count(*) from submission_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and live < 1024 else capacity;
+    let sent = select send_at, expires_at from submissions
+        where account = $account and id = $submission;
+    insert submission_receipts (account, operation, request_digest,
+            submission_id, blob_id, length, send_at, expires_at,
+            old_sequence, new_sequence)
+        values ($account, $operation, $digest, $submission, $blob, $length,
+            sent.send_at, sent.expires_at, $old, $next);
+}
+
+-- ---- queue expiry (postgres_queue_expiry) ----------------------------------
+
+-- postgres_queue_candidates::scan's Expiry query: `SELECT s.id,
+-- s.expires_at FROM td_mta.submissions s JOIN td_mta.submission_routes r
+-- .. WHERE s.account=$1 AND r.route_name=$2 AND r.destination=$3 AND
+-- s.completed_at IS NULL AND s.expires_at<=$4 AND EXISTS(SELECT 1 FROM
+-- td_mta.recipients p .. AND (p.state IN (1,2,3) OR (p.state=7 AND
+-- p.next_attempt_at IS NOT NULL))) AND ($5::bytea IS NULL OR
+-- (s.expires_at,s.id)>($6,$5)) ORDER BY s.expires_at,s.id LIMIT 65`, by
+-- the new submissions_expiry (ties by id, the primary key suffix), from
+-- `lower` inclusive; expiry_candidates_tie continues a cursor's
+-- expires_at past its id, and this then from the next millisecond. The
+-- route is an exists, not a join, which would filter after the limit
+-- (DESIGN.md 13, rule 5). The pending exists reads the new partial
+-- index recipients_pending, whose predicate is PostgreSQL's: an entry
+-- and its row, where a walk of a submission's recipients would take up
+-- to 1,001 visits a candidate. The plan counts the two exists' three
+-- visits for each of the first source's, so its scan of 16,384 is the
+-- plan's 65,536, short of the 20,001 that walk an account's 10,000
+-- submissions whole; a page cut by its scan or its reads continues by
+-- token.
+query expiry_candidates(account bytes(16), route text(64),
+                        destination bytes(32), at time, lower time)
+        for frontend, relay, migadu, owner {
+    select s.id, s.expires_at from submissions as s using submissions_expiry
+    where s.account = $account and s.expires_at >= $lower
+        and s.expires_at <= $at and s.completed_at is null
+        and exists(select submission_id from submission_routes as r
+            where r.account = $account and r.submission_id = s.id
+                and r.route_name = $route and r.destination = $destination)
+        and exists(select ordinal from recipients as p using recipients_pending
+            where p.account = $account and p.submission_id = s.id
+                and (state in (1, 2, 3)
+                    or (state = 7 and next_attempt_at is not null)))
+    order by key limit 65 scan 16384
+}
+
+query expiry_candidates_tie(account bytes(16), route text(64),
+                            destination bytes(32), expires time,
+                            after bytes(16))
+        for frontend, relay, migadu, owner {
+    select s.id, s.expires_at from submissions as s using submissions_expiry
+    where s.account = $account and s.expires_at = $expires and s.id > $after
+        and s.completed_at is null
+        and exists(select submission_id from submission_routes as r
+            where r.account = $account and r.submission_id = s.id
+                and r.route_name = $route and r.destination = $destination)
+        and exists(select ordinal from recipients as p using recipients_pending
+            where p.account = $account and p.submission_id = s.id
+                and (state in (1, 2, 3)
+                    or (state = 7 and next_attempt_at is not null)))
+    order by key limit 65 scan 16384
+}
+
+-- publish()'s `SELECT published_at FROM td_mta.queue_expiry_progress
+-- WHERE singleton FOR UPDATE`, read in the snapshot; expiry_receipt_add
+-- holds its rate limit at commit.
+query expiry_progress() for relay, migadu, owner {
+    select published_at from queue_expiry_progress where singleton = true
+}
+
+-- postgres_final_capacity::expiry_subset: `SELECT c.attempt_id,
+-- c.ordinals,a.active FROM td_mta.attempt_final_reservations c JOIN
+-- td_mta.submission_attempts a USING(account,attempt_id) WHERE
+-- c.account=$1 AND a.submission_id=$2 ORDER BY c.attempt_id LIMIT 1`.
+-- The submission's test is an exists, so it filters before the limit;
+-- an account holds at most 1,024 reservations, each a visit, so a scan
+-- of 1,025 is whole. The join reads `active`, which td-mta requires
+-- (Integrity otherwise); the foreign key holds the attempt.
+query expiry_subset(account bytes(16), submission bytes(16))
+        for relay, migadu, owner {
+    select c.attempt_id, c.ordinals, a.active
+    from attempt_final_reservations as c
+        join submission_attempts as a
+            on a.account = c.account and a.attempt_id = c.attempt_id
+    where c.account = $account
+        and exists(select attempt_id from submission_attempts as x
+            where x.account = $account and x.attempt_id = c.attempt_id
+                and x.submission_id = $submission)
+    order by key limit 1 scan 1025
+}
+
+-- publish()'s recipients without a reserved subset: `SELECT ordinal,
+-- state,uncertain,attempt_id,attempt_count,last_attempt_at,phase,
+-- next_attempt_at,rcpt_reply,data_reply,reason,changed FROM
+-- td_mta.recipients WHERE account=$1 AND submission_id=$2 AND (state IN
+-- (1,2,3) OR (state=7 AND next_attempt_at IS NOT NULL)) ORDER BY ordinal
+-- LIMIT 100 FOR UPDATE`, by recipients_pending. A page cut by its frame
+-- continues by token.
+query expiry_recipients(account bytes(16), submission bytes(16))
+        for frontend, relay, migadu, owner {
+    select ordinal, state, uncertain, attempt_id, attempt_count,
+        last_attempt_at, phase, next_attempt_at, rcpt_reply, data_reply,
+        reason, changed
+    from recipients using recipients_pending
+    where account = $account and submission_id = $submission
+        and (state in (1, 2, 3) or (state = 7 and next_attempt_at is not null))
+    order by key limit 100
+}
+
+-- With one: `.. WHERE account=$1 AND submission_id=$2 AND attempt_id=$3
+-- AND state=2 AND phase=3 ORDER BY ordinal LIMIT 101 FOR UPDATE`; a
+-- submission holds at most 1,000 recipients.
+query expiry_reserved(account bytes(16), submission bytes(16),
+                      attempt bytes(16))
+        for frontend, relay, migadu, owner {
+    select ordinal, state, uncertain, attempt_id, attempt_count,
+        last_attempt_at, phase, next_attempt_at, rcpt_reply, data_reply,
+        reason, changed
+    from recipients
+    where account = $account and submission_id = $submission
+        and attempt_id = $attempt and state = 2 and phase = 3
+    order by key limit 101 scan 1001
+}
+
+-- publish()'s writes after relay_begin, and for a reserved subset after
+-- relay_begin naming the attempt as `reserved` (which may advance past
+-- the headroom while its reservation exists) and attempt_consume
+-- (consume): the submission on the route
+-- (Missing), open and expired at the cutoff `at` (NotDue: `completed_at
+-- IS NOT NULL OR expires_at > cutoff`); each recipient td-mta's snapshot
+-- selected still as selected (pending and not in flight at
+-- AcceptancePossible, or with `attempt` in flight at it for that
+-- attempt: Integrity, PostgreSQL's row count) and `UPDATE
+-- td_mta.recipients SET state=CASE WHEN uncertain=1 OR phase=3 THEN 7
+-- ELSE 5 END,uncertain=CASE .. THEN 1 ELSE 0 END,phase=CASE WHEN
+-- attempt_count=0 THEN 0 ELSE 4 END,next_attempt_at=NULL,reason=6,
+-- diagnostic='',changed=$3 WHERE .. ordinal=ANY($4)`; the totals (count
+-- = recipient_count, no ordinal past it: Integrity); `UPDATE
+-- td_mta.submissions SET changed=$3,completed_at=CASE WHEN $4 THEN $5
+-- ELSE completed_at END,notification=CASE WHEN $4 AND notification=0
+-- THEN 1 ELSE notification END`, $4 nothing pending and $5 the commit's
+-- clock (check_locked's second sample); `UPDATE
+-- td_mta.submission_attempts a SET active=false WHERE .. AND active AND
+-- NOT EXISTS(.. r.state=2)`, whose one candidate is the route's active
+-- attempt (attempt_claim holds an attempt to its submission's route);
+-- and `INSERT INTO td_mta.changes VALUES($1,$2,0,5,2,$3)`.
+command submission_expire(account bytes(16), next u64, submission bytes(16),
+                          route text(64), destination bytes(32), at time,
+                          attempt bytes(16)?, ordinals [u32; 100])
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one submission_routes
+        where account = $account and submission_id = $submission
+            and route_name = $route and destination = $destination
+        else missing;
+    require one submissions
+        where account = $account and id = $submission
+            and completed_at is null and expires_at <= $at
+        else not_due;
+    for o in $ordinals {
+        require one recipients
+            where account = $account and submission_id = $submission
+                and ordinal = o
+                and (($attempt is null
+                        and (state in (1, 2, 3)
+                            or (state = 7 and next_attempt_at is not null))
+                        and not (state = 2 and phase = 3))
+                    or (attempt_id = $attempt and state = 2 and phase = 3))
+            else integrity;
+        update recipients
+            set state = case when uncertain or phase = 3 then 7 else 5 end,
+                uncertain = uncertain or phase = 3,
+                phase = case when attempt_count = 0 then 0 else 4 end,
+                next_attempt_at = null, reason = 6, diagnostic = '',
+                changed = $next
+            where account = $account and submission_id = $submission
+                and ordinal = o;
+    }
+    let expected = select recipient_count from submissions
+        where account = $account and id = $submission;
+    let total = select count(*) from recipients
+        where account = $account and submission_id = $submission limit 1000;
+    require one accounts where id = $account and total = expected
+        else integrity;
+    require none recipients
+        where account = $account and submission_id = $submission
+            and ordinal >= expected
+        else integrity;
+    let pending = select count(*) from recipients using recipients_pending
+        where account = $account and submission_id = $submission
+            and (state in (1, 2, 3)
+                or (state = 7 and next_attempt_at is not null))
+        limit 1;
+    update submissions set changed = $next,
+            completed_at = case when pending = 0 then now()
+                else completed_at end,
+            notification = case when pending = 0 and notification = 0 then 1
+                else notification end
+        where account = $account and id = $submission;
+    let active = select attempt_id from submission_attempts
+            using active_route_attempt
+        where account = $account and route_name = $route and active;
+    for x in active {
+        update submission_attempts set active = false
+            where account = $account and attempt_id = x.attempt_id
+                and submission_id = $submission
+                and not exists(select ordinal from recipients as r
+                    where r.account = $account
+                        and r.submission_id = $submission
+                        and r.attempt_id = x.attempt_id and r.state = 2
+                    scan 1001);
+    }
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 0, 5, 2, $submission);
+}
+
+-- postgres_queue_expiry::receipt: `SELECT request_digest,
+-- submission_id,recipient_count,cutoff_at,published_at,old_sequence,
+-- new_sequence FROM td_mta.submission_expiry_receipts WHERE account=$1
+-- AND operation=$2`, for inspect's and publish's replay.
+query expiry_receipt(account bytes(16), operation bytes(16))
+        for relay, migadu, owner {
+    select request_digest, submission_id, recipient_count, cutoff_at,
+        published_at, old_sequence, new_sequence
+    from submission_expiry_receipts
+    where account = $account and operation = $operation
+}
+
+-- publish()'s last writes: admit_receipt for Expiry (expiry receipts
+-- past RECEIPT_RETENTION_MS 3,600,000 go at the store clock, then `used
+-- + claims >= 1024` Capacity, the claims counted with a consumed one
+-- gone), `INSERT INTO td_mta.submission_expiry_receipts
+-- VALUES($1,..,$9)` (cutoff_at `at`, published_at the commit's clock),
+-- and the progress row: the rate limit of its `SELECT published_at ..
+-- FOR UPDATE` (a previous publication less than 1,000 ms before the
+-- cutoff: RateLimited, here rate_limited) and `UPDATE
+-- td_mta.queue_expiry_progress SET published_at=$1 WHERE singleton`.
+-- validate_expiry's token, which expires 10 s after the cutoff's sample
+-- on the process's monotonic clock and refuses a publication before the
+-- cutoff, is held on the store's clock: `at` at or before the commit's
+-- clock and that clock before `at` plus 10,000 (Clock). The progress
+-- row must exist (its SELECT's `.first().ok_or(Integrity)`). Returns
+-- published_at, the commit's clock, for the Outcome.
+command expiry_receipt_add(account bytes(16), next u64, operation bytes(16),
+                           digest bytes(32), submission bytes(16),
+                           recipients u8, at time, old u64)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts where id = $account and $old + 1 = $next
+        else integrity;
+    require one accounts
+        where id = $account and $at <= now() and now() < $at + 10000
+        else clock;
+    require one queue_expiry_progress where singleton = true
+        else integrity;
+    require none queue_expiry_progress
+        where singleton = true and published_at + 1000 > $at
+        else rate_limited;
+    delete from submission_expiry_receipts
+        where account = $account and published_at < now() - 3600000
+        limit 1024 scan 1025;
+    let claims = select count(*) from attempt_final_reservations
+        where account = $account limit 1024;
+    let used = select count(*) from submission_expiry_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and used + claims < 1024
+        else capacity;
+    insert submission_expiry_receipts (account, operation, request_digest,
+            submission_id, recipient_count, cutoff_at, published_at,
+            old_sequence, new_sequence)
+        values ($account, $operation, $digest, $submission, $recipients, $at,
+            now(), $old, $next);
+    update queue_expiry_progress set published_at = now()
+        where singleton = true;
+    return now();
+}
+
+-- ---- EmailSubmission/set's cancel (postgres_submission_cancel) -------------
+
+-- receipt(): `SELECT request_digest,submission_id,recipient_count,
+-- changed_count,completed_at,old_sequence,new_sequence FROM
+-- td_mta.submission_cancel_receipts WHERE account=$1 AND operation=$2`.
+-- relay selects only its account and submission_id.
+query cancel_receipt(account bytes(16), operation bytes(16))
+        for frontend, owner {
+    select request_digest, submission_id, recipient_count, changed_count,
+        completed_at, old_sequence, new_sequence
+    from submission_cancel_receipts
+    where account = $account and operation = $operation
+}
+
+-- publish_inner's `SELECT s.email_id,s.thread_id,s.identity_id,
+-- s.transmitted_blob_id,s.reverse_path,s.send_at,s.expires_at,
+-- s.recipient_count,s.completed_at,s.notification,
+-- s.notification_email_id,s.changed FROM td_mta.submissions s JOIN
+-- td_mta.submission_routes r .. WHERE s.account=$1 AND s.id=$2 AND ($5
+-- OR (r.route_name=$3 AND r.destination=$4)) FOR UPDATE OF s`, with the
+-- route's name and destination, which td-mta compares for a claim's
+-- cancel ($5 is the frontend's).
+query cancel_submission(account bytes(16), submission bytes(16))
+        for frontend, relay, migadu, owner {
+    select s.email_id, s.thread_id, s.identity_id, s.transmitted_blob_id,
+        s.reverse_path, s.send_at, s.expires_at, s.recipient_count,
+        s.completed_at, s.notification, s.notification_email_id, s.changed,
+        r.route_name, r.destination
+    from submissions as s
+        join submission_routes as r
+            on r.account = s.account and r.submission_id = s.id
+    where s.account = $account and s.id = $submission
+}
+
+-- Its `SELECT ordinal,address,state,uncertain,attempt_id,attempt_count,
+-- last_attempt_at,phase,next_attempt_at,rcpt_reply,data_reply,reason,
+-- diagnostic,changed FROM td_mta.recipients WHERE account=$1 AND
+-- submission_id=$2 ORDER BY ordinal LIMIT 1001 FOR UPDATE`; its
+-- `count(*),COALESCE(sum(octet_length(..)),0)` budget query is td-mta's
+-- over these rows (gap 5). A page cut by its frame continues by token.
+query cancel_recipients(account bytes(16), submission bytes(16))
+        for frontend, relay, migadu, owner {
+    select ordinal, address, state, uncertain, attempt_id, attempt_count,
+        last_attempt_at, phase, next_attempt_at, rcpt_reply, data_reply,
+        reason, diagnostic, changed
+    from recipients where account = $account and submission_id = $submission
+    order by key limit 1001
+}
+
+-- publish_inner's writes when its plan changed a recipient, after
+-- publish_begin (the frontend's) or relay_begin (a claim's, which only
+-- the owner sends: relay lacks INSERT on submission_cancel_receipts).
+-- td-mta decided the plan from the snapshot (snapshot::reserve:
+-- CannotUnsend for a recipient Accepted, uncertain or at
+-- AcceptancePossible; `changed` a recipient not yet canceled); the
+-- statement holds CannotUnsend's rows absent (Integrity) and the
+-- recipients as many as recipient_count (Integrity, PostgreSQL's row
+-- count). Then `UPDATE td_mta.submission_attempts a SET active=false
+-- WHERE .. AND active AND (NOT $3 OR NOT EXISTS(.. route_owners o ..
+-- current owner) OR EXISTS(.. recipients r .. AND (r.state<>2 OR
+-- r.phase<>1)))`, $3 `frontend`, whose one candidate is the route's
+-- active attempt, read before the recipients change as PostgreSQL read
+-- it; `UPDATE td_mta.submissions SET changed=$3,completed_at=$4`, $4 the
+-- completion already recorded or else the store clock (check_locked's
+-- sample, which for the frontend was the bare clock); and `INSERT INTO
+-- td_mta.changes VALUES($1,$2,0,5,2,$3)`. recipients_cancel follows.
+command submission_cancel(account bytes(16), next u64, submission bytes(16),
+                          frontend bool)
+        for frontend, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one submissions where account = $account and id = $submission
+        else missing;
+    let expected = select recipient_count from submissions
+        where account = $account and id = $submission;
+    let total = select count(*) from recipients
+        where account = $account and submission_id = $submission limit 1000;
+    require one accounts where id = $account and total = expected
+        else integrity;
+    require none recipients
+        where account = $account and submission_id = $submission
+            and (state = 4 or uncertain or phase = 3)
+        scan 1001
+        else integrity;
+    let route = select route_name from submission_routes
+        where account = $account and submission_id = $submission;
+    let active = select attempt_id, route_name, destination, generation,
+            owner_boot, owner_operation
+        from submission_attempts using active_route_attempt
+        where account = $account and route_name = route and active;
+    for x in active {
+        update submission_attempts set active = false
+            where account = $account and attempt_id = x.attempt_id
+                and submission_id = $submission
+                and (not $frontend
+                    or not exists(select generation from route_owners as o
+                        where o.account = $account
+                            and o.route_name = x.route_name
+                            and o.destination = x.destination
+                            and o.generation = x.generation
+                            and o.owner_boot = x.owner_boot
+                            and o.operation = x.owner_operation)
+                    or exists(select ordinal from recipients as r
+                        where r.account = $account
+                            and r.submission_id = $submission
+                            and r.attempt_id = x.attempt_id
+                            and (r.state != 2 or r.phase != 1)
+                        scan 1001));
+    }
+    update submissions set changed = $next,
+            completed_at = coalesce(completed_at, now())
+        where account = $account and id = $submission;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 0, 5, 2, $submission);
+}
+
+-- Its `UPDATE td_mta.recipients SET state=6,uncertain=0,phase=CASE WHEN
+-- attempt_count=0 THEN 0 ELSE 4 END,next_attempt_at=NULL,reason=7,
+-- changed=$3 WHERE account=$1 AND submission_id=$2`, 256 recipients a
+-- call from ordinal `first`, after submission_cancel: a statement of all
+-- 1,000 would plan past 4 MiB of log, at the table's widest row (gap 6).
+-- cancel_receipt_add holds that every recipient was written (the row
+-- count PostgreSQL required).
+command recipients_cancel(account bytes(16), next u64, submission bytes(16),
+                          first u32)
+        for frontend, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    update recipients set state = 6, uncertain = false,
+            phase = case when attempt_count = 0 then 0 else 4 end,
+            next_attempt_at = null, reason = 7, changed = $next
+        where account = $account and submission_id = $submission
+            and ordinal >= $first
+        limit 256;
+}
+
+-- publish_inner's last writes, always (a cancel that changes nothing
+-- runs publish_begin with `advance` false, or a claim's relay_hold, and
+-- this at next == old): postgres_receipt_expiry::admit for
+-- Cancellations (receipts past 60 s go, then at most MAX_RECEIPTS 1,024
+-- live ones), stamped with the store clock (admit's sample, created_at),
+-- and `INSERT INTO td_mta.submission_cancel_receipts
+-- VALUES($1,..,$10)`, completed_at the submission's completion or else
+-- the clock (plan.completed_at). receipt()'s pairs are required:
+-- `changed` 0 at next == old, or the whole count at old + 1, and old
+-- above 0; a change, every recipient written at `next` (Integrity).
+-- Returns the receipt's completed_at, the Outcome's.
+command cancel_receipt_add(account bytes(16), next u64, operation bytes(16),
+                           digest bytes(32), submission bytes(16),
+                           recipients u16, changed u16, old u64)
+        for frontend, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts
+        where id = $account and $old > 0
+            and (($changed = 0 and $old = $next)
+                or ($changed = $recipients and $old + 1 = $next))
+        else integrity;
+    require one submissions where account = $account and id = $submission
+        else missing;
+    require none recipients
+        where account = $account and submission_id = $submission
+            and changed != $next and $changed != 0
+        scan 1001
+        else integrity;
+    delete from submission_cancel_receipts
+        where account = $account and created_at < now() - 60000
+        limit 1024 scan 1025;
+    let live = select count(*) from submission_cancel_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and live < 1024 else capacity;
+    let done = select coalesce(completed_at, now()) as at from submissions
+        where account = $account and id = $submission;
+    insert submission_cancel_receipts (account, operation, request_digest,
+            submission_id, recipient_count, changed_count, completed_at,
+            old_sequence, new_sequence, created_at)
+        values ($account, $operation, $digest, $submission, $recipients,
+            $changed, done, $old, $next, now());
+    return done;
+}
+
+-- ---- retention (postgres_submission_retention) -----------------------------
+
+-- retire_locked's candidates: `SELECT s.id,s.recipient_count,b.length
+-- FROM td_mta.submissions s JOIN td_mta.blobs b .. WHERE s.account=$1
+-- AND s.completed_at<$2 AND s.notification<>1 AND NOT EXISTS(SELECT 1
+-- FROM td_mta.submission_attempts a WHERE .. AND (a.active OR EXISTS(..
+-- postgres_pending_route_reset.sql ..) OR EXISTS(.. final reservation
+-- ..))) ORDER BY s.completed_at,s.id LIMIT $3`, MAX_SUBMISSIONS 64,
+-- with the transmitted blob td-mta passes to blobs_retire (PostgreSQL
+-- took it from the DELETE's RETURNING), by
+-- the new submissions_completed (a range on it starts past the open
+-- submissions' nulls) and the attempts by the new
+-- submission_attempts_submission. The blob join always matches (the
+-- foreign key). A page cut by a scan (the attempts' 129, a
+-- submission's 64 attempts, at five visits each with their exists, and
+-- the first source's 101, which with them is within the plan's
+-- 65,536) or by its reads continues by token; the limit holds across
+-- pages.
+query retention_candidates(account bytes(16), cutoff time)
+        for relay, migadu, owner {
+    select s.id, s.recipient_count, b.length, s.transmitted_blob_id
+    from submissions as s using submissions_completed
+        join blobs as b on b.account = s.account and b.id = s.transmitted_blob_id
+    where s.account = $account and s.completed_at < $cutoff
+        and s.notification != 1
+        and not exists(select attempt_id from submission_attempts as a
+                using submission_attempts_submission
+            where a.account = $account and a.submission_id = s.id
+                and (a.active
+                    or exists(select phase from attempt_acceptance_receipts as c
+                        where c.account = $account
+                            and c.attempt_id = a.attempt_id and c.phase = 4
+                            and exists(select generation from route_owners as o
+                                where o.account = $account
+                                    and o.route_name = a.route_name
+                                    and o.destination = a.destination
+                                    and o.generation = a.generation
+                                    and o.owner_boot = a.owner_boot
+                                    and o.operation = a.owner_operation)
+                            and not exists(select action
+                                from route_health_receipts as k
+                                where k.account = $account
+                                    and k.operation = a.attempt_id
+                                    and k.action = 3))
+                    or exists(select ordinals from attempt_final_reservations as f
+                        where f.account = $account
+                            and f.attempt_id = a.attempt_id))
+            scan 129)
+    order by key limit 64 scan 101
+}
+
+-- A submission's attempts, by submission_attempts_submission: the
+-- attempts retire_locked's first statement deletes (`WITH attempts AS
+-- (SELECT attempt_id FROM td_mta.submission_attempts WHERE account=$1
+-- AND submission_id=ANY($2)) ..`), read in the snapshot for
+-- attempts_retire. An account holds at most 1,024.
+query submission_attempt_ids(account bytes(16), submission bytes(16))
+        for frontend, relay, migadu, owner {
+    select attempt_id from submission_attempts
+        using submission_attempts_submission
+    where account = $account and submission_id = $submission
+    order by key limit 1024
+}
+
+-- That statement's receipt deletes and `DELETE FROM
+-- td_mta.submission_attempts WHERE .. submission_id=ANY($2)`, for the
+-- attempts td-mta's snapshot read of the retired submissions, 64 a
+-- call, after relay_begin: none of them active (Integrity; a final
+-- reservation's foreign key refuses its delete). One gone since the
+-- snapshot passes: attempts_reclaim runs after relay_hold, which does
+-- not advance the sequence, and takes the same inactive attempts; the
+-- deletes then find nothing. Its phase, RCPT,
+-- command, acceptance, refusal and recovery receipts and its health
+-- receipts of action 1 and 3 deleted, then the attempt, as
+-- attempts_reclaim deletes one.
+command attempts_retire(account bytes(16), next u64,
+                        attempts [bytes(16); 64])
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    for x in $attempts {
+        require none submission_attempts
+            where account = $account and attempt_id = x and active
+            else integrity;
+        delete from attempt_phase_receipts
+            where account = $account and attempt_id = x and phase = 2;
+        delete from attempt_phase_receipts
+            where account = $account and attempt_id = x and phase = 3;
+        delete from attempt_rcpt_receipts
+            where account = $account and attempt_id = x and phase = 6;
+        delete from attempt_command_receipts
+            where account = $account and attempt_id = x and phase = 7;
+        delete from attempt_command_receipts
+            where account = $account and attempt_id = x and phase = 8;
+        delete from attempt_acceptance_receipts
+            where account = $account and attempt_id = x and phase = 4;
+        delete from attempt_refusal_receipts
+            where account = $account and attempt_id = x and phase = 5;
+        delete from attempt_recovery_receipts
+            using attempt_recovery_receipts_attempt
+            where account = $account and attempt_id = x limit 1;
+        delete from route_health_receipts
+            where account = $account and operation = x and action in (1, 3);
+        delete from submission_attempts
+            where account = $account and attempt_id = x;
+    }
+}
+
+-- The rest of retire_locked for one submission td-mta's snapshot took
+-- (retention_candidates in order, the MAX_RECIPIENTS 2,048 and
+-- MAX_BYTES fit applied), after its attempts_retire calls: none of its
+-- attempts left (Integrity); its submission, cancel and expiry receipts
+-- (the statement's `DELETE .. submission_id=ANY($2)`s, by the new
+-- indexes); `WITH removed AS (DELETE FROM td_mta.recipients ..) DELETE
+-- FROM td_mta.submissions .. RETURNING transmitted_blob_id`
+-- (submission_routes cascades); release()'s queue_submissions part and
+-- its queue_bytes part, `SELECT coalesce(sum(b.length),0) .. b.id IN
+-- (SELECT DISTINCT unnest($2)) AND NOT EXISTS(submission ..)`, a blob's
+-- length when no submission names it after this call (so a blob two
+-- retired submissions share is released once, by the second); and the
+-- change `INSERT INTO td_mta.changes .. SELECT $1,$3,ordinality-1,5,3,id
+-- ..`, `ordinal` the submission's place among the Txn's, after its
+-- predecessor's change (Integrity), the submission completed and not
+-- pending its notice (Integrity), and the primary key refusing a
+-- repeat. blobs_retire follows for the blobs: its body test reads queue
+-- bytes already released, as release() subtracted both at once. A
+-- call plans at 4,077 row writes at most (1,000 recipients and 1,024 of
+-- each receipt kind), of a transaction's 4,096: td-mta's fit counts a
+-- Txn's row writes and log, not only MAX_RECIPIENTS and MAX_BYTES
+-- (gap 25).
+command submission_retire(account bytes(16), next u64, submission bytes(16),
+                          ordinal u32)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts
+        where id = $account
+            and ($ordinal = 0 or exists(select operation
+                from changes as c where c.account = $account
+                    and c.sequence = $next and c.operation = $ordinal - 1
+                    and c.kind = 5 and c.action = 3))
+        else integrity;
+    require one submissions
+        where account = $account and id = $submission
+            and completed_at is not null and notification != 1
+        else integrity;
+    require none submission_attempts using submission_attempts_submission
+        where account = $account and submission_id = $submission
+        else integrity;
+    delete from submission_receipts using submission_receipts_submission
+        where account = $account and submission_id = $submission limit 1024;
+    delete from submission_cancel_receipts
+            using submission_cancel_receipts_submission
+        where account = $account and submission_id = $submission limit 1024;
+    delete from submission_expiry_receipts
+            using submission_expiry_receipts_submission
+        where account = $account and submission_id = $submission limit 1024;
+    delete from recipients
+        where account = $account and submission_id = $submission limit 1000;
+    let blob = select transmitted_blob_id from submissions
+        where account = $account and id = $submission;
+    delete from submissions where account = $account and id = $submission;
+    require one account_usage
+        where account = $account and queue_submissions >= 1
+        else integrity;
+    update account_usage set queue_submissions = queue_submissions - 1
+        where account = $account;
+    let alone = select length from blobs
+        where account = $account and id = blob
+            and not exists(select id from submissions as s
+                using submissions_blob
+                where s.account = $account and s.transmitted_blob_id = blob);
+    for g in alone {
+        require one account_usage
+            where account = $account and queue_bytes >= g.length
+            else integrity;
+        update account_usage set queue_bytes = queue_bytes - g.length
+            where account = $account;
+    }
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, $ordinal, 5, 3, $submission);
+}
+
+-- ---- failure notices (postgres_failure_notice) -----------------------------
+
+-- publish_next's `SELECT id,email_id,recipient_count,completed_at FROM
+-- td_mta.submissions WHERE account=$1 AND notification=1 AND
+-- completed_at IS NOT NULL ORDER BY random() LIMIT 1`: td-db has no
+-- random order (gap 24), so td-mta draws one of a page's rows. In id
+-- order from `after` inclusive; an account holds at most 10,000
+-- submissions, so a scan of 10,001 is whole, and a page cut by its reads
+-- continues by token.
+query notice_candidates(account bytes(16), after bytes(16))
+        for frontend, relay, migadu, owner {
+    select id, email_id, recipient_count, completed_at from submissions
+    where account = $account and id >= $after and notification = 1
+        and completed_at is not null
+    order by key limit 64 scan 10001
+}
+
+-- RECIPIENT_PAGE: `SELECT ordinal,address,state,uncertain,
+-- next_attempt_at,rcpt_reply,data_reply,reason,diagnostic,changed FROM
+-- td_mta.recipients WHERE account=$1 AND submission_id=$2 AND ordinal >=
+-- $3 ORDER BY ordinal LIMIT 100`. compact_text's three queries (the
+-- invalid rows' count, the `GROUP BY state,uncertain` counts and the
+-- first eight failed addresses) are td-mta's over these pages (gap 5).
+query notice_recipients(account bytes(16), submission bytes(16), first u32)
+        for frontend, relay, migadu, owner {
+    select ordinal, address, state, uncertain, next_attempt_at, rcpt_reply,
+        data_reply, reason, diagnostic, changed
+    from recipients
+    where account = $account and submission_id = $submission
+        and ordinal >= $first
+    order by key limit 100
+}
+
+-- publish_next's writes after relay_begin: the submission still pending
+-- its notice (notification 1 and completed: the final UPDATE's row
+-- count, Integrity); `SELECT EXISTS(.. recipients .. ordinal >= $3) OR
+-- EXISTS(.. submission_attempts .. active)` (Integrity), the active
+-- attempt being its route's one; write_notice's used-id EXISTS over
+-- emails, threads and kind 3 and 2 changes (Integrity); the Inbox
+-- td-mta's snapshot chose (role_mailboxes: inbox(), Integrity); the
+-- charge [bytes, 1, 0, 0, 0] against the caps td-mta passes (the full
+-- path's quotas or compact_caps, admit()'s zero-byte exception kept)
+-- and Usage::publish; write_blob's blob_ids (Conflict) and blobs rows;
+-- `INSERT INTO td_mta.threads VALUES($1,$2,$3)`, `INSERT INTO
+-- td_mta.emails(..) VALUES($1,$2,$3,$4,$5,4,$6)`, the membership, the
+-- anchor of `message_id`, the Inbox's changed and the change rows
+-- `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,1,$4),($1,$2,2,1,2,$5)`; `UPDATE
+-- td_mta.submissions SET notification=2,notification_email_id=$3,
+-- changed=$4` and `INSERT INTO td_mta.changes VALUES($1,$2,3,5,2,$3)`.
+-- The email and blob are stamped `at`, the locked time (check_locked's
+-- sample). write_blob's summaries and interpretation are not here: 4a's
+-- calls guard on an email's changed, which relay may not select.
+command notice_publish(account bytes(16), next u64, submission bytes(16),
+                       email bytes(16), thread bytes(16), mailbox bytes(16),
+                       blob bytes(16), body blob, bytes u64, digest bytes(32),
+                       message_id text(1004), at time, body_cap u64,
+                       blob_cap u64)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one submissions
+        where account = $account and id = $submission and notification = 1
+            and completed_at is not null
+        else integrity;
+    let expected = select recipient_count from submissions
+        where account = $account and id = $submission;
+    require none recipients
+        where account = $account and submission_id = $submission
+            and ordinal >= expected
+        else integrity;
+    let route = select route_name from submission_routes
+        where account = $account and submission_id = $submission;
+    require none submission_attempts using active_route_attempt
+        where account = $account and route_name = route and active
+            and submission_id = $submission
+        else integrity;
+    require none emails where account = $account and id = $email
+        else integrity;
+    require none threads where account = $account and id = $thread
+        else integrity;
+    require none changes using changes_identity
+        where account = $account and kind = 3 and object = $email
+        else integrity;
+    require none changes using changes_identity
+        where account = $account and kind = 2 and object = $thread
+        else integrity;
+    require one mailboxes
+        where account = $account and id = $mailbox and role = 'inbox'
+        else integrity;
+    -- admit(): a charge of 0 bytes passes even over its cap.
+    require one account_usage
+        where account = $account
+            and ($bytes = 0 or body_bytes + $bytes <= $body_cap)
+            and blob_count + 1 <= $blob_cap
+        else quota;
+    update account_usage set body_bytes = body_bytes + $bytes,
+            blob_count = blob_count + 1
+        where account = $account;
+    require none blob_ids where account = $account and id = $blob
+        else conflict;
+    insert blob_ids (account, id) values ($account, $blob);
+    insert blobs (account, id, length, digest, created_at, changed, body)
+        values ($account, $blob, $bytes, $digest, $at, $next, $body);
+    insert threads (account, id, changed) values ($account, $thread, $next);
+    insert emails (account, id, blob_id, thread_id, received_at, origin,
+            changed)
+        values ($account, $email, $blob, $thread, $at, 4, $next);
+    insert memberships (account, email_id, mailbox_id, changed)
+        values ($account, $email, $mailbox, $next);
+    insert thread_anchors (account, message_id, email_id, changed)
+        values ($account, $message_id, $email, $next);
+    update mailboxes set changed = $next
+        where account = $account and id = $mailbox;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 0, 3, 1, $email);
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 1, 2, 1, $thread);
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 2, 1, 2, $mailbox);
+    update submissions set notification = 2, notification_email_id = $email,
+            changed = $next
+        where account = $account and id = $submission;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 3, 5, 2, $submission);
 }

@@ -218,6 +218,10 @@ table submissions {
     -- suffix).
     index submissions_sent_asc (account, identity_id, send_at),
     index submissions_sent_order (account, identity_id, send_at desc),
+    -- The queue's expiry scan in (expires_at, id) order and retention's
+    -- in (completed_at, id) order, ties by the primary key suffix.
+    index submissions_expiry (account, expires_at),
+    index submissions_completed (account, completed_at),
     check (expires_at >= send_at),
     check (recipient_count >= 1 and recipient_count <= 1000),
     check (notification <= 2),
@@ -248,6 +252,11 @@ table recipients {
     -- reads each submission's earliest due recipient from it (the
     -- primary key suffix orders ties by ordinal).
     index recipients_due (account, submission_id, next_attempt_at),
+    -- A submission's pending recipients (PostgreSQL's `state IN (1,2,3)
+    -- OR (state=7 AND next_attempt_at IS NOT NULL)`), which the expiry
+    -- scan's exists and the expiry's recipients read by.
+    index recipients_pending (account, submission_id)
+        where state in (1, 2, 3) or (state = 7 and next_attempt_at is not null),
     check (ordinal <= 999),
     check (len(address) >= 1),
     check (state >= 1 and state <= 7),
@@ -272,6 +281,8 @@ table leases {
     primary key (account, blob_id),
     foreign key (account) references accounts,
     foreign key (account, blob_id) references blobs,
+    -- Lease reclamation's oldest first (ORDER BY expires_at,blob_id).
+    index leases_expiry (account, expires_at),
     check (uses in (1, 2, 3)),
 }
 
@@ -465,6 +476,8 @@ table submission_receipts {
     new_sequence u64,
     primary key (account, operation),
     foreign key (account) references accounts,
+    -- Retention deletes a retired submission's receipts by it.
+    index submission_receipts_submission (account, submission_id),
     check (length <= 33554432),
     check (expires_at >= send_at),
     check (new_sequence > old_sequence),
@@ -537,6 +550,8 @@ table submission_attempts {
     -- attempts_reclaim's oldest first (ORDER BY prepared_at,attempt_id,
     -- the primary key suffix).
     index submission_attempts_prepared (account, prepared_at),
+    -- A submission's attempts: retention's blocking test and deletes.
+    index submission_attempts_submission (account, submission_id),
     check (len(route_name) >= 1),
     check (generation > 0),
     check (len(ordinals) >= 4),
@@ -646,6 +661,8 @@ table submission_expiry_receipts {
     new_sequence u64,
     primary key (account, operation),
     foreign key (account) references accounts,
+    -- Retention deletes a retired submission's receipts by it.
+    index submission_expiry_receipts_submission (account, submission_id),
     check (recipient_count >= 1 and recipient_count <= 100),
     check (cutoff_at >= 0),
     check (published_at >= cutoff_at),
@@ -732,6 +749,8 @@ table submission_cancel_receipts {
     created_at time,
     primary key (account, operation),
     foreign key (account) references accounts,
+    -- Retention deletes a retired submission's receipts by it.
+    index submission_cancel_receipts_submission (account, submission_id),
     check (recipient_count >= 1 and recipient_count <= 1000),
     check (changed_count <= recipient_count),
     check (old_sequence > 0),

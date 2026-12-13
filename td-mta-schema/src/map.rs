@@ -1057,7 +1057,19 @@ pub const TABLES: &[TableMap] = &[
 /// earliest due recipient where PostgreSQL aggregates min().
 /// `emails_thread_received` and the two `submissions_sent_` indexes
 /// serve Thread/get's and EmailSubmission/query's orders, which
-/// PostgreSQL sorted.
+/// PostgreSQL sorted. The queue's: `submission_attempts_prepared`
+/// orders attempt reclamation's oldest-first walk;
+/// `attempt_recovery_receipts_attempt` finds the recovery receipts
+/// a reclaimed or retired attempt deletes, keyed by operation;
+/// `route_health_receipts_route` orders a route's repair receipts by
+/// revision, for keeping the newest four and deleting a retired
+/// row's; `submission_attempts_submission` and the three `_submission`
+/// receipt indexes find a retired submission's attempts and receipts;
+/// `leases_expiry`, `submissions_expiry` and `submissions_completed`
+/// serve lease reclamation's, queue expiry's and retention's orders,
+/// which PostgreSQL sorted; and `recipients_pending`, partial on
+/// PostgreSQL's pending predicate, reads a submission's pending
+/// recipients without walking its final ones.
 pub const ADDED_INDEXES: &[&str] = &[
     "config_selection_version_id_fk",
     "config_selection_receipts_version_id_fk",
@@ -1071,6 +1083,14 @@ pub const ADDED_INDEXES: &[&str] = &[
     "submission_attempts_prepared",
     "attempt_recovery_receipts_attempt",
     "route_health_receipts_route",
+    "leases_expiry",
+    "submissions_expiry",
+    "submissions_completed",
+    "recipients_pending",
+    "submission_attempts_submission",
+    "submission_receipts_submission",
+    "submission_cancel_receipts_submission",
+    "submission_expiry_receipts_submission",
 ];
 
 /// Integer columns wider than their own check needs, because a

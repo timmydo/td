@@ -359,7 +359,7 @@ pub struct Mta<'s> {
 }
 
 /// How a transaction ended, decoded.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
     /// The returning calls' rows, in call order.
     Committed(Vec<Vec<V>>),
@@ -402,6 +402,18 @@ impl<'s> Mta<'s> {
             "{role} does not hold {}",
             self.s.text(self.s.statements()[usize::from(st)].name)
         );
+    }
+
+    /// Whether the client encodes a call of `name` with `a`, or its error.
+    pub fn encodes(&self, name: &str, a: &[A]) -> Result<(), String> {
+        let st = self.st(name);
+        let arrays = arrays(a);
+        let args = args(a, &arrays);
+        let range = self.s.statements()[usize::from(st)].params.range();
+        let mut buf = vec![0u8; BUF];
+        encode_args(&mut buf, &self.s.params()[range], &args)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
     }
 
     fn wire(&self, st: u16, a: &[A]) -> Vec<u8> {

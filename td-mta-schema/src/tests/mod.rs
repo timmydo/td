@@ -8,6 +8,7 @@ mod accounts;
 mod exec;
 mod hard;
 mod jmap;
+mod lifecycle;
 mod queue;
 mod statements;
 
