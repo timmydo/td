@@ -5,6 +5,7 @@
 
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -140,6 +141,7 @@ pub struct Server {
     child: Option<Child>,
     pub pid: u32,
     admin: PathBuf,
+    log: PathBuf,
 }
 
 impl Server {
@@ -164,6 +166,7 @@ impl Server {
             pid: child.id(),
             child: Some(child),
             admin: store.run.join("admin").join("socket"),
+            log: store.log.clone(),
         };
         let until = Instant::now() + Duration::from_secs(300);
         while UnixStream::connect(&s.admin).is_err() {
@@ -184,6 +187,40 @@ impl Server {
             std::thread::sleep(Duration::from_millis(20));
         }
         s
+    }
+
+    /// A placeholder for a server that was killed.
+    pub fn dead() -> Server {
+        Server {
+            child: None,
+            pid: 0,
+            admin: PathBuf::new(),
+            log: PathBuf::new(),
+        }
+    }
+
+    /// SIGKILL to the recorded pid, and reap it: an error, with the
+    /// log's end, when the server had already exited or ended otherwise,
+    /// a death the soak did not cause.
+    pub fn kill(mut self) -> Result<(), String> {
+        let Some(mut c) = self.child.take() else {
+            return Err("no server to kill".into());
+        };
+        if let Ok(Some(st)) = c.try_wait() {
+            return Err(format!(
+                "the server had exited before its kill: {st}; its log:\n{}",
+                tail(&self.log)
+            ));
+        }
+        c.kill().map_err(|e| format!("SIGKILL: {e}"))?;
+        let st = c.wait().map_err(|e| format!("reaping the server: {e}"))?;
+        if st.signal() != Some(9) {
+            return Err(format!(
+                "the server ended {st}, not by its SIGKILL; its log:\n{}",
+                tail(&self.log)
+            ));
+        }
+        Ok(())
     }
 
     /// The orderly stop: the admin's stop, then the exit.

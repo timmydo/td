@@ -26,6 +26,9 @@ pub struct Ctx<'a> {
     pub stop: &'a AtomicBool,
     pub failure: &'a Mutex<Option<String>>,
     pub budget: &'a Budget,
+    /// Set just before the soak's kill: a client's lost server then
+    /// ends it quietly. At any other time it is a failure.
+    pub killing: &'a AtomicBool,
 }
 
 /// The pacing of each client, in milliseconds between operations.
@@ -51,10 +54,15 @@ impl Ctx<'_> {
     }
 
     fn fail(&self, who: &str, e: Fail) {
-        if let Ok(mut f) = self.failure.lock() {
-            f.get_or_insert_with(|| format!("{who}: {e}"));
+        match e {
+            Fail::Gone(_) if self.killing.load(Ordering::Acquire) => {}
+            e => {
+                if let Ok(mut f) = self.failure.lock() {
+                    f.get_or_insert_with(|| format!("{who}: {e}"));
+                }
+                self.stop.store(true, Ordering::Relaxed);
+            }
         }
-        self.stop.store(true, Ordering::Relaxed);
     }
 
     fn pause(&self, r: &mut Rng, ms: u64) {
@@ -65,7 +73,8 @@ impl Ctx<'_> {
     }
 }
 
-/// Run every client until `ctx.stop`, or until one fails.
+/// Run every client until `ctx.stop`: each returns at its first lost
+/// connection in a soak, and at stop otherwise.
 pub fn run(ctx: &Ctx<'_>, mix: Mix, seed: u64) {
     std::thread::scope(|sc| {
         for i in 0..mix.readers {

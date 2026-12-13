@@ -1,7 +1,9 @@
 //! td-db at td-mta's production shape and load (the PostgreSQL-to-td-db
 //! plan's landing 5), harness-free: a generated production-shaped
-//! store built through td-mta's statements and a mixed workload over
-//! the server's role sockets, the store verified after it.
+//! store built through td-mta's statements, a mixed workload over the
+//! server's role sockets, and a crash soak that SIGKILLs the serving
+//! process under the workload, verifies the store and holds its state
+//! digest to a model of what committed.
 //!
 //! The default run is small and quick, a smoke run whose timings mean
 //! nothing; the environment scales it:
@@ -12,6 +14,12 @@
 //! TD_MTA_LOAD_MESSAGES=N    the generated store's messages
 //! TD_MTA_LOAD_CAP_KIB=N     the largest body drawn
 //! TD_MTA_LOAD_SECONDS=N     the mixed workload's duration
+//! TD_MTA_SOAK_SECONDS=N     the crash soak's duration
+//! TD_MTA_SOAK_MESSAGES=N    the soak store's generated messages
+//! TD_MTA_SOAK_CAP_KIB=N     the soak's largest body
+//! TD_MTA_SOAK_STORE_MIB=N   the soak store's least size (it is fixed)
+//! TD_MTA_SOAK_KILL_MS=N     the longest run before a kill
+//! TD_MTA_LOAD_PHASES=load,soak   which phases run
 //! TD_MTA_LOAD_SEED=N        the seed (else the clock's, printed)
 //! TD_MTA_LOAD_DIR=DIR       where stores go (an ext4 mount, say)
 //! ```
@@ -30,7 +38,7 @@
 //!
 //! Stores live in a `td_fs::TempDir` under the directory, removed on
 //! return and on unwinding. Timings are reported, never asserted; the
-//! store's verify is asserted.
+//! soak's verify and digest checks are asserted.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -41,14 +49,15 @@
 mod conn;
 mod gen;
 mod mail;
+mod model;
 mod server;
 mod stats;
 mod work;
 
-use conn::{Log, Role};
-use gen::{Plan, KIB, MIB};
+use conn::{Committed, Log, Role};
+use gen::{Plan, Rng, KIB, MIB};
 use mail::Shared;
-use stats::Stats;
+use stats::{line, summarize, Stats};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -58,17 +67,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use td_db_client::schema::Schema;
 use td_fs::TempDir;
 
+/// The harness's statement beside td-mta's: the clock every logged
+/// Txn ends with, which the model replays it at.
+const LOAD: &str = "
+command load_clock() for frontend, receive, relay, owner {
+    return now();
+}
+";
+
 fn source() -> String {
-    td_mta_schema::SCHEMA.to_string()
+    format!("{}{LOAD}", td_mta_schema::SCHEMA)
 }
 
 struct Opts {
     seed: u64,
     dir: PathBuf,
+    load: bool,
+    soak: bool,
     full: bool,
     messages: u64,
     cap: u64,
     load_seconds: u64,
+    soak_seconds: u64,
+    soak_messages: u64,
+    soak_cap: u64,
+    soak_store: u64,
+    kill_ms: u64,
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -83,6 +107,10 @@ fn env_u64(name: &str, default: u64) -> u64 {
 impl Opts {
     fn from_env() -> Opts {
         let full = std::env::var("TD_MTA_LOAD_FULL").is_ok_and(|v| v == "1");
+        let phases = std::env::var("TD_MTA_LOAD_PHASES").unwrap_or_else(|_| "load,soak".into());
+        if let Some(bad) = phases.split(',').find(|p| !matches!(*p, "load" | "soak")) {
+            panic!("TD_MTA_LOAD_PHASES: no phase {bad:?}; the phases are load and soak");
+        }
         let clock = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_secs());
@@ -90,10 +118,17 @@ impl Opts {
             seed: env_u64("TD_MTA_LOAD_SEED", clock),
             dir: std::env::var_os("TD_MTA_LOAD_DIR")
                 .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from),
+            load: phases.split(',').any(|p| p == "load"),
+            soak: phases.split(',').any(|p| p == "soak"),
             full,
             messages: env_u64("TD_MTA_LOAD_MESSAGES", if full { 33_000 } else { 120 }),
             cap: env_u64("TD_MTA_LOAD_CAP_KIB", if full { 32 * 1024 } else { 192 }) * KIB,
             load_seconds: env_u64("TD_MTA_LOAD_SECONDS", if full { 120 } else { 3 }),
+            soak_seconds: env_u64("TD_MTA_SOAK_SECONDS", 8),
+            soak_messages: env_u64("TD_MTA_SOAK_MESSAGES", 60),
+            soak_cap: env_u64("TD_MTA_SOAK_CAP_KIB", 128) * KIB,
+            soak_store: env_u64("TD_MTA_SOAK_STORE_MIB", 96) * MIB,
+            kill_ms: env_u64("TD_MTA_SOAK_KILL_MS", 1500),
         }
     }
 }
@@ -149,7 +184,12 @@ fn main() -> ExitCode {
         filesystem(&o.dir)
     ));
     prefixes(o.seed);
-    load_phase(&o);
+    if o.load {
+        load_phase(&o);
+    }
+    if o.soak {
+        soak_phase(&o);
+    }
     say("done");
     ExitCode::SUCCESS
 }
@@ -175,6 +215,7 @@ struct Fixture {
     _dir: TempDir,
     _run: TempDir,
     store: server::Store,
+    path: PathBuf,
 }
 
 fn fixture(o: &Opts, tag: &str, size: u64, max: u64) -> Fixture {
@@ -184,6 +225,7 @@ fn fixture(o: &Opts, tag: &str, size: u64, max: u64) -> Fixture {
     let run = TempDir::new_in(&root, "mtal").unwrap_or_else(|e| panic!("{}: {e}", root.display()));
     let store = server::create(dir.path(), run.path(), &source(), size, max);
     Fixture {
+        path: dir.path().to_path_buf(),
         _dir: dir,
         _run: run,
         store,
@@ -219,12 +261,13 @@ fn load_phase(o: &Opts) {
     let schema = Schema::parse(src.as_bytes(), &b).unwrap();
     let digest = td_db_server::catalog::digest(src.as_bytes());
     let server = server::Server::start(&fx.store);
-    let log = Log::new();
+    let log = Log::new(false);
     let plan = Plan::new(o.seed, o.messages, o.cap, now_ms());
     let sh = Shared::new(o.seed, plan);
     let stats = Stats::default();
     let stop = AtomicBool::new(false);
     let failure = Mutex::new(None);
+    let never = AtomicBool::new(false);
     let ctx = work::Ctx {
         run: &fx.store.run,
         schema: &schema,
@@ -235,6 +278,7 @@ fn load_phase(o: &Opts) {
         stop: &stop,
         failure: &failure,
         budget: &b,
+        killing: &never,
     };
     let mut owner = ctx.conn(Role::Owner).unwrap();
     let mut front = ctx.conn(Role::Frontend).unwrap();
@@ -365,6 +409,292 @@ fn shape(c: &mut conn::Conn<'_>) {
             ));
         }
     }
+}
+
+/// The crash soak: the workload, the server SIGKILLed at a random
+/// point, the store verified, restarted, the unknown operations
+/// resolved, and the state digest held to the model's.
+fn soak_phase(o: &Opts) {
+    let size = o
+        .soak_store
+        .max(store_size(planned(o.seed, o.soak_messages, o.soak_cap)));
+    let fx = fixture(o, "mta-soak", size, 0);
+    let src = source();
+    let b = budget();
+    let schema = Schema::parse(src.as_bytes(), &b).unwrap();
+    let digest = td_db_server::catalog::digest(src.as_bytes());
+    let model_path = fx.path.join("model.store");
+    let r = model::with_model(&model_path, &src, size, |m| {
+        soak(o, &fx, &schema, digest, &b, m)
+    });
+    r.unwrap_or_else(|e| panic!("the model (seed {}): {e}", o.seed));
+}
+
+fn soak(
+    o: &Opts,
+    fx: &Fixture,
+    schema: &Schema<'_>,
+    digest: [u8; 32],
+    b: &td_alloc::Budget,
+    m: &mut model::Model<'_>,
+) {
+    let seed = o.seed;
+    let log = Log::new(true);
+    let plan = Plan::new(seed, o.soak_messages, o.soak_cap, now_ms());
+    let sh = Shared::new(seed, plan);
+    let stats = Stats::default();
+    let stop = AtomicBool::new(false);
+    let failure = Mutex::new(None);
+    let killing = AtomicBool::new(false);
+    let ctx = work::Ctx {
+        run: &fx.store.run,
+        schema,
+        digest,
+        log: log.clone(),
+        sh: &sh,
+        stats: &stats,
+        stop: &stop,
+        failure: &failure,
+        budget: b,
+        killing: &killing,
+    };
+    let mut server = server::Server::start(&fx.store);
+    {
+        let mut owner = ctx.conn(Role::Owner).unwrap();
+        let mut front = ctx.conn(Role::Frontend).unwrap();
+        mail::setup(&mut owner, &mut front, &sh).unwrap();
+        mail::generate(&ctx, &mut front, &|_| {})
+            .unwrap_or_else(|e| panic!("soak generation (seed {seed}): {e}"));
+    }
+    let mut base: Vec<Committed> = std::mem::take(&mut *log.committed.lock().unwrap());
+    base.sort_by_key(|c| c.seq);
+    for c in &base {
+        m.apply(c)
+            .unwrap_or_else(|e| panic!("seed {seed}: generation's replay: {e}"));
+    }
+    say(format!(
+        "soak: {} messages generated, {} commits replayed into the model; {} s of cycles",
+        o.soak_messages,
+        base.len(),
+        o.soak_seconds
+    ));
+    let mix = work::Mix {
+        readers: 2,
+        reader_pause: 20,
+        writer_pause: 60,
+        receive_pause: 80,
+        relay_pause: 100,
+    };
+    let mut r = Rng::new(gen::derive(seed, 20, 0));
+    let start = Instant::now();
+    let mut cycles = 0u64;
+    let (mut resolved_in, mut resolved_out) = (0u64, 0u64);
+    // Even cycles verify the crashed store offline, then serve it; odd
+    // ones serve it as it is, the server recovering its log, and verify
+    // it after an orderly stop.
+    let mut verify_times = Vec::new();
+    let mut start_times = Vec::new();
+    let mut recover_times = Vec::new();
+    while start.elapsed() < Duration::from_secs(o.soak_seconds) || cycles < 2 {
+        cycles += 1;
+        let kill_after = Duration::from_millis(100 + r.below(o.kill_ms.max(101) - 100));
+        stop.store(false, Ordering::Relaxed);
+        killing.store(false, Ordering::Release);
+        let t = Instant::now();
+        let mut killed = Ok(());
+        std::thread::scope(|sc| {
+            sc.spawn(|| work::run(&ctx, mix, gen::derive(seed, 21, cycles)));
+            while t.elapsed() < kill_after && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // SIGKILL to the pid recorded at the spawn. A server lost
+            // before this is a failure.
+            killing.store(true, Ordering::Release);
+            killed = std::mem::replace(&mut server, server::Server::dead()).kill();
+            stop.store(true, Ordering::Relaxed);
+        });
+        if let Err(e) = killed {
+            panic!("seed {seed}, cycle {cycles}: {e}");
+        }
+        if let Some(f) = failure.lock().unwrap().take() {
+            panic!("seed {seed}, cycle {cycles}: the workload failed: {f}");
+        }
+        let direct = cycles % 2 == 1;
+        // The recovered store's last commit, before Resolve fences any
+        // operation with a commit of its own.
+        let (verified, recovered) = if direct {
+            let ts = Instant::now();
+            server = server::Server::start(&fx.store);
+            recover_times.push(ts.elapsed().as_nanos() as u64);
+            let seq = ctx
+                .conn(Role::Frontend)
+                .and_then(|mut c| c.commit_seq())
+                .unwrap_or_else(|e| {
+                    panic!("seed {seed}, cycle {cycles}: the recovered commit: {e}")
+                });
+            (None, seq)
+        } else {
+            let tv = Instant::now();
+            let v = server::verify(&fx.store)
+                .unwrap_or_else(|e| panic!("seed {seed}, cycle {cycles}: verify: {e}"));
+            verify_times.push(tv.elapsed().as_nanos() as u64);
+            let ts = Instant::now();
+            server = server::Server::start(&fx.store);
+            start_times.push(ts.elapsed().as_nanos() as u64);
+            let seq = v.commit_seq;
+            (Some(v), seq)
+        };
+        // Resolve what the kill left unknown, by role.
+        let in_flight = std::mem::take(&mut *log.in_flight.lock().unwrap());
+        let mut commits = std::mem::take(&mut *log.committed.lock().unwrap());
+        let mut resolved = 0u64;
+        for role in Role::ALL {
+            let mine: Vec<_> = in_flight.iter().filter(|f| f.txn.role == *role).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let mut c = ctx.conn(*role).unwrap();
+            for f in mine {
+                match c
+                    .resolve(f)
+                    .unwrap_or_else(|e| panic!("seed {seed}, cycle {cycles}: resolve: {e}"))
+                {
+                    Some(done) => {
+                        resolved += 1;
+                        commits.push(done);
+                    }
+                    None => resolved_out += 1,
+                }
+            }
+        }
+        resolved_in += resolved;
+        let v = match verified {
+            Some(v) => v,
+            None => {
+                let stopped = std::mem::replace(&mut server, server::Server::dead()).stop();
+                assert!(
+                    stopped,
+                    "seed {seed}, cycle {cycles}: the recovered server did not stop cleanly; its log:\n{}",
+                    server::tail(&fx.store.log)
+                );
+                let v = server::verify(&fx.store)
+                    .unwrap_or_else(|e| panic!("seed {seed}, cycle {cycles}: verify: {e}"));
+                server = server::Server::start(&fx.store);
+                v
+            }
+        };
+        commits.sort_by_key(|c| c.seq);
+        if let Some(late) = commits.iter().find(|c| c.seq > recovered) {
+            panic!(
+                "seed {seed}, cycle {cycles}: commit {} ({}) was acknowledged but the recovered store ends at commit {recovered}",
+                late.seq,
+                late.txn.calls.first().map_or("", |c| c.0),
+            );
+        }
+        assert!(
+            v.commit_seq >= recovered,
+            "seed {seed}, cycle {cycles}: the store went back from commit {recovered} to {}",
+            v.commit_seq
+        );
+        for c in &commits {
+            m.apply(c)
+                .unwrap_or_else(|e| panic!("seed {seed}, cycle {cycles}: {e}"));
+        }
+        let want = m.digest().unwrap();
+        assert!(
+            want == v.state,
+            "seed {seed}, cycle {cycles}: the recovered store's state digest differs from the model's \
+             after {} replayed commits (store at commit {})",
+            m.applied,
+            v.commit_seq
+        );
+        if cycles % 10 == 1 || o.soak_seconds <= 30 {
+            say(format!(
+                "soak cycle {cycles}: killed after {} ms, {} commits ({resolved} resolved committed of {} unknown), {}, store at commit {}, digest matches",
+                kill_after.as_millis(),
+                commits.len(),
+                in_flight.len(),
+                if direct {
+                    "recovered by the server"
+                } else {
+                    "verified offline first"
+                },
+                v.commit_seq
+            ));
+        }
+    }
+    // A last stretch with no kill: the workload, an orderly stop, and
+    // the store held to the model once more.
+    killing.store(false, Ordering::Release);
+    stop.store(false, Ordering::Relaxed);
+    let t = Instant::now();
+    std::thread::scope(|sc| {
+        sc.spawn(|| work::run(&ctx, mix, gen::derive(seed, 22, 0)));
+        while t.elapsed() < Duration::from_secs(2) && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    if let Some(f) = failure.lock().unwrap().take() {
+        panic!(
+            "seed {seed}: the last workload failed: {f}; the server's log:\n{}",
+            server::tail(&fx.store.log)
+        );
+    }
+    assert!(
+        server.stop(),
+        "seed {seed}: the server did not stop cleanly; its log:\n{}",
+        server::tail(&fx.store.log)
+    );
+    let v = server::verify(&fx.store).unwrap_or_else(|e| panic!("seed {seed}: final verify: {e}"));
+    let mut rest = std::mem::take(&mut *log.committed.lock().unwrap());
+    assert!(
+        log.in_flight.lock().unwrap().is_empty(),
+        "seed {seed}: an operation unknown with no kill"
+    );
+    rest.sort_by_key(|c| c.seq);
+    for c in &rest {
+        m.apply(c).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+    assert!(
+        m.digest().unwrap() == v.state,
+        "seed {seed}: the final state digest differs from the model's"
+    );
+    let (len, alloc) = server::footprint(&fx.store.path);
+    say(format!(
+        "soak: {cycles} kills in {:.0} s, then {} commits with none, {} commits replayed in all, {resolved_in} unknown operations resolved committed and {resolved_out} fenced; every verify clean and every digest the model's; {} Busy answers, longest Busy wait {} ms, {} stale retries; store {} ({} allocated)",
+        start.elapsed().as_secs_f64(),
+        rest.len(),
+        m.applied,
+        log.busy.load(Ordering::Relaxed),
+        log.longest_busy_ms.load(Ordering::Relaxed),
+        stats_count(&stats, "stale retries"),
+        mib(len),
+        mib(alloc),
+    ));
+    say(line(
+        "soak: offline verify of a crashed store",
+        &summarize(&mut verify_times),
+    ));
+    say(line(
+        "soak: start of the verified store to serving",
+        &summarize(&mut start_times),
+    ));
+    say(line(
+        "soak: recovery of the crashed store to serving",
+        &summarize(&mut recover_times),
+    ));
+    for l in stats.report("  soak ") {
+        say(l);
+    }
+}
+
+fn stats_count(s: &Stats, what: &str) -> String {
+    s.report("")
+        .into_iter()
+        .find(|l| l.starts_with(what))
+        .and_then(|l| l.split_whitespace().last().map(str::to_string))
+        .unwrap_or_else(|| "0".into())
 }
 
 /// Email/query over the whole Inbox, in the caller's snapshot: every

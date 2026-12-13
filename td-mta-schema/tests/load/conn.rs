@@ -9,14 +9,14 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use td_alloc::Budget;
 use td_db_client::client::{
-    Client, Continuation, Error, Outcome, Refusal, Transport, TransportError,
+    Client, Continuation, Error, Outcome, Refusal, Resolved, Transport, TransportError,
 };
 use td_db_client::schema::Schema;
-use td_db_client::wire::{self, AbortReason, Arg, CallIn, TxnHead, BLOB_DATA_MAX};
+use td_db_client::wire::{self, AbortReason, Arg, CallIn, Resolve, TxnHead, BLOB_DATA_MAX};
 use td_db_types::Value;
 
 /// A value, owned: an argument or a decoded result item.
@@ -194,9 +194,35 @@ impl Txn {
     }
 }
 
-/// What the workload's connections share: counters.
+/// The harness's own last call of every logged transaction: its store
+/// clock, which the model runs it at.
+pub const CLOCK: &str = "load_clock";
+
+/// A transaction that committed, as the model replays it.
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub seq: u64,
+    pub now_ms: i64,
+    pub txn: Txn,
+}
+
+/// A transaction whose fate the server's death left unknown.
+#[derive(Clone, Debug)]
+pub struct InFlight {
+    pub op_id: [u8; 16],
+    pub epoch: [u8; 16],
+    pub expires_ms: u64,
+    pub txn: Txn,
+}
+
+/// What the workload's connections share: the log of commits and of
+/// transactions in flight when the server went, and counters.
 #[derive(Default)]
 pub struct Log {
+    pub committed: Mutex<Vec<Committed>>,
+    pub in_flight: Mutex<Vec<InFlight>>,
+    /// Whether to keep commits for a model: the timing runs do not.
+    pub keep: bool,
     pub busy: AtomicU64,
     pub commits: AtomicU64,
     pub longest_busy_ms: AtomicU64,
@@ -207,8 +233,11 @@ pub struct Log {
 }
 
 impl Log {
-    pub fn new() -> Arc<Log> {
-        Arc::new(Log::default())
+    pub fn new(keep: bool) -> Arc<Log> {
+        Arc::new(Log {
+            keep,
+            ..Log::default()
+        })
     }
 }
 
@@ -407,6 +436,16 @@ impl<'s> Conn<'s> {
         self.c.end().map_err(|e| gone_or_wrong("End", &e))
     }
 
+    /// The server's last commit, from a fresh snapshot.
+    pub fn commit_seq(&mut self) -> Result<u64, Fail> {
+        let s = self
+            .c
+            .begin(30_000)
+            .map_err(|e| gone_or_wrong("Begin", &e))?;
+        self.end()?;
+        Ok(s.commit_seq)
+    }
+
     /// One query's page from `cont`: whether partial, and its rows.
     pub fn page(
         &mut self,
@@ -518,8 +557,10 @@ impl<'s> Conn<'s> {
         Ok(())
     }
 
-    /// Send `txn` with a receipt, its blobs uploaded first; resent
-    /// while `Busy`. A send the server's death left unknown is `Gone`.
+    /// Send `txn` with a receipt, its blobs uploaded first and the
+    /// clock call last; resent while `Busy`. A commit is logged; a send
+    /// the server's death left unknown is logged in flight and is
+    /// `Gone`.
     pub fn txn(&mut self, txn: &Txn) -> Result<End, Fail> {
         if txn.role != self.role {
             return Err(Fail::Wrong(format!(
@@ -538,11 +579,18 @@ impl<'s> Conn<'s> {
                 .map(|(_, t, _)| *t);
             tickets.push(kept.ok_or_else(|| Fail::Wrong("a staged ticket lost".into()))?);
         }
-        let mut sts = Vec::with_capacity(txn.calls.len());
+        let clock_args: Vec<A> = Vec::new();
+        let mut sts = Vec::with_capacity(txn.calls.len() + 1);
         for (name, _) in &txn.calls {
             sts.push(self.st(name)?);
         }
-        let all: Vec<&[A]> = txn.calls.iter().map(|(_, a)| a.as_slice()).collect();
+        sts.push(self.st(CLOCK)?);
+        let all: Vec<&[A]> = txn
+            .calls
+            .iter()
+            .map(|(_, a)| a.as_slice())
+            .chain(std::iter::once(clock_args.as_slice()))
+            .collect();
         let arrays: Vec<Vec<Value<'_>>> = all.iter().flat_map(|a| arrays(a, &tickets)).collect();
         // `arrays` is flat: each call's slice of it.
         let mut at = 0;
@@ -576,7 +624,7 @@ impl<'s> Conn<'s> {
         loop {
             let outcome = self.c.txn(&head, &calls);
             match outcome {
-                Outcome::Committed { result, .. } => {
+                Outcome::Committed { commit_seq, result } => {
                     let mut rows = Vec::new();
                     wire::results(schema, &sts, result, &mut |call, r| {
                         rows.push((
@@ -586,7 +634,7 @@ impl<'s> Conn<'s> {
                     })
                     .map_err(|_| Fail::Wrong("a result that does not decode".into()))?;
                     self.unspent.retain(|(b, _, _)| !txn.blobs.contains(b));
-                    self.committed(busy_since);
+                    self.committed(commit_seq, &mut rows, txn, busy_since)?;
                     return Ok(End::Committed(rows));
                 }
                 Outcome::Aborted {
@@ -634,7 +682,16 @@ impl<'s> Conn<'s> {
                     )))
                 }
                 Outcome::NotSent(e) | Outcome::Unknown(e) => {
-                    return Err(if lost(&e) {
+                    let gone = lost(&e);
+                    if let Ok(mut v) = self.log.in_flight.lock() {
+                        v.push(InFlight {
+                            op_id: head.op_id,
+                            epoch: self.epoch,
+                            expires_ms: head.expires_ms,
+                            txn: txn.clone(),
+                        });
+                    }
+                    return Err(if gone {
                         Fail::Gone(format!("Txn: {e}"))
                     } else {
                         Fail::Wrong(format!("Txn unknown: {e}"))
@@ -644,8 +701,94 @@ impl<'s> Conn<'s> {
         }
     }
 
-    fn committed(&mut self, busy_since: Option<Instant>) {
+    fn committed(
+        &mut self,
+        seq: u64,
+        rows: &mut Rows,
+        txn: &Txn,
+        busy_since: Option<Instant>,
+    ) -> Result<(), Fail> {
+        let clock = txn.calls.len() as u16;
+        let now_ms = match rows.last() {
+            Some((c, r)) if *c == clock => r.first().map_or(0, V::t),
+            _ => return Err(Fail::Wrong("no clock in a commit's result".into())),
+        };
+        rows.pop();
         self.log.commits.fetch_add(1, Ordering::Relaxed);
         self.busy_over(busy_since);
+        if self.log.keep {
+            if let Ok(mut v) = self.log.committed.lock() {
+                v.push(Committed {
+                    seq,
+                    now_ms,
+                    txn: txn.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve an operation the last server's death left unknown: the
+    /// commit, if it committed, or none if fenced.
+    pub fn resolve(&mut self, f: &InFlight) -> Result<Option<Committed>, Fail> {
+        let r = Resolve {
+            op_id: f.op_id,
+            epoch: f.epoch,
+            expires_ms: f.expires_ms,
+        };
+        let mut sts = Vec::new();
+        for (name, _) in &f.txn.calls {
+            sts.push(self.st(name)?);
+        }
+        sts.push(self.st(CLOCK)?);
+        let schema = self.c.schema();
+        let mut busy_since: Option<Instant> = None;
+        loop {
+            let out = match self.c.resolve(&r) {
+                // A refusal is transient: the resolve is sent again.
+                Resolved::Refused(Refusal::Busy) => None,
+                Resolved::Committed {
+                    commit_seq,
+                    result: Some(result),
+                } => {
+                    let mut now_ms = None;
+                    let clock = f.txn.calls.len() as u16;
+                    let decoded = wire::results(schema, &sts, result, &mut |call, row| {
+                        if call == clock {
+                            now_ms = row.get(0).map(|v| V::of(v).t());
+                        }
+                    });
+                    Some(match (decoded, now_ms) {
+                        (Ok(()), Some(now_ms)) => Ok(Some(Committed {
+                            seq: commit_seq,
+                            now_ms,
+                            txn: f.txn.clone(),
+                        })),
+                        (Ok(()), None) => Err(Fail::Wrong("no clock in a resolved result".into())),
+                        (Err(_), _) => {
+                            Err(Fail::Wrong("a resolved result that does not decode".into()))
+                        }
+                    })
+                }
+                Resolved::Absent | Resolved::Aborted(AbortReason::Abandoned) => Some(Ok(None)),
+                Resolved::Lost(e) => Some(Err(gone_or_wrong("Resolve", &e))),
+                other => Some(Err(Fail::Wrong(format!(
+                    "an unknown operation resolved {other:?}"
+                )))),
+            };
+            if let Some(out) = out {
+                self.busy_over(busy_since);
+                return out;
+            }
+            self.log.busy.fetch_add(1, Ordering::Relaxed);
+            let since = *busy_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > BUSY_LIMIT {
+                return Err(Fail::Wrong(format!(
+                    "a Busy storm: Resolve answered Busy for {} s",
+                    since.elapsed().as_secs()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
     }
 }
