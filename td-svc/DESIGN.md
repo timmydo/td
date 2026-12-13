@@ -676,11 +676,12 @@ supervisor on a paired unit, and makes one peer fork a grandchild that
 deliberately retains fd 0. The other peer exits; the next generation must
 observe that grandchild dead before reporting `TD-PAIR-VM: PASS`. The
 fixture requires a VM marker in its initramfs and needs no network or
-attached disk. Compile it as a static executable with the test host's Rust
-toolchain (or td's target toolchain), then run:
+attached disk. The `vm-fixture-runners` recipe builds it static with td's
+target toolchain as `bin/pair-vm` (`td-recipe-eval build-run
+vm-fixture-runners` prints its output); run:
 
 ```text
-pair-vm --run-vm /absolute/bzImage /absolute/td-svc /absolute/td-init /absolute/new-serial.log [pair|leaf]
+pair-vm --run-vm /absolute/td-vmm /absolute/bzImage /absolute/td-svc /absolute/td-init /absolute/new-serial.log [pair|leaf]
 ```
 
 `leaf` runs the `stop=leaf` scenario instead: the first leader, before
@@ -690,16 +691,19 @@ leaves the leader's group and session (the archive has no `/dev/ttyS0`
 for its console claim, so stdio stays untouched). The leader then requires
 that it and the child are both in the leaf (the start gate), and crashes. The leader restarted in place
 must find that child alive in the same leaf and asks for a `restart`; the
-next leader must find it gone. `TD_QEMU_ACCEL=kvm` boots under KVM; unset or `tcg`
-keeps TCG.
+next leader must find it gone.
 
-The runner uses the host's `qemu-system-x86_64`, creates and removes its own
-initramfs, attaches no disks or network, and enforces a 120-second / 2-MiB
-serial-output bound. It refuses to overwrite a prior log and always kills and
-waits for its own QEMU child. The guest marker is created only in the archive;
-ordinary invocation on the host still refuses. Record the three artifact
-paths, fixture compiler provenance and red/green verdict in the commit. This
-bounded VM run remains a separate check from the producer's transport tests.
+The runner boots the guest directly with the td-vmm binary named by its
+first path (td-vmm/DESIGN.md, "Direct boot"): one KVM vCPU and 512 MiB,
+so the host must give td-vmm `/dev/kvm`. It creates and removes its own
+initramfs, attaches no disks or network, and enforces a 120-second /
+2-MiB serial-output bound. It refuses to overwrite a prior log and
+always kills and waits for its own td-vmm child. The guest marker is
+created only in the archive; ordinary invocation on the host still
+refuses. Record in the commit how td-vmm was built, the realized
+outputs that supplied the kernel, td-svc, td-init and the runner
+(vm-fixture-runners), and the red/green verdict. This bounded VM run
+remains a separate check from the producer's transport tests.
 
 ### Process groups, and why `tty=` is exempt
 

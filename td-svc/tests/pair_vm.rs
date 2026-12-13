@@ -1,5 +1,6 @@
 //! Standalone static VM fixture and host runner. --run-vm builds a temporary
-//! initramfs and boots it with explicit kernel, supervisor and td-init inputs.
+//! initramfs and boots it under the named td-vmm with explicit kernel,
+//! supervisor and td-init inputs.
 //! Two scenarios: `pair` (the default) and `leaf`, a `stop=leaf` unit.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -365,16 +366,25 @@ fn artifact(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn run_vm(arguments: &[String]) -> std::io::Result<()> {
-    let (kernel, supervisor, init, log_path, scenario) = match arguments {
-        [_verb, kernel, supervisor, init, log_path] => (kernel, supervisor, init, log_path, "pair"),
-        [_verb, kernel, supervisor, init, log_path, scenario]
+    let (monitor, kernel, supervisor, init, log_path, scenario) = match arguments {
+        [_verb, monitor, kernel, supervisor, init, log_path] => {
+            (monitor, kernel, supervisor, init, log_path, "pair")
+        }
+        [_verb, monitor, kernel, supervisor, init, log_path, scenario]
             if scenario == "pair" || scenario == "leaf" =>
         {
-            (kernel, supervisor, init, log_path, scenario.as_str())
+            (
+                monitor,
+                kernel,
+                supervisor,
+                init,
+                log_path,
+                scenario.as_str(),
+            )
         }
         _ => {
             return Err(std::io::Error::other(
-                "usage: pair-vm --run-vm KERNEL TD-SVC TD-INIT NEW-LOG [pair|leaf]",
+                "usage: pair-vm --run-vm TD-VMM KERNEL TD-SVC TD-INIT NEW-LOG [pair|leaf]",
             ))
         }
     };
@@ -384,13 +394,7 @@ fn run_vm(arguments: &[String]) -> std::io::Result<()> {
         }
         _ => "TD-PAIR-VM: PASS: old grandchild gone before next generation",
     };
-    // TCG unless the caller asks for KVM; nothing falls back between them.
-    let accel = match std::env::var("TD_QEMU_ACCEL").as_deref() {
-        Ok("kvm") => "kvm",
-        Ok("tcg") | Err(std::env::VarError::NotPresent) => "tcg",
-        _ => return Err(std::io::Error::other("TD_QEMU_ACCEL must be kvm or tcg")),
-    };
-    for input in [kernel, supervisor, init, log_path] {
+    for input in [monitor, kernel, supervisor, init, log_path] {
         if !Path::new(input).is_absolute() {
             return Err(std::io::Error::other(
                 "VM artifact and log paths must be absolute",
@@ -452,32 +456,10 @@ fn run_vm(arguments: &[String]) -> std::io::Result<()> {
     let output_path = scratch.0.join("serial");
     let output = fs::File::create(&output_path)?;
     let mut guest = Guest(
-        Command::new("qemu-system-x86_64")
-            .args([
-                "-machine",
-                "q35",
-                "-accel",
-                accel,
-                "-m",
-                "512",
-                "-smp",
-                "2",
-                "-nodefaults",
-                "-display",
-                "none",
-                "-serial",
-                "stdio",
-                "-monitor",
-                "none",
-                "-nic",
-                "none",
-                "-no-reboot",
-                "-kernel",
-                kernel,
-                "-initrd",
-            ])
+        Command::new(monitor)
+            .arg(kernel)
             .arg(&initramfs)
-            .args(["-append", "console=ttyS0 rdinit=/init panic=-1"])
+            .args(["console=ttyS0 rdinit=/init panic=-1", "--memory-mib", "512"])
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output)
