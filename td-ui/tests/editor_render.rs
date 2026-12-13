@@ -274,7 +274,10 @@ fn status_columns_reset_after_newlines_and_expand_tabs() {
             status.push(scalar);
         }
     });
-    assert!(status.starts_with("Ln 3, Col 10   LF"), "{status}");
+    assert!(
+        status.starts_with("Ln 3, Col 10   LF   Fill:off   Windows"),
+        "{status}"
+    );
 }
 
 #[test]

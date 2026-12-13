@@ -319,12 +319,16 @@ pub struct Label<'a> {
     pub title: &'a str,
 }
 
+// Two decimal usize values plus fixed labels and the longest profile.
+const STATUS_BYTES: usize =
+    2 * (usize::MAX.ilog10() as usize + 1) + "Ln , Col    CRLF   Fill:off   Windows".len();
+
 pub struct Scene<'a> {
     editor: &'a Editor,
     geometry: Geometry,
     view: View,
     labels: &'a [Label<'a>],
-    status: String,
+    status: td_alloc::SmallText<STATUS_BYTES>,
     caret: Option<Position>,
     spelling: &'a [std::ops::Range<usize>],
     spelling_status: Option<&'a str>,
@@ -374,7 +378,8 @@ impl<'a> Scene<'a> {
         }
         let mut caret = None;
         let mut scrollbars = [None; 2];
-        let mut status = String::from("No document");
+        let mut storage = [0; STATUS_BYTES];
+        let mut status = "No document";
         if let Some(id) = editor.active() {
             let doc = editor.document(id)?;
             let byte = doc.selection().caret;
@@ -382,20 +387,24 @@ impl<'a> Scene<'a> {
             let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
             let current_line = before.rsplit_once('\n').map_or(before, |(_, tail)| tail);
             let column = text::column(current_line) + 1;
-            status = format!(
-                "Ln {line}, Col {column}   {}   Fill:{}   {}",
-                if doc.format().ending == text::LineEnding::Lf {
-                    "LF"
-                } else {
-                    "CRLF"
-                },
-                if doc.auto_fill() { "on" } else { "off" },
-                if profile == Profile::Windows {
-                    "Windows"
-                } else {
-                    "Emacs"
-                }
-            );
+            status = td_alloc::format_into(
+                &mut storage,
+                format_args!(
+                    "Ln {line}, Col {column}   {}   Fill:{}   {}",
+                    if doc.format().ending == text::LineEnding::Lf {
+                        "LF"
+                    } else {
+                        "CRLF"
+                    },
+                    if doc.auto_fill() { "on" } else { "off" },
+                    if profile == Profile::Windows {
+                        "Windows"
+                    } else {
+                        "Emacs"
+                    }
+                ),
+            )
+            .map_err(|_| Error::Limit)?;
             let (columns, rows) = geometry.grid();
             if columns != 0 && rows != 0 {
                 let layout = Layout::for_document(doc, columns, view.soft_wrap)?;
@@ -424,7 +433,7 @@ impl<'a> Scene<'a> {
             geometry,
             view,
             labels,
-            status,
+            status: td_alloc::SmallText::copy(status).ok_or(Error::Limit)?,
             caret,
             spelling: &[],
             spelling_status: None,
@@ -554,6 +563,7 @@ impl<'a> Scene<'a> {
         let s = self.geometry.scale.value() as i64;
         self.label(
             self.status
+                .as_str()
                 .chars()
                 .chain(if spelling.is_empty() { "" } else { "   " }.chars())
                 .chain(spelling.chars()),
