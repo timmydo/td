@@ -51,7 +51,9 @@ version = "0.1.0"
 name = "td-widgets"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-draw",
  "td-encoding",
  "td-font",
+ "td-std",
 ]

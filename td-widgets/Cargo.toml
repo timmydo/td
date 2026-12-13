@@ -8,9 +8,11 @@ description = "Display-independent controls for td's graphical applications"
 [workspace]
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-draw = { path = "../td-draw" }
 td-encoding = { path = "../td-encoding" }
 td-font = { path = "../td-font" }
+td-std = { path = "../td-std" }
 
 [package.metadata.td-gate]
 clippy-all-targets = true

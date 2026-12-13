@@ -96,7 +96,7 @@ pub use td_keyboard::{keyboard, repeat, xkb};
 pub mod keys;
 pub use td_draw::links;
 pub use td_widgets::list_model;
-pub mod menus;
+pub use td_widgets::menus;
 pub mod messages;
 pub mod notices;
 pub mod open;

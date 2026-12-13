@@ -46,7 +46,6 @@ const PURE: &[&str] = &[
     "finder.rs",
     "hint.rs",
     "keys.rs",
-    "menus.rs",
     "messages.rs",
     "pointer.rs",
     "prose.rs",

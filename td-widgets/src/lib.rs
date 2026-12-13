@@ -7,4 +7,5 @@
 pub mod charts;
 pub mod chrome;
 pub mod list_model;
+pub mod menus;
 pub mod split;

@@ -39,6 +39,7 @@ fn widgets_take_no_host_or_embedded_inputs() {
             "chrome.rs",
             "lib.rs",
             "list_model.rs",
+            "menus.rs",
             "split.rs"
         ]
     );
