@@ -7,6 +7,7 @@
 pub mod charts;
 pub mod chrome;
 pub mod confirmations;
+pub mod editor_error;
 #[path = "../../td-compositor/src/filter.rs"]
 pub mod filter;
 pub mod finder;

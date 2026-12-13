@@ -69,6 +69,7 @@ pub mod filter;"#;
             "charts.rs",
             "chrome.rs",
             "confirmations.rs",
+            "editor_error.rs",
             "finder.rs",
             "keys.rs",
             "lib.rs",

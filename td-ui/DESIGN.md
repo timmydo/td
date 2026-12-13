@@ -294,9 +294,10 @@ The crate's `pub` items are the whole contract. Consumers use them through
 `td_ui::` paths and nothing else; a consumer's confinement tests pin which
 of its own files may name each module.
 
-The toolkit reexports `charts`, `chrome`, `confirmations`, `filter`, `finder`,
-`keys`, `list_model`, `menus`, `split` and `tree_table` from the no_std
-`td-widgets` crate. Callers supply geometry, events and drawing sinks.
+The toolkit reexports `charts`, `chrome`, `confirmations`, `editor_error`,
+`filter`, `finder`, `keys`, `list_model`, `menus`, `split` and `tree_table`
+from the no_std `td-widgets` crate. Callers supply geometry, events and
+drawing sinks.
 The same crate owns the palettes, theme cycle and name parser reexported
 by `theme`. The toolkit owns the display connection and theme file paths.
 
@@ -4279,6 +4280,10 @@ copy of a widget is an acceptable completion of this work.
 
 ## Editor core
 
+The toolkit reexports `editor_error` from the no_std `td-widgets` crate.
+The geometry and control conversions use the original error types from
+`td-font` and `td-encoding`.
+
 The document pane td-mail, td-news and td-review embed, and the td-pass
 notebook window is to embed, is td-editor's own editing core, moved here
 whole so no consumer depends on the editor crate: the text bounds and lossless
@@ -4318,8 +4323,8 @@ the vault-document bullet below).
   public now because it is another crate, except the model's `open` and
   `missing_file`, which consumers reach through the controller's events
   and which stay crate-private.
-- The crate root re-exports nothing of the core; consumers name the
-  `td_ui::editor*` paths. td-editor alone re-exports `Error` as its own.
+- Editor types remain under the `td_ui::editor*` module paths. Only
+  td-editor reexports `Error` as its own.
 - `Controller::generation_for_test`, `cfg(test)` before the move, is
   test support, public because a consumer's tests are another crate: it
   sets the staleness counter so they can reach its exhaustion. The

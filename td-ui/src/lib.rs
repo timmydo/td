@@ -73,7 +73,7 @@ pub mod driven;
 pub mod editor;
 pub mod editor_clipboard;
 pub mod editor_dialog;
-pub mod editor_error;
+pub use td_widgets::editor_error;
 pub mod editor_fill;
 pub mod editor_keys;
 pub mod editor_layout;

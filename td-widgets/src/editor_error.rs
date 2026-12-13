@@ -32,41 +32,41 @@ impl Error {
     }
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.code())
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// The toolkit's raster refusals are the editor's own: an argument outside
 /// the contract, or a size past a ceiling.
-impl From<crate::raster::Error> for Error {
-    fn from(error: crate::raster::Error) -> Self {
+impl From<td_font::prose::GeometryError> for Error {
+    fn from(error: td_font::prose::GeometryError) -> Self {
         match error {
-            crate::raster::Error::InvalidArgument => Self::InvalidArgument,
-            crate::raster::Error::Limit => Self::Limit,
+            td_font::prose::GeometryError::InvalidArgument => Self::InvalidArgument,
+            td_font::prose::GeometryError::Limit => Self::Limit,
         }
     }
 }
 
 /// The toolkit's transport refusals are the editor's own two wire errors,
 /// so a control parser can `?` through the shared envelope and codecs.
-impl From<crate::control::Error> for Error {
-    fn from(error: crate::control::Error) -> Self {
+impl From<td_encoding::control::Error> for Error {
+    fn from(error: td_encoding::control::Error) -> Self {
         match error {
-            crate::control::Error::Protocol => Self::Protocol,
-            crate::control::Error::Limit => Self::Limit,
+            td_encoding::control::Error::Protocol => Self::Protocol,
+            td_encoding::control::Error::Limit => Self::Limit,
         }
     }
 }
 
 /// The editor's codes travel in the toolkit's refusal line unchanged.
-impl crate::control::ErrorCode for Error {
+impl td_encoding::control::ErrorCode for Error {
     fn code(&self) -> &'static str {
         Error::code(*self)
     }
 }
 
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = core::result::Result<T, Error>;
