@@ -339,6 +339,13 @@ impl FirmwareDisplay {
     }
 }
 
+/// The PC's legacy port devices outside the PCI bus: COM1 and COM2, and
+/// the CMOS real-time clock.
+pub(super) struct Legacy {
+    pub(super) serial: crate::serial::Port,
+    pub(super) clock: crate::rtc::Clock,
+}
+
 pub(super) fn execute(
     ram: Ram,
     mut boot: Boot,
@@ -346,7 +353,7 @@ pub(super) fn execute(
     endpoints: crate::endpoint::Endpoints<'_>,
     mut tpm: Option<crate::tpm::Device>,
     acpi: bool,
-    serial: crate::serial::Port,
+    legacy: Legacy,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -494,7 +501,8 @@ pub(super) fn execute(
     let shared = SharedBus {
         bus: std::sync::Mutex::new(bus),
         power: &crate::firmware::POWER,
-        serial,
+        serial: legacy.serial,
+        clock: std::sync::Mutex::new(legacy.clock),
         keyboard: key_socket
             .as_ref()
             .map(|_| crate::keyboard::Keyboard::default()),
@@ -605,6 +613,8 @@ impl Drop for StopReceivers<'_> {
 
 struct SharedBus {
     serial: crate::serial::Port,
+    /// Taken only on the vCPU thread, for a port 0x70 or 0x71 access.
+    clock: std::sync::Mutex<crate::rtc::Clock>,
     keyboard: Option<crate::keyboard::Keyboard>,
     bus: std::sync::Mutex<crate::virtio::Bus>,
     consumed: std::sync::Condvar,
@@ -775,7 +785,6 @@ fn run_cpu(
     mut display: Option<&mut FirmwareDisplay>,
 ) -> io::Result<()> {
     let mut console = io::stdout().lock();
-    let mut clock_select = 0u8;
     loop {
         match enter(cpu) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -878,17 +887,26 @@ fn run_cpu(
                                     set_irq(vm, [3, u32::from(level)])
                                 })?;
                             }
-                            0x70 if direction == 1 => clock_select = *value & 0x7f,
-                            0x71 if direction == 0 => {
-                                // Only firmware, which has the flash, reads memory sizing.
-                                *value = firmware
-                                    .as_ref()
-                                    .and_then(|(p, flash)| {
-                                        flash.as_ref().and(p.memory_cmos(clock_select))
-                                    })
-                                    .unwrap_or_else(|| {
-                                        clock_register(clock_select, td_civil_std::now_unix())
-                                    });
+                            0x70 | 0x71 => {
+                                let mut clock = shared
+                                    .clock
+                                    .lock()
+                                    .map_err(|_| invalid("real-time clock lock poisoned"))?;
+                                match (port, direction) {
+                                    (0x70, 1) => clock.select(*value),
+                                    // Only firmware, which has the flash, reads memory sizing.
+                                    (0x71, 0) => {
+                                        let index = clock.selected();
+                                        *value = firmware
+                                            .as_ref()
+                                            .and_then(|(p, flash)| {
+                                                flash.as_ref().and(p.memory_cmos(index))
+                                            })
+                                            .unwrap_or_else(|| clock.read());
+                                    }
+                                    (0x71, _) => clock.write(*value),
+                                    _ => {}
+                                }
                             }
                             0x64 if direction == 1 && *value == 0xfe => return console.flush(),
                             0x60 | 0x64 => {
@@ -1055,24 +1073,4 @@ fn field<const N: usize>(bytes: &[u8], start: usize) -> io::Result<[u8; N]> {
         .and_then(|b| b.get(..N))
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| invalid("short KVM run mapping"))
-}
-
-/// The initial RTC is read-only UTC, in 24-hour packed BCD.
-fn clock_register(index: u8, unix: i64) -> u8 {
-    let date = td_civil::unix_to_civil_utc(unix);
-    let value = match index {
-        0 => date.second,
-        2 => date.minute,
-        4 => date.hour,
-        6 => ((unix.div_euclid(86400) + 4).rem_euclid(7) + 1) as u8,
-        7 => date.day,
-        8 => date.month,
-        9 => date.year.rem_euclid(100) as u8,
-        0x32 => date.year.div_euclid(100).rem_euclid(100) as u8,
-        0x0a => return 0x26,
-        0x0b => return 2,
-        0x0d => return 0x80,
-        _ => return 0,
-    };
-    (value / 10) << 4 | (value % 10)
 }

@@ -150,6 +150,7 @@ fn only_the_kvm_module_owns_raw_resources() {
             "optical.rs",
             "pcie.rs",
             "pointer.rs",
+            "rtc.rs",
             "screen.rs",
             "serial.rs",
             "sound.rs",

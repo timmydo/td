@@ -16,6 +16,7 @@ mod nvme;
 mod optical;
 mod pcie;
 mod pointer;
+mod rtc;
 mod screen;
 mod serial;
 mod sound;
@@ -98,7 +99,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -123,6 +124,7 @@ fn run() -> io::Result<()> {
     let mut tpm_state = None;
     let mut side_serial = None;
     let mut cut = None;
+    let mut rtc_base = None;
     let mut acpi = false;
     while let Some(flag) = args.next() {
         // The one flag without a value: ACPI tables for a direct boot.
@@ -227,6 +229,8 @@ fn run() -> io::Result<()> {
             side_serial = Some(side_file(Path::new(&path))?);
         } else if flag == "--cut-at" && cut.is_none() {
             cut = Some(serial::Cut::new(path.as_bytes()).ok_or_else(usage)?);
+        } else if flag == "--rtc-base" && rtc_base.is_none() {
+            rtc_base = Some(path.to_str().and_then(rtc_time).ok_or_else(usage)?);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
             let mib = path
                 .to_str()
@@ -367,8 +371,50 @@ fn run() -> io::Result<()> {
         },
         tpm,
         acpi,
-        serial::Port::new(side_serial, cut),
+        kvm::Legacy {
+            serial: serial::Port::new(side_serial, cut),
+            clock: rtc::Clock::new(rtc_base),
+        },
     )
+}
+
+/// `--rtc-base`'s UTC time, exactly `YYYY-MM-DDTHH:MM:SSZ`, as Unix
+/// seconds; anything else, or a time that does not exist, is refused.
+fn rtc_time(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let separators = [
+        (4, b'-'),
+        (7, b'-'),
+        (10, b'T'),
+        (13, b':'),
+        (16, b':'),
+        (19, b'Z'),
+    ];
+    if bytes.len() != 20
+        || separators
+            .iter()
+            .any(|&(at, byte)| bytes.get(at) != Some(&byte))
+    {
+        return None;
+    }
+    let number = |from: usize, to: usize| -> Option<u32> {
+        bytes.get(from..to)?.iter().try_fold(0u32, |sum, &digit| {
+            digit
+                .is_ascii_digit()
+                .then(|| sum * 10 + u32::from(digit - b'0'))
+        })
+    };
+    let date = td_civil::Civil::new(
+        i32::try_from(number(0, 4)?).ok()?,
+        u8::try_from(number(5, 7)?).ok()?,
+        u8::try_from(number(8, 10)?).ok()?,
+        u8::try_from(number(11, 13)?).ok()?,
+        u8::try_from(number(14, 16)?).ok()?,
+        u8::try_from(number(17, 19)?).ok()?,
+    );
+    date.is_valid()
+        .then(|| td_civil::civil_to_unix_utc(&date))
+        .flatten()
 }
 
 /// COM2's output: an empty regular file the caller created, appended to,
@@ -405,6 +451,19 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rtc_base_is_a_utc_time_with_z() {
+        assert_eq!(rtc_time("2026-10-29T23:11:00Z"), Some(1_793_315_460));
+        assert_eq!(rtc_time("2026-10-29T23:11:00"), None);
+        assert_eq!(rtc_time("2026-10-29T23:11:00+01:00"), None);
+        assert_eq!(rtc_time("yesterdayZ"), None);
+        assert_eq!(rtc_time("2026-10-29T23:11:99Z"), None);
+        assert_eq!(rtc_time("2026-02-30T00:00:00Z"), None);
+        assert_eq!(rtc_time("2026-10-29T23:11Z"), None);
+        assert_eq!(rtc_time("2026-10-29 23:11:00Z"), None);
+        assert_eq!(rtc_time("1970-01-01T00:00:00Z"), Some(0));
+    }
 
     #[test]
     fn the_side_file_must_be_an_empty_regular_file_never_followed() {

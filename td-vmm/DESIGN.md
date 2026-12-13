@@ -28,7 +28,7 @@ E820 and the firmware CMOS registers describe the two ranges. KVM registers
 them separately, and virtio rejects rings or descriptors in the PCI hole.
 The initramfs stays in low memory. Both input files
 are read only. The guest can address only its own memory. KVM supplies the PIC,
-IOAPIC, local APIC and PIT. A read-only CMOS clock supplies UTC. COM1 provides transmit and its IRQ on line
+IOAPIC, local APIC and PIT. A CMOS real-time clock supplies UTC by default (see "Real-time clock"). COM1 provides transmit and its IRQ on line
 4. The machine terminates on a guest keyboard-controller reset or, under UEFI or `--acpi`, ACPI soft-off (see "UEFI boot"). A KVM
 shutdown exit, including a triple fault, is an error.
 
@@ -122,6 +122,33 @@ line ran; output the guest buffered elsewhere is beyond this. A host
 test uses this to land a power cut exactly at a commit the guest
 reports, which no host-side poll of the console can. A line longer than
 1024 bytes never matches.
+
+## Real-time clock
+
+Ports 0x70 and 0x71 present an MC146818 real-time clock, the one Linux's
+rtc-cmos driver and the firmware drive. Guest time is a reference plus
+an offset. The reference is the host's UTC, or with
+`--rtc-base YYYY-MM-DDTHH:MM:SSZ` that time at start, advancing with the
+host's monotonic clock. A guest that sets the clock changes only the
+offset, so its time lasts for the life of the VM, and nothing reaches
+the host's clock.
+
+The time registers read in the encoding register B selects: packed BCD
+or binary, 24-hour or 12-hour with the PM bit. Setting SET in register B
+halts updates: reads return the time latched then, and writes change the
+latch. Clearing SET takes the latch as the new time, with the weekday
+derived from the date and the century from register 0x32. td-vmm's FADT
+names no century register, so Linux never writes it: a set that writes
+the year but not the century reads years below 70 as 20xx and the rest
+as 19xx, the pivot Linux applies when it reads the clock. Fields that do
+not form a valid date, are not valid BCD, or exceed 99 leave the time as
+it was. A time register written while SET is clear changes that field at
+once. Register A keeps its divider and rate bits, and its
+update-in-progress bit always reads clear. The alarm registers read back
+what the guest wrote. The clock raises no interrupt, so register C
+reads zero and an alarm never fires; register D reports valid time. A
+firmware boot reads its memory sizing from the same ports, and other
+CMOS bytes read zero.
 
 ## UEFI boot
 
