@@ -6,6 +6,7 @@
 
 pub mod charts;
 pub mod chrome;
+pub mod confirmations;
 pub mod list_model;
 pub mod menus;
 pub mod split;

@@ -61,7 +61,7 @@ pub use td_widgets::chrome;
 pub mod client;
 pub mod clipboard;
 mod clipboard_text;
-pub mod confirmations;
+pub use td_widgets::confirmations;
 pub mod control;
 pub mod control_socket;
 pub mod control_worker;

@@ -37,6 +37,7 @@ fn widgets_take_no_host_or_embedded_inputs() {
         [
             "charts.rs",
             "chrome.rs",
+            "confirmations.rs",
             "lib.rs",
             "list_model.rs",
             "menus.rs",

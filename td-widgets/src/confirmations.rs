@@ -3,8 +3,9 @@
 //! set.
 
 use crate::chrome::{Item, List, Panel, Row, ROW};
-use crate::raster::{Draw, Rect, Surface};
-use crate::CELL_WIDTH;
+use td_draw::{Draw, Rect, Surface};
+use td_font::prose::CELL_WIDTH;
+use td_std::{string::String, vec::Vec};
 
 pub const DETAILS: usize = 256;
 pub const DETAIL_BYTES: usize = 4096;
@@ -20,8 +21,8 @@ pub enum Error {
     NoRoom,
     Allocation,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Limit => "confirmation limit exceeded",
             Self::InvalidText => "invalid confirmation text",
@@ -31,7 +32,7 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct Model<A, R> {
@@ -83,8 +84,8 @@ impl<A: Copy, R: Copy + Eq> Model<A, R> {
                 return Err(Error::Limit);
             }
         }
-        if std::iter::once(&title)
-            .chain(std::iter::once(&confirm))
+        if core::iter::once(&title)
+            .chain(core::iter::once(&confirm))
             .chain(details.iter())
             .any(|text| text.chars().any(char::is_control))
         {
@@ -156,14 +157,14 @@ impl<A: Copy, R: Copy + Eq> Model<A, R> {
         Ok(self)
     }
     pub fn storage_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        core::mem::size_of::<Self>()
             + self.title.capacity()
             + self.confirm.capacity()
             + self
                 .between()
                 .map(|(label, _)| label.capacity())
                 .sum::<usize>()
-            + self.details.capacity() * std::mem::size_of::<String>()
+            + self.details.capacity() * core::mem::size_of::<String>()
             + self.details.iter().map(String::capacity).sum::<usize>()
     }
     fn actions(&self) -> usize {
@@ -200,7 +201,7 @@ fn copy_text(text: &str, admission: &dyn td_alloc::Reservations) -> Result<Strin
 #[derive(Debug)]
 struct Line {
     detail: usize,
-    range: std::ops::Range<usize>,
+    range: core::ops::Range<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -447,9 +448,9 @@ impl<A: Copy, R: Copy + Eq, F: Copy> Controller<A, R, F> {
     }
     /// Retained text and wrapped-row capacities, excluding allocator bookkeeping.
     pub fn storage_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() - std::mem::size_of::<Model<A, R>>()
+        core::mem::size_of::<Self>() - core::mem::size_of::<Model<A, R>>()
             + self.model.storage_bytes()
-            + self.wrapped.capacity() * std::mem::size_of::<Line>()
+            + self.wrapped.capacity() * core::mem::size_of::<Line>()
     }
     pub fn is_open(&self) -> bool {
         self.open
@@ -750,9 +751,9 @@ impl<A: Copy, R: Copy + Eq, F: Copy> Controller<A, R, F> {
         };
         let between = self.model.between().map(|(label, _)| row(label.as_str()));
         self.actions.emit(
-            std::iter::once(row("Cancel"))
+            core::iter::once(row("Cancel"))
                 .chain(between)
-                .chain(std::iter::once(row(&self.model.confirm))),
+                .chain(core::iter::once(row(&self.model.confirm))),
             self.action_row(self.focus).unwrap_or(usize::MAX),
             damage,
             sink,
