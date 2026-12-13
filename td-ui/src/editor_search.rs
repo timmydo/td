@@ -110,6 +110,19 @@ impl History {
         query: &str,
         backward: bool,
     ) -> Result<Found> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.find_in(ui, tab, revision, query, backward, &admission)
+    }
+
+    pub fn find_in(
+        &mut self,
+        ui: &mut Controller,
+        tab: TabId,
+        revision: u64,
+        query: &str,
+        backward: bool,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Found> {
         if query.is_empty() {
             return Err(Error::InvalidArgument);
         }
@@ -122,26 +135,29 @@ impl History {
                 .boundary
                 .as_ref()
                 .is_some_and(|boundary| boundary.matches(ui.editor(), backward));
+        // Prepare history before dispatch can move the selection. Drop wipes
+        // either the replaced query or the refused candidate.
+        let mut next = Self {
+            query: td_alloc::string_in(admission, query).map_err(|_| Error::Limit)?,
+            boundary: None,
+        };
         let result = ui.dispatch(Event::Edit {
             tab,
             revision,
             command: Command::Find {
-                needle: query.to_owned(),
+                needle: td_alloc::string_in(admission, query).map_err(|_| Error::Limit)?,
                 backward,
                 wrap,
             },
         });
         match result {
             Ok(_) => {
-                crate::editor_model::wipe(&mut self.query);
-                self.query = query.to_owned();
-                self.boundary = None;
+                *self = next;
                 Ok(if wrap { Found::Wrapped } else { Found::Match })
             }
             Err(Error::Unavailable) => {
-                crate::editor_model::wipe(&mut self.query);
-                self.query = query.to_owned();
-                self.boundary = if wrap { None } else { Some(intent) };
+                next.boundary = if wrap { None } else { Some(intent) };
+                *self = next;
                 Ok(if wrap { Found::Missing } else { Found::End })
             }
             Err(e) => Err(e),
@@ -158,6 +174,37 @@ mod tests {
         let mut ui = Controller::default();
         ui.dispatch(Event::Load(text.as_bytes())).unwrap();
         ui
+    }
+
+    #[test]
+    fn refused_query_preserves_selection_history_and_wrap() {
+        for attempts in 0..=2 {
+            let mut ui = controller("é x");
+            let mut history = History::default();
+            assert_eq!(
+                history.find(&mut ui, 1, 0, "é", false).unwrap(),
+                Found::Match
+            );
+            assert_eq!(history.find(&mut ui, 1, 0, "é", false).unwrap(), Found::End);
+            let generation = ui.generation();
+            let result =
+                history.find_in(&mut ui, 1, 0, "x", false, &td_alloc::Alloc::new(attempts));
+            if attempts < 2 {
+                assert_eq!(result, Err(Error::Limit));
+                assert_eq!(history.query(), "é");
+                assert_eq!(ui.generation(), generation);
+                assert_eq!(ui.editor().document(1).unwrap().selection().range(), 0..2);
+                assert_eq!(
+                    history.find(&mut ui, 1, 0, "é", false).unwrap(),
+                    Found::Wrapped
+                );
+            } else {
+                assert_eq!(result, Ok(Found::Match));
+                assert_eq!(history.query(), "x");
+                assert_eq!(ui.editor().document(1).unwrap().selection().range(), 3..4);
+                assert_eq!(history.find(&mut ui, 1, 0, "x", false).unwrap(), Found::End);
+            }
+        }
     }
 
     #[test]

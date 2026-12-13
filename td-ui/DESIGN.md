@@ -4309,6 +4309,8 @@ error before the model changes.
 transfer buffer. A refused reservation returns `Limit`.
 The scene formats the status into fixed inline storage sized for the
 longest profile and line ending, with room for both decimal positions.
+`History::find_in` admits the next history entry and search command
+before dispatch. Refusal leaves the selection and wrap state intact.
 
 - All eleven modules are pure in the confinement test's sense: no
   environment, filesystem, network, process, clock or I/O access, and at
