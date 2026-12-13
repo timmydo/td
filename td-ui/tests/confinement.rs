@@ -38,7 +38,6 @@ const PURE: &[&str] = &[
     "editor_model.rs",
     "editor_render.rs",
     "editor_search.rs",
-    "editor_text.rs",
     "entry_model.rs",
     "face.rs",
     "hint.rs",

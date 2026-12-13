@@ -1,6 +1,7 @@
 //! Byte-preserving file codec and the shared scalar/column conventions.
 
 use crate::editor_error::{Error, Result};
+use td_std::{string::String, vec::Vec};
 
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 pub const TAB_WIDTH: usize = 8;
@@ -78,7 +79,7 @@ pub fn decode_in(bytes: &[u8], admission: &dyn td_alloc::Reservations) -> Result
     if bytes.len() > MAX_FILE_BYTES {
         return Err(Error::Limit);
     }
-    let input = std::str::from_utf8(bytes).map_err(|_| Error::InvalidText)?;
+    let input = core::str::from_utf8(bytes).map_err(|_| Error::InvalidText)?;
     let bom = input.starts_with('\u{feff}');
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let crlf = input.matches("\r\n").count();
@@ -154,7 +155,7 @@ pub fn column(text: &str) -> usize {
     })
 }
 
-pub fn line(text: &str, caret: usize) -> Result<std::ops::Range<usize>> {
+pub fn line(text: &str, caret: usize) -> Result<core::ops::Range<usize>> {
     let before = text.get(..caret).ok_or(Error::InvalidPosition)?;
     let after = text.get(caret..).ok_or(Error::InvalidPosition)?;
     let start = before.rfind('\n').map_or(0, |n| n + 1);

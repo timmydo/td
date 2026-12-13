@@ -80,7 +80,7 @@ pub mod editor_layout;
 pub mod editor_model;
 pub mod editor_render;
 pub mod editor_search;
-pub mod editor_text;
+pub use td_widgets::editor_text;
 pub mod entry_model;
 pub mod face;
 pub mod face_file;
