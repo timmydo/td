@@ -206,7 +206,10 @@ rather than truncating stream bytes or closing the session. History evicts
 only complete oldest lines. A reply is also admitted atomically; if it cannot
 fit, td-term drops that whole reply and marks the visual bell rather than
 deadlocking the child's input and output paths. No queue or storage grows
-without limit.
+without limit. A cursor report uses fixed scratch sized for the largest
+coordinates. The model reserves reply bytes and a boundary before it
+appends either. A failed reservation rings the bell and preserves all
+earlier replies.
 
 The child environment is cleared and reconstructed. A bounded parse of
 `/proc/self/status` selects the effective uid (`td_ui::proc_status`, the

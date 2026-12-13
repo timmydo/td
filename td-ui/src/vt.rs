@@ -2865,18 +2865,32 @@ impl Terminal {
                 } else {
                     screen.cursor_row
                 };
-                let response = format!(
-                    "\x1b[{};{}R",
-                    row.saturating_add(1),
-                    screen.cursor_column.saturating_add(1)
+                // CSI, two one-based coordinates, separator and final byte.
+                const DIGITS: usize = MAX_DIMENSION.ilog10() as usize + 1;
+                let mut storage = [0; 4 + 2 * DIGITS];
+                let response = td_alloc::format_into(
+                    &mut storage,
+                    format_args!(
+                        "\x1b[{};{}R",
+                        row.saturating_add(1),
+                        screen.cursor_column.saturating_add(1)
+                    ),
                 );
-                self.append_reply(response.as_bytes());
+                match response {
+                    Ok(text) => self.append_reply(text.as_bytes()),
+                    Err(_) => self.ring(),
+                }
             }
             _ => {}
         }
     }
 
     fn append_reply(&mut self, bytes: &[u8]) {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.append_reply_in(&admission, bytes);
+    }
+
+    fn append_reply_in(&mut self, admission: &impl td_alloc::Reservations, bytes: &[u8]) {
         // An empty reply is not one, and admitting it would add a boundary
         // without adding a byte — the one way this storage could grow while
         // the ceiling below saw nothing. No caller sends one; this is what
@@ -2896,7 +2910,10 @@ impl Terminal {
         let next = stored
             .and_then(|stored| stored.checked_add(bytes.len()))
             .and_then(|next| next.checked_add(REPLY_OVERHEAD));
-        if next.is_some_and(|next| next <= MAX_REPLY_BYTES) {
+        if next.is_some_and(|next| next <= MAX_REPLY_BYTES)
+            && td_alloc::reserve_vec(admission, &mut self.replies, bytes.len()).is_ok()
+            && td_alloc::reserve_vec(admission, &mut self.reply_ends, 1).is_ok()
+        {
             self.replies.extend_from_slice(bytes);
             self.reply_ends.push(self.replies.len());
         } else {

@@ -1688,6 +1688,31 @@ fn malformed_streams_resynchronize_within_fixed_bounds() {
 }
 
 #[test]
+fn the_reply_and_its_boundary_are_admitted_together() {
+    for attempts in 0..2 {
+        let mut t = Terminal::new(1, 1).unwrap();
+        t.append_reply_in(&td_alloc::Alloc::new(attempts), b"refused");
+        assert!(t.take_bell());
+        assert!(t.replies().is_empty());
+        assert!(t.reply_ends.is_empty());
+        t.append_reply(b"first");
+        let too_long = vec![0; t.replies.capacity()];
+        t.append_reply_in(&td_alloc::Alloc::new(0), &too_long);
+        assert!(t.take_bell());
+        assert_eq!(t.take_replies(), [b"first"]);
+    }
+}
+
+#[test]
+fn cursor_reports_fit_the_widest_coordinates() {
+    for (rows, columns) in [(1, MAX_DIMENSION), (MAX_DIMENSION, 1)] {
+        let mut t = Terminal::new(rows, columns).unwrap();
+        t.feed(format!("\x1b[{rows};{columns}H\x1b[6n").as_bytes());
+        assert_eq!(t.replies(), format!("\x1b[{rows};{columns}R").as_bytes());
+    }
+}
+
+#[test]
 fn replies_are_bounded_drainable_and_reusable() {
     let mut terminal = Terminal::new(1, 1).unwrap();
     for _ in 0..20_000 {
