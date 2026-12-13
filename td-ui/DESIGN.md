@@ -2865,7 +2865,9 @@ keys a sentence of prose, or with no description either a spacer. A
 program owns its rows: one whose bindings live in a table derives its
 rows from that table, and one whose bindings are code lists them beside
 it. Nothing checks a row against the program's bindings; `check` holds
-its spelling and style.
+its spelling and style. The toolkit reexports `spelled`, `SPACE` and
+`WORDS` from `td_keyboard::shortcuts` so the grammar runs alongside
+the translator without a display or heap storage.
 
 The spelling is the keymap's, so a key reads as the chord a program
 matches:

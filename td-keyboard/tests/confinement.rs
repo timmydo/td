@@ -38,6 +38,7 @@ fn production_sources_have_no_host_or_embedded_keymap() {
             "keyboard.rs",
             "lib.rs",
             "repeat.rs",
+            "shortcuts.rs",
             "xkb.rs",
             "xkb_compat.rs",
             "xkb_keys.rs",

@@ -11,6 +11,7 @@
 
 pub mod keyboard;
 pub mod repeat;
+pub mod shortcuts;
 pub mod xkb;
 mod xkb_compat;
 mod xkb_keys;
