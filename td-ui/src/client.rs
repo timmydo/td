@@ -2135,7 +2135,8 @@ fn read_keymap(fd: OwnedFd, format: u32, size: u32) -> Result<Keymap> {
         return Err("keymap requires a trailing NUL".into());
     }
     let source = std::str::from_utf8(&bytes).map_err(error)?;
-    Keymap::parse(source).map_err(error)
+    let admission = td_alloc::Alloc::UNLIMITED;
+    Keymap::parse(source).map_err(|err| err.message_in(&admission))
 }
 
 /// What `run` drives: a program holding one `Client`.

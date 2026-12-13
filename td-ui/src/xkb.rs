@@ -19,6 +19,18 @@ pub struct Diagnostic {
     pub reason: &'static str,
 }
 
+impl Diagnostic {
+    pub(crate) const TOKEN_STORAGE: &'static str = "token storage refused";
+
+    /// Keep the adapter's string error empty when storage is unavailable.
+    pub fn message_in(&self, admission: &dyn td_alloc::Reservations) -> String {
+        if self.reason == Self::TOKEN_STORAGE {
+            return String::new();
+        }
+        td_alloc::format_in(admission, format_args!("{self}")).unwrap_or_default()
+    }
+}
+
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(

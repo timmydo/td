@@ -74,6 +74,11 @@ pub(crate) fn error(reason: &'static str) -> Diagnostic {
 }
 
 pub(crate) fn lex(source: &str) -> Result<Vec<Token<'_>>> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    lex_in(source, &admission)
+}
+
+fn lex_in<'s>(source: &'s str, admission: &dyn td_alloc::Reservations) -> Result<Vec<Token<'s>>> {
     if source.len() > MAX_BYTES {
         return Err(error("keymap exceeds 1 MiB"));
     }
@@ -84,7 +89,8 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token<'_>>> {
     }
     let bytes = source.as_bytes();
     let mut tokens: Vec<Token<'_>> = Vec::new();
-    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut stack = [(0u8, 0usize); MAX_DEPTH];
+    let mut depth = 0;
     let mut pos = 0;
     while let Some(&byte) = bytes.get(pos) {
         if byte.is_ascii_whitespace() {
@@ -195,10 +201,11 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token<'_>>> {
         if kind == Kind::Punct {
             match byte {
                 b'{' | b'[' | b'(' => {
-                    if stack.len() == MAX_DEPTH {
-                        return Err(token.error("nesting exceeds 32"));
-                    }
-                    stack.push((byte, tokens.len()));
+                    let slot = stack
+                        .get_mut(depth)
+                        .ok_or_else(|| token.error("nesting exceeds 32"))?;
+                    *slot = (byte, tokens.len());
+                    depth += 1;
                 }
                 b'}' | b']' | b')' => {
                     let expected = match byte {
@@ -206,9 +213,12 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token<'_>>> {
                         b']' => b'[',
                         _ => b'(',
                     };
-                    let (open, index) = stack
-                        .pop()
+                    depth = depth
+                        .checked_sub(1)
                         .ok_or_else(|| token.error("unmatched delimiter"))?;
+                    let &(open, index) = stack
+                        .get(depth)
+                        .ok_or_else(|| token.error("missing delimiter"))?;
                     if open != expected {
                         return Err(token.error("mismatched delimiter"));
                     }
@@ -221,9 +231,13 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token<'_>>> {
                 _ => {}
             }
         }
-        tokens.push(token);
+        td_alloc::push_in(admission, &mut tokens, token).map_err(|_| Diagnostic {
+            offset: start,
+            item: String::new(),
+            reason: Diagnostic::TOKEN_STORAGE,
+        })?;
     }
-    if let Some((_, index)) = stack.last() {
+    if let Some((_, index)) = depth.checked_sub(1).and_then(|i| stack.get(i)) {
         return Err(tokens
             .get(*index)
             .ok_or_else(|| error("missing delimiter"))?
@@ -405,5 +419,37 @@ fn named_header(header: &[Token<'_>], name: &str) -> Result<()> {
             || error("missing block header"),
             |t| t.error("unsupported block header"),
         )),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delimiter_stack_preserves_the_innermost_diagnostic() {
+        for (text, offset, reason) in [
+            ("[{]", 2, "mismatched delimiter"),
+            ("()]", 2, "unmatched delimiter"),
+            ("[({}){", 5, "unclosed delimiter"),
+        ] {
+            let err = lex(text).unwrap_err();
+            assert_eq!((err.offset, err.reason), (offset, reason));
+        }
+    }
+
+    #[test]
+    fn token_growth_refusal_has_no_owned_diagnostic_text() {
+        let err = lex_in("  []", &td_alloc::Alloc::new(0)).unwrap_err();
+        assert_eq!((err.offset, err.reason), (2, "token storage refused"));
+        assert_eq!(err.item.capacity(), 0);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        assert_eq!(err.message_in(&admission).capacity(), 0);
+        let invalid = lex("]").unwrap_err();
+        assert_eq!(invalid.message_in(&td_alloc::Alloc::new(0)).capacity(), 0);
+        assert_eq!(invalid.message_in(&admission), invalid.to_string());
+        let tokens = lex_in("  []", &td_alloc::Alloc::new(1)).unwrap();
+        assert_eq!(tokens.first().map(|token| token.span), Some(2));
     }
 }
