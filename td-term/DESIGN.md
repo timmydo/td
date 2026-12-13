@@ -274,6 +274,9 @@ needed. Every boolean, number, output sequence, and input key in that entry
 names a blocking native case. A structural test decodes the compiled entry
 and compares it field-for-field with the source capabilities.
 
+The source parser `parse_in` reserves one capability list and one
+buffer per nonempty string. `entry_in` shares its reservation policy
+between parsing and compilation. Refusals carry no allocated text.
 The encoder checks every index, name and string-table size before
 `compile_in` reserves one buffer. It writes the arrays at their wire
 offsets and the strings in source order. A storage refusal returns

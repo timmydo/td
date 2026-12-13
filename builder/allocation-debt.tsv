@@ -4099,9 +4099,9 @@ td-ui/src/vt_spec.rs	allocating-constructor	5
 td-ui/src/vt_spec.rs	allocating-conversion	39
 td-ui/src/vt_spec.rs	allocation-macro	105
 td-ui/src/vt_spec.rs	unchecked-growth-or-clone	62
-td-ui/src/vt_terminfo.rs	allocating-constructor	5
-td-ui/src/vt_terminfo.rs	allocating-conversion	17
-td-ui/src/vt_terminfo.rs	allocation-macro	26
+td-ui/src/vt_terminfo.rs	allocating-constructor	4
+td-ui/src/vt_terminfo.rs	allocating-conversion	16
+td-ui/src/vt_terminfo.rs	allocation-macro	9
 td-ui/src/vt_terminfo.rs	unchecked-growth-or-clone	25
 td-ui/src/wayland.rs	allocating-constructor	2
 td-ui/src/wayland.rs	allocating-conversion	3

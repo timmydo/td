@@ -273,15 +273,18 @@ fn index_of(table: &[&str], name: &str) -> Option<usize> {
 }
 
 /// Terminfo source escapes. `\NNN` is octal, `^X` is a control byte.
-fn unescape(input: &str) -> Result<Vec<u8>, String> {
-    let mut output = Vec::with_capacity(input.len());
+fn unescape_in(
+    admission: &impl td_alloc::Reservations,
+    input: &'static str,
+) -> Result<Vec<u8>, EntryError> {
+    let invalid = |reason| EntryError::Source(reason, input);
+    // Each source byte contributes at most one decoded byte.
+    let mut output = td_alloc::with_capacity_in(admission, input.len())?;
     let mut bytes = input.bytes();
     while let Some(byte) = bytes.next() {
         match byte {
             b'\\' => {
-                let next = bytes
-                    .next()
-                    .ok_or_else(|| format!("trailing backslash in {input:?}"))?;
+                let next = bytes.next().ok_or_else(|| invalid("trailing backslash"))?;
                 match next {
                     b'E' | b'e' => output.push(0x1b),
                     b'n' => output.push(b'\n'),
@@ -312,24 +315,18 @@ fn unescape(input: &str) -> Result<Vec<u8>, String> {
                             rest = bytes.clone();
                         }
                         let byte = u8::try_from(value)
-                            .map_err(|_| format!("octal escape out of range in {input:?}"))?;
+                            .map_err(|_| invalid("octal escape out of range"))?;
                         output.push(byte);
                     }
-                    other => {
-                        return Err(format!("unknown escape '\\{}' in {input:?}", other as char))
-                    }
+                    _ => return Err(invalid("unknown escape")),
                 }
             }
             b'^' => {
-                let next = bytes
-                    .next()
-                    .ok_or_else(|| format!("trailing caret in {input:?}"))?;
+                let next = bytes.next().ok_or_else(|| invalid("trailing caret"))?;
                 match next {
                     b'?' => output.push(0x7f),
                     b'@'..=b'_' => output.push(next & 0x1f),
-                    other => {
-                        return Err(format!("unknown control '^{}' in {input:?}", other as char))
-                    }
+                    _ => return Err(invalid("unknown control")),
                 }
             }
             other => output.push(other),
@@ -342,58 +339,64 @@ fn unescape(input: &str) -> Result<Vec<u8>, String> {
 /// entry, so a typo is a build failure rather than a silently dropped
 /// capability.
 pub fn parse() -> Result<Entry, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    parse_in(&admission).map_err(EntryError::message)
+}
+
+/// Reserve the list once, then each string as its line is parsed.
+pub fn parse_in(admission: &impl td_alloc::Reservations) -> Result<Entry, EntryError> {
     let mut names = None;
-    let mut capabilities = Vec::new();
+    let mut capabilities = td_alloc::with_capacity_in(admission, SOURCE.lines().count())?;
     for line in SOURCE.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let invalid = |reason| EntryError::Source(reason, line);
         let mut fields = line.split_whitespace();
         let kind = fields
             .next()
-            .ok_or_else(|| format!("empty capability line {line:?}"))?;
+            .ok_or_else(|| invalid("empty capability line"))?;
         if kind == "name" {
             let rest = line
                 .strip_prefix("name ")
-                .ok_or_else(|| format!("malformed name line {line:?}"))?;
+                .ok_or_else(|| invalid("malformed name line"))?;
             if names.replace(rest.trim()).is_some() {
-                return Err("the source declares two names".into());
+                return Err(invalid("the source declares two names"));
             }
             continue;
         }
         let name = fields
             .next()
-            .ok_or_else(|| format!("capability without a name: {line:?}"))?;
+            .ok_or_else(|| invalid("capability without a name"))?;
         let (table, value) = match kind {
             "bool" => (BOOLEANS, Value::Flag),
             "num" => {
                 let text = fields
                     .next()
-                    .ok_or_else(|| format!("number without a value: {line:?}"))?;
+                    .ok_or_else(|| invalid("number without a value"))?;
                 let parsed = text
                     .parse::<i16>()
-                    .map_err(|_| format!("number {text:?} is not a signed 16-bit value"))?;
+                    .map_err(|_| invalid("expected a signed 16-bit number"))?;
                 if parsed < 0 {
-                    return Err(format!("negative number in {line:?}"));
+                    return Err(invalid("negative number"));
                 }
                 (NUMBERS, Value::Number(parsed))
             }
             "str" => {
                 let text = fields
                     .next()
-                    .ok_or_else(|| format!("string without a value: {line:?}"))?;
-                (STRINGS, Value::Bytes(unescape(text)?))
+                    .ok_or_else(|| invalid("string without a value"))?;
+                (STRINGS, Value::Bytes(unescape_in(admission, text)?))
             }
-            other => return Err(format!("unknown capability kind {other:?}")),
+            _ => return Err(invalid("unknown capability kind")),
         };
-        let index =
-            index_of(table, name).ok_or_else(|| format!("{name:?} is not a {kind} capability"))?;
+        let index = index_of(table, name).ok_or_else(|| invalid("unknown capability"))?;
         let case = fields
             .next()
-            .ok_or_else(|| format!("capability {name:?} names no corpus case"))?;
+            .ok_or_else(|| invalid("missing corpus case"))?;
         if fields.next().is_some() {
-            return Err(format!("trailing text on {line:?}"));
+            return Err(invalid("trailing text"));
         }
         // A capability written twice would silently keep whichever the encoder
         // visited last.
@@ -401,7 +404,7 @@ pub fn parse() -> Result<Entry, String> {
             .iter()
             .any(|existing: &Capability| existing.name == name)
         {
-            return Err(format!("capability {name:?} is declared twice"));
+            return Err(invalid("duplicate capability"));
         }
         capabilities.push(Capability {
             name,
@@ -410,9 +413,9 @@ pub fn parse() -> Result<Entry, String> {
             case,
         });
     }
-    let names = names.ok_or_else(|| "the source declares no name".to_string())?;
+    let names = names.ok_or(EntryError::Invalid("the source declares no name"))?;
     if capabilities.is_empty() {
-        return Err("the source declares no capabilities".into());
+        return Err(EntryError::Invalid("the source declares no capabilities"));
     }
     Ok(Entry {
         names,
@@ -424,6 +427,7 @@ pub fn parse() -> Result<Entry, String> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryError {
     Invalid(&'static str),
+    Source(&'static str, &'static str),
     Storage,
 }
 
@@ -438,6 +442,10 @@ impl EntryError {
         let admission = td_alloc::Alloc::UNLIMITED;
         match self {
             Self::Invalid(reason) => td_alloc::string_in(&admission, reason).unwrap_or_default(),
+            Self::Source(reason, line) => {
+                td_alloc::format_in(&admission, format_args!("{reason}: {line:?}"))
+                    .unwrap_or_default()
+            }
             Self::Storage => String::new(),
         }
     }
@@ -675,7 +683,13 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
 
 /// The compiled entry the recipe installs.
 pub fn entry() -> Result<Vec<u8>, String> {
-    compile(&parse()?)
+    let admission = td_alloc::Alloc::UNLIMITED;
+    entry_in(&admission).map_err(EntryError::message)
+}
+
+/// Share the caller's allowance across parsing and encoding.
+pub fn entry_in(admission: &impl td_alloc::Reservations) -> Result<Vec<u8>, EntryError> {
+    compile_in(admission, &parse_in(admission)?)
 }
 
 /// The store-relative path the entry is installed at. ncurses looks a terminal
@@ -802,6 +816,26 @@ mod tests {
             let unique: BTreeSet<&str> = table.iter().copied().collect();
             assert_eq!(unique.len(), table.len(), "a capability name is repeated");
         }
+    }
+
+    #[test]
+    fn the_source_and_encoder_share_one_allowance() {
+        let strings = parsed()
+            .capabilities
+            .iter()
+            .filter(|cap| matches!(&cap.value, Value::Bytes(bytes) if !bytes.is_empty()))
+            .count();
+        let attempts = strings + 2;
+        for limit in 0..attempts {
+            assert_eq!(
+                entry_in(&td_alloc::Alloc::new(limit)),
+                Err(EntryError::Storage)
+            );
+        }
+        assert_eq!(
+            entry_in(&td_alloc::Alloc::new(attempts)).unwrap(),
+            entry().unwrap()
+        );
     }
 
     #[test]
@@ -950,6 +984,7 @@ mod tests {
 
     #[test]
     fn source_escapes_decode_to_the_bytes_they_name() {
+        let unescape = |text| unescape_in(&td_alloc::Alloc::new(1), text);
         assert_eq!(unescape(r"\E[1m").unwrap(), b"\x1b[1m");
         assert_eq!(unescape("^G").unwrap(), b"\x07");
         assert_eq!(unescape("^?").unwrap(), b"\x7f");
