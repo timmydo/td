@@ -709,16 +709,32 @@ fn finish_fetch(mut fetch: std::process::Child, id: &str) -> Vec<u8> {
 
 #[test]
 #[ignore = "requires host Git"]
-fn extend_a_migrated_branch_through_a_checkpoint() {
+fn extend_a_topic_through_a_checkpoint() {
     let scratch = TempDir::new("forge-series").unwrap();
     let root = scratch.path();
     let url = format!("file://{}/repo", root.display());
     let topic = "refs/heads/work/topic";
     git(root, &["init", "--object-format=sha1", "-b", "main"]);
-    git(root, &["commit", "--allow-empty", "-m", "initial"]);
+    let db = Database::start();
+    assert!(Command::new(SERVER)
+        .env("TD_FORGE_RUN", db.run())
+        .current_dir(root)
+        .args(["init", "repo", "sha1"])
+        .status()
+        .unwrap()
+        .success());
+    let push = || {
+        git(root, &["commit", "--allow-empty", "-m", "next"]);
+        git_run(
+            root,
+            &["push", RECEIVE, &url, "HEAD:refs/heads/work/topic"],
+            db.run(),
+        );
+    };
+    push();
     let initial = git(root, &["rev-parse", "HEAD"]);
-    let pack = git_bytes(root, &["pack-objects", "--stdout", "--all"]);
-    let db = Database::upgrade_v1(root, topic, initial.trim(), &pack);
+    let original = packs(root).pop().unwrap();
+    let pack = fs::read(&original).unwrap();
     for (command, expected) in [
         ("show-ref", format!("{} {topic}\n", initial.trim())),
         ("ref-log", format!("1 {topic} - {initial}")),
@@ -738,15 +754,6 @@ fn extend_a_migrated_branch_through_a_checkpoint() {
         &["clone", "--bare", "--no-local", UPLOAD_TOPIC, &url, "early"],
         db.run(),
     );
-    let push = || {
-        git(root, &["commit", "--allow-empty", "-m", "next"]);
-        git_run(
-            root,
-            &["push", RECEIVE, &url, "HEAD:refs/heads/work/topic"],
-            db.run(),
-        );
-    };
-    let original = packs(root).pop().unwrap();
     for _ in 0..64 {
         push();
     }

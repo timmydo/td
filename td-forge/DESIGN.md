@@ -226,19 +226,10 @@ running store between copies of that directory. The name detects
 accidental pairing with another store, but a restored copy retains the
 same ID.
 
-The forge client requires the exact schema. Pause forge sessions and
-take a backup before upgrading the running server's store. Start at
-its current version and advance one version at a time. Run the following
-pair for each step. Substitute `schema/v2.tdb` for `forge.tdb` to reach
-version 2 and `schema/v3.tdb` to reach version 3. Use the pair as written
-to reach version 4. Existing version 1 branches and events keep their
-complete packs with series zero. Version 4 changes only the parts query.
-Check both commands for success at each step before resuming.
-
-```sh
-"$db" prepare --run "$TD_FORGE_RUN" --schema "$src/td-forge/forge.tdb"
-"$db" activate --run "$TD_FORGE_RUN"
-```
+The client requires the exact `forge.tdb` compiled into it. During
+development, edit this single schema in place and create a fresh test
+store when it changes. Defer migrations until a deployed store needs
+to retain its data across a schema change.
 
 Writers check names, leases and the proposed namespace against a
 consistent snapshot of at most 1,024 live branches. They disconnect

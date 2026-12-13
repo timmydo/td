@@ -1,4 +1,4 @@
-store forge version 4;
+store forge version 1;
 
 role forge;
 abort moved = 1;
