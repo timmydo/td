@@ -3,7 +3,7 @@ name = "td-mta-pg2db"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Offline converter of the mail store from PostgreSQL into a td-db logical export"
+description = "Offline converter of the mail store from PostgreSQL into a td-db logical export, and its comparison with the imported store"
 
 # Own workspace root, so cargo behaves the same from the main checkout as
 # from a worktree nested under it.
@@ -20,6 +20,9 @@ td-db-server = { path = "../td-db-server" }
 td-mta-schema = { path = "../td-mta-schema" }
 td-postgres = { path = "../td-postgres" }
 td-primitives = { path = "../td-primitives" }
+
+[dev-dependencies]
+td-fs = { path = "../td-fs" }
 
 [lints.rust]
 unsafe_code = "forbid"

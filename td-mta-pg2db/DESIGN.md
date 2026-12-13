@@ -14,6 +14,8 @@ converter applies it and how its result is checked.
 ```text
 td-mta-pg2db convert --socket FILE --user NAME --database NAME
                      --password-file FILE --out FILE [--memory MIB]
+td-mta-pg2db compare --socket FILE --user NAME --database NAME
+                     --password-file FILE --store FILE [--memory MIB]
 ```
 
 `--socket` is the PostgreSQL Unix socket file itself; the login is SCRAM
@@ -24,8 +26,11 @@ process's td-alloc budget (default 1 GiB).
 `convert` writes a new file (created exclusively, mode 0600) and ends
 its PostgreSQL session before syncing the file and its directory; it
 removes the file on any failure, the session's end included, so an
-export that exists is whole. It prints each table's row count, the blob count and bytes,
-and the export's state digest and SHA-256.
+export that exists is whole. It prints each table's row count, the
+blob count and bytes, and the export's state digest and SHA-256.
+
+`compare` takes a store no server serves, typically the one `import`
+just built, and exits non-zero naming the first difference.
 
 ## The source
 
@@ -161,6 +166,31 @@ exact.
    bytes (`cmp`).
 3. Every body is held to `blobs.digest` and its length in the digest
    pass, and every blob's bytes to its id in the write pass.
+4. `compare`, a second code path. It opens PostgreSQL and holds its
+   ledger first, then reads the store back through td-db-server's own
+   exporter (`logical::export_store`, to a scratch file beside the
+   store named for the process, created exclusively and removed
+   afterwards only if this run made it) and td-db's reader, the store's
+   schema required to be td-mta-schema's.
+   PostgreSQL is read through `compare::QUERIES`, one statement per
+   td-db table written apart from the mapping walk: PostgreSQL itself
+   does each transform (a blob as `sha256` of its value or of its
+   chunks' `string_agg`, a flag as a boolean, a lease as
+   `ceil(extract(epoch) * 1000)`, the imports key hashed, summary
+   fields by `unnest WITH ORDINALITY`). Each value is decoded by the
+   td-db column's type alone and compared with the store's. The counts
+   of tables and rows are printed, and the first difference names the
+   table, row, column and both values.
+
+   `mailbox_counts` is compared with MAILBOXES' own `counts`
+   aggregates and joins (`COUNTS_SQL` keeps the text of
+   `postgres_mailboxes.rs`'s aggregates and joins), grouped by account
+   and mailbox instead of one account's selected mailboxes, and
+   without its read-time
+   `valid` column, which needs a snapshot's sequence no stored row
+   carries. `mailbox_threads` is compared with the same joins grouped
+   by thread. So the counters are checked against what td-mta computed,
+   not against the converter's own rules.
 
 ## Memory
 
@@ -183,7 +213,7 @@ body is streamed a page of 64 chunks at a time and never held whole.
   boundaries (no membership, `$seen` and `$draft`, one thread in two
   mailboxes, two accounts sharing ids, disorder, a count at and past
   the limit); integer narrowing and lease rounding at their edges; blob
-  settling.
+  settling; compare's statements cover every table.
 
 ## Cutover
 
@@ -195,8 +225,8 @@ The converter assumes, and the cutover procedure must provide:
   td-mta first, a newer one needs this crate and td-mta-schema moved
   with it;
 - `td-db-server import` without `--schema` (the export carries
-  td-mta-schema's source), then `verify`; import leaves td-db's store
-  barrier (td-db `DESIGN.md` section 17) set, which the operator
-  clears before td-mta serves from it;
+  td-mta-schema's source), then `verify` and `compare`; import leaves
+  td-db's store barrier (td-db `DESIGN.md` section 17) set, which the
+  operator clears before td-mta serves from it;
 - the service bindings (`td_mta_service`) present when the deployment
   uses them, since their absence converts as empty.

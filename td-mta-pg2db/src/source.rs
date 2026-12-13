@@ -5,7 +5,9 @@
 use crate::error::Error;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use td_postgres::{connect_unix, Client, Config, DecodeError, Encode, Limits, RowRef, Socket};
+use td_postgres::{
+    connect_unix, Client, Config, DecodeError, Encode, Limits, RowRef, Rows, Socket,
+};
 
 /// How to reach the store: its socket file (`.s.PGSQL.5432`), the
 /// login and the database. td-postgres logs in with SCRAM-SHA-256 only.
@@ -93,6 +95,26 @@ impl Source {
         Ok(rows.len())
     }
 
+    /// Whether the service schema, which td-mta's deployment makes, has
+    /// a table: `plan::check_source`'s rule, so that convert and compare
+    /// agree on when the service tables are empty.
+    pub fn service(&mut self) -> Result<bool, Error> {
+        let mut there = false;
+        self.query(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'td_mta_service' AND c.relkind IN ('r', 'p'))",
+            &[],
+            &mut |r| {
+                there = r
+                    .get::<bool>(0)
+                    .map_err(|_| Error::Schema("a catalog row"))?;
+                Ok(())
+            },
+        )?;
+        Ok(there)
+    }
+
     /// End the snapshot.
     pub fn close(mut self) -> Result<(), Error> {
         self.client.rollback(soon())?;
@@ -145,6 +167,76 @@ fn fetch_all(
         if rows.len() < batch as usize {
             return Ok(());
         }
+    }
+}
+
+/// A statement's rows a batch at a time, a row at a time on demand.
+pub struct Cursor {
+    rows: Option<Rows>,
+    at: usize,
+    batch: u32,
+    done: bool,
+}
+
+impl Cursor {
+    /// Declare the cursor over `sql`; one is open at a time.
+    pub fn open(src: &mut Source, sql: &str, batch: u32) -> Result<Self, Error> {
+        if batch == 0 {
+            return Err(Error::Plan("a cursor fetching no rows"));
+        }
+        src.declare.clear();
+        src.declare
+            .put("DECLARE pg2db_compare NO SCROLL CURSOR FOR ")?;
+        src.declare.put(sql)?;
+        src.client.execute(src.declare.as_str()?, &[], soon())?;
+        Ok(Self {
+            rows: None,
+            at: 0,
+            batch,
+            done: false,
+        })
+    }
+
+    /// Move to the next row, fetching a batch when the last is spent:
+    /// false once there is none.
+    pub fn advance(&mut self, src: &mut Source) -> Result<bool, Error> {
+        if let Some(rows) = &self.rows {
+            if self.at + 1 < rows.len() {
+                self.at += 1;
+                return Ok(true);
+            }
+            if rows.len() < self.batch as usize {
+                self.done = true;
+            }
+        }
+        if self.done {
+            self.rows = None;
+            return Ok(false);
+        }
+        let mut text = [0u8; 64];
+        let fetch = td_alloc::format_into(
+            &mut text,
+            format_args!("FETCH {} FROM pg2db_compare", self.batch),
+        )
+        .map_err(|_| Error::Plan("a fetch"))?;
+        let rows = src.client.query(fetch, &[], soon())?;
+        self.at = 0;
+        let any = !rows.is_empty();
+        if !any {
+            self.done = true;
+        }
+        self.rows = any.then_some(rows);
+        Ok(any)
+    }
+
+    /// The current row.
+    pub fn row(&self) -> Option<RowRef<'_>> {
+        self.rows.as_ref()?.row(self.at)
+    }
+
+    pub fn close(self, src: &mut Source) -> Result<(), Error> {
+        src.client.execute("CLOSE pg2db_compare", &[], soon())?;
+        Ok(())
     }
 }
 

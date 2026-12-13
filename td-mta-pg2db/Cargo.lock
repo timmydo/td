@@ -71,6 +71,7 @@ dependencies = [
  "td-db",
  "td-db-client",
  "td-db-server",
+ "td-fs",
  "td-mta-schema",
  "td-postgres",
  "td-primitives",

@@ -1,23 +1,28 @@
 #![forbid(unsafe_code)]
 //! td-mta-pg2db: convert td-mta's PostgreSQL store into a td-db
-//! logical export (DESIGN.md).
+//! logical export, and compare an imported store with PostgreSQL
+//! (DESIGN.md).
 
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 use td_mta_pg2db::source::Login;
-use td_mta_pg2db::{convert, Error};
+use td_mta_pg2db::{compare, convert, Error};
 
 const USAGE: &str = "usage:
   td-mta-pg2db convert --socket FILE --user NAME --database NAME --password-file FILE
                        --out FILE [--memory MIB]
+  td-mta-pg2db compare --socket FILE --user NAME --database NAME --password-file FILE
+                       --store FILE [--memory MIB]
 
 convert reads one snapshot of td-mta's PostgreSQL store, which must be at
 exactly the schema version td-mta-schema maps, and writes a td-db logical
 export to a new file (td-db-server import builds a store from it).
---socket names the PostgreSQL socket file itself (.s.PGSQL.5432); the
-login is SCRAM.";
+compare reads the store, which no server serves, back through td-db's
+exporter and compares every table with PostgreSQL value by value, and
+the mailbox counters with PostgreSQL's own aggregate. --socket names the
+PostgreSQL socket file itself (.s.PGSQL.5432); the login is SCRAM.";
 
 /// A password file's bytes at most.
 const PASSWORD_MAX: usize = 4096;
@@ -29,6 +34,7 @@ struct Args {
     database: Option<OsString>,
     password_file: Option<OsString>,
     out: Option<OsString>,
+    store: Option<OsString>,
     memory: Option<usize>,
 }
 
@@ -42,6 +48,7 @@ fn parse() -> Result<Args, &'static str> {
         database: None,
         password_file: None,
         out: None,
+        store: None,
         memory: None,
     };
     while let Some(flag) = it.next() {
@@ -52,6 +59,7 @@ fn parse() -> Result<Args, &'static str> {
             Some("--database") => &mut a.database,
             Some("--password-file") => &mut a.password_file,
             Some("--out") => &mut a.out,
+            Some("--store") => &mut a.store,
             Some("--memory") => {
                 if a.memory.is_some() {
                     return Err("a flag given twice");
@@ -119,7 +127,7 @@ impl From<Error> for Fail {
 }
 
 fn run(a: &Args) -> Result<(), Fail> {
-    if a.command.to_str() != Some("convert") {
+    if !matches!(a.command.to_str(), Some("convert" | "compare")) {
         return Err(Fail::Usage("an unknown command"));
     }
     let socket = Path::new(a.socket.as_deref().ok_or("--socket")?);
@@ -139,6 +147,9 @@ fn run(a: &Args) -> Result<(), Fail> {
     let mut line = |args: std::fmt::Arguments<'_>| println!("{args}");
     match a.command.to_str() {
         Some("convert") => {
+            if a.store.is_some() {
+                return Err(Fail::Usage("convert takes no --store"));
+            }
             let out = Path::new(a.out.as_deref().ok_or("--out")?);
             let c = convert::convert(&login, out, memory, &mut line)?;
             let mut hex = [0u8; 64];
@@ -153,6 +164,18 @@ fn run(a: &Args) -> Result<(), Fail> {
                 c.encoded.counts.rows,
                 c.encoded.counts.blobs,
                 c.encoded.bytes
+            );
+            Ok(())
+        }
+        Some("compare") => {
+            if a.out.is_some() {
+                return Err(Fail::Usage("compare takes no --out"));
+            }
+            let store = Path::new(a.store.as_deref().ok_or("--store")?);
+            let c = compare::compare(&login, store, memory, &mut line)?;
+            println!(
+                "same: {} tables, {} rows, {} mailbox counters compared",
+                c.tables, c.rows, c.counters
             );
             Ok(())
         }

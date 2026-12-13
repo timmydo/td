@@ -1,6 +1,7 @@
 //! The mapping's plan against td-mta-schema's `SCHEMA`, the pinned
 //! migration checksums' shape, the derived counters' rules at their
-//! boundaries, the value transforms' edges, and the blob list.
+//! boundaries, the value transforms' edges, the blob list, and
+//! compare's statements against the schema.
 
 use crate::blobs::{Blobs, Locator};
 use crate::convert::{ceil_ms, narrow, Ctx, DEFAULT_MEMORY};
@@ -366,4 +367,54 @@ fn one_id_of_two_lengths_is_refused() {
     b.add(&[3; 32], 30, at(0)).unwrap();
     b.add(&[3; 32], 31, at(1)).unwrap();
     assert!(matches!(b.settle(), Err(Error::Blob(..))));
+}
+
+/// compare's scratch export is named for the process and removed only
+/// once this run made it: a file already there is left alone.
+#[test]
+fn compare_removes_only_the_scratch_it_made() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = td_fs::TempDir::new("pg2db-scratch").unwrap();
+    let store = dir.path().join("store");
+    let s = crate::compare::Scratch::of(&store).unwrap();
+    let name = s.path().as_os_str().as_bytes().to_vec();
+    let want = format!("{}.pg2db-compare.{}", store.display(), std::process::id());
+    assert_eq!(name, want.as_bytes());
+    std::fs::write(s.path(), b"another run's").unwrap();
+    drop(s);
+    assert_eq!(std::fs::read(&want).unwrap(), b"another run's");
+    // The exporter refuses a store that is not there, says why, and
+    // leaves the file it did not make.
+    let mut s = crate::compare::Scratch::of(&store).unwrap();
+    let mut said = String::new();
+    let r = crate::compare::export_to(&store, &mut s, &mut |a| said.push_str(&a.to_string()));
+    assert!(matches!(r, Err(Error::Io(..))), "{r:?}");
+    assert!(said.starts_with("export the store: "), "{said}");
+    drop(s);
+    assert!(std::path::Path::new(&want).exists());
+    // A path of PATH_MAX with its suffix is the bound.
+    let long = std::path::PathBuf::from("/".repeat(4096 - want.len() + store.as_os_str().len()));
+    assert!(crate::compare::Scratch::of(&long).is_err());
+}
+
+#[test]
+fn compare_reads_every_td_db_table_once() {
+    let cx = ctx();
+    let names: Vec<&str> = crate::compare::QUERIES.iter().map(|(n, _)| *n).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(names, sorted, "QUERIES in name order, each once");
+    let mut tables: Vec<&str> = cx
+        .schema
+        .tables()
+        .iter()
+        .map(|t| cx.schema.text(t.name))
+        .collect();
+    tables.sort_unstable();
+    assert_eq!(names, tables);
+    for (n, q) in crate::compare::QUERIES {
+        assert!(q.starts_with("SELECT "), "{n}");
+        assert!(q.contains(" ORDER BY ") || *n == "store_identity", "{n}");
+    }
 }

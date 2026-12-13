@@ -1,9 +1,9 @@
-//! Why a conversion stopped. Nothing here allocates:
+//! Why a conversion or a comparison stopped. Nothing here allocates:
 //! names are the schemas' own `'static` text.
 
 use core::fmt;
 
-/// Why a conversion stopped.
+/// Why a conversion or a comparison stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// PostgreSQL failed or refused a statement.
@@ -23,12 +23,16 @@ pub enum Error {
     Blob(&'static str, &'static str, u64),
     /// td-db's encoder or reader refused.
     Store(td_db::error::Error),
+    /// The export read back refused.
+    Export(td_db::export::ExportError),
     /// The memory budget is spent: `--memory` is the remedy.
     Memory,
     /// A file operation failed.
     Io(&'static str, std::io::ErrorKind),
     /// The mapping itself is inconsistent with the td-db schema: a bug.
     Plan(&'static str),
+    /// The comparison found a difference, said before this is returned.
+    Differs,
 }
 
 impl From<td_postgres::Error> for Error {
@@ -61,9 +65,11 @@ impl fmt::Display for Error {
             Error::Row(t, m, n) => write!(f, "{t}: row {n}: {m}"),
             Error::Blob(t, m, n) => write!(f, "{t}: row {n}: {m}"),
             Error::Store(e) => write!(f, "td-db: {e}"),
+            Error::Export(e) => write!(f, "{e}"),
             Error::Memory => f.write_str("the memory budget is spent: raise --memory"),
             Error::Io(what, k) => write!(f, "{what}: {k}"),
             Error::Plan(m) => write!(f, "the mapping does not fit the td-db schema: {m}"),
+            Error::Differs => f.write_str("the store differs from PostgreSQL"),
         }
     }
 }
