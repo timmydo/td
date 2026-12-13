@@ -57,7 +57,7 @@ use td_alloc as allocation;
 
 pub mod atlas;
 pub mod charts;
-pub mod chrome;
+pub use td_widgets::chrome;
 pub mod client;
 pub mod clipboard;
 mod clipboard_text;
@@ -95,7 +95,7 @@ pub mod hint;
 pub use td_keyboard::{keyboard, repeat, xkb};
 pub mod keys;
 pub use td_draw::links;
-pub mod list_model;
+pub use td_widgets::list_model;
 pub mod menus;
 pub mod messages;
 pub mod notices;

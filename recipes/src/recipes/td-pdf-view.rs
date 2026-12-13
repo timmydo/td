@@ -20,6 +20,7 @@ pub fn recipe() -> Recipe {
             "td-compositor",
             "td-coverage",
             "td-draw",
+            "td-widgets",
             "td-keyboard",
             "td-encoding",
             "td-font",
@@ -93,6 +94,7 @@ mod tests {
                 "td-std",
                 "td-test-compositor",
                 "td-ui",
+                "td-widgets",
             ]
         );
         assert!(!lock.contains("source = "));

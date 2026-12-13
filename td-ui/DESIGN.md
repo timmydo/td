@@ -256,23 +256,23 @@ it, as a Cargo path dependency resolved offline from the checkout. It is not
 a runtime library, a plugin host or a general Wayland toolkit, and it does
 not claim third-party toolkit compatibility. Its themes are palettes
 compiled in, chosen by name; a user cannot define one. It carries
-no foreign payload and no external crate. Its manifest names seven td
+no foreign payload and no external crate. Its manifest names eight td
 siblings, td-alloc, td-coverage, td-draw, td-encoding, td-font,
-td-keyboard and td-pixels. Its confinement tests pin the lock to the
-toolkit, those seven siblings and their td-math and td-std dependencies.
+td-keyboard, td-pixels and td-widgets. Its confinement tests pin the lock to the
+toolkit, those eight siblings and their td-math and td-std dependencies.
 
 A consumer names it as `td-ui = { path = "../td-ui" }`. That is the one
 sibling-dependency spelling `builder/src/affected.rs` admits, and the
 consumer's lock then lists exactly its own package, td-ui and td-ui's
 own siblings (td-alloc, td-coverage, td-draw, td-encoding, td-font,
-td-keyboard, td-math, td-pixels, td-std), and any
+td-keyboard, td-math, td-pixels, td-std, td-widgets), and any
 other td crate it names the same way (td-news, td-mail and td-agent also
 name td's shared library crates, td-json, td-toml and td-fetch-client
 among them). A program that depends on td-ui is built by a cargo recipe
 that stages sibling source trees (`local_source_trees`, the td-net
 shape); a flat-staged direct-rustc recipe cannot link a second crate.
 td-portal, td-taskmgr, td-editor, td-news, td-mail, td-review, td-agent,
-td-setup, td-mixer and td-term are built that way. Each stages `td-ui`,
+td-setup, td-mixer and td-term are built that way. Each stages `td-ui`, `td-widgets` (shared controls),
 `td-keyboard` (XKB, translation and repeat), `td-draw` (drawing
 commands, fixed-cell and hint runs, and palette roles),
 `td-encoding` (the control protocol’s hex and framing codecs), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
@@ -293,6 +293,10 @@ realized-output check.
 The crate's `pub` items are the whole contract. Consumers use them through
 `td_ui::` paths and nothing else; a consumer's confinement tests pin which
 of its own files may name each module.
+
+The toolkit reexports `chrome` and `list_model` from the no_std
+`td-widgets` crate. These controls take geometry, events and drawing
+sinks from their callers. The toolkit owns the display connection.
 
 - `CELL_WIDTH`, `CELL_HEIGHT`: the 8x16 bitmap cell. `font::pinned` is held
   to them by a test.

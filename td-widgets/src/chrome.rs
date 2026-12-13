@@ -1,4 +1,4 @@
-//! The chrome bands td-owned windows share, over `raster`: the menu bar
+//! The chrome bands td-owned windows share, over `td-draw`: the menu bar
 //! with its panel, a wrapped text block, a tab strip, a button strip, a
 //! slider, a status row (one line, or segments), a scrolling list and a
 //! single-line text entry.
@@ -7,11 +7,11 @@
 //! that streams the complete band inside a damage rectangle. Nothing
 //! here reads a clock, a file or the environment.
 
-use crate::raster::{
-    hint_run, text_run, Draw, GlyphStyle, Primitive, Rect, Scale, Scrollbar, Surface, BORDER,
-    CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER, SELECTED, WARNING,
+use td_draw::palette::{
+    BORDER, CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER, SELECTED, WARNING,
 };
-use crate::{hint, CELL_HEIGHT, CELL_WIDTH};
+use td_draw::{hint, hint_run, text_run, Draw, GlyphStyle, Primitive, Rect, Scrollbar, Surface};
+use td_font::prose::{Scale, CELL_HEIGHT, CELL_WIDTH};
 
 /// A chrome row in font pixels: the bar's, a tab's, a panel row's and the
 /// status row's.
@@ -571,7 +571,7 @@ impl<'a> Buttons<'a> {
         damage: Rect,
         sink: &mut dyn FnMut(Draw),
     ) {
-        self.emit_hinted(states, std::iter::empty(), damage, sink);
+        self.emit_hinted(states, core::iter::empty(), damage, sink);
     }
 
     /// `emit` with a hint under each button's caption from `hints`, in

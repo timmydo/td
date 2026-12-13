@@ -93,4 +93,14 @@ dependencies = [
  "td-font",
  "td-keyboard",
  "td-pixels",
+ "td-widgets",
+]
+
+[[package]]
+name = "td-widgets"
+version = "0.1.0"
+dependencies = [
+ "td-draw",
+ "td-encoding",
+ "td-font",
 ]

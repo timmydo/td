@@ -12,7 +12,7 @@ use crate::types::Recipe;
 /// crypto mounts engine's SHA-256, so those trees are staged beside it, with
 /// td-tpm and td-fido, the TPM and FIDO2 client crates td-secret depends on
 /// by path. Its lock lists only td-pass, td-secret, td-tpm, td-fido and
-/// td-ui with td-ui's td-alloc, td-draw, td-keyboard, td-encoding, td-coverage, td-pixels, td-font, td-math and td-std,
+/// td-ui with td-ui's td-alloc, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and td-std,
 /// and the dev-only td-fs
 /// and td-test-compositor, so the closure is std
 /// and the vendor set is empty; the binary is
@@ -28,6 +28,7 @@ pub fn recipe() -> Recipe {
             "td-secret",
             "td-alloc",
             "td-draw",
+            "td-widgets",
             "td-keyboard",
             "td-encoding",
             "td-ui",
@@ -74,6 +75,7 @@ mod tests {
                     "td-secret",
                     "td-alloc",
                     "td-draw",
+                    "td-widgets",
                     "td-keyboard",
                     "td-encoding",
                     "td-ui",

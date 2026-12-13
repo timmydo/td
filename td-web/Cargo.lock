@@ -270,6 +270,7 @@ dependencies = [
  "td-font",
  "td-keyboard",
  "td-pixels",
+ "td-widgets",
 ]
 
 [[package]]
@@ -309,6 +310,15 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-std",
+]
+
+[[package]]
+name = "td-widgets"
+version = "0.1.0"
+dependencies = [
+ "td-draw",
+ "td-encoding",
+ "td-font",
 ]
 
 [[package]]

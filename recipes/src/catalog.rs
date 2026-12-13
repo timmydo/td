@@ -777,6 +777,7 @@ mod tests {
                 "td-vtpm",
                 "td-web",
                 "td-webp",
+                "td-widgets",
                 "td-woff",
             ]
         );

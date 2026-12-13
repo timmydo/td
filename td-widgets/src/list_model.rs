@@ -6,9 +6,9 @@
 //! change, the consumer says which position its selected item now holds.
 
 use crate::chrome::{Item, List};
-use crate::driven::PointerPhase;
-use crate::raster::{Draw, Rect, Scrollbar};
-use std::ops::Range;
+use core::ops::Range;
+use td_draw::{Draw, Rect, Scrollbar};
+use td_encoding::control::driven::PointerPhase;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
@@ -276,7 +276,8 @@ impl ListModel {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::raster::{Scale, Surface};
+    use td_draw::Surface;
+    use td_font::prose::Scale;
 
     /// A list showing `rows` rows.
     fn list(rows: usize) -> List {
@@ -600,7 +601,7 @@ mod tests {
         let mut model = filled(5, list);
         let labels = ["a", "b", "c", "d", "e"];
         let items = |range: Range<usize>| {
-            labels[range].iter().map(|label| Item {
+            labels.get(range).unwrap().iter().map(|label| Item {
                 label,
                 meta: "",
                 enabled: true,

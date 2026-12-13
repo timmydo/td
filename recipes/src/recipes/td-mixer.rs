@@ -6,7 +6,7 @@ use crate::types::Recipe;
 /// td-ui mounts the compositor's font reader, its pinned Unifont face and
 /// its Wayland wire codec by relative `#[path]` and embeds the licence
 /// notices under `td-compositor/assets`, so that tree is staged beside
-/// them. Its lock lists only itself, those three and td-ui's td-draw, td-keyboard, td-encoding, td-coverage,
+/// them. Its lock lists only itself, those three and td-ui's td-draw, td-keyboard, td-widgets, td-encoding, td-coverage,
 /// td-font, td-math and
 /// td-std, so the closure is std
 /// and the vendor set is empty; the binary is linked fully static. The
@@ -20,6 +20,7 @@ pub fn recipe() -> Recipe {
             "td-alloc",
             "td-pulse",
             "td-draw",
+            "td-widgets",
             "td-keyboard",
             "td-encoding",
             "td-ui",
@@ -54,6 +55,7 @@ mod tests {
                     "td-alloc",
                     "td-pulse",
                     "td-draw",
+                    "td-widgets",
                     "td-keyboard",
                     "td-encoding",
                     "td-ui",

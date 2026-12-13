@@ -1,0 +1,8 @@
+//! Display-independent widgets for td's graphical applications.
+//! Callers supply events and geometry and consume clipped draw commands.
+//! The public toolkit reexports these modules through td-ui.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+pub mod chrome;
+pub mod list_model;

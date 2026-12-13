@@ -44,6 +44,7 @@ pub fn recipe() -> Recipe {
             "td-svg-paint",
             "td-alloc",
             "td-draw",
+            "td-widgets",
             "td-keyboard",
             "td-encoding",
             "td-ui",
@@ -105,6 +106,7 @@ mod tests {
                 "td-svg-paint".into(),
                 "td-alloc".into(),
                 "td-draw".into(),
+                "td-widgets".into(),
                 "td-keyboard".into(),
                 "td-encoding".into(),
                 "td-ui".into(),
@@ -180,6 +182,7 @@ mod tests {
                 "td-url",
                 "td-web",
                 "td-webp",
+                "td-widgets",
                 "td-woff",
             ]
         );

@@ -6,7 +6,7 @@ use crate::types::Recipe;
 /// Wayland wire codec by relative `#[path]`, and embeds the licence notices under
 /// `td-compositor/assets` by `include_str!`, so both sibling trees are staged beside td-editor and
 /// cargo compiles exactly what the crate names: the td-taskmgr shape. Its lock lists only itself,
-/// td-calendar, td-civil, td-remote, td-ui (with its td-alloc, td-draw, td-keyboard, td-encoding, td-coverage, td-pixels, td-font, td-math and
+/// td-calendar, td-civil, td-remote, td-ui (with its td-alloc, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and
 /// td-std), td-fs (td-remote's, and the PATH lookup its tests use) and td-test-compositor, the
 /// native harness its tests use (each staged too: cargo reads a dev-dependency to resolve the
 /// lock), so the closure is std and the vendor set is empty; the binary is linked fully static, as
@@ -22,6 +22,7 @@ pub fn recipe() -> Recipe {
             "td-remote",
             "td-alloc",
             "td-draw",
+            "td-widgets",
             "td-keyboard",
             "td-encoding",
             "td-ui",
@@ -59,6 +60,7 @@ mod tests {
                 "td-remote".to_string(),
                 "td-alloc".to_string(),
                 "td-draw".to_string(),
+                "td-widgets".to_string(),
                 "td-keyboard".to_string(),
                 "td-encoding".to_string(),
                 "td-ui".to_string(),

@@ -48,6 +48,7 @@ pub fn recipe() -> Recipe {
             "td-std",
             "td-alloc",
             "td-draw",
+            "td-widgets",
             "td-keyboard",
             "td-ui",
             "td-font",
@@ -110,6 +111,7 @@ mod tests {
                 "td-std".into(),
                 "td-alloc".into(),
                 "td-draw".into(),
+                "td-widgets".into(),
                 "td-keyboard".into(),
                 "td-ui".into(),
                 "td-font".into(),
@@ -180,6 +182,7 @@ mod tests {
                 "td-ui",
                 "td-url",
                 "td-webp",
+                "td-widgets",
             ]
         );
         assert!(!lock.contains("source = "));

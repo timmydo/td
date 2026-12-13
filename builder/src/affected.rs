@@ -1732,6 +1732,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         "td-jpeg/",
         "td-json/",
         "td-keyboard/",
+        "td-widgets/",
         "td-kv/",
         "td-regex/",
         "td-remote/",
@@ -2959,7 +2960,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // a td-taskmgr/td-editor sibling, and every one of those identities is
     // re-derived live too.
     assert_no_preflight!("td-ui/src/raster.rs", "local-source-roster");
-    assert_no_preflight!("td-ui/src/chrome.rs", "local-source-roster");
+    assert_no_preflight!("td-widgets/src/chrome.rs", "local-source-roster");
     assert_no_preflight!("td-ui/Cargo.toml", "local-source-roster");
     assert_no_preflight!("td-ui/DESIGN.md", "local-source-roster");
     assert_no_preflight!("td-seatd/src/main.rs", "local-source-roster");
@@ -3045,6 +3046,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "td-jpeg/src/lib.rs",
         "td-json/src/lib.rs",
         "td-keyboard/src/lib.rs",
+        "td-widgets/src/lib.rs",
         "td-kv/src/lib.rs",
         "td-regex/src/lib.rs",
         "td-remote/src/lib.rs",
