@@ -173,7 +173,7 @@ pub fn mailboxes(value: &Json, binding: Binding) -> Result<Mailboxes<'_>, Error>
         .get("list")
         .and_then(Json::as_array)
         .ok_or(Error::Invalid)?;
-    if values.len() > crate::postgres_mailboxes::MAX_MAILBOXES {
+    if values.len() > crate::storage::mailboxes::MAX_MAILBOXES {
         return Err(Error::Capacity);
     }
     let mut list = Vec::new();
@@ -419,7 +419,7 @@ mod tests {
             .unwrap()
             .clone();
         *excessive.get_mut("list").unwrap() =
-            Json::Arr(vec![item; crate::postgres_mailboxes::MAX_MAILBOXES + 1]);
+            Json::Arr(vec![item; crate::storage::mailboxes::MAX_MAILBOXES + 1]);
         assert_eq!(
             mailboxes(&excessive, binding()).err(),
             Some(Error::Capacity)

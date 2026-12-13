@@ -2,8 +2,8 @@
 use crate::{
     config::endpoint::Origin,
     ids::{AccountId, MailboxId},
-    postgres_replica_source::Source,
     replica_source::MailboxPage,
+    storage::replica_source::Source,
     sync::{DataState, DataType},
 };
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

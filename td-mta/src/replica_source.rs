@@ -1,7 +1,7 @@
 //! Passive replica source responses; validated data grants no local publication authority.
 use crate::{
     ids::{AccountId, EmailId, StoreEpoch},
-    postgres_read::{ReplicaInventoryCursor, MAX_REPLICA_INVENTORY_PAGE},
+    storage::read::{ReplicaInventoryCursor, MAX_REPLICA_INVENTORY_PAGE},
     sync::{DataState, DataType},
     wire,
 };
@@ -287,8 +287,8 @@ pub fn metadata<'a>(
     requested: &[EmailId],
     bounds: Bounds,
 ) -> Result<Metadata<'a>, Error> {
-    if requested.len() > crate::postgres_body::MAX_METADATA_IDS
-        || bounds.body_bytes > crate::postgres_body::MAX_BODY_BYTES
+    if requested.len() > crate::storage::body::MAX_METADATA_IDS
+        || bounds.body_bytes > crate::storage::body::MAX_BODY_BYTES
         || bounds.values_per_email == 0
         || bounds.values_per_email > MAX_VALUES_PER_EMAIL
     {

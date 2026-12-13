@@ -3,14 +3,12 @@ use crate::{
     config::endpoint::Origin,
     ids::{AccountId, StoreEpoch},
     outbound_http::Client,
-    postgres_probe::{self, Request},
-    postgres_replica_apply::{self, Publisher},
-    postgres_replica_source::Source,
     replica_effect::{self, Effect},
     replica_mailboxes::{self, Graph},
     replica_pending::Advance,
     replica_source::{Binding, ReadError, ReadLimits, Reader},
     replica_transition::{self, Transition},
+    storage::{self, probe::Request, replica_apply::Publisher, replica_source::Source},
     sync::DataState,
 };
 use std::{
@@ -26,7 +24,7 @@ pub enum Error {
     Capacity,
     Deadline,
     Source(ReadError),
-    Storage(postgres_replica_apply::Error),
+    Storage(storage::replica_apply::Error),
     Effect(replica_effect::Error),
     Graph(replica_mailboxes::Error),
     Transition(replica_transition::Error),
@@ -166,7 +164,7 @@ impl<'a> Worker<'a> {
         let pending = progress
             .pending
             .as_ref()
-            .ok_or(Error::Storage(postgres_replica_apply::Error::Integrity))?;
+            .ok_or(Error::Storage(storage::replica_apply::Error::Integrity))?;
         if pending.complete() {
             let transition = match pending.advance() {
                 Advance::Inventory(Some(cursor)) => {
@@ -267,7 +265,7 @@ impl<'a> Worker<'a> {
                 );
                 match self.publisher(deadline)?.publish(effect, deadline) {
                     Ok(result) => result,
-                    Err(postgres_replica_apply::Error::MissingBody) => {
+                    Err(storage::replica_apply::Error::MissingBody) => {
                         let body = reader.body(&page, id).map_err(Error::Source)?;
                         let length = body.bytes().len() as u64;
                         let deadline = job_deadline(end, length)?;
@@ -309,7 +307,7 @@ fn job_deadline(end: Instant, body_length: u64) -> Result<Instant, Error> {
         return Err(Error::Deadline);
     }
     Ok(now
-        .checked_add(postgres_probe::import_duration(body_length))
+        .checked_add(storage::probe::import_duration(body_length))
         .ok_or(Error::Deadline)?
         .min(end))
 }

@@ -2,10 +2,10 @@
 use crate::{
     config::endpoint::Origin,
     ids::{AccountId, BlobId, EmailId, MailboxId, ThreadId},
-    postgres_mime_evidence,
-    postgres_replica_source::Source,
     replica_pending::Ticket,
     replica_source::{MetadataPage, VerifiedBody},
+    storage,
+    storage::replica_source::Source,
     sync::{DataState, DataType},
 };
 use std::time::Instant;
@@ -39,7 +39,7 @@ pub(crate) struct Mail {
     pub(crate) body: Option<VerifiedBody>,
     pub(crate) length: u64,
     pub(crate) digest: [u8; 32],
-    pub(crate) interpretation: Option<postgres_mime_evidence::Prepared>,
+    pub(crate) interpretation: Option<storage::mime_evidence::Prepared>,
 }
 enum Intake {
     Verified(VerifiedBody),
@@ -159,7 +159,7 @@ impl Effect {
                 keywords.push(owned);
             }
             let interpretation = body.as_ref().and_then(|body| {
-                postgres_mime_evidence::prepare(body.bytes(), &email.digest, deadline)
+                storage::mime_evidence::prepare(body.bytes(), &email.digest, deadline)
             });
             Some(Mail {
                 blob: email.blob,

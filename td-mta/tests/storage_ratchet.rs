@@ -25,17 +25,6 @@ const PENDING: &[&str] = &[
     "src/migration/unmapped.rs",
     "src/observability.rs",
     "src/queue_clock_evidence.rs",
-    "src/replica_copy.rs",
-    "src/replica_cursor.rs",
-    "src/replica_effect.rs",
-    "src/replica_mailboxes.rs",
-    "src/replica_pending.rs",
-    "src/replica_seed.rs",
-    "src/replica_source.rs",
-    "src/replica_source/discovery.rs",
-    "src/replica_source/reader.rs",
-    "src/replica_source/state.rs",
-    "src/replica_transition.rs",
     "src/serve.rs",
 ];
 

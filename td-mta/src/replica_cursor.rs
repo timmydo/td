@@ -1,7 +1,7 @@
 //! Versioned passive source inventory continuation.
 use crate::{
     ids::EmailId,
-    postgres_read::ReplicaInventoryCursor,
+    storage::read::ReplicaInventoryCursor,
     sync::{DataState, DataType},
     wire::{self, Error},
 };

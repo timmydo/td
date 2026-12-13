@@ -10,6 +10,8 @@ pub use crate::postgres_mailboxes as mailboxes;
 pub(crate) use crate::postgres_mime_evidence as mime_evidence;
 pub use crate::postgres_probe as probe;
 pub use crate::postgres_read as read;
+pub use crate::postgres_replica_apply as replica_apply;
+pub use crate::postgres_replica_source as replica_source;
 pub use crate::postgres_route_owners as route_owners;
 pub(crate) use crate::postgres_search as search;
 pub use crate::postgres_submission_cancel as submission_cancel;

@@ -2,9 +2,9 @@
 use crate::{
     config::endpoint::Origin,
     ids::{AccountId, MailboxId},
-    postgres_replica_source::Source,
     replica_pending::{Pending, Ticket},
     replica_source::{Inventory, MailboxPage},
+    storage::replica_source::Source,
     sync::{DataState, DataType},
 };
 use td_crypto::{Digest, Sha256};

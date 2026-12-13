@@ -163,12 +163,12 @@ pub fn discover<'a>(
         inventory_ids: limit(
             replica,
             "maxInventoryIds",
-            crate::postgres_read::MAX_REPLICA_INVENTORY_PAGE,
+            crate::storage::read::MAX_REPLICA_INVENTORY_PAGE,
         )?,
         metadata_ids: limit(
             replica,
             "maxMetadataIds",
-            crate::postgres_body::MAX_METADATA_IDS,
+            crate::storage::body::MAX_METADATA_IDS,
         )?,
     };
     let api = string(value, "apiUrl")?;

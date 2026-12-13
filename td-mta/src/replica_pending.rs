@@ -1,8 +1,8 @@
 //! Bounded page effects; completion is persisted with each local publication.
 use crate::{
     ids::EmailId,
-    postgres_read::{ReplicaInventoryCursor, MAX_REPLICA_INVENTORY_PAGE},
     replica_source::{Changes, Inventory},
+    storage::read::{ReplicaInventoryCursor, MAX_REPLICA_INVENTORY_PAGE},
     sync::{DataState, DataType},
 };
 

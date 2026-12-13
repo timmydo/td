@@ -5,7 +5,7 @@ use crate::{
     config::endpoint::Origin,
     ids::{AccountId, BlobId, EmailId, StoreEpoch},
     outbound_http::{self, Client, Request, ReusableClient},
-    postgres_read::ReplicaInventoryCursor,
+    storage::read::ReplicaInventoryCursor,
     wire,
 };
 use std::time::Instant;
@@ -54,7 +54,7 @@ impl ReadLimits {
             || self.json_bytes > MAX_JSON
             || self.json_nodes == 0
             || self.json_nodes > MAX_NODES
-            || self.email.body_bytes > crate::postgres_body::MAX_BODY_BYTES
+            || self.email.body_bytes > crate::storage::body::MAX_BODY_BYTES
             || self.email.values_per_email == 0
             || self.email.values_per_email > super::MAX_VALUES_PER_EMAIL
         {
@@ -348,7 +348,7 @@ impl MetadataPage {
         response: Json,
     ) -> Result<Self, ReadError> {
         Origin::parse(origin).map_err(|_| ReadError::Invalid)?;
-        if requested.len() > crate::postgres_body::MAX_METADATA_IDS {
+        if requested.len() > crate::storage::body::MAX_METADATA_IDS {
             return Err(ReadError::Capacity);
         }
         let mut owned = String::new();
@@ -760,7 +760,7 @@ mod tests {
         bad.email.values_per_email = 0;
         assert_eq!(bad.validate(), Err(ReadError::Capacity));
         bad = limits;
-        bad.email.body_bytes = crate::postgres_body::MAX_BODY_BYTES + 1;
+        bad.email.body_bytes = crate::storage::body::MAX_BODY_BYTES + 1;
         assert_eq!(bad.validate(), Err(ReadError::Capacity));
     }
 }

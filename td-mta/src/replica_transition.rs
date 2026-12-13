@@ -1,10 +1,10 @@
 //! Immutable next-page staging; a completed old page is required at commit.
 use crate::{
     ids::{AccountId, EmailId},
-    postgres_read::ReplicaInventoryCursor,
-    postgres_replica_source::Source,
     replica_pending::{Pending, Ticket},
     replica_source::{Changes, Inventory},
+    storage::read::ReplicaInventoryCursor,
+    storage::replica_source::Source,
     sync::{DataState, DataType},
 };
 
@@ -34,7 +34,7 @@ impl Transition {
         previous: Ticket,
         page: &Inventory,
     ) -> Result<Self, Error> {
-        if page.ids.len() > crate::postgres_read::MAX_REPLICA_INVENTORY_PAGE {
+        if page.ids.len() > crate::storage::read::MAX_REPLICA_INVENTORY_PAGE {
             return Err(Error::Capacity);
         }
         let cursor = page.previous.ok_or(Error::Invalid)?;
