@@ -903,10 +903,14 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     let replay = include_str!("../src/replay.rs");
     let replay = replay.split("#[cfg(test)]").next().unwrap();
     assert_eq!(
-        replay.matches("frame::length(header, MAX_FRAME)").count(),
+        replay
+            .matches("read_in(header, scratch, admission,")
+            .count(),
         1
     );
     assert_eq!(replay.matches("input.read_exact(").count(), 2);
+    assert!(replay.contains("|body| input.read_exact(body)"));
+    assert!(replay.contains("respond(payload)?;"));
     assert_eq!(
         replay
             .matches("frame::header(reply.len(), MAX_FRAME)")

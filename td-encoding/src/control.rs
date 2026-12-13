@@ -4,6 +4,7 @@ pub mod actions;
 mod buffer;
 pub mod driven;
 mod refusal;
+pub mod replay;
 mod reply;
 pub use buffer::{append_frame, append_unhex, frame_into, Decoder, OwnedFrame};
 pub use refusal::{envelope_as, respond_into, Parse, Refusal};

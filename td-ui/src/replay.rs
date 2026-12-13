@@ -5,6 +5,7 @@
 
 use crate::control::{Error, MAX_FRAME};
 use std::io::{self, Read, Write};
+use td_encoding::control::replay::{read_in, ReadError};
 use td_encoding::frame;
 
 pub fn run(
@@ -73,12 +74,14 @@ fn read_frames(
                 .get_mut(1..)
                 .ok_or_else(|| io::Error::other("header"))?,
         )?;
-        let length = frame::length(header, MAX_FRAME)
-            .map_err(|_| io::Error::other("replay frame length outside 1..=1048576"))?;
-        td_alloc::resize_in(admission, scratch, length, 0)
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        input.read_exact(scratch)?;
-        respond(scratch)?;
+        let payload = read_in(header, scratch, admission, |body| input.read_exact(body)).map_err(
+            |error| match error {
+                ReadError::Length => io::Error::other("replay frame length outside 1..=1048576"),
+                ReadError::Storage => io::ErrorKind::OutOfMemory.into(),
+                ReadError::Input(error) => error,
+            },
+        )?;
+        respond(payload)?;
     }
 }
 
