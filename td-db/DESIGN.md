@@ -1768,7 +1768,31 @@ yields (a row only the overlay holds, a delete, a dropped tree's stale
 row); a cursor's end, and each step after it. So an index entry and the
 row it leads to, read by the planner, are two. A cache miss in the
 writer stalls every commit, so the 257th aborts before it reads; the
-pages loaded stay cached and a retry proceeds. A transaction whose
+pages loaded stay cached and a retry proceeds.
+
+That is the resend contract, and it binds every operation: a
+transaction td-db admits must commit after a bounded number of sends
+or be refused deterministically, never abort `Budget` at every send.
+Each send reads at most 256 pages the cache lacks and leaves them
+cached, a clock's second chance each, so sends converge while the
+distinct pages the program reads fit the frames beside what else holds
+them. Past the frames they stop converging: the clock evicts the pages
+a send read first to make room for its last, the next send misses them
+again, and one whose pages exceed the frames by more than its 256
+reads cannot commit at all. So no command's reads may grow with what
+one row holds. A trigram row's delete reads at most three of its
+pending parts however many it has (section 14): one reading all 69,
+69 leaves, would leave a destroy of more than about 120 fully pending
+rows unable to commit at the default 8,192 frames (19 at 1,024, 33 at
+2,048, measured). Application reads the rest outside the 256, as it
+reads a lost blob's manifest rows (above), within the tree operations
+the program counted. The planner's bounds do not yet hold a
+transaction's pages to the cache: its 65,536 visits may each reach
+another leaf, against 8,192 frames by default, and such a transaction
+aborts `Budget` at each send. Holding the pages a program reads to the
+frames, with a deterministic refusal past them, is not built.
+
+A transaction whose
 deadline, on the monotonic clock, passed in the queue is dropped unrun
 (`Deadline`, call 0); one passing while it runs aborts `Deadline` at its
 next call. Each call of a transaction with a deadline reads the clock
@@ -2399,7 +2423,7 @@ to refuse an N+1th, each child's delete counted the same way. A cascade
 that comes back to its own table, or nests past 4 deep, is refused. An
 update cannot `set` a column of the index it reads by, whose cursor
 would meet the moved rows again. A trigram index's row put is 72 tree
-operations and a get, its delete 72 and 73 visits; a `contains`
+operations and a get, its delete 72 and 6 visits; a `contains`
 search's visits its term's counts, its `scan` and its candidates'
 rows (section 14). Log
 bytes are a put's 11 and a delete's 7 beside key and value; a blob
@@ -2641,9 +2665,12 @@ numbers, inline for the same reason; **counts**, by (scope, list),
 the numbers the list's blocks hold, under the empty key a merge's
 progress and under the key `00` a vacuum pass's cursor. A merge
 (starting a slice, reading its parts or finishing it), a delete and a
-search alike refuse, `Invalid`, a pending entry of another shape: a
-key not exactly (scope, number, part), a part not whole trigrams or
-of more than 960, or an overflow part (below) holding any. A search
+search alike refuse, `Invalid`, a pending entry they read of another
+shape: a key not exactly (scope, number, part), a part not whole
+trigrams or of more than 960, or an overflow part (below) holding any.
+A delete reads its row's first and last entries, and in a slice under
+way the part its next list starts in; those it deletes unread may be
+damaged unseen (below). A search
 reads a part into a buffer of 960 trigrams, so it refuses a longer one
 as a row past its buffer. A slice's first key gives the scope by its
 length, which a get of its number's mapping, present for every
@@ -2670,7 +2697,7 @@ against a step's 256 storage reads.
   3 bytes, is one empty part 0. The threshold is a count, and every set
   below it encodes in bounded parts. A row written is at most 72 tree
   operations, the counter, the number mapped both ways and 69 pending
-  parts, and a get, the counter's; a row deleted 72 and 73 visits, which
+  parts, and a get, the counter's; a row deleted 72 and 6 visits, which
   planning counts (section 13).
 - An upload's set: while the active schema has a trigram index on a blob
   column, `BlobBegin` takes a buffer of the server's (section 10) and each
@@ -2739,17 +2766,40 @@ against a step's 256 storage reads.
 - Delete removes the number mapping both ways and the row's pending parts,
   taking it off pending if it had parts. Its posting numbers stay until a
   vacuum drops them, and a candidate whose number no longer maps is
-  skipped. The stale count is exactly the posting numbers whose row is
-  gone: a delete adds each of its numbers postings hold, a vacuum takes off
+  skipped. Its reads do not grow with the row's parts (section 12, the
+  resend contract): it reads its first part left and its last, a cursor's
+  first row each way, checks both as a merge would, and deletes the parts
+  between by key, unread, but in a slice under way the one its next
+  list starts in (below). The mapping's lists give the parts a row has,
+  one for each 960 and at least one, or the one overflow part, and
+  finishing deletes a row's parts from its first, so its last is always
+  the last of those; a row whose last is another, a part past them or
+  one missing, is refused, `Invalid`, rather than have parts left it
+  would not reach, and so are lists no row holds: more than 65,536, or
+  other than one for an overflow row, which would take a delete past
+  its 69 parts or onto the overflow part. A damaged entry between,
+  which a delete that read every part refused, it deletes if its key is
+  a part's, and leaves for
+  the merge or search that reads it if not. A part is 3,840 bytes and
+  parts appended split a part to a leaf, so a row of 65,536 trigrams is
+  69 leaves; a delete reads two, three in a slice under way, its
+  program 6 visits at most, and application the rest. The stale count
+  is exactly the posting numbers whose row is gone: a delete adds each
+  of its numbers postings hold, a vacuum takes off
   each it drops, and a merge adds none, since a slice row still has its
   parts and so is live. A row with no parts left was merged into all its
   lists, as many as its mapping records beside its number (one, the
   overflow list, for an overflow row; none for an empty set). A row with
-  parts left may be one of the slice under way: at its first part the
+  parts left may be one of the slice under way: finding a part the
   delete reads the merge's progress (a get). Until the slice's lists are
   done the row's parts are all there, and it is in each of their lists
-  below the progress's next; once they are done it is in all its lists,
-  though finishing may have deleted some of its parts. A list the slice
+  below the progress's next; once they are done, or the progress holds
+  no list of the row left, it is in all its lists, though finishing may
+  have deleted some of its parts. Below the next list it is in 960 lists
+  for each part before the one the progress says its next list starts
+  in, whose last lists are all below it, and in that part's lists below
+  it, which the delete reads (a get); an overflow row is in the overflow
+  list if it is below the next. A list the slice
   reaches after the delete never takes the row, since a merge reads a
   row's lists from the parts the delete removed. So the count is never
   more than a whole pass drops, which leaves it at zero, and never less
@@ -5393,7 +5443,16 @@ answer.
   row of three parts deleted once its lists are done and one part
   finished; a
   pending row of 69 parts deleted mid-slice spends its plan's visits
-  exactly and aborts `Budget` one under; a pending part of another
+  exactly and aborts `Budget` one under; 24 such rows, more leaves than
+  the 1,024 frames, deleted in one transaction commit at its first send;
+  a row deleted with its slice's next list in each of its three parts,
+  at its second part's first list, with none of its lists left, at the
+  lists' end and mid-finish, beside a short row and an overflow row
+  each deleted the same, counts stale exactly; a row whose last part is
+  past or short of its lists', or whose part the slice's next list
+  starts in is gone, refuses its delete, and so do lists past 65,536
+  that reach part 255 and an overflow row's lists of two, `Invalid`
+  where they ended `Budget` or committed; a pending part of another
   shape, or a key a byte past (scope, number, part) beside its row's
   part, or a byte past or short of it in that part's stead, as the
   index's only pending row or a later row, refuses its row's delete,

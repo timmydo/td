@@ -1838,6 +1838,11 @@ schema it was 154,736,935 bytes (resident 229 MiB, 136 threads); with
 the quick start's 32 connections and 2,048 cache frames, 74,823,463.
 The main levers are `connections` (each slot has about 821 KiB of
 buffers and a 1 MiB thread stack) and `cache-frames` (8,280 bytes each).
+A transaction stopped `Aborted(Budget)` by its 256 storage reads leaves
+what it read cached, so sending it again gets further, but only while
+the pages it reads fit the cache: one reading more pages than
+`cache-frames` holds can abort at every send (§12, the resend contract).
+Size the cache above the pages your largest transaction reads.
 The free set is sized at start for `max-size`: 96 KiB for each GiB of
 it, 6 MiB at the default 64 GiB and 96 MiB at the 1 TiB ceiling, of
 which the part past the store's size is touched only as the store

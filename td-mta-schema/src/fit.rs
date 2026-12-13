@@ -31,19 +31,33 @@
 //! tree operations come close. Blob changes are four a blob, 1,024 for
 //! 256 emails, which the fit holds too; calls are 279 at most (256 wide
 //! emails). A retired blob whose search row is still pending in its
-//! trigram index deletes up to 69 parts: 81 tree operations and some
-//! 73 visits more for its 9 rows. The most tree operations a fitting
-//! destroy takes (256 such blobs, 256 anchors and mailboxes, the rest
-//! memberships) measure 30,911 of a Txn's 32,768, and are 32,340 at
-//! most by the planner's bounds, which src/tests/hard.rs holds under
-//! td-db's limit given [`DestroyBatch::shaped`]'s caps. Measured on
-//! that shape with 1,004-byte anchors and 1,024-byte mailbox names,
-//! and on one trading its extra memberships for 255-byte keywords,
-//! visits reach some 45,700 of 65,536 and the log 2.1 MB of 4 MiB; the
-//! planner's visit and log bounds are too coarse to hold those.
-//! Storage reads are the cache's, not the fit's: that destroy
-//! committed on a 512 MiB cache and, on a 128 MiB one, ended Budget on
-//! its 256 reads at every one of 200 retries.
+//! trigram index deletes up to 69 parts: 81 tree operations for its 9
+//! rows, and at most 6 visits for the index, which reads two of the
+//! parts however many there are, three in a merge's slice under way
+//! (td-db-plan `TRIGRAM_DELETE_VISITS`).
+//! The most tree operations a fitting destroy takes (256 such blobs,
+//! 256 anchors and mailboxes, the rest memberships) measure 30,911 of
+//! a Txn's 32,768, and are 32,340 at most by the planner's bounds,
+//! which src/tests/hard.rs holds under td-db's limit given
+//! [`DestroyBatch::shaped`]'s caps. On that shape with 1,004-byte
+//! anchors and 1,024-byte mailbox names, and on one trading its extra
+//! memberships for 255-byte keywords, the log reaches 2.1 MB of 4 MiB
+//! and visits some 28,200 of 65,536: 45,650 measured while td-db read
+//! every pending part, less 68 a pending blob, the difference measured
+//! on src/tests/hard.rs's largest fitting destroy with its searches
+//! pending in 69 parts (44,020 visits then, 26,612 now). The planner's
+//! visit and log bounds are too coarse to hold those.
+//!
+//! Storage reads are the cache's, not the fit's. Deleting a pending
+//! search row reads two leaves however many parts it has (three in a
+//! merge's slice under way), so that largest destroy commits on
+//! td-db-server's default 64 MiB cache (8,192 frames); reading all 69
+//! parts a blob, it ended Budget on its 256 reads there, and the worst
+//! shape did at every one of 200 sends on a 128 MiB cache. What
+//! remains is td-db's general limit (its DESIGN.md §12, the resend
+//! contract): a Txn whose program reads more distinct pages than the
+//! cache has frames can end Budget at every send, td-db does not yet
+//! refuse one, and a Budget retry converges only below it.
 
 /// Table rows a td-db transaction writes at most (td-db
 /// `txn::MAX_ROW_WRITES`, DESIGN.md section 12).

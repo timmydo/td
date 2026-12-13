@@ -167,23 +167,46 @@ pub(crate) fn read_counter<A: Access>(
     }
 }
 
-/// The next list of the slice under way in the index whose counts tree
-/// is `counts`, read into `buf`, if row `num` of `scope` is one of its
-/// rows: every list below it holds the row's number, and at
-/// [`LISTS_DONE`] every list does. `None` when no slice holds the row.
-pub(crate) fn slice_next<A: Access>(
+/// A row of the slice under way, as its progress holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SliceRow {
+    /// The slice's next list: every list below it holds the row's
+    /// number, and at [`LISTS_DONE`] every list does.
+    pub next: u32,
+    /// The part the row's next list starts in: every part before it
+    /// is whole and below `next`.
+    pub part: u8,
+    /// The row has no list left: every one of its lists holds it.
+    pub done: bool,
+}
+
+/// Row `num` of `scope` in the slice under way in the index whose
+/// counts tree is `counts`, read into `buf`; `None` when no slice holds
+/// the row.
+pub(crate) fn slice_row<A: Access>(
     a: &mut A,
     counts: u32,
     scope: &[u8],
     num: u32,
     buf: &mut [u8],
-) -> Result<Option<u32>, Fail> {
+) -> Result<Option<SliceRow>, Fail> {
     let Some(n) = a.get(counts, &[], buf)? else {
         return Ok(None);
     };
     let s = buf.get(..n).and_then(Slice::decode).ok_or(STATE)?;
+    if s.scope() != scope {
+        return Ok(None);
+    }
     let rows = s.rows.get(..s.n).ok_or(STATE)?;
-    Ok((s.scope() == scope && rows.iter().any(|r| r.0 == num)).then_some(s.t))
+    Ok(rows.iter().position(|r| r.0 == num).and_then(|i| {
+        let (_, part) = *rows.get(i)?;
+        let done = s.done & 1u64.checked_shl(u32::try_from(i).ok()?)? != 0;
+        Some(SliceRow {
+            next: s.t,
+            part,
+            done,
+        })
+    }))
 }
 
 /// A trigram index's pending rows, the numbers its postings hold and

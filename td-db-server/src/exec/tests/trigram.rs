@@ -5,8 +5,9 @@
 //! until a vacuum drops them; searches over every mix of pending,
 //! merged, overflow and deleted rows, whole and paged, held to the
 //! reference's candidates; the bounds of a merge step and a search;
-//! pending entries of another shape refused alike; allocation; a
-//! seeded random workload.
+//! pending entries of another shape refused alike; deletes of more
+//! pending parts than the cache holds, and in each place of a slice;
+//! allocation; a seeded random workload.
 
 use super::model::{Ever, Model, O};
 use super::*;
@@ -1766,4 +1767,238 @@ fn a_long_term_ranks_a_spread_of_its_trigrams() {
         };
         assert!(!d.partial && rows.contains(&want), "{rows:?}");
     });
+}
+
+/// A transaction deleting more fully pending rows than the cache holds
+/// pages of their parts commits on its first send (DESIGN.md §12,
+/// §14). 24 rows of 65,536 trigrams, 69 parts each, are some 1,660
+/// leaves, a part to a leaf, against 1,024 frames: a delete that read
+/// every part could never commit, each send's 256 storage reads
+/// evicting pages the next would need first. With no slice under way
+/// one reads two parts a row and deletes the rest unread.
+#[test]
+fn a_delete_of_more_pending_parts_than_the_cache_holds_commits() {
+    tri_world(|db, e, ex, w| {
+        const ROWS: u64 = 24;
+        for id in 0..ROWS {
+            let set: Vec<u32> = (0..65_536u32).map(|i| i * 7 + 3 + id as u32).collect();
+            let body = format!("row {id}");
+            put_set(db, e, ex, w, (1, id), body.as_bytes(), Some(set));
+            if e.needs_checkpoint() {
+                e.checkpoint().unwrap();
+            }
+        }
+        let pending = w.cat.indexes()[BD] + PENDING;
+        let info = e.snapshot().unwrap().tree_info(pending).unwrap().unwrap();
+        assert_eq!(info.rows, ROWS * 69);
+        assert!(info.pages > FRAMES as u64 * 3 / 2, "{}", info.pages);
+        let calls: Vec<(&str, Vec<MArg>)> =
+            (0..ROWS).map(|id| ("del_bd", vec![u(1), u(id)])).collect();
+        w.both(e, ex, "r", &calls, &[]).unwrap();
+        assert!(dump(e, pending).is_empty());
+        assert_eq!(state(e, ex, BD).pending, 0);
+    });
+}
+
+/// A delete in a slice under way counts stale exactly the lists the
+/// slice put its row in, from the part its next list starts in and the
+/// whole parts before it (DESIGN.md §14), and the reference holds the
+/// count to the postings after each. The slice's 2,044 lists: a short
+/// row's 50 (all below 51), a row of three parts' 2,000 (its parts' last
+/// lists the 1,003rd, 1,963rd and 2,043rd) and the overflow list. Steps
+/// of 97 lists leave the wide row's next list in part 0 (one step, ten),
+/// part 1 (eleven, and ten and 33 more, its first list: none of part 1
+/// below it) and part 2 (21), the short row with none left
+/// throughout; six more leave only the overflow list, seven none, and
+/// then finishing deletes the wide row's first part, or its three and
+/// the short row's one. Each of the three rows is deleted at each.
+#[test]
+fn a_delete_in_a_slice_counts_its_merged_lists_from_one_part() {
+    let steps = |n: usize, then: &[u32]| {
+        let mut v = vec![97u32; n];
+        v.extend_from_slice(then);
+        v
+    };
+    let cases = [
+        vec![],
+        steps(1, &[]),
+        steps(10, &[]),
+        steps(10, &[33]),
+        steps(11, &[]),
+        steps(21, &[]),
+        steps(21, &[6]),
+        steps(21, &[7]),
+        steps(21, &[7, 1]),
+        steps(21, &[7, 4]),
+    ];
+    for slices in &cases {
+        for victim in 0..3u64 {
+            tri_world(|db, e, ex, w| {
+                let wide: Vec<u32> = (0..2_000u32).map(|i| i * 7 + 3).collect();
+                let short: Vec<u32> = (1..=50).collect();
+                put_set(db, e, ex, w, (1, 0), b"three parts", Some(wide));
+                put_set(db, e, ex, w, (1, 1), b"one part", Some(short));
+                put_blob(db, e, ex, w, (1, 2), b"an overflow body", true);
+                for &slice in slices {
+                    let o = merge(e, ex, w, BD, slice);
+                    assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+                }
+                w.both(e, ex, "r", &[("del_bd", vec![u(1), u(victim)])], &[])
+                    .unwrap();
+                merge_all(e, ex, w, BD, MERGE_SLICE);
+                vacuum_pass(e, ex, w, BD, VACUUM_SLICE);
+                check_vacuumed(e, w, BD);
+                assert_eq!(state(e, ex, BD).stale, 0, "{slices:?} {victim}");
+            });
+        }
+    }
+}
+
+/// A delete reads its row's first and last parts and deletes those
+/// between by key, so it refuses a row whose last part is not the one
+/// its lists give, one past them or one short, rather than leave parts
+/// it would not reach; put back, the row's delete goes through.
+#[test]
+fn a_delete_refuses_a_row_of_other_parts_than_its_lists() {
+    tri_world(|db, e, ex, w| {
+        let set: Vec<u32> = (0..2_000u32).map(|i| i * 7 + 3).collect();
+        put_set(db, e, ex, w, (1, 1), b"three parts", Some(set));
+        let pending = w.cat.indexes()[BD] + PENDING;
+        let whole = dump(e, pending);
+        assert_eq!(whole.len(), 3);
+        let (last, v) = whole.iter().next_back().unwrap();
+        let mut past = last.clone();
+        *past.last_mut().unwrap() += 1;
+        let why = "a pending row of other parts than its lists";
+        let refused = Outcome::Rejected(td_db::error::Error::Invalid(why));
+        let st = w.st("del_bd");
+        let a = [u(1), u(1)];
+        let put = |key| Op::Put {
+            tree: pending,
+            key,
+            value: v,
+        };
+        raw(e, &[put(&past)]);
+        assert_eq!(command(e, ex, "r", &[(st, &a, &[])]).0, refused);
+        raw(
+            e,
+            &[Op::Delete {
+                tree: pending,
+                key: &past,
+            }],
+        );
+        raw(
+            e,
+            &[Op::Delete {
+                tree: pending,
+                key: last,
+            }],
+        );
+        assert_eq!(command(e, ex, "r", &[(st, &a, &[])]).0, refused);
+        raw(e, &[put(last)]);
+        assert_eq!(dump(e, pending), whole);
+        // Ten steps of 97 lists leave the row's next list in part 1,
+        // which the delete reads by key: gone, it is refused alike.
+        for _ in 0..10 {
+            let o = merge(e, ex, w, BD, 97);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        }
+        let (mid, mv) = whole.iter().nth(1).unwrap();
+        raw(
+            e,
+            &[Op::Delete {
+                tree: pending,
+                key: mid,
+            }],
+        );
+        assert_eq!(command(e, ex, "r", &[(st, &a, &[])]).0, refused);
+        raw(
+            e,
+            &[Op::Put {
+                tree: pending,
+                key: mid,
+                value: mv,
+            }],
+        );
+        assert_eq!(dump(e, pending), whole);
+        assert!(!e.failed());
+        w.both(e, ex, "r", &[("del_bd", a.to_vec())], &[]).unwrap();
+    });
+}
+
+/// A number's lists bound its row's parts: a row holds at most 65,536
+/// trigrams, 69 parts, and an overflow row's lists are one. A mapping
+/// claiming more, whose parts would reach part 255 or past the delete's
+/// 69, or an overflow row's of other lists, refuses the delete
+/// `Invalid`, not `Budget` past its planned tree operations; put back,
+/// the delete goes through.
+#[test]
+fn a_delete_refuses_lists_no_row_holds() {
+    for over in [false, true] {
+        tri_world(|db, e, ex, w| {
+            if over {
+                put_blob(db, e, ex, w, (1, 1), b"an overflow body", true);
+            } else {
+                let set: Vec<u32> = (1..=50).collect();
+                put_set(db, e, ex, w, (1, 1), b"one part", Some(set));
+            }
+            let base = w.cat.indexes()[BD];
+            let (back, pending) = (base + BACK, base + PENDING);
+            let whole = dump(e, back);
+            let (k, v) = whole.iter().find(|(k, _)| !k.is_empty()).unwrap();
+            let parts = dump(e, pending);
+            let (p0, pv) = parts.iter().next().unwrap();
+            // A part-0 row claiming 245,760 lists, 256 parts, the last
+            // part 255; an overflow row claiming two.
+            let lists: u32 = if over { 2 } else { 245_760 };
+            let mut damaged = v.clone();
+            damaged[4..].copy_from_slice(&lists.to_be_bytes());
+            let mut stray = p0.clone();
+            *stray.last_mut().unwrap() = 0xFF;
+            raw(
+                e,
+                &[Op::Put {
+                    tree: back,
+                    key: k,
+                    value: &damaged,
+                }],
+            );
+            if !over {
+                raw(
+                    e,
+                    &[Op::Put {
+                        tree: pending,
+                        key: &stray,
+                        value: &[],
+                    }],
+                );
+            }
+            let why = "a pending row of other parts than its lists";
+            let refused = Outcome::Rejected(td_db::error::Error::Invalid(why));
+            let a = [u(1), u(1)];
+            let o = command(e, ex, "r", &[(w.st("del_bd"), &a, &[])]).0;
+            assert_eq!(o, refused, "over {over}");
+            assert!(!e.failed());
+            raw(
+                e,
+                &[Op::Put {
+                    tree: back,
+                    key: k,
+                    value: v,
+                }],
+            );
+            if !over {
+                raw(
+                    e,
+                    &[Op::Delete {
+                        tree: pending,
+                        key: &stray,
+                    }],
+                );
+            }
+            assert_eq!(dump(e, back), whole);
+            assert_eq!(dump(e, pending).get(p0), Some(pv));
+            w.both(e, ex, "r", &[("del_bd", a.to_vec())], &[]).unwrap();
+        });
+    }
 }

@@ -6,7 +6,7 @@
 use super::access::Access;
 use super::lookup::{encode_key, sort_u32, trigram};
 use super::merge::{
-    pending_part, read_counter, slice_next, Counter, LISTS_DONE, OVERFLOW_LIST, OVERFLOW_PART,
+    pending_part, read_counter, slice_row, Counter, LISTS_DONE, OVERFLOW_LIST, OVERFLOW_PART,
     PENDING_KEY_SHAPE,
 };
 use super::value::V;
@@ -45,6 +45,9 @@ const _: () = assert!(
         == td_db_plan::TRIGRAM_PART
 );
 const ROW: usize = ROW_REGISTER as usize;
+/// A pending row whose parts are not the ones its number's lists give:
+/// a delete refuses it rather than leave parts it would not reach.
+const PENDING_ROW_PARTS: Fail = Fail::Invalid("a pending row of other parts than its lists");
 
 impl Executor<'_> {
     pub(crate) fn write<A: Access>(&mut self, a: &mut A, cx: &Ctx<'_>, w: u32) -> Result<(), Fail> {
@@ -1266,6 +1269,13 @@ impl Executor<'_> {
     /// vacuum to drop (DESIGN.md §14): with no parts a merge took it
     /// into all its lists; with parts, a slice under way may have put
     /// it in some.
+    ///
+    /// Of its parts it reads the first and the last left, and in a
+    /// slice whose lists are under way the one its next list starts in;
+    /// the rest it deletes by key, its number's lists giving how many
+    /// it has. So it reads a few pages however many parts the row has,
+    /// and a transaction deleting many pending rows stays within its
+    /// storage reads (DESIGN.md §12).
     pub(super) fn trigram_delete<A: Access>(
         &mut self,
         a: &mut A,
@@ -1310,61 +1320,88 @@ impl Executor<'_> {
         self.put_entry(a, ix.tree, mk, None)?;
         let mut end = skey;
         let hi_len = key::prefix_end(end.get_mut(..mk).ok_or_else(bad)?);
-        let mut cur = {
-            let lo = skey.get(..mk).ok_or_else(bad)?;
-            let hi = match hi_len {
-                Some(n) => Start::Excluded(end.get(..n).ok_or_else(bad)?),
-                None => Start::Edge,
-            };
-            a.open(pending, Direction::Forward, Start::Included(lo), hi)?
+        let prefix = skey.get(..mk).ok_or_else(bad)?;
+        let end = match hi_len {
+            Some(n) => Some(end.get(..n).ok_or_else(bad)?),
+            None => None,
         };
+        let first = self.pending_edge(a, pending, prefix, end, Direction::Forward)?;
         let counts = ix.tree.saturating_add(4);
-        let mut found = false;
         // The numbers a slice under way has put in lists: every one once
         // its lists are done, its parts then perhaps partly finished,
         // else its trigrams below the next list, whose parts are all
         // still here. A later list never takes the row: a merge reads
         // its lists from the parts this deletes.
         let mut merged = 0u64;
-        let mut below: Option<u32> = None;
-        let r = (|| loop {
-            let got = a.next(&mut cur, &mut self.scr.ekey, &mut self.scr.part)?;
-            let Some((kl, vl)) = got else {
-                return Ok(());
-            };
-            if !found {
-                found = true;
-                let scope = skey.get(..slen).ok_or_else(bad)?;
-                let n = u32::from_be_bytes(num);
-                match slice_next(a, counts, scope, n, &mut self.scr.evalue)? {
-                    Some(LISTS_DONE) => merged = u64::from(lists),
-                    t => below = t,
+        if let Some(p0) = first {
+            let last = self
+                .pending_edge(a, pending, prefix, end, Direction::Reverse)?
+                .ok_or_else(bad)?;
+            // An overflow row's one part, else a part for each 960
+            // lists, at least one: finishing deletes a row's parts
+            // from its first, so the last is always left.
+            // Lists past a row's most, or an overflow row's other than
+            // one, are no row's: their parts could pass the delete's
+            // planned tree operations or meet the overflow part.
+            let over = p0 == OVERFLOW_PART;
+            let want = if over {
+                if lists != 1 {
+                    return Err(PENDING_ROW_PARTS);
                 }
+                OVERFLOW_PART
+            } else {
+                let lists = usize::try_from(lists).map_err(|_| PENDING_ROW_PARTS)?;
+                if lists > TRIGRAMS_MAX {
+                    return Err(PENDING_ROW_PARTS);
+                }
+                let parts = lists.div_ceil(PART_TRIGRAMS).max(1);
+                u8::try_from(parts - 1).map_err(|_| PENDING_ROW_PARTS)?
+            };
+            if last != want {
+                return Err(PENDING_ROW_PARTS);
             }
-            // Each part's key and shape as a merge reads them.
-            if kl != mk + 1 {
-                return Err(PENDING_KEY_SHAPE);
+            let scope = skey.get(..slen).ok_or_else(bad)?;
+            let n = u32::from_be_bytes(num);
+            merged = match slice_row(a, counts, scope, n, &mut self.scr.evalue)? {
+                None => 0,
+                Some(r) if r.next == LISTS_DONE || r.done => u64::from(lists),
+                Some(r) if over => u64::from(OVERFLOW_LIST < r.next),
+                Some(r) => {
+                    // The whole parts before its next list's, then that
+                    // part's trigrams below it.
+                    self.scr
+                        .ekey
+                        .get_mut(..mk)
+                        .ok_or_else(bad)?
+                        .copy_from_slice(prefix);
+                    *self.scr.ekey.get_mut(mk).ok_or_else(bad)? = r.part;
+                    let k = self.scr.ekey.get(..mk + 1).ok_or_else(bad)?;
+                    let vl = a
+                        .get(pending, k, &mut self.scr.part)?
+                        .ok_or(PENDING_ROW_PARTS)?;
+                    let v = self.scr.part.get(..vl).ok_or_else(bad)?;
+                    let c = pending_part(r.part, v)?;
+                    let below = c
+                        .iter()
+                        .filter(|x| u32::from_be_bytes(**x) < r.next)
+                        .count();
+                    u64::from(r.part) * PART_TRIGRAMS as u64 + below as u64
+                }
+            };
+            for p in p0..=last {
+                self.scr
+                    .ekey
+                    .get_mut(..mk)
+                    .ok_or_else(bad)?
+                    .copy_from_slice(prefix);
+                *self.scr.ekey.get_mut(mk).ok_or_else(bad)? = p;
+                self.put_entry(a, pending, mk + 1, None)?;
             }
-            let part = *self.scr.ekey.get(mk).ok_or_else(bad)?;
-            let v = self.scr.part.get(..vl).ok_or_else(bad)?;
-            let c = pending_part(part, v)?;
-            let over = part == OVERFLOW_PART;
-            if let Some(t) = below {
-                let n = if over {
-                    usize::from(OVERFLOW_LIST < t)
-                } else {
-                    c.iter().filter(|x| u32::from_be_bytes(**x) < t).count()
-                };
-                merged += n as u64;
-            }
-            self.put_entry(a, pending, kl, None)?;
-        })();
-        a.close(cur);
-        r?;
+        }
         // Still pending: one row fewer, and what a slice merged of it
         // stale. Merged: its lists' numbers stale. Vacuum drops them.
         let c = read_counter(a, back, &mut self.scr.evalue)?;
-        let less = if found {
+        let less = if first.is_some() {
             Counter {
                 pending: c
                     .pending
@@ -1386,5 +1423,34 @@ impl Executor<'_> {
             self.put_entry(a, back, 0, Some(n))?;
         }
         Ok(())
+    }
+
+    /// The first or last pending entry of a row, `prefix` its scope and
+    /// number and `end` past them, its key and shape checked as a merge
+    /// reads them: its part.
+    fn pending_edge<A: Access>(
+        &mut self,
+        a: &mut A,
+        pending: u32,
+        prefix: &[u8],
+        end: Option<&[u8]>,
+        dir: Direction,
+    ) -> Result<Option<u8>, Fail> {
+        let hi = match end {
+            Some(e) => Start::Excluded(e),
+            None => Start::Edge,
+        };
+        let mut cur = a.open(pending, dir, Start::Included(prefix), hi)?;
+        let got = a.next(&mut cur, &mut self.scr.ekey, &mut self.scr.part);
+        a.close(cur);
+        let Some((kl, vl)) = got? else {
+            return Ok(None);
+        };
+        if kl != prefix.len() + 1 {
+            return Err(PENDING_KEY_SHAPE);
+        }
+        let part = *self.scr.ekey.get(prefix.len()).ok_or_else(bad)?;
+        pending_part(part, self.scr.part.get(..vl).ok_or_else(bad)?)?;
+        Ok(Some(part))
     }
 }

@@ -86,12 +86,16 @@ pub const PLAN_BYTES: usize = 4 << 20;
 /// row put takes the index's counter, maps the number both ways and
 /// writes at most 69 pending parts; a delete unmaps, deletes the parts
 /// and, if it found any, counts one pending row fewer. A delete reads
-/// the number (a get), the parts (a cursor with its end), a merge's
-/// progress if it found any (a get) and the counter (a get).
+/// the number (a get), its first part left (a cursor's first row, or
+/// its end), and if it found one its last (a reverse cursor's first
+/// row), a merge's progress (a get) and, in a slice whose lists are
+/// under way, the part its next list starts in (a get); then the
+/// counter (a get). It deletes the parts between by key, unread, so
+/// its visits and storage reads do not grow with the row's parts.
 pub const TRIGRAM_PARTS: u64 = 69;
 pub const TRIGRAM_PUT_OPS: u64 = 3 + TRIGRAM_PARTS;
 pub const TRIGRAM_DELETE_OPS: u64 = 3 + TRIGRAM_PARTS;
-pub const TRIGRAM_DELETE_VISITS: u64 = 4 + TRIGRAM_PARTS;
+pub const TRIGRAM_DELETE_VISITS: u64 = 6;
 /// The counter's value: the next number, the rows pending, the
 /// numbers postings hold and those counted stale, each a big-endian
 /// `u32`.
