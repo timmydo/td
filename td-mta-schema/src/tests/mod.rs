@@ -10,6 +10,7 @@ mod hard;
 mod jmap;
 mod lifecycle;
 mod queue;
+mod service;
 mod statements;
 
 use super::map::{

@@ -2,8 +2,9 @@
 -- least certain, in two parts (the second from search on), then 4b's
 -- accounts, devices and configuration, then 4c's rest of JMAP's reads
 -- and writes, then 4d's queue in two parts (outbound attempts and route
--- health; the queue's lifecycle and uploads). Each names the td-mta function and PostgreSQL it
--- replaces. A PostgreSQL
+-- health; the queue's lifecycle and uploads), then 4e's ACME, service
+-- materials, application log and maintenance. Each names the td-mta
+-- function and PostgreSQL it replaces. A PostgreSQL
 -- publication (lock, receipt lookup, policy and
 -- device check, state compare, write) becomes a snapshot read of the
 -- queries here, the checks in td-mta, and one Txn whose first call is
@@ -64,6 +65,7 @@ abort not_due = 10;
 abort missing = 11;
 abort expiry_hold = 12;
 abort rate_limited = 13;
+abort epoch = 14;
 
 -- ---- snapshot reads every publication starts from ---------------------
 
@@ -4742,4 +4744,557 @@ command notice_publish(account bytes(16), next u64, submission bytes(16),
         where account = $account and id = $submission;
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, $next, 3, 5, 2, $submission);
+}
+
+-- ---- ACME, service materials, the log and maintenance (slice 4e) ----------
+--
+-- postgres_acme, postgres_service_materials' bindings and views,
+-- postgres_materials' service read, postgres_logs, postgres_maintenance
+-- and runtime_barrier, write_blob's summaries and interpretation for the
+-- publications that carry no email td-mta's guard may read, and
+-- postgres_failure_notice::store_refused, receive's notice. ACME's
+-- writes guard on the row's revision, as PostgreSQL's WHERE did; the
+-- log's on its next_id; the owner's on the selection. The derived-row
+-- calls and receive_notice keep the guarded-Txn model: they follow the
+-- head of their Txn (gap 11's facade rule).
+
+-- ---- ACME (postgres_acme): the acme login's, and the owner's -----------------
+
+-- claim()'s free-slot search, `SELECT s FROM generate_series(0,15) s
+-- WHERE NOT EXISTS(.. slot=s) ORDER BY s LIMIT 1`, as the occupied
+-- slots and their profiles, read in the snapshot: td-mta takes the
+-- first free slot for a profile not among them. acme, owner (the acme
+-- login selects only acme_profiles and the schema tables).
+query acme_slots() for acme, owner {
+    select slot, profile from acme_profiles order by key limit 16
+}
+
+-- status()'s `SELECT active_generation,state,lease_until>
+-- clock_timestamp() FROM td_mta.acme_profiles WHERE profile=$1`, and
+-- the row claim() takes: td-mta compares lease_until with the store
+-- clock it observed (no query reads the clock), and keeps the state and
+-- revision a claim then guards on.
+query acme_profile(profile text(64)) for acme, owner {
+    select slot, settings_hash, revision, owner, lease_until, state,
+        active_generation
+    from acme_profiles using acme_profiles_profile_key
+    where profile = $profile
+}
+
+-- claim(): `INSERT INTO td_mta.acme_profiles(slot,profile,settings_hash,
+-- revision,owner,lease_until,state) SELECT s,$1,$2,1,$3,clock_timestamp()
+-- +interval '180 seconds',$4 .. ON CONFLICT(profile) DO NOTHING` and
+-- `UPDATE td_mta.acme_profiles SET owner=$2,lease_until=clock_timestamp()
+-- +interval '180 seconds',revision=revision+1 WHERE profile=$1 AND
+-- settings_hash=$3 AND (owner=$2 OR lease_until<clock_timestamp())
+-- RETURNING revision,state` (no row: Conflict), under its advisory lock.
+-- Here the snapshot's acme_profile and acme_slots decide: a new profile
+-- names the first free `slot` (and no `revision`), which must still be
+-- free and the profile still absent (stale); an existing one names the
+-- `revision` it read (no `slot`), which must still be the row's
+-- (stale), so the state td-mta read is the state it claims. Neither
+-- (sixteen slots taken, the profile new) inserts nothing and the claim
+-- finds no row, Conflict, as PostgreSQL's. Both is Integrity. Returns
+-- the new revision only: a 32,768-byte state would pass a command's
+-- 16 KiB result. A state past the inline limit is held in td-db's
+-- overflow pages (td-db DESIGN.md 8).
+command acme_claim(profile text(64), settings bytes(32), owner bytes(16),
+                   initial bytes(..32768), slot u8?, revision u64?)
+        for acme, owner {
+    require one store_identity
+        where singleton = true and ($slot is null or $revision is null)
+        else integrity;
+    require none acme_profiles using acme_profiles_profile_key
+        where profile = $profile
+            and ($revision is null or revision != $revision)
+        else stale;
+    require none acme_profiles where slot = $slot else stale;
+    let fresh = select singleton from store_identity
+        where singleton = true and $slot is not null;
+    for f in fresh {
+        insert acme_profiles (slot, profile, settings_hash, revision, owner,
+                lease_until, state)
+            values (coalesce($slot, 0), $profile, $settings, 1, $owner,
+                now() + 180000, $initial);
+    }
+    require one acme_profiles using acme_profiles_profile_key
+        where profile = $profile and settings_hash = $settings
+            and (owner = $owner or lease_until < now())
+        else conflict;
+    let claimed = update acme_profiles using acme_profiles_profile_key
+        set owner = $owner, lease_until = now() + 180000,
+            revision = revision + 1
+        where profile = $profile returning revision;
+    return claimed;
+}
+
+-- Writer::save without a certificate: `UPDATE td_mta.acme_profiles SET
+-- state=$4,revision=revision+1,.. WHERE profile=$1 AND owner=$2 AND
+-- revision=$3 AND lease_until>clock_timestamp()` ($5 false: the
+-- generation, chain and key kept); no row is Conflict.
+command acme_save(profile text(64), owner bytes(16), revision u64,
+                  state bytes(..32768))
+        for acme, owner {
+    require one acme_profiles using acme_profiles_profile_key
+        where profile = $profile and owner = $owner and revision = $revision
+            and lease_until > now()
+        else conflict;
+    update acme_profiles using acme_profiles_profile_key
+        set state = $state, revision = revision + 1
+        where profile = $profile;
+}
+
+-- Writer::save with a certificate pair ($5 true): the same UPDATE with
+-- `active_generation=active_generation+1,chain=$6,key=$7`. td-mta checks
+-- the pair (1 to 65,536 and 1 to 1,024 bytes, the identity's names)
+-- first, as it did; the table's check refuses an empty key (code 0),
+-- and a blob's length is the writer's word (gap 17).
+command acme_publish(profile text(64), owner bytes(16), revision u64,
+                     state bytes(..32768), chain blob, key bytes(..1024))
+        for acme, owner {
+    require one acme_profiles using acme_profiles_profile_key
+        where profile = $profile and owner = $owner and revision = $revision
+            and lease_until > now()
+        else conflict;
+    update acme_profiles using acme_profiles_profile_key
+        set state = $state, revision = revision + 1,
+            active_generation = active_generation + 1, chain = $chain,
+            key = $key
+        where profile = $profile;
+}
+
+-- active(), unscoped: `SELECT active_generation,chain,key,settings_hash
+-- FROM td_mta.acme_profiles WHERE profile=$1 AND active_generation>0`;
+-- no row is Conflict.
+query acme_active(profile text(64)) for acme, owner {
+    select active_generation, chain, key, settings_hash
+    from acme_profiles using acme_profiles_profile_key
+    where profile = $profile and active_generation > 0
+}
+
+-- generations(), unscoped: `SELECT profile,active_generation FROM
+-- td_mta.acme_profiles ORDER BY profile LIMIT 17`; a 17th row is
+-- td-mta's Capacity.
+query acme_generations() for acme, owner {
+    select profile, active_generation
+    from acme_profiles using acme_profiles_profile_key
+    order by key limit 17
+}
+
+-- ---- service materials (postgres_service_materials, the views) --------------
+--
+-- PostgreSQL's td_mta_service views filtered the bindings on
+-- `b.login = SESSION_USER`, a service login td_mta_ROLE. Here the login
+-- is the caller's role, by caller(), mapped to the login the bindings
+-- store, so each service reads its own bindings and no other; the
+-- owner and acme read the tables (4b's material, acme_active).
+-- PostgreSQL's view joined the selection, so a binding of a version no
+-- longer selected reads as no row.
+
+-- active() through td_mta_service.active_certificates: `SELECT
+-- active_generation,chain,key,settings_hash FROM
+-- td_mta_service.active_certificates WHERE profile=$1 AND
+-- active_generation>0`.
+query service_certificate(profile text(64))
+        for frontend, receive, relay, migadu {
+    select a.active_generation, a.chain, a.key, a.settings_hash
+    from certificate_bindings as b
+        join config_selection as s
+            on s.singleton = true and s.version_id = b.version_id
+        join acme_profiles as a using acme_profiles_profile_key
+            on a.profile = b.profile
+    where b.login = case when caller() = 'frontend' then 'td_mta_frontend'
+            when caller() = 'receive' then 'td_mta_receive'
+            when caller() = 'relay' then 'td_mta_relay'
+            when caller() = 'migadu' then 'td_mta_migadu' end
+        and b.profile = $profile and a.active_generation > 0
+}
+
+-- generations() through the view: `SELECT profile,active_generation FROM
+-- td_mta_service.active_certificates ORDER BY profile LIMIT 17`, the
+-- bindings' key order being the profile's under one login. A login
+-- holds at most certificate::MAX_PROFILES 16 bindings, so the limit,
+-- which counts bindings read (DESIGN.md 13, rule 5), reaches a 17th
+-- only past them.
+query service_certificate_generations()
+        for frontend, receive, relay, migadu {
+    select b.profile, a.active_generation
+    from certificate_bindings as b
+        join config_selection as s
+            on s.singleton = true and s.version_id = b.version_id
+        join acme_profiles as a using acme_profiles_profile_key
+            on a.profile = b.profile
+    where b.login = case when caller() = 'frontend' then 'td_mta_frontend'
+            when caller() = 'receive' then 'td_mta_receive'
+            when caller() = 'relay' then 'td_mta_relay'
+            when caller() = 'migadu' then 'td_mta_migadu' end
+        and a.active_generation > 0
+    order by key limit 17
+}
+
+-- postgres_materials::read, scoped: `SELECT kind,length,checksum,
+-- chunk_count FROM td_mta_service.materials WHERE id=$1 LIMIT 2` and
+-- its material_chunks, the chunks now the content blob. td-mta holds
+-- the kind, length and checksum as the owner's read does.
+query service_material(id bytes(16)) for frontend, receive, relay, migadu {
+    select m.kind, m.length, m.checksum, m.content
+    from material_bindings as b
+        join config_selection as s
+            on s.singleton = true and s.version_id = b.version_id
+        join config_materials as m on m.id = b.material_id
+    where b.login = case when caller() = 'frontend' then 'td_mta_frontend'
+            when caller() = 'receive' then 'td_mta_receive'
+            when caller() = 'relay' then 'td_mta_relay'
+            when caller() = 'migadu' then 'td_mta_migadu' end
+        and b.material_id = $id
+}
+
+-- publish_bindings' `DELETE FROM td_mta_service.material_bindings;
+-- DELETE FROM td_mta_service.certificate_bindings`, under bind()'s
+-- selection FOR UPDATE compare (generation and version, Conflict), or
+-- as replace_if_installed in selection_publish's Txn, after it, naming
+-- the generation it made. A login's bindings number at most
+-- inputs::MAX_SLOTS 179 materials and 16 certificates, four logins
+-- 716 and 64: each delete takes them all, and a row left past those
+-- bounds is Integrity. td-db's tables always exist, so whether bindings
+-- are installed (to_regnamespace('td_mta_service')) is td-mta's
+-- deployment's fact, its service logins, not a catalog probe.
+command bindings_clear(generation u64, version bytes(16)) for owner {
+    require one config_selection
+        where singleton = true and generation = $generation
+            and version_id = $version
+        else conflict;
+    delete from material_bindings limit 716;
+    delete from certificate_bindings limit 64;
+    require none material_bindings else integrity;
+    require none certificate_bindings else integrity;
+}
+
+-- publish_bindings' `INSERT INTO td_mta_service.material_bindings
+-- (login,version_id,material_id) SELECT $1,$2,id FROM unnest($3::bytea[])`,
+-- one call a login with materials (an empty set has no call, gap 2),
+-- after bindings_clear. The version must be the selection's (Conflict)
+-- and the login one of the four service logins (Integrity), as
+-- publish_bindings writes only ServiceRole::login()'s.
+command material_bindings_add(version bytes(16), login text(64),
+                              materials [bytes(16); 179]) for owner {
+    require one config_selection
+        where singleton = true and version_id = $version
+        else conflict;
+    require one config_selection
+        where singleton = true
+            and $login in ('td_mta_frontend', 'td_mta_receive',
+                'td_mta_relay', 'td_mta_migadu')
+        else integrity;
+    for material in $materials {
+        insert material_bindings (login, version_id, material_id)
+            values ($login, $version, material);
+    }
+}
+
+-- publish_bindings' `INSERT INTO td_mta_service.certificate_bindings
+-- (login,version_id,profile) SELECT $1,$2,profile FROM unnest($3::text[])`,
+-- as material_bindings_add.
+command certificate_bindings_add(version bytes(16), login text(64),
+                                 profiles [text(64); 16]) for owner {
+    require one config_selection
+        where singleton = true and version_id = $version
+        else conflict;
+    require one config_selection
+        where singleton = true
+            and $login in ('td_mta_frontend', 'td_mta_receive',
+                'td_mta_relay', 'td_mta_migadu')
+        else integrity;
+    for profile in $profiles {
+        insert certificate_bindings (login, version_id, profile)
+            values ($login, $version, profile);
+    }
+}
+
+-- ---- the application log (postgres_logs) -------------------------------------
+--
+-- Every service login and the owner may read and write the log
+-- (SELECT, INSERT, UPDATE, DELETE on both tables); acme may not, so
+-- Writer::save's renewal event, which PostgreSQL's acme login could not
+-- write either, is not granted here.
+--
+-- append() is one Txn: log_sweep, then log_record for each event in
+-- order. PostgreSQL's pause at 96 MiB of relation (pg_total_relation_size,
+-- MAX_RELATION_BYTES) has no counterpart: no statement or service
+-- request reads a tree's size (gap 26). The ring's own bound holds it
+-- instead: 65,536 slots of at most a 1,024-byte event and a 64-byte
+-- profile are under 72 MiB of rows, and td-db keeps no dead tuples.
+
+-- read()'s `SELECT suppressed,evicted,.. FROM td_mta.application_log_state
+-- WHERE singleton`, and write()'s state, read in the snapshot that
+-- decides each record's id and slot.
+query log_state() for frontend, receive, relay, migadu, owner {
+    select next_id, window_ms, used, suppressed, evicted
+    from application_log_state where singleton = true
+}
+
+-- read()'s `SELECT id,recorded_ms,profile,event FROM
+-- td_mta.application_logs WHERE id<$1 AND recorded_ms>=now-RETENTION_MS
+-- ORDER BY id DESC LIMIT $3`, $3 at most PAGE 100, by the id's index,
+-- without the age filter. The store clock never goes back, so ids and
+-- their times rise together: td-mta keeps rows from the newest down,
+-- stops at the first row older than its clock less RETENTION_MS (every
+-- row after it is older still, as PostgreSQL's filter would drop), and
+-- otherwise reads on from the last id while a page holds 100 rows and
+-- it has fewer than it asked. A ring whose newest row has expired
+-- takes one query.
+query log_page(before u64) for frontend, receive, relay, migadu, owner {
+    select id, recorded_ms, profile, event
+    from application_logs using application_logs_id_key
+    where id < $before
+    order by key desc limit 100
+}
+
+-- write()'s retention and window, its first call: `DELETE FROM
+-- td_mta.application_logs WHERE slot IN (SELECT slot .. WHERE
+-- recorded_ms<$1 ORDER BY recorded_ms,slot LIMIT 1024)`, $1 the clock
+-- (now.max(window)) less RETENTION_MS 30 days, by the age index; and
+-- the minute's window, which restarts at the clock 60 s or more after
+-- it began (`now.saturating_sub(window) >= 60_000`), its count then 0.
+-- An empty batch runs this alone, as PostgreSQL's empty append swept.
+command log_sweep() for frontend, receive, relay, migadu, owner {
+    let st = select case when now() > window_ms then now() else window_ms end
+            as at,
+            case when now() >= window_ms + 60000 then now()
+                else window_ms end as window,
+            case when now() >= window_ms + 60000 then 0 else used end
+                as used
+        from application_log_state where singleton = true;
+    delete from application_logs using application_logs_age
+        where recorded_ms < st.at - 2592000000
+        limit 1024;
+    update application_log_state set window_ms = st.window, used = st.used
+        where singleton = true;
+}
+
+-- One event of write(), after log_sweep: stored while the window holds
+-- fewer than PER_MINUTE 600 (`min(len, 600-used)`, so the stored events
+-- are the batch's first), else counted in `suppressed`, saturating. A
+-- stored event's id must be the state's next_id (stale), which td-mta
+-- read in the snapshot plus the events before it; its `slot` is the id
+-- modulo 65,536, which td-mta computes (td-db has no modulo, and no
+-- conversion from u64 to the u16 slot, gap 1). It replaces the slot's
+-- row (`INSERT .. ON CONFLICT(slot) DO UPDATE`), counting an occupant in
+-- `evicted`, saturating (the `SELECT count(*) .. WHERE slot IN ..`),
+-- stamped at the clock as the sweep took it, and advances next_id and
+-- the window's count (`following`, `used`; an overflowing next_id is
+-- refused, Integrity's case). Returns whether it stored the event: the
+-- commit's clock and state decide, which may differ from td-mta's
+-- snapshot (another append filled the minute, or the window rolled
+-- over), and within one Txn the stored events are the batch's first,
+-- so td-mta's Written takes `stored` as the calls that returned true
+-- and `suppressed` as the rest.
+command log_record(id u64, slot u16, profile text(64), event text(1024))
+        for frontend, receive, relay, migadu, owner {
+    let st = select case when now() > window_ms then now() else window_ms end
+            as at,
+            case when now() >= window_ms + 60000 then now()
+                else window_ms end as window,
+            case when now() >= window_ms + 60000 then 0 else used end
+                as used
+        from application_log_state where singleton = true;
+    let stored = select singleton from application_log_state
+        where singleton = true and st.used < 600;
+    for x in stored {
+        require one application_log_state
+            where singleton = true and next_id = $id
+            else stale;
+        update application_log_state
+            set evicted = evicted
+                + case when evicted < 18446744073709551615 then 1 else 0 end
+            where singleton = true
+                and exists(select id from application_logs as l
+                    where l.slot = $slot);
+        insert application_logs (slot, id, recorded_ms, profile, event)
+            values ($slot, $id, st.at, $profile, $event)
+            on conflict update set id = $id, recorded_ms = st.at,
+                profile = $profile, event = $event;
+        update application_log_state
+            set next_id = next_id + 1, window_ms = st.window,
+                used = st.used + 1
+            where singleton = true;
+    }
+    let dropped = select singleton from application_log_state
+        where singleton = true and st.used >= 600;
+    for x in dropped {
+        update application_log_state
+            set window_ms = st.window, used = st.used,
+                suppressed = suppressed
+                    + case when suppressed < 18446744073709551615 then 1
+                        else 0 end
+            where singleton = true;
+    }
+    return st.used < 600;
+}
+
+-- ---- maintenance (postgres_maintenance, runtime_barrier) ---------------------
+
+-- The runtime admission every login runs (postgres_probe's `SELECT
+-- m.store_epoch,b.blocked FROM td_mta.schema_migrations m CROSS JOIN
+-- td_mta.runtime_barrier b WHERE m.version=1 AND b.singleton=true`) and
+-- maintenance's blocked() (`SELECT singleton,blocked FROM
+-- td_mta.runtime_barrier LIMIT 2`). Every login selects both tables.
+query runtime_admission() for frontend, receive, relay, migadu, acme, owner {
+    select i.epoch, b.blocked
+    from store_identity as i
+        join runtime_barrier as b on b.singleton = true
+    where i.singleton = true
+}
+
+-- enter(): under the exclusive migration lock, the epoch (Epoch), then
+-- `UPDATE td_mta.runtime_barrier SET blocked=true WHERE singleton=true
+-- AND blocked=false`, a barrier already raised left as it is (enter's
+-- repetition is monotone). The owner's alone: the grant is owner()'s
+-- catalog check.
+command maintenance_enter(epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one runtime_barrier where singleton = true else integrity;
+    update runtime_barrier set blocked = true where singleton = true;
+}
+
+-- ---- derived rows of a blob without an email (write_blob) --------------------
+--
+-- write_blob's `INSERT INTO td_mta.blob_summaries(..)` and `INSERT INTO
+-- td_mta.blob_interpretations(..)` for upload_publish,
+-- submission_publish and notice_publish: their blob has no email to
+-- guard on, and relay may not select an email's changed (4a's
+-- receive_summaries and receive_interpretations). Each follows its
+-- publication in the same Txn and requires the blob it names to be the
+-- one that publication wrote, at the account's current sequence, with
+-- the digest write_blob gives its derived rows, the blob's own
+-- (Integrity); the guard reads the blob by its full key, so the digest
+-- costs no visit. The length is not compared: blobs.length is a u64
+-- and body_length a u32, and td-db compares no two types. Grants:
+-- frontend, relay and migadu insert both tables and select blobs;
+-- receive selects no blob and keeps 4a's calls.
+
+-- The summary, when postgres_summaries::derive gives its four fields,
+-- each 1 to 16,384 bytes, a row of its own; one past the inline limit
+-- is held in td-db's overflow pages (td-db DESIGN.md 8).
+command blob_summaries_add(account bytes(16), next u64, blob bytes(16),
+                           version u32, length u32, digest bytes(32),
+                           fields [bytes(..16384); 4])
+        for frontend, relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one blobs where account = $account and id = $blob
+            and changed = $next and digest = $digest
+        else integrity;
+    require one accounts where id = $account and len($fields) = 4
+        else integrity;
+    insert blob_summaries (account, blob_id, version, body_length,
+            body_digest)
+        values ($account, $blob, $version, $length, $digest);
+    for field, n in $fields {
+        insert blob_summary_fields (account, blob_id, ordinal, field)
+            values ($account, $blob, n, field);
+    }
+}
+
+-- The MIME interpretation, when the publication carries one; the part
+-- table is an upload.
+command blob_interpretation_add(account bytes(16), next u64, blob bytes(16),
+                                version u32, length u32, digest bytes(32),
+                                header_bytes u32, part_table blob,
+                                chunk_hashes bytes(..32768),
+                                manifest bytes(32))
+        for frontend, relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one blobs where account = $account and id = $blob
+            and changed = $next and digest = $digest
+        else integrity;
+    insert blob_interpretations (account, blob_id, version, body_length,
+            body_digest, header_bytes, part_table, chunk_hashes,
+            manifest_digest)
+        values ($account, $blob, $version, $length, $digest, $header_bytes,
+            $part_table, $chunk_hashes, $manifest);
+}
+
+-- ---- receive's notice (postgres_failure_notice::store_refused) ---------------
+
+-- store_refused, in the fanout's Txn for each account whose quota
+-- refused the message another account received: the selection
+-- (policy); postgres_sequence::next from the snapshot's sequence (stale)
+-- with its headroom (gap 19) and the advance; inbox()'s one Inbox, as
+-- role_mailboxes read it, unchanged since (Integrity); write_notice's
+-- used-id EXISTS over emails, threads and kind 3 and 2 changes
+-- (Integrity); the charge [bytes, 1, 0, 0, 0] against incoming_caps
+-- (the quotas plus one compact message, which td-mta passes; admit()'s
+-- zero-byte exception kept) and Usage::publish; write_blob's blob_ids
+-- (Conflict) and blobs rows; `INSERT INTO td_mta.threads VALUES($1,$2,
+-- $3)`, the email (origin 4), the membership, the anchor, the Inbox's
+-- changed and the change rows `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,1,$4),
+-- ($1,$2,2,1,2,$5)`, all at the clock (clock_timestamp()). Returns the
+-- new sequence and the clock. write_blob's summary and interpretation
+-- are 4a's receive_summaries and receive_interpretations with the one
+-- account, as receive may select the email's changed. receive's guards
+-- read only receive's grants: the changes' (account, kind, object), the
+-- blob_ids probe as receive_deliver's.
+command receive_notice(account bytes(16), old u64, generation u64,
+                       version bytes(16), email bytes(16), thread bytes(16),
+                       mailbox bytes(16), blob bytes(16), body blob,
+                       bytes u64, digest bytes(32), message_id text(1004),
+                       body_cap u64, blob_cap u64)
+        for receive, owner {
+    require one config_selection
+        where singleton = true and generation = $generation
+            and version_id = $version
+        else policy;
+    require one accounts where id = $account and sequence = $old else stale;
+    -- postgres_sequence::next's headroom (gap 19).
+    require one accounts where id = $account
+            and sequence <= 18446744073709550590
+        else capacity;
+    let next = update accounts set sequence = sequence + 1
+        where id = $account returning sequence;
+    require one mailboxes
+        where account = $account and id = $mailbox and role = 'inbox'
+            and changed <= $old
+        else integrity;
+    require none emails where account = $account and id = $email
+        else integrity;
+    require none threads where account = $account and id = $thread
+        else integrity;
+    require none changes using changes_identity
+        where account = $account and kind = 3 and object = $email
+        else integrity;
+    require none changes using changes_identity
+        where account = $account and kind = 2 and object = $thread
+        else integrity;
+    -- admit(): a charge of 0 bytes passes even over its cap.
+    require one account_usage
+        where account = $account
+            and ($bytes = 0 or body_bytes + $bytes <= $body_cap)
+            and blob_count + 1 <= $blob_cap
+        else quota;
+    update account_usage set body_bytes = body_bytes + $bytes,
+            blob_count = blob_count + 1
+        where account = $account;
+    require none blob_ids where account = $account and id = $blob
+        else conflict;
+    insert blob_ids (account, id) values ($account, $blob);
+    insert blobs (account, id, length, digest, created_at, changed, body)
+        values ($account, $blob, $bytes, $digest, now(), next, $body);
+    insert threads (account, id, changed) values ($account, $thread, next);
+    insert emails (account, id, blob_id, thread_id, received_at, origin,
+            changed)
+        values ($account, $email, $blob, $thread, now(), 4, next);
+    insert memberships (account, email_id, mailbox_id, changed)
+        values ($account, $email, $mailbox, next);
+    insert thread_anchors (account, message_id, email_id, changed)
+        values ($account, $message_id, $email, next);
+    update mailboxes set changed = next
+        where account = $account and id = $mailbox;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, next, 0, 3, 1, $email);
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, next, 1, 2, 1, $thread);
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, next, 2, 1, 2, $mailbox);
+    return next, now();
 }
