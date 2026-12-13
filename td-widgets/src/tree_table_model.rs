@@ -1,5 +1,6 @@
 //! Stable visible hierarchy and column inputs for the shared tree table.
-use crate::CELL_WIDTH;
+use td_font::prose::CELL_WIDTH;
+use td_std::{string::String, vec::Vec};
 pub const ROWS: usize = 32_769;
 pub const DEPTH: usize = 256;
 pub const COLUMNS: usize = 16;
@@ -15,8 +16,8 @@ pub enum Error {
     InvalidText,
     Allocation,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Limit => "tree table limit exceeded",
             Self::InvalidHierarchy => "invalid visible hierarchy",
@@ -26,7 +27,7 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Row<I> {
     pub id: I,
@@ -141,12 +142,12 @@ impl<I: Copy + Ord> Model<I> {
         }
         let bytes = rows
             .len()
-            .checked_mul(std::mem::size_of::<Row<I>>() + std::mem::size_of::<(I, usize)>())
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>()))
+            .checked_mul(core::mem::size_of::<Row<I>>() + core::mem::size_of::<(I, usize)>())
+            .and_then(|bytes| bytes.checked_add(core::mem::size_of::<Self>()))
             .and_then(|bytes| {
                 columns
                     .len()
-                    .checked_mul(std::mem::size_of::<Heading>())
+                    .checked_mul(core::mem::size_of::<Heading>())
                     .and_then(|headings| bytes.checked_add(headings))
             })
             .ok_or(Error::Limit)?;
@@ -231,20 +232,20 @@ impl<I: Copy + Ord> Model<I> {
         }
         let storage_bytes = captured
             .capacity()
-            .checked_mul(std::mem::size_of::<Row<I>>())
+            .checked_mul(core::mem::size_of::<Row<I>>())
             .and_then(|bytes| {
                 index
                     .capacity()
-                    .checked_mul(std::mem::size_of::<(I, usize)>())
+                    .checked_mul(core::mem::size_of::<(I, usize)>())
                     .and_then(|index| bytes.checked_add(index))
             })
             .and_then(|bytes| {
                 headings
                     .capacity()
-                    .checked_mul(std::mem::size_of::<Heading>())
+                    .checked_mul(core::mem::size_of::<Heading>())
                     .and_then(|headings| bytes.checked_add(headings))
             })
-            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>()))
+            .and_then(|bytes| bytes.checked_add(core::mem::size_of::<Self>()))
             .ok_or(Error::Limit)?;
         let storage_bytes = headings.iter().try_fold(storage_bytes, |bytes, heading| {
             bytes

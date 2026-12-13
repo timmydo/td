@@ -1,7 +1,6 @@
 //! Pure tree-table interaction over stable, validated visible row IDs.
 //! The consumer owns its key bindings and focus traversal;
 //! `Key::from_chord` is the default set.
-use crate::raster::{Rect, Scrollbar, Surface};
 pub use crate::tree_table_geometry::{
     CellRect, Error as GeometryError, Geometry, Hit as GeometryHit, GUTTER, INDENT, ROW,
 };
@@ -10,14 +9,15 @@ pub use crate::tree_table_model::{
     COLUMN_WIDTH, DEPTH, LABEL_BYTES, MODEL_BYTES, ROWS,
 };
 pub use crate::tree_table_paint::{Direction, Sort};
+use td_draw::{Rect, Scrollbar, Surface};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Geometry(crate::tree_table_geometry::Error),
     InvalidColumn,
     InvalidWidth,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Geometry(error) => write!(f, "tree table geometry: {error}"),
             Self::InvalidColumn => f.write_str("invalid tree table column"),
@@ -25,7 +25,7 @@ impl std::fmt::Display for Error {
         }
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Focus {
     None,

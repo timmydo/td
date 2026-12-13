@@ -4100,7 +4100,6 @@ td-ui/src/theme.rs	allocation-macro	1
 td-ui/src/theme_file.rs	allocating-conversion	1
 td-ui/src/theme_file.rs	allocation-macro	5
 td-ui/src/theme_file.rs	unchecked-growth-or-clone	1
-td-ui/src/tree_table_model.rs	unchecked-growth-or-clone	2
 td-ui/src/typeface.rs	heap-owner	3
 td-ui/src/typeface.rs	unchecked-growth-or-clone	12
 td-ui/src/vt.rs	allocating-constructor	5
@@ -4303,3 +4302,4 @@ td-webp/src/lossless.rs	unchecked-growth-or-clone	7
 td-webp/src/vp8.rs	unchecked-growth-or-clone	4
 td-widgets/src/confirmations.rs	unchecked-growth-or-clone	4
 td-widgets/src/menus.rs	unchecked-growth-or-clone	5
+td-widgets/src/tree_table_model.rs	unchecked-growth-or-clone	2

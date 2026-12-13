@@ -53,10 +53,6 @@ const PURE: &[&str] = &[
     "rich.rs",
     "text.rs",
     "theme.rs",
-    "tree_table.rs",
-    "tree_table_geometry.rs",
-    "tree_table_model.rs",
-    "tree_table_paint.rs",
     "typeface.rs",
     "vt_keys.rs",
 ];

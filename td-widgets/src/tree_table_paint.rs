@@ -1,11 +1,12 @@
 //! Visible-cell-only semantic painting for the tree table.
-use crate::raster::{
-    self, fill, Draw, GlyphStyle, Rect, ACCENT, BORDER, CHROME, INACTIVE_SELECTION, INK,
-    LINE_NUMBER, MISSPELLED, PAPER, SELECTED, WARNING,
-};
 use crate::tree_table::{Controller, Focus};
 use crate::tree_table_geometry::{CellRect, INDENT};
 use crate::tree_table_model::{Cell, Lead};
+use td_draw::palette::{
+    ACCENT, BORDER, CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER, SELECTED,
+    WARNING,
+};
+use td_draw::{fill, Draw, GlyphStyle, Rect};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Direction {
     Ascending,
@@ -50,11 +51,11 @@ impl<I: Copy + Ord> Controller<I> {
         sink: &mut dyn FnMut(Draw),
     ) {
         let scale = self.surface().scale;
-        let cw = (crate::CELL_WIDTH * scale.value()) as i64;
+        let cw = (td_font::prose::CELL_WIDTH * scale.value()) as i64;
         let skip = (cell.clip.x.saturating_sub(origin) / cw).max(0) as usize;
         let x = origin.saturating_add(skip as i64 * cw);
         let y = cell.rect.y + 4 * scale.value() as i64;
-        raster::text_run(
+        td_draw::text_run(
             scale,
             text.chars().skip(skip),
             (x, y),
@@ -80,7 +81,7 @@ impl<I: Copy + Ord> Controller<I> {
             return;
         };
         let scale = self.surface().scale.value() as u32;
-        let inset = (crate::CELL_WIDTH as u32 * scale) as i64;
+        let inset = (td_font::prose::CELL_WIDTH as u32 * scale) as i64;
         fill(g.rect(), PAPER, damage, sink);
         fill(
             Rect {
@@ -220,7 +221,7 @@ impl<I: Copy + Ord> Controller<I> {
                     (Some(lead), Some(scalar)) => {
                         let mark = text.get(..scalar.len_utf8()).unwrap_or_default();
                         let rest = rest.as_str();
-                        let cw = i64::from(crate::CELL_WIDTH as u32 * scale);
+                        let cw = i64::from(td_font::prose::CELL_WIDTH as u32 * scale);
                         let mark_style = match lead {
                             Lead::Badge => {
                                 // Inverted on a focused selection, where an
@@ -234,7 +235,7 @@ impl<I: Copy + Ord> Controller<I> {
                                     x: origin,
                                     y: cell.rect.y + i64::from(4 * scale),
                                     width: cw as u32,
-                                    height: crate::CELL_HEIGHT as u32 * scale,
+                                    height: td_font::prose::CELL_HEIGHT as u32 * scale,
                                 };
                                 // Exactly when its glyph is: a run drops a
                                 // glyph cut at the right, and clips one cut
@@ -273,7 +274,7 @@ impl<I: Copy + Ord> Controller<I> {
                 }
             }
         }
-        for bar in std::iter::once(g.vertical()).chain(g.horizontal()) {
+        for bar in core::iter::once(g.vertical()).chain(g.horizontal()) {
             fill(bar.track, CHROME, damage, sink);
             fill(
                 bar.thumb,

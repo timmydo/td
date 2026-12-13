@@ -41,7 +41,11 @@ fn widgets_take_no_host_or_embedded_inputs() {
             "lib.rs",
             "list_model.rs",
             "menus.rs",
-            "split.rs"
+            "split.rs",
+            "tree_table.rs",
+            "tree_table_geometry.rs",
+            "tree_table_model.rs",
+            "tree_table_paint.rs"
         ]
     );
 }

@@ -1,6 +1,6 @@
 //! Geometry shared by tree-table drawing and hits.
-use crate::raster::{Rect, Scrollbar, Surface};
 use crate::tree_table_model::{COLUMNS, COLUMN_WIDTH};
+use td_draw::{Rect, Scrollbar, Surface};
 pub const ROW: u32 = 24;
 pub const GUTTER: u32 = 16;
 pub const INDENT: u32 = 16;
@@ -10,8 +10,8 @@ pub enum Error {
     InvalidRect,
     InvalidWidths,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::InvalidSurface => "invalid table surface",
             Self::InvalidRect => "table rectangle lies outside the surface",
@@ -19,7 +19,7 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CellRect {
     pub rect: Rect,
