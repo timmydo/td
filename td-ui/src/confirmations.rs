@@ -55,6 +55,18 @@ impl<A: Copy, R: Copy + Eq> Model<A, R> {
         action: A,
         revision: R,
     ) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(title, confirm, details, action, revision, &admission)
+    }
+
+    pub fn new_in(
+        title: &str,
+        confirm: &str,
+        details: &[&str],
+        action: A,
+        revision: R,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
         if details.len() > DETAILS || title.len() > LABEL_BYTES || confirm.len() > LABEL_BYTES {
             return Err(Error::Limit);
         }
@@ -78,16 +90,14 @@ impl<A: Copy, R: Copy + Eq> Model<A, R> {
         {
             return Err(Error::InvalidText);
         }
-        let mut captured = Vec::new();
-        captured
-            .try_reserve_exact(details.len())
-            .map_err(|_| Error::Allocation)?;
+        let mut captured =
+            td_alloc::with_capacity_in(admission, details.len()).map_err(|_| Error::Allocation)?;
         for text in details {
-            captured.push(copy_text(text)?);
+            captured.push(copy_text(text, admission)?);
         }
         Ok(Self {
-            title: copy_text(title)?,
-            confirm: copy_text(confirm)?,
+            title: copy_text(title, admission)?,
+            confirm: copy_text(confirm, admission)?,
             details: captured,
             action,
             alternate: None,
@@ -99,23 +109,50 @@ impl<A: Copy, R: Copy + Eq> Model<A, R> {
     /// Adds a second action, labelled as a confirmation is, between Cancel
     /// and Confirm: a three-way choice such as Save, Discard or Cancel. A
     /// second call replaces the first.
-    pub fn with_alternate(mut self, label: &str, action: A) -> Result<Self, Error> {
-        self.alternate = Some((action_label(label)?, action));
+    pub fn with_alternate(self, label: &str, action: A) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.with_alternate_in(label, action, &admission)
+    }
+    pub fn with_alternate_in(
+        mut self,
+        label: &str,
+        action: A,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
+        self.alternate = Some((action_label(label, admission)?, action));
         Ok(self)
     }
     /// Adds a further action, labelled as the alternate is, after the
     /// alternate and before Confirm: a four-way choice such as Cancel, No,
     /// Yes or Yes to all. A second call replaces the first.
-    pub fn with_further(mut self, label: &str, action: A) -> Result<Self, Error> {
-        self.further = Some((action_label(label)?, action));
+    pub fn with_further(self, label: &str, action: A) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.with_further_in(label, action, &admission)
+    }
+    pub fn with_further_in(
+        mut self,
+        label: &str,
+        action: A,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
+        self.further = Some((action_label(label, admission)?, action));
         Ok(self)
     }
     /// Adds an extra action, labelled as the alternate is, after the
     /// further action and before Confirm: a five-way choice such as an
     /// approval's Cancel, three remembered answers, and Allow. A second
     /// call replaces the first.
-    pub fn with_extra(mut self, label: &str, action: A) -> Result<Self, Error> {
-        self.extra = Some((action_label(label)?, action));
+    pub fn with_extra(self, label: &str, action: A) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.with_extra_in(label, action, &admission)
+    }
+    pub fn with_extra_in(
+        mut self,
+        label: &str,
+        action: A,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
+        self.extra = Some((action_label(label, admission)?, action));
         Ok(self)
     }
     pub fn storage_bytes(&self) -> usize {
@@ -145,23 +182,19 @@ impl<A: Copy, R: Copy + Eq> Model<A, R> {
 
 /// An alternate's or a further action's label, validated as the
 /// confirmation's is.
-fn action_label(label: &str) -> Result<String, Error> {
+fn action_label(label: &str, admission: &dyn td_alloc::Reservations) -> Result<String, Error> {
     if label.len() > LABEL_BYTES {
         return Err(Error::Limit);
     }
     if label.is_empty() || label.chars().any(char::is_control) {
         return Err(Error::InvalidText);
     }
-    copy_text(label)
+    copy_text(label, admission)
 }
 
-fn copy_text(text: &str) -> Result<String, Error> {
-    let mut owned = String::new();
-    owned
-        .try_reserve_exact(text.len())
-        .map_err(|_| Error::Allocation)?;
-    owned.push_str(text);
-    Ok(owned)
+fn copy_text(text: &str, admission: &dyn td_alloc::Reservations) -> Result<String, Error> {
+    let bytes = td_alloc::copy_vec(admission, text.as_bytes()).map_err(|_| Error::Allocation)?;
+    String::from_utf8(bytes).map_err(|_| Error::InvalidText)
 }
 
 #[derive(Debug)]
@@ -295,7 +328,18 @@ impl<A: Copy, R: Copy + Eq, F: Copy> Controller<A, R, F> {
         rect: Rect,
         prior_focus: Option<F>,
     ) -> Result<Self, Error> {
-        let (title, details, actions, wrapped) = Self::layout(&model, surface, rect)?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(model, surface, rect, prior_focus, &admission)
+    }
+
+    pub fn new_in(
+        model: Model<A, R>,
+        surface: Surface,
+        rect: Rect,
+        prior_focus: Option<F>,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
+        let (title, details, actions, wrapped) = Self::layout(&model, surface, rect, admission)?;
         Ok(Self {
             model,
             surface,
@@ -316,6 +360,7 @@ impl<A: Copy, R: Copy + Eq, F: Copy> Controller<A, R, F> {
         model: &Model<A, R>,
         surface: Surface,
         rect: Rect,
+        admission: &dyn td_alloc::Reservations,
     ) -> Result<(Panel, List, Panel, Vec<Line>), Error> {
         surface.check().map_err(|_| Error::InvalidSurface)?;
         if rect.intersection(surface.bounds()) != Some(rect) {
@@ -377,10 +422,8 @@ impl<A: Copy, R: Copy + Eq, F: Copy> Controller<A, R, F> {
         if count > WRAPPED_ROWS {
             return Err(Error::NoRoom);
         }
-        let mut wrapped = Vec::new();
-        wrapped
-            .try_reserve_exact(count)
-            .map_err(|_| Error::Allocation)?;
+        let mut wrapped =
+            td_alloc::with_capacity_in(admission, count).map_err(|_| Error::Allocation)?;
         for (detail, text) in model.details.iter().enumerate() {
             let mut start = 0;
             let mut width = 0;
@@ -531,6 +574,17 @@ impl<A: Copy, R: Copy + Eq, F: Copy> Controller<A, R, F> {
         prior_focus_exists: bool,
         event: Event,
     ) -> Outcome<A, F> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.event_in(revision, prior_focus_exists, event, &admission)
+    }
+
+    pub fn event_in(
+        &mut self,
+        revision: Option<R>,
+        prior_focus_exists: bool,
+        event: Event,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Outcome<A, F> {
         if !self.open {
             return Outcome::Ignored;
         }
@@ -542,7 +596,7 @@ impl<A: Copy, R: Copy + Eq, F: Copy> Controller<A, R, F> {
                 self.armed = None;
                 self.focus = Focus::Cancel;
                 let (title, details, actions, wrapped) =
-                    match Self::layout(&self.model, surface, rect) {
+                    match Self::layout(&self.model, surface, rect, admission) {
                         Ok(layout) => layout,
                         Err(error) => {
                             return self.close(Choice::Unavailable(error), prior_focus_exists)

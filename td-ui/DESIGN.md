@@ -3325,6 +3325,9 @@ the extra action when it has one, then Confirm. Details wrap at scalar
 boundaries without loss; precomputed offsets into the captured strings
 avoid borrowed self-references and allocation while handling ordinary
 input or painting. Layout reserves at most 65,536 wrapped rows.
+The `_in` constructors, optional action methods and `event_in` accept a
+shared reservation policy for text capture, initial layout and resizing.
+An empty detail string costs no text reservation.
 Insufficient width, height, label space or wrapping capacity refuses
 with `NoRoom`, without omitting an action or part of the request. A
 valid layout shows the complete title and action labels, at least one

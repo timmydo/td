@@ -1240,3 +1240,39 @@ fn the_listed_keys_are_the_dialogs() {
         assert!(listed.contains(&named), "{chord} unlisted");
     }
 }
+
+#[test]
+fn admission_covers_text_optional_actions_layout_and_resize() {
+    for attempts in 0..=8 {
+        let admission = td_alloc::Alloc::new(attempts);
+        let result = Model::new_in("保存?", "Save", &["", "draft"], 1, 9, &admission)
+            .and_then(|model| model.with_alternate_in("Discard", 2, &admission))
+            .and_then(|model| model.with_further_in("Review", 3, &admission))
+            .and_then(|model| model.with_extra_in("Copy", 4, &admission))
+            .and_then(|model| Controller::new_in(model, surface(1), rect(1), Some(42), &admission));
+        if attempts < 8 {
+            assert!(matches!(result, Err(Error::Allocation)));
+            continue;
+        }
+        let mut d = result.unwrap();
+        assert_eq!(d.detail_text(1), Some("draft"));
+        let confirm = d.action_rect(Focus::Confirm).unwrap();
+        event(&mut d, press(confirm));
+        assert_eq!(
+            d.event_in(
+                Some(9),
+                true,
+                Event::Resize {
+                    surface: surface(2),
+                    rect: rect(2)
+                },
+                &admission
+            ),
+            Outcome::Closed {
+                choice: Choice::Unavailable(Error::Allocation),
+                restore_focus: Some(42)
+            }
+        );
+        assert_eq!(event(&mut d, release(confirm)), Outcome::Ignored);
+    }
+}
