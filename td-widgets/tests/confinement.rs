@@ -69,12 +69,24 @@ fn widgets_take_no_host_or_embedded_inputs() {
     let mut files = Vec::new();
     let shared = ["filter", "font", "font_data", "reportable"]
         .map(|name| root.join(format!("../td-compositor/src/{name}.rs")));
-    for path in std::fs::read_dir(root.join("src"))
+    let src = root.join("src");
+    let mut paths: Vec<_> = std::fs::read_dir(&src)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .chain(shared.iter().cloned())
-    {
-        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        .collect();
+    while let Some(path) = paths.pop() {
+        if path == src.join("prose") {
+            assert!(std::fs::symlink_metadata(&path).unwrap().is_dir());
+            paths.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
+        let name = path
+            .strip_prefix(&src)
+            .unwrap_or_else(|_| std::path::Path::new(path.file_name().unwrap()))
+            .to_str()
+            .unwrap()
+            .to_owned();
         assert!(
             std::fs::symlink_metadata(&path).unwrap().is_file(),
             "special or symlinked source: {name}"
@@ -87,6 +99,17 @@ fn widgets_take_no_host_or_embedded_inputs() {
             assert!(source.contains("use td_std::vec::Vec;"));
         }
         if name == "lib.rs" {
+            const FONTS: &str = r#"#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+#[path = "../../td-font/tests/fonts/mod.rs"]
+mod test_fonts;"#;
+            assert!(source.contains(FONTS));
+            source = source.replacen(FONTS, "", 1);
             for module in ["filter", "font", "font_data", "reportable"] {
                 let visibility = if module == "font_data" { "" } else { "pub " };
                 let mount = format!(
@@ -151,7 +174,17 @@ fn widgets_take_no_host_or_embedded_inputs() {
             }
             assert!(!compact.contains(forbidden), "{name} contains {forbidden}");
         }
-        if name.starts_with("editor") || name == "entry_model.rs" {
+        if name.starts_with("editor")
+            || matches!(
+                name.as_str(),
+                "entry_model.rs"
+                    | "prose.rs"
+                    | "prose/pages.rs"
+                    | "raster.rs"
+                    | "text.rs"
+                    | "typeface.rs"
+            )
+        {
             assert_eq!(
                 compact.matches("#[cfg(test)]").count(),
                 usize::from(source.contains("#[cfg(test)]")),
@@ -222,13 +255,18 @@ fn widgets_take_no_host_or_embedded_inputs() {
             "lib.rs",
             "list_model.rs",
             "menus.rs",
+            "prose.rs",
+            "prose/pages.rs",
+            "raster.rs",
             "rich.rs",
             "split.rs",
+            "text.rs",
             "theme.rs",
             "tree_table.rs",
             "tree_table_geometry.rs",
             "tree_table_model.rs",
             "tree_table_paint.rs",
+            "typeface.rs",
             "vt.rs",
             "vt_keys.rs",
             "vt_spec.rs",

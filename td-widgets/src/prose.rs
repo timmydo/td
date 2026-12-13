@@ -14,11 +14,10 @@
 use td_alloc::Budget;
 
 static ATLAS_ADMISSION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
-pub(crate) use td_font::metrics::pixels;
 pub use td_font::metrics::{LineBox, Reach, UNIT};
 mod pages;
-use std::sync::Arc;
 pub use td_draw::prose::{Items, Line, Piece, Placed, Run};
+use td_std::{sync::Arc, vec::Vec};
 
 use crate::atlas::{Atlas, Slot, Style, PAGE_HEIGHT, PAGE_WIDTH};
 use crate::face::{Face, FaceBytes};

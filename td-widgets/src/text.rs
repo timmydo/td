@@ -1,6 +1,8 @@
 //! Greedy word wrap for the cell grid: text broken at whitespace into
 //! rows of at most a given number of characters.
 
+use td_std::{string::String, vec::Vec};
+
 /// `text` broken at whitespace into rows of at most `columns` characters,
 /// a run of whitespace read as one space and a word longer than a row
 /// split across rows. Empty text is one empty row; no columns is the

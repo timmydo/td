@@ -12,10 +12,12 @@ source-inputs = ["../engine", "../td-compositor"]
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-coverage = { path = "../td-coverage" }
 td-draw = { path = "../td-draw" }
 td-encoding = { path = "../td-encoding" }
 td-font = { path = "../td-font" }
 td-keyboard = { path = "../td-keyboard" }
+td-pixels = { path = "../td-pixels" }
 td-std = { path = "../td-std" }
 
 [package.metadata.td-gate]

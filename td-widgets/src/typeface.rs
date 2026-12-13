@@ -6,7 +6,7 @@
 //! filesystem: the consumer hands over the bytes (`pinned_face` reads the
 //! pinned ones).
 
-use std::sync::Arc;
+use td_std::{sync::Arc, vec::Vec};
 
 use crate::face::Face;
 use crate::raster::Scale;
@@ -55,7 +55,7 @@ impl Typeface {
         self.italic = italic.map(Arc::from);
         self.bold_italic = bold_italic.map(Arc::from);
         // The face fitted at scale one takes the slant, not a second fit.
-        let upright = match std::mem::replace(&mut self.face, (1, None)) {
+        let upright = match core::mem::replace(&mut self.face, (1, None)) {
             (1, Some(face)) => face,
             _ => self.upright(1)?,
         };

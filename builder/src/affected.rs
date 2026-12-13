@@ -2961,7 +2961,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // td-ui joined the portal seed trees in 7(c); it is a portal sibling AND
     // a td-taskmgr/td-editor sibling, and every one of those identities is
     // re-derived live too.
-    assert_no_preflight!("td-ui/src/raster.rs", "local-source-roster");
+    assert_no_preflight!("td-ui/src/lib.rs", "local-source-roster");
     assert_no_preflight!("td-widgets/src/chrome.rs", "local-source-roster");
     assert_no_preflight!("td-ui/Cargo.toml", "local-source-roster");
     assert_no_preflight!("td-ui/DESIGN.md", "local-source-roster");

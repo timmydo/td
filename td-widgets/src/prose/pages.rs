@@ -45,7 +45,7 @@ pub(super) struct Pages {
 impl Default for Pages {
     fn default() -> Self {
         Self {
-            held: std::array::from_fn(|_| None),
+            held: core::array::from_fn(|_| None),
             scratch: Scratch::default(),
             refused: false,
             clock: 0,

@@ -3904,7 +3904,7 @@ fn styled_walk(
             changes.next();
         }
         let style = styled_glyph(look, code, proportional, scale, INK, PAPER);
-        let x0 = i64::from(prose::pixels(pen));
+        let x0 = i64::from(td_font::metrics::pixels(pen));
         let wide = metrics.advance_at(
             style.size,
             style.family,
@@ -3912,7 +3912,7 @@ fn styled_walk(
             prose::shown(scalar),
         );
         pen = pen.saturating_add(u64::from(wide));
-        let x1 = i64::from(prose::pixels(pen));
+        let x1 = i64::from(td_font::metrics::pixels(pen));
         let walked = Walked {
             byte,
             scalar,

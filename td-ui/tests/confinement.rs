@@ -31,12 +31,7 @@ const PURE: &[&str] = &[
     "hint.rs",
     "messages.rs",
     "pointer.rs",
-    "prose.rs",
-    "prose/pages.rs",
-    "raster.rs",
-    "text.rs",
     "theme.rs",
-    "typeface.rs",
 ];
 
 #[test]
@@ -73,18 +68,9 @@ fn source_inventory_and_shared_mounts_are_closed() {
         .collect();
     let mut actual = BTreeSet::new();
     let source = root.join("src");
-    let mut entries: Vec<_> = std::fs::read_dir(&source)
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    while let Some(entry) = entries.pop() {
+    for entry in std::fs::read_dir(&source).unwrap().map(Result::unwrap) {
         let path = entry.path();
         let name = path.strip_prefix(&source).unwrap().to_str().unwrap();
-        if entry.file_type().unwrap().is_dir() {
-            assert_eq!(name, "prose", "only the inventoried prose directory");
-            entries.extend(std::fs::read_dir(&path).unwrap().map(Result::unwrap));
-            continue;
-        }
         assert!(
             entry.file_type().unwrap().is_file(),
             "no symlinked or special source"
@@ -336,6 +322,9 @@ mod test_fonts;"#
             assert!(compact.contains("pubmodvt_render;"));
             for terminal in ["vt", "vt_keys", "vt_terminfo"] {
                 assert!(compact.contains(&format!("pubusetd_widgets::{terminal};")));
+            }
+            for module in ["prose", "raster", "text", "typeface"] {
+                assert!(compact.contains(&format!("pubusetd_widgets::{module};")));
             }
             assert!(compact.contains("pubusetd_widgets::filter;"));
             assert!(compact.contains("pubusetd_widgets::font;"));

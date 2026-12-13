@@ -10,6 +10,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-coverage"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-font",
+ "td-math",
+ "td-std",
+]
+
+[[package]]
 name = "td-draw"
 version = "0.1.0"
 dependencies = [
@@ -45,6 +55,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-math"
+version = "0.1.0"
+
+[[package]]
 name = "td-pixels"
 version = "0.1.0"
 dependencies = [
@@ -61,9 +75,11 @@ name = "td-widgets"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-coverage",
  "td-draw",
  "td-encoding",
  "td-font",
  "td-keyboard",
+ "td-pixels",
  "td-std",
 ]

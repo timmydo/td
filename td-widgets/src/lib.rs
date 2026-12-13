@@ -5,7 +5,10 @@
 #![forbid(unsafe_code)]
 
 use td_alloc as allocation;
-use td_font::{psf2, style};
+use td_coverage::{atlas, face};
+use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
+use td_font::{psf2, sfnt, style};
+use td_pixels as picture;
 
 pub mod charts;
 pub mod chrome;
@@ -33,15 +36,29 @@ mod font_data;
 pub mod keys;
 pub mod list_model;
 pub mod menus;
+pub mod prose;
+pub mod raster;
 #[path = "../../td-compositor/src/reportable.rs"]
 pub mod reportable;
 pub mod rich;
 pub mod split;
+pub mod text;
 pub mod theme;
 pub mod tree_table;
 mod tree_table_geometry;
 mod tree_table_model;
 mod tree_table_paint;
+pub mod typeface;
 pub mod vt;
 pub mod vt_keys;
 pub mod vt_terminfo;
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+#[path = "../../td-font/tests/fonts/mod.rs"]
+mod test_fonts;

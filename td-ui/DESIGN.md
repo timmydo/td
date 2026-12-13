@@ -293,7 +293,8 @@ The crate's `pub` items are the whole contract. Consumers use them through
 of its own files may name each module.
 
 The toolkit reexports `charts`, `chrome`, `confirmations`, `filter`, `finder`,
-`font`, `keys`, `list_model`, `menus`, `rich`, `split` and `tree_table` from the no_std
+`font`, `keys`, `list_model`, `menus`, `prose`, `raster`, `rich`,
+`split`, `text`, `tree_table` and `typeface` from the no_std
 `td-widgets` crate alongside the editor modules described under “Editor
 core”. Callers supply geometry, events and drawing sinks. The same crate
 owns the palettes, theme cycle and name parser reexported by `theme`.
@@ -395,7 +396,8 @@ The toolkit owns the display connection and theme file paths.
   and integer magnification, defaulting to `picture` at its own size;
   a composition that emits none keeps the default, none),
   `Scrollbar` (thumb geometry and drag rounding from `td-draw`), `text_run`,
-  `hint_run`, `Raster`, `Error`, the
+  `hint_run`, `cell_font` (a cell face borrowing the pinned bitmap and
+  index), `Raster`, `Error`, the
   palette constants with the status inks `SUCCESS`, `WARNING` and
   `ACCENT` and the message list's `BUBBLE`, and `rgb` and `ppm`, a
   painted frame as tight RGB rows
@@ -2473,8 +2475,9 @@ effects. td-pty's own tests cover the input queue and a real PTY.
 `td-ui-import-libvterm` is a developer tool, run only by hand against a
 supplied archive tree.
 
-`tests/confinement.rs` pins the source inventory (including each pure
-module under `prose/`, the only nested source directory), the two shared
+The confinement tests in td-ui and td-widgets pin their source inventories
+(including each pure
+module under `td-widgets/src/prose/`, the only nested source directory), the two shared
 crate-root source mounts and the four compositor mounts in `td-widgets`, the
 worker's test-only `td-fs` temporary
 directory guard, the absence of ambient I/O in pure modules, that `notices` is

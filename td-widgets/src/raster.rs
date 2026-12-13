@@ -17,6 +17,7 @@ use crate::prose::{bitmap_scale, AtSize, Faces, Metrics, Source, CELL_BASELINE};
 use crate::theme::{Theme, SAND};
 use crate::typeface::Typeface;
 use crate::{CELL_HEIGHT, CELL_WIDTH};
+use td_std::{format, vec::Vec};
 
 pub use td_draw::palette::{
     ACCENT, BORDER, BUBBLE, CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER,
@@ -86,7 +87,8 @@ pub fn ppm(surface: Surface, rgb: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn cell_font(font: &Font) -> Result<td_font::cell::CellFont<'_, Vec<u32>>, Error> {
+/// Borrow a validated cell face over the pinned bitmap and its index.
+pub fn cell_font(font: &Font) -> Result<td_font::cell::CellFont<'_, Vec<u32>>, Error> {
     let (index, glyphs) = font.indexed_bitmaps();
     td_font::cell::CellFont::new(index, glyphs)
 }
