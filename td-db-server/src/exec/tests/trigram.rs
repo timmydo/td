@@ -1165,7 +1165,10 @@ fn merge_raw(e: &mut Eng<'_>, ex: &mut Executor<'_>, ii: usize, slice: u32) -> O
 /// unfailed; then put the tree back as it was. The step's three units
 /// are row 1's three lists ("alpha"), so it reads every pending key of
 /// row 1 and the first of each later row, and has none left to finish:
-/// the slice's lists meet a damaged entry, not finishing.
+/// the slice's lists meet a damaged entry, not finishing. A merge
+/// refuses an entry only at a step that reads it
+/// (`a_merge_refuses_a_damaged_entry_at_the_step_that_reads_it`), so
+/// each entry here is planted where this first step reads it.
 fn refused_alike(
     e: &mut Eng<'_>,
     ex: &mut Executor<'_>,
@@ -1297,6 +1300,80 @@ fn a_pending_entry_of_another_shape_is_refused_alike() {
         merge_all(e, ex, w, BD, MERGE_SLICE);
         let gone = [("del", vec![u(1), u(1)]), ("del_bd", vec![u(1), u(3)])];
         w.both(e, ex, "r", &gone, &[]).unwrap();
+    });
+}
+
+/// A merge refuses a damaged pending entry at the step that reads it,
+/// not before (DESIGN.md §14): a step reads each slice row's parts
+/// only as far as its lists need, so a long key beside row 2's part
+/// lets a first step of three units commit the lists "alp", "avo" and
+/// "bra" (row 2's cursor leaves at its part's lists past the batch).
+/// A step that reaches the key, any of three units or more, is then
+/// refused with nothing written, while one-unit steps still commit
+/// "lph" and "pha", whose batch row 2's "rav" lies past, until the one
+/// for "rav" reads on to the key; its row's parts stay whole until the
+/// key is gone.
+#[test]
+fn a_merge_refuses_a_damaged_entry_at_the_step_that_reads_it() {
+    tri_world(|_, e, ex, w| {
+        let key = "a pending key of another shape";
+        let pending = w.cat.indexes()[DOC] + PENDING;
+        let postings = w.cat.indexes()[DOC] + POSTINGS;
+        put_rows(e, ex, w, &[row(1, 1, "alpha"), row(1, 2, "bravo")]);
+        let dp = dump(e, pending);
+        assert_eq!(dp.len(), 2);
+        let (k1, v1) = dp.iter().nth(1).unwrap();
+        let long1 = [k1.as_slice(), &[0]].concat();
+        raw(
+            e,
+            &[Op::Put {
+                tree: pending,
+                key: &long1,
+                value: v1,
+            }],
+        );
+        let planted = dump(e, pending);
+        let o = merge_raw(e, ex, DOC, 3);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        assert!(state(e, ex, DOC).merging);
+        assert_eq!(dump(e, postings).len(), 3);
+        let refused = Outcome::Rejected(td_db::error::Error::Invalid(key));
+        // (units, whether the step commits, the lists merged after it).
+        for (slice, commits, merged) in [
+            (3, false, 3),
+            (MERGE_SLICE, false, 3),
+            (1, true, 4),
+            (1, true, 5),
+            (1, false, 5),
+            (3, false, 5),
+        ] {
+            let lists = dump(e, postings);
+            let o = merge_raw(e, ex, DOC, slice);
+            if commits {
+                assert!(matches!(o, Outcome::Committed(_)), "slice {slice}: {o:?}");
+            } else {
+                assert_eq!(o, refused, "slice {slice}");
+                assert_eq!(dump(e, postings), lists, "slice {slice}");
+            }
+            assert_eq!(dump(e, postings).len(), merged, "slice {slice}");
+            assert_eq!(dump(e, pending), planted, "slice {slice}");
+        }
+        assert!(!e.failed());
+        raw(
+            e,
+            &[Op::Delete {
+                tree: pending,
+                key: &long1,
+            }],
+        );
+        // The reference saw no step of these, so the rest are raw too.
+        let o = merge_raw(e, ex, DOC, MERGE_SLICE);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        let s = state(e, ex, DOC);
+        assert!(s.pending == 0 && !s.merging, "{s:?}");
+        assert!(dump(e, pending).is_empty());
+        assert_eq!(dump(e, postings).len(), 6);
+        search_all(e, ex, w, &[1]);
     });
 }
 

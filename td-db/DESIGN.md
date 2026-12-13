@@ -2634,7 +2634,17 @@ of more than 960, or an overflow part (below) holding any. A search
 reads a part into a buffer of 960 trigrams, so it refuses a longer one
 as a row past its buffer. A slice's first key gives the scope by its
 length, which a get of its number's mapping, present for every
-pending row, confirms; each later row's key must be as long.
+pending row, confirms; each later row's key must be as long. A merge
+step reads each slice row's parts only as far as the lists it merges
+need, so it refuses a damaged entry at the step that first reads it, not
+at the slice's first: the slice's lists read every entry of its rows
+before they are done, and finishing checks each key's shape again as it
+deletes it. Earlier steps may have committed lists; a later step that
+reaches the entry, as any retry with that `slice` or a larger one does,
+is refused, the row's parts kept, while a smaller `slice` may still
+commit lists below it, until the entry is repaired. A check of every
+part at each step would read up to 64 rows of 69 parts, some 17 MiB,
+against a step's 256 storage reads.
 
 - Insert: a blob's trigram set is extracted by the connection thread that
   uploads it, before any transaction names it, and travels with the ticket;

@@ -32,10 +32,18 @@ fn bad() -> Fail {
     Fail::Invalid("a write the planner did not plan")
 }
 
-/// Trigrams a pending part holds (DESIGN.md §14).
-const PART_TRIGRAMS: usize = 960;
+/// Trigrams a pending part holds (DESIGN.md §14): a posting block's,
+/// the most a merge, a delete and a search take a part to hold.
+const PART_TRIGRAMS: usize = super::postings::BLOCK;
 /// A row with more distinct trigrams is `overflow` (DESIGN.md §14).
 pub(crate) const TRIGRAMS_MAX: usize = 65_536;
+// The planner's bounds for a row's parts and a part's bytes, its key's
+// room beside its trigrams.
+const _: () = assert!(TRIGRAMS_MAX.div_ceil(PART_TRIGRAMS) as u64 == td_db_plan::TRIGRAM_PARTS);
+const _: () = assert!(
+    (PART_TRIGRAMS as u64 * td_db_plan::TRIGRAM_BYTES + super::search::PENDING_KEY as u64)
+        == td_db_plan::TRIGRAM_PART
+);
 const ROW: usize = ROW_REGISTER as usize;
 
 impl Executor<'_> {
