@@ -4305,6 +4305,8 @@ Refusal returns `Limit`. Empty output costs no reservation.
 `paragraph_in` and `auto_fill_in` apply the caller's policy to reflow
 output and scratch space. The planner returns a complete edit or an
 error before the model changes.
+`Paste::begin_in` validates the target before admitting its single 1 MiB
+transfer buffer. A refused reservation returns `Limit`.
 
 - All eleven modules are pure in the confinement test's sense: no
   environment, filesystem, network, process, clock or I/O access, and at

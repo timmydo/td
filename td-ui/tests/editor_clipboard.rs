@@ -450,3 +450,27 @@ fn closed_target_is_missing_and_focus_policy_belongs_to_the_native_adapter() {
     );
     assert!(!ui.focused());
 }
+
+#[test]
+fn paste_reserves_once_after_checking_its_target() {
+    let ui = loaded(b"unchanged");
+    let (tab, revision) = target(&ui);
+    let none = td_alloc::Alloc::new(0);
+    assert!(matches!(
+        Paste::begin_in(ui.editor(), tab, revision + 1, &none),
+        Err(Error::StaleRevision)
+    ));
+    assert!(matches!(
+        Paste::begin_in(ui.editor(), tab, revision, &none),
+        Err(Error::Limit)
+    ));
+    let mut paste = Paste::begin_in(ui.editor(), tab, revision, &td_alloc::Alloc::new(1)).unwrap();
+    let chunk = [b'x'; 4096];
+    for _ in 0..MAX_BYTES / chunk.len() {
+        paste.push(&chunk).unwrap();
+    }
+    let (_, _, command) = paste.finish(ui.editor()).unwrap().unwrap();
+    assert!(matches!(command, Command::Insert(text) if text.len() == MAX_BYTES));
+    assert_eq!(ui.editor().document(tab).unwrap().text(), "unchanged");
+    assert!(Paste::begin(ui.editor(), tab, revision).is_ok());
+}

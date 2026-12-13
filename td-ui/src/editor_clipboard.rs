@@ -167,10 +167,20 @@ pub struct Paste {
 
 impl Paste {
     pub fn begin(editor: &Editor, tab: TabId, revision: u64) -> Result<Self> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::begin_in(editor, tab, revision, &admission)
+    }
+
+    pub fn begin_in(
+        editor: &Editor,
+        tab: TabId,
+        revision: u64,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self> {
         Ok(Self {
             anchor: Anchor::capture(editor, tab, revision)?,
             // Reserve once outside per-chunk reads; the window owns one transfer.
-            bytes: Vec::with_capacity(MAX_BYTES),
+            bytes: td_alloc::with_capacity_in(admission, MAX_BYTES).map_err(|_| Error::Limit)?,
             oversized: false,
         })
     }
