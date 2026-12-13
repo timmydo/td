@@ -11631,7 +11631,7 @@ mod tests {
         // set a compositor edit does, td-news's own two commands included.
         let comp = cargo_test_cmds(&root, &["td-compositor/src/lib.rs".to_string()]).unwrap();
         for path in [
-            "td-ui/src/keys.rs",
+            "td-ui/src/window.rs",
             "td-ui/Cargo.toml",
             "td-ui/tests/xkb.rs",
         ] {

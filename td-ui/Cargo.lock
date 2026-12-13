@@ -92,5 +92,6 @@ dependencies = [
  "td-draw",
  "td-encoding",
  "td-font",
+ "td-keyboard",
  "td-std",
 ]

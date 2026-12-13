@@ -92,9 +92,9 @@ pub mod font;
 #[path = "../../td-compositor/src/font_data.rs"]
 mod font_data;
 pub mod hint;
-pub use td_keyboard::{keyboard, repeat, xkb};
-pub mod keys;
 pub use td_draw::links;
+pub use td_keyboard::{keyboard, repeat, xkb};
+pub use td_widgets::keys;
 pub use td_widgets::list_model;
 pub use td_widgets::menus;
 pub mod messages;

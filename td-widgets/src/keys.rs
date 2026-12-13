@@ -10,14 +10,15 @@
 //! them in.
 
 use crate::chrome::{Item, List, ROW};
-use crate::raster::{
-    fill, text_run, Draw, GlyphStyle, Rect, Surface, ACCENT, BORDER, CHROME, PAPER, SELECTED,
-};
-use crate::{theme, CELL_WIDTH};
+use crate::theme;
 pub use td_draw::cells::{MAX_KEYS_COLUMN, MIN_WRAP};
+use td_draw::palette::{ACCENT, BORDER, CHROME, PAPER, SELECTED};
+use td_draw::{fill, text_run, Draw, GlyphStyle, Rect, Surface};
+use td_font::prose::CELL_WIDTH;
 pub use td_keyboard::help::{Help, Step, CHORD};
 use td_keyboard::shortcuts;
 pub use td_keyboard::shortcuts::{row, spelled, Row, SPACE, WORDS};
+use td_std::prelude::*;
 
 /// The label of a bar's or a strip's button that opens the list.
 pub const BUTTON: &str = "Help";

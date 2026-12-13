@@ -4071,10 +4071,6 @@ td-ui/src/face_file.rs	allocation-macro	7
 td-ui/src/face_file.rs	unchecked-growth-or-clone	5
 td-ui/src/finder.rs	direct-reservation	4
 td-ui/src/finder.rs	unchecked-growth-or-clone	3
-td-ui/src/keys.rs	allocating-constructor	1
-td-ui/src/keys.rs	allocating-conversion	3
-td-ui/src/keys.rs	allocation-macro	1
-td-ui/src/keys.rs	unchecked-growth-or-clone	6
 td-ui/src/messages.rs	allocating-conversion	2
 td-ui/src/messages.rs	direct-reservation	10
 td-ui/src/messages.rs	heap-owner	6
@@ -4301,5 +4297,9 @@ td-webp/src/lib.rs	unchecked-growth-or-clone	4
 td-webp/src/lossless.rs	unchecked-growth-or-clone	7
 td-webp/src/vp8.rs	unchecked-growth-or-clone	4
 td-widgets/src/confirmations.rs	unchecked-growth-or-clone	4
+td-widgets/src/keys.rs	allocating-constructor	1
+td-widgets/src/keys.rs	allocating-conversion	3
+td-widgets/src/keys.rs	allocation-macro	1
+td-widgets/src/keys.rs	unchecked-growth-or-clone	6
 td-widgets/src/menus.rs	unchecked-growth-or-clone	5
 td-widgets/src/tree_table_model.rs	unchecked-growth-or-clone	2

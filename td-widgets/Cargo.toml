@@ -12,6 +12,7 @@ td-alloc = { path = "../td-alloc" }
 td-draw = { path = "../td-draw" }
 td-encoding = { path = "../td-encoding" }
 td-font = { path = "../td-font" }
+td-keyboard = { path = "../td-keyboard" }
 td-std = { path = "../td-std" }
 
 [package.metadata.td-gate]
