@@ -7,6 +7,8 @@
 pub mod charts;
 pub mod chrome;
 pub mod confirmations;
+#[path = "../../td-compositor/src/filter.rs"]
+pub mod filter;
 pub mod keys;
 pub mod list_model;
 pub mod menus;

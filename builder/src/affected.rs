@@ -7794,7 +7794,8 @@ mod tests {
                 "td-ui",
                 "td-vm",
                 "td-vm-guest",
-                "td-web"
+                "td-web",
+                "td-widgets"
             ]
         );
         // Jail, login, update and the VM helper share the primary-account reader;
@@ -10970,7 +10971,8 @@ mod tests {
                 "td-update",
                 "td-vm",
                 "td-vm-guest",
-                "td-web"
+                "td-web",
+                "td-widgets"
             ]
         );
         // td-agent's, td-photo's, td-mail's, td-pass's, td-pinentry's and
@@ -10990,11 +10992,12 @@ mod tests {
         // The format check rides with the workspace.
         // td-mixer reads the toolkit for its panel, td-desktop for its viewer and
         // td-pdf-view for its window, with its native window case.
+        // td-widgets mounts the launcher filter and contributes test and clippy.
         let declared = names(&comp)
             .iter()
             .filter(|name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name).unwrap())
             .count();
-        assert_eq!(comp.len(), 86 + declared, "{comp:?}");
+        assert_eq!(comp.len(), 88 + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11037,7 +11040,8 @@ mod tests {
                 "td-update",
                 "td-vm",
                 "td-vm-guest",
-                "td-web"
+                "td-web",
+                "td-widgets"
             ]
         );
         // td-install's readers include td-authd, so td-boot's protocol
@@ -11083,7 +11087,8 @@ mod tests {
                 "td-update",
                 "td-vm",
                 "td-vm-guest",
-                "td-web"
+                "td-web",
+                "td-widgets"
             ]
         );
         // The order holds within a narrowed list: the format check, then every

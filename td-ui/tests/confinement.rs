@@ -173,7 +173,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
         assert_eq!(
             compact.matches("#[path=").count(),
             match name.as_str() {
-                "lib.rs" => 6,
+                "lib.rs" => 5,
                 "control_worker.rs" => 1,
                 // The two specifications, the engine's SHA-256 the model's
                 // specification checks the libvterm import with, and the
@@ -399,6 +399,10 @@ fn source_inventory_and_shared_mounts_are_closed() {
             for terminal in ["vt", "vt_keys", "vt_render", "vt_terminfo"] {
                 assert!(compact.contains(&format!("pubmod{terminal};")));
             }
+            assert!(compact.contains("pubusetd_widgets::filter;"));
+            let widgets = self::compact(
+                &std::fs::read_to_string(root.join("../td-widgets/src/lib.rs")).unwrap(),
+            );
             for (file, declaration) in [
                 ("filter.rs", "pubmodfilter;"),
                 ("font.rs", "pubmodfont;"),
@@ -408,7 +412,12 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 ("wire.rs", "pubmodwire;"),
             ] {
                 assert!(
-                    compact.contains(&format!(
+                    (if file == "filter.rs" {
+                        &widgets
+                    } else {
+                        &compact
+                    })
+                    .contains(&format!(
                         "#[path=\"../../td-compositor/src/{file}\"]{declaration}"
                     )),
                     "shared mount of {file}"

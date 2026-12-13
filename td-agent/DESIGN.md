@@ -373,8 +373,8 @@ inside the reviewed repository, and are bounded by the 128-path sparse limit.
 The controller expands them at the same pinned commit, never from the caller's
 working tree. Malformed, missing or unexpandable declarations are explicit
 review limitations, so the reviewer can diagnose defects in the declarations.
-td-builder declares its seed, td-fs and td-review reads; td-ui
-declares its shared td-compositor modules; td-agent declares shared engine
+td-builder declares its seed, td-fs and td-review reads. Both td-ui and td-widgets
+declare shared td-compositor modules. td-agent declares shared engine
 source. Metadata preflight proves resolution, not compilation. If an explicitly
 supplied vendor does not resolve a selected manifest's locked dependencies,
 the invocation fails with an actionable diagnostic before any model completion

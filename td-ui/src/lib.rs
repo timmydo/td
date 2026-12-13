@@ -84,8 +84,7 @@ pub mod editor_text;
 pub mod entry_model;
 pub mod face;
 pub mod face_file;
-#[path = "../../td-compositor/src/filter.rs"]
-pub mod filter;
+pub use td_widgets::filter;
 pub mod finder;
 #[path = "../../td-compositor/src/font.rs"]
 pub mod font;

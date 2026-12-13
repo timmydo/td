@@ -7,10 +7,20 @@ fn widgets_take_no_host_or_embedded_inputs() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     assert!(!root.join("build.rs").exists());
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(root.join("src")).unwrap() {
-        let path = entry.unwrap().path();
+    let shared = root.join("../td-compositor/src/filter.rs");
+    for path in std::fs::read_dir(root.join("src"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .chain([shared.clone()])
+    {
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        let source = std::fs::read_to_string(&path).unwrap();
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        if name == "lib.rs" {
+            let mount = r#"#[path = "../../td-compositor/src/filter.rs"]
+pub mod filter;"#;
+            assert!(source.contains(mount));
+            source = source.replacen(mount, "", 1);
+        }
         for forbidden in [
             "extern crate std",
             "std::env",
@@ -29,7 +39,9 @@ fn widgets_take_no_host_or_embedded_inputs() {
         ] {
             assert!(!source.contains(forbidden), "{name} contains {forbidden}");
         }
-        files.push(name);
+        if path != shared {
+            files.push(name);
+        }
     }
     files.sort();
     assert_eq!(

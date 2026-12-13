@@ -7,6 +7,9 @@ description = "Display-independent controls for td's graphical applications"
 
 [workspace]
 
+[package.metadata.review]
+source-inputs = ["../td-compositor"]
+
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-draw = { path = "../td-draw" }
