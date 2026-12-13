@@ -1612,6 +1612,22 @@ fn from_ppm_rejects_every_malformed_header() {
 }
 
 #[test]
+fn decoding_borrows_the_header_and_admits_just_the_pixels() {
+    use td_alloc::Alloc;
+    let frame = b"P6\n1 1\n255\n\x11\x22\x33";
+    assert!(from_ppm_in(&Alloc::new(0), frame).unwrap_err().is_empty());
+    let decoded = from_ppm_in(&Alloc::new(1), frame).unwrap();
+    assert_eq!(decoded.0, [0x33, 0x22, 0x11, 0]);
+    assert_eq!((decoded.1, decoded.2), (1, 1));
+    assert_eq!(from_ppm(frame).unwrap(), decoded);
+    let mut buffer = [0; 64];
+    let huge =
+        td_alloc::format_into(&mut buffer, format_args!("P6\n{} 2\n255\n", usize::MAX)).unwrap();
+    assert!(from_ppm(huge.as_bytes()).unwrap_err().contains("overflow"));
+    assert!(from_ppm(b"P6\n1 1\n\xff\n").is_err());
+}
+
+#[test]
 fn from_ppm_keeps_a_payload_whose_first_byte_is_whitespace() {
     // Exactly one whitespace byte follows the maxval; a pixel that happens
     // to be 0x20 belongs to the image, not to the header.

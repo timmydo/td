@@ -1448,62 +1448,66 @@ pub fn ppm(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String
 /// XRGB8888 form `render` writes, so a committed golden and a fresh frame
 /// are compared as pixels rather than as bytes that merely look alike.
 pub fn from_ppm(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
-    let mut fields = Vec::new();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    from_ppm_in(&admission, bytes)
+}
+
+fn from_ppm_in(
+    admission: &dyn td_alloc::Reservations,
+    bytes: &[u8],
+) -> Result<(Vec<u8>, usize, usize), String> {
+    let diagnostic = |message| td_alloc::string_in(admission, message).unwrap_or_default();
+    let mut fields = [""; 4];
     let mut rest = bytes;
-    for _ in 0..4 {
+    for field in &mut fields {
         let start = rest
             .iter()
             .position(|byte| !byte.is_ascii_whitespace())
-            .ok_or_else(|| "ppm ended before its header".to_string())?;
+            .ok_or_else(|| diagnostic("ppm ended before its header"))?;
         let tail = rest.get(start..).unwrap_or_default();
         let length = tail
             .iter()
             .position(u8::is_ascii_whitespace)
-            .ok_or_else(|| "ppm header field is unterminated".to_string())?;
+            .ok_or_else(|| diagnostic("ppm header field is unterminated"))?;
         // Exactly one whitespace byte follows each field, so a CRLF header
         // would leave its `\n` at the head of the payload and shift the
         // whole image one byte. Refuse rather than decode the shift.
         if tail.get(length) == Some(&b'\r') {
-            return Err("ppm header uses CRLF line endings".into());
+            return Err(diagnostic("ppm header uses CRLF line endings"));
         }
-        let field = tail.get(..length).unwrap_or_default();
-        fields.push(
-            std::str::from_utf8(field)
-                .map_err(|error| format!("ppm header field is not text: {error}"))?
-                .to_string(),
-        );
+        *field = core::str::from_utf8(tail.get(..length).unwrap_or_default())
+            .map_err(|_| diagnostic("ppm header field is not text"))?;
         // One whitespace byte after the maxval, per the format: the pixel
         // payload starts at the next byte and may itself be whitespace.
         rest = tail.get(length.saturating_add(1)..).unwrap_or_default();
     }
-    let field = |index: usize| fields.get(index).map(String::as_str).unwrap_or_default();
-    if field(0) != "P6" {
-        return Err(format!("ppm magic is {:?}, not P6", field(0)));
+    let [magic, width, height, maximum] = fields;
+    if magic != "P6" {
+        return Err(diagnostic("ppm magic is not P6"));
     }
-    let number = |index: usize, name: &str| {
-        field(index)
-            .parse::<usize>()
-            .map_err(|error| format!("ppm {name} {:?}: {error}", field(index)))
-    };
-    let width = number(1, "width")?;
-    let height = number(2, "height")?;
-    if number(3, "maxval")? != 255 {
-        return Err("ppm maxval is not 255".into());
+    let width = width
+        .parse::<usize>()
+        .map_err(|_| diagnostic("ppm width is invalid"))?;
+    let height = height
+        .parse::<usize>()
+        .map_err(|_| diagnostic("ppm height is invalid"))?;
+    if maximum.parse::<usize>() != Ok(255) {
+        return Err(diagnostic("ppm maxval is not 255"));
     }
-    let triples = width
-        .checked_mul(height)
-        .and_then(|count| count.checked_mul(3))
-        .ok_or_else(|| format!("ppm {width}x{height} overflows a byte count"))?;
-    if rest.len() != triples {
-        return Err(format!(
-            "ppm {width}x{height} carries {} payload bytes, not {triples}",
-            rest.len()
-        ));
+    let overflow = || diagnostic("ppm dimensions overflow a byte count");
+    let count = width.checked_mul(height).ok_or_else(overflow)?;
+    if rest.len() != count.checked_mul(3).ok_or_else(overflow)? {
+        return Err(diagnostic("ppm payload bytes do not match dimensions"));
     }
-    let mut pixels = Vec::with_capacity(triples / 3 * BYTES_PER_PIXEL);
-    let (chunks, _) = rest.as_chunks::<3>();
-    for [red, green, blue] in chunks.iter().copied() {
-        pixels.extend_from_slice(&[blue, green, red, 0]);
+    let len = count.checked_mul(BYTES_PER_PIXEL).ok_or_else(overflow)?;
+    let mut pixels = td_alloc::filled_vec(admission, len, 0).map_err(|_| String::new())?;
+    for ([red, green, blue], pixel) in rest
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(pixels.as_chunks_mut::<BYTES_PER_PIXEL>().0)
+    {
+        *pixel = [*blue, *green, *red, 0];
     }
     Ok((pixels, width, height))
 }
@@ -1523,7 +1527,8 @@ pub fn selftest() -> Result<(), String> {
         .checked_mul(height)
         .and_then(|count| count.checked_mul(BYTES_PER_PIXEL))
         .ok_or_else(|| "selftest surface overflows a byte count".to_string())?;
-    let mut pixels = vec![0; bytes];
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut pixels = td_alloc::filled_vec(&admission, bytes, 0).map_err(|_| String::new())?;
     render(&snapshot, &palette, &font, &mut pixels, width, height)?;
     // The 'h' in the first cell must leave ink; the cursor rests in the
     // second, so it cannot.
