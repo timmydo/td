@@ -2,8 +2,8 @@ use crate::shared::{BUILD_ROOT_PATH as PATH, BUILD_ROOT_SH as SH};
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
 // td-netd-test: shape validation of the target-built network daemon. Its
-// behavioural proof (bring a link up under QEMU user-net, resolve + reach a host)
-// belongs to the operator qemu-boot-net spike OUTSIDE the host-free sandbox;
+// behavioural proof (bring a link up on td-vmm's user network, resolve + reach a host)
+// belongs to the operator native-boot-net oracle OUTSIDE the host-free sandbox;
 // instead this asserts — per repo policy that recipes test their output — that the
 // shipped binary is the self-contained STATIC ELF the NSS-free design requires. It
 // re-proves, with an independent readelf walk, what the producer's `assert_static`

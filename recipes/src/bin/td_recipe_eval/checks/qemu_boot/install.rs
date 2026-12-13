@@ -6,7 +6,6 @@ use td_engine::cpio::{Entry, Kind};
 
 pub(super) use td_recipe::td_install_qemu_protocol as protocol;
 
-pub(super) const TARGET_DRIVE_ID: &str = "install-target";
 const MINIMUM_TARGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 // Verifying the full deployment fills page cache before kexec allocates its
 // pages with __GFP_NORETRY. td-kexec drops the clean page cache and retries
@@ -23,21 +22,6 @@ pub(super) struct TargetDisk {
 }
 
 impl TargetDisk {
-    pub(super) fn attach(
-        &self,
-        command: &mut Command,
-        serial: &str,
-        boot_index: Option<u8>,
-    ) -> Result<(), String> {
-        self.bus.attach(
-            command,
-            TARGET_DRIVE_ID,
-            serial,
-            boot_index,
-            self.sector_size,
-        )
-    }
-
     /// A virtio source disk takes the first virtio name, not an NVMe one.
     fn install_name(&self, source: &str) -> &'static str {
         self.bus
@@ -173,22 +157,6 @@ fn image_fingerprint(path: &Path) -> Result<(u64, String), String> {
     let digest = crate::sha256::sha256_file(path)
         .map_err(|error| format!("hash {}: {error}", path.display()))?;
     Ok((len, digest))
-}
-
-pub(super) fn target_drive_arg(target: &TargetDisk) -> OsString {
-    let protection = if target.read_only { ",readonly=on" } else { "" };
-    let mut arg = OsString::from(format!(
-        "if=none,format=raw,id={TARGET_DRIVE_ID}{protection},file="
-    ));
-    let mut bytes = Vec::new();
-    for &byte in target.path.as_os_str().as_bytes() {
-        if byte == b',' {
-            bytes.push(b',');
-        }
-        bytes.push(byte);
-    }
-    arg.push(OsString::from_vec(bytes));
-    arg
 }
 
 const OUTPUTS: &[&str] = &[
@@ -3208,33 +3176,6 @@ mod tests {
     }
 
     #[test]
-    fn optical_and_usb_firmware_require_read_only_source_images() {
-        let scratch = release_delivery::fixture_temp::TempDir::new("writable-media").unwrap();
-        let target = TargetDisk::with_capacity(scratch.path(), "target.img", 4096).unwrap();
-        let image = TargetDisk::with_capacity(scratch.path(), "source.iso", 4096).unwrap();
-        let missing = scratch.path().join("missing");
-        for attachment in [FirmwareAttachment::Usb, FirmwareAttachment::Optical] {
-            let result = boot_source(
-                &Alloc::UNLIMITED,
-                "/nonexistent-qemu-must-not-run",
-                BootSource::Firmware {
-                    code: &missing,
-                    vars: &missing,
-                    attachment,
-                    installation_target: Some(&target),
-                },
-                plan(&image.path, false, protocol::MEDIA_RELEASED_MARKER),
-                scratch.path(),
-                Duration::from_secs(1),
-            );
-            assert_eq!(
-                result.err().unwrap(),
-                "optical and USB media oracles require read-only disks"
-            );
-        }
-    }
-
-    #[test]
     fn writable_media_protection_requires_both_claim_phases_and_no_installation() {
         let mut result = interrupted_result();
         let console = format!(
@@ -3894,25 +3835,60 @@ mod tests {
         assert!(recipe.checks.is_none());
     }
 
+    /// td-vmm's installer boots take their source media read-only, and an
+    /// installed fixture takes no separate target, before any spawn.
     #[test]
-    fn target_creation_is_exclusive_and_drive_paths_escape_commas() {
+    fn native_installer_boots_refuse_writable_media_and_stray_targets() {
+        let scratch = release_delivery::fixture_temp::TempDir::new("native-media").unwrap();
+        let target = TargetDisk::with_capacity(scratch.path(), "target.img", 4096).unwrap();
+        let image = TargetDisk::with_capacity(scratch.path(), "source.iso", 4096).unwrap();
+        let missing = scratch.path().join("missing");
+        let vmm = scratch.path().join("td-vmm-must-not-run");
+        let boot = |attachment, read_only| {
+            native::boot(
+                &Alloc::UNLIMITED,
+                &vmm,
+                BootSource::Firmware {
+                    code: &missing,
+                    vars: &missing,
+                    attachment,
+                    installation_target: Some(&target),
+                },
+                plan(&image.path, read_only, protocol::MEDIA_RELEASED_MARKER),
+                Duration::from_secs(1),
+                Devices::ALL,
+                native::Private {
+                    tpm: None,
+                    side: None,
+                    console: None,
+                },
+            )
+            .err()
+            .unwrap()
+        };
+        for attachment in [
+            FirmwareAttachment::Usb,
+            FirmwareAttachment::Optical,
+            FirmwareAttachment::SataOptical,
+            FirmwareAttachment::NativeRawSource,
+        ] {
+            let error = boot(attachment, false);
+            assert!(error.contains("expected read-only source media"), "{error}");
+        }
+        let error = boot(FirmwareAttachment::InstalledFixture, true);
+        assert!(error.contains("unsupported disk arrangement"), "{error}");
+    }
+
+    #[test]
+    fn target_creation_is_exclusive() {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let scratch = Scratch {
             dir: create_scratch_dir(&env::temp_dir(), &SEQ).unwrap(),
         };
-        let mut target = TargetDisk::create(&scratch.dir, "a,b.img").unwrap();
+        let target = TargetDisk::create(&scratch.dir, "a,b.img").unwrap();
         fs::write(&target.path, b"preserve").unwrap();
         assert!(TargetDisk::create(&scratch.dir, "a,b.img").is_err());
         assert_eq!(fs::read(&target.path).unwrap(), b"preserve");
-        let arg = target_drive_arg(&target);
-        let text = arg.to_str().unwrap();
-        assert!(text.starts_with("if=none,format=raw,id=install-target,file="));
-        assert!(text.ends_with("/a,,b.img"));
-        target.read_only = true;
-        let arg = target_drive_arg(&target);
-        let text = arg.to_str().unwrap();
-        assert!(text.starts_with("if=none,format=raw,id=install-target,readonly=on,file="));
-        assert!(text.ends_with("/a,,b.img"));
     }
 
     #[test]
@@ -3939,30 +3915,6 @@ mod tests {
         assert_ne!(target.fingerprint().unwrap(), before);
     }
 
-    #[test]
-    fn additional_target_requires_source_media_before_any_firmware_io() {
-        let scratch =
-            release_delivery::fixture_temp::TempDir::new("td-install-target-source").unwrap();
-        let target = TargetDisk::create(scratch.path(), "target.img").unwrap();
-        let absent = Path::new("/td-install-fixture-absent");
-        let result = boot_source(
-            &Alloc::UNLIMITED,
-            "/td-install-fixture-no-qemu",
-            BootSource::Firmware {
-                code: absent,
-                vars: absent,
-                attachment: FirmwareAttachment::InstalledFixture,
-                installation_target: Some(&target),
-            },
-            plan(absent, true, protocol::INSTALL_MARKER),
-            scratch.path(),
-            Duration::from_secs(1),
-        );
-        assert_eq!(
-            result.err().unwrap(),
-            "an installation target requires optical or USB source media"
-        );
-    }
     const PREVIEW_512: &str = r#"{"version":1,"scope":"layout-preview","logical_sector_bytes":512,"capacity_bytes":6442450944,"partitions":[{"number":1,"purpose":"efi-system","start_lba":2048,"end_lba":1050623,"offset_bytes":1048576,"capacity_bytes":536870912},{"number":2,"purpose":"system-volume","start_lba":1050624,"end_lba":12582878,"offset_bytes":537919488,"capacity_bytes":5904514560}]}"#;
     const PREVIEW_4KN: &str = r#"{"version":1,"scope":"layout-preview","logical_sector_bytes":4096,"capacity_bytes":6442450944,"partitions":[{"number":1,"purpose":"efi-system","start_lba":256,"end_lba":131327,"offset_bytes":1048576,"capacity_bytes":536870912},{"number":2,"purpose":"system-volume","start_lba":131328,"end_lba":1572858,"offset_bytes":537919488,"capacity_bytes":5904510976}]}"#;
 
@@ -4480,21 +4432,6 @@ mod tests {
         );
         expected.source_name = "sda";
         validate_inventories(&inventory_console(&usb, Some(&usb)), &expected, true).unwrap();
-        // QEMU attaches only virtio targets; td-vmm presents the others.
-        for bus in [DiskBus::Ahci, DiskBus::Nvme] {
-            let mut rejected = Command::new("qemu");
-            let error = bus
-                .attach(
-                    &mut rejected,
-                    "fixture",
-                    protocol::TARGET_SERIAL,
-                    None,
-                    SectorSize::Bytes512,
-                )
-                .unwrap_err();
-            assert!(error.contains("require td-vmm"), "{error}");
-            assert_eq!(rejected.get_args().count(), 0);
-        }
         expected.source_name = "sr0";
         for (old, new, reason) in [
             (

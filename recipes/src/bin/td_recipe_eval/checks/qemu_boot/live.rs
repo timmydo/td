@@ -633,7 +633,7 @@ mod tests {
                 panic!("{} does not press", step.shown);
             };
             assert_eq!(keys.len(), 1, "{}", step.shown);
-            assert!(super::super::setup_input::setup_key(keys[0]));
+            assert!(super::super::native_input::scan(keys[0]).is_some());
             assert_eq!(step.within, STEP_TIMEOUT);
         }
         // The target is untouched at the release and at the consent asked.

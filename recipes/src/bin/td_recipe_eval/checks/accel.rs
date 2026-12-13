@@ -470,13 +470,13 @@ mod tests {
     }
 
     /// A q35 boot splits the irqchip under KVM alone; TCG takes no KVM
-    /// property, and the oracle's q35 boots go through this one helper.
+    /// property, and test-iso, the last QEMU q35 boot, goes through it.
     #[test]
     fn a_q35_kvm_boot_splits_the_irqchip() {
         assert_eq!(q35_accel_arg("kvm"), "kvm,kernel-irqchip=split");
         assert_eq!(q35_accel_arg("tcg"), "tcg");
-        let boot = include_str!("qemu_boot.rs");
-        assert!(boot.contains("crate::checks::accel::q35_accel_arg(name)"));
+        let boot = include_str!("qemu_boot/test_iso.rs");
+        assert!(boot.contains(".arg(crate::checks::accel::q35_accel_arg(name))"));
     }
 
     #[test]

@@ -34,8 +34,8 @@ pub(super) fn append(extra_append: &str, endpoint: &str) -> String {
 }
 
 /// A private `td-feed serve` of the host's feed store for one boot. The
-/// guest reaches it as `http://10.0.2.2:PORT` over QEMU's user network, and
-/// it dies with the guard, which the boot drops after reaping QEMU.
+/// guest reaches it as `http://10.0.2.2:PORT` over td-vmm's user network, and
+/// it dies with the guard, which the boot drops after reaping the monitor.
 pub(super) struct FeedServer {
     child: Child,
     endpoint: String,
@@ -79,7 +79,7 @@ impl FeedServer {
         });
         server.endpoint = format!("http://10.0.2.2:{port}");
         println!(
-            "   [qemu] serving the host feed {} to the guest as {}",
+            "   [feed] serving the host feed {} to the guest as {}",
             store.display(),
             server.endpoint
         );

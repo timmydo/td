@@ -219,7 +219,7 @@ passes that held read-only descriptor through QEMU's standard input, which
 QEMU opens as `/proc/self/fd/0`. Path replacement after admission cannot
 redirect it to another file. The media is read-only and the sole writable
 destination is a fresh private 16 GiB sparse raw file. Both boots attach
-`qemu-boot-net`'s user-mode NIC: virtio-net with QEMU's DHCP and DNS
+QEMU's user-mode NIC (SLIRP): virtio-net with QEMU's DHCP and DNS
 forwarder and no inbound forward, so the guest reaches the host's network
 as an outbound client, and its gateway address reaches services on the
 host's loopback. Host QEMU must therefore include user-mode (slirp)

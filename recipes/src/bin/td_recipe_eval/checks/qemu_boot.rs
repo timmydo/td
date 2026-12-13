@@ -33,14 +33,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixDatagram, UnixStream};
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(test)]
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use td_engine::allocation::Alloc;
@@ -189,7 +184,6 @@ const TD_FIREFOX_INPUT_MARKER: &str = td_recipe::shared::TD_FIREFOX_INPUT_MARKER
 const TD_FIREFOX_SOAK_MARKER: &str = td_recipe::shared::TD_FIREFOX_SOAK_MARKER;
 const TD_FIREFOX_SECCOMP_AUDIT_MARKER: &str = td_recipe::shared::TD_FIREFOX_SECCOMP_AUDIT_MARKER;
 const TD_TERM_CLIPBOARD_FOCUS_PREFIX: &str = td_recipe::shared::TD_TERM_CLIPBOARD_FOCUS_PREFIX;
-const SETUP_INPUT_CMDLINE_TOKEN: &str = td_recipe::shared::SETUP_INPUT_CMDLINE_TOKEN;
 const TD_SETUP_SHOWN_PREFIX: &str = td_recipe::shared::TD_SETUP_SHOWN_PREFIX;
 /// More page states than any wizard script waits through.
 const MAX_SETUP_SHOWN: usize = 512;
@@ -401,7 +395,7 @@ const BOOT_FAIL_TARGET_CMDLINE_TOKEN: &str = td_recipe::shared::BOOT_FAIL_TARGET
 /// The networking markers trusted target units print under the nettest token: the
 /// link came up + DHCP applied, td-netd resolved and reached the test host, Git read
 /// an upstream HEAD over verified HTTPS, and Firefox loaded a public HTTPS document.
-/// `qemu-boot-net` asserts all five. Shared with the recipe via `td_recipe::shared`.
+/// `native-boot-net` asserts all five. Shared with the recipe via `td_recipe::shared`.
 const SYSTEM_NET_UP_MARKER: &str = td_recipe::shared::SYSTEM_NET_UP_MARKER;
 const SYSTEM_NET_RESOLVE_MARKER: &str = td_recipe::shared::SYSTEM_NET_RESOLVE_MARKER;
 const SYSTEM_NET_REACH_MARKER: &str = td_recipe::shared::SYSTEM_NET_REACH_MARKER;
@@ -410,7 +404,7 @@ const FIREFOX_NETWORK_RUNTIME_MARKER: &str = td_recipe::shared::FIREFOX_NETWORK_
 const GIT_HTTPS_TEST_URL: &str = td_recipe::shared::GIT_HTTPS_TEST_URL;
 const FIREFOX_NETWORK_TEST_URL: &str = td_recipe::shared::FIREFOX_NETWORK_TEST_URL;
 
-/// The kernel-cmdline token `qemu-boot-net` appends so `/etc/netup` runs its
+/// The kernel-cmdline token `native-boot-net` appends so `/etc/netup` runs its
 /// four-marker resolve+reach+Git HTTPS self-test and Firefox evidence adds the
 /// fifth marker. Shared via `td_recipe::shared` with both recipe gates.
 const NETTEST_CMDLINE_TOKEN: &str = td_recipe::shared::NETTEST_CMDLINE_TOKEN;
@@ -439,13 +433,19 @@ const GUEST_WAIT_MARGIN_SECS: u64 = td_recipe::shared::QEMU_GUEST_WAIT_MARGIN_SE
 pub(crate) const SYSTEM_GUEST_MEMORY_MIB: &str = "2048";
 pub(crate) const QEMU_USER_NETDEV: &str = "user,id=net0";
 pub(crate) const QEMU_USER_NET_DEVICE: &str = "virtio-net-pci,netdev=net0";
-const POLL: Duration = Duration::from_millis(200);
-const WATCH_POLL: Duration = Duration::from_millis(5);
 /// One QMP exchange's bound, which only a hung QEMU should reach. QEMU
 /// answers its monitor from the main loop that also scans the display out,
 /// so on a loaded host a full-frame screendump, or an input event queued
 /// behind one, can take several seconds.
 const QMP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one capture or input exchange on td-vmm's sockets may take.
+const NATIVE_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn native_deadline() -> Result<Instant, String> {
+    Ok(Instant::now()
+        .checked_add(NATIVE_IO_TIMEOUT)
+        .ok_or("native I/O deadline overflow")?)
+}
 const MAX_QMP_LINE_BYTES: usize = 64 * 1024;
 const MAX_QMP_RESPONSE_LINES: usize = 32;
 const QMP_ABSOLUTE_EXTENT: u32 = 32_768;
@@ -518,8 +518,6 @@ const PORTAL_GROUND_RGB: [u8; 3] = [0xe1, 0xdb, 0xcf];
 const PORTAL_FIELD_RGB: [u8; 3] = [0xee, 0xe8, 0xdc];
 const PORTAL_SELECTED_RGB: [u8; 3] = [0xc9, 0xc1, 0xb2];
 const MAX_SCREENSHOT_HEADER_BYTES: usize = 4096;
-const MAX_SCREENSHOT_BYTES: usize =
-    QMP_OUTPUT_WIDTH as usize * QMP_OUTPUT_HEIGHT as usize * 3 + MAX_SCREENSHOT_HEADER_BYTES;
 // td-compositor's tile gap, which its outer inset and the divider between
 // two tiles both are. The terminal is the left of two tiles on the first
 // workspace, and a split's remainder pixel goes to its first child.
@@ -593,16 +591,6 @@ const PERSISTENT_VOLUME_BYTES: u64 = td_engine::target_profile::DEPLOYMENT_DEBUG
 pub(crate) const PUBLISHED_VOLUME_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 // A 64 MiB console needs 17 passes including EOF; allow seven EINTR retries.
 const FINAL_DRAIN_PASSES: usize = 24;
-
-/// How the boot loop terminated. Callers combine this with latched protocol
-/// evidence; floods are rejected directly before a result is returned.
-enum EndReason {
-    MarkerSeen,
-    QemuExited(ExitStatus),
-    TimedOut(u64),
-    Flooded(u64),
-    AudioFlooded { bytes: u64, ceiling: u64 },
-}
 
 /// Outcome of a boot attempt.
 #[derive(Default)]
@@ -3763,25 +3751,25 @@ pub(crate) fn run_audio_hotplug(runner: &RecipeCheckRunner, vmm: &Path) -> Resul
     Ok(())
 }
 
-/// `qemu-boot-net`: the operator proof that the source-built kernel + the static
-/// td-netd bring the network up under QEMU user-net and can resolve + reach a host.
-/// It boots the SAME `system-x86-64` deployment as `qemu-boot-system`, but with a
-/// user-mode NIC on virtio-net-pci and BOTH the nettest and autotest tokens on the
-/// cmdline: at sysinit `/etc/netup` DHCP-configures the link (SLIRP hands out
-/// 10.0.2.15), then td-netd's own DNS client resolves the test host via the DHCP
-/// nameserver (10.0.2.3), TCP-connects it, completes an unprivileged Git HTTPS
-/// query with the installed CA trust, and makes the jailed Firefox navigate to and
-/// validate a public HTTPS document — printing five net markers — before the greeter
-/// self-exits (autotest) and the VM powers off. Host-side (never a gated
-/// check) like the other qemu oracles: it needs host qemu AND outbound DNS/TCP from
-/// the operator host (SLIRP forwards the guest's DNS and NATs its TCP), which the
-/// gate's host-free sandbox has neither of.
-pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
-    let qemu = find_qemu()?;
+/// `native-boot-net`: the operator proof that the source-built kernel and the
+/// static td-netd bring the network up on td-vmm's user network and can
+/// resolve and reach public hosts. It boots the same `system-x86-64`
+/// deployment as `native-boot-system`, with `--net user` and both the nettest
+/// and autotest tokens on the cmdline: at sysinit `/etc/netup` DHCP-configures
+/// the link (td-vmm's router leases 10.0.2.15), then td-netd's own DNS client
+/// resolves the test host through the DHCP nameserver (10.0.2.3, relayed to
+/// the host resolver), TCP-connects it, completes an unprivileged Git HTTPS
+/// query with the installed CA trust, and makes the jailed Firefox navigate to
+/// and validate a public HTTPS document, printing five net markers, before the
+/// greeter self-exits (autotest) and the VM powers off. An operator command,
+/// never a gated check: it needs the host's outbound DNS and TCP, which the
+/// router uses on the guest's behalf (td-vmm/DESIGN.md, "User network").
+pub(crate) fn run_net(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let (bzimage, init_cpio, disk, btrfs) = build_persistent_system(runner)?;
 
     println!(
-        "   [qemu-boot-net] {qemu} boots the recipe-built deployment with a user-mode NIC; /etc/netup DHCP-configures the link, td-netd resolves + reaches {}:{}, Git reads HEAD from {} over verified HTTPS, and Firefox loads {}\n              kernel:        {}\n              initramfs:     {}\n              Btrfs volume:  {}",
+        "   [native-boot-net] {} boots the recipe-built deployment on its user network; /etc/netup DHCP-configures the link, td-netd resolves + reaches {}:{}, Git reads HEAD from {} over verified HTTPS, and Firefox loads {}\n              kernel:        {}\n              initramfs:     {}\n              Btrfs volume:  {}",
+        vmm.display(),
         td_recipe::shared::NETTEST_DEFAULT_HOST,
         td_recipe::shared::NETTEST_DEFAULT_PORT,
         GIT_HTTPS_TEST_URL,
@@ -3796,11 +3784,19 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
     // make the greeter self-exit only after Firefox publishes its evidence completion.
     let wait_token = autotest_wait_token(boot_timeout());
     let tokens = format!("{AUTOTEST_CMDLINE_TOKEN} {wait_token} {NETTEST_CMDLINE_TOKEN}");
-    let result = boot(
+    // The autotest boot starts the system's applications, which fetch
+    // their bytes from the host's feed: served on host loopback, which the
+    // user network names 10.0.2.2, and named on the line. The guard
+    // outlives the boot.
+    let feed = feed::FeedServer::start()?;
+    let tokens = feed::append(&tokens, feed.endpoint());
+    let result = native_live::boot(
         runner.admission,
-        &qemu,
-        &bzimage,
-        &init_cpio,
+        vmm,
+        BootSource::Direct {
+            kernel: &bzimage,
+            initramfs: &init_cpio,
+        },
         BootPlan {
             disk: Some(BootDisk::new(&disk, false)),
             mem: SYSTEM_GUEST_MEMORY_MIB,
@@ -3821,20 +3817,20 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
             screen: None,
             shell: None,
         },
-        runner.scratch_dir(),
+        boot_timeout(),
+        native_live::Machine::default(),
     )?;
     println!(
-        "   [qemu-boot-net] elapsed: {:.2}s",
+        "   [native-boot-net] elapsed: {:.2}s",
         result.elapsed.as_secs_f64()
     );
 
     if !result.evidence.target {
         return Err(format!(
-            "the selector/kexec boot did not reach the greeter {GREETER_MARKER:?} on ttyS0 — {} \
+            "the selector/kexec boot did not reach the greeter {GREETER_MARKER:?} on ttyS0 \
              (netup's DHCP/DNS/TCP/Git checks run at sysinit before the greeter, while the \
              Firefox navigation runs later; a boot that never reached the greeter therefore \
              failed before the browser proof). Last serial output:\n{}",
-            result.reason,
             tail(&result.console, 80)
         ));
     }
@@ -3851,7 +3847,7 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
         return Err(format!(
             "the boot reached the greeter but td-netd did not bring the link up \
              ({SYSTEM_NET_UP_MARKER:?} absent) — the VIRTIO_NET NIC did not appear, autodetect \
-             found no interface, or the DHCP handshake (SLIRP's server at 10.0.2.2) did not \
+             found no interface, or the DHCP handshake (td-vmm's router at 10.0.2.2) did not \
              complete. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
@@ -3860,8 +3856,8 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
         return Err(format!(
             "the link came up but td-netd could not RESOLVE the test host \
              ({SYSTEM_NET_RESOLVE_MARKER:?} absent) — its DNS client got no A record from the \
-             DHCP-provided nameserver (SLIRP's 10.0.2.3). This can also mean the OPERATOR HOST \
-             has no outbound DNS for SLIRP to forward. Last serial output:\n{}",
+             DHCP-provided nameserver (td-vmm's 10.0.2.3). This can also mean the OPERATOR HOST \
+             has no outbound DNS for the router to relay to. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
     }
@@ -3870,7 +3866,7 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
             "resolve succeeded but td-netd could not REACH the host \
              ({SYSTEM_NET_REACH_MARKER:?} absent) — the TCP connect to the resolved address \
              failed or timed out. This can also mean the OPERATOR HOST has no outbound TCP for \
-             SLIRP to NAT. Last serial output:\n{}",
+             the router to use. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
     }
@@ -3887,34 +3883,32 @@ pub(crate) fn run_net(runner: &RecipeCheckRunner) -> Result<(), String> {
     if !result.evidence.firefox_network {
         return Err(format!(
             "Git HTTPS succeeded but Firefox's evidence unit did not emit \
-             {FIREFOX_NETWORK_RUNTIME_MARKER:?} ({}). It prints that marker near its end, after \
+             {FIREFOX_NETWORK_RUNTIME_MARKER:?}. It prints that marker near its end, after \
              the local HTTPS document's paint, the content-process and resource checks, the \
              support probe, the public-network probe and publishing its evidence, so a failure \
              in any of them looks alike here. Last serial output:\n{}",
-            result.reason,
             tail(&result.console, 80)
         ));
     }
     if result.evidence.kernel_panic {
         return Err(format!(
             "the net markers were printed but the kernel PANICKED rather than powering off cleanly — \
-             under `panic=-1` a panic also exits qemu 0, so this would otherwise masquerade as a \
+             under `panic=-1` a panic also ends td-vmm, so this would otherwise masquerade as a \
              clean shutdown. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
     }
     if !result.exited_clean {
         return Err(format!(
-            "the net self-test passed but the VM did not power off cleanly on the autotest `exit` — \
-             {}. Last serial output:\n{}",
-            result.reason,
+            "the net self-test passed but the VM did not power off cleanly on the autotest \
+             `exit`. Last serial output:\n{}",
             tail(&result.console, 80)
         ));
     }
     validate_persistent_shutdown(&result, "network boot")?;
     check_persistent_volume(&btrfs, &disk)?;
     println!(
-        "PASS: system-x86-64 brings the network up under qemu user-net — td-netd DHCP-configures the \
+        "PASS: system-x86-64 brings the network up on td-vmm's user network — td-netd DHCP-configures the \
          virtio-net link ({SYSTEM_NET_UP_MARKER}), resolves the test host with its own DNS client \
          ({SYSTEM_NET_RESOLVE_MARKER}), TCP-reaches it ({SYSTEM_NET_REACH_MARKER}), and completes \
          a verified Git HTTPS query ({GIT_HTTPS_RUNTIME_MARKER}); the jailed Firefox also loads \
@@ -5269,13 +5263,6 @@ impl SectorSize {
             Self::Bytes4096 => 4096,
         }
     }
-
-    fn device_suffix(self) -> &'static str {
-        match self {
-            Self::Bytes512 => "",
-            Self::Bytes4096 => ",logical_block_size=4096,physical_block_size=4096",
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -5303,31 +5290,6 @@ impl DiskBus {
             Self::Ahci => "ahci",
             Self::Nvme => "nvme",
         }
-    }
-
-    fn attach(
-        self,
-        command: &mut Command,
-        drive: &str,
-        serial: &str,
-        boot_index: Option<u8>,
-        sector_size: SectorSize,
-    ) -> Result<(), String> {
-        // Only td-vmm presents AHCI and NVMe installation targets.
-        if !matches!(self, Self::Virtio) {
-            return Err("AHCI and NVMe installation targets require td-vmm".into());
-        }
-        let prefix = crate::checks::vm_profile::DISK_DEVICE
-            .strip_suffix(crate::checks::vm_profile::DRIVE_ID)
-            .ok_or("VM disk device must end with its drive ID")?;
-        let mut device = format!("{prefix}{drive}");
-        device.push_str(&format!(",serial={serial}"));
-        if let Some(index) = boot_index {
-            device.push_str(&format!(",bootindex={index}"));
-        }
-        device.push_str(sector_size.device_suffix());
-        command.arg("-device").arg(device);
-        Ok(())
     }
 }
 
@@ -5384,15 +5346,14 @@ struct BootPlan<'a> {
     /// Extra kernel cmdline appended after the base (empty for none) — `qemu-boot-system`
     /// passes the autotest token so the greeter self-exits headlessly.
     extra_append: &'a str,
-    /// `true`: attach a qemu user-mode (SLIRP) NIC on virtio-net-pci instead of `-nic
-    /// none`, so the guest's td-netd can DHCP, resolve, and reach a host — the
-    /// `qemu-boot-net` mode, whose evidence is public reachability. A boot that
-    /// starts the system's applications gets the same NIC for the host's feed
-    /// (`feed::serves`) whatever this says; any other boot is offline.
+    /// `true`: td-vmm's user network (`--net user`, td-vmm/DESIGN.md, "User
+    /// network"), so the guest's td-netd can DHCP, resolve and reach a host.
+    /// `native-boot-net` uses it, with the host's feed on its loopback; any
+    /// other boot is offline or on its own feed link (`feed::native`).
     user_net: bool,
     /// Attach the exact HDA playback device the system audio service owns.
     audio: bool,
-    /// Ask the bounded QMP controller to inject the first boot's staged
+    /// Ask the bounded input controller to inject the first boot's staged
     /// Firefox keyboard, tablet, wheel, and outside-click sequence, its
     /// volume keys stepping down from the level named.
     physical_input: Option<VolumeFrom>,
@@ -5465,15 +5426,12 @@ struct ScreenExpect<'a> {
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(120);
 const SCREEN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Captures the display through QMP, once the boot reached its marker,
-/// until the plan's check accepts a capture.
+/// Captures td-vmm's display through its screen socket, once the boot
+/// reached its marker, until the plan's check accepts a capture.
 struct ScreenWatch<'a> {
-    native: bool,
     frame: Vec<u8>,
     expect: ScreenExpect<'a>,
     path: PathBuf,
-    capture: PathBuf,
-    qmp: Option<Qmp>,
     next: Option<Instant>,
     until: Option<Instant>,
     seen: bool,
@@ -5482,23 +5440,11 @@ struct ScreenWatch<'a> {
 }
 
 impl<'a> ScreenWatch<'a> {
-    fn new(expect: ScreenExpect<'a>, path: PathBuf) -> Self {
-        let capture = path.with_file_name("screen.ppm");
-        Self {
-            native: false,
-            capture,
-            ..Self::native(expect, path)
-        }
-    }
-
     fn native(expect: ScreenExpect<'a>, path: PathBuf) -> Self {
         Self {
-            native: true,
             frame: Vec::new(),
             expect,
             path,
-            capture: PathBuf::new(),
-            qmp: None,
             next: None,
             until: None,
             seen: false,
@@ -5508,7 +5454,7 @@ impl<'a> ScreenWatch<'a> {
 
     /// At most one capture per call, once `target` is seen. A capture that
     /// fails or differs is retried until the deadline, so a display still
-    /// settling is not yet a failure, and a QEMU that died meanwhile is
+    /// settling is not yet a failure, and a monitor that died meanwhile is
     /// reported by its exit rather than by its socket.
     fn poll(&mut self, admission: &Alloc, target: bool) -> Result<(), String> {
         if self.seen || !target {
@@ -5540,9 +5486,7 @@ impl<'a> ScreenWatch<'a> {
         if self.next.is_some_and(|next| now < next) {
             return Ok(());
         }
-        if self.native {
-            native_console::frame_storage(admission, &mut self.frame)?;
-        }
+        native_console::frame_storage(admission, &mut self.frame)?;
         self.next = now.checked_add(SCREEN_INTERVAL);
         match self.capture_matches(admission, until) {
             // Only a capture judged within the deadline counts.
@@ -5554,7 +5498,6 @@ impl<'a> ScreenWatch<'a> {
                 self.failed = None;
             }
             Err(error) => {
-                self.qmp = None;
                 if !error.is_empty() {
                     self.failed = Some(error);
                 }
@@ -5563,29 +5506,11 @@ impl<'a> ScreenWatch<'a> {
         Ok(())
     }
 
-    /// One capture, its QMP I/O bounded by the watch's own deadline.
+    /// One capture, its I/O bounded by the watch's own deadline.
     fn capture_matches(&mut self, admission: &Alloc, until: Instant) -> Result<bool, String> {
-        let deadline = qmp_deadline(QMP_IO_TIMEOUT)?.min(until);
-        if self.native {
-            native_console::read_frame(admission, &self.path, deadline, &mut self.frame)?;
-            return (self.expect.check)(update::ppm(&self.frame)?);
-        }
-        if self.qmp.is_none() {
-            self.qmp = Some(Qmp::connect_until(&self.path, deadline)?);
-        }
-        let filename = qmp_json_path(&self.capture)?;
-        self.qmp
-            .as_mut()
-            .ok_or("QMP controller disappeared before the screen capture")?
-            .exchange_until(
-                &format!(
-                    "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"
-                ),
-                deadline,
-            )
-            .map_err(|error| format!("capture the display: {error}"))?;
-        let capture = update::read_capture(&self.capture)?;
-        (self.expect.check)(update::ppm(&capture)?)
+        let deadline = native_deadline()?.min(until);
+        native_console::read_frame(admission, &self.path, deadline, &mut self.frame)?;
+        (self.expect.check)(update::ppm(&self.frame)?)
     }
 
     /// The latest capture's failure, as a clause, if it failed.
@@ -5595,30 +5520,6 @@ impl<'a> ScreenWatch<'a> {
             .map(|error| ("; its last capture failed: ", error))
             .unwrap_or_default()
     }
-}
-
-/// Boot `bzImage` + `initramfs` under qemu per `plan` (see `BootPlan`), capturing ttyS0 to
-/// a FILE (never a pipe: a pipe would deadlock if the kernel log outran the buffer while we
-/// poll). The console is read INCREMENTALLY into a bounded rolling buffer — decoded lossily
-/// so a non-UTF-8 serial byte can't empty the capture, and trimmed to the last CAP bytes so
-/// a flooding boot can't balloon memory or make the poll quadratic.
-fn boot(
-    admission: &Alloc,
-    qemu: &str,
-    bzimage: &Path,
-    initramfs: &Path,
-    plan: BootPlan<'_>,
-    scratch_base: &Path,
-) -> Result<BootResult, String> {
-    boot_with_timeout(
-        admission,
-        qemu,
-        bzimage,
-        initramfs,
-        plan,
-        scratch_base,
-        boot_timeout(),
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -5663,28 +5564,6 @@ enum BootSource<'a> {
     },
 }
 
-fn boot_with_timeout(
-    admission: &Alloc,
-    qemu: &str,
-    bzimage: &Path,
-    initramfs: &Path,
-    plan: BootPlan<'_>,
-    scratch_base: &Path,
-    timeout: Duration,
-) -> Result<BootResult, String> {
-    boot_source(
-        admission,
-        qemu,
-        BootSource::Direct {
-            kernel: bzimage,
-            initramfs,
-        },
-        plan,
-        scratch_base,
-        timeout,
-    )
-}
-
 fn validate_writable_fixture_image(path: &Path) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("inspect writable installer fixture image: {error}"))?;
@@ -5696,812 +5575,14 @@ fn validate_writable_fixture_image(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Say once per process which accelerator the boots use (`accel::describe`).
-fn announce_accel(accel: &crate::checks::accel::AccelPlan) {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    println!("   [qemu] {}", crate::checks::accel::describe(accel));
-}
-
-fn boot_source(
-    admission: &Alloc,
-    qemu: &str,
-    source: BootSource<'_>,
-    plan: BootPlan<'_>,
-    scratch_base: &Path,
-    timeout: Duration,
-) -> Result<BootResult, String> {
-    if matches!(source, BootSource::Firmware { .. })
-        && (!plan.extra_append.is_empty() || plan.disk.is_none())
-    {
-        return Err("firmware boot requires a disk and cannot inject a command line".into());
-    }
-    if matches!(source, BootSource::DirectReordered { .. }) && plan.disk.is_none() {
-        return Err("reordered direct boot requires a destination disk".into());
-    }
-    if matches!(
-        source,
-        BootSource::Firmware {
-            attachment: FirmwareAttachment::Optical | FirmwareAttachment::Usb,
-            ..
-        }
-    ) && plan.disk.as_ref().is_some_and(|disk| !disk.read_only)
-    {
-        return Err("optical and USB media oracles require read-only disks".into());
-    }
-    if matches!(
-        source,
-        BootSource::Firmware {
-            installation_target: Some(_),
-            attachment: FirmwareAttachment::InstalledFixture,
-            ..
-        }
-    ) {
-        return Err("an installation target requires optical or USB source media".into());
-    }
-    if matches!(
-        source,
-        BootSource::Firmware {
-            attachment: FirmwareAttachment::NativeRawSource | FirmwareAttachment::SataOptical,
-            ..
-        }
-    ) {
-        return Err("raw and SATA packet installer media require td-vmm".into());
-    }
-    validate_boot_plan_tokens(plan.extra_append)?;
-    // Only td-vmm's boot presses the open-with card's key; a QEMU boot asked
-    // for the PDF open evidence would leave its card waiting for a person.
-    if plan
-        .extra_append
-        .split_ascii_whitespace()
-        .any(|token| token == PDF_OPEN_CMDLINE_TOKEN)
-    {
-        return Err("the PDF open evidence requires td-vmm".into());
-    }
-    let setup_input = plan
-        .extra_append
-        .split_ascii_whitespace()
-        .any(|token| token == SETUP_INPUT_CMDLINE_TOKEN);
-    if setup_input != matches!(source, BootSource::LiveSetup { .. }) {
-        return Err(format!(
-            "{SETUP_INPUT_CMDLINE_TOKEN} belongs to exactly the live setup boot"
-        ));
-    }
-    if matches!(source, BootSource::LiveSetup { .. })
-        && (plan.physical_input.is_some()
-            || plan.kill_on_marker
-            || !plan.disk.as_ref().is_some_and(|disk| disk.read_only))
-    {
-        return Err(
-            "the live setup boot needs its read-only medium, no Firefox input, and the \
-             restart its script asks for, not its marker, to end it"
-                .into(),
-        );
-    }
-    if matches!(
-        source,
-        BootSource::Firmware {
-            attachment: FirmwareAttachment::InstalledFixtureReordered,
-            installation_target: None,
-            ..
-        }
-    ) {
-        return Err("reordered fixture requires a private decoy disk".into());
-    }
-    if plan.capture_firefox_audio && (!plan.audio || plan.physical_input.is_none()) {
-        return Err(
-            "Firefox audio capture requires both system audio and physical input".to_string(),
-        );
-    }
-    if plan.audio_switch.is_some() && (!plan.audio || plan.capture_firefox_audio) {
-        return Err(
-            "the two-output audio capture requires system audio and no Firefox capture".to_string(),
-        );
-    }
-    // Per-invocation console/diag dir created EXCLUSIVELY (mkdir, not mkdir -p)
-    // with 0700 under the runner's private scratch base — NOT world-writable
-    // `/tmp`. Exclusive creation means this process is the sole creator (a stale or
-    // attacker-planted dir at the same path fails the create and is rejected, so
-    // the console file can never pre-exist with a stale marker); the private base
-    // means no cross-user symlink can target our path in the first place. The dir
-    // is removed on EVERY exit path (success or an early `?`) by the Scratch drop
-    // guard, which is safe to remove precisely because we exclusively created it.
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = create_scratch_dir(scratch_base, &SEQ)?;
-    let _scratch = Scratch { dir: dir.clone() };
-    let console_path = dir.join("console.log");
-    let diag_path = dir.join("diag.log");
-    let firefox_audio_path = plan
-        .capture_firefox_audio
-        .then(|| dir.join("firefox-audio.wav"));
-    let firefox_audio_ceiling = firefox_audio_path
-        .as_ref()
-        .map(|_| firefox_audio_capture_ceiling(timeout))
-        .transpose()?;
-    let captures = [firefox_audio_path.as_deref().zip(firefox_audio_ceiling)];
-    let diag =
-        File::create(&diag_path).map_err(|e| format!("create {}: {e}", diag_path.display()))?;
-    let diag_err = diag
-        .try_clone()
-        .map_err(|e| format!("clone diag fd: {e}"))?;
-
-    // -accel: `accel::headless_from_env`, KVM alone, a host gap without it;
-    //   `TD_QEMU_ACCEL=tcg` pins software emulation, the accelerator these
-    //   oracles' timings were first tuned under.
-    // -cpu Nehalem: the default `qemu64` model has neither SSE4.2 nor POPCNT, and a
-    //   modern userland binary that assumes the x86-64-v2 baseline dies on the first
-    //   such instruction with SIGILL. Firefox's conservative distro build stays
-    //   inside qemu64; an earlier foreign payload did not, and its oracle
-    //   caught this. Nehalem is the lowest stock model that supplies that baseline,
-    //   so it is the smallest change from qemu64 and leaves the finely timed HDA
-    //   audio proof as close to its measured envelope as a CPU change allows. The
-    //   payload's AVX/AVX2/AVX-512 paths stay behind its own CPUID dispatch and are
-    //   not reached under this model.
-    // -serial file:<console>: route ttyS0 straight to a file — deterministic, no
-    //   tty/stdio games (unlike -nographic, which wants a terminal on stdin). A
-    //   plan with a serial shell uses a socket chardev logging to that file.
-    // -display none / -monitor none: fully headless. The attached virtio-vga still
-    //   exercises KMS and the software compositor; only its host display is hidden.
-    // -device virtio-tablet-pci: an ABSOLUTE pointer. With no QMP controller a
-    //   headless run has no host cursor to drive it, but it still enumerates. The
-    //   physical-input boot additionally injects acknowledged QMP events through
-    //   this same device, proving both enumeration and delivery.
-    // Networking is attached conditionally below (a user-mode NIC for
-    // qemu-boot-net and for a boot served the host's feed, else `-nic none`) —
-    // qemu's default is an implicit user-mode NIC, so every mode
-    // sets one explicitly.
-    // -no-user-config: ignore the host's qemu config files for a hermetic run.
-    // -no-reboot: the guest's init ultimately issues reboot(2); qemu exits on the guest
-    //   reset instead of looping, so a healthy boot terminates on its own.
-    // console=ttyS0: kernel printk + the /init echo land on the 8250 UART.
-    // panic=-1: on a kernel panic, reboot immediately (=> qemu exits) rather than
-    //   wedge, so a failed boot reds promptly instead of riding out the ceiling.
-    // The path is passed VERBATIM. Comma-doubling is WRONG here: `-serial file:PATH`
-    // is qemu's legacy compat form (qemu_chr_parse_compat), which takes everything
-    // after `file:` as the path directly (`qemu_opt_set(opts, "path", p)`) with NO
-    // comma processing — commas are literal. Comma-splitting applies only to the
-    // QemuOpts/`-chardev file,path=…` form. So doubling a comma would make qemu open
-    // a different (doubled-comma) path than drain_console watches; verbatim opens the
-    // exact path, correct even if the base dir contains a comma. (Do not "escape"
-    // this.)
-    let serial = format!("file:{}", console_path.display());
-    static QMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    // QEMU's QMP socket serves one client at a time.
-    let input = plan.physical_input.is_some() || matches!(source, BootSource::LiveSetup { .. });
-    // The live wizard's greeter parks rather than log in on ttyS0.
-    if plan.shell.is_some() && matches!(source, BootSource::LiveSetup { .. }) {
-        return Err("a serial shell cannot drive the live wizard's boot".into());
-    }
-    if input && plan.screen.is_some() {
-        return Err("a screen expectation cannot share QMP with an input controller".into());
-    }
-    if plan.screens.is_some()
-        && (input || plan.screen.is_some() || plan.shell.is_some() || plan.answers.is_some())
-    {
-        return Err(
-            "guest screens cannot share QMP or the serial console with another controller".into(),
-        );
-    }
-    if plan.screens.is_some_and(|steps| steps.wake.is_some()) {
-        return Err("only td-vmm suspends a guest the host wakes".into());
-    }
-    // Only td-vmm leaves out the display or the keyboard, types console
-    // answers, cuts power at a line or keeps the console for its caller.
-    if plan.devices != Devices::ALL {
-        return Err("a machine without the display or the keyboard needs td-vmm".into());
-    }
-    if plan.answers.is_some()
-        || plan.cut
-        || plan.keep_console.is_some()
-        || plan.tpm_socket.is_some()
-    {
-        return Err("console answers, a power cut, a kept console and a TPM need td-vmm".into());
-    }
-    let qmp_scratch =
-        if input || plan.screen.is_some() || plan.shell.is_some() || plan.screens.is_some() {
-            Some(Scratch {
-                dir: create_qmp_scratch_dir(&env::temp_dir(), &QMP_SEQ)?,
-            })
-        } else {
-            None
-        };
-    let qmp_path = qmp_scratch
-        .as_ref()
-        .filter(|_| input || plan.screen.is_some() || plan.screens.is_some())
-        .map(|scratch| scratch.dir.join("qmp.sock"));
-    let serial_path = qmp_scratch
-        .as_ref()
-        .filter(|_| plan.shell.is_some() || plan.screens.is_some())
-        .map(|scratch| scratch.dir.join("tty.sock"));
-    // Every non-audit oracle disables audit initialization explicitly. Merely
-    // leaving the kernel's audit state off still permits unconditional seccomp
-    // kill records to reach printk when CONFIG_AUDIT is compiled in.
-    // A boot that starts the system's applications fetches them from a
-    // feed of the host's (applications/updates.md#flathub-applications), reached over the user
-    // network and named on its line. The guard outlives QEMU's reaping.
-    let applications = !matches!(source, BootSource::LiveSetup { .. });
-    let feed = if feed::serves(applications, plan.extra_append) {
-        Some(feed::FeedServer::start()?)
-    } else {
-        None
-    };
-    let extra_append = match &feed {
-        Some(server) => feed::append(plan.extra_append, server.endpoint()),
-        None => plan.extra_append.to_string(),
-    };
-    let append = kernel_append(&extra_append);
-    // Firmware passes no command line of its own; the live medium's tokens
-    // reach its kernel as a boot entry's load options, written into this
-    // boot's own copy of the variables, never the template.
-    let live_vars = match source {
-        BootSource::LiveSetup { vars, .. } => {
-            let copy = dir.join("live-vars.fd");
-            efi::copy_input(vars, &copy)?;
-            efi::boot_entry(&copy, LIVE_ENTRY, &firmware_options(plan.extra_append))?;
-            Some(copy)
-        }
-        _ => None,
-    };
-    let accel = crate::checks::accel::headless_from_env()?;
-    announce_accel(&accel);
-    let mut cmd = Command::new(qemu);
-    let q35 = matches!(
-        source,
-        BootSource::Firmware { .. } | BootSource::LiveSetup { .. }
-    );
-    cmd.args(["-M", if q35 { "q35" } else { "pc" }]);
-    for name in accel.names {
-        let arg = if q35 {
-            crate::checks::accel::q35_accel_arg(name)
-        } else {
-            name.to_string()
-        };
-        cmd.arg("-accel").arg(arg);
-    }
-    // A named model under both accelerators, so the guest ISA does not follow
-    // the host's CPU; KVM still adds its paravirt leaves (`run.rs`).
-    cmd.args(["-cpu", "Nehalem", "-m", plan.mem, "-no-reboot"])
-        .args(["-display", "none", "-monitor", "none"])
-        .args(["-no-user-config", "-vga", "none"])
-        .args(["-device", "virtio-tablet-pci", "-device", "virtio-vga"]);
-    match &serial_path {
-        // A socket the oracle types into, QEMU waiting for it so no console
-        // byte is sent before, and logging ttyS0 to the same console file.
-        Some(socket) => {
-            cmd.arg("-chardev")
-                .arg(format!(
-                    "socket,id=ttys0,path={},server=on,wait=on,logfile={},logappend=off",
-                    socket.display().to_string().replace(',', ",,"),
-                    console_path.display().to_string().replace(',', ",,")
-                ))
-                .args(["-serial", "chardev:ttys0"]);
-        }
-        None => {
-            cmd.args(["-serial", &serial]);
-        }
-    }
-    match source {
-        BootSource::Direct { kernel, initramfs }
-        | BootSource::DirectReordered { kernel, initramfs } => {
-            cmd.arg("-kernel")
-                .arg(kernel)
-                .arg("-initrd")
-                .arg(initramfs)
-                .args(["-append", &append]);
-        }
-        BootSource::Firmware { code, vars, .. } => {
-            cmd.arg("-drive").arg(efi::pflash_arg(code, 0, true));
-            cmd.arg("-drive").arg(efi::pflash_arg(vars, 1, false));
-        }
-        BootSource::LiveSetup { code, .. } => {
-            let vars = live_vars
-                .as_deref()
-                .ok_or("the live boot has no variables")?;
-            cmd.arg("-drive").arg(efi::pflash_arg(code, 0, true));
-            cmd.arg("-drive").arg(efi::pflash_arg(vars, 1, false));
-        }
-    }
-    if let Some(path) = qmp_path.as_deref() {
-        cmd.arg("-qmp").arg(qmp_arg(path));
-    }
-    // Networking: a user-mode NIC for qemu-boot-net and for every boot that
-    // fetches the applications from the host's feed, else none.
-    // SLIRP's user net provides DHCP (10.0.2.15/24, gw 10.0.2.2) and a DNS forwarder
-    // (10.0.2.3), so the guest's td-netd can DHCP-configure, resolve, and reach a host
-    // with no host network config; 10.0.2.2 is the host's loopback, where the feed
-    // listens. virtio-net-pci is the NIC the guest's VIRTIO_NET driver binds; the
-    // guest autodetects it (eth0) and brings it up.
-    if plan.user_net || feed.is_some() {
-        cmd.arg("-netdev").arg(QEMU_USER_NETDEV);
-        cmd.args(["-device", QEMU_USER_NET_DEVICE]);
-    } else {
-        // -nic none: offline; qemu's default is a user-mode NIC, so disable it.
-        cmd.args(["-nic", "none"]);
-    }
-    if plan.audio {
-        attach_system_audio(&mut cmd, firefox_audio_path.as_deref());
-    }
-    // Optional raw disk: if=none defines the backing store; the device selects
-    // virtio or the installation fixture's AHCI transport.
-    // drive_arg comma-doubles the image path so a scratch dir with a literal comma in
-    // its path can't be misparsed as an extra -drive key=value pair.
-    if let Some(disk) = plan.disk {
-        if matches!(source, BootSource::DirectReordered { .. }) {
-            let decoy = dir.join("preceding-disk.raw");
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&decoy)
-                .and_then(|file| file.set_len(1024 * 1024))
-                .map_err(|error| format!("create private preceding disk: {error}"))?;
-            cmd.arg("-drive")
-                .arg(drive_arg_with_id(&decoy, false, "preceding"));
-            let prefix = crate::checks::vm_profile::DISK_DEVICE
-                .strip_suffix(crate::checks::vm_profile::DRIVE_ID)
-                .ok_or("VM disk device must end with its drive ID")?;
-            cmd.arg("-device").arg(format!("{prefix}preceding"));
-        }
-        if let BootSource::Firmware {
-            attachment: FirmwareAttachment::InstalledFixtureReordered,
-            installation_target: Some(decoy),
-            ..
-        } = source
-        {
-            cmd.arg("-drive").arg(install::target_drive_arg(decoy));
-            decoy.attach(&mut cmd, "td-install-decoy", Some(9))?;
-        }
-        match source {
-            BootSource::Firmware {
-                attachment: FirmwareAttachment::Optical,
-                ..
-            } => {
-                cmd.arg("-drive").arg(media::optical_drive_arg(disk.path));
-            }
-            BootSource::Firmware {
-                attachment: FirmwareAttachment::Usb,
-                ..
-            }
-            | BootSource::LiveSetup { .. } => {
-                cmd.args(["-device", "qemu-xhci,id=media-xhci"]);
-                cmd.arg("-drive").arg(drive_arg(disk.path, true));
-                cmd.arg("-device").arg(format!(
-                    "usb-storage,bus=media-xhci.0,drive={},removable=on",
-                    crate::checks::vm_profile::DRIVE_ID,
-                ));
-            }
-            _ => {
-                cmd.arg("-drive").arg(drive_arg(disk.path, disk.read_only));
-                if matches!(
-                    source,
-                    BootSource::Firmware {
-                        attachment: FirmwareAttachment::InstalledFixture
-                            | FirmwareAttachment::InstalledFixtureReordered,
-                        ..
-                    }
-                ) {
-                    disk.bus.attach(
-                        &mut cmd,
-                        crate::checks::vm_profile::DRIVE_ID,
-                        install::protocol::TARGET_SERIAL,
-                        Some(1),
-                        disk.sector_size,
-                    )?;
-                } else {
-                    cmd.arg("-device").arg(format!(
-                        "{}{}",
-                        crate::checks::vm_profile::DISK_DEVICE,
-                        disk.sector_size.device_suffix(),
-                    ));
-                }
-            }
-        }
-    }
-    if let BootSource::Firmware {
-        attachment: FirmwareAttachment::Optical | FirmwareAttachment::Usb,
-        installation_target: Some(target),
-        ..
-    } = source
-    {
-        cmd.arg("-drive").arg(install::target_drive_arg(target));
-        target.attach(&mut cmd, install::protocol::TARGET_SERIAL, None)?;
-    }
-    // After the medium, which is USB storage: the target is the only virtio
-    // disk.
-    if let BootSource::LiveSetup { target, .. } = source {
-        cmd.arg("-drive").arg(install::target_drive_arg(target));
-        target.attach(&mut cmd, setup_input::TARGET_SERIAL, None)?;
-    }
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(diag))
-        .stderr(Stdio::from(diag_err))
-        .spawn()
-        .map_err(|e| format!("spawn {qemu}: {e}"))?;
-    let mut serial_port = match serial_path.as_deref().map(|path| {
-        serial_shell::SerialPort::connect(path, &mut || matches!(child.try_wait(), Ok(None)))
-    }) {
-        Some(Ok(port)) => Some(port),
-        Some(Err(error)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let diagnostics = read_tail(&diag_path, CAP).unwrap_or_default();
-            return Err(format!(
-                "{error}. qemu diagnostics:\n{}",
-                tail(&diagnostics, 40)
-            ));
-        }
-        None => None,
-    };
-
-    let start = Instant::now();
-    let marker_bytes = plan.target_marker.as_bytes();
-    let mut console_file: Option<File> = None;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut evidence = ConsoleEvidence::for_input(plan.physical_input);
-    let mut physical_input = qmp_path
-        .clone()
-        .filter(|_| plan.physical_input.is_some())
-        .map(|path| PhysicalInputController::new(admission, path));
-    let mut screen = plan
-        .screen
-        .zip(qmp_path.clone())
-        .map(|(expect, path)| ScreenWatch::new(expect, path));
-    let mut shell = plan.shell.map(serial_shell::SerialShell::new);
-    let mut screens = plan.screens.zip(qmp_path.clone()).map(|(steps, path)| {
-        guest_screens::ScreenSteps::new(steps, guest_screens::Display::qmp(path), CAP)
-    });
-    let mut setup_input = match (source, qmp_path) {
-        (BootSource::LiveSetup { script, .. }, Some(path)) => {
-            let capture = path.with_file_name("attention.ppm");
-            Some(setup_input::SetupInputController::new(
-                path, capture, script,
-            ))
-        }
-        _ => None,
-    };
-    let mut end;
-    let mut marker_killed = false;
-    let mut restart_asked = None;
-    loop {
-        if let Err(error) = drain_console(
-            &console_path,
-            &mut console_file,
-            &mut buf,
-            marker_bytes,
-            plan.kill_on_marker,
-            &mut evidence,
-        ) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let console = String::from_utf8_lossy(&buf);
-            return Err(format!(
-                "{error}. Last serial output:\n{}",
-                tail(&console, 80)
-            ));
-        }
-        if let Some(controller) = physical_input.as_mut() {
-            if let Err(error) = controller.progress(&mut evidence) {
-                let _ = child.kill();
-                let _ = child.wait();
-                if error.is_empty() {
-                    return Err(error);
-                }
-                let console = String::from_utf8_lossy(&buf);
-                return Err(format!(
-                    "drive staged Firefox physical input: {error}. Last serial output:\n{}",
-                    tail(&console, 80)
-                ));
-            }
-        }
-        // Its last key restarts the guest, whose own exit ends the boot;
-        // a restart refused, or a guest still up past its bound, fails then.
-        if let Some(asked) = restart_asked {
-            if let Err(error) = setup_input::restart_progress(&evidence, asked, Instant::now()) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let console = String::from_utf8_lossy(&buf);
-                return Err(format!(
-                    "restart after the wizard's installation: {error}. Last serial output:\n{}",
-                    tail(&console, 80)
-                ));
-            }
-        }
-        if let Some(controller) = setup_input
-            .as_mut()
-            .filter(|_| !evidence.td_setup_script_complete)
-        {
-            match controller.progress(admission, &evidence) {
-                Ok(true) => {
-                    evidence.td_setup_script_complete = true;
-                    restart_asked = Some(Instant::now());
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if error.is_empty() {
-                        return Err(error);
-                    }
-                    let console = String::from_utf8_lossy(&buf);
-                    return Err(format!(
-                        "drive the installer wizard: {error}. Last compositor and setup \
-                         markers:\n{}\nLast serial output:\n{}",
-                        setup_input::markers(&console),
-                        tail(&console, 80)
-                    ));
-                }
-            }
-        }
-        if let Some(watch) = screen.as_mut() {
-            if let Err(error) = watch.poll(admission, evidence.target) {
-                let _ = child.kill();
-                let _ = child.wait();
-                if error.is_empty() {
-                    return Err(error);
-                }
-                let console = String::from_utf8_lossy(&buf);
-                return Err(format!(
-                    "{error}. Last serial output:\n{}",
-                    tail(&console, 80)
-                ));
-            }
-        }
-        if let (Some(controller), Some(port)) = (shell.as_mut(), serial_port.as_mut()) {
-            let mut slot = |_| Err("slot action requires the native PCIe port".into());
-            if let Err(error) =
-                controller.poll(port, &mut slot, evidence.target, evidence.greeter, &buf)
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                let console = String::from_utf8_lossy(&buf);
-                return Err(format!(
-                    "{error}. Last serial output:\n{}",
-                    tail(&console, 80)
-                ));
-            }
-        }
-        if let (Some(steps), Some(port)) = (screens.as_mut(), serial_port.as_mut()) {
-            // A capture lost after the guest's last request is QEMU's own
-            // exit when QEMU has already exited, or, once the guest's
-            // persistent shutdown marker is on the console, when it exits
-            // within the grace; the exit is judged below like any other.
-            let grace = if evidence.shutdown {
-                SCREEN_EXIT_GRACE
-            } else {
-                Duration::ZERO
-            };
-            if let Err(error) = steps
-                .poll(&mut |line| port.send(line), &buf)
-                .or_else(|error| {
-                    if steps.lost_after_last() && exits_within(&mut child, grace) {
-                        Ok(())
-                    } else {
-                        Err(error)
-                    }
-                })
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                let console = String::from_utf8_lossy(&buf);
-                return Err(format!(
-                    "{error}. Last serial output:\n{}",
-                    tail(&console, 80)
-                ));
-            }
-        }
-        // The marker kill waits for the display, the shell and the answers.
-        let waits = screen.as_ref().is_some_and(|watch| !watch.seen)
-            || shell.as_ref().is_some_and(|controller| !controller.done())
-            || screens.as_ref().is_some_and(|steps| !steps.done());
-        if evidence.target && plan.kill_on_marker && !waits {
-            let sent = child.kill().is_ok();
-            marker_killed = child
-                .wait()
-                .is_ok_and(|status| sent && status.signal() == Some(9));
-            end = EndReason::MarkerSeen;
-            break;
-        }
-        match child.try_wait() {
-            // qemu exited on its own (guest reboot, panic-reboot, or a failure).
-            Ok(Some(status)) => {
-                end = EndReason::QemuExited(status);
-                break;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("wait on qemu: {e}"));
-            }
-        }
-        // Abort a guest that floods without panicking: the in-memory capture is
-        // trimmed to CAP, but BOTH on-disk sinks keep growing — `-serial file:`
-        // (or a serial shell's logfile) appends ttyS0 to console.log, and qemu's own stdout/stderr append to
-        // diag.log. Bound their COMBINED size so neither path can fill the scratch
-        // fs (a chatty-but-not-panicking guest floods ttyS0; a misconfigured qemu
-        // floods stderr).
-        let on_disk = fs::metadata(&console_path).map(|m| m.len()).unwrap_or(0)
-            + fs::metadata(&diag_path).map(|m| m.len()).unwrap_or(0);
-        if on_disk > MAX_CONSOLE_BYTES {
-            let _ = child.kill();
-            let _ = child.wait();
-            end = EndReason::Flooded(on_disk);
-            break;
-        }
-        let flooded = captures.iter().flatten().find_map(|(path, ceiling)| {
-            let capture_bytes = fs::metadata(path)
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            (capture_bytes > *ceiling).then_some((capture_bytes, *ceiling))
-        });
-        if let Some((bytes, ceiling)) = flooded {
-            let _ = child.kill();
-            let _ = child.wait();
-            end = EndReason::AudioFlooded { bytes, ceiling };
-            break;
-        }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            end = EndReason::TimedOut(timeout.as_secs());
-            break;
-        }
-        // A screen being watched is captured as fast as QMP gives captures.
-        let watching = screens
-            .as_ref()
-            .is_some_and(guest_screens::ScreenSteps::watching);
-        thread::sleep(if watching { WATCH_POLL } else { POLL });
-    }
-
-    // Drain all final bytes qemu flushed before it was reaped. A marker-killed
-    // mode succeeds if its target appears here; persistent modes retain the exit,
-    // timeout, or flood reason because reaching the greeter is not their finish.
-    let target_before_final_drain = evidence.target;
-    let final_on_disk = fs::metadata(&console_path).map(|m| m.len()).unwrap_or(0)
-        + fs::metadata(&diag_path).map(|m| m.len()).unwrap_or(0);
-    let final_flooded = final_on_disk > MAX_CONSOLE_BYTES;
-    let final_drain_error = if final_flooded {
-        end = EndReason::Flooded(final_on_disk);
-        None
-    } else {
-        drain_console_to_eof(
-            &console_path,
-            &mut console_file,
-            &mut buf,
-            marker_bytes,
-            &mut evidence,
-        )
-        .err()
-    };
-
-    // Capture a clean self-exit after the final flood check but before a
-    // marker-only mode realigns its diagnostic end reason.
-    let exited_clean = matches!(&end, EndReason::QemuExited(status) if status.success());
-    if plan.kill_on_marker && !target_before_final_drain && evidence.target {
-        end = EndReason::MarkerSeen;
-    }
-
-    let mut console = if final_flooded {
-        read_tail(&console_path, CAP).unwrap_or_else(|_| String::from_utf8_lossy(&buf).into_owned())
-    } else {
-        String::from_utf8_lossy(&buf).into_owned()
-    };
-    if console.trim().is_empty() {
-        // ttyS0 produced nothing — qemu likely failed before the guest ran; surface
-        // its own diagnostics (bad args, missing accelerator, unreadable image),
-        // bounded to the last CAP bytes.
-        if let Ok(d) = read_tail(&diag_path, CAP) {
-            if !d.trim().is_empty() {
-                console = format!("(no ttyS0 output; qemu diagnostics)\n{d}");
-            }
-        }
-    }
-
-    let audio_flooded = matches!(&end, EndReason::AudioFlooded { .. });
-    let awaiting = setup_input
-        .as_ref()
-        .and_then(|controller| controller.awaiting().map(str::to_string));
-    let mut reason = format_end_reason(end, evidence.target);
-    if let Some(state) = awaiting {
-        reason.push_str(&format!("; the wizard script still awaited {state:?}"));
-    }
-    if let Some(port) = serial_port.take() {
-        port.finish();
-    }
-    // A boot that never reached its marker fails on that, not on its display
-    // or its shell.
-    if let Some(controller) = shell
-        .as_ref()
-        .filter(|controller| controller.until.is_some() || evidence.target)
-    {
-        if !controller.done() {
-            return Err(format!(
-                "{reason}; the serial shell never reported {}. Last serial output:\n{}",
-                controller.awaiting().unwrap_or("its steps"),
-                tail(&console, 80)
-            ));
-        }
-        if let Err(error) = controller.verify(&console) {
-            return Err(format!(
-                "{reason}; {error}. Last serial output:\n{}",
-                tail(&console, 80)
-            ));
-        }
-    }
-    // The final drain's lines too: a request after the last answer, or
-    // one the display can no longer be checked for, fails.
-    if let Some(Err(error)) = screens.as_mut().map(|steps| steps.finish(&buf)) {
-        return Err(format!(
-            "{reason}; {error}. Last serial output:\n{}",
-            tail(&console, 80)
-        ));
-    }
-    if let Some(watch) = screen
-        .as_ref()
-        .filter(|watch| !watch.seen && (watch.until.is_some() || evidence.target))
-    {
-        let (prefix, detail) = watch.failure();
-        return Err(format!(
-            "{reason}; the display never showed {}{prefix}{detail}. Last serial output:\n{}",
-            watch.expect.what,
-            tail(&console, 80)
-        ));
-    }
-    if final_flooded || audio_flooded {
-        return Err(format!(
-            "{reason}. Last serial output:\n{}",
-            tail(&console, 80)
-        ));
-    }
-    if let Some(error) = final_drain_error {
-        return Err(format!(
-            "{error}. Last serial output:\n{}",
-            tail(&console, 80)
-        ));
-    }
-    let firefox_audio = match firefox_audio_path.as_deref().zip(firefox_audio_ceiling) {
-        Some((path, ceiling)) => match verify_firefox_audio(path, ceiling) {
-            Ok(evidence) => FirefoxAudioCapture::Verified(evidence),
-            Err(error) => FirefoxAudioCapture::Invalid(error),
-        },
-        None => FirefoxAudioCapture::NotRequested,
-    };
-    Ok(BootResult {
-        evidence,
-        exited_clean,
-        marker_killed,
-        reason,
-        console,
-        elapsed: start.elapsed(),
-        firefox_audio,
-    })
-}
-
-fn attach_system_audio(command: &mut Command, capture: Option<&Path>) {
-    let capturing = capture.is_some();
-    command.arg("-audiodev");
-    match capture {
-        Some(path) => {
-            command.arg(wav_audiodev_arg("audio0", path));
-        }
-        None => {
-            command.arg("none,id=audio0");
-        }
-    }
-    command.args(["-device", "intel-hda"]).args([
+fn attach_system_audio(command: &mut Command) {
+    command.args([
+        "-audiodev",
+        "none,id=audio0",
         "-device",
-        if capturing {
-            // Linux initializes the emulated codec mixer independently of
-            // the PCM stream. The deterministic capture bypasses QEMU's
-            // gain/mute emulation, so the measured level is the audio
-            // daemon's own, while retaining the HDA PCM transport.
-            "hda-output,audiodev=audio0,mixer=off"
-        } else {
-            "hda-output,audiodev=audio0"
-        },
+        "intel-hda",
+        "-device",
+        "hda-output,audiodev=audio0",
     ]);
 }
 
@@ -6511,20 +5592,6 @@ struct AudioSwitch<'a> {
     primary: &'a Path,
     secondary: &'a Path,
     hotplug: bool,
-}
-
-fn wav_audiodev_arg(id: &str, path: &Path) -> OsString {
-    let mut argument = OsString::from(format!("wav,id={id},path="));
-    let mut escaped = Vec::with_capacity(path.as_os_str().as_bytes().len());
-    for byte in path.as_os_str().as_bytes() {
-        if *byte == b',' {
-            escaped.push(b',');
-        }
-        escaped.push(*byte);
-    }
-    argument.push(OsString::from_vec(escaped));
-    argument.push(",out.frequency=48000,out.channels=2,out.format=s16");
-    argument
 }
 
 fn wav_u16(bytes: &[u8], offset: usize) -> Result<u16, String> {
@@ -7317,40 +6384,6 @@ fn reports_markers(lines: &[&str], markers: &[impl AsRef<str>]) -> bool {
             .iter()
             .zip(markers)
             .all(|(line, marker)| reports_marker(line, marker.as_ref()))
-}
-
-fn format_end_reason(end: EndReason, target_seen: bool) -> String {
-    match end {
-        EndReason::MarkerSeen => "the marker was seen".to_string(),
-        EndReason::QemuExited(status) if target_seen => {
-            format!("qemu exited on its own after the marker ({status})")
-        }
-        EndReason::QemuExited(status) => {
-            format!("qemu exited on its own before the marker ({status})")
-        }
-        EndReason::TimedOut(secs) if target_seen => {
-            format!("qemu did not finish within the {secs}s ceiling after the marker; it was killed")
-        }
-        EndReason::TimedOut(secs) => {
-            format!("no marker within the {secs}s ceiling; qemu was killed")
-        }
-        EndReason::Flooded(bytes) if target_seen => format!(
-            "console+diagnostic output flooded past the {MAX_CONSOLE_BYTES}-byte on-disk ceiling \
-             after the marker ({bytes} bytes across console.log + diag.log); qemu was killed"
-        ),
-        EndReason::Flooded(bytes) => format!(
-            "console+diagnostic output flooded past the {MAX_CONSOLE_BYTES}-byte on-disk ceiling \
-             without reaching the marker ({bytes} bytes across console.log + diag.log); qemu was killed"
-        ),
-        EndReason::AudioFlooded { bytes, ceiling } if target_seen => format!(
-            "Firefox QEMU WAV capture exceeded its {ceiling}-byte timeout-derived ceiling after \
-             the marker ({bytes} bytes); qemu was killed"
-        ),
-        EndReason::AudioFlooded { bytes, ceiling } => format!(
-            "Firefox QEMU WAV capture exceeded its {ceiling}-byte timeout-derived ceiling without \
-             reaching the marker ({bytes} bytes); qemu was killed"
-        ),
-    }
 }
 
 /// Read whatever new bytes are available on the console file into `buf`, opening
@@ -8702,48 +7735,6 @@ fn latch_setup_shown(
     }
 }
 
-/// The sum of the write, discard and zone append counters in `drive`'s
-/// entry of a `query-blockstats` reply, from its `"device"` key to the next
-/// entry's. Every entry has `wr_operations`; the others are summed where
-/// this QEMU reports them.
-fn drive_writes(response: &str, drive: &str) -> Result<u64, String> {
-    const DEVICE: &str = "\"device\": \"";
-    const WRITES: &str = "\"wr_operations\": ";
-    const CHANGES: &[&str] = &[
-        WRITES,
-        "\"unmap_operations\": ",
-        "\"zone_append_operations\": ",
-    ];
-    let key = format!("{DEVICE}{drive}\"");
-    let mut entries = response.match_indices(&key);
-    let (start, _) = entries
-        .next()
-        .ok_or_else(|| format!("QMP block statistics name no drive {drive}"))?;
-    if entries.next().is_some() {
-        return Err(format!("QMP block statistics name drive {drive} twice"));
-    }
-    let entry = response
-        .get(start.saturating_add(key.len())..)
-        .unwrap_or_default();
-    let entry = entry.split(DEVICE).next().unwrap_or_default();
-    if !entry.contains(WRITES) {
-        return Err(format!("QMP block statistics for {drive} count no writes"));
-    }
-    let mut writes = 0u64;
-    for counter in CHANGES {
-        for rest in entry.split(counter).skip(1) {
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            let count = digits
-                .parse::<u64>()
-                .map_err(|_| format!("QMP block statistics for {drive} have a bad change count"))?;
-            writes = writes
-                .checked_add(count)
-                .ok_or("QMP write count overflow")?;
-        }
-    }
-    Ok(writes)
-}
-
 fn latch_terminal_clipboard_target(
     found: &mut Option<TerminalClipboardTarget>,
     haystack: &[u8],
@@ -9002,22 +7993,6 @@ fn drive_arg_with_format(disk: &Path, read_only: bool, id: &str, format: &str) -
     out
 }
 
-fn qmp_arg(path: &Path) -> OsString {
-    // Unlike the neighbouring legacy `-serial file:` value, `-qmp unix:` is
-    // parsed as QemuOpts: double literal path commas so they are not separators.
-    let mut out = OsString::from("unix:");
-    let mut escaped = Vec::with_capacity(path.as_os_str().as_bytes().len());
-    for byte in path.as_os_str().as_bytes() {
-        if *byte == b',' {
-            escaped.push(b',');
-        }
-        escaped.push(*byte);
-    }
-    out.push(OsString::from_vec(escaped));
-    out.push(",server=on,wait=off");
-    out
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PhysicalInputPhase {
     AuthorityArm,
@@ -9086,49 +8061,26 @@ fn terminal_clipboard_coordinates(
     ))
 }
 
-enum PhysicalSeat<'a> {
-    Qmp(Qmp),
-    Native {
-        admission: &'a Alloc,
-        seat: native_input::Seat,
-        frame: Vec<u8>,
-    },
+/// td-vmm's keyboard, tablet and screen sockets, which the physical input
+/// drives.
+struct PhysicalSeat<'a> {
+    admission: &'a Alloc,
+    seat: native_input::Seat,
+    frame: Vec<u8>,
 }
 impl PhysicalSeat<'_> {
     fn key_chord_until(&mut self, keys: &[&str], end: Instant) -> Result<(), String> {
-        match self {
-            Self::Qmp(q) => q.key_chord_until(keys, end),
-            Self::Native {
-                admission, seat: n, ..
-            } => n.key(admission, keys, end),
-        }
+        self.seat.key(self.admission, keys, end)
     }
     fn move_absolute_until(&mut self, x: u16, y: u16, end: Instant) -> Result<(), String> {
-        match self {
-            Self::Qmp(q) => q.move_absolute_until(x, y, end),
-            Self::Native {
-                admission, seat: n, ..
-            } => n.move_to(admission, x, y, end),
-        }
+        self.seat.move_to(self.admission, x, y, end)
     }
     fn button_state_until(&mut self, button: &str, down: bool, end: Instant) -> Result<(), String> {
-        match self {
-            Self::Qmp(q) => q.button_state_until(button, down, end),
-            Self::Native {
-                admission, seat: n, ..
-            } => n.button(admission, button, down, end),
-        }
+        self.seat.button(self.admission, button, down, end)
     }
     fn button_until(&mut self, button: &str, end: Instant) -> Result<(), String> {
-        match self {
-            Self::Qmp(q) => q.button_until(button, end),
-            Self::Native {
-                admission, seat: n, ..
-            } => {
-                n.button(admission, button, true, end)?;
-                n.button(admission, button, false, end)
-            }
-        }
+        self.seat.button(self.admission, button, true, end)?;
+        self.seat.button(self.admission, button, false, end)
     }
     fn capture_portal_frame_until(
         &mut self,
@@ -9136,15 +8088,8 @@ impl PhysicalSeat<'_> {
         presentation: PortalPresentation,
         end: Instant,
     ) -> Result<(), String> {
-        match self {
-            Self::Qmp(q) => q.capture_portal_frame_until(path, presentation, end),
-            Self::Native {
-                admission, frame, ..
-            } => {
-                native_console::screen(admission, path, end, frame)?;
-                validate_portal_frame(frame, presentation)
-            }
-        }
+        native_console::screen(self.admission, path, end, &mut self.frame)?;
+        validate_portal_frame(&self.frame, presentation)
     }
     fn key_x_until(&mut self, deadline: Instant) -> Result<(), String> {
         self.key_chord_until(&["x"], deadline)
@@ -9168,9 +8113,8 @@ impl PhysicalSeat<'_> {
 
     fn clipboard_paste_until(&mut self, deadline: Instant) -> Result<(), String> {
         self.key_chord_until(&["ctrl", "v"], deadline)?;
-        // This harmless modifier tap follows every key event in the QEMU
-        // command. Firefox observes its keyup before it may classify the
-        // attempt, so no host sleep guesses when TCG finished the batch.
+        // Firefox observes this harmless modifier's keyup before classifying
+        // the paste, so the host need not guess when input was processed.
         self.key_chord_until(&["shift"], deadline)
     }
 
@@ -9207,7 +8151,7 @@ struct PhysicalInputController<'a> {
     admission: &'a Alloc,
     boot_deadline: Option<Instant>,
     path: PathBuf,
-    qmp: Option<PhysicalSeat<'a>>,
+    seat: Option<PhysicalSeat<'a>>,
     phase: PhysicalInputPhase,
     terminal_focus_floor: Option<u32>,
     clipboard_focus_retries: u8,
@@ -9222,7 +8166,7 @@ impl<'a> PhysicalInputController<'a> {
         Self {
             admission,
             path,
-            qmp: None,
+            seat: None,
             boot_deadline: None,
             phase: PhysicalInputPhase::AuthorityArm,
             terminal_focus_floor: None,
@@ -9236,7 +8180,7 @@ impl<'a> PhysicalInputController<'a> {
         let admission = self.admission;
         let outer = self.boot_deadline;
         let exchange_deadline = || {
-            let end = qmp_deadline(QMP_IO_TIMEOUT)?;
+            let end = native_deadline()?;
             Ok::<_, String>(outer.map_or(end, |boot| end.min(boot)))
         };
         if evidence.td_firefox_input_failed {
@@ -9247,22 +8191,18 @@ impl<'a> PhysicalInputController<'a> {
         }
         if self.phase == PhysicalInputPhase::AuthorityArm && evidence.td_terminal_authority_armed {
             let deadline = exchange_deadline()?;
-            if self.qmp.is_none() {
-                self.qmp = Some(PhysicalSeat::Qmp(Qmp::connect_until(&self.path, deadline)?));
-            }
-            if let Some(input) = &mut self.qmp {
-                input.key_chord_until(&["meta_l", "t"], deadline)?;
-            }
+            self.seat
+                .as_mut()
+                .ok_or_else(|| "no physical seat for the authority terminal".to_string())?
+                .key_chord_until(&["meta_l", "t"], deadline)?;
             self.phase = PhysicalInputPhase::AuthorityLaunch;
         }
         if self.phase == PhysicalInputPhase::AuthorityLaunch && evidence.td_terminal_authority_ready
         {
             let deadline = exchange_deadline()?;
-            self.qmp
+            self.seat
                 .as_mut()
-                .ok_or_else(|| {
-                    "QMP controller disappeared before authority terminal close".to_string()
-                })?
+                .ok_or_else(|| "no physical seat before authority terminal close".to_string())?
                 .key_chord_until(&["ctrl", "d"], deadline)?;
             self.phase = PhysicalInputPhase::AuthorityClose;
         }
@@ -9271,41 +8211,38 @@ impl<'a> PhysicalInputController<'a> {
         }
         if self.phase == PhysicalInputPhase::Arm && evidence.td_firefox_input_armed {
             let deadline = exchange_deadline()?;
-            if self.qmp.is_none() {
-                self.qmp = Some(PhysicalSeat::Qmp(Qmp::connect_until(&self.path, deadline)?));
-            }
-            self.qmp
+            self.seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before Firefox input".to_string())?
+                .ok_or_else(|| "no physical seat before Firefox input".to_string())?
                 .move_absolute_until(24_576, 16_384, deadline)?;
             self.phase = PhysicalInputPhase::Cursor;
         }
         if self.phase == PhysicalInputPhase::Cursor && evidence.td_application_cursor {
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before Firefox motion".to_string())?;
+                .ok_or_else(|| "no physical seat before Firefox motion".to_string())?;
             // The first absolute position enters Firefox. Wait for Firefox's
             // compositor-observed cursor before moving inside that surface;
             // back-to-back tablet reports may otherwise coalesce into enter.
-            qmp.move_absolute_until(26_112, 16_384, deadline)?;
+            seat.move_absolute_until(26_112, 16_384, deadline)?;
             self.phase = PhysicalInputPhase::Focus;
         }
         if self.phase == PhysicalInputPhase::Focus && evidence.td_firefox_input_focused {
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before Firefox typing".to_string())?;
+                .ok_or_else(|| "no physical seat before Firefox typing".to_string())?;
             // DOM focus alone does not prove the compositor's keyboard focus:
             // the audit boot reproduced a key delivered outside Firefox while
             // the following pointer frames still reached it. Click the already
             // attested input point before crossing from tablet to PS/2 input.
-            qmp.button_until("left", deadline)?;
+            seat.button_until("left", deadline)?;
             // Lower td-audio's output through the compositor's volume key
             // before the tone, so the WAV proves the key reached the output.
-            qmp.key_chord_until(&["volumedown"], deadline)?;
+            seat.key_chord_until(&["volumedown"], deadline)?;
             self.volume_pressed = 1;
             self.volume_until = Instant::now().checked_add(TD_VOLUME_KEYS_TIMEOUT);
             self.phase = PhysicalInputPhase::Volume;
@@ -9358,20 +8295,20 @@ impl<'a> PhysicalInputController<'a> {
             }
             if applied {
                 let deadline = exchange_deadline()?;
-                let qmp = self.qmp.as_mut().ok_or_else(|| {
+                let seat = self.seat.as_mut().ok_or_else(|| {
                     td_engine::allocation::format_in(
                         admission,
-                        format_args!("QMP controller disappeared before the volume keys"),
+                        format_args!("no physical seat before the volume keys"),
                     )
                     .unwrap_or_default()
                 })?;
                 if self.volume_pressed < FIREFOX_AUDIO_VOLUME_STEPS {
-                    qmp.key_chord_until(&["volumedown"], deadline)?;
+                    seat.key_chord_until(&["volumedown"], deadline)?;
                     self.volume_pressed = self.volume_pressed.saturating_add(1);
                 } else {
-                    qmp.key_x_until(deadline)?;
-                    qmp.button_until("wheel-down", deadline)?;
-                    qmp.button_until("right", deadline)?;
+                    seat.key_x_until(deadline)?;
+                    seat.button_until("wheel-down", deadline)?;
+                    seat.button_until("right", deadline)?;
                     self.phase = PhysicalInputPhase::Menu;
                 }
             }
@@ -9379,12 +8316,12 @@ impl<'a> PhysicalInputController<'a> {
         if self.phase == PhysicalInputPhase::Menu && evidence.td_firefox_input_menu {
             let deadline = exchange_deadline()?;
             self.terminal_focus_floor = evidence.td_term_clipboard_focus;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before menu dismissal".to_string())?;
-            qmp.move_absolute_until(8_192, 16_384, deadline)?;
-            qmp.button_until("left", deadline)?;
+                .ok_or_else(|| "no physical seat before menu dismissal".to_string())?;
+            seat.move_absolute_until(8_192, 16_384, deadline)?;
+            seat.button_until("left", deadline)?;
             self.phase = PhysicalInputPhase::Final;
         }
         if self.phase == PhysicalInputPhase::Final
@@ -9394,12 +8331,12 @@ impl<'a> PhysicalInputController<'a> {
                 .is_some_and(|serial| Some(serial) != self.terminal_focus_floor)
         {
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before terminal input".to_string())?;
-            qmp.key_chord_until(&["ctrl", "l"], deadline)?;
-            qmp.type_clipboard_target_until(deadline)?;
+                .ok_or_else(|| "no physical seat before terminal input".to_string())?;
+            seat.key_chord_until(&["ctrl", "l"], deadline)?;
+            seat.type_clipboard_target_until(deadline)?;
             self.phase = PhysicalInputPhase::TerminalPrepare;
         }
         if self.phase == PhysicalInputPhase::TerminalPrepare {
@@ -9407,26 +8344,26 @@ impl<'a> PhysicalInputController<'a> {
                 return Ok(());
             };
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before terminal copy".to_string())?;
+                .ok_or_else(|| "no physical seat before terminal copy".to_string())?;
             let (start_x, end_x, y) = terminal_clipboard_coordinates(target)?;
-            qmp.move_absolute_until(start_x, y, deadline)?;
-            qmp.button_state_until("left", true, deadline)?;
-            qmp.move_absolute_until(end_x, y, deadline)?;
-            qmp.button_state_until("left", false, deadline)?;
+            seat.move_absolute_until(start_x, y, deadline)?;
+            seat.button_state_until("left", true, deadline)?;
+            seat.move_absolute_until(end_x, y, deadline)?;
+            seat.button_state_until("left", false, deadline)?;
             self.phase = PhysicalInputPhase::TerminalSelection;
         }
         if self.phase == PhysicalInputPhase::TerminalSelection
             && evidence.td_term_clipboard_selection
         {
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before terminal copy".to_string())?;
-            qmp.key_chord_until(&["ctrl", "shift", "c"], deadline)?;
+                .ok_or_else(|| "no physical seat before terminal copy".to_string())?;
+            seat.key_chord_until(&["ctrl", "shift", "c"], deadline)?;
             self.phase = PhysicalInputPhase::TerminalCopy;
         }
         if self.phase == PhysicalInputPhase::TerminalCopy
@@ -9434,12 +8371,12 @@ impl<'a> PhysicalInputController<'a> {
             && evidence.td_firefox_clipboard_refocus_armed
         {
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before Firefox paste".to_string())?;
-            qmp.move_absolute_until(24_576, 16_384, deadline)?;
-            qmp.button_until("left", deadline)?;
+                .ok_or_else(|| "no physical seat before Firefox paste".to_string())?;
+            seat.move_absolute_until(24_576, 16_384, deadline)?;
+            seat.button_until("left", deadline)?;
             self.phase = PhysicalInputPhase::FirefoxFocus;
         }
         // Keyed on the clipboard probe's own session, not the window arm
@@ -9449,11 +8386,11 @@ impl<'a> PhysicalInputController<'a> {
             && evidence.td_firefox_clipboard_session_ready
         {
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before Firefox URL focus".to_string())?;
-            qmp.key_chord_until(&["ctrl", "l"], deadline)?;
+                .ok_or_else(|| "no physical seat before Firefox URL focus".to_string())?;
+            seat.key_chord_until(&["ctrl", "l"], deadline)?;
             self.phase = PhysicalInputPhase::FirefoxPasteArm;
         }
         if self.phase == PhysicalInputPhase::FirefoxPasteArm
@@ -9461,10 +8398,11 @@ impl<'a> PhysicalInputController<'a> {
             && self.clipboard_focus_retries == 0
         {
             let deadline = exchange_deadline()?;
-            let qmp = self.qmp.as_mut().ok_or_else(|| {
-                "QMP controller disappeared before Firefox URL-focus retry".to_string()
-            })?;
-            qmp.key_chord_until(&["ctrl", "l"], deadline)?;
+            let seat = self
+                .seat
+                .as_mut()
+                .ok_or_else(|| "no physical seat before Firefox URL-focus retry".to_string())?;
+            seat.key_chord_until(&["ctrl", "l"], deadline)?;
             self.clipboard_focus_retries = 1;
         }
         if self.phase == PhysicalInputPhase::FirefoxPasteArm
@@ -9472,20 +8410,21 @@ impl<'a> PhysicalInputController<'a> {
             && self.clipboard_focus_retries == 1
         {
             let deadline = exchange_deadline()?;
-            let qmp = self.qmp.as_mut().ok_or_else(|| {
-                "QMP controller disappeared before Firefox URL-focus retry".to_string()
-            })?;
-            qmp.key_chord_until(&["ctrl", "l"], deadline)?;
+            let seat = self
+                .seat
+                .as_mut()
+                .ok_or_else(|| "no physical seat before Firefox URL-focus retry".to_string())?;
+            seat.key_chord_until(&["ctrl", "l"], deadline)?;
             self.clipboard_focus_retries = 2;
         }
         if self.phase == PhysicalInputPhase::FirefoxPasteArm && evidence.td_firefox_clipboard_armed
         {
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before Firefox paste".to_string())?;
-            qmp.clipboard_paste_until(deadline)?;
+                .ok_or_else(|| "no physical seat before Firefox paste".to_string())?;
+            seat.clipboard_paste_until(deadline)?;
             self.phase = PhysicalInputPhase::FirefoxPaste;
         }
         if self.phase == PhysicalInputPhase::FirefoxPaste
@@ -9493,20 +8432,20 @@ impl<'a> PhysicalInputController<'a> {
             && evidence.td_term_clipboard_sent
         {
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before Firefox retry".to_string())?;
-            qmp.clipboard_paste_until(deadline)?;
+                .ok_or_else(|| "no physical seat before Firefox retry".to_string())?;
+            seat.clipboard_paste_until(deadline)?;
             self.phase = PhysicalInputPhase::FirefoxPasteRetried;
         }
         if download_is_armed(self.phase, evidence) {
             let deadline = exchange_deadline()?;
-            let qmp = self
-                .qmp
+            let seat = self
+                .seat
                 .as_mut()
-                .ok_or_else(|| "QMP controller disappeared before Firefox download".to_string())?;
-            qmp.download_activate_until(deadline)?;
+                .ok_or_else(|| "no physical seat before Firefox download".to_string())?;
+            seat.download_activate_until(deadline)?;
             self.phase = PhysicalInputPhase::FirefoxDownload;
         }
         if self.phase == PhysicalInputPhase::FirefoxDownload
@@ -9514,10 +8453,11 @@ impl<'a> PhysicalInputController<'a> {
             && evidence.td_firefox_file_chooser_refocus_armed
         {
             let deadline = exchange_deadline()?;
-            let qmp = self.qmp.as_mut().ok_or_else(|| {
-                "QMP controller disappeared before Firefox FileChooser refocus".to_string()
-            })?;
-            qmp.file_chooser_open_until(deadline)?;
+            let seat = self
+                .seat
+                .as_mut()
+                .ok_or_else(|| "no physical seat before Firefox FileChooser refocus".to_string())?;
+            seat.file_chooser_open_until(deadline)?;
             self.phase = PhysicalInputPhase::FirefoxFileChooserFocus;
         }
         if self.phase == PhysicalInputPhase::FirefoxFileChooserFocus
@@ -9529,10 +8469,11 @@ impl<'a> PhysicalInputController<'a> {
             && evidence.td_firefox_file_chooser_focused
         {
             let deadline = exchange_deadline()?;
-            let qmp = self.qmp.as_mut().ok_or_else(|| {
-                "QMP controller disappeared before Firefox Open File command".to_string()
-            })?;
-            qmp.file_chooser_command_until(deadline)?;
+            let seat = self
+                .seat
+                .as_mut()
+                .ok_or_else(|| "no physical seat before Firefox Open File command".to_string())?;
+            seat.file_chooser_command_until(deadline)?;
             self.phase = PhysicalInputPhase::FirefoxFileChooserOpen;
         }
         if self.phase == PhysicalInputPhase::FirefoxFileChooserOpen
@@ -9542,13 +8483,14 @@ impl<'a> PhysicalInputController<'a> {
                 .td_firefox_file_chooser_presented
                 .ok_or_else(|| "FileChooser presentation disappeared".to_string())?;
             let deadline = exchange_deadline()?;
-            let qmp = self.qmp.as_mut().ok_or_else(|| {
-                "QMP controller disappeared before FileChooser selection".to_string()
-            })?;
-            qmp.capture_portal_frame_until(&self.path, presentation, deadline)?;
+            let seat = self
+                .seat
+                .as_mut()
+                .ok_or_else(|| "no physical seat before FileChooser selection".to_string())?;
+            seat.capture_portal_frame_until(&self.path, presentation, deadline)?;
             evidence.td_firefox_file_chooser_pixels = true;
             let selection_deadline = exchange_deadline()?;
-            qmp.file_chooser_select_until(selection_deadline)?;
+            seat.file_chooser_select_until(selection_deadline)?;
             self.phase = PhysicalInputPhase::FirefoxFileChooserSelect;
         }
         Ok(())
@@ -9591,31 +8533,6 @@ impl Qmp {
         self.exchange_until(&format!(
             "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"abs\",\"data\":{{\"axis\":\"x\",\"value\":{x}}}}},{{\"type\":\"abs\",\"data\":{{\"axis\":\"y\",\"value\":{y}}}}}]}}}}"
         ), deadline)
-    }
-
-    fn capture_portal_frame_until(
-        &mut self,
-        socket: &Path,
-        presentation: PortalPresentation,
-        deadline: Instant,
-    ) -> Result<(), String> {
-        let directory = socket
-            .parent()
-            .ok_or_else(|| "QMP socket has no screenshot directory".to_string())?
-            .to_path_buf();
-        let screenshot = directory.join("portal-file-chooser.ppm");
-        if screenshot.exists() {
-            return Err(format!(
-                "QMP portal screenshot already exists: {}",
-                screenshot.display()
-            ));
-        }
-        let filename = qmp_json_path(&screenshot)?;
-        self.exchange_until(
-            &format!("{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"),
-            deadline,
-        )?;
-        validate_portal_screenshot(&screenshot, presentation)
     }
 
     fn key_chord_until(&mut self, keys: &[&str], deadline: Instant) -> Result<(), String> {
@@ -9678,59 +8595,8 @@ impl Qmp {
         )
     }
 
-    /// Presses and releases one key of the wizard oracle's closed set.
-    fn press_until(&mut self, key: &str, deadline: Instant) -> Result<(), String> {
-        if !setup_input::setup_key(key) {
-            return Err(format!("QMP wizard key {key:?} is outside the closed set"));
-        }
-        self.exchange_until(
-            &format!(
-                "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[\
-                 {{\"type\":\"key\",\"data\":{{\"down\":true,\"key\":{{\"type\":\"qcode\",\"data\":\"{key}\"}}}}}},\
-                 {{\"type\":\"key\",\"data\":{{\"down\":false,\"key\":{{\"type\":\"qcode\",\"data\":\"{key}\"}}}}}}]}}}}"
-            ),
-            deadline,
-        )
-    }
-
-    fn button_until(&mut self, button: &str, deadline: Instant) -> Result<(), String> {
-        if !matches!(button, "left" | "right" | "wheel-down") {
-            return Err("QMP input button is outside the closed set".to_string());
-        }
-        self.exchange_until(&format!(
-            "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"btn\",\"data\":{{\"down\":true,\"button\":\"{button}\"}}}},{{\"type\":\"btn\",\"data\":{{\"down\":false,\"button\":\"{button}\"}}}}]}}}}"
-        ), deadline)
-    }
-
-    fn button_state_until(
-        &mut self,
-        button: &str,
-        down: bool,
-        deadline: Instant,
-    ) -> Result<(), String> {
-        if !matches!(button, "left" | "right") {
-            return Err("QMP held input button is outside the closed set".to_string());
-        }
-        self.exchange_until(
-            &format!(
-                "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"btn\",\"data\":{{\"down\":{down},\"button\":\"{button}\"}}}}]}}}}"
-            ),
-            deadline,
-        )
-    }
-
     fn exchange_until(&mut self, command: &str, deadline: Instant) -> Result<(), String> {
         self.query_until(command, deadline).map(|_| ())
-    }
-
-    /// Changes completed on drive `drive`, by QEMU's own count: every
-    /// write, discard and zone append counter in that drive's entry, its
-    /// protocol node's included.
-    fn drive_writes_until(&mut self, drive: &str, deadline: Instant) -> Result<u64, String> {
-        let response = self.query_until(r#"{"execute":"query-blockstats"}"#, deadline)?;
-        let response = String::from_utf8(response)
-            .map_err(|_| "QMP block statistics are not UTF-8".to_string())?;
-        drive_writes(&response, drive)
     }
 
     fn query_until(&mut self, command: &str, deadline: Instant) -> Result<Vec<u8>, String> {
@@ -9841,33 +8707,11 @@ fn qmp_json_path(path: &Path) -> Result<String, String> {
     Ok(escaped)
 }
 
-fn validate_portal_screenshot(path: &Path, presentation: PortalPresentation) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("inspect QMP portal screenshot {}: {error}", path.display()))?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_SCREENSHOT_BYTES as u64 {
-        return Err("QMP portal screenshot is not a bounded regular file".to_string());
-    }
-    let file = File::open(path)
-        .map_err(|error| format!("open QMP portal screenshot {}: {error}", path.display()))?;
-    let mut bytes = Vec::with_capacity(
-        usize::try_from(metadata.len())
-            .unwrap_or(MAX_SCREENSHOT_BYTES)
-            .saturating_add(1),
-    );
-    file.take(MAX_SCREENSHOT_BYTES.saturating_add(1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("read QMP portal screenshot {}: {error}", path.display()))?;
-    if bytes.len() > MAX_SCREENSHOT_BYTES {
-        return Err("QMP portal screenshot grew beyond its byte ceiling".to_string());
-    }
-    validate_portal_frame(&bytes, presentation)
-}
-
 fn validate_portal_frame(bytes: &[u8], presentation: PortalPresentation) -> Result<(), String> {
     let (width, height, pixels) = parse_ppm(bytes)?;
     if width != QMP_OUTPUT_WIDTH as usize || height != QMP_OUTPUT_HEIGHT as usize {
         return Err(format!(
-            "QMP portal screenshot has unexpected dimensions {width}x{height}"
+            "portal screenshot has unexpected dimensions {width}x{height}"
         ));
     }
     if presentation.width != PORTAL_CLIENT_WIDTH || presentation.height != PORTAL_CLIENT_HEIGHT {
@@ -9892,7 +8736,7 @@ fn validate_portal_frame(bytes: &[u8], presentation: PortalPresentation) -> Resu
     )?;
     if corner != PORTAL_GROUND_RGB || field != PORTAL_FIELD_RGB || selected != PORTAL_SELECTED_RGB {
         return Err(format!(
-            "QMP portal screenshot missed its centred palette: corner={corner:02x?} field={field:02x?} selected={selected:02x?}"
+            "portal screenshot missed its centred palette: corner={corner:02x?} field={field:02x?} selected={selected:02x?}"
         ));
     }
     let mut ground = 0usize;
@@ -9900,7 +8744,7 @@ fn validate_portal_frame(bytes: &[u8], presentation: PortalPresentation) -> Resu
     let mut selections = 0usize;
     let (pixel_rows, remainder) = pixels.as_chunks::<3>();
     if !remainder.is_empty() {
-        return Err("QMP portal screenshot has a partial pixel".to_string());
+        return Err("portal screenshot has a partial pixel".to_string());
     }
     for pixel in pixel_rows {
         if *pixel == PORTAL_GROUND_RGB {
@@ -9913,7 +8757,7 @@ fn validate_portal_frame(bytes: &[u8], presentation: PortalPresentation) -> Resu
     }
     if ground < 150_000 || fields < 10_000 || selections < 5_000 {
         return Err(format!(
-            "QMP portal screenshot has too few chooser pixels: ground={ground} field={fields} selected={selections}"
+            "portal screenshot has too few chooser pixels: ground={ground} field={fields} selected={selections}"
         ));
     }
     let checksum = portal_client_checksum(pixels, width)?;
@@ -10043,30 +8887,6 @@ fn qmp_remaining(deadline: Instant) -> Result<Duration, String> {
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
         .ok_or_else(|| "QMP I/O deadline expired".to_string())
-}
-
-/// Read at most the last `cap` bytes of `path`, decoded lossily — bounds memory
-/// if qemu floods its diagnostics. A failed seek is propagated (not swallowed), and
-/// the read is itself capped at `cap`, so this can never fall through to an
-/// unbounded whole-file read.
-fn read_tail(path: &Path, cap: usize) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let len = f
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", path.display()))?
-        .len();
-    let cap64 = cap as u64;
-    if len > cap64 {
-        f.seek(SeekFrom::Start(len - cap64))
-            .map_err(|e| format!("seek {}: {e}", path.display()))?;
-    }
-    let mut bytes = Vec::new();
-    // Cap the read at `cap` bytes even if the file grew since the stat, so a seek
-    // that succeeded but landed short of EOF still can't read unboundedly.
-    Read::take(&mut f, cap64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Create a fresh per-boot directory under `base` with 0700 permissions using
@@ -10359,7 +9179,7 @@ mod tests {
     #[test]
     fn system_audio_uses_one_explicit_silent_backend_and_hda_codec() {
         let mut command = Command::new("qemu-system-x86_64");
-        attach_system_audio(&mut command, None);
+        attach_system_audio(&mut command);
         let arguments = command
             .get_args()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -10373,27 +9193,6 @@ mod tests {
                 "intel-hda",
                 "-device",
                 "hda-output,audiodev=audio0",
-            ]
-        );
-    }
-
-    #[test]
-    fn firefox_audio_uses_one_bounded_exact_wav_backend() {
-        let mut command = Command::new("qemu-system-x86_64");
-        attach_system_audio(&mut command, Some(Path::new("/tmp/td,audio.wav")));
-        let arguments = command
-            .get_args()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            arguments,
-            [
-                "-audiodev",
-                "wav,id=audio0,path=/tmp/td,,audio.wav,out.frequency=48000,out.channels=2,out.format=s16",
-                "-device",
-                "intel-hda",
-                "-device",
-                "hda-output,audiodev=audio0,mixer=off",
             ]
         );
     }
@@ -11204,11 +10003,7 @@ mod tests {
     }
 
     #[test]
-    fn qmp_screenshot_requires_the_centred_modal_chooser_pixels() {
-        let seq = AtomicU64::new(9_100);
-        let dir = create_scratch_dir(&env::temp_dir(), &seq).unwrap();
-        let _guard = Scratch { dir: dir.clone() };
-        let valid = dir.join("valid.ppm");
+    fn a_portal_frame_requires_the_centred_modal_chooser_pixels() {
         let valid_bytes = portal_test_ppm();
         let (width, _, pixels) = parse_ppm(&valid_bytes).unwrap();
         let presentation = PortalPresentation {
@@ -11216,10 +10011,8 @@ mod tests {
             height: PORTAL_CLIENT_HEIGHT,
             checksum: portal_client_checksum(pixels, width).unwrap(),
         };
-        fs::write(&valid, valid_bytes).unwrap();
-        validate_portal_screenshot(&valid, presentation).unwrap();
+        validate_portal_frame(&valid_bytes, presentation).unwrap();
 
-        let wrong = dir.join("wrong.ppm");
         let mut bytes = portal_test_ppm();
         let (_, _, pixels) = parse_ppm(&bytes).unwrap();
         let pixel_offset = pixels.as_ptr() as usize - bytes.as_ptr() as usize;
@@ -11233,8 +10026,7 @@ mod tests {
             .get_mut(sample..sample.saturating_add(3))
             .unwrap()
             .copy_from_slice(&[0, 0, 0]);
-        fs::write(&wrong, bytes).unwrap();
-        assert!(validate_portal_screenshot(&wrong, presentation)
+        assert!(validate_portal_frame(&bytes, presentation)
             .unwrap_err()
             .contains("missed its centred palette"));
 
@@ -11270,57 +10062,6 @@ mod tests {
         );
     }
 
-    /// Nothing is captured before the marker; a capture that cannot be
-    /// taken is retried, and the deadline then fails naming it.
-    #[test]
-    fn a_screen_watch_retries_until_its_deadline() {
-        let check = |_: &[u8]| -> Result<bool, String> { Ok(true) };
-        let expect = ScreenExpect {
-            what: "the bar",
-            check: &check,
-        };
-        let socket = env::temp_dir()
-            .join(format!("td-screen-watch-{}", std::process::id()))
-            .join("qmp.sock");
-        let mut watch = ScreenWatch::new(expect, socket);
-        watch.poll(&TEST_ADMISSION, false).unwrap();
-        assert!(watch.until.is_none() && watch.next.is_none());
-        watch.poll(&TEST_ADMISSION, true).unwrap();
-        assert!(!watch.seen && watch.until.is_some());
-        assert!(watch
-            .failed
-            .as_deref()
-            .unwrap()
-            .starts_with("connect QMP socket"));
-        watch.until = Some(Instant::now());
-        let error = watch.poll(&TEST_ADMISSION, true).unwrap_err();
-        assert!(
-            error.starts_with(
-                "the display did not show the bar within 120s of the marker; \
-                 its last capture failed: connect QMP socket"
-            ),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn qmp_arg_doubles_path_commas_and_keeps_option_separators() {
-        assert_eq!(
-            qmp_arg(Path::new("/scratch/a,b.sock")).as_bytes(),
-            b"unix:/scratch/a,,b.sock,server=on,wait=off"
-        );
-        let non_utf8 = PathBuf::from(OsString::from_vec(vec![b'/', 0xff, b',', b'x']));
-        assert_eq!(
-            qmp_arg(&non_utf8).as_bytes(),
-            [
-                b"unix:/".as_slice(),
-                &[0xff],
-                b",,x,server=on,wait=off".as_slice()
-            ]
-            .concat()
-        );
-    }
-
     #[test]
     fn qmp_socket_path_is_private_and_bounded_at_maximal_identifiers() {
         let base = env::temp_dir();
@@ -11346,32 +10087,113 @@ mod tests {
         assert!(error.contains("set TMPDIR to a shorter"));
     }
 
-    #[test]
-    fn authority_qmp_input_waits_for_launch_and_teardown_acknowledgements() {
-        let seq = AtomicU64::new(8_201);
-        let dir = create_scratch_dir(&env::temp_dir(), &seq).unwrap();
-        let _guard = Scratch { dir: dir.clone() };
-        let path = dir.join("qmp.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.write_all(b"{\"QMP\":{\"version\":{}}}\r\n").unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut commands = Vec::new();
-            for _ in 0..3 {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                commands.push(line);
-                stream.write_all(b"{\"return\":{}}\r\n").unwrap();
+    /// A test socket standing for one of td-vmm's input devices, drained
+    /// by its own thread as it goes (an unconnected datagram queue holds
+    /// only a few events), which the guard wakes and joins on drop.
+    struct InputDevice {
+        events: std::sync::mpsc::Receiver<Vec<u8>>,
+        path: PathBuf,
+        reader: Option<thread::JoinHandle<()>>,
+    }
+
+    impl InputDevice {
+        fn bind(path: PathBuf) -> Self {
+            let socket = UnixDatagram::bind(&path).unwrap();
+            let (tx, events) = std::sync::mpsc::channel();
+            let reader = thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                // An empty datagram is the guard's wake-up.
+                while let Ok(n) = socket.recv(&mut buf) {
+                    if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Self {
+                events,
+                path,
+                reader: Some(reader),
             }
-            commands
-        });
-        let mut controller = PhysicalInputController::new(&TEST_ADMISSION, path);
+        }
+
+        /// Exactly the next `n` events, and nothing after them.
+        fn take(&self, n: usize) -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            while out.len() < n {
+                match self.events.recv_timeout(Duration::from_secs(5)) {
+                    Ok(event) => out.push(event),
+                    Err(_) => panic!("{} of {n} events: {out:?}", out.len()),
+                }
+            }
+            self.quiet();
+            out
+        }
+
+        /// Nothing more arrives.
+        fn quiet(&self) {
+            let extra = self.events.recv_timeout(Duration::from_millis(50));
+            assert!(extra.is_err(), "unexpected event {extra:?}");
+        }
+    }
+
+    impl Drop for InputDevice {
+        fn drop(&mut self) {
+            let _ = UnixDatagram::unbound().and_then(|s| s.send_to(&[], &self.path));
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+
+    /// The key events of `keys` pressed in order and released in reverse.
+    fn chord(keys: &[&str]) -> Vec<Vec<u8>> {
+        let scan = |key: &str| native_input::scan(key).unwrap();
+        let mut out = Vec::new();
+        for key in keys {
+            let (extended, code) = scan(key);
+            out.push(vec![extended, code]);
+        }
+        for key in keys.iter().rev() {
+            let (extended, code) = scan(key);
+            out.push(vec![extended | 1, code]);
+        }
+        out
+    }
+
+    /// A tablet report: position, buttons and wheel.
+    fn report(x: u16, y: u16, buttons: u8, wheel: i8) -> Vec<u8> {
+        let [xl, xh] = x.to_le_bytes();
+        let [yl, yh] = y.to_le_bytes();
+        vec![xl, xh, yl, yh, buttons, wheel as u8]
+    }
+
+    /// A seat over test sockets for td-vmm's keyboard and pointer, and
+    /// what each received.
+    fn test_seat(dir: &Path) -> (PhysicalSeat<'static>, InputDevice, InputDevice) {
+        let keyboard = InputDevice::bind(dir.join("keyboard"));
+        let pointer = InputDevice::bind(dir.join("pointer"));
+        let seat = PhysicalSeat {
+            admission: &TEST_ADMISSION,
+            seat: native_input::Seat::new(&TEST_ADMISSION, dir).unwrap(),
+            frame: Vec::new(),
+        };
+        (seat, keyboard, pointer)
+    }
+
+    #[test]
+    fn authority_input_waits_for_launch_and_teardown_acknowledgements() {
+        let dir = release_delivery::fixture_temp::TempDir::new("td-authority-input").unwrap();
+        let (seat, keyboard, _pointer) = test_seat(dir.path());
+        let mut controller =
+            PhysicalInputController::new(&TEST_ADMISSION, dir.path().join("screen"));
         let mut evidence = ConsoleEvidence::default();
         controller.progress(&mut evidence).unwrap();
         assert_eq!(controller.phase, PhysicalInputPhase::AuthorityArm);
-        assert!(controller.qmp.is_none());
+        // Without a seat the step fails rather than skipping its keys.
         evidence.td_terminal_authority_armed = true;
+        let error = controller.progress(&mut evidence).unwrap_err();
+        assert!(error.contains("no physical seat"), "{error}");
+        controller.seat = Some(seat);
         controller.progress(&mut evidence).unwrap();
         assert_eq!(controller.phase, PhysicalInputPhase::AuthorityLaunch);
         controller.progress(&mut evidence).unwrap();
@@ -11384,12 +10206,20 @@ mod tests {
         evidence.td_terminal_authority = true;
         controller.progress(&mut evidence).unwrap();
         assert_eq!(controller.phase, PhysicalInputPhase::Arm);
-        let commands = server.join().unwrap();
-        assert!(commands[0].contains("qmp_capabilities"));
-        assert!(commands[1].contains("meta_l"));
-        assert!(commands[1].contains("\"data\":\"t\""));
-        assert!(commands[2].contains("ctrl"));
-        assert!(commands[2].contains("\"data\":\"d\""));
+        // Super+T, then Ctrl+D, as td-vmm's keyboard takes them.
+        assert_eq!(
+            keyboard.take(8),
+            [
+                [2, 0x1f],
+                [0, 0x2c],
+                [1, 0x2c],
+                [3, 0x1f],
+                [0, 0x14],
+                [0, 0x23],
+                [1, 0x23],
+                [1, 0x14]
+            ]
+        );
     }
 
     #[test]
@@ -11702,7 +10532,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_qmp_input_waits_for_each_guest_acknowledgement() {
+    fn staged_input_waits_for_each_guest_acknowledgement() {
         assert_eq!(qmp_absolute_pixel(960, QMP_OUTPUT_WIDTH).unwrap(), 24_576);
         assert_eq!(qmp_absolute_pixel(1_020, QMP_OUTPUT_WIDTH).unwrap(), 26_112);
         assert_eq!(qmp_absolute_pixel(400, QMP_OUTPUT_HEIGHT).unwrap(), 16_384);
@@ -11713,39 +10543,26 @@ mod tests {
         assert_eq!(second_client_x, 368);
         assert!(!(360..=380).contains(&first_client_x));
         assert!((360..=380).contains(&second_client_x));
-        let seq = AtomicU64::new(8_200);
-        let dir = create_scratch_dir(&env::temp_dir(), &seq).unwrap();
-        let _guard = Scratch { dir: dir.clone() };
-        let path = dir.join("qmp.sock");
-        let screenshot = dir.join("portal-file-chooser.ppm");
-        let listener = UnixListener::bind(&path).unwrap();
-        let seen = Arc::new(AtomicUsize::new(0));
-        let server_seen = Arc::clone(&seen);
+        let dir = release_delivery::fixture_temp::TempDir::new("td-staged-input").unwrap();
+        let screen = dir.path().join("screen");
+        let listener = UnixListener::bind(&screen).unwrap();
+        // td-vmm's screen socket: one capture, the portal's frame.
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.write_all(b"{\"QMP\":{\"version\":{}}}\r\n").unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut commands = Vec::new();
-            for _ in 0..43 {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                commands.push(line.trim_end().to_string());
-                server_seen.fetch_add(1, Ordering::SeqCst);
-                if line.contains("\"execute\":\"screendump\"") {
-                    fs::write(&screenshot, portal_test_ppm()).unwrap();
-                }
-                stream.write_all(b"{\"event\":\"IGNORED\"}\r\n").unwrap();
-                stream.write_all(b"{\"return\": {}}\r\n").unwrap();
-            }
-            commands
+            let ppm = portal_test_ppm();
+            let (_, _, pixels) = parse_ppm(&ppm).unwrap();
+            let mut frame = b"P6\n1280 800\n255\n".to_vec();
+            frame.extend_from_slice(pixels);
+            stream.write_all(&frame).unwrap();
         });
+        let (seat, keyboard, pointer) = test_seat(dir.path());
 
         // A guest input unit that gave up ends the boot at once, in any
         // phase, before any key is sent.
-        let mut gave_up = PhysicalInputController::new(&TEST_ADMISSION, path.clone());
+        let mut gave_up = PhysicalInputController::new(&TEST_ADMISSION, screen.clone());
         gave_up.phase = PhysicalInputPhase::FirefoxPasteArm;
         // A retry this phase would key on is pending too: a check placed
-        // after the keying would reach for the absent QMP socket instead.
+        // after the keying would reach for the absent seat instead.
         let mut failed = ConsoleEvidence {
             td_firefox_input_failed: true,
             td_firefox_clipboard_focus_retry_one: true,
@@ -11753,106 +10570,192 @@ mod tests {
         };
         let error = gave_up.progress(&mut failed).unwrap_err();
         assert!(error.contains(TD_FIREFOX_INPUT_FAILED_MARKER), "{error}");
-        assert!(gave_up.qmp.is_none());
+        assert!(gave_up.seat.is_none());
 
-        let mut controller = PhysicalInputController::new(&TEST_ADMISSION, path);
+        let mut controller = PhysicalInputController::new(&TEST_ADMISSION, screen);
+        controller.seat = Some(seat);
         controller.phase = PhysicalInputPhase::Arm;
         let mut evidence = ConsoleEvidence::default();
-        controller.progress(&mut evidence).unwrap();
+        let step = |controller: &mut PhysicalInputController, evidence: &mut ConsoleEvidence| {
+            controller.progress(evidence).unwrap();
+        };
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::Arm);
+        keyboard.quiet();
+        pointer.quiet();
         evidence.td_firefox_input_armed = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::Cursor);
-        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        assert_eq!(pointer.take(1), [report(24_576, 16_384, 0, 0)]);
         evidence.td_application_cursor = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::Focus);
-        assert_eq!(seen.load(Ordering::SeqCst), 3);
+        assert_eq!(pointer.take(1), [report(26_112, 16_384, 0, 0)]);
         evidence.td_firefox_input_focused = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::Volume);
-        assert_eq!(seen.load(Ordering::SeqCst), 5);
+        // A left click, then the first volume-down press.
+        assert_eq!(
+            pointer.take(2),
+            [report(26_112, 16_384, 1, 0), report(26_112, 16_384, 0, 0)]
+        );
+        assert_eq!(keyboard.take(2), chord(&["volumedown"]));
         // One volume-down press per applied step, nothing before it is.
-        controller.progress(&mut evidence).unwrap();
-        assert_eq!(seen.load(Ordering::SeqCst), 5);
-        for step in 0..FIREFOX_AUDIO_VOLUME_STEPS {
-            evidence.td_volume_steps[step] = true;
-            controller.progress(&mut evidence).unwrap();
-            controller.progress(&mut evidence).unwrap();
-            let last = step + 1 == FIREFOX_AUDIO_VOLUME_STEPS;
-            if last {
+        step(&mut controller, &mut evidence);
+        keyboard.quiet();
+        for volume in 0..FIREFOX_AUDIO_VOLUME_STEPS {
+            evidence.td_volume_steps[volume] = true;
+            step(&mut controller, &mut evidence);
+            step(&mut controller, &mut evidence);
+            if volume + 1 == FIREFOX_AUDIO_VOLUME_STEPS {
+                // The menu: X, a wheel step down and a right click.
                 assert_eq!(controller.phase, PhysicalInputPhase::Menu);
-                assert_eq!(seen.load(Ordering::SeqCst), 11);
+                assert_eq!(keyboard.take(2), chord(&["x"]));
+                assert_eq!(
+                    pointer.take(3),
+                    [
+                        report(26_112, 16_384, 0, -1),
+                        report(26_112, 16_384, 2, 0),
+                        report(26_112, 16_384, 0, 0)
+                    ]
+                );
             } else {
                 assert_eq!(controller.phase, PhysicalInputPhase::Volume);
-                assert_eq!(seen.load(Ordering::SeqCst), 6 + step);
+                assert_eq!(keyboard.take(2), chord(&["volumedown"]));
             }
         }
         evidence.td_firefox_input_menu = true;
         evidence.td_term_clipboard_focus = Some(7);
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::Final);
+        // The menu is dismissed by a click outside it.
+        assert_eq!(
+            pointer.take(3),
+            [
+                report(8_192, 16_384, 0, 0),
+                report(8_192, 16_384, 1, 0),
+                report(8_192, 16_384, 0, 0)
+            ]
+        );
         evidence.td_firefox_input = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::Final);
         evidence.td_term_clipboard_focus = Some(8);
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::TerminalPrepare);
-        evidence.td_term_clipboard_target = Some(TerminalClipboardTarget { row: 0, column: 4 });
-        controller.progress(&mut evidence).unwrap();
+        // Ctrl+L, then the target text, "Welcome", key by key.
+        let mut typed = chord(&["ctrl", "l"]);
+        typed.extend(chord(&["shift", "w"]));
+        for key in ["e", "l", "c", "o", "m", "e"] {
+            typed.extend(chord(&[key]));
+        }
+        assert_eq!(keyboard.take(typed.len()), typed);
+        let target = TerminalClipboardTarget { row: 0, column: 4 };
+        let (start_x, end_x, y) = terminal_clipboard_coordinates(target).unwrap();
+        evidence.td_term_clipboard_target = Some(target);
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::TerminalSelection);
+        // A drag across the target, the left button held between.
+        assert_eq!(
+            pointer.take(4),
+            [
+                report(start_x, y, 0, 0),
+                report(start_x, y, 1, 0),
+                report(end_x, y, 1, 0),
+                report(end_x, y, 0, 0)
+            ]
+        );
         evidence.td_term_clipboard_selection = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::TerminalCopy);
+        assert_eq!(keyboard.take(6), chord(&["ctrl", "shift", "c"]));
         evidence.td_term_clipboard = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::TerminalCopy);
         evidence.td_firefox_clipboard_refocus_armed = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxFocus);
+        // Firefox is refocused by a click into it.
+        assert_eq!(
+            pointer.take(3),
+            [
+                report(24_576, 16_384, 0, 0),
+                report(24_576, 16_384, 1, 0),
+                report(24_576, 16_384, 0, 0)
+            ]
+        );
         evidence.td_firefox_clipboard_window_armed = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxFocus);
         evidence.td_firefox_clipboard_session_ready = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxPasteArm);
+        assert_eq!(keyboard.take(4), chord(&["ctrl", "l"]));
+        // Each focus retry presses Ctrl+L again.
         evidence.td_firefox_clipboard_focus_retry_one = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxPasteArm);
         assert_eq!(controller.clipboard_focus_retries, 1);
+        assert_eq!(keyboard.take(4), chord(&["ctrl", "l"]));
         evidence.td_firefox_clipboard_focus_retry_two = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxPasteArm);
         assert_eq!(controller.clipboard_focus_retries, 2);
+        assert_eq!(keyboard.take(4), chord(&["ctrl", "l"]));
+        // The paste, and its retry: Ctrl+V and a Shift tap each.
+        let mut paste = chord(&["ctrl", "v"]);
+        paste.extend(chord(&["shift"]));
         evidence.td_firefox_clipboard_armed = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxPaste);
+        assert_eq!(keyboard.take(paste.len()), paste);
         evidence.td_firefox_clipboard_retry = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxPaste);
         evidence.td_term_clipboard_sent = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxPasteRetried);
+        assert_eq!(keyboard.take(paste.len()), paste);
+        // The download: Return and a Shift tap.
+        let mut activate = chord(&["ret"]);
+        activate.extend(chord(&["shift"]));
         evidence.td_firefox_clipboard = true;
         evidence.td_firefox_download_armed = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxDownload);
+        assert_eq!(keyboard.take(activate.len()), activate);
+        // The chooser opens on a click, and the pointer parks outside it.
         evidence.td_firefox_download = true;
         evidence.td_firefox_file_chooser_refocus_armed = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(
             controller.phase,
             PhysicalInputPhase::FirefoxFileChooserFocus
         );
+        let park = (
+            qmp_absolute_pixel(PORTAL_POINTER_PARK.0, QMP_OUTPUT_WIDTH).unwrap(),
+            qmp_absolute_pixel(PORTAL_POINTER_PARK.1, QMP_OUTPUT_HEIGHT).unwrap(),
+        );
+        assert_eq!(park, (16_359, 32_728));
+        assert_eq!(
+            pointer.take(4),
+            [
+                report(24_576, 16_384, 0, 0),
+                report(24_576, 16_384, 1, 0),
+                report(24_576, 16_384, 0, 0),
+                report(park.0, park.1, 0, 0)
+            ]
+        );
         evidence.td_firefox_file_chooser_armed = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(
             controller.phase,
             PhysicalInputPhase::FirefoxFileChooserInputFocus
         );
         evidence.td_firefox_file_chooser_focused = true;
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(controller.phase, PhysicalInputPhase::FirefoxFileChooserOpen);
+        assert_eq!(keyboard.take(4), chord(&["ctrl", "o"]));
         evidence.td_firefox_file_chooser_presented = Some(PortalPresentation {
             width: PORTAL_CLIENT_WIDTH,
             height: PORTAL_CLIENT_HEIGHT,
@@ -11862,156 +10765,22 @@ mod tests {
                 portal_client_checksum(pixels, width).unwrap()
             },
         });
-        controller.progress(&mut evidence).unwrap();
+        step(&mut controller, &mut evidence);
         assert_eq!(
             controller.phase,
             PhysicalInputPhase::FirefoxFileChooserSelect
         );
         assert!(evidence.td_firefox_file_chooser_pixels);
-
-        let commands = server.join().unwrap();
-        assert_eq!(
-            commands.first().unwrap(),
-            r#"{"execute":"qmp_capabilities"}"#
-        );
-        assert!(commands
-            .get(1)
-            .unwrap()
-            .contains("\"axis\":\"x\",\"value\":24576"));
-        assert!(commands
-            .get(2)
-            .unwrap()
-            .contains("\"axis\":\"x\",\"value\":26112"));
-        assert!(commands
-            .get(2)
-            .unwrap()
-            .contains("\"axis\":\"y\",\"value\":16384"));
-        assert!(commands.get(3).unwrap().contains("\"button\":\"left\""));
-        for index in 4..=7 {
-            assert_eq!(
-                commands.get(index).map(String::as_str),
-                Some(concat!(
-                    r#"{"execute":"input-send-event","arguments":{"events":["#,
-                    r#"{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"volumedown"}}},"#,
-                    r#"{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"volumedown"}}}"#,
-                    "]}}"
-                ))
-            );
-        }
-        assert!(commands.get(8).unwrap().contains("\"data\":\"x\""));
-        assert!(commands
-            .get(9)
-            .unwrap()
-            .contains("\"button\":\"wheel-down\""));
-        assert!(commands.get(10).unwrap().contains("\"button\":\"right\""));
-        assert!(commands
-            .get(11)
-            .unwrap()
-            .contains("\"axis\":\"x\",\"value\":8192"));
-        assert!(commands.get(12).unwrap().contains("\"button\":\"left\""));
-        assert!(commands.get(13).unwrap().contains("\"data\":\"l\""));
-        assert!(commands.get(14).unwrap().contains("\"data\":\"shift\""));
-        assert!(commands.get(14).unwrap().contains("\"data\":\"w\""));
-        for (index, key) in [
-            (15, "e"),
-            (16, "l"),
-            (17, "c"),
-            (18, "o"),
-            (19, "m"),
-            (20, "e"),
-        ] {
-            assert!(commands
-                .get(index)
-                .unwrap()
-                .contains(&format!("\"data\":\"{key}\"")));
-        }
-        assert!(commands
-            .get(21)
-            .unwrap()
-            .contains("\"axis\":\"x\",\"value\":973"));
-        assert!(commands
-            .get(22)
-            .unwrap()
-            .contains("\"down\":true,\"button\":\"left\""));
-        assert!(commands
-            .get(23)
-            .unwrap()
-            .contains("\"axis\":\"x\",\"value\":2202"));
-        assert!(commands
-            .get(24)
-            .unwrap()
-            .contains("\"down\":false,\"button\":\"left\""));
-        assert!(commands.get(25).unwrap().contains("\"data\":\"shift\""));
-        assert!(commands.get(25).unwrap().contains("\"data\":\"c\""));
-        assert!(commands
-            .get(26)
-            .unwrap()
-            .contains("\"axis\":\"x\",\"value\":24576"));
-        assert!(commands.get(27).unwrap().contains("\"button\":\"left\""));
-        for index in 28..=30 {
-            assert_eq!(
-                commands.get(index).map(String::as_str),
-                Some(concat!(
-                    r#"{"execute":"input-send-event","arguments":{"events":["#,
-                    r#"{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"ctrl"}}},"#,
-                    r#"{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"l"}}},"#,
-                    r#"{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"l"}}},"#,
-                    r#"{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"ctrl"}}}"#,
-                    "]}}"
-                ))
-            );
-        }
-        assert!(commands.get(31).unwrap().contains("\"data\":\"v\""));
-        assert!(commands.get(32).unwrap().contains("\"data\":\"shift\""));
-        assert!(commands.get(33).unwrap().contains("\"data\":\"v\""));
-        assert!(commands.get(34).unwrap().contains("\"data\":\"shift\""));
-        assert!(commands.get(35).unwrap().contains("\"data\":\"ret\""));
-        assert!(commands.get(36).unwrap().contains("\"data\":\"shift\""));
-        assert!(commands
-            .get(37)
-            .unwrap()
-            .contains("\"axis\":\"x\",\"value\":24576"));
-        assert!(commands
-            .get(37)
-            .unwrap()
-            .contains("\"axis\":\"y\",\"value\":16384"));
-        assert!(commands.get(38).unwrap().contains("\"button\":\"left\""));
-        // The pointer leaves the chooser's rectangle before the command.
-        assert!(commands
-            .get(39)
-            .unwrap()
-            .contains("\"axis\":\"x\",\"value\":16359"));
-        assert!(commands
-            .get(39)
-            .unwrap()
-            .contains("\"axis\":\"y\",\"value\":32728"));
-        assert_eq!(
-            commands.get(40).map(String::as_str),
-            Some(concat!(
-                r#"{"execute":"input-send-event","arguments":{"events":["#,
-                r#"{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"ctrl"}}},"#,
-                r#"{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"o"}}},"#,
-                r#"{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"o"}}},"#,
-                r#"{"type":"key","data":{"down":false,"key":{"type":"qcode","data":"ctrl"}}}"#,
-                "]}}"
-            ))
-        );
-        assert!(commands
-            .get(41)
-            .unwrap()
-            .contains("\"execute\":\"screendump\""));
-        assert!(commands
-            .get(41)
-            .unwrap()
-            .contains("portal-file-chooser.ppm"));
-        assert!(commands.get(42).unwrap().contains("\"data\":\"ret\""));
+        // The capture matched, then Return selected.
+        assert_eq!(keyboard.take(2), chord(&["ret"]));
+        pointer.quiet();
+        server.join().unwrap();
         let source = include_str!("qemu_boot.rs");
-        assert!(
-            source.contains("qmp.capture_portal_frame_until(&self.path, presentation, deadline)?;")
-        );
+        assert!(source
+            .contains("seat.capture_portal_frame_until(&self.path, presentation, deadline)?;"));
         assert!(source.contains(concat!(
             "let selection_deadline = exchange_deadline()?;\n",
-            "            qmp.file_chooser_select_until(selection_deadline)?;"
+            "            seat.file_chooser_select_until(selection_deadline)?;"
         )));
     }
 
@@ -14629,8 +13398,27 @@ mod tests {
         assert_eq!(QEMU_USER_NETDEV, "user,id=net0");
         assert_eq!(QEMU_USER_NET_DEVICE, "virtio-net-pci,netdev=net0");
         assert!(!QEMU_USER_NETDEV.contains("hostfwd"));
-        let enabled = ["user_net:", " true"].concat();
-        assert_eq!(include_str!("qemu_boot.rs").matches(&enabled).count(), 1);
+        // Only the network oracle takes the user network, across every
+        // module that builds a boot plan.
+        let enabled = ["user_net:", "true"].concat();
+        let assigned = [".user_net=", "true"].concat();
+        let plans = [
+            include_str!("qemu_boot.rs"),
+            include_str!("qemu_boot/install.rs"),
+            include_str!("qemu_boot/encrypted_boot.rs"),
+            include_str!("qemu_boot/live.rs"),
+            include_str!("qemu_boot/secret.rs"),
+            include_str!("qemu_boot/secret/login_system.rs"),
+            include_str!("qemu_boot/native_live.rs"),
+        ];
+        let count: usize = plans
+            .iter()
+            .map(|text| {
+                let code: String = text.split_ascii_whitespace().collect();
+                code.matches(&enabled).count() + code.matches(&assigned).count()
+            })
+            .sum();
+        assert_eq!(count, 1);
     }
 
     /// The PDF open evidence needs the autotest token and never shares a
@@ -14882,6 +13670,36 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_watch_retries_until_its_deadline() {
+        let check = |_: &[u8]| -> Result<bool, String> { Ok(true) };
+        let expect = ScreenExpect {
+            what: "the bar",
+            check: &check,
+        };
+        let dir = release_delivery::fixture_temp::TempDir::new("td-screen-watch").unwrap();
+        let mut watch = ScreenWatch::native(expect, dir.path().join("screen"));
+        watch.poll(&TEST_ADMISSION, false).unwrap();
+        assert!(watch.until.is_none() && watch.next.is_none());
+        // No screen socket: the capture fails, is kept, and retried.
+        watch.poll(&TEST_ADMISSION, true).unwrap();
+        assert!(!watch.seen && watch.until.is_some());
+        let failed = watch.failed.clone().unwrap();
+        assert!(failed.starts_with("connect to native display"), "{failed}");
+        watch.next = None;
+        watch.poll(&TEST_ADMISSION, true).unwrap();
+        assert!(!watch.seen);
+        watch.until = Some(Instant::now());
+        let error = watch.poll(&TEST_ADMISSION, true).unwrap_err();
+        assert!(
+            error.starts_with(
+                "the display did not show the bar within 120s of the marker; \
+                 its last capture failed: connect to native display"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_native_watch_refuses_unavailable_frame_storage_without_retrying() {
         let expect = ScreenExpect {
             what: "test display",
@@ -14947,18 +13765,6 @@ mod tests {
             autotest_wait_token(Duration::from_secs(300)),
             format!("{}270", td_recipe::shared::BOOT_SUCCESS_WAIT_CMDLINE_PREFIX)
         );
-    }
-
-    #[test]
-    fn read_tail_bounds_to_last_cap_bytes() {
-        // Isolate the test file in its own exclusively-created scratch dir.
-        let seq = AtomicU64::new(0);
-        let dir = create_scratch_dir(&env::temp_dir(), &seq).unwrap();
-        let _g = Scratch { dir: dir.clone() };
-        let path = dir.join("diag.log");
-        fs::write(&path, b"0123456789").unwrap();
-        assert_eq!(read_tail(&path, 4).unwrap(), "6789"); // only the last cap bytes
-        assert_eq!(read_tail(&path, 100).unwrap(), "0123456789"); // cap >= len → whole file
     }
 
     #[test]
@@ -15386,37 +14192,6 @@ mod tests {
     }
 
     #[test]
-    fn end_reasons_distinguish_before_and_after_target() {
-        let before = format_end_reason(EndReason::TimedOut(17), false);
-        let after = format_end_reason(EndReason::TimedOut(17), true);
-        assert!(before.contains("no marker"));
-        assert!(after.contains("after the marker"));
-
-        let before = format_end_reason(EndReason::Flooded(42), false);
-        let after = format_end_reason(EndReason::Flooded(42), true);
-        assert!(before.contains("without reaching the marker"));
-        assert!(after.contains("after the marker"));
-
-        let before = format_end_reason(
-            EndReason::AudioFlooded {
-                bytes: 43,
-                ceiling: 42,
-            },
-            false,
-        );
-        let after = format_end_reason(
-            EndReason::AudioFlooded {
-                bytes: 43,
-                ceiling: 42,
-            },
-            true,
-        );
-        assert!(before.contains("43 bytes"));
-        assert!(before.contains("without reaching the marker"));
-        assert!(after.contains("after the marker"));
-    }
-
-    #[test]
     fn create_scratch_dir_is_exclusive_and_fresh() {
         let seq = AtomicU64::new(0);
         let base = {
@@ -15492,244 +14267,9 @@ mod tests {
     }
 
     #[test]
-    fn drive_writes_count_only_the_named_drives_entry() {
-        let reply = r#"{"return": [{"device": "disk0", "stats": {"wr_operations": 9}}, {"device": "install-target", "parent": {"stats": {"wr_operations": 0}}, "stats": {"wr_operations": 0, "rd_operations": 40}, "qdev": "/machine"}]}"#;
-        assert_eq!(drive_writes(reply, "install-target"), Ok(0));
-        assert_eq!(drive_writes(reply, "disk0"), Ok(9));
-        let written = reply.replace(r#""wr_operations": 0, "rd"#, r#""wr_operations": 3, "rd"#);
-        assert_eq!(drive_writes(&written, "install-target"), Ok(3));
-        assert!(drive_writes(reply, "absent").is_err());
-        assert!(drive_writes(r#"{"return": [{"device": "x", "stats": {}}]}"#, "x").is_err());
-        // A discard or zone append changes the disk too.
-        let discarded = reply.replace(r#""rd_operations": 40"#, r#""unmap_operations": 2"#);
-        assert_eq!(drive_writes(&discarded, "install-target"), Ok(2));
-        let appended = reply.replace(r#""rd_operations": 40"#, r#""zone_append_operations": 1"#);
-        assert_eq!(drive_writes(&appended, "install-target"), Ok(1));
-        // `failed_wr_operations` is not a write that changed the disk.
-        let failed = reply.replace(r#""rd_operations": 40"#, r#""failed_wr_operations": 5"#);
-        assert_eq!(drive_writes(&failed, "install-target"), Ok(0));
-        let twice = format!("{reply}{reply}");
-        assert!(drive_writes(&twice, "install-target").is_err());
-    }
-
-    #[test]
-    fn setup_steps_match_only_states_said_after_the_last_acted_on() {
-        let step = |shown: &str| setup_input::SetupStep {
-            shown: shown.into(),
-            act: setup_input::Act::Keys(Vec::new()),
-            untouched: false,
-            within: setup_input::STEP_TIMEOUT,
-        };
-        let script = [step("page=a"), step("page=b")];
-        let controller = || {
-            setup_input::SetupInputController::new(
-                PathBuf::from("/nonexistent/qmp"),
-                PathBuf::from("/nonexistent/attention.ppm"),
-                &script,
-            )
-        };
-        let mut first = controller();
-        let mut evidence = ConsoleEvidence::default();
-        evidence.td_setup_shown = vec![(1, "page=a".into())];
-        // Nothing is driven before the live session says it is ready.
-        assert_eq!(first.progress(&TEST_ADMISSION, &evidence), Ok(false));
-        assert_eq!(first.awaiting(), Some("page=a"));
-        evidence.target = true;
-        evidence.td_setup_shown.clear();
-        assert_eq!(first.progress(&TEST_ADMISSION, &evidence), Ok(false));
-        // `b` said before `a` does not answer the step after `a`.
-        evidence.td_setup_shown = vec![(1, "page=b".into()), (2, "page=a".into())];
-        assert_eq!(first.progress(&TEST_ADMISSION, &evidence), Ok(false));
-        assert_eq!(first.awaiting(), Some("page=b"));
-        evidence.td_setup_shown.push((3, "page=b extra=1".into()));
-        assert_eq!(first.progress(&TEST_ADMISSION, &evidence), Ok(true));
-        assert_eq!(first.awaiting(), None);
-        // A state that does not follow within the step timeout fails.
-        let mut later = controller();
-        let mut waiting = ConsoleEvidence::default();
-        waiting.target = true;
-        let start = Instant::now();
-        assert_eq!(
-            later.progress_at(&TEST_ADMISSION, &waiting, start),
-            Ok(false)
-        );
-        assert_eq!(
-            later.progress_at(&TEST_ADMISSION, &waiting, start + Duration::from_secs(300)),
-            Ok(false)
-        );
-        assert!(later
-            .progress_at(&TEST_ADMISSION, &waiting, start + Duration::from_secs(301))
-            .unwrap_err()
-            .contains("did not show \"page=a\" within 300s"));
-        // A failed or unknown installation fails the drive at once; the
-        // states before it do not.
-        for state in ["page=failed", "page=unknown"] {
-            let mut later = controller();
-            let mut failed = ConsoleEvidence::default();
-            failed.target = true;
-            failed.td_setup_shown = vec![(1, "page=a".into()), (2, state.into())];
-            assert!(later
-                .progress(&TEST_ADMISSION, &failed)
-                .unwrap_err()
-                .contains(state));
-            let mut later = controller();
-            failed.td_setup_shown = vec![(1, "page=a".into())];
-            assert_eq!(later.progress(&TEST_ADMISSION, &failed), Ok(false));
-        }
-        // A lost line fails the drive at once.
-        let mut later = controller();
-        evidence.td_setup_lost = Some("lost".into());
-        assert!(later.progress(&TEST_ADMISSION, &evidence).is_err());
-        // A step's every token must be the state's.
-        assert!(setup_input::matches("page=a x=1 y=2", "page=a y=2"));
-        assert!(!setup_input::matches("page=a x=1", "page=a x=12"));
-        assert!(!setup_input::matches("page=ab", "page=a"));
-        // Keys outside the oracle's closed set are refused.
-        assert!(setup_input::setup_key("ret") && setup_input::setup_key("slash"));
-        assert!(!setup_input::setup_key("ctrl") && !setup_input::setup_key("shift"));
-    }
-
-    #[test]
     fn a_firmware_boot_is_given_audit_off_unless_it_asks_for_audit() {
         assert_eq!(firmware_options(""), "audit=0");
         assert_eq!(firmware_options("td.autotest=1"), "audit=0 td.autotest=1");
         assert_eq!(firmware_options("audit=1 td.x=1"), "audit=1 td.x=1");
-    }
-
-    #[test]
-    fn the_setup_token_belongs_to_exactly_the_live_setup_boot() {
-        let dir =
-            std::env::temp_dir().join(format!("td-setup-boot-{}-{}", std::process::id(), line!()));
-        fs::create_dir(&dir).unwrap();
-        let target = install::TargetDisk::with_capacity(&dir, "target.raw", 4096).unwrap();
-        let medium = dir.join("medium.iso");
-        fs::write(&medium, b"").unwrap();
-        let script = [];
-        let plan = |append: &'static str, read_only: bool| BootPlan {
-            disk: Some(BootDisk::new(&medium, read_only)),
-            mem: "64",
-            target_marker: "never",
-            kill_on_marker: false,
-            extra_append: append,
-            user_net: false,
-            audio: false,
-            physical_input: None,
-            capture_firefox_audio: false,
-            audio_switch: None,
-            tpm_socket: None,
-            answers: None,
-            cut: false,
-            keep_console: None,
-            screens: None,
-            devices: Devices::ALL,
-            screen: None,
-            shell: None,
-        };
-        let kernel = Path::new("/nonexistent/bzImage");
-        let live = BootSource::LiveSetup {
-            code: kernel,
-            vars: kernel,
-            target: &target,
-            script: &script,
-        };
-        let direct = BootSource::Direct {
-            kernel,
-            initramfs: kernel,
-        };
-        let token = "td.autotest=1 td.setup-input=1";
-        assert_eq!(SETUP_INPUT_CMDLINE_TOKEN, "td.setup-input=1");
-        for (source, append, read_only) in [
-            (live, "td.autotest=1", true),
-            (direct, token, true),
-            (live, token, false),
-        ] {
-            let error = boot_source(
-                &TEST_ADMISSION,
-                "/nonexistent/qemu",
-                source,
-                plan(append, read_only),
-                &dir,
-                Duration::from_secs(1),
-            )
-            .err()
-            .unwrap();
-            assert!(
-                error.contains("live setup boot"),
-                "{append} {read_only}: {error}"
-            );
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Guest screens own QMP and the serial socket: a plan that also has
-    /// a screen, a shell, answers or input is refused before QEMU runs.
-    #[test]
-    fn guest_screens_refuse_every_other_qmp_or_serial_controller() {
-        let dir = std::env::temp_dir().join(format!(
-            "td-guest-screens-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        fs::create_dir(&dir).unwrap();
-        let steps = guest_screens::GuestScreens {
-            prompt: "ASK",
-            answer: "SEEN",
-            screens: &[],
-            order: &[],
-            keep: None,
-            wake: None,
-        };
-        let check = |_: &[u8]| Ok(true);
-        let shell: [serial_shell::ShellStep; 0] = [];
-        let answers = serial_shell::ConsoleAnswers {
-            answers: &[],
-            refusal: "never",
-            line: serial_shell::AnswerLine::Serial,
-        };
-        let kernel = Path::new("/nonexistent/bzImage");
-        for other in ["screen", "shell", "answers", "input"] {
-            let plan = BootPlan {
-                disk: None,
-                mem: "64",
-                target_marker: "never",
-                kill_on_marker: false,
-                extra_append: "",
-                user_net: false,
-                audio: false,
-                physical_input: (other == "input").then_some(VolumeFrom::Unity),
-                capture_firefox_audio: false,
-                audio_switch: None,
-                tpm_socket: None,
-                answers: (other == "answers").then_some(&answers),
-                cut: false,
-                keep_console: None,
-                screens: Some(&steps),
-                devices: Devices::ALL,
-                screen: (other == "screen").then_some(ScreenExpect {
-                    what: "anything",
-                    check: &check,
-                }),
-                shell: (other == "shell").then_some(&shell[..]),
-            };
-            let source = BootSource::Direct {
-                kernel,
-                initramfs: kernel,
-            };
-            let error = boot_source(
-                &TEST_ADMISSION,
-                "/nonexistent/qemu",
-                source,
-                plan,
-                &dir,
-                Duration::from_secs(1),
-            )
-            .err()
-            .unwrap();
-            assert!(
-                error.contains("guest screens cannot share"),
-                "{other}: {error}"
-            );
-        }
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

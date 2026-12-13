@@ -4734,7 +4734,7 @@ fn build_profile(sys: &SystemDef) -> String {
 /// The sysinit network bring-up glue, run AS ROOT once at boot. `td-netd up`
 /// autodetects the link, DHCP-configures it, and writes resolv.conf + hosts (a
 /// NIC-less boot is a clean no-op). Under the `NETTEST_CMDLINE_TOKEN` the headless
-/// `qemu-boot-net` oracle appends, it additionally self-tests the stack — resolve
+/// `native-boot-net` oracle appends, it additionally self-tests the stack — resolve
 /// the default host via the DHCP-provided nameserver, TCP-reach it, then run an
 /// unprivileged Git HTTPS query with the installed CA trust — printing the four
 /// net markers on ttyS0. Off the token (normal boot, or the `-nic none`
@@ -16505,7 +16505,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
         // Networking: netup brings the link up unconditionally, and under the nettest
         // token self-tests resolve + reach + verified Git HTTPS, printing four net
         // markers. Each marker must be gated on its real operation so a failure drops
-        // the marker and reds the qemu-boot-net oracle rather than false-passing.
+        // the marker and reds the native-boot-net oracle rather than false-passing.
         let netup = build_netup();
         assert_eq!(
             netup

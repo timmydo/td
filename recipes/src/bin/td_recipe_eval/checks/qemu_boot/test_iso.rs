@@ -204,8 +204,8 @@ fn command(
         .args(["-no-reboot", "-no-user-config", "-monitor", "none"])
         .args(["-vga", "none", "-device", "virtio-vga"])
         .args(["-device", "virtio-tablet-pci"])
-        // The same outbound-only SLIRP NIC as qemu-boot-net: DHCP and DNS
-        // from QEMU, no inbound forward. qemu-boot-live proves offline install.
+        // QEMU's outbound-only user-mode (SLIRP) NIC: DHCP and DNS
+        // from QEMU, no inbound forward. native-boot-live proves offline install.
         .args(["-netdev", QEMU_USER_NETDEV])
         .args(["-device", QEMU_USER_NET_DEVICE])
         .arg("-serial")
@@ -225,7 +225,7 @@ fn command(
             .arg("-accel")
             .arg(crate::checks::accel::q35_accel_arg(name));
     }
-    attach_system_audio(&mut command, None);
+    attach_system_audio(&mut command);
     if let Some(usb) = media {
         let iso = Path::new(HELD_ISO);
         if usb {

@@ -6,17 +6,10 @@
 //! start a line with its report: the command spells the report's newline
 //! as `\n`, so the report begins a line only when printf runs.
 
-use std::io::{Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// How long the greeter and then every step may take after the marker.
 pub(super) const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long QEMU may take to create the serial socket it waits on.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SlotAction {
@@ -60,86 +53,6 @@ fn answered(step: &ShellStep, console: &str) -> Result<bool, String> {
     }
 }
 
-/// The oracle's end of ttyS0: QEMU waits for it before starting the guest,
-/// so no console byte precedes it, and a thread drains what QEMU sends
-/// (its log file is the console the boot loop reads).
-pub(super) struct SerialPort {
-    input: UnixStream,
-    drain: Option<JoinHandle<()>>,
-}
-
-impl SerialPort {
-    /// `running` says whether QEMU is still there to listen.
-    pub(super) fn connect(path: &Path, running: &mut dyn FnMut() -> bool) -> Result<Self, String> {
-        let until = Instant::now()
-            .checked_add(CONNECT_TIMEOUT)
-            .ok_or("serial deadline overflow")?;
-        let stream = loop {
-            match UnixStream::connect(path) {
-                Ok(stream) => break stream,
-                Err(error) if !running() => {
-                    return Err(format!(
-                        "QEMU exited before its serial socket {} accepted: {error}",
-                        path.display()
-                    ))
-                }
-                Err(error) if Instant::now() >= until => {
-                    return Err(format!("connect serial socket {}: {error}", path.display()))
-                }
-                Err(_) => thread::sleep(Duration::from_millis(20)),
-            }
-        };
-        Self::over(stream)
-    }
-
-    fn over(stream: UnixStream) -> Result<Self, String> {
-        let mut output = stream
-            .try_clone()
-            .map_err(|error| format!("clone serial socket: {error}"))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .map_err(|error| format!("bound serial writes: {error}"))?;
-        let drain = thread::Builder::new()
-            .name("td-serial-drain".into())
-            .spawn(move || {
-                let mut chunk = [0u8; 4096];
-                while matches!(output.read(&mut chunk), Ok(read) if read > 0) {}
-            })
-            .map_err(|error| format!("start serial drain: {error}"))?;
-        Ok(Self {
-            input: stream,
-            drain: Some(drain),
-        })
-    }
-
-    pub(super) fn send(&mut self, line: &str) -> Result<(), String> {
-        self.send_bytes(line.as_bytes())
-    }
-
-    /// `line` and a newline, straight from the caller's buffer.
-    fn send_bytes(&mut self, line: &[u8]) -> Result<(), String> {
-        self.input
-            .write_all(line)
-            .and_then(|()| self.input.write_all(b"\n"))
-            .and_then(|()| self.input.flush())
-            .map_err(|error| format!("type into the serial console: {error}"))
-    }
-
-    /// Ends the drain: shutting the socket down ends its clone's read too.
-    pub(super) fn finish(mut self) {
-        let _ = self.input.shutdown(Shutdown::Both);
-        if let Some(drain) = self.drain.take() {
-            let _ = drain.join();
-        }
-    }
-}
-
-impl Drop for SerialPort {
-    fn drop(&mut self) {
-        let _ = self.input.shutdown(Shutdown::Both);
-    }
-}
-
 /// Runs the steps in order once the boot is ready for them.
 pub(super) struct SerialShell<'a> {
     steps: &'a [ShellStep],
@@ -161,31 +74,6 @@ impl<'a> SerialShell<'a> {
     pub(super) fn done(&self) -> bool {
         self.next >= self.steps.len()
     }
-
-    /// The step still awaited, for a failed boot's report.
-    pub(super) fn awaiting(&self) -> Option<&str> {
-        self.steps.get(self.next).map(|step| step.report.as_str())
-    }
-
-    /// The deadline starts at the marker; typing waits for the greeter. A
-    /// step's slot action is sent once, before its line.
-    pub(super) fn poll(
-        &mut self,
-        port: &mut SerialPort,
-        change_slot: &mut dyn FnMut(SlotAction) -> Result<(), String>,
-        target: bool,
-        greeter: bool,
-        console: &[u8],
-    ) -> Result<(), String> {
-        self.poll_with(
-            &mut |line| port.send(line),
-            change_slot,
-            target,
-            greeter,
-            console,
-        )
-    }
-
     pub(super) fn poll_with(
         &mut self,
         send: &mut dyn FnMut(&str) -> Result<(), String>,
@@ -433,6 +321,11 @@ mod tests {
         assert!(full.due(b"12345678").unwrap().is_none());
     }
 
+    /// The step still awaited.
+    fn awaiting<'s>(shell: &'s SerialShell<'_>) -> Option<&'s str> {
+        shell.steps.get(shell.next).map(|step| step.report.as_str())
+    }
+
     fn step(command: &str, report: &str, payload: &'static str) -> ShellStep {
         ShellStep {
             command: command.into(),
@@ -481,52 +374,45 @@ mod tests {
     /// marker; and the finished console is judged again.
     #[test]
     fn steps_are_typed_in_order_and_judged_again_at_the_end() {
-        let (ours, mut theirs) = UnixStream::pair().unwrap();
-        theirs
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let typed = |theirs: &mut UnixStream| {
-            let mut bytes = [0u8; 64];
-            match theirs.read(&mut bytes) {
-                Ok(read) => String::from_utf8_lossy(&bytes[..read]).into_owned(),
-                Err(_) => String::new(),
-            }
+        let typed = std::cell::RefCell::new(Vec::new());
+        let mut send = |line: &str| {
+            typed.borrow_mut().push(String::from(line));
+            Ok(())
         };
-        let mut port = SerialPort::over(ours).unwrap();
-        let mut no_slot = |_| Err("no step here changes the machine".to_string());
+        let mut no_slot = |_| Err(String::from("no step here changes the machine"));
         let steps = [step("one", "A-1", "x"), step("two", "A-2", "y")];
         let mut shell = SerialShell::new(&steps);
         shell
-            .poll(&mut port, &mut no_slot, false, true, b"")
+            .poll_with(&mut send, &mut no_slot, false, true, b"")
             .unwrap();
         assert!(shell.until.is_none());
         shell
-            .poll(&mut port, &mut no_slot, true, false, b"")
+            .poll_with(&mut send, &mut no_slot, true, false, b"")
             .unwrap();
         assert!(shell.until.is_some());
-        assert_eq!(typed(&mut theirs), "");
+        assert!(typed.borrow().is_empty());
         shell
-            .poll(&mut port, &mut no_slot, true, true, b"")
+            .poll_with(&mut send, &mut no_slot, true, true, b"")
             .unwrap();
         shell
-            .poll(&mut port, &mut no_slot, true, true, b"A-1 x")
+            .poll_with(&mut send, &mut no_slot, true, true, b"A-1 x")
             .unwrap();
-        assert_eq!(typed(&mut theirs), "one\n");
-        assert_eq!(shell.awaiting(), Some("A-1"));
+        assert_eq!(*typed.borrow(), ["one"]);
+        assert_eq!(awaiting(&shell), Some("A-1"));
         shell
-            .poll(&mut port, &mut no_slot, true, true, b"A-1 x\n")
+            .poll_with(&mut send, &mut no_slot, true, true, b"A-1 x\n")
             .unwrap();
-        assert_eq!(shell.awaiting(), Some("A-2"));
+        assert_eq!(awaiting(&shell), Some("A-2"));
         shell
-            .poll(&mut port, &mut no_slot, true, true, b"A-1 x\nA-2 y")
+            .poll_with(&mut send, &mut no_slot, true, true, b"A-1 x\nA-2 y")
             .unwrap();
-        assert_eq!(typed(&mut theirs), "two\n");
+        assert_eq!(*typed.borrow(), ["one", "two"]);
         assert!(!shell.done());
         shell
-            .poll(&mut port, &mut no_slot, true, true, b"A-1 x\nA-2 y\n")
+            .poll_with(&mut send, &mut no_slot, true, true, b"A-1 x\nA-2 y\n")
             .unwrap();
         assert!(shell.done());
-        assert_eq!(typed(&mut theirs), "");
+        assert_eq!(typed.borrow().len(), 2);
         assert!(shell.verify("A-1 x\nA-2 y\n").is_ok());
         assert!(shell.verify("A-1 x\nA-2 y\nA-1 x\n").is_err());
         assert!(shell.verify("A-1 x\nA-2 y\nA-2 z\n").is_err());
@@ -535,79 +421,78 @@ mod tests {
         // is named.
         let mut waiting = SerialShell::new(&steps);
         waiting
-            .poll(&mut port, &mut no_slot, true, false, b"")
+            .poll_with(&mut send, &mut no_slot, true, false, b"")
             .unwrap();
         waiting.until = Some(Instant::now());
         let error = waiting
-            .poll(&mut port, &mut no_slot, true, false, b"")
+            .poll_with(&mut send, &mut no_slot, true, false, b"")
             .unwrap_err();
         assert!(error.contains("greeter"), "{error}");
         let mut silent = SerialShell::new(&steps);
         silent
-            .poll(&mut port, &mut no_slot, true, true, b"")
+            .poll_with(&mut send, &mut no_slot, true, true, b"")
             .unwrap();
         silent.until = Some(Instant::now());
         let error = silent
-            .poll(&mut port, &mut no_slot, true, true, b"")
+            .poll_with(&mut send, &mut no_slot, true, true, b"")
             .unwrap_err();
         assert!(error.contains("did not report A-1"), "{error}");
-        port.finish();
     }
 
     /// A step's slot action is sent once, before its line is typed; one
     /// the monitor refuses fails the step with nothing typed.
     #[test]
     fn a_steps_machine_change_comes_first_and_once() {
-        let (ours, mut theirs) = UnixStream::pair().unwrap();
-        theirs.set_nonblocking(true).unwrap();
-        let typed = |theirs: &mut UnixStream| {
-            let mut bytes = [0u8; 64];
-            theirs
-                .read(&mut bytes)
-                .map(|read| String::from_utf8_lossy(&bytes[..read]).into_owned())
-                .unwrap_or_default()
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut send = |line: &str| {
+            events.borrow_mut().push(String::from(line));
+            Ok(())
         };
-        let mut port = SerialPort::over(ours).unwrap();
         let mut plugged = step("one", "A-1", "x");
         plugged.slot = Some(SlotAction::Attach);
         let steps = [plugged, step("two", "A-2", "y")];
-        let sent = std::cell::RefCell::new(Vec::new());
         let mut slot = |action| {
-            sent.borrow_mut().push(action);
+            assert_eq!(action, SlotAction::Attach);
+            events.borrow_mut().push(String::from("attach"));
             Ok(())
         };
         let mut shell = SerialShell::new(&steps);
-        shell.poll(&mut port, &mut slot, true, false, b"").unwrap();
-        assert!(sent.borrow().is_empty(), "not before the greeter");
-        shell.poll(&mut port, &mut slot, true, true, b"").unwrap();
-        assert_eq!(*sent.borrow(), [SlotAction::Attach]);
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(typed(&mut theirs), "one\n");
-        shell.poll(&mut port, &mut slot, true, true, b"").unwrap();
         shell
-            .poll(&mut port, &mut slot, true, true, b"A-1 x\n")
+            .poll_with(&mut send, &mut slot, true, false, b"")
+            .unwrap();
+        assert!(events.borrow().is_empty(), "not before the greeter");
+        shell
+            .poll_with(&mut send, &mut slot, true, true, b"")
+            .unwrap();
+        assert_eq!(*events.borrow(), ["attach", "one"]);
+        shell
+            .poll_with(&mut send, &mut slot, true, true, b"")
             .unwrap();
         shell
-            .poll(&mut port, &mut slot, true, true, b"A-1 x\n")
+            .poll_with(&mut send, &mut slot, true, true, b"A-1 x\n")
+            .unwrap();
+        shell
+            .poll_with(&mut send, &mut slot, true, true, b"A-1 x\n")
             .unwrap();
         assert_eq!(
-            *sent.borrow(),
-            [SlotAction::Attach],
+            *events.borrow(),
+            ["attach", "one", "two"],
             "once, and not for a plain step"
         );
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(typed(&mut theirs), "two\n");
         let mut refused = SerialShell::new(&steps);
-        let mut refusing = |_| Err("no such bus".to_string());
+        let mut refusing = |_| Err(String::from("no such bus"));
+        let typed = std::cell::Cell::new(0);
+        let mut counting = |_: &str| {
+            typed.set(typed.get() + 1);
+            Ok(())
+        };
         let error = refused
-            .poll(&mut port, &mut refusing, true, true, b"")
+            .poll_with(&mut counting, &mut refusing, true, true, b"")
             .unwrap_err();
         assert!(
             error.contains("A-1 step") && error.contains("no such bus"),
             "{error}"
         );
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(typed(&mut theirs), "", "the refused step typed nothing");
-        port.finish();
+        assert_eq!(typed.get(), 0, "the refused step typed nothing");
     }
 }

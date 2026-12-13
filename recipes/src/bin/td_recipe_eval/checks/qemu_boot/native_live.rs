@@ -65,6 +65,97 @@ fn tpm_state<'a>(
     }
 }
 
+/// The plan's own consistency, refused before anything is created: what a
+/// source requires, the live setup boot's contract, the audio captures,
+/// and the serial line and input that guest screens own.
+fn validate_plan(
+    admission: &Alloc,
+    source: &BootSource<'_>,
+    plan: &BootPlan<'_>,
+) -> Result<(), String> {
+    let refuse = |why: &str| Err(error(admission, "boot plan", why));
+    if matches!(source, BootSource::Firmware { .. })
+        && (!plan.extra_append.is_empty() || plan.disk.is_none())
+    {
+        return refuse("a firmware boot needs a disk and takes no command line");
+    }
+    if !matches!(
+        source,
+        BootSource::Direct { .. } | BootSource::DirectReordered { .. }
+    ) && (plan.capture_firefox_audio
+        || plan.audio_switch.is_some()
+        || plan.screens.is_some_and(|steps| steps.wake.is_some()))
+    {
+        return refuse("audio capture and suspend need a direct boot");
+    }
+    if matches!(source, BootSource::DirectReordered { .. }) && plan.disk.is_none() {
+        return refuse("a reordered direct boot needs its destination disk");
+    }
+    let live = matches!(source, BootSource::LiveSetup { .. });
+    let setup_input = plan
+        .extra_append
+        .split_ascii_whitespace()
+        .any(|token| token == td_recipe::shared::SETUP_INPUT_CMDLINE_TOKEN);
+    if setup_input != live {
+        return refuse("the setup input token belongs to exactly the live setup boot");
+    }
+    if live
+        && (plan.physical_input.is_some()
+            || plan.shell.is_some()
+            || plan.kill_on_marker
+            || !plan.disk.as_ref().is_some_and(|disk| disk.read_only))
+    {
+        return refuse(
+            "the live setup boot needs its read-only medium, no Firefox input or serial \
+             shell (its greeter logs nobody in), and its script's restart, not its \
+             marker, to end it",
+        );
+    }
+    if plan.capture_firefox_audio && (!plan.audio || plan.physical_input.is_none()) {
+        return refuse("Firefox audio capture needs system audio and physical input");
+    }
+    if plan.audio_switch.is_some() && (!plan.audio || plan.capture_firefox_audio) {
+        return refuse("the two-output audio capture needs system audio and no Firefox capture");
+    }
+    if plan.screens.is_some()
+        && (live
+            || plan.physical_input.is_some()
+            || plan.screen.is_some()
+            || plan.shell.is_some()
+            || plan.answers.is_some())
+    {
+        return refuse("guest screens share the serial line and input with no other controller");
+    }
+    Ok(())
+}
+
+/// The direct boot's network flag: the private feed link or td-vmm's user
+/// network to the host's own sockets (td-vmm/DESIGN.md, "User network"),
+/// never both. Only a direct boot takes the user network.
+fn network(
+    admission: &Alloc,
+    direct: bool,
+    link: bool,
+    user_net: bool,
+) -> Result<Option<&'static str>, String> {
+    match (link, user_net) {
+        (true, true) => Err(error(
+            admission,
+            "boot network",
+            "a boot takes the feed link or the user network",
+        )),
+        (_, true) if !direct => Err(error(
+            admission,
+            "boot network",
+            "only a direct boot takes the user network",
+        )),
+        // Only a direct boot names the feed link to td-vmm.
+        (true, false) => Ok(direct.then_some("feed-guest")),
+        (false, true) => Ok(Some("user")),
+        (false, false) => Ok(None),
+    }
+}
+
 pub(super) fn boot(
     admission: &Alloc,
     vmm: &Path,
@@ -75,9 +166,14 @@ pub(super) fn boot(
 ) -> Result<BootResult, String> {
     let Machine { link, tpm, acpi } = machine;
     let tpm = tpm_state(tpm, plan.tpm_socket)?;
-    // The same closed token plans the QEMU path keeps: among them, the PDF
-    // open evidence never shares a boot with Firefox's keyboard input.
+    // PDF open evidence never shares a boot with Firefox's keyboard input.
     validate_boot_plan_tokens(plan.extra_append)?;
+    validate_plan(admission, &source, &plan)?;
+    let direct = matches!(
+        source,
+        BootSource::Direct { .. } | BootSource::DirectReordered { .. }
+    );
+    let net = network(admission, direct, link.is_some(), plan.user_net)?;
     let endpoints = native_console::Endpoints::new(admission, "td-live")?;
     let root = endpoints.files();
     let mut directory = [0; native_console::FD_PATH_BYTES];
@@ -190,8 +286,8 @@ pub(super) fn boot(
             } else if plan.audio {
                 command.args(["--sound", "silent"]);
             }
-            if link.is_some() {
-                command.args(["--net", "feed-guest"]);
+            if let Some(net) = net {
+                command.args(["--net", net]);
             }
             if wakes || acpi || tpm.is_some() {
                 command.arg("--acpi");
@@ -238,7 +334,7 @@ pub(super) fn boot(
     let mut physical = if plan.physical_input.is_some() {
         let mut ctl = PhysicalInputController::new(admission, child(admission, sockets, "screen")?);
         ctl.boot_deadline = Some(end);
-        ctl.qmp = Some(PhysicalSeat::Native {
+        ctl.seat = Some(PhysicalSeat {
             admission,
             seat: native_input::Seat::new(admission, sockets)?,
             frame: native_console::reserve_frame(admission)?,
@@ -259,7 +355,7 @@ pub(super) fn boot(
     let mut screens = match plan.screens {
         Some(steps) => Some(guest_screens::ScreenSteps::new(
             steps,
-            guest_screens::Display::Native {
+            guest_screens::Display {
                 admission,
                 screen: child(admission, sockets, "screen")?,
                 control: child(admission, sockets, "control")?,
@@ -282,7 +378,7 @@ pub(super) fn boot(
         None => None,
     };
     // td-vmm's standard error becomes the report a suspending plan reads.
-    if let Some(report) = screens.as_ref().and_then(|s| s.report()).filter(|_| wakes) {
+    if let Some(report) = screens.as_ref().map(|s| s.report()).filter(|_| wakes) {
         let file = File::create_new(report.path())
             .map_err(|e| error(admission, "create native monitor report", e))?;
         command.stderr(file);
@@ -406,8 +502,9 @@ pub(super) fn boot(
             display.poll(admission, evidence.target)?;
         }
         if let Some(steps) = &mut screens {
-            if let Some(report) = steps.report().filter(|_| wakes) {
-                report
+            if wakes {
+                steps
+                    .report()
                     .bounded()
                     .map_err(|e| error(admission, "native monitor report", e))?;
             }
@@ -501,7 +598,7 @@ pub(super) fn boot(
             eprintln!("keep native console {}: {e}", keep.display());
         }
     }
-    let report = match screens.as_ref().and_then(|s| s.report()).filter(|_| wakes) {
+    let report = match screens.as_ref().map(|s| s.report()).filter(|_| wakes) {
         Some(report) => guest_screens::report_text(report.path())
             .map_err(|e| error(admission, "read native monitor report", e)),
         None => Ok(String::new()),
@@ -578,6 +675,246 @@ mod tests {
         assert_eq!(tpm_state(Some(machine), None), Ok(Some(machine)));
         assert_eq!(tpm_state(None, Some(plan)), Ok(Some(plan)));
         assert!(tpm_state(Some(machine), Some(plan)).is_err());
+    }
+
+    /// A direct boot takes the feed link or the user network, not both;
+    /// no other boot takes the user network.
+    #[test]
+    fn a_boot_takes_one_network() {
+        let admission = Alloc::UNLIMITED;
+        assert_eq!(network(&admission, true, false, false), Ok(None));
+        assert_eq!(
+            network(&admission, true, true, false),
+            Ok(Some("feed-guest"))
+        );
+        assert_eq!(network(&admission, true, false, true), Ok(Some("user")));
+        assert!(network(&admission, true, true, true).is_err());
+        assert!(network(&admission, false, false, true).is_err());
+        assert!(network(&admission, false, true, true).is_err());
+        assert_eq!(network(&admission, false, true, false), Ok(None));
+        assert_eq!(network(&admission, false, false, false), Ok(None));
+    }
+
+    #[test]
+    fn inconsistent_plans_are_refused_before_any_spawn() {
+        let admission = Alloc::UNLIMITED;
+        let dir =
+            super::super::release_delivery::fixture_temp::TempDir::new("td-native-plan").unwrap();
+        let target = install::TargetDisk::with_capacity(dir.path(), "target.raw", 4096).unwrap();
+        let medium = dir.path().join("medium.iso");
+        let script = [];
+        let kernel = Path::new("/nonexistent/bzImage");
+        let check = |_: &[u8]| Ok(true);
+        let steps = guest_screens::GuestScreens {
+            prompt: "ASK",
+            answer: "SEEN",
+            screens: &[],
+            order: &[],
+            keep: None,
+            wake: None,
+        };
+        let shell: [serial_shell::ShellStep; 0] = [];
+        let plan = || BootPlan {
+            disk: Some(BootDisk::new(&medium, true)),
+            mem: "64",
+            target_marker: "never",
+            kill_on_marker: false,
+            extra_append: "",
+            user_net: false,
+            audio: false,
+            physical_input: None,
+            capture_firefox_audio: false,
+            audio_switch: None,
+            tpm_socket: None,
+            answers: None,
+            cut: false,
+            keep_console: None,
+            screens: None,
+            devices: Devices::ALL,
+            screen: None,
+            shell: None,
+        };
+        let direct = BootSource::Direct {
+            kernel,
+            initramfs: kernel,
+        };
+        let live = BootSource::LiveSetup {
+            code: kernel,
+            vars: kernel,
+            target: &target,
+            script: &script,
+        };
+        let token = td_recipe::shared::SETUP_INPUT_CMDLINE_TOKEN;
+        assert!(validate_plan(&admission, &direct, &plan()).is_ok());
+        assert!(validate_plan(
+            &admission,
+            &live,
+            &BootPlan {
+                extra_append: token,
+                ..plan()
+            }
+        )
+        .is_ok());
+        // The setup token belongs to exactly the live setup boot.
+        assert!(validate_plan(&admission, &live, &plan()).is_err());
+        let tokened = || BootPlan {
+            extra_append: token,
+            ..plan()
+        };
+        assert!(validate_plan(&admission, &direct, &tokened()).is_err());
+        // The live boot keeps its medium read-only, takes no Firefox
+        // input, and ends on its script's restart.
+        for bad in [
+            BootPlan {
+                disk: Some(BootDisk::new(&medium, false)),
+                ..tokened()
+            },
+            BootPlan {
+                physical_input: Some(VolumeFrom::Unity),
+                ..tokened()
+            },
+            BootPlan {
+                kill_on_marker: true,
+                ..tokened()
+            },
+            BootPlan {
+                shell: Some(&shell[..]),
+                ..tokened()
+            },
+            BootPlan {
+                screens: Some(&steps),
+                ..tokened()
+            },
+        ] {
+            assert!(validate_plan(&admission, &live, &bad).is_err());
+        }
+        // A firmware boot needs a disk and takes no command line.
+        let firmware = BootSource::Firmware {
+            code: kernel,
+            vars: kernel,
+            attachment: FirmwareAttachment::InstalledFixture,
+            installation_target: None,
+        };
+        assert!(validate_plan(&admission, &firmware, &plan()).is_ok());
+        let appended = BootPlan {
+            extra_append: "audit=1",
+            ..plan()
+        };
+        assert!(validate_plan(&admission, &firmware, &appended).is_err());
+        let diskless = BootPlan {
+            disk: None,
+            ..plan()
+        };
+        assert!(validate_plan(&admission, &firmware, &diskless).is_err());
+        let reordered = BootSource::DirectReordered {
+            kernel,
+            initramfs: kernel,
+        };
+        assert!(validate_plan(&admission, &reordered, &diskless).is_err());
+        // The audio captures' prerequisites.
+        let capture = BootPlan {
+            capture_firefox_audio: true,
+            audio: true,
+            ..plan()
+        };
+        assert!(validate_plan(&admission, &direct, &capture).is_err());
+        let silent_capture = BootPlan {
+            capture_firefox_audio: true,
+            physical_input: Some(VolumeFrom::Unity),
+            ..plan()
+        };
+        assert!(validate_plan(&admission, &direct, &silent_capture).is_err());
+        let full_capture = BootPlan {
+            capture_firefox_audio: true,
+            audio: true,
+            physical_input: Some(VolumeFrom::Unity),
+            ..plan()
+        };
+        assert!(validate_plan(&admission, &direct, &full_capture).is_ok());
+        assert!(validate_plan(&admission, &firmware, &full_capture).is_err());
+        let suspended = guest_screens::GuestScreens {
+            wake: Some(guest_screens::Wake {
+                after: "lock",
+                holds: &|_| Ok(true),
+                settling: &|_| Ok(true),
+            }),
+            ..steps
+        };
+        let waking = BootPlan {
+            screens: Some(&suspended),
+            ..plan()
+        };
+        assert!(validate_plan(&admission, &direct, &waking).is_ok());
+        assert!(validate_plan(&admission, &firmware, &waking).is_err());
+        let both = AudioSwitch {
+            primary: &medium,
+            secondary: &medium,
+            hotplug: false,
+        };
+        assert!(validate_plan(
+            &admission,
+            &direct,
+            &BootPlan {
+                audio_switch: Some(both),
+                ..full_capture
+            }
+        )
+        .is_err());
+        let switch = AudioSwitch {
+            primary: &medium,
+            secondary: &medium,
+            hotplug: false,
+        };
+        let switched = BootPlan {
+            audio_switch: Some(switch),
+            ..plan()
+        };
+        assert!(validate_plan(&admission, &direct, &switched).is_err());
+        let audible = BootPlan {
+            audio: true,
+            ..switched
+        };
+        assert!(validate_plan(&admission, &direct, &audible).is_ok());
+        assert!(validate_plan(&admission, &firmware, &audible).is_err());
+        let live_audio = BootPlan {
+            extra_append: token,
+            ..audible
+        };
+        assert!(validate_plan(&admission, &live, &live_audio).is_err());
+        // Guest screens own the serial line and the input.
+        let answers = serial_shell::ConsoleAnswers {
+            answers: &[],
+            refusal: "never",
+            line: serial_shell::AnswerLine::Serial,
+        };
+        let screened = || BootPlan {
+            screens: Some(&steps),
+            ..plan()
+        };
+        assert!(validate_plan(&admission, &direct, &screened()).is_ok());
+        for other in [
+            BootPlan {
+                screen: Some(ScreenExpect {
+                    what: "anything",
+                    check: &check,
+                }),
+                ..screened()
+            },
+            BootPlan {
+                shell: Some(&shell[..]),
+                ..screened()
+            },
+            BootPlan {
+                answers: Some(&answers),
+                ..screened()
+            },
+            BootPlan {
+                physical_input: Some(VolumeFrom::Unity),
+                ..screened()
+            },
+        ] {
+            assert!(validate_plan(&admission, &direct, &other).is_err());
+        }
     }
 
     #[test]

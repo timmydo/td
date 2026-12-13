@@ -519,8 +519,8 @@ fn config_script() -> String {
 // All three parents (NETDEVICES, ETHERNET, NET_VENDOR_INTEL) are forced off by
 // allnoconfig and would drop their leaves under olddefconfig, so they are pinned
 // =y EXPLICITLY alongside the drivers, and the resolved lock re-checks the
-// leaves. The behavioural proof is the host-side `qemu-boot-net` oracle (QEMU
-// user-net; td-netd brings the link up, then resolve + reach a host).
+// leaves. The behavioural proof is the operator `native-boot-net` oracle (td-vmm's
+// user network; td-netd brings the link up, then resolve + reach a host).
 //
 // Host tools: kconfig's lexer/parser need flex and bison, objtool (force-
 // selected on x86_64 7.x) and modpost link libelf through pkg-config, and

@@ -905,6 +905,11 @@ pub fn native_boot_cli(
                 &["system-x86-64", "td-btrfs"],
                 crate::checks::qemu_boot::update::run_deploy_rollback,
             ),
+            // An operator command: it needs the host's outbound DNS and TCP.
+            "native-boot-net" => (
+                &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
+                crate::checks::qemu_boot::run_net,
+            ),
             "native-install" => (
                 &["td-install-qemu-test", "ovmf-test-firmware"],
                 crate::checks::qemu_boot::install::run_native,
@@ -993,7 +998,11 @@ fn native_fixture(
         .with_allowed_builds(oracle_reach(targets)?);
     if matches!(
         command,
-        "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-secret"
+        "native-boot-kernel"
+            | "native-boot-erofs"
+            | "native-boot-kexec"
+            | "native-secret"
+            | "native-boot-net"
     ) {
         warm_operator_inputs(&runner, targets);
     } else {
@@ -1001,38 +1010,6 @@ fn native_fixture(
     }
     let _lock = lock_ladder_for_run(&runner)?;
     run(&runner)
-}
-
-/// `td-recipe-eval qemu-boot-net [system-x86-64]` — the networking proof. It
-/// creates the same persistent volume and selector/kexec boot as the system
-/// oracle, adds a user-mode NIC, and asserts td-netd's DHCP, DNS, and TCP markers,
-/// clean shutdown, and an offline Btrfs check. This additionally needs the
-/// operator host's outbound DNS/TCP for SLIRP.
-pub fn qemu_boot_net_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
-    const STEM: &str = "system-x86-64";
-    let stem = args.first().map(String::as_str).unwrap_or(STEM);
-    if stem != STEM {
-        return Err(format!(
-            "qemu-boot-net only supports {STEM} (got '{stem}'); usage: qemu-boot-net [{STEM}]"
-        ));
-    }
-    if args.get(1).is_some() {
-        return Err(format!("usage: qemu-boot-net [{STEM}]"));
-    }
-    // Provenance planning FIRST — before the runner exists (re #469):
-    // a rejected graph spawns no subprocess.
-    let targets = [stem, "td-btrfs", "td-jail-seccomp-probe"];
-    crate::checks::accel::headless_from_env()?;
-    ensure_targets_provenance(&targets)?;
-
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
-    // Reuse the `qemu-boot-` scratch prefix so the stale-scratch reaper still cleans
-    // a killed net boot's per-boot directories (it can hold a multi-GiB kernel build).
-    let scratch_name = scratch_name("qemu-boot", &[stem]);
-    let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
-    warm_operator_inputs(&runner, &targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::run_net(&runner)
 }
 
 /// `td-recipe-eval run [system-x86-64]` — the interactive distro runner (re #541).
@@ -9935,7 +9912,6 @@ chmod 755 '{}'
         );
         for harness in [
             "native_fixture",
-            "qemu_boot_net_cli",
             "run_cli",
             "server_image_cli",
             "bundle_cli",
@@ -11364,7 +11340,6 @@ chmod 755 '{}'
             "bundle_cli",
             "bundle_usage",
             "parse_bundle_args",
-            "qemu_boot_net_cli",
             "native_boot_cli",
             "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
@@ -11574,7 +11549,7 @@ chmod 755 '{}'
             }
             seen += 1;
         }
-        assert!(seen >= 3, "{seen} boot commands");
+        assert!(seen >= 2, "{seen} boot commands");
     }
 
     /// A nested build counts once, at the outermost call; the phases print

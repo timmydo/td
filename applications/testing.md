@@ -95,13 +95,13 @@ packaged selftest, boot oracle — with **network never in the gate**.
    plus nested filters in every reported live child role, emits
    `TD-FIREFOX-FIRST-WINDOW-READY` and `TD-FIREFOX-HTTPS-CONTENT-READY`
    followed by `TD-FIREFOX-SUPPORT-READY`, then publishes a completion
-   record that lets the autotest greeter exit. QEMU requires all three
-   exact markers, a kernel record on a line's end aside, on every system
-   boot. The separate operator-run network oracle attaches one explicit
-   QEMU user-mode NIC with no `hostfwd`. Guest-initiated SLIRP traffic
-   can reach the operator host through `10.0.2.2`, reachable LAN
-   services, and the public network; there is no host-to-guest
-   forwarding. After td-netd's DHCP, DNS and TCP checks and Git's
+   record that lets the autotest greeter exit. The host oracle requires
+   all three exact markers, a kernel record on a line's end aside, on every system
+   boot. The separate operator-run network oracle, `native-boot-net`,
+   attaches td-vmm's user network (td-vmm/DESIGN.md, "User network").
+   Guest-initiated traffic can reach the operator host's loopback
+   through `10.0.2.2`, reachable LAN services, and the public network;
+   there is no host-to-guest forwarding. After td-netd's DHCP, DNS and TCP checks and Git's
    verified HTTPS query, the same evidence transaction opens one bounded
    Marionette session in the jailed Firefox, navigates to
    `https://git.kernel.org/`, and requires a complete HTTPS document on
@@ -274,30 +274,26 @@ and image commits — showing:
    broken by confinement. The fixture listener binds IPv4 loopback only.
    `td.autotest=1` is an internal harness mode and is unsupported on a physical
    or otherwise attached machine. Every boot that starts the applications
-   uses the exact QEMU user-mode NAT backend with no `hostfwd`, so its
-   guest can fetch them from the host's feed
-   (`applications/updates.md#flathub-applications`); the network oracle
-   is the one plan whose evidence is public reachability. Tests pin that
-   the netdev string has no inbound forwarding. The guests therefore
-   retain outbound DHCP, DNS and HTTPS without making the fixture
-   reachable from the host or an external network. It also makes the
+   fetches them from the host's feed
+   (`applications/updates.md#flathub-applications`): the system oracles
+   from a private td-vmm feed guest over a socketpair, and the network
+   oracle, the one plan whose evidence is public reachability, over
+   td-vmm's user network, which forwards nothing inbound. Its guest
+   therefore retains outbound DHCP, DNS and HTTPS without making the
+   fixture reachable from the host or an external network. It also makes the
    already-painted jailed Firefox leave the local origin, complete a
    public HTTPS navigation, and validate the resulting content document.
    This complements rather than replaces the local origin: the local
    page is deterministic framebuffer and private-NSS evidence, while the
    public page proves the shared-network jail, resolver and public NSS
-   trust path. The interactive `td-recipe-eval run` path uses the same
-   explicit QEMU user-network backend, so a normal Firefox session can
+   trust path. The interactive `td-recipe-eval run` path uses QEMU's
+   explicit user-network backend, so a normal Firefox session can
    browse. Its guest-initiated reach includes the operator host and LAN;
    it adds no host-to-guest forwarding surface;
 7. **keyboard, pointer, cursor, wheel, and a right-click menu opening and
-   dismissing** in the first full-system boot. A bounded QMP client
-   connects only after Firefox's privileged test session has installed fixed
-   content and chrome listeners. Its socket lives in a short, exclusively
-   created mode-0700 directory under the host-selected temporary directory,
-   refuses a path above the Unix-socket limit, is removed on every host exit,
-   and every staged exchange shares one thirty-second wall-clock deadline,
-   sized for a loaded host's screendumps, across all bytes and replies. It
+   dismissing** in the first full-system boot. The host drives td-vmm's
+   keyboard, tablet and screen sockets after Firefox's privileged test
+   session has installed fixed content and chrome listeners. It
    moves the existing virtio tablet into the Firefox tile, types `x`,
    scrolls, and right-clicks in separate acknowledged input frames.
    Tablet and PS/2 acknowledgements do not order their separate guest

@@ -1715,7 +1715,7 @@ pub const BOOT_FAIL_TARGET_CMDLINE_TOKEN: &str = "td.boot-fail-target=1";
 // ── system-x86-64 networking markers (link-up + DHCP, re td-netd) ─────────────────
 // The static td-netd daemon brings the link up and DHCP-configures it at sysinit on
 // every boot (a NIC-less boot is a clean no-op). Under the `td.nettest=1` token the
-// headless `qemu-boot-net` oracle appends, `/etc/netup` additionally SELF-TESTS the
+// `native-boot-net` oracle appends, `/etc/netup` additionally SELF-TESTS the
 // stack — resolve a name via the DHCP-provided nameserver, then TCP-reach it — and
 // prints these markers on ttyS0. SINGLE SOURCE OF TRUTH shared by `/etc/netup` (baked
 // by the recipe) and the oracle so they never desync.
@@ -1745,7 +1745,7 @@ pub const GIT_HTTPS_RUNTIME_MARKER: &str = "TD-GIT-HTTPS-OK";
 /// evidence under `NETTEST_CMDLINE_TOKEN`.
 pub const FIREFOX_NETWORK_RUNTIME_MARKER: &str = "TD-FIREFOX-NETWORK-HTTPS-OK";
 
-/// Kernel-cmdline token the headless `qemu-boot-net` oracle appends so `/etc/netup`
+/// Kernel-cmdline token the `native-boot-net` oracle appends so `/etc/netup`
 /// runs the resolve+reach and Git HTTPS self-tests and prints the four non-Firefox
 /// markers. The later Firefox evidence transaction prints the fifth marker. Absent it
 /// (normal boot, or the `-nic none` `qemu-boot-system` oracle), td-netd still brings

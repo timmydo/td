@@ -711,6 +711,13 @@ threads only connect and hand the
 stream back through their join handle. When the VM stops, the router
 and its sockets close with the process.
 
+`td-recipe-eval native-boot-net /absolute/path/to/td-vmm` is the user
+network's end-to-end proof: the system image's td-netd takes the DHCP
+lease, resolves a public host through 10.0.2.3, reaches it over TCP,
+and Git and the jailed Firefox complete public HTTPS fetches. It needs
+the host's outbound DNS and TCP, so it is an operator command, not a
+step of `td-builder check integration`.
+
 ## Integration tier design
 
 The runner interface is a machine description owned by td. Each integration

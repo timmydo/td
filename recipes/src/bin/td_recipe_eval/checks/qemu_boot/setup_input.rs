@@ -6,11 +6,10 @@
 //! The guest learns nothing from the host but keys.
 
 use super::recovery_screen::{KeyGlyphs, DIGITS};
-use super::update::{ppm, read_capture};
+use super::update::ppm;
+use super::ConsoleEvidence;
 use super::{native_console, native_input};
-use super::{qmp_deadline, qmp_json_path, ConsoleEvidence, Qmp, QMP_IO_TIMEOUT};
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use std::{fs::File, os::unix::net::UnixDatagram, time::SystemTime};
@@ -22,24 +21,13 @@ pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long a consented installation may take under TCG, until the
 /// compositor says it finished.
 pub(crate) const INSTALL_TIMEOUT: Duration = Duration::from_secs(1800);
-/// Begin the lines a failed drive repeats from the whole console: the
-/// compositor's attention evidence and errors, which td-svc copies behind
-/// the `[wayland]` unit's name, and td-setup's states.
-const MARKER_PREFIXES: &[&str] = &[
-    "wayland: TD-ATTENTION-",
-    "wayland: td-compositor: ",
-    "TD-SETUP-SHOWN ",
-];
-/// How many of those lines a failure repeats, the last ones.
-const MARKERS_KEPT: usize = 16;
 
 /// How long the recovery-key page may take to show a key the oracle reads,
 /// once td-setup said it showed it, and how often it is captured.
 const KEY_SHOWN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one keystroke or capture may take on td-vmm's sockets.
+const INPUT_TIMEOUT: Duration = Duration::from_secs(30);
 const KEY_SHOWN_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Serial presented by the QEMU-backed encrypted installer fixture.
-pub(crate) const TARGET_SERIAL: &str = "td-setup-target";
 
 /// The recovery key as the oracle read it from the display, its digits
 /// zeroed on drop. Only `Act::ReadKey` fills it, and the host's later
@@ -125,7 +113,7 @@ pub(super) fn matches(state: &str, wanted: &str) -> bool {
 }
 
 /// How long the guest may take, once the wizard's restart is asked for,
-/// to tear down in order and leave QEMU.
+/// to tear down in order and exit td-vmm.
 pub(super) const RESTART_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// After the script's last key: td-setup saying its restart was refused or
@@ -156,16 +144,6 @@ pub(super) fn restart_progress(
 
 const DIGIT_KEYS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
-/// Whether `key` is one the wizard's oracle may press.
-pub(super) fn setup_key(key: &str) -> bool {
-    LETTERS.contains(&key)
-        || DIGIT_KEYS.contains(&key)
-        || matches!(
-            key,
-            "minus" | "slash" | "tab" | "down" | "ret" | "esc" | "spc"
-        )
-}
-
 /// The key that types `byte` at a console on td's US keymap: a digit, a
 /// lower-case letter, a hyphen or a space.
 pub(super) fn console_key(byte: u8) -> Option<&'static str> {
@@ -183,23 +161,6 @@ fn after(now: Instant, wait: Duration) -> Result<Instant, String> {
         .ok_or_else(|| "wizard drive deadline overflow".to_string())
 }
 
-pub(super) fn markers(console: &str) -> String {
-    let lines: Vec<&str> = console
-        .lines()
-        .map(|line| line.trim_end_matches('\r'))
-        .filter(|line| {
-            MARKER_PREFIXES
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-        })
-        .collect();
-    let start = lines.len().saturating_sub(MARKERS_KEPT);
-    lines
-        .get(start..)
-        .map(|kept| kept.join("\n"))
-        .unwrap_or_default()
-}
-
 /// The decision one capture makes in `attention`, at `now`.
 pub(super) struct SetupInputController<'a> {
     controls: Controls<'a>,
@@ -211,31 +172,15 @@ pub(super) struct SetupInputController<'a> {
     since: Option<Instant>,
 }
 
-enum Controls<'a> {
-    Qmp {
-        path: PathBuf,
-        capture: PathBuf,
-        qmp: Option<Qmp>,
-    },
-    Native {
-        tx: UnixDatagram,
-        keyboard: &'a std::path::Path,
-        screen: &'a std::path::Path,
-        target: File,
-    },
+/// td-vmm's keyboard and screen sockets and the installer's target disk.
+struct Controls<'a> {
+    tx: UnixDatagram,
+    keyboard: &'a std::path::Path,
+    screen: &'a std::path::Path,
+    target: File,
 }
 
 impl<'a> SetupInputController<'a> {
-    pub(super) fn new(path: PathBuf, capture: PathBuf, script: &'a [SetupStep]) -> Self {
-        Self::with_controls(
-            Controls::Qmp {
-                path,
-                capture,
-                qmp: None,
-            },
-            script,
-        )
-    }
     pub(super) fn native(
         admission: &Alloc,
         keyboard: &'a std::path::Path,
@@ -251,7 +196,7 @@ impl<'a> SetupInputController<'a> {
         let tx = UnixDatagram::unbound()
             .map_err(|e| native_console::error(admission, "create keyboard sender", e))?;
         Ok(Self::with_controls(
-            Controls::Native {
+            Controls {
                 tx,
                 keyboard,
                 screen,
@@ -344,7 +289,7 @@ impl<'a> SetupInputController<'a> {
                     {
                         std::thread::sleep(Duration::from_millis(600));
                     }
-                    let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
+                    let deadline = after(Instant::now(), INPUT_TIMEOUT)?;
                     for key in keys {
                         self.press_until(admission, key, deadline)?;
                     }
@@ -367,17 +312,11 @@ impl<'a> SetupInputController<'a> {
         key: &str,
         deadline: Instant,
     ) -> Result<(), String> {
-        match &mut self.controls {
-            Controls::Native { tx, keyboard, .. } => {
-                native_input::key(admission, tx, keyboard, &[key], deadline)
-            }
-            Controls::Qmp { path, qmp, .. } => {
-                connection(admission, path, qmp, deadline)?.press_until(key, deadline)
-            }
-        }
+        let Controls { tx, keyboard, .. } = &self.controls;
+        native_input::key(admission, tx, keyboard, &[key], deadline)
     }
     fn press(&mut self, admission: &Alloc, key: &str) -> Result<(), String> {
-        self.press_until(admission, key, qmp_deadline(QMP_IO_TIMEOUT)?)
+        self.press_until(admission, key, after(Instant::now(), INPUT_TIMEOUT)?)
     }
 
     /// The recovery key the display shows, read with `glyphs` from
@@ -404,67 +343,128 @@ impl<'a> SetupInputController<'a> {
         }
     }
 
-    /// The display as QEMU scans it out now.
+    /// The display as td-vmm scans it out now.
     fn screen(&mut self, admission: &Alloc, bytes: &mut Vec<u8>) -> Result<(), String> {
-        let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-        let (path, capture, qmp) = match &mut self.controls {
-            Controls::Native { screen, .. } => {
-                return native_console::screen(admission, screen, deadline, bytes);
-            }
-            Controls::Qmp { path, capture, qmp } => (path, capture, qmp),
-        };
-        let filename = qmp_json_path(capture)?;
-        connection(admission, path, qmp, deadline)?
-            .exchange_until(
-                &format!(
-                    "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"
-                ),
-                deadline,
-            )
-            .map_err(|error| format!("capture the secure attention screen: {error}"))?;
-        *bytes = read_capture(capture)?;
-        Ok(())
+        let deadline = after(Instant::now(), INPUT_TIMEOUT)?;
+        native_console::screen(admission, self.controls.screen, deadline, bytes)
     }
 
     fn target_written(&mut self, admission: &Alloc) -> Result<bool, String> {
-        match &mut self.controls {
-            Controls::Native { target, .. } => target
-                .metadata()
-                .and_then(|m| m.modified())
-                .map(|mtime| mtime != SystemTime::UNIX_EPOCH)
-                .map_err(|e| native_console::error(admission, "stat installer disk", e)),
-            Controls::Qmp { path, qmp, .. } => {
-                let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-                Ok(connection(admission, path, qmp, deadline)?
-                    .drive_writes_until(super::install::TARGET_DRIVE_ID, deadline)?
-                    != 0)
-            }
-        }
+        self.controls
+            .target
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|mtime| mtime != SystemTime::UNIX_EPOCH)
+            .map_err(|e| native_console::error(admission, "stat installer disk", e))
     }
-
-    /// The state the script waits for, if it has not finished.
-    pub(super) fn awaiting(&self) -> Option<&str> {
-        self.script.get(self.step).map(|step| step.shown.as_str())
-    }
-}
-
-fn connection<'a>(
-    admission: &Alloc,
-    path: &std::path::Path,
-    qmp: &'a mut Option<Qmp>,
-    deadline: Instant,
-) -> Result<&'a mut Qmp, String> {
-    if qmp.is_none() {
-        *qmp = Some(Qmp::connect_until(path, deadline)?);
-    }
-    qmp.as_mut()
-        .ok_or_else(|| native_console::error(admission, "wizard input", "missing QMP connection"))
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn setup_steps_match_only_states_said_after_the_last_acted_on(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let step = |shown: &str| SetupStep {
+            shown: shown.into(),
+            act: Act::Keys(Vec::new()),
+            untouched: false,
+            within: STEP_TIMEOUT,
+        };
+        let script = [step("page=a"), step("page=b")];
+        let dir = super::super::release_delivery::fixture_temp::TempDir::new("td-setup-steps")?;
+        let disk = File::create_new(dir.path().join("disk"))?;
+        let admission = Alloc::UNLIMITED;
+        let controller = || {
+            SetupInputController::native(
+                &admission,
+                dir.path(),
+                dir.path(),
+                disk.try_clone().unwrap(),
+                &script,
+            )
+            .unwrap()
+        };
+        let mut first = controller();
+        let mut evidence = ConsoleEvidence::default();
+        evidence.td_setup_shown = vec![(1, "page=a".into())];
+        // Nothing is driven before the live session says it is ready.
+        assert_eq!(first.progress(&admission, &evidence), Ok(false));
+        assert_eq!(
+            first.script.get(first.step).map(|s| s.shown.as_str()),
+            Some("page=a")
+        );
+        evidence.target = true;
+        evidence.td_setup_shown.clear();
+        assert_eq!(first.progress(&admission, &evidence), Ok(false));
+        // `b` said before `a` does not answer the step after `a`.
+        evidence.td_setup_shown = vec![(1, "page=b".into()), (2, "page=a".into())];
+        assert_eq!(first.progress(&admission, &evidence), Ok(false));
+        assert_eq!(
+            first.script.get(first.step).map(|s| s.shown.as_str()),
+            Some("page=b")
+        );
+        evidence.td_setup_shown.push((3, "page=b extra=1".into()));
+        assert_eq!(first.progress(&admission, &evidence), Ok(true));
+        assert_eq!(first.script.get(first.step).map(|s| s.shown.as_str()), None);
+        // A state that does not follow within the step timeout fails.
+        let mut later = controller();
+        let mut waiting = ConsoleEvidence::default();
+        waiting.target = true;
+        let start = Instant::now();
+        assert_eq!(later.progress_at(&admission, &waiting, start), Ok(false));
+        assert_eq!(
+            later.progress_at(&admission, &waiting, start + Duration::from_secs(300)),
+            Ok(false)
+        );
+        assert!(later
+            .progress_at(&admission, &waiting, start + Duration::from_secs(301))
+            .unwrap_err()
+            .contains("did not show \"page=a\" within 300s"));
+        // A failed or unknown installation fails the drive at once; the
+        // states before it do not.
+        for state in ["page=failed", "page=unknown"] {
+            let mut later = controller();
+            let mut failed = ConsoleEvidence::default();
+            failed.target = true;
+            failed.td_setup_shown = vec![(1, "page=a".into()), (2, state.into())];
+            assert!(later
+                .progress(&admission, &failed)
+                .unwrap_err()
+                .contains(state));
+            let mut later = controller();
+            failed.td_setup_shown = vec![(1, "page=a".into())];
+            assert_eq!(later.progress(&admission, &failed), Ok(false));
+        }
+        // A lost line fails the drive at once.
+        let mut later = controller();
+        evidence.td_setup_lost = Some("lost".into());
+        assert!(later.progress(&admission, &evidence).is_err());
+        // A step's every token must be the state's.
+        assert!(matches("page=a x=1 y=2", "page=a y=2"));
+        assert!(!matches("page=a x=1", "page=a x=12"));
+        assert!(!matches("page=ab", "page=a"));
+        Ok(())
+    }
+
+    /// The console's keys are a closed set td-vmm's keyboard can type.
+    #[test]
+    fn console_keys_are_a_closed_set() {
+        assert_eq!(console_key(b'0'), Some("0"));
+        assert_eq!(console_key(b'9'), Some("9"));
+        assert_eq!(console_key(b'r'), Some("r"));
+        assert_eq!(console_key(b'-'), Some("minus"));
+        assert_eq!(console_key(b' '), Some("spc"));
+        for byte in [b'A', b'\n', b'/', b'_', 0x80] {
+            assert_eq!(console_key(byte), None, "{byte}");
+        }
+        for byte in (b'0'..=b'9').chain(b'a'..=b'z').chain([b'-', b' ']) {
+            let key = console_key(byte).unwrap();
+            assert!(native_input::scan(key).is_some(), "{key}");
+        }
+    }
     #[test]
     fn native_disk_witness_detects_a_write_of_identical_bytes(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -525,44 +525,5 @@ mod tests {
         let mut lost = shown(None);
         lost.td_setup_lost = Some("td-setup's evidence line 3 was lost".into());
         assert!(restart_progress(&lost, asked, asked).is_err());
-    }
-
-    #[test]
-    fn console_keys_are_a_closed_set() {
-        assert_eq!(console_key(b'0'), Some("0"));
-        assert_eq!(console_key(b'9'), Some("9"));
-        assert_eq!(console_key(b'r'), Some("r"));
-        assert_eq!(console_key(b'-'), Some("minus"));
-        assert_eq!(console_key(b' '), Some("spc"));
-        for byte in [b'A', b'\n', b'/', b'_', 0x80] {
-            assert_eq!(console_key(byte), None, "{byte}");
-        }
-        for byte in (b'0'..=b'9').chain(b'a'..=b'z').chain([b'-', b' ']) {
-            assert!(setup_key(console_key(byte).unwrap()));
-        }
-    }
-
-    #[test]
-    fn a_failed_drive_repeats_the_last_markers() {
-        let mut console =
-            String::from("noise\r\nwayland: td-compositor: close attention after consent: x\r\n");
-        console.push_str("wayland: TD-ATTENTION-SELF-CLOSE cutoff=1 settle-until=2\n");
-        for n in 1..=MARKERS_KEPT {
-            console.push_str(&format!("BTRFS info\nTD-SETUP-SHOWN n={n} page=a\n"));
-        }
-        console.push_str("  TD-SETUP-SHOWN indented\ntail\n");
-        let kept = markers(&console);
-        assert_eq!(kept.lines().count(), MARKERS_KEPT);
-        assert!(kept.starts_with("TD-SETUP-SHOWN n=1 page=a\n"));
-        assert!(kept.ends_with(&format!("n={MARKERS_KEPT} page=a")));
-        let short = markers(
-            "x\nwayland: td-compositor: e\r\nwayland: TD-ATTENTION-SETTLED cutoff=1 dropped=0\n\
-             td-compositor: unprefixed\n",
-        );
-        assert_eq!(
-            short,
-            "wayland: td-compositor: e\nwayland: TD-ATTENTION-SETTLED cutoff=1 dropped=0"
-        );
-        assert_eq!(markers("nothing here"), "");
     }
 }

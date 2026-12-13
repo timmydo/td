@@ -1,6 +1,6 @@
 //! Display checks a guest asks for by name. The guest writes `PROMPT NAME
 //! [ARGUMENT...]` on its console and waits on ttyS0; the host captures the
-//! display, through QEMU's QMP or td-vmm's screen socket, until that name's
+//! display through td-vmm's screen socket until that name's
 //! check accepts a capture, within `SCREEN_TIMEOUT`, and only then types
 //! `ANSWER NAME`, so the guest acts on nothing the host has not seen. A
 //! screen may also hold from its answer until the next screen is accepted:
@@ -24,8 +24,7 @@
 //! the compositor's `resume-state` whether any client frame was
 //! submitted before the lock.
 
-use super::update::{ppm, read_capture};
-use super::{qmp_deadline, qmp_json_path, Qmp, QMP_IO_TIMEOUT};
+use super::update::ppm;
 use std::fs;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
@@ -218,21 +217,14 @@ impl Sleep {
 }
 
 /// Where the host takes its captures and how it sees and ends a
-/// suspension: QEMU's QMP, which never suspends a guest here, or td-vmm's
-/// screen socket, its standard error and its control socket.
-pub(super) enum Display<'a> {
-    Qmp {
-        path: PathBuf,
-        capture: PathBuf,
-        qmp: Option<Qmp>,
-    },
-    Native {
-        admission: &'a Alloc,
-        screen: PathBuf,
-        control: PathBuf,
-        report: Report,
-        frame: Vec<u8>,
-    },
+/// suspension: td-vmm's screen socket, its standard error and its control
+/// socket.
+pub(super) struct Display<'a> {
+    pub(super) admission: &'a Alloc,
+    pub(super) screen: PathBuf,
+    pub(super) control: PathBuf,
+    pub(super) report: Report,
+    pub(super) frame: Vec<u8>,
 }
 
 /// How long one native capture may take.
@@ -321,88 +313,34 @@ pub(super) fn report_text(path: &Path) -> std::io::Result<String> {
 }
 
 impl Display<'_> {
-    pub(super) fn qmp(path: PathBuf) -> Self {
-        let capture = path.with_file_name("guest-screen.ppm");
-        Self::Qmp {
-            path,
-            capture,
-            qmp: None,
-        }
-    }
-
     /// One capture, its I/O bounded.
     fn capture(&mut self) -> Result<Vec<u8>, String> {
-        match self {
-            Self::Qmp { path, capture, qmp } => {
-                let deadline = qmp_deadline(QMP_IO_TIMEOUT)?;
-                if qmp.is_none() {
-                    *qmp = Some(Qmp::connect_until(path, deadline)?);
-                }
-                let filename = qmp_json_path(capture)?;
-                let result = qmp
-                    .as_mut()
-                    .ok_or("QMP controller disappeared before the screen capture")?
-                    .exchange_until(
-                        &format!(
-                            "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"
-                        ),
-                        deadline,
-                    );
-                if let Err(error) = result {
-                    *qmp = None;
-                    return Err(format!("capture the display: {error}"));
-                }
-                read_capture(capture)
-            }
-            Self::Native {
-                admission,
-                screen,
-                frame,
-                ..
-            } => {
-                let deadline = Instant::now()
-                    .checked_add(CAPTURE_TIMEOUT)
-                    .ok_or("capture deadline overflow")?;
-                super::native_console::screen(admission, screen, deadline, frame)
-                    .map_err(|error| format!("capture the display: {error}"))?;
-                Ok(std::mem::take(frame))
-            }
-        }
+        let deadline = Instant::now()
+            .checked_add(CAPTURE_TIMEOUT)
+            .ok_or("capture deadline overflow")?;
+        super::native_console::screen(self.admission, &self.screen, deadline, &mut self.frame)
+            .map_err(|error| format!("capture the display: {error}"))?;
+        Ok(std::mem::take(&mut self.frame))
     }
 
     /// Gives a native capture's storage back for the next one.
     fn recycle(&mut self, bytes: Vec<u8>) {
-        if let Self::Native { frame, .. } = self {
-            *frame = bytes;
-        }
+        self.frame = bytes;
     }
 
     /// Whether the monitor reports the guest suspended to RAM: td-vmm has
     /// said more suspensions than resumes.
     fn suspended(&mut self) -> Result<bool, String> {
-        let Self::Native { report, .. } = self else {
-            return Err("only td-vmm suspends a guest the host wakes".into());
-        };
-        report
+        self.report
             .scan()
             .map_err(|error| format!("read the monitor's report: {error}"))?;
-        Ok(report.suspended > report.resumed)
-    }
-
-    fn report(&self) -> Option<&Report> {
-        match self {
-            Self::Native { report, .. } => Some(report),
-            Self::Qmp { .. } => None,
-        }
+        Ok(self.report.suspended > self.report.resumed)
     }
 
     /// Wakes the suspended guest.
     fn wake(&self) -> Result<(), String> {
-        let Self::Native { control, .. } = self else {
-            return Err("only td-vmm suspends a guest the host wakes".into());
-        };
         UnixDatagram::unbound()
-            .and_then(|socket| socket.send_to(b"wake", control))
+            .and_then(|socket| socket.send_to(b"wake", &self.control))
             .map(|_| ())
             .map_err(|error| format!("wake the guest: {error}"))
     }
@@ -437,9 +375,9 @@ impl<'a> ScreenSteps<'a> {
         }
     }
 
-    /// td-vmm's report, on a native display.
-    pub(super) fn report(&self) -> Option<&Report> {
-        self.display.report()
+    /// td-vmm's report.
+    pub(super) fn report(&self) -> &Report {
+        &self.display.report
     }
 
     /// Every screen asked for and answered, and no suspension under way.
@@ -637,6 +575,18 @@ impl<'a> ScreenSteps<'a> {
 mod tests {
     use super::*;
 
+    /// A display the steps never capture from: native paths that are not
+    /// there.
+    fn idle(admission: &Alloc) -> Display<'_> {
+        Display {
+            admission,
+            screen: PathBuf::from("/nonexistent/screen"),
+            control: PathBuf::from("/nonexistent/control"),
+            report: Report::new(PathBuf::from("/nonexistent/report")),
+            frame: Vec::new(),
+        }
+    }
+
     fn never(_: &[u8], _: &[&str]) -> Result<bool, String> {
         Ok(false)
     }
@@ -665,8 +615,9 @@ mod tests {
             keep: None,
             wake: None,
         };
-        let qmp = || Display::qmp(PathBuf::from("/nonexistent/qmp"));
-        let mut steps = ScreenSteps::new(&plan, qmp(), 4096);
+        let admission = Alloc::new(4096);
+        let display = || idle(&admission);
+        let mut steps = ScreenSteps::new(&plan, display(), 4096);
         assert_eq!(steps.awaiting(), Some("first"));
         steps.take(b"boot\nASK first a b").unwrap();
         assert!(steps.judge.pending.is_none() && !steps.watching());
@@ -682,14 +633,14 @@ mod tests {
         assert!(steps.judge.pending.is_none());
         let wrong = [&console[..], b"ASK second\n"].concat();
         assert!(steps.take(&wrong).is_err());
-        let mut steps = ScreenSteps::new(&plan, qmp(), 4096);
+        let mut steps = ScreenSteps::new(&plan, display(), 4096);
         assert!(steps.take(b"ASK third\n").is_err());
-        let mut done = ScreenSteps::new(&plan, qmp(), 4096);
+        let mut done = ScreenSteps::new(&plan, display(), 4096);
         done.next = 3;
         assert!(done.done());
         assert!(done.take(b"ASK first\n").is_err());
         // A console full before every request was made refuses.
-        let mut full = ScreenSteps::new(&plan, qmp(), 8);
+        let mut full = ScreenSteps::new(&plan, display(), 8);
         assert!(full.take(b"12345678").is_err());
     }
 
@@ -710,25 +661,26 @@ mod tests {
             keep: None,
             wake: None,
         };
-        let qmp = || Display::qmp(PathBuf::from("/nonexistent/qmp"));
+        let admission = Alloc::new(4096);
+        let display = || idle(&admission);
         let console = b"ASK only\nSEEN only\n";
-        let mut answered = ScreenSteps::new(&plan, qmp(), 4096);
+        let mut answered = ScreenSteps::new(&plan, display(), 4096);
         answered.take(console).unwrap();
         answered.judge.pending = None;
         assert!(answered.finish(console).is_ok());
         let late = [&console[..], b"ASK only\n"].concat();
         assert!(answered.finish(&late).is_err());
-        let mut unasked = ScreenSteps::new(&plan, qmp(), 4096);
+        let mut unasked = ScreenSteps::new(&plan, display(), 4096);
         assert!(unasked
             .finish(b"boot\n")
             .unwrap_err()
             .contains("stopped at \"only\""));
-        let mut unshown = ScreenSteps::new(&plan, qmp(), 4096);
+        let mut unshown = ScreenSteps::new(&plan, display(), 4096);
         assert!(unshown
             .finish(b"ASK only\n")
             .unwrap_err()
             .contains("asked for and not shown"));
-        let mut full = ScreenSteps::new(&plan, qmp(), 8);
+        let mut full = ScreenSteps::new(&plan, display(), 8);
         full.next = 1;
         assert!(full.finish(b"12345678").is_err());
     }
@@ -930,7 +882,7 @@ mod tests {
 
     /// td-vmm's report counts the guest suspended while it has said more
     /// suspensions than resumes, and the wake is one `wake` datagram to
-    /// the control socket; QMP neither suspends nor wakes.
+    /// the control socket.
     #[test]
     fn td_vmm_reports_the_suspension_and_takes_the_wake() {
         let dir = crate::test_temp::TempDir::new("td-guest-screens-wake").unwrap();
@@ -938,7 +890,7 @@ mod tests {
         let control = dir.path().join("control");
         let listener = UnixDatagram::bind(&control).unwrap();
         let admission = Alloc::new(4096);
-        let mut display = Display::Native {
+        let mut display = Display {
             admission: &admission,
             screen: dir.path().join("screen"),
             control,
@@ -965,9 +917,7 @@ mod tests {
         assert_eq!(display.suspended(), Ok(true), "counted once");
         append(&format!("{RESUMED} 0x9a000\n"));
         assert_eq!(display.suspended(), Ok(false));
-        let Some(report) = display.report() else {
-            panic!("a native display has a report");
-        };
+        let report = &display.report;
         assert_eq!(report.offset, fs::metadata(&diagnostics).unwrap().len());
         assert!(report_text(&diagnostics).unwrap().contains(RESUMED));
         display.wake().unwrap();
@@ -985,10 +935,6 @@ mod tests {
             report_text(&diagnostics).unwrap().len() as u64,
             REPORT_LIMIT
         );
-        let mut qmp = Display::qmp(PathBuf::from("/nonexistent/qmp"));
-        assert!(qmp.suspended().is_err());
-        assert!(qmp.wake().is_err());
-        assert!(qmp.report().is_none());
         // The lines are td-vmm's own.
         let monitor = include_str!("../../../../../../td-vmm/src/kvm.rs");
         assert!(monitor.contains(&format!("\"{SUSPENDED}\"")));

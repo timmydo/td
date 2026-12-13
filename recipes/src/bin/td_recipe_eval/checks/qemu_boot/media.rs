@@ -78,7 +78,6 @@ pub(super) fn optical_drive_arg(path: &Path) -> OsString {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_engine::allocation::Alloc;
 
     #[test]
     fn optical_paths_preserve_commas_and_non_utf8_bytes() {
@@ -87,46 +86,5 @@ mod tests {
             optical_drive_arg(&path).as_bytes(),
             b"format=raw,media=cdrom,readonly=on,file=/a,,\xff.iso"
         );
-    }
-
-    #[test]
-    fn writable_media_plans_refuse_before_opening_files_or_spawning_qemu() {
-        for attachment in [FirmwareAttachment::Optical, FirmwareAttachment::Usb] {
-            let absent = Path::new("/td-media-test-must-not-open");
-            let result = boot_source(
-                &Alloc::UNLIMITED,
-                "/td-media-test-must-not-execute",
-                BootSource::Firmware {
-                    code: absent,
-                    vars: absent,
-                    attachment,
-                    installation_target: None,
-                },
-                BootPlan {
-                    disk: Some(BootDisk::new(absent, false)),
-                    mem: "512",
-                    target_marker: MARKER,
-                    kill_on_marker: true,
-                    extra_append: "",
-                    user_net: false,
-                    audio: false,
-                    physical_input: None,
-                    capture_firefox_audio: false,
-                    audio_switch: None,
-                    tpm_socket: None,
-                    answers: None,
-                    cut: false,
-                    keep_console: None,
-                    screens: None,
-                    devices: Devices::ALL,
-                    screen: None,
-                    shell: None,
-                },
-                absent,
-                Duration::from_secs(1),
-            );
-            assert!(matches!(result, Err(message) if message ==
-                "optical and USB media oracles require read-only disks"));
-        }
     }
 }
