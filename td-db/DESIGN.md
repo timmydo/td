@@ -2262,7 +2262,9 @@ The compiler rejects any statement it cannot bound. For each `select`,
    whose scope the `where` fixes by equality, and `scan M`. It
    searches only a query's first source, never a join's, and that
    source takes no `using`. A `count` takes none: its rows are
-   candidates the caller verifies.
+   candidates the caller verifies. Its term reads no column and holds
+   no `exists`: the search reads the term once, as it opens, before
+   any row, and no continuation resumes an `exists` cut inside it.
 7. `count` counts at most its `limit`.
 
 From these the planner derives each statement's worst case per call: row

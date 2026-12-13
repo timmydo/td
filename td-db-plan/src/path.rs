@@ -177,6 +177,16 @@ impl Planner<'_, '_> {
         r
     }
 
+    /// A `contains` term that cannot be read before its search, as it
+    /// is: one reading a column or holding an `exists`.
+    fn term_error(&self, term: u32) -> Result<Error, Error> {
+        Ok(self.err(
+            ErrorKind::Contains,
+            self.expr(term)?.at,
+            "a `contains` term reads no column and holds no `exists`",
+        ))
+    }
+
     fn chain_at(
         &mut self,
         sources: Run,
@@ -202,6 +212,17 @@ impl Planner<'_, '_> {
                 _ => GUARD,
             };
             if d.contains && reg != base {
+                // The first source's column searched by a join's term.
+                if let ExprKind::Binary {
+                    op: BinOp::Contains,
+                    left,
+                    right,
+                } = self.expr(c.expr)?.kind
+                {
+                    if self.deps(left)?.max == Some(base) {
+                        return Err(self.term_error(right)?);
+                    }
+                }
                 return Err(self.err(
                     ErrorKind::Contains,
                     self.expr(c.expr)?.at,
@@ -590,6 +611,12 @@ impl Planner<'_, '_> {
                     at,
                     "a `contains` query has no key order; drop `order by`",
                 ));
+            }
+            // The search reads its term once, as it opens: before any
+            // row of its source, and with no place to resume an
+            // `exists` inside it.
+            if !self.outer(right, reg)? {
+                return Err(self.term_error(right)?);
             }
             let column = self.column_of(left, id)?.ok_or(self.bad(at))?;
             let mut found = false;
@@ -996,9 +1023,9 @@ impl Planner<'_, '_> {
         l.lo = lo_bound;
         l.hi = hi_bound;
 
-        // The term and the residual programs.
+        // The term, which holds no `exists` to prepare, and the
+        // residual programs.
         if let Some((index, term)) = term {
-            self.prepare(term)?;
             l.path = Path::Trigram {
                 index,
                 term: self.compile(term)?,

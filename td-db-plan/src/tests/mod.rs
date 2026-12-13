@@ -655,6 +655,52 @@ fn a_statement_changes_at_most_1024_blob_references() {
     refuses(&past, ErrorKind::Bounds, "over 1,024 blob changes");
 }
 
+/// A `contains` term is read before its search (DESIGN.md §13, rule
+/// 6): it reads no column, its own source's before any row or a
+/// join's, and holds no `exists`, which no place would resume. Each is
+/// refused at the term; the same term over parameters plans.
+#[test]
+fn a_contains_term_reads_no_column_and_holds_no_exists() {
+    const TERM: &str = "a `contains` term reads no column and holds no `exists`";
+    let query = |cond: &str| {
+        format!(
+            "query q(x bytes(16), y text(9)) for r {{ select b from t where a = $x \
+             and d contains case when {cond} then $y else 'zzz' end limit 5 scan 9 }}"
+        )
+    };
+    let src = with(&query("len($y) > 3"));
+    let s = schema(&src);
+    let p = plans(&s);
+    assert!(explain(&s, &p, "q").contains("by trigram index tri"));
+    let at_term = |decls: &str, want: &str| {
+        let e = refuses(decls, ErrorKind::Contains, TERM);
+        let src = with(decls);
+        let near = near(&schema(&src), e.offset).to_string();
+        assert!(near.starts_with(want), "{near:?} not {want:?}");
+    };
+    // An `exists` that takes a place, and one over a full unique key,
+    // which takes none, alike.
+    let placed = "exists(select v from u using by_t where t = $x and v + 0 > 5 scan 2)";
+    at_term(&query(placed), "case when exists");
+    at_term(
+        &query("exists(select v from u where id = $x)"),
+        "case when exists",
+    );
+    // Its own source's column, read before any row.
+    at_term(&query("b > 0"), "case when b");
+    at_term(
+        "query q(x bytes(16)) for r { select b from t where a = $x \
+         and d contains d limit 5 scan 9 }",
+        "d limit",
+    );
+    // A join's column.
+    at_term(
+        "query q(x bytes(16)) for r { select t.b from t join u on u.id = t.a \
+         where t.a = $x and t.d contains u.w limit 5 scan 9 }",
+        "u.w limit",
+    );
+}
+
 #[test]
 fn paths_take_partial_indexes_descending_ranges_and_guards() {
     let src = with(
