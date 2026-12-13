@@ -6,3 +6,4 @@
 
 pub mod chrome;
 pub mod list_model;
+pub mod split;

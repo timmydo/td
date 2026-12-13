@@ -1,5 +1,6 @@
 //! A bounded split with disjoint child geometry and a captured divider drag.
-use crate::raster::{Draw, Primitive, Rect, Surface, BORDER, CHROME, SELECTED};
+use td_draw::palette::{BORDER, CHROME, SELECTED};
+use td_draw::{Draw, Primitive, Rect, Surface};
 
 pub const DIVIDER: u32 = 8;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,8 +38,8 @@ pub enum Error {
     InvalidRect,
     InvalidMinimum,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::InvalidSurface => "invalid split surface",
             Self::InvalidRect => "split rectangle lies outside the surface",
@@ -46,7 +47,7 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Layout {
     pub first: Rect,
@@ -97,8 +98,8 @@ impl Controller {
     pub fn new(config: Config, share: Share, surface: Surface, rect: Rect) -> Result<Self, Error> {
         if config.first_min == 0
             || config.second_min == 0
-            || config.first_min > crate::raster::MAX_AXIS as u32
-            || config.second_min > crate::raster::MAX_AXIS as u32
+            || config.first_min > td_draw::MAX_AXIS as u32
+            || config.second_min > td_draw::MAX_AXIS as u32
         {
             return Err(Error::InvalidMinimum);
         }

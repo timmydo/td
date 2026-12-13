@@ -118,7 +118,7 @@ pub mod viewer;
 use td_font::psf2;
 pub use td_font::sfnt;
 use td_font::style;
-pub mod split;
+pub use td_widgets::split;
 mod sys;
 pub mod text;
 pub mod theme;
