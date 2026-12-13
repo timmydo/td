@@ -66,6 +66,15 @@ fn packet(out: &mut impl Write, fields: &[&str]) -> io::Result<()> {
     out.write_all(b"\n")
 }
 
+fn read_packet<'a>(input: &mut impl Read, body: &'a mut [u8; MAX_PAYLOAD]) -> io::Result<&'a [u8]> {
+    let mut len = [0; 4];
+    input.read_exact(&mut len)?;
+    let n = request_length(&len).ok_or_else(invalid)?;
+    let payload = body.get_mut(..n).ok_or_else(invalid)?;
+    input.read_exact(payload)?;
+    Ok(payload)
+}
+
 fn serve(
     mut source: impl Read,
     size: u64,
@@ -98,11 +107,7 @@ fn serve(
     let mut fetch = Fetch::new(tip);
     let mut body = [0; MAX_PAYLOAD];
     loop {
-        let mut len = [0; 4];
-        input.read_exact(&mut len)?;
-        let n = request_length(&len).ok_or_else(invalid)?;
-        let payload = body.get_mut(..n).ok_or_else(invalid)?;
-        input.read_exact(payload)?;
+        let payload = read_packet(&mut input, &mut body)?;
         match fetch.receive(payload).ok_or_else(invalid)? {
             Reply::Finish => return Ok(()),
             Reply::ReadMore => continue,
@@ -132,6 +137,7 @@ enum Failure {
     Config,
     Database(td_db_client::client::Error),
     Uncertain(td_db_client::client::Error),
+    Committed(io::Error),
     Usage,
 }
 
@@ -230,6 +236,15 @@ fn run() -> Result<(), Failure> {
                 out,
             );
         }
+        if command == "receive-pack" {
+            return repository::receive(
+                &admission,
+                Path::new(&extra),
+                path.to_str().ok_or(Failure::Usage)?,
+                io::stdin().lock(),
+                out,
+            );
+        }
         if command == "import-bundle" {
             snapshot::import(&admission, Path::new(&path), Path::new(&extra))?;
             return Ok(());
@@ -279,7 +294,8 @@ fn main() -> ExitCode {
                 Failure::Config => writeln!(err, "td-forge: set TD_FORGE_RUN to the absolute td-db run directory"),
                 Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
                 Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), check ref-log and show-ref before retrying"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | show-ref REPO | ref-log REPO | upload-ref REF REPO"),
+                Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

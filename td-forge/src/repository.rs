@@ -14,8 +14,10 @@ use td_primitives::sha::{Digest, Sha256};
 
 mod db;
 mod objects;
+mod receive;
 use db::{connect, Db};
 use objects::{Objects, Pack};
+pub(super) use receive::receive;
 
 fn text<'a>(row: &Row<'a>, i: usize) -> Result<&'a str, Failure> {
     match row.get(i) {
@@ -195,6 +197,15 @@ pub(super) fn update(
                 .transpose()?,
         };
     }
+    publish(admission, ready, format, edits)
+}
+
+fn publish(
+    admission: &impl Reservations,
+    ready: td_db_client::wire::Ready,
+    format: Format,
+    edits: &[Edit<'_>],
+) -> Result<(), Failure> {
     connect(|db| {
         if ready.store_id != db.ready.store_id || ready.store_epoch != db.ready.store_epoch {
             return Err(io::Error::other("database changed during import").into());

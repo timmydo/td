@@ -16,8 +16,8 @@ standard input and output. It implements the stateful Git v0 discovery
 and fetch exchange in Rust. A client can list refs, clone or update an
 existing clone. The server requires neither a Git installation nor a
 working copy. A local operator can also create a repository, update
-branches together and serve a selected branch. There is no listener,
-push protocol, login or web endpoint yet.
+branches together, receive a new topic from a trusted Git client and
+serve a selected branch. There is no listener, login or web endpoint yet.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -231,6 +231,46 @@ history replay. A fetch reads the tip and pack digest together, releases
 its database snapshot, checks the pack digest and streams that open file.
 There is no collection yet. Budget for every distinct full pack, even
 after branch deletion, and for unregistered files left by failed writes.
+
+### Local push of a new topic
+
+`td-forge receive-pack REF REPO` accepts one new branch from a trusted
+local sender over standard input and output. The operator fixes the full
+reference before starting the process. Use a private repository for
+pending work. For a local trial with the database running as above, run
+from a checkout in the same object format with a commit to submit.
+
+```sh
+git push --receive-pack="$forge receive-pack refs/heads/work/topic" \
+    "file://$out/repo" HEAD:refs/heads/work/topic
+"$forge" ref-log "$out/repo"
+git clone --no-local --upload-pack="$forge upload-ref refs/heads/work/topic" \
+    "file://$out/repo" "$out/topic"
+```
+
+The receiver checks the target namespace before discovery. It refuses
+existing branches, names conflicting with existing branches and first
+components `main`, `HEAD` and `refs`. It advertises no existing tips.
+This makes the sender supply a complete pack, even when the repository
+already contains the base. A flush alone ends a discovery or dry run.
+Otherwise require one v0 command with zero old ID, nonzero new ID, the
+exact allowed destination and `report-status`, followed by a flush.
+An explicit object format must agree and is required for SHA-256.
+Updates, deletions, shallow boundaries and multiple commands fail.
+
+The sender must close its write end after the pack, before waiting for
+status. The receiver holds the bounded pack in memory and requires the
+same exact graph closure as bundle import. It holds no database session
+while waiting for the sender or verifying the pack. Publication uses
+the same store identity, epoch and branch checks as `update-refs` with
+an absence lease. Only a confirmed commit gets a positive status.
+An unknown outcome closes the exchange without a verdict. After a lost
+reply, inspect `show-ref` and `ref-log` before retrying.
+
+Keep this command local. A caller who controls its arguments can choose
+the target. It provides no identity, durable reservation, revocation,
+session deadline or SHA-1 collision detection. Do not install it as
+an SSH forced command or give it to sandboxed contributors.
 
 ### Backing up a repository
 

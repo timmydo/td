@@ -102,9 +102,18 @@ impl Objects {
         if tip.format() != format || tip.reference() != name {
             return Err(pack::Error::Tip.into());
         }
-        tip.verify_snapshot(admission, &bytes, hash)?;
-        let id = Id::from_hex(format, tip.id()).ok_or(pack::Error::Tip)?;
-        let digest = Sha256::digest(&bytes);
+        self.install_pack(admission, tip, &bytes)
+    }
+
+    pub fn install_pack(
+        &self,
+        admission: &impl Reservations,
+        tip: td_git::Tip<'_>,
+        bytes: &[u8],
+    ) -> Result<(Id, Pack), Failure> {
+        tip.verify_snapshot(admission, bytes, hash)?;
+        let id = Id::from_hex(tip.format(), tip.id()).ok_or(pack::Error::Tip)?;
+        let digest = Sha256::digest(bytes);
         let pack = Pack {
             digest,
             size: bytes.len() as u64,
@@ -125,7 +134,7 @@ impl Objects {
             &self.0,
             leaf.as_ref(),
             0o600,
-            |f| f.write_all(&bytes),
+            |f| f.write_all(bytes),
             |stage, dest| {
                 fs::hard_link(stage, dest)?;
                 fs::remove_file(stage)

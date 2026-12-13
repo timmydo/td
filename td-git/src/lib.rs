@@ -1,4 +1,4 @@
-//! Native Git interchange formats and stateful fetch. See td-forge/DESIGN.md.
+//! Native Git interchange formats and stateful transfer. See td-forge/DESIGN.md.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -61,6 +61,41 @@ impl<'a> Tip<'a> {
         self.reference
     }
 
+    /// A single receive-pack create command requesting report-status.
+    /// The caller checks the destination and the following flush.
+    pub fn from_create(format: Format, packet: &'a [u8]) -> Option<Self> {
+        if packet.len() > MAX_PAYLOAD {
+            return None;
+        }
+        let line = str::from_utf8(packet.strip_suffix(b"\n").unwrap_or(packet)).ok()?;
+        let (command, caps) = line.split_once('\0')?;
+        let (old, rest) = command.split_once(' ')?;
+        let (id, reference) = rest.split_once(' ')?;
+        if old.len() != format.width() * 2
+            || !old.bytes().all(|b| b == b'0')
+            || !format.valid_id(id)
+            || !refs::valid_branch(reference)
+        {
+            return None;
+        }
+        let mut status = false;
+        let mut algorithm = false;
+        for cap in caps.strip_prefix(' ').unwrap_or(caps).split(' ') {
+            if cap == "report-status" && !status {
+                status = true;
+            } else if cap.strip_prefix("object-format=") == Some(format.name()) && !algorithm {
+                algorithm = true;
+            } else {
+                return None;
+            }
+        }
+        (status && (algorithm || format == Format::Sha1)).then_some(Self {
+            format,
+            id,
+            reference,
+        })
+    }
+
     /// Parse exactly the textual prefix through the empty line. A single
     /// branch without a prerequisite or filter describes a full snapshot.
     pub fn from_bundle(header: &'a [u8]) -> Option<Self> {
@@ -97,7 +132,7 @@ impl<'a> Tip<'a> {
     }
 }
 
-/// The upload-pack subset has no large data packets from the client.
+/// Both protocols use small client control packets. Packs travel unframed.
 pub const MAX_PAYLOAD: usize = 1024;
 
 /// Parse the length of an incoming pkt-line. Zero is flush. Reject
@@ -213,6 +248,60 @@ mod tests {
     const ID: &str = "0123456789012345678901234567890123456789";
     const HEADER: &[u8] =
         b"# v2 git bundle\n0123456789012345678901234567890123456789 refs/heads/main\n\n";
+
+    #[test]
+    fn only_an_unambiguous_create_with_report_status() {
+        for format in [Format::Sha1, Format::Sha256] {
+            let zero = "0".repeat(format.width() * 2);
+            let id = "a".repeat(zero.len());
+            let caps = format!("report-status object-format={}", format.name());
+            let command = format!("{zero} {id} refs/heads/task");
+            let line = format!("{command}\0 {caps}");
+            let tip = Tip::from_create(format, line.as_bytes()).unwrap();
+            assert_eq!(tip.id(), id);
+            assert_eq!(tip.reference(), "refs/heads/task");
+            assert_eq!(tip.format(), format);
+            let reversed = format!("{command}\0object-format={} report-status", format.name());
+            assert_eq!(Tip::from_create(format, reversed.as_bytes()), Some(tip));
+            let other = if format == Format::Sha1 {
+                "sha256"
+            } else {
+                "sha1"
+            };
+            assert_eq!(
+                Tip::from_create(format, format!("{command}\0{caps}\n").as_bytes()),
+                Some(tip)
+            );
+            assert_eq!(
+                Tip::from_create(format, format!("{command}\0report-status").as_bytes()).is_some(),
+                format == Format::Sha1
+            );
+            for bad in [
+                format!("{command}\0report-status object-format={other}"),
+                format!("{line}{}", "x".repeat(MAX_PAYLOAD)),
+                line.replace(&zero, &id),
+                line.replace(&id, &zero),
+                line.replace(&id, &id.to_uppercase()),
+                line.replace(&zero, "0"),
+                line.replace("heads", "tags"),
+                line.replace("task", "bad..name"),
+                command.clone(),
+                format!("{command}\0"),
+                format!("{command}\0 object-format=sha1"),
+                format!("{command}\0 {caps} report-status"),
+                format!("{command}\0 {caps} object-format=sha1"),
+                format!("{line}\0"),
+                format!("{line} side-band-64k"),
+                format!("{line}\n\n"),
+                format!("{command}\0 report-status object-format=other"),
+            ] {
+                assert!(
+                    Tip::from_create(format, bad.as_bytes()).is_none(),
+                    "{bad:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn accepts_only_a_single_public_branch() {

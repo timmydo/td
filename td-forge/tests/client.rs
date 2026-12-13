@@ -23,6 +23,7 @@ fn commands_reject_device_paths() {
         &["init", "/dev/null", "sha1"],
         &["update-refs", "/dev/null", "refs/heads/test", "-", "bundle"],
         &["upload-ref", "refs/heads/test", "/dev/null"],
+        &["receive-pack", "refs/heads/topic", "/dev/null"],
         &["show-ref", "/dev/null"],
         &["ref-log", "/dev/null"],
         &[
@@ -65,6 +66,19 @@ fn validate_batch_before_opening_bundles() {
     error(&["update-refs", "missing"], "usage:");
     error(&["upload-ref", "bad", "missing"], "invalid branch");
     assert!(run(&["init", "repo", "sha1"]).status.success());
+    for forbidden in [
+        "main",
+        "main/task",
+        "HEAD",
+        "refs",
+        "refs/heads/task",
+        ".bad",
+    ] {
+        error(
+            &["receive-pack", &format!("refs/heads/{forbidden}"), "repo"],
+            "invalid branch",
+        );
+    }
     error(&["upload-ref", a, "repo"], "branch not found");
     let mut args = vec!["update-refs", "repo", a, "-", "missing", a];
     error(&args, "usage:");
@@ -112,7 +126,17 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
     git_run(dir, args, Path::new(""))
 }
 fn git_run(dir: &Path, args: &[&str], db: &Path) -> Vec<u8> {
-    let run = Command::new("git")
+    let run = git_output(dir, args, db);
+    assert!(
+        run.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    run.stdout
+}
+
+fn git_output(dir: &Path, args: &[&str], db: &Path) -> std::process::Output {
+    Command::new("git")
         .current_dir(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
@@ -128,13 +152,184 @@ fn git_run(dir: &Path, args: &[&str], db: &Path) -> Vec<u8> {
         ])
         .args(args)
         .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&run.stderr)
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn push_new_topic_then_clone_it() {
+    const RECEIVE: &str = r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/work/topic"#;
+    const UPLOAD_TOPIC: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/work/topic"#;
+    for format in ["sha1", "sha256"] {
+        let db = Database::start();
+        let scratch = TempDir::new("forge-push").unwrap();
+        let root = scratch.path();
+        let url = format!("file://{}/repo", root.display());
+        let forge = |args: &[&str]| {
+            let output = Command::new(SERVER)
+                .env("TD_FORGE_RUN", db.run())
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        forge(&["init", "repo", format]);
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        git(root, &["commit", "--allow-empty", "-m", "base"]);
+        git(
+            root,
+            &["bundle", "create", "base.bundle", "refs/heads/main"],
+        );
+        forge(&["update-refs", "repo", "refs/heads/main", "-", "base.bundle"]);
+        let before = forge(&["ref-log", "repo"]);
+        // Make the pack larger than the receive buffer and pipe.
+        let data: Vec<u8> = (0u32..4096)
+            .flat_map(|i| Sha256::digest(&i.to_le_bytes()))
+            .collect();
+        fs::write(root.join("data"), data).unwrap();
+        git(root, &["add", "data"]);
+        git(root, &["commit", "-m", "submit"]);
+        let topic = "HEAD:refs/heads/work/topic";
+        git_run(root, &["push", "--dry-run", RECEIVE, &url, topic], db.run());
+        for args in [
+            &["push", RECEIVE, &url, "HEAD:refs/heads/wrong"][..],
+            &["push", RECEIVE, &url, topic, "HEAD:refs/heads/other"],
+        ] {
+            assert!(!git_output(root, args, db.run()).status.success());
+        }
+        assert_eq!(forge(&["ref-log", "repo"]), before);
+        git_run(root, &["push", RECEIVE, &url, topic], db.run());
+        let id = git(root, &["rev-parse", "HEAD"]);
+        git_run(
+            root,
+            &["clone", "--bare", "--no-local", UPLOAD_TOPIC, &url, "clone"],
+            db.run(),
+        );
+        let clone = root.join("clone");
+        git(&clone, &["fsck", "--strict"]);
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]), id);
+        git(root, &["commit", "--allow-empty", "-m", "later"]);
+        assert!(
+            !git_output(root, &["push", "--force", RECEIVE, &url, topic], db.run())
+                .status
+                .success()
+        );
+        assert_eq!(
+            forge(&["ref-log", "repo"]),
+            format!("{before}2 refs/heads/work/topic - {id}")
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn only_acknowledge_verified_committed_creates() {
+    use std::io::{Read, Write};
+    use std::process::{Child, Stdio};
+    let db = Database::start();
+    let root = TempDir::new("forge-create").unwrap();
+    let forge = |args: &[&str]| {
+        let mut cmd = Command::new(SERVER);
+        cmd.env("TD_FORGE_RUN", db.run())
+            .current_dir(root.path())
+            .args(args);
+        cmd
+    };
+    assert!(forge(&["init", "repo", "sha1"]).status().unwrap().success());
+    git(root.path(), &["init", "--object-format=sha1", "-b", "main"]);
+    git(root.path(), &["commit", "--allow-empty", "-m", "local"]);
+    let id = git(root.path(), &["rev-parse", "HEAD"]);
+    let pack = git_bytes(root.path(), &["pack-objects", "--stdout", "--all"]);
+    let zero = "0".repeat(40);
+    let start = |name: &str| {
+        let mut child = forge(&["receive-pack", name, "repo"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let line =
+            format!("{zero} capabilities^{{}}\0report-status ofs-delta object-format=sha1\n");
+        let expected = format!("{:04x}{line}0000", line.len() + 4);
+        let mut adv = vec![0; expected.len()];
+        child.stdout.as_mut().unwrap().read_exact(&mut adv).unwrap();
+        assert_eq!(adv, expected.as_bytes());
+        child
+    };
+    let command = |name: &str| {
+        let cmd = format!("{zero} {} {name}\0 report-status", id.trim());
+        format!("{:04x}{cmd}0000", cmd.len() + 4)
+    };
+    let send = |mut child: Child, cmd: &str, data: &[u8]| {
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(&[cmd.as_bytes(), data].concat()).unwrap();
+        drop(pipe);
+        child.wait_with_output().unwrap()
+    };
+    let topic = "refs/heads/topic";
+    let cmd = command(topic);
+    for bad in ["zzzz", "0405", "0001", "000babc", cmd.trim_end_matches('0')] {
+        let reply = send(start(topic), bad, &[]);
+        assert!(!reply.status.success());
+        assert!(reply.stdout.is_empty());
+    }
+    let mut damaged = pack.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    for bad in [
+        &[][..],
+        pack.get(..pack.len() - 1).unwrap(),
+        &damaged,
+        &[pack.as_slice(), b"x"].concat(),
+    ] {
+        let reply = send(start(topic), &cmd, bad);
+        assert!(!reply.status.success());
+        let status = String::from_utf8(reply.stdout).unwrap();
+        assert!(status.contains("unpack pack rejected\n"));
+        assert!(status.ends_with("ng refs/heads/topic unpacker error\n0000"));
+    }
+    let history = || {
+        let out = forge(&["ref-log", "repo"]).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(history(), "");
+    let held = start(topic);
+    let winner = send(start(topic), &cmd, &pack);
+    assert!(winner.status.success());
+    assert_eq!(
+        winner.stdout,
+        b"000eunpack ok\n0018ok refs/heads/topic\n0000"
     );
-    run.stdout
+    let conflict = forge(&["receive-pack", "refs/heads/topic/task", "repo"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(conflict.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("Conflict"));
+    let loser = send(held, &cmd, &pack);
+    assert!(!loser.status.success());
+    assert!(loser
+        .stdout
+        .ends_with(b"ng refs/heads/topic branch creation failed\n0000"));
+    assert_eq!(history(), format!("1 {topic} - {id}"));
+
+    // Losing the status pipe after discovery cannot roll back the commit.
+    let another = "refs/heads/another";
+    let mut broken = start(another);
+    drop(broken.stdout.take());
+    let failed = send(broken, &command(another), &pack);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("branch committed"));
+    assert_eq!(history(), format!("1 {topic} - {id}2 {another} - {id}"));
 }
 
 #[test]
