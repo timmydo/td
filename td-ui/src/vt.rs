@@ -1338,25 +1338,31 @@ pub struct Found {
 
 /// A search's query: its scalars, folded when it has no uppercase letter.
 struct Query {
-    scalars: Vec<char>,
+    scalars: [char; MAX_QUERY],
+    len: usize,
     fold: bool,
 }
 
 impl Query {
-    fn new(query: &str) -> Option<Query> {
-        let scalars: Vec<char> = query.chars().take(MAX_QUERY.saturating_add(1)).collect();
-        if scalars.is_empty() || scalars.len() > MAX_QUERY {
+    fn new(text: &str) -> Option<Query> {
+        let mut query = Query {
+            scalars: ['\0'; MAX_QUERY],
+            len: 0,
+            fold: true,
+        };
+        for scalar in text.chars() {
+            *query.scalars.get_mut(query.len)? = scalar;
+            query.len += 1;
+            query.fold &= !scalar.is_uppercase();
+        }
+        if query.len == 0 {
             return None;
         }
-        let fold = !scalars.iter().any(|scalar| scalar.is_uppercase());
-        let mut query = Query {
-            scalars: Vec::new(),
-            fold,
-        };
-        query.scalars = scalars
-            .into_iter()
-            .map(|scalar| query.fold(scalar))
-            .collect();
+        if query.fold {
+            for scalar in query.scalars.get_mut(..query.len)? {
+                *scalar = scalar.to_lowercase().next().unwrap_or(*scalar);
+            }
+        }
         Some(query)
     }
 
@@ -1367,6 +1373,15 @@ impl Query {
             scalar
         }
     }
+}
+
+/// Advance a Knuth-Morris-Pratt match, falling back to the longest
+/// matching prefix each time a scalar ends a partial match.
+fn advance(pattern: &[char], prefix: &[usize], mut matched: usize, scalar: char) -> usize {
+    while matched > 0 && pattern.get(matched) != Some(&scalar) {
+        matched = prefix.get(matched - 1).copied().unwrap_or(0);
+    }
+    matched + usize::from(pattern.get(matched) == Some(&scalar))
 }
 
 /// The text a search reads, as rows numbered from the oldest: history
@@ -1429,16 +1444,28 @@ impl<'a> Searched<'a> {
     }
 
     /// Lines as the child wrote them, each the rows a wrap joined.
-    fn lines(&self) -> Vec<(usize, usize)> {
-        let mut lines = Vec::new();
-        let mut start = 0;
-        for row in 0..self.rows {
-            if !self.wrapped(row) || row.saturating_add(1) == self.rows {
-                lines.push((start, row));
-                start = row.saturating_add(1);
-            }
-        }
-        lines
+    fn lines(&self, toward: Toward) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut rows = 0..self.rows;
+        core::iter::from_fn(move || {
+            Some(match toward {
+                Toward::Newer => {
+                    let top = rows.next()?;
+                    let mut bottom = top;
+                    while !rows.is_empty() && self.wrapped(bottom) {
+                        bottom = rows.next()?;
+                    }
+                    (top, bottom)
+                }
+                Toward::Older => {
+                    let bottom = rows.next_back()?;
+                    let mut top = bottom;
+                    while !rows.is_empty() && self.wrapped(top - 1) {
+                        top = rows.next_back()?;
+                    }
+                    (top, bottom)
+                }
+            })
+        })
     }
 }
 
@@ -1862,17 +1889,14 @@ impl Terminal {
     pub fn search(&self, query: &str, from: Option<Place>, toward: Toward) -> Option<Found> {
         let query = Query::new(query)?;
         let text = Searched::of(self);
-        let lines = text.lines();
-        let width = text.columns.max(1);
-        let mut line_text: Vec<char> = Vec::new();
-        for step in 0..lines.len() {
-            let index = match toward {
-                Toward::Older => lines.len().saturating_sub(step.saturating_add(1)),
-                Toward::Newer => step,
-            };
-            let Some(&(top, bottom)) = lines.get(index) else {
-                continue;
-            };
+        let pattern = query.scalars.get(..query.len)?;
+        let mut prefix = [0; MAX_QUERY];
+        let mut matched = 0;
+        for (index, &scalar) in pattern.iter().enumerate().skip(1) {
+            matched = advance(pattern, &prefix, matched, scalar);
+            *prefix.get_mut(index)? = matched;
+        }
+        for (top, bottom) in text.lines(toward) {
             let skip = match (toward, from) {
                 (Toward::Older, Some((line, _))) => text.place(top) > line,
                 (Toward::Newer, Some((line, _))) => text.place(bottom) < line,
@@ -1881,40 +1905,35 @@ impl Terminal {
             if skip {
                 continue;
             }
-            line_text.clear();
+            let mut best = None;
+            let mut matched = 0;
             for row in top..=bottom {
                 for column in 0..text.columns {
                     let Some(cell) = text.cell(row, column) else {
                         break;
                     };
-                    line_text.push(query.fold(cell.scalar));
-                }
-            }
-            // Every row but a line's last is a whole row wide, which is
-            // what a wrap mark requires, so a scalar's place is arithmetic.
-            let place = |at: usize| (text.place(top.saturating_add(at / width)), at % width);
-            let length = query.scalars.len();
-            let mut best: Option<Found> = None;
-            for at in 0..line_text.len().saturating_sub(length.saturating_sub(1)) {
-                if line_text.get(at..at.saturating_add(length)) != Some(query.scalars.as_slice()) {
-                    continue;
-                }
-                let found = Found {
-                    start: place(at),
-                    end: place(at.saturating_add(length).saturating_sub(1)),
-                };
-                let beyond = match (toward, from) {
-                    (Toward::Older, Some(from)) => found.start < from,
-                    (Toward::Newer, Some(from)) => found.start > from,
-                    (_, None) => true,
-                };
-                let better = match (toward, best) {
-                    (_, None) => true,
-                    (Toward::Older, Some(best)) => found.start > best.start,
-                    (Toward::Newer, Some(best)) => found.start < best.start,
-                };
-                if beyond && better {
-                    best = Some(found);
+                    matched = advance(pattern, &prefix, matched, query.fold(cell.scalar));
+                    if matched != query.len {
+                        continue;
+                    }
+                    // Every wrapped row has the current width. Only the
+                    // last row can be shorter after a resize.
+                    let at = row * text.columns + column + 1 - query.len;
+                    let start = (text.place(at / text.columns), at % text.columns);
+                    let found = Found {
+                        start,
+                        end: (text.place(row), column),
+                    };
+                    match toward {
+                        Toward::Newer if from.is_none_or(|place| start > place) => {
+                            return Some(found)
+                        }
+                        Toward::Older if from.is_none_or(|place| start < place) => {
+                            best = Some(found)
+                        }
+                        _ => {}
+                    }
+                    matched = *prefix.get(matched - 1)?;
                 }
             }
             if best.is_some() {
@@ -1970,7 +1989,7 @@ impl Terminal {
             return false;
         };
         let mut column = found.start.1;
-        for (index, wanted) in query.scalars.iter().enumerate() {
+        for (index, wanted) in query.scalars.iter().take(query.len).enumerate() {
             if index > 0 {
                 column = column.saturating_add(1);
                 if column >= text.columns {

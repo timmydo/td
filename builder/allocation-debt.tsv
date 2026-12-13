@@ -4082,9 +4082,9 @@ td-ui/src/theme_file.rs	unchecked-growth-or-clone	1
 td-ui/src/typeface.rs	heap-owner	3
 td-ui/src/typeface.rs	unchecked-growth-or-clone	12
 td-ui/src/vt.rs	allocating-constructor	4
-td-ui/src/vt.rs	allocating-conversion	11
+td-ui/src/vt.rs	allocating-conversion	10
 td-ui/src/vt.rs	allocation-macro	11
-td-ui/src/vt.rs	unchecked-growth-or-clone	14
+td-ui/src/vt.rs	unchecked-growth-or-clone	12
 td-ui/src/vt_keys.rs	allocating-conversion	1
 td-ui/src/vt_keys.rs	unchecked-growth-or-clone	6
 td-ui/src/vt_render.rs	allocating-constructor	1

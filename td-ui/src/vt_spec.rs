@@ -1718,6 +1718,36 @@ fn draining_reuses_storage_even_when_the_consumer_stops() {
 }
 
 #[test]
+fn search_finds_overlapping_prefixes_across_history_and_wraps() {
+    let mut t = Terminal::new(2, 3).unwrap();
+    t.feed("aBabaBaλaBa".as_bytes());
+    // The two matches overlap, and the second crosses onto the live grid.
+    let older = Found {
+        start: (0, 0),
+        end: (1, 1),
+    };
+    let newer = Found {
+        start: (0, 2),
+        end: (2, 0),
+    };
+    for (direction, first, next) in [(Toward::Newer, older, newer), (Toward::Older, newer, older)] {
+        assert_eq!(t.search("ababa", None, direction), Some(first));
+        assert_eq!(t.search("ababa", Some(first.start), direction), Some(next));
+        assert_eq!(t.search("ababa", Some(next.start), direction), None);
+        assert!(t.still_matches("ababa", next));
+        assert_eq!(
+            t.search("abaλaba", None, direction),
+            Some(Found {
+                start: (1, 1),
+                end: (3, 1)
+            })
+        );
+    }
+    t.feed(b"\r\nabc");
+    assert_eq!(t.search("a abc", None, Toward::Newer), None);
+}
+
+#[test]
 fn the_reply_and_its_boundary_are_admitted_together() {
     for attempts in 0..2 {
         let mut t = Terminal::new(1, 1).unwrap();

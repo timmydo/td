@@ -933,8 +933,10 @@ about mid-view, or as low as still shows its last. The text searched
 primary, its history: one line per line the child wrote, its wrapped
 rows joined by their marks, so a match can span a wrap, each row read
 only as wide as the screen. A search reads every cell it passes, so the
-history's text ceiling (1,048,576 cells) bounds one search's work and the
-memory it joins a line into, however few cells history keeps. The
+history's text ceiling (1,048,576 cells) bounds how much history it
+scans. It streams each logical line through a prefix matcher using
+fixed storage for the 256 query scalars and their prefix lengths.
+Wraps carry a partial match across rows. Hard breaks reset it. The
 alternate screen is searched alone, at the live view, as foot's has no
 scrollback. A query with no uppercase letter matches either case, each
 scalar folded on its own as foot's `towlower` does. Matches are placed in a
