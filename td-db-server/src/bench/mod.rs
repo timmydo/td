@@ -10,7 +10,8 @@
 //! `trigram` (text
 //! trigram extraction and posting intersection), `commit` (engine
 //! commit latency and throughput against group size, sealing, device
-//! sync, writer stall from cache misses, checkpoint throughput),
+//! sync, the cache's hit path for a program and a snapshot, writer
+//! stall from cache misses, checkpoint throughput),
 //! `recovery` (recovery time against log volume), `grow` (a growth's
 //! fill against its slice, commits beside a fill, and the publishing
 //! checkpoint), `scale` (the free set of a 1 TiB store on a sparse

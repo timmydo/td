@@ -30,6 +30,8 @@ const CASES: &[&str] = &[
     "commit/group of 64, its sync",
     "commit/group of 64, beside its sync",
     "commit/checkpoint",
+    "commit/a program's cached get",
+    "commit/a snapshot's cached get",
     "commit/device sync",
     "commit/16 puts, cached",
     "commit/16 puts, scattered",

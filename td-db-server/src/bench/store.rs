@@ -1,7 +1,8 @@
 //! The engine's cases, on store files of their own (DESIGN.md §20):
 //! commit latency and throughput against group size, what a group
-//! seals, device sync latency, the writer's stall from cache misses,
-//! checkpoint throughput, recovery time against log volume, and a
+//! seals, device sync latency, the cache's hit path for a program and
+//! a snapshot, the writer's stall from cache misses, checkpoint
+//! throughput, recovery time against log volume, and a
 //! growth's fill against its slice and the commits beside it.
 
 use super::{at, per_second, ps, Bench, Capacity, Fail, Ps, Rng, Samples, Summary};
@@ -11,12 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use td_db::cache::{Cache, DEFAULT_FRAMES, MIN_FRAMES};
 use td_db::db::{Db, DbConfig, SLICE_BLOCKS};
-use td_db::engine::{min_grow, Engine, GroupOutcome, Grow, Outcome, Request, TxnRequest};
+use td_db::engine::{min_grow, Abort, Engine, GroupOutcome, Grow, Outcome, Request, TxnRequest};
 use td_db::freeset::Layout;
 use td_db::io::{Clock, FileStorage, IoError, Storage, SystemClock};
 use td_db::layout::BLOCK;
 use td_db::log::Op;
-use td_db::txn::Ops;
+use td_db::page::INLINE_MAX;
+use td_db::txn::{Ops, Program, Stop, Tx};
 
 /// The bench's one tree.
 const TREE: u32 = td_db::engine::FIRST_USER_TREE;
@@ -449,11 +451,136 @@ pub(crate) fn commit(b: &mut Bench<'_>) -> Result<(), Fail> {
                 per_second(mib, c.median)
             ),
         )?;
+        hits(b, &mut e, &m, &mut rng, rows, value.len())?;
     }
     drop(m);
     remove(path);
     sync(b)?;
     stall(b, h128)
+}
+
+/// Gets one hit-path sample makes.
+const GETS: usize = 4096;
+
+/// A program of gets of cached rows that aborts at its end, so its
+/// group commits nothing and syncs nothing: the writer's hit path.
+struct Gets<'k> {
+    keys: &'k [[u8; KEY]],
+    len: usize,
+}
+
+impl Program for Gets<'_> {
+    fn run(&self, tx: &mut Tx<'_>) -> Result<(), Stop> {
+        let mut found = 0u64;
+        for k in self.keys {
+            if tx.get(TREE, k, |v| v.len())? == Some(self.len) {
+                found += 1;
+            }
+        }
+        if found != self.keys.len() as u64 {
+            return Err(Stop::Abort(Abort::Constraint { call: 0, code: 2 }));
+        }
+        Err(Stop::Abort(Abort::Constraint { call: 0, code: 1 }))
+    }
+}
+
+/// [`GETS`] gets of `keys`, each `len` bytes, through one snapshot as a
+/// query's page reads (its age judged once, the tree's root read once,
+/// each value copied into the caller's `buf`): how long they took.
+fn snapshot_gets(e: &Eng<'_>, keys: &[[u8; KEY]], len: usize, buf: &mut [u8]) -> Result<u64, Fail> {
+    let snap = e.snapshot().map_err(|e| Fail::Store("a snapshot", e))?;
+    let reader = snap.within().map_err(|e| Fail::Store("a reader", e))?;
+    let tree = reader
+        .tree(TREE)
+        .map_err(|e| Fail::Store("the tree", e))?
+        .ok_or(Fail::Wrong("the bench tree"))?;
+    let t = Instant::now();
+    let mut found = 0usize;
+    for k in keys {
+        let got = reader
+            .get_into(&tree, k, buf)
+            .map_err(|e| Fail::Store("a snapshot get", e))?;
+        found += usize::from(got == Some(len));
+    }
+    let took = ps(t.elapsed());
+    if found != keys.len() {
+        return Err(Fail::Wrong("a snapshot's cached gets"));
+    }
+    Ok(took)
+}
+
+/// The cache's hit path, per get: a program's (the writer's) and a
+/// snapshot's, over [`GETS`] rows of `len` bytes of the populated tree,
+/// all cached by an untimed snapshot pass first; a storage read while
+/// either is timed fails the run.
+fn hits(
+    b: &mut Bench<'_>,
+    e: &mut Eng<'_>,
+    m: &Metered,
+    rng: &mut Rng,
+    rows: u64,
+    len: usize,
+) -> Result<(), Fail> {
+    let mut keys = [[0u8; KEY]; GETS];
+    for k in keys.iter_mut() {
+        *k = key(rng.below(rows));
+    }
+    // The server's query reads into a buffer of its own, as here.
+    let mut buf = [0u8; INLINE_MAX];
+    snapshot_gets(e, &keys, len, &mut buf)?;
+    let prog = Gets { keys: &keys, len };
+    let epoch = e.superblock().store_epoch;
+    let samples = b.pick(300, 2);
+    let mut writer = Samples::new(b.budget, samples)?;
+    let before = m.now();
+    for _ in 0..samples {
+        let now = e.db().clock().wall_ms().max(e.published().now_ms);
+        let req = Request::Txn(TxnRequest {
+            role: ROLE,
+            op_id: [0; 16],
+            epoch,
+            expires_ms: u64::try_from(now).unwrap_or(0) + 3_600_000,
+            schema_version: 0,
+            statements: &[],
+            request: &[],
+            deadline_ns: u64::MAX,
+            program: &prog,
+        });
+        let t = Instant::now();
+        let r = e
+            .run_group(&[req])
+            .map_err(|e| Fail::Store("a group of gets", e))?;
+        let took = ps(t.elapsed());
+        if r.results() != [Outcome::Aborted(Abort::Constraint { call: 0, code: 1 })] {
+            return Err(Fail::Wrong("a program of cached gets"));
+        }
+        writer.ps(took / GETS as u64)?;
+    }
+    if m.now().since(before).reads != 0 {
+        return Err(Fail::Wrong("a program's cached gets read storage"));
+    }
+    let w = writer.summary();
+    b.report.row(
+        format_args!("commit/a program's cached get"),
+        &w,
+        format_args!("{GETS} gets in one program, which aborts"),
+    )?;
+    let mut reader = Samples::new(b.budget, samples)?;
+    let before = m.now();
+    for _ in 0..samples {
+        // A snapshot a sample, taken untimed: one lives a pass, far
+        // inside its age limit.
+        reader.ps(snapshot_gets(e, &keys, len, &mut buf)? / GETS as u64)?;
+    }
+    if m.now().since(before).reads != 0 {
+        return Err(Fail::Wrong("a snapshot's cached gets read storage"));
+    }
+    let r = reader.summary();
+    b.report.row(
+        format_args!("commit/a snapshot's cached get"),
+        &r,
+        format_args!("{GETS} gets through one snapshot's reader"),
+    )
 }
 
 /// H128 of one block, in picoseconds, for the sealing estimate.

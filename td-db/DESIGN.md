@@ -6158,7 +6158,12 @@ tails for:
   its connection; intersection of sorted `u32` lists by merge,
   galloping and block, across length ratios;
 - commit latency and throughput against group size; device sync
-  latency; writer stall from cache misses;
+  latency; writer stall from cache misses; the cache's hit path, per
+  get, for a program of 4,096 cached gets that aborts (the writer's)
+  and for 4,096 gets through a snapshot's reader as a query's page
+  reads, its age judged once, the tree's root read once and each value
+  copied into a reused buffer (a reader's), each pass after an untimed
+  warming one and refused should it read storage;
 - td-mta shapes: receive one 75 KiB message (blob and its trigram
   set, a dozen rows, receipt); a 128-row keyset page; a body read of
   eight 64 KiB chunks; a 256-row flag update; route claim and
