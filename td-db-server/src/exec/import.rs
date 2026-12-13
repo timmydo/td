@@ -18,7 +18,6 @@ use std::cell::{Cell, RefCell};
 use td_db::engine::Abort;
 use td_db::error::Error;
 use td_db::key::{self, KEY_COLUMNS};
-use td_db::page::INLINE_MAX;
 use td_db::row::RowSchema;
 use td_db::txn::{Program, Stop, Tx};
 use td_db::types::{Value, TABLE_COLUMNS};
@@ -181,12 +180,6 @@ impl Executor<'_> {
                 rest.get_mut(kl..).ok_or(fault)?,
             )
             .map_err(|_| (Why::Whole("a row its table cannot hold"), Some(shown)))?;
-        // Overflow chains are not built: the engine refuses a row past
-        // a page's inline bound, which is said here by its table, row
-        // and key (DESIGN.md §17).
-        if kl.saturating_add(vl) > INLINE_MAX {
-            return Err((Why::Whole("a row past a page's inline bound"), Some(shown)));
-        }
         let mut at = kl + vl;
         for v in target.iter().take(tbl.columns.len as usize) {
             if let Value::Blob(id) = v {

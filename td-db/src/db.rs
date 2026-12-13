@@ -1161,7 +1161,10 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
     }
 
     /// Run `f` on the value of `key` in `tree`; `f` runs with no lock
-    /// held.
+    /// held. Its cell must hold the value inline, key plus value at most
+    /// [`INLINE_MAX`] bytes: [`get_into`](Self::get_into) reads any.
+    ///
+    /// [`INLINE_MAX`]: crate::page::INLINE_MAX
     pub fn get<R>(
         &self,
         tree: u32,
@@ -1173,6 +1176,17 @@ impl<'d, S: Storage, C: Clock> Snapshot<'d, S, C> {
                 .info(cache, tree)?
                 .ok_or(Error::Invalid("unknown tree"))?;
             btree::get(cache, info.root, key, f)
+        })
+    }
+
+    /// Copy the value of `key` in `tree` into `out`, its overflow pages
+    /// included (DESIGN.md §8): its length, `None` if absent.
+    pub fn get_into(&self, tree: u32, key: &[u8], out: &mut [u8]) -> Result<Option<usize>, Error> {
+        self.read(|cache| {
+            let info = self
+                .info(cache, tree)?
+                .ok_or(Error::Invalid("unknown tree"))?;
+            btree::get_into(cache, info.root, key, None, out)
         })
     }
 
@@ -1296,7 +1310,10 @@ impl<'s, 'd, S: Storage, C: Clock> Reader<'s, 'd, S, C> {
     }
 
     /// Run `f` on the value of `key` in `t`; `f` runs with no lock
-    /// held.
+    /// held. Its cell must hold the value inline, key plus value at most
+    /// [`INLINE_MAX`] bytes: [`get_into`](Self::get_into) reads any.
+    ///
+    /// [`INLINE_MAX`]: crate::page::INLINE_MAX
     pub fn get<R>(
         &self,
         t: &Tree,
@@ -1309,6 +1326,17 @@ impl<'s, 'd, S: Storage, C: Clock> Reader<'s, 'd, S, C> {
         let root = self.root(t)?;
         let snap = self.snap;
         snap.settle_with(self.age, btree::get(&snap.db.cache, root, key, f))
+    }
+
+    /// Copy the value of `key` in `t` into `out`, its overflow pages
+    /// included (DESIGN.md §8): its length, `None` if absent. A value
+    /// longer than `out` is `Invalid`.
+    pub fn get_into(&self, t: &Tree, key: &[u8], out: &mut [u8]) -> Result<Option<usize>, Error> {
+        self.snap.admit(self.age)?;
+        let root = self.root(t)?;
+        let snap = self.snap;
+        let got = btree::get_into(&snap.db.cache, root, key, None, out);
+        snap.settle_with(self.age, got)
     }
 
     /// A cursor over `t`, checking as this reader does.
@@ -1359,6 +1387,20 @@ impl<S: Storage, C: Clock> SnapshotCursor<'_, '_, S, C> {
         let cursor = &mut self.cursor;
         self.snap
             .read_with(self.age, |cache| cursor.next(cache, budget, f))
+    }
+
+    /// [`next`](Self::next), each value copied into `value` first, one
+    /// in overflow pages included, as [`Cursor::next_into`].
+    pub fn next_into(
+        &mut self,
+        budget: &mut Budget,
+        value: &mut [u8],
+        f: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<Step, Error> {
+        let cursor = &mut self.cursor;
+        self.snap.read_with(self.age, |cache| {
+            cursor.next_into(cache, budget, None, value, f)
+        })
     }
 }
 

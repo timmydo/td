@@ -10,8 +10,10 @@ use crate::layout::{Pointer, BLOCK64, SECTOR};
 pub const MAGIC: &[u8; 8] = b"TDDBSUP1";
 /// Bumped whenever the store may hold what an earlier build would
 /// misread (DESIGN.md §3): 2 lets a receipt list 520 statements, which
-/// a build of format 1 reads as corrupt.
-pub const FORMAT: u32 = 2;
+/// a build of format 1 reads as corrupt; 3 adds overflow values and the
+/// directory's count of their pages, which a build of format 2 reads
+/// as corrupt.
+pub const FORMAT: u32 = 3;
 /// Bytes of a superblock copy that carry data; the rest of its block is
 /// zero and never read.
 pub const LEN: usize = SECTOR;

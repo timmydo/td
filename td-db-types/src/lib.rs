@@ -1,7 +1,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 //! td-db's column types and the worst-case widths their encodings take
-//! (`td-db/DESIGN.md` §9, §13), the tallest tree (§8), and the borrowed
+//! (`td-db/DESIGN.md` §9, §13), the tallest tree and the overflow
+//! pages a long value takes (§8), and the borrowed
 //! [`Value`] of a column, a parameter or a result item: the one
 //! definition the engine's codec and B+tree, td-db-client's schema
 //! compiler and wire codec, td-db-plan's bounds and td-db-server's
@@ -22,8 +23,41 @@ pub const BLOB_ID: usize = 32;
 /// row schema holds only the non-key ones and is held to this alone;
 /// the schema compiler enforces the sum.
 pub const TABLE_COLUMNS: usize = 64;
-/// The tallest tree: a get reads at most this many pages.
+/// The tallest tree: a get reads at most this many pages, and the
+/// value's overflow pages ([`overflow_pages`]).
 pub const MAX_HEIGHT: usize = 8;
+/// A leaf key plus its inline value at most (DESIGN.md §8). A longer
+/// value keeps a head inline and the rest in overflow pages.
+pub const INLINE_MAX: usize = 4000;
+/// The value bytes one overflow page holds: a block less its header.
+pub const OVERFLOW_PAGE: usize = 8192 - 48;
+/// The most overflow pages one value takes: a [`ROW_MAX`] value under
+/// a [`KEY_MAX`] key.
+pub const OVERFLOW_PAGES: usize = 8;
+/// An overflow cell's value bytes besides its head: `total:u32` and
+/// room for [`OVERFLOW_PAGES`] pointers of 24 bytes.
+const OVERFLOW_FIXED: usize = 4 + 24 * OVERFLOW_PAGES;
+
+/// The head an overflow value under a key of `klen` bytes keeps inline:
+/// what the inline limit leaves beside the key and the cell's fixed
+/// part.
+pub const fn overflow_head(klen: usize) -> usize {
+    INLINE_MAX.saturating_sub(klen.saturating_add(OVERFLOW_FIXED))
+}
+
+/// The overflow pages a value of `vlen` bytes under a key of `klen`
+/// takes: none when the two fit [`INLINE_MAX`], else the bytes past
+/// its head in whole pages, the last one partial.
+pub const fn overflow_pages(klen: usize, vlen: usize) -> usize {
+    if klen.saturating_add(vlen) <= INLINE_MAX {
+        0
+    } else {
+        vlen.saturating_sub(overflow_head(klen))
+            .div_ceil(OVERFLOW_PAGE)
+    }
+}
+
+const _: () = assert!(overflow_pages(KEY_MAX, ROW_MAX) == OVERFLOW_PAGES);
 
 /// A column type. Bounds are in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +206,27 @@ pub fn row_max_len(fields: impl IntoIterator<Item = Type>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflow_pages_hold_a_value_past_its_head() {
+        assert_eq!(overflow_pages(3, INLINE_MAX - 3), 0);
+        assert_eq!(overflow_pages(3, INLINE_MAX - 2), 1);
+        assert_eq!(overflow_head(3), INLINE_MAX - 3 - 196);
+        let head = overflow_head(10);
+        assert_eq!(overflow_pages(10, head + OVERFLOW_PAGE), 1);
+        assert_eq!(overflow_pages(10, head + OVERFLOW_PAGE + 1), 2);
+        assert_eq!(overflow_pages(10, ROW_MAX), 8);
+        assert_eq!(overflow_pages(KEY_MAX, ROW_MAX), OVERFLOW_PAGES);
+        // The cell keeps its key, head and pointers within the limit.
+        for klen in [0, 1, 500, KEY_MAX] {
+            for vlen in [INLINE_MAX - klen + 1, 16_384, ROW_MAX] {
+                let n = overflow_pages(klen, vlen);
+                assert!(klen + 4 + 24 * n + overflow_head(klen) <= INLINE_MAX);
+                assert!(overflow_head(klen) + n * OVERFLOW_PAGE >= vlen);
+                assert!(overflow_head(klen) + (n - 1) * OVERFLOW_PAGE < vlen);
+            }
+        }
+    }
 
     #[test]
     fn bounds() {

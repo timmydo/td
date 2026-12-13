@@ -31,7 +31,7 @@ use crate::log::{
     MAX_RESULT, MAX_TXN_PAYLOAD, PROBE, SECTOR64, TXN_FIXED,
 };
 use crate::overlay::{IdTable, Overlay};
-use crate::page::{Node, INLINE_MAX};
+use crate::page::{overflow_pages, Entry, Node, INLINE_MAX, OVERFLOW_PAGES, VALUE_MAX};
 use crate::receipt::{
     self, Head, Status, DAY_MS, GRACE_MS, MAINTENANCE_RECEIPTS, MAX_STATEMENTS, NO_OP_ID,
 };
@@ -66,9 +66,11 @@ pub const CHECKPOINT_INTERVAL_NS: u64 = 60_000_000_000;
 /// damaged (DESIGN.md §7).
 pub const RECOVERY_RETRIES: u32 = 3;
 
-/// The most blocks and pinned frames one put or delete takes, and the
-/// most release runs it queues.
+/// The most blocks and pinned frames one put or delete takes for its
+/// path, one put with its value's overflow pages, and the most release
+/// runs either queues.
 const OP_BLOCKS: u64 = btree::OP_BLOCKS;
+const PUT_BLOCKS: u64 = btree::PUT_BLOCKS;
 const OP_RELEASES: u64 = btree::OP_RELEASES as u64;
 /// Distinct trees one group may touch, created and dropped included.
 const GROUP_TREES: usize = 2 * MAX_TREES as usize;
@@ -96,9 +98,12 @@ pub struct TreeInfo {
     pub rows: u64,
     pub pages: u64,
     pub bytes: u64,
+    /// Of `pages`, those holding overflow values (DESIGN.md §8): a
+    /// drop reads the tree's leaves for them only when there are any.
+    pub overflow: u64,
 }
 
-const DIR_VALUE: usize = 50;
+const DIR_VALUE: usize = 58;
 
 impl TreeInfo {
     pub const fn empty(kind: u8) -> Self {
@@ -108,6 +113,7 @@ impl TreeInfo {
             rows: 0,
             pages: 0,
             bytes: 0,
+            overflow: 0,
         }
     }
 
@@ -119,6 +125,7 @@ impl TreeInfo {
         let _ = put_u64(&mut v, 26, self.rows);
         let _ = put_u64(&mut v, 34, self.pages);
         let _ = put_u64(&mut v, 42, self.bytes);
+        let _ = put_u64(&mut v, 50, self.overflow);
         v
     }
 
@@ -138,6 +145,7 @@ impl TreeInfo {
             rows: u64_at(v, 26).ok_or(bad)?,
             pages: u64_at(v, 34).ok_or(bad)?,
             bytes: u64_at(v, 42).ok_or(bad)?,
+            overflow: u64_at(v, 50).ok_or(bad)?,
         })
     }
 }
@@ -420,7 +428,7 @@ fn check_kv(key: &[u8], value: Option<&[u8]>) -> Result<(), Error> {
     if key.len() > KEY_MAX {
         return Err(Error::Invalid("key too long"));
     }
-    if value.is_some_and(|v| key.len().saturating_add(v.len()) > INLINE_MAX) {
+    if value.is_some_and(|v| v.len() > VALUE_MAX) {
         return Err(Error::Invalid("value too large"));
     }
     Ok(())
@@ -750,6 +758,9 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// [`Self::validate_blobs`]'s scratch: a position per blob change.
     blob_order: Vec<u16>,
     cursors: Vec<Slot>,
+    /// A value of [`VALUE_MAX`] for each cursor's row read ahead, and
+    /// one for a get's: a value in overflow pages is read whole.
+    values: Vec<u8>,
     run: RunState,
     /// What each member of a discarded group wrote and answered, to
     /// hold its re-application to.
@@ -990,6 +1001,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 }
                 v
             },
+            values: td_alloc::filled_vec(admission, (MAX_CURSORS + 1) * VALUE_MAX, 0)?,
             run: RunState::new(),
             reapplied: [H128::ZERO; GROUP_MAX],
             txn_changed: false,
@@ -2512,7 +2524,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     n => held
                         .saturating_sub(self.txn_held)
                         .div_ceil(n)
-                        .clamp(1, OP_BLOCKS),
+                        .clamp(1, PUT_BLOCKS),
                 };
                 let rest = self
                     .txn_ops
@@ -2614,16 +2626,17 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 check_kv(key, Some(value))?;
                 let (i, t) = self.existing(tree)?;
                 if guard {
-                    self.guard(OP_BLOCKS, OP_RELEASES)?;
+                    self.guard(btree::put_blocks(key.len(), value.len()), OP_RELEASES)?;
                 }
                 self.writer.set_tree(tree);
-                let old = self.writer.get(t.info.root, key, <[u8]>::len)?;
+                let old = self.writer.value_len(t.info.root, key)?;
                 let used = self.db.free_set()?.used();
                 let root = self
                     .writer
                     .put(&mut *self.db.free_set()?, t.info.root, key, value)?;
                 let delta = self.db.free_set()?.used().wrapping_sub(used);
                 let gained = (key.len() + value.len()) as u64;
+                let pages = overflow_pages(key.len(), value.len()) as u64;
                 let entry = self.touched_mut(i)?;
                 entry.info.root = root;
                 entry.info.pages = entry.info.pages.wrapping_add(delta);
@@ -2631,10 +2644,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     Some(old) => {
                         let lost = (key.len() + old) as u64;
                         entry.info.bytes = entry.info.bytes.saturating_sub(lost) + gained;
+                        let gone = overflow_pages(key.len(), old) as u64;
+                        entry.info.overflow = entry.info.overflow.saturating_sub(gone) + pages;
                     }
                     None => {
                         entry.info.rows += 1;
                         entry.info.bytes += gained;
+                        entry.info.overflow += pages;
                     }
                 }
                 self.mark_changed(i)
@@ -2646,7 +2662,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     self.guard(OP_BLOCKS, OP_RELEASES)?;
                 }
                 self.writer.set_tree(tree);
-                let old = self.writer.get(t.info.root, key, <[u8]>::len)?;
+                let old = self.writer.value_len(t.info.root, key)?;
                 let used = self.db.free_set()?.used();
                 let (root, existed) =
                     self.writer
@@ -2658,6 +2674,8 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                 if let (true, Some(old)) = (existed, old) {
                     entry.info.rows = entry.info.rows.saturating_sub(1);
                     entry.info.bytes = entry.info.bytes.saturating_sub((key.len() + old) as u64);
+                    let gone = overflow_pages(key.len(), old) as u64;
+                    entry.info.overflow = entry.info.overflow.saturating_sub(gone);
                 }
                 self.mark_changed(i)
             }
@@ -2803,7 +2821,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     self.guard(0, 0)?;
                 }
                 self.txn_changed = true;
-                self.drop_pages(t.info.root)?;
+                self.drop_pages(t.info.root, t.info.overflow > 0)?;
                 let entry = self.touched_mut(i)?;
                 entry.exists = false;
                 entry.info = TreeInfo::empty(t.info.kind);
@@ -2815,9 +2833,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     /// Give up every page of a tree: the group's own are freed at once,
     /// sealed ones bulk-released after the group, so a tree of any size
-    /// can be dropped. Only internal pages are read; post-order, so a
-    /// parent is read before it is retired.
-    fn drop_pages(&mut self, root: Root) -> Result<(), Error> {
+    /// can be dropped. Only internal pages are read, and the leaves of
+    /// a tree holding `overflow` values, for their pages; post-order,
+    /// so a parent is read before it is retired.
+    fn drop_pages(&mut self, root: Root, overflow: bool) -> Result<(), Error> {
         if root.is_empty() {
             return Ok(());
         }
@@ -2826,7 +2845,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let mut depth: usize = 0;
         let top = usize::from(root.height) - 1;
         if top == 0 {
-            return self.retire(root.ptr, commit);
+            return self.retire_leaf(root.ptr, commit, overflow);
         }
         *stack.get_mut(0).ok_or(Error::Invalid("tree height"))? = (root.ptr, top, 0);
         depth += 1;
@@ -2843,7 +2862,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                         s.2 += 1;
                     }
                     if level == 1 {
-                        self.retire(c, commit)?;
+                        self.retire_leaf(c, commit, overflow)?;
                     } else {
                         *stack
                             .get_mut(depth)
@@ -2875,6 +2894,47 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         } else {
             self.cache.read(ptr, Kind::Internal, run)?
         }
+    }
+
+    /// [`retire`](Self::retire) a leaf, and with `overflow` the overflow
+    /// pages its cells name: the group's own, unsealed, freed at once,
+    /// sealed ones released as the leaf is.
+    fn retire_leaf(&mut self, ptr: Pointer, commit: u64, overflow: bool) -> Result<(), Error> {
+        if overflow {
+            let leaf = self.scratch.first_mut().ok_or(Error::Invalid("scratch"))?;
+            if unsealed_ptr(ptr) {
+                self.cache.read_unsealed(ptr.address, |b| *leaf = *b)?;
+            } else {
+                self.cache.read(ptr, Kind::Leaf, |b| *leaf = *b)?;
+            }
+            let n = Node::decode(leaf)?;
+            if !n.is_leaf() {
+                return Err(Error::corrupt("tree level", n.address()));
+            }
+            // A page of the group is freed unwritten, a sealed one
+            // released as the leaf is.
+            for i in 0..n.count() {
+                let mut ptrs = [Pointer::NULL; OVERFLOW_PAGES];
+                let pages = {
+                    let leaf = self.scratch.first().ok_or(Error::Invalid("scratch"))?;
+                    match Node::decode(leaf)?.entry(i)? {
+                        Entry::Inline(_) => 0,
+                        Entry::Overflow(o) => {
+                            for (j, p) in ptrs.iter_mut().enumerate().take(o.pages()) {
+                                *p = o
+                                    .page(j)
+                                    .ok_or(Error::corrupt("overflow pointer", ptr.address))?;
+                            }
+                            o.pages()
+                        }
+                    }
+                };
+                for &p in ptrs.iter().take(pages) {
+                    self.retire(p, commit)?;
+                }
+            }
+        }
+        self.retire(ptr, commit)
     }
 
     fn retire(&mut self, ptr: Pointer, commit: u64) -> Result<(), Error> {
@@ -4200,6 +4260,10 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             return Err((self.fail(e), alone));
         }
         if self.writer.in_group() {
+            #[cfg(test)]
+            {
+                self.discards += 1;
+            }
             let undone = self
                 .discard_writer()
                 .and_then(|()| self.group_ended())
@@ -4458,6 +4522,16 @@ pub fn read_logged(
     }
 }
 
+/// Cursor slot `slot`'s value buffer of [`VALUE_MAX`] in `values`.
+fn slot_value(values: &mut [u8], slot: usize) -> Result<&mut [u8], Error> {
+    let at = slot
+        .checked_mul(VALUE_MAX)
+        .ok_or(Error::Invalid("cursor"))?;
+    values
+        .get_mut(at..at.saturating_add(VALUE_MAX))
+        .ok_or(Error::Invalid("cursor"))
+}
+
 /// A running transaction's calls (DESIGN.md §12). Each checks the stop
 /// and the deadline first; a failure stops the transaction for good.
 impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
@@ -4514,9 +4588,16 @@ impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
         if fresh {
             return Ok(false);
         }
+        let out = self
+            .values
+            .get_mut(MAX_CURSORS * VALUE_MAX..)
+            .ok_or(Error::Invalid("value buffer"))?;
         let found = self
             .writer
-            .get_within(root, key, Some(&self.run.reads), |v| f(v))?;
+            .get_into(root, key, Some(&self.run.reads), out)?;
+        if let Some(n) = found {
+            f(out.get(..n).unwrap_or_default());
+        }
         Ok(found.is_some())
     }
 
@@ -4580,20 +4661,24 @@ impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
                     rows: 1,
                     pages: u64::MAX,
                 };
-                let (pk, pv) = (&mut c.peek_key, &mut c.peek_value);
+                let pk = &mut c.peek_key;
+                let pv = slot_value(&mut self.values, tc.slot)?;
                 let mut got = None;
                 // Stopped after the row: the next leaf is read when
                 // asked for, not ahead.
-                c.base
-                    .next_within(self.cache, &mut budget, Some(&self.run.reads), |k, v| {
-                        if let (Some(dk), Some(dv)) = (pk.get_mut(..k.len()), pv.get_mut(..v.len()))
-                        {
+                c.base.next_into(
+                    self.cache,
+                    &mut budget,
+                    Some(&self.run.reads),
+                    pv,
+                    |k, v| {
+                        if let Some(dk) = pk.get_mut(..k.len()) {
                             dk.copy_from_slice(k);
-                            dv.copy_from_slice(v);
                             got = Some((k.len(), v.len()));
                         }
                         false
-                    })?;
+                    },
+                )?;
                 match got {
                     Some((kl, vl))
                         if c.to.admits(c.peek_key.get(..kl).unwrap_or_default(), c.dir) =>
@@ -4632,7 +4717,9 @@ impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
             if from_tree {
                 let (kl, vl) = c.peek.take().ok_or(Error::Invalid("cursor"))?;
                 let key = c.peek_key.get(..kl).unwrap_or_default();
-                let value = c.peek_value.get(..vl).unwrap_or_default();
+                let value = slot_value(&mut self.values, tc.slot)?
+                    .get(..vl)
+                    .unwrap_or_default();
                 f(key, value);
                 if let Some(d) = c.last_key.get_mut(..kl) {
                     d.copy_from_slice(key);
@@ -5365,9 +5452,10 @@ mod tests {
     fn try_rows_at(snap: &Snap<'_>, tree: u32) -> Result<Rows, Error> {
         let mut c = snap.cursor(tree, Direction::Forward, Start::Edge)?;
         let mut out = Rows::new();
+        let mut value = vec![0u8; VALUE_MAX];
         loop {
             let mut b = Budget { rows: 37, pages: 5 };
-            let step = c.next(&mut b, |k, v| {
+            let step = c.next_into(&mut b, &mut value, |k, v| {
                 out.insert(k.to_vec(), v.to_vec());
                 true
             })?;
@@ -5418,9 +5506,30 @@ mod tests {
                 for i in 0..node.count() {
                     stack.push((node.child(i).unwrap(), level - 1));
                 }
+                continue;
+            }
+            for i in 0..node.count() {
+                if let Entry::Overflow(o) = node.entry(i).unwrap() {
+                    for j in 0..o.pages() {
+                        let p = o.page(j).unwrap();
+                        let page = cache.read(p, Kind::Overflow, |b| *b).unwrap();
+                        verify(&page, p, Kind::Overflow).unwrap();
+                        let bytes = crate::page::overflow_bytes(&page).unwrap();
+                        assert_eq!(bytes.len(), o.page_len(j));
+                        pages.push(p.address);
+                    }
+                }
             }
         }
         pages
+    }
+
+    /// The overflow pages of the rows of `rows` under keys of their
+    /// lengths.
+    fn overflow_of(rows: &Rows) -> u64 {
+        rows.iter()
+            .map(|(k, v)| overflow_pages(k.len(), v.len()) as u64)
+            .sum()
     }
 
     /// The structural oracle: every page verifies, the directory's
@@ -5449,6 +5558,7 @@ mod tests {
             assert_eq!(r.len() as u64, info.rows, "tree {tree} rows");
             let bytes: usize = r.iter().map(|(k, v)| k.len() + v.len()).sum();
             assert_eq!(bytes as u64, info.bytes, "tree {tree} bytes");
+            assert_eq!(overflow_of(&r), info.overflow, "tree {tree} overflow");
             for a in pages {
                 mark(a);
             }
@@ -5534,6 +5644,7 @@ mod tests {
             rows: 5,
             pages: 6,
             bytes: 7,
+            overflow: 2,
         };
         assert_eq!(TreeInfo::decode(&info.encode()), Ok(info));
         let mut bad = info.encode();
@@ -5541,7 +5652,7 @@ mod tests {
         assert!(TreeInfo::decode(&bad).is_err());
         bad[24] = 9;
         assert!(TreeInfo::decode(&bad).is_err());
-        assert!(TreeInfo::decode(&bad[..49]).is_err());
+        assert!(TreeInfo::decode(&bad[..57]).is_err());
     }
 
     #[test]
@@ -5594,7 +5705,7 @@ mod tests {
             vec![O::Put(DIRECTORY, b"k".to_vec(), b"v".to_vec())],
             vec![O::Drop(17)],
             vec![O::Put(16, vec![0; KEY_MAX + 1], b"v".to_vec())],
-            vec![O::Put(16, b"k".to_vec(), vec![0; INLINE_MAX])],
+            vec![O::Put(16, b"k".to_vec(), vec![0; VALUE_MAX + 1])],
             vec![O::Drop(16), O::Put(16, b"k".to_vec(), b"v".to_vec())],
         ];
         for ops in bad {
@@ -6728,6 +6839,7 @@ mod tests {
                 reqs
             })
             .collect();
+        let mut value = vec![0u8; VALUE_MAX];
         crate::cache::tests::exhaust_setup(&memory);
         let held = memory.used();
         for (i, g) in recs.iter().enumerate() {
@@ -6751,7 +6863,7 @@ mod tests {
             snap.tree_info(17).unwrap();
             if let Some(c) = cursor.as_mut() {
                 let mut b = Budget { rows: 10, pages: 4 };
-                c.next(&mut b, |_, _| true).unwrap();
+                c.next_into(&mut b, &mut value, |_, _| true).unwrap();
             }
         }
         assert_eq!(memory.used(), held);
@@ -7027,10 +7139,10 @@ mod tests {
         }
         e.checkpoint().unwrap();
         // Each op needs release room for the directory updates its
-        // group owes: 50 runs with one changed tree, 74 with two, 98
+        // group owes: 66 runs with one changed tree, 98 with two, 130
         // with three. Room for one: the second tree is refused at once.
         let pending = e.free_set().unwrap().pending_releases();
-        e.free_set().unwrap().cap_release_queue(pending + 60);
+        e.free_set().unwrap().cap_release_queue(pending + 80);
         let put = |tag, tree: u32| T {
             tag,
             ops: vec![O::Put(tree, vec![tag], vec![tag; 10])],
@@ -7042,7 +7154,7 @@ mod tests {
         apply(&mut model, &put(1, 16));
         // Room for two: the third is refused part way through `both`.
         let pending = e.free_set().unwrap().pending_releases();
-        e.free_set().unwrap().cap_release_queue(pending + 90);
+        e.free_set().unwrap().cap_release_queue(pending + 110);
         let both = T {
             tag: 4,
             ops: vec![O::Put(17, vec![4], vec![4]), O::Put(18, vec![4], vec![4])],
@@ -7385,9 +7497,10 @@ mod tests {
                 let tree = want.trees().next().map_or(16, |(id, _)| id);
                 let mut part = Rows::new();
                 let mut cursor = snap.cursor(tree, Direction::Forward, Start::Edge).ok();
+                let mut value = vec![0u8; VALUE_MAX];
                 if let Some(c) = cursor.as_mut() {
                     let mut b = Budget { rows: 3, pages: 2 };
-                    c.next(&mut b, |k, v| {
+                    c.next_into(&mut b, &mut value, |k, v| {
                         part.insert(k.to_vec(), v.to_vec());
                         true
                     })
@@ -7405,7 +7518,7 @@ mod tests {
                     loop {
                         let mut b = Budget { rows: 7, pages: 3 };
                         let step = c
-                            .next(&mut b, |k, v| {
+                            .next_into(&mut b, &mut value, |k, v| {
                                 part.insert(k.to_vec(), v.to_vec());
                                 true
                             })
@@ -8322,9 +8435,10 @@ mod tests {
             .map(|(_, _, h)| h)
     }
 
-    /// A store of format 1, whose receipts a build of format 2 may
-    /// write past what that build reads, is refused `Format` at open,
-    /// as format 1 refuses a store of 2 (DESIGN.md §3).
+    /// A store of the previous format, which may lack what this build
+    /// writes (format 3's overflow pages and directory count), is
+    /// refused `Format` at open, as that build refuses a store of this
+    /// one (DESIGN.md §3).
     #[test]
     fn a_store_of_the_previous_format_is_refused_at_open() {
         let s = sim(51);
@@ -8343,7 +8457,7 @@ mod tests {
             if Superblock::decode(&buf, slot as u32).unwrap().is_none() {
                 continue;
             }
-            buf[24..28].copy_from_slice(&1u32.to_le_bytes());
+            buf[24..28].copy_from_slice(&(superblock::FORMAT - 1).to_le_bytes());
             let checksum = H128::of(&buf[16..]);
             buf[..16].copy_from_slice(&checksum.0);
             s.write_at(&buf, slot * BLOCK64).unwrap();
@@ -11070,6 +11184,43 @@ mod tests {
         let db = new_db(&l.s, 480, &clock);
         let (e, report) = Engine::open(&db).unwrap();
         assert_eq!((report.entries_replayed, report.groups_replayed), (2, 2));
+        assert_eq!(dump(&e), l.model);
+        drop(e);
+        reopens(&l);
+    }
+
+    /// Replay pins an entry's overflow pages until its group seals: a
+    /// group whose next entry does not fit, and so presses the cache
+    /// before it fails, never wrote them, and its entries replayed one
+    /// a group write each block once between syncs.
+    #[test]
+    fn a_failed_replay_group_never_wrote_its_overflow_pages() {
+        let clock = SimClock::new(1);
+        let mut l = logged(72, 3_200);
+        let db = new_db(&l.s, 2_048, &clock);
+        let (mut e, _) = Engine::open(&db).unwrap();
+        e.checkpoint().unwrap();
+        // The first rewrites 70 leaves and puts four values in overflow
+        // pages, under a quarter of 480 frames; the next rewrites 410
+        // leaves, which fit alone but not beside it.
+        let k = |i: u32| (6 * i).to_be_bytes().to_vec();
+        let mut first: Vec<O> = (0..70u32)
+            .map(|i| O::Put(16, k(i), vec![i as u8; 1_200]))
+            .collect();
+        for b in 0..4u8 {
+            first.push(O::Put(16, vec![0xff, b, 0, 0, 1], blob_bytes(VALUE_MAX, b)));
+        }
+        commit_one(&mut e, &mut l.model, first);
+        let ops = (70..480u32).map(|i| O::Put(16, k(i), vec![i as u8; 1_200]));
+        commit_one(&mut e, &mut l.model, ops.collect());
+        drop(e);
+        let rewrites = l.s.stats().unwrap().unsynced_rewrites;
+        let db = new_db(&l.s, 480, &clock);
+        let (e, report) = Engine::open(&db).unwrap();
+        assert_eq!((report.entries_replayed, report.groups_replayed), (2, 2));
+        // The group of both failed before it sealed, once.
+        assert_eq!(e.discards, 1);
+        assert_eq!(l.s.stats().unwrap().unsynced_rewrites, rewrites);
         assert_eq!(dump(&e), l.model);
         drop(e);
         reopens(&l);
@@ -14281,5 +14432,473 @@ mod tests {
         let db = new_db(&s, FRAMES, &clock);
         let (e, _) = Engine::open(&db).unwrap();
         assert_eq!(user_trees(dump(&e)), model);
+    }
+
+    // ---- overflow values (DESIGN.md §8) ----
+
+    /// The value of `key` in `tree` as published, read whole.
+    fn value_of(e: &Sim<'_>, tree: u32, key: &[u8]) -> Option<Vec<u8>> {
+        let mut out = vec![0u8; VALUE_MAX];
+        let snap = e.snapshot().unwrap();
+        let n = snap.get_into(tree, key, &mut out).unwrap();
+        n.map(|n| out[..n].to_vec())
+    }
+
+    /// The blocks the store holds live, settled: two checkpoints free
+    /// what the commits before them released.
+    fn settled_used(e: &mut Sim<'_>) -> u64 {
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        e.free_set().unwrap().used()
+    }
+
+    /// A value past the inline limit is stored, a head in its cell and
+    /// the rest in overflow pages, up to 64 KiB; one byte more is
+    /// refused. Key plus value at the inline limit stays inline.
+    #[test]
+    fn values_up_to_64_kib_are_stored_past_the_inline_limit() {
+        let s = sim(91);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = new_model();
+        new_tree(&mut e, &mut model, 16);
+        let long_key = vec![b'q'; KEY_MAX];
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (b"a".to_vec(), blob_bytes(INLINE_MAX - 1, 1)),
+            (b"b".to_vec(), blob_bytes(INLINE_MAX, 2)),
+            (b"c".to_vec(), blob_bytes(4000, 3)),
+            (b"d".to_vec(), blob_bytes(4001, 4)),
+            (b"e".to_vec(), blob_bytes(VALUE_MAX, 5)),
+            (long_key.clone(), blob_bytes(VALUE_MAX, 6)),
+            (
+                long_key[..KEY_MAX - 1].to_vec(),
+                blob_bytes(INLINE_MAX - KEY_MAX + 2, 7),
+            ),
+        ];
+        for (k, v) in &rows {
+            commit_one(&mut e, &mut model, vec![O::Put(16, k.clone(), v.clone())]);
+        }
+        let pages: Vec<usize> = rows
+            .iter()
+            .map(|(k, v)| overflow_pages(k.len(), v.len()))
+            .collect();
+        assert_eq!(pages, [0, 1, 1, 1, 8, 8, 1]);
+        for (k, v) in &rows {
+            assert_eq!(value_of(&e, 16, k).as_ref(), Some(v));
+        }
+        // The inline get refuses every value in overflow pages, as a
+        // cursor without a buffer does: 64 KiB, and 2,882 bytes under a
+        // 1,119-byte key, short enough for its buffer. One inline reads
+        // as ever.
+        let no_buffer = Err(Error::Invalid("an overflow value without a buffer"));
+        let snap = e.snapshot().unwrap();
+        assert_eq!(snap.get(16, b"e", <[u8]>::len), no_buffer);
+        assert_eq!(
+            snap.get(16, &long_key[..KEY_MAX - 1], <[u8]>::len),
+            no_buffer
+        );
+        drop(snap);
+        assert_eq!(
+            e.snapshot().unwrap().get(16, b"a", <[u8]>::len),
+            Ok(Some(INLINE_MAX - 1))
+        );
+        let info = e.tree_info(16).unwrap().unwrap();
+        assert_eq!(info.overflow, 20);
+        assert_eq!(info.rows, rows.len() as u64);
+        // One byte past 64 KiB is refused before anything changes.
+        let over = T {
+            tag: 9,
+            ops: vec![O::Put(16, b"f".to_vec(), vec![0; VALUE_MAX + 1])],
+        };
+        let o = run(&mut e, &[over]).unwrap();
+        assert_eq!(
+            o.results(),
+            &[Outcome::Rejected(Error::Invalid("value too large"))]
+        );
+        assert_eq!(dump(&e), model);
+        check_structure(&e);
+        // Reopened, every page is read back from storage.
+        e.checkpoint().unwrap();
+        drop(e);
+        let db = new_db(&s, FRAMES, &clock);
+        let (e, _) = Engine::open(&db).unwrap();
+        for (k, v) in &rows {
+            assert_eq!(value_of(&e, 16, k).as_ref(), Some(v));
+        }
+        assert_eq!(dump(&e), model);
+        check_structure(&e);
+    }
+
+    /// Replacing a value in overflow pages by a small one, a small one
+    /// by one in overflow pages, and deleting it each give its pages
+    /// back: the store settles at the blocks it held before.
+    #[test]
+    fn replaced_and_deleted_overflow_values_free_their_pages() {
+        let s = sim(92);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = new_model();
+        new_tree(&mut e, &mut model, 16);
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![O::Put(16, b"x".to_vec(), vec![1; 10])],
+        );
+        let base = settled_used(&mut e);
+        let base_info = e.tree_info(16).unwrap().unwrap();
+        let space = e.db().space().unwrap();
+        // Small to large: eight pages more.
+        let big = blob_bytes(VALUE_MAX, 9);
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![O::Put(16, b"x".to_vec(), big.clone())],
+        );
+        assert_eq!(settled_used(&mut e), base + 8);
+        let info = e.tree_info(16).unwrap().unwrap();
+        assert_eq!((info.pages, info.overflow), (base_info.pages + 8, 8));
+        assert_eq!(value_of(&e, 16, b"x"), Some(big));
+        check_structure(&e);
+        // Large to another large in fewer pages, then to small.
+        let mid = blob_bytes(20_000, 10);
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![O::Put(16, b"x".to_vec(), mid.clone())],
+        );
+        assert_eq!(settled_used(&mut e), base + 2);
+        assert_eq!(value_of(&e, 16, b"x"), Some(mid));
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![O::Put(16, b"x".to_vec(), vec![2; 10])],
+        );
+        assert_eq!(settled_used(&mut e), base);
+        assert_eq!(
+            e.tree_info(16).unwrap().unwrap(),
+            TreeInfo {
+                root: e.tree_info(16).unwrap().unwrap().root,
+                ..base_info
+            }
+        );
+        check_structure(&e);
+        // Large again, then deleted: the leaf goes and its pages too.
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![O::Put(16, b"x".to_vec(), blob_bytes(30_000, 11))],
+        );
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![O::Put(16, b"y".to_vec(), blob_bytes(5_000, 12))],
+        );
+        assert_eq!(settled_used(&mut e), base + 4 + 1);
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![O::Del(16, b"x".to_vec()), O::Del(16, b"y".to_vec())],
+        );
+        let info = e.tree_info(16).unwrap().unwrap();
+        assert_eq!(
+            (info.rows, info.pages, info.bytes, info.overflow),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(settled_used(&mut e), base - base_info.pages);
+        check_structure(&e);
+        assert_eq!(dump(&e), model);
+        // What the space stats count as used came back with them.
+        let now = e.db().space().unwrap();
+        assert_eq!(now.used, space.used - base_info.pages);
+    }
+
+    /// A dropped tree gives back its values' overflow pages with its
+    /// own, and a discarded group gives back what it wrote.
+    #[test]
+    fn a_dropped_tree_frees_its_overflow_pages() {
+        let s = sim(93);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = new_model();
+        new_tree(&mut e, &mut model, 17);
+        let base = settled_used(&mut e);
+        new_tree(&mut e, &mut model, 16);
+        let ops: Vec<O> = (0..30u32)
+            .map(|k| {
+                O::Put(
+                    16,
+                    row_key(k),
+                    blob_bytes(4_500 + 2_000 * k as usize, k as u8),
+                )
+            })
+            .collect();
+        for chunk in ops.chunks(5) {
+            commit_one(&mut e, &mut model, chunk.to_vec());
+        }
+        let info = e.tree_info(16).unwrap().unwrap();
+        assert!(info.overflow > 60 && info.root.height >= 2, "{info:?}");
+        check_structure(&e);
+        commit_one(&mut e, &mut model, vec![O::Drop(16)]);
+        assert_eq!(settled_used(&mut e), base);
+        check_structure(&e);
+        assert_eq!(dump(&e), model);
+    }
+
+    /// Rows of every size side by side: a scan either way, in steps of
+    /// one page, yields each whole, and pauses before a value whose
+    /// pages it has no budget for.
+    #[test]
+    fn a_scan_reads_rows_of_mixed_sizes() {
+        let s = sim(94);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = new_model();
+        new_tree(&mut e, &mut model, 16);
+        let sizes = [
+            0, 7, 3_990, 3_995, 3_996, 8_000, 16_384, 40_000, VALUE_MAX, 100,
+        ];
+        let mut ops = Vec::new();
+        for i in 0..60u32 {
+            let n = sizes[i as usize % sizes.len()];
+            ops.push(O::Put(16, row_key(i), blob_bytes(n, i as u8)));
+        }
+        for chunk in ops.chunks(6) {
+            commit_one(&mut e, &mut model, chunk.to_vec());
+        }
+        let want = tree_rows(&model, 16);
+        assert_eq!(rows(&e, 16), want);
+        let snap = e.snapshot().unwrap();
+        let mut value = vec![0u8; VALUE_MAX];
+        for dir in [Direction::Forward, Direction::Reverse] {
+            let mut c = snap.cursor(16, dir, Start::Edge).unwrap();
+            let mut got = Vec::new();
+            let mut pauses = 0;
+            loop {
+                let mut b = Budget { rows: 3, pages: 1 };
+                let step = c
+                    .next_into(&mut b, &mut value, |k, v| {
+                        got.push((k.to_vec(), v.to_vec()));
+                        true
+                    })
+                    .unwrap();
+                match step {
+                    Step::Done => break,
+                    Step::Paused => pauses += 1,
+                    Step::Stopped => panic!("{dir:?} stopped"),
+                }
+            }
+            let mut w: Vec<_> = want.clone().into_iter().collect();
+            if dir == Direction::Reverse {
+                w.reverse();
+            }
+            assert_eq!(got, w, "{dir:?}");
+            assert!(pauses >= 29, "{dir:?} {pauses}");
+        }
+        // Without a buffer, a value in overflow pages is refused, and the
+        // refusal moves nothing.
+        let mut c = snap.cursor(16, Direction::Forward, Start::Edge).unwrap();
+        let mut b = Budget {
+            rows: 10,
+            pages: 50,
+        };
+        let mut seen = 0;
+        let r = c.next(&mut b, |_, _| {
+            seen += 1;
+            true
+        });
+        assert_eq!(r, Err(Error::Invalid("an overflow value without a buffer")));
+        assert_eq!(seen, 4);
+        // A buffer that holds the head but not the value is refused
+        // before any of its pages is read or charged.
+        let mut short = vec![0u8; 3_900];
+        let mut b = Budget { rows: 1, pages: 50 };
+        let r = c.next_into(&mut b, &mut short, |_, _| true);
+        assert_eq!(r, Err(Error::Invalid("a value past its buffer")));
+        assert_eq!(b, Budget { rows: 1, pages: 50 });
+        let mut first = None;
+        let mut b = Budget { rows: 1, pages: 50 };
+        c.next_into(&mut b, &mut value, |k, v| {
+            first = Some((k.to_vec(), v.len()));
+            true
+        })
+        .unwrap();
+        assert_eq!(first, Some((row_key(4), 3_996)));
+    }
+
+    /// A program reads values in overflow pages through its gets and a
+    /// cursor, under its own writes, and writes them back.
+    #[test]
+    fn programs_read_and_write_overflow_values() {
+        let s = sim(95);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(8 << 20)).unwrap();
+        let mut model = new_model();
+        new_tree(&mut e, &mut model, 16);
+        let a = blob_bytes(VALUE_MAX, 1);
+        let b = blob_bytes(9_000, 2);
+        commit_one(
+            &mut e,
+            &mut model,
+            vec![
+                O::Put(16, b"a".to_vec(), a.clone()),
+                O::Put(16, b"b".to_vec(), b.clone()),
+                O::Put(16, b"c".to_vec(), vec![3; 5]),
+            ],
+        );
+        let copy = Prog(|tx: &mut Tx<'_>| {
+            let got = tx.get(16, b"a", <[u8]>::to_vec)?.unwrap();
+            assert_eq!(got, a);
+            tx.put(Write::Row, 16, b"d", &got)?;
+            tx.put(Write::Row, 16, b"b", &got[..20_000])?;
+            let mut c = tx.cursor(16, Direction::Forward, Start::Edge, Start::Edge)?;
+            let mut seen = Vec::new();
+            while let Some(r) = tx.next(&mut c, |k, v| (k.to_vec(), v.to_vec()))? {
+                seen.push(r);
+            }
+            tx.close(c);
+            let want: Vec<(Vec<u8>, Vec<u8>)> = vec![
+                (b"a".to_vec(), a.clone()),
+                (b"b".to_vec(), a[..20_000].to_vec()),
+                (b"c".to_vec(), vec![3; 5]),
+                (b"d".to_vec(), a.clone()),
+            ];
+            assert_eq!(seen, want);
+            Ok(())
+        });
+        assert!(matches!(once(&mut e, &copy), Outcome::Committed(_)));
+        assert_eq!(value_of(&e, 16, b"d"), Some(a.clone()));
+        assert_eq!(value_of(&e, 16, b"b"), Some(a[..20_000].to_vec()));
+        check_structure(&e);
+    }
+
+    /// Overflow pages a group writes stay pinned until it seals. A
+    /// member that reads past the cache would otherwise write them out
+    /// early; a later member refused part way then discards the group,
+    /// and the re-applied members, allocating the same blocks and
+    /// pressing the cache again, would write them a second time before
+    /// the group's sync.
+    #[test]
+    fn a_discarded_group_never_wrote_its_overflow_pages() {
+        let s = sim(96);
+        let clock = SimClock::new(1);
+        let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(16 << 20)).unwrap();
+        let mut model = new_model();
+        for tree in 16..19 {
+            new_tree(&mut e, &mut model, tree);
+        }
+        // Tree 18: 240 leaves, nearly twice what the cache holds.
+        for chunk in (0..480u32).collect::<Vec<_>>().chunks(20) {
+            commit_one(&mut e, &mut model, puts(18, chunk.iter().copied(), 3900, 1));
+            if e.needs_checkpoint() {
+                e.checkpoint().unwrap();
+            }
+        }
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        let big = Prog(|tx: &mut Tx<'_>| {
+            for k in 0..3u32 {
+                tx.put(Write::Row, 16, &row_key(k), &blob_bytes(VALUE_MAX, k as u8))?;
+            }
+            Ok(())
+        });
+        let read = Prog(|tx: &mut Tx<'_>| {
+            for k in (0..480u32).step_by(2) {
+                tx.get(18, &row_key(k), |_| ())?;
+            }
+            Ok(())
+        });
+        // Puts that would pin past half the cache: refused part way.
+        let pin = Prog(|tx: &mut Tx<'_>| {
+            for k in 0..400u32 {
+                tx.put(Write::Row, 17, &row_key(k), &[3; 1900])?;
+            }
+            Ok(())
+        });
+        let syncs = s.stats().unwrap().syncs;
+        let o = e
+            .run_group(&[
+                Request::Txn(with(&e, &big)),
+                Request::Txn(with(&e, &read)),
+                Request::Txn(with(&e, &pin)),
+            ])
+            .unwrap();
+        let r = o.results().to_vec();
+        assert!(
+            matches!(r[..2], [Outcome::Committed(_), Outcome::Committed(_)]),
+            "{r:?}"
+        );
+        assert!(!matches!(r[2], Outcome::Committed(_)), "{r:?}");
+        assert_eq!(e.discards, 1);
+        // One group, one sync, and no block written twice before it.
+        assert_eq!(s.stats().unwrap().syncs, syncs + 1);
+        assert_eq!(s.stats().unwrap().unsynced_rewrites, 0);
+        for k in 0..3u32 {
+            assert_eq!(
+                value_of(&e, 16, &row_key(k)),
+                Some(blob_bytes(VALUE_MAX, k as u8))
+            );
+        }
+        check_structure(&e);
+    }
+
+    /// Values in overflow pages survive a power cut at every write and
+    /// sync under every fate: recovery replays their puts, replacements,
+    /// deletes and the drop of their tree into pages of its own, and the
+    /// structure, each page reached once, verifies.
+    #[test]
+    fn overflow_values_survive_a_cut_at_every_write() {
+        let mut tag = 0;
+        let big = |k: u32, n: usize| O::Put(16, row_key(k), blob_bytes(n, k as u8 ^ n as u8));
+        let acts = vec![
+            group_of(
+                vec![O::New(16, 1), big(0, 4_001), big(1, VALUE_MAX), big(2, 100)],
+                2,
+                &mut tag,
+            ),
+            Act::Checkpoint,
+            group_of(
+                vec![
+                    big(0, 100),
+                    big(2, 30_000),
+                    O::Del(16, row_key(1)),
+                    big(3, 16_384),
+                ],
+                1,
+                &mut tag,
+            ),
+            group_of(vec![big(1, 9_000), big(3, 20), big(4, 50_000)], 3, &mut tag),
+            Act::Checkpoint,
+            group_of(vec![big(5, 12_000), O::Drop(16)], 1, &mut tag),
+        ];
+        let states = states_of(&acts);
+        let clock = SimClock::new(1);
+        let mut cut = 0;
+        loop {
+            let mut done = false;
+            for fate in [0, 1, 2, 3] {
+                let s = sim(cut * 8 + fate + 1_000);
+                let ran = run_acts(&s, &clock, &acts, &states, cut);
+                done |= ran.completed;
+                crash(&s, fate, ran.ring);
+                recovered(
+                    &s,
+                    &clock,
+                    &states,
+                    ran.acked,
+                    &format!("cut {cut} fate {fate}"),
+                );
+            }
+            if done {
+                break;
+            }
+            cut += 1;
+        }
+        assert!(cut > 40, "{cut} cuts");
     }
 }

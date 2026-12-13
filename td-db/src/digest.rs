@@ -221,6 +221,8 @@ const STEP_ROWS: u64 = 4096;
 
 /// Feed every row of `tree` in key order to `f`, through `snap`, a
 /// bounded cursor step at a time; a tree that does not exist has none.
+/// For the engine's own trees, whose rows are inline: a value in
+/// overflow pages is `Invalid` (DESIGN.md §8).
 pub fn each_row<S: Storage, C: Clock>(
     snap: &Snapshot<'_, S, C>,
     tree: u32,

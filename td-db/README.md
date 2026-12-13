@@ -1841,7 +1841,7 @@ it, 6 MiB at the default 64 GiB and 96 MiB at the 1 TiB ceiling, of
 which the part past the store's size is touched only as the store
 grows into it. A backup, export or verify holds a bit for each block
 more, 16 KiB a GiB; the budget's 8 MiB for it covers stores up to
-484 GiB, and past that the server admits it for `max-size`, 8.4 MiB
+481 GiB, and past that the server admits it for `max-size`, 8.5 MiB
 more at 1 TiB.
 An exhausted arena answers `Busy`, `Budget` or `TooLarge`; nothing grows
 under load.

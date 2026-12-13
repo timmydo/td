@@ -23,6 +23,7 @@ impl Planner<'_, '_> {
         self.live = 0;
         self.peak = 0;
         self.places = 0;
+        self.spill = 0;
         self.let_base = u32::try_from(self.p.lets.len()).map_err(|_| self.bad(st.at))?;
         let (body, mut bounds) = match st.body {
             SchemaBody::Query(sel) => {
@@ -37,7 +38,8 @@ impl Planner<'_, '_> {
                 self.check(&plan.bounds, at)?;
                 // Its continuation holds a position per place, and a
                 // query without one is never cut: its gets, at most
-                // `MAX_HEIGHT` pages each, stay within its reads.
+                // `MAX_HEIGHT` pages each and the overflow pages of the
+                // widest row it reads, stay within its reads.
                 if usize::from(self.places) > PLACES {
                     return Err(self.err(
                         ErrorKind::Bounds,
@@ -45,13 +47,12 @@ impl Planner<'_, '_> {
                         "a query walks at most 8 lookups, its joins and `exists` that are not one full unique key",
                     ));
                 }
-                if self.places == 0
-                    && plan.bounds.visits.saturating_mul(MAX_HEIGHT as u64) > QUERY_READS
-                {
+                let per_get = (MAX_HEIGHT as u64).saturating_add(self.spill);
+                if self.places == 0 && plan.bounds.visits.saturating_mul(per_get) > QUERY_READS {
                     return Err(self.err(
                         ErrorKind::Bounds,
                         at,
-                        "a query of single gets makes at most 512",
+                        "a query of single gets makes at most 512, fewer of rows past the 4,000-byte inline limit",
                     ));
                 }
                 if plan.width > FRAME_BODY {

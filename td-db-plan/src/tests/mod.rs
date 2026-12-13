@@ -836,7 +836,41 @@ fn a_query_cuts_at_most_8_lookups_and_one_without_makes_512_gets() {
     refuses(
         &gets(512),
         Bounds,
-        "a query of single gets makes at most 512",
+        "a query of single gets makes at most 512, fewer of rows past the 4,000-byte inline limit",
+    );
+    // A get of a row that may span overflow pages reads them too: a
+    // 20,000-byte column's are 2, 10 pages a get, 409 gets.
+    let wide = |n: usize| {
+        let x: Vec<String> = (0..n)
+            .map(|i| format!("exists(select k{i}.id from w as k{i} where k{i}.id = u.t)"))
+            .collect();
+        format!(
+            "table w {{ id bytes(16), body text(20000), primary key (id), }}\n\
+             query q(x bytes(16)) for r {{ select v from u where id = $x and {} }}",
+            all(&x)
+        )
+    };
+    let src = with(&wide(408));
+    let s = schema(&src);
+    let w = &s.tables()[s.tables().len() - 1];
+    assert_eq!(
+        td_db_types::overflow_pages(w.key_max as usize, w.row_max as usize),
+        2
+    );
+    plans(&s);
+    // The bound is the statement's: beside the wide table, a query of
+    // the narrow one still makes 511 gets.
+    let both = format!(
+        "{}\n{}",
+        wide(408),
+        gets(511).replacen("query q(", "query q2(", 1)
+    );
+    let src = with(&both);
+    plans(&schema(&src));
+    refuses(
+        &wide(409),
+        Bounds,
+        "a query of single gets makes at most 512, fewer of rows past the 4,000-byte inline limit",
     );
 }
 

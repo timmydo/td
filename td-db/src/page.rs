@@ -9,6 +9,9 @@
 //!      ..   cells        leaf: klen:u16 flags:u8 suffix value
 //!                        internal: klen:u16 suffix pointer[24]
 //! ```
+//!
+//! A leaf cell with flag bit 0 holds an overflow value: `total:u32`, a
+//! pointer to each of its overflow pages, then its head (DESIGN.md §8).
 
 use crate::bytes::{put, put_u16, put_u32, put_u64, u16_at, u32_at, u64_at};
 use crate::error::Error;
@@ -16,8 +19,9 @@ use crate::key::KEY_MAX;
 use crate::layout::{Block, Header, Kind, Pointer, BLOCK};
 use std::cmp::Ordering;
 
-/// The most a leaf key plus its inline value may hold.
-pub const INLINE_MAX: usize = 4000;
+pub use td_db_types::{overflow_head, overflow_pages, INLINE_MAX, OVERFLOW_PAGE, OVERFLOW_PAGES};
+/// The longest value a leaf cell names, its overflow pages included.
+pub const VALUE_MAX: usize = td_db_types::ROW_MAX;
 /// The deepest internal level: a tree is at most 8 high.
 pub const MAX_LEVEL: u8 = 7;
 /// A node under this many used bytes is underfull and may merge.
@@ -27,6 +31,10 @@ pub const MERGE_MAX: usize = BLOCK / 2;
 
 const LEAF_FIXED: usize = 3;
 const INTERNAL_FIXED: usize = 2;
+/// A leaf cell's flag: its value is an overflow descriptor.
+const FLAG_OVERFLOW: u8 = 1;
+/// An overflow descriptor's `total:u32`, before its pointers.
+const OVERFLOW_TOTAL: usize = 4;
 /// A head and an end per cell.
 const PER_CELL: usize = 6;
 
@@ -131,11 +139,191 @@ pub fn separator(left: &Key<'_>, right: &Key<'_>, out: &mut [u8]) -> Result<usiz
         .ok_or(Error::Invalid("separator buffer"))
 }
 
-/// What a cell carries besides its key.
+/// What a cell carries besides its key: an inline value, an overflow
+/// value's descriptor as the cell holds it, or a child.
 #[derive(Clone, Copy, Debug)]
 pub enum Body<'a> {
     Value(&'a [u8]),
+    Overflow(&'a [u8]),
     Child(Pointer),
+}
+
+/// An overflow value as its leaf cell describes it: `total:u32`, a
+/// pointer to each overflow page, then the head the cell keeps. Every
+/// page holds [`OVERFLOW_PAGE`] bytes of what follows the head but the
+/// last, which holds the rest.
+#[derive(Clone, Copy, Debug)]
+pub struct Overflow<'a> {
+    raw: &'a [u8],
+    total: usize,
+    pages: usize,
+    head: &'a [u8],
+}
+
+impl<'a> Overflow<'a> {
+    /// The descriptor `raw` of a cell whose key is `klen` bytes, if it
+    /// is canonical: a value that does not fit inline, at most
+    /// [`VALUE_MAX`], its head [`overflow_head`] long and a pointer for
+    /// each of its [`overflow_pages`].
+    pub fn parse(klen: usize, raw: &'a [u8]) -> Option<Self> {
+        let total = usize::try_from(u32_at(raw, 0)?).ok()?;
+        if klen > KEY_MAX || klen.checked_add(total)? <= INLINE_MAX || total > VALUE_MAX {
+            return None;
+        }
+        let pages = overflow_pages(klen, total);
+        if pages > OVERFLOW_PAGES {
+            return None;
+        }
+        let at = OVERFLOW_TOTAL.checked_add(Pointer::LEN.checked_mul(pages)?)?;
+        if raw.len() != at.checked_add(overflow_head(klen))? {
+            return None;
+        }
+        Some(Self {
+            raw,
+            total,
+            pages,
+            head: raw.get(at..)?,
+        })
+    }
+
+    /// The value's length.
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    /// The value's first bytes, which the cell keeps.
+    pub fn head(&self) -> &'a [u8] {
+        self.head
+    }
+
+    pub fn pages(&self) -> usize {
+        self.pages
+    }
+
+    /// The pointer to overflow page `i`.
+    pub fn page(&self, i: usize) -> Option<Pointer> {
+        if i >= self.pages {
+            return None;
+        }
+        Pointer::decode(self.raw, OVERFLOW_TOTAL + Pointer::LEN * i)
+    }
+
+    /// The bytes overflow page `i` holds.
+    pub fn page_len(&self, i: usize) -> usize {
+        let rest = self.total.saturating_sub(self.head.len());
+        rest.saturating_sub(OVERFLOW_PAGE.saturating_mul(i))
+            .min(OVERFLOW_PAGE)
+    }
+
+    /// The descriptor's bytes, as a cell holds them.
+    pub fn raw(&self) -> &'a [u8] {
+        self.raw
+    }
+}
+
+/// Write the descriptor of `value`, under a key of `klen` bytes and in
+/// the overflow pages `pages` names, to `out`: its length.
+pub fn encode_overflow(
+    klen: usize,
+    value: &[u8],
+    pages: &[Pointer],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    let bad = Error::Invalid("overflow descriptor");
+    if klen > KEY_MAX
+        || klen.saturating_add(value.len()) <= INLINE_MAX
+        || value.len() > VALUE_MAX
+        || pages.len() != overflow_pages(klen, value.len())
+        || pages.len() > OVERFLOW_PAGES
+    {
+        return Err(bad);
+    }
+    let total = u32::try_from(value.len()).map_err(|_| bad)?;
+    put_u32(out, 0, total).ok_or(bad)?;
+    let mut at = OVERFLOW_TOTAL;
+    for p in pages {
+        p.encode(out, at).ok_or(bad)?;
+        at += Pointer::LEN;
+    }
+    let head = value.get(..overflow_head(klen)).ok_or(bad)?;
+    put(out, at, head).ok_or(bad)?;
+    Ok(at + head.len())
+}
+
+/// A leaf cell's value: inline, or described by its overflow cell.
+#[derive(Clone, Copy, Debug)]
+pub enum Entry<'a> {
+    Inline(&'a [u8]),
+    Overflow(Overflow<'a>),
+}
+
+impl Entry<'_> {
+    /// The value's length.
+    pub fn len(&self) -> usize {
+        match self {
+            Entry::Inline(v) => v.len(),
+            Entry::Overflow(o) => o.total(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The overflow pages it takes.
+    pub fn pages(&self) -> usize {
+        match self {
+            Entry::Inline(_) => 0,
+            Entry::Overflow(o) => o.pages(),
+        }
+    }
+}
+
+/// Write the overflow page holding `bytes` of a value of `tree` into
+/// `out`, with address 0 (set it with [`set_address`]).
+pub fn build_overflow(
+    out: &mut Block,
+    tree: u32,
+    birth_seq: u64,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let bad = Error::Invalid("overflow page");
+    if bytes.is_empty() || bytes.len() > OVERFLOW_PAGE {
+        return Err(bad);
+    }
+    out.fill(0);
+    let mut header = Header::new(Kind::Overflow, 0, birth_seq);
+    header.tree = tree;
+    header.count = u16::try_from(bytes.len()).map_err(|_| bad)?;
+    header.cells_start = u16::try_from(Header::LEN).map_err(|_| bad)?;
+    header.encode(out);
+    put(out, Header::LEN, bytes).ok_or(bad)
+}
+
+/// The bytes an overflow page holds, once its shape checks: level 0,
+/// no prefix, its bytes right after the header, 1 to [`OVERFLOW_PAGE`]
+/// of them, and a zero tail.
+pub fn overflow_bytes(block: &Block) -> Result<&[u8], Error> {
+    let address = u64_at(block, 16).unwrap_or(0);
+    let bad = |what| Error::corrupt(what, address);
+    let h = Header::decode(block).ok_or(bad("overflow header"))?;
+    let n = usize::from(h.count);
+    if h.kind != Kind::Overflow
+        || h.level != 0
+        || h.prefix_len != 0
+        || usize::from(h.cells_start) != Header::LEN
+        || n == 0
+        || n > OVERFLOW_PAGE
+    {
+        return Err(bad("overflow page"));
+    }
+    let tail = block.get(Header::LEN + n..).ok_or(bad("overflow page"))?;
+    if tail.iter().any(|&b| b != 0) {
+        return Err(bad("overflow padding"));
+    }
+    block
+        .get(Header::LEN..Header::LEN + n)
+        .ok_or(bad("overflow page"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -315,15 +503,31 @@ impl<'a> Node<'a> {
             .ok_or(Error::Invalid("key buffer"))
     }
 
+    /// The inline value of cell `i`; one in overflow pages is
+    /// `Invalid` here, as [`entry`](Self::entry) names it.
     pub fn value(&self, i: usize) -> Result<&'a [u8], Error> {
+        match self.entry(i)? {
+            Entry::Inline(v) => Ok(v),
+            Entry::Overflow(_) => Err(Error::Invalid("an overflow value")),
+        }
+    }
+
+    /// The value of cell `i`: inline, or an overflow descriptor.
+    pub fn entry(&self, i: usize) -> Result<Entry<'a>, Error> {
         if !self.is_leaf() {
             return Err(self.bad("value of an internal node"));
         }
         let parts = self.parts(i)?;
-        if parts.flags != 0 {
-            return Err(self.bad("cell flags"));
+        match parts.flags {
+            0 => Ok(Entry::Inline(parts.rest)),
+            FLAG_OVERFLOW => {
+                let klen = self.prefix.len() + parts.suffix.len();
+                Overflow::parse(klen, parts.rest)
+                    .map(Entry::Overflow)
+                    .ok_or(self.bad("overflow value"))
+            }
+            _ => Err(self.bad("cell flags")),
         }
-        Ok(parts.rest)
     }
 
     pub fn child(&self, i: usize) -> Result<Pointer, Error> {
@@ -334,6 +538,20 @@ impl<'a> Node<'a> {
     /// The block offset of child `i`'s pointer.
     pub fn child_offset(&self, i: usize) -> Result<usize, Error> {
         Ok(self.child_parts(i)?.rest_at)
+    }
+
+    /// The block offset of the pointer to overflow page `j` of cell
+    /// `i`, which the writer fills in as it seals the page.
+    pub fn overflow_offset(&self, i: usize, j: usize) -> Result<usize, Error> {
+        let pages = match self.entry(i)? {
+            Entry::Overflow(o) => o.pages(),
+            Entry::Inline(_) => return Err(self.bad("overflow pointer")),
+        };
+        if j >= pages {
+            return Err(self.bad("overflow pointer"));
+        }
+        let at = self.parts(i)?.rest_at;
+        Ok(at + OVERFLOW_TOTAL + Pointer::LEN * j)
     }
 
     fn child_parts(&self, i: usize) -> Result<Parts<'a>, Error> {
@@ -349,7 +567,10 @@ impl<'a> Node<'a> {
 
     pub fn cell_at(&self, i: usize) -> Result<Cell<'a>, Error> {
         let body = if self.is_leaf() {
-            Body::Value(self.value(i)?)
+            match self.entry(i)? {
+                Entry::Inline(v) => Body::Value(v),
+                Entry::Overflow(o) => Body::Overflow(o.raw()),
+            }
         } else {
             Body::Child(self.child(i)?)
         };
@@ -424,11 +645,25 @@ impl<'a> Node<'a> {
                 return Err(self.bad("key length"));
             }
             if self.is_leaf() {
-                if flags != 0 {
-                    return Err(self.bad("cell flags"));
-                }
                 if p + suffix.len() + rest.len() > INLINE_MAX {
                     return Err(self.bad("inline value length"));
+                }
+                match flags {
+                    0 => {}
+                    // A page read from storage was sealed, so names its
+                    // overflow pages by checksum: only an open group's
+                    // leaf, which is never checked, names them unsealed.
+                    FLAG_OVERFLOW => {
+                        let o = Overflow::parse(p + suffix.len(), rest)
+                            .ok_or(self.bad("overflow value"))?;
+                        for j in 0..o.pages() {
+                            let ptr = o.page(j).ok_or(self.bad("overflow pointer"))?;
+                            if ptr.is_null() || ptr.checksum == crate::checksum::H128::ZERO {
+                                return Err(self.bad("overflow pointer"));
+                            }
+                        }
+                    }
+                    _ => return Err(self.bad("cell flags")),
                 }
             } else {
                 // Only sealed pages are checked, and a sealed page names
@@ -591,7 +826,7 @@ fn cell_len(shape: &Shape, cell: &Cell<'_>, first: bool, p: usize) -> Result<usi
     }
     let suffix = if first { 0 } else { klen.saturating_sub(p) };
     match (shape.kind, cell.body) {
-        (Kind::Leaf, Body::Value(v)) => {
+        (Kind::Leaf, Body::Value(v) | Body::Overflow(v)) => {
             if klen + v.len() > INLINE_MAX {
                 return Err(Error::Invalid("value too large"));
             }
@@ -678,6 +913,11 @@ pub fn build(
         let rest = at + fixed + suffix_len;
         let end = match cell.body {
             Body::Value(v) => {
+                put(out, rest, v).ok_or(fit)?;
+                rest + v.len()
+            }
+            Body::Overflow(v) => {
+                put(out, at + 2, &[FLAG_OVERFLOW]).ok_or(fit)?;
                 put(out, rest, v).ok_or(fit)?;
                 rest + v.len()
             }
@@ -1199,5 +1439,120 @@ mod tests {
         let node = Node::decode(&b).unwrap();
         assert!(node.check().is_err());
         assert!(node.value(0).is_err());
+    }
+
+    /// An overflow cell keeps its head and pointers within the inline
+    /// limit, reads back as its entry, survives a rebuild beside other
+    /// cells, and only its canonical form checks.
+    #[test]
+    fn overflow_cells_round_trip_and_check() {
+        let key = b"acct/0042".to_vec();
+        let value: Vec<u8> = (0..25_000u32).map(|i| (i * 7) as u8).collect();
+        let n = overflow_pages(key.len(), value.len());
+        assert_eq!(n, 3);
+        let ptrs: Vec<Pointer> = (0..n as u64).map(ptr).collect();
+        let mut desc = [0u8; INLINE_MAX];
+        let len = encode_overflow(key.len(), &value, &ptrs, &mut desc).unwrap();
+        assert_eq!(len, 4 + 24 * n + overflow_head(key.len()));
+        let raw_vec = desc[..len].to_vec();
+        let raw = &raw_vec[..];
+        let o = Overflow::parse(key.len(), raw).unwrap();
+        assert_eq!(
+            (o.total(), o.pages(), o.head()),
+            (25_000, 3, &value[..o.head().len()])
+        );
+        assert_eq!(
+            (0..n).map(|i| o.page_len(i)).sum::<usize>() + o.head().len(),
+            value.len()
+        );
+        assert_eq!(o.page(2), Some(ptrs[2]));
+        assert_eq!(o.page(3), None);
+        // Built beside an inline cell, and rebuilt from the node.
+        let small = b"v".to_vec();
+        let other = b"acct/0041".to_vec();
+        let cells = [
+            Cell {
+                key: Key::new(&other),
+                body: Body::Value(&small),
+            },
+            Cell {
+                key: Key::new(&key),
+                body: Body::Overflow(raw),
+            },
+        ];
+        let b = build_cells(&LEAF, &cells).unwrap();
+        let node = Node::decode(&b).unwrap();
+        node.check().unwrap();
+        assert!(matches!(node.entry(0).unwrap(), Entry::Inline(v) if v == b"v"));
+        assert!(matches!(node.entry(1).unwrap(), Entry::Overflow(o) if o.raw() == raw));
+        assert_eq!(node.value(1), Err(Error::Invalid("an overflow value")));
+        let mut seq = Seq::new();
+        seq.node(node, 0, 2).unwrap();
+        let mut again = [0u8; BLOCK];
+        build(&mut again, &LEAF, &seq, 0, 2).unwrap().unwrap();
+        assert_eq!(again, b);
+        // Not canonical: a value that fits inline, one past the cap, a
+        // pointer short, an unsealed pointer.
+        assert!(encode_overflow(key.len(), &value[..100], &[], &mut desc).is_err());
+        assert!(encode_overflow(key.len(), &vec![0; VALUE_MAX + 1], &ptrs, &mut desc).is_err());
+        assert!(Overflow::parse(key.len(), &raw[..len - 1]).is_none());
+        assert!(Overflow::parse(key.len() + 1, raw).is_none());
+        let mut fit = raw.to_vec();
+        fit[..4].copy_from_slice(&100u32.to_le_bytes());
+        assert!(Overflow::parse(key.len(), &fit).is_none());
+        // A key past KEY_MAX has no descriptor, though its sizes would
+        // spell one of nine pages, past what a cell may name.
+        assert_eq!(overflow_pages(4000, VALUE_MAX), 9);
+        let nine: Vec<Pointer> = (0..9).map(ptr).collect();
+        assert!(encode_overflow(4000, &vec![0; VALUE_MAX], &nine, &mut desc).is_err());
+        assert!(encode_overflow(KEY_MAX + 1, &vec![0; 5_000], &ptrs[..1], &mut desc).is_err());
+        let mut raw9 = vec![0u8; 4 + 24 * 9];
+        raw9[..4].copy_from_slice(&(VALUE_MAX as u32).to_le_bytes());
+        assert!(Overflow::parse(4000, &raw9).is_none());
+        let flag_at = |b: &Block| {
+            let node = Node::decode(b).unwrap();
+            node.cells_at + node.end(0).unwrap() + 2
+        };
+        let mut bad = b;
+        bad[flag_at(&b)] = 2;
+        assert!(Node::decode(&bad).unwrap().check().is_err());
+        let unsealed = [
+            ptrs[0],
+            Pointer {
+                checksum: H128::ZERO,
+                ..ptrs[1]
+            },
+            ptrs[2],
+        ];
+        let len = encode_overflow(key.len(), &value, &unsealed, &mut desc).unwrap();
+        let cell = [Cell {
+            key: Key::new(&key),
+            body: Body::Overflow(&desc[..len]),
+        }];
+        let b = build_cells(&LEAF, &cell).unwrap();
+        assert!(Node::decode(&b).unwrap().check().is_err());
+    }
+
+    /// An overflow page holds its bytes after the header and checks only
+    /// whole: its kind, a count in bounds, a zero tail.
+    #[test]
+    fn overflow_pages_check_their_shape() {
+        let mut b = [0u8; BLOCK];
+        build_overflow(&mut b, 7, 3, &[9; 100]).unwrap();
+        assert_eq!(overflow_bytes(&b).unwrap(), &[9; 100][..]);
+        build_overflow(&mut b, 7, 3, &[1; OVERFLOW_PAGE]).unwrap();
+        assert_eq!(overflow_bytes(&b).unwrap().len(), OVERFLOW_PAGE);
+        assert!(build_overflow(&mut b, 7, 3, &[]).is_err());
+        assert!(build_overflow(&mut b, 7, 3, &[1; OVERFLOW_PAGE + 1]).is_err());
+        build_overflow(&mut b, 7, 3, &[9; 100]).unwrap();
+        let mut tail = b;
+        tail[BLOCK - 1] = 1;
+        assert!(overflow_bytes(&tail).is_err());
+        let mut count = b;
+        count[38..40].copy_from_slice(&0u16.to_le_bytes());
+        assert!(overflow_bytes(&count).is_err());
+        let mut kind = b;
+        kind[36] = Kind::Leaf as u8;
+        assert!(overflow_bytes(&kind).is_err());
     }
 }

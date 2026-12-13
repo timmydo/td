@@ -320,9 +320,12 @@ earlier build then refuses the store `Format` at open, before it reads
 anything else, rather than failing later on what it cannot read, and a
 rollback to a retained deployment (AGENTS.md, principle 6) is refused
 cleanly. Format 2 lets a receipt list a statement a call, up to 520
-(section 12), which format 1 reads as corrupt; a build of format 2
-refuses a format 1 store, and there is no upgrade in place: export and
-import carry a store across (section 17). A bound a transaction's
+(section 12), which format 1 reads as corrupt. Format 3 stores a value
+past the inline limit in overflow pages (section 8) and counts a
+tree's overflow pages in its directory entry (section 12), which
+format 2 reads as corrupt. A build refuses a store of an earlier
+format, and there is no upgrade in place: export and import carry a
+store across (section 17). A bound a transaction's
 record or a schema may now reach is not a format change when an
 earlier build reads what reaches it: a record of more blob changes is
 ops it replays whatever their number, and a stored schema it does not
@@ -550,7 +553,8 @@ largest block count the store may reach, which no checkpoint at any
 size it reaches exceeds; it is fixed at open and is also the room every
 writer leaves in the release queue; 17 per directory update the group
 owes, this operation's included, each a root-to-leaf path rewrite; and
-the operation's own 17. For a grid of `G` blocks the reserve beyond that
+the operation's own 17, with a put's overflow pages beside them, at
+most 8 more (section 8). For a grid of `G` blocks the reserve beyond that
 floor is
 
     R = min(max(floor(G / 50), min(1,024, floor(G / 16)),
@@ -594,7 +598,8 @@ reclaims what the deletes released.
 
 An upload reserves only while the free blocks it leaves cover the
 floor, all of R, and 17 for each of its manifest rows, its reference,
-one client row and three directory updates. Short of it, an upload is
+one client row and three directory updates, and 8 for that row's
+overflow pages. Short of it, an upload is
 refused as a transaction is: `Busy` while the open writer group's claim
 (below; `Busy("a commit holds the room")`), uploads' reservations
 (`Busy("the uploads hold the room")`, the caller's own unlinked
@@ -970,7 +975,8 @@ sector errors while a backup that predates them still exists.
 
 Every table, index and system relation is a tree identified by a `u32`.
 The **directory** tree maps tree id to root pointer, height, row count,
-page count and byte count; its root is the snapshot. Reserved ids:
+page count, byte count and overflow page count; its root is the
+snapshot. Reserved ids:
 0 directory, 1 catalog, 2 schema ledger, 3 receipts, 4 blobs,
 5 statistics, 6 receipt expiry. Height is at most 8.
 
@@ -1002,11 +1008,39 @@ off  len  field
      ..   cells        packed, in key order
 ```
 
-Leaf cell: `klen:u16 flags:u8 suffix[klen] value`; flag bit 0 is
-reserved for an overflow value, stored as `total:u32` and a pointer to
-a chain of overflow pages. Overflow chains are not built yet: a set
-flag reads as `Corrupt`, and a put whose key plus value exceeds the
-inline limit is refused with `Invalid`. Internal cell:
+Leaf cell: `klen:u16 flags:u8 suffix[klen] value`. Flags 0 hold the
+value inline, key plus value at most 4,000 bytes, the inline limit. A
+value past it, up to 64 KiB, sets flag bit 0 and the cell holds its
+descriptor instead: `total:u32`, a pointer to each of its `n` overflow
+pages, then the value's first `4,000 - klen - 196` bytes, its head (196
+is the descriptor's fixed part at its largest, 4 + 8 × 24), so key and
+descriptor stay within the inline limit whatever `n`. An overflow page
+(kind 3, level 0, no prefix, `cells_start` 48) holds `count` bytes of
+what follows the head right after its header, then zeros: 8,144 a page
+but the last, which holds the rest, so `n` is that rest over 8,144
+rounded up, at most 8, which a 64 KiB value under a 1,120-byte key
+takes. Other flag bits read as `Corrupt`. This is the simplest layout
+that keeps a cell within the inline limit and a read bounded: the
+descriptor names every page, so no page names another, a read fetches
+a value's pages in order with nothing to follow, and a damaged page
+loses only its own bytes. The pages are the group's like its other
+pages: written as the put builds its cell, unsealed and pinned, the
+descriptor naming each by a zero checksum, until sealing seals each
+just before the leaf that names it and writes its checksum there; they
+never change after. So no overflow page is written before its group
+seals, a discard drops them unwritten, and a put that replaces a value
+in overflow pages of its own group, or a delete of one, frees them at
+once; sealed ones are released after the commit, in contiguous runs,
+as a dropped tree's go with its leaves. A split or merge moves the
+cell and never its pages. A get or cursor step with no buffer for the
+value (the inline `get` and `next`) refuses every value in overflow
+pages `Invalid`, whatever its length; given one, it refuses a value
+longer than the buffer before it reads or charges any of its pages.
+The engine's reads pass 64 KiB. The server's executor reads a
+statement's row into its register of the table's `row_max`, which the
+schema bounds by `ROW_MAX`, and its other reads (its row scratch, an
+audit, an export, an index build) into buffers of `ROW_MAX`, 64 KiB.
+Internal cell:
 `klen:u16 suffix[klen] pointer[24]`; child `i` holds keys at or above
 separator `i` and below separator `i+1`; separator 0 is minus infinity,
 stored with an empty suffix and head 0; separators are the shortest
@@ -1020,15 +1054,24 @@ frame locked. It scans forward or in reverse from the first row or
 from a key, inclusive or exclusive, and stops when its caller's row or
 page-read budget is spent, resumable; a seek or leaf transition reads
 up to the tree's height at once and may overrun the page budget by
-height - 1. A call that fails moves no position: the next call retries
-the same step, so no row is lost or repeated.
+height - 1. A row whose value is in overflow pages is read with them,
+a page of the budget each: with none left the cursor pauses before the
+row, and otherwise may overrun by its pages less one. A call that fails
+moves no position: the next call retries the same step, so no row is
+lost or repeated.
 
 A page read from storage is verified against its pointer (section 3)
 and then checked in full once, when it enters the cache: every offset
 and length in bounds, the key and inline limits, each head equal to its
 suffix's, keys strictly ascending, the prefix canonical, padding and
-the block's tail zero. Every accessor is also bounds checked, so a
-damaged page yields `Corrupt`, never a panic.
+the block's tail zero, and each overflow descriptor canonical: a total
+past the inline limit and at most 64 KiB, exactly the pointers and head
+that total takes, each pointer sealed, since a page read from storage
+never names one of an open group. An overflow page is verified
+against its pointer and checked as it enters the cache too, its shape
+as above; a read holds its `count` to what the descriptor gives it.
+Every accessor is also bounds checked, so a damaged page yields
+`Corrupt`, never a panic.
 
 Search is in two steps. Let `h` be the probe's head. `lo` is the count
 of heads below `h` and `hi` the count at or below it, each a branch-free
@@ -1056,11 +1099,12 @@ the parent's own checksum. A writer group may span several trees and
 ends once all are sealed.
 
 Writer failure. A put or delete refuses before changing anything: a bad
-argument (`Invalid`: key over 1,120 bytes, key plus value over 4,000,
-an invalid root, no group in progress), and too little room for a
-worst-case operation, which takes at most 17 blocks and pinned frames
-(two per level and a new root), 24 release runs and 17 group
-allocations (`Space`, `Busy`). A delete of a missing key, and a failed
+argument (`Invalid`: key over 1,120 bytes, value over 64 KiB, an
+invalid root, no group in progress), and too little room for a
+worst-case operation, which takes at most 17 blocks, pinned frames
+and group allocations (two per level and a new root) and a put's
+overflow pages beside them, 8 at most, and 32 release runs, three per
+level and the old value's 8 (`Space`, `Busy`). A delete of a missing key, and a failed
 read on the way down, change nothing either. Past that point path and
 sibling reads, evictions and installs can still fail (I/O, `Corrupt`,
 `Busy` for frames), and a root split at height 8 is refused with
@@ -1093,8 +1137,8 @@ node is removed, and a root with one child is replaced by that child,
 repeatedly. No other rebalancing.
 
 A leaf holds at least two cells: key at most 1,120 bytes, key plus
-inline value at most 4,000. A larger value, up to 64 KiB, is to go to
-an overflow chain. Anything larger is a blob.
+inline value or descriptor at most 4,000. A larger value, up to 64 KiB,
+is in overflow pages. Anything larger is a blob.
 
 ## 9. Key and row encoding
 
@@ -1284,6 +1328,7 @@ two images, write order and five bitmaps.
 | Free set | 6 bitmaps of `max_blocks` / 8 B, 40 B a bitmap or index page of it, 512 KiB group log, 512 KiB of release births |
 | Reader slots | 24 B each |
 | Writer overlay and group buffer | 16 MiB + 8 MiB, and 66 KiB for a transaction's blob changes |
+| Writer values | 1,088 KiB: 64 KiB for a get's and each of 16 cursors' value |
 | Recovery's entry checksums | 16 B per log sector while recovery runs: 512 KiB for the default ring, 8 MiB at most |
 | Schema sources | 2 × 1 MiB |
 | Schema trees | 2 × 20.5 MiB, and 4.5 MiB while one parses |
@@ -1342,8 +1387,8 @@ leaves a server that cannot start its pool. The budget's ceiling is
 + sets × 352 KiB                 the uploads' trigram sets
 ```
 
-The audit's two terms come to 19,915 KiB up to 484 GiB (63,438,848
-blocks, which the 8 MiB covers) and 28,555 KiB at 1 TiB. The server
+The audit's two terms come to 19,915 KiB up to 481 GiB (63,111,168
+blocks, which the 8 MiB covers) and 28,595 KiB at 1 TiB. The server
 makes its budget once the store is open, for the larger of `max-size`
 and the size its selected superblock counts, the engine's
 `max_blocks`; the offline commands' is for the ceiling, since
@@ -1600,7 +1645,7 @@ tree exists (or, for `tree_new`, does not), id 0 is the engine's own,
 ids 6 to 15 cannot be created, the engine's trees (blobs, receipts,
 receipt expiry) take no client operation, at most 4,096 trees of which
 the client may hold 4,093, room for the engine's three kept until they
-exist, and the key and inline limits. A refusal stops the program
+exist, and the key and value limits. A refusal stops the program
 with `Stop::Error`; the program stops itself with `Stop::Abort`, a
 declared constraint (`Constraint(call, code)`, the schema's
 `abort NAME = N`, code 0 for an undeclared one), and the engine's
@@ -1639,7 +1684,8 @@ Application is guarded, not reserved for the worst case. Before each
 transaction, if unsealed pages pin more than a quarter of the cache, or
 the group is full, the engine closes the group (seal, log, sync,
 publish) and starts the next. Before each put, delete, `tree_new` and
-`tree_drop` it requires that the group's pinned frames plus 17 stay
+`tree_drop` it requires that the group's pinned frames plus 17, and a
+put's overflow pages, stay
 within half the cache, and that blocks, release-queue room and group
 allocations remain for the operation (none for a drop's pages, section
 6), for one directory update per tree the group changed, this one
@@ -1690,12 +1736,17 @@ tree id `u32` big endian:
 26  8   rows
 34  8   pages    exact: the free set's net change per operation
 42  8   bytes    key plus value bytes of every row
+50  8   overflow of pages, those holding values (section 8)
 ```
+
+A drop reads a tree's leaves, for their overflow pages, only when its
+`overflow` is not zero; otherwise its internal pages name every block.
 
 Bounds per transaction, counted as the program calls, so its record's
 receipt and blob-link operations are outside the counts and within the
 payload: 65,536 row visits; 256 storage reads, the directory's pages
-included; 4,096 table-row writes; 32,768 tree operations (every put,
+and values' overflow pages included; 4,096 table-row writes; 32,768
+tree operations (every put,
 delete, creation and drop, a rewrite counted again); 4 MiB of log
 payload, counted per call from the record's fixed cost and once more
 exactly when the program returns; 16 cursors open at once; 8,192
@@ -1763,8 +1814,8 @@ expiry (6)    key expires_ms:u64be role:u16be op_id[16], empty value
 ```
 
 Values are little endian; a fence's digest is the fenced expiry,
-`u64`, then zeros. A result is split because a row holds at
-most 4,000 bytes (section 8). The engine creates both trees within the
+`u64`, then zeros. A result is split into rows of at most 4,000 bytes,
+each inline (section 8). The engine creates both trees within the
 first transaction that writes a receipt, and refuses every client
 operation on them, as on the directory.
 
@@ -2284,9 +2335,11 @@ migration command's 32,767, the head's put beside them), 4 MiB of log
 working memory, a let over
 1,024 rows, a query's row over a frame, a command's result over
 16 KiB, a query walking more than 8 lookups that are not a full unique
-key (each a place in its continuation), or one walking none that makes
-over 512 gets, which at 8 pages a get could pass its storage reads,
-never to be cut. A let used as a value must be one row: a full unique key, a
+key (each a place in its continuation), or one walking none whose gets,
+at 8 pages each and the overflow pages of the widest row of a table it
+looks up (section 8), could pass its 4,096 storage reads, never to be
+cut: 512 gets of rows within the inline limit, 256 of 64 KiB rows. A
+let used as a value must be one row: a full unique key, a
 `count`, `limit 1`, or an insert. A receipt is its transaction's and
 outside these; storage reads are not derived. The derived bounds are
 stored in the catalog, shown by `explain`, and enforced again at run
@@ -3165,7 +3218,7 @@ frame buffers (request, answer, rows) and 1,024 blob handles, the
 admin slots' 1 MiB sources, and per generation two schemas (the active
 one and a prepared migration's), the executor pool, the writer's
 executor and a builder's, and the one backup or verify that runs at
-a time (an executor and 11,723 KiB more, past 484 GiB of maximum
+a time (an executor and 11,723 KiB more, past 481 GiB of maximum
 16 KiB a GiB more, section 17), the archiver's
 entry buffer, and a trigram set's buffer for each upload or ticket the
 roles' shares admit at once, which uploads and tickets keep across
@@ -4586,8 +4639,7 @@ checks application references outside the inventory.
    export's rows of that table from 1, its key, and why: its primary key
    repeated, which check (its place in its table, from 1), a unique
    index, or the column whose value it cannot hold (its key unsaid only
-   when the value is the key's), or a row past a page's inline bound in
-   its table's oldest format that holds it.
+   when the value is the key's).
 6. Foreign keys are not checked a row at a time: tables load in name
    order, a table may name itself or one after it, and references may
    cycle. Once every row is in, the store is checkpointed and verified
@@ -4682,8 +4734,12 @@ fails it. Two passes:
   every page reached from the superblock verifies against the pointer
   naming it, decodes, checks whole, is of its tree, kind and level, and
   lies in the grid; keys ascend across each tree and lie within their
-  parents' separators; each directory entry's rows, pages and bytes are
-  its tree's; every block is reached at most once; each blob manifest
+  parents' separators; each overflow page a leaf names verifies against
+  its pointer, is of its tree and holds the bytes its value's length
+  gives it, and a value in overflow pages in the directory, blobs or
+  receipt trees, whose rows the engine keeps inline, is a finding of
+  its leaf; each directory entry's rows, pages, bytes and overflow
+  pages are its tree's; every block is reached at most once; each blob manifest
   decodes with all its parts, its extents cover its length within the
   grid, each chunk's bytes hash to its manifest's H128, and it has a
   reference; each receipt has its parts and its expiry entry and each
@@ -4747,7 +4803,7 @@ before it was set keep their binding.
 | Tree height | 8 |
 | Encoded key | 1,120 bytes |
 | Inline key + value | 4,000 bytes |
-| Row value | 64 KiB |
+| Row value | 64 KiB, past the inline limit in at most 8 overflow pages |
 | Blob | default 64 MiB, ceiling 1 GiB; 64 KiB chunks; 64 extents |
 | Blob uploads in progress | 16, 2 GiB reserved in total; deadline at most 1 h; as served, 2 a connection and 4 a role by default, the deadline at most `upload-timeout-ms` (300 s) |
 | Blob changes per transaction | 1,024 |
@@ -4779,7 +4835,7 @@ before it was set keep their binding.
 | A statement's working memory (section 13) | 256 KiB, the execution arena |
 | Probes a lookup makes | 1,024 |
 | Foreign key checks queued per transaction | 16,384 in 512 KiB |
-| Lookups a query walks, its places | 8; 512 gets in one walking none |
+| Lookups a query walks, its places | 8; 512 gets in one walking none, 256 of 64 KiB rows |
 | Query continuation | 8 positions and a 16-byte tag, 9,052 bytes |
 | Cascade depth below a deleted row | 4 |
 | Values an expression program holds at once | 128 |
@@ -5823,8 +5879,8 @@ answer.
   does not stop it, its frames whole and before the answer, never holds
   up the post, and one that fails shuts the stream down; an answer
   posted by a writer that then ends is taken, never answered `Busy`; a
-  row past the inline bound is refused naming its table, row and key, no
-  column; a `--drop` of a store without a schema is refused; and a
+  row past the inline bound imports into overflow pages and audits
+  clean; a `--drop` of a store without a schema is refused; and a
   target of an older version, one that does not validate and a drop of
   nothing are refused in a directory where nothing can be made; a
   version whose migration program ran imports into that version, the
@@ -5878,7 +5934,9 @@ the run's reservation allowance.
 A run draws its plan from the seed: the store and log sizes (a 1 or 2
 MiB ring), a cache of up to 255 frames above the engine's minimum, the
 workload's shape (trees, key count, alphabet and padding, value sizes,
-how often a value is large, ops and transactions per group, drops, blobs
+how often a value is large, up to 64 KiB in overflow pages, at most one
+such a transaction to stay within a 1 MiB ring, ops and transactions
+per group, drops, blobs
 up to 200 KiB), and how often faults strike. Each of `steps` steps then,
 seeded, does one of: a group of one to several transactions over up to
 eight user trees (puts, deletes, tree creates and drops, blob uploads

@@ -2,14 +2,16 @@
 //! the writer's [`Tx`]. Both copy each row they reach into the
 //! executor's buffers and count it as the engine does (DESIGN.md §12):
 //! a get is a visit, a row a cursor yields is one, and so is its end.
+//! A query's pages count a value's overflow pages beside its path.
 
 use super::Fail;
 use td_db::blob::BlobChange;
-use td_db::btree::{Budget, Direction, Start, Step};
+use td_db::btree::{Budget, Direction, Start, Step, VALUE_BUFFER};
 use td_db::db::{Reader, SnapshotCursor, Tree};
 use td_db::error::Error;
 use td_db::io::{Clock, Storage};
 use td_db::key::KEY_MAX;
+use td_db::page::overflow_pages;
 use td_db::txn::{Stop, Tx, TxCursor, Write};
 
 pub(crate) trait Access {
@@ -60,8 +62,9 @@ fn copy(dst: &mut [u8], src: &[u8]) -> Result<usize, Fail> {
 pub(crate) struct SnapAccess<'s, 'd, S: Storage, C: Clock> {
     r: Reader<'s, 'd, S, C>,
     pub visits: u64,
-    /// Storage reads left: the pages a cursor steps through, and a
-    /// get's tree height. Spent, the query is cut (`Fail::Reads`).
+    /// Storage reads left: the pages a cursor steps through, a get's
+    /// tree height, and each value's overflow pages. Spent, the query
+    /// is cut (`Fail::Reads`).
     pub pages: u64,
     /// Trees read so far, each root read once from the directory.
     trees: [Option<(u32, Tree)>; TREES],
@@ -126,6 +129,16 @@ fn store(e: Error) -> Fail {
     Fail::Stop(Stop::Error(e))
 }
 
+/// A read's error: a value longer than the executor's buffer is the
+/// statement's, as a copy into it says.
+fn read(e: Error) -> Fail {
+    if e == VALUE_BUFFER {
+        Fail::Invalid("a row past its buffer")
+    } else {
+        store(e)
+    }
+}
+
 impl<'s, 'd, S: Storage, C: Clock> Access for SnapAccess<'s, 'd, S, C> {
     type Cur = SnapCur<'s, 'd, S, C>;
 
@@ -134,10 +147,14 @@ impl<'s, 'd, S: Storage, C: Clock> Access for SnapAccess<'s, 'd, S, C> {
         let h = u64::from(t.height()).max(1);
         self.pages = self.pages.checked_sub(h).ok_or(Fail::Reads)?;
         self.visits += 1;
-        match self.r.get(&t, key, |v| copy(out, v)).map_err(store)? {
-            Some(r) => Ok(Some(r?)),
-            None => Ok(None),
+        let got = self.r.get_into(&t, key, out).map_err(read)?;
+        // Its overflow pages are read: the row is delivered, as a
+        // cursor's is, and what they took spends the rest.
+        if let Some(n) = got {
+            let more = overflow_pages(key.len(), n) as u64;
+            self.pages = self.pages.saturating_sub(more);
         }
+        Ok(got)
     }
 
     fn open(
@@ -187,16 +204,18 @@ impl<'s, 'd, S: Storage, C: Clock> Access for SnapAccess<'s, 'd, S, C> {
         };
         let mut got = None;
         let mut bad = false;
+        // The value lands at the head of `value`; its overflow pages
+        // come out of the budget.
         let step = c
             .cursor
-            .next(&mut budget, |k, v| {
-                match (copy(key, k), copy(value, v)) {
-                    (Ok(kl), Ok(vl)) => got = Some((kl, vl)),
-                    _ => bad = true,
+            .next_into(&mut budget, value, |k, v| {
+                match copy(key, k) {
+                    Ok(kl) => got = Some((kl, v.len())),
+                    Err(_) => bad = true,
                 }
                 false
             })
-            .map_err(store)?;
+            .map_err(read)?;
         self.pages = budget.pages;
         if bad {
             return Err(Fail::Invalid("a row past its buffer"));

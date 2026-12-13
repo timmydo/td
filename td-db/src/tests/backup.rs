@@ -440,6 +440,243 @@ fn a_backup_restores_the_held_state() {
     assert_eq!(digest::receipts(&snap).unwrap(), receipts);
 }
 
+/// The user tree's rows, values in overflow pages read whole.
+fn user_rows(snap: &Snap<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut c = snap
+        .cursor(
+            TREE,
+            crate::btree::Direction::Forward,
+            crate::btree::Start::Edge,
+        )
+        .unwrap();
+    let mut value = vec![0u8; crate::page::VALUE_MAX];
+    let mut rows = Vec::new();
+    loop {
+        let mut b = crate::btree::Budget { rows: 5, pages: 3 };
+        let step = c
+            .next_into(&mut b, &mut value, |k, v| {
+                rows.push((k.to_vec(), v.to_vec()));
+                true
+            })
+            .unwrap();
+        if step == crate::btree::Step::Done {
+            return rows;
+        }
+    }
+}
+
+/// Every overflow page the user tree's leaves name, in key order.
+fn overflow_pages_of(e: &Sim<'_>) -> Vec<u64> {
+    let root = e.snapshot().unwrap().tree_info(TREE).unwrap().unwrap().root;
+    let s = *e.store().storage();
+    let mut out = Vec::new();
+    let mut stack = vec![(root.ptr, root.height - 1)];
+    while let Some((ptr, level)) = stack.pop() {
+        let mut b: Block = [0; BLOCK];
+        let kind = if level == 0 {
+            Kind::Leaf
+        } else {
+            Kind::Internal
+        };
+        read_block(s, ptr, kind, &mut b).unwrap();
+        let n = crate::page::Node::decode(&b).unwrap();
+        if level > 0 {
+            // Pushed last to first, so popped first to last.
+            for i in (0..n.count()).rev() {
+                stack.push((n.child(i).unwrap(), level - 1));
+            }
+            continue;
+        }
+        for i in 0..n.count() {
+            if let crate::page::Entry::Overflow(o) = n.entry(i).unwrap() {
+                for j in 0..o.pages() {
+                    out.push(o.page(j).unwrap().address);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Values in overflow pages, the largest 64 KiB: verify reaches each
+/// page once and counts them, finds one damaged or written over by
+/// another, and a backup restores them whole.
+#[test]
+fn overflow_values_verify_and_restore_whole() {
+    let (s, clock) = (SimStorage::new(0, SIZE, 31).unwrap(), SimClock::new(1_000));
+    let db = new_db(&s, &clock);
+    let mut e = Engine::create(&db, &opts()).unwrap();
+    let new = [Op::TreeNew {
+        tree: TREE,
+        kind: 0,
+    }];
+    commit(&mut e, &new, &[], 0);
+    let sizes = [
+        3,
+        3_995,
+        3_996,
+        9_000,
+        16_384,
+        crate::page::VALUE_MAX,
+        70,
+        40_000,
+    ];
+    let rows: Vec<([u8; 4], Vec<u8>)> = (0..24u32)
+        .map(|i| {
+            (
+                i.to_be_bytes(),
+                blob_bytes(i as u8 + 1, sizes[i as usize % sizes.len()]),
+            )
+        })
+        .collect();
+    for chunk in rows.chunks(4) {
+        let ops: Vec<Op<'_>> = chunk
+            .iter()
+            .map(|(k, v)| Op::Put {
+                tree: TREE,
+                key: k,
+                value: v,
+            })
+            .collect();
+        commit(&mut e, &ops, &[], 0);
+    }
+    e.checkpoint().unwrap();
+    let want: Vec<(Vec<u8>, Vec<u8>)> = rows.iter().map(|(k, v)| (k.to_vec(), v.clone())).collect();
+    assert_eq!(user_rows(&e.snapshot().unwrap()), want);
+    let pages = overflow_pages_of(&e);
+    let info = e.tree_info(TREE).unwrap().unwrap();
+    assert_eq!(info.overflow, pages.len() as u64);
+    assert!(pages.len() > 40, "{}", pages.len());
+    drop(e);
+    let sb = current(&s);
+    let (r, found) = report(&s, &sb);
+    assert_eq!(found, vec![]);
+    assert_eq!(r.reached, sb.blocks_used);
+    assert!(r.pages >= info.pages, "{r:?}");
+    let mut image = vec![0u8; (sb.block_count * BLOCK64) as usize];
+    s.read_at(&mut image, 0).unwrap();
+    let restore = |s: &SimStorage| s.write_at(&image, 0).unwrap();
+
+    // A byte of an overflow page: its page is a finding, and so are the
+    // counts that leave it out.
+    let victim = pages[pages.len() / 2];
+    s.write_at(&[0xEE], victim * BLOCK64 + 3_000).unwrap();
+    let (_, found) = report(&s, &sb);
+    assert!(
+        found.contains(&Finding::Page {
+            tree: TREE,
+            address: victim,
+            what: "block checksum"
+        }),
+        "{found:?}"
+    );
+    assert!(found.iter().any(|f| matches!(
+        f,
+        Finding::Count {
+            tree: TREE,
+            what: "overflow pages",
+            ..
+        }
+    )));
+    restore(&s);
+    assert_eq!(report(&s, &sb).1, vec![]);
+    // Another overflow page written over it, as a misdirected write.
+    let other = pages[0];
+    s.write_at(
+        &image[(other * BLOCK64) as usize..][..BLOCK],
+        victim * BLOCK64,
+    )
+    .unwrap();
+    let (_, found) = report(&s, &sb);
+    assert!(
+        found
+            .iter()
+            .any(|f| matches!(f, Finding::Page { tree: TREE, address, .. } if *address == victim)),
+        "{found:?}"
+    );
+    restore(&s);
+
+    // A backup restores every value whole.
+    let bytes = stream(&s, &sb, 40 << 10);
+    let (r, rsb) = restored(&bytes, sb.block_count * BLOCK64).unwrap();
+    assert_eq!(report(&r, &rsb).1, vec![]);
+    let rclock = SimClock::new(1_000_000);
+    let rdb = new_db(&r, &rclock);
+    let (re, _) = Engine::open(&rdb).unwrap();
+    assert_eq!(user_rows(&re.snapshot().unwrap()), want);
+}
+
+/// A value in overflow pages where the engine keeps only inline rows,
+/// here a directory leaf rebuilt with one more cell, is a finding of
+/// that leaf, not a row passed over.
+#[test]
+fn verify_finds_an_overflow_value_in_an_engine_tree() {
+    use crate::page::{self, Body, Cell, Key, Node, Seq, Shape};
+    let (s, clock) = (SimStorage::new(0, SIZE, 32).unwrap(), SimClock::new(1_000));
+    let db = new_db(&s, &clock);
+    let mut e = Engine::create(&db, &opts()).unwrap();
+    populate(&mut e, &db);
+    // Two blocks taken, for the overflow page and the rebuilt leaf.
+    let (at_page, at_leaf) = {
+        let mut free = db.free_set().unwrap();
+        (free.alloc_low().unwrap(), free.alloc_low().unwrap())
+    };
+    e.checkpoint().unwrap();
+    drop(e);
+    let sb = current(&s);
+    let mut leaf: Block = [0; BLOCK];
+    read_block(&s, sb.directory_root, Kind::Leaf, &mut leaf).unwrap();
+    let n = Node::decode(&leaf).unwrap();
+    let key = [0xff, 0xff, 0xff, 0xfe];
+    let value = vec![7u8; 5_000];
+    assert_eq!(page::overflow_pages(key.len(), value.len()), 1);
+    let mut b: Block = [0; BLOCK];
+    let rest = &value[page::overflow_head(key.len())..];
+    page::build_overflow(&mut b, DIRECTORY, 1, rest).unwrap();
+    page::set_address(&mut b, at_page);
+    let ptr = crate::layout::seal(&mut b);
+    crate::layout::write_block(&s, &b).unwrap();
+    let mut desc = [0u8; page::INLINE_MAX];
+    let len = page::encode_overflow(key.len(), &value, &[ptr], &mut desc).unwrap();
+    let mut seq = Seq::new();
+    seq.node(n, 0, n.count()).unwrap();
+    seq.one(Cell {
+        key: Key::new(&key),
+        body: Body::Overflow(&desc[..len]),
+    })
+    .unwrap();
+    let shape = Shape {
+        kind: Kind::Leaf,
+        level: 0,
+        tree: DIRECTORY,
+        birth_seq: 1,
+    };
+    page::build(&mut b, &shape, &seq, 0, n.count() + 1)
+        .unwrap()
+        .unwrap();
+    page::set_address(&mut b, at_leaf);
+    let lying = Superblock {
+        directory_root: crate::layout::seal(&mut b),
+        ..sb
+    };
+    crate::layout::write_block(&s, &b).unwrap();
+    // Beside it the old leaf, unreached, is a free-set finding; no
+    // block is reached twice.
+    let (_, found) = report(&s, &lying);
+    assert!(
+        found.contains(&Finding::Page {
+            tree: DIRECTORY,
+            address: at_leaf,
+            what: "a value in overflow pages"
+        }),
+        "{found:?}"
+    );
+    assert!(
+        !found.iter().any(|f| matches!(f, Finding::Twice { .. })),
+        "{found:?}"
+    );
+}
+
 #[test]
 fn a_damaged_stream_is_refused() {
     let (s, clock) = (SimStorage::new(0, SIZE, 6).unwrap(), SimClock::new(1_000));

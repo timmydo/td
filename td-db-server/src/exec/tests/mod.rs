@@ -2990,3 +2990,131 @@ fn a_query_that_overflows_is_a_constraint() {
         query(e, ex, "r", st, &[u(1)], None).unwrap();
     });
 }
+
+/// A 16 KiB text column round-trips through statements: inserted,
+/// read back by a get and a scan beside small rows, replaced by a
+/// command that reads the old row, and deleted, its overflow
+/// pages counted in its tree and gone with it.
+#[test]
+fn a_16_kib_text_column_round_trips_through_statements() {
+    let src = "store big version 1;\nrole w;\n\
+               table notes {\n    id u64,\n    body text(20000),\n    primary key (id),\n}\n\
+               command put(id u64, body text(20000)) for w {\n    \
+               insert notes (id, body) values ($id, $body);\n}\n\
+               command swap(id u64, body text(20000)) for w {\n    \
+               let x = update notes set body = $body where id = $id returning id;\n    \
+               return x;\n}\n\
+               command drop_note(id u64) for w {\n    delete from notes where id = $id;\n}\n\
+               query one(id u64) for w {\n    select body from notes where id = $id\n}\n\
+               query all() for w {\n    select id, body from notes limit 100 scan 100\n}\n";
+    let s = schema(src);
+    let p = plans(&s);
+    with_store(|_, e| {
+        let cat = bootstrap(e, &s);
+        let tree = cat.tables()[0];
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
+        let st = |n: &str| s.statement(n).unwrap();
+        let body = |n: usize, c: u8| -> String {
+            (0..n)
+                .map(|i| char::from(b'a' + (i as u8 ^ c) % 26))
+                .collect()
+        };
+        let big = body(16 << 10, 1);
+        // The third, 3,990 bytes, passes 4,000 with its key: one page.
+        let rows = [(1u64, body(10, 2)), (2, big.clone()), (3, body(3_990, 3))];
+        for (id, b) in &rows {
+            let (o, _) = command(e, &mut ex, "w", &[(st("put"), &[u(*id), t(b)], &[])]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        }
+        let info = e.tree_info(tree).unwrap().unwrap();
+        assert_eq!((info.rows, info.overflow), (3, 3));
+        let (_, got, _) = query(e, &mut ex, "w", st("one"), &[u(2)], None).unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].ends_with(big.as_bytes()), "{}", got[0].len());
+        let (_, all, _) = query(e, &mut ex, "w", st("all"), &[], None).unwrap();
+        assert_eq!(all.len(), 3);
+        for (row, (_, b)) in all.iter().zip(&rows) {
+            assert!(row.ends_with(b.as_bytes()), "{}", row.len());
+        }
+        // Replaced by a command that reads the old row through its own
+        // transaction first.
+        let bigger = body(19_000, 4);
+        let (o, _) = command(e, &mut ex, "w", &[(st("swap"), &[u(2), t(&bigger)], &[])]);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        let info = e.tree_info(tree).unwrap().unwrap();
+        assert_eq!((info.rows, info.overflow), (3, 3));
+        let (_, got, _) = query(e, &mut ex, "w", st("one"), &[u(2)], None).unwrap();
+        assert!(got[0].ends_with(bigger.as_bytes()));
+        let (o, _) = command(e, &mut ex, "w", &[(st("drop_note"), &[u(2)], &[])]);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        let (_, got, _) = query(e, &mut ex, "w", st("one"), &[u(2)], None).unwrap();
+        assert!(got.is_empty());
+        let info = e.tree_info(tree).unwrap().unwrap();
+        assert_eq!((info.rows, info.overflow), (2, 1));
+    });
+}
+
+/// A query's storage reads count a value's overflow pages, a get's as
+/// a cursor's: a row whose pages its get has read is delivered though
+/// they spend the rest, so a page too small for a get's whole row
+/// still moves on, and a query cut wherever its reads end resumes to
+/// every row whole.
+#[test]
+fn overflow_pages_spend_a_querys_reads_and_it_resumes() {
+    let src = "store big version 1;\nrole w;\n\
+               table notes {\n    id u64,\n    body text(20000),\n    primary key (id),\n}\n\
+               command put(id u64, body text(20000)) for w {\n    \
+               insert notes (id, body) values ($id, $body);\n}\n\
+               query one(id u64) for w {\n    select body from notes where id = $id\n}\n\
+               query joined() for w {\n    select a.id, b.body from notes as a\n    \
+               join notes as b on b.id = a.id limit 100 scan 100\n}\n";
+    let s = schema(src);
+    let p = plans(&s);
+    with_store(|_, e| {
+        let cat = bootstrap(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
+        let st = |n: &str| s.statement(n).unwrap();
+        let body = |id: u64| -> String {
+            (0..16_384)
+                .map(|i| char::from(b'a' + (i as u8 ^ id as u8) % 26))
+                .collect()
+        };
+        for id in 1..=6u64 {
+            let a = [u(id), t(&body(id))];
+            let (o, _) = command(e, &mut ex, "w", &[(st("put"), &a, &[])]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        }
+        // Two levels, and two overflow pages a row.
+        let info = e.tree_info(cat.tables()[0]).unwrap().unwrap();
+        assert_eq!((info.root.height, info.overflow), (2, 12));
+        // A get's path takes two of three reads; its two overflow pages
+        // the last and one more.
+        ex.st.reads = Some(3);
+        let (_, got, _) = query(e, &mut ex, "w", st("one"), &[u(4)], None).unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].ends_with(body(4).as_bytes()));
+        // Each row of the join takes its scan's pages and its get's,
+        // eight or so: seven reads a page deliver one row each.
+        ex.st.reads = Some(7);
+        let mut all = vec![];
+        let mut cont: Option<Vec<u8>> = None;
+        let mut pages = 0;
+        loop {
+            let (d, rows, next) =
+                query(e, &mut ex, "w", st("joined"), &[], cont.as_deref()).unwrap();
+            pages += 1;
+            all.extend(rows);
+            if !d.partial {
+                break;
+            }
+            assert!(pages < 20, "no progress");
+            cont = Some(next);
+        }
+        ex.st.reads = None;
+        assert_eq!(all.len(), 6);
+        assert!(pages >= 6, "{pages}");
+        for (row, id) in all.iter().zip(1..=6u64) {
+            assert!(row.ends_with(body(id).as_bytes()), "{id}");
+        }
+    });
+}

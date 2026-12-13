@@ -18,15 +18,33 @@ use crate::freeset::{FreeSet, ReleaseMark};
 use crate::io::Storage;
 use crate::key::KEY_MAX;
 use crate::layout::{Block, Header, Kind, Pointer, BLOCK};
-use crate::page::{self, Body, Built, Cell, Key, Node, Seq, Shape, INLINE_MAX, MERGE_MAX};
+use crate::page::{
+    self, overflow_head, overflow_pages, Body, Built, Cell, Entry, Key, Node, Overflow, Seq, Shape,
+    INLINE_MAX, MERGE_MAX, OVERFLOW_PAGE, OVERFLOW_PAGES, VALUE_MAX,
+};
 
 pub use td_db_types::MAX_HEIGHT;
-/// The most blocks, and pinned frames, one `put` or `delete` takes: two
-/// per level and a new root.
+/// The most blocks, and pinned frames, one `put` or `delete` takes for
+/// its path: two per level and a new root. A put takes one more for
+/// each overflow page of its value ([`overflow_pages`]).
 pub const OP_BLOCKS: u64 = 2 * MAX_HEIGHT as u64 + 1;
 /// The most release runs one `put` or `delete` queues: two per level
-/// and a collapse of the rest.
-pub const OP_RELEASES: usize = 3 * MAX_HEIGHT;
+/// and a collapse of the rest, and the overflow pages of the value it
+/// replaces or deletes.
+pub const OP_RELEASES: usize = 3 * MAX_HEIGHT + OVERFLOW_PAGES;
+/// The most blocks one put of a value takes, its overflow pages
+/// included.
+pub const PUT_BLOCKS: u64 = OP_BLOCKS + OVERFLOW_PAGES as u64;
+
+/// A value longer than the buffer it is read into.
+pub const VALUE_BUFFER: Error = Error::Invalid("a value past its buffer");
+/// A value in overflow pages, read with no buffer for it.
+const NO_BUFFER: Error = Error::Invalid("an overflow value without a buffer");
+
+/// The blocks a put of `vlen` bytes under a key of `klen` takes.
+pub fn put_blocks(klen: usize, vlen: usize) -> u64 {
+    OP_BLOCKS + overflow_pages(klen, vlen) as u64
+}
 
 /// A tree's root and height, as the directory records them; height 0
 /// is the empty tree, whose pointer is null.
@@ -137,14 +155,14 @@ fn fetch_within<S: Storage>(
     expect(&Node::decode(dst)?, level)
 }
 
-fn lookup<S: Storage, R>(
+/// The leaf `key` would lie in.
+fn leaf_for<S: Storage>(
     cache: &Cache<S>,
     root: Root,
     key: &[u8],
     writer: bool,
     reads: Option<&Reads>,
-    f: impl FnOnce(&[u8]) -> R,
-) -> Result<Option<R>, Error> {
+) -> Result<Option<Pointer>, Error> {
     let h = root.check()?;
     if h == 0 {
         return Ok(None);
@@ -155,24 +173,177 @@ fn lookup<S: Storage, R>(
             n.child(n.child_for(key)?)
         })?;
     }
-    // The value is copied out, so `f` runs with no lock held.
-    let mut value = [0u8; INLINE_MAX];
-    let len = visit_within(cache, ptr, 0, writer, reads, |n| {
+    Ok(Some(ptr))
+}
+
+/// Copy the overflow page `ptr` names, which must hold `want` bytes,
+/// to the front of `out`.
+fn read_page<S: Storage>(
+    cache: &Cache<S>,
+    ptr: Pointer,
+    want: usize,
+    writer: bool,
+    reads: Option<&Reads>,
+    out: &mut [u8],
+) -> Result<(), Error> {
+    let copy = |b: &Block| {
+        let bytes = page::overflow_bytes(b)?;
+        if bytes.len() != want {
+            return Err(Error::corrupt("overflow page length", ptr.address));
+        }
+        out.get_mut(..want)
+            .ok_or(VALUE_BUFFER)?
+            .copy_from_slice(bytes);
+        Ok(())
+    };
+    if writer && unsealed(ptr) {
+        cache.read_unsealed(ptr.address, copy)?
+    } else {
+        cache.read_within(ptr, Kind::Overflow, reads, copy)?
+    }
+}
+
+/// Copy the overflow pages `ptrs` of a value of `total` bytes into
+/// `out`, after the `head` bytes already there; each page read is
+/// taken from `pages` when given. Only the writer follows unsealed
+/// pointers.
+#[allow(clippy::too_many_arguments)]
+fn read_rest<S: Storage>(
+    cache: &Cache<S>,
+    ptrs: &[Pointer],
+    total: usize,
+    head: usize,
+    writer: bool,
+    reads: Option<&Reads>,
+    out: &mut [u8],
+    mut pages: Option<&mut u64>,
+) -> Result<(), Error> {
+    let mut at = head;
+    for &ptr in ptrs {
+        let want = total.saturating_sub(at).min(OVERFLOW_PAGE);
+        if let Some(p) = pages.as_deref_mut() {
+            *p = p.saturating_sub(1);
+        }
+        read_page(
+            cache,
+            ptr,
+            want,
+            writer,
+            reads,
+            out.get_mut(at..).ok_or(VALUE_BUFFER)?,
+        )?;
+        at += want;
+    }
+    if at != total {
+        return Err(Error::Invalid("overflow pages"));
+    }
+    Ok(())
+}
+
+/// The pointers of `o`'s pages, copied out of their leaf.
+fn page_ptrs(o: &Overflow<'_>, address: u64) -> Result<[Pointer; OVERFLOW_PAGES], Error> {
+    if o.pages() > OVERFLOW_PAGES {
+        return Err(Error::corrupt("overflow pointer", address));
+    }
+    let mut ptrs = [Pointer::NULL; OVERFLOW_PAGES];
+    for (i, p) in ptrs.iter_mut().enumerate().take(o.pages()) {
+        *p = o
+            .page(i)
+            .ok_or(Error::corrupt("overflow pointer", address))?;
+    }
+    Ok(ptrs)
+}
+
+/// Copy the value of `key` into `out`, its overflow pages read after
+/// the leaf's lock is let go: its length, `None` if absent. Unless
+/// `buffered`, a value in overflow pages is refused [`NO_BUFFER`],
+/// whatever its length.
+fn read_value<S: Storage>(
+    cache: &Cache<S>,
+    root: Root,
+    key: &[u8],
+    writer: bool,
+    buffered: bool,
+    reads: Option<&Reads>,
+    out: &mut [u8],
+) -> Result<Option<usize>, Error> {
+    let Some(ptr) = leaf_for(cache, root, key, writer, reads)? else {
+        return Ok(None);
+    };
+    let found = visit_within(cache, ptr, 0, writer, reads, |n| {
         let (i, exact) = n.lower_bound(key)?;
         if !exact {
             return Ok(None);
         }
-        let v = n.value(i)?;
-        value
-            .get_mut(..v.len())
-            .ok_or(Error::corrupt("inline value length", n.address()))?
-            .copy_from_slice(v);
-        Ok(Some(v.len()))
+        let (copied, o) = match n.entry(i)? {
+            Entry::Inline(v) => (v, None),
+            Entry::Overflow(_) if !buffered => return Err(NO_BUFFER),
+            Entry::Overflow(o) => {
+                if o.total() > out.len() {
+                    return Err(VALUE_BUFFER);
+                }
+                (
+                    o.head(),
+                    Some((o.total(), page_ptrs(&o, n.address())?, o.pages())),
+                )
+            }
+        };
+        out.get_mut(..copied.len())
+            .ok_or(VALUE_BUFFER)?
+            .copy_from_slice(copied);
+        Ok(Some((copied.len(), o)))
     })?;
+    match found {
+        None => Ok(None),
+        Some((n, None)) => Ok(Some(n)),
+        Some((head, Some((total, ptrs, pages)))) => {
+            let ptrs = ptrs.get(..pages).unwrap_or_default();
+            read_rest(cache, ptrs, total, head, writer, reads, out, None)?;
+            Ok(Some(total))
+        }
+    }
+}
+
+/// The length of `key`'s value, its overflow pages unread; `None` if
+/// absent.
+fn read_len<S: Storage>(
+    cache: &Cache<S>,
+    root: Root,
+    key: &[u8],
+    writer: bool,
+    reads: Option<&Reads>,
+) -> Result<Option<usize>, Error> {
+    let Some(ptr) = leaf_for(cache, root, key, writer, reads)? else {
+        return Ok(None);
+    };
+    visit_within(cache, ptr, 0, writer, reads, |n| {
+        let (i, exact) = n.lower_bound(key)?;
+        if !exact {
+            return Ok(None);
+        }
+        Ok(Some(n.entry(i)?.len()))
+    })
+}
+
+/// [`read_value`] into a buffer of the inline limit, then `f`, run
+/// with no lock held. A value in overflow pages is [`NO_BUFFER`]: read
+/// it with [`get_into`].
+fn lookup<S: Storage, R>(
+    cache: &Cache<S>,
+    root: Root,
+    key: &[u8],
+    writer: bool,
+    reads: Option<&Reads>,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<Option<R>, Error> {
+    let mut value = [0u8; INLINE_MAX];
+    let len = read_value(cache, root, key, writer, false, reads, &mut value)?;
     Ok(len.map(|n| f(value.get(..n).unwrap_or_default())))
 }
 
-/// Look `key` up in a sealed tree and run `f` on its value.
+/// Look `key` up in a sealed tree and run `f` on its value, whose cell
+/// must hold it inline, key plus value at most [`INLINE_MAX`] bytes;
+/// [`get_into`] reads any.
 pub fn get<S: Storage, R>(
     cache: &Cache<S>,
     root: Root,
@@ -191,6 +362,20 @@ pub fn get_within<S: Storage, R>(
     f: impl FnOnce(&[u8]) -> R,
 ) -> Result<Option<R>, Error> {
     lookup(cache, root, key, false, reads, f)
+}
+
+/// Copy the value of `key` in a sealed tree into `out`, its overflow
+/// pages included, each cache miss taking one of `reads`: its length,
+/// `None` if absent. A value longer than `out` is `Invalid`; one of
+/// [`VALUE_MAX`] fits any value.
+pub fn get_into<S: Storage>(
+    cache: &Cache<S>,
+    root: Root,
+    key: &[u8],
+    reads: Option<&Reads>,
+    out: &mut [u8],
+) -> Result<Option<usize>, Error> {
+    read_value(cache, root, key, false, true, reads, out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,7 +497,9 @@ impl Cursor {
     }
 
     /// Call `f(key, value)` for each following row until the budget is
-    /// spent, `f` returns false, or the rows end.
+    /// spent, `f` returns false, or the rows end. A value in overflow
+    /// pages is `Invalid` here: read it with
+    /// [`next_into`](Self::next_into).
     pub fn next<S: Storage>(
         &mut self,
         cache: &Cache<S>,
@@ -328,6 +515,34 @@ impl Cursor {
         cache: &Cache<S>,
         budget: &mut Budget,
         reads: Option<&Reads>,
+        f: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<Step, Error> {
+        self.step(cache, budget, reads, None, f)
+    }
+
+    /// [`next_within`](Self::next_within), each value copied into
+    /// `value` and handed to `f` from there, a value in overflow pages
+    /// included. Reading one costs a page of the budget for each of its
+    /// pages: it is read whole once begun, so it may overrun the budget
+    /// by [`OVERFLOW_PAGES`] - 1. A value longer than `value` is
+    /// `Invalid`; one of [`VALUE_MAX`] fits any value.
+    pub fn next_into<S: Storage>(
+        &mut self,
+        cache: &Cache<S>,
+        budget: &mut Budget,
+        reads: Option<&Reads>,
+        value: &mut [u8],
+        f: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<Step, Error> {
+        self.step(cache, budget, reads, Some(value), f)
+    }
+
+    fn step<S: Storage>(
+        &mut self,
+        cache: &Cache<S>,
+        budget: &mut Budget,
+        reads: Option<&Reads>,
+        mut value: Option<&mut [u8]>,
         mut f: impl FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<Step, Error> {
         loop {
@@ -337,8 +552,10 @@ impl Cursor {
                     if budget.rows == 0 {
                         return Ok(Step::Paused);
                     }
-                    if !self.emit(budget, &mut f)? {
-                        return Ok(Step::Stopped);
+                    match self.emit(cache, budget, reads, value.as_deref_mut(), &mut f)? {
+                        Emitted::Leaf => {}
+                        Emitted::Stopped => return Ok(Step::Stopped),
+                        Emitted::Paused => return Ok(Step::Paused),
                     }
                 }
                 _ if budget.pages == 0 => return Ok(Step::Paused),
@@ -496,18 +713,51 @@ impl Cursor {
         Ok(())
     }
 
-    /// Emit rows from the copied leaf; false if `f` asked to stop.
-    fn emit(
+    /// Emit rows from the copied leaf, each value copied into `buf`
+    /// when given, an overflow value's pages read; until the leaf, the
+    /// rows or, before an overflow value, the pages are spent, or `f`
+    /// asks to stop. A failure moves nothing.
+    fn emit<S: Storage>(
         &mut self,
+        cache: &Cache<S>,
         budget: &mut Budget,
+        reads: Option<&Reads>,
+        mut buf: Option<&mut [u8]>,
         f: &mut impl FnMut(&[u8], &[u8]) -> bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<Emitted, Error> {
         let fwd = self.fwd();
         let node = Node::decode(&self.leaf)?;
         let count = node.count();
         while budget.rows > 0 {
             let len = node.key_into(self.pos, &mut self.key)?;
-            let value = node.value(self.pos)?;
+            let value: &[u8] = match (node.entry(self.pos)?, buf.as_deref_mut()) {
+                (Entry::Inline(v), None) => v,
+                (Entry::Inline(v), Some(b)) => {
+                    let dst = b.get_mut(..v.len()).ok_or(VALUE_BUFFER)?;
+                    dst.copy_from_slice(v);
+                    dst
+                }
+                (Entry::Overflow(_), None) => return Err(NO_BUFFER),
+                (Entry::Overflow(o), Some(b)) => {
+                    if budget.pages == 0 {
+                        return Ok(Emitted::Paused);
+                    }
+                    let total = o.total();
+                    if total > b.len() {
+                        return Err(VALUE_BUFFER);
+                    }
+                    let head = o.head().len();
+                    b.get_mut(..head)
+                        .ok_or(VALUE_BUFFER)?
+                        .copy_from_slice(o.head());
+                    let ptrs = page_ptrs(&o, node.address())?;
+                    let ptrs = ptrs.get(..o.pages()).unwrap_or_default();
+                    let pages = Some(&mut budget.pages);
+                    let writer = self.writer;
+                    read_rest(cache, ptrs, total, head, writer, reads, b, pages)?;
+                    b.get(..total).ok_or(VALUE_BUFFER)?
+                }
+            };
             budget.rows -= 1;
             let more = f(self.key.get(..len).unwrap_or_default(), value);
             let next = if fwd {
@@ -520,14 +770,24 @@ impl Cursor {
                 None => self.phase = Phase::Advance,
             }
             if !more {
-                return Ok(false);
+                return Ok(Emitted::Stopped);
             }
             if next.is_none() {
                 break;
             }
         }
-        Ok(true)
+        Ok(Emitted::Leaf)
     }
+}
+
+/// How [`Cursor::emit`] ended.
+enum Emitted {
+    /// The leaf, or the rows of the budget, are spent.
+    Leaf,
+    /// `f` asked to stop after its row.
+    Stopped,
+    /// An overflow value is next and the budget has no page for it.
+    Paused,
 }
 
 /// What a rebuilt node asks of its parent.
@@ -566,6 +826,9 @@ struct Space<'a, S: Storage> {
     /// Fail the step this countdown reaches 1 at.
     #[cfg(test)]
     fault: &'a mut u64,
+    /// Set once an overflow page is installed.
+    #[cfg(test)]
+    wrote_overflow: &'a mut bool,
 }
 
 impl<S: Storage> Space<'_, S> {
@@ -599,6 +862,74 @@ impl<S: Storage> Space<'_, S> {
     fn new_block(&mut self) -> Result<u64, Error> {
         self.step()?;
         self.free.alloc_low()
+    }
+
+    /// Give up the overflow pages of a value: the group's own, unsealed,
+    /// are freed at once and never written; sealed ones are released
+    /// after the current commit, a run for each stretch of consecutive
+    /// blocks.
+    fn release_pages(&mut self, o: &Overflow<'_>) -> Result<(), Error> {
+        let mut run: Option<(u64, u32)> = None;
+        for i in 0..o.pages() {
+            let ptr = o.page(i).ok_or(Error::Invalid("overflow pointer"))?;
+            if unsealed(ptr) {
+                self.retire(ptr)?;
+                continue;
+            }
+            let a = ptr.address;
+            run = match run {
+                Some((start, n)) if start.checked_add(u64::from(n)) == Some(a) => {
+                    Some((start, n + 1))
+                }
+                Some((start, n)) => {
+                    self.step()?;
+                    self.free.release(start, n, self.commit, 0)?;
+                    Some((a, 1))
+                }
+                None => Some((a, 1)),
+            };
+        }
+        if let Some((start, n)) = run {
+            self.step()?;
+            self.free.release(start, n, self.commit, 0)?;
+        }
+        Ok(())
+    }
+
+    /// The body of a cell holding `value` under a key of `klen` bytes
+    /// of `tree`: the value itself when it fits inline, else its
+    /// descriptor in `desc`, its overflow pages installed through
+    /// `scratch`, unsealed and pinned like the group's other pages until
+    /// their leaf seals ([`seal_page`]), so a discard drops them
+    /// unwritten.
+    fn body<'v>(
+        &mut self,
+        tree: u32,
+        klen: usize,
+        value: &'v [u8],
+        scratch: &mut Block,
+        desc: &'v mut [u8; INLINE_MAX],
+    ) -> Result<Body<'v>, Error> {
+        let pages = overflow_pages(klen, value.len());
+        if pages == 0 {
+            return Ok(Body::Value(value));
+        }
+        let rest = value
+            .get(overflow_head(klen)..)
+            .ok_or(Error::Invalid("overflow value"))?;
+        let mut ptrs = [Pointer::NULL; OVERFLOW_PAGES];
+        for (p, bytes) in ptrs.iter_mut().zip(rest.chunks(OVERFLOW_PAGE)) {
+            let address = self.new_block()?;
+            page::build_overflow(scratch, tree, self.commit, bytes)?;
+            *p = self.install(address, scratch)?;
+            #[cfg(test)]
+            {
+                *self.wrote_overflow = true;
+            }
+        }
+        let ptrs = ptrs.get(..pages).ok_or(Error::Invalid("overflow value"))?;
+        let n = page::encode_overflow(klen, value, ptrs, desc)?;
+        Ok(Body::Overflow(desc.get(..n).unwrap_or_default()))
     }
 
     fn install(&mut self, address: u64, block: &mut Block) -> Result<Pointer, Error> {
@@ -801,6 +1132,33 @@ fn seal_page<S: Storage>(cache: &Cache<S>, address: u64, level: usize) -> Result
                     .ok_or(Error::Invalid("child pointer"))?;
             }
         }
+    } else {
+        // A leaf's overflow pages of the group, sealed before the leaf.
+        for i in 0..count {
+            let mut j = 0;
+            loop {
+                let next = cache.read_unsealed(address, |b| {
+                    let n = Node::decode(b)?;
+                    match n.entry(i)? {
+                        Entry::Overflow(o) if j < o.pages() => {
+                            let ptr = o.page(j).ok_or(Error::Invalid("overflow pointer"))?;
+                            Ok::<_, Error>(Some((ptr, n.overflow_offset(i, j)?)))
+                        }
+                        _ => Ok(None),
+                    }
+                })??;
+                let Some((ptr, at)) = next else {
+                    break;
+                };
+                if unsealed(ptr) {
+                    let sealed = cache.seal(ptr.address)?;
+                    cache
+                        .write_unsealed(address, |b| sealed.encode(b, at))?
+                        .ok_or(Error::Invalid("overflow pointer"))?;
+                }
+                j += 1;
+            }
+        }
     }
     cache.seal(address)
 }
@@ -832,8 +1190,27 @@ pub struct Writer<'c, S: Storage> {
     idxs: [usize; MAX_HEIGHT],
     sep_a: [u8; KEY_MAX],
     sep_b: [u8; KEY_MAX],
+    /// The overflow descriptor of the cell a put writes.
+    desc: [u8; INLINE_MAX],
     #[cfg(test)]
     fault: u64,
+    /// The group installed an overflow page.
+    #[cfg(test)]
+    wrote_overflow: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Groups discarded on this thread after they installed an
+    /// overflow page.
+    static OVERFLOW_DISCARDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Groups this thread's writers discarded after they installed an
+/// overflow page.
+#[cfg(test)]
+pub(crate) fn overflow_discards() -> u64 {
+    OVERFLOW_DISCARDS.with(std::cell::Cell::get)
 }
 
 impl<'c, S: Storage> Writer<'c, S> {
@@ -851,8 +1228,11 @@ impl<'c, S: Storage> Writer<'c, S> {
             idxs: [0; MAX_HEIGHT],
             sep_a: [0; KEY_MAX],
             sep_b: [0; KEY_MAX],
+            desc: [0; INLINE_MAX],
             #[cfg(test)]
             fault: 0,
+            #[cfg(test)]
+            wrote_overflow: false,
         })
     }
 
@@ -866,6 +1246,10 @@ impl<'c, S: Storage> Writer<'c, S> {
         self.mark = Some(free.mark()?);
         self.commit = commit;
         self.broken = false;
+        #[cfg(test)]
+        {
+            self.wrote_overflow = false;
+        }
         Ok(())
     }
 
@@ -907,6 +1291,10 @@ impl<'c, S: Storage> Writer<'c, S> {
         forgot?;
         dropped?;
         self.broken = false;
+        #[cfg(test)]
+        if std::mem::take(&mut self.wrote_overflow) {
+            OVERFLOW_DISCARDS.with(|c| c.set(c.get() + 1));
+        }
         Ok(())
     }
 
@@ -932,7 +1320,9 @@ impl<'c, S: Storage> Writer<'c, S> {
         self.fault = step;
     }
 
-    /// Look `key` up, following the group's unsealed pages too.
+    /// Look `key` up, following the group's unsealed pages too; its
+    /// cell must hold the value inline, key plus value at most
+    /// [`INLINE_MAX`] bytes, as [`get`]'s.
     pub fn get<R>(
         &self,
         root: Root,
@@ -956,7 +1346,32 @@ impl<'c, S: Storage> Writer<'c, S> {
         lookup(self.cache, root, key, true, reads, f)
     }
 
-    /// Insert or replace.
+    /// [`get_into`], following the group's unsealed pages too.
+    pub fn get_into(
+        &self,
+        root: Root,
+        key: &[u8],
+        reads: Option<&Reads>,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        if self.broken {
+            return Err(Error::Discard("group failed"));
+        }
+        read_value(self.cache, root, key, true, true, reads, out)
+    }
+
+    /// The length of `key`'s value, its overflow pages unread; `None`
+    /// if absent.
+    pub fn value_len(&self, root: Root, key: &[u8]) -> Result<Option<usize>, Error> {
+        if self.broken {
+            return Err(Error::Discard("group failed"));
+        }
+        read_len(self.cache, root, key, true, None)
+    }
+
+    /// Insert or replace. A value that does not fit inline beside its
+    /// key keeps its head in the cell and the rest in overflow pages,
+    /// up to [`VALUE_MAX`] bytes.
     pub fn put(
         &mut self,
         free: &mut FreeSet,
@@ -967,7 +1382,7 @@ impl<'c, S: Storage> Writer<'c, S> {
         if key.len() > KEY_MAX {
             return Err(Error::Invalid("key too long"));
         }
-        if key.len() + value.len() > INLINE_MAX {
+        if value.len() > VALUE_MAX {
             return Err(Error::Invalid("value too large"));
         }
         Ok(self.apply(free, root, key, Some(value))?.0)
@@ -986,8 +1401,9 @@ impl<'c, S: Storage> Writer<'c, S> {
         self.apply(free, root, key, None)
     }
 
-    /// Refuse, before any change, an operation that could not finish.
-    fn admit(&self, free: &FreeSet, root: Root) -> Result<usize, Error> {
+    /// Refuse, before any change, an operation that could not finish:
+    /// one taking `blocks`, its path's and its value's overflow pages.
+    fn admit(&self, free: &FreeSet, root: Root, blocks: u64) -> Result<usize, Error> {
         if self.broken {
             return Err(Error::Discard("group failed"));
         }
@@ -995,13 +1411,13 @@ impl<'c, S: Storage> Writer<'c, S> {
             return Err(Error::Invalid("no group"));
         }
         let h = root.check()?;
-        if free.available() < OP_BLOCKS {
+        if free.available() < blocks {
             return Err(Error::Space);
         }
         if free.release_room() < OP_RELEASES {
             return Err(Error::Busy(BUSY_RELEASES));
         }
-        if (free.group_alloc_room() as u64) < OP_BLOCKS {
+        if (free.group_alloc_room() as u64) < blocks {
             return Err(Error::Busy(BUSY_GROUP_ALLOCS));
         }
         Ok(h)
@@ -1014,7 +1430,8 @@ impl<'c, S: Storage> Writer<'c, S> {
         key: &[u8],
         value: Option<&[u8]>,
     ) -> Result<(Root, bool), Error> {
-        let h = self.admit(free, root)?;
+        let blocks = value.map_or(OP_BLOCKS, |v| put_blocks(key.len(), v.len()));
+        let h = self.admit(free, root, blocks)?;
         let Writer {
             cache,
             tree,
@@ -1027,8 +1444,11 @@ impl<'c, S: Storage> Writer<'c, S> {
             idxs,
             sep_a,
             sep_b,
+            desc,
             #[cfg(test)]
             fault,
+            #[cfg(test)]
+            wrote_overflow,
             ..
         } = self;
         let mut cx = Cx {
@@ -1038,22 +1458,27 @@ impl<'c, S: Storage> Writer<'c, S> {
                 commit: *commit,
                 #[cfg(test)]
                 fault,
+                #[cfg(test)]
+                wrote_overflow,
             },
             tree: *tree,
             merge: value.is_none(),
             sib: sib.first_mut().ok_or(Error::Invalid("writer scratch"))?,
         };
         let out = out.as_mut_slice();
+        let tree = *tree;
         if h == 0 {
             let Some(v) = value else {
                 return Ok((root, false));
             };
+            *broken = true;
+            let scratch = out.first_mut().ok_or(Error::Invalid("writer scratch"))?;
+            let body = cx.space.body(tree, key.len(), v, scratch, desc)?;
             let mut seq = Seq::new();
             seq.one(Cell {
                 key: Key::new(key),
-                body: Body::Value(v),
+                body,
             })?;
-            *broken = true;
             let ptr = match emit(&mut cx, out, &seq, 0, Pointer::NULL, None, sep_a)? {
                 Change::One(ptr) => ptr,
                 _ => return Err(Error::Invalid("tree root")),
@@ -1087,19 +1512,32 @@ impl<'c, S: Storage> Writer<'c, S> {
         let leaf_depth = h - 1;
         let leaf = Node::decode(path.get(leaf_depth).ok_or(scratch)?)?;
         let (i, exact) = leaf.lower_bound(key)?;
-        let mut seq = Seq::new();
-        seq.node(leaf, 0, i)?;
-        match value {
-            Some(v) => seq.one(Cell {
-                key: Key::new(key),
-                body: Body::Value(v),
-            })?,
-            None if !exact => return Ok((root, false)),
-            None => {}
+        if value.is_none() && !exact {
+            return Ok((root, false));
         }
-        seq.node(leaf, i + usize::from(exact), leaf.count())?;
         // From here an error leaves the group to be discarded.
         *broken = true;
+        if exact {
+            if let Entry::Overflow(o) = leaf.entry(i)? {
+                cx.space.release_pages(&o)?;
+            }
+        }
+        let body = match value {
+            Some(v) => {
+                let scratch = out.first_mut().ok_or(scratch)?;
+                Some(cx.space.body(tree, key.len(), v, scratch, desc)?)
+            }
+            None => None,
+        };
+        let mut seq = Seq::new();
+        seq.node(leaf, 0, i)?;
+        if let Some(body) = body {
+            seq.one(Cell {
+                key: Key::new(key),
+                body,
+            })?;
+        }
+        seq.node(leaf, i + usize::from(exact), leaf.count())?;
         let sep = if leaf_depth % 2 == 0 {
             &mut *sep_a
         } else {
@@ -1271,6 +1709,19 @@ mod tests {
                 for i in 0..node.count() {
                     stack.push((node.child(i).unwrap(), level - 1));
                 }
+                continue;
+            }
+            for i in 0..node.count() {
+                if let Entry::Overflow(o) = node.entry(i).unwrap() {
+                    for j in 0..o.pages() {
+                        let p = o.page(j).unwrap();
+                        assert_ne!(p.checksum, H128::ZERO);
+                        let page = cache.read(p, Kind::Overflow, |b| *b).unwrap();
+                        verify(&page, p, Kind::Overflow).unwrap();
+                        assert_eq!(page::overflow_bytes(&page).unwrap().len(), o.page_len(j));
+                        pages.push((p.address, 0));
+                    }
+                }
             }
         }
         pages
@@ -1302,6 +1753,7 @@ mod tests {
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut c = Cursor::new(root, dir, start).unwrap();
         let mut rows = Vec::new();
+        let mut value = vec![0u8; VALUE_MAX];
         for _ in 0..1_000_000 {
             let mut budget = Budget {
                 rows: 1 + rng.below(40),
@@ -1310,7 +1762,7 @@ mod tests {
             let stop_after = rng.below(50);
             let mut seen = 0;
             let step = c
-                .next(cache, &mut budget, |k, v| {
+                .next_into(cache, &mut budget, None, &mut value, |k, v| {
                     rows.push((k.to_vec(), v.to_vec()));
                     seen += 1;
                     seen <= stop_after
@@ -1370,18 +1822,18 @@ mod tests {
     }
 
     fn check_gets<S: Storage>(cache: &Cache<S>, root: Root, model: &Model, rng: &mut Rng) {
+        let mut out = vec![0u8; VALUE_MAX];
+        let mut got = |k: &[u8]| {
+            get_into(cache, root, k, None, &mut out)
+                .unwrap()
+                .map(|n| out[..n].to_vec())
+        };
         for (k, v) in model {
-            assert_eq!(
-                get(cache, root, k, |x| x.to_vec()).unwrap().as_ref(),
-                Some(v)
-            );
+            assert_eq!(got(k).as_ref(), Some(v));
         }
         for _ in 0..50 {
             let k = random_key(rng);
-            assert_eq!(
-                get(cache, root, &k, |x| x.to_vec()).unwrap().as_ref(),
-                model.get(&k)
-            );
+            assert_eq!(got(&k).as_ref(), model.get(&k));
         }
     }
 
@@ -1401,7 +1853,10 @@ mod tests {
     }
 
     fn random_value(rng: &mut Rng) -> Vec<u8> {
-        let n = if rng.chance(30_000) {
+        let n = if rng.chance(15_000) {
+            // Past the inline limit: a head and overflow pages.
+            3500 + rng.below((VALUE_MAX - 3500) as u64 + 1)
+        } else if rng.chance(30_000) {
             1000 + rng.below(2500)
         } else {
             rng.below(120)
@@ -1449,12 +1904,14 @@ mod tests {
                         assert_eq!(existed, model.remove(&k).is_some());
                     }
                     _ => {
-                        let got = w.get(root, &k, |v| v.to_vec()).unwrap();
+                        let mut out = vec![0u8; VALUE_MAX];
+                        let got = w.get_into(root, &k, None, &mut out).unwrap();
+                        let got = got.map(|n| out[..n].to_vec());
                         assert_eq!(got.as_ref(), model.get(&k));
                     }
                 }
                 let now = free.used() + free.pending_releases() as u64;
-                assert!(now <= taken + OP_BLOCKS, "{taken} -> {now}");
+                assert!(now <= taken + PUT_BLOCKS, "{taken} -> {now}");
                 assert!(free.pending_releases() <= queued + OP_RELEASES);
             }
             root = seal(&mut w, &mut free, root);
@@ -1481,6 +1938,138 @@ mod tests {
         free.reclaim(61, 0, Pins::NONE);
         check_structure(&cache, &free, root);
         assert_eq!(free.used(), GRID);
+    }
+
+    /// The overflow pages `key`'s cell names, none for an inline value.
+    fn chain_of<S: Storage>(cache: &Cache<S>, root: Root, key: &[u8]) -> Vec<Pointer> {
+        let leaf = leaf_for(cache, root, key, false, None).unwrap().unwrap();
+        visit(cache, leaf, 0, false, |n| {
+            let (i, exact) = n.lower_bound(key)?;
+            assert!(exact);
+            Ok(match n.entry(i)? {
+                Entry::Inline(_) => Vec::new(),
+                Entry::Overflow(o) => (0..o.pages()).map(|j| o.page(j).unwrap()).collect(),
+            })
+        })
+        .unwrap()
+    }
+
+    /// Splits and merges move an overflow value's cell, never its
+    /// pages; replacing or deleting it gives the pages back, and a
+    /// discarded group frees the pages it wrote.
+    #[test]
+    fn overflow_cells_move_and_their_pages_stay() {
+        let blocks = 1500;
+        let s = storage(blocks);
+        let cache = Cache::small(&s, 300).unwrap();
+        let mut free = FreeSet::new(
+            &td_alloc::Alloc::new(usize::MAX),
+            Layout::REAL,
+            blocks,
+            GRID,
+        )
+        .unwrap();
+        let mut w = Writer::new(&cache, 4).unwrap();
+        let mut rng = Rng::new(3);
+        let mut model = Model::new();
+        let mut root = Root::EMPTY;
+        let empty = free.used();
+        let big = |i: u64| {
+            let mut v = vec![0u8; 5_000 + 997 * i as usize];
+            Rng::new(i).fill(&mut v);
+            v
+        };
+        let mut group = 0u64;
+        w.begin(&mut free, group).unwrap();
+        let mut next = |w: &mut Writer<'_, _>, free: &mut FreeSet, root: Root| {
+            let root = seal(w, free, root);
+            check_structure(&cache, free, root);
+            cache.flush_dirty().unwrap();
+            free.reclaim(group, 0, Pins::NONE);
+            group += 1;
+            w.begin(free, group).unwrap();
+            root
+        };
+        for i in 0..20u64 {
+            let k = format!("big{i:02}").into_bytes();
+            root = w.put(&mut free, root, &k, &big(i)).unwrap();
+            model.insert(k, big(i));
+        }
+        root = next(&mut w, &mut free, root);
+        let chains: Vec<Vec<Pointer>> = (0..20u64)
+            .map(|i| chain_of(&cache, root, format!("big{i:02}").as_bytes()))
+            .collect();
+        assert!(chains.iter().all(|c| !c.is_empty()));
+        // Small rows between them split every leaf, again and again.
+        for i in 0..400u64 {
+            let k = format!("big{:02}~{i:03}", i % 20).into_bytes();
+            root = w.put(&mut free, root, &k, &vec![i as u8; 300]).unwrap();
+            model.insert(k, vec![i as u8; 300]);
+        }
+        root = next(&mut w, &mut free, root);
+        assert!(root.height >= 2);
+        for i in 0..20u64 {
+            assert_eq!(
+                chain_of(&cache, root, format!("big{i:02}").as_bytes()),
+                chains[i as usize]
+            );
+        }
+        check_gets(&cache, root, &model, &mut rng);
+        check_scans(&cache, root, &model, &mut rng);
+        // Deleting them merges the leaves back.
+        for i in 0..400u64 {
+            let k = format!("big{:02}~{i:03}", i % 20).into_bytes();
+            root = w.delete(&mut free, root, &k).unwrap().0;
+            model.remove(&k);
+        }
+        root = next(&mut w, &mut free, root);
+        for i in 0..20u64 {
+            assert_eq!(
+                chain_of(&cache, root, format!("big{i:02}").as_bytes()),
+                chains[i as usize]
+            );
+        }
+        check_gets(&cache, root, &model, &mut rng);
+        // A discarded group's pages are free again, and its releases
+        // live again.
+        let sealed = root;
+        let used = free.used();
+        for i in 0..5u64 {
+            let k = format!("big{i:02}").into_bytes();
+            root = w.put(&mut free, root, &k, &big(i + 30)).unwrap();
+        }
+        root = w.put(&mut free, root, b"new", &big(40)).unwrap();
+        assert!(free.used() > used && root != sealed);
+        w.discard_group(&mut free).unwrap();
+        assert_eq!(free.used(), used);
+        check_structure(&cache, &free, sealed);
+        check_gets(&cache, sealed, &model, &mut rng);
+        group += 1;
+        w.begin(&mut free, group).unwrap();
+        // Replace each by a small value, then delete it: the tree, its
+        // pages and theirs are gone.
+        let mut root = sealed;
+        for i in 0..20u64 {
+            let k = format!("big{i:02}").into_bytes();
+            root = w.put(&mut free, root, &k, b"small").unwrap();
+            model.insert(k, b"small".to_vec());
+        }
+        root = seal(&mut w, &mut free, root);
+        check_structure(&cache, &free, root);
+        check_gets(&cache, root, &model, &mut rng);
+        group += 1;
+        w.begin(&mut free, group).unwrap();
+        for i in 0..20u64 {
+            root = w
+                .delete(&mut free, root, format!("big{i:02}").as_bytes())
+                .unwrap()
+                .0;
+        }
+        root = seal(&mut w, &mut free, root);
+        assert!(root.is_empty());
+        cache.flush_dirty().unwrap();
+        free.reclaim(group, 0, Pins::NONE);
+        assert_eq!(free.used(), empty);
     }
 
     #[test]
@@ -1535,7 +2124,7 @@ mod tests {
             Err(Error::Invalid("key too long"))
         );
         assert_eq!(
-            w.put(&mut free, root, b"k", &vec![0; INLINE_MAX]),
+            w.put(&mut free, root, b"k", &vec![0; VALUE_MAX + 1]),
             Err(Error::Invalid("value too large"))
         );
         // Delete in a scattered order; the tree shrinks back to nothing.

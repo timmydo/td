@@ -26,7 +26,7 @@ use crate::error::{
 use crate::freeset::FreeSet;
 use crate::io::{Clock, Storage};
 use crate::layout::BLOCK64;
-use crate::page::INLINE_MAX;
+use crate::page::{INLINE_MAX, OVERFLOW_PAGES};
 use std::sync::{MutexGuard, PoisonError};
 use td_primitives::sha::{Digest, Sha256};
 
@@ -540,11 +540,13 @@ impl<S: Storage, C: Clock> Db<S, C> {
         }
         // What linking it needs, beyond a checkpoint and the reserve: its
         // manifest rows, its reference and one row of the client's, each
-        // an op, and the directory updates of three trees. And what the
-        // open group's checks counted on, so a re-applied group finds it.
+        // an op, the row's overflow pages, and the directory updates of
+        // three trees. And what the open group's checks counted on, so a
+        // re-applied group finds it.
         let link = (parts(length, MAX_RUNS) as u64)
             .saturating_add(6)
-            .saturating_mul(OP_BLOCKS);
+            .saturating_mul(OP_BLOCKS)
+            .saturating_add(OVERFLOW_PAGES as u64);
         let own = up.floor.saturating_add(link);
         let floor = match (blocks, leave) {
             (0, _) => 0,

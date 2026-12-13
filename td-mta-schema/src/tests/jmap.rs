@@ -714,7 +714,7 @@ fn a_blob_read_decides_as_observe_blob() {
 // ---- derived rows: summaries, search descriptors, interpretations -------------
 
 /// Summary field `k` of blob `n`: distinct bytes, the first of blob 0
-/// 3,900 bytes, as near a row's 4,000 as td-db stores (gap 18).
+/// 3,900 bytes, a row near td-db's 4,000-byte inline limit.
 fn field(n: u16, k: u16) -> Vec<u8> {
     if n == 0 && k == 0 {
         return vec![0xF5; 3900];
@@ -728,13 +728,14 @@ fn derived_rows_are_postgres_s() {
         account(m, e, 3);
         account(m, e, 4);
         let body: &[u8] = b"derived";
-        let blobs: Vec<V> = (0..18).map(|n| nid(0xB2, n)).collect();
+        let blobs: Vec<V> = (0..19).map(|n| nid(0xB2, n)).collect();
         for x in &blobs {
             plain_blob(m, db, e, 3, x, body);
         }
         plain_blob(m, db, e, 4, &blobs[0], body);
         // Summaries: blobs 0 to 15 at version 1, 16 at version 2, 17
-        // none; account 4's blob 0 at version 1.
+        // none, 18 the wide one below at version 9; account 4's blob 0
+        // at version 1.
         let summary = |acct: u8, n: u16, version: u64| {
             let fields: Vec<V> = (0..4).map(|k| V::By(field(n, k))).collect();
             (
@@ -746,23 +747,38 @@ fn derived_rows_are_postgres_s() {
         calls.push(summary(3, 16, 2));
         calls.push(summary(4, 0, 1));
         ok(m.txn(e, OWNER, &calls));
-        // Gap 18: a field of 16,384 bytes, which the column's bound and
-        // PostgreSQL's check admit, is refused at run time.
+        // A field of 16,384 bytes, which the column's bound and
+        // PostgreSQL's check admit, is stored in td-db's overflow pages
+        // and read back whole; on blob 18, which no query below asks.
         let wide: Vec<V> = (0..4)
             .map(|k| V::By(if k == 0 { vec![0xF6; 16384] } else { vec![1] }))
             .collect();
-        let refused = m.txn(
+        ok(m.txn(
             e,
             OWNER,
             &[(
                 "s4_summary",
-                vec![a(id(3)), a(nid(0xB2, 17)), u(1), u(4), arr(&wide)],
+                vec![a(id(3)), a(nid(0xB2, 18)), u(9), u(4), arr(&wide)],
             )],
+        ));
+        let got = m.query(
+            e,
+            FRONTEND,
+            "summary_rows",
+            &[a(id(3)), arr(&[nid(0xB2, 18)]), u(9)],
         );
-        assert!(
-            matches!(&refused, End::Other(o) if o.contains("value too large")),
-            "{refused:?}"
-        );
+        let want: Vec<Vec<V>> = (0..4u16)
+            .map(|k| {
+                vec![
+                    nid(0xB2, 18),
+                    V::U(4),
+                    bytes(0x55, 32),
+                    V::U(u64::from(k)),
+                    wide[usize::from(k)].clone(),
+                ]
+            })
+            .collect();
+        assert_eq!(got, want);
         // PostgreSQL's rows: blob_id, body_length, body_digest and the
         // array, here a row a field, ORDER BY blob_id.
         let pg_summaries = |asked: &[V], version: u64| -> Vec<Vec<V>> {
@@ -2691,10 +2707,9 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
 }
 
 /// td-mta's largest creation, MAX_CREATES 256 folders, is one Txn of
-/// 258 calls, inside its call and visit bounds. Its 4,352-byte receipt
-/// is refused at run time
-/// (gap 18): a receipt row holds at most 3,907 bytes of results, 229
-/// entries.
+/// 258 calls, inside its call and visit bounds, its 4,352-byte receipt
+/// row in td-db's overflow pages; 229 and 230 entries, either side of
+/// the inline limit, commit as PostgreSQL's.
 #[test]
 fn the_largest_folder_creation_is_one_txn() {
     with_clock(64, |m, _, e, _| {
@@ -2703,39 +2718,25 @@ fn the_largest_folder_creation_is_one_txn() {
                 .map(|n| (format!("folder {n}"), nid(0x90 + acct, n)))
                 .collect()
         };
-        let too_large = |got: &End| matches!(got, End::Other(o) if o.contains("value too large"));
         for acct in [5, 6, 7] {
             folder_account(m, e, acct, 0);
         }
-        // 256: refused whole by its receipt.
-        let before = state(m, e, 5);
-        let (results, next, mut calls) = plan_create(m, e, 5, &id(0xC7), &batch(5, 256));
-        assert_eq!(calls.len(), 258);
-        assert_eq!(encode(&results).by().len(), 4352);
-        let got = m.txn(e, FRONTEND, &calls);
-        assert!(too_large(&got), "{got:?}");
-        assert_eq!(state(m, e, 5), before);
-        // The same 258 calls with the receipt's results cut to what a row
-        // holds: within the Txn's calls and visits.
-        let last = calls.len() - 1;
-        calls[last].1[5] = a(V::By(encode(&results).by()[..3907].to_vec()));
-        assert_eq!(ok(m.txn(e, FRONTEND, &calls)), [vec![V::U(101)]]);
-        assert_eq!(listed(m, e, 5).len(), 256);
-        assert_eq!(next, 101);
-        // 229 entries commit as PostgreSQL's; 230 do not.
-        let before = state(m, e, 6);
-        let (results, next, calls) = plan_create(m, e, 6, &id(0xC8), &batch(6, 229));
-        assert_eq!(encode(&results).by().len(), 3893);
-        ok(m.txn(e, FRONTEND, &calls));
-        assert_eq!(
-            state(m, e, 6),
-            created_state(&before, &batch(6, 229), &results, &id(0xC8), next)
-        );
-        let before = state(m, e, 7);
-        let (_, _, calls) = plan_create(m, e, 7, &id(0xC9), &batch(7, 230));
-        let got = m.txn(e, FRONTEND, &calls);
-        assert!(too_large(&got), "{got:?}");
-        assert_eq!(state(m, e, 7), before);
+        for (acct, op, k, len) in [
+            (5, 0xC7, 256, 4352),
+            (6, 0xC8, 229, 3893),
+            (7, 0xC9, 230, 3910),
+        ] {
+            let before = state(m, e, acct);
+            let (results, next, calls) = plan_create(m, e, acct, &id(op), &batch(acct, k));
+            assert_eq!(calls.len(), usize::from(k) + 2);
+            assert_eq!(encode(&results).by().len(), len);
+            ok(m.txn(e, FRONTEND, &calls));
+            assert_eq!(
+                state(m, e, acct),
+                created_state(&before, &batch(acct, k), &results, &id(op), next)
+            );
+            assert_eq!(listed(m, e, acct).len(), usize::from(k));
+        }
     });
 }
 

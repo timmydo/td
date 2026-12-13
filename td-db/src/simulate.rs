@@ -44,7 +44,7 @@ use crate::io::{Clock, IoKind, IoOp, Storage};
 use crate::key::KEY_MAX;
 use crate::layout::{BLOCK64, LOG_FIRST, SECTOR};
 use crate::log::Op;
-use crate::page::INLINE_MAX;
+use crate::page::{INLINE_MAX, VALUE_MAX};
 use crate::receipt::{self, Status, RECEIPTS, RECEIPT_EXPIRY};
 use crate::sim::{ExtendFault, Fate, Faults, Rng, SimClock, SimStats, SimStorage};
 use crate::store::CreateOptions;
@@ -447,6 +447,7 @@ impl Model {
     ) -> Result<Self, Error> {
         let mut m = Self::new(budget)?;
         let dir = directory(snap, budget)?;
+        let mut value = BudgetVec::filled(budget, VALUE_MAX, 0u8).map_err(no_memory)?;
         if u64::from(snap.published().trees) != dir.len() as u64 {
             return Err(Error::Invalid("model: directory count"));
         }
@@ -461,7 +462,7 @@ impl Model {
                 tree: id,
                 kind: info.kind,
             })?;
-            scan(snap, id, SCAN, |k, v| {
+            scan_values(snap, id, SCAN, &mut value, |k, v| {
                 m.apply(&Op::Put {
                     tree: id,
                     key: k,
@@ -575,24 +576,51 @@ fn directory<S: Storage, C: Clock>(
     Ok(dir)
 }
 
-/// Every row of `tree` in `snap`, in key order, `pace` at a time.
+/// Every row of `tree` in `snap`, in key order, `pace` at a time; its
+/// values inline, as the engine's trees hold them.
 fn scan<S: Storage, C: Clock>(
     snap: &Snapshot<'_, S, C>,
     tree: u32,
     pace: Pace,
+    f: impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    scan_in(snap, tree, pace, None, f)
+}
+
+/// [`scan`] of a client's tree, each value read into `value`, one in
+/// overflow pages included.
+fn scan_values<S: Storage, C: Clock>(
+    snap: &Snapshot<'_, S, C>,
+    tree: u32,
+    pace: Pace,
+    value: &mut [u8],
+    f: impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    scan_in(snap, tree, pace, Some(value), f)
+}
+
+fn scan_in<S: Storage, C: Clock>(
+    snap: &Snapshot<'_, S, C>,
+    tree: u32,
+    pace: Pace,
+    mut value: Option<&mut [u8]>,
     mut f: impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut c = snap.cursor(tree, Direction::Forward, Start::Edge)?;
     let mut failed = None;
     loop {
         let mut p = pace;
-        let step = c.next(&mut p, |k, v| match f(k, v) {
+        let mut row = |k: &[u8], v: &[u8]| match f(k, v) {
             Ok(()) => true,
             Err(e) => {
                 failed = Some(e);
                 false
             }
-        })?;
+        };
+        let step = match value.as_deref_mut() {
+            Some(buf) => c.next_into(&mut p, buf, &mut row)?,
+            None => c.next(&mut p, &mut row)?,
+        };
         if let Some(e) = failed {
             return Err(e);
         }
@@ -677,13 +705,14 @@ pub fn digests<S: Storage, C: Clock>(
     budget: &Budget,
 ) -> Result<Digests, Error> {
     let dir = directory(snap, budget)?;
+    let mut value = BudgetVec::filled(budget, VALUE_MAX, 0u8).map_err(no_memory)?;
     let mut c = Content::new();
     for &(id, info) in dir.iter() {
         if engine_tree(id) {
             continue;
         }
         c.tree(id, info.kind);
-        scan(snap, id, SCAN, |k, v| {
+        scan_values(snap, id, SCAN, &mut value, |k, v| {
             c.row(id, k, v);
             Ok(())
         })?;
@@ -887,6 +916,20 @@ impl Batch {
         Ok((start, self.bytes.len()))
     }
 
+    /// `n` bytes of `rng` into the buffer.
+    fn random(&mut self, rng: &mut Rng, n: usize) -> Result<(usize, usize), Error> {
+        let start = self.bytes.len();
+        let mut piece = [0u8; 4096];
+        let mut left = n;
+        while left > 0 {
+            let p = piece.get_mut(..left.min(4096)).unwrap_or_default();
+            rng.fill(p);
+            self.bytes.try_extend_from_slice(p).map_err(no_memory)?;
+            left -= p.len();
+        }
+        Ok((start, self.bytes.len()))
+    }
+
     fn op(&mut self, gen: Gen) -> Result<(), Error> {
         self.ops.try_push((gen, false)).map_err(no_memory)
     }
@@ -918,7 +961,9 @@ pub struct Shape {
     pub key_pad: u64,
     /// The largest ordinary value.
     pub value_max: u64,
-    /// Values of 2,000 to 3,499 bytes.
+    /// Values of 2,000 to 3,499 bytes, kept inline beside their key;
+    /// one in three of them, one a transaction at most, past the
+    /// inline limit, up to [`VALUE_MAX`], in overflow pages.
     pub large: u32,
     pub ops_max: u64,
     pub txns_max: u64,
@@ -1040,8 +1085,10 @@ impl Workload {
         self.groups += 1;
         let put_per_mille = if grow { 700 } else { 300 };
         let mut key = [0u8; KEY_BUF];
-        let mut value = [0u8; INLINE_MAX];
         for _ in 0..1 + rng.below(shape.txns_max.max(1)) {
+            // One overflow value a transaction keeps it well within the
+            // smallest log's ring.
+            let mut big = false;
             for _ in 0..1 + rng.below(shape.ops_max.max(1)) {
                 let t = rng.below(trees as u64) as usize;
                 let tree = FIRST_TREE + t as u32;
@@ -1078,15 +1125,19 @@ impl Workload {
                     }
                 };
                 if rng.below(1000) < put_per_mille {
-                    let n = if rng.chance(shape.large) {
-                        2000 + rng.below(1500)
-                    } else {
-                        rng.below(shape.value_max.saturating_add(1))
-                    };
                     let room = INLINE_MAX.saturating_sub(k.1 - k.0);
-                    let v = value.get_mut(..(n as usize).min(room)).unwrap_or_default();
-                    rng.fill(v);
-                    let v = batch.bytes_of(v)?;
+                    let n = if rng.chance(shape.large) {
+                        if !big && rng.below(3) == 0 {
+                            big = true;
+                            let more = VALUE_MAX.saturating_sub(room) as u64;
+                            room.saturating_add(1 + rng.below(more) as usize)
+                        } else {
+                            (2000 + rng.below(1500) as usize).min(room)
+                        }
+                    } else {
+                        (rng.below(shape.value_max.saturating_add(1)) as usize).min(room)
+                    };
+                    let v = batch.random(rng, n)?;
                     batch.op(Gen::Put {
                         tree,
                         key: k,
@@ -3305,11 +3356,13 @@ impl<'b> Sim<'b> {
                 }
             };
             let want = model.and_then(|t| t.get(k));
+            let value = &mut self.frame;
             let got = match &within {
-                None => snap.get(tree, k, |v| want == Some(v)),
-                Some((w, Some(t))) => w.get(t, k, |v| want == Some(v)),
+                None => snap.get_into(tree, k, value),
+                Some((w, Some(t))) => w.get_into(t, k, value),
                 Some((_, None)) => Err(Error::Invalid("unknown tree")),
             };
+            let got = got.map(|n| n.map(|n| want == value.get(..n)));
             match (got, model) {
                 (Err(Error::Invalid("unknown tree")), None) => {}
                 (Err(err), _) => return Err(QueryEnd::Engine(err)),
@@ -3325,7 +3378,7 @@ impl<'b> Sim<'b> {
                 Some((w, Some(h))) => w.cursor(h, dir, start),
                 Some((_, None)) => Err(Error::Invalid("unknown tree")),
             };
-            Self::range(&mut self.rng, &open, t, &shape)?;
+            Self::range(&mut self.rng, &open, t, &shape, &mut self.frame)?;
         }
         self.blob_query(&snap)
     }
@@ -3336,6 +3389,7 @@ impl<'b> Sim<'b> {
         open: &dyn Fn(Direction, Start<'_>) -> Result<SimCursor<'s, 'a>, Error>,
         t: &Tree,
         shape: &Shape,
+        value: &mut [u8],
     ) -> Result<(), QueryEnd> {
         let mut key = [0u8; KEY_BUF];
         let n = shape.key(rng.below(shape.keys.max(1)), &mut key);
@@ -3384,7 +3438,7 @@ impl<'b> Sim<'b> {
                 pages: 1 + rng.below(8),
             };
             let step = c
-                .next(&mut pace, |k, v| {
+                .next_into(&mut pace, value, |k, v| {
                     let want = match dir {
                         Direction::Forward => {
                             let w = t.row(at);

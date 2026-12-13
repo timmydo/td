@@ -80,27 +80,36 @@ fn covers(t: &Summary) {
 
 /// Fixed seeds, in three tests that run beside each other.
 const FIXED: &[&[u64]] = &[
-    &[1, 2, 3, 4, 5, 6],
+    &[1, 2, 3, 4, 5, 21],
     &[7, 8, 9, 10, 11, 12],
     &[13, 14, 15, 16, 17, 18],
 ];
 
 #[test]
 fn fixed_seeds_first() {
+    let before = crate::btree::overflow_discards();
     let t = fixed(FIXED.first().copied().unwrap_or_default());
     covers(&t);
+    // A group discarded after it installed overflow pages.
+    assert!(crate::btree::overflow_discards() > before, "{t:?}");
 }
 
 #[test]
 fn fixed_seeds_second() {
+    let before = crate::btree::overflow_discards();
     let t = fixed(FIXED.get(1).copied().unwrap_or_default());
     covers(&t);
+    // A group discarded after it installed overflow pages.
+    assert!(crate::btree::overflow_discards() > before, "{t:?}");
 }
 
 #[test]
 fn fixed_seeds_third() {
+    let before = crate::btree::overflow_discards();
     let t = fixed(FIXED.get(2).copied().unwrap_or_default());
     covers(&t);
+    // A group discarded after it installed overflow pages.
+    assert!(crate::btree::overflow_discards() > before, "{t:?}");
 }
 
 /// Fresh seeds each gate run, from the clock. A failure prints the
@@ -544,6 +553,7 @@ fn a_snapshot_digests_as_its_model() {
 #[test]
 fn generated_groups_are_valid() {
     let b = budget();
+    let mut overflows = 0;
     for seed in 0..40 {
         let mut rng = Rng::new(seed);
         let shape = Shape::draw(&mut rng, 8 << 20);
@@ -554,19 +564,28 @@ fn generated_groups_are_valid() {
             w.group(&mut rng, &model, &mut batch).unwrap();
             assert!(batch.txns() >= 1 && batch.txns() as u64 <= shape.txns_max);
             for txn in 0..batch.txns() {
+                let mut overflow = 0;
                 for (_, op) in batch.ops(txn) {
                     if let SimOp::Tree(Op::Put { key, value, .. }) = op {
-                        assert!(key.len() <= KEY_MAX && key.len() + value.len() <= INLINE_MAX);
+                        assert!(key.len() <= KEY_MAX && value.len() <= VALUE_MAX);
+                        if key.len() + value.len() > INLINE_MAX {
+                            overflow += 1;
+                            overflows += 1;
+                        }
                     }
                     if let SimOp::BlobAdd(spec) = op {
                         assert_eq!(BlobSpec::new(spec.len, spec.seed), spec);
                         assert_eq!(w.spec(&spec.id), Some(spec));
                     }
                 }
+                // One a transaction, within the smallest log's ring.
+                assert!(overflow <= 1);
                 batch.apply(txn, &mut model).unwrap();
             }
         }
     }
+    // The workloads reach values in overflow pages.
+    assert!(overflows > 0);
 }
 
 #[test]

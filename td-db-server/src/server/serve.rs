@@ -178,7 +178,7 @@ pub(crate) const fn audit_bytes(max_blocks: u64) -> usize {
 
 /// An audit's reachability bitmap and pages for a store that may reach
 /// `max_blocks`: `verify::budget_for`, and 8 MiB at least, which a
-/// store of up to 484 GiB fits.
+/// store of up to 481 GiB fits.
 pub(crate) const fn audit_store(max_blocks: u64) -> usize {
     let bitmap = td_db::verify::budget_for(max_blocks);
     if bitmap > AUDIT_LEAST {

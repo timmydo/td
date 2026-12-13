@@ -2094,8 +2094,8 @@ query blob_lease(account bytes(16), blob bytes(16))
 -- before. The version is a residual; its scan is the 16 probes' rows
 -- and their 16 cursor ends: when a row is at another version the limit
 -- is never reached, so the last probe's end is visited too (DESIGN.md
--- 13, rule 1). A field past 4,000 bytes with its key is not stored at
--- all (gap 18, which td-db is closing with overflow chains to 64 KiB).
+-- 13, rule 1). A field past 4,000 bytes with its key is held in td-db's
+-- overflow pages (td-db DESIGN.md 8).
 query summary_rows(account bytes(16), blobs [bytes(16); 16], version u32)
         for frontend, owner {
     select s.blob_id, s.body_length, s.body_digest, f.ordinal, f.field
@@ -2501,9 +2501,8 @@ command mailbox_create(account bytes(16), next u64, ordinal u32,
 -- A batch that creates nothing runs publish_begin with `advance` false
 -- and this at next == old, as PostgreSQL's next == old; receipt()
 -- reads any other pair as Integrity. `results` is 17 bytes an entry,
--- 4,352 for MAX_CREATES 256, but a row holds at most 3,907 (229
--- entries) at run time (gap 18, which td-db is closing with overflow
--- chains to 64 KiB): a larger batch is refused whole until then.
+-- 4,352 for MAX_CREATES 256; from 230 entries its row is past td-db's
+-- inline limit, held in overflow pages (td-db DESIGN.md 8).
 command mailbox_receipt_add(account bytes(16), next u64,
                             operation bytes(16), digest bytes(32), old u64,
                             results bytes(..4352)) for frontend, owner {
@@ -2576,11 +2575,11 @@ command draft_attachments(account bytes(16), next u64, device bytes(16),
 -- too, as PostgreSQL's admission time stamped the email and the
 -- receipt. Returns it. write_blob's summaries and interpretation are
 -- 4a's receive_summaries and receive_interpretations, called after this
--- with the one account; until gap 18 closes, an interpretation whose
--- chunk_hashes (bytes(..32768): 16,384 bytes for a 32 MiB draft) puts
--- its row past 4,000 bytes is refused. The blob_ids probe reads one
--- key's existence, which the INSERT's conflict reveals as well
--- (receive_deliver's).
+-- with the one account; an interpretation whose chunk_hashes
+-- (bytes(..32768): 16,384 bytes for a 32 MiB draft) puts its row past
+-- 4,000 bytes is held in td-db's overflow pages. The blob_ids probe
+-- reads one key's existence, which the INSERT's conflict reveals as
+-- well (receive_deliver's).
 command draft_create(account bytes(16), next u64, email bytes(16),
                      thread bytes(16), new_thread bool, mailbox bytes(16),
                      blob bytes(16), body blob, bytes u64, digest bytes(32),

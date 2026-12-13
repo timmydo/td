@@ -5,8 +5,10 @@
 //! - Pointer chain: every page reached from the superblock verifies
 //!   against the pointer that named it, decodes, checks whole, is of
 //!   its tree, kind and level, and lies in the grid; keys ascend across
-//!   a tree and stay within their parents' separators; each tree's
-//!   directory entry holds its rows, pages, bytes and height.
+//!   a tree and stay within their parents' separators; each overflow
+//!   page a leaf cell names is its tree's and holds its part of the
+//!   value; each tree's directory entry holds its rows, pages, bytes,
+//!   overflow pages and height.
 //! - Free set by reachability: every block is reached exactly once
 //!   (superblocks and log, tree pages, blob extents, the free set's own
 //!   pages) or is free in the checkpoint's bitmap, and the bitmap
@@ -21,7 +23,8 @@
 //! references blob columns hold, the catalog) is the server's.
 //!
 //! Memory is the caller's [`Budget`]: a reachability bitmap of one bit
-//! a block (2.6 MiB at the largest store), a page buffer a tree level,
+//! a block (2.6 MiB at the largest store), a page buffer a tree level
+//! and one for an overflow page,
 //! the directory's entries (at most 4,096) and a few blocks; nothing
 //! grows with the store's contents. A damaged page is a finding and
 //! its subtree is skipped; only a refused budget, a superblock that
@@ -38,7 +41,7 @@ use crate::io::Storage;
 use crate::key::KEY_MAX;
 use crate::layout::{read_block, Block, Header, Kind, Pointer, BLOCK, BLOCK64, LOG_FIRST};
 use crate::log::{Ring, MAX_ENTRY};
-use crate::page::{Node, INLINE_MAX};
+use crate::page::{self, Entry, Node, INLINE_MAX};
 use crate::receipt::{self, Head as ReceiptHead, RECEIPTS, RECEIPT_EXPIRY};
 use crate::superblock::{self, Superblock};
 use std::fmt;
@@ -188,7 +191,7 @@ pub const fn budget_for(blocks: u64) -> usize {
     };
     words
         .saturating_mul(8)
-        .saturating_add((MAX_HEIGHT + 1 + READER_BUFS) * BLOCK)
+        .saturating_add((MAX_HEIGHT + 2 + READER_BUFS) * BLOCK)
         .saturating_add(MAX_TREES as usize * std::mem::size_of::<(u32, TreeInfo)>())
         .saturating_add(64 << 10)
 }
@@ -278,9 +281,11 @@ struct Level {
     count: usize,
 }
 
-/// An in-order walk over one tree, a page buffer a level.
+/// An in-order walk over one tree, a page buffer a level and one for
+/// an overflow page.
 struct Walker {
     blocks: BudgetVec<Block>,
+    page: BudgetVec<Block>,
     levels: [Level; MAX_HEIGHT],
     last: [u8; KEY_MAX],
     last_len: Option<usize>,
@@ -293,6 +298,8 @@ struct Walked {
     rows: u64,
     pages: u64,
     bytes: u64,
+    /// Of `pages`, overflow pages.
+    overflow: u64,
     damaged: bool,
 }
 
@@ -331,10 +338,43 @@ fn page(
     Ok(())
 }
 
+/// Whether `tree` is one whose rows the engine writes, and so keeps
+/// inline (DESIGN.md §8), and verify reads.
+fn inline_only(tree: u32) -> bool {
+    matches!(tree, DIRECTORY | BLOBS | RECEIPTS | RECEIPT_EXPIRY)
+}
+
+/// Read and check the overflow page `ptr` names as `tree`'s, holding
+/// `want` bytes of its value.
+fn overflow_page(
+    storage: &dyn Storage,
+    tree: u32,
+    ptr: Pointer,
+    want: usize,
+    block: &mut Block,
+) -> Result<(), &'static str> {
+    let h = read_block(storage, ptr, Kind::Overflow, block).map_err(|e| match e {
+        Error::Corrupt(c) => c.what,
+        _ => "unreadable",
+    })?;
+    if h.tree != tree {
+        return Err("a page of another tree");
+    }
+    let bytes = page::overflow_bytes(block).map_err(|e| match e {
+        Error::Corrupt(c) => c.what,
+        _ => "an overflow page that does not check",
+    })?;
+    if bytes.len() != want {
+        return Err("an overflow page of another length");
+    }
+    Ok(())
+}
+
 impl Walker {
     fn new(budget: &Budget) -> Result<Self, Error> {
         Ok(Self {
             blocks: BudgetVec::filled(budget, MAX_HEIGHT, [0u8; BLOCK]).map_err(alloc)?,
+            page: BudgetVec::filled(budget, 1, [0u8; BLOCK]).map_err(alloc)?,
             levels: [Level::default(); MAX_HEIGHT],
             last: [0; KEY_MAX],
             last_len: None,
@@ -369,6 +409,55 @@ impl Walker {
 
     fn node(&self, d: usize) -> Option<Node<'_>> {
         Node::decode(self.blocks.get(d)?).ok()
+    }
+
+    /// Reach and check each overflow page of cell `i` of the leaf at
+    /// depth `d`; false if one is damaged or reached before.
+    fn overflow(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        tree: u32,
+        d: usize,
+        i: usize,
+        w: &mut Walked,
+    ) -> bool {
+        let Walker { blocks, page, .. } = self;
+        let (Some(leaf), Some(buf)) = (blocks.get(d), page.first_mut()) else {
+            return false;
+        };
+        let Ok(Entry::Overflow(o)) = Node::decode(leaf).and_then(|n| n.entry(i)) else {
+            return false;
+        };
+        let mut whole = true;
+        for j in 0..o.pages() {
+            let Some(ptr) = o.page(j) else {
+                return false;
+            };
+            if !cx.live() {
+                return false;
+            }
+            if !cx.mark(tree, ptr.address) {
+                whole = false;
+                continue;
+            }
+            match overflow_page(cx.storage, tree, ptr, o.page_len(j), buf) {
+                Ok(()) => {
+                    w.pages += 1;
+                    w.overflow += 1;
+                }
+                Err(what) => {
+                    if !cx.quiet {
+                        cx.found(Finding::Page {
+                            tree,
+                            address: ptr.address,
+                            what,
+                        });
+                    }
+                    whole = false;
+                }
+            }
+        }
+        whole
     }
 
     /// Whether `key` lies within the separators above leaf depth `leaf`:
@@ -432,12 +521,31 @@ impl Walker {
                 for i in 0..count {
                     let row = self.node(d).and_then(|n| {
                         let kl = n.key_into(i, &mut key).ok()?;
-                        Some((kl, n.value(i).ok()?.len()))
+                        let e = n.entry(i).ok()?;
+                        Some((kl, e.len(), e.pages()))
                     });
-                    let Some((kl, vl)) = row else {
+                    let Some((kl, vl, pages)) = row else {
                         w.damaged = true;
                         break;
                     };
+                    // The engine's own rows are inline: one in overflow
+                    // pages is damage, not a row to pass over. A quiet
+                    // pass reads no page the first pass checked.
+                    if pages > 0 && inline_only(tree) {
+                        if !cx.quiet {
+                            cx.found(Finding::Page {
+                                tree,
+                                address: self.node(d).map_or(0, |n| n.address()),
+                                what: "a value in overflow pages",
+                            });
+                        }
+                        w.damaged = true;
+                    } else if pages > 0 && !cx.quiet && !self.overflow(cx, tree, d, i, &mut w) {
+                        w.damaged = true;
+                    }
+                    if cx.stopped {
+                        return w;
+                    }
                     let k = key.get(..kl).unwrap_or_default();
                     let ascending = match self.last_len {
                         Some(n) => self.last.get(..n).is_some_and(|last| k > last),
@@ -853,6 +961,7 @@ fn counts(cx: &mut Ctx<'_>, tree: u32, info: &TreeInfo, w: &Walked) {
         ("rows", info.rows, w.rows),
         ("pages", info.pages, w.pages),
         ("bytes", info.bytes, w.bytes),
+        ("overflow pages", info.overflow, w.overflow),
     ] {
         if stored != found {
             cx.found(Finding::Count {

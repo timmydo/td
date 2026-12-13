@@ -628,7 +628,7 @@ fn wide_export(rows: u64, len: usize, version: u64) -> Vec<u8> {
 fn a_migrated_row_near_the_inline_bound_imports_into_its_version() {
     let _slot = Slot::take();
     // 3,900 bytes, then a 200-byte column added with its default: the
-    // row is valid in its format, past the inline bound in the next.
+    // row is inline in its format, in overflow pages in the next.
     let bytes = wide_export(1, 3900, 2);
     let disk = on_disk(&bytes);
     let src2 = wide(2);
@@ -649,7 +649,7 @@ fn a_migrated_row_near_the_inline_bound_imports_into_its_version() {
     });
     // A later version requiring `extra` with no default: the history
     // cannot be read, and in the current layout the row is past the
-    // inline bound, refused naming its table, row and key.
+    // inline bound, its value in overflow pages (DESIGN.md §8).
     let v3 = wide(2)
         .replace("version 2;", "version 3;")
         .replace(&format!(" default '{}'", "d".repeat(200)), "")
@@ -661,27 +661,18 @@ fn a_migrated_row_near_the_inline_bound_imports_into_its_version() {
             "insert notes (id, body) values ($id, $body);",
             "insert notes (id, body, extra) values ($id, $body, $extra);",
         );
-    load(&disk, NOW, Some(&v3), "", |r, _| {
-        let Err(Refused { e, said }) = r else {
-            panic!("loaded");
-        };
-        assert!(
-            matches!(
-                e,
-                FileError::Import(Refusal::Row {
-                    row: 1,
-                    why: Why::Whole(_)
-                })
-            ),
-            "{e}: {said}"
-        );
-        // The row whole, not one of its columns.
-        assert!(
-            said.contains(
-                "table notes row 1 key 0000000000000000: a row past a page's inline bound"
-            ),
-            "{said}"
-        );
+    let s3 = schema(&v3);
+    let p3 = plans(&s3);
+    load(&disk, NOW, Some(&v3), "", |r, ie| {
+        let l = r.unwrap();
+        assert!(!l.same_version);
+        assert_eq!(l.rows, 1);
+        let ic = stored(ie, &s3);
+        let tree = ic.tables()[0];
+        assert_eq!(ie.tree_info(tree).unwrap().unwrap().overflow, 1);
+        let mut ix = Executor::new(&s3, &p3, &ic, &key(), &budget()).unwrap();
+        let (_, found) = audit(ie, &mut ix);
+        assert_eq!(found, vec![]);
     });
     drop(disk);
 }

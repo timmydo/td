@@ -1006,13 +1006,13 @@ fn the_budget_is_the_documented_one() {
     let kib = |b: usize| b.div_ceil(1 << 10);
     let gib = |n: u64| (n << 30) / td_db::layout::BLOCK64;
     assert_eq!(kib(SLOT_BYTES), 821);
-    // An audit's: the same up to 484 GiB, 63,438,848 blocks, which its
+    // An audit's: the same up to 481 GiB, 63,111,168 blocks, which its
     // bitmap's 8 MiB floor covers; past it 16 KiB a GiB more.
-    for max in [0, gib(8), gib(64), gib(128), 63_438_848] {
+    for max in [0, gib(8), gib(64), gib(128), 63_111_168] {
         assert_eq!(kib(audit_bytes(max)), 19_915, "{max}");
     }
-    assert!(audit_bytes(63_438_849) > audit_bytes(0));
-    assert_eq!(kib(audit_bytes(gib(1024))), 28_555);
+    assert!(audit_bytes(63_111_169) > audit_bytes(0));
+    assert_eq!(kib(audit_bytes(gib(1024))), 28_595);
     // Section 16's "an executor and 11,723 KiB more".
     assert_eq!(kib(audit_bytes(0) - EXEC_BYTES), 11_723);
     // The offline commands' verify is for the ceiling, as is the

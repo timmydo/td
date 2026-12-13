@@ -14,7 +14,6 @@ use crate::engine::Abort;
 use crate::error::Error;
 use crate::key::KEY_MAX;
 use crate::log::Op;
-use crate::page::INLINE_MAX;
 
 /// Rows one transaction may reach through gets and cursors.
 pub const MAX_VISITS: u64 = 65_536;
@@ -300,9 +299,11 @@ impl Edge {
 }
 
 /// One open cursor's state, allocated at open: the tree's own rows
-/// through a writer cursor, the next of them read ahead, and the last
-/// key it yielded or passed, from which the write set is sought anew
-/// each step, so that rows the transaction writes meanwhile are seen.
+/// through a writer cursor, the next of them read ahead (its value in
+/// the engine's buffer for the slot, overflow pages read), and the
+/// last key it yielded or passed, from which the write set is sought
+/// anew each step, so that rows the transaction writes meanwhile are
+/// seen.
 pub(crate) struct Slot {
     /// 0 when free.
     pub(crate) id: u64,
@@ -313,10 +314,9 @@ pub(crate) struct Slot {
     pub(crate) dir: Direction,
     pub(crate) base: Cursor,
     pub(crate) base_done: bool,
-    /// The tree's next row, read ahead.
+    /// The tree's next row, read ahead: its key's and value's lengths.
     pub(crate) peek: Option<(usize, usize)>,
     pub(crate) peek_key: [u8; KEY_MAX],
-    pub(crate) peek_value: [u8; INLINE_MAX],
     /// The bound it starts from, and the one it ends at.
     pub(crate) from: Edge,
     pub(crate) to: Edge,
@@ -342,7 +342,6 @@ impl Slot {
             base_done: true,
             peek: None,
             peek_key: [0; KEY_MAX],
-            peek_value: [0; INLINE_MAX],
             from: edge,
             to: edge,
             last: None,

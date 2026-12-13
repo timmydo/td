@@ -1097,6 +1097,9 @@ struct Planner<'a, 's> {
     second: bool,
     /// A query's places so far.
     places: u16,
+    /// The most overflow pages a row of a table the statement looks up
+    /// spans (DESIGN.md §8).
+    spill: u64,
 }
 
 impl<'a, 's> Planner<'a, 's> {
@@ -1120,6 +1123,7 @@ impl<'a, 's> Planner<'a, 's> {
             mult: 1,
             second: false,
             places: 0,
+            spill: 0,
         }
     }
 

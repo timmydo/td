@@ -417,8 +417,12 @@ impl<S: Storage> Cache<S> {
 
     fn load(&self, block: &mut Block, ptr: Pointer, kind: Kind) -> Result<(), Error> {
         read_block(&self.storage, ptr, kind, block)?;
-        if matches!(kind, Kind::Leaf | Kind::Internal) {
-            Node::decode(block)?.check()?;
+        match kind {
+            Kind::Leaf | Kind::Internal => Node::decode(block)?.check()?,
+            Kind::Overflow => {
+                crate::page::overflow_bytes(block)?;
+            }
+            _ => {}
         }
         Ok(())
     }

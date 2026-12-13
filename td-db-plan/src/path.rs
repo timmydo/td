@@ -551,6 +551,8 @@ impl Planner<'_, '_> {
     ) -> Result<(), Error> {
         let src = self.source_node(id)?;
         let t = self.table_node(src.table)?;
+        let spill = td_db_types::overflow_pages(t.key_max as usize, t.row_max as usize);
+        self.spill = self.spill.max(spill as u64);
         let mut cols = [PathColumn::default(); KEY_COLUMNS];
         let first = u8::try_from(self.places).unwrap_or(NO_PLACE);
         let mut l = Lookup {
