@@ -1837,6 +1837,181 @@ fn a_page_reads_the_clock_once() {
     });
 }
 
+const SCANS: &str = "store scans version 1;
+role r;
+table t { a u32, b u32, v u32, w u32, primary key (a, b), index by_v (a, v),
+          unique index by_w (w), }
+command fill(a u32, bs [u32; 8]) for r {
+    for x, n in $bs { insert t (a, b, v, w) values ($a, x, n, x); } }
+query pk(a u32) for r { select b from t where a = $a and v < 100 limit 8 scan 4 }
+query pk_less(a u32) for r { select b from t where a = $a and v < 100 limit 8 scan 3 }
+query refused(a u32) for r { select b from t where a = $a and v != 1 limit 8 scan 4 }
+query refused_less(a u32) for r {
+    select b from t where a = $a and v != 1 limit 8 scan 3 }
+query ix(a u32) for r {
+    select b from t using by_v where a = $a and b < 100 limit 8 scan 7 }
+query ix_less(a u32) for r {
+    select b from t using by_v where a = $a and b < 100 limit 8 scan 6 }
+query ix_odd(a u32) for r {
+    select b from t using by_v where a = $a and b < 100 limit 8 scan 5 }
+query probes(ps [u32; 4]) for r {
+    select b from t where a in $ps and v < 100 limit 8 scan 8 }
+query probes_less(ps [u32; 4]) for r {
+    select b from t where a in $ps and v < 100 limit 8 scan 7 }
+query probes_stop(ps [u32; 4]) for r {
+    select b from t where a in $ps and v < 100 limit 4 scan 5 }
+query stops(a u32) for r { select b from t where a = $a and v < 100 limit 3 scan 3 }
+query get(a u32, b u32) for r {
+    select b from t where a = $a and b = $b and v < 100 scan 1 }
+query uget(w u32) for r { select b from t using by_w where w = $w and v < 100 scan 1 }
+query between(a u32, lo u32, hi u32) for r {
+    select b from t where a = $a and b > $lo and b < $hi limit 8 }
+query from_to(a u32, lo u32, hi u32) for r {
+    select b from t where a = $a and b >= $lo and b < $hi limit 8 }
+query above(a u32, lo u32) for r { select b from t where a = $a and b > $lo limit 8 }
+query probes_between(ps [u32; 4], lo u32, hi u32) for r {
+    select b from t where a in $ps and b > $lo and b < $hi limit 8 }
+command take(a u32) for r {
+    let x = select b from t using by_v where a = $a and b < 100 limit 8 scan 7;
+    return x; }
+command take_less(a u32) for r {
+    let x = select b from t using by_v where a = $a and b < 100 limit 8 scan 6;
+    return x; }
+command take_between(a u32, lo u32, hi u32) for r {
+    let x = select b from t where a = $a and b > $lo and b < $hi limit 8;
+    return x; }
+";
+
+/// `scan M` bounds a walk's visits, not its rows (DESIGN.md §13, rule
+/// 4): a row read by the primary key is one, refused or not, an index
+/// entry and its row two, each probe's cursor end one. A walk of N rows
+/// to its end through P probes is whole at N + P by the primary key and
+/// 2N + P by an index; one visit fewer cuts a query and aborts a
+/// command. A full unique key's get is never cut by a scan, and a probe
+/// whose encoded bounds meet or cross opens no cursor; one whose bounds
+/// admit no key only by its type's encoding spends its end.
+#[test]
+fn a_scan_counts_visits_at_its_edges() {
+    let s = schema(SCANS);
+    let p = plans(&s);
+    with_store(|_, e| {
+        let cat = bootstrap(e, &s);
+        let mut ex = Executor::new(&s, &p, &cat, &key(), &budget()).unwrap();
+        let st = |n: &str| s.statement(n).unwrap();
+        let us = |xs: &[u64]| MArg::A(xs.iter().map(|&x| O::Uint(x)).collect());
+        for (a, bs) in [(1, us(&[10, 11, 12])), (2, us(&[20, 21]))] {
+            let (o, _) = command(e, &mut ex, "r", &[(st("fill"), &[u(a), bs], &[])]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        }
+        // The planner's bound for each walk is its scan.
+        for (name, scan) in [("pk", 4), ("ix", 7), ("probes", 8), ("stops", 3)] {
+            let Some(Body::Query(sel)) = p.statement(st(name)).map(|x| x.body) else {
+                panic!("{name}")
+            };
+            let l = p.lookups()[p.selects()[sel as usize].sources.start as usize];
+            assert_eq!((l.scan, l.visits), (scan, u64::from(scan)), "{name}");
+        }
+        let b = |rows: &[Vec<u8>]| -> Vec<u32> {
+            rows.iter()
+                .map(|r| u32::from_le_bytes(r[1..5].try_into().unwrap()))
+                .collect()
+        };
+        let p13 = || vec![us(&[1, 2, 3])];
+        let all = vec![10, 11, 12, 20, 21];
+        let max = u64::from(u32::MAX);
+        // (query, arguments, each page's rows and visits; all but the
+        // last cut).
+        type Pages = Vec<(Vec<u32>, u64)>;
+        let edges: Vec<(&str, Vec<MArg>, Pages)> = vec![
+            // By the primary key: three rows and the cursor's end; cut
+            // before the end, the next page reads only the end.
+            ("pk", vec![u(1)], vec![(vec![10, 11, 12], 4)]),
+            (
+                "pk_less",
+                vec![u(1)],
+                vec![(vec![10, 11, 12], 3), (vec![], 1)],
+            ),
+            // A row the residual refuses is a visit all the same.
+            ("refused", vec![u(1)], vec![(vec![10, 12], 4)]),
+            (
+                "refused_less",
+                vec![u(1)],
+                vec![(vec![10, 12], 3), (vec![], 1)],
+            ),
+            // By an index: an entry and its row each, and the end; cut
+            // between the third entry and its row, the next page reads
+            // both again.
+            ("ix", vec![u(1)], vec![(vec![10, 11, 12], 7)]),
+            (
+                "ix_less",
+                vec![u(1)],
+                vec![(vec![10, 11, 12], 6), (vec![], 1)],
+            ),
+            ("ix_odd", vec![u(1)], vec![(vec![10, 11], 5), (vec![12], 3)]),
+            // Three probes, each a cursor whose end is a visit, the one
+            // over no row too: 3 + 1, 2 + 1, 0 + 1.
+            ("probes", p13(), vec![(all.clone(), 8)]),
+            ("probes_less", p13(), vec![(all, 7), (vec![], 1)]),
+            // A limit stops the walk at its fourth row, in its second
+            // probe: one end before it, and the third probe unopened.
+            ("probes_stop", p13(), vec![(vec![10, 11, 12, 20], 5)]),
+            // A limit that stops the walk at its third row reads no end.
+            ("stops", vec![u(1)], vec![(vec![10, 11, 12], 3)]),
+            // Fewer rows than the scan, by the same count.
+            ("pk_less", vec![u(2)], vec![(vec![20, 21], 3)]),
+            // A full unique key's get, through an index two visits,
+            // within a scan of 1.
+            ("get", vec![u(1), u(11)], vec![(vec![11], 1)]),
+            ("uget", vec![u(21)], vec![(vec![21], 2)]),
+            // Bounds that hold keys but no row: the cursor's end.
+            ("between", vec![u(1), u(12), u(20)], vec![(vec![], 1)]),
+            // So do adjacent integers whose exclusive lower bound
+            // encodes short of the upper (00 00 01 against 00 00 01
+            // 00): no key between, but the bytes do not meet.
+            ("between", vec![u(1), u(255), u(256)], vec![(vec![], 1)]),
+            // Encoded bounds that cross or meet (11's exclusive lower
+            // bound encodes as 12, u32::MAX's as the next prefix): no
+            // cursor, no visit.
+            ("between", vec![u(1), u(10), u(5)], vec![(vec![], 0)]),
+            ("between", vec![u(1), u(11), u(12)], vec![(vec![], 0)]),
+            ("from_to", vec![u(1), u(5), u(5)], vec![(vec![], 0)]),
+            ("above", vec![u(1), u(max)], vec![(vec![], 0)]),
+            (
+                "probes_between",
+                vec![us(&[1, 2]), u(10), u(5)],
+                vec![(vec![], 0)],
+            ),
+        ];
+        for (name, a, pages) in edges {
+            let mut cont: Option<Vec<u8>> = None;
+            for (i, (want, work)) in pages.iter().enumerate() {
+                let (d, rows, next) =
+                    query(e, &mut ex, "r", st(name), &a, cont.as_deref()).unwrap();
+                let last = i + 1 == pages.len();
+                assert_eq!(d.partial, !last, "{name} {a:?} page {i}");
+                assert_eq!(b(&rows), *want, "{name} {a:?} page {i}");
+                assert_eq!(d.work, *work, "{name} {a:?} page {i}");
+                cont = Some(next);
+            }
+        }
+        // A command holds the same count, aborting Budget one short.
+        let (o, _) = command(e, &mut ex, "r", &[(st("take"), &[u(1)], &[])]);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        assert_eq!(ex.st.seen.0, 7);
+        let (o, _) = command(e, &mut ex, "r", &[(st("take_less"), &[u(1)], &[])]);
+        assert_eq!(o, Outcome::Aborted(Abort::Budget { call: 0 }));
+        let (o, _) = command(e, &mut ex, "r", &[(st("take_less"), &[u(2)], &[])]);
+        assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+        // And opens no cursor for encoded bounds that meet or cross.
+        for (lo, hi, visits) in [(12, 20, 1), (255, 256, 1), (10, 5, 0), (11, 12, 0)] {
+            let a = [u(1), u(lo), u(hi)];
+            let (o, _) = command(e, &mut ex, "r", &[(st("take_between"), &a, &[])]);
+            assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
+            assert_eq!(ex.st.seen.0, visits, "{lo} {hi}");
+        }
+    });
+}
+
 #[test]
 fn statements_allocate_nothing() {
     let memory = setup_budget();

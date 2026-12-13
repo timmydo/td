@@ -735,7 +735,9 @@ The boundedness rules (§13 "Boundedness rules"), in short:
   unique key fixed) needs nothing more. Anything else needs `limit N`,
   N ≤ 4,096.
 - Any condition beyond the access path is a residual filter and needs
-  `scan M`: at most M rows are visited. A query that reaches M first
+  `scan M`: at most M visits, where a row by the primary key is one,
+  an index entry and its row two, and a cursor's end one, so N rows
+  read whole by an index take 2N + 1. A query that reaches M first
   returns what it has, marked partial, with a continuation.
 - `order by key` or `order by key desc` is the only ordering: the
   access path's.

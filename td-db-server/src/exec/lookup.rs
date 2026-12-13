@@ -771,9 +771,10 @@ impl Executor<'_> {
                         lo = tighter(lo, key, true, inclusive(rp.mode));
                     }
                 }
-                // A probe wholly before the continuation's position is
-                // skipped without a cursor, whose end would be a visit.
-                if w.resume.is_some() && empty(lo, hi) {
+                // Encoded bounds that meet or cross, as a probe wholly
+                // before the continuation's position, open no cursor,
+                // whose end would be a visit.
+                if empty(lo, hi) {
                     continue;
                 }
                 w.cur = Some(a.open(w.tree, dir, lo, hi)?);
@@ -1336,7 +1337,8 @@ fn tighter<'a>(s: Start<'a>, key: &'a [u8], lower: bool, at: bool) -> Start<'a> 
     }
 }
 
-/// Whether no key lies between `lo` and `hi`.
+/// Whether no byte string lies between `lo` and `hi`: they meet or
+/// cross, whatever keys a column's type can encode.
 fn empty(lo: Start<'_>, hi: Start<'_>) -> bool {
     match (lo, hi) {
         (Start::Included(a), Start::Included(b)) => a > b,

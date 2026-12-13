@@ -2299,9 +2299,28 @@ The compiler rejects any statement it cannot bound. For each `select`,
    primary key suffix, fixed by equality in one probe. Anything else
    needs `limit N`, N ≤ 4,096.
 4. Predicates beyond the access path are residual filters and require
-   `scan M`, but on a full unique key: at most M rows are visited. A
-   query that reaches M before its limit returns its rows marked
-   `partial` with a continuation key; a command aborts with `Budget`.
+   `scan M`, but on a full unique key. M bounds the visits of each
+   walk (an inner lookup's for each outer row, a query's on each
+   page), not its rows, as section 12 counts them: a row read by the
+   primary key is one, whether its residuals keep it or not, an index
+   entry and the row it names two, and each probe's cursor end one.
+   A probe whose encoded bounds meet or cross (`b > 10 and b < 5`,
+   `b >= 5 and b < 5`, or over integers `b > 11 and b < 12`, whose
+   lower bound encodes as 12's key) opens no cursor and spends
+   nothing. Any other probe spends its end though no row lies within
+   its bounds, even one whose bounds admit no key only by its type's
+   encoding (`b > 255 and b < 256` over `u32` spends one); a plan's
+   visits are an upper bound either way. So a walk that reads its N rows
+   to the end through P probes is whole at M = N + P by the primary key
+   and 2N + P by an index (2,049 for 1,024 rows by an index, 32 for 16
+   probes of a row each by the primary key); one its `limit` stops at
+   its Nth row reads no end of that probe and at most the P - 1 ends
+   before it, opening no probe after it. A full unique key's get is
+   never cut by a scan. The passes over the statement's own deletes are
+   outside M (Execution, below), and a `contains` search counts section
+   14's units. A query whose walk reaches M before its limit returns its
+   rows marked `partial` with a continuation key; a command aborts with
+   `Budget`.
 5. A join is a nested lookup of an inner table under rules 1 to 4,
    with its own `limit` and `scan` for each lookup (a full unique key
    needs neither), at most 4 deep; a select's own are its first
@@ -2537,8 +2556,9 @@ server's to check before either runs.
   on a new row forgets the verdicts it holds beneath. A select's guard
   is planned before its sources, its `exists` outside every source's
   range, so its verdict holds across their rows. A probe wholly
-  before a position is skipped. A page that yields no row and returns
-  the continuation it was given (with none given, one of no position)
+  before a position is skipped, as is any whose encoded bounds meet
+  or cross (rule 4). A page that yields no row and returns the
+  continuation it was given (with none given, one of no position)
   would be this page again: it fails `Budget`, a row needing more than
   a page's scans or storage reads. No two pages can alternate: an
   `exists` decided keeps its verdict for as long as the rows it was

@@ -477,7 +477,8 @@ pub struct Lookup {
     pub residual: Run,
     /// A partial index's predicate, held by the `where`, or [`NONE`].
     pub partial: u32,
-    /// Rows yielded and reached per execution (`limit`, `scan`).
+    /// Rows yielded per execution (`limit`), and visits a walk spends
+    /// (`scan`: a row one, two through an index, a cursor's end one).
     pub limit: u32,
     pub scan: u32,
     /// A full unique key: at most one row.
