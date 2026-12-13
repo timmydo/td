@@ -50,9 +50,6 @@
 /// testing, layout and painting agree on one grid.
 pub use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
 
-// The compositor's bitmap font takes its storage through this name.
-use td_alloc as allocation;
-
 pub use td_coverage::atlas;
 pub use td_widgets::charts;
 pub use td_widgets::chrome;
@@ -68,6 +65,7 @@ pub mod control_worker;
 pub use td_coverage::{coverage, stroke};
 pub mod data;
 pub mod driven;
+pub use td_coverage::face;
 pub use td_widgets::editor;
 pub use td_widgets::editor_clipboard;
 pub use td_widgets::editor_dialog;
@@ -80,14 +78,10 @@ pub use td_widgets::editor_render;
 pub use td_widgets::editor_search;
 pub use td_widgets::editor_text;
 pub use td_widgets::entry_model;
-pub use td_coverage::face;
 pub mod face_file;
 pub use td_widgets::filter;
 pub use td_widgets::finder;
-#[path = "../../td-compositor/src/font.rs"]
-pub mod font;
-#[path = "../../td-compositor/src/font_data.rs"]
-mod font_data;
+pub use td_widgets::font;
 pub mod hint;
 pub use td_draw::links;
 pub use td_keyboard::{keyboard, repeat, xkb};
@@ -110,10 +104,8 @@ pub mod rich;
 pub mod rights;
 pub mod viewer;
 // The reader lives in td-font, shared with td-pdf; its path here is
-// unchanged for every consumer and every mounted module that names it.
-use td_font::psf2;
+// unchanged for every consumer of the toolkit.
 pub use td_font::sfnt;
-use td_font::style;
 pub use td_widgets::split;
 mod sys;
 pub mod text;

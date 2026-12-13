@@ -4,7 +4,7 @@ use crate::types::Recipe;
 /// a TARGET recipe from the checkout's own trees. The crate depends by
 /// path on td-civil, td-fs and the shared UI toolkit `td-ui`, and compiles
 /// td-app's status record from `engine/src/flathub_app.rs` by `#[path]`;
-/// td-ui mounts the compositor's font reader, its pinned Unifont face and
+/// the toolkit mounts the compositor's font reader, its pinned Unifont face and
 /// its Wayland wire codec by relative `#[path]` and embeds the licence
 /// notices under `td-compositor/assets`, so those trees and `engine` are
 /// staged beside it. Its lock lists only itself, td-calendar, td-civil, td-fs and

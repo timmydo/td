@@ -2,7 +2,7 @@ use crate::types::Recipe;
 
 /// td-photo, the photo tool (td-photo/DESIGN.md), built as a TARGET recipe from
 /// the checkout's own trees. The crate depends on the shared UI toolkit `td-ui`
-/// by path, and td-ui mounts the compositor's font reader, its pinned Unifont
+/// by path, and the toolkit mounts the compositor's font reader, its pinned Unifont
 /// face and its Wayland wire codec by relative `#[path]` and embeds the licence
 /// notices under `td-compositor/assets`, so those trees are staged beside
 /// td-photo and cargo compiles exactly what the crate names: the td-editor and

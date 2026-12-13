@@ -86,6 +86,8 @@ td-font's test pins. td-coverage is a
 sixth, the same way: the compositor and the evaluator mount its
 `coverage.rs`, `atlas.rs` and `face.rs`. Their source tests pin
 `vec::Vec`, `collections::BTreeMap` and `sync::Arc`.
+The compositor’s bitmap reader is also mounted by the evaluator and
+by td-widgets. The latter pins its `string::String` and `vec::Vec` imports.
 
 `td-civil` accepts TZif bytes from its caller. The compositor and time
 service mount its `tzif.rs` with td-std linked, and the recipe library

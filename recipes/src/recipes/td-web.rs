@@ -6,7 +6,7 @@ use crate::types::Recipe;
 /// beside it (td-page, which makes, lays out and paints its pages, and
 /// td-css, td-dom, td-layout and td-svg, which it does that with;
 /// td-picture, the picture path it decodes through), td-compositor for
-/// the font and wire sources td-ui mounts, engine for td-png's
+/// the font and wire sources td-widgets and td-ui mount, engine for td-png's
 /// checksums, td-inflate for its decoder and td-util for its DEFLATE
 /// encoder, td-woff for a page's own fonts' containers, td-civil for
 /// cookies' expiry dates, td-kv for its profile, td-adblock for the

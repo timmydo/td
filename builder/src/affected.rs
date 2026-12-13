@@ -11107,7 +11107,7 @@ mod tests {
         // The format check rides with the workspace.
         // td-mixer reads the toolkit for its panel, td-desktop for its viewer and
         // td-pdf-view for its window, with its native window case.
-        // td-widgets mounts the launcher and report filters and contributes test and clippy.
+        // td-widgets mounts Unifont and the launcher and report filters and contributes test and clippy.
         // td-mta-schema, reading td-mta's migrations, adds two on a later
         // hop, where the closure is crate-wide, and td-mta-pg2db, reading
         // td-mta-schema, two more.

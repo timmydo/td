@@ -4,27 +4,40 @@
 
 use crate::allocation::{self, Alloc, Reservations};
 use crate::psf2::{Face, Index};
+use td_std::string::String;
+use td_std::vec::Vec;
 
 #[allow(unused_imports, reason = "also exported through td-ui's font module")]
 pub use crate::style::stand_in;
 
 /// The committed face, decoded from the generated hex module. Hex text rather
 /// than a binary beside the sources because the target recipe stages modules
-/// through `Step::WriteFile`, whose content is a `String`; an `include_bytes!`
+/// through `Step::WriteFile`, whose content is a `String`; embedding bytes
 /// of an unstaged asset compiles on the host and fails in the target build.
 pub fn pinned() -> Result<Font, String> {
-    Font::parse(&decode_hex(crate::font_data::UNIFONT_HEX)?)
+    let admission = Alloc::UNLIMITED;
+    pinned_in(&admission)
 }
 
-fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+/// The hex scratch, decoded index and owned bitmap share one allowance.
+pub fn pinned_in(admission: &(impl Reservations + ?Sized)) -> Result<Font, String> {
+    let bytes = decode_hex(crate::font_data::UNIFONT_HEX, admission)?;
+    Font::parse_in(&bytes, admission)
+}
+
+fn decode_hex(hex: &str, admission: &(impl Reservations + ?Sized)) -> Result<Vec<u8>, String> {
     let bytes = hex.as_bytes();
+    let diagnostic = |message| allocation::string_in(admission, message).unwrap_or_default();
     if !bytes.len().is_multiple_of(2) {
-        return Err("font hex has an odd length".to_string());
+        return Err(diagnostic("font hex has an odd length"));
     }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks(2) {
-        let text = std::str::from_utf8(pair).map_err(|_| "font hex is not ASCII".to_string())?;
-        out.push(u8::from_str_radix(text, 16).map_err(|_| format!("font hex '{text}'"))?);
+    let mut out =
+        allocation::filled_vec(admission, bytes.len() / 2, 0).map_err(|_| String::new())?;
+    for (byte, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let text = core::str::from_utf8(pair).map_err(|_| diagnostic("font hex is not ASCII"))?;
+        *byte = u8::from_str_radix(text, 16).map_err(|_| {
+            allocation::format_in(admission, format_args!("font hex '{text}'")).unwrap_or_default()
+        })?;
     }
     Ok(out)
 }
@@ -36,12 +49,19 @@ pub struct Font {
 }
 
 impl Font {
+    #[allow(
+        dead_code,
+        reason = "public in td-widgets, only tests parse other faces here"
+    )]
     pub fn parse(bytes: &[u8]) -> Result<Font, String> {
         let admission = Alloc::UNLIMITED;
         Self::parse_in(bytes, &admission)
     }
 
-    pub fn parse_in(bytes: &[u8], admission: &impl Reservations) -> Result<Font, String> {
+    pub fn parse_in(
+        bytes: &[u8],
+        admission: &(impl Reservations + ?Sized),
+    ) -> Result<Font, String> {
         let diagnostic =
             |error| allocation::format_in(admission, format_args!("{error}")).unwrap_or_default();
         let face = Face::parse(bytes).map_err(diagnostic)?;
@@ -106,6 +126,7 @@ impl Font {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::style::STAND_INS;
@@ -119,10 +140,31 @@ mod tests {
         let font = unifont();
         assert_eq!((font.width(), font.height()), (8, 16));
         assert_eq!(font.glyph_count(), 20673);
-        let face = decode_hex(crate::font_data::UNIFONT_HEX).unwrap();
+        let admission = Alloc::UNLIMITED;
+        let face = decode_hex(crate::font_data::UNIFONT_HEX, &admission).unwrap();
         assert_eq!(face.len(), 422_671);
-        assert!(decode_hex("0").is_err());
-        assert!(decode_hex("zz").is_err());
+        assert_eq!(
+            decode_hex("0", &admission).unwrap_err(),
+            "font hex has an odd length"
+        );
+        assert_eq!(decode_hex("zz", &admission).unwrap_err(), "font hex 'zz'");
+        assert_eq!(
+            decode_hex("aéb", &admission).unwrap_err(),
+            "font hex is not ASCII"
+        );
+        assert!(decode_hex("0", &Alloc::new(0)).unwrap_err().is_empty());
+    }
+
+    #[test]
+    fn pinned_face_admits_hex_scratch_index_and_bitmaps() {
+        for attempts in 0..3 {
+            assert!(pinned_in(&Alloc::new(attempts)).unwrap_err().is_empty());
+        }
+        let font = pinned_in(&Alloc::new(3) as &dyn Reservations).unwrap();
+        assert_eq!(font.glyph_count(), 20673);
+        assert_eq!(decode_hex("00aBff", &Alloc::new(1)).unwrap(), [0, 171, 255]);
+        assert!(decode_hex("zz", &Alloc::new(1)).unwrap_err().is_empty());
+        assert!(pinned().is_ok());
     }
 
     #[test]

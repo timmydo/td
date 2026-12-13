@@ -3,7 +3,7 @@ use crate::types::Recipe;
 /// td-pass, the encrypted notebook (td-pass/DESIGN.md), built as a TARGET
 /// recipe from the checkout's own trees. The crate depends by path on the
 /// shared UI toolkit `td-ui`, on td-secret's notebook library, and on
-/// td-alloc for its fallible message growth. td-ui
+/// td-alloc for its fallible message growth. The toolkit
 /// mounts the compositor's font reader and wire codec and embeds its licence
 /// notices, so `td-compositor` is staged as for td-photo; td-secret mounts
 /// td-authd's request, descriptor and consent modules, td-busd's D-Bus codec

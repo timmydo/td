@@ -96,7 +96,8 @@ use td_recipe::catalog;
 // workspace takes no crate beyond its own, so alloc stands in under that
 // name. td-encoding's tests hold it to those two; td-font's sfnt.rs,
 // mounted below, names only `vec` and `sync` (its `FaceBytes`'s `Arc`),
-// and td-coverage adds `collections` for the atlas.
+// td-coverage adds `collections` for the atlas and the bitmap font uses
+// `string` and `vec`.
 extern crate alloc as td_std;
 
 #[path = "td_recipe_eval/check_runner.rs"]

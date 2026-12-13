@@ -4,7 +4,7 @@ use crate::types::Recipe;
 /// image as the other toolkit consumers are: a static Cargo build of its own
 /// tree with its path dependencies staged beside it, including the editor
 /// file publisher used by its workspace tools. It stages td-compositor for the
-/// font and wire sources td-ui mounts, engine for the SHA-256 td-agent
+/// font and wire sources td-widgets and td-ui mount, engine for the SHA-256 td-agent
 /// mounts and td-png's checksums, td-inflate for its decoder, td-util for its DEFLATE
 /// encoder, and td-test-compositor, the native harness its tests use, which
 /// cargo reads to resolve the lock. No feature is enabled: `test-key-root`,

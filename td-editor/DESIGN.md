@@ -1212,8 +1212,8 @@ from the image's directory or, run on another host, from the first of the
 user's or the host's font directories that holds it (td-ui/DESIGN.md,
 "Delivery and trust position"). The source recipe must stage these five
 repository-relative inputs, keeping their paths exactly as in the checkout —
-all five relative to `td-ui/src`, where td-ui mounts the two sources and
-embeds the three notices:
+the two sources relative to `td-widgets/src`, the three assets relative to
+`td-ui/src`, where td-ui embeds the notices:
 
 ```text
 td-compositor/src/font.rs
@@ -1398,8 +1398,8 @@ moved out of it, named from the repository root:
 | `ui.rs` | Reference for pure rendering and input models, not a toolkit or the editor's state model. |
 
 Version 1 shared `font.rs`, `font_data.rs` and `wire.rs` through explicit
-source-module paths, as td-portal still does. Those mounts now live in
-`td-ui`, the shared UI toolkit (`td-ui/DESIGN.md`), which td-editor names as
+source-module paths, as td-portal still does. The font mounts live in
+`td-widgets`, the wire mount in `td-ui`, the shared UI toolkit (`td-ui/DESIGN.md`), which td-editor names as
 the sibling path dependency `td-ui = { path = "../td-ui" }` (its other
 one, td-civil, dates the directory listing); the crate root
 re-exports `td_ui::font` and `td_ui::wire`, so the editor neither copies
@@ -1435,7 +1435,7 @@ from the checkout. The target recipe must stage the td-ui, td-calendar and td-ci
 trees beside this one (the cargo `local_source_trees` shape td-net uses;
 a flat direct-rustc staging cannot link a second crate) with the shared
 sources and licenses
-td-ui mounts, and td-ui and shared-source changes must select editor tests in
+td-ui and td-widgets mount, and shared-source changes must select editor tests in
 affected-checks, which they do through the reader graph. A future move of a
 shared file updates staging, check mappings and all consumers atomically.
 

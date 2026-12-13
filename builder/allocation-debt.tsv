@@ -1448,10 +1448,6 @@ td-compositor/src/drm.rs	heap-owner	1
 td-compositor/src/drm.rs	unchecked-growth-or-clone	4
 td-compositor/src/fence.rs	allocating-conversion	4
 td-compositor/src/fence.rs	allocation-macro	2
-td-compositor/src/font.rs	allocating-constructor	1
-td-compositor/src/font.rs	allocating-conversion	2
-td-compositor/src/font.rs	allocation-macro	1
-td-compositor/src/font.rs	unchecked-growth-or-clone	1
 td-compositor/src/framebuffer.rs	allocating-conversion	13
 td-compositor/src/framebuffer.rs	allocation-macro	28
 td-compositor/src/framebuffer.rs	direct-reservation	1

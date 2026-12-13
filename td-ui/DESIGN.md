@@ -55,10 +55,9 @@ handed on), and the turn loop that drives a consumer's `App` under the
 startup deadline; and the chrome bands over the raster (`chrome`: the menu
 bar with its drop-down panel, the wrapped text block, the tab strip and the
 status row, which td-editor's scene composes and paints, and the list, text
-entry, button strip and slider later consumers asked for). It re-mounts the
-compositor's `font`, `font_data` and `wire` sources exactly as td-editor
-did, along with its `proc_status` reader. It reexports the shared
-`reportable` predicate through `td-widgets`, so there is still one Unifont face, one wire codec,
+entry, button strip and slider later consumers asked for). It mounts the
+compositor's `wire` and `proc_status` sources. It reexports the shared
+`font` and `reportable` modules through `td-widgets`, so there is one Unifont face, one wire codec,
 one rule for which characters a report prints and one reading of a
 process's effective uid in the tree, and it owns the 8x16 cell constants every
 consumer lays text out on.
@@ -276,7 +275,7 @@ td-setup, td-mixer and td-term are built that way. Each stages `td-ui`, `td-widg
 commands, fixed-cell and hint runs, and palette roles),
 `td-encoding` (the control protocol’s hex and framing codecs), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
 reader, rasterizer, stroker, glyph cache, their arithmetic and its heap facade),
-and `td-compositor` because td-ui mounts the font and wire modules from
+and `td-compositor` because td-widgets mounts the font and td-ui the wire codec from
 it, beside its own tree. td-portal, td-setup and td-agent stage further
 siblings of their own. In the other direction the compositor's flat
 recipe stages td-ui's `face_file.rs`, td-coverage's `atlas.rs`, `face.rs`,
@@ -303,7 +302,10 @@ The toolkit owns the display connection and theme file paths.
 - `CELL_WIDTH`, `CELL_HEIGHT`: the 8x16 bitmap cell. `font::pinned` is held
   to them by a test.
 - `font`: the compositor's pinned Unifont face and index over td-font's validated PSF2 face.
-  Provenance and licences stay in `td-compositor/assets`.
+  `pinned_in` takes one reservation policy for hex decoding, indexing
+  and bitmap storage. `pinned` allows unlimited attempts. On storage
+  refusal the error string is empty. Provenance and licences stay in
+  `td-compositor/assets`.
 - `wire`: the compositor's Wayland framing codec, unchanged.
 - `reportable`: the compositor's report-text predicate, mounted by `td-widgets` from
   `td-compositor/src/reportable.rs` unchanged, which says whether a
@@ -1950,8 +1952,8 @@ and the packed RGB body from the original XRGB storage.
   teardown path (§4 there) are td-pty's. That
   document is the terminal's behavioural specification; this one does not
   restate it.
-- The toolkit mounts the shared font and wire sources by exact
-  repository path. `td-widgets` mounts the compositor filter and
+- The toolkit mounts the wire codec by exact repository path.
+  `td-widgets` mounts the compositor's font, font data, filter and
   report-text predicate
   for the toolkit and its consumers. A future
   move of their canonical home updates staging, check mappings and every
@@ -2466,8 +2468,8 @@ effects. td-pty's own tests cover the input queue and a real PTY.
 supplied archive tree.
 
 `tests/confinement.rs` pins the source inventory (including each pure
-module under `prose/`, the only nested source directory), the four shared
-crate-root source mounts and the filter and report-text mounts in `td-widgets`, the
+module under `prose/`, the only nested source directory), the two shared
+crate-root source mounts and the four compositor mounts in `td-widgets`, the
 worker's test-only `td-fs` temporary
 directory guard, the absence of ambient I/O in pure modules, that `notices` is
 three embedded texts and the outline face's literal and nothing else, the
@@ -4743,8 +4745,8 @@ td-font's `sfnt` and `style`, `coverage` (td-coverage's
 `src/coverage.rs`, with its `src/std_math.rs` as `math`), `atlas`,
 `face` and `face_file` mounted by path (td-compositor/DESIGN.md, "Chrome
 text"). The toolkit re-exports `atlas` and `face` from td-coverage.
-The shared no_std modules use `core` and td-std's `vec`, `collections`
-and `sync` (td-font/DESIGN.md §2, td-coverage/DESIGN.md §1).
+The shared no_std modules use `core` and td-std's `vec`, `collections`,
+`string` and `sync` (td-font/DESIGN.md §2, td-coverage/DESIGN.md §1).
 `allocation` is td-alloc at the crate root. The compositor mounts it
 there and td-recipe-eval
 takes td-engine's mount of it. `coverage` states its region bound

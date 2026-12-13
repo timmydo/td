@@ -7,7 +7,7 @@
 )]
 mod app_policy;
 
-// td-coverage's outline face, mounted as td-ui mounts this crate's font and wire:
+// The shared outline face, mounted as td-widgets mounts this crate's font:
 // the chrome's text draws through it (text.rs).
 #[allow(dead_code, reason = "shared outline font modules")]
 #[cfg_attr(

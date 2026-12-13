@@ -8052,8 +8052,8 @@ kind. td-agent's position on its features:
 
 - `recipes/src/recipes/td-agent.rs` builds it as a static target recipe
   over its own tree with its path dependencies staged beside it (the
-  six it reads, td-compositor, whose font and wire sources td-ui
-  mounts, engine, whose SHA-256 td-agent mounts, and
+  six it reads, td-compositor, whose font and wire sources td-widgets
+  and td-ui mount, engine, whose SHA-256 td-agent mounts, and
   td-test-compositor, which cargo reads to resolve the lock), with no
   feature enabled, so `test-key-root` never ships; a test holds the
   staged trees to exactly the manifest's path dependencies and every

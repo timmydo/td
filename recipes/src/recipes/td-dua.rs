@@ -4,7 +4,7 @@ use crate::types::Recipe;
 /// recipe from the checkout's own trees. Its closure is td-photo's with
 /// td-json and td-std added: the crate depends on td-alloc, td-civil, td-json (the
 /// report's writer, over td-std's heap types) and the shared UI toolkit
-/// `td-ui` by path, and td-ui mounts the compositor's font reader, its
+/// `td-ui` by path, and the toolkit mounts the compositor's font reader, its
 /// pinned Unifont face and its Wayland wire codec by relative `#[path]` and
 /// embeds the licence notices under `td-compositor/assets`, so those trees
 /// are staged beside td-dua, with td-font, td-pixels, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage and td-math, td-ui's reader, rasterizer and

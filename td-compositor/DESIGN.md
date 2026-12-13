@@ -1442,7 +1442,7 @@ The compositor mounts td-font's `sfnt` and `style`, td-coverage's
 `coverage`, `atlas`, `face` and `std_math` (as `math`), and td-ui's
 `face_file` by path. The target recipe stages them flat like any
 module. They use only `std`, td-alloc, `core` and td-std's `vec`,
-`collections` and `sync`, carry no `unsafe` and name only each other,
+`collections`, `string` and `sync`, carry no `unsafe` and name only each other,
 this crate's `allocation` (its mount of td-alloc) and `math`. The bitmap
 and outline faces use td-font's `style::stand_in` for a missing symbol.
 A change to these modules selects the compositor's checks. The recipe's session-tests build also compiles

@@ -12,7 +12,7 @@ const MAIN_RS: &str = include_str!("../../../td-portal/src/main.rs");
 /// token-protected secret store, and the compositor's wire and keyboard
 /// modules by relative `#[path]`, and the engine's sha256 through td-secret;
 /// the file chooser depends on the shared UI toolkit `td-ui` by path, which
-/// itself mounts the compositor's font and wire, and td-secret's sealed-store
+/// uses the compositor's font through td-widgets and mounts its wire codec, and td-secret's sealed-store
 /// module runs over the TPM client crate `td-tpm`, also by path; its FIDO2
 /// codecs and HMAC-SHA256 are td-fido's files, by path. Those sibling
 /// trees are staged beside td-portal so cargo compiles exactly what the crate

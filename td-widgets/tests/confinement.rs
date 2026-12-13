@@ -67,8 +67,8 @@ fn widgets_take_no_host_or_embedded_inputs() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     assert!(!root.join("build.rs").exists());
     let mut files = Vec::new();
-    let shared =
-        ["filter", "reportable"].map(|name| root.join(format!("../td-compositor/src/{name}.rs")));
+    let shared = ["filter", "font", "font_data", "reportable"]
+        .map(|name| root.join(format!("../td-compositor/src/{name}.rs")));
     for path in std::fs::read_dir(root.join("src"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -80,10 +80,18 @@ fn widgets_take_no_host_or_embedded_inputs() {
             "special or symlinked source: {name}"
         );
         let mut source = std::fs::read_to_string(&path).unwrap();
+        if name == "font.rs" {
+            // td-recipe-eval provides these through alloc as td_std.
+            assert_eq!(source.matches("td_std").count(), 2);
+            assert!(source.contains("use td_std::string::String;"));
+            assert!(source.contains("use td_std::vec::Vec;"));
+        }
         if name == "lib.rs" {
-            for module in ["filter", "reportable"] {
-                let mount =
-                    format!("#[path = \"../../td-compositor/src/{module}.rs\"]\npub mod {module};");
+            for module in ["filter", "font", "font_data", "reportable"] {
+                let visibility = if module == "font_data" { "" } else { "pub " };
+                let mount = format!(
+                    "#[path = \"../../td-compositor/src/{module}.rs\"]\n{visibility}mod {module};"
+                );
                 assert!(source.contains(&mount));
                 source = source.replacen(&mount, "", 1);
             }

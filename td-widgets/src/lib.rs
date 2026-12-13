@@ -4,6 +4,9 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+use td_alloc as allocation;
+use td_font::{psf2, style};
+
 pub mod charts;
 pub mod chrome;
 pub mod confirmations;
@@ -23,6 +26,10 @@ pub mod entry_model;
 #[path = "../../td-compositor/src/filter.rs"]
 pub mod filter;
 pub mod finder;
+#[path = "../../td-compositor/src/font.rs"]
+pub mod font;
+#[path = "../../td-compositor/src/font_data.rs"]
+mod font_data;
 pub mod keys;
 pub mod list_model;
 pub mod menus;

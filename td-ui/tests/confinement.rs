@@ -137,7 +137,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
         assert_eq!(
             compact.matches("#[path=").count(),
             match name.as_str() {
-                "lib.rs" => 5,
+                "lib.rs" => 3,
                 "control_worker.rs" => 1,
                 "vt_render.rs" => 1,
                 _ => 0,
@@ -339,6 +339,7 @@ mod test_fonts;"#
                 assert!(compact.contains(&format!("pubusetd_widgets::{terminal};")));
             }
             assert!(compact.contains("pubusetd_widgets::filter;"));
+            assert!(compact.contains("pubusetd_widgets::font;"));
             assert!(compact.contains("pubusetd_widgets::reportable;"));
             let widgets = self::compact(
                 &std::fs::read_to_string(root.join("../td-widgets/src/lib.rs")).unwrap(),
@@ -352,7 +353,10 @@ mod test_fonts;"#
                 ("wire.rs", "pubmodwire;"),
             ] {
                 assert!(
-                    (if matches!(file, "filter.rs" | "reportable.rs") {
+                    (if matches!(
+                        file,
+                        "filter.rs" | "reportable.rs" | "font.rs" | "font_data.rs"
+                    ) {
                         &widgets
                     } else {
                         &compact
