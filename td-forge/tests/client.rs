@@ -1,8 +1,10 @@
 //! The client and fixture writer are stock Git. Only the host preflight has it.
 #![allow(clippy::unwrap_used)]
+mod support;
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::Command;
+use support::Database;
 use td_alloc::Alloc;
 use td_fs::TempDir;
 use td_git::{pack::Id, Format, Tip};
@@ -12,11 +14,17 @@ const SERVER: &str = env!("CARGO_BIN_EXE_td-forge");
 
 #[test]
 fn commands_reject_device_paths() {
+    let database = Database::start();
     let scratch = TempDir::new("forge-paths").unwrap();
     for args in [
         &["verify-bundle", "/dev/null"][..],
         &["upload-pack", "/dev/null"],
         &["import-bundle", "/dev/null", "dest"],
+        &["init", "/dev/null", "sha1"],
+        &["update-refs", "/dev/null", "refs/heads/test", "-", "bundle"],
+        &["upload-ref", "refs/heads/test", "/dev/null"],
+        &["show-ref", "/dev/null"],
+        &["ref-log", "/dev/null"],
         &[
             "cat-object",
             "/dev/null",
@@ -24,6 +32,7 @@ fn commands_reject_device_paths() {
         ],
     ] {
         let result = Command::new(SERVER)
+            .env("TD_FORGE_RUN", database.run())
             .current_dir(scratch.path())
             .args(args)
             .output()
@@ -34,6 +43,65 @@ fn commands_reject_device_paths() {
     assert!(!scratch.path().join("dest").exists());
 }
 
+#[test]
+fn validate_batch_before_opening_bundles() {
+    let database = Database::start();
+    let root = TempDir::new("forge-preflight").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(SERVER)
+            .env("TD_FORGE_RUN", database.run())
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let error = |args: &[&str], text: &str| {
+        let result = run(args);
+        assert!(!result.status.success());
+        let diagnostic = String::from_utf8(result.stderr).unwrap();
+        assert!(diagnostic.contains(text), "{args:?}: {diagnostic}");
+    };
+    let a = "refs/heads/a";
+    error(&["update-refs", "missing"], "usage:");
+    error(&["upload-ref", "bad", "missing"], "invalid branch");
+    assert!(run(&["init", "repo", "sha1"]).status.success());
+    error(&["upload-ref", a, "repo"], "branch not found");
+    let mut args = vec!["update-refs", "repo", a, "-", "missing", a];
+    error(&args, "usage:");
+    args.extend(["-", "missing"]);
+    error(&args, "Duplicate");
+    error(
+        &[
+            "update-refs",
+            "repo",
+            a,
+            "-",
+            "missing",
+            "refs/heads/a/b",
+            "-",
+            "missing",
+        ],
+        "Conflict",
+    );
+    error(
+        &[
+            "update-refs",
+            "repo",
+            a,
+            "-",
+            "missing",
+            "refs/heads/b",
+            "bad",
+            "missing",
+        ],
+        "Invalid",
+    );
+    for _ in 0..15 {
+        args.extend([a, "-", "missing"]);
+    }
+    error(&args, "Limit");
+}
+
 const UPLOAD: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-pack"#;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -41,6 +109,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
+    git_run(dir, args, Path::new(""))
+}
+fn git_run(dir: &Path, args: &[&str], db: &Path) -> Vec<u8> {
     let run = Command::new("git")
         .current_dir(dir)
         .env_clear()
@@ -48,6 +119,7 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("TD_FORGE_TEST", SERVER)
+        .env("TD_FORGE_RUN", db)
         .args([
             "-c",
             "user.name=Tester",
@@ -446,4 +518,264 @@ fn require_exact_branch_closure() {
             "Unreachable",
         );
     }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn atomic_branch_batches_feed_a_pinned_clone() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    const MAIN: &str = "refs/heads/main";
+    const TOPIC: &str = "refs/heads/work/topic";
+    for format in ["sha1", "sha256"] {
+        let database = Database::start();
+        let scratch = TempDir::new("forge-refs").unwrap();
+        let root = scratch.path();
+        let forge = |ok: bool, args: &[&str]| {
+            let result = Command::new(SERVER)
+                .env("TD_FORGE_RUN", database.run())
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.success(),
+                ok,
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap()
+        };
+        forge(true, &["init", "repo", format]);
+        forge(false, &["init", "repo", format]);
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        git(root, &["commit", "--allow-empty", "-m", "first"]);
+        let first = git(root, &["rev-parse", "HEAD"]);
+        let first = first.trim();
+        git(root, &["branch", "work/topic"]);
+        git(root, &["bundle", "create", "main.bundle", MAIN]);
+        git(root, &["bundle", "create", "work.bundle", TOPIC]);
+        forge(
+            false,
+            &[
+                "update-refs",
+                "repo",
+                MAIN,
+                "-",
+                "main.bundle",
+                TOPIC,
+                "-",
+                "main.bundle",
+            ],
+        );
+        assert_eq!(forge(true, &["show-ref", "repo"]), "");
+        forge(
+            true,
+            &[
+                "update-refs",
+                "repo",
+                MAIN,
+                "-",
+                "main.bundle",
+                TOPIC,
+                "-",
+                "work.bundle",
+            ],
+        );
+        let both = format!("{first} {MAIN}\n{first} {TOPIC}\n");
+        assert_eq!(forge(true, &["show-ref", "repo"]), both);
+        let mut fetch = Command::new(SERVER)
+            .env("TD_FORGE_RUN", database.run())
+            .current_dir(root)
+            .args(["upload-ref", TOPIC, "repo"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Hold this negotiation open through deletion of the selected ref.
+        fetch
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut [0; 4])
+            .unwrap();
+        git(root, &["commit", "--allow-empty", "-m", "second"]);
+        let second = git(root, &["rev-parse", "HEAD"]);
+        let second = second.trim();
+        git(root, &["bundle", "create", "next.bundle", MAIN]);
+        forge(
+            false,
+            &[
+                "update-refs",
+                "repo",
+                MAIN,
+                first,
+                "next.bundle",
+                TOPIC,
+                second,
+                "-",
+            ],
+        );
+        assert_eq!(forge(true, &["show-ref", "repo"]), both);
+        forge(
+            true,
+            &[
+                "update-refs",
+                "repo",
+                MAIN,
+                first,
+                "next.bundle",
+                TOPIC,
+                first,
+                "-",
+            ],
+        );
+        forge(false, &["update-refs", "repo", MAIN, first, "-"]);
+        let want = format!("want {first} ofs-delta\n");
+        writeln!(
+            fetch.stdin.take().unwrap(),
+            "{:04x}{want}00000009done",
+            want.len() + 4
+        )
+        .unwrap();
+        let old = fetch.wait_with_output().unwrap();
+        assert!(old.status.success());
+        let original = fs::read(root.join("work.bundle")).unwrap();
+        let offset = original.windows(2).position(|s| s == b"\n\n").unwrap() + 2;
+        assert!(old.stdout.ends_with(original.get(offset..).unwrap()));
+        assert_eq!(
+            forge(true, &["show-ref", "repo"]),
+            format!("{second} {MAIN}\n")
+        );
+        let history = format!(
+            "1 {MAIN} - {first}\n1 {TOPIC} - {first}\n2 {MAIN} {first} {second}\n2 {TOPIC} {first} -\n"
+        );
+        assert_eq!(forge(true, &["ref-log", "repo"]), history);
+        fs::remove_file(root.join("next.bundle")).unwrap();
+        git_run(
+            root,
+            &[
+                "clone",
+                "--no-local",
+                r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/main"#,
+                &format!("file://{}/repo", root.display()),
+                "clone",
+            ],
+            database.run(),
+        );
+        assert_eq!(
+            git(&root.join("clone"), &["rev-parse", "HEAD"]).trim(),
+            second
+        );
+        assert_eq!(forge(false, &["upload-ref", TOPIC, "repo"]), "");
+        for command in ["ref-log", "show-ref"] {
+            let run = Command::new(SERVER)
+                .env("TD_FORGE_RUN", database.run())
+                .current_dir(root)
+                .args([command, "repo"])
+                .stdout(File::options().write(true).open("/dev/full").unwrap())
+                .output()
+                .unwrap();
+            assert!(!run.status.success());
+            assert!(!run.stderr.is_empty());
+        }
+        let child = "refs/heads/main/sub";
+        git(root, &["branch", "-m", "main/sub"]);
+        git(root, &["bundle", "create", "./-", child]);
+        forge(
+            true,
+            &["update-refs", "repo", MAIN, second, "-", child, "-", "./-"],
+        );
+        let remote = String::from_utf8(git_run(
+            root,
+            &[
+                "ls-remote",
+                r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/main/sub"#,
+                &format!("file://{}/repo", root.display()),
+            ],
+            database.run(),
+        ))
+        .unwrap();
+        assert!(remote.contains(&format!("{second}\t{child}\n")));
+        let objects = fs::read_dir(root.join("repo"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read_dir(&objects).unwrap().count(), 2);
+        for pack in fs::read_dir(&objects).unwrap() {
+            fs::write(pack.unwrap().path(), b"damage").unwrap();
+        }
+        assert_eq!(forge(false, &["upload-ref", child, "repo"]), "");
+        forge(false, &["update-refs", "repo", MAIN, "-", "main.bundle"]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn competing_creates_and_paged_history() {
+    use std::process::Stdio;
+    let db = Database::start();
+    let scratch = TempDir::new("forge-race").unwrap();
+    let root = scratch.path();
+    let command = |op: &str| {
+        let mut cmd = Command::new(SERVER);
+        cmd.env("TD_FORGE_RUN", db.run())
+            .current_dir(root)
+            .args([op, "repo"]);
+        cmd
+    };
+    let success = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    success(command("init").arg("sha1"));
+    git(root, &["init", "--object-format=sha1", "-b", "main"]);
+    git(root, &["commit", "--allow-empty", "-m", "first"]);
+    let tip = git(root, &["rev-parse", "HEAD"]);
+    let pack = git_bytes(root, &["pack-objects", "--stdout", "--all"]);
+    let batch = |n| {
+        let mut cmd = command("update-refs");
+        for i in n * 16..n * 16 + 16 {
+            let name = format!("refs/heads/b{i:03}");
+            let file = format!("b{i:03}.bundle");
+            if !root.join(&file).exists() {
+                let header = format!("# v2 git bundle\n{} {name}\n\n", tip.trim());
+                fs::write(root.join(&file), [header.as_bytes(), &pack].concat()).unwrap();
+            }
+            cmd.args([&name, "-", &file]);
+        }
+        cmd
+    };
+    let start = |mut cmd: Command| cmd.stderr(Stdio::piped()).spawn().unwrap();
+    let first = start(batch(0));
+    let second = start(batch(0));
+    let third = start(batch(1));
+    let a = first.wait_with_output().unwrap();
+    let b = second.wait_with_output().unwrap();
+    assert_ne!(a.status.success(), b.status.success());
+    let loser = if a.status.success() { b } else { a };
+    assert!(String::from_utf8_lossy(&loser.stderr).contains("Stale"));
+    let other = third.wait_with_output().unwrap();
+    assert!(
+        other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+    for n in 2..17 {
+        success(&mut batch(n));
+    }
+    assert_eq!(success(&mut command("show-ref")).lines().count(), 272);
+    let history = success(&mut command("ref-log"));
+    assert_eq!(history.lines().count(), 272);
+    assert!(history.ends_with(&format!("17 refs/heads/b271 - {}", tip)));
 }

@@ -1,4 +1,4 @@
-//! Offline verification and read-only fetch over a trusted publication.
+//! Verified Git snapshots, transactional branch updates and pinned fetches.
 #![forbid(unsafe_code)]
 
 use std::env;
@@ -11,6 +11,7 @@ use td_git::pack::{self, Id};
 use td_git::{request_length, Fetch, Format, Reply, Tip, MAX_PAYLOAD};
 use td_primitives::sha::{sha1, Digest, Sha256};
 
+mod repository;
 mod snapshot;
 
 fn hash(format: Format, data: &[u8]) -> Id {
@@ -125,7 +126,19 @@ fn serve(
 enum Failure {
     Io(io::Error),
     Pack(pack::Error),
+    Refs(td_git::refs::Error),
+    BadBranch,
+    MissingBranch,
+    Config,
+    Database(td_db_client::client::Error),
+    Uncertain(td_db_client::client::Error),
     Usage,
+}
+
+impl From<td_git::refs::Error> for Failure {
+    fn from(e: td_git::refs::Error) -> Self {
+        Self::Refs(e)
+    }
 }
 
 impl From<pack::Error> for Failure {
@@ -193,16 +206,33 @@ fn verify(
 
 fn run() -> Result<(), Failure> {
     let mut args = env::args_os().skip(1);
-    let (Some(command), Some(path), extra, None) =
-        (args.next(), args.next(), args.next(), args.next())
-    else {
+    let (Some(command), Some(path)) = (args.next(), args.next()) else {
         return Err(Failure::Usage);
     };
     let admission = Alloc::UNLIMITED;
     let out = io::stdout().lock();
+    if command == "update-refs" {
+        return repository::update(&admission, Path::new(&path), args);
+    }
+    let extra = args.next();
+    if args.next().is_some() {
+        return Err(Failure::Usage);
+    }
     if let Some(extra) = extra {
+        if command == "init" {
+            return repository::init(Path::new(&path), extra.to_str().ok_or(Failure::Usage)?);
+        }
+        if command == "upload-ref" {
+            return repository::upload(
+                Path::new(&extra),
+                path.to_str().ok_or(Failure::Usage)?,
+                io::stdin().lock(),
+                out,
+            );
+        }
         if command == "import-bundle" {
-            return snapshot::import(&admission, Path::new(&path), Path::new(&extra));
+            snapshot::import(&admission, Path::new(&path), Path::new(&extra))?;
+            return Ok(());
         }
         if command == "cat-object" {
             let directory = directory(Path::new(&path))?;
@@ -214,6 +244,9 @@ fn run() -> Result<(), Failure> {
             );
         }
         return Err(Failure::Usage);
+    }
+    if command == "show-ref" || command == "ref-log" {
+        return repository::list(Path::new(&path), command == "ref-log", out);
     }
     if command != "upload-pack" && command != "verify-bundle" {
         return Err(Failure::Usage);
@@ -240,7 +273,13 @@ fn main() -> ExitCode {
             let _ = match e {
                 Failure::Io(e) => writeln!(err, "td-forge: {e}"),
                 Failure::Pack(e) => writeln!(err, "td-forge: pack rejected ({e:?})"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID"),
+                Failure::Refs(e) => writeln!(err, "td-forge: ref transaction rejected ({e:?})"),
+                Failure::BadBranch => writeln!(err, "td-forge: invalid branch name"),
+                Failure::MissingBranch => writeln!(err, "td-forge: branch not found"),
+                Failure::Config => writeln!(err, "td-forge: set TD_FORGE_RUN to the absolute td-db run directory"),
+                Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
+                Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), check ref-log and show-ref before retrying"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | show-ref REPO | ref-log REPO | upload-ref REF REPO"),
             };
             ExitCode::FAILURE
         }

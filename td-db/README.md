@@ -16,8 +16,9 @@ and `/srv/tddb/archive`.
 
 ## Status
 
-- **Not yet used.** No td service uses td-db today. td-mta, the first
-  intended consumer, still stores mail in PostgreSQL
+- [td-forge](../td-forge/DESIGN.md#local-branch-transactions) uses
+  td-db for branch transactions and an inventory of external Git packs.
+  td-mta still stores mail in PostgreSQL
   (`td-mta/POSTGRES.md`); DESIGN §21 "What td-mta uses, mapped" lays
   out what it would use.
 - **Not shipped.** No recipe builds td-db and no td image ships it or a

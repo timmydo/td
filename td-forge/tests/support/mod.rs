@@ -1,0 +1,95 @@
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+use td_db_client::wire::{Admin, BUF};
+use td_db_server::config::Config;
+use td_db_server::file::{self, NewStore};
+use td_db_server::server::{self, admin, Exit, Options};
+use td_fs::TempDir;
+
+#[allow(clippy::panic)]
+#[path = "../../../td-db-server/tests/support/mod.rs"]
+mod sockets;
+
+pub struct Database {
+    _store: TempDir,
+    run: TempDir,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Database {
+    pub fn start() -> Self {
+        let store = TempDir::new("forge-db").unwrap();
+        let run = TempDir::new_in(&sockets::short_root(), "forge").unwrap();
+        let path = store.join("db");
+        let size = 64 << 20;
+        file::create(
+            &path,
+            &NewStore {
+                size,
+                log_bytes: file::default_log(size),
+                schema: Some(include_bytes!("../../forge.tdb")),
+            },
+        )
+        .unwrap();
+        let group = fs::metadata("/proc/self").unwrap().gid();
+        let config = Config::parse(&format!(
+            "connections 8\ncache-frames 2048\nmax-size 128M\nrole forge group {group} quota 8\n"
+        ))
+        .unwrap();
+        let root = run.path().to_owned();
+        let thread = thread::spawn(move || {
+            let opts = Options {
+                store: &path,
+                run: &root,
+                config,
+            };
+            assert_eq!(server::serve(&opts).unwrap(), Exit::Stopped);
+        });
+        let until = Instant::now() + Duration::from_secs(30);
+        while UnixStream::connect(run.join("admin/socket")).is_err() {
+            assert!(
+                !thread.is_finished() && Instant::now() < until,
+                "database unavailable"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Self {
+            _store: store,
+            run,
+            thread: Some(thread),
+        }
+    }
+    pub fn run(&self) -> &Path {
+        self.run.path()
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        let mut buf = vec![0; BUF];
+        if let Ok(mut s) = UnixStream::connect(self.run.join("admin/socket")) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+            if matches!(
+                admin::call(
+                    &mut s,
+                    Admin::Checkpoint,
+                    &[admin::STOP],
+                    &mut buf,
+                    &mut |_| {}
+                ),
+                Ok(admin::Reply::Status(_))
+            ) {
+                let result = self.thread.take().unwrap().join();
+                if !thread::panicking() {
+                    result.unwrap();
+                }
+                return;
+            }
+        }
+        assert!(thread::panicking(), "could not stop database");
+    }
+}

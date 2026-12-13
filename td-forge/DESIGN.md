@@ -15,8 +15,9 @@ The rest describes the constraints on services as they are added.
 standard input and output. It implements the stateful Git v0 discovery
 and fetch exchange in Rust. A client can list refs, clone or update an
 existing clone. The server requires neither a Git installation nor a
-working copy. It opens no listener and has no push, login, repository
-management or web endpoint yet.
+working copy. A local operator can also create a repository, update
+branches together and serve a selected branch. There is no listener,
+push protocol, login or web endpoint yet.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
 repository's test runner needs td-builder for tests. A release build and
@@ -139,6 +140,141 @@ CRC before inflation, then checking zlib streams, delta bounds and each
 canonical ID before returning any bytes. It does not check unrelated
 pack entries. The serving path uses only the head and pack. It never
 needs the derived index.
+
+### Local branch transactions
+
+One repository represents one visibility domain. Only the trusted
+operator may choose a repository, ref or bundle. Never expose these
+commands directly to a contributor. Keep public repositories physically
+separate and fill them only with approved public bundles. There is no
+branch ownership, fast-forward policy or human approval check here.
+
+Each repository uses a dedicated td-db store with [forge.tdb](forge.tdb)
+and one directory of packs. The standalone bundle and snapshot commands
+need no database. For branches, build td-db-server from the same checkout
+on x86-64 Linux. No td installation is required. Use a private local
+filesystem with hard links and directory sync. Keep the paths stable.
+
+For a local trial, set `src` to this checkout and `out` to a private
+directory holding the public bundle above. The absolute socket path
+`$TD_FORGE_RUN/forge/socket` must fit in 107 bytes. Use a short path
+under trusted ancestors as described in [td-db's guide](../td-db/README.md).
+
+```sh
+cargo build --release --locked --manifest-path "$src/td-db-server/Cargo.toml"
+db="$src/td-db-server/target/release/td-db-server"
+export TD_FORGE_RUN="$out/run"
+mkdir -m 700 "$TD_FORGE_RUN"
+printf 'connections 16\ncache-frames 2048\nmax-size 256M\nrole forge group %s quota 16\n' "$(id -g)" > "$out/db.conf"
+"$db" create --store "$out/db" --size 64M --schema "$src/td-forge/forge.tdb"
+"$db" serve --store "$out/db" --run "$TD_FORGE_RUN" --config "$out/db.conf" &
+```
+
+Wait for the server's ready message. In the repository that produced
+the bundle, with the same environment, run the following commands.
+
+```sh
+"$forge" init "$out/repo" "$(git rev-parse --show-object-format)"
+"$forge" update-refs "$out/repo" refs/heads/main - "$out/public.bundle"
+"$forge" show-ref "$out/repo"
+"$forge" ref-log "$out/repo"
+git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$out/repo" "$out/live"
+```
+
+- `init REPO sha1|sha256` creates an exclusive directory with a fixed
+  object format. Keep the parent stable and complete initialization
+  before use. After an initialization error, inspect both the database
+  and destination before retrying.
+- `update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...]` takes one to
+  sixteen changes. REF is a full branch name under the same rules as
+  the bundle header. OLD is the exact current object ID or `-` for an
+  absent branch. BUNDLE is a complete verified snapshot for that ref
+  and format, or `-` to delete an existing branch. Use an explicit path
+  such as `./-` for a file named dash. Replacement can change ancestry.
+  All old IDs must match one state. Reject no-ops, repeated names and
+  final file/directory conflicts such as `work` and `work/topic`.
+  A batch may delete one and create the other in either order.
+- `show-ref REPO` lists the current `ID REF` pairs in name order.
+  `ref-log REPO` emits one `NUMBER REF OLD NEW` line per change in
+  commit order. A shared number groups one atomic event. Use `-` for
+  absence. Discard incomplete output on error. After losing an update
+  reply, inspect both views before deciding whether to retry.
+- `upload-ref REF REPO` serves just the selected branch at the version
+  pinned before discovery. It checks the pack before advertising.
+  A concurrent replacement or deletion cannot switch an
+  open fetch to another pack. The example uses a fixed operator command.
+  Never interpolate client input into it.
+
+The database stores one algorithm and generation, current branches,
+ordered changes and the immutable object inventory. Only the operator
+running td-forge may use the forge role. It can issue the component
+commands independently, bypassing application checks. Keep the store
+and its `REPO/objects-<store id>` directory together. Never switch a
+running store between copies of that directory. The name detects
+accidental pairing with another store, but a restored copy retains the
+same ID.
+
+Writers check names, leases and the proposed namespace against a
+consistent snapshot of at most 1,024 live branches. They disconnect
+while checking each complete graph. Only the raw Git pack goes on disk,
+under its lowercase SHA-256 in either Git format. Identical packs share
+one file. Writers sync the file before linking it without replacement,
+verify an existing file before reuse and sync the directory before
+committing any reference. Keep installed packs immutable.
+
+After reconnecting, require the same store and epoch, reload the
+branches and recheck the batch. In one td-db transaction, compare and
+advance the generation, register the packs, change the branches and
+record the ordered event. Only a generation conflict causes an automatic
+retry, with fresh checks and at most 32 attempts. Branch reads need no
+history replay. A fetch reads the tip and pack digest together, releases
+its database snapshot, checks the pack digest and streams that open file.
+There is no collection yet. Budget for every distinct full pack, even
+after branch deletion, and for unregistered files left by failed writes.
+
+### Backing up a repository
+
+A complete logical backup consists of the export and the pack directory
+selected by that export. The server can stay online during the copy.
+Keep the entire pair together and discard an unfinished backup.
+
+```sh
+mkdir -m 700 "$out/saved"
+objects=$(basename "$out"/repo/objects-*)
+exported="$out/saved/metadata.export"
+"$db" export --run "$TD_FORGE_RUN" --out "$exported"
+"$db" copy-objects --in "$exported" --dir "$out/repo/$objects" --out "$out/saved/$objects"
+"$db" verify-objects --in "$exported" --dir "$out/saved/$objects"
+```
+
+To rehearse recovery away from live clients, use a fresh store, run
+directory and repository. Keep the backup intact.
+
+```sh
+mkdir -m 700 "$out/recovered" "$out/recovery-run"
+"$db" copy-objects --in "$exported" --dir "$out/saved/$objects" --out "$out/recovered/$objects"
+"$db" import --in "$exported" --store "$out/recovered.db" --size 64M
+export TD_FORGE_RUN="$out/recovery-run"
+"$db" serve --store "$out/recovered.db" --run "$TD_FORGE_RUN" --config "$out/db.conf" &
+```
+
+Wait for ready. Check the restore point, the copied files and client
+isolation before lifting td-db's restore barrier. For a real cutover,
+fence old writers first. Then compare the refs with the expected tips
+and clone a branch from the restored repository.
+
+```sh
+"$db" verify-objects --in "$exported" --dir "$out/recovered/$objects"
+"$db" barrier --run "$TD_FORGE_RUN" --clear
+"$forge" show-ref "$out/recovered"
+git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$out/recovered" "$out/check"
+"$db" stop --run "$TD_FORGE_RUN"
+export TD_FORGE_RUN="$out/run"
+```
+
+Size the store for the data being restored. Physical backups and log
+archives cover only td-db. Recovery to a later commit also needs every
+pack registered up to that point.
 
 ### Publication boundary
 

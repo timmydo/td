@@ -1,0 +1,121 @@
+//! One connection to the forge role. Each lease check uses a pinned snapshot.
+use super::*;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+use td_alloc::Budget;
+use td_db_client::client::{Client, Continuation, Error, Outcome, Transport, TransportError};
+use td_db_client::schema::Schema;
+use td_db_client::wire::{AbortReason, Ready, TxnHead};
+
+const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
+
+struct Socket(UnixStream);
+
+fn failure(e: io::Error) -> TransportError {
+    match e.kind() {
+        io::ErrorKind::UnexpectedEof => TransportError::Closed,
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => TransportError::TimedOut,
+        _ => TransportError::Failed(e.raw_os_error().unwrap_or(0)),
+    }
+}
+impl Transport for Socket {
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
+        self.0.read_exact(buf).map_err(failure)
+    }
+    fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        self.0.write_all(data).map_err(failure)
+    }
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        Self::Database(e)
+    }
+}
+
+pub(super) struct Db<'s> {
+    client: Client<'s, Socket>,
+    pub ready: Ready,
+}
+
+pub(super) fn connect<T>(f: impl FnOnce(&mut Db<'_>) -> Result<T, Failure>) -> Result<T, Failure> {
+    let run = std::env::var("TD_FORGE_RUN").map_err(|_| Failure::Config)?;
+    let mut path = [0; 108];
+    let path = Path::new(
+        format_into(&mut path, format_args!("{run}/forge/socket")).map_err(|_| Failure::Config)?,
+    );
+    if run.is_empty() || !path.is_absolute() || path.as_os_str().len() > 107 {
+        return Err(Failure::Config);
+    }
+    td_fs::check_server_socket(path)?;
+    let stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let budget = Budget::new(16 << 20).map_err(|_| refs::Error::Allocation)?;
+    let schema = Schema::parse(SCHEMA, &budget).map_err(|_| invalid())?;
+    let mut client = Client::new(Socket(stream), &schema, &budget)?;
+    let ready = client.hello(&Sha256::digest(SCHEMA), "td-forge")?;
+    f(&mut Db { client, ready })
+}
+
+impl Db<'_> {
+    pub fn statement(&self, name: &str) -> Result<u16, Failure> {
+        Ok(self.client.statement(name).ok_or_else(invalid)?)
+    }
+
+    pub fn query(
+        &mut self,
+        name: &str,
+        args: &[Arg<'_>],
+        mut row: impl FnMut(Row<'_>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let stmt = self.statement(name)?;
+        let mut cont = Continuation::new();
+        loop {
+            let mut status = Ok(());
+            let done = self.client.query(stmt, args, &mut cont, &mut |r| {
+                if status.is_ok() {
+                    status = row(r);
+                }
+            })?;
+            status?;
+            if !done.partial {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn snapshot<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        self.client.begin(30000)?;
+        let result = read(self)?;
+        self.client.end()?;
+        Ok(result)
+    }
+
+    // Only a rejected generation guard can be retried automatically.
+    pub fn txn(&mut self, calls: &[CallIn<'_>]) -> Result<bool, Failure> {
+        let mut op_id = [0; 16];
+        td_primitives::random::fill(&mut op_id).map_err(|_| io::Error::other("operation ID"))?;
+        let head = TxnHead {
+            op_id,
+            epoch: self.ready.store_epoch,
+            expires_ms: self.client.now()?.checked_add(60000).ok_or_else(invalid)?,
+            deadline_ms: 5000,
+        };
+        let guarded = calls.first().map(|c| c.statement) == Some(self.statement("advance")?);
+        match self.client.txn(&head, calls) {
+            Outcome::Committed { .. } => Ok(true),
+            Outcome::Aborted {
+                reason: AbortReason::Constraint(1),
+                call: 0,
+            } if guarded => Ok(false),
+            Outcome::Aborted { reason, .. } => Err(Error::Aborted(reason).into()),
+            Outcome::Refused(r) => Err(Error::Refused(r).into()),
+            Outcome::NotSent(e) => Err(e.into()),
+            Outcome::Unknown(e) => Err(Failure::Uncertain(e)),
+        }
+    }
+}

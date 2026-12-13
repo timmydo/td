@@ -9,12 +9,18 @@ description = "Portable self-hosted Git forge"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-db-client = { path = "../td-db-client" }
+td-db-types = { path = "../td-db-types" }
 td-primitives = { path = "../td-primitives" }
 td-git = { path = "../td-git" }
 td-fs = { path = "../td-fs" }
 
+[dev-dependencies]
+td-db-server = { path = "../td-db-server" }
+
 [package.metadata.td-gate]
 clippy-all-targets = true
+trusted-test-root = "private"
 test-args = "--include-ignored"
 gate-test-args = "--bins"
 

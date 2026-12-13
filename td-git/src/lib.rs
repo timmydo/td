@@ -8,6 +8,7 @@ use core::str;
 mod crc32;
 pub mod object;
 pub mod pack;
+pub mod refs;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Format {
@@ -78,22 +79,7 @@ impl<'a> Tip<'a> {
             (format, line)
         };
         let (id, reference) = line.split_once(' ')?;
-        let branch = reference.strip_prefix("refs/heads/")?;
-        if !format.valid_id(id)
-            || branch.len() > 200
-            // Clone reserves refs/remotes/<remote>/HEAD for its symref.
-            || branch.split('/').next() == Some("HEAD")
-            || branch.contains("..")
-            || !branch.split('/').all(|part| {
-                !part.is_empty()
-                    && !part.starts_with(['.', '-'])
-                    && !part.ends_with('.')
-                    && !part.ends_with(".lock")
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            })
-        {
+        if !format.valid_id(id) || !refs::valid_branch(reference) {
             return None;
         }
         Some(Self {

@@ -10,6 +10,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-db"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-db-types",
+ "td-primitives",
+]
+
+[[package]]
+name = "td-db-client"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-db-types",
+]
+
+[[package]]
+name = "td-db-plan"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-db-client",
+ "td-db-types",
+]
+
+[[package]]
+name = "td-db-server"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-db",
+ "td-db-client",
+ "td-db-plan",
+ "td-db-types",
+ "td-fs",
+ "td-primitives",
+]
+
+[[package]]
+name = "td-db-types"
+version = "0.1.0"
+
+[[package]]
 name = "td-encoding"
 version = "0.1.0"
 dependencies = [
@@ -22,6 +65,9 @@ name = "td-forge"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-db-client",
+ "td-db-server",
+ "td-db-types",
  "td-fs",
  "td-git",
  "td-primitives",

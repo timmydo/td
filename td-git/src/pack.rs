@@ -22,6 +22,15 @@ pub enum Id {
     Sha256([u8; 32]),
 }
 
+impl core::fmt::Display for Id {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut buf = [0; 64];
+        let n = td_encoding::hex_into(self.as_bytes(), &mut buf).ok_or(core::fmt::Error)?;
+        let text = buf.get(..n).ok_or(core::fmt::Error)?;
+        f.write_str(core::str::from_utf8(text).map_err(|_| core::fmt::Error)?)
+    }
+}
+
 impl Id {
     pub fn from_hex(format: Format, text: &str) -> Option<Self> {
         if !format.valid_id(text) {
