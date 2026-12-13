@@ -294,12 +294,11 @@ The crate's `pub` items are the whole contract. Consumers use them through
 `td_ui::` paths and nothing else; a consumer's confinement tests pin which
 of its own files may name each module.
 
-The toolkit reexports `charts`, `chrome`, `confirmations`, `keys`,
-`list_model`, `menus`, `split` and `tree_table` from the no_std
-`td-widgets` crate.
-These controls take geometry, events and drawing sinks from their callers.
+The toolkit reexports `charts`, `chrome`, `confirmations`, `filter`, `finder`,
+`keys`, `list_model`, `menus`, `split` and `tree_table` from the no_std
+`td-widgets` crate. Callers supply geometry, events and drawing sinks.
 The same crate owns the palettes, theme cycle and name parser reexported
-by `theme`. The toolkit owns the display connection and file paths.
+by `theme`. The toolkit owns the display connection and theme file paths.
 
 - `CELL_WIDTH`, `CELL_HEIGHT`: the 8x16 bitmap cell. `font::pinned` is held
   to them by a test.
@@ -3480,8 +3479,9 @@ a meta at its bound never hides the name), `No match` or `Empty folder`
 in an empty list, and the status row under a rule: the entry count
 (`0 entries` for an empty one), the match count over the total while
 filtering, `cut short` for a truncated read whether or not anything was
-listed, or the note. It allocates nothing, which `tests/confinement.rs`
-holds at the source: no formatting, collecting or boxing in the module.
+listed, or the note. Painting allocates nothing. The source check in
+`td-widgets/tests/confinement.rs` bans formatting, collecting and boxing
+in the module.
 
 `tests/finder.rs` pins the listing bounds (the text bound measured as
 text, not capacity), the filter rule, navigation and reveal, an empty

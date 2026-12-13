@@ -39,6 +39,25 @@ pub mod filter;"#;
         ] {
             assert!(!source.contains(forbidden), "{name} contains {forbidden}");
         }
+        if name == "finder.rs" {
+            // The finder paints and handles events without allocating: its
+            // status counts stream through a digit iterator, so no
+            // formatting or collecting appears in the module at all.
+            for allocating in [
+                "format!(",
+                ".to_string()",
+                ".to_owned()",
+                "String::from(",
+                "vec![",
+                ".collect()",
+                "Box::new(",
+            ] {
+                assert!(
+                    !source.contains(allocating),
+                    "allocation `{allocating}` in the finder"
+                );
+            }
+        }
         if path != shared {
             files.push(name);
         }
@@ -50,6 +69,7 @@ pub mod filter;"#;
             "charts.rs",
             "chrome.rs",
             "confirmations.rs",
+            "finder.rs",
             "keys.rs",
             "lib.rs",
             "list_model.rs",

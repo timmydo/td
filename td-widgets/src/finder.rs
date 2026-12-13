@@ -10,10 +10,10 @@
 
 use crate::chrome::{Field, Item, List, TextEntry, ROW};
 use crate::filter;
-use crate::raster::{
-    text_run, Draw, GlyphStyle, Primitive, Rect, Surface, BORDER, CHROME, INK, LINE_NUMBER,
-};
-use crate::CELL_WIDTH;
+use td_draw::palette::{BORDER, CHROME, INK, LINE_NUMBER};
+use td_draw::{text_run, Draw, GlyphStyle, Primitive, Rect, Surface};
+use td_font::prose::CELL_WIDTH;
+use td_std::{string::String, vec::Vec};
 
 /// The entries a listing may hold, and the bytes of names and metas
 /// between them.
@@ -45,8 +45,8 @@ pub enum Error {
     Allocation,
     NoEntry,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Limit => "finder limit exceeded",
             Self::InvalidText => "invalid finder text",
@@ -57,7 +57,7 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 fn copy_text(
     text: &str,
@@ -200,9 +200,9 @@ impl Listing {
         self.truncated
     }
     pub fn storage_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        core::mem::size_of::<Self>()
             + self.path.capacity()
-            + self.entries.capacity() * std::mem::size_of::<Entry>()
+            + self.entries.capacity() * core::mem::size_of::<Entry>()
             + self.entries.iter().map(Entry::bytes).sum::<usize>()
     }
 }
@@ -451,10 +451,10 @@ impl Controller {
     /// Controller (including its inline query), listing, note and indices, excluding
     /// allocator bookkeeping.
     pub fn storage_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() - std::mem::size_of::<Listing>()
+        core::mem::size_of::<Self>() - core::mem::size_of::<Listing>()
             + self.listing.storage_bytes()
             + self.note.capacity()
-            + self.shown.capacity() * std::mem::size_of::<usize>()
+            + self.shown.capacity() * core::mem::size_of::<usize>()
     }
 
     /// Installs a folder's listing: the filter and the note clear, and
@@ -759,7 +759,7 @@ impl Controller {
             let skip = count - columns + 1;
             text_run(
                 scale,
-                std::iter::once('\u{2026}').chain(self.listing.path.chars().skip(skip)),
+                core::iter::once('\u{2026}').chain(self.listing.path.chars().skip(skip)),
                 at,
                 path,
                 GlyphStyle::medium(INK, CHROME),

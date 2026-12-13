@@ -42,7 +42,6 @@ const PURE: &[&str] = &[
     "editor_text.rs",
     "entry_model.rs",
     "face.rs",
-    "finder.rs",
     "hint.rs",
     "messages.rs",
     "pointer.rs",
@@ -480,25 +479,6 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 ],
                 "notices carry the three texts beside the face, the outline pointer and nothing else"
             );
-        }
-        if name == "finder.rs" {
-            // The finder paints and handles events without allocating: its
-            // status counts stream through a digit iterator, so no
-            // formatting or collecting appears in the module at all.
-            for allocating in [
-                "format!(",
-                ".to_string()",
-                ".to_owned()",
-                "String::from(",
-                "vec![",
-                ".collect()",
-                "Box::new(",
-            ] {
-                assert!(
-                    !text.contains(allocating),
-                    "allocation `{allocating}` in the finder"
-                );
-            }
         }
         // Outside tests the environment is read in five places: the
         // opener's `BROWSER`, the face search's three directory values
