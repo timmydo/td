@@ -57,7 +57,7 @@ impl Objects {
         Ok(Self(directory(path)?))
     }
 
-    fn verified(&self, digest: &[u8; 32]) -> Result<(File, u64), Failure> {
+    fn open_pack(&self, digest: &[u8; 32]) -> Result<(File, u64), Failure> {
         let mut name = [0; 128];
         let path = Path::new(
             format_into(
@@ -66,11 +66,16 @@ impl Objects {
             )
             .map_err(|_| invalid())?,
         );
-        let (mut file, meta) = td_fs::open_real_file(path, "pack")?;
+        let (file, meta) = td_fs::open_real_file(path, "pack")?;
         let size = meta.len();
         if size > pack::MAX_PACK as u64 {
             return Err(pack::Error::Limit.into());
         }
+        Ok((file, size))
+    }
+
+    fn verified(&self, digest: &[u8; 32]) -> Result<(File, u64), Failure> {
+        let (mut file, size) = self.open_pack(digest)?;
         let mut sha = Sha256::new();
         let mut buf = [0; 65536];
         let mut left = size as usize;
@@ -112,6 +117,40 @@ impl Objects {
         bytes: &[u8],
     ) -> Result<(Id, Pack), Failure> {
         tip.verify_snapshot(admission, bytes, hash)?;
+        self.store_verified(tip, bytes)
+    }
+
+    pub fn extend_pack(
+        &self,
+        admission: &impl Reservations,
+        base: Head,
+        tip: td_git::Tip<'_>,
+        incoming: &[u8],
+    ) -> Result<(Id, Pack), Failure> {
+        let bytes = tip.extend_snapshot(
+            admission,
+            base.id,
+            incoming,
+            hash,
+            |limit| -> Result<_, Failure> {
+                let (mut file, size) = self.open_pack(&base.digest)?;
+                if size as usize > limit {
+                    return Err(pack::Error::Limit.into());
+                }
+                let mut snapshot =
+                    td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
+                file.read_exact(&mut snapshot)?;
+                crate::require_eof(file)?;
+                if Sha256::digest(&snapshot) != base.digest {
+                    return Err(pack::Error::Checksum.into());
+                }
+                Ok(snapshot)
+            },
+        )?;
+        self.store_verified(tip, &bytes)
+    }
+
+    fn store_verified(&self, tip: td_git::Tip<'_>, bytes: &[u8]) -> Result<(Id, Pack), Failure> {
         let id = Id::from_hex(tip.format(), tip.id()).ok_or(pack::Error::Tip)?;
         let digest = Sha256::digest(bytes);
         let pack = Pack {

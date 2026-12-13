@@ -74,16 +74,36 @@ fn current(db: &mut Db<'_>) -> Result<(Format, u64), Failure> {
 }
 
 fn state(db: &mut Db<'_>, admission: &impl Reservations) -> Result<(Format, u64, Table), Failure> {
-    db.snapshot(|db| {
-        let (format, generation) = current(db)?;
-        let mut refs = Table::new(format);
-        db.query("heads", &[], |r| {
-            let id = Id::from_hex(format, text(&r, 1)?).ok_or_else(invalid)?;
-            refs.load(admission, text(&r, 0)?, id)?;
-            Ok(())
-        })?;
-        Ok((format, generation, refs))
-    })
+    let (format, generation) = current(db)?;
+    let mut refs = Table::new(format);
+    db.query("heads", &[], |r| {
+        let id = Id::from_hex(format, text(&r, 1)?).ok_or_else(invalid)?;
+        refs.load(admission, text(&r, 0)?, id)?;
+        Ok(())
+    })?;
+    Ok((format, generation, refs))
+}
+
+#[derive(Clone, Copy)]
+struct Head {
+    id: Id,
+    digest: [u8; 32],
+}
+
+fn branch(db: &mut Db<'_>, format: Format, name: &str) -> Result<Option<Head>, Failure> {
+    let mut tip = None;
+    db.query("branch", &[Arg::Value(Text(name))], |row| {
+        let id = Id::from_hex(format, text(&row, 0)?).ok_or_else(invalid)?;
+        let Some(Bytes(digest)) = row.get(1) else {
+            return Err(invalid().into());
+        };
+        tip = Some(Head {
+            id,
+            digest: <[u8; 32]>::try_from(digest).map_err(|_| invalid())?,
+        });
+        Ok(())
+    })?;
+    Ok(tip)
 }
 
 type Edit<'a> = Change<'a, (Id, Pack)>;
@@ -163,7 +183,7 @@ pub(super) fn update(
     let plan = plan.get_mut(..count).ok_or(Failure::Usage)?;
     let (ready, objects, format) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
-        let (format, _, refs) = state(db, admission)?;
+        let (format, _, refs) = db.snapshot(|db| state(db, admission))?;
         for (change, (name, old, bundle)) in plan.iter_mut().zip(triples.iter().flatten()) {
             let old = old.to_str().ok_or(refs::Error::Invalid)?;
             *change = Change {
@@ -211,7 +231,7 @@ fn publish(
             return Err(io::Error::other("database changed during import").into());
         }
         for _ in 0..32 {
-            let (algorithm, generation, refs) = state(db, admission)?;
+            let (algorithm, generation, refs) = db.snapshot(|db| state(db, admission))?;
             if algorithm != format {
                 return Err(invalid().into());
             }
@@ -280,16 +300,7 @@ pub(super) fn upload(
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let mut tip = None;
-            db.query("branch", &[Arg::Value(Text(name))], |row| {
-                let id = Id::from_hex(format, text(&row, 0)?).ok_or_else(invalid)?;
-                let Some(Bytes(digest)) = row.get(1) else {
-                    return Err(invalid().into());
-                };
-                tip = Some((id, <[u8; 32]>::try_from(digest).map_err(|_| invalid())?));
-                Ok(())
-            })?;
-            let (id, digest) = tip.ok_or(Failure::MissingBranch)?;
+            let Head { id, digest } = branch(db, format, name)?.ok_or(Failure::MissingBranch)?;
             Ok((objects, format, id, digest))
         })
     })?;

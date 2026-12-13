@@ -157,7 +157,7 @@ fn git_output(dir: &Path, args: &[&str], db: &Path) -> std::process::Output {
 
 #[test]
 #[ignore = "requires host Git"]
-fn push_new_topic_then_clone_it() {
+fn push_new_topic_then_advance_and_clone_it() {
     const RECEIVE: &str = r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/work/topic"#;
     const UPLOAD_TOPIC: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/work/topic"#;
     for format in ["sha1", "sha256"] {
@@ -195,7 +195,7 @@ fn push_new_topic_then_clone_it() {
         let data: Vec<u8> = (0u32..4096)
             .flat_map(|i| Sha256::digest(&i.to_le_bytes()))
             .collect();
-        fs::write(root.join("data"), data).unwrap();
+        fs::write(root.join("data"), &data).unwrap();
         git(root, &["add", "data"]);
         git(root, &["commit", "-m", "submit"]);
         let topic = "HEAD:refs/heads/work/topic";
@@ -208,6 +208,18 @@ fn push_new_topic_then_clone_it() {
         }
         assert_eq!(forge(&["ref-log", "repo"]), before);
         git_run(root, &["push", RECEIVE, &url, topic], db.run());
+        let first = git(root, &["rev-parse", "HEAD"]);
+        let first = first.trim();
+        let mut changed = data;
+        changed.extend_from_slice(b"follow-up");
+        fs::write(root.join("data"), &changed).unwrap();
+        git(root, &["commit", "-am", "second"]);
+        git_run(root, &["push", "--thin", RECEIVE, &url, topic], db.run());
+        let second = git(root, &["rev-parse", "HEAD"]);
+        let second = second.trim();
+        git(root, &["commit", "--allow-empty", "-m", "later"]);
+        git_run(root, &["push", "--no-thin", RECEIVE, &url, topic], db.run());
+        git_run(root, &["push", RECEIVE, &url, topic], db.run());
         let id = git(root, &["rev-parse", "HEAD"]);
         git_run(
             root,
@@ -217,7 +229,14 @@ fn push_new_topic_then_clone_it() {
         let clone = root.join("clone");
         git(&clone, &["fsck", "--strict"]);
         assert_eq!(git(&clone, &["rev-parse", "HEAD"]), id);
-        git(root, &["commit", "--allow-empty", "-m", "later"]);
+        assert_eq!(git_bytes(&clone, &["show", "HEAD:data"]), changed);
+        git(root, &["checkout", "--detach", first]);
+        assert!(
+            !git_output(root, &["push", "--force", RECEIVE, &url, topic], db.run())
+                .status
+                .success()
+        );
+        git(root, &["commit", "--allow-empty", "-m", "diverge"]);
         assert!(
             !git_output(root, &["push", "--force", RECEIVE, &url, topic], db.run())
                 .status
@@ -225,14 +244,14 @@ fn push_new_topic_then_clone_it() {
         );
         assert_eq!(
             forge(&["ref-log", "repo"]),
-            format!("{before}2 refs/heads/work/topic - {id}")
+            format!("{before}2 refs/heads/work/topic - {first}\n3 refs/heads/work/topic {first} {second}\n4 refs/heads/work/topic {second} {id}")
         );
     }
 }
 
 #[test]
 #[ignore = "requires host Git"]
-fn only_acknowledge_verified_committed_creates() {
+fn only_acknowledge_verified_committed_pushes() {
     use std::io::{Read, Write};
     use std::process::{Child, Stdio};
     let db = Database::start();
@@ -250,21 +269,24 @@ fn only_acknowledge_verified_committed_creates() {
     let id = git(root.path(), &["rev-parse", "HEAD"]);
     let pack = git_bytes(root.path(), &["pack-objects", "--stdout", "--all"]);
     let zero = "0".repeat(40);
-    let start = |name: &str| {
+    let start_at = |name: &str, old: Option<&str>| {
         let mut child = forge(&["receive-pack", name, "repo"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let line =
-            format!("{zero} capabilities^{{}}\0report-status ofs-delta object-format=sha1\n");
+        let (tip, advertised) = old
+            .map(|id| (id, name))
+            .unwrap_or((&zero, "capabilities^{}"));
+        let line = format!("{tip} {advertised}\0report-status ofs-delta object-format=sha1\n");
         let expected = format!("{:04x}{line}0000", line.len() + 4);
         let mut adv = vec![0; expected.len()];
         child.stdout.as_mut().unwrap().read_exact(&mut adv).unwrap();
         assert_eq!(adv, expected.as_bytes());
         child
     };
+    let start = |name: &str| start_at(name, None);
     let command = |name: &str| {
         let cmd = format!("{zero} {} {name}\0 report-status", id.trim());
         format!("{:04x}{cmd}0000", cmd.len() + 4)
@@ -319,7 +341,7 @@ fn only_acknowledge_verified_committed_creates() {
     assert!(!loser.status.success());
     assert!(loser
         .stdout
-        .ends_with(b"ng refs/heads/topic branch creation failed\n0000"));
+        .ends_with(b"ng refs/heads/topic branch update failed\n0000"));
     assert_eq!(history(), format!("1 {topic} - {id}"));
 
     // Losing the status pipe after discovery cannot roll back the commit.
@@ -330,6 +352,55 @@ fn only_acknowledge_verified_committed_creates() {
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("branch committed"));
     assert_eq!(history(), format!("1 {topic} - {id}2 {another} - {id}"));
+
+    // Both sessions see the same old tip. Only the first may advance it.
+    git(root.path(), &["commit", "--allow-empty", "-m", "next"]);
+    git(
+        root.path(),
+        &[
+            "bundle",
+            "create",
+            "update.bundle",
+            "refs/heads/main",
+            "^HEAD~1",
+        ],
+    );
+    let bundle = fs::read(root.join("update.bundle")).unwrap();
+    let split = bundle.windows(2).position(|w| w == b"\n\n").unwrap();
+    let incremental = bundle.get(split + 2..).unwrap();
+    let new = git(root.path(), &["rev-parse", "HEAD"]);
+    let change = format!("{} {} {topic}\0 report-status", id.trim(), new.trim());
+    let advance = format!("{:04x}{change}0000", change.len() + 4);
+    let existing = || start_at(topic, Some(id.trim()));
+    let forged = send(existing(), &cmd, &pack);
+    assert!(!forged.status.success());
+    assert!(forged.stdout.is_empty());
+    let mut bad = incremental.to_vec();
+    *bad.last_mut().unwrap() ^= 1;
+    let rejected = send(existing(), &advance, &bad);
+    assert!(!rejected.status.success());
+    assert!(rejected
+        .stdout
+        .ends_with(b"ng refs/heads/topic unpacker error\n0000"));
+    let slow = existing();
+    let winner = send(existing(), &advance, incremental);
+    assert!(
+        winner.status.success(),
+        "{}",
+        String::from_utf8_lossy(&winner.stderr)
+    );
+    let late = send(slow, &advance, incremental);
+    assert!(!late.status.success());
+    assert!(late
+        .stdout
+        .ends_with(b"ng refs/heads/topic branch update failed\n0000"));
+    assert_eq!(
+        history(),
+        format!(
+            "1 {topic} - {id}2 {another} - {id}3 {topic} {} {new}",
+            id.trim()
+        )
+    );
 }
 
 #[test]

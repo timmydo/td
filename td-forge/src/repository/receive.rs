@@ -1,18 +1,29 @@
-//! One trusted local sender creating a previously absent topic.
+//! One trusted local sender creating or advancing a topic.
 use super::*;
 use crate::{packet, read_packet};
 use td_alloc::{extend_from_slice_in, with_capacity_in};
 use td_git::{pack, Tip, MAX_PAYLOAD};
 
-fn advertise(format: Format, out: &mut impl Write) -> io::Result<()> {
-    let zero = [b'0'; 64];
-    let id = std::str::from_utf8(zero.get(..format.width() * 2).ok_or_else(invalid)?)
-        .map_err(|_| invalid())?;
+fn advertise(format: Format, name: &str, old: Option<Id>, out: &mut impl Write) -> io::Result<()> {
+    let mut buf = [b'0'; 64];
+    let (id, reference) = match old {
+        Some(id) => (
+            format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?,
+            name,
+        ),
+        None => (
+            std::str::from_utf8(buf.get(..format.width() * 2).ok_or_else(invalid)?)
+                .map_err(|_| invalid())?,
+            "capabilities^{}",
+        ),
+    };
     packet(
         out,
         &[
             id,
-            " capabilities^{}\0report-status ofs-delta object-format=",
+            " ",
+            reference,
+            "\0report-status ofs-delta object-format=",
             format.name(),
         ],
     )?;
@@ -69,24 +80,28 @@ pub(crate) fn receive(
     {
         return Err(Failure::BadBranch);
     }
-    let (ready, objects, format) = connect(|db| {
+    let (ready, objects, format, base) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
-        let (format, _, refs) = state(db, admission)?;
-        refs.preflight(&[Change {
-            name,
-            old: None,
-            new: Some(()),
-        }])?;
-        Ok((db.ready, objects, format))
+        db.snapshot(|db| {
+            let (format, _, refs) = state(db, admission)?;
+            let base = branch(db, format, name)?;
+            refs.preflight(&[Change {
+                name,
+                old: base.map(|b| b.id),
+                new: Some(()),
+            }])?;
+            Ok((db.ready, objects, format, base))
+        })
     })?;
 
-    advertise(format, &mut out)?;
+    let old = base.map(|b| b.id);
+    advertise(format, name, old, &mut out)?;
     let mut buf = [0; MAX_PAYLOAD];
     let command = read_packet(&mut input, &mut buf)?;
     if command.is_empty() {
         return Ok(());
     }
-    let tip = Tip::from_create(format, command).ok_or_else(invalid)?;
+    let tip = Tip::from_push(format, old, command).ok_or_else(invalid)?;
     if tip.reference() != name {
         return Err(Failure::BadBranch);
     }
@@ -96,8 +111,10 @@ pub(crate) fn receive(
         return Err(invalid().into());
     }
 
-    let installed = read_pack(admission, input, pack::MAX_PACK)
-        .and_then(|bytes| objects.install_pack(admission, tip, &bytes));
+    let installed = read_pack(admission, input, pack::MAX_PACK).and_then(|bytes| match base {
+        Some(head) => objects.extend_pack(admission, head, tip, &bytes),
+        None => objects.install_pack(admission, tip, &bytes),
+    });
     let new = match installed {
         Ok(pack) => pack,
         Err(e) => {
@@ -107,7 +124,7 @@ pub(crate) fn receive(
     };
     let edit = Change {
         name,
-        old: None,
+        old,
         new: Some(new),
     };
     finish(&mut out, name, publish(admission, ready, format, &[edit]))
@@ -118,7 +135,7 @@ fn finish(out: &mut impl Write, name: &str, outcome: Result<(), Failure>) -> Res
         Ok(()) => report(out, name, "ok", None).map_err(Failure::Committed),
         Err(e @ Failure::Uncertain(_)) => Err(e),
         Err(e) => {
-            let _ = report(out, name, "ok", Some("branch creation failed"));
+            let _ = report(out, name, "ok", Some("branch update failed"));
             Err(e)
         }
     }

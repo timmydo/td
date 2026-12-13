@@ -242,31 +242,49 @@ fn entry(
     Ok((base, data))
 }
 
+#[derive(Clone, Copy)]
+struct Section<'a> {
+    data: &'a [u8],
+    count: usize,
+}
+
 fn entries(
     admission: &impl Reservations,
     format: Format,
-    body: &[u8],
-    count: usize,
+    sections: &[Section<'_>],
 ) -> Result<Vec<Entry>, Error> {
-    let mut input = body.get(12..).ok_or(Error::Framing)?;
+    let count = sections.iter().map(|s| s.count).sum::<usize>();
+    if count > MAX_ENTRIES {
+        return Err(Error::Limit);
+    }
     let mut remaining = Inflation::new();
     let mut entries = with_capacity_in(admission, count)?;
-    for _ in 0..count {
-        let offset = body.len() - input.len();
-        let (base, data) = entry(admission, format, &mut input, offset, &mut remaining)?;
-        let packed = body
-            .get(offset..body.len() - input.len())
-            .ok_or(Error::Framing)?;
-        let item = Entry {
-            offset,
-            base,
-            data,
-            crc: crc32::crc32(packed),
-        };
-        push_in(admission, &mut entries, item)?;
-    }
-    if !input.is_empty() {
-        return Err(Error::Framing);
+    let mut start = 12;
+    for section in sections {
+        let mut input = section.data;
+        for _ in 0..section.count {
+            let before = input;
+            let offset = start + (section.data.len() - input.len());
+            let (base, data) = entry(admission, format, &mut input, offset, &mut remaining)?;
+            // Only REF_DELTA may refer outside its original pack.
+            if matches!(base, Base::Offset(at) if at < start) {
+                return Err(Error::Delta);
+            }
+            let packed = before
+                .get(..before.len() - input.len())
+                .ok_or(Error::Framing)?;
+            let item = Entry {
+                offset,
+                base,
+                data,
+                crc: crc32::crc32(packed),
+            };
+            push_in(admission, &mut entries, item)?;
+        }
+        if !input.is_empty() {
+            return Err(Error::Framing);
+        }
+        start += section.data.len();
     }
     entries.sort_unstable_by_key(|entry| entry.base);
     Ok(entries)
@@ -464,12 +482,76 @@ impl Tip<'_> {
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Vec<Object>, Error> {
         let mut graph = graph::Graph::default();
-        let objects = self.resolve(admission, pack, hash, Some(&mut graph))?;
+        let section = self.section(pack, &hash)?;
+        let objects = self.resolve(admission, &[section], hash, Some(&mut graph))?;
         graph.check(
             admission,
             Id::from_hex(self.format, self.id).ok_or(Error::Tip)?,
         )?;
         Ok(objects)
+    }
+
+    /// Extend a previously verified, immutable snapshot of `old` with
+    /// one possibly thin pack. Return a verified self-contained pack.
+    /// Check the incoming envelope before requesting the old pack.
+    /// The loader receives the maximum allowed size of that pack.
+    /// The two inputs share all decode and graph limits.
+    pub fn extend_snapshot<E: From<Error>>(
+        self,
+        admission: &impl Reservations,
+        old: Id,
+        incoming: &[u8],
+        hash: impl Fn(Format, &[u8]) -> Id,
+        load: impl FnOnce(usize) -> Result<Vec<u8>, E>,
+    ) -> Result<Vec<u8>, E> {
+        let extra = self.section(incoming, &hash)?;
+        let snapshot = load(MAX_PACK - extra.data.len())?;
+        Ok(self.merge_sections(admission, old, snapshot, extra, hash)?)
+    }
+
+    fn merge_sections(
+        self,
+        admission: &impl Reservations,
+        old: Id,
+        mut snapshot: Vec<u8>,
+        extra: Section<'_>,
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Vec<u8>, Error> {
+        if snapshot.len() > MAX_PACK - extra.data.len() {
+            return Err(Error::Limit);
+        }
+        let base = self.section(&snapshot, &hash)?;
+        let new = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        let mut graph = graph::Graph::default();
+        let objects = self.resolve(admission, &[base, extra], &hash, Some(&mut graph))?;
+        let split = 12 + base.data.len();
+        if !objects
+            .iter()
+            .any(|o| o.offset < split && o.id == old && o.kind == Kind::Commit)
+            || !objects.iter().any(|o| o.offset >= split && o.id == new)
+        {
+            return Err(Error::Tip);
+        }
+        // The old commit must be reachable. Only commit parents can
+        // reach another commit from a branch root (gitlinks are external).
+        graph.check(admission, new)?;
+        let count = u32::try_from(objects.len()).map_err(|_| Error::Limit)?;
+        drop(objects);
+
+        // Moving all entries together preserves OFS_DELTA distances.
+        td_alloc::reserve_vec_exact(admission, &mut snapshot, extra.data.len())?;
+        snapshot.truncate(split);
+        snapshot
+            .get_mut(8..12)
+            .ok_or(Error::Framing)?
+            .copy_from_slice(&count.to_be_bytes());
+        extend_from_slice_in(admission, &mut snapshot, extra.data)?;
+        let trailer = hash(self.format, &snapshot);
+        if trailer.as_bytes().len() != self.format.width() {
+            return Err(Error::Checksum);
+        }
+        extend_from_slice_in(admission, &mut snapshot, trailer.as_bytes())?;
+        Ok(snapshot)
     }
 
     /// Check a self-contained pack and index it by object ID. The caller
@@ -481,16 +563,15 @@ impl Tip<'_> {
         pack: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Vec<Object>, Error> {
-        self.resolve(admission, pack, hash, None)
+        let section = self.section(pack, &hash)?;
+        self.resolve(admission, &[section], hash, None)
     }
 
-    fn resolve(
+    fn section<'a>(
         self,
-        admission: &impl Reservations,
-        pack: &[u8],
-        hash: impl Fn(Format, &[u8]) -> Id,
-        graph: Option<&mut graph::Graph>,
-    ) -> Result<Vec<Object>, Error> {
+        pack: &'a [u8],
+        hash: &impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Section<'a>, Error> {
         let prefix = pack.first_chunk::<12>().ok_or(Error::Framing)?;
         let count = self.entry_count(prefix, pack.len())?;
         let (body, mut trailer) = pack
@@ -499,7 +580,21 @@ impl Tip<'_> {
         if hash(self.format, body) != Id::read(self.format, &mut trailer)? {
             return Err(Error::Checksum);
         }
-        let entries = entries(admission, self.format, body, count)?;
+        Ok(Section {
+            data: body.get(12..).ok_or(Error::Framing)?,
+            count,
+        })
+    }
+
+    fn resolve(
+        self,
+        admission: &impl Reservations,
+        sections: &[Section<'_>],
+        hash: impl Fn(Format, &[u8]) -> Id,
+        graph: Option<&mut graph::Graph>,
+    ) -> Result<Vec<Object>, Error> {
+        let entries = entries(admission, self.format, sections)?;
+        let count = entries.len();
         let mut resolver = Resolver {
             admission,
             graph,
@@ -586,16 +681,123 @@ mod tests {
         pack(3, &data)
     }
 
+    fn whole(data: &mut Vec<u8>, kind: u8, body: &[u8]) {
+        let n = u8::try_from(body.len()).unwrap();
+        data.push(kind << 4 | n & 15 | if n >= 16 { 128 } else { 0 });
+        if n >= 16 {
+            data.push(n >> 4);
+        }
+        data.extend(stream(body));
+    }
+    #[test]
+    fn thin_update_keeps_offsets_local_and_requires_the_previous_commit() {
+        let a = Alloc::UNLIMITED;
+        let old = Id::Sha1([3; 20]);
+        let commit = |tree: u8, parent: &str| {
+            format!(
+                "tree {}\n{parent}author T <a> 1 +0000\ncommitter T <a> 2 +0000\n\n",
+                format!("{tree:02x}").repeat(20)
+            )
+        };
+        let tree = |blob: u8| [b"100644 f\0".as_slice(), &[blob; 20]].concat();
+        let previous = commit(4, "");
+        let digest = |_: Format, bytes: &[u8]| {
+            Id::Sha1(
+                [match bytes {
+                    b"blob 1\0a" => 5,
+                    b"blob 2\0ab" => 6,
+                    b"blob 1\0x" => 7,
+                    b"blob 2\0xy" => 8,
+                    _ if bytes.starts_with(b"tree ") && bytes.ends_with(&[5]) => 4,
+                    _ if bytes.starts_with(b"tree ") => 2,
+                    _ if bytes.starts_with(b"commit ") && bytes.ends_with(previous.as_bytes()) => 3,
+                    _ if bytes.starts_with(b"commit ") => 1,
+                    _ => 9,
+                }; 20],
+            )
+        };
+        let mut data = Vec::new();
+        whole(&mut data, 1, previous.as_bytes());
+        whole(&mut data, 2, &tree(5));
+        let blob = data.len();
+        whole(&mut data, 3, b"a");
+        let distance = u8::try_from(data.len() - blob).unwrap();
+        let snapshot = pack(3, &data);
+        let incoming = |base: &[u8], parent: &str| {
+            let mut data = base.to_vec();
+            data.extend(stream(&[1, 2, 0x90, 1, 1, b'b']));
+            whole(&mut data, 2, &tree(6));
+            whole(&mut data, 1, commit(2, parent).as_bytes());
+            pack(3, &data)
+        };
+        let parent = format!("parent {old}\n");
+        let reference = [&[0x76][..], &[5; 20]].concat();
+        let thin = incoming(&reference, &parent);
+        let extend = |a: &Alloc, old, pack: &[u8]| {
+            TIP.extend_snapshot(a, old, pack, digest, |limit| {
+                assert_eq!(limit, MAX_PACK - (pack.len() - 32));
+                Ok::<_, Error>(snapshot.clone())
+            })
+        };
+        assert_eq!(
+            TIP.verify_snapshot(&a, &thin, digest).unwrap_err(),
+            Error::Delta
+        );
+        let full = extend(&a, old, &thin).unwrap();
+        let rows = TIP.verify_snapshot(&a, &full, digest).unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.last().unwrap().depth, 1);
+        assert_eq!(
+            extend(&a, old, &incoming(&[0x66, distance], &parent)),
+            Err(Error::Delta)
+        );
+        assert_eq!(
+            extend(&a, old, &incoming(&reference, "")),
+            Err(Error::Unreachable)
+        );
+        assert_eq!(extend(&a, Id::Sha1([1; 20]), &thin), Err(Error::Tip));
+        let mut local = Vec::new();
+        whole(&mut local, 3, b"x");
+        local.extend([0x66, u8::try_from(local.len()).unwrap()]);
+        local.extend(stream(&[1, 2, 0x90, 1, 1, b'y']));
+        let mut two = tree(7);
+        two.extend(b"100644 g\0");
+        two.extend([8; 20]);
+        whole(&mut local, 2, &two);
+        whole(&mut local, 1, commit(2, &parent).as_bytes());
+        let joined = extend(&a, old, &pack(4, &local)).unwrap();
+        let rows = TIP.verify_snapshot(&a, &joined, digest).unwrap();
+        assert_eq!(rows.last().unwrap().depth, 1);
+        whole(&mut local, 3, b"a");
+        assert_eq!(extend(&a, old, &pack(5, &local)), Err(Error::Duplicate));
+        let rewind = Tip {
+            id: &"03".repeat(20),
+            ..TIP
+        };
+        assert_eq!(
+            rewind.extend_snapshot(&a, old, &thin, digest, |_| Ok(snapshot.clone())),
+            Err(Error::Tip)
+        );
+        let mut damaged = thin.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        for (invalid, error) in [(&damaged, Error::Checksum), (&pack(0, &[]), Error::Framing)] {
+            assert_eq!(
+                TIP.extend_snapshot(&a, old, invalid, digest, |_| Err(Error::Read)),
+                Err(error)
+            );
+        }
+        let success = (0..128).find(|&n| match extend(&Alloc::new(n), old, &thin) {
+            Err(Error::Allocation) => false,
+            result => {
+                assert_eq!(result.unwrap(), full);
+                true
+            }
+        });
+        assert!(success.is_some_and(|n| n > 0));
+    }
+
     #[test]
     fn snapshot_checks_graph_and_index_under_allocation_refusal() {
-        fn whole(data: &mut Vec<u8>, kind: u8, body: &[u8]) {
-            let n = u8::try_from(body.len()).unwrap();
-            data.push(kind << 4 | n & 15 | if n >= 16 { 128 } else { 0 });
-            if n >= 16 {
-                data.push(n >> 4);
-            }
-            data.extend(stream(body));
-        }
         let snapshot = |include_base: bool, tag: bool| {
             let mut data = Vec::new();
             let commit = format!(

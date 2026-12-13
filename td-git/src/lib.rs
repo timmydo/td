@@ -61,9 +61,9 @@ impl<'a> Tip<'a> {
         self.reference
     }
 
-    /// A single receive-pack create command requesting report-status.
-    /// The caller checks the destination and the following flush.
-    pub fn from_create(format: Format, packet: &'a [u8]) -> Option<Self> {
+    /// One receive-pack command against the advertised tip (None for
+    /// creation). The caller checks the destination and following flush.
+    pub fn from_push(format: Format, expected: Option<pack::Id>, packet: &'a [u8]) -> Option<Self> {
         if packet.len() > MAX_PAYLOAD {
             return None;
         }
@@ -71,11 +71,11 @@ impl<'a> Tip<'a> {
         let (command, caps) = line.split_once('\0')?;
         let (old, rest) = command.split_once(' ')?;
         let (id, reference) = rest.split_once(' ')?;
-        if old.len() != format.width() * 2
-            || !old.bytes().all(|b| b == b'0')
-            || !format.valid_id(id)
-            || !refs::valid_branch(reference)
-        {
+        let matches = match expected {
+            None => old.len() == format.width() * 2 && old.bytes().all(|b| b == b'0'),
+            Some(tip) => pack::Id::from_hex(format, old) == Some(tip),
+        };
+        if !matches || id == old || !format.valid_id(id) || !refs::valid_branch(reference) {
             return None;
         }
         let mut status = false;
@@ -250,30 +250,47 @@ mod tests {
         b"# v2 git bundle\n0123456789012345678901234567890123456789 refs/heads/main\n\n";
 
     #[test]
-    fn only_an_unambiguous_create_with_report_status() {
+    fn only_an_unambiguous_push_with_report_status() {
         for format in [Format::Sha1, Format::Sha256] {
             let zero = "0".repeat(format.width() * 2);
             let id = "a".repeat(zero.len());
             let caps = format!("report-status object-format={}", format.name());
             let command = format!("{zero} {id} refs/heads/task");
             let line = format!("{command}\0 {caps}");
-            let tip = Tip::from_create(format, line.as_bytes()).unwrap();
+            let tip = Tip::from_push(format, None, line.as_bytes()).unwrap();
+            let old = "b".repeat(zero.len());
+            let expected = Some(pack::Id::from_hex(format, &old).unwrap());
+            let update = line.replace(&zero, &old);
+            assert_eq!(
+                Tip::from_push(format, expected, update.as_bytes()),
+                Some(tip)
+            );
+            assert!(Tip::from_push(format, None, update.as_bytes()).is_none());
+            for wrong in [
+                line.clone(),
+                update.replace(&id, &zero),
+                update.replace(&id, &old),
+                update.replace(&old, &"c".repeat(old.len())),
+            ] {
+                assert!(Tip::from_push(format, expected, wrong.as_bytes()).is_none());
+            }
             assert_eq!(tip.id(), id);
             assert_eq!(tip.reference(), "refs/heads/task");
             assert_eq!(tip.format(), format);
             let reversed = format!("{command}\0object-format={} report-status", format.name());
-            assert_eq!(Tip::from_create(format, reversed.as_bytes()), Some(tip));
+            assert_eq!(Tip::from_push(format, None, reversed.as_bytes()), Some(tip));
             let other = if format == Format::Sha1 {
                 "sha256"
             } else {
                 "sha1"
             };
             assert_eq!(
-                Tip::from_create(format, format!("{command}\0{caps}\n").as_bytes()),
+                Tip::from_push(format, None, format!("{command}\0{caps}\n").as_bytes()),
                 Some(tip)
             );
             assert_eq!(
-                Tip::from_create(format, format!("{command}\0report-status").as_bytes()).is_some(),
+                Tip::from_push(format, None, format!("{command}\0report-status").as_bytes())
+                    .is_some(),
                 format == Format::Sha1
             );
             for bad in [
@@ -296,7 +313,7 @@ mod tests {
                 format!("{command}\0 report-status object-format=other"),
             ] {
                 assert!(
-                    Tip::from_create(format, bad.as_bytes()).is_none(),
+                    Tip::from_push(format, None, bad.as_bytes()).is_none(),
                     "{bad:?}"
                 );
             }

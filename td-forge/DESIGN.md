@@ -16,7 +16,7 @@ standard input and output. It implements the stateful Git v0 discovery
 and fetch exchange in Rust. A client can list refs, clone or update an
 existing clone. The server requires neither a Git installation nor a
 working copy. A local operator can also create a repository, update
-branches together, receive a new topic from a trusted Git client and
+branches together, receive topic pushes from a trusted Git client and
 serve a selected branch. There is no listener, login or web endpoint yet.
 
 Build from this checkout with stable Rust and Cargo on Linux. The
@@ -232,10 +232,11 @@ its database snapshot, checks the pack digest and streams that open file.
 There is no collection yet. Budget for every distinct full pack, even
 after branch deletion, and for unregistered files left by failed writes.
 
-### Local push of a new topic
+### Local topic pushes
 
-`td-forge receive-pack REF REPO` accepts one new branch from a trusted
-local sender over standard input and output. The operator fixes the full
+`td-forge receive-pack REF REPO` accepts creation or fast-forward of one
+topic from a trusted local sender over standard input and output.
+The operator fixes the full
 reference before starting the process. Use a private repository for
 pending work. For a local trial with the database running as above, run
 from a checkout in the same object format with a commit to submit.
@@ -248,22 +249,44 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/work/topic" \
     "file://$out/repo" "$out/topic"
 ```
 
-The receiver checks the target namespace before discovery. It refuses
-existing branches, names conflicting with existing branches and first
-components `main`, `HEAD` and `refs`. It advertises no existing tips.
-This makes the sender supply a complete pack, even when the repository
-already contains the base. A flush alone ends a discovery or dry run.
-Otherwise require one v0 command with zero old ID, nonzero new ID, the
-exact allowed destination and `report-status`, followed by a flush.
-An explicit object format must agree and is required for SHA-256.
-Updates, deletions, shallow boundaries and multiple commands fail.
+Repeat the push after committing further changes. The receiver checks
+the target namespace before discovery. It refuses names conflicting with
+other branches and first components `main`, `HEAD` and `refs`. Discovery
+advertises only the chosen branch if it exists. The tip and pack digest
+come from one database snapshot. A flush alone ends discovery, a dry run
+or an up-to-date push. Otherwise require one v0 command naming the
+advertised old ID (zero for a new branch), a different nonzero new ID,
+the exact destination and `report-status`, followed by a flush.
+An explicit object format must match and is required for SHA-256.
+Deletions, shallow boundaries and multiple commands fail.
 
 The sender must close its write end after the pack, before waiting for
-status. The receiver holds the bounded pack in memory and requires the
-same exact graph closure as bundle import. It holds no database session
-while waiting for the sender or verifying the pack. Publication uses
-the same store identity, epoch and branch checks as `update-refs` with
-an absence lease. Only a confirmed commit gets a positive status.
+status. New branches need a complete pack. An update may send only new
+objects, including thin packs whose reference deltas use objects in the
+advertised pack. No other branch supplies bases. Check the incoming
+header and trailer before reading the stored pack. Check its SHA-256
+and Git trailer, and enforce both counts and entry boundaries separately.
+Offset deltas must point inside their own input. Resolve both sets of
+entries together under the limits of a single snapshot. Reject duplicate
+IDs, including a sender resending an object from the old snapshot.
+
+Require the old commit in the stored input and the new commit in the
+incoming one. Exact closure from the new commit must include every old
+object. A commit can reach another commit only through parents, so even
+a forced push cannot replace history. Keep the compressed entries in
+order, append the new entries after the old ones and write a combined
+count and checksum. This preserves relative delta offsets. Each update
+still verifies and stores a complete pack. Budget for the full history
+on disk and in memory even when very little crosses the wire.
+
+Thin pushes can extend a delta chain across revisions. If the combined
+depth would exceed 64, retry with `git push --no-thin` to keep the new
+deltas independent of the stored chains. The other limits still apply.
+
+The receiver holds no database session while waiting for the sender or
+verifying the pack. Publication uses the same store identity, epoch and
+branch checks as `update-refs` with the advertised tip or absence as the
+lease. Only a confirmed commit gets a positive status.
 An unknown outcome closes the exchange without a verdict. After a lost
 reply, inspect `show-ref` and `ref-log` before retrying.
 
