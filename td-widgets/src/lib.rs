@@ -10,6 +10,7 @@ pub mod confirmations;
 pub mod list_model;
 pub mod menus;
 pub mod split;
+pub mod theme;
 pub mod tree_table;
 mod tree_table_geometry;
 mod tree_table_model;

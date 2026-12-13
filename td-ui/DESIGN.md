@@ -296,8 +296,9 @@ of its own files may name each module.
 
 The toolkit reexports `charts`, `chrome`, `confirmations`, `list_model`,
 `menus`, `split` and `tree_table` from the no_std `td-widgets` crate.
-These controls take geometry, events and drawing sinks from their callers. The toolkit
-owns the display connection.
+These controls take geometry, events and drawing sinks from their callers.
+The same crate owns the palettes, theme cycle and name parser reexported
+by `theme`. The toolkit owns the display connection and file paths.
 
 - `CELL_WIDTH`, `CELL_HEIGHT`: the 8x16 bitmap cell. `font::pinned` is held
   to them by a test.

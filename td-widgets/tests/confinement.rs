@@ -42,6 +42,7 @@ fn widgets_take_no_host_or_embedded_inputs() {
             "list_model.rs",
             "menus.rs",
             "split.rs",
+            "theme.rs",
             "tree_table.rs",
             "tree_table_geometry.rs",
             "tree_table_model.rs",
