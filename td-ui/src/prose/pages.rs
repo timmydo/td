@@ -181,27 +181,39 @@ mod tests {
     }
 
     #[test]
+    fn the_first_refusal_stops_attempts_until_a_scale_change() {
+        let unlimited = Alloc::UNLIMITED;
+        for attempts in [0, 1] {
+            let mut pages = Pages::default();
+            assert!(pages.storage(&Alloc::new(attempts)).is_none());
+            assert!(pages.storage(&unlimited).is_none());
+        }
+        assert!(Pages::default().storage(&unlimited).is_some());
+    }
+
+    #[test]
     #[allow(clippy::unwrap_used)]
     fn refused_growth_reuses_drawn_pages_now_and_on_later_misses() {
         use crate::test_fonts::{encoded, Glyph};
-        let bytes = encoded(&[('0', Glyph::Empty, 500)], 800, -200);
-        let mut pages = Pages::default();
-        let mut face = Face::new(bytes, None, 16).unwrap();
-        for (used, attempts) in [(1, 1), (2, 2)] {
-            let id = face.atlas().page().as_ptr();
-            *pages.held.last_mut().unwrap() = Some(Place::Drawn(Page {
-                family: TextFamily::Sans,
-                pixels: 16,
-                used,
-                face,
-            }));
-            let (slot, atlas) = pages.storage(&Alloc::new(attempts)).unwrap();
-            assert_eq!(slot, PAGES - 1);
-            assert_eq!(atlas.page().as_ptr(), id);
+        for allowance in [0, 1] {
             let bytes = encoded(&[('0', Glyph::Empty, 500)], 800, -200);
-            face = Face::sized_in(atlas, bytes.into(), None, 16.0).unwrap();
+            let mut pages = Pages::default();
+            let mut face = Face::new(bytes, None, 16).unwrap();
+            for (used, attempts) in [(1, allowance), (2, 2)] {
+                let id = face.atlas().page().as_ptr();
+                *pages.held.last_mut().unwrap() = Some(Place::Drawn(Page {
+                    family: TextFamily::Sans,
+                    pixels: 16,
+                    used,
+                    face,
+                }));
+                let (slot, atlas) = pages.storage(&Alloc::new(attempts)).unwrap();
+                assert_eq!(slot, PAGES - 1);
+                assert_eq!(atlas.page().as_ptr(), id);
+                let bytes = encoded(&[('0', Glyph::Empty, 500)], 800, -200);
+                face = Face::sized_in(atlas, bytes.into(), None, 16.0).unwrap();
+            }
+            assert!(pages.storage(&Alloc::new(2)).is_none());
         }
-        assert!(pages.storage(&Alloc::new(2)).is_none());
-        assert!(Pages::default().storage(&Alloc::new(2)).is_some());
     }
 }

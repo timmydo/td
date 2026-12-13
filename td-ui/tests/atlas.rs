@@ -121,6 +121,17 @@ fn masks_are_copied_without_overlap_and_remembered() {
 }
 
 #[test]
+fn the_key_limit_can_bound_shelves_before_the_page_fills() {
+    let mut atlas = Atlas::with_keys(&UNLIMITED, 3).unwrap();
+    let strip = mask(PAGE_WIDTH - 1, 1, 5);
+    for (scalar, y) in [('a', 0), ('b', 2), ('c', 4), ('d', 0)] {
+        assert_eq!(entry(atlas.place(Style::Regular, scalar, &strip)).y, y);
+    }
+    assert_eq!(atlas.epoch(), 1);
+    assert_eq!(atlas.len(), 1);
+}
+
+#[test]
 fn the_dirty_band_covers_what_was_written_since_taken() {
     let mut atlas = Atlas::new(&UNLIMITED).unwrap();
     assert_eq!(atlas.take_dirty(), None);

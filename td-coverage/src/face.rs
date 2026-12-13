@@ -86,13 +86,7 @@ impl Face {
     pub fn sized(regular: Arc<[u8]>, bold: Option<Arc<[u8]>>, size: f32) -> Result<Self, Error> {
         let regular = FaceBytes::from(regular);
         let cell = Cell::sized(&regular, size)?;
-        Self::build(
-            regular,
-            bold.map(FaceBytes::from),
-            size,
-            cell,
-            Atlas::new(&GLYPH_ADMISSION)?,
-        )
+        Self::build(regular, bold.map(FaceBytes::from), size, cell, None)
     }
 
     /// `sized` covering into `atlas`, emptied first, rather than a new
@@ -106,7 +100,7 @@ impl Face {
         atlas.reset();
         let regular = FaceBytes::from(regular);
         let cell = Cell::sized(&regular, size)?;
-        Self::build(regular, bold.map(FaceBytes::from), size, cell, atlas)
+        Self::build(regular, bold.map(FaceBytes::from), size, cell, Some(atlas))
     }
 
     /// A page's own font at `size` pixels per em, covering into `atlas`,
@@ -117,7 +111,7 @@ impl Face {
     pub fn page_in(mut atlas: Atlas, regular: FaceBytes, size: f32) -> Result<Self, Error> {
         atlas.reset();
         let cell = Cell::page(&regular, size)?;
-        Self::build(regular, None, size, cell, atlas)
+        Self::build(regular, None, size, cell, Some(atlas))
     }
 
     /// `fit` or `sized`, as `sizing` asks.
@@ -138,7 +132,7 @@ impl Face {
             Sizing::Cell { width, height } => Self::fit_bytes(regular, bold, width, height),
             Sizing::PixelsPerEm(size) => {
                 let cell = Cell::sized(&regular, size)?;
-                Self::build(regular, bold, size, cell, Atlas::new(&GLYPH_ADMISSION)?)
+                Self::build(regular, bold, size, cell, None)
             }
         }
     }
@@ -205,13 +199,7 @@ impl Face {
         if !range.contains(&pixels_per_em) {
             return Err(Error::Limit("pixels per em"));
         }
-        Self::build(
-            regular,
-            bold,
-            pixels_per_em,
-            cell.bounded()?,
-            Atlas::new(&GLYPH_ADMISSION)?,
-        )
+        Self::build(regular, bold, pixels_per_em, cell.bounded()?, None)
     }
 
     fn build(
@@ -219,12 +207,17 @@ impl Face {
         bold: Option<FaceBytes>,
         pixels_per_em: f32,
         cell: Cell,
-        atlas: Atlas,
+        atlas: Option<Atlas>,
     ) -> Result<Self, Error> {
         let scale = scale_of(&regular, pixels_per_em)?;
         let bold = bold
             .map(|bold| scale_of(&bold, pixels_per_em).map(|scale| (bold, scale)))
             .transpose()?;
+        // Validate both styles before requesting a new page.
+        let atlas = match atlas {
+            Some(atlas) => atlas,
+            None => Atlas::new(&GLYPH_ADMISSION)?,
+        };
         Ok(Self {
             id: next_id(),
             regular,
