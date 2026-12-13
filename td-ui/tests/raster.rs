@@ -428,7 +428,26 @@ fn rgb_rows_skip_stride_padding_and_validation_precedes_the_copy() {
     {
         pixels[16 + i * 4..16 + i * 4 + 4].copy_from_slice(px);
     }
+    use td_alloc::Alloc;
+    use td_ui::raster::ppm_from_xrgb_in;
     let rows = rgb(&pixels, s, 16).unwrap();
+    let one = Alloc::new(1);
+    assert_eq!(
+        ppm_from_xrgb_in(&one, &pixels, s, 8),
+        Err(Error::InvalidArgument)
+    );
+    let mut extra = pixels.clone();
+    extra.extend_from_slice(&[123; 16]);
+    assert_eq!(
+        ppm_from_xrgb_in(&one, &extra, s, 16).unwrap(),
+        ppm(s, &rows)
+    );
+    assert_eq!(ppm_from_xrgb_in(&one, &pixels, s, 16), Err(Error::Limit));
+    let unlimited = Alloc::UNLIMITED;
+    assert_eq!(
+        ppm_from_xrgb_in(&unlimited, &pixels, s, 16).unwrap(),
+        ppm(s, &rows)
+    );
     assert_eq!(
         rows,
         [3, 2, 1, 6, 5, 4, 9, 8, 7, 12, 11, 10, 15, 14, 13, 18, 17, 16]

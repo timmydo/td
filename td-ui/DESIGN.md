@@ -399,7 +399,8 @@ The toolkit owns the display connection and theme file paths.
   palette constants with the status inks `SUCCESS`, `WARNING` and
   `ACCENT` and the message list's `BUBBLE`, and `rgb` and `ppm`, a
   painted frame as tight RGB rows
-  and as a binary PPM. A
+  and as a binary PPM. `ppm_from_xrgb_in` writes a header and the visible
+  RGB rows of a padded XRGB frame into one admitted buffer. A
   composition reports the surface it was laid out for and streams the draws
   inside a damage rectangle. The raster stores its caller-owned pixels in
   `td_draw::XrgbBuffer`, whose rows exclude padding and excess storage.

@@ -36,13 +36,42 @@ pub use td_draw::{hint_run, text_run};
 /// `surface` at `stride` left them, three bytes per pixel, row-major, for
 /// a PPM body or a page of one. Validation mirrors `Raster::new`.
 pub fn rgb(pixels: &[u8], surface: Surface, stride: usize) -> Result<Vec<u8>, Error> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    copy_pixels(&admission, pixels, surface, stride, &[])
+}
+
+/// Encode a padded XRGB surface directly into one admitted P6 buffer.
+pub fn ppm_from_xrgb_in(
+    admission: &dyn td_alloc::Reservations,
+    pixels: &[u8],
+    surface: Surface,
+    stride: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut scratch = [0; Surface::PPM_HEADER_BYTES];
+    let header = surface.ppm_header_in(&mut scratch)?;
+    copy_pixels(admission, pixels, surface, stride, header)
+}
+
+fn copy_pixels(
+    admission: &dyn td_alloc::Reservations,
+    pixels: &[u8],
+    surface: Surface,
+    stride: usize,
+    header: &[u8],
+) -> Result<Vec<u8>, Error> {
     surface.check_buffer(stride, pixels.len())?;
-    let row_bytes = surface.width * 4;
-    let mut out = Vec::with_capacity(surface.width * surface.height * 3);
-    for row in pixels.chunks(stride).take(surface.height) {
-        // The raster is XRGB little-endian ([B, G, R, X]); PPM wants RGB.
-        for [blue, green, red, _] in row.get(..row_bytes).unwrap_or(&[]).as_chunks::<4>().0 {
-            out.extend_from_slice(&[*red, *green, *blue]);
+    let len = header.len() + surface.width * surface.height * 3;
+    let mut out = td_alloc::filled_vec(admission, len, 0).map_err(|_| Error::Limit)?;
+    let (prefix, rgb) = out.split_at_mut_checked(header.len()).ok_or(Error::Limit)?;
+    prefix.copy_from_slice(header);
+    for (row, target) in pixels.chunks(stride).zip(rgb.chunks_mut(surface.width * 3)) {
+        for ([blue, green, red, _], pixel) in row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(target.as_chunks_mut::<3>().0)
+        {
+            *pixel = [*red, *green, *blue];
         }
     }
     Ok(out)

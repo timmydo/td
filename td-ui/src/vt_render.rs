@@ -1439,9 +1439,9 @@ pub fn ppm(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String
     }
     let surface = Surface::new(width, height, Scale::default())
         .map_err(|error| format!("surface {width}x{height}: {error}"))?;
-    let rgb = raster::rgb(pixels, surface, width * BYTES_PER_PIXEL)
-        .map_err(|error| format!("surface {width}x{height}: {error}"))?;
-    Ok(raster::ppm(surface, &rgb))
+    let admission = td_alloc::Alloc::UNLIMITED;
+    raster::ppm_from_xrgb_in(&admission, pixels, surface, width * BYTES_PER_PIXEL)
+        .map_err(|_| String::new())
 }
 
 /// Decode a binary P6 PPM back to `(pixels, width, height)` in the same
