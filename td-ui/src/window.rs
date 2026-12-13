@@ -817,7 +817,11 @@ impl<'h, H: Handler> Window<'h, H> {
             }
             KeyboardEvent::Focus(focused) => self.focus(focused)?,
             KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {
-                self.handler.notice(&format!("keyboard: {why}"));
+                if why.is_empty() {
+                    self.handler.notice("keyboard: storage refused");
+                } else {
+                    self.handler.notice(&format!("keyboard: {why}"));
+                }
             }
             // The widget window has no hint layer yet: held roles reach a
             // handler only under a key and a press, and Control as `hover`.

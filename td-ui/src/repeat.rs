@@ -1,7 +1,9 @@
 //! Explicit-clock held-key policy. No socket, descriptor or ambient clock.
 
 use crate::keyboard::{Held, Keymap, Modifiers, Stroke};
-use std::collections::BTreeSet;
+use td_alloc::{Alloc, Reservations};
+
+const MAX_DOWN: usize = 768;
 
 #[derive(Default)]
 pub struct Input {
@@ -9,7 +11,7 @@ pub struct Input {
     pub modifiers: Modifiers,
     pub focused: bool,
     pub synchronized: bool,
-    down: BTreeSet<u32>,
+    down: Vec<u32>,
     rate: u64,
     delay: u64,
     repeat: Option<(u32, u64)>,
@@ -31,12 +33,24 @@ impl Input {
     }
 
     pub fn focus(&mut self, keys: &[u32], focused: bool) -> Result<(), String> {
-        if keys.len() > 768 {
+        let admission = Alloc::UNLIMITED;
+        self.focus_in(keys, focused, &admission)
+    }
+
+    fn focus_in(
+        &mut self,
+        keys: &[u32],
+        focused: bool,
+        admission: &dyn Reservations,
+    ) -> Result<(), String> {
+        if keys.len() > MAX_DOWN {
             return Err("held-key budget".into());
         }
+        td_alloc::resize_in(admission, &mut self.down, keys.len(), 0).map_err(|_| String::new())?;
+        self.down.copy_from_slice(keys);
+        self.down.sort_unstable();
+        self.down.dedup();
         self.cancel_repeat();
-        self.down.clear();
-        self.down.extend(keys.iter().copied());
         self.focused = focused;
         self.synchronized = false;
         self.modifiers = Modifiers::default();
@@ -67,8 +81,18 @@ impl Input {
     }
 
     pub fn key(&mut self, key: u32, pressed: bool) -> Result<Option<Stroke>, String> {
+        let admission = Alloc::UNLIMITED;
+        self.key_in(key, pressed, &admission)
+    }
+
+    fn key_in(
+        &mut self,
+        key: u32,
+        pressed: bool,
+        admission: &dyn Reservations,
+    ) -> Result<Option<Stroke>, String> {
         if !pressed {
-            self.down.remove(&key);
+            self.down.retain(|held| *held != key);
             if self.repeat.is_some_and(|(held, _)| held == key) {
                 self.cancel_repeat();
             }
@@ -77,10 +101,10 @@ impl Input {
         if !self.focused || self.down.contains(&key) {
             return Ok(None);
         }
-        if self.down.len() >= 768 {
+        if self.down.len() >= MAX_DOWN {
             return Err("held-key budget".into());
         }
-        self.down.insert(key);
+        td_alloc::push_in(admission, &mut self.down, key).map_err(|_| String::new())?;
         self.cancel_repeat();
         self.translate(key)
     }
@@ -121,6 +145,47 @@ impl Input {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_growth_preserves_focus_and_repeat_and_spare_capacity_is_free() {
+        let mut input = Input::default();
+        let deny = Alloc::new(0);
+        input.focus(&[], true).unwrap();
+        input.modifiers(Modifiers::default());
+        input.timing(10, 20, 0).unwrap();
+        input.arm(42, 0);
+        assert!(matches!(input.focus_in(&[30], false, &deny), Err(s) if s.is_empty()));
+        assert!(matches!(input.key_in(30, true, &deny), Err(s) if s.is_empty()));
+        assert!(input.focused && input.synchronized);
+        assert_eq!(input.repeat, Some((42, 20)));
+        assert!(input.down.is_empty());
+
+        input.key_in(30, true, &Alloc::new(1)).unwrap();
+        assert_eq!(input.repeat, None);
+        input.key(30, false).unwrap();
+        input.key_in(u32::MAX, true, &deny).unwrap();
+        assert_eq!(input.down, [u32::MAX]);
+        input.focus_in(&[42], true, &deny).unwrap();
+        assert_eq!(input.down, [42]);
+    }
+
+    #[test]
+    fn focus_bounds_the_snapshot_and_presses_count_distinct_keys() {
+        let mut input = Input::default();
+        input
+            .focus_in(&[u32::MAX; MAX_DOWN], true, &Alloc::new(1))
+            .unwrap();
+        assert_eq!(input.down, [u32::MAX]);
+        let deny = Alloc::new(0);
+        for key in 0..(MAX_DOWN - 1) as u32 {
+            input.key_in(key, true, &deny).unwrap();
+        }
+        assert!(input.key(u32::MAX, true).unwrap().is_none());
+        assert_eq!(input.key(9999, true).unwrap_err(), "held-key budget");
+        input.key(0, false).unwrap();
+        input.key_in(9999, true, &deny).unwrap();
+        assert_eq!(input.down.len(), MAX_DOWN);
+    }
 
     fn input() -> Input {
         let mut input = Input {

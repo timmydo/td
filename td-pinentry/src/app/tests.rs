@@ -417,10 +417,15 @@ fn a_refused_key_is_reported_without_naming_it() {
 #[test]
 fn td_ui_still_begins_every_keyboard_notice_with_the_prefix() {
     let window = include_str!("../../../td-ui/src/window.rs");
-    // The one arm both refusals reach, and the prefixed notice it sends.
+    // Both the static fallback and the detailed notice must be filtered.
     let arm = format!(
-        "KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {{\n                \
-         self.handler.notice(&format!(\"{KEYBOARD}{{why}}\"));"
+        r#"KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {{
+                if why.is_empty() {{
+                    self.handler.notice("{KEYBOARD}storage refused");
+                }} else {{
+                    self.handler.notice(&format!("{KEYBOARD}{{why}}"));
+                }}
+            }}"#
     );
     assert_eq!(window.matches(&arm).count(), 1, "{arm}");
     assert_eq!(window.matches("KeyboardEvent::Refused(").count(), 1);

@@ -1830,8 +1830,13 @@ and the packed RGB body from the original XRGB storage.
   id one board holds live is an error on the other, and one it holds
   retired, its barrier still out, is dropped there and owned by the newer
   board.
-- The repeat policy (`repeat`): held keys up to the held-set budget;
-  focus gain installs its held keys without typing or arming repeat, and
+- The repeat policy (`repeat`) keeps up to 768 distinct keys in reusable
+  storage. The focus snapshot is capped at 768 entries before deduplication.
+  Refused held-key growth returns an empty error string and preserves the
+  prior state. For empty press or keymap errors the widget window uses a
+  static `keyboard: storage refused` notice so the pinentry filter still
+  recognizes it.
+  Focus gain installs its held keys without typing or arming repeat, and
   presses wait for the modifier snapshot that follows; duplicate presses
   and unmatched releases are ignored; focus loss clears the held keys,
   the modifiers and the repeat; a modifier change and any new press
