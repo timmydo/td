@@ -365,6 +365,44 @@ fn undo_that_would_exceed_global_budget_is_not_consumed() {
 }
 
 #[test]
+fn refused_redo_keeps_the_utf8_replacement_for_retry() {
+    let mut e = Editor::with_limits(Limits {
+        text_bytes: 6,
+        ..Limits::default()
+    })
+    .unwrap();
+    let a = e.load_bytes("aλb".as_bytes()).unwrap();
+    select(&mut e, a, 3, 1);
+    apply(&mut e, a, Command::Insert("中\n".into()));
+    apply(&mut e, a, Command::Undo);
+    let b = e.load_bytes(b"x").unwrap();
+    assert_eq!(e.dispatch(a, 2, Command::Redo), Err(Error::Limit));
+    let doc = e.document(a).unwrap();
+    assert_eq!(doc.text(), "aλb");
+    assert_eq!(
+        doc.selection(),
+        Selection {
+            anchor: 3,
+            caret: 1
+        }
+    );
+    assert_eq!(doc.revision(), 2);
+    assert_eq!(doc.history_depth(), (0, 1));
+    e.close_tab(b, 0).unwrap();
+    apply(&mut e, a, Command::Redo);
+    let doc = e.document(a).unwrap();
+    assert_eq!(doc.text(), "a中\nb");
+    assert_eq!(
+        doc.selection(),
+        Selection {
+            anchor: 5,
+            caret: 5
+        }
+    );
+    assert_eq!(doc.history_depth(), (1, 0));
+}
+
+#[test]
 fn global_history_eviction_keeps_live_state_and_removes_oldest_whole_edits() {
     let mut e = Editor::with_limits(Limits {
         transactions: 2,

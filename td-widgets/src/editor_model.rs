@@ -85,6 +85,14 @@ struct Transaction {
 }
 
 impl Transaction {
+    fn replacement(&self, redo: bool) -> &str {
+        if redo {
+            &self.inserted
+        } else {
+            &self.removed
+        }
+    }
+
     fn bytes(&self) -> usize {
         self.removed.len() + self.inserted.len()
     }
@@ -929,31 +937,27 @@ impl Editor {
         let Some(tx) = (if redo { &doc.redo } else { &doc.undo }).back() else {
             return Ok(());
         };
-        let (remove, insert, selection, state) = if redo {
-            (&tx.removed, &tx.inserted, tx.after, tx.new_state)
-        } else {
-            (&tx.inserted, &tx.removed, tx.before, tx.old_state)
-        };
+        let remove = if redo { &tx.removed } else { &tx.inserted };
         let range = tx.at..(tx.at + remove.len());
         if doc.text.get(range.clone()) != Some(remove.as_str()) {
             return Err(Error::InvalidPosition);
         }
-        let newlines = self.admission(id, range.clone(), insert)?;
+        let newlines = self.admission(id, range.clone(), tx.replacement(redo))?;
         let revision = doc.revision.checked_add(1).ok_or(Error::Exhausted)?;
-        let insert = insert.clone();
         let doc = self.document_mut(id)?;
-        doc.text.replace_range(range, &insert);
-        doc.selection = selection;
-        doc.state = state;
+        let (source, destination) = if redo {
+            (&mut doc.redo, &mut doc.undo)
+        } else {
+            (&mut doc.undo, &mut doc.redo)
+        };
+        // Keep the step on its original stack until admission succeeds.
+        let tx = source.pop_back().ok_or(Error::InvalidPosition)?;
+        doc.text.replace_range(range, tx.replacement(redo));
+        doc.selection = if redo { tx.after } else { tx.before };
+        doc.state = if redo { tx.new_state } else { tx.old_state };
         doc.newlines = newlines;
         doc.revision = revision;
-        if redo {
-            if let Some(tx) = doc.redo.pop_back() {
-                doc.undo.push_back(tx);
-            }
-        } else if let Some(tx) = doc.undo.pop_back() {
-            doc.redo.push_back(tx);
-        }
+        destination.push_back(tx);
         Ok(())
     }
 }
