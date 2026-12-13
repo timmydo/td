@@ -48,16 +48,10 @@ const NATIVE: &[&str] = &[
     "sandbox-hardening",
     "build-recipes",
     "stage0-cold-start",
-    "cargo-test",
     "daemon-budget",
 ];
 
 use td_engine::exit::UNPROVISIONED_TAG;
-
-/// A child's own exit 69, passed through as the body's exit without td's
-/// provisioning sentinel: gate-run tolerates it only if the child printed that
-/// sentinel itself, as it did when the shell gates `exec`'d the child.
-const CHILD_EXIT_69_TAG: &str = "CHILD-EXIT-69: ";
 
 /// `td-builder gate-body <name>` — run one native gate body.
 pub fn cli(name: &str) -> ExitCode {
@@ -84,23 +78,15 @@ pub fn cli(name: &str) -> ExitCode {
         "sandbox-hardening" => sandbox_hardening(&root),
         "build-recipes" => build_recipes(&root),
         "stage0-cold-start" => stage0_cold_start(&root),
-        "cargo-test" => cargo_test(&root),
         "daemon-budget" => daemon_budget(&root),
         other => Err(format!("gate-body: unknown native gate `{other}`")),
     };
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            // Match the bash convention: the FAIL line goes to stderr; the
-            // runner captures both streams into the gate log. An UNPROVISIONED_TAG
-            // error is a toolchain gap, not a regression → exit 69 so gate-run
-            // classifies it Unprovisioned (tolerated), never RED.
             if let Some(rest) = e.strip_prefix(UNPROVISIONED_TAG) {
                 eprintln!("gate-body {name}: unprovisioned — {rest}");
                 td_engine::exit::unprovisioned_exit()
-            } else if let Some(rest) = e.strip_prefix(CHILD_EXIT_69_TAG) {
-                eprintln!("{rest}");
-                ExitCode::from(td_engine::exit::EXIT_UNPROVISIONED as u8)
             } else {
                 eprintln!("{e}");
                 ExitCode::FAILURE
@@ -116,22 +102,6 @@ pub fn cli(name: &str) -> ExitCode {
 /// placement — the same binary the old shell gates resolved via `load_stage0`.
 fn tb() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("cannot resolve td-builder (current_exe): {e}"))
-}
-
-/// Tag a failed child's message as a PROVISIONING gap, so `cli` re-raises it as
-/// exit 69 and gate-run tolerates the gate as a skip. Requires exit
-/// `EXIT_UNPROVISIONED` AND the sentinel only td's provisioning path prints —
-/// the same two-part test gate-run applies, so a bare 69 from an unrelated tool
-/// stays RED and no regression can masquerade as a skip. `output` is the child's
-/// streams alone, never the formatted message, so `ctx` cannot satisfy it.
-fn tag_if_unprovisioned(status: &std::process::ExitStatus, output: &str, msg: String) -> String {
-    if td_engine::exit::child_reported_host_gap(status.code(), b"", output.as_bytes()) {
-        // Drop the FAIL: lead-in; this is reported as a skip, and a SKIP line
-        // reading "unprovisioned — FAIL: ..." is the confusion being removed.
-        let body = msg.strip_prefix("FAIL: ").unwrap_or(&msg);
-        return format!("{UNPROVISIONED_TAG}{body}");
-    }
-    msg
 }
 
 /// Run `tb <args...>`, returning trimmed stdout on success. On a non-zero exit
@@ -161,7 +131,7 @@ fn tb_out_env(
             "FAIL: {ctx}: td-builder {args:?} exited {}\n{body}",
             out.status
         );
-        return Err(tag_if_unprovisioned(&out.status, &body, msg));
+        return Err(msg);
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -242,22 +212,9 @@ fn run_out_env(
             "FAIL: {ctx}: {program} {args:?} exited {}\n{body}",
             out.status
         );
-        return Err(tag_if_unprovisioned(&out.status, &body, msg));
+        return Err(msg);
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// The first `bin`-dir among `frags` (a `:`-joined PATH fragment, as
-/// `stage0::provision_rust`/`provision_cc` return) that actually has an executable
-/// named `bin` — resolving the absolute binary path ourselves rather than
-/// leaning on `Command`'s PATH search (which uses the CURRENT process's PATH,
-/// not a child `.env("PATH", ..)` override).
-fn find_in_path_frags(frags: &str, bin: &str) -> Option<PathBuf> {
-    frags.split(':').map(Path::new).find_map(|d| {
-        let p = d.join(bin);
-        let exec = p.is_file() && file_mode(&p).ok().is_some_and(|mode| mode & 0o111 != 0);
-        exec.then_some(p)
-    })
 }
 
 /// A faithful copy of a staged tree: types, symlinks (as symlinks) and modes,
@@ -1950,12 +1907,8 @@ fn slowest_checks(timed: &[(String, std::time::Duration)], shown: usize) -> Opti
 /// running 25 package builds. Returns an optional extra report line plus the
 /// verdict itself.
 ///
-/// A skip is NOT a pass. If every check was unrunnable here the gate asserted
-/// nothing, so it reports its own unprovisioned skip rather than green — a
-/// green that proved nothing is the vacuous gate this contract exists to stop.
-/// A PARTIAL skip stays green, because that is the same bargain gate-run
-/// already makes suite-wide, but every skipped check is NAMED: a count alone
-/// reads like full coverage to anyone scanning the log.
+/// An entirely unrunnable set of checks fails the gate.
+/// Partial recipe runs name every host gap and cannot populate the journal.
 fn recipe_checks_verdict(
     ran: usize,
     failures: usize,
@@ -2068,15 +2021,7 @@ fn resolve_recipe_eval(root: &Path) -> Result<PathBuf, String> {
         // Through the memo, not the raw sentinel: the sentinel records only WHICH
         // binary, never which SOURCE built it, so reading it directly would
         // evaluate with a stale evaluator whenever the tree moved ahead of it.
-        None => crate::stage0::recipe_eval_place(root, &root.join(".td-build-cache/recipe-eval"))
-            .map(PathBuf::from)
-            .map_err(|e| {
-                if e.starts_with(UNPROVISIONED_TAG) {
-                    e
-                } else {
-                    format!("FAIL: {e}")
-                }
-            })?,
+        None => PathBuf::from(placed_recipe_eval(root)?),
     };
     if !is_executable_file(&path) {
         return Err(format!(
@@ -2093,11 +2038,7 @@ fn resolve_recipe_eval(root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// How one recipe-owned check ended. `HostGap` is not a failure: the evaluator
-/// reported that nothing on THIS machine can do the work (no toolchain in the
-/// jail), which is the same class gate-run tolerates suite-wide. It is a
-/// distinct code from a provenance rejection, which stays a failure — see
-/// td_engine::exit.
+/// Only individual recipe checks may report a host gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CheckOutcome {
     Passed,
@@ -2640,7 +2581,7 @@ fn run_recipe_check(
         |err| {
             capture_check_output(
                 BufReader::new(err),
-                &[crate::check_loop::UNPROVISIONED_SENTINEL.as_bytes()],
+                &[td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes()],
                 RECIPE_CHECK_OUTPUT_BYTES,
             )
         },
@@ -2688,134 +2629,14 @@ fn is_executable_file(path: &Path) -> bool {
 
 // --- recipe-rs (formerly tests/recipe-rs.sh) ----------------------------------
 
-/// recipe-rs — the Rust package + spec surface (the `recipes` crate) is
-/// self-consistent (rust-recipe-surface track). Builds + unit-tests the
-/// dependency-free `recipes` crate OFFLINE with a guix-free rust+cc toolchain
-/// (`stage0::provision_rust`/`provision_cc` — a host-prep concern, resolved
-/// in-process; no ambient host sh, re #469). The catalog's
-/// coverage (every recipe emits valid, round-tripping JSON) and
-/// discrimination (a mismatch is not vacuously accepted) legs are `#[test]`s
-/// in the `recipes` crate itself (`catalog::tests`, `td-recipe-eval::tests`)
-/// — `cargo test` below is what runs them; this function additionally smokes
-/// representative RELEASE binary argv dispatch, including the `build-run`
-/// surface used by the x86_64 gates.
+/// Exercise the actual host-prepared release executable without host tools.
 fn recipe_rs(root: &Path) -> Result<(), String> {
-    println!(
-        ">> recipe-rs: the Rust package + spec surface (td-recipe crate) is self-consistent (rust-recipe-surface)"
-    );
+    let eval_s = placed_recipe_eval(root)?;
+    crate::elf::assert_static(Path::new(&eval_s))?;
+    recipe_cli(&eval_s)
+}
 
-    let penv = crate::stage0::ProvisionEnv::from_env(root);
-    // An ABSENT toolchain is a PROVISIONING gap, not a recipes-crate regression:
-    // `ProvisionErr::tagged` carries the UNPROVISIONED_TAG so `cli` exits 69
-    // (Unprovisioned/tolerated). In the host-tool-free loop sandbox no toolchain
-    // is reachable, so this leg degrades to a skip and the host `cargo-test`
-    // preflight carries the recipes crate's tests + clippy. A RESOLVED-but-broken
-    // toolchain stays untagged → FAILURE → RED (not silenced as a skip).
-    let rustpath = crate::stage0::provision_rust(&penv).map_err(|e| e.tagged())?;
-    let ccpath = crate::stage0::provision_cc(&penv).map_err(|e| e.tagged())?;
-    let cargo_bin = find_in_path_frags(&rustpath, "cargo")
-        .ok_or_else(|| format!("FAIL: no cargo in provision-rust output ({rustpath})"))?;
-    // Pin the compiler and the HOST build-script linker to the provisioned
-    // toolchain (Codex P2): the rustc the build actually uses, and the gcc that
-    // links the host build script (`cc` may be absent by that name under a guix
-    // profile), so no inherited RUSTC / CARGO_TARGET_<host>_LINKER substitutes a
-    // different one.
-    let rustc_bin = find_in_path_frags(&rustpath, "rustc")
-        .ok_or_else(|| format!("FAIL: no rustc in provision-rust output ({rustpath})"))?;
-    let cc_bin = find_in_path_frags(&ccpath, "cc")
-        .or_else(|| find_in_path_frags(&ccpath, "gcc"))
-        .ok_or_else(|| format!("FAIL: no cc/gcc in provision-cc output ({ccpath})"))?;
-    let rustc_s = path_str(&rustc_bin)?;
-    let cc_s = path_str(&cc_bin)?;
-    // The host build scripts / proc-macros link with the provisioned cc; the
-    // selected target links statically with its provisioned configuration.
-    let host_triple =
-        crate::stage0::rustc_host_triple(&rustc_bin).map_err(|e| format!("FAIL: {e}"))?;
-    let host_linker_var = crate::stage0::target_linker_var(&host_triple);
-
-    let scratch = fresh_scratch(root, ".recipe-rs-scratch")?;
-    let cargo_home = scratch.join("home");
-    let cargo_target = scratch.join("target");
-    std::fs::create_dir_all(&cargo_home)
-        .map_err(|e| format!("FAIL: mkdir {}: {e}", cargo_home.display()))?;
-    std::fs::create_dir_all(&cargo_target)
-        .map_err(|e| format!("FAIL: mkdir {}: {e}", cargo_target.display()))?;
-    let cargo_home_s = path_str(&cargo_home)?;
-    let cargo_target_s = path_str(&cargo_target)?;
-    let cargo_bin_s = path_str(&cargo_bin)?;
-
-    // An empty inherited PATH (the loop's) must not leave a trailing `:`,
-    // which a PATH search reads as the current directory.
-    let new_path = match std::env::var("PATH") {
-        Ok(p) if !p.is_empty() => format!("{rustpath}:{ccpath}:{p}"),
-        _ => format!("{rustpath}:{ccpath}"),
-    };
-    // Every control-plane helper uses this same static target configuration.
-    // Encoded flags outrank Cargo wrappers; explicit --target leaves host-kind
-    // build scripts dynamic. Clear inherited wrappers and pin their C linker.
-    let encoded_rustflags = crate::stage0::control_plane_flags(&penv, &cc_bin)
-        .map_err(|error| format!("FAIL: {error}"))?;
-    let target = crate::stage0::control_plane_target(&penv);
-    let envs: [(&str, &str); 8] = [
-        ("PATH", &new_path),
-        ("CARGO_ENCODED_RUSTFLAGS", &encoded_rustflags),
-        ("CARGO_HOME", &cargo_home_s),
-        ("CARGO_TARGET_DIR", &cargo_target_s),
-        ("RUSTC", &rustc_s),
-        ("RUSTC_WRAPPER", ""),
-        ("RUSTC_WORKSPACE_WRAPPER", ""),
-        (&host_linker_var, &cc_s),
-    ];
-
-    println!(
-        ">> build + unit-test the dependency-free td-recipe crate (offline, guix-free toolchain via tools/provision-{{rust,cc}}.sh)"
-    );
-    // The coverage (every recipe emits valid, round-tripping JSON) and
-    // discrimination (a mismatch is not vacuously accepted) legs are plain
-    // #[test]s in recipes/src/bin/td-recipe-eval.rs — same crate, same types,
-    // no subprocess/temp-file dance needed to exercise a property of the
-    // crate's own data. `cargo test` here is what actually runs them.
-    run_out_env(
-        &cargo_bin_s,
-        &[
-            "test",
-            "--frozen",
-            "--target",
-            target,
-            "--manifest-path",
-            "recipes/Cargo.toml",
-        ],
-        &envs,
-        "cargo test recipes",
-    )?;
-    run_out_env(
-        &cargo_bin_s,
-        &[
-            "build",
-            "--release",
-            "--frozen",
-            "--target",
-            target,
-            "--manifest-path",
-            "recipes/Cargo.toml",
-        ],
-        &envs,
-        "cargo build recipes",
-    )?;
-
-    let eval = cargo_target.join(target).join("release/td-recipe-eval");
-    if !eval.is_file() {
-        return Err(format!(
-            "FAIL: td-recipe-eval was not built at {}",
-            eval.display()
-        ));
-    }
-    // Fail closed if the toolchain silently linked the evaluator dynamically: a
-    // dynamic control-plane binary drags a host runtime closure (and a mutable
-    // guix-home runpath) that the #469 sandbox boundary must deny.
-    crate::elf::assert_static(&eval)?;
-    let eval_s = path_str(&eval)?;
-
+fn recipe_cli(eval_s: &str) -> Result<(), String> {
     // CLI smoke: `cargo test` proves EVERY recipe's data is correct
     // (catalog::tests::every_recipe_emits_canonical_json_and_round_trips runs
     // `to_json().to_canonical()` on all of them) but never runs the RELEASE
@@ -2825,18 +2646,18 @@ fn recipe_rs(root: &Path) -> Result<(), String> {
     // to prove it — looping over the whole catalog here would just re-run
     // `cargo test`'s own per-recipe assertion via a slower subprocess path.
     println!(">> CLI smoke: the release td-recipe-eval binary's list/emit subcommands work");
-    let list_out = run_out(&eval_s, &["list"], "td-recipe-eval list")?;
+    let list_out = run_out(eval_s, &["list"], "td-recipe-eval list")?;
     let first = list_out
         .split_whitespace()
         .next()
         .ok_or_else(|| "FAIL: empty recipe catalog (vacuous)".to_string())?;
-    let json = run_out(&eval_s, &["emit", first], &format!("emit {first}"))?;
+    let json = run_out(eval_s, &["emit", first], &format!("emit {first}"))?;
     if json.trim().is_empty() {
         return Err(format!("FAIL: emit {first} produced no JSON"));
     }
     println!("   ok: list/emit {first} produced JSON via the release binary");
 
-    let mut smoke = Command::new(&eval);
+    let mut smoke = Command::new(eval_s);
     smoke
         .args(["build-run", "not-a-recipe"])
         .stdin(Stdio::null());
@@ -2856,13 +2677,7 @@ fn recipe_rs(root: &Path) -> Result<(), String> {
     }
     println!("   ok: build-run dispatch rejects an unknown target before setup");
 
-    let _ = std::fs::remove_dir_all(&scratch);
-    println!(
-        "PASS: recipe-rs — the Rust package surface emits valid self-consistent JSON and \
-         discriminates a mismatch (recipes/src/bin/td-recipe-eval.rs unit tests), and the \
-         release binary's CLI entry points work. Correctness vs upstream is proven by \
-         recipe-owned package checks, not boa (retired)."
-    );
+    println!("PASS: recipe-rs — static evaluator and release CLI");
     Ok(())
 }
 
@@ -3589,15 +3404,9 @@ struct PlacedStage0 {
 }
 
 impl PlacedStage0 {
-    fn place(root: &Path) -> Result<Self, String> {
+    fn prepared(root: &Path) -> Result<Self, String> {
         let base = root.join(".td-build-cache/stage0");
-        let path = crate::stage0::stage0_place(root, &base).map_err(|e| {
-            if e.starts_with(UNPROVISIONED_TAG) {
-                e
-            } else {
-                format!("FAIL: td-builder stage0-place could not place a stage0 td-builder: {e}")
-            }
-        })?;
+        let path = crate::stage0::prepared_builder(root, &base)?;
         let tb = base
             .join("store")
             .join(base_of(&path))
@@ -3626,37 +3435,11 @@ impl PlacedStage0 {
     }
 }
 
-/// Run `command` on the gate's own streams, as the shell gates' `exec` did. A
-/// child's exit 69 is the body's exit 69, which stays a tolerated skip only
-/// where the child printed td's provisioning sentinel, because gate-run asks
-/// for both.
-fn run_streamed(mut command: Command, ctx: &str) -> Result<(), String> {
-    command.stdin(Stdio::null());
-    let status = crate::spawn::past_a_busy_program(|| command.status())
-        .map_err(|e| format!("FAIL: {ctx}: cannot spawn: {e}"))?;
-    if status.success() {
-        return Ok(());
-    }
-    let msg = format!("FAIL: {ctx}: exited {status}");
-    if status.code() == Some(td_engine::exit::EXIT_UNPROVISIONED) {
-        return Err(format!("{CHILD_EXIT_69_TAG}{msg}"));
-    }
-    Err(msg)
-}
-
-/// td-recipe-eval placed from the current recipes source, as the shell gates'
-/// `recipe-eval-place` did.
 fn placed_recipe_eval(root: &Path) -> Result<String, String> {
-    crate::stage0::recipe_eval_place(root, &root.join(".td-build-cache/recipe-eval")).map_err(|e| {
-        if e.starts_with(UNPROVISIONED_TAG) {
-            e
-        } else {
-            format!("ERROR: could not build td's Rust recipe evaluator (recipes/ crate): {e}")
-        }
-    })
+    crate::stage0::prepared_evaluator(root, &root.join(".td-build-cache/recipe-eval"))
 }
 
-/// The build phase's prelude: place the stage0 td-builder and td-recipe-eval,
+/// The build phase's prelude checks the prepared stage0 and evaluator,
 /// which the build_gate store primitives reuse. There is no corpus to pre-build,
 /// so a spec reaching it is an error.
 fn build_recipes(root: &Path) -> Result<(), String> {
@@ -3667,7 +3450,7 @@ fn build_recipes(root: &Path) -> Result<(), String> {
     let specs = std::env::var("TD_BUILD_SPECS").map_err(|_| {
         String::from("FAIL: the gate runner passes TD_BUILD_SPECS (empty = prelude only)")
     })?;
-    let s0 = PlacedStage0::place(root)?;
+    let s0 = PlacedStage0::prepared(root)?;
     println!(
         ">> builds run on the td-bootstrapped stage0 td-builder ({}) — compiled from source \
          with the environment's rust",
@@ -3724,7 +3507,7 @@ fn daemon_budget(root: &Path) -> Result<(), String> {
         ">> daemon-budget: the shared build daemon caps concurrent workers across independent \
          submitters"
     );
-    let s0 = PlacedStage0::place(root)?;
+    let s0 = PlacedStage0::prepared(root)?;
     let scratch = fresh_scratch(root, ".daemon-budget-scratch")?;
     let d = scratch.join("d");
     mkdirp(&d)?;
@@ -3808,164 +3591,6 @@ fn daemon_budget(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Split one `gate-crates cargo-cmds` line into argv. The lines hold bare words
-/// and single-quoted words only (`shell_quote` refuses a path with a quote);
-/// anything else a shell would interpret is refused rather than guessed at.
-fn gate_command_words(line: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut quoted = false;
-    for c in line.chars() {
-        if quoted {
-            if c == '\'' {
-                quoted = false;
-            } else {
-                word.push(c);
-            }
-            continue;
-        }
-        match c {
-            '\'' => {
-                quoted = true;
-                started = true;
-            }
-            ' ' => {
-                if started {
-                    words.push(std::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            '"' | '\\' | '$' | '`' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '*' | '?' | '{'
-            | '}' | '!' | '[' | '#' | '~' | '\t' | '\n' => {
-                return Err(format!(
-                    "FAIL: cargo command `{line}` needs a shell (`{c}`)"
-                ));
-            }
-            other => {
-                word.push(other);
-                started = true;
-            }
-        }
-    }
-    if quoted {
-        return Err(format!("FAIL: cargo command `{line}` has an open quote"));
-    }
-    if started {
-        words.push(word);
-    }
-    if words.is_empty() {
-        return Err(String::from("FAIL: an empty cargo command"));
-    }
-    Ok(words)
-}
-
-/// Run `words` with stdout and stderr merged into one pipe, copied both to the
-/// gate log and to `log`, as `2>&1 | tee` did.
-fn run_teed(
-    words: &[String],
-    envs: &[(&str, &str)],
-    log: &mut std::fs::File,
-) -> Result<(), String> {
-    use std::io::{Read, Write};
-    let (program, args) = words
-        .split_first()
-        .ok_or_else(|| String::from("FAIL: an empty cargo command"))?;
-    let (mut reader, writer) =
-        std::io::pipe().map_err(|e| format!("FAIL: pipe for {program}: {e}"))?;
-    let writer_err = writer
-        .try_clone()
-        .map_err(|e| format!("FAIL: pipe for {program}: {e}"))?;
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(writer)
-        .stderr(writer_err);
-    for (k, v) in envs {
-        command.env(k, v);
-    }
-    let mut child = crate::spawn::past_a_busy_program(|| command.spawn())
-        .map_err(|e| format!("FAIL: cannot spawn {program}: {e}"))?;
-    // The parent's copies of the write end go with `command`, so the read
-    // below ends when the child and its descendants close theirs.
-    drop(command);
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut stdout = std::io::stdout();
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("FAIL: reading {program}'s output: {e}")),
-        };
-        let chunk = buf.get(..n).unwrap_or_default();
-        let _ = stdout.write_all(chunk);
-        log.write_all(chunk)
-            .map_err(|e| format!("FAIL: writing the cargo-test log: {e}"))?;
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("FAIL: waiting on {program}: {e}"))?;
-    if !status.success() {
-        return Err(format!("FAIL: `{}` exited {status}", words.join(" ")));
-    }
-    Ok(())
-}
-
-fn cargo_test(root: &Path) -> Result<(), String> {
-    println!(
-        ">> cargo-test: engine crates lint clean (cargo clippy: no panic surface, .get over \
-         indexing, unsafe confined) + td-builder unit tests (cargo test) — offline, guix-free \
-         toolchain (td-builder provision-{{rust,cc}})"
-    );
-    let td = tb()?;
-    let mut locks = Command::new(&td);
-    locks.args(["gate-crates", "locks"]);
-    run_streamed(locks, "td-builder gate-crates locks")?;
-    let rustpath = tb_out(&td, &["provision-rust"], "provision-rust")?;
-    let ccpath = tb_out(&td, &["provision-cc"], "provision-cc")?;
-    let scratch = fresh_scratch(root, ".cargo-test-scratch")?;
-    let home = scratch.join("home");
-    let target = scratch.join("target");
-    mkdirp(&home)?;
-    mkdirp(&target)?;
-    let log_path = scratch.join("out.log");
-    let mut log = std::fs::File::create(&log_path)
-        .map_err(|e| format!("FAIL: create {}: {e}", log_path.display()))?;
-    let cmds = crate::affected::gate_cargo_cmds(root).map_err(|e| format!("FAIL: {e}"))?;
-    let names = crate::affected::gate_crate_names(root)
-        .map_err(|e| format!("FAIL: {e}"))?
-        .join(", ");
-    let path = match std::env::var("PATH") {
-        Ok(p) if !p.is_empty() => format!("{rustpath}:{ccpath}:{p}"),
-        _ => format!("{rustpath}:{ccpath}"),
-    };
-    let home_s = path_str(&home)?;
-    let target_s = path_str(&target)?;
-    let envs = [
-        ("PATH", path.as_str()),
-        ("CARGO_HOME", home_s.as_str()),
-        ("CARGO_TARGET_DIR", target_s.as_str()),
-    ];
-    for line in &cmds {
-        run_teed(&gate_command_words(line)?, &envs, &mut log)?;
-    }
-    drop(log);
-    let bytes =
-        std::fs::read(&log_path).map_err(|e| format!("FAIL: read {}: {e}", log_path.display()))?;
-    if !crate::cargo_test_reported_nonzero_tests(&String::from_utf8_lossy(&bytes)) {
-        return Err("ERROR: cargo test reported no passing tests (vacuous run?)".into());
-    }
-    let _ = std::fs::remove_dir_all(&scratch);
-    println!(
-        "PASS: cargo-test — the engine workspace (builder + recipes + engine) and {names} \
-         satisfy their named dependency policies and lint clean; their unit tests pass \
-         (guix-free toolchain)."
-    );
-    Ok(())
-}
-
 /// `td-builder stage0-place-without-guix EMPTY DEST`: in a private user and
 /// mount namespace of its own, hide /var/guix behind the empty EMPTY, then place
 /// a stage0 into DEST. The mount dies with the namespace, so the verb cannot
@@ -3979,7 +3604,13 @@ pub fn stage0_place_without_guix(args: &[String]) -> ExitCode {
     let empty = empty.as_str();
     let hide = || -> Result<(), String> {
         crate::enter_private_userns()?;
-        std::fs::create_dir_all("/var/guix").map_err(|e| format!("mkdir /var/guix: {e}"))?;
+        // An absent directory already hides the state. Never create a mount
+        // point on the host filesystem, even from a private namespace.
+        match std::fs::symlink_metadata("/var/guix") {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(meta) if meta.is_dir() => {}
+            _ => return Err("cannot establish the state of /var/guix".into()),
+        }
         let src = std::ffi::CString::new(empty).map_err(|e| format!("{empty}: {e}"))?;
         let dest_c = std::ffi::CString::new("/var/guix").map_err(|e| e.to_string())?;
         crate::sys::mount(Some(&src), &dest_c, None, crate::sys::MS_BIND, None)
@@ -4024,7 +3655,20 @@ fn closure_lines(tb: &Path, db: &str, path: &str) -> Result<Vec<String>, String>
         .collect())
 }
 
-fn stage0_cold_start(root: &Path) -> Result<(), String> {
+pub(crate) struct ColdPlacement {
+    scratch: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Drop for ColdPlacement {
+    fn drop(&mut self) {
+        let _ = make_writable(&self.scratch);
+        let _ = std::fs::remove_dir_all(&self.scratch);
+    }
+}
+
+/// Hold the scratch lock until the sandbox has inspected this placement.
+pub(crate) fn prepare_cold_start(root: &Path) -> Result<ColdPlacement, String> {
     println!(
         ">> stage0-cold-start: a COLD stage0 placement works with guix state HIDDEN — same \
          path, same SELF-ONLY closure as the warm guix-host placement; an absent seed dir \
@@ -4032,35 +3676,47 @@ fn stage0_cold_start(root: &Path) -> Result<(), String> {
     );
     // A leftover cold placement would let the cold leg reuse its memo, so the
     // scratch must really be gone, not merely attempted.
+    let hold = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".td-build-cache/.stage0-cold-start.lock"))
+        .and_then(|f| {
+            f.lock()?;
+            Ok(f)
+        })
+        .map_err(|e| format!("lock cold-start scratch: {e}"))?;
     let scratch = root.join(".td-build-cache/stage0-cold-start");
-    if scratch.exists() {
+    if scratch
+        .try_exists()
+        .map_err(|e| format!("inspect cold-start scratch: {e}"))?
+    {
         let _ = make_writable(&scratch);
         std::fs::remove_dir_all(&scratch)
             .map_err(|e| format!("FAIL: cannot clear {}: {e}", scratch.display()))?;
     }
-    mkdirp(&scratch)?;
-    let at = |name: &str| path_str(&scratch.join(name));
+    let placement = ColdPlacement {
+        scratch,
+        _lock: hold,
+    };
+    let scratch = &placement.scratch;
     mkdirp(&scratch.join("empty"))?;
 
     println!(">> warm leg (baseline): place the shared stage0 as every stage0 consumer does");
-    let warm = PlacedStage0::place(root).map_err(|e| {
-        if e.starts_with(UNPROVISIONED_TAG) {
-            e
-        } else {
-            format!("warm stage0 provisioning did not complete: {e}")
-        }
-    })?;
+    let warm = PlacedStage0::prepared(root)?;
     let tbw = &warm.tb;
 
     println!(
-        ">> cold leg (the feature): fresh cache, /var/guix bind-mounted EMPTY in a private \
+        ">> cold leg (the feature): fresh cache, /var/guix absent or hidden in a private \
          mount ns — the placement must need no guix db"
     );
     let cold = scratch.join("cold");
     let cold_s = path_str(&cold)?;
-    let empty_s = at("empty")?;
+    let empty_s = path_str(&scratch.join("empty"))?;
     let mut command = Command::new(tbw);
+    crate::sandbox::die_with_parent(&mut command);
     command
+        .current_dir(root)
         .args(["stage0-place-without-guix", &empty_s, &cold_s])
         .stdin(Stdio::null());
     let out = crate::spawn::past_a_busy_program(|| command.output())
@@ -4068,25 +3724,38 @@ fn stage0_cold_start(root: &Path) -> Result<(), String> {
     let cold_err = String::from_utf8_lossy(&out.stderr).into_owned();
     eprint!("{cold_err}");
     if !out.status.success() {
-        let msg = format!(
-            "cold stage0 placement with /var/guix hidden did not complete ({}): 69 = no \
-             toolchain reachable in the jail (skipped); other = the guix-less cold start is \
-             broken (#313)",
-            out.status
-        );
-        return Err(tag_if_unprovisioned(&out.status, &cold_err, msg));
-    }
-    let cbc = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if warm.path != cbc {
         return Err(format!(
-            "FAIL: cold placement {cbc} != warm placement {} — provenance drift",
-            warm.path
+            "FAIL: cold stage0 placement with Guix hidden exited {}",
+            out.status
         ));
     }
+    let cbc = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    check_cold_identity(&warm.path, &cbc)?;
+    Ok(placement)
+}
+
+fn check_cold_identity(warm: &str, cold: &str) -> Result<(), String> {
+    if cold != warm {
+        return Err(format!(
+            "FAIL: cold placement {cold} != warm placement {warm} — provenance drift"
+        ));
+    }
+    Ok(())
+}
+
+fn stage0_cold_start(root: &Path) -> Result<(), String> {
+    let scratch = root.join(".td-build-cache/stage0-cold-start");
+    let at = |name: &str| path_str(&scratch.join(name));
+    let warm = PlacedStage0::prepared(root)?;
+    let tbw = &warm.tb;
+    let cold = scratch.join("cold");
+    let cbc = crate::stage0::prepared_builder(root, &cold)?;
+    check_cold_identity(&warm.path, &cbc)?;
     let tbc = cold
         .join("store")
         .join(base_of(&cbc))
         .join("bin/td-builder");
+    crate::elf::assert_static(&tbc)?;
     let sent = run_out(&path_str(&tbc)?, &[], "the cold-placed stage0's sentinel")?;
     if sent != "td-builder 0.1.0 ok" {
         return Err(format!("FAIL: cold-placed stage0 sentinel was '{sent}'"));
@@ -4218,11 +3887,8 @@ fn stage0_cold_start(root: &Path) -> Result<(), String> {
         ));
     }
     println!("  [DURABLE self-discrimination] same probe bytes: absent dir → self-only; controlled seed dir → the embedded synthetic ref recorded");
-    let _ = make_writable(&scratch);
-    let _ = std::fs::remove_dir_all(&scratch);
     println!(
-        "PASS: the stage0 placement no longer needs ANY guix state: with /var/guix bind-mounted \
-         empty, a cold stage0 placement runs at the SAME canonical path with the SAME \
+        "PASS: the stage0 placement no longer needs ANY guix state: with /var/guix hidden, a cold stage0 placement runs at the SAME canonical path with the SAME \
          SELF-ONLY builder.db closure as the warm placement (re #469). The reference scan stays \
          load-bearing (a synthetic store path is recorded ONLY when a controlled seed dir \
          holding the matching entry is passed); an absent seed dir still places self-only; \
@@ -4587,11 +4253,11 @@ mod tests {
     #[test]
     fn recipe_check_output_keeps_a_bounded_tail_and_finds_split_sentinels() {
         let mut input = vec![b'x'; 8190];
-        input.extend_from_slice(crate::check_loop::UNPROVISIONED_SENTINEL.as_bytes());
+        input.extend_from_slice(td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes());
         input.extend_from_slice(&vec![b'y'; 64]);
         let captured = capture_check_output(
             input.as_slice(),
-            &[crate::check_loop::UNPROVISIONED_SENTINEL.as_bytes()],
+            &[td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes()],
             128,
         );
         assert!(captured.truncated);
@@ -4629,7 +4295,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let code = crate::check_loop::EXIT_UNPROVISIONED;
-        let sentinel = crate::check_loop::UNPROVISIONED_SENTINEL;
+        let sentinel = td_engine::exit::UNPROVISIONED_SENTINEL;
         // index 1 -> pass, 2 -> fail, 3 -> host gap, repeating.
         let script = dir.join("check");
         std::fs::write(
@@ -4648,9 +4314,7 @@ mod tests {
 
         let work: Vec<(String, usize)> = (1..=9).map(|i| ("spec".to_string(), i)).collect();
         // Started in REVERSE, so the results being in work order is the
-        // pool's doing and not the start order's. No borrowing: gate 325
-        // runs this inside a hosted gate, whose real tokens a test must not
-        // take.
+        // pool's doing. The fixture must never borrow real host tokens.
         let reversed: Vec<usize> = (0..work.len()).rev().collect();
         let got =
             run_recipe_checks_concurrently(&work, &reversed, 4, 0, &script, "e", "s").unwrap();
@@ -4696,7 +4360,7 @@ mod tests {
     }
 
     /// A check that could not run HERE is not a check that passed. All-skipped
-    /// must report the gate's own unprovisioned skip (green would be a gate
+    /// must fail the gate (green would be a gate
     /// asserting nothing), and a partial skip must NAME what was missed —
     /// "ran 25" over 5 silent skips is how a shrinking suite goes unnoticed.
     #[test]
@@ -4707,8 +4371,7 @@ mod tests {
         let (_, v) = recipe_checks_verdict(25, 1, &s(&["a#1"]), 0, &[], &[]);
         assert!(v.unwrap_err().starts_with("FAIL: "));
 
-        // Nothing ran anywhere here → the gate's own tolerated skip, tagged so
-        // `cli` maps it to 69 + sentinel rather than a bare failure.
+        // Nothing ran. Keep the host-gap diagnostic on the failure.
         let (_, v) = recipe_checks_verdict(3, 0, &s(&["a#1", "b#1", "c#1"]), 0, &[], &[]);
         let err = v.unwrap_err();
         assert!(err.starts_with(UNPROVISIONED_TAG), "{err:?}");
@@ -4944,6 +4607,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cold_start_rejects_identity_drift() {
+        assert!(check_cold_identity("/td/store/a", "/td/store/a").is_ok());
+        assert!(check_cold_identity("/td/store/a", "/td/store/b").is_err());
+    }
+
+    #[test]
+    fn recipe_cli_rejects_empty_output_and_broken_dispatch() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_temp::TempDir::new("td-eval-cli").unwrap();
+        let path = dir.join("eval");
+        for (body, error) in [
+            ("exit 0", "empty recipe catalog"),
+            (
+                "if [ \"$1\" = list ]; then echo stem; fi",
+                "produced no JSON",
+            ),
+            ("echo stem", "unexpectedly succeeded"),
+            (
+                "if [ \"$1\" = build-run ]; then exit 1; fi; echo stem",
+                "did not reach",
+            ),
+        ] {
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let got = recipe_cli(path.to_str().unwrap()).unwrap_err();
+            assert!(got.contains(error), "{got}");
+        }
+    }
+
     /// The skip verdict is EVIDENCE, not the exit code alone: a 69 without the
     /// sentinel is some other tool's EX_UNAVAILABLE and must stay a failure, or
     /// a regression hides as "nothing to run here". Runs real children, because
@@ -4954,7 +4647,7 @@ mod tests {
         let dir = _dir_cleanup.join("fixture");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let sentinel = crate::check_loop::UNPROVISIONED_SENTINEL;
+        let sentinel = td_engine::exit::UNPROVISIONED_SENTINEL;
         let code = crate::check_loop::EXIT_UNPROVISIONED;
 
         let write = |name: &str, body: &str| {
@@ -5015,39 +4708,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A native body that shells out to a tool which could not provision a
-    /// toolchain must re-raise that as 69, not 1: `cli` keys off the tag, and
-    /// gate-run keys off the 69, so an untagged message is a hard RED where the
-    /// contract says tolerated skip. Tightness matters as much as the mapping —
-    /// a 69 WITHOUT the sentinel is some other tool's EX_UNAVAILABLE and must
-    /// stay red, or a real regression could hide as a skip.
-    #[test]
-    fn an_unprovisioned_child_is_tagged_but_only_with_the_sentinel() {
-        use std::os::unix::process::ExitStatusExt;
-        let unprov = std::process::ExitStatus::from_raw(crate::check_loop::EXIT_UNPROVISIONED << 8);
-        let other = std::process::ExitStatus::from_raw(1 << 8);
-        let sentinel = crate::check_loop::UNPROVISIONED_SENTINEL;
-
-        let child = format!("no rustc\n{sentinel}\n");
-        let tagged = tag_if_unprovisioned(&unprov, &child, "FAIL: m".into());
-        // Tagged, and the FAIL: lead-in dropped — it is reported as a skip.
-        assert_eq!(
-            tagged.strip_prefix(UNPROVISIONED_TAG),
-            Some("m"),
-            "{tagged:?}"
-        );
-        // A bare 69 with no sentinel is not td's provisioning path.
-        assert_eq!(
-            tag_if_unprovisioned(&unprov, "boom\n", "FAIL: m".into()),
-            "FAIL: m"
-        );
-        // The sentinel alone does not license a skip either.
-        assert_eq!(
-            tag_if_unprovisioned(&other, &child, "FAIL: m".into()),
-            "FAIL: m"
-        );
-    }
-
     #[test]
     fn native_gates_match_cli() {
         // Every NATIVE name must have a `cli` arm (dispatch returns something
@@ -5059,59 +4719,6 @@ mod tests {
         }
         // A non-native name must not claim to be native.
         assert!(!is_native("definitely-not-a-gate"));
-    }
-
-    /// A child's exit 69 is passed through untagged: the body must not print
-    /// td's provisioning sentinel for it, or a bare 69 from an evaluator would
-    /// satisfy gate-run's two-part skip test.
-    #[test]
-    fn a_childs_exit_69_is_passed_through_without_the_sentinel_tag() {
-        let exit = |code: &str| {
-            let mut command = Command::new("sh");
-            command.args(["-c", &format!("exit {code}")]);
-            run_streamed(command, "probe")
-        };
-        let skipped = exit("69").unwrap_err();
-        assert!(skipped.starts_with(CHILD_EXIT_69_TAG), "{skipped}");
-        assert!(!skipped.contains(UNPROVISIONED_TAG), "{skipped}");
-        let failed = exit("3").unwrap_err();
-        assert!(failed.starts_with("FAIL: probe"), "{failed}");
-        assert!(exit("0").is_ok());
-    }
-
-    #[test]
-    fn gate_command_words_split_the_derived_cargo_commands() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let cmds = crate::affected::gate_cargo_cmds(root).unwrap();
-        assert!(!cmds.is_empty());
-        for line in &cmds {
-            let words = gate_command_words(line).unwrap_or_else(|e| panic!("{line}: {e}"));
-            assert!(words.len() >= 2, "{line}: {words:?}");
-            assert!(words.iter().all(|w| !w.contains('\'')), "{line}: {words:?}");
-        }
-        assert_eq!(
-            gate_command_words("cargo test --config 'env.X.value=\"1\"'").unwrap(),
-            ["cargo", "test", "--config", "env.X.value=\"1\""]
-        );
-        assert_eq!(
-            gate_command_words("'/a b/td-builder'  gate-crates names").unwrap(),
-            ["/a b/td-builder", "gate-crates", "names"]
-        );
-        assert_eq!(gate_command_words("x ''").unwrap(), ["x", ""]);
-        for refused in [
-            "cargo test; rm -rf x",
-            "cargo $HOME",
-            "cargo 'open",
-            "cargo test | tee log",
-            "cargo \"x\"",
-            "cargo *",
-            "cargo a{b,c}",
-            "cargo !x",
-            "",
-            "   ",
-        ] {
-            assert!(gate_command_words(refused).is_err(), "{refused:?}");
-        }
     }
 
     #[test]

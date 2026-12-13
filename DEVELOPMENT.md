@@ -89,9 +89,8 @@ save review work: the commit is the review and checkpoint unit.
 
 `td-builder gate-crates allocations` checks production Rust against the
 reviewed inventory in `builder/allocation-debt.tsv`. The cargo-test and
-net-test preflights run it before Cargo, and sandbox gate 325 reaches the
-same check through `gate-crates locks`. Nothing else reads the inventory,
-and it sits outside every staged crate tree, so no recipe key holds it: a
+net-test preflights run it before Cargo. `gate-crates locks` also runs it.
+Nothing else reads the inventory, and it sits outside every staged crate tree, so no recipe key holds it: a
 change to it selects the cargo-test preflight, no crate's legs and no recipe
 check. Inventory growth is a reviewed debt amendment, never a
 routine way to make a guard pass. The allocator contract, scanner limits and
@@ -419,10 +418,13 @@ dependency-free lock roster and the cargo test/clippy commands from it.
 Commit the crate's `Cargo.lock` or the gate reds. A crate wanting
 non-default gating declares it in its own `[package.metadata.td-gate]`; a
 crate that cannot wear the `td-` prefix is an amendment to that discovery
-rule. The in-sandbox gate `builder/src/gate_defs/325-cargo-test.rs` asks
-for the same roster (`td-builder gate-crates`), so one derivation feeds
-both tiers. A crate whose in-sandbox suite differs from the host
-preflight's declares `gate-test-args` beside `test-args`.
+rule. `td-builder gate-crates cargo-cmds` prints the full host command
+list. `test-args` supplies libtest arguments after `--`. A crate may
+also declare `gate-test-args` as a complete additional Cargo test suffix,
+including its own `--` before any libtest arguments. Identical commands
+run once. Distinct commands run in the same crate group and have separate
+verdicts. This keeps binary tests alongside suites that include ignored
+tests or apply name filters.
 
 ## Which libraries build without std
 
@@ -438,7 +440,7 @@ a normal dependency that uses `std` under a Linux or release-only `cfg`.
 Build scripts run with the full host toolchain. Test code is outside
 the production graph. A pass applies to the target and default features
 checked. Each declared library's Cargo group runs the same check in
-branch `ready` and in gate 325.
+branch `ready` and the full host Cargo preflight.
 
 # Code review
 

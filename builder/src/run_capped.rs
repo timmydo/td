@@ -65,9 +65,7 @@ const OVERRIDE_ENV: &str = "TD_RUN_CAPPED_MIB";
 /// `cap_child_data_rlimit` clamps each gate's request to the ambient hard
 /// limit — so capping `cargo run` would silently reduce every 4 GiB compiler
 /// gate body to this ceiling. Reading the file NAME rather than the directory
-/// also survives `--target-dir`, `CARGO_TARGET_DIR` (gate 325 puts every crate
-/// under one shared scratch dir), and a profile that happens to be named
-/// `deps`.
+/// also survives `--target-dir`, `CARGO_TARGET_DIR` and profiles named `deps`.
 ///
 /// The suffix is a convention cargo follows, not a namespace it reserves: a
 /// target named `tool-0123456789abcdef` would match. No target in the tree
@@ -90,7 +88,7 @@ pub fn is_test_artifact(path: &str) -> bool {
 /// The ceiling this invocation should apply, in MiB.
 ///
 /// Selection is by `CARGO_PKG_NAME`, which cargo sets on the runner process,
-/// rather than by the artifact path — under gate 325's shared
+/// because when crates share a
 /// `CARGO_TARGET_DIR` the path holds no crate directory at all. An unset name
 /// takes the default: a missing name caps rather than skips.
 pub fn ceiling_mib(package: Option<&str>, override_value: Option<&str>) -> Result<u64, String> {

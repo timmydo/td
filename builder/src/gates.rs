@@ -27,7 +27,7 @@
 //! mk/gates/*.mk fragments carried, and the compiler enforces the structure a
 //! parser used to check — a malformed gate is a build error, never a mis-run.
 //!
-//! Every gate body is typed Rust, run as `td-builder gate-body <name>` with
+//! Each sandbox gate body is typed Rust, run as `td-builder gate-body <name>` with
 //! cwd = repo root (gate_bodies.rs); no gate carries shell. Output is
 //! buffered per gate
 //! (`--output-sync=target`
@@ -180,10 +180,8 @@ fn load() -> Result<GateSet, String> {
         if def.pools.is_empty() {
             return Err(format!("gate-run: gate `{}` is in no pool", def.name));
         }
-        // Every gate body is typed Rust run as `td-builder gate-body <name>`; a
-        // def with no registered body is a load-time error, so it can never
-        // silently no-op.
-        if !crate::gate_bodies::is_native(def.name) {
+        // The host owns Cargo. Only sandbox gates have gate-body dispatch.
+        if def.name != "cargo-test" && !crate::gate_bodies::is_native(def.name) {
             return Err(format!(
                 "gate-run: gate `{}` has no body in gate_bodies.rs",
                 def.name
@@ -291,6 +289,11 @@ fn derive_graph(set: &mut GateSet, build_gates: &[String]) -> Result<(), String>
     let known: HashSet<String> = set.index.keys().cloned().collect();
     for g in &set.gates {
         for d in &g.deps {
+            if d == "cargo-test" || g.name == "cargo-test" {
+                return Err(
+                    "gate-run: host cargo-test cannot participate in sandbox dependencies".into(),
+                );
+            }
             if !known.contains(d) {
                 return Err(format!(
                     "gate-run: gate `{}` depends on unknown `{d}`",
@@ -310,14 +313,35 @@ fn is_tier_keyword(goal: &str) -> bool {
     matches!(goal, "check" | "check-fast" | "check-engine")
 }
 
-/// Query the same tier/dependency selection the gate runner will execute.
-pub(crate) fn goals_include(goals: &[String], name: &str, disabled: &str) -> Result<bool, String> {
+/// The host uses the same registry, dependencies and disable rules as gate-run.
+#[derive(Default)]
+pub(crate) struct Preparation {
+    pub cargo: bool,
+    pub cold: bool,
+    pub recipes: bool,
+    pub warm: bool,
+    pub sandbox: bool,
+}
+
+pub(crate) fn preparation(goals: &[String], disabled: &str) -> Result<Preparation, String> {
     let set = load()?;
     let selected = expand_goals(&set, goals)?;
-    let (selected, _) = filter_disabled(&set, &selected, disabled);
-    Ok(selected
-        .into_iter()
-        .any(|i| set.gates.get(i).is_some_and(|g| g.name == name)))
+    let (selected, unknown) = filter_disabled(&set, &selected, disabled);
+    if !unknown.is_empty() {
+        eprintln!(
+            "check: TD_CHECK_DISABLE: unknown gate/pool token(s) ignored: {}",
+            unknown.join(", ")
+        );
+    }
+    let includes = |name: &str| set.index.get(name).is_some_and(|i| selected.contains(i));
+    let cargo = includes("cargo-test");
+    Ok(Preparation {
+        cargo,
+        cold: includes("stage0-cold-start"),
+        recipes: includes("recipe-rs"),
+        warm: includes("recipe-checks"),
+        sandbox: selected.len() > usize::from(cargo),
+    })
 }
 
 /// Expand goals including their transitive prerequisites.
@@ -920,71 +944,10 @@ fn hex_nibble(n: u8) -> char {
     char::from(if n < 10 { b'0' + n } else { b'a' + n - 10 })
 }
 
-/// How one gate ended. `Unprovisioned` (the body exited EXIT_UNPROVISIONED, 69)
-/// is a runner-setup gap — no toolchain reachable in this jail — tolerated like a
-/// non-blocking failure but reported as a skip, NOT a red. Any other nonzero exit
-/// is `Failed` (a real regression). (re #469.)
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Passed,
-    Unprovisioned,
     Failed,
-}
-
-/// True iff the finished gate's captured log carries the unprovisioned sentinel
-/// every td-builder `EXIT_UNPROVISIONED` exit prints. Read AFTER `wait()` — the
-/// child is dead and its writes to the log are flushed — so a token its
-/// provisioning path emitted is present. Bytes, not String: a build log routinely
-/// carries non-UTF-8, and a lossy decode must not drop the token.
-fn log_has_unprovisioned_sentinel(log_path: &Path, upto: u64) -> bool {
-    use std::io::Read;
-    let needle = crate::check_loop::UNPROVISIONED_SENTINEL.as_bytes();
-    if needle.is_empty() {
-        return true;
-    }
-    // KMP keeps the sentinel check constant-memory even when a failing gate
-    // emitted a multi-gigabyte log before exit 69. The bounded file handle is
-    // read only through the body-length snapshot, excluding survivor-sweep
-    // diagnostics appended afterwards.
-    let mut prefix = vec![0usize; needle.len()];
-    let mut matched = 0usize;
-    for index in 1..needle.len() {
-        while matched > 0 && needle.get(index) != needle.get(matched) {
-            matched = prefix.get(matched.saturating_sub(1)).copied().unwrap_or(0);
-        }
-        if needle.get(index) == needle.get(matched) {
-            matched = matched.saturating_add(1);
-        }
-        if let Some(slot) = prefix.get_mut(index) {
-            *slot = matched;
-        }
-    }
-    let Ok(file) = std::fs::File::open(log_path) else {
-        return false;
-    };
-    let mut reader = file.take(upto);
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let count = match reader.read(&mut buf) {
-            Ok(0) => return false,
-            Ok(count) => count,
-            Err(_) => return false,
-        };
-        let Some(bytes) = buf.get(..count) else {
-            return false;
-        };
-        for byte in bytes {
-            while matched > 0 && Some(byte) != needle.get(matched) {
-                matched = prefix.get(matched.saturating_sub(1)).copied().unwrap_or(0);
-            }
-            if Some(byte) == needle.get(matched) {
-                matched = matched.saturating_add(1);
-            }
-            if matched == needle.len() {
-                return true;
-            }
-        }
-    }
 }
 
 fn run_gate(
@@ -1303,24 +1266,6 @@ fn run_gate(
         // watchdog's, which suppresses it below. It costs the one /proc walk the
         // drain then repeats, and it is the only thing that connects a stray
         // process to the gate that left it.
-        //
-        // First, though, the log's LENGTH — everything written to it so far.
-        // The unprovisioned sentinel is found by an unanchored search, and
-        // everything written BELOW this point is a survivor's argv, which is
-        // text a gate chose; without a boundary a background process named after
-        // the token would turn a real failure into a tolerated skip. Escaping
-        // cannot close that one, since the token is printable. (The mark is not
-        // "what the body wrote": a survivor holds the log fd too. That is not a
-        // new capability — the body could always print the token itself — so the
-        // boundary is about what this code appends, and nothing more.) The
-        // length rather than the answer because reading the log here would put a
-        // multi-megabyte read and scan on every gate's happy path for a value
-        // only the failing arm ever looks at.
-        //
-        // Fails CLOSED. An unreadable stat leaves no boundary at all, and the
-        // safe direction on this one is a genuine toolchain gap reported as a
-        // red rather than a real regression tolerated as a skip.
-        let body_log_len = std::fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
         let survivors = live_survivors(pgid);
         // On the deadline and RSS arms the watchdog has ALREADY SIGKILLed this
         // group, so what the walk just found is the gate's own children partway
@@ -1469,32 +1414,6 @@ fn run_gate(
                 // the status-derived reporting below: the budget message above
                 // already said what happened, and 137 is a consequence of it.
                 let breached = breached.load(std::sync::atomic::Ordering::Relaxed) || timed_out;
-                // Exit 69 (EX_UNAVAILABLE), NOT a budget kill, AND the gate log
-                // carries the sentinel td's own provisioning path prints: the body
-                // could not provision a toolchain in this jail (re #469). Tolerated
-                // as Unprovisioned, not a red — the host preflight is the
-                // enforcement. Requiring the sentinel keeps the 69 TIGHT: a bare
-                // `exit 69` (a stray EX_UNAVAILABLE from an unrelated tool, or an
-                // accidental exit) has no token and stays a real failure, so a
-                // genuine regression can never masquerade as a skip (Codex review).
-                // Searched only as far as the body's own output reached: the
-                // sweep appends a survivor's argv below that mark, and the
-                // token is printable, so a background process named after it
-                // would otherwise turn this real failure into a tolerated skip.
-                if !breached
-                    && td_engine::exit::host_gap_from_parts(
-                        st.code(),
-                        log_has_unprovisioned_sentinel(log_path, body_log_len),
-                    )
-                {
-                    let _ = writeln!(
-                        logf,
-                        "gate-run: gate {} — SKIPPED (unprovisioned): body exited {} (no toolchain reachable in the loop sandbox)",
-                        g.name,
-                        crate::check_loop::EXIT_UNPROVISIONED
-                    );
-                    return Outcome::Unprovisioned;
-                }
                 if !breached {
                     let _ = writeln!(
                         logf,
@@ -1534,14 +1453,16 @@ fn print_gate_output(name: &str, log_path: &Path, outcome: Outcome, non_blocking
     }
     let verdict = match outcome {
         Outcome::Passed => "PASS",
-        Outcome::Unprovisioned => {
-            "SKIPPED (unprovisioned — no toolchain in the jail; host cargo-test preflight enforces this)"
-        }
         Outcome::Failed if non_blocking => "FAIL (non-blocking — tolerated)",
         Outcome::Failed => "FAIL",
     };
     let _ = writeln!(lock, "[gate-run] {name}: {verdict} ({secs:.1}s)");
     let _ = lock.flush();
+}
+
+/// A newly prepared executable must be tested in this invocation.
+fn reusable_gate(name: &str) -> bool {
+    !matches!(name, "stage0-cold-start" | "recipe-rs" | "cargo-test")
 }
 
 /// The gate verdict journal (`--resume`): a line per gate that passed, per
@@ -1554,13 +1475,33 @@ fn gate_journal(root: &Path) -> crate::verdict_journal::Journal {
 /// recipe-checks gate's unprovisioned sentinel): green, but not the whole
 /// proof, so it is not journaled and a resumed run asks again.
 fn passed_partially(log: &Path) -> bool {
-    use std::io::BufRead;
-    std::fs::File::open(log).is_ok_and(|f| {
-        std::io::BufReader::new(f)
-            .lines()
-            .map_while(Result::ok)
-            .any(|l| l.contains(crate::check_loop::GATES_SKIPPED_SENTINEL))
-    })
+    use std::io::Read;
+    // Gate output can be binary. A read error cannot establish a complete pass.
+    let Ok(mut file) = std::fs::File::open(log) else {
+        return true;
+    };
+    let needle = crate::check_loop::GATES_SKIPPED_SENTINEL.as_bytes();
+    let mut buf = [0u8; 65536];
+    let mut retained = 0;
+    loop {
+        let Some(tail) = buf.get_mut(retained..) else {
+            return true;
+        };
+        let count = match file.read(tail) {
+            Ok(0) => return false,
+            Ok(n) => n,
+            Err(_) => return true,
+        };
+        let len = retained + count;
+        let Some(bytes) = buf.get(..len) else {
+            return true;
+        };
+        if bytes.windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+        retained = len.min(needle.len().saturating_sub(1));
+        buf.copy_within(len - retained..len, 0);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1572,13 +1513,6 @@ enum St {
     /// A non-blocking gate that FAILED: tolerated — it satisfies dependents (like
     /// Done for readiness) and does not red the run, but is reported distinctly.
     SoftFailed,
-    /// A gate whose body could not provision a toolchain in the jail (exit 69,
-    /// re #469): tolerated like SoftFailed (satisfies dependents, does not red),
-    /// but reported as a skip — it did NOT run, so unlike a SoftFailed it stays
-    /// tolerated even when named as the explicit goal (an honest "cannot run
-    /// here", not a silenced failure). Never journaled green (a provisioned host
-    /// must re-run it).
-    Unprovisioned,
 }
 
 struct Sched {
@@ -1719,7 +1653,7 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
             let mut skipped = 0usize;
             for (&i, st) in initial.iter_mut() {
                 let Some(g) = set.gates.get(i) else { continue };
-                if green.contains(&g.name) {
+                if reusable_gate(&g.name) && green.contains(&g.name) {
                     *st = St::Done;
                     println!(
                         "[gate-run] {}: SKIPPED(resume — green for this exact tree)",
@@ -1749,16 +1683,9 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
                 continue;
             }
             let deps = dep_idx.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            // A dep is satisfied when it is Done, SoftFailed, or Unprovisioned (a
-            // tolerated failure/skip must not wedge its dependents as Pending —
-            // e.g. build-recipes skipped for no toolchain must not strand the
-            // store gates, which drive the host-mounted binaries, not a recompile).
             let ready = deps.iter().all(|d| {
                 !s.st.contains_key(d)
-                    || matches!(
-                        s.st.get(d),
-                        Some(St::Done) | Some(St::SoftFailed) | Some(St::Unprovisioned)
-                    )
+                    || matches!(s.st.get(d), Some(St::Done) | Some(St::SoftFailed))
             });
             if !ready {
                 continue;
@@ -1865,22 +1792,14 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
                 if cfg.remove_logs {
                     let _ = std::fs::remove_file(&log_path);
                 }
-                // Only a real, whole PASS is journaled: an Unprovisioned skip,
-                // or a pass with unprovisioned checks inside it, must re-run on
-                // a provisioned host, so neither is recorded green for --resume.
-                if outcome == Outcome::Passed && !partial {
+                if outcome == Outcome::Passed && !partial && reusable_gate(&g.name) {
                     if let Some(key) = tree_key {
                         gate_journal(&cfg.root).record(key, &g.name);
                     }
                 }
                 let mut s = lock_sched(&sched);
-                // Passed → Done. Unprovisioned (exit 69) → tolerated skip. A failing
-                // non-blocking gate SoftFails. All three satisfy dependents and do
-                // NOT set `fail`, so none triggers the fail-fast that stops others;
-                // only a hard Failed reds the run.
                 let new_st = match outcome {
                     Outcome::Passed => St::Done,
-                    Outcome::Unprovisioned => St::Unprovisioned,
                     Outcome::Failed if g.non_blocking => St::SoftFailed,
                     Outcome::Failed => St::Failed,
                 };
@@ -1927,26 +1846,8 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
             soft.join(" ")
         );
     }
-    let unprov = names(St::Unprovisioned);
-    if !unprov.is_empty() {
-        // The leading token is the stable whole-suite signal to grep for: a run
-        // that exits green yet printed this SKIPPED ≥1 gate, so its green is not
-        // a full-suite proof (re #469).
-        eprintln!(
-            "gate-run: {} {} gate(s) SKIPPED — no toolchain reachable in the jail (re #469); \
-             tolerated, the host cargo-test preflight enforces these: {}",
-            crate::check_loop::GATES_SKIPPED_SENTINEL,
-            unprov.len(),
-            unprov.join(" ")
-        );
-    }
-    // Green iff every gate ended Done, Unprovisioned (a tolerated skip — it did
-    // not run, so it stays tolerated even as the explicit goal), or SoftFailed
-    // AND not the explicit goal (issue #377 — a SoftFailed gate that IS the goal
-    // must red the run; one merely along for the ride stays tolerated) — no hard
-    // Failed, none left Pending/Running by fail-fast.
     let green = s.st.iter().all(|(i, st)| match st {
-        St::Done | St::Unprovisioned => true,
+        St::Done => true,
         St::SoftFailed => !cfg.explicit_goals.contains(i),
         St::Failed | St::Pending | St::Running => false,
     });
@@ -2014,6 +1915,7 @@ pub fn cli(args: &[String]) -> ExitCode {
     let mut jobs = host_jobs;
     let mut goals: Vec<String> = Vec::new();
     let mut resume = false;
+    let mut sandbox = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "-j" || a == "--jobs" {
@@ -2038,6 +1940,8 @@ pub fn cli(args: &[String]) -> ExitCode {
             }
         } else if a == "--resume" {
             resume = true;
+        } else if a == "--sandbox" {
+            sandbox = true;
         } else if a == "--list" {
             goals.push("list-gates".to_string());
         } else {
@@ -2090,6 +1994,15 @@ pub fn cli(args: &[String]) -> ExitCode {
         }
     };
 
+    // The host journals each Cargo command. There is no corresponding
+    // sandbox verdict, even when the host selected the full roster.
+    let mut selected = selected;
+    if sandbox {
+        if let Some(i) = set.index.get("cargo-test") {
+            selected.remove(i);
+        }
+    }
+
     // A way to disable gates WITHOUT editing gate definitions: TD_CHECK_DISABLE
     // lists what to skip — bare gate NAMES and/or `pool:<cheap|heavy|fast|
     // engine|parked>` tokens (comma/space separated). gate-run drops the named
@@ -2101,7 +2014,7 @@ pub fn cli(args: &[String]) -> ExitCode {
     let selected = match std::env::var("TD_CHECK_DISABLE") {
         Ok(v) if !v.trim().is_empty() => {
             let (kept, unknown) = filter_disabled(&set, &selected, &v);
-            if !unknown.is_empty() {
+            if !sandbox && !unknown.is_empty() {
                 eprintln!(
                     "gate-run: TD_CHECK_DISABLE: unknown gate/pool token(s) ignored: {}",
                     unknown.join(", ")
@@ -2119,6 +2032,18 @@ pub fn cli(args: &[String]) -> ExitCode {
         }
         _ => selected,
     };
+
+    if !sandbox
+        && selected.iter().filter_map(|i| set.gates.get(*i)).any(|g| {
+            matches!(
+                g.name.as_str(),
+                "cargo-test" | "stage0-cold-start" | "recipe-rs"
+            )
+        })
+    {
+        eprintln!("gate-run: these goals need host preparation, use td-builder check");
+        return ExitCode::FAILURE;
+    }
 
     // Scope the synthetic build-recipes phase to the SELECTED gates' specs:
     // pre-building the whole 18-package corpus to run one gate was the old
@@ -2234,34 +2159,44 @@ pub fn cli(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crypto_preparation_follows_gate_selection_and_disables() {
-        let goals = vec!["check-engine".to_string()];
-        assert!(super::goals_include(&goals, "cargo-test", "").unwrap());
-        assert!(!super::goals_include(&goals, "cargo-test", "cargo-test").unwrap());
-        assert!(!super::goals_include(&goals, "cargo-test", "pool:engine").unwrap());
-        assert!(!super::goals_include(&["check-fast".into()], "cargo-test", "").unwrap());
-        assert!(super::goals_include(&["cargo-test".into()], "cargo-test", "").unwrap());
+    fn host_preparation_follows_gate_selection_and_disables() {
+        let set = load().unwrap();
+        let plan = |name: &str, disabled| preparation(&[name.into()], disabled).unwrap();
+        let full = plan("check", "");
+        assert!(full.cargo && full.cold && full.recipes && full.warm && full.sandbox);
+        for name in ["cargo-test", "recipe-rs", "stage0-cold-start"] {
+            assert!(!set.gates[set.index[name]].non_blocking);
+            assert!(!reusable_gate(name));
+            let off = plan(name, name);
+            assert!(!off.cargo && !off.cold && !off.recipes);
+        }
+        for name in ["check-engine", "cargo-test"] {
+            let engine = plan(name, "");
+            assert!(engine.cargo && !engine.cold && !engine.recipes && !engine.sandbox);
+            assert!(!plan(name, "pool:engine").cargo);
+        }
+        let recipes = plan("recipe-rs", "");
+        assert!(recipes.recipes && recipes.sandbox && !recipes.cold && !recipes.cargo);
+        let cold = plan("stage0-cold-start", "");
+        assert!(cold.cold && cold.sandbox && !cold.recipes && !cold.cargo);
+        let off = plan("check", "pool:heavy");
+        assert!(!off.cargo && !off.cold && !off.recipes);
+        assert!(!plan("check-fast", "").cargo);
     }
 
     use super::*;
 
     #[test]
-    fn unprovisioned_sentinel_search_is_bounded_and_crosses_read_chunks() {
-        let d = tmpdir("sentinel-stream");
+    fn partial_coverage_survives_binary_logs_and_chunk_boundaries() {
+        let d = tmpdir("partial");
         let path = d.join("gate.log");
-        let needle = crate::check_loop::UNPROVISIONED_SENTINEL.as_bytes();
-        let prefix_len = (64usize * 1024).saturating_sub(needle.len() / 2);
-        let mut contents = vec![b'x'; prefix_len];
-        contents.extend_from_slice(needle);
-        contents.extend_from_slice(b" ignored survivor diagnostics");
-        std::fs::write(&path, &contents).unwrap();
-
-        let through_needle = prefix_len.saturating_add(needle.len()) as u64;
-        assert!(log_has_unprovisioned_sentinel(&path, through_needle));
-        assert!(!log_has_unprovisioned_sentinel(
-            &path,
-            through_needle.saturating_sub(1)
-        ));
+        assert!(passed_partially(&path));
+        let mut log = vec![0xff; 65530];
+        std::fs::write(&path, &log).unwrap();
+        assert!(!passed_partially(&path));
+        log.extend_from_slice(crate::check_loop::GATES_SKIPPED_SENTINEL.as_bytes());
+        std::fs::write(&path, log).unwrap();
+        assert!(passed_partially(&path));
     }
 
     /// Re-exec target for `run_gate` under libtest. The production binary has
@@ -2486,9 +2421,9 @@ mod tests {
                 def.name
             );
         }
-        // Every gate, the build-recipes node included, is native: an empty
+        // Every sandbox gate, the build-recipes node included, is native: an empty
         // body and a registered `td-builder gate-body <name>`.
-        for g in &set.gates {
+        for g in set.gates.iter().filter(|g| g.name != "cargo-test") {
             assert!(
                 crate::gate_bodies::is_native(&g.name) && g.body.is_empty(),
                 "{} is not a native gate",
@@ -2762,108 +2697,34 @@ mod tests {
     }
 
     #[test]
-    fn unprovisioned_gate_exit_69_is_tolerated_and_does_not_fail_fast() {
-        // Shape A (re #469): a gate that exits EXIT_UNPROVISIONED (69) — its body
-        // could not provision a toolchain in the jail — is tolerated like a
-        // non-blocking failure WITHOUT the gate being tagged non_blocking, so a
-        // genuine compile regression (any other nonzero) still reds. This is what
-        // lets the in-loop compile gates (cargo-test/recipe-rs/build-recipes)
-        // degrade to a skip post-guix while the host preflight enforces them.
-        //
-        // The 69 is tolerated ONLY when the body ALSO emits the sentinel td's own
-        // provisioning path prints (proof the 69 is a real toolchain gap, not a
-        // stray EX_UNAVAILABLE) — a bare `exit 69` reds, asserted below.
-        let unprov = format!(
+    fn provisioning_failures_block_tiers_and_explicit_goals() {
+        let tagged = format!(
             "echo '{}' >&2; exit 69",
-            crate::check_loop::UNPROVISIONED_SENTINEL
+            td_engine::exit::UNPROVISIONED_SENTINEL
         );
-        let d = tmpdir("unprov");
-        let set = synth(
-            &d,
-            &[
-                // NOT tagged non_blocking — the 69 + sentinel earns tolerance.
-                ("compile", Pool::Cheap, unprov.as_str(), &[]),
-                ("after", Pool::Cheap, "touch {D}/after.ran", &["compile"]),
-                ("indep", Pool::Cheap, "touch {D}/indep.ran", &[]),
-            ],
-        );
-        let sel = expand_goals(&set, &["check-fast".to_string()]).unwrap();
-        assert!(
-            run_selected(&set, &sel, &cfg(&d, 4, None)).unwrap(),
-            "an exit-69 (unprovisioned) gate must not red the run"
-        );
-        assert!(
-            d.join("after.ran").exists(),
-            "a dependent of an unprovisioned (skipped) gate must still run"
-        );
-        assert!(
-            d.join("indep.ran").exists(),
-            "an independent gate must still run"
-        );
-
-        // Contrast: any OTHER nonzero from an untagged gate is a real regression —
-        // it reds and fail-fasts, exactly as before this fix.
-        let d2 = tmpdir("unprov-red");
-        let set2 = synth(
-            &d2,
-            &[
-                ("compile", Pool::Cheap, "exit 1", &[]),
-                ("after", Pool::Heavy, "touch {D}/after.ran", &["compile"]),
-            ],
-        );
-        let sel2 = expand_goals(&set2, &["check".to_string()]).unwrap();
-        assert!(
-            !run_selected(&set2, &sel2, &cfg(&d2, 4, None)).unwrap(),
-            "a non-69 failure from an untagged gate must still red the run"
-        );
-        assert!(
-            !d2.join("after.ran").exists(),
-            "a real (non-69) failure must fail-fast the dependent"
-        );
-
-        // Contrast: exit 69 WITHOUT the sentinel is NOT tolerated — a stray
-        // EX_UNAVAILABLE (or accidental `exit 69`) from code that is not td's
-        // provisioning path reds and fail-fasts, so the 69 tolerance can never be
-        // spoofed by an unrelated failure that merely shares the code (Codex).
-        let d3 = tmpdir("unprov-bare69");
-        let set3 = synth(
-            &d3,
-            &[
-                ("compile", Pool::Cheap, "exit 69", &[]),
-                ("after", Pool::Heavy, "touch {D}/after.ran", &["compile"]),
-            ],
-        );
-        let sel3 = expand_goals(&set3, &["check".to_string()]).unwrap();
-        assert!(
-            !run_selected(&set3, &sel3, &cfg(&d3, 4, None)).unwrap(),
-            "a bare exit-69 with no sentinel must red the run, not be tolerated"
-        );
-        assert!(
-            !d3.join("after.ran").exists(),
-            "a bare (sentinel-less) 69 must fail-fast the dependent"
-        );
-    }
-
-    #[test]
-    fn unprovisioned_gate_named_as_the_explicit_goal_stays_tolerated() {
-        // Unlike a SoftFailed gate (issue #377), an Unprovisioned gate did NOT run
-        // — it could not be provisioned here — so naming it directly
-        // (`td-builder check cargo-test` on a toolchain-less host) reports an honest
-        // skip, not a red. Asking "is this gate green here?" when it cannot run at
-        // all is answered "skipped", never a fabricated failure.
-        let unprov = format!(
-            "echo '{}' >&2; exit 69",
-            crate::check_loop::UNPROVISIONED_SENTINEL
-        );
-        let d = tmpdir("unprov-explicit");
-        let set = synth(&d, &[("compile", Pool::Cheap, unprov.as_str(), &[])]);
-        let sel = expand_goals(&set, &["compile".to_string()]).unwrap();
-        let mut c = cfg(&d, 4, None);
-        c.explicit_goals = explicit_goal_indices(&set, &["compile".to_string()]);
-        assert!(
-            run_selected(&set, &sel, &c).unwrap(),
-            "an unprovisioned gate named directly as the goal stays a tolerated skip"
-        );
+        for body in [tagged.as_str(), "exit 69", "exit 1"] {
+            let d = tmpdir("provision");
+            let set = synth(
+                &d,
+                &[
+                    ("compile", Pool::Cheap, body, &[]),
+                    ("after", Pool::Cheap, "touch {D}/after.ran", &["compile"]),
+                ],
+            );
+            for goal in ["check", "compile"] {
+                let goals = [goal.to_string()];
+                let mut config = cfg(&d, 1, None);
+                config.explicit_goals = explicit_goal_indices(&set, &goals);
+                config.tree_key = Some("tree".into());
+                let selected = expand_goals(&set, &goals).unwrap();
+                assert!(
+                    !run_selected(&set, &selected, &config).unwrap(),
+                    "{goal}: {body}"
+                );
+                assert!(!d.join("after.ran").exists());
+                assert!(gate_journal(&d).read_lines("tree").is_empty());
+            }
+        }
     }
 
     #[test]
@@ -3473,7 +3334,7 @@ mod tests {
         // argv, which is where the token has to stay to be swept up.
         let body = format!(
             "sh -c 'sleep 30; :' '{}' </dev/null >/dev/null 2>&1 & exit 69",
-            crate::check_loop::UNPROVISIONED_SENTINEL
+            td_engine::exit::UNPROVISIONED_SENTINEL
         );
         let set = synth(&d, &[("forger", Pool::Cheap, body.as_str(), &[])]);
         let sel = expand_goals(&set, &["check-fast".to_string()]).unwrap();
@@ -3483,7 +3344,7 @@ mod tests {
         );
         let log = std::fs::read_to_string(d.join("logs/forger.log")).unwrap();
         assert!(
-            !log.contains(crate::check_loop::UNPROVISIONED_SENTINEL),
+            !log.contains(td_engine::exit::UNPROVISIONED_SENTINEL),
             "a detached argv must not forge the body-output sentinel; got:\n{log}"
         );
     }

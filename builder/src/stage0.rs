@@ -32,8 +32,7 @@
 //!   (`ensure_musl_target`) — the source of the `+crt-static` libc.a that
 //!   replaced the retired guix glibc:static pin. NEVER guix/guile. An ABSENT
 //!   toolchain ([`ProvisionErr::Unavailable`]) is `EXIT_UNPROVISIONED` (69) at
-//!   the verb — a tolerated Unprovisioned skip; a RESOLVED-but-unusable one
-//!   ([`ProvisionErr::Broken`]) fails hard (RED), never silenced (re #469).
+//!   the verb. A broken toolchain exits 1. Both fail checks.
 //!
 //! - `bootstrap_stage0` — cargo-compile td-builder from builder/ source for
 //!   [`MUSL_TARGET`] under a CLEARED environment (only the provisioned toolchain
@@ -408,17 +407,8 @@ fn forward_to_stderr(out: &std::process::Output) {
     let _ = err.write_all(&out.stderr);
 }
 
-/// Why [`provision_rust`]/[`provision_cc`] could not return a toolchain. The two
-/// cases map to DIFFERENT exit codes so an in-jail compile gate can tell "nothing
-/// to run here" from "a real failure", instead of silencing both as a skip:
-/// - `Unavailable` — nothing was there to resolve (no `TD_*_HOME`, nothing on
-///   PATH, no rustup). The honest "cannot run here" the loop sandbox hits; a
-///   caller maps it to `EXIT_UNPROVISIONED` (69) so the gate degrades to a
-///   tolerated Unprovisioned SKIP (re #469).
-/// - `Broken` — a toolchain WAS named or found but is unusable (a bad
-///   `TD_*_HOME`, a rustup install/target-add failure, a resolved rust missing
-///   the musl std). An operator error or real regression: it fails hard (non-69)
-///   and REDs, never degrades to a skip.
+/// Missing host tools exit 69. A named but unusable toolchain fails
+/// normally. Neither result satisfies a required check.
 #[derive(Debug)]
 pub(crate) enum ProvisionErr {
     Unavailable(String),
@@ -835,12 +825,7 @@ pub(crate) fn bootstrap_stage0(
     penv: &ProvisionEnv,
     out_dir: &Path,
 ) -> Result<PathBuf, String> {
-    // An ABSENT toolchain is a PROVISIONING gap (re #469): `ProvisionErr::tagged`
-    // carries the UNPROVISIONED_TAG so the stage0-place verb maps it to
-    // EXIT_UNPROVISIONED and a cold compile with no reachable toolchain (e.g.
-    // stage0-cold-start's cold leg in a host-tool-free jail) degrades to
-    // Unprovisioned/tolerated. A RESOLVED-but-broken toolchain is untagged →
-    // FAILURE → the (blocking) bootstrap gate REDs, never a silent skip.
+    // Keep missing tools distinct from a compiler that failed.
     let rustpath = provision_rust(penv).map_err(|e| e.tagged())?;
     let ccpath = provision_cc(penv).map_err(|e| e.tagged())?;
     // A host toolchain may live under a Guix profile. The placed helper's
@@ -868,6 +853,9 @@ pub(crate) fn bootstrap_stage0(
         .env("RUSTC", &rustc)
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
+        // Local ThinLTO embeds scratch-dependent hashes in promoted names.
+        // The store address covers the entire host builder, symbols included.
+        .env("CARGO_PROFILE_RELEASE_LTO", "off")
         .env("HOME", &work)
         .env("CARGO_HOME", work.join("cargo"))
         .env(
@@ -1038,6 +1026,27 @@ fn stage0_memo_hit(meta: &Path, fp: &str, store: &Path, db: &Path) -> Result<Str
         return Err(format!("builder db {} is missing or empty", db.display()));
     }
     Ok(cb.to_string())
+}
+
+fn builder_paths(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        base.join("store"),
+        base.join("builder.db"),
+        base.join(".stage0-meta"),
+    )
+}
+
+/// Gate bodies only consume the placements prepared before entering the sandbox.
+pub(crate) fn prepared_builder(root: &Path, base: &Path) -> Result<String, String> {
+    let (store, db, meta) = builder_paths(base);
+    stage0_memo_hit(&meta, &builder_source_fingerprint(root)?, &store, &db)
+}
+
+pub(crate) fn prepared_evaluator(root: &Path, base: &Path) -> Result<String, String> {
+    recipe_eval_memo_hit(
+        &base.join(".recipe-eval-meta"),
+        &crate::tree_fingerprint(&recipe_eval_fp_roots(root)?)?,
+    )
 }
 
 /// Every path an embed in `files` names (`include_str!`, `include_bytes!`,
@@ -1219,6 +1228,26 @@ pub(crate) fn recipe_eval_place(root: &Path, base: &Path) -> Result<String, Stri
 
 /// Build the evaluator directly; the legacy script is only a CLI entry shim.
 fn build_recipe_eval(root: &Path, base: &Path, penv: &ProvisionEnv) -> Result<PathBuf, String> {
+    let (target_dir, target) = evaluator_cargo(root, base, penv, true)?;
+    let binary = target_dir.join(target).join("release/td-recipe-eval");
+    if !is_exec(&binary) {
+        return Err(format!("evaluator is not executable: {}", binary.display()));
+    }
+    crate::elf::assert_static(&binary)?;
+    Ok(binary)
+}
+
+/// The native workspace preflight doesn't exercise the static control-plane target.
+pub(crate) fn test_recipe_eval(root: &Path, base: &Path) -> Result<(), String> {
+    evaluator_cargo(root, base, &ProvisionEnv::from_env(root), false).map(|_| ())
+}
+
+fn evaluator_cargo(
+    root: &Path,
+    base: &Path,
+    penv: &ProvisionEnv,
+    release: bool,
+) -> Result<(PathBuf, &'static str), String> {
     let rustpath = provision_rust(penv).map_err(|error| error.tagged())?;
     let ccpath = provision_cc(penv).map_err(|error| error.tagged())?;
     let cargo = find_in_path(&rustpath, "cargo").ok_or("no provisioned cargo")?;
@@ -1227,6 +1256,7 @@ fn build_recipe_eval(root: &Path, base: &Path, penv: &ProvisionEnv) -> Result<Pa
     let host = rustc_host_triple(&rustc)?;
     let target = control_plane_target(penv);
     let flags = control_plane_flags(penv, &cc)?;
+    std::fs::create_dir_all(base).map_err(|error| error.to_string())?;
     let base = std::fs::canonicalize(base)
         .map_err(|error| format!("resolve {}: {error}", base.display()))?;
     let target_dir = base
@@ -1235,16 +1265,25 @@ fn build_recipe_eval(root: &Path, base: &Path, penv: &ProvisionEnv) -> Result<Pa
     let home = base.join("home");
     std::fs::create_dir_all(&home)
         .map_err(|error| format!("create evaluator home {}: {error}", home.display()))?;
+    let mut cargo = Command::new(cargo);
     let log_path = base.join("build.log");
-    let log = std::fs::File::create(&log_path)
-        .map_err(|error| format!("create evaluator log {}: {error}", log_path.display()))?;
-    let stderr = log
-        .try_clone()
-        .map_err(|error| format!("clone evaluator log {}: {error}", log_path.display()))?;
-    let status = Command::new(cargo)
+    if release {
+        let log = std::fs::File::create(&log_path)
+            .map_err(|error| format!("create evaluator log {}: {error}", log_path.display()))?;
+        let stderr = log
+            .try_clone()
+            .map_err(|error| format!("clone evaluator log {}: {error}", log_path.display()))?;
+        cargo
+            .args(["build", "--release"])
+            .stdout(log)
+            .stderr(stderr);
+    } else {
+        cargo.arg("test").stderr(Stdio::inherit());
+    }
+    let separator = if penv.search_path.is_empty() { "" } else { ":" };
+    crate::sandbox::die_with_parent(&mut cargo);
+    let output = cargo
         .args([
-            "build",
-            "--release",
             "--offline",
             "--frozen",
             "--target",
@@ -1257,10 +1296,7 @@ fn build_recipe_eval(root: &Path, base: &Path, penv: &ProvisionEnv) -> Result<Pa
         .current_dir(root)
         .env(
             "PATH",
-            format!(
-                "{rustpath}:{ccpath}:{}",
-                std::env::var("PATH").unwrap_or_default()
-            ),
+            format!("{rustpath}:{ccpath}{separator}{}", penv.search_path),
         )
         .env("RUSTC", rustc)
         .env("RUSTC_WRAPPER", "")
@@ -1273,23 +1309,29 @@ fn build_recipe_eval(root: &Path, base: &Path, penv: &ProvisionEnv) -> Result<Pa
             crate::check_memory::build_jobs().to_string(),
         )
         .stdin(Stdio::null())
-        .stdout(log)
-        .stderr(stderr)
-        .status()
-        .map_err(|error| format!("spawn evaluator Cargo build: {error}"))?;
+        .output()
+        .map_err(|error| format!("spawn evaluator Cargo: {error}"))?;
+    let status = output.status;
+    if !release {
+        use std::io::Write;
+        std::io::stdout()
+            .write_all(&output.stdout)
+            .map_err(|_| "cannot write evaluator test output")?;
+        if status.success() && !crate::cargo_test_reported_nonzero_tests(&output.stdout) {
+            return Err("evaluator Cargo test reported no passing tests".into());
+        }
+    }
     if !status.success() {
-        report_evaluator_log_tail(&base.join("build.log"));
-        return Err(format!(
-            "evaluator Cargo build failed ({status}); see {}",
-            base.join("build.log").display()
-        ));
+        let action = if release {
+            eprintln!("evaluator build log: {}", log_path.display());
+            report_evaluator_log_tail(&log_path);
+            "build"
+        } else {
+            "test"
+        };
+        return Err(format!("evaluator Cargo {action} failed ({status})"));
     }
-    let binary = target_dir.join(target).join("release/td-recipe-eval");
-    if !is_exec(&binary) {
-        return Err(format!("evaluator is not executable: {}", binary.display()));
-    }
-    crate::elf::assert_static(&binary)?;
-    Ok(binary)
+    Ok((target_dir, target))
 }
 
 fn report_evaluator_log_tail(path: &Path) {
@@ -1369,9 +1411,7 @@ fn builder_source_fingerprint(root: &Path) -> Result<String, String> {
 /// `store-add-builder`s collide ("File exists").
 pub(crate) fn stage0_place(root: &Path, base: &Path) -> Result<String, String> {
     let penv = ProvisionEnv::from_env(root);
-    let store = base.join("store");
-    let db = base.join("builder.db");
-    let meta = base.join(".stage0-meta");
+    let (store, db, meta) = builder_paths(base);
 
     // Fingerprint the builder source the stage0 is compiled from — reuse only
     // if unchanged. Absolute roots: the caller's cwd must not matter. The
@@ -1806,13 +1846,23 @@ mod tests {
         write_exec(
             &root.join("toolchain/bin/cargo"),
             &format!(
-                "case \"$1\" in build) echo '{}'; exit 69 ;; esac\n",
+                "case \"$1\" in build|test) echo '{}'; exit 69 ;; esac\n",
                 td_engine::exit::UNPROVISIONED_SENTINEL
             ),
         );
         let error = build_recipe_eval(&root, &root, &env).unwrap_err();
         assert!(error.contains("Cargo build failed"), "{error}");
         assert!(!error.starts_with(td_engine::exit::UNPROVISIONED_TAG));
+        let error = evaluator_cargo(&root, &root, &env, false).unwrap_err();
+        assert!(error.contains("Cargo test failed"), "{error}");
+        assert!(!error.starts_with(td_engine::exit::UNPROVISIONED_TAG));
+        write_exec(
+            &root.join("toolchain/bin/cargo"),
+            "echo 'test result: ok. 0 passed; 0 failed'",
+        );
+        assert!(evaluator_cargo(&root, &root, &env, false)
+            .unwrap_err()
+            .contains("no passing tests"));
         let missing = build_recipe_eval(&root, &root, &base_env()).unwrap_err();
         assert!(missing.starts_with(td_engine::exit::UNPROVISIONED_TAG));
         std::fs::remove_dir_all(root).unwrap();
@@ -2070,7 +2120,7 @@ mod tests {
         assert_eq!(provision_rust(&env).unwrap(), rbin.to_string_lossy());
 
         // An EMPTY search path (no rustc/cargo/rustup) is UNAVAILABLE — the
-        // EXIT_UNPROVISIONED (69) / tolerated-skip arm at the verb, distinct from
+        // EXIT_UNPROVISIONED (69) arm at the verb, distinct from
         // a Broken resolved toolchain.
         let env2 = base_env();
         assert!(

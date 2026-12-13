@@ -8,14 +8,13 @@
 //! rationale comments live with each step):
 //!   1. the netns-probe discrimination check,
 //!   2. stage0 provisioning (the guix-free loop-container provider, #294),
-//!   3. the evaluator placement and the warm prelude (source/crate warms),
+//!   3. evaluator placement, selected host checks and source/crate warms,
 //!   4. the sandboxed gate run: TB host-sandbox --expose-cwd --no-daemon
 //!      --store-item-at SRC DEST -- TB gate-run. The sandbox mounts NO store
 //!      directory and NO userland: its one store item is the stage0
 //!      td-builder, bound read-only at its /td/store path, and its PATH names
 //!      only a directory that does not exist. Every gate body is typed Rust
-//!      run by that td-builder; a program it spawns is named by path, or
-//!      found on a PATH the body builds itself (cargo-test's toolchain).
+//!      run by that td-builder. Programs it spawns are named by path.
 //!
 //! (The host-guix == pinned-channel integrity guard that used to run `guix
 //! describe` was removed in #406 — it only warned on drift, so dropping it is
@@ -101,22 +100,7 @@ fn scoped_tree_key(key: &str, scope: Option<&[String]>, defers: bool) -> String 
 /// build verbs raise them too (see `engine_set`).
 use td_engine::exit::{unprovisioned_exit, UNPROVISIONED_TAG};
 
-/// The stderr LOG token every `EXIT_UNPROVISIONED` exit prints (see
-/// [`unprovisioned_exit`]). gate-run reads a finished gate's captured log and
-/// tolerates a 69 as Unprovisioned ONLY when this exact token is present — proof
-/// the 69 came from td's own provisioning path, not a coincidental
-/// EX_UNAVAILABLE from an unrelated tool or an accidental `exit 69`. Distinctive
-/// on purpose so it never collides with build-log noise (Codex review, re #469).
-pub(crate) use td_engine::exit::UNPROVISIONED_SENTINEL;
-
-/// The stable stdout/stderr token for GREEN THAT IS NOT FULL COVERAGE. The gate
-/// runner prints it when a run finishes green with ≥1 gate SKIPPED as
-/// Unprovisioned; a gate that skipped some of its own sub-checks prints it too,
-/// since the property a caller greps for — "this exit 0 did NOT run everything"
-/// — is the same one, and one token for one property beats two that can drift.
-/// A distinct token from the per-gate [`UNPROVISIONED_SENTINEL`], and a STABLE
-/// machine signal rather than FATAL prose — the coupling that broke twice, #268
-/// then #315, is exactly what a stable token avoids.
+/// Partial recipe coverage is visible and never reusable as a full pass.
 pub(crate) const GATES_SKIPPED_SENTINEL: &str = "[td-gates-skipped:re#469]";
 
 /// The two ways a check can end unhappily. `Unprovisioned` is a RUNNER-setup gap
@@ -195,10 +179,12 @@ fn guard_netns_probe() -> Result<(), String> {
 /// (`Unprovisioned`, exit 69: nothing could run here); a toolchain that is
 /// present and fails is `Fatal`.
 fn provision_stage0(root: &Path) -> Result<(String, String), CheckError> {
-    let base = match std::env::var("TD_STAGE0_BASE") {
-        Ok(v) if !v.is_empty() => PathBuf::from(v),
-        _ => root.join(".td-build-cache/stage0"),
-    };
+    let base = root.join(".td-build-cache/stage0");
+    if let Some(other) = std::env::var_os("TD_STAGE0_BASE").filter(|v| !v.is_empty()) {
+        if root.join(other) != base {
+            return Err(fatal("check requires the worktree's .td-build-cache/stage0 for sandbox gates. Unset TD_STAGE0_BASE").into());
+        }
+    }
     let cb = crate::stage0::stage0_place(root, &base).map_err(|e| stage0_place_error(&e))?;
     let placed = Path::new(&cb)
         .file_name()
@@ -208,6 +194,13 @@ fn provision_stage0(root: &Path) -> Result<(String, String), CheckError> {
         return Err(fatal("stage0 provisioning returned no usable $TB").into());
     }
     Ok((tb.display().to_string(), cb))
+}
+
+fn preparation_error(error: String) -> CheckError {
+    match error.strip_prefix(UNPROVISIONED_TAG) {
+        Some(reason) => CheckError::Unprovisioned(fatal(reason)),
+        None => CheckError::Fatal(fatal(&error)),
+    }
 }
 
 /// A stage0_place failure as the loop reports it: the tagged toolchain gap is
@@ -487,7 +480,7 @@ fn host_net_applet(root: &Path, applet: &str, deadline: Option<Instant>) -> Opti
     Some(link)
 }
 
-/// Prepare the admitted crypto/SQLite union before offline host or sandbox Cargo.
+/// Prepare the admitted crypto closure before offline host Cargo.
 pub(crate) fn warm_mail_sources(root: &Path) -> Result<(), String> {
     crate::crypto_build::validate(root)?;
     if vendor_is_complete(root, "td-mta", Some("td-mta/Cargo.lock")) {
@@ -891,7 +884,7 @@ fn built_recipe_eval(root: &Path, placed: Option<&str>) -> Option<PathBuf> {
     executable(&path).then_some(path)
 }
 
-pub fn cli(args: &[String]) -> ExitCode {
+pub fn cli(admission: &td_engine::allocation::Alloc, args: &[String]) -> ExitCode {
     if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
         println!("usage: td-builder check [-j N] [--resume] [GOAL...]");
         println!(
@@ -899,7 +892,7 @@ pub fn cli(args: &[String]) -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    match run(args) {
+    match run(admission, args) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e @ CheckError::Unprovisioned(_)) => {
             eprintln!("{e}");
@@ -912,7 +905,7 @@ pub fn cli(args: &[String]) -> ExitCode {
     }
 }
 
-fn run(args: &[String]) -> Result<i32, CheckError> {
+fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32, CheckError> {
     let root = std::env::current_dir().map_err(|e| fatal(&format!("cannot resolve cwd: {e}")))?;
     if !root.join("tests").is_dir() {
         return Err(fatal("run from the repo root (tests/ not found)").into());
@@ -969,81 +962,62 @@ fn run(args: &[String]) -> Result<i32, CheckError> {
         .into());
     }
     use crate::check_timing::{start, Phase};
-    if integration && goals.is_empty() {
-        let provision = start(Phase::Provision);
-        // The tier alone runs no gate, so it provisions nothing the sandbox
-        // needs: only the evaluator that drives the oracles.
-        let placed =
-            crate::stage0::recipe_eval_place(&root, &root.join(".td-build-cache/recipe-eval"));
-        drop(provision);
-        return integration_tier(&root, placed);
-    }
-    if goals.is_empty() {
+    if !integration && goals.is_empty() {
         goals.push("check".to_string());
     }
 
+    let disabled = std::env::var("TD_CHECK_DISABLE").unwrap_or_default();
+    let listing_only = !goals.is_empty()
+        && goals
+            .iter()
+            .all(|g| matches!(g.as_str(), "list-gates" | "gate-timing-report"));
+    let plan = if listing_only {
+        crate::gates::Preparation::default()
+    } else {
+        crate::gates::preparation(&goals, &disabled)?
+    };
+    if plan.cargo {
+        let _span = start(Phase::Preflight);
+        println!(">> cargo-test: full host preflight");
+        let code = crate::affected::run_preflight(admission, &root, "cargo-test", &[]);
+        if code != 0 {
+            return Ok(code);
+        }
+        println!("PASS: cargo-test — full host preflight");
+    }
+    let eval_base = root.join(".td-build-cache/recipe-eval");
+    if !listing_only && !plan.sandbox {
+        if !integration {
+            return Ok(0);
+        }
+        let provision = start(Phase::Provision);
+        let placed = crate::stage0::recipe_eval_place(&root, &eval_base);
+        drop(provision);
+        return integration_tier(&root, placed);
+    }
     let provision = start(Phase::Provision);
     guard_netns_probe()?;
-
-    // No guix process, no host tool and no userland: the loop PATH is empty,
-    // and gate work is td-builder's typed Rust or a program named by its
-    // absolute store path.
-
-    // Light tiers own no heavy gate — skip the heavy warms + daemon (exactly the
-    // shell prelude's goal scan).
-    let heavy_warm = goals.iter().any(|g| {
-        !matches!(
-            g.as_str(),
-            "check-fast" | "check-engine" | "list-gates" | "gate-timing-report"
-        )
-    });
-
     let (tb, stage0_canon) = provision_stage0(&root)?;
-    // Place the EVALUATOR here too, for the same reason as stage0: the gates run
-    // in the sandbox, which has no toolchain, so a build inside it cannot
-    // succeed. Seeding the memo out here is what lets a warm tree reuse it in
-    // there.
-    //
-    // ONLY a toolchain gap is tolerated. A host that HAS a toolchain and still
-    // fails to build — a recipes regression, a non-static link — must red here:
-    // swallowing it would let the sandbox retry, get 69 for want of a compiler,
-    // and report the regression as a tolerated skip.
-    // ... but a goal that only PRINTS needs no evaluator, and must not pay a
-    // compile — or die on an unrelated fault — to list gates.
-    let listing_only = goals
-        .iter()
-        .all(|g| matches!(g.as_str(), "list-gates" | "gate-timing-report"));
     let placed = if listing_only {
-        Ok(String::new())
+        String::new()
     } else {
-        crate::stage0::recipe_eval_place(&root, &root.join(".td-build-cache/recipe-eval"))
+        crate::stage0::recipe_eval_place(&root, &eval_base).map_err(preparation_error)?
     };
-    if let Err(e) = &placed {
-        match e.strip_prefix(UNPROVISIONED_TAG) {
-            Some(why) => eprintln!(
-                "td-builder check: no td-recipe-eval for the gates — {why} \
-                 (they degrade to their own Unprovisioned skip)"
-            ),
-            None => {
-                return Err(CheckError::Fatal(fatal(&format!(
-                    "could not build td-recipe-eval for the gates ({e})"
-                ))))
-            }
-        }
-    }
     drop(provision);
-    let warm = start(Phase::Warm);
-    // Best-effort and idempotent; the gates that intern these enforce their
-    // presence. Only the heavy tiers have a consumer, and the header warm
-    // resolves (and may build) td-feed before it can tell it has nothing to do.
-    if heavy_warm {
-        warm_td_crate_closure(&root);
+    let cold = if plan.cold {
+        let _span = start(Phase::Preflight);
+        Some(crate::gate_bodies::prepare_cold_start(&root)?)
+    } else {
+        None
+    };
+    if plan.recipes {
+        let _span = start(Phase::Preflight);
+        println!(">> recipe-rs: test recipes for the static control-plane target");
+        crate::stage0::test_recipe_eval(&root, &eval_base).map_err(preparation_error)?;
     }
-    let disabled = std::env::var("TD_CHECK_DISABLE").unwrap_or_default();
-    if !listing_only && crate::gates::goals_include(&goals, "cargo-test", &disabled)? {
-        if let Err(e) = warm_mail_sources(&root) {
-            eprintln!("td-builder check: native mail source preparation: {e}; the cargo gate enforces presence when provisioned");
-        }
+    let warm = start(Phase::Warm);
+    if plan.warm {
+        warm_td_crate_closure(&root);
     }
     // A directory that does not exist, as the derivation jail sets: host-sandbox
     // forwards this PATH, an unset one would forward the host's, and an empty
@@ -1100,9 +1074,8 @@ fn run(args: &[String]) -> Result<i32, CheckError> {
         }
         None => {}
     }
-    if heavy_warm {
-        let eval = placed.as_deref().ok().filter(|p| !p.is_empty());
-        heavy_warms(&root, eval);
+    if plan.warm {
+        heavy_warms(&root, Some(&placed));
     }
 
     drop(warm);
@@ -1131,7 +1104,7 @@ fn run(args: &[String]) -> Result<i32, CheckError> {
         stage0_src,
         stage0_dest,
     ]);
-    argv.extend([s("--"), tb, s("gate-run")]);
+    argv.extend([s("--"), tb, s("gate-run"), s("--sandbox")]);
     argv.extend([s("-j"), jobs.to_string()]);
     if resume {
         argv.push(s("--resume"));
@@ -1152,6 +1125,7 @@ fn run(args: &[String]) -> Result<i32, CheckError> {
         .status()
         .map_err(|e| fatal(&format!("could not start the loop sandbox: {e}")))?;
     drop(gates);
+    drop(cold);
     let code = st.code().unwrap_or(1);
     let _ = std::io::stdout().flush();
     if !integration {
@@ -1166,7 +1140,7 @@ fn run(args: &[String]) -> Result<i32, CheckError> {
         );
         return Ok(code);
     }
-    integration_tier(&root, placed)
+    integration_tier(&root, Ok(placed))
 }
 
 /// The system-level oracles on the host, with the evaluator `placed`: a

@@ -3,9 +3,8 @@
 //!
 //! Two failures look alike from the outside and must never be confused:
 //!
-//! - a HOST gap — nothing here can run the work (no toolchain reachable in the
-//!   loop sandbox). Nothing is wrong with the tree; the run degrades to a
-//!   tolerated skip.
+//! - a HOST gap can explain a missing individual recipe check. It still
+//!   fails host preparation and whole gates.
 //! - a PROVENANCE rejection — the bootstrap graph is unbuildable on EVERY host
 //!   until a rejected input exists as a td recipe output. A real gap in the
 //!   chain, and never a skip.
@@ -34,19 +33,11 @@ pub const EXIT_PROVENANCE_REJECTED: i32 = 78;
 /// caller separate td's own "nothing to run here" from a stray EX_UNAVAILABLE.
 pub const UNPROVISIONED_SENTINEL: &str = "[td-unprovisioned-69:re#469]";
 
-/// The error-string half of the same signal: a control-plane routine (a gate
-/// body, a `provision-*`/`stage0-place` verb) prefixes its `Err` with this when
-/// the failure is a toolchain PROVISIONING gap — no rust/cc reachable in this
-/// jail — rather than a code regression. The verb / gate-body CLI maps a
-/// so-tagged error to [`EXIT_UNPROVISIONED`] so gate-run tolerates it
-/// (Unprovisioned, not RED); the host `cargo-test` preflight is the real per-PR
-/// enforcement (re #469).
+/// Prefix on a provisioning error mapped to `EXIT_UNPROVISIONED` by the CLI.
 pub const UNPROVISIONED_TAG: &str = "UNPROVISIONED: ";
 
 /// Print [`UNPROVISIONED_SENTINEL`] to stderr, then return the process exit code
-/// for a toolchain-provisioning gap. EVERY [`EXIT_UNPROVISIONED`] exit funnels
-/// through here so the log token gate-run keys on and the exit code can never
-/// drift apart.
+/// for a toolchain-provisioning gap.
 pub fn unprovisioned_exit() -> std::process::ExitCode {
     eprintln!("{UNPROVISIONED_SENTINEL}");
     std::process::ExitCode::from(EXIT_UNPROVISIONED as u8)

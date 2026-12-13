@@ -7,6 +7,46 @@ main, share the per-user check host, and record the signals they send.
 Read it when a check ran or did not run unexpectedly, or before changing
 any of these mechanisms.
 
+# Host preparation and sandbox gates
+
+`td-builder check` expands the requested goals and their dependencies and
+applies `TD_CHECK_DISABLE` before preparing the selected gates. The host
+runs compiler work. The gate sandbox gets the worktree, the static stage0
+store item and a PATH pointing at a nonexistent directory. It gets no
+host toolchain. Sandbox gates read the placement under
+`.td-build-cache/stage0` in this checkout. An alternate `TD_STAGE0_BASE`
+is rejected because the sandbox cannot assume access to another cache.
+A request combining host-only goals with integration goes directly to
+the oracles after the host preflight.
+
+* `cargo-test` runs the host Cargo preflight. Plain `check`, `check-engine`
+  and an explicit `cargo-test` request select every workspace and roster
+  command. A branch that already ran the preflight keeps its path-selected
+  commands and reader closure. The preflight enforces allocation and lock
+  policy, formatting, frozen tests and Clippy, native fixtures, offline
+  crypto wrappers and declared no_std checks. The workspace tests must
+  report a positive passing count. Only individual commands get preflight
+  verdicts. No aggregate gate pass can turn a narrowed run into full
+  roster coverage.
+* `stage0-cold-start` makes a fresh placement in a private user and mount
+  namespace, hiding any existing `/var/guix` behind an empty directory.
+  Its canonical path must match the warm placement. Both host stage0
+  builds disable local ThinLTO because LLVM can give promoted symbols
+  different names across build directories. The sandbox checks
+  the cold ELF and sentinel, compares both self-only closures and probes
+  absent, invalid and populated reference-scan seeds and re-placement.
+* `recipe-rs` runs the recipe tests for the static control-plane target
+  with the evaluator build's compiler and linker settings. The tests
+  must report a positive passing count. The sandbox
+  checks the placed release ELF and exercises `list`, `emit` and rejection
+  of an unknown `build-run` target.
+
+These gates are blocking. Host provisioning failures stop the request.
+Exit 69 from a gate follows the same failure rules as any nonzero exit.
+Individual recipe checks can still report genuine host gaps. A partial
+recipe run names them and emits `[td-gates-skipped:re#469]`. The journal
+scans raw log bytes and withholds a pass on that marker or a read error.
+
 # Measuring the check loop
 
 Run the usual `td-builder ready`, `td-builder affected-checks --run` or
@@ -34,7 +74,7 @@ rows from the outside in.
   `cargo_reused` with `cargo_selected` to distinguish warm and cold runs.
   An early failure can leave selected commands unattempted.
 - Inside `targets_ms`, the hosted check reports provisioning of stage0
-  and the evaluator, warming inputs and computing the journal key, then
+  and the evaluator, host work in `preflight_ms`, warming inputs and computing the journal key, then
   `gates_ms` for the sandbox. See the worktree's
   `.td-build-cache/gate-timing/run-*.log` for individual gate spans and
   the recipe-check history below for cache misses. Runs requesting the
@@ -51,8 +91,9 @@ at its environment limit can leave incomplete groups. No check reads it.
 
 ## Gate verdict journal
 
-A gate that already passed on the same content is not run again: `ready`
-gives its `td-builder check` `--resume`, whose journal
+`stage0-cold-start` and `recipe-rs` always inspect the artifacts from
+this run. Neither uses a gate verdict. For the other sandbox gates,
+`ready` gives `td-builder check` `--resume`, whose journal
 (`.td-build-cache/gate-verdicts/`) keys each pass on HEAD's tree, the
 dirty diff and untracked files, the recipe-checks scope, and the bytes of
 the td-builder whose gate bodies ran it. HEAD's tree, not HEAD: no gate
@@ -285,7 +326,7 @@ builder/recipes/engine workspace legs, not every crate's, unless it is
 part of how crate legs are built or checked or runs code only they
 reach: `affected.rs`, the crypto cargo driver, its policy and vendor
 preparation, the native compositor test driver, the check spine, the
-in-sandbox cargo gate, and the test runner's trusted-root path
+Cargo gate declaration, and the test runner's trusted-root path
 (`run_capped.rs`, `test_root.rs`, `sandbox.rs`, `sys.rs`); the list is
 `CRATE_LEG_SOURCES`. Those still take every crate, as does any other
 builder path. Beside a crate the narrowed file still owes its workspace

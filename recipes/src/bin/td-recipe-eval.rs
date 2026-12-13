@@ -171,7 +171,7 @@ fn die(msg: &str) -> ! {
 ///
 /// - a HOST gap (`HOST_GAP`) — nothing here can do the work, e.g. no toolchain
 ///   reachable in the loop sandbox. Exits `EXIT_UNPROVISIONED` and prints the
-///   sentinel, which is what gate-run reads as a tolerated skip.
+///   sentinel so recipe-checks can report an individual host gap.
 /// - a planning-time provenance rejection (`PROVENANCE_REJECTED`) — the
 ///   bootstrap graph cannot be realized with admissible inputs on ANY host (re
 ///   #469). Exits `EXIT_PROVENANCE_REJECTED`. It shared 69 with the host gap

@@ -68,7 +68,7 @@ pub(crate) const PROVENANCE_REJECTED: &str = "provenance rejected: ";
 
 /// The stable in-crate marker for a HOST gap: a child reported that nothing on
 /// THIS machine can do the work. `main` maps an error carrying it to
-/// `EXIT_UNPROVISIONED` + the sentinel, which gate-run tolerates as a skip —
+/// `EXIT_UNPROVISIONED` + the sentinel, which identifies a recipe host gap —
 /// the opposite of [`PROVENANCE_REJECTED`], which no host can fix and which
 /// must never read as one. Like that marker, the prose is in-crate only; the
 /// cross-process contract is the exit code and the sentinel. It must reach

@@ -18,9 +18,7 @@ fn find_in_frags(frags: &str, bin: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
     frags.split(':').filter(|f| !f.is_empty()).find_map(|d| {
         let p = Path::new(d).join(bin);
-        // Require the exec bit, matching stage0::find_in_path and
-        // gate_bodies::find_in_path_frags: a non-executable same-named file
-        // earlier on PATH must not shadow the real tool.
+        // A non-executable file earlier on PATH must not shadow the tool.
         let ok = std::fs::metadata(&p)
             .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
             .unwrap_or(false);

@@ -224,24 +224,26 @@ fn enter_private_userns() -> Result<(), String> {
         .map_err(|e| format!("mount(/ private): {e}"))
 }
 
-fn cargo_test_reported_nonzero_tests(text: &str) -> bool {
+fn cargo_test_reported_nonzero_tests(text: &[u8]) -> bool {
     let marker = "test result: ok. ";
-    text.lines().any(|line| {
-        let Some(rest) = line.split_once(marker).map(|(_, r)| r) else {
-            return false;
-        };
-        let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits == 0 {
-            return false;
-        }
-        let Some(num_s) = rest.get(..digits) else {
-            return false;
-        };
-        let Some(tail) = rest.get(digits..) else {
-            return false;
-        };
-        tail.starts_with(" passed") && num_s.parse::<u64>().is_ok_and(|n| n > 0)
-    })
+    text.split(|b| *b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .any(|line| {
+            let Some(rest) = line.strip_prefix(marker) else {
+                return false;
+            };
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 {
+                return false;
+            }
+            let Some(num_s) = rest.get(..digits) else {
+                return false;
+            };
+            let Some(tail) = rest.get(digits..) else {
+                return false;
+            };
+            tail.starts_with(" passed") && num_s.parse::<u64>().is_ok_and(|n| n > 0)
+        })
 }
 
 fn collect_regular_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -9151,7 +9153,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // daemon, then the sandboxed gate-run. (The drv reproducibility
         // double-build that used to share this verb is `check-drv` now — no
         // argument sniffing.)
-        Some("check") => check_loop::cli(args.get(2..).unwrap_or(&[])),
+        Some("check") => check_loop::cli(&admission, args.get(2..).unwrap_or(&[])),
         Some("gate-crates") => affected::gate_crates_cli(&admission, args.get(2..).unwrap_or(&[])),
         Some("lock") => lock_cli(args.get(2..).unwrap_or(&[])),
         Some("files") => match args.get(2..).filter(|rest| !rest.is_empty()) {
@@ -10928,9 +10930,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
-                    // A tagged provisioning gap (no toolchain in this jail) exits
-                    // 69 so a caller — stage0-cold-start's cold leg — degrades to
-                    // Unprovisioned/tolerated instead of RED (re #469).
                     if let Some(rest) = e.strip_prefix(td_engine::exit::UNPROVISIONED_TAG) {
                         eprintln!("td-builder: stage0-place: unprovisioned — {rest}");
                         td_engine::exit::unprovisioned_exit()
@@ -10969,10 +10968,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // td-builder provision-rust / provision-cc — resolve the SEED build's
         // guix-free toolchain and print a PATH fragment (the Rust port of
         // tools/provision-{rust,cc}.sh; resolution order in stage0.rs). An ABSENT
-        // toolchain (ProvisionErr::Unavailable) exits EXIT_UNPROVISIONED (69) so a
-        // no-toolchain gate degrades to Unprovisioned/tolerated (re #469); a
-        // RESOLVED-but-broken toolchain (::Broken) — or a getcwd failure — is a
-        // hard FAILURE, never a silent skip.
+        // toolchain exits 69. A broken one exits 1. Both fail checks.
         Some("provision-rust") if args.len() == 2 => {
             let run = || -> Result<String, stage0::ProvisionErr> {
                 let root = std::env::current_dir()
@@ -12151,7 +12147,9 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             eprintln!("       td-builder check [GOAL...]             # lazy per-user memory host + sandboxed gate ladder");
             eprintln!("       td-builder gate-run [-j N] [GOAL...]   # the in-sandbox gate scheduler (src/gate_defs/)");
             eprintln!("       td-builder lock <op> ...               # typed lock path extraction/rewrites");
-            eprintln!("       td-builder gate-crates <op> ...        # the derived crate roster gate 325 runs");
+            eprintln!(
+                "       td-builder gate-crates <op> ...        # the host Cargo preflight roster"
+            );
             eprintln!("       td-builder no-std [--manifest-path td-CRATE/Cargo.toml]");
             eprintln!("       td-builder engine-fingerprint          # the engine-source digest the evaluator keys its memos on");
             eprintln!("       td-builder files PATH...");
@@ -12745,10 +12743,10 @@ glibc-x86-64 /td/store/gl-glibc td-recipe-output
     #[test]
     fn cargo_test_needs_a_nonzero_passing_count() {
         assert!(cargo_test_reported_nonzero_tests(
-            "test result: ok. 12 passed; 0 failed"
+            b"test result: ok. 12 passed; 0 failed"
         ));
         assert!(!cargo_test_reported_nonzero_tests(
-            "test result: ok. 0 passed; 0 failed"
+            b"test result: ok. 0 passed; 0 failed"
         ));
     }
 

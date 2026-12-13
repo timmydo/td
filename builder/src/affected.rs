@@ -742,6 +742,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     if p == "builder/src/gate_bodies.rs" {
         sel.add_preflight("cargo-test");
         sel.add_target("check-engine");
+        sel.add_target("stage0-cold-start");
         for g in [
             "store-add",
             "store-add-tree",
@@ -973,8 +974,6 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         // catalog change can affect ANY built package. Run recipe-rs (self-consistency
         // + manifest sync) and the package build gates. (spec-diff retired with the
         // museum tier; the guix-dependence census retired with the guix-oracle gates.)
-        // The cargo-test preflight carries the crate's unit tests + clippy while the
-        // in-loop gates are unprovisionable (re #469).
         sel.add_preflight("shell-syntax");
         sel.add_preflight("cargo-test");
         // A catalog edit can add, retarget, or drop a `local_source`/
@@ -1508,19 +1507,6 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // recipe closure, so unlike the crates above there is no target artifact
     // for recipe-checks to link.
     //
-    // `cargo-test` is the one gate that reaches td-vm at all —
-    // clippy --all-targets, its tests, and
-    // its dependency-free lock, now through the derived roster rather than a
-    // name in its body — and the preflight above covers all three and then
-    // some: it runs the tests with --include-ignored where the gate runs
-    // --bins. The lock guard is now the SAME code in both tiers
-    // (`dependency_free_locks` -> `assert_dependency_free`), so that half is
-    // equal rather than a superset; the suite is what still differs, and in
-    // the safe direction. `check` would add the cheap+heavy pools and
-    // build-recipes on top — the recipe graph, which cannot read a host-side
-    // crate. Bounded means
-    // bounded by what the diff can break; a selection nothing in it inspects is
-    // latency, and latency is what gets a pre-push check skipped.
     if pattern_matches("td-vm/*", p) {
         sel.add_preflight("cargo-test");
         return;
@@ -1536,11 +1522,6 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // These recipe-free shared crates route through their mail reader. Std crates
     // use ordinary Cargo; only the admitted crates use `crypto-cargo`, which
     // enforces pinned manifests, locks, Cargo config and backend features.
-    // The full check added only gate 325's in-sandbox, networkless copy of
-    // those same legs (the host legs are offline too: frozen, with verified
-    // source replacement), a recipe-checks scope no recipe reads (so every
-    // check), and the recipe graph; the portable musl build is its own
-    // command.
     if (p.starts_with("td-crypto/")
         || p.starts_with("td-header/")
         || p.starts_with("td-mime/")
@@ -1600,7 +1581,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
 
     // The editor is a static target recipe with a realized-output check
     // (td-editor-test), so a source edit changes a target artifact: the host
-    // preflight still holds its gate 325 lock/test/clippy obligations, and
+    // preflight holds its lock/test/clippy obligations, and
     // recipe-checks holds the static link and the headless modes. Its staged
     // identity is re-derived live, so no local-source preflight is selected.
     if p.starts_with("td-editor/") && !p.contains("..") {
@@ -2088,6 +2069,16 @@ fn render_cargo_test(cmds: &[String]) -> String {
                     o.push_str(" -- ");
                     o.push_str(args);
                 }
+                let mut tests = crate_tests(cmds, krate);
+                if let (Some(extra), Some(_)) = (tests.next(), tests.next()) {
+                    if let Some((_, suffix)) = extra
+                        .rsplit_once("force=true' ")
+                        .or_else(|| extra.rsplit_once("/Cargo.toml "))
+                    {
+                        use std::fmt::Write;
+                        let _ = write!(o, " [also {suffix}]");
+                    }
+                }
                 if cmds.iter().any(|cmd| {
                     cmd.contains(" gate-crates native-compositor ")
                         && cmd_manifest_crate(cmd) == Some(krate)
@@ -2100,10 +2091,20 @@ fn render_cargo_test(cmds: &[String]) -> String {
     o
 }
 
+fn crate_tests<'a>(
+    cmds: &'a [String],
+    krate: &'a str,
+) -> impl DoubleEndedIterator<Item = &'a String> {
+    cmds.iter().filter(move |c| {
+        (c.starts_with("cargo test ") || c.contains(" gate-crates crypto-cargo test "))
+            && cmd_manifest_crate(c) == Some(krate)
+    })
+}
+
 /// The `--` suffix of `krate`'s own `cargo test` command, if it declared one.
-fn declared_test_args<'a>(cmds: &'a [String], krate: &str) -> Option<&'a str> {
-    cmds.iter()
-        .find(|c| c.starts_with("cargo test ") && cmd_manifest_crate(c) == Some(krate))?
+fn declared_test_args<'a>(cmds: &'a [String], krate: &'a str) -> Option<&'a str> {
+    crate_tests(cmds, krate)
+        .next_back()?
         .split_once(" -- ")
         .map(|(_, args)| args)
 }
@@ -2591,6 +2592,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("builder/src/gate_bodies.rs", "store-ns");
     assert_target!("builder/src/gate_bodies.rs", "check-engine");
     assert_target!("builder/src/gate_bodies.rs", "recipe-rs");
+    assert_target!("builder/src/gate_bodies.rs", "stage0-cold-start");
     assert_target!("builder/src/gate_bodies.rs", "recipe-checks");
     // #460: the four former tests/*.sh gate bodies became native gate_bodies fns.
     assert_target!("builder/src/gate_bodies.rs", "store-native-profile");
@@ -3564,17 +3566,6 @@ pub(crate) fn no_std_cli(admission: &allocation::Alloc, args: &[String]) -> Exit
 
 /// `gate-crates locks|cargo-cmds|names` — the gate roster, derived.
 ///
-/// Gate 325 used to spell this out three times over: a dependency-free lock
-/// check per crate, a clippy line per crate, a `cargo test` line per crate, and
-/// a closing sentence naming them all. That was a fourth hand-kept copy of the
-/// roster `affected.rs` already derives, and it had drifted: td-jail, td-portal
-/// and td-profiler were absent from every one of them, so the in-loop gate
-/// silently did not lint or test three shipped crates.
-///
-/// The script asks for the roster now, so a crate joins the gate by existing —
-/// the same rule the host preflight already follows. Here rather than in
-/// `main.rs` so the dispatch names this module in its arm alone (see
-/// `engine_set`).
 pub(crate) fn gate_crates_cli(
     admission: &td_engine::allocation::Alloc,
     args: &[String],
@@ -3644,7 +3635,7 @@ pub(crate) fn gate_crates_cli(
                 Err(e) => fail(&e),
             }
         }
-        [op] if op == "cargo-cmds" => match gate_cargo_cmds(&root) {
+        [op] if op == "cargo-cmds" => match cargo_test_cmds_all(admission, &root) {
             Ok(cmds) if !cmds.is_empty() => {
                 for cmd in cmds {
                     println!("{cmd}");
@@ -3836,7 +3827,8 @@ fn sort_unique(mut v: Vec<String>) -> Vec<String> {
 /// `td-builder check <targets>`, with the recipe-checks scope on its
 /// environment where the change has one: the same `check_scope` the dry run
 /// printed, over the same paths.
-fn run_self_check(root: &Path, targets: &[String], changed: &[String]) -> i32 {
+fn run_self_check(root: &Path, selection: &Selection, changed: &[String]) -> i32 {
+    let targets = &selection.targets;
     let Ok(me) = std::env::current_exe() else {
         return 1;
     };
@@ -3854,6 +3846,13 @@ fn run_self_check(root: &Path, targets: &[String], changed: &[String]) -> i32 {
         if let Ok(value) = allocation::format_into(&mut buf, format_args!("{id}")) {
             cmd.env(crate::check_timing::ID_ENV, value);
         }
+    }
+    // The branch already ran its path-selected Cargo commands. Don't
+    // request the full roster again or give the narrowed run a gate pass.
+    if selection.preflights.iter().any(|p| p == "cargo-test") {
+        let mut disabled = std::env::var_os("TD_CHECK_DISABLE").unwrap_or_default();
+        disabled.push(" cargo-test");
+        cmd.env("TD_CHECK_DISABLE", disabled);
     }
     // The child's scope is this run's or none: one exported by the caller's
     // shell must not outlive a change that has left the roster.
@@ -4252,7 +4251,8 @@ fn run_cargo_groups_on(
                             println!("affected-checks: running: {cmd}");
                         }
                         let started = std::time::Instant::now();
-                        let (got, output) = run_shell_captured(root, cmd, jobs);
+                        let (status, output) = run_shell_captured(root, cmd, jobs);
+                        let got = cargo_status(cmd, status, &output);
                         {
                             use std::io::Write;
                             let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -4268,6 +4268,12 @@ fn run_cargo_groups_on(
                             let _ = out.write_all(&output);
                             if !output.ends_with(b"\n") {
                                 let _ = writeln!(out);
+                            }
+                            if got != status {
+                                let _ = writeln!(
+                                    out,
+                                    "cargo-test: workspace reported no passing tests"
+                                );
                             }
                             let verdict = match got {
                                 0 => "PASS".to_string(),
@@ -4339,6 +4345,18 @@ fn run_cargo_groups_on(
         }
     }
     0
+}
+
+/// Require positive evidence from the workspace suite before journaling it.
+/// A standalone crate can legitimately contain no tests.
+fn cargo_status(command: &str, status: i32, output: &[u8]) -> i32 {
+    if status == 0
+        && command == "cargo test --frozen --workspace"
+        && !crate::cargo_test_reported_nonzero_tests(output)
+    {
+        return 1;
+    }
+    status
 }
 
 /// What a red of `line` on `tree` records: `fail` there, and on every tree
@@ -4923,9 +4941,6 @@ pub(crate) fn assert_dependency_free(
 ) -> Result<(), String> {
     // An unreadable lock is a failure, not a pass: a guard that answers OK when
     // it cannot see the file is a guard that has silently stopped guarding.
-    // Gate 325 reaches this through `gate-crates locks`, so both tiers fail an
-    // unreadable lock the same way — it used to red on its own
-    // `text count-line-exact`, which no gate calls any more.
     let text = std::fs::read_to_string(root.join(lock))
         .map_err(|e| format!("{lock} could not be read: {e}"))?;
     dependency_free(lock, &text, members)
@@ -5120,12 +5135,8 @@ struct GateCrate {
     /// of the same one, and inheriting it repo-wide would run every crate's
     /// deliberately-ignored tests.
     test_args: Option<String>,
-    /// Extra arguments BEFORE `cargo test`'s `--` separator, for the in-sandbox
-    /// gate leg only. Separate from `test_args` because the two legs want
-    /// different suites from the same crate: the host preflight opts INTO a
-    /// crate's ignored tests, while gate 325 runs inside the guix-free loop
-    /// sandbox, where those tests have no environment to run in. Spelling them
-    /// as one key would silently give one leg the other's suite.
+    /// Additional cargo test suffix, including any libtest separator.
+    /// Coalesce identical commands, keep distinct suites in the same group.
     gate_test_args: Option<String>,
 }
 
@@ -5852,10 +5863,7 @@ fn workspace_members(root: &Path) -> Result<Vec<String>, String> {
 /// where a path dependency points, the lock guard holds each lock to them, and
 /// `--frozen` holds cargo to the lock.
 ///
-/// Gate 325 asserts these too, but it degrades to a tolerated Unprovisioned
-/// SKIP on every host today (re #469) and names this preflight the authoritative
-/// enforcement — so in the only tier that executes, this is where the
-/// applicable dependency policy is checked. Crypto uses exact reviewed pins;
+/// Crypto uses exact reviewed pins;
 /// every other roster closure stays std-only. `--frozen` does not stand in: it
 /// demands that the committed lock RESOLVE, not that it be empty.
 pub(crate) fn dependency_free_locks(root: &Path) -> Result<Vec<(String, LockMembers)>, String> {
@@ -6475,7 +6483,7 @@ fn mapped_paths(root: &Path, roster: &[GateCrate], changed: &[String]) -> Vec<St
 /// its commands and lock guards (`affected.rs`, which `main.rs` dispatches
 /// `gate-crates` to in one line), the crypto admission, its cargo driver
 /// and vendor preparation (`host_bin.rs`), the native compositor test
-/// driver, the check spine with its crypto warm, the in-sandbox cargo gate,
+/// driver, the check spine, the Cargo gate declaration,
 /// and the test runner's trusted-root path (`run_capped.rs`, `test_root.rs`
 /// and the `sandbox.rs` and `sys.rs` it enters), which only crates that
 /// opt in take. A change to one of these takes every crate's legs; any
@@ -6791,6 +6799,14 @@ fn cargo_test_cmds_all(admission: &allocation::Alloc, root: &Path) -> Result<Vec
             cmd.push_str(" -- ");
             cmd.push_str(args);
         }
+        if let Some(args) = &k.gate_test_args {
+            let mut extra = crate_test_command(k)?;
+            extra.push(' ');
+            extra.push_str(args);
+            if extra != cmd {
+                allocation::push_in(admission, &mut out, extra).map_err(|_| String::new())?;
+            }
+        }
         out.push(cmd);
         if k.native_compositor_tests {
             out.push(native_compositor_command(k)?);
@@ -6808,7 +6824,7 @@ fn cargo_test_cmds_all(admission: &allocation::Alloc, root: &Path) -> Result<Vec
 /// moves with each toolchain.
 const CLIPPY_LINT_ARGS: &str = "-- -D unused";
 
-/// The clippy legs both tiers run, workspace first. The admitted crypto
+/// The clippy legs, workspace first. The admitted crypto
 /// crates go through `crypto-cargo`, which denies every warning itself.
 fn clippy_cmds(crates: &[GateCrate]) -> Result<Vec<String>, String> {
     let mut out = vec![format!(
@@ -7059,33 +7075,6 @@ fn format_width(roots: usize) -> usize {
     jobs.min(roots).max(1)
 }
 
-/// The cargo commands gate 325 runs IN the loop sandbox, derived from the same
-/// roster as the host preflight's. The format check is not among them: that
-/// gate's provisioned toolchain promises rustc, cargo and clippy, not rustfmt.
-///
-/// Its test legs are kept apart from `cargo_test_cmds_all`'s, sharing only
-/// `clippy_cmds`: the two run deliberately different suites (see
-/// `GateCrate::gate_test_args`), and the gate lints before it tests so a
-/// coding-rules violation reds before a long test run rather than after it.
-pub(crate) fn gate_cargo_cmds(root: &Path) -> Result<Vec<String>, String> {
-    let crates = discover_gate_crates(root)?;
-    let mut out = clippy_cmds(&crates)?;
-    out.push("cargo test --frozen --workspace".to_string());
-    for k in &crates {
-        let mut cmd = crate_test_command(k)?;
-        if let Some(args) = &k.gate_test_args {
-            cmd.push(' ');
-            cmd.push_str(args);
-        }
-        out.push(cmd);
-        if k.native_compositor_tests {
-            out.push(native_compositor_command(k)?);
-        }
-        add_no_std_command(&allocation::Alloc::UNLIMITED, root, &k.name, &mut out)?;
-    }
-    Ok(out)
-}
-
 fn crate_cargo_command(krate: &GateCrate, action: &str) -> Result<String, String> {
     if crate::crypto_policy::admitted(&krate.name) {
         let binary = std::env::current_exe().map_err(|e| format!("gate executable: {e}"))?;
@@ -7143,7 +7132,7 @@ fn add_no_std_command(
     Ok(())
 }
 
-/// The crate names gate 325 reports, in roster order.
+/// Crate names in roster order.
 pub(crate) fn gate_crate_names(root: &Path) -> Result<Vec<String>, String> {
     Ok(discover_gate_crates(root)?
         .into_iter()
@@ -7151,7 +7140,7 @@ pub(crate) fn gate_crate_names(root: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn run_preflight(
+pub(crate) fn run_preflight(
     admission: &allocation::Alloc,
     root: &Path,
     name: &str,
@@ -7169,19 +7158,8 @@ fn run_preflight(
         "start-bootstrap" => run_shell(root, "sh tests/start.sh"),
         "host-run-entry" => run_shell(root, "sh tests/host-run.sh"),
         "heal-revert" => run_shell(root, "sh tests/heal-revert.sh"),
-        // BOTH engine crates, tests AND clippy: the AGENTS.md deny-lints only
-        // fire under the clippy driver, and the in-loop cargo-test gate (325)
-        // is unreachable while the loop is UNPROVISIONED (re #469) — this
-        // host preflight is the per-PR enforcement in the meantime (review
-        // finding: recipes tests + clippy ran in NO automated per-PR tier).
         "cargo-test" => {
-            // Before any cargo call, and for EVERY lock rather than only the
-            // crate whose path selected this: gate 325 asserts these, and gate
-            // 325 does not run (see `dependency_free_locks`). So a td-sh-only
-            // branch reds here on a td-review lock — deliberate. The claim is
-            // repo-wide, the roster is the same either way, and a guard that
-            // only looks where the diff already pointed is one that never
-            // catches the crate nobody was looking at.
+            // Every lock is checked even for a narrowed command list.
             let locks = match dependency_free_locks(root) {
                 Ok(locks) => locks,
                 Err(e) => {
@@ -7195,21 +7173,12 @@ fn run_preflight(
                     return 1;
                 }
             }
-            // The target-built guest programs ride the SAME preflight: all are
-            // dependency-free pure std, while their static TARGET links ride
-            // recipe-checks. builder + recipes + the shared engine lib are one
-            // cargo workspace, so --workspace lints/tests all three in one
-            // invocation; every `td-*` crate is standalone and rides the
-            // preflight explicitly, discovered rather than listed (the roster
-            // above). td-sh's conformance corpus run is NOT `#[ignore]`d: this
-            // plain `cargo test` runs the whole corpus, so a regression, an
-            // unexpected pass or a stale overlay entry reds the preflight
-            // rather than waiting for a tier nothing runs. td-review goes the
-            // other way: its App-level tests drive a real git repo, are
-            // `#[ignore]`d so the git-less sandbox gate stays honest, and run
-            // HERE through the `test-args` it declares — this preflight is
-            // their only tier.
-            let cmds = match cargo_test_cmds(admission, None, root, changed) {
+            let commands = if changed.is_empty() {
+                cargo_test_cmds_all(admission, root)
+            } else {
+                cargo_test_cmds(admission, None, root, changed)
+            };
+            let cmds = match commands {
                 Ok(cmds) => cmds,
                 Err(e) => {
                     eprintln!("affected-checks: {e}");
@@ -7465,7 +7434,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
     // targets.
     if !sel.targets.is_empty() {
         let _span = start(Phase::Targets);
-        let code = run_self_check(root, &sel.targets, &changed);
+        let code = run_self_check(root, &sel, &changed);
         // EXIT_UNPROVISIONED is the loop's documented "nothing could run
         // here" machine signal. It is explained loudly here but PROPAGATED UNCHANGED —
         // never rewritten to success: the run did not validate the targets,
@@ -10556,7 +10525,7 @@ mod tests {
     fn parallel_rustfmt_names_every_drifted_root_in_order() {
         let probe = Command::new("rustfmt").arg("--version").output();
         if !probe.is_ok_and(|out| out.status.success()) {
-            eprintln!("SKIP: no rustfmt on PATH (the in-sandbox gate)");
+            eprintln!("SKIP: no rustfmt on PATH");
             return;
         }
         let dir = crate::test_temp::TempDir::new("td-fmt-roots").unwrap();
@@ -10619,7 +10588,22 @@ mod tests {
         }
     }
 
-    /// Both preflights start with format. Gate 325's toolchain may lack rustfmt.
+    #[test]
+    fn cargo_status_rejects_vacuous_tests_and_propagates_failures() {
+        let workspace = "cargo test --frozen --workspace";
+        let pass = b"test result: ok. 1 passed; 0 failed";
+        assert_eq!(cargo_status(workspace, 0, pass), 0);
+        assert_eq!(cargo_status(workspace, 69, pass), 69);
+        assert_eq!(cargo_status(workspace, 1, pass), 1);
+        assert_eq!(
+            cargo_status(workspace, 0, b"test result: ok. 0 passed; 0 failed"),
+            1
+        );
+        assert_eq!(cargo_status(workspace, 0, b""), 1);
+        assert_eq!(cargo_status("cargo clippy", 0, b""), 0);
+    }
+
+    /// Both preflights start with format.
     #[test]
     fn the_format_check_runs_first_and_host_side_only() {
         let root = repo_root();
@@ -10633,10 +10617,6 @@ mod tests {
         assert!(gate_command(&allocation::Alloc::UNLIMITED, true)
             .unwrap()
             .starts_with(&format!("{fmt} && ")));
-        assert!(!gate_cargo_cmds(&root)
-            .unwrap()
-            .iter()
-            .any(|c| c.contains("gate-crates fmt")));
     }
 
     /// The format check runs as a group of its own, beside the workspace's
@@ -10665,10 +10645,8 @@ mod tests {
     #[test]
     fn both_crypto_legs_require_the_offline_wrapper() {
         let root = repo_root();
-        for commands in [
-            cargo_test_cmds_all(&root).unwrap(),
-            gate_cargo_cmds(&root).unwrap(),
-        ] {
+        {
+            let commands = cargo_test_cmds_all(&root).unwrap();
             for name in ["td-crypto", "td-mta", "td-tls-provider"] {
                 for action in ["test", "clippy"] {
                     let selected: Vec<_> = commands
@@ -10879,7 +10857,6 @@ mod tests {
         };
         let all = ["td-leaf", "td-other", "td-parent"];
         assert_eq!(checked(cargo_test_cmds_all(&root).unwrap()), all);
-        assert_eq!(checked(gate_cargo_cmds(&root).unwrap()), all);
         let selected = cargo_test_cmds(&root, &["td-leaf/src/lib.rs".into()]).unwrap();
         assert_eq!(checked(selected), ["td-leaf", "td-parent"]);
     }
@@ -11021,7 +10998,7 @@ mod tests {
         // td-review: the workspace suite and its own, nothing else — nobody
         // reads it.
         let review = one("td-review/src/land.rs");
-        assert_eq!(review.len(), 5, "{review:?}");
+        assert_eq!(review.len(), 6, "{review:?}");
         assert_eq!(workspace(&review), 3);
         assert_eq!(names(&review), ["td-review"]);
         let vm = one("td-vm/src/bin/td-vm-registrar.rs");
@@ -11104,6 +11081,7 @@ mod tests {
         // driver. td-sandbox, td-init and td-sh take their PTY from td-pty,
         // not the toolkit, so neither they nor td-boot and td-kexec, which
         // read td-init's console identity, are readers here.
+        // td-review, td-update, td-vm and td-vm-guest also test --bins.
         // The format check rides with the workspace.
         // td-mixer reads the toolkit for its panel, td-desktop for its viewer and
         // td-pdf-view for its window, with its native window case.
@@ -11115,7 +11093,11 @@ mod tests {
             .iter()
             .filter(|name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name).unwrap())
             .count();
-        assert_eq!(comp.len(), 92 + declared, "{comp:?}");
+        let binary_suites = ["td-review", "td-update", "td-vm", "td-vm-guest"];
+        for name in binary_suites {
+            assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
+        }
+        assert_eq!(comp.len(), 92 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11249,7 +11231,7 @@ mod tests {
             ],
         )
         .expect("narrowing");
-        assert_eq!(two.len(), 7, "{two:?}");
+        assert_eq!(two.len(), 8, "{two:?}");
         assert_eq!(names(&two), ["td-review", "td-sh"]);
         // One narrowable path does not license the OTHERS in the same diff.
         assert_eq!(
@@ -12620,7 +12602,7 @@ mod tests {
             .status();
         if !sh.is_ok_and(|s| s.success()) || Command::new("git").arg("--version").output().is_err()
         {
-            eprintln!("SKIP: no sh or no git (the in-sandbox gate)");
+            eprintln!("SKIP: no sh or no git");
             return;
         }
         let _base_cleanup = crate::test_temp::TempDir::new("td-preflight-reuse").unwrap();
@@ -12874,7 +12856,7 @@ mod tests {
             .map(|tree| tree.trim_end().to_string())
             .filter(|tree| git_object_name(tree))
         else {
-            eprintln!("SKIP: no git checkout (the in-sandbox gate)");
+            eprintln!("SKIP: no git checkout");
             return;
         };
         let scratch = crate::test_temp::TempDir::new("td-preflight-delta").unwrap();
@@ -13045,19 +13027,6 @@ mod tests {
     /// the concurrency are what can break.
     #[test]
     fn cargo_groups_run_every_group_and_report_the_first_failure_in_order() {
-        // The stand-ins run through `sh -c`, as the cargo lines do. The
-        // in-sandbox cargo-test gate has no sh (its PATH holds only the
-        // toolchain), so there
-        // every stand-in would fail to spawn and the verdict would be a 1
-        // that proves nothing; the test says so and stops instead.
-        let sh = Command::new("sh")
-            .args(["-c", "true"])
-            .stdin(std::process::Stdio::null())
-            .status();
-        if !sh.is_ok_and(|s| s.success()) {
-            eprintln!("SKIP: no sh on PATH (the in-sandbox gate)");
-            return;
-        }
         let _root_cleanup = crate::test_temp::TempDir::new("td-cargo-groups").unwrap();
         let root = _root_cleanup.join("fixture");
         let _ = std::fs::remove_dir_all(&root);
@@ -13182,25 +13151,19 @@ mod tests {
         assert!(got.is_err(), "a missing gate dir must be an error: {got:?}");
     }
 
-    /// Gate 325 runs the roster, not a list of its own.
-    ///
-    /// The gate used to spell the crates out four times over — a lock check, a
-    /// clippy line, a test line, and a closing sentence — and had drifted three
-    /// crates behind the tree. Its script asks `gate-crates` now, so the only
-    /// thing that can go stale is this derivation.
     #[test]
-    fn the_in_sandbox_gate_runs_every_crate_the_roster_names() {
+    fn the_host_gate_runs_every_crate_the_roster_names() {
         let root = repo_root();
         let names = gate_crate_names(&root).expect("the roster derives");
         assert!(!names.is_empty(), "the roster is empty");
-        let cmds = gate_cargo_cmds(&root).expect("the gate command list derives");
+        let cmds = cargo_test_cmds_all(&root).expect("the gate command list derives");
         for krate in &names {
             let manifest = format!("--manifest-path {krate}/Cargo.toml");
             for driver in ["cargo clippy", "cargo test"] {
                 assert!(
                     cmds.iter()
                         .any(|c| cargo_driver(c, driver) && c.contains(&manifest)),
-                    "gate 325 never runs `{driver}` for {krate}"
+                    "host preflight never runs `{driver}` for {krate}"
                 );
             }
         }
@@ -13210,12 +13173,14 @@ mod tests {
         ] {
             assert!(
                 cmds.iter().any(|c| c == driver),
-                "gate 325 drops `{driver}`"
+                "host preflight drops `{driver}`"
             );
         }
         assert_eq!(
             cmds.len(),
-            2 * (names.len() + 1)
+            1 + 2 * (names.len() + 1) + discover_gate_crates(&root).unwrap().iter().filter(|k| {
+                k.gate_test_args.as_deref().is_some_and(|args| args.strip_prefix("-- ") != k.test_args.as_deref() || k.test_args.is_none())
+            }).count()
                 + names
                     .iter()
                     .filter(
@@ -13228,7 +13193,7 @@ mod tests {
                     .iter()
                     .filter(|k| k.native_compositor_tests)
                     .count(),
-            "clippy/test per crate and workspace, plus declared no_std checks and native tests"
+            "format, clippy/test per crate and workspace, distinct extra suites, no_std and native tests"
         );
         // The declared FLAGS, not just the command's presence. Without this,
         // deleting the `--all-targets` branch leaves every test green while
@@ -13253,42 +13218,28 @@ mod tests {
                 "{}: --all-targets does not follow its declaration: `{clippy}`",
                 k.name
             );
-            let test = cmds
-                .iter()
-                .find(|c| {
-                    cargo_driver(c, "cargo test")
-                        && c.contains(&format!("--manifest-path {}/Cargo.toml", k.name))
-                })
-                .map(String::as_str)
-                .unwrap_or_default();
-            match &k.gate_test_args {
-                Some(args) => assert!(
-                    test.ends_with(args.as_str()),
-                    "{}: declared gate-test-args `{args}` missing from `{test}`",
-                    k.name
-                ),
-                None => assert!(
-                    test.ends_with(if k.trusted_test_root.is_some() {
-                        " --config 'env.TD_TEST_TRUSTED_ROOT.force=true'"
-                    } else {
-                        "/Cargo.toml"
-                    }),
-                    "{}: undeclared arguments appeared in `{test}`",
-                    k.name
-                ),
+            let mut expected = crate_test_command(k).unwrap();
+            let extra = k
+                .gate_test_args
+                .as_ref()
+                .map(|args| format!("{expected} {args}"));
+            if let Some(args) = &k.test_args {
+                expected.push_str(" -- ");
+                expected.push_str(args);
             }
+            let mut tests = crate_tests(&cmds, &k.name);
+            assert_eq!(tests.next_back(), Some(&expected));
+            assert_eq!(tests.next(), extra.as_ref().filter(|cmd| **cmd != expected));
+            assert_eq!(tests.next(), None);
         }
     }
 
-    /// A plain build only warns about dead code; the lint legs must red on it,
-    /// in the host preflight and gate 325 alike. The crypto crates' leg denies
-    /// every warning inside `crypto-cargo` instead.
     #[test]
     fn every_clippy_leg_denies_unused_code() {
         let root = repo_root();
-        let host = cargo_test_cmds_all(&root).expect("the preflight list derives");
-        let gate = gate_cargo_cmds(&root).expect("the gate command list derives");
-        for (tier, cmds) in [("cargo-test preflight", &host), ("gate 325", &gate)] {
+        let cmds = cargo_test_cmds_all(&root).expect("the preflight list derives");
+        {
+            let tier = "cargo-test";
             let clippy: Vec<&String> = cmds
                 .iter()
                 .filter(|c| cargo_driver(c, "cargo clippy"))
@@ -13310,40 +13261,54 @@ mod tests {
             .contains(r#"ifaction=="clippy"{cmd.args(["--all-targets","--","-D","warnings"]);}"#));
     }
 
-    /// The gate leg and the host preflight run deliberately DIFFERENT suites for
-    /// a crate that declares both, and must not inherit each other's.
-    ///
-    /// td-review's App tests drive a real git repo and are `#[ignore]`d: the
-    /// host preflight opts into them, the git-less sandbox gate runs `--bins`.
-    /// One key for both would silently hand one leg the other's suite.
     #[test]
-    fn the_gate_leg_and_the_host_preflight_keep_their_own_test_arguments() {
+    fn rendered_preflight_shows_distinct_libtest_suffixes() {
+        let cmds = [
+            "cargo test --frozen --manifest-path td-demo/Cargo.toml -- --ignored".into(),
+            "cargo test --frozen --manifest-path td-demo/Cargo.toml".into(),
+        ];
+        assert!(render_cargo_test(&cmds).contains("[also -- --ignored]"));
+    }
+
+    #[test]
+    fn distinct_binary_suites_survive_host_filters_and_thread_caps_run_once() {
         let root = repo_root();
-        let gate = gate_cargo_cmds(&root).expect("the gate command list derives");
-        let host = cargo_test_cmds_all(&root).expect("the preflight list derives");
-        let line = |cmds: &[String], krate: &str| {
-            cmds.iter()
-                .find(|c| cargo_driver(c, "cargo test") && c.contains(krate))
-                .cloned()
-                .unwrap_or_default()
-        };
-        for manifest in ["td-review/Cargo.toml", "td-vm/Cargo.toml"] {
-            let gate_line = line(&gate, manifest);
-            let host_line = line(&host, manifest);
-            assert!(
-                gate_line.ends_with("--bins"),
-                "the sandbox gate must run {manifest}'s bins only: `{gate_line}`"
+        let host = cargo_test_cmds_all(&root).unwrap();
+        for name in ["td-forge", "td-review", "td-update", "td-vm", "td-vm-guest"] {
+            let tests: Vec<_> = host
+                .iter()
+                .filter(|cmd| {
+                    cmd.starts_with("cargo test ") && cmd_manifest_crate(cmd) == Some(name)
+                })
+                .collect();
+            assert_eq!(tests.len(), 2, "{name}");
+            assert!(tests.iter().any(|cmd| cmd.ends_with(" --bins")));
+            let args = declared_test_args(&host, name).unwrap();
+            assert_eq!(
+                args,
+                if name == "td-vm" {
+                    "--include-ignored --skip vm_integration_ --skip graphical_integration_"
+                } else {
+                    "--include-ignored"
+                }
             );
-            assert!(
-                host_line.contains("-- --include-ignored"),
-                "the host preflight must opt into {manifest}'s ignored tests: `{host_line}`"
+        }
+        for name in ["td-db", "td-db-server", "td-install", "td-layout"] {
+            assert_eq!(
+                host.iter()
+                    .filter(|cmd| cmd.starts_with("cargo test ")
+                        && cmd_manifest_crate(cmd) == Some(name))
+                    .count(),
+                1
             );
-            assert_ne!(gate_line, host_line);
+            assert!(declared_test_args(&host, name)
+                .unwrap()
+                .starts_with("--test-threads="));
         }
     }
 
     #[test]
-    fn trusted_test_root_is_opt_in_and_both_test_legs_preserve_it() {
+    fn trusted_test_root_is_opt_in() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -13369,10 +13334,8 @@ mod tests {
             )
             .unwrap();
         }
-        for commands in [
-            cargo_test_cmds_all(&root).unwrap(),
-            gate_cargo_cmds(&root).unwrap(),
-        ] {
+        {
+            let commands = cargo_test_cmds_all(&root).unwrap();
             for command in commands {
                 assert_eq!(
                     command.contains("TD_TEST_TRUSTED_ROOT"),
@@ -13409,7 +13372,7 @@ mod tests {
     }
 
     #[test]
-    fn native_compositor_tests_follow_metadata_in_both_legs_without_widening_consumers() {
+    fn native_compositor_tests_follow_metadata_without_widening_consumers() {
         let prefix = "[package.metadata.td-gate]\nnative-compositor-tests = true\n";
         let feature = "native-compositor-fixture-feature";
         assert_eq!(
@@ -13451,8 +13414,6 @@ mod tests {
                 .collect()
         };
         let host = native(cargo_test_cmds_all(&root).unwrap());
-        let gate = native(gate_cargo_cmds(&root).unwrap());
-        assert_eq!(host, gate);
         let declared: Vec<_> = roster
             .iter()
             .filter(|k| k.native_compositor_tests)
@@ -13546,11 +13507,11 @@ mod tests {
         // All three keys, with the trailing comments these manifests write.
         // `test-args` and `gate-test-args` are read INDEPENDENTLY: they land on
         // different argument planes (after `--` and before it) and feed
-        // different tiers, so one must never be taken as the other's default.
+        // distinct test invocations when the resulting arguments differ.
         let full = "[package.metadata.td-gate]\n\
                     clippy-all-targets = true # lints test targets too\n\
                     test-args = \"--include-ignored\" # the host preflight's tier\n\
-                    gate-test-args = \"--bins\" # the sandbox gate's\n";
+                    gate-test-args = \"--bins\" # the additional suite\n";
         let got = parse_gate_crate("td-x", full).expect("declared");
         assert!(got.clippy_all_targets);
         assert_eq!(got.test_args.as_deref(), Some("--include-ignored"));
@@ -14009,9 +13970,7 @@ mod tests {
         assert!(seen > 1, "the tree scan found {seen} td-* crates");
     }
 
-    /// Gate 325 asserts these lock shapes and does not run (re #469), so this
-    /// preflight check is what actually stands between the crates and a
-    /// dependency. It has to red on both shapes.
+    /// Reject both forms of undeclared dependency.
     #[test]
     fn the_dependency_free_guard_reds_on_a_crate_and_on_a_source_line() {
         let lock = "td-review/Cargo.lock";
@@ -14510,7 +14469,7 @@ mod tests {
     /// two halves to each other. It cannot fail while both come from a single
     /// scan — which is the point: it is what reds if a later filter is added to
     /// one and not the other. It caught a real drift when the two WERE
-    /// hand-written copies, and gate 325's own hand-written list still is one.
+    /// hand-written copies.
     #[test]
     fn every_crate_the_preflight_tests_has_its_lock_guarded() {
         let locks = gate_locks();
@@ -14539,9 +14498,7 @@ mod tests {
     /// The check above runs commands → locks, so a crate could be added to the
     /// lock roster with no command and stay silent: its lock is asserted
     /// dependency-free while nothing ever compiles it, which is a crate that
-    /// only APPEARS to be checked. `td-install` landed exactly that way — the
-    /// gate-file lines were correct and inert, because the in-loop `cargo-test`
-    /// gate is unprovisioned and this preflight is what actually runs.
+    /// only APPEARS to be checked.
     ///
     /// Both halves are required per crate: `cargo test` alone leaves the
     /// AGENTS.md deny-lints unenforced, since they only fire under the clippy
@@ -14807,7 +14764,7 @@ mod tests {
                 "  td-review/src/land.rs",
                 "",
                 "Selected checks:",
-                "  rustfmt --check (every Rust file) + cargo test + clippy --frozen --workspace (builder/recipes/engine) + --manifest-path td-review/Cargo.toml -- --include-ignored",
+                "  rustfmt --check (every Rust file) + cargo test + clippy --frozen --workspace (builder/recipes/engine) + --manifest-path td-review/Cargo.toml -- --include-ignored [also --bins]",
                 "  td-builder check check recipe-checks",
                 "  recipe-checks scope: td-review/src/land.rs (TD_CHECK_SCOPE on the command above)",
                 defers,

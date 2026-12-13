@@ -161,8 +161,8 @@ since td ships no util-linux `prlimit`.
 
 A standalone `td-*` roster crate may declare `trusted-test-root = true` in its
 `[package.metadata.td-gate]`, or `trusted-test-root = "private"` for the
-mode-0755 root and mode-0700 `/tmp` described below. Both derived cargo-test
-command lists force `TD_TEST_TRUSTED_ROOT=1` (or `private`) for that
+mode-0755 root and mode-0700 `/tmp` described below. All derived test
+commands force `TD_TEST_TRUSTED_ROOT=1` (or `private`) for that
 invocation; Clippy, other crates and ordinary `cargo run` are unchanged.
 To exercise the same fixture directly, use
 `TD_TEST_TRUSTED_ROOT=1 cargo test --manifest-path CRATE/Cargo.toml`, or
@@ -230,8 +230,8 @@ must supply an identifiable trusted path or the optional endpoint refuses.
 # Native compositor test platform
 
 A roster crate declaring `native-compositor-tests = true` in its gate
-metadata adds a native process-test command to both the host preflight and
-gate 325. It requires the discovered `td-compositor` crate. The command is
+metadata adds a native process-test command to the host Cargo preflight.
+It requires the discovered `td-compositor` crate. The command is
 attributed to the consumer for affected-check narrowing: a consumer change builds its compositor test tool. The editor file
 publisher also reaches the agent recipe and the agent's Cargo readers. For the cargo narrowing, compositor changes select
 declared native-test consumers as readers even without shared source files.
@@ -274,8 +274,7 @@ passing libtest summary from this invocation. Embedded diagnostic markers
 do not count; a later zero or malformed summary retires earlier evidence.
 This parses the test harness's output, not adversarial executable output.
 Its streamed stdout is bounded to four MiB and 64 KiB per line; stderr is
-inherited. Gate-run supplies its existing wall-clock deadline inside gate
-325. Direct and host-preflight invocations have no total elapsed-time
+inherited. Direct and host-preflight invocations have no total elapsed-time
 limit. Hosted runs retain check-host memory/client-loss cancellation and
 descendant containment; the direct command is not automatically hosted.
 On normal completion or error the wrapper reaps its Cargo child and removes

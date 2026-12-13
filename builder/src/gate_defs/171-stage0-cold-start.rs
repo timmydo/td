@@ -33,9 +33,8 @@
 //! path records NO ref with the seed dir absent and DOES record it when a controlled seed
 //! dir holding the matching entry is passed — the readdir candidate source drives the scan.
 //!
-//! The full guix-less VM run on a host with no guix at all is the arc this unblocks;
-//! this gate pins its cold-start contract inside the loop,
-//! where a guix host can still A/B the warm baseline.
+//! The host prepares the cold placement in a private mount namespace. The
+//! sandbox runs the placed builder and checks its closure and reference scan.
 
 use crate::gates::{GateDef, Pool};
 
@@ -46,6 +45,6 @@ pub fn gate() -> GateDef {
         needs: &[],
         build_gate: false,
         specs: &[],
-        non_blocking: true,
+        non_blocking: false,
     }
 }
