@@ -908,17 +908,17 @@ query search_unprepared_in(account bytes(16), mailbox bytes(16),
 -- write_blob, the thread, email, authentication, receipt recipients,
 -- membership, anchor, mailbox and change rows, the usage and the
 -- sequence. Here td-mta reads account_state, selection_state,
--- account_usage, role_mailboxes, thread_anchor and mailbox_list (Junk's
--- free name) in a snapshot and sends one Txn: a receive_deliver call
--- an account, then, once for every account the message reached, the
--- calls its optional rows need (receive_summaries,
--- receive_interpretations, receive_authentication, a receive_signature
--- a DKIM signature). A fanout of 16 accounts takes at most 23 calls. A
--- quota refusal aborts the Txn, and td-mta starts over from a new
--- snapshot, moving the refused account to its failure notice
--- (postgres_failure_notice, not here), as publish_body decides under
--- its locks. receive holds no device, so receive_deliver carries its
--- own guards instead of publish_begin.
+-- account_usage, role_mailboxes, thread_anchor and
+-- receive_mailbox_names (Junk's free name) in a snapshot and sends one
+-- Txn: a receive_deliver call an account, then, once for every account
+-- the message reached, the calls its optional rows need
+-- (receive_summaries, receive_interpretations, receive_authentication,
+-- a receive_signature a DKIM signature). A fanout of 16 accounts takes
+-- at most 23 calls. A quota refusal aborts the Txn, and td-mta starts
+-- over from a new snapshot, moving the refused account to its failure
+-- notice (postgres_failure_notice, not here), as publish_body decides
+-- under its locks. receive holds no device, so receive_deliver carries
+-- its own guards instead of publish_begin.
 
 -- role_mailbox's `SELECT id,changed FROM td_mta.mailboxes WHERE
 -- account=$1 AND role=$2 ORDER BY id LIMIT 2` (Inbox and Junk), and
@@ -930,6 +930,25 @@ query role_mailboxes(account bytes(16), role text(64))
     select id, changed from mailboxes
     where account = $account and role = $role
     order by key limit 2 scan 257
+}
+
+-- junk::destination's `WITH folders AS MATERIALIZED (SELECT
+-- parent_id,name FROM td_mta.mailboxes WHERE account=$1 LIMIT $2) ..
+-- SELECT name FROM names WHERE (SELECT count(*) FROM folders) < $2 AND
+-- NOT EXISTS (.. f.parent_id IS NULL AND f.name=names.name) ORDER BY n
+-- LIMIT 1`, $2 MAX_MAILBOXES (256): the account's folders, from which
+-- td-mta counts them (256 is full: the Inbox takes the message) and
+-- takes the first of `Junk`, `Junk (2)` .. `Junk (256)` no top-level
+-- folder names. An account holds at most 256 mailboxes, so the walk
+-- is whole. The columns are those service.rs's receive grant selects
+-- on mailboxes (`SELECT (account,id,name,parent_id,role,changed)`),
+-- which mailbox_list's sort_order and subscribed are not; relay and
+-- migadu select no name.
+query receive_mailbox_names(account bytes(16))
+        for frontend, receive, owner {
+    select id, name, parent_id, changed from mailboxes
+    where account = $account
+    order by key limit 256
 }
 
 -- postgres_publication::select_thread, one message id a query:
@@ -1456,6 +1475,26 @@ query thread_members(account bytes(16), threads [bytes(16); 15])
             on e.account = t.account and e.thread_id = t.id
     where t.account = $account and t.id in $threads
     limit 15
+}
+
+-- apply_ids's `SELECT NOT EXISTS(SELECT 1 FROM td_mta.emails WHERE
+-- account=$1 AND blob_id=ANY($2::bytea[]) AND changed>$3)`, $2 the
+-- destroyed emails' blobs, $3 the old sequence: the first email, in
+-- emails_blob order, that names one of them and changed past it, any
+-- of which is Integrity. In the snapshot no row is past its sequence,
+-- so a row here is corruption, as under PostgreSQL's lock. One query
+-- takes a batch's 256 blobs as 256 probes of emails_blob. Its visits
+-- are an entry and its row for each email of those blobs and an end
+-- for each probe (rule 4's 2N + P): a healthy batch of one email a
+-- blob is 768, one page; nothing bounds the emails sharing a blob, so
+-- a page cut at 4,096 continues by token across the probes, and the
+-- limit stops at the first offender.
+query destroy_blob_emails(account bytes(16), blobs [bytes(16); 256],
+                          old u64)
+        for frontend, owner {
+    select blob_id from emails using emails_blob
+    where account = $account and blob_id in $blobs and changed > $old
+    limit 1 scan 4096
 }
 
 -- The `WITH removed_memberships AS (DELETE ..), removed_keywords AS
@@ -6763,12 +6802,13 @@ command search_drop(epoch bytes(16), account bytes(16), blob bytes(16))
 -- by submission_routes_destination; the open test is an exists, so it
 -- filters before the limit. Its other disjuncts are 4d's
 -- notice_candidates from all zeros (`completed_at IS NOT NULL AND
--- notification=1`) and route_active_attempt (`AND active`), read in
--- the same snapshot between check_locked's two samples; td-mta ORs the
--- three. An account holds at most 10,000 submissions, an index entry
--- and its row each, so the walk is whole at 20,001 visits (the exists'
--- gets are its own lookups); a page cut by its storage reads continues
--- by token.
+-- notification=1`) and route_active_attempt (`.. AND destination=$3
+-- AND active`: td-mta compares the returned destination with the
+-- binding's), read in the same snapshot between check_locked's two
+-- samples; td-mta ORs the three. An account holds at most 10,000
+-- submissions, an index entry and its row each, so the walk is whole
+-- at 20,001 visits (the exists' gets are its own lookups); a page cut
+-- by its storage reads continues by token.
 query route_open_submission(account bytes(16), route text(64),
                             destination bytes(32))
         for frontend, relay, migadu, owner {

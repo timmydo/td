@@ -3,7 +3,9 @@
 //! read, each held to a model written from the PostgreSQL code it
 //! replaces (postgres_summary_backfill, postgres_search_prepare,
 //! postgres_search::store, postgres_blob_scrub, postgres_blob_audit,
-//! postgres_delivery_body).
+//! postgres_delivery_body); and the two reads the completeness sweep's
+//! recheck found without a statement a role may run (junk::destination's
+//! free name, apply_ids's shared-blob check).
 
 use super::exec::*;
 use super::hard::SEED2;
@@ -30,6 +32,24 @@ command s9_named(account bytes(16), ids [bytes(16); 1024]) for owner {
             values ($account, x, x, x'5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', 1, 2,
                 1);
     }
+}
+command s9_emails(account bytes(16), blob bytes(16), changed u64,
+                  ids [bytes(16); 1024]) for owner {
+    insert threads (account, id, changed)
+        values ($account, x'5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', 1)
+        on conflict ignore;
+    for x in $ids {
+        insert emails (account, id, blob_id, thread_id, received_at, origin,
+                changed)
+            values ($account, x, $blob, x'5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a', 1,
+                2, $changed);
+    }
+}
+command s9_mailbox(account bytes(16), id bytes(16), name text(1024),
+                   parent bytes(16)?) for owner {
+    insert mailboxes (account, id, name, parent_id, role, sort_order,
+            subscribed, changed)
+        values ($account, $id, $name, $parent, null, 0, true, 3);
 }
 command s9_select(version bytes(16), content blob) for owner {
     insert config_versions (id, length, checksum, content)
@@ -2452,5 +2472,270 @@ fn the_relay_s_idle_check_is_postgres_s() {
             x.3 = true;
         }
         check(m, e, &subs, [true, true, false]);
+    });
+}
+
+// ---- the sweep's closures: Junk's free name, a destroy's shared blobs ----
+
+/// One folder: id, parent, name.
+type Folder = (Vec<u8>, Option<Vec<u8>>, String);
+
+/// junk::destination's choice over an account's folders: none at
+/// MAX_MAILBOXES (256), else the first of `Junk`, `Junk (2)` ..
+/// `Junk (256)` no top-level folder names.
+fn junk_name<'a>(folders: impl Iterator<Item = (bool, &'a str)> + Clone) -> Option<String> {
+    if folders.clone().take(256).count() >= 256 {
+        return None;
+    }
+    (1..=256u32)
+        .map(|n| match n {
+            1 => "Junk".to_string(),
+            _ => format!("Junk ({n})"),
+        })
+        .find(|name| !folders.clone().any(|(top, f)| top && f == name))
+}
+
+fn junk_model(folders: &[Folder]) -> Option<String> {
+    junk_name(folders.iter().map(|f| (f.1.is_none(), f.2.as_str())))
+}
+
+/// The port: receive_mailbox_names as `role`, its rows the model's
+/// folders in id order, and td-mta's choice over them.
+fn junk_port(
+    m: &mut Mta<'_>,
+    e: &Eng<'_>,
+    role: &str,
+    acct: &[u8],
+    folders: &[Folder],
+) -> Option<String> {
+    let rows = m.query(e, role, "receive_mailbox_names", &[by(acct)]);
+    let mut want: Vec<Vec<V>> = folders
+        .iter()
+        .map(|(id, parent, name)| {
+            vec![
+                V::By(id.clone()),
+                V::S(name.clone()),
+                parent.clone().map_or(V::N, V::By),
+                V::U(3),
+            ]
+        })
+        .collect();
+    want.sort_by(|x, y| x[0].by().cmp(y[0].by()));
+    assert_eq!(rows, want, "{role}");
+    junk_name(rows.iter().map(|r| {
+        let V::S(name) = &r[1] else {
+            panic!("a name not text");
+        };
+        (r[2] == V::N, name.as_str())
+    }))
+}
+
+#[test]
+fn a_free_junk_name_is_postgres_s() {
+    with_world(64, |m, _, e| {
+        let mut w = World::default();
+        let j1 = bid(1, 0, 0x11);
+        let j2 = bid(2, 0, 0x22);
+        account(m, e, &mut w, &j1, 50);
+        account(m, e, &mut w, &j2, 50);
+        let mut f1: Vec<Folder> = vec![];
+        let mut f2: Vec<Folder> = vec![];
+        let add = |m: &mut Mta<'_>,
+                   e: &mut Eng<'_>,
+                   acct: &[u8],
+                   folders: &mut Vec<Folder>,
+                   new: &[(&str, Option<usize>)]| {
+            let mut calls = vec![];
+            for (name, parent) in new {
+                let id = bid(0x60, folders.len() as u16, acct[0]);
+                let parent = parent.map(|i| folders[i].0.clone());
+                let p = parent.as_deref().map_or(null(), by);
+                calls.push(("s9_mailbox", vec![by(acct), by(&id), s(name), p]));
+                folders.push((id, parent, name.to_string()));
+            }
+            ok(m.txn(e, OWNER, &calls));
+        };
+        let check =
+            |m: &mut Mta<'_>, e: &Eng<'_>, acct: &[u8], folders: &[Folder], want: Option<&str>| {
+                let model = junk_model(folders);
+                assert_eq!(model.as_deref(), want);
+                for role in ["receive", FRONTEND, OWNER] {
+                    assert_eq!(junk_port(m, e, role, acct, folders), model, "{role}");
+                }
+            };
+        // No folder at all: the first name.
+        check(m, e, &j1, &f1, Some("Junk"));
+        // A child named Junk, and top-level names that are not Junk's
+        // bytes, leave it free.
+        add(
+            m,
+            e,
+            &j1,
+            &mut f1,
+            &[
+                ("Inbox", None),
+                ("Junk", Some(0)),
+                ("junk", None),
+                ("Junk ", None),
+            ],
+        );
+        check(m, e, &j1, &f1, Some("Junk"));
+        // Taken at the top: the next; a gap is the first free one.
+        add(m, e, &j1, &mut f1, &[("Junk", None)]);
+        check(m, e, &j1, &f1, Some("Junk (2)"));
+        add(
+            m,
+            e,
+            &j1,
+            &mut f1,
+            &[
+                ("Junk (2)", None),
+                ("Junk (4)", None),
+                ("Junk (3)", Some(0)),
+            ],
+        );
+        check(m, e, &j1, &f1, Some("Junk (3)"));
+        // 255 folders taking every name but the last: `Junk (256)`, the
+        // other account's names not counted.
+        let names: Vec<String> = (1..=255u32)
+            .map(|n| match n {
+                1 => "Junk".to_string(),
+                _ => format!("Junk ({n})"),
+            })
+            .collect();
+        let new: Vec<(&str, Option<usize>)> = names.iter().map(|n| (n.as_str(), None)).collect();
+        add(m, e, &j2, &mut f2, &new);
+        check(m, e, &j2, &f2, Some("Junk (256)"));
+        check(m, e, &j1, &f1, Some("Junk (3)"));
+        // The 256th folder fills the account: none, the Inbox takes it.
+        add(m, e, &j2, &mut f2, &[("Spam", Some(0))]);
+        check(m, e, &j2, &f2, None);
+    });
+}
+
+/// One email: account, blob, changed.
+type Named = (Vec<u8>, Vec<u8>, u64);
+
+/// apply_ids's check, as the port reads it: the first blob of `set`, in
+/// emails_blob's order, that an email of `acct` changed past `old`
+/// names; none passes.
+fn shared_model(emails: &[Named], acct: &[u8], set: &[Vec<u8>], old: u64) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = set
+        .iter()
+        .filter(|b| {
+            emails
+                .iter()
+                .any(|(a, x, c)| a == acct && x == *b && *c > old)
+        })
+        .cloned()
+        .collect();
+    out.sort();
+    out.truncate(1);
+    out
+}
+
+#[test]
+fn a_destroy_s_shared_blobs_are_postgres_s() {
+    with_world(96, |m, db, e| {
+        let mut w = World::default();
+        let a1 = bid(1, 0, 0x11);
+        let a2 = bid(2, 0, 0x22);
+        account(m, e, &mut w, &a1, 50);
+        account(m, e, &mut w, &a2, 50);
+        let shared = bid(0x10, 0, 1);
+        let second = bid(0x10, 1, 1);
+        let outside = bid(0x10, 2, 1);
+        let ids = [shared.clone(), second.clone(), outside.clone()];
+        blobs(m, db, e, &mut w, &a1, b"body", None, 5, false, &ids);
+        blobs(
+            m,
+            db,
+            e,
+            &mut w,
+            &a2,
+            b"body",
+            None,
+            5,
+            false,
+            std::slice::from_ref(&shared),
+        );
+        let mut emails: Vec<Named> = vec![];
+        let seed = |m: &mut Mta<'_>,
+                    e: &mut Eng<'_>,
+                    emails: &mut Vec<Named>,
+                    acct: &[u8],
+                    blob: &[u8],
+                    changed: u64,
+                    ids: &[Vec<u8>]| {
+            for chunk in ids.chunks(1024) {
+                let call = (
+                    "s9_emails",
+                    vec![by(acct), by(blob), u(changed), arr(chunk)],
+                );
+                ok(m.txn(e, OWNER, &[call]));
+            }
+            for _ in ids {
+                emails.push((acct.to_vec(), blob.to_vec(), changed));
+            }
+        };
+        let check = |m: &mut Mta<'_>,
+                     e: &Eng<'_>,
+                     emails: &[Named],
+                     set: &[Vec<u8>],
+                     old: u64,
+                     want: &[Vec<u8>]| {
+            let model = shared_model(emails, &a1, set, old);
+            assert_eq!(model, want);
+            let mut cut = 0;
+            for role in [FRONTEND, OWNER] {
+                let args = [by(&a1), arr(set), u(old)];
+                let (rows, cuts) = pages(m, e, role, "destroy_blob_emails", &args);
+                let got: Vec<Vec<u8>> = rows.iter().map(|r| r[0].by().to_vec()).collect();
+                assert_eq!(got, model, "{role}");
+                cut += cuts;
+            }
+            cut
+        };
+        // A full batch of 256 bodies, one email each (s9_named's, at 1):
+        // 256 entries and their rows and 256 ends, one page.
+        let batch: Vec<_> = (0..256).map(|n| bid(0x30, n, 1)).collect();
+        blobs(m, db, e, &mut w, &a1, b"one", None, 5, true, &batch);
+        for x in &batch {
+            emails.push((a1.clone(), x.clone(), 1));
+        }
+        let cuts = check(m, e, &emails, &batch, 50, &[]);
+        assert_eq!(cuts, 0, "a healthy batch of 256 is one page");
+        // 4,200 emails share one body at or before the old sequence
+        // (50), the last of them at it; one names the second body.
+        let many: Vec<_> = (0..4200).map(|n| bid(0x20, n, 1)).collect();
+        seed(m, e, &mut emails, &a1, &shared, 49, &many[..4199]);
+        seed(m, e, &mut emails, &a1, &shared, 50, &many[4199..]);
+        seed(m, e, &mut emails, &a1, &second, 50, &[bid(0x21, 0, 1)]);
+        let both = [shared.clone(), second.clone()];
+        let cuts = check(m, e, &emails, &both, 50, &[]);
+        assert!(cuts > 0, "4,200 emails cut the walk, resumed by token");
+        // An email past the sequence behind the 4,200, then one naming
+        // a body outside the set, and another account's on the same id.
+        seed(m, e, &mut emails, &a1, &shared, 51, &[vec![0xFF; 16]]);
+        seed(m, e, &mut emails, &a1, &outside, 51, &[bid(0x22, 0, 1)]);
+        seed(m, e, &mut emails, &a2, &shared, 99, &[bid(0x23, 0, 2)]);
+        let cuts = check(m, e, &emails, &both, 50, std::slice::from_ref(&shared));
+        assert!(cuts > 0, "the email past it is found behind a cut");
+        check(m, e, &emails, std::slice::from_ref(&second), 50, &[]);
+        let pair = [second.clone(), outside.clone()];
+        check(m, e, &emails, &pair, 50, std::slice::from_ref(&outside));
+        // At the email's own sequence it is not past it.
+        check(m, e, &emails, &ids, 51, &[]);
+        seed(m, e, &mut emails, &a1, &second, 52, &[bid(0x21, 1, 1)]);
+        check(m, e, &emails, &ids, 51, std::slice::from_ref(&second));
+        // Two offenders: the first in key order, alone.
+        check(m, e, &emails, &ids, 50, std::slice::from_ref(&shared));
+        // The batch with an offender at its last probe.
+        let mut late = batch[..255].to_vec();
+        late.push(vec![0xEE; 16]);
+        blobs(m, db, e, &mut w, &a1, b"late", None, 5, false, &late[255..]);
+        seed(m, e, &mut emails, &a1, &late[255], 51, &[bid(0x24, 0, 1)]);
+        let cuts = check(m, e, &emails, &late, 50, &late[255..]);
+        assert_eq!(cuts, 0, "found within the page");
     });
 }

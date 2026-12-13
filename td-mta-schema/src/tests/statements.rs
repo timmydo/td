@@ -2503,6 +2503,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("search_unprepared", "frontend owner replica_reader"),
     ("search_unprepared_in", "frontend owner replica_reader"),
     ("role_mailboxes", "frontend receive relay migadu owner"),
+    ("receive_mailbox_names", "frontend receive owner"),
     ("thread_anchor", "frontend receive owner"),
     ("receive_deliver", "receive owner"),
     (
@@ -2523,6 +2524,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("email_keywords", "frontend owner"),
     ("email_anchors", "frontend owner"),
     ("thread_members", "frontend owner"),
+    ("destroy_blob_emails", "frontend owner"),
     ("email_destroy", "frontend owner"),
     ("email_destroy_wide", "frontend owner"),
     ("blobs_retire", "frontend relay migadu owner"),
