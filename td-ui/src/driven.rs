@@ -265,20 +265,8 @@ impl Frame {
         mut self,
         admission: &dyn td_alloc::Reservations,
     ) -> Result<Vec<u8>, raster::Error> {
-        self.surface.check()?;
-        let len = self.rgb.len();
-        if len != self.surface.width * self.surface.height * 3 {
-            return Err(raster::Error::InvalidArgument);
-        }
-        let mut scratch = [0; Surface::PPM_HEADER_BYTES];
-        let header = self.surface.ppm_header_in(&mut scratch)?;
-        td_alloc::resize_in(admission, &mut self.rgb, len + header.len(), 0)
-            .map_err(|_| raster::Error::Limit)?;
-        self.rgb.copy_within(..len, header.len());
-        self.rgb
-            .get_mut(..header.len())
-            .ok_or(raster::Error::Limit)?
-            .copy_from_slice(header);
+        self.surface
+            .prepend_ppm_header_in(admission, &mut self.rgb)?;
         Ok(self.rgb)
     }
 }

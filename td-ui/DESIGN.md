@@ -1603,10 +1603,11 @@ the embedded cell rows from `pinned_face`, which parses the bitmap
 face once per process. `driven::FrameScratch` supplies that face to
 `td_draw::FrameScratch` after surface validation. The no_std buffer
 clears the active pixels before each capture and lends tight RGB rows
-packed in place. Only growth needs admission. `paint_in` hands that buffer to a `Frame`
-that owns the rows and surface. Its `ppm`
-copies the binary image. `into_ppm_in` consumes a frame and uses its spare
-capacity for the P6 header, reserving through the caller only when needed.
+packed in place. Only growth needs admission. `paint_in` hands the buffer
+to a `Frame` that owns the rows and surface. Its `ppm` copies the binary
+image. `into_ppm_in` consumes the frame. It uses the no_std surface's
+`prepend_ppm_header_in` to validate the tight RGB rows and insert the P6
+header, reserving through the caller only when needed.
 The disk usage, software and mixer previews consume their frames. `paint`
 supplies the default allowance.
 td-setup adopts its painted XRGB allocation with `Frame::from_xrgb`

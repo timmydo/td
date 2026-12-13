@@ -163,3 +163,40 @@ fn ppm_parts_check_header_space_before_packing_the_pixels() {
     assert_eq!(rgb.as_ptr(), base);
     assert_eq!(pixels.get(6..), original.get(6..));
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn ppm_growth_is_fallible_and_preserves_rgb_for_retry() {
+    use td_font::prose::GeometryError::{InvalidArgument, Limit};
+
+    let surface = Surface::new(1, 1, Default::default()).unwrap();
+    let none = td_alloc::Alloc::new(0);
+    let one = td_alloc::Alloc::new(1);
+    for mut malformed in [vec![1, 2], vec![1, 2, 3, 4]] {
+        let original = malformed.clone();
+        assert_eq!(
+            surface.prepend_ppm_header_in(&one, &mut malformed),
+            Err(InvalidArgument)
+        );
+        assert_eq!(malformed, original);
+    }
+    let mut rgb = vec![1, 2, 3];
+    let invalid = Surface {
+        width: usize::MAX,
+        ..surface
+    };
+    assert_eq!(
+        invalid.prepend_ppm_header_in(&one, &mut rgb),
+        Err(InvalidArgument)
+    );
+    assert_eq!(surface.prepend_ppm_header_in(&none, &mut rgb), Err(Limit));
+    assert_eq!(rgb, [1, 2, 3]);
+    surface.prepend_ppm_header_in(&one, &mut rgb).unwrap();
+    assert_eq!(rgb, b"P6\n1 1\n255\n\x01\x02\x03");
+    let base = rgb.as_ptr();
+    rgb.clear();
+    rgb.extend_from_slice(&[4, 5, 6]);
+    surface.prepend_ppm_header_in(&none, &mut rgb).unwrap();
+    assert_eq!(rgb, b"P6\n1 1\n255\n\x04\x05\x06");
+    assert_eq!(rgb.as_ptr(), base);
+}

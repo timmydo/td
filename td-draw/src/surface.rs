@@ -1,5 +1,6 @@
 use crate::Rect;
 use td_font::prose::{GeometryError as Error, Scale};
+use td_std::vec::Vec;
 
 pub const MAX_AXIS: usize = 8192;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -28,6 +29,28 @@ impl Surface {
         td_alloc::format_into(scratch, format_args!("{}", self.ppm_header()))
             .map(str::as_bytes)
             .map_err(|_| Error::Limit)
+    }
+
+    /// Turn tight RGB rows into a binary PPM in place. Invalid dimensions,
+    /// a mismatched length or refused growth leave the original bytes intact.
+    pub fn prepend_ppm_header_in(
+        self,
+        admission: &dyn td_alloc::Reservations,
+        rgb: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        self.check()?;
+        let len = rgb.len();
+        if len != self.width * self.height * 3 {
+            return Err(Error::InvalidArgument);
+        }
+        let mut scratch = [0; Self::PPM_HEADER_BYTES];
+        let header = self.ppm_header_in(&mut scratch)?;
+        td_alloc::resize_in(admission, rgb, len + header.len(), 0).map_err(|_| Error::Limit)?;
+        rgb.copy_within(..len, header.len());
+        rgb.get_mut(..header.len())
+            .ok_or(Error::Limit)?
+            .copy_from_slice(header);
+        Ok(())
     }
 
     pub fn new(width: usize, height: usize, scale: Scale) -> Result<Self, Error> {
