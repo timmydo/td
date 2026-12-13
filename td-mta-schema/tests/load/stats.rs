@@ -72,6 +72,15 @@ impl Stats {
         }
     }
 
+    pub fn summary(&self, what: &str) -> Summary {
+        let mut v = self
+            .samples
+            .lock()
+            .map(|m| m.get(what).cloned().unwrap_or_default())
+            .unwrap_or_default();
+        summarize(&mut v)
+    }
+
     /// Every distribution and counter, one line each.
     pub fn report(&self, prefix: &str) -> Vec<String> {
         let mut out = Vec::new();

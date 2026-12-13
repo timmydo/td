@@ -1,19 +1,21 @@
 //! td-db at td-mta's production shape and load (the PostgreSQL-to-td-db
 //! plan's landing 5), harness-free: a generated production-shaped
 //! store built through td-mta's statements, a mixed workload over the
-//! server's role sockets, and a crash soak that SIGKILLs the serving
-//! process under the workload, verifies the store and holds its state
-//! digest to a model of what committed.
+//! server's role sockets, the Mailbox/get count timing that settles the
+//! plan's aggregate decision, commit and sync latency, and a crash soak
+//! that SIGKILLs the serving process under the workload, verifies the
+//! store and holds its state digest to a model of what committed.
 //!
 //! The default run is small and quick, a smoke run whose timings mean
 //! nothing; the environment scales it:
 //!
 //! ```text
 //! TD_MTA_LOAD_FULL=1        33,000 messages, bodies to 32 MiB, 120 s
-//!                           of workload
+//!                           of workload, 200 timing samples
 //! TD_MTA_LOAD_MESSAGES=N    the generated store's messages
 //! TD_MTA_LOAD_CAP_KIB=N     the largest body drawn
 //! TD_MTA_LOAD_SECONDS=N     the mixed workload's duration
+//! TD_MTA_LOAD_SAMPLES=N     timing samples (commits at most 500)
 //! TD_MTA_SOAK_SECONDS=N     the crash soak's duration
 //! TD_MTA_SOAK_MESSAGES=N    the soak store's generated messages
 //! TD_MTA_SOAK_CAP_KIB=N     the soak's largest body
@@ -59,6 +61,7 @@ use gen::{Plan, Rng, KIB, MIB};
 use mail::Shared;
 use stats::{line, summarize, Stats};
 use std::io::Write as _;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,6 +91,7 @@ struct Opts {
     messages: u64,
     cap: u64,
     load_seconds: u64,
+    samples: usize,
     soak_seconds: u64,
     soak_messages: u64,
     soak_cap: u64,
@@ -124,6 +128,7 @@ impl Opts {
             messages: env_u64("TD_MTA_LOAD_MESSAGES", if full { 33_000 } else { 120 }),
             cap: env_u64("TD_MTA_LOAD_CAP_KIB", if full { 32 * 1024 } else { 192 }) * KIB,
             load_seconds: env_u64("TD_MTA_LOAD_SECONDS", if full { 120 } else { 3 }),
+            samples: env_u64("TD_MTA_LOAD_SAMPLES", if full { 200 } else { 10 }) as usize,
             soak_seconds: env_u64("TD_MTA_SOAK_SECONDS", 8),
             soak_messages: env_u64("TD_MTA_SOAK_MESSAGES", 60),
             soak_cap: env_u64("TD_MTA_SOAK_CAP_KIB", 128) * KIB,
@@ -249,7 +254,7 @@ fn budget() -> td_alloc::Budget {
     td_alloc::Budget::new(256 << 20).unwrap()
 }
 
-/// The production-shaped store and the mixed workload.
+/// The production-shaped store, its timings and the mixed workload.
 fn load_phase(o: &Opts) {
     // Room for the planned bodies (`store_size`); a full run's store
     // grows past it as a served store does.
@@ -320,7 +325,8 @@ fn load_phase(o: &Opts) {
         mib(alloc)
     ));
     drop(owner);
-    shape(&mut front);
+    mailbox_timing(o, &mut front);
+    commit_timing(o, &mut front, &sh, &fx.path);
     drop(front);
     // The mixed workload.
     let mix = work::Mix {
@@ -384,9 +390,26 @@ fn load_phase(o: &Opts) {
     ));
 }
 
-/// The generated store's mailboxes as Mailbox/get counts them (option
-/// 1): what a membership fold pages, and each mailbox's counts.
-fn shape(c: &mut conn::Conn<'_>) {
+/// Mailbox/get by option 1 on a quiet writer: the mailbox list and
+/// every membership and read keyword paged inside one snapshot.
+fn mailbox_timing(o: &Opts, c: &mut conn::Conn<'_>) {
+    let mut times = Vec::with_capacity(o.samples);
+    let mut last = None;
+    for _ in 0..o.samples.max(1) {
+        let start = Instant::now();
+        c.begin().unwrap();
+        let seq = c
+            .rows("account_state", &[conn::by(&gen::ACCOUNT)])
+            .unwrap()
+            .first()
+            .and_then(|r| r.first())
+            .map_or(0, |v| v.u());
+        let t = mail::mailbox_get(c, seq).unwrap();
+        c.end().unwrap();
+        times.push(start.elapsed().as_nanos() as u64);
+        last = Some(t);
+    }
+    // Email/query held to the counts, in one snapshot, untimed.
     c.begin().unwrap();
     let seq = c
         .rows("account_state", &[conn::by(&gen::ACCOUNT)])
@@ -397,18 +420,68 @@ fn shape(c: &mut conn::Conn<'_>) {
     let t = mail::mailbox_get(c, seq).unwrap();
     walk(c, &t);
     c.end().unwrap();
-    say(format!(
-        "Mailbox/get pages {} memberships and {} read keyword rows in {} pages",
-        t.memberships, t.keywords, t.pages
-    ));
-    for (i, (name, _, _)) in gen::MAILBOXES.iter().enumerate() {
-        if let Some(c) = t.counts.get(&gen::mailbox(i)) {
-            say(format!(
-                "  {name:<9} total {:>6} unread {:>5} threads {:>6} unread threads {:>5}",
-                c.total, c.unread, c.threads, c.unread_threads
-            ));
+    let s = summarize(&mut times);
+    say(line("Mailbox/get counts (option 1), quiet", &s));
+    if let Some(t) = last {
+        say(format!(
+            "  it pages {} memberships and {} read keyword rows in {} pages",
+            t.memberships, t.keywords, t.pages
+        ));
+        for (i, (name, _, _)) in gen::MAILBOXES.iter().enumerate() {
+            if let Some(c) = t.counts.get(&gen::mailbox(i)) {
+                say(format!(
+                    "  {name:<9} total {:>6} unread {:>5} threads {:>6} unread threads {:>5}",
+                    c.total, c.unread, c.threads, c.unread_threads
+                ));
+            }
         }
     }
+}
+
+/// Commit latency as td-mta sees it, a one-email flag publication on a
+/// quiet writer, and the device's 4 KiB `fdatasync` beside the store.
+fn commit_timing(o: &Opts, c: &mut conn::Conn<'_>, sh: &Shared, dir: &Path) {
+    let stats = Stats::default();
+    let mut r = Rng::new(o.seed);
+    // Each sample adds a flag receipt, and flag_receipt_add refuses past
+    // 1,024 live, kept 60 s: generation's last batches and 500 samples
+    // at some 10 ms each stay well inside that.
+    let flags = o.samples.clamp(1, 500);
+    for _ in 0..flags {
+        mail::flag_one(c, sh, &mut r, &stats).unwrap();
+    }
+    say(line(
+        "commit: a one-email flag Txn",
+        &stats.summary("one flag"),
+    ));
+    // Overwrites in place, as td-db's log writes are: the probe's 64
+    // blocks are written and synced first, so that no timed write
+    // extends the file, and each write stamps its block anew.
+    let probe = dir.join("sync-probe");
+    let f = std::fs::File::options()
+        .create_new(true)
+        .write(true)
+        .open(&probe)
+        .unwrap();
+    let mut block = [0x5au8; 4096];
+    for i in 0..64u64 {
+        f.write_all_at(&block, i * 4096).unwrap();
+    }
+    f.sync_all().unwrap();
+    let mut times = Vec::new();
+    for i in 0..o.samples.max(1) as u64 {
+        block[..8].copy_from_slice(&i.to_le_bytes());
+        let start = Instant::now();
+        f.write_all_at(&block, (i % 64) * 4096).unwrap();
+        f.sync_data().unwrap();
+        times.push(start.elapsed().as_nanos() as u64);
+    }
+    say(line(
+        "device sync, 4 KiB write + fdatasync",
+        &summarize(&mut times),
+    ));
+    drop(f);
+    let _ = std::fs::remove_file(&probe);
 }
 
 /// The crash soak: the workload, the server SIGKILLed at a random

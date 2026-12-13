@@ -32,9 +32,9 @@ td-db-types = { path = "../td-db-types" }
 td-fs = { path = "../td-fs" }
 td-primitives = { path = "../td-primitives" }
 
-# td-db at td-mta's shape and load: a production-shaped store, the
-# mixed workload and a crash soak; a small run by default, scaled by
-# its environment (tests/load/main.rs).
+# td-db at td-mta's shape and load: a production-shaped store, the mixed
+# workload, Mailbox/get counts, commit latency and a crash soak; a small
+# run by default, scaled by its environment (tests/load/main.rs).
 [[test]]
 name = "load"
 path = "tests/load/main.rs"

@@ -1007,6 +1007,33 @@ pub fn flags(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Resul
     Ok(())
 }
 
+/// One email's `$flagged` toggled, its Txn timed alone: commit latency
+/// as td-mta's smallest publication sees it. The email is one of the
+/// Inbox's newest 50, and every mailbox it is in is touched.
+pub fn flag_one(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Result<(), Fail> {
+    c.begin()?;
+    let seq = account_seq(c)?;
+    let page = email_query(c, gen::mailbox(0), 0, 50)?;
+    let Some(&(email, _)) = page.get(r.below(page.len().max(1) as u64) as usize) else {
+        c.end()?;
+        return Err(Fail::Wrong("no Inbox email to flag".into()));
+    };
+    let have = c
+        .rows("flag_keywords", &[acct(), ids(&[email])])?
+        .iter()
+        .any(|row| matches!(&row[1], V::S(x) if x == "$flagged"));
+    let mailboxes: Vec<[u8; 16]> = existing(c, &[email])?
+        .into_iter()
+        .flat_map(|(_, m)| m)
+        .collect();
+    c.end()?;
+    let txn = flag_txn(sh, seq, "$flagged", !have, &[email], &mailboxes);
+    let start = Instant::now();
+    let end = c.txn(&txn)?;
+    stats.time("one flag", start.elapsed());
+    committed(end, "a one-email flag").map(drop)
+}
+
 /// Filing: move 1 to 20 Inbox messages to the Archive.
 pub fn file(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Result<(), Fail> {
     let k = 1 + r.below(20) as usize;
