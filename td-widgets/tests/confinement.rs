@@ -222,6 +222,7 @@ fn widgets_take_no_host_or_embedded_inputs() {
             "lib.rs",
             "list_model.rs",
             "menus.rs",
+            "rich.rs",
             "split.rs",
             "theme.rs",
             "tree_table.rs",

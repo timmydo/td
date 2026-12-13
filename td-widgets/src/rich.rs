@@ -9,10 +9,14 @@
 //! at most `MAX_BYTES` of shown text, of source and of prefixes,
 //! `MAX_LINK_BYTES` of link targets and `MAX_RECORDS` records.
 
-use std::ops::Range;
+use core::ops::Range;
+use td_alloc::{reserve_string_in, reserve_vec, Alloc, Reservations};
+use td_std::{string::String, vec::Vec};
+
+static ADMISSION: Alloc = Alloc::UNLIMITED;
 
 /// The shown text, the source text and the prefixes each, in bytes.
-pub const MAX_BYTES: usize = crate::clipboard::MAX_BYTES;
+pub const MAX_BYTES: usize = 1024 * 1024;
 /// The characters a block's prefix has.
 pub const MAX_PREFIX_CHARS: usize = 64;
 /// The bytes every link target holds together.
@@ -34,8 +38,8 @@ pub enum Error {
     Prefix,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Limit => "styled text limit",
             Self::Invalid => "invalid styled text piece",
@@ -44,7 +48,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 /// How a run of shown text looks, as bits.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -98,12 +102,12 @@ struct Run {
 /// later rows', ranges of `Rich::prefixes`, as many characters each, and
 /// whether its rows stand on the code ground.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct Block {
-    pub(crate) start: u32,
+pub struct Block {
+    pub start: u32,
     first: Range<u32>,
     rest: Range<u32>,
-    pub(crate) width: u16,
-    pub(crate) code: bool,
+    pub width: u16,
+    pub code: bool,
 }
 
 /// A section's styled text: build it with `block`, `gap`, `text`, `put`,
@@ -132,16 +136,21 @@ struct Place {
     link: Option<u32>,
 }
 
-fn reserve<T>(vec: &mut Vec<T>, more: usize) -> Result<(), Error> {
-    vec.try_reserve(more).map_err(|_| Error::Limit)
+fn reserve<T>(admission: &dyn Reservations, vec: &mut Vec<T>, more: usize) -> Result<(), Error> {
+    reserve_vec(admission, vec, more).map_err(|_| Error::Limit)
 }
 
 /// Room for `more` bytes in `to`, at most `bound` in all.
-fn room(to: &mut String, more: usize, bound: usize) -> Result<(), Error> {
+fn room(
+    admission: &dyn Reservations,
+    to: &mut String,
+    more: usize,
+    bound: usize,
+) -> Result<(), Error> {
     if to.len().saturating_add(more) > bound {
         return Err(Error::Limit);
     }
-    to.try_reserve(more).map_err(|_| Error::Limit)
+    reserve_string_in(admission, to, more).map_err(|_| Error::Limit)
 }
 
 fn offset(at: usize) -> Result<u32, Error> {
@@ -169,8 +178,12 @@ fn plain(text: &str) -> Result<(), Error> {
 impl Rich {
     /// Styled text over `source`, showing nothing yet.
     pub fn new(source: &str) -> Result<Self, Error> {
+        Self::new_in(&ADMISSION, source)
+    }
+
+    pub fn new_in(admission: &dyn Reservations, source: &str) -> Result<Self, Error> {
         let mut rich = Self::default();
-        room(&mut rich.source, source.len(), MAX_BYTES)?;
+        room(admission, &mut rich.source, source.len(), MAX_BYTES)?;
         rich.source.push_str(source);
         Ok(rich)
     }
@@ -189,6 +202,16 @@ impl Rich {
     /// for nothing, where the source shown so far ends, so a copy to the
     /// end of a row takes none of the next block's markup.
     pub fn block(&mut self, first: &str, rest: &str, code: bool) -> Result<(), Error> {
+        self.block_in(&ADMISSION, first, rest, code)
+    }
+
+    pub fn block_in(
+        &mut self,
+        admission: &dyn Reservations,
+        first: &str,
+        rest: &str,
+        code: bool,
+    ) -> Result<(), Error> {
         plain(first)?;
         plain(rest)?;
         let width = first.chars().count();
@@ -200,10 +223,15 @@ impl Rich {
         }
         let width = u16::try_from(width).map_err(|_| Error::Limit)?;
         let end = self.end();
-        let mut place = self.prepare(1, end..end, None)?;
+        let mut place = self.prepare(admission, 1, end..end, None)?;
         let middle = offset(self.prefixes.len().saturating_add(first.len()))?;
         let last = offset(self.prefixes.len().saturating_add(first.len() + rest.len()))?;
-        room(&mut self.prefixes, first.len() + rest.len(), MAX_BYTES)?;
+        room(
+            admission,
+            &mut self.prefixes,
+            first.len() + rest.len(),
+            MAX_BYTES,
+        )?;
         // Checked and reserved: nothing below fails.
         if !self.blocks.is_empty() {
             self.add("\n", place, Look::PLAIN, false);
@@ -235,12 +263,22 @@ impl Rich {
         look: Look,
         link: Option<usize>,
     ) -> Result<(), Error> {
+        self.text_in(&ADMISSION, range, look, link)
+    }
+
+    pub fn text_in(
+        &mut self,
+        admission: &dyn Reservations,
+        range: Range<usize>,
+        look: Look,
+        link: Option<usize>,
+    ) -> Result<(), Error> {
         let length = {
             let piece = self.source.get(range.clone()).ok_or(Error::Invalid)?;
             one_line(piece)?;
             piece.len()
         };
-        let place = self.prepare(length, range.clone(), link)?;
+        let place = self.prepare(admission, length, range.clone(), link)?;
         if length > 0 {
             self.open(place);
             self.add_source(range, place, look);
@@ -258,8 +296,19 @@ impl Rich {
         look: Look,
         link: Option<usize>,
     ) -> Result<(), Error> {
+        self.put_in(&ADMISSION, text, range, look, link)
+    }
+
+    pub fn put_in(
+        &mut self,
+        admission: &dyn Reservations,
+        text: &str,
+        range: Range<usize>,
+        look: Look,
+        link: Option<usize>,
+    ) -> Result<(), Error> {
         one_line(text)?;
-        let place = self.prepare(text.len(), range, link)?;
+        let place = self.prepare(admission, text.len(), range, link)?;
         if !text.is_empty() {
             self.open(place);
             self.add(text, place, look, false);
@@ -270,7 +319,15 @@ impl Rich {
     /// Ends the row inside a block, standing for source bytes `range` (a
     /// hard break's): its next row is one of the block's later rows.
     pub fn line(&mut self, range: Range<usize>) -> Result<(), Error> {
-        let place = self.prepare(1, range, None)?;
+        self.line_in(&ADMISSION, range)
+    }
+
+    pub fn line_in(
+        &mut self,
+        admission: &dyn Reservations,
+        range: Range<usize>,
+    ) -> Result<(), Error> {
+        let place = self.prepare(admission, 1, range, None)?;
         self.open(place);
         self.add("\n", place, Look::PLAIN, false);
         Ok(())
@@ -278,13 +335,17 @@ impl Rich {
 
     /// A link to `target`, for `text` and `put` to name.
     pub fn link(&mut self, target: &str) -> Result<usize, Error> {
+        self.link_in(&ADMISSION, target)
+    }
+
+    pub fn link_in(&mut self, admission: &dyn Reservations, target: &str) -> Result<usize, Error> {
         if self.records() >= MAX_RECORDS {
             return Err(Error::Limit);
         }
         let start = offset(self.targets.len())?;
         let end = offset(self.targets.len().saturating_add(target.len()))?;
-        room(&mut self.targets, target.len(), MAX_LINK_BYTES)?;
-        reserve(&mut self.links, 1)?;
+        room(admission, &mut self.targets, target.len(), MAX_LINK_BYTES)?;
+        reserve(admission, &mut self.links, 1)?;
         self.targets.push_str(target);
         self.links.push(start..end);
         Ok(self.links.len() - 1)
@@ -305,6 +366,7 @@ impl Rich {
     /// and a block before it.
     fn prepare(
         &mut self,
+        admission: &dyn Reservations,
         length: usize,
         range: Range<usize>,
         link: Option<usize>,
@@ -334,10 +396,10 @@ impl Rich {
             link,
         };
         offset(self.shown.len().saturating_add(more))?;
-        room(&mut self.shown, more, MAX_BYTES)?;
-        reserve(&mut self.segments, 2)?;
-        reserve(&mut self.runs, 2)?;
-        reserve(&mut self.blocks, 1)?;
+        room(admission, &mut self.shown, more, MAX_BYTES)?;
+        reserve(admission, &mut self.segments, 2)?;
+        reserve(admission, &mut self.runs, 2)?;
+        reserve(admission, &mut self.blocks, 1)?;
         Ok(place)
     }
 
@@ -446,13 +508,17 @@ impl Rich {
 
     /// The source text shown bytes `from..to` stand for: all of it for
     /// the whole shown text, its leading and trailing markup included, so
-    /// a selection of it all copies the source whole.
-    pub(crate) fn source_slice(&self, from: usize, to: usize) -> &str {
+    /// a selection of it all copies the source whole. An end beyond the
+    /// shown text is clipped to its length.
+    pub fn source_slice(&self, from: usize, to: usize) -> &str {
         if from == 0 && to >= self.shown.len() {
             return &self.source;
         }
+        if from >= to {
+            return "";
+        }
         let start = self.start_of(from);
-        let end = self.end_of(to).max(start);
+        let end = self.end_of(to.min(self.shown.len())).max(start);
         self.source.get(start..end).unwrap_or("")
     }
 
@@ -463,7 +529,7 @@ impl Rich {
     }
 
     /// How shown byte `at` looks, and its link.
-    pub(crate) fn look(&self, at: usize) -> (Look, Option<usize>) {
+    pub fn look(&self, at: usize) -> (Look, Option<usize>) {
         let index = self
             .runs
             .partition_point(|run| run.shown as usize <= at)
@@ -473,9 +539,9 @@ impl Rich {
         })
     }
 
-    /// The runs' starts at or after shown byte `from` and before `to`,
+    /// The runs' starts strictly after shown byte `from` and before `to`,
     /// each with its look and link.
-    pub(crate) fn changes(
+    pub fn changes(
         &self,
         from: usize,
         to: usize,
@@ -492,7 +558,7 @@ impl Rich {
     }
 
     /// The block shown byte `at` lies in.
-    pub(crate) fn block_at(&self, at: usize) -> Option<&Block> {
+    pub fn block_at(&self, at: usize) -> Option<&Block> {
         let index = self
             .blocks
             .partition_point(|block| block.start as usize <= at)
@@ -500,12 +566,12 @@ impl Rich {
         self.blocks.get(index)
     }
 
-    pub(crate) fn blocks(&self) -> &[Block] {
+    pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
 
     /// A block's prefix on its first row, or on a later one.
-    pub(crate) fn prefix(&self, block: &Block, first: bool) -> &str {
+    pub fn prefix(&self, block: &Block, first: bool) -> &str {
         let range = if first { &block.first } else { &block.rest };
         self.prefixes
             .get(range.start as usize..range.end as usize)
@@ -514,8 +580,8 @@ impl Rich {
 
     /// The bytes it holds besides its shown text: its source, prefixes
     /// and targets, and the room its records take.
-    pub(crate) fn extra_bytes(&self) -> usize {
-        use std::mem::size_of;
+    pub fn extra_bytes(&self) -> usize {
+        use core::mem::size_of;
         self.source.len()
             + self.prefixes.len()
             + self.targets.len()
@@ -523,5 +589,75 @@ impl Rich {
             + self.runs.capacity() * size_of::<Run>()
             + self.blocks.capacity() * size_of::<Block>()
             + self.links.capacity() * size_of::<Range<u32>>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_reversed_ranges_within_a_replacement_copy_nothing() -> Result<(), Error> {
+        let mut rich = Rich::new("![alt](url)")?;
+        rich.put("alt", 0..11, Look::PLAIN, None)?;
+        assert_eq!(rich.source_slice(1, 1), "");
+        assert_eq!(rich.source_slice(2, 1), "");
+        assert_eq!(rich.source_slice(1, 2), "![alt](url)");
+        Ok(())
+    }
+
+    #[test]
+    fn each_reservation_can_refuse_before_publishing_a_piece() -> Result<(), Error> {
+        fn check(
+            needed: usize,
+            operation: impl Fn(&mut Rich, &dyn Reservations) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            for attempts in 0..needed {
+                let mut value = Rich::new("a")?;
+                assert_eq!(
+                    operation(&mut value, &Alloc::new(attempts)),
+                    Err(Error::Limit)
+                );
+                assert_eq!(value, Rich::new("a")?);
+                operation(&mut value, &ADMISSION)?;
+            }
+            operation(&mut Rich::new("a")?, &Alloc::new(needed))
+        }
+
+        assert_eq!(Rich::new_in(&Alloc::new(0), "a"), Err(Error::Limit));
+        assert_eq!(Rich::new_in(&Alloc::new(1), "a")?, Rich::new("a")?);
+        check(5, |r, a| r.block_in(a, "*", " ", false))?;
+        check(4, |r, a| r.text_in(a, 0..1, Look::PLAIN, None))?;
+        check(4, |r, a| r.put_in(a, "b", 0..1, Look::BOLD, None))?;
+        check(4, |r, a| r.line_in(a, 0..1))?;
+        check(2, |r, a| r.link_in(a, "target").map(|_| ()))
+    }
+
+    #[test]
+    fn a_copy_past_the_end_stops_at_the_last_shown_byte() -> Result<(), Error> {
+        let mut rich = Rich::new("**ab**")?;
+        rich.text(2..4, Look::BOLD, None)?;
+        assert_eq!(rich.source_slice(0, usize::MAX), "**ab**");
+        assert_eq!(rich.source_slice(1, usize::MAX), "b");
+        assert_eq!(rich.source_slice(usize::MAX, usize::MAX), "");
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_blocks_and_changes_describe_only_committed_text() -> Result<(), Error> {
+        let mut rich = Rich::new("abcd")?;
+        rich.block("> ", "  ", false)?;
+        rich.text(0..2, Look::PLAIN, None)?;
+        let link = rich.link("example")?;
+        rich.text(2..4, Look::BOLD, Some(link))?;
+        assert_eq!(rich.block("x", "", true), Err(Error::Prefix));
+        assert_eq!(rich.blocks().len(), 1);
+        let block = rich.block_at(0).ok_or(Error::Invalid)?;
+        assert_eq!(rich.prefix(block, true), "> ");
+        assert_eq!(rich.prefix(block, false), "  ");
+        assert_eq!(rich.look(2), (Look::BOLD, Some(link)));
+        assert_eq!(rich.changes(0, 4).next(), Some((2, Look::BOLD, Some(link))));
+        assert!(rich.changes(2, 4).next().is_none());
+        Ok(())
     }
 }

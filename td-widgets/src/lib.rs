@@ -35,6 +35,7 @@ pub mod list_model;
 pub mod menus;
 #[path = "../../td-compositor/src/reportable.rs"]
 pub mod reportable;
+pub mod rich;
 pub mod split;
 pub mod theme;
 pub mod tree_table;

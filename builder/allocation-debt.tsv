@@ -4065,8 +4065,6 @@ td-ui/src/prose.rs	unchecked-growth-or-clone	6
 td-ui/src/raster.rs	allocating-constructor	2
 td-ui/src/raster.rs	allocation-macro	1
 td-ui/src/raster.rs	unchecked-growth-or-clone	3
-td-ui/src/rich.rs	direct-reservation	2
-td-ui/src/rich.rs	unchecked-growth-or-clone	13
 td-ui/src/sys.rs	unchecked-growth-or-clone	1
 td-ui/src/text.rs	allocating-conversion	2
 td-ui/src/theme.rs	allocating-conversion	2
@@ -4278,6 +4276,7 @@ td-widgets/src/keys.rs	allocating-conversion	3
 td-widgets/src/keys.rs	allocation-macro	1
 td-widgets/src/keys.rs	unchecked-growth-or-clone	6
 td-widgets/src/menus.rs	unchecked-growth-or-clone	5
+td-widgets/src/rich.rs	unchecked-growth-or-clone	13
 td-widgets/src/tree_table_model.rs	unchecked-growth-or-clone	2
 td-widgets/src/vt.rs	allocating-conversion	2
 td-widgets/src/vt.rs	unchecked-growth-or-clone	11

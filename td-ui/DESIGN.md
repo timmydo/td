@@ -293,7 +293,7 @@ The crate's `pub` items are the whole contract. Consumers use them through
 of its own files may name each module.
 
 The toolkit reexports `charts`, `chrome`, `confirmations`, `filter`, `finder`,
-`keys`, `list_model`, `menus`, `split` and `tree_table` from the no_std
+`font`, `keys`, `list_model`, `menus`, `rich`, `split` and `tree_table` from the no_std
 `td-widgets` crate alongside the editor modules described under “Editor
 core”. Callers supply geometry, events and drawing sinks. The same crate
 owns the palettes, theme cycle and name parser reexported by `theme`.
@@ -569,7 +569,9 @@ The toolkit owns the display connection and theme file paths.
   Under "Key list" below.
 - `rich`: `Rich`, a styled section's text built piece by piece from
   its source (`new`; `block`, `gap`, `text`, `put`, `line` and `link`;
-  `source`, `shown`, `target` and `look_at`), `Look` (`BOLD`,
+  `source`, `shown`, `target`, `look_at`, `source_slice`, `look`, `changes`,
+  `block_at`, `blocks`, `prefix` and `extra_bytes`), `Block` (start, width
+  and code flag), `Look` (`BOLD`,
   `ITALIC`, `STRIKE`, `CODE`, `QUIET`, `MONO`, `LARGE`, `LARGER`),
   `Error` and the bounds `MAX_BYTES`,
   `MAX_PREFIX_CHARS`, `MAX_LINK_BYTES` and `MAX_RECORDS`; under "Styled
@@ -4082,6 +4084,14 @@ reads a clock, a file or the environment. `shown`,
 header's buttons for its driven read-back and its tests.
 
 ### Styled sections
+
+The toolkit re-exports the styled text model from `td-widgets`. Its
+byte limit matches the clipboard limit at compile time. The message
+list borrows blocks, prefixes, style changes and source ranges from the
+model. The `_in` variants of `new`, `block`, `text`, `put`, `line` and
+`link` accept the caller’s reservation policy. The convenience methods
+allow unlimited attempts. Refusal preserves content and retains any
+capacity already reserved.
 
 A section may show styled text (`Message::rich`, or `set_rich` on one
 shown): a `rich::Rich` its owner builds from a source, td-agent's from

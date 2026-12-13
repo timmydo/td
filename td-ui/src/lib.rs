@@ -100,7 +100,8 @@ pub mod prose;
 pub mod raster;
 pub mod replay;
 pub use td_widgets::reportable;
-pub mod rich;
+pub use td_widgets::rich;
+const _: () = assert!(rich::MAX_BYTES == clipboard::MAX_BYTES);
 pub mod rights;
 pub mod viewer;
 // The reader lives in td-font, shared with td-pdf; its path here is

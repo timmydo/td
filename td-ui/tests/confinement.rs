@@ -34,7 +34,6 @@ const PURE: &[&str] = &[
     "prose.rs",
     "prose/pages.rs",
     "raster.rs",
-    "rich.rs",
     "text.rs",
     "theme.rs",
     "typeface.rs",
