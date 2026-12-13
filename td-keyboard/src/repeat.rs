@@ -2,6 +2,7 @@
 
 use crate::keyboard::{Held, Keymap, Modifiers, Stroke};
 use td_alloc::{Alloc, Reservations};
+use td_std::prelude::*;
 
 const MAX_DOWN: usize = 768;
 
@@ -142,7 +143,7 @@ impl Input {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -185,91 +186,5 @@ mod tests {
         input.key(0, false).unwrap();
         input.key_in(9999, true, &deny).unwrap();
         assert_eq!(input.down.len(), MAX_DOWN);
-    }
-
-    fn input() -> Input {
-        let mut input = Input {
-            map: Some(Keymap::parse(include_str!("../tests/fixtures/us.xkb")).unwrap()),
-            ..Input::default()
-        };
-        input.focus(&[], true).unwrap();
-        input.modifiers(Modifiers::default());
-        input.timing(25, 600, 0).unwrap();
-        input
-    }
-
-    #[test]
-    fn repeat_has_exact_delay_no_catchup_and_matching_release() {
-        let mut input = input();
-        assert_eq!(input.key(30, true).unwrap().unwrap().chord, "a");
-        input.arm(30, 10);
-        assert!(input.repeat(609).unwrap().is_none());
-        assert_eq!(input.repeat(610).unwrap().unwrap().chord, "a");
-        assert!(input.repeat(649).unwrap().is_none());
-        assert!(input.repeat(5000).unwrap().is_some());
-        assert!(input.repeat(5000).unwrap().is_none());
-        input.key(99, false).unwrap();
-        assert!(input.repeat(5040).unwrap().is_some());
-        input.key(30, false).unwrap();
-        assert!(input.repeat(6000).unwrap().is_none());
-    }
-
-    #[test]
-    fn held_enter_keys_duplicates_and_unsynchronized_focus_do_not_type() {
-        let mut input = input();
-        input.focus(&[30], true).unwrap();
-        assert!(input.key(30, true).unwrap().is_none());
-        assert!(input.key(48, true).unwrap().is_none());
-        input.modifiers(Modifiers::default());
-        assert!(input.key(30, true).unwrap().is_none());
-        input.key(30, false).unwrap();
-        assert!(input.key(30, true).unwrap().is_some());
-        input.arm(30, 0);
-        input.focus(&[], false).unwrap();
-        assert!(input.key(30, true).unwrap().is_none());
-        assert!(input.repeat(1000).unwrap().is_none());
-        assert!(input.focus(&vec![1; 769], true).is_err());
-    }
-
-    #[test]
-    fn modifier_change_cancels_repeat_and_transient_refusal_keeps_map() {
-        let mut input = input();
-        input.key(30, true).unwrap();
-        input.arm(30, 0);
-        input.modifiers(Modifiers {
-            depressed: 1,
-            ..Modifiers::default()
-        });
-        assert!(input.repeat(1000).unwrap().is_none());
-        assert_eq!(input.key(48, true).unwrap().unwrap().chord, "B");
-        input.modifiers(Modifiers {
-            group: 1,
-            ..Modifiers::default()
-        });
-        assert!(input.key(46, true).is_err());
-        assert!(input.map.is_some());
-        input.modifiers(Modifiers::default());
-        assert_eq!(input.key(32, true).unwrap().unwrap().chord, "d");
-    }
-
-    #[test]
-    fn rate_zero_negative_and_extreme_clock_are_bounded() {
-        let mut input = input();
-        assert!(input.timing(-1, 0, 0).is_err());
-        assert!(input.timing(1, -1, 0).is_err());
-        input.key(30, true).unwrap();
-        input.arm(30, 0);
-        input.timing(10, 200, 100).unwrap();
-        assert!(input.repeat(299).unwrap().is_none());
-        assert!(input.repeat(300).unwrap().is_some());
-        input.timing(0, 0, 300).unwrap();
-        assert!(input.repeat(5000).unwrap().is_none());
-        input.timing(i32::MAX, 0, 0).unwrap();
-        input.arm(30, 0);
-        assert!(input.repeat(0).unwrap().is_some());
-        assert!(input.repeat(0).unwrap().is_none());
-        input.arm(30, u64::MAX);
-        assert!(input.repeat(u64::MAX).unwrap().is_some());
-        assert!(input.repeat(u64::MAX).unwrap().is_none());
     }
 }

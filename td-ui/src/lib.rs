@@ -92,7 +92,7 @@ pub mod font;
 #[path = "../../td-compositor/src/font_data.rs"]
 mod font_data;
 pub mod hint;
-pub use td_keyboard::{keyboard, xkb};
+pub use td_keyboard::{keyboard, repeat, xkb};
 pub mod keys;
 pub mod links;
 pub mod list_model;
@@ -107,7 +107,6 @@ pub mod pointer;
 pub mod proc_status;
 pub mod prose;
 pub mod raster;
-pub mod repeat;
 pub mod replay;
 #[path = "../../td-compositor/src/reportable.rs"]
 pub mod reportable;

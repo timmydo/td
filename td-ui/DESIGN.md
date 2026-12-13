@@ -273,7 +273,7 @@ that stages sibling source trees (`local_source_trees`, the td-net
 shape); a flat-staged direct-rustc recipe cannot link a second crate.
 td-portal, td-taskmgr, td-editor, td-news, td-mail, td-review, td-agent,
 td-setup, td-mixer and td-term are built that way. Each stages `td-ui`,
-`td-keyboard` (the XKB compiler and translator), `td-draw` (drawing
+`td-keyboard` (XKB, translation and repeat), `td-draw` (drawing
 commands, fixed-cell and hint runs, and palette roles),
 `td-encoding` (the control protocol’s hex and framing codecs), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
 reader, rasterizer and stroker, their arithmetic and its heap facade),
@@ -312,7 +312,8 @@ of its own files may name each module.
   ASCII query inline. `insert` appends an accepted character, `backspace`
   removes the last one, `clear` empties the query and `as_str` borrows
   the active text. The finder folds each name at comparison time.
-- `keyboard` and `xkb` are reexports of the no_std `td-keyboard` library.
+- `keyboard`, `xkb` and `repeat` are reexports of the no_std `td-keyboard`
+  library.
   The keyboard API provides `Keymap::parse` over an XKB text-v1 map, `Modifiers`,
   `Stroke` (its chord, whether it repeats, and `text`, the printable
   character resolved before a Control or Alt chord lowercased it),

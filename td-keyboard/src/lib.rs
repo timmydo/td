@@ -1,14 +1,16 @@
 //! Compile a self-contained XKB map and translate explicit key and modifier
-//! events. The caller owns the keymap source and any device or display.
+//! events. [repeat::Input] tracks held keys and schedules repeats using
+//! caller-supplied timestamps. The caller owns the map source and devices.
 //!
 //! Use [keyboard::Keymap::parse] for a complete map. [xkb::TypeCatalog]
-//! validates type tables alone. The toolkit exercises both reexports
+//! validates type tables alone. The toolkit exercises these reexports
 //! against its independent key and type fixtures in td-ui/tests.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 pub mod keyboard;
+pub mod repeat;
 pub mod xkb;
 mod xkb_compat;
 mod xkb_keys;

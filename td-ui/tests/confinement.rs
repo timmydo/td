@@ -56,7 +56,6 @@ const PURE: &[&str] = &[
     "prose.rs",
     "prose/pages.rs",
     "raster.rs",
-    "repeat.rs",
     "rich.rs",
     "split.rs",
     "text.rs",
@@ -549,7 +548,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
         }
         if PURE.contains(&name.as_str()) {
             // Production text only: a module's own `#[cfg(test)] mod tests`
-            // may read a fixture, as `repeat.rs` does. That module is held to
+            // may read a fixture. That module is held to
             // being the file's tail — one block, opened right after the
             // attribute, nothing at column zero below it but its closing
             // brace — so no production item can shelter beneath it.

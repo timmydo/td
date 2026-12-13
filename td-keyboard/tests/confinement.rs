@@ -1,4 +1,4 @@
-//! The compiler and translator take their entire input from their caller.
+//! The compiler, translator and repeat policy take their entire input from their caller.
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used)]
 
@@ -37,6 +37,7 @@ fn production_sources_have_no_host_or_embedded_keymap() {
         [
             "keyboard.rs",
             "lib.rs",
+            "repeat.rs",
             "xkb.rs",
             "xkb_compat.rs",
             "xkb_keys.rs",
