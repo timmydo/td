@@ -342,9 +342,8 @@ If verification and cleanup both fail, the returned diagnostic includes
 both failures.
 
 The command profile supports TPM2_VerifySignature (0x177), as implemented
-by td-vtpm, the swtpm the QEMU oracles attach and existing TPM 2.0
-devices. TPM library revision 185 deprecates it in favor of newer
-digest/sequence verification commands
+by td-vtpm and existing TPM 2.0 devices. TPM library revision 185
+deprecates it in favor of newer digest/sequence verification commands
 ([TCG command specification](https://trustedcomputinggroup.org/wp-content/uploads/Trusted-Platform-Module-2.0-Library-Part-3_Commands-V185-RC4_12Dec2025.pdf)).
 An unsupported command fails closed; this prerequisite does not claim
 support for a device that omits it. The consumers below separately validate CTAP CBOR, the enrolled
@@ -902,29 +901,6 @@ ownership enter private helpers; production callers retain the fixed
 `/run` path and root checks. Ordinary tests also exercise malformed
 envelopes and replies, backend selection, failed enrollment, master
 rotation and interrupted cleanup.
-
-### The host swtpm
-
-The QEMU oracles that attach a TPM through swtpm use upstream swtpm
-0.10.1 and libtpms 0.10.2, compiled only for the host. They are not
-target artifacts, recipe tools or Cargo dependencies. Source archives
-and SHA-256 pins:
-
-- `https://codeload.github.com/stefanberger/swtpm/tar.gz/refs/tags/v0.10.1`
-  `f8da11cadfed27e26d26c5f58a7b8f2d14d684e691927348906b5891f525c684`
-- `https://codeload.github.com/stefanberger/libtpms/tar.gz/refs/tags/v0.10.2`
-  `edac03680f8a4a1c5c1d609a10e3f41e1a129e38ff5158f0c8deaedc719fb127`
-
-Build them using their upstream autotools instructions into a host scratch
-prefix (libtpms with TPM2; swtpm can disable tests, CUSE, seccomp, SELinux
-and GnuTLS for this socket-only oracle). Host compiler and development
-libraries are prerequisites for that scratch build, never inputs to td's
-target graph. A host distribution's build of the same releases (swtpm
-0.10.1 against libtpms 0.10.2) serves equally: it is host tooling in the
-same way, outside every td artifact. The oracles check only swtpm's
-`--version` line; swtpm reports no libtpms release (its `--print-info`
-names the TPM specification and firmware date, not the library), so the
-libtpms version is the operator's to match and is unchecked.
 
 ### TPM through the guest device
 

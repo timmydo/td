@@ -1,12 +1,12 @@
 # td-vtpm: td's own TPM 2.0
 
-td-vtpm is td's own software TPM 2.0. It is to replace swtpm, which
-td cannot build: swtpm and libtpms need OpenSSL, GLib, json-glib and
-GnuTLS, none of which td builds, so every swtpm test runs on a host
-tool from outside td's graph. Today td-vtpm implements the commands
-firmware and a guest kernel send at boot and td's objects, sessions,
-policies, lockout hierarchy, signatures and contexts (below). td-vmm
-presents it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"),
+td-vtpm is td's own software TPM 2.0, in place of swtpm, which td
+cannot build: swtpm and libtpms need OpenSSL, GLib, json-glib and
+GnuTLS, none of which td builds, and no td test runs on swtpm. td-vtpm
+implements the commands firmware and a guest kernel send at boot and
+td's objects, sessions, policies, lockout hierarchy, signatures and
+contexts (below). td-vmm presents it to UEFI guests (`td-vmm/DESIGN.md`,
+"UEFI boot"),
 `native-install-encrypted` installs onto it and `native-boot-encrypted`
 boots the installed selector against it (td-install/DESIGN.md),
 td-secret's direct-boot guests and full system guest
