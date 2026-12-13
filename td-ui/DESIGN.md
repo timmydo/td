@@ -345,9 +345,10 @@ of its own files may name each module.
   `cancel_repeat`, and `held`, the roles the synchronized snapshot holds
   while focused, which a pointer press reads (none unfocused, before the
   snapshot or without a map).
-- `pointer`: `Event`, `decode` for `wl_pointer` v5 through v7 events and
-  `Wheel`, which accumulates smooth and discrete axis input into whole
-  cell rows and columns per frame. `try_update` returns static errors.
+- `pointer::decode` reads `wl_pointer` v5 through v7 events. The toolkit
+  reexports `Event` and `Wheel` from the no_std `td_draw::pointer` module.
+  `Wheel` accumulates smooth and discrete axis input into whole cell rows
+  and columns per frame. `try_update` returns static errors.
   `update` owns the same text, or an empty string on reservation refusal.
   Both count rejected events toward the 256-event frame limit.
 - `links`: `at`, the byte range of the link over a byte of a text,

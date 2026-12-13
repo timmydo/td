@@ -564,7 +564,9 @@ fn test_files_mount_no_sibling_source() {
 
 #[test]
 fn remote_wheel_reuses_native_scroll_after_all_input_guards() {
-    let native = include_str!("../../td-ui/src/pointer.rs");
+    let pointer = include_str!("../../td-ui/src/pointer.rs");
+    assert!(pointer.contains("pub use td_draw::pointer::{DoubleClick, Event, Wheel};"));
+    let native = include_str!("../../td-draw/src/pointer.rs");
     let control = include_str!("../src/control.rs");
     assert!(native.contains("delta.clamp(-16_777_216, 16_777_216) as isize"));
     assert!(control.contains("!(-16_777_216..=16_777_216).contains(&value)"));
