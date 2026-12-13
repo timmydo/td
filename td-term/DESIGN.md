@@ -197,6 +197,13 @@ Resource ceilings are part of the model contract:
   cells in 16 MiB, on a surface within td-ui's raster ceilings (8192 pixels an
   axis, 32 MiB a frame), each checked before anything is allocated for it.
 
+The model's `new_in` admits the primary history and both grids under
+a caller reservation policy. The terminal cannot be cloned, so history
+retains that spare capacity. `resize_in` reserves both replacements
+before either screen, its saved cursors or its history changes. Both
+return `GridError` on refusal. The String wrappers return an empty
+error on storage refusal. A reset reuses the tab stops' storage.
+
 Exceeding a syntactic ceiling transitions to a sink state that consumes through
 the sequence's final byte before returning to ground. A full PTY-output channel
 blocks its reader thread, applying kernel PTY backpressure without dropping

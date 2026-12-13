@@ -4,6 +4,7 @@
 //! descriptor, clock or environment.
 
 use std::collections::VecDeque;
+use td_alloc::{Alloc, Reservations};
 
 /// The largest row or column count a grid may have.
 pub const MAX_DIMENSION: usize = 16_384;
@@ -218,12 +219,9 @@ struct History {
 }
 
 impl History {
-    fn new(enabled: bool) -> Self {
-        let lines = if enabled {
-            VecDeque::with_capacity(MAX_HISTORY_LINES)
-        } else {
-            VecDeque::new()
-        };
+    fn new_in(admission: &impl Reservations, enabled: bool) -> Result<Self, td_alloc::Error> {
+        let max_lines = if enabled { MAX_HISTORY_LINES } else { 0 };
+        let lines = VecDeque::from(td_alloc::with_capacity_in(admission, max_lines)?);
         let record_bytes = lines
             .capacity()
             .saturating_mul(std::mem::size_of::<HistoryLine>());
@@ -235,22 +233,22 @@ impl History {
         } else {
             0
         };
-        let mut arena = Vec::with_capacity(desired_cells);
+        let arena = td_alloc::with_capacity_in(admission, desired_cells)?;
         if arena.capacity().saturating_mul(std::mem::size_of::<Cell>()) > payload_budget {
-            arena = Vec::new();
+            return Err(td_alloc::Error);
         }
         let max_cells = arena.capacity().min(MAX_HISTORY_CELLS);
-        Self {
+        Ok(Self {
             lines,
             arena,
             write: 0,
             cells: 0,
             stored: 0,
             max_cells,
-            max_lines: if enabled { MAX_HISTORY_LINES } else { 0 },
+            max_lines,
             pushed: 0,
             epoch: 0,
-        }
+        })
     }
 
     /// Evicts the oldest lines until one `columns` wide, keeping `stored`
@@ -467,60 +465,118 @@ impl PartialEq for Screen {
 
 impl Eq for Screen {}
 
-fn checked_cell_count(rows: usize, columns: usize) -> Result<usize, String> {
-    if rows == 0 || columns == 0 {
-        return Err("terminal dimensions must be nonzero".into());
-    }
-    if rows > MAX_DIMENSION || columns > MAX_DIMENSION {
-        return Err(format!(
-            "terminal dimensions {rows}x{columns} exceed {MAX_DIMENSION}"
-        ));
-    }
-    let cells = rows
-        .checked_mul(columns)
-        .ok_or_else(|| "terminal cell count overflow".to_string())?;
-    let bytes = cells
-        .checked_mul(std::mem::size_of::<Cell>())
-        .ok_or_else(|| "terminal screen allocation overflow".to_string())?;
-    if cells > MAX_SCREEN_CELLS || bytes > MAX_SCREEN_BYTES {
-        return Err(format!(
-            "terminal screen {rows}x{columns} exceeds the resource limit"
-        ));
-    }
-    Ok(cells)
+/// Grid refusals carry no allocated diagnostic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GridError {
+    Empty,
+    Dimensions(usize, usize),
+    Limit(usize, usize),
+    Storage,
 }
 
-fn default_tabs(columns: usize) -> Vec<bool> {
-    (0..columns)
-        .map(|column| column != 0 && column % 8 == 0)
-        .collect()
+impl From<td_alloc::Error> for GridError {
+    fn from(_: td_alloc::Error) -> Self {
+        Self::Storage
+    }
+}
+
+impl GridError {
+    // Preserve the String interface without allocating on storage refusal.
+    fn message(self) -> String {
+        let admission = Alloc::UNLIMITED;
+        match self {
+            Self::Empty => td_alloc::string_in(&admission, "terminal dimensions must be nonzero")
+                .unwrap_or_default(),
+            Self::Dimensions(rows, columns) => td_alloc::format_in(
+                &admission,
+                format_args!("terminal dimensions {rows}x{columns} exceed {MAX_DIMENSION}"),
+            )
+            .unwrap_or_default(),
+            Self::Limit(rows, columns) => td_alloc::format_in(
+                &admission,
+                format_args!("terminal screen {rows}x{columns} exceeds the resource limit"),
+            )
+            .unwrap_or_default(),
+            Self::Storage => String::new(),
+        }
+    }
+}
+
+fn checked_cell_count(rows: usize, columns: usize) -> Result<usize, GridError> {
+    if rows == 0 || columns == 0 {
+        return Err(GridError::Empty);
+    }
+    if rows > MAX_DIMENSION || columns > MAX_DIMENSION {
+        return Err(GridError::Dimensions(rows, columns));
+    }
+    rows.checked_mul(columns)
+        .filter(|&cells| {
+            cells <= MAX_SCREEN_CELLS && cells <= MAX_SCREEN_BYTES / std::mem::size_of::<Cell>()
+        })
+        .ok_or(GridError::Limit(rows, columns))
+}
+
+fn reset_tabs(tabs: &mut [bool]) {
+    for (column, tab) in tabs.iter_mut().enumerate() {
+        *tab = column != 0 && column % 8 == 0;
+    }
+}
+
+struct Grid {
+    cells: Vec<Cell>,
+    extents: Vec<usize>,
+    tabs: Vec<bool>,
+    wrapped_rows: Vec<bool>,
+    damaged_rows: Vec<bool>,
+}
+
+impl Grid {
+    fn new_in(
+        admission: &impl Reservations,
+        rows: usize,
+        columns: usize,
+        attributes: Attributes,
+    ) -> Result<Self, GridError> {
+        let count = checked_cell_count(rows, columns)?;
+        let blank = Cell::blank(attributes);
+        let extent = if blank == DEFAULT_BLANK { 0 } else { columns };
+        let mut tabs = td_alloc::filled_vec(admission, columns, false)?;
+        reset_tabs(&mut tabs);
+        Ok(Self {
+            cells: td_alloc::filled_vec(admission, count, blank)?,
+            extents: td_alloc::filled_vec(admission, rows, extent)?,
+            tabs,
+            wrapped_rows: td_alloc::filled_vec(admission, rows, false)?,
+            damaged_rows: td_alloc::filled_vec(admission, rows, true)?,
+        })
+    }
 }
 
 impl Screen {
-    fn new(
+    fn new_in(
+        admission: &impl Reservations,
         rows: usize,
         columns: usize,
         attributes: Attributes,
         history_enabled: bool,
-    ) -> Result<Self, String> {
-        let count = checked_cell_count(rows, columns)?;
-        let blank = Cell::blank(attributes);
+    ) -> Result<Self, GridError> {
+        let grid = Grid::new_in(admission, rows, columns, attributes)?;
         Ok(Self {
             rows,
             columns,
-            cells: vec![blank; count],
+            cells: grid.cells,
             origin: 0,
-            extents: vec![if blank == DEFAULT_BLANK { 0 } else { columns }; rows],
+            extents: grid.extents,
             cursor_row: 0,
             cursor_column: 0,
             pending_wrap: false,
             scroll_top: 0,
             scroll_bottom: rows,
-            tabs: default_tabs(columns),
-            history: History::new(history_enabled),
+            tabs: grid.tabs,
+            history: History::new_in(admission, history_enabled)?,
             ansi_saved: None,
-            wrapped_rows: vec![false; rows],
-            damaged_rows: vec![true; rows],
+            wrapped_rows: grid.wrapped_rows,
+            damaged_rows: grid.damaged_rows,
         })
     }
 
@@ -1028,15 +1084,9 @@ impl Screen {
         true
     }
 
-    fn resize(
-        &mut self,
-        rows: usize,
-        columns: usize,
-        attributes: Attributes,
-        record_history: bool,
-    ) -> Result<usize, String> {
-        let count = checked_cell_count(rows, columns)?;
-        let mut cells = vec![Cell::blank(attributes); count];
+    fn resize(&mut self, mut grid: Grid, record_history: bool) -> usize {
+        let rows = grid.extents.len();
+        let columns = grid.tabs.len();
         let old_rows = self.rows;
         let old_columns = self.columns;
         let old_cursor_row = self.cursor_row;
@@ -1065,27 +1115,26 @@ impl Screen {
                 let Some(source) = self.cell(source_row, column) else {
                     continue;
                 };
-                let target_index = row
-                    .checked_mul(columns)
-                    .and_then(|base| base.checked_add(column))
-                    .ok_or_else(|| "resized terminal cell index overflow".to_string())?;
-                if let Some(target) = cells.get_mut(target_index) {
+                if let Some(target) = grid.cells.get_mut(row * columns + column) {
                     *target = source;
                 }
             }
         }
         // `checked_cell_count` refused a zero width; `max` keeps it so.
-        self.extents = cells
-            .chunks(columns.max(1))
-            .map(|row| {
-                row.iter()
-                    .rposition(|cell| *cell != DEFAULT_BLANK)
-                    .map_or(0, |last| last.saturating_add(1))
-            })
-            .collect();
+        for (extent, row) in grid
+            .extents
+            .iter_mut()
+            .zip(grid.cells.chunks(columns.max(1)))
+        {
+            *extent = row
+                .iter()
+                .rposition(|cell| *cell != DEFAULT_BLANK)
+                .map_or(0, |last| last + 1);
+        }
+        self.extents = grid.extents;
         self.rows = rows;
         self.columns = columns;
-        self.cells = cells;
+        self.cells = grid.cells;
         self.origin = 0;
         let cursor = SavedCursor {
             row: old_cursor_row,
@@ -1101,7 +1150,7 @@ impl Screen {
             .map(|saved| saved.resized(row_offset, rows, old_columns, columns));
         self.scroll_top = 0;
         self.scroll_bottom = rows;
-        let mut tabs = default_tabs(columns);
+        let mut tabs = grid.tabs;
         for column in 0..old_columns.min(columns) {
             if let (Some(source), Some(target)) = (self.tabs.get(column), tabs.get_mut(column)) {
                 *target = *source;
@@ -1109,7 +1158,7 @@ impl Screen {
         }
         self.tabs = tabs;
         // Without reflow a row of another width no longer wraps at the edge.
-        let mut wrapped_rows = vec![false; rows];
+        let mut wrapped_rows = grid.wrapped_rows;
         let marked_rows = if columns == old_columns { copy_rows } else { 0 };
         for row in 0..marked_rows {
             let source_row = row.saturating_add(row_offset);
@@ -1120,8 +1169,8 @@ impl Screen {
             }
         }
         self.wrapped_rows = wrapped_rows;
-        self.damaged_rows = vec![true; rows];
-        Ok(row_offset)
+        self.damaged_rows = grid.damaged_rows;
+        row_offset
     }
 
     fn reset(&mut self, attributes: Attributes) {
@@ -1133,7 +1182,7 @@ impl Screen {
         self.pending_wrap = false;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows;
-        self.tabs = default_tabs(self.columns);
+        reset_tabs(&mut self.tabs);
         self.history.clear();
         self.ansi_saved = None;
         self.wrapped_rows.fill(false);
@@ -1499,7 +1548,14 @@ pub struct MouseMode {
 /// ceiling beside the bytes it delimits.
 const REPLY_OVERHEAD: usize = std::mem::size_of::<usize>();
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// History reserves its arena and line index at construction. Cloning
+/// the live elements alone would lose that spare capacity.
+///
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<td_ui::vt::Terminal>();
+/// ```
+#[derive(Debug, Eq, PartialEq)]
 pub struct Terminal {
     primary: Screen,
     alternate: Screen,
@@ -1593,10 +1649,20 @@ fn clipboard_text(encoded: &[u8]) -> Option<String> {
 
 impl Terminal {
     pub fn new(rows: usize, columns: usize) -> Result<Self, String> {
+        let admission = Alloc::UNLIMITED;
+        Self::new_in(&admission, rows, columns).map_err(GridError::message)
+    }
+
+    /// Admit both screens and the primary history before publishing a model.
+    pub fn new_in(
+        admission: &impl Reservations,
+        rows: usize,
+        columns: usize,
+    ) -> Result<Self, GridError> {
         let attributes = Attributes::default();
         Ok(Self {
-            primary: Screen::new(rows, columns, attributes, true)?,
-            alternate: Screen::new(rows, columns, attributes, false)?,
+            primary: Screen::new_in(admission, rows, columns, attributes, true)?,
+            alternate: Screen::new_in(admission, rows, columns, attributes, false)?,
             alternate_active: false,
             parser: ParserState::Ground,
             utf8: Utf8Decoder::new(),
@@ -2967,13 +3033,23 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, rows: usize, columns: usize) -> Result<(), String> {
-        checked_cell_count(rows, columns)?;
-        let attributes = self.attributes;
+        let admission = Alloc::UNLIMITED;
+        self.resize_in(&admission, rows, columns)
+            .map_err(GridError::message)
+    }
+
+    /// Reserve both grids before changing either screen or recording history.
+    pub fn resize_in(
+        &mut self,
+        admission: &impl Reservations,
+        rows: usize,
+        columns: usize,
+    ) -> Result<(), GridError> {
+        let primary = Grid::new_in(admission, rows, columns, self.attributes)?;
+        let alternate = Grid::new_in(admission, rows, columns, self.attributes)?;
         let old_columns = self.columns();
-        let primary_offset =
-            self.primary
-                .resize(rows, columns, attributes, !self.alternate_active)?;
-        let alternate_offset = self.alternate.resize(rows, columns, attributes, false)?;
+        let primary_offset = self.primary.resize(primary, !self.alternate_active);
+        let alternate_offset = self.alternate.resize(alternate, false);
         if let Some(saved) = self.dec_primary.as_mut() {
             saved.cursor = saved
                 .cursor

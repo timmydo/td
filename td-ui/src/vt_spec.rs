@@ -960,7 +960,7 @@ fn parse_file(file: &str, input: &str) -> Result<Vec<Case>, String> {
                 return Err(at(file, line, "duplicate size"));
             }
             let (rows, columns) = parse_pair(file, line, size, "size")?;
-            checked_cell_count(rows, columns).map_err(|error| at(file, line, &error))?;
+            checked_cell_count(rows, columns).map_err(|error| at(file, line, &error.message()))?;
             builder.size = Some((rows, columns));
         } else if let Some(bytes) = text.strip_prefix("write ") {
             if builder.size.is_none() {
@@ -990,7 +990,7 @@ fn parse_file(file: &str, input: &str) -> Result<Vec<Case>, String> {
                 return Err(at(file, line, "resize precedes size"));
             }
             let (rows, columns) = parse_pair(file, line, size, "resize")?;
-            checked_cell_count(rows, columns).map_err(|error| at(file, line, &error))?;
+            checked_cell_count(rows, columns).map_err(|error| at(file, line, &error.message()))?;
             builder.steps.push(Step::Resize(rows, columns));
             builder.operations += 1;
         } else if let Some(expectation) = text.strip_prefix("expect ") {
@@ -1117,7 +1117,7 @@ fn clearing_history_restarts_the_count_in_a_new_numbering() {
 /// A push the ceilings refuse is not a line, so it is not counted either.
 #[test]
 fn a_refused_push_does_not_count_as_a_line() {
-    let mut history = History::new(false);
+    let mut history = History::new_in(&Alloc::new(2), false).unwrap();
     history.push_line(&[Cell::blank(Attributes::default()); 4], 0, (4, 4), false);
     assert_eq!(history.lines.len(), 0);
     assert_eq!(history.pushed, 0);
@@ -1288,7 +1288,7 @@ struct Mismatch {
     detail: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 struct CaseRun {
     terminal: Terminal,
     input: Vec<u8>,
@@ -1661,6 +1661,41 @@ fn every_seed_case_is_independent_of_input_chunking() {
 }
 
 #[test]
+fn grid_refusal_keeps_both_screens_and_history() {
+    let none = Alloc::new(0);
+    assert_eq!(Terminal::new_in(&none, 0, 1), Err(GridError::Empty));
+    assert_eq!(
+        Terminal::new_in(&none, MAX_DIMENSION, MAX_DIMENSION),
+        Err(GridError::Limit(MAX_DIMENSION, MAX_DIMENSION))
+    );
+    // Five buffers per screen, plus the primary history index and arena.
+    for attempts in 0..12 {
+        assert_eq!(
+            Terminal::new_in(&Alloc::new(attempts), 3, 6),
+            Err(GridError::Storage)
+        );
+    }
+    let fixture = || {
+        let mut t = Terminal::new_in(&Alloc::new(12), 3, 6).unwrap();
+        t.feed(b"older\r\nearlier text\r\nlive\x1b7\x1b[?1049hother\x1b7\x1b[?1049l");
+        t
+    };
+    let mut t = fixture();
+    let before = fixture();
+    for attempts in 0..10 {
+        assert_eq!(
+            t.resize_in(&Alloc::new(attempts), 1, 4),
+            Err(GridError::Storage)
+        );
+        assert_eq!(t, before);
+    }
+    t.resize_in(&Alloc::new(10), 1, 4).unwrap();
+    assert_eq!(t.row_text(0).unwrap(), "live");
+    assert_eq!(t.alternate.cell(0, 0).unwrap().scalar, 'o');
+    assert_eq!(t.history_lines(), before.history_lines() + 2);
+}
+
+#[test]
 fn malformed_streams_resynchronize_within_fixed_bounds() {
     assert!(Terminal::new(0, 1).is_err());
     assert!(Terminal::new(1, 0).is_err());
@@ -1953,7 +1988,7 @@ fn history_evicts_whole_non_reflowing_lines_within_its_byte_ceiling() {
 
 #[test]
 fn history_lines_remain_readable_across_the_ring_boundary() {
-    let mut history = History::new(true);
+    let mut history = History::new_in(&Alloc::new(2), true).unwrap();
     history.arena = Vec::with_capacity(5);
     history.max_cells = 5;
     history.max_lines = 4;
@@ -2699,7 +2734,7 @@ fn a_turned_ring_keeps_its_rows_in_order() {
 #[test]
 fn screens_showing_the_same_rows_are_equal_wherever_the_ring_turned() {
     let attributes = Attributes::default();
-    let mut first = Screen::new(3, 2, attributes, false).unwrap();
+    let mut first = Screen::new_in(&Alloc::new(5), 3, 2, attributes, false).unwrap();
     let mut turned = first.clone();
     turned.scroll_up(0, 3, 1, attributes, false);
     assert_ne!(first.origin, turned.origin);
@@ -2747,7 +2782,7 @@ fn history_lines_keep_their_text_and_read_back_whole() {
         vec![painted; 6],
         vec![text('e'); 6],
     ];
-    let mut history = History::new(true);
+    let mut history = History::new_in(&Alloc::new(2), true).unwrap();
     for row in &rows {
         history.push_line(row, 0, (row.len(), row.len()), false);
     }
@@ -2772,7 +2807,7 @@ fn history_lines_keep_their_text_and_read_back_whole() {
 /// in a wide grid keep more of them.
 #[test]
 fn short_lines_keep_more_history_in_the_same_arena() {
-    let mut history = History::new(true);
+    let mut history = History::new_in(&Alloc::new(2), true).unwrap();
     history.arena = Vec::with_capacity(10);
     history.max_cells = 10;
     let mut row = vec![Cell::blank(Attributes::default()); 10];
@@ -2891,7 +2926,7 @@ fn history_text_is_bounded_however_few_cells_lines_keep() {
 /// cells: a history without room for a row of its grid keeps nothing.
 #[test]
 fn a_line_wider_than_the_arena_is_refused() {
-    let mut history = History::new(true);
+    let mut history = History::new_in(&Alloc::new(2), true).unwrap();
     history.arena = Vec::with_capacity(10);
     history.max_cells = 10;
     let row = vec![Cell::blank(Attributes::default()); 20];
