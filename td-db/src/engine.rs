@@ -678,16 +678,24 @@ enum SpaceHold {
 
 /// The ops a transaction's write set applies at most: its blob
 /// changes, a link at most a manifest row per run and six more, a
-/// drop and a creation per tree and its directory update, its rows,
-/// and its receipt's, with the receipt trees' creation.
-fn txn_ops(ov: &Overlay, blobs: &[BlobChange], receipt: bool, result_len: usize) -> u64 {
+/// lost reference `remove` (its guards as a last reference, made
+/// exact once its manifest is read), a drop and a creation per tree
+/// and its directory update, its rows, and its receipt's, with the
+/// receipt trees' creation.
+fn txn_ops(
+    ov: &Overlay,
+    blobs: &[BlobChange],
+    remove: u64,
+    receipt: bool,
+    result_len: usize,
+) -> u64 {
     let links = blobs
         .iter()
         .map(|b| match b {
             BlobChange::Add(_) => MAX_RUNS as u64 + 6,
-            BlobChange::Remove(_) => 1,
+            BlobChange::Remove(_) => remove,
         })
-        .sum::<u64>();
+        .fold(0u64, u64::saturating_add);
     let trees = (ov.trees().len() as u64).saturating_mul(3);
     let rows = ov.rows().count() as u64;
     let receipt = if receipt {
@@ -699,6 +707,12 @@ fn txn_ops(ov: &Overlay, blobs: &[BlobChange], receipt: bool, result_len: usize)
         .saturating_add(trees)
         .saturating_add(rows)
         .saturating_add(receipt)
+}
+
+/// The guards a blob's last reference makes at most at `blob_max`:
+/// one before its manifest's deletes, one each, and one after.
+fn remove_ops(blob_max: u64) -> u64 {
+    (blob::parts(blob_max, MAX_RUNS) as u64).saturating_add(2)
 }
 
 /// A need the engine holds, and the checkpoint sequence it was noted
@@ -831,6 +845,10 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     txn_guarded: u64,
     txn_held: u64,
     txn_tag: u64,
+    /// The guards a lost reference makes at most, as a blob's last at
+    /// `blob_max` in [`MAX_RUNS`] extents: [`txn_ops`]'s count of one
+    /// not yet applied.
+    remove_ops: u64,
     scratch: Vec<Block>,
     failed: bool,
     last_checkpoint_ns: u64,
@@ -929,6 +947,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         let now = db.clock().monotonic_ns();
         let least_growth = min_grow(db.layout(), capacity, db.slice());
         let (grow_step, grow_below, tail) = db.growth_config();
+        let blob_max = db.blob_max()?;
         // A tail says a growth did not finish, perhaps of a failure that
         // would recur at once: automatic growth waits, unless it cannot
         // grow at all (DESIGN.md §16, "Growth").
@@ -985,7 +1004,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             reserve: space_reserve(sb.block_count.saturating_sub(store.grid_first())),
             link_hashes: td_alloc::filled_vec(
                 admission,
-                usize::try_from(blob::chunks(db.blob_max()?).saturating_mul(16))
+                usize::try_from(blob::chunks(blob_max).saturating_mul(16))
                     .map_err(|_| Error::Invalid("blob_max"))?,
                 0,
             )?,
@@ -1018,6 +1037,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             txn_guarded: 0,
             txn_held: 0,
             txn_tag: 0,
+            remove_ops: remove_ops(blob_max),
             scratch: td_alloc::filled_vec(admission, 1, [0; BLOCK])?,
             failed: false,
             last_checkpoint_ns: now,
@@ -1729,7 +1749,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         self.txn_leave = Leave::of_txn(reclaims(ov, blobs), receipt);
         self.txn_tag = if receipt { need_tag(&t.op_id) } else { 0 };
         self.txn_guarded = 0;
-        self.txn_ops = txn_ops(ov, blobs, receipt, self.run.result_len);
+        self.txn_ops = txn_ops(ov, blobs, self.remove_ops, receipt, self.run.result_len);
         self.txn_held = self.db.free_set()?.group_held();
         self.apply_blobs(blobs, seq, guard)?;
         for st in ov.trees() {
@@ -2721,6 +2741,20 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
                     .refs
                     .checked_add_signed(i64::from(delta))
                     .ok_or(Error::Invalid("blob reference not held"))?;
+                if guard && delta < 0 {
+                    // A transaction's lost reference: its estimate in
+                    // `txn_ops` becomes the guards it makes, a put's or
+                    // a last reference's, one a manifest row and two.
+                    let will = if refs > 0 {
+                        1
+                    } else {
+                        (head.parts() as u64).saturating_add(2)
+                    };
+                    self.txn_ops = self
+                        .txn_ops
+                        .saturating_sub(self.remove_ops)
+                        .saturating_add(will);
+                }
                 if refs > 0 {
                     let mut out = [0u8; INLINE_MAX];
                     let n = blob::with_refs(old, refs, &mut out)?;
@@ -13562,6 +13596,121 @@ mod tests {
         ]);
         assert!(matches!(once(&mut e, &once_each), Outcome::Committed(_)));
         assert!(blob_head_of(&e, &ida).is_none() && blob_head_of(&e, &idb).is_none());
+        check_structure(&e);
+    }
+
+    /// A destroy beside row writes asks growth for what it needs when
+    /// refused at its rows (DESIGN.md §16, "Growth"). Each lost
+    /// reference is estimated as a last one of a `blob_max` blob in
+    /// `MAX_RUNS` extents until its manifest is read, and then as what
+    /// it guards: a shared one once, a last one before and after its
+    /// manifest's deletes and at each. So at a row the estimate holds
+    /// exactly the rows after it, neither cut to none by the removes
+    /// guarded first nor holding what they did not guard. A store kept
+    /// near full by the checkpoint's need refuses the destroy at every
+    /// op in turn: grown by what each refusal at a row lacked, it
+    /// commits, and by not much more than the rows left could take.
+    #[test]
+    fn a_destroy_beside_rows_asks_growth_for_what_it_needs() {
+        const ROWS: u64 = 96;
+        // A last reference of one part guards three times, of two four,
+        // a shared one once.
+        const REMOVE_GUARDS: u64 = 64 * 3 + 4 + 2;
+        let s = SimStorage::new(0, 96 << 20, 92).unwrap();
+        let clock = SimClock::new(1);
+        let db = new_db(&s, FRAMES, &clock);
+        let mut e = Engine::create(&db, &options(64 << 20)).unwrap();
+        // 64 MiB in 64 extents: five manifest rows and two guards more.
+        assert_eq!(db.blob_max().unwrap(), crate::blob::DEFAULT_BLOB_MAX);
+        assert_eq!(e.remove_ops, 7);
+        let new16 = Prog(|tx: &mut Tx<'_>| tx.tree_new(16, 0));
+        assert!(matches!(once(&mut e, &new16), Outcome::Committed(_)));
+        let link = |e: &mut Sim<'_>, data: &[Vec<u8>]| {
+            let tickets: Vec<_> = data.iter().map(|d| upload(&db, d).unwrap()).collect();
+            let p = Prog(|tx: &mut Tx<'_>| {
+                for t in &tickets {
+                    tx.blob(BlobChange::Add(t.add()))?;
+                }
+                Ok(())
+            });
+            assert!(matches!(once(e, &p), Outcome::Committed(_)));
+        };
+        let lone: Vec<Vec<u8>> = (0..64u32).map(|k| k.to_le_bytes().to_vec()).collect();
+        for chunk in lone.chunks(crate::blob::MAX_UPLOADS) {
+            link(&mut e, chunk);
+        }
+        let shared: Vec<Vec<u8>> = (1..=2).map(|k| blob_bytes(100, 20 + k)).collect();
+        link(&mut e, &shared);
+        link(&mut e, &shared);
+        // 16 MiB in one extent: a manifest of two parts.
+        let big = vec![blob_bytes(16 << 20, 8)];
+        link(&mut e, &big);
+        let ids: Vec<[u8; 32]> = lone
+            .iter()
+            .chain(&shared)
+            .chain(&big)
+            .map(|d| blob_id(d))
+            .collect();
+        for (k, id) in ids.iter().enumerate() {
+            let head = blob_head_of(&e, id).unwrap();
+            let want = match k {
+                0..64 => (1, 1),
+                64..66 => (2, 1),
+                _ => (1, 2),
+            };
+            assert_eq!((head.refs, head.parts()), want, "{k}");
+        }
+        let value = [7u8; 3900];
+        let destroy = Prog(|tx: &mut Tx<'_>| {
+            for id in &ids {
+                tx.blob(BlobChange::Remove(*id))?;
+            }
+            for k in 0..ROWS {
+                tx.put(Write::Row, 16, &k.to_be_bytes(), &value)?;
+            }
+            Ok(())
+        });
+        e.checkpoint().unwrap();
+        e.checkpoint().unwrap();
+        let checkpoint = e.checkpoint_need();
+        let free = e.free_set().unwrap().available();
+        // From refused at its first op to committed, a block a run.
+        let mut at_rows = vec![];
+        let mut c = free;
+        let fits = loop {
+            e.set_checkpoint_need(c);
+            e.wanted = None;
+            match once(&mut e, &destroy) {
+                Outcome::Committed(_) => break c,
+                Outcome::Rejected(Error::Space | Error::Busy(BUSY_SPACE_WAIT)) => {}
+                o => panic!("{c}: {o:?}"),
+            }
+            assert!(e.txn_ops >= e.txn_guarded, "{c}");
+            if e.txn_guarded > REMOVE_GUARDS {
+                let row = e.txn_guarded - REMOVE_GUARDS;
+                assert_eq!(e.txn_ops - e.txn_guarded, ROWS - row, "{c}");
+                at_rows.push((c, row, e.held_need().unwrap().0));
+            }
+            c -= 1;
+        };
+        e.set_checkpoint_need(checkpoint);
+        for (k, id) in ids.iter().enumerate() {
+            let refs = blob_head_of(&e, id).map(|h| h.refs);
+            assert_eq!(refs, (64..66).contains(&k).then_some(1), "{k}");
+        }
+        assert_eq!(e.txn_guarded, REMOVE_GUARDS + ROWS);
+        assert_eq!(e.txn_ops, e.txn_guarded);
+        assert!(at_rows.len() >= 16, "{}", at_rows.len());
+        for &(c, row, need) in &at_rows {
+            // Growth of what it lacked frees the need's blocks: as a
+            // checkpoint needing less by as much.
+            let grown = c - (need - free);
+            assert!(grown <= fits, "short: {c} {row} {need} {fits}");
+            assert!(
+                fits - grown <= ROWS - row + OP_BLOCKS,
+                "over: {c} {row} {need} {fits}"
+            );
+        }
         check_structure(&e);
     }
 

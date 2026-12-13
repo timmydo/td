@@ -3306,7 +3306,10 @@ been:
   later op adds the ops after it, each at what those before it took,
   rounded up, and at most an op's bound (`OP_BLOCKS`): an estimate, not
   a bound, so a transaction whose later ops take more than its earlier
-  ones may be refused again and grow again. A transaction or upload
+  ones may be refused again and grow again. A lost blob reference
+  counts the guards of the last reference to a `blob_max` blob in 64
+  extents, one a manifest row and two, until its manifest is read,
+  then those it makes, a put's or a last one's. A transaction or upload
   refused `Busy("space awaits a checkpoint")`, and the writer finding
   free blocks under twice the reserve while a hold pins releases, record
   theirs as waiting for a checkpoint. Uploads record in one cell of the
