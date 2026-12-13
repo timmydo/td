@@ -6,7 +6,8 @@ use crate::xkb_compat::Compatibility;
 use crate::xkb_keys::{self, Key};
 use crate::xkb_symbols::{self as symbols, Role, Symbol};
 use crate::xkb_syntax::{self as syntax, Kind};
-use std::collections::BTreeMap;
+use td_std::collections::BTreeMap;
+use td_std::prelude::*;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Modifiers {
@@ -34,6 +35,13 @@ pub struct Stroke {
 
 pub use td_encoding::control::actions::KEY_BYTES;
 pub use td_encoding::control::driven::Held;
+
+/// Whether a help entry names a command that translation can emit.
+pub fn is_command(name: &str) -> bool {
+    symbols::COMMANDS
+        .iter()
+        .any(|(command, _)| *command == name)
+}
 
 /// A translated event whose chord borrows the caller's storage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,14 +83,14 @@ impl From<TranslationError<'_>> for InputError {
     }
 }
 
-impl std::fmt::Display for InputError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for InputError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::UnsupportedState(error) | Self::UnsupportedSymbol(error) => error.fmt(f),
         }
     }
 }
-impl std::error::Error for InputError {}
+impl core::error::Error for InputError {}
 
 /// Inspection data for tests and adapters. The keysym remains named when it
 /// lies outside the small numeric vocabulary; it is never guessed by code.
@@ -287,7 +295,7 @@ impl Keymap {
         &self,
         evdev: u32,
         modifiers: Modifiers,
-    ) -> std::result::Result<Option<Selected<'_>>, InputError> {
+    ) -> core::result::Result<Option<Selected<'_>>, InputError> {
         self.lookup_ref(evdev, modifiers).map_err(Into::into)
     }
 
@@ -295,7 +303,7 @@ impl Keymap {
         &self,
         evdev: u32,
         modifiers: Modifiers,
-    ) -> std::result::Result<Option<Selected<'_>>, TranslationError<'_>> {
+    ) -> core::result::Result<Option<Selected<'_>>, TranslationError<'_>> {
         let Some(key) = evdev.checked_add(8).and_then(|code| self.keys.get(&code)) else {
             return Ok(None);
         };
@@ -325,7 +333,7 @@ impl Keymap {
         &self,
         evdev: u32,
         modifiers: Modifiers,
-    ) -> std::result::Result<Option<Stroke>, InputError> {
+    ) -> core::result::Result<Option<Stroke>, InputError> {
         let mut storage = [0; KEY_BYTES];
         Ok(self
             .translate_into(evdev, modifiers, &mut storage)?
@@ -343,7 +351,7 @@ impl Keymap {
         evdev: u32,
         modifiers: Modifiers,
         storage: &'a mut [u8; KEY_BYTES],
-    ) -> std::result::Result<Option<StrokeRef<'a>>, TranslationError<'_>> {
+    ) -> core::result::Result<Option<StrokeRef<'a>>, TranslationError<'_>> {
         let Some(selected) = self.lookup_ref(evdev, modifiers)? else {
             return Ok(None);
         };
@@ -410,7 +418,7 @@ impl Keymap {
     fn role(&self, role: Role) -> u32 {
         self.roles.get(&role).copied().unwrap_or(0)
     }
-    fn state(&self, modifiers: Modifiers) -> std::result::Result<u32, &'static str> {
+    fn state(&self, modifiers: Modifiers) -> core::result::Result<u32, &'static str> {
         if modifiers.group != 0 {
             return Err("additional layout group is unsupported");
         }

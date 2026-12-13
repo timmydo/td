@@ -194,6 +194,7 @@ fn the_manifest_names_allocation_calendar_json_and_the_toolkit() {
             "td-encoding",
             "td-font",
             "td-json",
+            "td-keyboard",
             "td-math",
             "td-pixels",
             "td-std",

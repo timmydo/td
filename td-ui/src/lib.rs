@@ -92,7 +92,7 @@ pub mod font;
 #[path = "../../td-compositor/src/font_data.rs"]
 mod font_data;
 pub mod hint;
-pub mod keyboard;
+pub use td_keyboard::{keyboard, xkb};
 pub mod keys;
 pub mod links;
 pub mod list_model;
@@ -139,11 +139,6 @@ pub mod window;
 #[path = "../../td-compositor/src/wire.rs"]
 pub mod wire;
 pub mod xdg;
-pub mod xkb;
-mod xkb_compat;
-mod xkb_keys;
-mod xkb_symbols;
-mod xkb_syntax;
 
 #[cfg(test)]
 mod tests {

@@ -256,22 +256,25 @@ it, as a Cargo path dependency resolved offline from the checkout. It is not
 a runtime library, a plugin host or a general Wayland toolkit, and it does
 not claim third-party toolkit compatibility. Its themes are palettes
 compiled in, chosen by name; a user cannot define one. It carries
-no foreign payload and no external crate; its manifest names six td
-siblings, td-alloc, td-coverage, td-draw, td-encoding, td-font and td-pixels, and its lock lists exactly
-its own package, those six and their td-math and td-std, which its
-confinement tests pin.
+no foreign payload and no external crate. Its manifest names seven td
+siblings, td-alloc, td-coverage, td-draw, td-encoding, td-font,
+td-keyboard and td-pixels. Its confinement tests pin the lock to the
+toolkit, those seven siblings and their td-math and td-std dependencies.
 
 A consumer names it as `td-ui = { path = "../td-ui" }`. That is the one
 sibling-dependency spelling `builder/src/affected.rs` admits, and the
 consumer's lock then lists exactly its own package, td-ui and td-ui's
-own siblings (td-alloc, td-coverage, td-draw, td-encoding, td-font, td-math, td-pixels, td-std), and any
+own siblings (td-alloc, td-coverage, td-draw, td-encoding, td-font,
+td-keyboard, td-math, td-pixels, td-std), and any
 other td crate it names the same way (td-news, td-mail and td-agent also
 name td's shared library crates, td-json, td-toml and td-fetch-client
 among them). A program that depends on td-ui is built by a cargo recipe
 that stages sibling source trees (`local_source_trees`, the td-net
 shape); a flat-staged direct-rustc recipe cannot link a second crate.
 td-portal, td-taskmgr, td-editor, td-news, td-mail, td-review, td-agent,
-td-setup, td-mixer and td-term are built that way: each stages `td-ui`, `td-draw` (its drawing commands, fixed-cell and hint runs, and palette roles),
+td-setup, td-mixer and td-term are built that way. Each stages `td-ui`,
+`td-keyboard` (the XKB compiler and translator), `td-draw` (drawing
+commands, fixed-cell and hint runs, and palette roles),
 `td-encoding` (the control protocol’s hex and framing codecs), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
 reader, rasterizer and stroker, their arithmetic and its heap facade),
 and `td-compositor` because td-ui mounts the font and wire modules from
@@ -309,7 +312,8 @@ of its own files may name each module.
   ASCII query inline. `insert` appends an accepted character, `backspace`
   removes the last one, `clear` empties the query and `as_str` borrows
   the active text. The finder folds each name at comparison time.
-- `keyboard`: `Keymap::parse` over an XKB text-v1 map, `Modifiers`,
+- `keyboard` and `xkb` are reexports of the no_std `td-keyboard` library.
+  The keyboard API provides `Keymap::parse` over an XKB text-v1 map, `Modifiers`,
   `Stroke` (its chord, whether it repeats, and `text`, the printable
   character resolved before a Control or Alt chord lowercased it),
   `InputError`, `Selected`, and translation from evdev keycodes
@@ -2864,7 +2868,7 @@ matches:
   key: a name the keymap emits (`Return`, `Escape`, `Tab`,
   `Backspace`, `Delete`, `Insert`, `Home`, `End`, `PageUp`,
   `PageDown`, `Up`, `Down`, `Left`, `Right`, `F1` to `F12`, read from
-  the keymap's own table, `xkb_symbols::COMMANDS`), `SPACE` (`Space`,
+  the keymap's own table through `keyboard::is_command`), `SPACE` (`Space`,
   which the keymap spells `" "` unmodified and `Space` under `C-` or
   `M-`), or one printable ASCII character as itself (`j`, `?`, `G`). As
   the keymap spells them, `S-` with a character needs `C-` or `M-`

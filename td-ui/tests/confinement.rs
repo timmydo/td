@@ -47,7 +47,6 @@ const PURE: &[&str] = &[
     "face.rs",
     "finder.rs",
     "hint.rs",
-    "keyboard.rs",
     "keys.rs",
     "links.rs",
     "list_model.rs",
@@ -68,11 +67,6 @@ const PURE: &[&str] = &[
     "tree_table_paint.rs",
     "typeface.rs",
     "vt_keys.rs",
-    "xkb.rs",
-    "xkb_compat.rs",
-    "xkb_keys.rs",
-    "xkb_symbols.rs",
-    "xkb_syntax.rs",
 ];
 
 /// The terminal model, its renderer and its terminfo entry: pure like
@@ -446,6 +440,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 // The compiler modules by name, as td-editor pinned them;
                 // `pointer` and `repeat` are ordinary words a codec may use.
                 for module in [
+                    "td_keyboard",
                     "keyboard",
                     "xkb",
                     "xkb_syntax",
@@ -954,6 +949,7 @@ fn the_toolkit_declares_its_shared_libraries_and_gate() {
     );
     assert!(code.contains("td-draw = { path = \"../td-draw\" }"));
     assert!(code.contains("td-encoding = { path = \"../td-encoding\" }"));
+    assert!(code.contains("td-keyboard = { path = \"../td-keyboard\" }"));
     assert!(code.contains("td-pixels = { path = \"../td-pixels\" }"));
     assert!(code.contains("[workspace]"), "own workspace root");
     assert!(code.contains("[package.metadata.td-gate]"));
@@ -978,8 +974,8 @@ fn the_toolkit_declares_its_shared_libraries_and_gate() {
         lock.lines()
             .filter(|line| line.trim() == "[[package]]")
             .count(),
-        9,
-        "the toolkit lock lists itself, td-alloc, td-coverage, td-draw, td-encoding, td-font, td-math, td-pixels, td-std"
+        10,
+        "the toolkit lock lists itself, td-alloc, td-coverage, td-draw, td-encoding, td-font, td-keyboard, td-math, td-pixels, td-std"
     );
     assert!(!lock.contains("source ="));
 }

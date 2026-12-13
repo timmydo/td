@@ -1,6 +1,7 @@
 //! Bounded lexical structure for self-contained XKB text; no file lookups.
 
 use crate::xkb::{Diagnostic, Result};
+use td_std::prelude::*;
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_TOKENS: usize = 200_000;
@@ -263,7 +264,7 @@ pub(crate) fn split<'a, 's>(
     mut tokens: &'a [Token<'s>],
     delimiter: &'static str,
 ) -> impl Iterator<Item = &'a [Token<'s>]> {
-    std::iter::from_fn(move || {
+    core::iter::from_fn(move || {
         if tokens.is_empty() {
             return None;
         }

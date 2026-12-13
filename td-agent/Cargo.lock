@@ -138,6 +138,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-keyboard"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-encoding",
+ "td-std",
+]
+
+[[package]]
 name = "td-markdown"
 version = "0.1.0"
 dependencies = [
@@ -209,6 +218,7 @@ dependencies = [
  "td-draw",
  "td-encoding",
  "td-font",
+ "td-keyboard",
  "td-pixels",
 ]
 

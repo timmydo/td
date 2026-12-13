@@ -1731,6 +1731,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         "td-html/",
         "td-jpeg/",
         "td-json/",
+        "td-keyboard/",
         "td-kv/",
         "td-regex/",
         "td-remote/",
@@ -3043,6 +3044,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "td-html/src/lib.rs",
         "td-jpeg/src/lib.rs",
         "td-json/src/lib.rs",
+        "td-keyboard/src/lib.rs",
         "td-kv/src/lib.rs",
         "td-regex/src/lib.rs",
         "td-remote/src/lib.rs",
@@ -11627,7 +11629,7 @@ mod tests {
         // set a compositor edit does, td-news's own two commands included.
         let comp = cargo_test_cmds(&root, &["td-compositor/src/lib.rs".to_string()]).unwrap();
         for path in [
-            "td-ui/src/keyboard.rs",
+            "td-ui/src/keys.rs",
             "td-ui/Cargo.toml",
             "td-ui/tests/xkb.rs",
         ] {

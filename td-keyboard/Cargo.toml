@@ -1,0 +1,25 @@
+[package]
+name = "td-keyboard"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bounded XKB text-v1 compiler and deterministic keyboard translation"
+
+[workspace]
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-encoding = { path = "../td-encoding" }
+td-std = { path = "../td-std" }
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

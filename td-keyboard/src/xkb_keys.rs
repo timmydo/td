@@ -3,7 +3,8 @@
 use crate::xkb::{self, Diagnostic, Result};
 use crate::xkb_symbols::{self as symbols, Symbol};
 use crate::xkb_syntax::{self as syntax, Kind, Token};
-use std::collections::{BTreeMap, BTreeSet};
+use td_std::collections::{BTreeMap, BTreeSet};
+use td_std::prelude::*;
 
 const MAX_KEYS: usize = 768;
 

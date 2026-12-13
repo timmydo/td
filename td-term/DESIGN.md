@@ -28,7 +28,7 @@ atomic replace installs the runtime terminfo entry and whose bounded read
 takes `/proc/self/status` and `/etc/passwd`, `td-pty = { path =
 "../td-pty" }`, its pseudo-terminal, and `td-ui = { path = "../td-ui"
 }`, and its lock lists exactly td-term, td-fs, td-pty, td-ui
-and td-ui's transitive td-alloc, td-coverage, td-draw, td-encoding, td-font, td-math, td-pixels and
+and td-ui's transitive td-alloc, td-coverage, td-draw, td-keyboard, td-encoding, td-font, td-math, td-pixels and
 td-std siblings. It is a
 td-ui client like td-editor or td-portal's chooser: the Wayland wire codec,
 the connection and its SCM_RIGHTS transport, the object table, the seat,
@@ -500,7 +500,7 @@ capped at 7, and td-term refuses a compositor that offers none, because
 The compositor's keymap arrives as a descriptor the client reads positionally
 at offset zero, so reading one SCM_RIGHTS duplicate cannot advance the shared
 open-file-description offset seen by a restarted or second client, and
-td-ui's bounded XKB text-v1 compiler compiles it whole before any press
+td-keyboard compiles the complete XKB text-v1 map before any press
 translates (`td-ui/DESIGN.md`, "Invariants"; `unsafe/td-ui.md`). A keymap the
 compiler refuses before the child starts closes the terminal: a terminal that
 started its shell with no way to type into it would not be a terminal. After

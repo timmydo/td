@@ -13,7 +13,6 @@ use crate::chrome::{Item, List, ROW};
 use crate::raster::{
     fill, text_run, Draw, GlyphStyle, Rect, Surface, ACCENT, BORDER, CHROME, PAPER, SELECTED,
 };
-use crate::xkb_symbols::COMMANDS;
 use crate::{theme, CELL_WIDTH};
 
 /// The chord that shows the key list, and hides it again.
@@ -243,7 +242,7 @@ fn chord(text: &str) -> Option<&str> {
         run => run,
     };
     let (name, after) = rest.split_at_checked(length)?;
-    let named = COMMANDS.iter().any(|(command, _)| *command == name);
+    let named = crate::keyboard::is_command(name);
     let character = match name.as_bytes() {
         [byte] if byte.is_ascii_graphic() => Some(char::from(*byte)),
         _ => None,

@@ -4,7 +4,8 @@
 //! Keycodes, symbols, compatibility interpretations and input translation
 //! remain separate work: successful parsing here must never enable input.
 
-use std::collections::BTreeMap;
+use td_std::collections::BTreeMap;
+use td_std::prelude::*;
 
 use crate::xkb_syntax::{self as syntax, Kind, Token};
 
@@ -31,8 +32,8 @@ impl Diagnostic {
     }
 }
 
-impl std::fmt::Display for Diagnostic {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "XKB byte {} ({:?}): {}",
@@ -41,8 +42,8 @@ impl std::fmt::Display for Diagnostic {
     }
 }
 
-impl std::error::Error for Diagnostic {}
-pub type Result<T> = std::result::Result<T, Diagnostic>;
+impl core::error::Error for Diagnostic {}
+pub type Result<T> = core::result::Result<T, Diagnostic>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 struct Mask {

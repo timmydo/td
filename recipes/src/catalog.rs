@@ -714,6 +714,7 @@ mod tests {
                 "td-install",
                 "td-jpeg",
                 "td-json",
+                "td-keyboard",
                 "td-kv",
                 "td-layout",
                 "td-login",

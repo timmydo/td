@@ -3,6 +3,7 @@
 
 use crate::xkb::{Diagnostic, Result};
 use crate::xkb_syntax::{Kind, Token};
+use td_std::prelude::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Symbol {

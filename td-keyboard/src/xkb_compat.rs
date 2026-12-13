@@ -5,7 +5,8 @@ use crate::xkb::{self, Diagnostic, Result};
 use crate::xkb_keys::{boolean, modifier_names};
 use crate::xkb_symbols::Symbol;
 use crate::xkb_syntax::{self as syntax, Token};
-use std::collections::BTreeSet;
+use td_std::collections::BTreeSet;
+use td_std::prelude::*;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Settings {

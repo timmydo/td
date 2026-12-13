@@ -1393,7 +1393,7 @@ moved out of it, named from the repository root:
 | `td-term/src/app.rs` (was `term_client.rs`) | Reference for configure/ack, release, resize, clipboard and focus lifecycle over td-ui's client; do not fork the terminal loop into the editor. |
 | `td-ui/src/vt_render.rs` (was `render.rs`) | Reuse bounded glyph drawing and pixel-oracle approach, not terminal `Snapshot`/SGR data structures. |
 | `socket.rs` | Reference for explicit socket lifecycle and refusal of live endpoints; editor control must enforce its own path ownership. |
-| `keyboard.rs`, `td-ui/src/vt_keys.rs` (was `keys.rs`) | Reuse repeat/chord concepts and td test fixtures; terminal escape sequences and the fixed US keymap are not portable editor input. The editor's own XKB compiler and repeat policy now live in `td-ui`. |
+| `keyboard.rs`, `td-ui/src/vt_keys.rs` (was `keys.rs`) | Reuse repeat/chord concepts and td test fixtures; terminal escape sequences and the fixed US keymap are not portable editor input. The editor gets the XKB compiler and repeat policy through `td-ui`. |
 | `buffer.rs` | Compositor surface-storage and accounting design reference, not an editable text buffer. |
 | `ui.rs` | Reference for pure rendering and input models, not a toolkit or the editor's state model. |
 
@@ -3142,11 +3142,11 @@ function-key system-action levels are ignored. Other out-of-profile symbols
 are diagnosed on use, never substituted with physical US text.
 
 `TypeCatalog::parse` alone remains insufficient for keyboard activation.
-td-ui's client calls the whole compiler at its keymap consumer
+td-ui's client calls the full td-keyboard compiler at its keymap consumer
 (`unsafe/td-ui.md`). Confinement tests pin the raw boundary and the
-compiler/seat access roster: the compiler, the repeat policy and the
-keyboard's state are td-ui's (`td_ui::keyboard`, `td_ui::repeat`, the
-client's `Input`), reached only through the client's typed outcomes and
+compiler/seat access roster. The client owns the keyboard state and
+uses `td_ui::keyboard` and `td_ui::repeat`. The editor reaches them
+only through the client's typed outcomes and
 accessors, and no editor file names the compiler or the repeat policy.
 The client's `Input` owns repeat scheduling separately; the compiler's
 repeat metadata alone is not a timer or held-key state.

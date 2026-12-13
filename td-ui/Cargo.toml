@@ -9,7 +9,7 @@ license = "MIT"
 # a worktree nested under it (see the root Cargo.toml). A consumer names this
 # crate as `td-ui = { path = "../td-ui" }`, the one sibling-dependency spelling
 # the lock guard admits (AGENTS.md 'Rust code'); this crate itself depends on
-# td-alloc, td-coverage, td-draw, td-encoding, td-font and td-pixels, and its confinement tests pin that.
+# td-alloc, td-coverage, td-draw, td-encoding, td-font, td-keyboard and td-pixels, and its confinement tests pin that.
 [workspace]
 
 # Regenerates and checks `spec/vt` from the pinned libvterm release; see
@@ -44,4 +44,5 @@ td-coverage = { path = "../td-coverage" }
 td-draw = { path = "../td-draw" }
 td-encoding = { path = "../td-encoding" }
 td-font = { path = "../td-font" }
+td-keyboard = { path = "../td-keyboard" }
 td-pixels = { path = "../td-pixels" }

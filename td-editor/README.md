@@ -716,7 +716,7 @@ protocol callbacks but does not map the SHM descriptors: this is production
 process/event-loop coverage, not real-compositor presentation or pixel proof.
 It does not prove td-jail, `$EDITOR` caller lifetime or GPU integration.
 
-`td-ui/src/keyboard.rs` and the `xkb*` modules beside it, used here as
+`td-keyboard/src/keyboard.rs` and the `xkb*` modules beside it, used here as
 `td_ui::keyboard`, compile bounded, self-contained XKB
 text-v1 maps into deterministic logical chords. Keycode aliases, symbols,
 table-driven types, modifier maps and compatibility interpretations supply
