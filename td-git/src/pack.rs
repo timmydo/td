@@ -5,7 +5,7 @@ use td_alloc::{extend_from_slice_in, format_into, push_in, with_capacity_in, Res
 use td_std::vec::Vec;
 
 mod index;
-pub use index::{Index, MAX_INDEX};
+pub use index::Index;
 
 pub const MAX_PACK: usize = 256 << 20;
 const MAX_ENTRIES: usize = 500_000;
@@ -147,22 +147,47 @@ fn base_offset(input: &mut &[u8], offset: usize) -> Result<usize, Error> {
     offset.checked_sub(distance).ok_or(Error::Delta)
 }
 
-fn inflate(admission: &impl Reservations, input: &mut &[u8], len: usize) -> Result<Vec<u8>, Error> {
+struct Inflation {
+    bytes: usize,
+    blocks: usize,
+}
+
+impl Inflation {
+    fn new() -> Self {
+        Self {
+            bytes: MAX_INFLATED,
+            blocks: 1 << 20,
+        }
+    }
+}
+
+fn inflate(
+    admission: &impl Reservations,
+    input: &mut &[u8],
+    len: usize,
+    remaining: &mut Inflation,
+) -> Result<Vec<u8>, Error> {
+    remaining.bytes = remaining.bytes.checked_sub(len).ok_or(Error::Limit)?;
     // Accept the standard Git 32 KiB zlib window and no dictionary.
     let header @ [method, flags] = bytes(input)?;
     if method != 0x78 || flags & 32 != 0 || !u16::from_be_bytes(header).is_multiple_of(31) {
         return Err(Error::Zlib);
     }
-    let (data, used) = td_inflate::decompress_raw_prefix_preallocated_checked(
-        admission, input, len,
-    )
-    .map_err(|e| match e {
-        td_inflate::RawError::Allocation => Error::Allocation,
-        _ => Error::Zlib,
-    })?;
+    let (data, used, blocks) =
+        td_inflate::decompress_raw_prefix_bounded(admission, input, len, remaining.blocks)
+            .map_err(|e| match e {
+                td_inflate::RawError::Allocation => Error::Allocation,
+                td_inflate::RawError::BlockLimit(_) => Error::Limit,
+                _ => Error::Zlib,
+            })?;
+    remaining.blocks = remaining.blocks.checked_sub(blocks).ok_or(Error::Limit)?;
     take(input, used)?;
     if data.len() != len || u32::from_be_bytes(bytes(input)?) != crc32::adler32(&data) {
         return Err(Error::Zlib);
+    }
+    // Entries stay live together until all bases have resolved.
+    if data.capacity() > len {
+        return td_alloc::copy_vec(admission, &data).map_err(Error::from);
     }
     Ok(data)
 }
@@ -186,12 +211,10 @@ fn entry(
     format: Format,
     input: &mut &[u8],
     offset: usize,
-    remaining: &mut usize,
-) -> Result<Entry, Error> {
-    let start = *input;
+    remaining: &mut Inflation,
+) -> Result<(Base, Vec<u8>), Error> {
     let b = byte(input)?;
     let len = size(input, b, 4)?;
-    *remaining = remaining.checked_sub(len).ok_or(Error::Limit)?;
     let base = match (b >> 4) & 7 {
         1 => Base::Whole(Kind::Commit),
         2 => Base::Whole(Kind::Tree),
@@ -201,16 +224,8 @@ fn entry(
         7 => Base::Reference(Id::read(format, input)?),
         _ => return Err(Error::Framing),
     };
-    let data = inflate(admission, input, len)?;
-    let packed = start
-        .get(..start.len() - input.len())
-        .ok_or(Error::Framing)?;
-    Ok(Entry {
-        offset,
-        base,
-        data,
-        crc: crc32::crc32(packed),
-    })
+    let data = inflate(admission, input, len, remaining)?;
+    Ok((base, data))
 }
 
 fn entries(
@@ -220,11 +235,20 @@ fn entries(
     count: usize,
 ) -> Result<Vec<Entry>, Error> {
     let mut input = body.get(12..).ok_or(Error::Framing)?;
-    let mut remaining = MAX_INFLATED;
+    let mut remaining = Inflation::new();
     let mut entries = with_capacity_in(admission, count)?;
     for _ in 0..count {
         let offset = body.len() - input.len();
-        let item = entry(admission, format, &mut input, offset, &mut remaining)?;
+        let (base, data) = entry(admission, format, &mut input, offset, &mut remaining)?;
+        let packed = body
+            .get(offset..body.len() - input.len())
+            .ok_or(Error::Framing)?;
+        let item = Entry {
+            offset,
+            base,
+            data,
+            crc: crc32::crc32(packed),
+        };
         push_in(admission, &mut entries, item)?;
     }
     if !input.is_empty() {
@@ -263,7 +287,21 @@ fn apply(
     if len > available {
         return Err(Error::Limit);
     }
+    // Check the entire delta before reserving its advertised result.
+    segments(input, base, len, |_| Ok(()))?;
     let mut out = with_capacity_in(admission, len)?;
+    segments(input, base, len, |data| {
+        extend_from_slice_in(admission, &mut out, data).map_err(Error::from)
+    })?;
+    Ok(out)
+}
+
+fn segments(
+    mut input: &[u8],
+    base: &[u8],
+    mut left: usize,
+    mut visit: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     while !input.is_empty() {
         let op = byte(&mut input)?;
         let data = match op {
@@ -278,15 +316,13 @@ fn apply(
                     .ok_or(Error::Delta)?
             }
         };
-        if data.len() > len - out.len() {
-            return Err(Error::Delta);
-        }
-        extend_from_slice_in(admission, &mut out, data)?;
+        left = left.checked_sub(data.len()).ok_or(Error::Delta)?;
+        visit(data)?;
     }
-    if out.len() != len {
+    if left != 0 {
         return Err(Error::Delta);
     }
-    Ok(out)
+    Ok(())
 }
 
 fn identify(
@@ -384,6 +420,24 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
 }
 
 impl Tip<'_> {
+    fn entry_count(self, prefix: &[u8; 12], size: usize) -> Result<usize, Error> {
+        if size > MAX_PACK {
+            return Err(Error::Limit);
+        }
+        if !self.accepts_pack(prefix, size as u64) {
+            return Err(Error::Framing);
+        }
+        let count = u32::from_be_bytes(*prefix.last_chunk().ok_or(Error::Framing)?) as usize;
+        if count > MAX_ENTRIES {
+            return Err(Error::Limit);
+        }
+        // Entry header, zlib header, shortest DEFLATE stream and Adler-32.
+        if count > (size - prefix.len() - self.format.width()) / 9 {
+            return Err(Error::Framing);
+        }
+        Ok(count)
+    }
+
     /// Check a self-contained pack and index it by object ID. The caller
     /// supplies the exact hash for the format. This checks the tip's type
     /// but does not parse object contents or establish graph closure.
@@ -393,17 +447,8 @@ impl Tip<'_> {
         pack: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Vec<Object>, Error> {
-        if pack.len() > MAX_PACK {
-            return Err(Error::Limit);
-        }
         let prefix = pack.first_chunk::<12>().ok_or(Error::Framing)?;
-        if !self.accepts_pack(prefix, pack.len() as u64) {
-            return Err(Error::Framing);
-        }
-        let count = u32::from_be_bytes(*prefix.last_chunk().ok_or(Error::Framing)?) as usize;
-        if count > MAX_ENTRIES {
-            return Err(Error::Limit);
-        }
+        let count = self.entry_count(prefix, pack.len())?;
         let (body, mut trailer) = pack
             .split_at_checked(pack.len() - self.format.width())
             .ok_or(Error::Framing)?;
@@ -560,6 +605,18 @@ mod tests {
             Err(Error::Read)
         );
         assert_eq!(
+            reader.lookup(
+                &Alloc::new(1),
+                target,
+                |_, data| {
+                    data.fill(0);
+                    Ok(())
+                },
+                hash
+            ),
+            Err(Error::Checksum)
+        );
+        assert_eq!(
             reader.lookup(&admission, target, read, hash).unwrap().1,
             b"abc"
         );
@@ -610,6 +667,65 @@ mod tests {
         assert!(success);
         let admission = Alloc::UNLIMITED;
         assert!(TIP.verify_pack(&admission, &input, hash).is_ok());
+    }
+
+    #[test]
+    fn inflation_charges_blocks_across_streams_and_retains_exact_bodies() {
+        let mut budget = Inflation {
+            bytes: 128,
+            blocks: 1,
+        };
+        let data = stream(&[12; 33]);
+        let admission = Alloc::UNLIMITED;
+        let mut decode = || inflate(&admission, &mut data.as_slice(), 33, &mut budget);
+        let body = decode().unwrap();
+        assert_eq!(body.capacity(), 33);
+        assert_eq!(decode(), Err(Error::Limit));
+        assert_eq!(budget.blocks, 0);
+    }
+
+    #[test]
+    fn index_size_and_digest_width_match_the_pack() {
+        let pack = mixed();
+        let admission = Alloc::UNLIMITED;
+        let expected = TIP
+            .index_length(pack.first_chunk().unwrap(), pack.len())
+            .unwrap();
+        assert_eq!(expected, 8 + 4 * 256 + 3 * 28 + 40);
+        assert_eq!(
+            TIP.index_pack(&admission, &pack, |format, data| {
+                if data.starts_with(b"\xfftOc") {
+                    Id::Sha256([9; 32])
+                } else {
+                    hash(format, data)
+                }
+            }),
+            Err(Error::Index)
+        );
+    }
+
+    #[test]
+    fn impossible_declarations_fail_before_reservation() {
+        let data = stream(&[]);
+        assert_eq!(
+            inflate(
+                &Alloc::new(2),
+                &mut data.as_slice(),
+                MAX_OBJECT,
+                &mut Inflation::new()
+            ),
+            Err(Error::Zlib)
+        );
+        let count = pack(MAX_ENTRIES as u32, &[0; 12]);
+        assert_eq!(
+            TIP.verify_pack(&Alloc::new(0), &count, hash).unwrap_err(),
+            Error::Framing
+        );
+        let delta = [0, 0x80, 0x80, 0x80, 0x20, 0];
+        assert_eq!(
+            apply(&Alloc::new(0), &delta, &[], MAX_OBJECT),
+            Err(Error::Delta)
+        );
     }
 
     #[test]

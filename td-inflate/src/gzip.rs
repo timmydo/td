@@ -220,13 +220,24 @@ pub fn decompress_raw_prefix_preallocated_checked(
     Ok((output, consumed))
 }
 
-fn decompress_raw_prefix_bounded(
+/// Decode one raw prefix with a caller's remaining block allowance.
+/// Return the bytes, input consumed and blocks used on success.
+pub fn decompress_raw_prefix_bounded(
     admission: &impl allocation::Reservations,
     input: &[u8],
     max_output_bytes: usize,
     max_blocks: usize,
 ) -> Result<(Vec<u8>, usize, usize), RawError> {
-    decompress_raw_prefix_storage(admission, input, max_output_bytes, max_blocks, false)
+    if max_blocks == 0 {
+        return Err(RawError::BlockLimit(0));
+    }
+    decompress_raw_prefix_storage(
+        admission,
+        input,
+        max_output_bytes,
+        max_blocks.min(MAX_DEFLATE_BLOCKS),
+        false,
+    )
 }
 fn decompress_raw_prefix_storage(
     admission: &impl allocation::Reservations,
@@ -1308,6 +1319,25 @@ mod tests {
         assert_eq!(symbol, 255);
         assert_eq!(steps, 8);
         assert!(steps <= MAX_BITS);
+    }
+
+    #[test]
+    fn bounded_prefix_charges_blocks_before_allocating() {
+        let empty = empty_fixed_raw(2);
+        assert_eq!(
+            decompress_raw_prefix_bounded(&allocation::Alloc::new(0), &empty, 0, 0),
+            Err(RawError::BlockLimit(0))
+        );
+        let admission = allocation::Alloc::UNLIMITED;
+        assert_eq!(
+            decompress_raw_prefix_bounded(&admission, &empty, 0, 2),
+            Ok((Vec::new(), empty.len(), 2))
+        );
+        let excess = empty_fixed_raw(MAX_DEFLATE_BLOCKS + 1);
+        assert_eq!(
+            decompress_raw_prefix_bounded(&admission, &excess, 0, usize::MAX),
+            Err(RawError::BlockLimit(MAX_DEFLATE_BLOCKS))
+        );
     }
 
     #[test]

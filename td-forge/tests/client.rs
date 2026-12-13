@@ -9,6 +9,31 @@ use td_git::{pack::Id, Format, Tip};
 use td_primitives::sha::{sha1, Digest, Sha256};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_td-forge");
+
+#[test]
+fn commands_reject_device_paths() {
+    let scratch = TempDir::new("forge-paths").unwrap();
+    for args in [
+        &["verify-bundle", "/dev/null"][..],
+        &["upload-pack", "/dev/null"],
+        &["import-bundle", "/dev/null", "dest"],
+        &[
+            "cat-object",
+            "/dev/null",
+            "0123456789012345678901234567890123456789",
+        ],
+    ] {
+        let result = Command::new(SERVER)
+            .current_dir(scratch.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+    }
+    assert!(!scratch.path().join("dest").exists());
+}
+
 const UPLOAD: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-pack"#;
 
 fn git(dir: &Path, args: &[&str]) -> String {

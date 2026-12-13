@@ -3,7 +3,6 @@ use super::*;
 
 const MAGIC: &[u8; 8] = b"\xfftOc\0\0\0\x02";
 const HEADER: usize = MAGIC.len() + 256 * 4;
-pub const MAX_INDEX: usize = HEADER + MAX_ENTRIES * (32 + 8) + 64;
 
 fn fanout(ids: impl Iterator<Item = Id>) -> Result<[u32; 256], Error> {
     let mut table = [0u32; 256];
@@ -24,6 +23,10 @@ fn length(format: Format, count: usize) -> usize {
 }
 
 impl Tip<'_> {
+    pub fn index_length(self, prefix: &[u8; 12], pack_len: usize) -> Result<usize, Error> {
+        Ok(length(self.format, self.entry_count(prefix, pack_len)?))
+    }
+
     /// Verify the complete pack before emitting its matching v2 index.
     pub fn index_pack(
         self,
@@ -54,6 +57,9 @@ impl Tip<'_> {
             .ok_or(Error::Index)?;
         extend_from_slice_in(admission, &mut out, trailer)?;
         let digest = hash(self.format, &out);
+        if digest.as_bytes().len() != self.format.width() {
+            return Err(Error::Index);
+        }
         extend_from_slice_in(admission, &mut out, digest.as_bytes())?;
         Ok(out)
     }
@@ -89,14 +95,11 @@ impl Index {
     ) -> Result<Self, Error> {
         let format = tip.format;
         let width = format.width();
-        if pack_len > MAX_PACK
-            || !tip.accepts_pack(prefix, pack_len as u64)
-            || trailer.len() != width
-        {
+        let count = tip.entry_count(prefix, pack_len)?;
+        if trailer.len() != width {
             return Err(Error::Framing);
         }
-        let count = u32::from_be_bytes(*prefix.last_chunk().ok_or(Error::Framing)?) as usize;
-        if count > MAX_ENTRIES || index.len() != length(format, count) {
+        if index.len() != length(format, count) {
             return Err(Error::Index);
         }
         let (signed, digest) = index
@@ -168,7 +171,7 @@ impl Index {
         let mut offset = self.named(id)?;
         let mut deltas = Vec::new();
         let mut scratch = Vec::new();
-        let mut remaining = MAX_INFLATED;
+        let mut remaining = Inflation::new();
         let mut packed = MAX_PACK;
         let (kind, mut body, mut expected) = loop {
             let pos = self
@@ -182,20 +185,23 @@ impl Index {
             packed = packed.checked_sub(len).ok_or(Error::Limit)?;
             td_alloc::resize_in(admission, &mut scratch, len, 0)?;
             read(offset, &mut scratch)?;
-            let mut input = scratch.as_slice();
-            let item = entry(admission, self.format, &mut input, offset, &mut remaining)?;
-            if !input.is_empty() || item.crc != record.crc {
+            if crc32::crc32(&scratch) != record.crc {
                 return Err(Error::Checksum);
             }
-            offset = match item.base {
-                Base::Whole(kind) => break (kind, item.data, record.id),
+            let mut input = scratch.as_slice();
+            let (base, data) = entry(admission, self.format, &mut input, offset, &mut remaining)?;
+            if !input.is_empty() {
+                return Err(Error::Checksum);
+            }
+            offset = match base {
+                Base::Whole(kind) => break (kind, data, record.id),
                 Base::Offset(at) => at,
                 Base::Reference(base) => self.named(base).map_err(|_| Error::Delta)?,
             };
             if deltas.len() == usize::from(MAX_DEPTH) {
                 return Err(Error::Limit);
             }
-            push_in(admission, &mut deltas, (record.id, item.data))?;
+            push_in(admission, &mut deltas, (record.id, data))?;
         };
         let mut available = MAX_CHAIN_BYTES;
         loop {

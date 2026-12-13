@@ -63,8 +63,10 @@ tip to identify a commit. The resulting in-memory index lists object
 IDs, types, pack offsets, sizes and delta depths in ID order.
 
 The verifier admits packs up to 256 MiB with at most 500,000 entries.
-Inflated entries, including delta programs, may total 512 MiB. Each
-entry and each reconstructed object is limited to 64 MiB. Delta depth
+Inflated entries, including delta programs, may total 512 MiB.
+Verification and individual lookups each share a limit of 1,048,576
+DEFLATE blocks across the entries they decode. Each entry and each
+reconstructed object is limited to 64 MiB. Delta depth
 is capped at 64 with at most 256 MiB of results along one active path.
 All final object bodies together may total 8 GiB. These are data limits.
 Allow additional memory for allocator capacity, indexes and hash scratch.
@@ -86,9 +88,9 @@ import. Linux must have procfs mounted at `/proc` for descriptor-relative
 access. The directory and files are private to the service account
 (0700 and 0600 before umask).
 
-Import creates DIR exclusively and syncs its parent. It installs
-`snapshot.pack`, `snapshot.idx`, then `snapshot.head` through td-fs's
-synced file replacement. Readers require the head and pin the directory
+Import creates DIR exclusively and syncs its parent where supported.
+It installs `snapshot.pack`, `snapshot.idx`, then `snapshot.head` through
+td-fs's synced file replacement. Readers require the head and pin the directory
 and pack by descriptor. The head contains the original bundle header
 followed by a 32-byte SHA-256 digest of that header, the pack length
 as a big-endian u64 and the pack trailer in order. This catches a
@@ -104,12 +106,20 @@ Use this only as a local operator command. It can read every indexed
 object. On open td-git checks the index checksum and pack binding,
 fanout, ID order and offset bounds, then builds an in-memory offset
 order for this pack. The pack limit keeps every offset within 31 bits.
-Lookup reads only the named entry and its bases, checking entry CRCs,
-zlib streams, delta bounds and each canonical ID before returning any
-bytes. It does not check unrelated pack entries. The serving path
-uses only the head and pack. It never needs the derived index.
+Lookup reads only the named entry and its bases, checking each entry's
+CRC before inflation, then checking zlib streams, delta bounds and each
+canonical ID before returning any bytes. It does not check unrelated
+pack entries. The serving path uses only the head and pack. It never
+needs the derived index.
 
 ### Publication boundary
+
+Keep operator paths stable during open. Read-only commands follow
+operator-selected symlinks to a bundle or directory. Import requires a
+regular bundle without a final symlink. Snapshot members are always
+regular files without final symlinks. Offline readers check for growth
+after reading a measured bundle, head or index. These checks cannot
+protect against concurrent in-place edits.
 
 The operator selects a **trusted, immutable, wholly public** bundle
 file or snapshot directory. Every byte of its pack, including extra or unreachable

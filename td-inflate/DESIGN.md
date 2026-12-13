@@ -24,6 +24,9 @@ bounds up to 16 MiB round up to a power of two so repeated decodes reuse
 common buffer sizes; larger bounds reserve exactly. It still refuses
 output past the original bound and returns the consumed input prefix.
 The ordinary raw entry point retains incremental growth.
+`decompress_raw_prefix_bounded` also accepts a remaining block allowance,
+capped at the decoder limit, and reports the blocks used. This lets
+td-git charge all entries in a pack against one allowance.
 `decompress_raw_prefix_streaming` holds no output at all: each byte is
 handed to the caller's sink as it is made, and only DEFLATE's history,
 `WINDOW_BYTES` (32 KiB, the furthest distance a stream may name), is

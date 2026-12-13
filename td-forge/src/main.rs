@@ -37,7 +37,11 @@ fn directory(path: &Path) -> io::Result<File> {
     if !path.metadata()?.is_dir() {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    File::open(path)
+    let dir = File::open(path)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(dir)
 }
 
 fn header<'a>(source: &mut impl Read, buf: &'a mut [u8]) -> io::Result<Tip<'a>> {
@@ -136,6 +140,17 @@ impl From<io::Error> for Failure {
     }
 }
 
+fn require_eof(mut source: impl Read) -> io::Result<()> {
+    loop {
+        match source.read(&mut [0]) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn bundle<'a>(
     admission: &impl Reservations,
     source: impl Read,
@@ -150,6 +165,7 @@ fn bundle<'a>(
     let mut bytes = filled_vec(admission, limited.limit() as usize, 0)
         .map_err(|_| Failure::Pack(pack::Error::Allocation))?;
     limited.read_exact(&mut bytes)?;
+    require_eof(limited.into_inner())?;
     Ok((tip, bytes))
 }
 
@@ -241,6 +257,34 @@ mod tests {
         b"# v2 git bundle\n0123456789012345678901234567890123456789 refs/heads/main\n\n";
     const PACK: &[u8] = b"PACK\0\0\0\x02\0\0\0\x01opaque pack data plus trailer";
     const WANT: &[u8] = b"003cwant 0123456789012345678901234567890123456789 ofs-delta\n0000";
+
+    #[test]
+    fn reject_a_growing_bundle() {
+        let admission = Alloc::UNLIMITED;
+        let data = [HEADER, PACK, b"extra"].concat();
+        let mut buf = [0; 512];
+        let size = (HEADER.len() + PACK.len()) as u64;
+        assert!(matches!(
+            bundle(&admission, data.as_slice(), size, &mut buf),
+            Err(Failure::Io(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[test]
+    fn reject_pipe_before_reading() {
+        use std::os::fd::AsRawFd;
+        let (read, _writer) = io::pipe().unwrap();
+        let name = format!("/proc/self/fd/{}", read.as_raw_fd());
+        let path = Path::new(&name);
+        assert_eq!(
+            open_input(path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            directory(path).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+    }
 
     #[test]
     fn verifier_checks_size_before_allocating_and_propagates_refusal() {

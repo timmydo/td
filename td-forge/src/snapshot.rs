@@ -1,5 +1,5 @@
 //! One operator-owned immutable directory. The head is the commit point.
-use super::{bundle, directory, hash, invalid, serve, Failure};
+use super::{bundle, directory, hash, invalid, require_eof, serve, Failure};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -69,7 +69,11 @@ pub(super) fn import(
     let parent = directory(parent)?;
     fs::DirBuilder::new().mode(0o700).create(dest)?;
     let dir = directory(dest)?;
-    parent.sync_all()?;
+    // Match td-fs on filesystems without directory sync.
+    match parent.sync_all() {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+        result => result?,
+    }
     install(&dir, PACK, &pack, &[])?;
     install(&dir, INDEX, &index, &[])?;
     install(&dir, HEAD, header, &digest)?;
@@ -94,6 +98,7 @@ fn snapshot<'a>(dir: &File, buf: &'a mut [u8; 512]) -> Result<Snapshot<'a>, Fail
     head.read_exact(header)?;
     let mut expected = [0; 32];
     head.read_exact(&mut expected)?;
+    require_eof(head)?;
     let tip = Tip::from_bundle(header).ok_or_else(invalid)?;
     let width = tip.format().width();
     let (pack, size) = open(dir, PACK)?;
@@ -138,13 +143,14 @@ pub(super) fn cat(
     let format = snapshot.tip.format();
     let id = Id::from_hex(format, text).ok_or_else(invalid)?;
     let (mut file, len) = open(dir, INDEX)?;
-    if len > pack::MAX_INDEX as u64 {
-        return Err(pack::Error::Limit.into());
+    let mut prefix = [0; 12];
+    snapshot.pack.read_exact_at(&mut prefix, 0)?;
+    if len != snapshot.tip.index_length(&prefix, snapshot.size)? as u64 {
+        return Err(pack::Error::Index.into());
     }
     let mut bytes = filled_vec(admission, len as usize, 0).map_err(|_| pack::Error::Allocation)?;
     file.read_exact(&mut bytes)?;
-    let mut prefix = [0; 12];
-    snapshot.pack.read_exact_at(&mut prefix, 0)?;
+    require_eof(file)?;
     let trailer = snapshot.trailer.get(..format.width()).ok_or_else(invalid)?;
     let index = Index::open(
         admission,
