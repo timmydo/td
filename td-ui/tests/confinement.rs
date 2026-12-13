@@ -911,7 +911,18 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     assert_eq!(replay.matches("input.read_exact(").count(), 2);
     assert!(replay.contains("|body| input.read_exact(body)"));
     assert!(replay.contains("respond(payload)?;"));
-    assert_eq!(replay.matches("frame_parts(reply.as_bytes())").count(), 1);
+    assert_eq!(
+        replay
+            .matches("frame_parts(handle(bytes).as_bytes())")
+            .count(),
+        1
+    );
+    assert_eq!(
+        replay
+            .matches("reply_in(bytes, reply, &mut handle)")
+            .count(),
+        1
+    );
     assert_eq!(replay.matches("output.write_all(").count(), 2);
     assert!(replay.contains("output.write_all(&header)?;"));
     assert!(replay.contains("output.write_all(body)?;"));

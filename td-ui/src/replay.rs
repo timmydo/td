@@ -3,10 +3,10 @@
 //! consumer's handler. The runner owns no state and never reads past the
 //! frame it was told about; EOF between frames ends the session normally.
 
-use crate::control::Error;
+use crate::control::{self, Error};
 use std::io::{self, Read, Write};
 use td_encoding::control::frame_parts;
-use td_encoding::control::replay::{read_in, ReadError};
+use td_encoding::control::replay::{read_in, reply_in, ReadError};
 
 pub fn run(
     input: &mut impl Read,
@@ -27,7 +27,7 @@ pub fn run_in(
     mut handle: impl FnMut(&[u8]) -> String,
 ) -> io::Result<()> {
     read_frames(input, scratch, admission, |bytes| {
-        send(output, &handle(bytes))
+        send(output, frame_parts(handle(bytes).as_bytes()))
     })
 }
 
@@ -38,13 +38,24 @@ pub fn run_reusing(
     output: &mut impl Write,
     scratch: &mut Vec<u8>,
     reply: &mut String,
-    mut handle: impl FnMut(&[u8], &mut String),
+    handle: impl FnMut(&[u8], &mut String),
 ) -> io::Result<()> {
     let admission = td_alloc::Alloc::UNLIMITED;
-    read_frames(input, scratch, &admission, |bytes| {
-        reply.clear();
-        handle(bytes, reply);
-        send(output, reply)
+    run_reusing_in(input, output, scratch, &admission, reply, handle)
+}
+
+/// Reuse both buffers under a caller-supplied input growth allowance.
+/// A refused read leaves the body unread and the previous reply untouched.
+pub fn run_reusing_in(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    scratch: &mut Vec<u8>,
+    admission: &dyn td_alloc::Reservations,
+    reply: &mut String,
+    mut handle: impl FnMut(&[u8], &mut String),
+) -> io::Result<()> {
+    read_frames(input, scratch, admission, |bytes| {
+        send(output, reply_in(bytes, reply, &mut handle))
     })
 }
 
@@ -85,8 +96,8 @@ fn read_frames(
     }
 }
 
-fn send(output: &mut impl Write, reply: &str) -> io::Result<()> {
-    let (header, body) = frame_parts(reply.as_bytes()).map_err(|error| match error {
+fn send(output: &mut impl Write, frame: control::Result<([u8; 4], &[u8])>) -> io::Result<()> {
+    let (header, body) = frame.map_err(|error| match error {
         // An empty reply may mean even diagnostic storage was exhausted.
         Error::Protocol => io::Error::from(io::ErrorKind::Other),
         Error::Limit => io::Error::other(error),
@@ -260,6 +271,36 @@ mod tests {
         assert!(run(&mut request.as_slice(), &mut Vec::new(), |_| "x"
             .repeat(MAX_FRAME))
         .is_ok());
+    }
+
+    #[test]
+    fn denied_input_growth_preserves_the_last_reused_reply() {
+        let mut stream = frame(b"one").unwrap();
+        stream.extend(frame(b"longer").unwrap());
+        let mut input = stream.as_slice();
+        let mut output = Vec::new();
+        let mut scratch = Vec::with_capacity(3);
+        let mut reply = String::from("stale");
+        let mut calls = 0;
+        let error = run_reusing_in(
+            &mut input,
+            &mut output,
+            &mut scratch,
+            &td_alloc::Alloc::new(0),
+            &mut reply,
+            |bytes, out| {
+                calls += 1;
+                assert_eq!(bytes, b"one");
+                assert!(out.is_empty());
+                out.push_str("first");
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(input, b"longer");
+        assert_eq!(calls, 1);
+        assert_eq!(reply, "first");
+        assert_eq!(replies(&output), ["first"]);
     }
 
     #[test]

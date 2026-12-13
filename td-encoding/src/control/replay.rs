@@ -1,7 +1,7 @@
 //! Per-frame replay over caller storage. The transport owns stream I/O.
 
 use super::MAX_FRAME;
-use td_std::vec::Vec;
+use td_std::{string::String, vec::Vec};
 
 /// Distinguish a malformed header from refused growth and transport failure.
 #[derive(Debug, Eq, PartialEq)]
@@ -26,9 +26,40 @@ pub fn read_in<'a, E>(
     Ok(scratch)
 }
 
+/// Give the handler an empty reply, then frame the written bytes in place.
+/// The handler controls growth. The body borrows only the reply storage.
+pub fn reply_in<'a>(
+    payload: &[u8],
+    reply: &'a mut String,
+    handle: impl FnOnce(&[u8], &mut String),
+) -> super::Result<([u8; 4], &'a [u8])> {
+    reply.clear();
+    handle(payload, reply);
+    super::frame_parts(reply.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_reply_frames_only_the_current_handlers_bytes() {
+        let mut reply = String::from("previous");
+        let ptr = reply.as_ptr();
+        let result = reply_in(b"abc", &mut reply, |input, out| {
+            assert_eq!(input, b"abc");
+            assert!(out.is_empty());
+            assert_eq!(out.as_ptr(), ptr);
+            out.push('猫');
+        });
+        assert_eq!(result, Ok(([0, 0, 0, 3], "猫".as_bytes())));
+        assert_eq!(
+            reply_in(b"x", &mut reply, |_, _| {}),
+            Err(super::super::Error::Protocol)
+        );
+        assert!(reply.is_empty());
+        assert_eq!(reply.as_ptr(), ptr);
+    }
 
     #[test]
     fn validate_and_admit_before_reading_exactly_one_body() {

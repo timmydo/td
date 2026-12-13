@@ -118,7 +118,10 @@ mod tests {
             .collect();
         assert!(entry.contains("td_ui::replay::run_reusing(input,output,"));
         let runner = include_str!("../../../td-ui/src/replay.rs");
-        assert!(body(runner, "pub fn run_reusing(").contains("read_frames(input, scratch,"));
+        assert!(body(runner, "pub fn run_reusing(")
+            .contains("run_reusing_in(input, output, scratch, &admission, reply, handle)"));
+        assert!(body(runner, "pub fn run_reusing_in(")
+            .contains("read_frames(input, scratch, admission,"));
         assert!(
             body(runner, "fn read_frames(").contains("Ok(0) => return Ok(()),"),
             "EOF between frames is no longer clean"

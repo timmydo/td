@@ -1392,9 +1392,11 @@ exact body read to `td_encoding::control::replay::read_in`. This no_std
 helper validates the length and checks admission before growing the
 caller's scratch. On refusal the body is unread and the handler is skipped.
 Only complete reads reach the handler. `run` supplies one vector per session.
-`run_reusing` takes both input scratch and a caller reply string.
-It clears the reply before each callback. The handler controls reply
-growth. The no_std codec's `frame_parts` checks the reply length
+`run_reusing_in` takes both buffers and a caller allowance for input
+growth. `run_reusing` supplies the default allowance. Input refusal
+leaves the last reply untouched. For each complete request the codec's
+`reply_in` clears the reply before calling the handler, which controls
+reply growth. The no_std codec's `frame_parts` checks the reply length
 and returns a header and the borrowed bytes for separate writes.
 The worker's `OwnedFrame` uses the same check before retaining a reply.
 EOF between frames ends the session
