@@ -384,10 +384,11 @@ const WAK_STS: u8 = 0x80;
 
 /// The wake a suspended machine waits for, shared between the vCPU
 /// thread and the control socket. A wake that arrives while the machine
-/// still runs is kept for its next suspend, so a caller that waits for
-/// the guest's suspend message and then wakes it cannot lose the race
-/// with the guest's final port write. A monitor runs one machine, so the
-/// state is one static.
+/// still runs is kept for its next suspend, so a caller that waits for a
+/// marker the guest prints before its final port write and then wakes it
+/// cannot lose that race; the monitor's own `suspended to RAM` line
+/// already follows that write. A monitor runs one machine, so the state
+/// is one static.
 pub(super) struct Power {
     state: std::sync::Mutex<Wake>,
     changed: std::sync::Condvar,

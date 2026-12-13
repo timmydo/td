@@ -992,9 +992,17 @@ fn suspend_probe(
         .find_map(|line| line.trim_end().strip_prefix("TD-S3-AFTER "))
         .and_then(|rest| rest.split_ascii_whitespace().nth(2));
     // The kernel entered S3 and resumed, and td-vmm, not a plain return
-    // from the sleep write, sent it there through its own waking vector.
-    let resumed = fs::read_to_string(&diagnostics)
-        .is_ok_and(|text| text.contains("td-vmm: resumed from S3 at waking vector 0x"));
+    // from the sleep write, took the write and then sent it back through
+    // its own waking vector.
+    let resumed = fs::read_to_string(&diagnostics).is_ok_and(|text| {
+        matches!(
+            (
+                text.find("td-vmm: suspended to RAM"),
+                text.find("td-vmm: resumed from S3 at waking vector 0x"),
+            ),
+            (Some(suspended), Some(resumed)) if suspended < resumed
+        )
+    });
     let entered = resumed
         && [
             "PM: suspend entry (deep)",

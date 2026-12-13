@@ -903,6 +903,10 @@ fn run_cpu(
         if let Some((platform, _)) = &mut firmware {
             if platform.take_suspend() {
                 console.flush()?;
+                // The host's record that the guest made its last port
+                // write before sleeping, as a QEMU monitor's run state would
+                // say; printed too when a kept wake means it never parks.
+                let _ = writeln!(io::stderr(), "td-vmm: suspended to RAM");
                 shared.power.suspend_until_woken()?;
                 platform.resumed();
                 resume_real_mode(cpu, run, mem)?;

@@ -153,10 +153,17 @@ On wake, one entry with `immediate_exit` completes the guest's pending
 port write. The vCPU then restarts in real mode, at the architectural
 reset values with no interrupt pending, at the 32-bit waking vector the
 guest stored in the FACS; a guest that set only the 64-bit vector stops
-the machine. The monitor reports the vector it resumed at on standard
-error. PM1 status reports WAK_STS until the guest clears it. A UEFI
-boot offers no S3: resuming there is the firmware's work, which OVMF
-would need platform support for that the monitor does not provide.
+the machine. PM1 status reports WAK_STS until the guest clears it.
+
+A `wake` that arrives while the guest still runs is kept for its next
+suspend. That protects a host that wakes on a marker the guest prints
+before its final SLP_EN write, which can come first. On standard error
+the monitor prints `td-vmm: suspended to RAM` once that write is taken,
+before the vCPU parks, and the vector it resumed at on wake. A host that
+waits for the suspended line cannot race the write; the line is printed
+even when a kept wake means the vCPU never parks. A UEFI boot offers no
+S3: resuming there is the firmware's work, which OVMF would need
+platform support for that the monitor does not provide.
 
 With `--tpm STATE`, a UEFI machine or a direct boot with `--acpi` has
 td's own TPM 2.0 ([td-vtpm](../td-vtpm/DESIGN.md)) behind the PC Client
