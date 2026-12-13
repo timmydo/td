@@ -38,7 +38,7 @@ graphical program rather than copied. td-term was
 once an argv[0] personality of the compositor multicall; it left so that the
 compositor carries no terminal and so that the terminal can run under a
 Wayland compositor other than td's (§7). The two now share only the sources
-td-ui mounts from the compositor tree -- the Unifont face, the wire codec and
+td-ui and td-widgets mount from the compositor tree -- the Unifont face, the wire codec and
 the report-text predicate among them -- and the compositor treats td-term as
 it treats
 any client: its launcher runs `/bin/td-term run` for a terminal window, and

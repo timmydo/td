@@ -7,11 +7,12 @@ fn widgets_take_no_host_or_embedded_inputs() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     assert!(!root.join("build.rs").exists());
     let mut files = Vec::new();
-    let shared = root.join("../td-compositor/src/filter.rs");
+    let shared =
+        ["filter", "reportable"].map(|name| root.join(format!("../td-compositor/src/{name}.rs")));
     for path in std::fs::read_dir(root.join("src"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .chain([shared.clone()])
+        .chain(shared.iter().cloned())
     {
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
         assert!(
@@ -20,10 +21,12 @@ fn widgets_take_no_host_or_embedded_inputs() {
         );
         let mut source = std::fs::read_to_string(&path).unwrap();
         if name == "lib.rs" {
-            let mount = r#"#[path = "../../td-compositor/src/filter.rs"]
-pub mod filter;"#;
-            assert!(source.contains(mount));
-            source = source.replacen(mount, "", 1);
+            for module in ["filter", "reportable"] {
+                let mount =
+                    format!("#[path = \"../../td-compositor/src/{module}.rs\"]\npub mod {module};");
+                assert!(source.contains(&mount));
+                source = source.replacen(&mount, "", 1);
+            }
         }
         let mut compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         if name == "lib.rs" {
@@ -107,7 +110,7 @@ pub mod filter;"#;
                 );
             }
         }
-        if path != shared {
+        if !shared.contains(&path) {
             files.push(name);
         }
     }

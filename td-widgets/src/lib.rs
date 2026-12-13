@@ -26,6 +26,8 @@ pub mod finder;
 pub mod keys;
 pub mod list_model;
 pub mod menus;
+#[path = "../../td-compositor/src/reportable.rs"]
+pub mod reportable;
 pub mod split;
 pub mod theme;
 pub mod tree_table;

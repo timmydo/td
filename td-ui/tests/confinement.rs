@@ -160,7 +160,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
         assert_eq!(
             compact.matches("#[path=").count(),
             match name.as_str() {
-                "lib.rs" => 5,
+                "lib.rs" => 4,
                 "control_worker.rs" => 1,
                 // The two specifications, the engine's SHA-256 the model's
                 // specification checks the libvterm import with, and the
@@ -387,6 +387,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 assert!(compact.contains(&format!("pubmod{terminal};")));
             }
             assert!(compact.contains("pubusetd_widgets::filter;"));
+            assert!(compact.contains("pubusetd_widgets::reportable;"));
             let widgets = self::compact(
                 &std::fs::read_to_string(root.join("../td-widgets/src/lib.rs")).unwrap(),
             );
@@ -399,7 +400,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 ("wire.rs", "pubmodwire;"),
             ] {
                 assert!(
-                    (if file == "filter.rs" {
+                    (if matches!(file, "filter.rs" | "reportable.rs") {
                         &widgets
                     } else {
                         &compact

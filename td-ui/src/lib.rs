@@ -107,8 +107,7 @@ pub mod proc_status;
 pub mod prose;
 pub mod raster;
 pub mod replay;
-#[path = "../../td-compositor/src/reportable.rs"]
-pub mod reportable;
+pub use td_widgets::reportable;
 pub mod rich;
 pub mod rights;
 pub mod viewer;

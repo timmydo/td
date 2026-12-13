@@ -57,8 +57,8 @@ bar with its drop-down panel, the wrapped text block, the tab strip and the
 status row, which td-editor's scene composes and paints, and the list, text
 entry, button strip and slider later consumers asked for). It re-mounts the
 compositor's `font`, `font_data` and `wire` sources exactly as td-editor
-did, its `reportable` report-text predicate and its
-`proc_status` reader, so there is still one Unifont face, one wire codec,
+did, along with its `proc_status` reader. It reexports the shared
+`reportable` predicate through `td-widgets`, so there is still one Unifont face, one wire codec,
 one rule for which characters a report prints and one reading of a
 process's effective uid in the tree, and it owns the 8x16 cell constants every
 consumer lays text out on.
@@ -306,7 +306,7 @@ The toolkit owns the display connection and theme file paths.
 - `font`: the compositor's pinned Unifont face and index over td-font's validated PSF2 face.
   Provenance and licences stay in `td-compositor/assets`.
 - `wire`: the compositor's Wayland framing codec, unchanged.
-- `reportable`: the compositor's report-text predicate, mounted from
+- `reportable`: the compositor's report-text predicate, mounted by `td-widgets` from
   `td-compositor/src/reportable.rs` unchanged, which says whether a
   character may appear in a line a reader parses as a record; td-term
   blanks what it refuses in a program name and a last-screen report.
@@ -1947,8 +1947,9 @@ and the packed RGB body from the original XRGB storage.
   teardown path (§4 there) are td-pty's. That
   document is the terminal's behavioural specification; this one does not
   restate it.
-- The toolkit mounts the shared font, wire and report-text sources by
-  exact repository path. Only `td-widgets` mounts the compositor filter
+- The toolkit mounts the shared font and wire sources by exact
+  repository path. `td-widgets` mounts the compositor filter and
+  report-text predicate
   for the toolkit and its consumers. A future
   move of their canonical home updates staging, check mappings and every
   consumer atomically, as td-editor/DESIGN.md already requires.
@@ -2462,8 +2463,8 @@ effects. td-pty's own tests cover the input queue and a real PTY.
 supplied archive tree.
 
 `tests/confinement.rs` pins the source inventory (including each pure
-module under `prose/`, the only nested source directory), the five shared
-crate-root source mounts and the filter mount in `td-widgets`, the
+module under `prose/`, the only nested source directory), the four shared
+crate-root source mounts and the filter and report-text mounts in `td-widgets`, the
 worker's test-only `td-fs` temporary
 directory guard, the absence of ambient I/O in pure modules, that `notices` is
 three embedded texts and the outline face's literal and nothing else, the
