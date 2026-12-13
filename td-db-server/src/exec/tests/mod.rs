@@ -1187,6 +1187,31 @@ query find_ex_join(a u32, term text(200)) for r {
     where d.a = $a and d.w contains $term
         and exists(select c.k from c join p as z on z.id = c.v where c.p = d.id scan 3)
     limit 100 scan 7 }
+query cut_and(x u8) for r {
+    select p.id from p
+    where not exists(select y.id from q as y using by_p where y.p = p.id and y.id + 0 > 50 scan 2)
+        and p.n + $x > 0
+    limit 1 scan 50 }
+query cut_or(x u8) for r {
+    select p.id from p
+    where exists(select y.id from q as y using by_p where y.p = p.id and y.id + 0 > 50 scan 2)
+        or p.n + $x > 0
+    limit 1 scan 50 }
+query cut_guards(x u32, y u8) for r {
+    select p.id from p
+    where not exists(select z.id from q as z using by_p where z.p = $x and z.id + 0 > 50 scan 2)
+        and $y + 100 > 0
+    limit 100 scan 2 }
+query cut_item(x u8) for r {
+    select p.id,
+        exists(select y.id from q as y using by_p where y.p = p.id and y.id + 0 > 50 scan 2) as e,
+        p.n + $x as m
+    from p where p.id = 1 }
+query find_cut(a u32, term text(200), x u32) for r {
+    select d.id from doc as d
+    where d.a = $a and d.w contains $term and d.id + $x > 0
+        and exists(select y.id from q as y using by_p where y.p = d.id and y.id + 0 > 50 scan 2)
+    limit 1 scan 7 }
 table wide { id u32, w text(200), z text(20), primary key (id), }
 command put_wide(id u32) for r { insert wide (id, w, z) values ($id, 'x', 'kept'); }
 command wide_set(id u32, a u32) for r {
@@ -2813,6 +2838,125 @@ fn a_query_cut_in_a_residual_exists_reads_no_further() {
         let (d, rows, _) = query(e, ex, r, st, &[u(0)], None).unwrap();
         assert!(d.partial && rows.is_empty());
         assert_eq!(d.work, alone, "rows read past the cut");
+    });
+}
+
+/// p 1 (n 199) holds q 1 to 3, which `y.id + 0 > 50` refuses, then
+/// q 51: an `exists` over them at `scan 2` is cut on the first page
+/// and decides on the fourth. p 2 (n 1) holds none.
+fn cut_world(e: &mut Eng<'_>, ex: &mut Executor<'_>, w: &mut World<'_>) {
+    let r = "r";
+    for (id, n) in [(1u64, 199u64), (2, 1)] {
+        w.both(e, ex, r, &[("put_p", vec![u(id), u(n), null()])], &[])
+            .unwrap();
+    }
+    for id in [1u64, 2, 3, 51] {
+        w.both(e, ex, r, &[("put_q", vec![u(id), u(1)])], &[])
+            .unwrap();
+    }
+}
+
+/// A residual `not exists` cut on its row judges none of the row's
+/// later residuals: p 1's `p.n + $x` overflows, but only were it
+/// judged while the `exists` is undecided. Decided, it refuses p 1,
+/// and p 2 is the row.
+#[test]
+fn a_cut_not_exists_judges_no_later_residual() {
+    small_world(|_, e, ex, w| {
+        cut_world(e, ex, w);
+        let st = w.st("cut_and");
+        let a = [u(100)];
+        let (d, rows, _) = query(e, ex, "r", st, &a, None).unwrap();
+        assert!(d.partial && rows.is_empty());
+        let (rows, n) = pages(e, ex, st, &a);
+        assert_eq!(rows, w.m.query(st, &a, "r"));
+        assert_eq!((rows.len(), n), (1, 4));
+    });
+}
+
+/// An `exists` cut inside an expression ends it: `exists(..) or
+/// p.n + $x > 0` evaluates no `or` arm for p 1 until the `exists`
+/// decides, and then it is true and p 1 is the row.
+#[test]
+fn a_cut_exists_ends_its_expression() {
+    small_world(|_, e, ex, w| {
+        cut_world(e, ex, w);
+        let st = w.st("cut_or");
+        let a = [u(100)];
+        let (d, rows, _) = query(e, ex, "r", st, &a, None).unwrap();
+        assert!(d.partial && rows.is_empty());
+        let (rows, n) = pages(e, ex, st, &a);
+        assert_eq!(rows, w.m.query(st, &a, "r"));
+        assert_eq!((rows.len(), n), (1, 4));
+    });
+}
+
+/// A guard cut by its `exists` judges no later guard. Over p 2 the
+/// first guard holds and the second, `$y + 100`, overflows; over p 1
+/// the first is cut, then decided false, and the second never runs.
+#[test]
+fn a_cut_guard_judges_no_later_guard() {
+    small_world(|_, e, ex, w| {
+        cut_world(e, ex, w);
+        let st = w.st("cut_guards");
+        assert_eq!(
+            query(e, ex, "r", st, &[u(2), u(200)], None).unwrap_err(),
+            ExecError::Constraint(0)
+        );
+        let a = [u(1), u(200)];
+        let (d, rows, _) = query(e, ex, "r", st, &a, None).unwrap();
+        assert!(d.partial && rows.is_empty());
+        let (rows, n) = pages(e, ex, st, &a);
+        assert_eq!(rows, w.m.query(st, &a, "r"));
+        assert_eq!((rows.len(), n), (0, 4));
+    });
+}
+
+/// An item cut by its `exists` runs no later item: p 1's `p.n + $x`
+/// overflows on the page its `exists` decides, the fourth, and no
+/// page before it.
+#[test]
+fn a_cut_item_runs_no_later_item() {
+    small_world(|_, e, ex, w| {
+        cut_world(e, ex, w);
+        let st = w.st("cut_item");
+        let (rows, n) = pages(e, ex, st, &[u(0)]);
+        assert_eq!(rows, w.m.query(st, &[u(0)], "r"));
+        assert_eq!((rows.len(), n), (1, 4));
+        let a = [u(100)];
+        let mut cont: Option<Vec<u8>> = None;
+        for page in 1..4 {
+            let (d, rows, next) = query(e, ex, "r", st, &a, cont.as_deref())
+                .unwrap_or_else(|err| panic!("page {page}: {err:?}"));
+            assert!(d.partial && rows.is_empty(), "page {page}");
+            cont = Some(next);
+        }
+        assert_eq!(
+            query(e, ex, "r", st, &a, cont.as_deref()).unwrap_err(),
+            ExecError::Constraint(0)
+        );
+    });
+}
+
+/// A search cut by a candidate's `exists` judges no later candidate:
+/// doc 2's `d.id + $x` overflows, but doc 1 is the row once its
+/// `exists` decides, and the `limit 1` ends the search there.
+#[test]
+fn a_cut_search_judges_no_later_candidate() {
+    small_world(|_, e, ex, w| {
+        let r = "r";
+        cut_world(e, ex, w);
+        for id in [1u64, 2] {
+            w.both(e, ex, r, &[("put_doc", vec![u(1), u(id), t("hello")])], &[])
+                .unwrap();
+        }
+        let st = w.st("find_cut");
+        let a = [u(1), t("hello"), u(u64::from(u32::MAX) - 1)];
+        let (d, rows, _) = query(e, ex, r, st, &a, None).unwrap();
+        assert!(d.partial && rows.is_empty());
+        let (rows, n) = pages(e, ex, st, &a);
+        assert_eq!(rows, w.m.query(st, &a, r));
+        assert_eq!((rows.len(), n), (1, 4));
     });
 }
 
