@@ -105,6 +105,66 @@ fn main() -> ExitCode {
     ExitCode::from((code & 0xff) as u8)
 }
 
+struct Startup {
+    next: usize,
+    login: bool,
+    no_profile: bool,
+}
+
+fn startup(args: &[String]) -> Startup {
+    let name = args.first().map_or("", String::as_str);
+    // td-login requests a login shell with a leading '-' in argv[0].
+    let login_name = name.strip_prefix('-');
+    let mut options = Startup {
+        next: 1,
+        login: login_name.is_some(),
+        no_profile: false,
+    };
+    if login_name.unwrap_or(name).rsplit('/').next() == Some("bash") {
+        // Bash takes long options before short ones. td-sh never sources .bashrc.
+        while let Some(arg) = args.get(options.next) {
+            match arg.as_str() {
+                "--login" => options.login = true,
+                "--noprofile" => options.no_profile = true,
+                "--norc" => (),
+                _ => break,
+            }
+            options.next += 1;
+        }
+    }
+    options
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::startup;
+
+    #[test]
+    fn bash_startup_flags_stop_at_the_first_other_word() {
+        let parse =
+            |args: &[&str]| startup(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let options = parse(&["/bin/bash", "--norc", "--noprofile", "-lc", "--login"]);
+        assert_eq!(options.next, 3);
+        assert!(options.no_profile && !options.login);
+        for args in [
+            &["bash", "--login", "--noprofile"],
+            &["-bash", "--noprofile", "--norc"],
+        ] {
+            let options = parse(args);
+            assert_eq!(options.next, 3);
+            assert!(options.login && options.no_profile);
+        }
+        for name in ["sh", "/bin/ash", "-sh", "td-sh", "mybash"] {
+            let options = parse(&[name, "--norc", "--noprofile", "--login"]);
+            assert_eq!(options.next, 1);
+            assert_eq!(options.login, name == "-sh");
+            assert!(!options.no_profile);
+        }
+        assert_eq!(parse(&["bash", "--", "--norc"]).next, 1);
+        assert_eq!(parse(&["bash", "--unknown"]).next, 1);
+    }
+}
+
 /// Parse the command line and dispatch to the right execution mode.
 fn run(
     args: &[String],
@@ -124,13 +184,12 @@ fn run(
     if let Some(a) = args.first() {
         sh.arg0 = a.clone();
     }
-    let mut i = 1usize;
     let mut minus_c = false;
-    // A LOGIN shell, by the convention every shell since the Bourne one has used:
-    // `argv[0]` beginning with `-`. That is not decoration — it is the whole
-    // channel `login` has for saying so, and td-login spells it (`login_arg0`),
-    // as getty and su do. `-l` asks for the same thing outright.
-    let mut login = args.first().is_some_and(|a| a.starts_with('-'));
+    let Startup {
+        next: mut i,
+        mut login,
+        no_profile,
+    } = startup(args);
 
     // Leading options, parsed as dash's `options(cmdline=1)` does.
     while let Some(arg) = args.get(i) {
@@ -278,7 +337,7 @@ fn run(
     // included, because that is where a login shell's environment is set up and
     // a command that runs without it runs in a different shell than the operator
     // asked for. An `exit` in one ends the shell THERE, so nothing below runs.
-    if login {
+    if login && !no_profile {
         if let Some(code) = read_profiles(&mut sh) {
             return Ok(exec::finish_environment(&mut sh, code) & 0xff);
         }

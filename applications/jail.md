@@ -1368,7 +1368,7 @@ executable), and `/lib` and `/lib64` are links to `/usr/lib` and
 recreates td's `/bin` symlinks with `sh` and `bash` pointing to
 `/usr/bin/bash` and `curl` to `/usr/bin/curl`. Stage 2 checks all three
 links and requires ordinary executable files in the held runtime's own
-`bin` directory. It omits td's `awk`, `find`, `fold`, `sha512sum` and
+`bin` directory. It omits td's `awk`, `diff`, `find`, `fold`, `sha512sum` and
 `stat` links so workspace scripts keep
 resolving those names through the runtime's `/usr/bin`.
 `/sbin` stays the host's. A host `/run` or `/etc` link that names or
@@ -1395,7 +1395,9 @@ account the caller's identity with the spec's home, and a compiled
 allowlist of host entries, a link among them pointing where it resolves
 when that is in a bound tree (the dynamic loader's cache and
 configuration, certificates, `gitconfig`, `localtime`, `os-release`,
-`terminfo` and similar), bound read-only and `noexec`. With a runtime,
+`terminfo` and similar), bound read-only and `noexec`. Workspaces exclude
+the host's `/etc/profile` so login shells keep the workspace environment
+and skip the host's console greeting. With a runtime,
 the loader's `ld.so.cache`, `ld.so.conf` and `ld.so.conf.d` come from
 the runtime's `usr/etc` instead, each present one a direct file or
 directory bound read-only, `nosuid,nodev,noexec`, as an application's

@@ -262,7 +262,11 @@ library td does not build, `libstdc++` among them, or a `/usr`.
 In native workspaces `bash`, `sh` and `ash` all run td-sh. Its extended
 conditionals set the indexed `BASH_REMATCH` array. The `bash` name lets
 installers request that subset without implying full Bash compatibility.
-The native tools include `sha256sum`, `sha512sum` and named-member
+When invoked as `bash`, td-sh accepts leading `--login`, `--noprofile`
+and `--norc` options. It never reads `.bashrc`. Login shells can read
+the sandbox's `~/.profile` unless suppressed. The host's `/etc/profile`
+is absent from the sandbox, preserving its initial `PATH`.
+The native tools include `diff`, `sha256sum`, `sha512sum` and named-member
 extraction with `tar -xzf`.
 
 The jail binds the runtime store's `current` tree read-only at `/usr`,
@@ -271,7 +275,7 @@ with `/lib` and `/lib64` links into it, and takes the runtime's
 host's. The workspace's `/bin` precedes `/usr/bin` and reproduces td's
 links except for `sh` and `bash`, which select the runtime's Bash, and
 `curl`, which selects its curl. The jail omits the native links for
-`awk`, `find`, `fold`, `sha512sum` and `stat` so the runtime supplies them. No
+`awk`, `diff`, `find`, `fold`, `sha512sum` and `stat` so the runtime supplies them. No
 `LD_LIBRARY_PATH` is set, so the runtime's loader cache serves the
 runtime's programs. td's own programs are static or linked against td's
 imported Debian glibc, and nothing requires one to carry a `RUNPATH`

@@ -86,7 +86,7 @@ const MAX_UID_MAP_BYTES: u64 = 16 * 1024;
 pub(crate) const RUN_LINKS: &[&str] = &["current-system"];
 /// The host `/etc` entries bound read-only beside the synthesized account,
 /// group, host and name-service files: what a compiler, git and a shell
-/// read, and no credential.
+/// read, and no credential. The host's login profile is for its console.
 pub(crate) const HOST_ETC: &[&str] = &[
     "alternatives",
     "ca-certificates",
@@ -100,7 +100,6 @@ pub(crate) const HOST_ETC: &[&str] = &[
     "mime.types",
     "os-release",
     "pki",
-    "profile",
     "protocols",
     "services",
     "shells",

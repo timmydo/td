@@ -1223,6 +1223,7 @@ fn td_init_probe(applet: &str, probe: &Probe) -> String {
 /// dispatches to nothing.
 const TD_UTIL_APPLETS: &[&str] = &[
     "clear",
+    "diff",
     "flock",
     "which",
     "free",
@@ -4154,6 +4155,7 @@ fn build_sandbox_kernel_probes() -> String {
 /// it a tty. An operand ties the probe to nothing but itself.
 fn td_util_probe_args(applet: &str) -> &'static str {
     match applet {
+        "diff" => " /etc/os-release /etc/os-release",
         "flock" => " -n -s /etc/os-release /bin/true",
         "tar" => " --help",
         "which" => " sh",
@@ -17687,6 +17689,11 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// symlink text — `shape_check` compares link targets and cannot execute an applet.
     #[test]
     fn td_util_serves_its_farm_and_every_name_is_probed() {
+        assert!(TD_UTIL_APPLETS.contains(&"diff"));
+        assert_eq!(
+            td_util_probe_command("diff"),
+            "/bin/diff /etc/os-release /etc/os-release"
+        );
         let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
         assert!(
             steps.iter().any(|s| matches!(

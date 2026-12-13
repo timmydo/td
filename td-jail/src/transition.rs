@@ -211,7 +211,7 @@ const RUNTIME_ALIASES: &[(&str, &str)] = &[
     ("lib64", "/usr/lib64"),
     ("sbin", "/usr/sbin"),
 ];
-/// A workspace takes the loader directories and two tools from its runtime.
+/// A workspace takes the loader directories and selected tools from its runtime.
 const WORKSPACE_RUNTIME_ALIASES: &[(&str, &str)] = &[("lib", "/usr/lib"), ("lib64", "/usr/lib64")];
 const WORKSPACE_RUNTIME_TOOLS: &[(&str, &str)] = &[
     ("sh", "/usr/bin/bash"),
@@ -219,7 +219,7 @@ const WORKSPACE_RUNTIME_TOOLS: &[(&str, &str)] = &[
     ("curl", "/usr/bin/curl"),
 ];
 /// Keep SDK implementations visible through PATH as native /bin grows.
-const RUNTIME_PATH_TOOLS: &[&str] = &["find", "fold", "stat", "awk", "sha512sum"];
+const RUNTIME_PATH_TOOLS: &[&str] = &["find", "fold", "stat", "awk", "sha512sum", "diff"];
 /// `native-glibc`'s `/lib64`: the same links as `/lib`, so a foreign
 /// program's `/lib64/ld-linux-x86-64.so.2` is td's glibc loader.
 const NATIVE_LIB64_TARGET: &str = "/lib";
@@ -9527,6 +9527,7 @@ mod tests {
 
     #[test]
     fn workspace_runtime_bin_keeps_native_links_and_selects_shell_and_curl() {
+        assert!(RUNTIME_PATH_TOOLS.contains(&"diff"));
         let root = td_fs::TempDir::new("workspace-bin").unwrap();
         let host = root.join("host");
         let bin = root.join("bin");
@@ -9583,6 +9584,14 @@ mod tests {
         assert!(!WORKSPACE_RUNTIME_ETC.allowlist.contains(&"os-release"));
         assert!(workspace_etc_name("os-release", false, Some(&[])));
         assert!(workspace_etc_name("os-release", true, Some(&[])));
+    }
+
+    #[test]
+    fn workspaces_exclude_the_host_login_profile() {
+        for development in [false, true] {
+            assert!(!workspace_etc_name("profile", development, None));
+            assert!(!workspace_etc_name("profile", development, Some(&[])));
+        }
     }
 
     /// The workspace kind's runtime aliases are the application kind's

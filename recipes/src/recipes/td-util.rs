@@ -35,7 +35,7 @@ use crate::types::{Recipe, Step};
 // confinement tests.
 //
 // system-x86-64 packs td-util into the real root AND both initramfs cpios, routes
-// /bin/{clear,which,free,ps,dmesg,hwcheck,less,tar,sha256sum,sha512sum} here, and calls the others as
+// /bin/{clear,diff,flock,which,free,ps,dmesg,hwcheck,less,tar,sha256sum,sha512sum} here, and calls the others as
 // `td-util <applet>` where it used to call `busybox <applet>`. The greeter runs each
 // by its /bin path and emits TD_UTIL_RUNTIME_MARKER only if all of them exit 0, so
 // `td-recipe-eval qemu-boot-system` re-proves the whole
