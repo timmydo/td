@@ -886,3 +886,48 @@ fn the_codec_admits_each_buffer_once_and_rejects_bad_input_first() {
         original
     );
 }
+
+#[test]
+fn filling_admits_only_the_replacement_and_scratch_it_needs() {
+    let none = td_alloc::Alloc::new(0);
+    assert!(fill::paragraph_in("> \n", 0, 1, 20, &none)
+        .unwrap()
+        .insert
+        .is_empty());
+    let source = "> éléphant elephant elephant";
+    let end = source.len();
+    for auto in [false, true] {
+        let plan = |admission: &dyn td_alloc::Reservations| {
+            if auto {
+                fill::auto_fill_in(source, end..end, ' ', 20, admission)
+            } else {
+                fill::paragraph_in(source, 0, end, 20, admission)
+            }
+        };
+        let (attempts, edit) = (0..=32)
+            .find_map(|attempts| match plan(&td_alloc::Alloc::new(attempts)) {
+                Ok(edit) => Some((attempts, edit)),
+                Err(error) => {
+                    assert_eq!(error, Error::Limit);
+                    None
+                }
+            })
+            .unwrap();
+        assert!(attempts > usize::from(auto));
+        let expected = if auto {
+            "> éléphant elephant\n> elephant "
+        } else {
+            "> éléphant elephant\n> elephant"
+        };
+        assert_eq!(edit.insert, expected);
+        assert_eq!(edit.range, 0..end);
+        assert_eq!(edit.caret, expected.len());
+        assert_eq!(edit.anchor, if auto { edit.caret } else { 0 });
+        let unrestricted = td_alloc::Alloc::UNLIMITED;
+        assert_eq!(plan(&unrestricted).unwrap(), edit);
+    }
+    let joined = fill::auto_fill_in("hé\nλ", 1..4, '\t', 20, &td_alloc::Alloc::new(2)).unwrap();
+    assert_eq!(joined.range, 1..4);
+    assert_eq!(joined.insert, "\t");
+    assert_eq!(joined.caret, 2);
+}

@@ -4302,6 +4302,9 @@ the vault-document bullet below).
 The text codec's `insertion_in`, `decode_in` and `encode_in` take a
 reservation policy. Each needs at most one allocation for its result.
 Refusal returns `Limit`. Empty output costs no reservation.
+`paragraph_in` and `auto_fill_in` apply the caller's policy to reflow
+output and scratch space. The planner returns a complete edit or an
+error before the model changes.
 
 - All eleven modules are pure in the confinement test's sense: no
   environment, filesystem, network, process, clock or I/O access, and at

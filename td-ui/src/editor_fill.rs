@@ -41,7 +41,7 @@ fn get(text: &str, range: Range<usize>) -> Result<&str> {
     text.get(range).ok_or(Error::InvalidPosition)
 }
 
-fn append(out: &mut String, value: &str) -> Result<()> {
+fn append(admission: &dyn td_alloc::Reservations, out: &mut String, value: &str) -> Result<()> {
     if out
         .len()
         .checked_add(value.len())
@@ -49,11 +49,21 @@ fn append(out: &mut String, value: &str) -> Result<()> {
     {
         return Err(Error::Limit);
     }
-    out.push_str(value);
-    Ok(())
+    td_alloc::push_str_in(admission, out, value).map_err(|_| Error::Limit)
 }
 
 pub fn paragraph(text: &str, anchor: usize, caret: usize, column: usize) -> Result<Edit> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    paragraph_in(text, anchor, caret, column, &admission)
+}
+
+pub fn paragraph_in(
+    text: &str,
+    anchor: usize,
+    caret: usize,
+    column: usize,
+    admission: &dyn td_alloc::Reservations,
+) -> Result<Edit> {
     if !(20..=240).contains(&column) {
         return Err(Error::InvalidArgument);
     }
@@ -87,7 +97,7 @@ pub fn paragraph(text: &str, anchor: usize, caret: usize, column: usize) -> Resu
         range.end = next.end;
     }
     // Leave the paragraph's last newline outside the replacement.
-    reflow(text, range, prefix, column, anchor, caret)
+    reflow(text, range, prefix, column, anchor, caret, admission)
 }
 
 fn reflow(
@@ -97,10 +107,11 @@ fn reflow(
     column: usize,
     anchor: usize,
     caret: usize,
+    admission: &dyn td_alloc::Reservations,
 ) -> Result<Edit> {
     let source = get(text, range.clone())?;
     let mut out = String::new();
-    append(&mut out, prefix)?;
+    append(admission, &mut out, prefix)?;
     let mut col = text::column(prefix);
     let mut first = true;
     let mut mapped = [None, None];
@@ -124,11 +135,11 @@ fn reflow(
                 let width = word.chars().count();
                 if !first {
                     if col.saturating_add(1).saturating_add(width) > column && !quotes(word) {
-                        append(&mut out, "\n")?;
-                        append(&mut out, prefix)?;
+                        append(admission, &mut out, "\n")?;
+                        append(admission, &mut out, prefix)?;
                         col = text::column(prefix);
                     } else {
-                        append(&mut out, " ")?;
+                        append(admission, &mut out, " ")?;
                         col += 1;
                     }
                 }
@@ -140,7 +151,7 @@ fn reflow(
                         *result = Some(new_start + point.saturating_sub(old_start));
                     }
                 }
-                append(&mut out, word)?;
+                append(admission, &mut out, word)?;
                 col = col.saturating_add(width);
                 first = false;
             }
@@ -174,27 +185,42 @@ pub fn auto_fill(
     separator: char,
     column: usize,
 ) -> Result<Edit> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    auto_fill_in(text, selection, separator, column, &admission)
+}
+
+pub fn auto_fill_in(
+    text: &str,
+    selection: Range<usize>,
+    separator: char,
+    column: usize,
+    admission: &dyn td_alloc::Reservations,
+) -> Result<Edit> {
     if !matches!(separator, ' ' | '\t') || !(20..=240).contains(&column) {
         return Err(Error::InvalidArgument);
     }
     get(text, selection.clone())?;
     let start = text::line(text, selection.start)?.start;
     let end = text::line(text, selection.end)?.end;
-    let mut working = get(text, start..end)?.to_string();
-    let local = (selection.start - start)..(selection.end - start);
-    // Validated above; subtraction preserves both UTF-8 boundaries.
-    working.replace_range(local, &separator.to_string());
-    let caret = selection.start - start + 1;
-    let row = text::line(&working, caret)?;
-    let row_text = get(&working, row.clone())?;
-    let caret_in_row = caret - row.start;
+    // The selection consumes every newline between these fragments.
+    let left = get(text, start..selection.start)?;
+    let right = get(text, selection.end..end)?;
+    let separator = if separator == ' ' { " " } else { "\t" };
+    let mut working = String::new();
+    td_alloc::reserve_string_in(admission, &mut working, left.len() + 1 + right.len())
+        .map_err(|_| Error::Limit)?;
+    for part in [left, separator, right] {
+        td_alloc::push_str_in(admission, &mut working, part).map_err(|_| Error::Limit)?;
+    }
+    let row_text = working.as_str();
+    let caret_in_row = left.len() + 1;
     if text::column(get(row_text, 0..caret_in_row)?) <= column
         || fill_prefix(row_text).len() == row_text.len()
     {
         let caret = selection.start + 1;
         return Ok(Edit {
             range: selection,
-            insert: separator.to_string(),
+            insert: td_alloc::string_in(admission, separator).map_err(|_| Error::Limit)?,
             anchor: caret,
             caret,
         });
@@ -203,13 +229,13 @@ pub fn auto_fill(
     // can leave a sequence of single-word rows after an interior insertion.
     let prefix = fill_prefix(row_text);
     let mut out = String::new();
-    append(&mut out, prefix)?;
+    append(admission, &mut out, prefix)?;
     let mut col = text::column(prefix);
     let mut first = true;
     let mut wrapped = false;
     let mut at = prefix.len();
     let mut last_end = at;
-    let mut mapped = caret - row.start;
+    let mut mapped = caret_in_row;
     for part in get(row_text, at..row_text.len())?.split_inclusive([' ', '\t']) {
         let word = part.trim_end_matches([' ', '\t']);
         if !word.is_empty() {
@@ -228,31 +254,34 @@ pub fn auto_fill(
                 && next_col.saturating_add(word.chars().count()) > column
             {
                 let split = at.checked_sub(1).ok_or(Error::InvalidPosition)?;
-                append(&mut out, get(row_text, last_end..split)?)?;
-                append(&mut out, "\n")?;
-                append(&mut out, prefix)?;
-                if caret - row.start > split {
+                append(admission, &mut out, get(row_text, last_end..split)?)?;
+                append(admission, &mut out, "\n")?;
+                append(admission, &mut out, prefix)?;
+                if caret_in_row > split {
                     mapped += prefix.len();
                 }
                 col = text::column(prefix);
                 wrapped = true;
             } else {
-                append(&mut out, gap)?;
+                append(admission, &mut out, gap)?;
                 col = next_col;
             }
-            append(&mut out, word)?;
+            append(admission, &mut out, word)?;
             col = col.saturating_add(word.chars().count());
             first = false;
             last_end = at + word.len();
         }
         at += part.len();
     }
-    append(&mut out, get(row_text, last_end..row_text.len())?)?;
-    working.replace_range(row.clone(), &out);
-    let caret = start + row.start + mapped;
+    append(
+        admission,
+        &mut out,
+        get(row_text, last_end..row_text.len())?,
+    )?;
+    let caret = start + mapped;
     Ok(Edit {
         range: start..end,
-        insert: working,
+        insert: out,
         anchor: caret,
         caret,
     })
