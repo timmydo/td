@@ -159,6 +159,71 @@ fn branch(
 
 type Edit<'a> = Change<'a, (Id, Pack)>;
 
+fn valid_topic(name: &str) -> bool {
+    refs::valid_branch(name)
+        && !matches!(
+            name.strip_prefix("refs/heads/")
+                .and_then(|b| b.split('/').next()),
+            Some("main" | "refs")
+        )
+}
+
+pub(super) fn fork(
+    admission: &impl Reservations,
+    path: &Path,
+    source: &str,
+    expected: &str,
+    name: &str,
+) -> Result<(), Failure> {
+    if !refs::valid_branch(source) || !valid_topic(name) {
+        return Err(Failure::BadBranch);
+    }
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        let advance = db.statement("advance")?;
+        let fork = db.statement("fork")?;
+        for _ in 0..32 {
+            let (previous, incremental) = db.snapshot(|db| {
+                let (format, generation, refs) = state(db, admission)?;
+                let id = Id::from_hex(format, expected).ok_or(refs::Error::Invalid)?;
+                refs.check(&[Change {
+                    name,
+                    old: None,
+                    new: Some((id, ())),
+                }])?;
+                let head = branch(admission, db, format, source)?.ok_or(Failure::MissingBranch)?;
+                if head.id != id {
+                    return Err(refs::Error::Stale.into());
+                }
+                Ok((generation, head.series != 0))
+            })?;
+            // Preserve the original increment generations but give
+            // each writer its own series from the moment it forks.
+            let generation = previous.checked_add(1).ok_or_else(invalid)?;
+            let series = if incremental { generation } else { 0 };
+            if db.txn(&[
+                CallIn {
+                    statement: advance,
+                    args: &[Arg::Value(Uint(previous))],
+                },
+                CallIn {
+                    statement: fork,
+                    args: &[
+                        Arg::Value(Uint(generation)),
+                        Arg::Value(Text(source)),
+                        Arg::Value(Text(expected)),
+                        Arg::Value(Text(name)),
+                        Arg::Value(Uint(series)),
+                    ],
+                },
+            ])? {
+                return Ok(());
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::WouldBlock).into())
+    })
+}
+
 fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, Failure> {
     let generation = previous.checked_add(1).ok_or_else(invalid)?;
     let guard = [Arg::Value(Uint(previous))];

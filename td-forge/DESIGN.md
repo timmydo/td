@@ -185,6 +185,13 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   object format. Keep the parent stable and complete initialization
   before use. After an initialization error, inspect both the database
   and destination before retrying.
+- `fork-ref REPO SOURCE EXPECTED TOPIC` creates an absent topic at an
+  existing branch's exact tip. Supply full branch names and the full
+  expected commit ID. The destination follows the same naming rules
+  as `receive-pack`. Source and destination must be in the same
+  repository. A stale source, existing topic or namespace conflict
+  fails the transaction. This records a branch creation in `ref-log`.
+  It grants no access to the topic.
 - `update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...]` takes one to
   sixteen changes. REF is a full branch name under the same rules as
   the bundle header. OLD is the exact current object ID or `-` for an
@@ -214,10 +221,13 @@ running store between copies of that directory. The name detects
 accidental pairing with another store, but a restored copy retains the
 same ID.
 
-The forge client requires the exact schema. To upgrade a version 1
-store, pause forge sessions, take a backup and run the following
-against its running server. Resume with the version 2 client. Existing
-branches and events keep their complete packs with series zero.
+The forge client requires the exact schema. Pause forge sessions and
+take a backup before upgrading the running server's store. Start at
+its current version and advance one version at a time. For version 1,
+first run the following pair with `schema/v2.tdb` in place of `forge.tdb`.
+Existing version 1 branches and events keep their complete packs with
+series zero. For version 2, run the pair as written. Check both commands
+for success before resuming with the version 3 client.
 
 ```sh
 "$db" prepare --run "$TD_FORGE_RUN" --schema "$src/td-forge/forge.tdb"
@@ -252,7 +262,15 @@ same export and copy procedure covers every revision.
 
 `branches.pack` and `events.pack` name the complete root. Series zero
 uses it alone. The first increment starts a series identified by its
-generation. Only a single-branch push can extend a series. Require the
+generation. A fork of a branch with increments starts an independent
+series identified by the fork generation. In one database transaction
+copy the envelope and at most 64 increment references, preserving their
+original generations. Inherited increments therefore predate their
+series. Advancing or deleting either branch leaves the other intact.
+Forking trusts the existing metadata and neither copies nor revalidates
+pack files. A damaged file will still prevent a fetch or advance.
+
+Only a single-branch push can extend a series. Require the
 advertised root and series as well as the tip at commit so a replacement
 that restores the same commit cannot attach an update to different
 pack bytes. Read `increments` in generation order for that series,
@@ -275,6 +293,16 @@ The operator fixes the full
 reference before starting the process. Use a private repository for
 pending work. For a local trial with the database running as above, run
 from a checkout in the same object format with a commit to submit.
+To share the approved base, the operator can first run this command
+once, using the exact commit assigned to the task.
+
+```sh
+"$forge" fork-ref "$out/repo" refs/heads/main "$base" refs/heads/work/topic
+```
+
+The sender sees the assigned commit on the topic and can push just
+the additional objects. Without this step, creating a topic by push
+requires sending a complete snapshot.
 
 ```sh
 git push --receive-pack="$forge receive-pack refs/heads/work/topic" \
@@ -296,7 +324,7 @@ An explicit object format must match and is required for SHA-256.
 Deletions, shallow boundaries and multiple commands fail.
 
 The sender must close its write end after the pack, before waiting for
-status. New branches need a complete pack. An update may send only new
+status. An update may send only new
 objects, including thin packs whose reference deltas use objects in the
 advertised pack. No other branch supplies bases. Check the incoming
 header and trailer before reading the stored pack. Check its SHA-256
@@ -551,6 +579,44 @@ worker. The forge never collects subscription tokens. Unattended jobs
 require a separately configured automation mode permitted by that
 provider, with a budget, concurrency cap and cancellation. Terminal
 attachment conveys no permission to automate a subscription.
+
+## Comparing with stock Git
+
+Run the on-demand release comparison from the checkout root after
+building td-builder. Set `TD_FORGE_BENCH_REPO` to the absolute path of
+a trusted, complete local repository with at least three commits on
+the first-parent chain and within the verifier limits. Keep it stable
+during the run. The fixture borrows its objects through a disposable
+bare clone. No benchmark pushes to the original repository.
+
+```sh
+TD_TEST_TRUSTED_ROOT=private TD_FORGE_BENCH_REPO="$PWD" cargo test --release --frozen \
+    --manifest-path td-forge/Cargo.toml --test client -- \
+    --ignored --exact perf::compare_git --nocapture
+```
+
+The private test root gives the database a trusted socket directory
+and hides the host's `/tmp`. Use a repository outside `/tmp`. Each
+round runs both servers in alternating order on fresh stores.
+The installed Git client pushes `HEAD~2`, then pushes `HEAD~1` and
+`HEAD` to a topic forked at the first commit. Compare `fork-ref` with
+an atomic `git update-ref --stdin` source verification and creation.
+Compare local branch listings, discovery for the selected ref and a
+bare single-branch clone at `HEAD~1` over local Git protocol v0. After
+the final push, repeat the push with nothing to send and fetch the
+update into that clone with automatic maintenance disabled for the fetch.
+Check the expected refs, the cloned and fetched
+tips and run `git fsck --strict` outside the timings.
+
+The report gives per-operation wall time including process startup,
+client and server work, plus median milliseconds and the forge/Git
+ratio. Values above one mean the forge took longer. Store setup and
+td-db startup are outside the measurements. The forge pack sizes
+measure received pack payloads, excluding protocol overhead. The runs
+share host caches and load. Repeat on an idle host before drawing
+conclusions. `TD_FORGE_BENCH_ROUNDS` takes an odd count from 1 to 31
+and defaults to 3. Without an input repository the test skips the
+comparison. Timings never gate a build.
 
 ## Qualification
 

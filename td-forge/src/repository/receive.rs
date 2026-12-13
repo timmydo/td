@@ -71,13 +71,7 @@ pub(crate) fn receive(
     mut input: impl Read,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    if !refs::valid_branch(name)
-        || matches!(
-            name.strip_prefix("refs/heads/")
-                .and_then(|b| b.split('/').next()),
-            Some("main" | "refs")
-        )
-    {
+    if !valid_topic(name) {
         return Err(Failure::BadBranch);
     }
     let (ready, objects, format, base) = connect(|db| {

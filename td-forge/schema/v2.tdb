@@ -1,0 +1,123 @@
+store forge version 2;
+
+role forge;
+abort moved = 1;
+abort wrong_size = 2;
+abort stale = 3;
+
+table repository {
+    singleton u8,
+    algorithm text(6),
+    generation u64,
+    primary key (singleton),
+    check (singleton = 1),
+    check (algorithm = 'sha1' or algorithm = 'sha256'),
+}
+
+table external_objects {
+    digest bytes(32),
+    size u64,
+    primary key (digest),
+}
+
+table branches {
+    name text(211),
+    tip text(64),
+    pack bytes(32),
+    series u64 default 0,
+    prefix bytes(12)?,
+    trailer bytes(32)?,
+    checksum bytes(32)?,
+    primary key (name),
+    index by_pack (pack),
+    foreign key (pack) references external_objects,
+}
+
+table events {
+    generation u64,
+    position u8,
+    name text(211),
+    old_tip text(64),
+    new_tip text(64),
+    pack bytes(32)?,
+    series u64 default 0,
+    prefix bytes(12)?,
+    trailer bytes(32)?,
+    checksum bytes(32)?,
+    primary key (generation, position),
+    index by_pack (pack),
+    foreign key (pack) references external_objects,
+}
+
+table increments {
+    series u64,
+    generation u64,
+    pack bytes(32),
+    primary key (series, generation),
+    check (series > 0 and generation >= series),
+    index by_pack (pack),
+    foreign key (pack) references external_objects,
+}
+
+command initialize(algorithm text(6)) for forge {
+    insert repository (singleton, algorithm, generation) values (1, $algorithm, 0);
+}
+
+query current() for forge {
+    select algorithm, generation from repository where singleton = 1
+}
+
+query heads() for forge {
+    select name, tip from branches order by key limit 1025
+}
+
+query branch(name text(211)) for forge {
+    select tip, pack, series, prefix, trailer, checksum from branches where name = $name
+}
+
+query parts(s u64) for forge {
+    select pack from increments
+    where series = $s order by key limit 65
+}
+
+query history(after u64, through u64) for forge {
+    select generation, name, old_tip, new_tip from events
+    where generation > $after and generation <= $through order by key limit 256 scan 128
+}
+
+command advance(previous u64) for forge {
+    require one repository where singleton = 1 and generation = $previous else moved;
+    update repository set generation = generation + 1 where singleton = 1;
+}
+
+command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
+                pack bytes(32), size u64) for forge {
+    insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
+    require one external_objects where digest = $pack and size = $size else wrong_size;
+    insert branches (name, tip, pack) values ($name, $tip, $pack)
+        on conflict update set tip = $tip, pack = $pack, series = 0,
+            prefix = null, trailer = null, checksum = null;
+    insert events (generation, position, name, old_tip, new_tip, pack)
+        values ($g, $pos, $name, $old, $tip, $pack);
+}
+
+command extend(g u64, pos u8, name text(211), old text(64), tip text(64),
+               pack bytes(32), size u64, root bytes(32), previous u64, series u64,
+               prefix bytes(12), trailer bytes(32), checksum bytes(32)) for forge {
+    require one branches where name = $name and tip = $old and pack = $root
+        and series = $previous else stale;
+    insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
+    require one external_objects where digest = $pack and size = $size else wrong_size;
+    insert increments (series, generation, pack) values ($series, $g, $pack);
+    update branches set tip = $tip, series = $series, prefix = $prefix,
+        trailer = $trailer, checksum = $checksum where name = $name;
+    insert events (generation, position, name, old_tip, new_tip, pack, series,
+                   prefix, trailer, checksum)
+        values ($g, $pos, $name, $old, $tip, $root, $series, $prefix, $trailer, $checksum);
+}
+
+command remove(g u64, pos u8, name text(211), old text(64)) for forge {
+    delete from branches where name = $name;
+    insert events (generation, position, name, old_tip, new_tip)
+        values ($g, $pos, $name, $old, '-');
+}

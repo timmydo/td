@@ -220,6 +220,20 @@ fn run() -> Result<(), Failure> {
     if command == "update-refs" {
         return repository::update(&admission, Path::new(&path), args);
     }
+    if command == "fork-ref" {
+        let (Some(source), Some(expected), Some(name), None) =
+            (args.next(), args.next(), args.next(), args.next())
+        else {
+            return Err(Failure::Usage);
+        };
+        return repository::fork(
+            &admission,
+            Path::new(&path),
+            source.to_str().ok_or(Failure::Usage)?,
+            expected.to_str().ok_or(Failure::Usage)?,
+            name.to_str().ok_or(Failure::Usage)?,
+        );
+    }
     let extra = args.next();
     if args.next().is_some() {
         return Err(Failure::Usage);
@@ -296,7 +310,7 @@ fn main() -> ExitCode {
                 Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
                 Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), check ref-log and show-ref before retrying"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

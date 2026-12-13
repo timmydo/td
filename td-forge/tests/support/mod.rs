@@ -45,15 +45,27 @@ impl Database {
         ))
         .unwrap();
         let root = run.path().to_owned();
+        let until = Instant::now() + Duration::from_secs(30);
         let thread = thread::spawn(move || {
             let opts = Options {
                 store: &path,
                 run: &root,
                 config,
             };
-            assert_eq!(server::serve(&opts).unwrap(), Exit::Stopped);
+            // Another test can fork while create holds this store's lock.
+            // Its child releases inherited descriptors at exec.
+            loop {
+                match server::serve(&opts) {
+                    Err(server::Fail::File(file::FileError::Locked)) if Instant::now() < until => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    result => {
+                        assert_eq!(result.unwrap(), Exit::Stopped);
+                        break;
+                    }
+                }
+            }
         });
-        let until = Instant::now() + Duration::from_secs(30);
         while UnixStream::connect(run.join("admin/socket")).is_err() {
             assert!(
                 !thread.is_finished() && Instant::now() < until,
@@ -145,8 +157,13 @@ impl Database {
                 "{reply:?}"
             );
         };
-        call(Admin::Prepare, &[&[1], include_bytes!("../../forge.tdb")]);
-        call(Admin::Activate, &[&[admin::ACTIVATE], &[2; 16]]);
+        for (version, schema) in [
+            (2, include_bytes!("../../schema/v2.tdb").as_slice()),
+            (3, include_bytes!("../../forge.tdb").as_slice()),
+        ] {
+            call(Admin::Prepare, &[&[1], schema]);
+            call(Admin::Activate, &[&[admin::ACTIVATE], &[version; 16]]);
+        }
         db
     }
 }

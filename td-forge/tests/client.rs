@@ -1,5 +1,7 @@
 //! The client and fixture writer are stock Git. Only the host preflight has it.
 #![allow(clippy::unwrap_used)]
+#[path = "support/perf.rs"]
+mod perf;
 mod support;
 use std::fs::{self, File};
 use std::path::Path;
@@ -21,6 +23,13 @@ fn commands_reject_device_paths() {
         &["upload-pack", "/dev/null"],
         &["import-bundle", "/dev/null", "dest"],
         &["init", "/dev/null", "sha1"],
+        &[
+            "fork-ref",
+            "/dev/null",
+            "refs/heads/main",
+            "-",
+            "refs/heads/topic",
+        ],
         &["update-refs", "/dev/null", "refs/heads/test", "-", "bundle"],
         &["upload-ref", "refs/heads/test", "/dev/null"],
         &["receive-pack", "refs/heads/topic", "/dev/null"],
@@ -66,6 +75,9 @@ fn validate_batch_before_opening_bundles() {
     error(&["update-refs", "missing"], "usage:");
     error(&["upload-ref", "bad", "missing"], "invalid branch");
     assert!(run(&["init", "repo", "sha1"]).status.success());
+    error(&["fork-ref", "repo", "bad", "-", a], "invalid branch");
+    error(&["fork-ref", "repo", a, "-"], "usage:");
+    error(&["fork-ref", "repo", a, "-", a, "extra"], "usage:");
     for forbidden in [
         "main",
         "main/task",
@@ -169,6 +181,163 @@ fn packs(root: &Path) -> Vec<std::path::PathBuf> {
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn fork_shares_files_and_isolates_updates() {
+    let source = "refs/heads/main";
+    let topic = "refs/heads/work/topic";
+    let sibling = "refs/heads/work/sibling";
+    let other_receive = r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/work/sibling"#;
+    for format in ["sha1", "sha256"] {
+        let db = Database::start();
+        let scratch = TempDir::new("forge-fork").unwrap();
+        let root = scratch.path();
+        let url = format!("file://{}/repo", root.display());
+        let forge = |ok: bool, args: &[&str]| {
+            let out = Command::new(SERVER)
+                .current_dir(root)
+                .env("TD_FORGE_RUN", db.run())
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.success(),
+                ok,
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        let data: Vec<u8> = (0u32..4096)
+            .flat_map(|i| Sha256::digest(&i.to_le_bytes()))
+            .collect();
+        fs::write(root.join("base"), &data).unwrap();
+        git(root, &["add", "base"]);
+        git(root, &["commit", "-m", "base"]);
+        git(root, &["bundle", "create", "base.bundle", source]);
+        let base = git(root, &["rev-parse", "HEAD"]);
+        let base = base.trim();
+        forge(true, &["init", "repo", format]);
+        forge(true, &["update-refs", "repo", source, "-", "base.bundle"]);
+        let fork = |ok, src: &str, expected: &str, dest: &str| {
+            forge(ok, &["fork-ref", "repo", src, expected, dest]);
+        };
+        let initial = packs(root);
+        fork(true, source, base, topic);
+        assert_eq!(packs(root), initial);
+        for bad in [
+            source,
+            topic,
+            "refs/heads/work",
+            "refs/heads/work/topic/sub",
+            "refs/heads/refs/x",
+            "refs/heads/main/other",
+            "refs/heads/HEAD",
+            "bad",
+        ] {
+            fork(false, source, base, bad);
+        }
+        fork(false, sibling, base, "refs/heads/absent");
+        fork(false, source, "-", sibling);
+        assert_eq!(
+            forge(true, &["ref-log", "repo"]),
+            format!("1 {source} - {base}\n2 {topic} - {base}\n")
+        );
+        let push = |name: &str, receiver: &str, msg: &str| {
+            fs::write(root.join("change"), msg).unwrap();
+            git(root, &["add", "change"]);
+            git(root, &["commit", "-m", msg]);
+            git_run(
+                root,
+                &["push", "--thin", receiver, &url, &format!("HEAD:{name}")],
+                db.run(),
+            );
+            git(root, &["rev-parse", "HEAD"])
+        };
+        let first = push(topic, RECEIVE, "first");
+        fork(false, topic, base, sibling);
+        fork(true, topic, first.trim(), sibling);
+        assert_eq!(packs(root).len(), 2);
+        let next = push(topic, RECEIVE, "later");
+        git(root, &["checkout", "--detach", first.trim()]);
+        let other = push(sibling, other_receive, "sibling");
+        let from_topic = finish_fetch(hold_fetch(&db, root, topic), next.trim());
+        let split = from_topic.windows(4).position(|w| w == b"PACK").unwrap();
+        let header = format!(
+            "# v3 git bundle\n@object-format={format}\n{} {topic}\n\n",
+            next.trim()
+        );
+        let admission = Alloc::UNLIMITED;
+        Tip::from_bundle(header.as_bytes())
+            .unwrap()
+            .verify_snapshot(
+                &admission,
+                from_topic.get(split..).unwrap(),
+                |format, data| match format {
+                    Format::Sha1 => Id::Sha1(sha1(data)),
+                    Format::Sha256 => Id::Sha256(Sha256::digest(data)),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            forge(true, &["show-ref", "repo"]),
+            format!(
+                "{base} {source}\n{} {sibling}\n{} {topic}\n",
+                other.trim(),
+                next.trim()
+            )
+        );
+        // A second fork inherits both the original and the sibling's increments.
+        fork(true, sibling, other.trim(), "refs/heads/work/leaf");
+        forge(
+            true,
+            &[
+                "update-refs",
+                "repo",
+                source,
+                base,
+                "-",
+                topic,
+                next.trim(),
+                "-",
+                sibling,
+                other.trim(),
+                "-",
+            ],
+        );
+        let stored: u64 = packs(root)
+            .iter()
+            .map(|p| p.metadata().unwrap().len())
+            .sum();
+        assert!(stored < 160 * 1024, "stored {stored} bytes");
+        git_run(
+            root,
+            &[
+                "clone",
+                "--bare",
+                "--no-local",
+                r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/work/leaf"#,
+                &url,
+                "clone",
+            ],
+            db.run(),
+        );
+        let clone = root.join("clone");
+        git(&clone, &["fsck", "--strict"]);
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]), other);
+        assert_eq!(git_bytes(&clone, &["show", "HEAD:base"]), data);
+        assert!(
+            !git_output(&clone, &["cat-file", "-e", next.trim()], db.run())
+                .status
+                .success()
+        );
+    }
 }
 
 #[test]
@@ -378,14 +547,36 @@ fn extend_a_migrated_branch_through_a_checkpoint() {
     };
     assert_eq!(largest(), 2);
     let id = git(root, &["rev-parse", "HEAD"]);
+    let fork = "refs/heads/work/fork";
+    assert!(Command::new(SERVER)
+        .env("TD_FORGE_RUN", db.run())
+        .current_dir(root)
+        .args(["fork-ref", "repo", topic, id.trim(), fork])
+        .status()
+        .unwrap()
+        .success());
+    let copy = finish_fetch(hold_fetch(&db, root, fork), id.trim());
     let held = hold_fetch(&db, root, topic);
     // The next push checkpoints the series. Later pushes and fetches
     // must no longer depend on the original root.
     push();
     assert_eq!(largest(), 67);
+    git_run(
+        root,
+        &[
+            "push",
+            r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/work/fork"#,
+            &url,
+            "HEAD:refs/heads/work/fork",
+        ],
+        db.run(),
+    );
     fs::remove_file(original).unwrap();
+    let new = git(root, &["rev-parse", "HEAD"]);
+    let _ = finish_fetch(hold_fetch(&db, root, fork), new.trim());
     let old = finish_fetch(held, id.trim());
     let start = old.windows(4).position(|w| w == b"PACK").unwrap();
+    assert!(copy.ends_with(old.get(start..).unwrap()));
     let header = format!("# v2 git bundle\n{} {topic}\n\n", id.trim());
     let admission = Alloc::UNLIMITED;
     Tip::from_bundle(header.as_bytes())
