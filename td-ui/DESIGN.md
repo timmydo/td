@@ -346,8 +346,10 @@ of its own files may name each module.
   while focused, which a pointer press reads (none unfocused, before the
   snapshot or without a map).
 - `pointer`: `Event`, `decode` for `wl_pointer` v5 through v7 events and
-  `Wheel`, which accumulates axis, axis-discrete and axis-value120 input
-  into whole cell rows and columns per frame.
+  `Wheel`, which accumulates smooth and discrete axis input into whole
+  cell rows and columns per frame. `try_update` returns static errors.
+  `update` owns the same text, or an empty string on reservation refusal.
+  Both count rejected events toward the 256-event frame limit.
 - `links`: `at`, the byte range of the link over a byte of a text,
   `around`, the same without the bound, for a caller walking the text
   once (td-mail's wrap, so it never splits a link a press could find),

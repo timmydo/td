@@ -106,9 +106,27 @@ pub struct Wheel {
 }
 
 impl Wheel {
+    /// Like [Self::try_update], with an owned diagnostic. If its storage
+    /// is refused, the error string is empty.
     pub fn update(&mut self, event: Event) -> Result<(), String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.update_in(event, &admission)
+    }
+
+    fn update_in(
+        &mut self,
+        event: Event,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<(), String> {
+        self.try_update(event)
+            .map_err(|reason| td_alloc::string_in(admission, reason).unwrap_or_default())
+    }
+
+    /// Accumulate a decoded axis event without allocating. Even rejected
+    /// events count toward the frame's work limit until [Self::frame].
+    pub fn try_update(&mut self, event: Event) -> Result<(), &'static str> {
         if self.events >= 256 {
-            return Err("pointer axis frame budget".into());
+            return Err("pointer axis frame budget");
         }
         self.events += 1;
         match event {
@@ -129,7 +147,7 @@ impl Wheel {
                 }
             }
             Event::Stop(index) => self.axes.get_mut(index).ok_or("pointer axis index")?.stop = true,
-            _ => return Err("non-axis event in pointer wheel".into()),
+            _ => return Err("non-axis event in pointer wheel"),
         }
         Ok(())
     }
@@ -221,6 +239,39 @@ mod tests {
                 y: i32::MIN
             }
         );
+    }
+
+    #[test]
+    fn rejected_events_use_the_same_budget_and_never_lose_pending_motion() {
+        let mut wheel = Wheel::default();
+        let deny = td_alloc::Alloc::new(0);
+        assert_eq!(wheel.update_in(Event::Discrete(1, -1), &deny), Ok(()));
+        assert_eq!(wheel.update_in(Event::Frame, &deny), Err(String::new()));
+        let one = td_alloc::Alloc::new(1);
+        assert_eq!(
+            wheel.update_in(Event::Frame, &one).unwrap_err(),
+            "non-axis event in pointer wheel"
+        );
+        for event in [
+            Event::Stop(2),
+            Event::Axis(usize::MAX, 1),
+            Event::Discrete(2, 1),
+        ] {
+            assert_eq!(wheel.try_update(event), Err("pointer axis index"));
+        }
+        for _ in 6..256 {
+            assert_eq!(
+                wheel.try_update(Event::Frame),
+                Err("non-axis event in pointer wheel")
+            );
+        }
+        assert_eq!(
+            wheel.try_update(Event::Discrete(0, 1)),
+            Err("pointer axis frame budget")
+        );
+        assert_eq!(wheel.frame(), (0, -3));
+        assert_eq!(wheel.try_update(Event::Discrete(0, 1)), Ok(()));
+        assert_eq!(wheel.frame(), (3, 0));
     }
 
     #[test]
