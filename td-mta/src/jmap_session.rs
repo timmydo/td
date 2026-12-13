@@ -196,8 +196,8 @@ impl Session {
             sender_authentication = Advertised(!read_only),
             read_only = read_only,
             may_create = !read_only,
-            inventory_limit = limits.query_page.min(crate::postgres_read::MAX_REPLICA_INVENTORY_PAGE),
-            metadata_limit = limits.objects_per_method.min(crate::postgres_body::MAX_METADATA_IDS),
+            inventory_limit = limits.query_page.min(crate::storage::read::MAX_REPLICA_INVENTORY_PAGE),
+            metadata_limit = limits.objects_per_method.min(crate::storage::body::MAX_METADATA_IDS),
             submission_account = if submission { ",\"urn:ietf:params:jmap:submission\":{\"maxDelayedSend\":0,\"submissionExtensions\":{}}" } else { "" },
         ))
         .map_err(|_| Error::Capacity)?;

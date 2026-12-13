@@ -4,8 +4,7 @@ use crate::{
     ids::{BootId, StoreEpoch, SubmissionId},
     observability::{Context, Event, Kind, Severity},
     ports::Clock,
-    postgres_input::Loaded,
-    postgres_logs,
+    storage::{self, input::Loaded},
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -279,7 +278,7 @@ impl Writer {
 
     fn collect(&self, batch: &mut Vec<Event>, stopping: impl FnOnce() -> bool) -> bool {
         let stopping = stopping();
-        while batch.len() < postgres_logs::BATCH - 1 {
+        while batch.len() < storage::logs::BATCH - 1 {
             match self.receiver.try_recv() {
                 Ok(event) => batch.push(event),
                 Err(_) => break,
@@ -298,7 +297,7 @@ impl Writer {
         profile: &str,
         finished: &AtomicBool,
     ) {
-        let mut batch = Vec::with_capacity(postgres_logs::BATCH);
+        let mut batch = Vec::with_capacity(storage::logs::BATCH);
         let mut last_maintenance = None;
         let mut last_summary = None;
         let mut reported = 0;
@@ -344,16 +343,16 @@ impl Writer {
                 || last_maintenance
                     .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(60))
             {
-                let result = postgres_logs::append_loaded_mode(
+                let result = storage::logs::append_loaded_mode(
                     loaded,
                     Instant::now() + Duration::from_secs(2),
                     epoch,
                     profile,
                     &batch,
                     if self.replica_reader {
-                        crate::postgres_probe::Mode::ReplicaRead
+                        crate::storage::probe::Mode::ReplicaRead
                     } else {
-                        crate::postgres_probe::Mode::Runtime
+                        crate::storage::probe::Mode::Runtime
                     },
                 );
                 match result {
@@ -520,7 +519,7 @@ mod tests {
     fn shutdown_publication_is_observed_before_the_final_drain() {
         let (producer, writer) =
             Producer::new(Arc::new(RuntimeClock::new()), 1, Severity::Info).unwrap();
-        let mut batch = Vec::with_capacity(postgres_logs::BATCH);
+        let mut batch = Vec::with_capacity(storage::logs::BATCH);
         let finished = AtomicBool::new(false);
         let stopping = writer.collect(&mut batch, || {
             // Deterministically publish the terminal event immediately before

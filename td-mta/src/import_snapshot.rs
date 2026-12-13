@@ -121,7 +121,7 @@ pub struct Email {
 impl Email {
     pub fn new(key: Key, input: EmailInput<'_>) -> Result<Self, Error> {
         if key.kind != SourceKind::Email
-            || input.length > crate::postgres_body::MAX_BODY_BYTES
+            || input.length > crate::storage::body::MAX_BODY_BYTES
             || input.mailboxes.is_empty()
             || input.mailboxes.len() > 256
             || input.keywords.len() > 256

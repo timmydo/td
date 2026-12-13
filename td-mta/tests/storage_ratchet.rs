@@ -4,24 +4,18 @@
 
 //! Callers reach the storage backend through `src/storage.rs`. A file outside
 //! `src/postgres*` and `src/storage.rs` that still names a crate `postgres_*`
-//! module is listed here, and the list only shrinks.
+//! module is listed here with the module and its reason, and the list only
+//! shrinks.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Files not yet moved to `storage::`.
-const PENDING: &[&str] = &[
+/// (file, module, reason) for each module with no backend-neutral role.
+const POSTGRES_SPECIFIC: &[(&str, &str, &str)] = &[(
     "src/acme_command.rs",
-    "src/application_log.rs",
-    "src/blob_structure.rs",
-    "src/import_snapshot.rs",
-    "src/jmap_session.rs",
-    "src/observability.rs",
-    "src/queue_clock_evidence.rs",
-];
-
-/// Files that name a module with no backend-neutral role, and why.
-const POSTGRES_SPECIFIC: &[(&str, &str, &str)] = &[];
+    "postgres_runtime_access",
+    "qualifies the PostgreSQL login role and its grants",
+)];
 
 fn identifier(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
@@ -147,25 +141,15 @@ fn only_listed_files_name_postgres_modules() {
     let mut found = Vec::new();
     scan(root, &root.join("src"), &modules, &mut found);
     found.sort();
-    let errors = violations(&found, PENDING, POSTGRES_SPECIFIC);
+    let errors = violations(&found, POSTGRES_SPECIFIC);
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
-/// What the (file, module, line) references in `found` break in the lists:
-/// an unlisted reference, a file in both lists, a duplicate or reasonless
-/// entry, and a listed file or pair no longer observed. A pending file is
-/// observed only through a pair `specific` does not already exempt, so it
-/// cannot keep a file-wide exemption behind a keyed one.
-fn violations(
-    found: &[(String, String, usize)],
-    pending: &[&str],
-    specific: &[(&str, &str, &str)],
-) -> Vec<String> {
+/// What the (file, module, line) references in `found` break in the list:
+/// an unlisted reference, a duplicate or reasonless entry, and a listed
+/// pair no longer observed.
+fn violations(found: &[(String, String, usize)], specific: &[(&str, &str, &str)]) -> Vec<String> {
     let mut out = Vec::new();
-    let files: BTreeSet<&str> = pending.iter().copied().collect();
-    if files.len() != pending.len() {
-        out.push("a file is listed twice in PENDING".to_owned());
-    }
     let pairs: BTreeSet<(&str, &str)> = specific.iter().map(|(p, m, _)| (*p, *m)).collect();
     if pairs.len() != specific.len() {
         out.push("a module is listed twice in POSTGRES_SPECIFIC".to_owned());
@@ -174,22 +158,11 @@ fn violations(
         if reason.is_empty() {
             out.push(format!("{path}: {module} needs a reason"));
         }
-        if files.contains(path) {
-            out.push(format!("{path} is in both PENDING and POSTGRES_SPECIFIC"));
-        }
     }
-    let exempt = |path: &str, module: &str| pairs.contains(&(path, module));
     for (path, module, line) in found {
-        if !files.contains(path.as_str()) && !exempt(path, module) {
+        if !pairs.contains(&(path.as_str(), module.as_str())) {
             out.push(format!(
                 "{path}:{line} names {module}; reach it through crate::storage"
-            ));
-        }
-    }
-    for path in &files {
-        if !found.iter().any(|(f, m, _)| f == path && !exempt(f, m)) {
-            out.push(format!(
-                "{path} no longer names a postgres_* module; remove it from PENDING"
             ));
         }
     }
@@ -211,41 +184,27 @@ fn list_violations_are_found_on_synthetic_lists() {
             .collect()
     };
     let specific = &[("src/a.rs", "postgres_x", "why")][..];
-    let clean = found(&[("src/a.rs", "postgres_x"), ("src/b.rs", "postgres_y")]);
-    assert!(violations(&clean, &["src/b.rs"], specific).is_empty());
+    assert!(violations(&found(&[("src/a.rs", "postgres_x")]), specific).is_empty());
     assert_eq!(
-        violations(&found(&[("src/c.rs", "postgres_y")]), &[], &[]),
+        violations(&found(&[("src/c.rs", "postgres_y")]), &[]),
         ["src/c.rs:1 names postgres_y; reach it through crate::storage"]
     );
     let mixed = found(&[("src/a.rs", "postgres_x"), ("src/a.rs", "postgres_y")]);
     assert_eq!(
-        violations(&mixed, &[], specific),
+        violations(&mixed, specific),
         ["src/a.rs:1 names postgres_y; reach it through crate::storage"]
     );
     assert_eq!(
-        violations(
-            &found(&[("src/a.rs", "postgres_x")]),
-            &["src/a.rs"],
-            specific
-        ),
-        [
-            "src/a.rs is in both PENDING and POSTGRES_SPECIFIC",
-            "src/a.rs no longer names a postgres_* module; remove it from PENDING",
-        ]
-    );
-    assert_eq!(
-        violations(&[], &[], specific),
+        violations(&[], specific),
         ["src/a.rs no longer names postgres_x; remove it from POSTGRES_SPECIFIC"]
     );
     let doubled = &[
         ("src/a.rs", "postgres_x", ""),
         ("src/a.rs", "postgres_x", "why"),
     ][..];
-    let errors = violations(&found(&[("src/a.rs", "postgres_x")]), &[], doubled);
+    let errors = violations(&found(&[("src/a.rs", "postgres_x")]), doubled);
     assert!(errors.contains(&"a module is listed twice in POSTGRES_SPECIFIC".to_owned()));
     assert!(errors.contains(&"src/a.rs: postgres_x needs a reason".to_owned()));
-    let errors = violations(&clean, &["src/b.rs", "src/b.rs"], specific);
-    assert_eq!(errors, ["a file is listed twice in PENDING"]);
 }
 
 #[test]

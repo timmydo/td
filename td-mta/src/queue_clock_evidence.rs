@@ -3,7 +3,7 @@ use super::{Error, Guard, RetryFloor, DISCONTINUITY_MS};
 use crate::{
     ids::StoreEpoch,
     ports::{Clock, Tick, Time},
-    postgres_probe::Request,
+    storage::probe::Request,
 };
 use std::{
     fs,
@@ -369,7 +369,7 @@ mod tests {
             user: "mail_runtime",
             database: "mail",
             password: b"unused",
-            mode: crate::postgres_probe::Mode::Runtime,
+            mode: crate::storage::probe::Mode::Runtime,
         };
         let expected: [u8; 32] = [
             0xc0, 0x8a, 0xbb, 0x7a, 0xaf, 0xb1, 0x6a, 0x2c, 0xdb, 0xa1, 0xd7, 0x4e, 0xa8, 0xe5,

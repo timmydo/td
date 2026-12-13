@@ -36,7 +36,7 @@ pub struct Retained<'p, 'v, 'c, 'b, 'o, 'w> {
 /// the current verified body. Cached offsets never supply source authority.
 pub(crate) fn from_evidence<'p, 'v, 'c, 'b, 'o, 'w>(
     mut source: &'p mut PinnedBlob<'v, 'c>,
-    evidence: &crate::postgres_mime_evidence::Evidence,
+    evidence: &crate::storage::mime_evidence::Evidence,
     buffers: Buffers<'b, '_, 'o>,
     mut work: &'w mut Meter,
     budget: &'w mut HeaderBudget,

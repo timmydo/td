@@ -164,8 +164,8 @@ impl RelayStep {
         }
     }
 }
-fn connect_stage(stage: crate::postgres_relay_connect::Stage) -> &'static str {
-    use crate::postgres_relay_connect::Stage;
+fn connect_stage(stage: crate::storage::relay_connect::Stage) -> &'static str {
+    use crate::storage::relay_connect::Stage;
     match stage {
         Stage::Admission => "admission",
         Stage::Resolve => "resolve",
@@ -198,8 +198,8 @@ fn connect_error(error: Option<crate::ports::Error>) -> &'static str {
         Some(Error::Io { .. }) => "io",
     }
 }
-fn notice_error(error: crate::postgres_failure_notice::Error) -> &'static str {
-    use crate::postgres_failure_notice::Error;
+fn notice_error(error: crate::storage::failure_notice::Error) -> &'static str {
+    use crate::storage::failure_notice::Error;
     match error {
         Error::Connection(_) => "connection",
         Error::Owner(_) => "owner",
@@ -234,10 +234,10 @@ pub enum Kind {
         sample: crate::performance::Sample,
     },
     DeliveryNoticeDeferred {
-        error: crate::postgres_failure_notice::Error,
+        error: crate::storage::failure_notice::Error,
     },
     RelayConnectionFailed {
-        stage: crate::postgres_relay_connect::Stage,
+        stage: crate::storage::relay_connect::Stage,
         error: Option<crate::ports::Error>,
     },
     RelayStepFailed {
@@ -727,7 +727,7 @@ mod tests {
             },
             Kind::LogWriteFailed { os_code: None },
             Kind::DeliveryNoticeDeferred {
-                error: crate::postgres_failure_notice::Error::Indeterminate,
+                error: crate::storage::failure_notice::Error::Indeterminate,
             },
             Kind::ServiceStopped { failed: false },
             Kind::ServiceStopped { failed: true },
@@ -739,11 +739,11 @@ mod tests {
                 stage: RelayStep::LeaseRenewal,
             },
             Kind::RelayConnectionFailed {
-                stage: crate::postgres_relay_connect::Stage::Auth,
+                stage: crate::storage::relay_connect::Stage::Auth,
                 error: Some(crate::ports::Error::Invalid),
             },
             Kind::RelayConnectionFailed {
-                stage: crate::postgres_relay_connect::Stage::Admission,
+                stage: crate::storage::relay_connect::Stage::Admission,
                 error: None,
             },
             Kind::RelayStepFailed {

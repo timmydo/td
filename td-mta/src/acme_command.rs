@@ -12,8 +12,7 @@ use td_mta::{
         self,
         order::{Persistence, Settings, State},
     },
-    postgres_acme,
-    postgres_probe::Mode,
+    storage::{self, probe::Mode},
 };
 
 pub(super) struct Options {
@@ -75,7 +74,7 @@ impl Drop for Stop<'_> {
     }
 }
 pub(super) fn run(options: Options) -> Result<(), ConfigFailure> {
-    let loaded = td_mta::postgres_input::Loaded::open(&options.connection, "acme")
+    let loaded = td_mta::storage::input::Loaded::open(&options.connection, "acme")
         .map_err(|_| config_failure("acme", "connection-file"))?;
     let executable = std::env::current_exe().map_err(|_| config_failure("acme", "executable"))?;
     let trust = TrustStore::public_roots().map_err(|_| config_failure("acme", "trust"))?;
@@ -135,7 +134,7 @@ pub(super) fn run(options: Options) -> Result<(), ConfigFailure> {
                     current.authorization = state.key_authorization.clone();
                     current.expires = Instant::now() + Duration::from_secs(150);
                 }
-                let mut writer = postgres_acme::Writer {
+                let mut writer = storage::acme::Writer {
                     request: &request,
                     epoch: receipt.store_epoch,
                     profile: &options.profile,
@@ -159,11 +158,11 @@ pub(super) fn run(options: Options) -> Result<(), ConfigFailure> {
                 ) {
                     // A failed write may have committed. Reclaim and read its outcome
                     // before persisting backoff; never save speculative in-memory state.
-                    let recovered = postgres_acme::claim(
+                    let recovered = storage::acme::claim(
                         &request,
                         Instant::now() + Duration::from_secs(10),
                         receipt.store_epoch,
-                        postgres_acme::Claim {
+                        storage::acme::Claim {
                             profile: &options.profile,
                             settings: settings_hash,
                             owner,
@@ -192,7 +191,7 @@ pub(super) fn run(options: Options) -> Result<(), ConfigFailure> {
                         },
                         kind: td_mta::observability::Kind::CertificateRenewalFailed,
                     };
-                    let _ = td_mta::postgres_logs::append(
+                    let _ = td_mta::storage::logs::append(
                         &request,
                         Instant::now() + Duration::from_secs(2),
                         receipt.store_epoch,
@@ -258,7 +257,7 @@ fn status_arguments(mut args: impl Iterator<Item = OsString>) -> Option<StatusOp
     })
 }
 
-fn status_health(status: &postgres_acme::Status, now: i64, minimum_ms: i64) -> &'static str {
+fn status_health(status: &storage::acme::Status, now: i64, minimum_ms: i64) -> &'static str {
     if status.generation == 0 {
         "pending"
     } else if status.expires_ms <= now {
@@ -277,7 +276,7 @@ pub(super) fn status(args: impl Iterator<Item = OsString>) -> Result<bool, Confi
         status_arguments(args).ok_or_else(|| config_failure("arguments", "invalid-arguments"))?;
     let connection = options.connection;
     let profile = options.profile;
-    let loaded = td_mta::postgres_input::Loaded::open(&connection, "acme")
+    let loaded = td_mta::storage::input::Loaded::open(&connection, "acme")
         .map_err(|_| config_failure("acme", "connection-file"))?;
     let mut request = loaded.bootstrap.request();
     if !acme_login(request.user) {
@@ -290,11 +289,11 @@ pub(super) fn status(args: impl Iterator<Item = OsString>) -> Result<bool, Confi
     ) {
         Ok(value) => value,
         Err(td_mta::postgres_runtime_access::Error::Connection(
-            td_mta::postgres_probe::Error::Transport,
+            td_mta::storage::probe::Error::Transport,
         )) => return Err(config_failure("acme", "connection")),
         Err(_) => return Err(config_failure("acme", "runtime")),
     };
-    let status = postgres_acme::status(
+    let status = storage::acme::status(
         &request,
         Instant::now() + Duration::from_secs(10),
         receipt.store_epoch,
@@ -316,16 +315,16 @@ fn acme_login(user: &str) -> bool {
 // Claiming before bind establishes an ACME row under the shared schema lock.
 // Empty-database replica initialization subsequently refuses that row.
 fn claim_turn<'a>(
-    loaded: &'a td_mta::postgres_input::Loaded,
+    loaded: &'a td_mta::storage::input::Loaded,
     profile: &str,
     settings: [u8; 32],
     owner: [u8; 16],
     initial: &State,
 ) -> Result<
     (
-        td_mta::postgres_probe::Request<'a>,
-        td_mta::postgres_schema::Receipt,
-        postgres_acme::Lease,
+        td_mta::storage::probe::Request<'a>,
+        td_mta::storage::schema::Receipt,
+        storage::acme::Lease,
     ),
     acme::Error,
 > {
@@ -338,15 +337,15 @@ fn claim_turn<'a>(
     let receipt =
         td_mta::postgres_runtime_access::inspect(&request, until).map_err(|error| match error {
             td_mta::postgres_runtime_access::Error::Connection(
-                td_mta::postgres_probe::Error::Transport,
+                td_mta::storage::probe::Error::Transport,
             ) => acme::Error::Transport,
             _ => acme::Error::Database,
         })?;
-    let lease = postgres_acme::claim(
+    let lease = storage::acme::claim(
         &request,
         Instant::now() + Duration::from_secs(10),
         receipt.store_epoch,
-        postgres_acme::Claim {
+        storage::acme::Claim {
             profile,
             settings,
             owner,
@@ -400,7 +399,7 @@ mod status_tests {
 
     #[test]
     fn status_health_detects_expiry_leases_failures_and_validity_margin() {
-        let mut status = postgres_acme::Status {
+        let mut status = storage::acme::Status {
             generation: 0,
             next_ms: 0,
             expires_ms: 2000,
