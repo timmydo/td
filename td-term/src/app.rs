@@ -2049,9 +2049,10 @@ impl Window {
         // Answered one at a time: the queue's unit is a reply, and one that
         // does not fit rings rather than arriving in part.
         let mut refused = false;
-        for reply in terminal.take_replies() {
-            refused |= !self.input.push(&reply)?;
-        }
+        terminal.drain_replies(|reply| -> Result<()> {
+            refused |= !self.input.push(reply)?;
+            Ok(())
+        })?;
         if refused {
             terminal.ring();
         }

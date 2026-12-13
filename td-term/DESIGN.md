@@ -209,7 +209,9 @@ deadlocking the child's input and output paths. No queue or storage grows
 without limit. A cursor report uses fixed scratch sized for the largest
 coordinates. The model reserves reply bytes and a boundary before it
 appends either. A failed reservation rings the bell and preserves all
-earlier replies.
+earlier replies. The adapter reads each reply as a slice. Draining
+retains both buffers for reuse. A failed handoff ends the session
+and discards the remaining replies.
 
 The child environment is cleared and reconstructed. A bounded parse of
 `/proc/self/status` selects the effective uid (`td_ui::proc_status`, the

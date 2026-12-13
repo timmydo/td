@@ -1687,6 +1687,36 @@ fn malformed_streams_resynchronize_within_fixed_bounds() {
     assert!(terminal.replies().len() <= MAX_REPLY_BYTES);
 }
 
+fn take_replies(t: &mut Terminal) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    t.drain_replies(|reply| {
+        out.push(reply.to_vec());
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    out
+}
+
+#[test]
+fn draining_reuses_storage_even_when_the_consumer_stops() {
+    let mut t = Terminal::new(1, 1).unwrap();
+    t.append_reply(b"one");
+    t.append_reply(b"two");
+    let mut calls = 0;
+    assert_eq!(
+        t.drain_replies(|reply| {
+            calls += 1;
+            assert_eq!(reply, b"one");
+            Err("closed")
+        }),
+        Err("closed")
+    );
+    assert_eq!(calls, 1);
+    t.append_reply_in(&td_alloc::Alloc::new(0), b"new");
+    assert_eq!(take_replies(&mut t), [b"new"]);
+    assert!(!t.take_bell());
+}
+
 #[test]
 fn the_reply_and_its_boundary_are_admitted_together() {
     for attempts in 0..2 {
@@ -1699,7 +1729,7 @@ fn the_reply_and_its_boundary_are_admitted_together() {
         let too_long = vec![0; t.replies.capacity()];
         t.append_reply_in(&td_alloc::Alloc::new(0), &too_long);
         assert!(t.take_bell());
-        assert_eq!(t.take_replies(), [b"first"]);
+        assert_eq!(take_replies(&mut t), [b"first"]);
     }
 }
 
@@ -1724,7 +1754,7 @@ fn replies_are_bounded_drainable_and_reusable() {
     // them drops replies SILENTLY: a bad end makes the split skip that reply
     // and every one after it, which every other assertion here survives.
     let flat = terminal.replies().to_vec();
-    let replies = terminal.take_replies();
+    let replies = take_replies(&mut terminal);
     assert!(!replies.is_empty());
     assert_eq!(replies.concat(), flat);
     // Each reply arrives on its own — td-term/DESIGN.md §2's atomicity unit — so the COUNT is
@@ -1740,7 +1770,7 @@ fn replies_are_bounded_drainable_and_reusable() {
     assert!(terminal.take_bell());
     assert!(terminal.replies().is_empty());
     terminal.feed(b"\x1b[5n");
-    assert_eq!(terminal.take_replies(), vec![b"\x1b[0n".to_vec()]);
+    assert_eq!(take_replies(&mut terminal), vec![b"\x1b[0n".to_vec()]);
     assert!(terminal.replies().is_empty());
 
     // ORDER, which needs two replies that differ: identical ones cannot tell
@@ -1748,7 +1778,7 @@ fn replies_are_bounded_drainable_and_reusable() {
     // questions it asked reads them positionally.
     terminal.feed(b"\x1b[c\x1b[5n");
     assert_eq!(
-        terminal.take_replies(),
+        take_replies(&mut terminal),
         vec![b"\x1b[?1;0c".to_vec(), b"\x1b[0n".to_vec()]
     );
 }

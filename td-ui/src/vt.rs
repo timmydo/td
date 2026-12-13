@@ -1742,19 +1742,23 @@ impl Terminal {
         &self.replies
     }
 
-    /// The pending replies, each on its own, in the order the child asked.
-    pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
-        let replies = std::mem::take(&mut self.replies);
-        let ends = std::mem::take(&mut self.reply_ends);
-        let mut sequences = Vec::with_capacity(ends.len());
+    /// Offer whole replies in order, retaining the queue storage. A failed
+    /// handoff discards the rest of the batch as the session closes.
+    pub fn drain_replies<E>(
+        &mut self,
+        mut send: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut start = 0;
-        for end in ends {
-            if let Some(reply) = replies.get(start..end) {
-                sequences.push(reply.to_vec());
+        let result = self.reply_ends.iter().try_for_each(|&end| {
+            if let Some(reply) = self.replies.get(start..end) {
+                send(reply)?;
             }
             start = end;
-        }
-        sequences
+            Ok(())
+        });
+        self.reply_ends.clear();
+        self.replies.clear();
+        result
     }
 
     /// td-term/DESIGN.md §2's third source of the visual bell, beside C0 BEL and a reply the
@@ -2968,14 +2972,21 @@ impl Terminal {
 pub fn selftest() -> Result<(), String> {
     let mut terminal = Terminal::new(2, 4)?;
     terminal.feed(b"td\x1b[31m!\x1b[6n\x07");
-    let replies = terminal.take_replies();
+    let mut replies = 0;
+    let mut correct = true;
+    terminal.drain_replies(|reply| {
+        correct &= reply == b"\x1b[1;4R";
+        replies += 1;
+        Ok::<_, String>(())
+    })?;
     let bell = terminal.take_bell();
     if terminal.rows() != 2
         || terminal.columns() != 4
         || terminal.row_text(0)? != "td! "
         || terminal.cursor() != (0, 3, false)
         || terminal.mode("autowrap") != Some(true)
-        || replies.concat() != b"\x1b[1;4R"
+        || replies != 1
+        || !correct
         || !bell
         || terminal.history_cells() != 0
         || terminal.cell(0, 2).map(|cell| cell.attributes.foreground) != Some(Color::Indexed(1))
