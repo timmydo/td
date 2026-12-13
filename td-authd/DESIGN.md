@@ -1641,13 +1641,13 @@ terminal argument selection, strict wire records, and completion retirement.
 The target producer runs these tests with td's Rust toolchain. No test or
 terminal-launch success is evidence of FIDO2 authentication or consent.
 
-`td-authd/tests/launch_vm.rs` is a standalone disposable-VM fixture. Compile
-it with host rustc for an installed static target, then run its binary with
-`--run-vm KERNEL AUTHD FIRSTBOOT LOGIN TD-INIT NEW-LOG`, using absolute
-paths. The supplied production binaries may be source-built target outputs;
-the fixture itself is a host diagnostic, never an input to a target recipe
-or part of an image. It requires td's pidfs-capable kernel and QEMU on the
-host. Its primary account is `alice`, exercising `--primary` and a
+`td-authd/tests/launch_vm.rs` is a standalone disposable-VM fixture. Run
+its static binary with `--run-vm KERNEL AUTHD FIRSTBOOT LOGIN TD-INIT
+NEW-LOG`, using absolute paths. The supplied production binaries may be
+source-built target outputs. The fixture itself is a host diagnostic,
+built only by the vm-fixture-runners recipe (below) and never an input
+to an image or another recipe. It requires td's pidfs-capable kernel and
+QEMU on the host. Its primary account is `alice`, exercising `--primary` and a
 nondefault name through the real channel-to-validator-to-credential-helper
 chain. Missing and duplicate UID-1000 records refuse before channel
 admission. It verifies the
@@ -1660,18 +1660,14 @@ stand-in tests the launch boundary; it does not claim a rendered graphical
 terminal or a FIDO2 flow.
 
 Cargo type-checks this fixture as the host-only `terminal-launch-vm`
-example; the recipe compiles production and inline tests directly with rustc
-and does not build Cargo examples. An exact host compilation form is:
-
-```text
-rustc --edition 2021 --target x86_64-unknown-linux-musl -C linker=gcc \
-  td-authd/tests/launch_vm.rs -o /tmp/td-terminal-vm-runner
-```
-
-The host must have that static target and linker installed. `cargo test`
-executes the ordinary suite; its two ignored exec-only fixtures are invoked
-by their parent tests with sanitized descriptors and environment. Running
-all ignored fixtures directly is not a supported suite invocation.
+example; the td-authd recipe compiles production and inline tests directly
+with rustc and does not build Cargo examples. The `vm-fixture-runners`
+recipe builds the runner static with td's target toolchain as
+`bin/terminal-vm`; `td-recipe-eval build-run vm-fixture-runners` prints
+its output. `cargo test` executes the ordinary suite; its two ignored
+exec-only fixtures are invoked by their parent tests with sanitized
+descriptors and environment. Running all ignored fixtures directly is not
+a supported suite invocation.
 
 The compositor client is specified by td-compositor/DESIGN.md. It
 shares this transport, greets before workers exist, then keeps the endpoint

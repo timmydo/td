@@ -5,9 +5,9 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
-//! Standalone host VM fixture; compile with host rustc for an installed static
-//! target. --run-vm takes kernel, authd, firstboot, login, td-init and a new log.
-//! Fixture code is never a target recipe input or shipped distribution artifact.
+//! Standalone host VM fixture. --run-vm takes kernel, authd, firstboot, login,
+//! td-init and a new log. Not shipped; built static only by the host-diagnostic
+//! vm-fixture-runners recipe, never an input to an image or another recipe.
 #[path = "../src/channel.rs"]
 mod channel;
 #[path = "../src/sys.rs"]

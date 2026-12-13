@@ -310,6 +310,7 @@ mod tests {
             "td-update",
             "td-util",
             "td-vm-guest",
+            "vm-fixture-runners",
         ];
         let mut covered = Vec::new();
         let mut td_link_stages = Vec::new();
@@ -625,10 +626,13 @@ mod tests {
         );
     }
 
-    /// A local source with sibling trees is staged under basenames, so its
-    /// `cargo_subdir` must be its own basename; `trees` is a verified-red
-    /// lever ONLY for that basename shape (re #469 local-source-roster
-    /// split: routing no longer keys off this list at all — every recipe
+    /// A local source with sibling trees is staged under basenames, so a
+    /// Cargo recipe's `cargo_subdir` must be its main tree's basename; a
+    /// direct-rustc recipe names its staged sources by full path and
+    /// declares no `cargo_subdir`, which the builder refuses on it.
+    /// `trees` is a verified-red lever ONLY for that basename shape (re
+    /// #469 local-source-roster split: routing no longer keys off this
+    /// list at all — every recipe
     /// edit routes by its own file path under `recipes/*`, and every staged
     /// tree's identity is re-derived live, not by name) — a new or renamed
     /// sibling tree must still land here so the `cargo_subdir` assertion
@@ -660,10 +664,17 @@ mod tests {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .map(str::to_string);
-            assert_eq!(
-                recipe.cargo_subdir, basename,
-                "{stem}: cargo_subdir must name the main tree's basename"
-            );
+            if matches!(recipe.build_system, crate::types::BuildSystem::Rust) {
+                assert_eq!(
+                    recipe.cargo_subdir, basename,
+                    "{stem}: cargo_subdir must name the main tree's basename"
+                );
+            } else {
+                assert_eq!(
+                    recipe.cargo_subdir, None,
+                    "{stem}: only a Cargo recipe declares cargo_subdir"
+                );
+            }
             trees.push(main);
             trees.extend(siblings);
         }
@@ -750,6 +761,7 @@ mod tests {
                 "td-ssh",
                 "td-ssh-interop",
                 "td-std",
+                "td-svc",
                 "td-svg",
                 "td-svg-paint",
                 "td-taskmgr",

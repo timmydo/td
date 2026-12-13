@@ -790,6 +790,9 @@ recipes/src/recipes/td-vm-guest.rs	allocation-macro	3
 recipes/src/recipes/tzdata.rs	allocating-conversion	2
 recipes/src/recipes/tzdata.rs	allocation-macro	8
 recipes/src/recipes/tzdata.rs	unchecked-growth-or-clone	1
+recipes/src/recipes/vm-fixture-runners.rs	allocating-conversion	2
+recipes/src/recipes/vm-fixture-runners.rs	allocation-macro	4
+recipes/src/recipes/vm-fixture-runners.rs	unchecked-growth-or-clone	7
 recipes/src/recipes/web.rs	allocation-macro	11
 recipes/src/recipes/zlib-x86-64.rs	allocation-macro	10
 recipes/src/recipes/zlib-x86-64.rs	unchecked-growth-or-clone	13

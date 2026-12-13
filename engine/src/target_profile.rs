@@ -152,6 +152,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-vm-guest",
     "td-web",
     "uutils",
+    "vm-fixture-runners",
 ];
 
 /// Build-root outputs that link gcc-runtime's start files and libgcc in
