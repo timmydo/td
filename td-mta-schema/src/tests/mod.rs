@@ -8,6 +8,7 @@ mod accounts;
 mod exec;
 mod hard;
 mod jmap;
+mod queue;
 mod statements;
 
 use super::map::{

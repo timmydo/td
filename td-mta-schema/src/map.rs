@@ -1068,6 +1068,9 @@ pub const ADDED_INDEXES: &[&str] = &[
     "emails_thread_received",
     "submissions_sent_asc",
     "submissions_sent_order",
+    "submission_attempts_prepared",
+    "attempt_recovery_receipts_attempt",
+    "route_health_receipts_route",
 ];
 
 /// Integer columns wider than their own check needs, because a

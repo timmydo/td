@@ -534,6 +534,9 @@ table submission_attempts {
     primary key (account, attempt_id),
     foreign key (account) references accounts,
     unique index active_route_attempt (account, route_name) where active,
+    -- attempts_reclaim's oldest first (ORDER BY prepared_at,attempt_id,
+    -- the primary key suffix).
+    index submission_attempts_prepared (account, prepared_at),
     check (len(route_name) >= 1),
     check (generation > 0),
     check (len(ordinals) >= 4),
@@ -550,6 +553,8 @@ table attempt_recovery_receipts {
     new_sequence u64,
     primary key (account, operation),
     foreign key (account) references accounts,
+    -- attempts_reclaim deletes an attempt's recovery receipts by it.
+    index attempt_recovery_receipts_attempt (account, attempt_id),
     check (recipient_count >= 1 and recipient_count <= 100),
     check (new_sequence > old_sequence),
 }
@@ -696,6 +701,10 @@ table route_health_receipts {
     repair_generation u64?,
     primary key (account, operation),
     foreign key (account) references accounts,
+    -- A route's repair receipts by revision: route_receipts_expire keeps
+    -- the newest four, route_health_retire deletes a retired row's.
+    index route_health_receipts_route
+        (account, route_name, destination, action, new_revision),
     check (len(route_name) >= 1),
     check (action >= 1 and action <= 3),
     check (new_revision > old_revision),

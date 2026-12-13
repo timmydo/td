@@ -61,6 +61,7 @@ abort integrity = 8;
 abort quota = 9;
 abort not_due = 10;
 abort missing = 11;
+abort expiry_hold = 12;
 
 -- ---- snapshot reads every publication starts from ---------------------
 
@@ -184,7 +185,8 @@ query mailbox_rows(account bytes(16), ids [bytes(16); 256]) for frontend, owner 
 -- postgres_sequence::next; returns the new sequence, which the rest of
 -- the Txn's calls write as `next`. A batch that changes nothing passes
 -- `advance` false and writes only its receipt, at `old`, as
--- PostgreSQL's next == old; no write call follows one. Not receive's:
+-- PostgreSQL's next == old; no write call follows one, and it needs no
+-- headroom. Not receive's:
 -- its login reads no devices, and its deliveries' head comes with
 -- their statements.
 command publish_begin(account bytes(16), old u64, advance bool,
@@ -198,6 +200,10 @@ command publish_begin(account bytes(16), old u64, advance bool,
         where account = $account and id = $device and revoked_at is null
         else unauthenticated;
     require one accounts where id = $account and sequence = $old else stale;
+    -- postgres_sequence::next's headroom (gap 19).
+    require one accounts where id = $account
+            and (not $advance or sequence <= 18446744073709550590)
+        else capacity;
     let next = update accounts
         set sequence = sequence + case when $advance then 1 else 0 end
         where id = $account returning sequence;
@@ -359,8 +365,9 @@ command route_reclaim(account bytes(16)) for relay, migadu, owner {
 -- maps stale to a re-read of route_owner and a retry, which then
 -- finds the lease live (busy) or claims. The claim's grant is the
 -- result, so a resend of the Txn answers it from the engine's receipt;
--- whether that is all route_owner_receipts held is 4d's to decide,
--- against what its inspect path reads, as flag_receipts was here.
+-- route_owner_receipts stays a table all the same (4d): inspect reads
+-- it by the claim operation alone, from any connection, and
+-- route_owner_receipt_add writes it as the claim's last call.
 command route_claim(account bytes(16), route text(64), destination bytes(32),
                     old u64, boot bytes(16), operation bytes(16),
                     generation u64, version bytes(16))
@@ -465,7 +472,8 @@ query submission_source(account bytes(16), email bytes(16)) for frontend, owner 
 }
 
 -- postgres_publication::charge's read.
-query account_usage(account bytes(16)) for frontend, receive, relay, owner {
+query account_usage(account bytes(16))
+        for frontend, receive, relay, migadu, owner {
     select body_bytes, blob_count, upload_bytes, queue_bytes, queue_submissions
     from account_usage where account = $account
 }
@@ -959,6 +967,10 @@ command receive_deliver(account bytes(16), old u64, generation u64,
             and ($bytes = 0 or body_bytes + $bytes <= $body_cap)
             and blob_count + 1 <= $blob_cap
         else quota;
+    -- postgres_sequence::next's headroom (gap 19).
+    require one accounts where id = $account
+            and sequence <= 18446744073709550590
+        else capacity;
     let next = update accounts set sequence = sequence + 1
         where id = $account returning sequence;
     require none mailboxes
@@ -1255,8 +1267,10 @@ query attempt_row(account bytes(16), attempt bytes(16))
 -- and the commit's clock is not in this claim (due_recipients read
 -- the snapshot at `at`) and waits for the next one.
 -- queue_clock::admit_database's monotonic check is td-mta's, on `at`.
--- The claim's other calls in the same Txn, route health's admission and
--- reservation and the attempt reclamation, are 4d's.
+-- The claim's other calls in the same Txn are 4d's: attempts_reclaim
+-- for the route and route_health_hold for admit_locked; when
+-- reserve_write's occupancy is over its cap, td-mta first sends a Txn
+-- of its reclaim steps (the outbound queue's section).
 --
 -- The result is the sequence alone: the envelope's addresses are read
 -- after commit by ordinal (postgres_attempt_envelope.rs), so the claim
@@ -1301,6 +1315,10 @@ command attempt_claim(account bytes(16), old u64, selection u64,
             + len($ordinals) + len($ordinals)
         else integrity;
     require one accounts where id = $account and sequence = $old else stale;
+    -- postgres_sequence::next's headroom (gap 19).
+    require one accounts where id = $account
+            and sequence <= 18446744073709550590
+        else capacity;
     let next = update accounts set sequence = sequence + 1
         where id = $account returning sequence;
     require one submission_routes
@@ -2650,4 +2668,1115 @@ command draft_receipt_add(account bytes(16), next u64, operation bytes(16),
             new_sequence)
         values ($account, $operation, $digest, $email, $blob, $thread,
             $mailbox, $length, now(), $old, $next);
+}
+
+-- ---- the outbound queue: attempts and route health (slice 4d) -------------
+--
+-- postgres_attempts (the claim's other calls), postgres_attempt_phases,
+-- postgres_final_capacity, postgres_phase_current,
+-- postgres_attempt_envelope, postgres_attempt_body,
+-- postgres_attempt_recovery, postgres_attempt_reclamation,
+-- postgres_route_health, postgres_route_success, postgres_route_repair
+-- and postgres_route_owners' claim upkeep. Every PostgreSQL write here
+-- ran under owners::begin: the selection FOR SHARE, the account FOR
+-- UPDATE, then check_locked (the route owner current and unexpired at
+-- the locked database time, its last_clock not ahead). Here td-mta reads
+-- the queries in a snapshot at the observed store clock `at` and sends
+-- one Txn whose first call is relay_begin (a write that advances the
+-- account's sequence) or relay_hold (one that does not: route health,
+-- reclamation). They hold the policy and the owner's lease at `at` and
+-- at the commit's clock, as check_locked did before and after; every
+-- later call of the Txn assumes them, as 4a's write calls assume
+-- publish_begin (gap 11's facade rule). The writes stamp `at`, the
+-- locked time PostgreSQL stamped. A recipient's values and a retry's
+-- jittered delay are td-mta's, computed from the snapshot (retry_delay
+-- draws entropy); the account's sequence holds the snapshot for every
+-- write that advances it, and a route-health row's revision for those
+-- that write it.
+
+-- check_locked under owners::begin(policy, write), for a relay write
+-- that does not advance the account's sequence: the selection, the
+-- owner row of the route current (generation, boot, operation,
+-- destination) and unexpired at `at` and at the commit's clock, and
+-- neither its last_clock nor `at` ahead of the commit's clock (Clock).
+command relay_hold(account bytes(16), route text(64), destination bytes(32),
+                   selection u64, version bytes(16), generation u64,
+                   boot bytes(16), operation bytes(16), at time)
+        for relay, migadu, owner {
+    require one config_selection
+        where singleton = true and generation = $selection
+            and version_id = $version
+        else policy;
+    require one route_owners where account = $account and route_name = $route
+        else stale;
+    require none route_owners
+        where account = $account and route_name = $route
+            and (last_clock > $at or last_clock > now() or $at > now())
+        else clock;
+    require one route_owners
+        where account = $account and route_name = $route
+            and generation = $generation and owner_boot = $boot
+            and operation = $operation and destination = $destination
+            and expires_at > $at and expires_at > now()
+        else stale;
+}
+
+-- The same for a relay write that advances the account's sequence:
+-- relay_hold's guards, the sequence as the snapshot read it,
+-- postgres_sequence::next's headroom, and the advance; returns the new
+-- sequence, which the Txn's later calls write as `next`.
+--
+-- next keeps sequence + claims + 1 <= u64::MAX, so each final
+-- reservation is owed one increment. td-db adds no count to a u64 (gap
+-- 19): an ordinary write, phase 3's reservation among them, is held to
+-- u64::MAX - 1,025 whatever the claims (at most 1,024), and a Txn that
+-- consumes `reserved`'s reservation (an acceptance, a refusal, a
+-- reserved recovery or expiry) may advance while that reservation
+-- exists and the sequence is below u64::MAX. The two keep sequence +
+-- claims <= u64::MAX after every commit: an ordinary write leaves at
+-- most u64::MAX - 1,024 and 1,024 claims, a consuming one adds one and
+-- removes its claim, so a reservation always finds its increment. The
+-- consume is the Txn's attempt_consume (gap 11's facade rule).
+command relay_begin(account bytes(16), old u64, route text(64),
+                    destination bytes(32), selection u64, version bytes(16),
+                    generation u64, boot bytes(16), operation bytes(16),
+                    at time, reserved bytes(16)?)
+        for relay, migadu, owner {
+    require one config_selection
+        where singleton = true and generation = $selection
+            and version_id = $version
+        else policy;
+    require one route_owners where account = $account and route_name = $route
+        else stale;
+    require none route_owners
+        where account = $account and route_name = $route
+            and (last_clock > $at or last_clock > now() or $at > now())
+        else clock;
+    require one route_owners
+        where account = $account and route_name = $route
+            and generation = $generation and owner_boot = $boot
+            and operation = $operation and destination = $destination
+            and expires_at > $at and expires_at > now()
+        else stale;
+    require one accounts where id = $account and sequence = $old else stale;
+    -- postgres_sequence::next's headroom (gap 19).
+    require one accounts where id = $account
+            and (sequence <= 18446744073709550590
+                or ($reserved is not null
+                    and sequence < 18446744073709551615
+                    and exists(select ordinals
+                        from attempt_final_reservations as f
+                        where f.account = $account
+                            and f.attempt_id = $reserved)))
+        else capacity;
+    let next = update accounts set sequence = sequence + 1
+        where id = $account returning sequence;
+    return next;
+}
+
+-- ---- reads of an attempt in flight -----------------------------------------
+
+-- publish_inner's and recovery's `SELECT ordinal,phase,rcpt_reply,
+-- data_reply,reason,changed,last_attempt_at,uncertain,attempt_count,
+-- next_attempt_at FROM td_mta.recipients WHERE account=$1 AND
+-- submission_id=$2 AND attempt_id=$3 AND state=2 ORDER BY ordinal LIMIT
+-- 101 FOR UPDATE`, and phase_current's (which hashed rcpt_reply in
+-- PostgreSQL; td-mta hashes it here). A submission holds at most 1,000
+-- recipients; a page cut by its frame or reads continues by token.
+query attempt_recipients(account bytes(16), submission bytes(16),
+                         attempt bytes(16))
+        for frontend, relay, migadu, owner {
+    select ordinal, phase, rcpt_reply, data_reply, reason, changed,
+        last_attempt_at, uncertain, attempt_count, next_attempt_at
+    from recipients
+    where account = $account and submission_id = $submission
+        and attempt_id = $attempt and state = 2
+    order by key limit 101 scan 1001
+}
+
+-- postgres_attempt_envelope's `SELECT s.reverse_path,s.recipient_count,
+-- s.send_at,s.expires_at,s.completed_at,s.changed,a.sequence,a.floor
+-- FROM td_mta.submissions s JOIN td_mta.accounts a .. JOIN
+-- td_mta.submission_routes r .. WHERE s.account=$1 AND s.id=$2 AND
+-- r.route_name=$3 AND r.destination=$4`; the account's columns are
+-- account_state's in the same snapshot.
+query envelope_submission(account bytes(16), submission bytes(16),
+                          route text(64), destination bytes(32))
+        for frontend, relay, migadu, owner {
+    select s.reverse_path, s.recipient_count, s.send_at, s.expires_at,
+        s.completed_at, s.changed
+    from submissions as s
+        join submission_routes as r
+            on r.account = s.account and r.submission_id = s.id
+                and r.route_name = $route and r.destination = $destination
+    where s.account = $account and s.id = $submission
+}
+
+-- Its `SELECT ordinal,address,state,attempt_id,phase,attempt_count,
+-- last_attempt_at,next_attempt_at,changed,reason,diagnostic,uncertain
+-- FROM td_mta.recipients WHERE account=$1 AND submission_id=$2 AND
+-- ordinal=ANY($3) ORDER BY ordinal LIMIT 101`, the attempt's at most
+-- 100 ordinals.
+query envelope_recipients(account bytes(16), submission bytes(16),
+                          ordinals [u32; 100])
+        for frontend, relay, migadu, owner {
+    select ordinal, address, state, attempt_id, phase, attempt_count,
+        last_attempt_at, next_attempt_at, changed, reason, diagnostic,
+        uncertain
+    from recipients
+    where account = $account and submission_id = $submission
+        and ordinal in $ordinals
+    limit 100
+}
+
+-- postgres_attempt_body's `SELECT a.sequence,a.floor,b.length,b.digest,
+-- b.created_at,b.chunk_count,b.changed,(chunk count),
+-- s.transmitted_blob_id,s.changed FROM td_mta.accounts a JOIN
+-- td_mta.submissions s .. JOIN td_mta.submission_routes r .. LEFT JOIN
+-- td_mta.blobs b .. WHERE .. s.completed_at IS NULL AND r.route_name=$3
+-- AND r.destination=$4`: the body is the blob (submissions' foreign key
+-- holds it), read by BlobRead; the account's columns are
+-- account_state's.
+query attempt_body(account bytes(16), submission bytes(16), route text(64),
+                   destination bytes(32))
+        for frontend, relay, migadu, owner {
+    select s.transmitted_blob_id, s.changed, b.length, b.digest, b.created_at,
+        b.changed as blob_changed, b.body
+    from submissions as s
+        join submission_routes as r
+            on r.account = s.account and r.submission_id = s.id
+                and r.route_name = $route and r.destination = $destination
+        join blobs as b on b.account = s.account and b.id = s.transmitted_blob_id
+    where s.account = $account and s.id = $submission and s.completed_at is null
+}
+
+-- postgres_attempt_phases::receipt, one query a receipt table: `SELECT
+-- request_digest,recipient_count,old_sequence,new_sequence FROM
+-- td_mta.attempt_{phase,rcpt,command,acceptance,refusal}_receipts WHERE
+-- account=$1 AND attempt_id=$2 AND phase=$3`. A phase's receipt is its
+-- own table row, inspected by attempt and phase, so it stays a table;
+-- route_success's acceptance EXISTS and the reclamation read them too.
+query attempt_phase_receipt(account bytes(16), attempt bytes(16), phase u8)
+        for relay, migadu, owner {
+    select request_digest, recipient_count, old_sequence, new_sequence
+    from attempt_phase_receipts
+    where account = $account and attempt_id = $attempt and phase = $phase
+}
+
+query attempt_rcpt_receipt(account bytes(16), attempt bytes(16), phase u8)
+        for relay, migadu, owner {
+    select request_digest, recipient_count, old_sequence, new_sequence
+    from attempt_rcpt_receipts
+    where account = $account and attempt_id = $attempt and phase = $phase
+}
+
+query attempt_command_receipt(account bytes(16), attempt bytes(16), phase u8)
+        for relay, migadu, owner {
+    select request_digest, recipient_count, old_sequence, new_sequence
+    from attempt_command_receipts
+    where account = $account and attempt_id = $attempt and phase = $phase
+}
+
+query attempt_acceptance_receipt(account bytes(16), attempt bytes(16),
+                                 phase u8)
+        for relay, migadu, owner {
+    select request_digest, recipient_count, old_sequence, new_sequence
+    from attempt_acceptance_receipts
+    where account = $account and attempt_id = $attempt and phase = $phase
+}
+
+query attempt_refusal_receipt(account bytes(16), attempt bytes(16), phase u8)
+        for relay, migadu, owner {
+    select request_digest, recipient_count, old_sequence, new_sequence
+    from attempt_refusal_receipts
+    where account = $account and attempt_id = $attempt and phase = $phase
+}
+
+-- postgres_attempt_recovery::receipt: `SELECT request_digest,
+-- attempt_id,recipient_count,old_sequence,new_sequence FROM
+-- td_mta.attempt_recovery_receipts WHERE account=$1 AND operation=$2`.
+query attempt_recovery_receipt(account bytes(16), operation bytes(16))
+        for relay, migadu, owner {
+    select request_digest, attempt_id, recipient_count, old_sequence,
+        new_sequence
+    from attempt_recovery_receipts
+    where account = $account and operation = $operation
+}
+
+-- postgres_final_capacity::check's and consume's `SELECT ordinals FROM
+-- td_mta.attempt_final_reservations WHERE account=$1 AND
+-- attempt_id=$2`.
+query attempt_reservation(account bytes(16), attempt bytes(16))
+        for relay, migadu, owner {
+    select ordinals from attempt_final_reservations
+    where account = $account and attempt_id = $attempt
+}
+
+-- ---- an attempt's publications ---------------------------------------------
+--
+-- postgres_attempt_phases::publish_inner (phases 2 to 8) and
+-- postgres_attempt_recovery::publish become: relay_begin; for phase 3
+-- attempt_reserve; for phases 4 and 5 and a recovery attempt_consume;
+-- one recipient_settle a recipient (a recipient and its reply pair only
+-- as a call, gap 3: at most 100, so 104 calls); attempt_settle; and the
+-- phase's or recovery's receipt last. td-mta decides from the snapshot
+-- (attempt_row, attempt_recipients, the receipts, attempt_reservation)
+-- as publish_inner decided under its locks: Missing, Conflict, the
+-- phase-7 count, the phase 2/8 exclusion, each recipient's prior phase
+-- and reply, and the new states, replies, reasons and retries.
+
+-- final_capacity::reserve, phase 3 (AcceptancePossible): admit_receipt
+-- for Accepted, Refused, Recovery and Expiry (expiry receipts past
+-- RECEIPT_RETENTION_MS 3,600,000 go first, at the store clock), each
+-- `used + claims >= 1024` Capacity and claims past 1,024 Integrity,
+-- then `INSERT INTO td_mta.attempt_final_reservations VALUES($1,$2,$3)`.
+-- `ordinals` are the reserved ordinals as attempt_claim's `encoded`:
+-- td-mta holds them sorted, distinct and the attempt's.
+command attempt_reserve(account bytes(16), next u64, attempt bytes(16),
+                        ordinals bytes(..400))
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    delete from submission_expiry_receipts
+        where account = $account and published_at < now() - 3600000
+        limit 1024 scan 1025;
+    let claims = select count(*) from attempt_final_reservations
+        where account = $account limit 1024;
+    let accepted = select count(*) from attempt_acceptance_receipts
+        where account = $account limit 1024;
+    let refused = select count(*) from attempt_refusal_receipts
+        where account = $account limit 1024;
+    let recovered = select count(*) from attempt_recovery_receipts
+        where account = $account limit 1024;
+    let expired = select count(*) from submission_expiry_receipts
+        where account = $account limit 1024;
+    require one accounts
+        where id = $account and accepted + claims < 1024
+            and refused + claims < 1024 and recovered + claims < 1024
+            and expired + claims < 1024
+        else capacity;
+    insert attempt_final_reservations (account, attempt_id, ordinals)
+        values ($account, $attempt, $ordinals);
+}
+
+-- final_capacity::consume: with `ordinals` null, none may be reserved
+-- (an attempt without possible acceptance); otherwise the reservation
+-- must hold exactly them (`SELECT ordinals .. FOR UPDATE`, Integrity
+-- otherwise) and `DELETE FROM td_mta.attempt_final_reservations WHERE
+-- account=$1 AND attempt_id=$2`.
+command attempt_consume(account bytes(16), next u64, attempt bytes(16),
+                        ordinals bytes(..400)?)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require none attempt_final_reservations
+        where account = $account and attempt_id = $attempt and $ordinals is null
+        else integrity;
+    require one accounts
+        where id = $account and ($ordinals is null or exists(select ordinals
+            from attempt_final_reservations as f
+            where f.account = $account and f.attempt_id = $attempt
+                and f.ordinals = $ordinals))
+        else integrity;
+    delete from attempt_final_reservations
+        where account = $account and attempt_id = $attempt
+            and $ordinals is not null;
+}
+
+-- One recipient's row of publish_inner's `UPDATE td_mta.recipients r
+-- SET .. FROM unnest(..) u(ordinal,..) WHERE .. r.ordinal=u.ordinal`
+-- (each phase's columns) or recovery's two UPDATEs: the recipient in
+-- flight for this attempt (state 2) at its snapshot phase `prior`, then
+-- every column a phase or recovery sets, at the values td-mta computed;
+-- a column the phase keeps is passed as the snapshot read it, which the
+-- sequence holds (reason 0, next_attempt_at null and diagnostic '' in
+-- state 2, as the claim wrote them).
+command recipient_settle(account bytes(16), next u64, submission bytes(16),
+                         attempt bytes(16), ordinal u32, prior u8, state u8,
+                         uncertain bool, phase u8, rcpt text(4096)?,
+                         data text(4096)?, retry time?, reason u8)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one recipients
+        where account = $account and submission_id = $submission
+            and ordinal = $ordinal and state = 2 and attempt_id = $attempt
+            and phase = $prior
+        else integrity;
+    update recipients set state = $state, uncertain = $uncertain,
+            phase = $phase, rcpt_reply = $rcpt, data_reply = $data,
+            next_attempt_at = $retry, reason = $reason, diagnostic = '',
+            changed = $next
+        where account = $account and submission_id = $submission
+            and ordinal = $ordinal;
+}
+
+-- The rest of publish_inner after its recipients, and recovery's: the
+-- attempt active with the identity td-mta read (attempt_row; the
+-- owner's own for a phase, a superseded owner's for a recovery), its
+-- submission not completed (Missing), and with `hold` the submission
+-- unexpired at `at` and at the commit's clock (phase_current's
+-- ExpiryHold and publish_inner's phase < 4 test). `mode` 1, a final
+-- phase (4 to 8): the totals' `count(*),min(ordinal),max(ordinal)`
+-- against recipient_count (Integrity: the count equal and no ordinal
+-- at or past it, which with distinct ordinals is min 0 and max count
+-- - 1), then with nothing pending `UPDATE td_mta.submissions SET
+-- completed_at=$3,notification=CASE WHEN notification=0 AND $4 THEN 1
+-- ELSE notification END .. AND completed_at IS NULL`, $4 a recipient in
+-- state 5 or 7, and the attempt inactive once none of its recipients
+-- is in flight. `mode` 2, a recovery: `UPDATE
+-- td_mta.submission_attempts SET active=false WHERE .. AND active`.
+-- `mode` 0, phases 2 and 3: neither. Then the submission's changed and
+-- `INSERT INTO td_mta.changes VALUES($1,$2,0,5,2,$3)`.
+command attempt_settle(account bytes(16), next u64, submission bytes(16),
+                       attempt bytes(16), route text(64),
+                       destination bytes(32), generation u64, boot bytes(16),
+                       operation bytes(16), at time, mode u8, hold bool)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one submission_attempts
+        where account = $account and attempt_id = $attempt and active
+            and submission_id = $submission and route_name = $route
+            and destination = $destination and generation = $generation
+            and owner_boot = $boot and owner_operation = $operation
+        else missing;
+    require one submissions
+        where account = $account and id = $submission and completed_at is null
+        else missing;
+    require one submissions
+        where account = $account and id = $submission
+            and (not $hold or ($at < expires_at and now() < expires_at))
+        else expiry_hold;
+    let expected = select recipient_count from submissions
+        where account = $account and id = $submission;
+    let total = select count(*) from recipients
+        where account = $account and submission_id = $submission and $mode = 1
+        limit 1000;
+    require one accounts where id = $account and ($mode != 1 or total = expected)
+        else integrity;
+    require none recipients
+        where account = $account and submission_id = $submission
+            and ordinal >= expected and $mode = 1
+        else integrity;
+    let pending = select count(*) from recipients
+        where account = $account and submission_id = $submission and $mode = 1
+            and (state in (1, 2, 3) or (state = 7 and next_attempt_at is not null))
+        limit 1 scan 1001;
+    let failed = select count(*) from recipients
+        where account = $account and submission_id = $submission and $mode = 1
+            and state in (5, 7)
+        limit 1 scan 1001;
+    update submissions set completed_at = $at,
+            notification = case when notification = 0 and failed > 0 then 1
+                else notification end
+        where account = $account and id = $submission and completed_at is null
+            and $mode = 1 and pending = 0;
+    update submission_attempts set active = false
+        where account = $account and attempt_id = $attempt
+            and ($mode = 2 or ($mode = 1 and not exists(select ordinal
+                from recipients as r
+                where r.account = $account and r.submission_id = $submission
+                    and r.attempt_id = $attempt and r.state = 2
+                scan 1001)));
+    update submissions set changed = $next
+        where account = $account and id = $submission;
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, $next, 0, 5, 2, $submission);
+}
+
+-- publish_inner's receipt, its last write: the receipt table's count
+-- under its ceiling (`SELECT count(*) FROM (.. LIMIT 2048)` for phases
+-- 2 and 3, 1,024 for 6 and for 7 and 8; Capacity) and `INSERT INTO
+-- td_mta.attempt_{phase,rcpt,command}_receipts VALUES($1,..,$7)`. The
+-- engine's receipt does not replace them (attempt_phase_receipt).
+-- receipt() reads old + 1 != new as Integrity, so it is required here.
+command attempt_phase_receipt_add(account bytes(16), next u64,
+                                  attempt bytes(16), phase u8,
+                                  digest bytes(32), recipients u8, old u64)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts where id = $account and $old + 1 = $next
+        else integrity;
+    -- A let counts at most 1,024 rows (gap 21): the two phases' counts,
+    -- each at most 1,024 (an attempt holds one receipt a phase, an
+    -- account at most 1,024 attempts), sum to PostgreSQL's LIMIT 2048.
+    let body = select count(*) from attempt_phase_receipts
+        where account = $account and phase = 2 limit 1024 scan 2049;
+    let possible = select count(*) from attempt_phase_receipts
+        where account = $account and phase = 3 limit 1024 scan 2049;
+    require one accounts where id = $account and body + possible < 2048
+        else capacity;
+    insert attempt_phase_receipts (account, attempt_id, phase, request_digest,
+            recipient_count, old_sequence, new_sequence)
+        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
+}
+
+command attempt_rcpt_receipt_add(account bytes(16), next u64,
+                                 attempt bytes(16), phase u8,
+                                 digest bytes(32), recipients u8, old u64)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts where id = $account and $old + 1 = $next
+        else integrity;
+    let used = select count(*) from attempt_rcpt_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and used < 1024 else capacity;
+    insert attempt_rcpt_receipts (account, attempt_id, phase, request_digest,
+            recipient_count, old_sequence, new_sequence)
+        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
+}
+
+command attempt_command_receipt_add(account bytes(16), next u64,
+                                    attempt bytes(16), phase u8,
+                                    digest bytes(32), recipients u8, old u64)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts where id = $account and $old + 1 = $next
+        else integrity;
+    let used = select count(*) from attempt_command_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and used < 1024 else capacity;
+    insert attempt_command_receipts (account, attempt_id, phase,
+            request_digest, recipient_count, old_sequence, new_sequence)
+        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
+}
+
+-- Phases 4 and 5: final_capacity::admit_receipt for Accepted or Refused
+-- after attempt_consume (`used + claims >= 1024` Capacity, the claims
+-- counted with the consumed one gone) and the receipt's INSERT.
+command attempt_acceptance_receipt_add(account bytes(16), next u64,
+                                       attempt bytes(16), phase u8,
+                                       digest bytes(32), recipients u8,
+                                       old u64)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts where id = $account and $old + 1 = $next
+        else integrity;
+    let claims = select count(*) from attempt_final_reservations
+        where account = $account limit 1024;
+    let used = select count(*) from attempt_acceptance_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and used + claims < 1024
+        else capacity;
+    insert attempt_acceptance_receipts (account, attempt_id, phase,
+            request_digest, recipient_count, old_sequence, new_sequence)
+        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
+}
+
+command attempt_refusal_receipt_add(account bytes(16), next u64,
+                                    attempt bytes(16), phase u8,
+                                    digest bytes(32), recipients u8, old u64)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts where id = $account and $old + 1 = $next
+        else integrity;
+    let claims = select count(*) from attempt_final_reservations
+        where account = $account limit 1024;
+    let used = select count(*) from attempt_refusal_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and used + claims < 1024
+        else capacity;
+    insert attempt_refusal_receipts (account, attempt_id, phase,
+            request_digest, recipient_count, old_sequence, new_sequence)
+        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
+}
+
+-- Recovery's last writes: admit_receipt for Recovery and `INSERT INTO
+-- td_mta.attempt_recovery_receipts VALUES($1,..,$7)`.
+command attempt_recovery_receipt_add(account bytes(16), next u64,
+                                     operation bytes(16), digest bytes(32),
+                                     attempt bytes(16), recipients u8,
+                                     old u64)
+        for relay, migadu, owner {
+    require one accounts where id = $account and sequence = $next else stale;
+    require one accounts where id = $account and $old + 1 = $next
+        else integrity;
+    let claims = select count(*) from attempt_final_reservations
+        where account = $account limit 1024;
+    let used = select count(*) from attempt_recovery_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and used + claims < 1024
+        else capacity;
+    insert attempt_recovery_receipts (account, operation, request_digest,
+            attempt_id, recipient_count, old_sequence, new_sequence)
+        values ($account, $operation, $digest, $attempt, $recipients, $old,
+            $next);
+}
+
+-- ---- reclamation -----------------------------------------------------------
+
+-- postgres_attempt_reclamation::reclaim's CTE, after relay_hold (or in
+-- maintenance's Txn with `route` null): the oldest 64 retired attempts
+-- (ORDER BY prepared_at,attempt_id, by submission_attempts_prepared)
+-- on the publishing route at any age, elsewhere once prepared before
+-- the commit's clock less RECEIPT_RETENTION_MS 3,600,000, with no final
+-- reservation and no pending route reset
+-- (postgres_pending_route_reset.sql: a phase-4 acceptance receipt, the
+-- attempt's owner still current, no action-3 health receipt for it),
+-- then every receipt keyed by them (phase, rcpt, command, acceptance,
+-- refusal, recovery, and health receipts of action 1 and 3) and the
+-- attempts. Returns the attempts reclaimed. Each keyed receipt table
+-- holds at most its phases' rows an attempt (two, or one), and a
+-- recovery commits at most once an attempt, as it deactivates it. An
+-- account holds at most 1,024 attempts (attempt_claim's Capacity), each
+-- an index entry and its row, two visits, so a scan of 2,049 is whole.
+command attempts_reclaim(account bytes(16), route text(64)?)
+        for relay, migadu, owner {
+    let reclaimed = select attempt_id from submission_attempts as a
+            using submission_attempts_prepared
+        where a.account = $account and not a.active
+            and (a.route_name = $route or a.prepared_at < now() - 3600000)
+            and not exists(select phase from attempt_acceptance_receipts as c
+                where c.account = $account and c.attempt_id = a.attempt_id
+                    and c.phase = 4
+                    and exists(select generation from route_owners as o
+                        where o.account = $account
+                            and o.route_name = a.route_name
+                            and o.destination = a.destination
+                            and o.generation = a.generation
+                            and o.owner_boot = a.owner_boot
+                            and o.operation = a.owner_operation)
+                    and not exists(select action from route_health_receipts as k
+                        where k.account = $account and k.operation = a.attempt_id
+                            and k.action = 3))
+            and not exists(select ordinals from attempt_final_reservations as f
+                where f.account = $account and f.attempt_id = a.attempt_id)
+        order by key limit 64 scan 2049;
+    for r in reclaimed {
+        delete from attempt_phase_receipts
+            where account = $account and attempt_id = r.attempt_id and phase = 2;
+        delete from attempt_phase_receipts
+            where account = $account and attempt_id = r.attempt_id and phase = 3;
+        delete from attempt_rcpt_receipts
+            where account = $account and attempt_id = r.attempt_id and phase = 6;
+        delete from attempt_command_receipts
+            where account = $account and attempt_id = r.attempt_id and phase = 7;
+        delete from attempt_command_receipts
+            where account = $account and attempt_id = r.attempt_id and phase = 8;
+        delete from attempt_acceptance_receipts
+            where account = $account and attempt_id = r.attempt_id and phase = 4;
+        delete from attempt_refusal_receipts
+            where account = $account and attempt_id = r.attempt_id and phase = 5;
+        delete from attempt_recovery_receipts
+            using attempt_recovery_receipts_attempt
+            where account = $account and attempt_id = r.attempt_id limit 1;
+        delete from route_health_receipts
+            where account = $account and operation = r.attempt_id
+                and action in (1, 3);
+        delete from submission_attempts
+            where account = $account and attempt_id = r.attempt_id;
+    }
+    return reclaimed;
+}
+
+-- postgres_attempt_recovery::active's `SELECT attempt_id,generation FROM
+-- td_mta.submission_attempts WHERE account=$1 AND route_name=$2 AND
+-- destination=$3 AND active LIMIT 2`: active_route_attempt holds a
+-- route to one active attempt, so more than one cannot be read.
+query route_active_attempt(account bytes(16), route text(64),
+                           destination bytes(32))
+        for frontend, relay, migadu, owner {
+    select attempt_id, generation from submission_attempts
+        using active_route_attempt
+    where account = $account and route_name = $route and active
+        and destination = $destination
+}
+
+-- reclaim_abandoned's release_canceled candidates, `.. a.active AND
+-- NOT EXISTS(SELECT 1 FROM td_mta.route_owners o ..)`: the active
+-- attempts of no current owner (after 4a's route_reclaim clears the
+-- lapsed owners' fences), which td-mta then tests as release_canceled
+-- does and names to it one a call. An account's active
+-- attempts are at most 1,024 (one a route, attempt_claim's cap), each
+-- an index entry and its row.
+query abandoned_attempts(account bytes(16))
+        for frontend, relay, migadu, owner {
+    select attempt_id, submission_id, route_name, destination, generation
+    from submission_attempts as a using active_route_attempt
+    where a.account = $account and a.active
+        and not exists(select generation from route_owners as o
+            where o.account = $account and o.route_name = a.route_name
+                and o.destination = a.destination
+                and o.generation = a.generation
+                and o.owner_boot = a.owner_boot
+                and o.operation = a.owner_operation)
+    order by key limit 1024 scan 2049
+}
+
+-- postgres_route_owners::release_canceled, one active attempt a call
+-- (td-mta names those its snapshot finds canceled: the route's one for
+-- recovery, which requires exactly one, or with `route` null the
+-- attempts of no current owner, for reclaim_abandoned): `UPDATE
+-- td_mta.submission_attempts a SET active=false WHERE a.active AND
+-- (a.route_name=$2 OR ($2 IS NULL AND NOT EXISTS(owner ..))) AND
+-- EXISTS(submission completed) AND EXISTS(recipient of the attempt in
+-- state 6) AND NOT EXISTS(recipient not in state 6) AND NOT
+-- EXISTS(final reservation)`. Returns the attempt when released.
+command release_canceled(account bytes(16), route text(64)?,
+                         attempt bytes(16))
+        for relay, migadu, owner {
+    let released = update submission_attempts set active = false
+        where account = $account and attempt_id = $attempt and active
+            and (route_name = $route or ($route is null
+                and not exists(select generation from route_owners as o
+                    where o.account = $account
+                        and o.route_name = submission_attempts.route_name
+                        and o.destination = submission_attempts.destination
+                        and o.owner_boot = submission_attempts.owner_boot
+                        and o.operation = submission_attempts.owner_operation
+                        and o.generation = submission_attempts.generation)))
+            and exists(select id from submissions as s
+                where s.account = $account
+                    and s.id = submission_attempts.submission_id
+                    and s.completed_at is not null)
+            and exists(select ordinal from recipients as r
+                where r.account = $account
+                    and r.submission_id = submission_attempts.submission_id
+                    and r.attempt_id = $attempt and r.state = 6
+                scan 1001)
+            and not exists(select ordinal from recipients as q
+                where q.account = $account
+                    and q.submission_id = submission_attempts.submission_id
+                    and q.state != 6
+                scan 1001)
+            and not exists(select ordinals from attempt_final_reservations as f
+                where f.account = $account and f.attempt_id = $attempt)
+        returning attempt_id;
+    return released;
+}
+
+-- ---- route health ----------------------------------------------------------
+
+-- postgres_route_health::current: `SELECT revision,failure_count,reason,
+-- failed_at,next_at,repair_generation FROM td_mta.route_health WHERE
+-- account=$1 AND route_name=$2 AND destination=$3`. admit_locked's
+-- Clock, RepairRequired and Backoff, and each write's prior-state
+-- tests, are td-mta's over it; the revision holds it at commit.
+query route_health_state(account bytes(16), route text(64),
+                         destination bytes(32))
+        for relay, migadu, owner {
+    select revision, failure_count, reason, failed_at, next_at,
+        repair_generation
+    from route_health
+    where account = $account and route_name = $route
+        and destination = $destination
+}
+
+-- The health, success and repair receipt(): `SELECT request_digest,
+-- route_name,destination,action,old_revision,new_revision,failure_count,
+-- reason,failed_at,next_at,repair_generation FROM
+-- td_mta.route_health_receipts WHERE account=$1 AND operation=$2`.
+query route_health_receipt(account bytes(16), operation bytes(16))
+        for relay, migadu, owner {
+    select request_digest, route_name, destination, action, old_revision,
+        new_revision, failure_count, reason, failed_at, next_at,
+        repair_generation
+    from route_health_receipts
+    where account = $account and operation = $operation
+}
+
+-- occupancy()'s three sets, read in the snapshot: the account's health
+-- rows (also retire_obsolete's candidates), its reserved attempts
+-- (active or with a phase-4 acceptance receipt, joined to their current
+-- owner) and its health receipts' operations, with the route,
+-- destination, action and revision route_repair_receipt_expire takes.
+-- td-mta takes the UNIONs' counts (gap 5) and decides reserve_write's
+-- Capacity; gap 20 says what the commit does not hold.
+query route_health_keys(account bytes(16)) for relay, migadu, owner {
+    select route_name, destination, revision, next_at, repair_generation
+    from route_health where account = $account
+    order by key limit 1025
+}
+
+query route_reserved(account bytes(16)) for relay, migadu, owner {
+    select attempt_id, route_name, destination from submission_attempts as a
+    where a.account = $account
+        and exists(select generation from route_owners as o
+            where o.account = $account and o.route_name = a.route_name
+                and o.destination = a.destination
+                and o.generation = a.generation
+                and o.owner_boot = a.owner_boot
+                and o.operation = a.owner_operation)
+        and (a.active or exists(select phase from attempt_acceptance_receipts as f
+            where f.account = $account and f.attempt_id = a.attempt_id
+                and f.phase = 4))
+    order by key limit 1025 scan 1025
+}
+
+query route_receipt_operations(account bytes(16)) for relay, migadu, owner {
+    select operation, route_name, destination, action, new_revision
+    from route_health_receipts where account = $account
+    order by key limit 1025
+}
+
+-- admit_locked in a claim's Txn: the route's health row as the
+-- snapshot read it (`revision`, 0 for none), from which td-mta decided
+-- Clock, RepairRequired and Backoff at the claim's time.
+command route_health_hold(account bytes(16), route text(64),
+                          destination bytes(32), revision u64)
+        for relay, migadu, owner {
+    require none route_health
+        where account = $account and route_name = $route
+            and destination = $destination and revision != $revision
+        else stale;
+    require one accounts
+        where id = $account and ($revision = 0 or exists(select revision
+            from route_health as h
+            where h.account = $account and h.route_name = $route
+                and h.destination = $destination))
+        else stale;
+}
+
+-- expire_receipts' `DELETE FROM td_mta.route_health_receipts r WHERE
+-- r.account=$1 AND ((r.action IN (1,3) AND NOT EXISTS(final
+-- reservation) AND NOT EXISTS(attempt .. AND (a.active OR r.action=3 OR
+-- (r.route_name<>$2 AND a.prepared_at>=$3)))) OR (r.action=2 AND ..))`,
+-- $3 the commit's clock less 3,600,000: the first disjunct, at most
+-- 1,024 receipts an account (the writers' cap).
+command route_receipts_expire(account bytes(16), route text(64))
+        for relay, migadu, owner {
+    delete from route_health_receipts
+        where account = $account
+            and action in (1, 3)
+            and not exists(select ordinals from attempt_final_reservations as f
+                where f.account = $account
+                    and f.attempt_id = route_health_receipts.operation)
+            and not exists(select attempt_id from submission_attempts as a
+                where a.account = $account
+                    and a.attempt_id = route_health_receipts.operation
+                    and (a.active or route_health_receipts.action = 3
+                        or (route_health_receipts.route_name != $route
+                            and a.prepared_at >= now() - 3600000)))
+        limit 1024 scan 1025;
+}
+
+-- Its second disjunct, `r.action=2 AND r.operation NOT IN (SELECT
+-- k.operation .. WHERE k.route_name=r.route_name AND
+-- k.destination=r.destination AND k.action=2 ORDER BY k.new_revision
+-- DESC LIMIT 4)`, one receipt a call: td-mta names the repair receipts
+-- its snapshot finds past their route's newest four (a planned bulk
+-- delete would pass its own deletes in the index each probe reads, gap
+-- 13). td-mta passes the receipt's route, destination and revision as
+-- its snapshot read them, which the row must still hold: an outer
+-- row's column bounds no range in td-db, a parameter does. A receipt is
+-- past the newest four when four newer exist: an exists over a join of
+-- the next newer three times by route_health_receipts_route, each
+-- join's first row. Its first source reads at most 4 rows: the first
+-- newer row's chain is whole when any is, and when none is, at most
+-- three newer rows exist: by the index, two visits each and the
+-- cursor's end, 7. A route's repair receipts have distinct
+-- revisions, each its row's revision plus one, so no tie falls inside
+-- LIMIT 4.
+command route_repair_receipt_expire(account bytes(16), operation bytes(16),
+                                    route text(64), destination bytes(32),
+                                    revision u64)
+        for relay, migadu, owner {
+    delete from route_health_receipts
+        where account = $account and operation = $operation and action = 2
+            and route_name = $route and destination = $destination
+            and new_revision = $revision
+            and exists(select k1.operation
+                from route_health_receipts as k1 using route_health_receipts_route
+                    join route_health_receipts as k2
+                        using route_health_receipts_route limit 1
+                        on k2.account = k1.account
+                            and k2.route_name = k1.route_name
+                            and k2.destination = k1.destination
+                            and k2.action = 2
+                            and k2.new_revision > k1.new_revision
+                    join route_health_receipts as k3
+                        using route_health_receipts_route limit 1
+                        on k3.account = k2.account
+                            and k3.route_name = k2.route_name
+                            and k3.destination = k2.destination
+                            and k3.action = 2
+                            and k3.new_revision > k2.new_revision
+                    join route_health_receipts as k4
+                        using route_health_receipts_route limit 1
+                        on k4.account = k3.account
+                            and k4.route_name = k3.route_name
+                            and k4.destination = k3.destination
+                            and k4.action = 2
+                            and k4.new_revision > k3.new_revision
+                where k1.account = $account and k1.route_name = $route
+                    and k1.destination = $destination and k1.action = 2
+                    and k1.new_revision > $revision
+                scan 7);
+}
+
+-- postgres_route_health::publish after relay_hold and
+-- route_receipts_expire: the attempt on the route (Missing), active and
+-- of this owner (Conflict), prepared at or before `at` and not
+-- negative (Clock); the prior row as the snapshot read it (`old` its
+-- revision, 0 for none: stale otherwise), from which td-mta decided
+-- RepairRequired and Conflict; the capacity test `(prior none and
+-- count(route_health) >= 1024) or count(receipts) >= 1024`; then `INSERT
+-- INTO td_mta.route_health .. ON CONFLICT DO UPDATE` with revision old
+-- + 1 and failure_count the prior's plus one, and the action-1 receipt.
+-- `next` is `at` plus td-mta's retry_delay for that count (the table's
+-- check bounds it); `reason` one of Failure's codes, and `repair` the
+-- selection's generation for Tls (4) and Auth (5), null for Network (3)
+-- and Protocol (8).
+command route_health_fail(account bytes(16), route text(64),
+                          destination bytes(32), generation u64,
+                          boot bytes(16), operation bytes(16),
+                          attempt bytes(16), digest bytes(32), old u64,
+                          reason u8, at time, next time, repair u64?)
+        for relay, migadu, owner {
+    require one submission_attempts
+        where account = $account and attempt_id = $attempt
+            and route_name = $route and destination = $destination
+        else missing;
+    require one submission_attempts
+        where account = $account and attempt_id = $attempt and active
+            and generation = $generation and owner_boot = $boot
+            and owner_operation = $operation
+        else conflict;
+    require one submission_attempts
+        where account = $account and attempt_id = $attempt
+            and prepared_at >= 0 and prepared_at <= $at
+        else clock;
+    require one config_selection
+        where singleton = true and $reason in (3, 4, 5, 8)
+            and ($reason in (4, 5)) = ($repair is not null)
+            and ($repair is null or generation = $repair)
+        else integrity;
+    require none route_health
+        where account = $account and route_name = $route
+            and destination = $destination and revision != $old
+        else stale;
+    require one accounts
+        where id = $account and ($old = 0 or exists(select revision
+            from route_health as h
+            where h.account = $account and h.route_name = $route
+                and h.destination = $destination))
+        else stale;
+    let health = select count(*) from route_health where account = $account
+        limit 1024;
+    let receipts = select count(*) from route_health_receipts
+        where account = $account limit 1024;
+    require one accounts
+        where id = $account and ($old != 0 or health < 1024)
+            and receipts < 1024
+        else capacity;
+    let row = insert route_health (account, route_name, destination,
+            revision, failure_count, reason, failed_at, next_at,
+            repair_generation)
+        values ($account, $route, $destination, $old + 1, 1, $reason, $at,
+            $next, $repair)
+        on conflict update set revision = $old + 1,
+            failure_count = failure_count + 1, reason = $reason,
+            failed_at = $at, next_at = $next, repair_generation = $repair
+        returning failure_count;
+    insert route_health_receipts (account, operation, request_digest,
+            route_name, destination, action, old_revision, new_revision,
+            failure_count, reason, failed_at, next_at, repair_generation)
+        values ($account, $attempt, $digest, $route, $destination, 1, $old,
+            $old + 1, row, $reason, $at, $next, $repair);
+    return row;
+}
+
+-- postgres_route_success::publish after relay_hold and
+-- route_receipts_expire: the attempt on the route (Missing), inactive,
+-- accepted (a phase-4 acceptance receipt) and of this owner
+-- (Conflict), prepared at or before `at` (Clock); the prior row as read
+-- (stale); the same capacity test; then the upsert to a clean state
+-- (revision old + 1, failure_count 0, reason 0, the rest null) and the
+-- action-3 receipt.
+command route_health_reset(account bytes(16), route text(64),
+                           destination bytes(32), generation u64,
+                           boot bytes(16), operation bytes(16),
+                           attempt bytes(16), digest bytes(32), old u64,
+                           at time)
+        for relay, migadu, owner {
+    require one submission_attempts
+        where account = $account and attempt_id = $attempt
+            and route_name = $route and destination = $destination
+        else missing;
+    require one submission_attempts
+        where account = $account and attempt_id = $attempt and not active
+            and generation = $generation and owner_boot = $boot
+            and owner_operation = $operation
+            and exists(select phase from attempt_acceptance_receipts as c
+                where c.account = $account and c.attempt_id = $attempt
+                    and c.phase = 4)
+        else conflict;
+    require one submission_attempts
+        where account = $account and attempt_id = $attempt
+            and prepared_at >= 0 and prepared_at <= $at
+        else clock;
+    require none route_health
+        where account = $account and route_name = $route
+            and destination = $destination and revision != $old
+        else stale;
+    require one accounts
+        where id = $account and ($old = 0 or exists(select revision
+            from route_health as h
+            where h.account = $account and h.route_name = $route
+                and h.destination = $destination))
+        else stale;
+    let health = select count(*) from route_health where account = $account
+        limit 1024;
+    let receipts = select count(*) from route_health_receipts
+        where account = $account limit 1024;
+    require one accounts
+        where id = $account and ($old != 0 or health < 1024)
+            and receipts < 1024
+        else capacity;
+    insert route_health (account, route_name, destination, revision,
+            failure_count, reason, failed_at, next_at, repair_generation)
+        values ($account, $route, $destination, $old + 1, 0, 0, null, null,
+            null)
+        on conflict update set revision = $old + 1, failure_count = 0,
+            reason = 0, failed_at = null, next_at = null,
+            repair_generation = null;
+    insert route_health_receipts (account, operation, request_digest,
+            route_name, destination, action, old_revision, new_revision,
+            failure_count, reason, failed_at, next_at, repair_generation)
+        values ($account, $attempt, $digest, $route, $destination, 3, $old,
+            $old + 1, 0, 0, null, null, null);
+}
+
+-- postgres_route_repair::publish after relay_hold: the row as read
+-- (`old`; stale), latched (Conflict otherwise) and failed at or before
+-- `at` (Clock); td-mta decided the selection past the latch
+-- (RepairRequired) and reserve_write's occupancy from the snapshot
+-- (gap 20), the receipts' own `count < 1024` held here as
+-- route_health_fail holds it (Capacity). Then `UPDATE td_mta.route_health
+-- SET revision=$4, repair_generation=NULL` and the action-2 receipt with
+-- the row's failure state.
+command route_health_repair(account bytes(16), route text(64),
+                            destination bytes(32), operation bytes(16),
+                            digest bytes(32), old u64, at time)
+        for relay, migadu, owner {
+    require one route_health
+        where account = $account and route_name = $route
+            and destination = $destination and revision = $old
+        else stale;
+    require one route_health
+        where account = $account and route_name = $route
+            and destination = $destination and repair_generation is not null
+        else conflict;
+    require one route_health
+        where account = $account and route_name = $route
+            and destination = $destination and failed_at <= $at
+        else clock;
+    let receipts = select count(*) from route_health_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and receipts < 1024
+        else capacity;
+    let row = update route_health set revision = $old + 1,
+            repair_generation = null
+        where account = $account and route_name = $route
+            and destination = $destination
+        returning failure_count, reason, failed_at, next_at;
+    for r in row {
+        insert route_health_receipts (account, operation, request_digest,
+                route_name, destination, action, old_revision, new_revision,
+                failure_count, reason, failed_at, next_at, repair_generation)
+            values ($account, $operation, $digest, $route, $destination, 2,
+                $old, $old + 1, r.failure_count, r.reason, r.failed_at,
+                r.next_at, null);
+    }
+}
+
+-- ---- the route owner's upkeep (postgres_route_owners) ----------------------
+
+-- retire_obsolete's first DELETE: `DELETE FROM td_mta.route_owners o
+-- WHERE o.account=$1 AND o.route_name<>$2 AND (o.expires_at IS NULL OR
+-- o.expires_at<=$3) AND o.last_clock<$3-$4 AND NOT EXISTS(active attempt
+-- of the route)`, $3 the commit's clock and $4 IDLE_OWNER_MS (7 days).
+command route_owners_retire(account bytes(16), route text(64))
+        for relay, migadu, owner {
+    delete from route_owners
+        where account = $account and route_name != $route
+            and (expires_at is null or expires_at <= now())
+            and last_clock < now() - 604800000
+            and not exists(select attempt_id from submission_attempts as a
+                using active_route_attempt
+                where a.account = $account
+                    and a.route_name = route_owners.route_name and a.active)
+        limit 1024 scan 1025;
+}
+
+-- Its second and third, one health row a call, after route_owners_retire
+-- (td-mta names the candidates route_health_keys found): `DELETE FROM
+-- td_mta.route_health h WHERE .. h.repair_generation IS NULL AND
+-- (h.next_at IS NULL OR h.next_at<=$4) AND NOT (h.route_name=$2 AND
+-- h.destination=$3) AND NOT EXISTS(owner of that route and destination,
+-- another route name than $2) AND NOT EXISTS(active attempt) AND NOT
+-- EXISTS(uncompleted submission routed there)`, then the repair
+-- receipts of the row deleted (PostgreSQL's third DELETE, those whose
+-- row no longer exists: no other path deletes a health row, and this
+-- one never deletes the claimant's own, so every such receipt is a row
+-- deleted here). An account holds at most 10,000 submissions (its
+-- queue_submissions cap's ceiling, limits.rs), so a route's scan of
+-- 20,001 is whole: by submission_routes_destination, an index entry and
+-- its row are two visits, and the cursor's end.
+command route_health_retire(account bytes(16), route text(64),
+                            destination bytes(32), name text(64),
+                            target bytes(32))
+        for relay, migadu, owner {
+    let gone = delete from route_health
+        where account = $account and route_name = $name
+            and destination = $target and repair_generation is null
+            and (next_at is null or next_at <= now())
+            and not ($name = $route and $target = $destination)
+            and not exists(select generation from route_owners as o
+                where o.account = $account and o.route_name = $name
+                    and o.destination = $target and o.route_name != $route)
+            and not exists(select attempt_id from submission_attempts as a
+                using active_route_attempt
+                where a.account = $account and a.route_name = $name
+                    and a.active and a.destination = $target)
+            and not exists(select submission_id from submission_routes as r
+                using submission_routes_destination
+                where r.account = $account and r.route_name = $name
+                    and r.destination = $target
+                    and exists(select id from submissions as s
+                        where s.account = $account and s.id = r.submission_id
+                            and s.completed_at is null)
+                scan 20001)
+        returning revision;
+    for g in gone {
+        delete from route_health_receipts using route_health_receipts_route
+            where account = $account and route_name = $name
+                and destination = $target and action = 2
+            limit 1024;
+    }
+}
+
+-- acquire()'s receipt(): `SELECT request_digest,generation,claimed_at,
+-- expires_at FROM td_mta.route_owner_receipts WHERE account=$1 AND
+-- operation=$2`.
+query route_owner_receipt(account bytes(16), operation bytes(16))
+        for relay, migadu, owner {
+    select request_digest, generation, claimed_at, expires_at
+    from route_owner_receipts where account = $account and operation = $operation
+}
+
+-- acquire()'s receipt writes, after route_claim in its Txn: `DELETE FROM
+-- td_mta.route_owner_receipts WHERE account=$1 AND expires_at<$2`, $2
+-- the commit's clock less RECEIPT_RETENTION_MS 3,600,000, the count
+-- under MAX_ROWS 1,024 (Capacity) and `INSERT INTO
+-- td_mta.route_owner_receipts VALUES(..)` with the grant route_claim
+-- wrote in this Txn (generation, claimed at the commit's clock, LEASE_MS
+-- 30,000 later), which the owner row is required to hold.
+command route_owner_receipt_add(account bytes(16), route text(64),
+                                operation bytes(16), digest bytes(32),
+                                generation u64)
+        for relay, migadu, owner {
+    require one route_owners
+        where account = $account and route_name = $route
+            and generation = $generation and operation = $operation
+            and last_clock = now()
+        else integrity;
+    delete from route_owner_receipts
+        where account = $account and expires_at < now() - 3600000
+        limit 1024 scan 1025;
+    let receipts = select count(*) from route_owner_receipts
+        where account = $account limit 1024;
+    require one accounts where id = $account and receipts < 1024
+        else capacity;
+    insert route_owner_receipts (account, operation, request_digest,
+            generation, claimed_at, expires_at)
+        values ($account, $operation, $digest, $generation, now(),
+            now() + 30000);
 }
