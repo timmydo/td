@@ -274,6 +274,11 @@ needed. Every boolean, number, output sequence, and input key in that entry
 names a blocking native case. A structural test decodes the compiled entry
 and compares it field-for-field with the source capabilities.
 
+The encoder checks every index, name and string-table size before
+`compile_in` reserves one buffer. It writes the arrays at their wire
+offsets and the strings in source order. A storage refusal returns
+`EntryError::Storage` (an empty error in the String wrapper).
+
 The encoder emits the legacy binary format rather than the 32-bit-number one,
 which exists to carry `pairs#65536`; this entry's largest number fits the
 signed 16-bit field, so the older format every reader understands is enough.

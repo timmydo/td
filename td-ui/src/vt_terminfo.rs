@@ -420,97 +420,135 @@ pub fn parse() -> Result<Entry, String> {
     })
 }
 
-fn push_i16(output: &mut Vec<u8>, value: i16) {
-    output.extend_from_slice(&value.to_le_bytes());
+/// Allocation-free failure for the terminfo codec.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EntryError {
+    Invalid(&'static str),
+    Storage,
+}
+
+impl From<td_alloc::Error> for EntryError {
+    fn from(_: td_alloc::Error) -> Self {
+        Self::Storage
+    }
+}
+
+impl EntryError {
+    fn message(self) -> String {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        match self {
+            Self::Invalid(reason) => td_alloc::string_in(&admission, reason).unwrap_or_default(),
+            Self::Storage => String::new(),
+        }
+    }
 }
 
 /// Compile an entry into the legacy binary format.
 pub fn compile(entry: &Entry) -> Result<Vec<u8>, String> {
-    let mut booleans = Vec::new();
-    let mut numbers = Vec::new();
-    let mut strings = Vec::new();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    compile_in(&admission, entry).map_err(EntryError::message)
+}
+
+/// Validate the wire lengths before reserving the single output buffer.
+pub fn compile_in(
+    admission: &impl td_alloc::Reservations,
+    entry: &Entry,
+) -> Result<Vec<u8>, EntryError> {
+    use EntryError::Invalid;
+    if entry.names.as_bytes().contains(&0) {
+        return Err(Invalid("the entry name contains a NUL"));
+    }
+    let names = entry
+        .names
+        .len()
+        .checked_add(1)
+        .ok_or(Invalid("entry name too long"))?;
+    let mut flags = 0;
+    let mut numbers = 0;
+    let mut strings = 0;
+    let mut table = 0usize;
     for capability in &entry.capabilities {
+        let end = capability
+            .index
+            .checked_add(1)
+            .ok_or(Invalid("capability index overflow"))?;
         match &capability.value {
-            Value::Flag => booleans.push(capability.index),
-            Value::Number(value) => numbers.push((capability.index, *value)),
-            Value::Bytes(bytes) => strings.push((capability.index, bytes.clone())),
-        }
-    }
-    // The arrays are declared only as far as the highest capability claimed;
-    // a reader treats everything past the declared count as absent.
-    let count = |highest: Option<usize>| -> Result<usize, String> {
-        match highest {
-            None => Ok(0),
-            Some(index) => index
-                .checked_add(1)
-                .ok_or_else(|| "capability index overflow".to_string()),
-        }
-    };
-    let boolean_count = count(booleans.iter().copied().max())?;
-    let number_count = count(numbers.iter().map(|(index, _)| *index).max())?;
-    let string_count = count(strings.iter().map(|(index, _)| *index).max())?;
-
-    let mut name_bytes = entry.names.as_bytes().to_vec();
-    if name_bytes.contains(&0) {
-        return Err("the entry name contains a NUL".into());
-    }
-    name_bytes.push(0);
-
-    let mut table = Vec::new();
-    let mut offsets = vec![ABSENT; string_count];
-    for (index, bytes) in &strings {
-        if bytes.contains(&0) {
-            return Err(format!("string capability {index} contains a NUL"));
-        }
-        let offset = i16::try_from(table.len())
-            .map_err(|_| "string table exceeds a 16-bit offset".to_string())?;
-        let slot = offsets
-            .get_mut(*index)
-            .ok_or_else(|| format!("string index {index} is past the declared count"))?;
-        *slot = offset;
-        table.extend_from_slice(bytes);
-        table.push(0);
-        if table.len() > MAX_TABLE {
-            return Err("string table exceeds a 16-bit offset".into());
-        }
-    }
-
-    let header = [
-        i16::try_from(name_bytes.len()).map_err(|_| "entry name too long".to_string())?,
-        i16::try_from(boolean_count).map_err(|_| "too many booleans".to_string())?,
-        i16::try_from(number_count).map_err(|_| "too many numbers".to_string())?,
-        i16::try_from(string_count).map_err(|_| "too many strings".to_string())?,
-        i16::try_from(table.len()).map_err(|_| "string table too long".to_string())?,
-    ];
-
-    let mut output = Vec::new();
-    output.extend_from_slice(&MAGIC.to_le_bytes());
-    for field in header {
-        push_i16(&mut output, field);
-    }
-    output.extend_from_slice(&name_bytes);
-    for index in 0..boolean_count {
-        output.push(u8::from(booleans.contains(&index)));
-    }
-    // Numbers are 16-bit and must start on an even boundary; the header is
-    // even, so only the names and flags can put it off.
-    if (name_bytes.len() + boolean_count) % 2 == 1 {
-        output.push(0);
-    }
-    for index in 0..number_count {
-        let mut value = ABSENT;
-        for (slot, claimed) in &numbers {
-            if *slot == index {
-                value = *claimed;
+            Value::Flag => flags = flags.max(end),
+            Value::Number(_) => numbers = numbers.max(end),
+            Value::Bytes(bytes) => {
+                if bytes.contains(&0) {
+                    return Err(Invalid("string capability contains a NUL"));
+                }
+                table = table
+                    .checked_add(bytes.len())
+                    .and_then(|n| n.checked_add(1))
+                    .filter(|&n| n <= MAX_TABLE)
+                    .ok_or(Invalid("string table exceeds a 16-bit offset"))?;
+                strings = strings.max(end);
             }
         }
-        push_i16(&mut output, value);
     }
-    for offset in &offsets {
-        push_i16(&mut output, *offset);
+
+    // Each count fits a positive signed short. The numbers start on an
+    // even boundary, and absent numbers and string offsets are -1.
+    let header = [
+        MAGIC.to_le_bytes(),
+        i16::try_from(names)
+            .map_err(|_| Invalid("entry name too long"))?
+            .to_le_bytes(),
+        i16::try_from(flags)
+            .map_err(|_| Invalid("too many booleans"))?
+            .to_le_bytes(),
+        i16::try_from(numbers)
+            .map_err(|_| Invalid("too many numbers"))?
+            .to_le_bytes(),
+        i16::try_from(strings)
+            .map_err(|_| Invalid("too many strings"))?
+            .to_le_bytes(),
+        i16::try_from(table)
+            .map_err(|_| Invalid("string table too long"))?
+            .to_le_bytes(),
+    ];
+    let flags_at = header.len() * 2 + names;
+    let numbers_at = flags_at + flags + (names + flags) % 2;
+    let strings_at = numbers_at + numbers * 2;
+    let table_at = strings_at + strings * 2;
+    let mut out = td_alloc::filled_vec(admission, table_at + table, 0u8)?;
+    let bad_size = Invalid("inconsistent terminfo section size");
+    for (slot, field) in out.as_chunks_mut::<2>().0.iter_mut().zip(header) {
+        slot.copy_from_slice(&field);
     }
-    output.extend_from_slice(&table);
-    Ok(output)
+    out.get_mut(header.len() * 2..flags_at - 1)
+        .ok_or(bad_size)?
+        .copy_from_slice(entry.names.as_bytes());
+    out.get_mut(numbers_at..table_at)
+        .ok_or(bad_size)?
+        .as_chunks_mut::<2>()
+        .0
+        .fill(ABSENT.to_le_bytes());
+    let mut next = table_at;
+    for capability in &entry.capabilities {
+        let index = capability.index;
+        let (at, value) = match &capability.value {
+            Value::Flag => {
+                *out.get_mut(flags_at + index).ok_or(bad_size)? = 1;
+                continue;
+            }
+            Value::Number(value) => (numbers_at + index * 2, *value),
+            Value::Bytes(bytes) => {
+                let offset = i16::try_from(next - table_at).map_err(|_| bad_size)?;
+                out.get_mut(next..next + bytes.len())
+                    .ok_or(bad_size)?
+                    .copy_from_slice(bytes);
+                next += bytes.len() + 1;
+                (strings_at + index * 2, offset)
+            }
+        };
+        out.get_mut(at..at + 2)
+            .ok_or(bad_size)?
+            .copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(out)
 }
 
 fn read_i16(bytes: &[u8], at: usize) -> Result<i16, String> {
@@ -764,6 +802,27 @@ mod tests {
             let unique: BTreeSet<&str> = table.iter().copied().collect();
             assert_eq!(unique.len(), table.len(), "a capability name is repeated");
         }
+    }
+
+    #[test]
+    fn compilation_checks_lengths_before_its_only_reservation() {
+        let mut entry = parsed();
+        let none = td_alloc::Alloc::new(0);
+        assert_eq!(compile_in(&none, &entry), Err(EntryError::Storage));
+        assert!(compile_in(&td_alloc::Alloc::new(1), &entry).is_ok());
+        let first = entry.capabilities.first_mut().unwrap();
+        first.index = usize::MAX;
+        assert!(matches!(
+            compile_in(&none, &entry),
+            Err(EntryError::Invalid(_))
+        ));
+        let first = entry.capabilities.first_mut().unwrap();
+        first.index = 0;
+        first.value = Value::Bytes(vec![1; MAX_TABLE]);
+        assert!(matches!(
+            compile_in(&none, &entry),
+            Err(EntryError::Invalid(_))
+        ));
     }
 
     /// td-term/DESIGN.md §2's structural check: decode the compiled entry and compare it with
