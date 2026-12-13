@@ -32,5 +32,14 @@ fn widgets_take_no_host_or_embedded_inputs() {
         files.push(name);
     }
     files.sort();
-    assert_eq!(files, ["chrome.rs", "lib.rs", "list_model.rs", "split.rs"]);
+    assert_eq!(
+        files,
+        [
+            "charts.rs",
+            "chrome.rs",
+            "lib.rs",
+            "list_model.rs",
+            "split.rs"
+        ]
+    );
 }

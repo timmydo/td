@@ -1,8 +1,7 @@
 //! Bounded time plots over caller-owned observations, with stable semantic hits.
-use crate::raster::{
-    fill, text_run, Draw, GlyphStyle, Rect, Surface, BORDER, CHROME, INK, PAPER, SELECTED,
-};
-use crate::{CELL_HEIGHT, CELL_WIDTH};
+use td_draw::palette::{BORDER, CHROME, INK, PAPER, SELECTED};
+use td_draw::{fill, text_run, Draw, GlyphStyle, Rect, Surface};
+use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
 pub const SAMPLES: usize = 1024;
 pub const SERIES: usize = 16;
 pub const LABEL_BYTES: usize = 128;
@@ -41,8 +40,8 @@ pub enum Error {
     InvalidSurface,
     NoRoom,
 }
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Limit => "chart input limit exceeded",
             Self::InvalidData => "invalid chart observations",
@@ -52,7 +51,7 @@ impl std::fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// A view with no observations cannot emit a time/series selection.
 pub struct Selection<I> {
@@ -630,7 +629,7 @@ impl<I: Copy + Eq> Chart<'_, I> {
                 }
                 digits
                     .get(start..)
-                    .and_then(|digits| std::str::from_utf8(digits).ok())
+                    .and_then(|digits| core::str::from_utf8(digits).ok())
                     .unwrap_or("")
             }
             None => "Unavailable",

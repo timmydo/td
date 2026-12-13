@@ -56,7 +56,7 @@ pub use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
 use td_alloc as allocation;
 
 pub mod atlas;
-pub mod charts;
+pub use td_widgets::charts;
 pub use td_widgets::chrome;
 pub mod client;
 pub mod clipboard;

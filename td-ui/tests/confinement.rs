@@ -25,7 +25,6 @@ fn compact(text: &str) -> String {
 
 const PURE: &[&str] = &[
     "atlas.rs",
-    "charts.rs",
     "clipboard_text.rs",
     "confirmations.rs",
     "control.rs",

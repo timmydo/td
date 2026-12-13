@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod charts;
 pub mod chrome;
 pub mod list_model;
 pub mod split;
