@@ -4077,7 +4077,7 @@ td-ui/src/finder.rs	unchecked-growth-or-clone	3
 td-ui/src/keys.rs	allocating-constructor	1
 td-ui/src/keys.rs	allocating-conversion	3
 td-ui/src/keys.rs	allocation-macro	4
-td-ui/src/keys.rs	unchecked-growth-or-clone	9
+td-ui/src/keys.rs	unchecked-growth-or-clone	7
 td-ui/src/menus.rs	direct-reservation	4
 td-ui/src/menus.rs	unchecked-growth-or-clone	6
 td-ui/src/messages.rs	allocating-conversion	2

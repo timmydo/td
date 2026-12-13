@@ -2901,8 +2901,9 @@ matches:
   `C-arrows`. The list grows only for a row that needs a word.
 
 A description is written as its source keeps it, for its other readers
-(CLI help, a control socket's `actions`, an export); `lines` shows it as
-a `sentence`, its first character upper-cased when it is a lower-case
+(CLI help, a control socket's `actions`, an export). The no_std
+`td_draw::cells::sentence` yields its displayed characters, which
+`keys::sentence` collects. The first is upper-cased when it is a lower-case
 ASCII letter and a `.` appended unless it ends in `.`, `?`, `!` or `:`.
 A description must not start with a lower-case key name or variable
 (`p and P push`, `n of its m`), since the list capitalises it; a first

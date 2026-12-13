@@ -145,16 +145,11 @@ pub fn lines(sections: &[Section], columns: usize) -> Vec<Line> {
 /// already. A blank description stays blank.
 pub fn sentence(what: &str) -> String {
     let what = what.trim();
-    let mut chars = what.chars();
-    let Some(first) = chars.next() else {
+    if what.is_empty() {
         return String::new();
-    };
-    let mut out = String::with_capacity(what.len() + 1);
-    out.push(first.to_ascii_uppercase());
-    out.push_str(chars.as_str());
-    if !what.ends_with(['.', '?', '!', ':']) {
-        out.push('.');
     }
+    let mut out = String::with_capacity(what.len() + 1);
+    out.extend(td_draw::cells::sentence(what));
     out
 }
 

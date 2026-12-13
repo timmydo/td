@@ -10,6 +10,7 @@ pub fn wrap(
     let mut remaining = Some(Cells {
         text: if columns == 0 { text } else { text.trim() },
         collapse: columns != 0,
+        ..Cells::default()
     });
     core::iter::from_fn(move || {
         let mut tail = remaining.take()?;
@@ -47,19 +48,46 @@ pub fn wrap(
     })
 }
 
+/// A key description trimmed and capitalized, with a final period if
+/// the source has no closing punctuation. Inner whitespace is unchanged.
+pub fn sentence(text: &str) -> impl Iterator<Item = char> + '_ {
+    Cells::sentence(text)
+}
+
 /// A saved position in the source, including whitespace policy.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Cells<'a> {
     text: &'a str,
     collapse: bool,
+    initial: Option<char>,
+    suffix: Option<char>,
+}
+
+impl<'a> Cells<'a> {
+    fn sentence(text: &'a str) -> Self {
+        let text = text.trim();
+        let mut chars = text.chars();
+        let initial = chars.next().map(|ch| ch.to_ascii_uppercase());
+        Self {
+            text: chars.as_str(),
+            initial,
+            suffix: (initial.is_some() && !text.ends_with(['.', '?', '!', ':'])).then_some('.'),
+            collapse: false,
+        }
+    }
 }
 
 impl Iterator for Cells<'_> {
     type Item = char;
 
     fn next(&mut self) -> Option<char> {
+        if let Some(initial) = self.initial.take() {
+            return Some(initial);
+        }
         let mut chars = self.text.chars();
-        let ch = chars.next()?;
+        let Some(ch) = chars.next() else {
+            return self.suffix.take();
+        };
         self.text = chars.as_str();
         if self.collapse && ch.is_whitespace() {
             self.text = self.text.trim_start();
@@ -73,6 +101,19 @@ impl Iterator for Cells<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sentence_keeps_inner_whitespace_and_non_ascii_initials() {
+        for (input, expected) in [
+            ("\u{2003}x \n y ", "X \n y."),
+            ("  élan  ", "élan."),
+            ("λ?", "λ?"),
+            ("a", "A."),
+            (" \t ", ""),
+        ] {
+            assert!(sentence(input).eq(expected.chars()), "{input:?}");
+        }
+    }
 
     #[test]
     fn each_row_can_be_read_independently() {
