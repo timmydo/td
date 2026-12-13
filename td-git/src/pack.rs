@@ -536,7 +536,8 @@ impl Tip<'_> {
 
     /// Extend an immutable snapshot with a possibly thin pack. Check the
     /// incoming envelope before loading the old pack. The loader receives
-    /// its maximum size and must check its SHA-256 before supplying a cache.
+    /// its maximum size and must check the SHA-256 of the exact returned
+    /// bytes against trusted storage metadata before supplying a cache.
     /// With a cache, `hash` must also support SHA-256 even for SHA-1 packs.
     pub fn extend_snapshot<E: From<Error>>(
         self,
@@ -566,7 +567,7 @@ impl Tip<'_> {
         if snapshot.len() > MAX_PACK - extra.data.len() {
             return Err(Error::Limit);
         }
-        let base = self.section(&snapshot, &hash)?;
+        let base = self.frame(&snapshot)?;
         let count = base.count + extra.count;
         if count > MAX_ENTRIES {
             return Err(Error::Limit);
@@ -576,9 +577,14 @@ impl Tip<'_> {
         let mut index = match cache
             .map(|c| SnapshotIndex::decode(admission, old, base, &c.digest, &c.bytes, &hash))
         {
+            // The cache proves that this exact pack, including its Git
+            // trailer, passed verification. The loader checked SHA-256.
             Some(Ok(index)) => index,
             Some(Err(Error::Allocation)) => return Err(Error::Allocation),
-            _ => self.build_index(admission, base, old, &hash)?,
+            _ => {
+                self.check_trailer(&snapshot, &hash)?;
+                self.build_index(admission, base, old, &hash)?
+            }
         };
         let mut limits = index.limits;
         let objects = self.verify_section(
@@ -639,18 +645,34 @@ impl Tip<'_> {
         pack: &'a [u8],
         hash: &impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Section<'a>, Error> {
+        let section = self.frame(pack)?;
+        self.check_trailer(pack, hash)?;
+        Ok(section)
+    }
+
+    fn frame(self, pack: &[u8]) -> Result<Section<'_>, Error> {
         let prefix = pack.first_chunk::<12>().ok_or(Error::Framing)?;
         let count = self.entry_count(prefix, pack.len())?;
+        Ok(Section {
+            data: pack
+                .get(12..pack.len() - self.format.width())
+                .ok_or(Error::Framing)?,
+            count,
+        })
+    }
+
+    fn check_trailer(self, pack: &[u8], hash: &impl Fn(Format, &[u8]) -> Id) -> Result<(), Error> {
         let (body, mut trailer) = pack
-            .split_at_checked(pack.len() - self.format.width())
+            .split_at_checked(
+                pack.len()
+                    .checked_sub(self.format.width())
+                    .ok_or(Error::Framing)?,
+            )
             .ok_or(Error::Framing)?;
         if hash(self.format, body) != Id::read(self.format, &mut trailer)? {
             return Err(Error::Checksum);
         }
-        Ok(Section {
-            data: body.get(12..).ok_or(Error::Framing)?,
-            count,
-        })
+        Ok(())
     }
 
     fn resolve(
@@ -938,7 +960,11 @@ mod tests {
         whole(&mut extra, 1, commit(7, &parent).as_bytes());
         let incoming = pack(4, &extra);
         let old_hashes = Cell::new(0);
+        let old_checksums = Cell::new(0);
         let digest = |format: Format, bytes: &[u8]| {
+            if bytes == base.get(..base.len() - 20).unwrap() {
+                old_checksums.set(old_checksums.get() + 1);
+            }
             if format == Format::Sha256 {
                 return Id::Sha256([8; 32]);
             }
@@ -974,8 +1000,10 @@ mod tests {
             })
         };
         old_hashes.set(0);
+        old_checksums.set(0);
         let (full, fast) = cached(encode(&index), &incoming).unwrap();
         assert_eq!(old_hashes.get(), 0);
+        assert_eq!(old_checksums.get(), 0);
         let rebuilt = TIP.snapshot_index(&a, &full, digest).unwrap();
         assert_eq!(encode(&fast), encode(&rebuilt));
         assert_eq!(
@@ -1059,9 +1087,20 @@ mod tests {
                 _ => bad.clear(),
             }
             old_hashes.set(0);
+            old_checksums.set(0);
             assert_eq!(cached(bad, &incoming).unwrap().0, full);
             assert_eq!(old_hashes.get(), 1);
+            assert_eq!(old_checksums.get(), 1);
         }
+        let mut damaged = base.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            TIP.extend_snapshot(&a, old, &incoming, digest, |_| Ok::<_, Error>((
+                damaged, None
+            )))
+            .err(),
+            Some(Error::Checksum)
+        );
         let initial = index.limits;
         for i in 0..4 {
             index.limits = initial;

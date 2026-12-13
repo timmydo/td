@@ -241,25 +241,25 @@ impl Objects {
         Ok((file, size))
     }
 
-    fn verified(
-        &self,
-        digest: &[u8; 32],
-        limit: usize,
-        mut assembly: Option<(&mut Sha256, usize)>,
-    ) -> Result<(File, u64), Failure> {
+    fn verified_size(&self, digest: &[u8; 32]) -> Result<u64, Failure> {
         let (mut file, size) = self.open_pack(digest)?;
+        Self::verify(&mut file, digest, size as usize, None, &mut io::sink())?;
+        Ok(size)
+    }
+
+    fn verify(
+        file: &mut File,
+        digest: &[u8; 32],
+        length: usize,
+        mut assembly: Option<(&mut Sha256, usize)>,
+        out: &mut impl Write,
+    ) -> Result<(), Failure> {
         let mut sha = Sha256::new();
         let mut buf = [0; 65536];
         let (start, end) = match &assembly {
             Some((_, width)) => (12, *width),
             None => (0, 0),
         };
-        let length = (size as usize)
-            .checked_sub(start + end)
-            .ok_or_else(invalid)?;
-        if length > limit {
-            return Err(pack::Error::Limit.into());
-        }
         let prefix = buf.get_mut(..start).ok_or_else(invalid)?;
         file.read_exact(prefix)?;
         sha.update(prefix);
@@ -272,29 +272,30 @@ impl Objects {
             if let Some((combined, _)) = &mut assembly {
                 combined.update(bytes);
             }
+            out.write_all(bytes)?;
             left -= n;
         }
         let trailer = buf.get_mut(..end).ok_or_else(invalid)?;
         file.read_exact(trailer)?;
         sha.update(trailer);
-        crate::require_eof(&mut file)?;
+        crate::require_eof(file)?;
         if sha.finalize() != *digest {
             return Err(pack::Error::Checksum.into());
         }
-        file.seek(io::SeekFrom::Start(start as u64))?;
-        Ok((file, length as u64))
+        Ok(())
     }
 
     // Pin every component before advertising. Only entry bytes cross
     // the boundary between the verified combined prefix and trailer.
-    fn snapshot<'a>(
+    fn pin<'a>(
         &self,
         admission: &impl Reservations,
         head: &'a Head,
         limit: usize,
     ) -> Result<(Snapshot<'a>, u64), Failure> {
-        let mut files = td_alloc::with_capacity_in(admission, 1 + head.parts.len())
-            .map_err(pack::Error::from)?;
+        if head.envelope.is_none() != head.parts.is_empty() {
+            return Err(invalid().into());
+        }
         let (prefix, trailer): (&[u8], &[u8]) = match &head.envelope {
             Some(e) => (
                 &e.prefix,
@@ -305,23 +306,22 @@ impl Objects {
             None => (&[], &[]),
         };
         let mut size = prefix.len() + trailer.len();
-        let mut combined = Sha256::new();
-        combined.update(prefix);
-        for digest in std::iter::once(&head.digest).chain(&head.parts) {
-            let left = limit.checked_sub(size).ok_or(pack::Error::Limit)?;
-            let assembly = head
-                .envelope
-                .as_ref()
-                .map(|_| (&mut combined, trailer.len()));
-            let (file, n) = self.verified(digest, left, assembly)?;
-            td_alloc::push_in(admission, &mut files, file.take(n)).map_err(pack::Error::from)?;
-            size += n as usize;
+        if size > limit {
+            return Err(pack::Error::Limit.into());
         }
-        if let Some(e) = &head.envelope {
-            combined.update(trailer);
-            if combined.finalize() != e.checksum {
-                return Err(pack::Error::Checksum.into());
-            }
+        let mut files = td_alloc::with_capacity_in(admission, 1 + head.parts.len())
+            .map_err(pack::Error::from)?;
+        for digest in std::iter::once(&head.digest).chain(&head.parts) {
+            let (file, raw) = self.open_pack(digest)?;
+            let n = (raw as usize)
+                .checked_sub(prefix.len() + trailer.len())
+                .ok_or_else(invalid)?;
+            size = size
+                .checked_add(n)
+                .filter(|&size| size <= limit)
+                .ok_or(pack::Error::Limit)?;
+            td_alloc::push_in(admission, &mut files, file.take(n as u64))
+                .map_err(pack::Error::from)?;
         }
         files.reverse();
         Ok((
@@ -332,6 +332,70 @@ impl Objects {
             },
             size as u64,
         ))
+    }
+
+    fn verify_snapshot(
+        head: &Head,
+        snapshot: &mut Snapshot<'_>,
+        out: &mut impl Write,
+    ) -> Result<(), Failure> {
+        if snapshot.bodies.0.len() != 1 + head.parts.len()
+            || head.envelope.is_none() != head.parts.is_empty()
+        {
+            return Err(invalid().into());
+        }
+        let mut combined = Sha256::new();
+        combined.update(snapshot.prefix);
+        out.write_all(snapshot.prefix)?;
+        let digests = std::iter::once(&head.digest).chain(&head.parts);
+        for (file, digest) in snapshot.bodies.0.iter_mut().rev().zip(digests) {
+            let assembly = head
+                .envelope
+                .as_ref()
+                .map(|_| (&mut combined, snapshot.trailer.len()));
+            let length = file.limit() as usize;
+            Self::verify(file.get_mut(), digest, length, assembly, out)?;
+        }
+        if let Some(e) = &head.envelope {
+            combined.update(snapshot.trailer);
+            if combined.finalize() != e.checksum {
+                return Err(pack::Error::Checksum.into());
+            }
+        }
+        out.write_all(snapshot.trailer)?;
+        Ok(())
+    }
+
+    fn snapshot<'a>(
+        &self,
+        admission: &impl Reservations,
+        head: &'a Head,
+        limit: usize,
+    ) -> Result<(Snapshot<'a>, u64), Failure> {
+        let (mut snapshot, size) = self.pin(admission, head, limit)?;
+        Self::verify_snapshot(head, &mut snapshot, &mut io::sink())?;
+        for file in &mut snapshot.bodies.0 {
+            file.get_mut()
+                .seek(io::SeekFrom::Start(snapshot.prefix.len() as u64))?;
+        }
+        Ok((snapshot, size))
+    }
+
+    fn load_snapshot(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        limit: usize,
+    ) -> Result<Vec<u8>, Failure> {
+        let (mut snapshot, size) = self.pin(admission, head, limit)?;
+        let mut bytes =
+            td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
+        let mut out = bytes.as_mut_slice();
+        Self::verify_snapshot(head, &mut snapshot, &mut out)?;
+        if !out.is_empty() {
+            return Err(invalid().into());
+        }
+        Ok(bytes)
     }
 
     pub fn install(
@@ -393,11 +457,7 @@ impl Objects {
             incoming,
             hash,
             |limit| -> Result<_, Failure> {
-                let (mut file, size) = self.snapshot(admission, &base, limit)?;
-                let mut snapshot =
-                    td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
-                file.read_exact(&mut snapshot)?;
-                crate::require_eof(file)?;
+                let snapshot = self.load_snapshot(admission, &base, limit)?;
                 let cache = match self.read_index(admission, &base, tip.reference()) {
                     Ok(cache) => Some(cache),
                     Err(Failure::Io(_)) => None,
@@ -446,8 +506,8 @@ impl Objects {
             size: bytes.len() as u64,
             extension: None,
         };
-        match self.verified(&digest, pack::MAX_PACK, None) {
-            Ok((_, size)) if size == pack.size => {
+        match self.verified_size(&digest) {
+            Ok(size) if size == pack.size => {
                 self.packs.sync_all()?;
                 return Ok((id, pack));
             }
@@ -470,7 +530,7 @@ impl Objects {
         );
         match placed {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if self.verified(&digest, pack::MAX_PACK, None)?.1 != bytes.len() as u64 {
+                if self.verified_size(&digest)? != bytes.len() as u64 {
                     return Err(invalid().into());
                 }
             }
@@ -589,6 +649,16 @@ mod tests {
             }),
         };
         let a = Alloc::UNLIMITED;
+        let envelope = head.envelope.take();
+        assert!(matches!(
+            objects.load_snapshot(&Alloc::new(0), &head, size),
+            Err(Failure::Io(_))
+        ));
+        head.envelope = envelope;
+        assert!(matches!(
+            objects.load_snapshot(&Alloc::new(0), &head, 31),
+            Err(Failure::Pack(pack::Error::Limit))
+        ));
         assert!(matches!(
             objects.snapshot(&Alloc::new(0), &head, size),
             Err(Failure::Pack(pack::Error::Allocation))
@@ -599,10 +669,47 @@ mod tests {
         ));
         head.parts.push(save(b"extra"));
         assert!(matches!(
+            objects.load_snapshot(&a, &head, size + 5),
+            Err(Failure::Pack(pack::Error::Checksum))
+        ));
+        assert!(matches!(
             objects.snapshot(&a, &head, size + 5),
             Err(Failure::Pack(pack::Error::Checksum))
         ));
         let _ = head.parts.pop();
+        assert_eq!(
+            objects.load_snapshot(&a, &head, size).ok().unwrap(),
+            expected
+        );
+        assert!(matches!(
+            objects.load_snapshot(&Alloc::new(1), &head, size),
+            Err(Failure::Pack(pack::Error::Allocation))
+        ));
+        assert!(matches!(
+            objects.load_snapshot(&Alloc::new(1), &head, size - 1),
+            Err(Failure::Pack(pack::Error::Limit))
+        ));
+        let standalone = Head {
+            id: head.id,
+            digest: head.digest,
+            series: 0,
+            parts: Vec::new(),
+            bases: Vec::new(),
+            envelope: None,
+        };
+        let raw = objects.load_snapshot(&a, &standalone, size).ok().unwrap();
+        assert_eq!(Sha256::digest(&raw), standalone.digest);
+        let root = dir.join(format!("{}", Hex(&standalone.digest)));
+        let mut damaged = raw.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&root, &damaged).unwrap();
+        for h in [&standalone, &head] {
+            assert!(matches!(
+                objects.load_snapshot(&a, h, size),
+                Err(Failure::Pack(pack::Error::Checksum))
+            ));
+        }
+        fs::write(&root, &raw).unwrap();
         let (mut reader, n) = objects.snapshot(&a, &head, size).ok().unwrap();
         assert_eq!(n, size as u64);
         let mut actual = vec![0; 12];

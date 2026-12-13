@@ -361,8 +361,8 @@ The sender must close its write end after the pack, before waiting for
 status. An update may send only new
 objects, including thin packs whose reference deltas use objects in the
 advertised pack. No other branch supplies bases. Check the incoming
-header and trailer before reading the stored pack. Check its SHA-256
-and Git trailer, and enforce both counts and entry boundaries separately.
+header and trailer before reading the stored pack. Check the stored
+SHA-256 and enforce both counts and entry boundaries separately.
 Offset deltas must point inside their own input. Apply the limits of
 a single snapshot across both sets of entries. Reject duplicate
 IDs, including a sender resending an object from the old snapshot.
@@ -374,8 +374,13 @@ a forced push cannot replace history. Keep the compressed entries in
 order, append the new entries after the old ones and write a combined
 count and checksum. This preserves relative delta offsets.
 
-Check the raw files and combined pack on every advance. On an index
-miss verify the old closure in full first. Resolve new entries with
+Check the raw files and combined pack on every advance. Pin and size
+the components before allocating. Assemble the old snapshot from the
+same reads that verify it. A matching trusted index establishes that
+the exact bytes covered by SHA-256 already passed the Git trailer check.
+On a miss recompute the old Git checksum and verify the old closure
+in full first. Always compute a fresh Git trailer for the result.
+Resolve new entries with
 just the old bases needed by reference deltas, following both kinds
 of delta and decoding each shared ancestor once per resolution.
 Reconstructing these bases must fit within the work already charged
