@@ -5,8 +5,9 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
-//! Standalone host VM fixture. --run-vm takes kernel, authd, firstboot, login,
-//! td-init and a new log. Not shipped; built static only by the host-diagnostic
+//! Standalone host VM fixture. --run-vm takes td-vmm, kernel, authd, firstboot,
+//! login, td-init and a new log, and boots the guest under that td-vmm.
+//! Not shipped; built static only by the host-diagnostic
 //! vm-fixture-runners recipe, never an input to an image or another recipe.
 #[path = "../src/channel.rs"]
 mod channel;
@@ -579,35 +580,31 @@ fn artifact(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn run_vm(arguments: &[String]) -> std::io::Result<()> {
-    let (kernel, authority, firstboot, login, init, extra, image, log_path) = match arguments {
-        [verb, kernel, authority, firstboot, login, init, log] if verb == "--run-vm" =>
-            (kernel, authority, firstboot, login, init, None, None, log),
-        [verb, kernel, authority, firstboot, login, init, compositor, taskmgr, log]
+    let (monitor, kernel, authority, firstboot, login, init, extra, image, log_path) = match arguments {
+        [verb, monitor, kernel, authority, firstboot, login, init, log] if verb == "--run-vm" =>
+            (monitor, kernel, authority, firstboot, login, init, None, None, log),
+        [verb, monitor, kernel, authority, firstboot, login, init, compositor, taskmgr, log]
             if verb == "--run-taskmgr-vm" =>
-            (kernel, authority, firstboot, login, init, Some((compositor, taskmgr)), None, log),
-        [verb, kernel, authority, firstboot, login, init, compositor, taskmgr, image, log]
+            (monitor, kernel, authority, firstboot, login, init, Some((compositor, taskmgr)), None, log),
+        [verb, monitor, kernel, authority, firstboot, login, init, compositor, taskmgr, image, log]
             if verb == "--run-taskmgr-vm" =>
-            (kernel, authority, firstboot, login, init, Some((compositor, taskmgr)), Some(image), log),
-        _ => return Err(std::io::Error::other("usage: terminal-vm --run-vm KERNEL AUTHD FIRSTBOOT LOGIN TD-INIT NEW-LOG; --run-taskmgr-vm adds COMPOSITOR TASKMGR [IMAGE] before NEW-LOG")),
+            (monitor, kernel, authority, firstboot, login, init, Some((compositor, taskmgr)), Some(image), log),
+        _ => return Err(std::io::Error::other("usage: terminal-vm --run-vm TD-VMM KERNEL AUTHD FIRSTBOOT LOGIN TD-INIT NEW-LOG; --run-taskmgr-vm adds COMPOSITOR TASKMGR [IMAGE] before NEW-LOG")),
     };
-    for input in [kernel, authority, firstboot, login, init, log_path]
+    for input in [monitor, kernel, authority, firstboot, login, init, log_path]
         .into_iter()
         .chain(
             extra
                 .into_iter()
                 .flat_map(|(compositor, taskmgr)| [compositor, taskmgr]),
         )
+        .chain(image)
     {
         if !Path::new(input).is_absolute() {
             return Err(std::io::Error::other(
-                "VM artifact and log paths must be absolute",
+                "VM artifact, image and log paths must be absolute",
             ));
         }
-    }
-    if image.is_some_and(|path| !Path::new(path).is_absolute() || path.contains(',')) {
-        return Err(std::io::Error::other(
-            "image path must be absolute and contain no comma",
-        ));
     }
     // Refuse overwriting a prior proof or an arbitrary caller file.
     let mut saved = fs::OpenOptions::new()
@@ -705,43 +702,14 @@ fn run_vm(arguments: &[String]) -> std::io::Result<()> {
     let output_path = scratch.0.join("serial");
     let output = fs::File::create(&output_path)?;
     let mut guest = Guest(
-        Command::new("qemu-system-x86_64")
-            .args([
-                "-machine",
-                "q35",
-                "-accel",
-                "tcg",
-                "-m",
-                "512",
-                "-smp",
-                "2",
-                "-nodefaults",
-                "-display",
-                "none",
-                "-serial",
-                "stdio",
-                "-monitor",
-                "none",
-                "-nic",
-                "none",
-                "-no-reboot",
-                "-kernel",
-                kernel,
-                "-initrd",
-            ])
+        Command::new(monitor)
+            .arg(kernel)
             .arg(&initramfs)
-            .args(["-append", "console=ttyS0 rdinit=/init panic=-1"])
+            .args(["console=ttyS0 rdinit=/init panic=-1", "--memory-mib", "512"])
             .args(
                 image
-                    .map(|image| {
-                        vec![
-                            "-drive".to_string(),
-                            format!("if=none,id=taskmgr-image,format=raw,readonly=on,file={image}"),
-                            "-device".to_string(),
-                            "virtio-blk-pci,drive=taskmgr-image".to_string(),
-                        ]
-                    })
-                    .unwrap_or_default(),
+                    .into_iter()
+                    .flat_map(|image| ["--disk-ro", image.as_str()]),
             )
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)

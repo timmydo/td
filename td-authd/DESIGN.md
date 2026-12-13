@@ -1642,14 +1642,18 @@ The target producer runs these tests with td's Rust toolchain. No test or
 terminal-launch success is evidence of FIDO2 authentication or consent.
 
 `td-authd/tests/launch_vm.rs` is a standalone disposable-VM fixture. Run
-its static binary with `--run-vm KERNEL AUTHD FIRSTBOOT LOGIN TD-INIT
-NEW-LOG`, using absolute paths. The supplied production binaries may be
-source-built target outputs. The fixture itself is a host diagnostic,
-built only by the vm-fixture-runners recipe (below) and never an input
-to an image or another recipe. It requires td's pidfs-capable kernel and
-QEMU on the host. Its primary account is `alice`, exercising `--primary` and a
-nondefault name through the real channel-to-validator-to-credential-helper
-chain. Missing and duplicate UID-1000 records refuse before channel
+its static binary with `--run-vm TD-VMM KERNEL AUTHD FIRSTBOOT LOGIN
+TD-INIT NEW-LOG`, using absolute paths. The supplied production binaries
+may be source-built target outputs. The fixture itself is a host
+diagnostic, built only by the vm-fixture-runners recipe (below) and never
+an input to an image or another recipe. It requires td's pidfs-capable
+kernel and boots it directly under the named td-vmm (td-vmm/DESIGN.md,
+"Direct boot"): one KVM vCPU and 512 MiB, so the host must give td-vmm
+`/dev/kvm`. `--run-taskmgr-vm` adds COMPOSITOR TASKMGR and an optional
+read-only IMAGE, attached with `--disk-ro` as the guest's `/dev/vda`,
+before NEW-LOG. Its primary account is `alice`, exercising `--primary`
+and a nondefault name through the real
+channel-to-validator-to-credential-helper chain. Missing and duplicate UID-1000 records refuse before channel
 admission. It verifies the
 terminal's uid/gid, empty capabilities, independent process
 group, exact session cgroup, six-variable environment and absence of
@@ -3471,7 +3475,7 @@ td-svc's authority cgroup containment apply as for an update. td-install
 opens the channel only for a validated execution from the live wizard.
 
 The host-only launch VM fixture also accepts `--run-taskmgr-vm`, followed
-by the ordinary kernel/authd/firstboot/login/td-init inputs, compositor,
+by the ordinary td-vmm/kernel/authd/firstboot/login/td-init inputs, compositor,
 task manager, optional deployment EROFS, and a new absolute log path.
 With EROFS it mounts the deployment read-only and resolves every program
 under test through its shipped /bin link and /td/store output. It drives

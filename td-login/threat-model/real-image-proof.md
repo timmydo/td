@@ -7,7 +7,7 @@ sections; read it first.
 - `cargo test` covers the parsers, the policy table, the ordering
   confinement, and the `/proc/self/status` reader against captured
   fixtures.
-- The disposable `td-authd/tests/launch_vm.rs` QEMU fixture exercises
+- The disposable `td-authd/tests/launch_vm.rs` td-vmm fixture exercises
   both primary selectors with `alice`, UID/GID 1000. Its child probes
   check all four UID/GID columns, supplementary groups, cleared held
   capabilities, environment replacement and working directories.

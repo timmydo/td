@@ -817,10 +817,12 @@ live repaint and default-Cancel/confirmed suspend/resume through real
 compositor input against a child owned by its driver. This fixture is not
 a runtime application interface or an elevation path.
 
-The final source-built deployment passed this fixture with Linux 7.1.4
-and QEMU 10.2.1 TCG. All five tested programs resolved through the read-only
-image links; the task-manager runtime and readable debug companion were
-listed in the image profiler index. Captures advanced with live updates,
+The fixture passes under td-vmm on KVM without the deployment image.
+The read-only EROFS path is verified only under QEMU 10.2.1 TCG, where
+the final source-built deployment passed it with Linux 7.1.4: all five
+tested programs resolved through the read-only image links; the
+task-manager runtime and readable debug companion were listed in the
+image profiler index. Captures advanced with live updates,
 default Cancel left the owned child running, and confirmed STOP/CONT
 changed its actual kernel state. Host verdict checks required both the
 task-manager and EROFS evidence before accepting PASS. Independent reviews
