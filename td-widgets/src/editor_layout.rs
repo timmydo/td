@@ -2,11 +2,11 @@
 
 use crate::editor_error::{Error, Result};
 use crate::editor_text as text;
-use std::ops::Range;
+use core::ops::Range;
 
 /// Unscaled bitmap-cell geometry, td-ui's: the pointer decoder and the
 /// pinned face agree on it there, and layout lays rows out on the same grid.
-pub use crate::{CELL_HEIGHT, CELL_WIDTH};
+pub use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
 pub const MAX_COLUMNS: usize = 1024;
 pub const MAX_ROWS: usize = 512;
 
@@ -276,7 +276,7 @@ impl<'a> Iterator for Rows<'a> {
     }
 }
 
-impl std::iter::FusedIterator for Rows<'_> {}
+impl core::iter::FusedIterator for Rows<'_> {}
 
 /// Store one per tab. Geometry is in unscaled font cells, never pixels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -3,8 +3,9 @@
 use crate::editor_error::{Error, Result};
 use crate::editor_model::{Command, Document, Editor, RevisionPoint, Selection, TabId};
 use crate::editor_text as text;
-use std::ops::Range;
-use std::sync::Arc;
+use core::ops::Range;
+use td_std::sync::Arc;
+use td_std::{string::String, vec::Vec};
 
 pub const MAX_BYTES: usize = 1024 * 1024;
 
@@ -42,8 +43,8 @@ impl Anchor {
 /// returns None and leaves existing clipboard ownership untouched.
 /// A snapshot cannot authorize discarding a dirty tab:
 /// ```compile_fail,E0308
-/// fn cannot_discard(snapshot: td_ui::editor_clipboard::Snapshot) {
-///     let _ = td_ui::editor::Event::Discard(snapshot);
+/// fn cannot_discard(snapshot: td_widgets::editor_clipboard::Snapshot) {
+///     let _ = td_widgets::editor::Event::Discard(snapshot);
 /// }
 /// ```
 pub struct Snapshot {
@@ -145,8 +146,8 @@ impl Snapshot {
     }
 }
 
-impl std::fmt::Debug for Snapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Snapshot")
             .field("tab", &self.anchor.point.tab)
             .field("revision", &self.anchor.point.revision)
@@ -214,8 +215,8 @@ impl Paste {
     }
 }
 
-impl std::fmt::Debug for Paste {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for Paste {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Paste")
             .field("tab", &self.anchor.point.tab)
             .field("revision", &self.anchor.point.revision)

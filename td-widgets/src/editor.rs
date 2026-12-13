@@ -7,8 +7,9 @@ use crate::editor_layout::{Affinity, Caret, Metrics, Viewport, CELL_HEIGHT, CELL
 use crate::editor_model::{Command, Editor, Selection, TabId};
 use crate::editor_render::{Geometry, Label, Scene, View};
 use crate::editor_text as text;
-use crate::raster::{Rect, Scale, Scrollbar, Surface};
-use std::collections::BTreeMap;
+use td_draw::{Rect, Scrollbar, Surface};
+use td_font::prose::Scale;
+use td_std::collections::BTreeMap;
 
 const MULTI_CLICK_MILLIS: u64 = 500;
 const MULTI_CLICK_SLOP: u64 = 4;
@@ -226,7 +227,7 @@ pub struct Controller {
 struct Hover {
     at: Option<(i64, i64)>,
     key: Option<(u64, TabId, u64)>,
-    link: Option<std::ops::Range<usize>>,
+    link: Option<core::ops::Range<usize>>,
 }
 
 impl Default for Controller {
@@ -285,7 +286,7 @@ impl Controller {
     pub fn tab_view(&self, tab: TabId) -> Result<TabView> {
         self.tabs.get(&tab).copied().ok_or(Error::MissingTab)
     }
-    /// The link (`crate::links`) over the glyph under the surface pixel
+    /// The link (`td_draw::links`) over the glyph under the surface pixel
     /// `x`, `y` in the active tab's text, which a Control-press follows;
     /// none over anything else, a directory listing or a scrollbar.
     pub fn link_at(
@@ -294,7 +295,7 @@ impl Controller {
         revision: u64,
         x: i64,
         y: i64,
-    ) -> Result<Option<std::ops::Range<usize>>> {
+    ) -> Result<Option<core::ops::Range<usize>>> {
         self.checked(tab, revision, true)?;
         let doc = self.editor.document(tab)?;
         let (columns, rows) = self.geometry.grid();
@@ -344,7 +345,7 @@ impl Controller {
                 .saturating_mul(CELL_WIDTH);
             cell_x >= left && cell_x < right
         });
-        Ok(cell.and_then(|cell| crate::links::at(doc.text(), cell.bytes.start)))
+        Ok(cell.and_then(|cell| td_draw::links::at(doc.text(), cell.bytes.start)))
     }
     /// Points the underline at the link under the surface pixel `x`, `y`
     /// in the active tab's text, or at none: the host's pointer while
@@ -369,7 +370,7 @@ impl Controller {
     }
     /// The link `hover_link` points at, as `link_at` finds it in the
     /// active tab's text now.
-    pub fn hovered_link(&self) -> Option<std::ops::Range<usize>> {
+    pub fn hovered_link(&self) -> Option<core::ops::Range<usize>> {
         match self.hover_key() {
             Some(key) if self.hover.key == Some(key) => self.hover.link.clone(),
             _ => self.link_under(self.hover.at),
@@ -380,7 +381,7 @@ impl Controller {
         let revision = self.editor.document(tab).ok()?.revision();
         Some((self.generation, tab, revision))
     }
-    fn link_under(&self, at: Option<(i64, i64)>) -> Option<std::ops::Range<usize>> {
+    fn link_under(&self, at: Option<(i64, i64)>) -> Option<core::ops::Range<usize>> {
         let (x, y) = at?;
         let tab = self.editor.active()?;
         let revision = self.editor.document(tab).ok()?.revision();
@@ -1393,6 +1394,7 @@ impl Controller {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::editor_clipboard::{Paste, Snapshot};

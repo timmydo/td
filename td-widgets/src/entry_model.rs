@@ -8,7 +8,8 @@
 
 use crate::chrome::{Field, TextEntry};
 use crate::editor_model::wipe;
-use std::sync::Arc;
+use td_std::string::String;
+use td_std::sync::Arc;
 
 /// The largest byte limit an entry takes, the clipboard's ceiling.
 pub const MAX_LIMIT: usize = crate::editor_clipboard::MAX_BYTES;
@@ -25,8 +26,8 @@ pub enum Refusal {
     Masked,
 }
 
-impl std::fmt::Display for Refusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Limit => "the entry is full",
             Self::Control => "a control character or line break the entry does not take",
@@ -35,7 +36,7 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-impl std::error::Error for Refusal {}
+impl core::error::Error for Refusal {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
@@ -153,8 +154,8 @@ pub struct EntryModel {
     lines: bool,
 }
 
-impl std::fmt::Debug for EntryModel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for EntryModel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EntryModel")
             .field("bytes", &self.text.len())
             .field("limit", &self.limit)
@@ -587,8 +588,8 @@ impl Drop for EntryModel {
 fn scrub_tail(text: &mut String, before: usize) {
     let keep = text.len();
     if before > keep {
-        text.extend(std::iter::repeat_n('\0', before - keep));
-        std::hint::black_box(text.as_str());
+        text.extend(core::iter::repeat_n('\0', before - keep));
+        core::hint::black_box(text.as_str());
         text.truncate(keep);
     }
 }
@@ -597,7 +598,8 @@ fn scrub_tail(text: &mut String, before: usize) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::raster::{Rect, Scale, Surface};
+    use td_draw::{Rect, Surface};
+    use td_font::prose::Scale;
 
     #[test]
     fn admission_reserves_the_whole_entry_before_typing() {

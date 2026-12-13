@@ -136,7 +136,8 @@ cargo build --release --frozen --manifest-path td-editor/Cargo.toml
 td-editor/target/release/td-editor --help
 ```
 
-The document core is td-ui's: `td-ui/src/editor_model.rs` owns state and
+The toolkit reexports the no_std document core from `td-widgets`.
+`td-widgets/src/editor_model.rs` owns state and
 transaction admission; `editor_text.rs` owns the lossless file codec;
 `editor_fill.rs` plans bounded reflow; `editor_keys.rs` translates logical
 chords; `editor.rs` owns input/view state; and this crate's `replay.rs`
@@ -254,7 +255,7 @@ eviction, reflow mapping, key-profile conflicts and generated edits against
 a scalar-vector reference. This crate's `tests/replay.rs` covers the replay
 wire and launches the real replay executable without a display.
 
-td-ui's `editor_clipboard.rs` supplies tested, display-independent
+The toolkit's `td-widgets/src/editor_clipboard.rs` supplies tested, display-independent
 copy snapshots and selection-bound Cut/Paste admission through the
 controller. With no selection, Copy and Cut take the current logical line
 and its terminating newline. Paste collects at most 1 MiB of raw bytes;
@@ -370,7 +371,7 @@ without a writer both for an initial FIFO and a regular file replaced by
 one between inspection and open. The ordinary suite also checks devices,
 directories, symlinks and sockets. Neither fixture is needed by default.
 
-`td-ui/src/editor_layout.rs` adds an allocation-free visual-row and
+`td-widgets/src/editor_layout.rs` adds an allocation-free visual-row and
 scalar-cell map: soft wrapping, tab widths, caret affinity, pixel hit
 testing, vertical/page motion calculation, and independent viewport
 scrolling. `td-ui/tests/editor_layout.rs` compares generated rows with an
@@ -383,7 +384,7 @@ focus and clock sequences; `tests/replay.rs` here checks identical pixels
 from typed events and replay. No display is needed for those interaction
 tests.
 
-`td-ui/src/editor_render.rs` supplies the safe software reference backend
+`td-widgets/src/editor_render.rs` supplies the safe software reference backend
 over td-ui's raster. A borrowed `Scene` streams clipped rectangle/glyph
 operations; td-ui's `Raster` writes them into a caller-owned, stride-checked
 XRGB8888 buffer. The renderer uses the existing compositor Unifont data and

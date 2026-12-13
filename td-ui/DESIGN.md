@@ -4281,24 +4281,22 @@ copy of a widget is an acceptable completion of this work.
 
 ## Editor core
 
-The toolkit reexports `editor_error`, `editor_text` and `editor_fill`
-from the no_std `td-widgets` crate. The geometry and control conversions
-use the original error types from `td-font` and `td-encoding`.
+The toolkit reexports the editor core and `entry_model` from the no_std
+`td-widgets` crate. The geometry and control conversions use the original
+error types from `td-font` and `td-encoding`.
 
-The document pane td-mail, td-news and td-review embed, and the td-pass
-notebook window is to embed, is td-editor's own editing core, moved here
-whole so no consumer depends on the editor crate: the text bounds and lossless
+td-mail, td-news, td-review and td-pass embed the same document pane
+as td-editor. Its modules cover the text bounds and lossless
 codec, the model and its transactions, the fill planner, the key
 profiles, the layout, the clipboard capture, the dialog permits, the
 controller and the scene, as `editor_text`, `editor_model`,
 `editor_fill`, `editor_keys`, `editor_layout`, `editor_clipboard`,
 `editor_dialog`, `editor` and `editor_render`, with their refusals in
-`editor_error`. Their behavior did not change in the move, and
+`editor_error`.
 `td-editor/DESIGN.md` remains the normative contract for it: the
 document model and file safety, the input-controller contract, filling,
 the reference renderer and "Embedding the document view". This section
-holds the toolkit's side. Find's history, `editor_search`, followed (see
-the vault-document bullet below).
+holds the toolkit's side, including find history in `editor_search`.
 
 The text codec's `insertion_in`, `decode_in` and `encode_in` take a
 reservation policy. Each needs at most one allocation for its result.
@@ -4344,7 +4342,7 @@ inline. Opening the dialog and approving a tab require no allocation.
 - `Controller::generation_for_test`, `cfg(test)` before the move, is
   test support, public because a consumer's tests are another crate: it
   sets the staleness counter so they can reach its exhaustion. The
-  confinement tests here and in td-editor hold both crates' production
+  confinement tests in td-widgets, td-ui and td-editor hold production
   sources to never calling it.
 - A pane can hold a document whose text is its own, as a td-pass vault
   entry's is (`td-pass/DESIGN.md`, "Notebook"). `Event::Fillable`
@@ -4376,11 +4374,11 @@ inline. Opening the dialog and approving a tab require no allocation.
   are copies outside the model: a host's `Snapshot` and `Paste`, and
   the transient strings an insertion passes through. This is best
   effort, not erasure. Spelling was never the core's.
-- The core's tests are `tests/editor_core.rs`, `editor_layout.rs`,
-  `editor_render.rs`, `editor.rs` and `editor_clipboard.rs`, moved with
-  it, the controller's half of td-editor's caret-tick fence in
-  `tests/confinement.rs`, and `tests/editor_policy.rs` for the
-  vault-document policy. `editor_search` carries its history tests.
+- The toolkit tests the public paths in `tests/editor_core.rs`,
+  `editor_layout.rs`, `editor_render.rs`, `editor.rs`, `editor_clipboard.rs`
+  and `editor_policy.rs`. `td-widgets/tests/confinement.rs` pins the
+  controller's half of td-editor's caret-tick fence. `editor_search`
+  carries its history tests.
   td-editor keeps the replay wire's, the real binary's and its window's.
 
 ## Outline faces and the glyph atlas

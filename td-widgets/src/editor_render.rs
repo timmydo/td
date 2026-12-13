@@ -1,5 +1,5 @@
 //! The editor's scene: its geometry over td-ui's raster primitives, and
-//! the deterministic draw stream a `crate::raster::Raster` paints.
+//! the deterministic draw stream a `td_ui::raster::Raster` paints.
 
 use crate::chrome::{self, Bar, Block, Status, Strip};
 use crate::editor_error::{Error, Result};
@@ -9,10 +9,12 @@ use crate::editor_layout::{
 };
 use crate::editor_model::{Editor, Limits, TabId};
 use crate::editor_text as text;
-use crate::raster::{
-    text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Scale, Scrollbar, Surface, BORDER,
-    CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER, SELECTED,
+use td_draw::palette::{
+    BORDER, CHROME, INACTIVE_SELECTION, INK, LINE_NUMBER, MISSPELLED, PAPER, SELECTED,
 };
+use td_draw::{text_run, Composition, Draw, GlyphStyle, Primitive, Rect, Scrollbar, Surface};
+use td_font::prose::Scale;
+use td_std::string::ToString;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Geometry {
@@ -330,10 +332,10 @@ pub struct Scene<'a> {
     labels: &'a [Label<'a>],
     status: td_alloc::SmallText<STATUS_BYTES>,
     caret: Option<Position>,
-    spelling: &'a [std::ops::Range<usize>],
+    spelling: &'a [core::ops::Range<usize>],
     spelling_status: Option<&'a str>,
-    inks: &'a [(std::ops::Range<usize>, u32)],
-    link: Option<std::ops::Range<usize>>,
+    inks: &'a [(core::ops::Range<usize>, u32)],
+    link: Option<core::ops::Range<usize>>,
     notice: Option<&'a str>,
     placeholder: Option<&'a str>,
     scrollbars: [Option<Scrollbar>; 2],
@@ -447,7 +449,7 @@ impl<'a> Scene<'a> {
 
     /// A spelling checker's status for the status row and its marks, byte
     /// ranges of the active document underlined; nothing without one.
-    pub fn spelling(mut self, status: &'a str, marks: &'a [std::ops::Range<usize>]) -> Self {
+    pub fn spelling(mut self, status: &'a str, marks: &'a [core::ops::Range<usize>]) -> Self {
         if self.editor.active().is_none() {
             return self;
         }
@@ -460,14 +462,14 @@ impl<'a> Scene<'a> {
     /// (`0xRRGGBB`, as `INK` is) rather than `INK`, in order and not
     /// overlapping; a glyph inside none, or selected while focused, keeps
     /// the ink it would have.
-    pub fn inks(mut self, inks: &'a [(std::ops::Range<usize>, u32)]) -> Self {
+    pub fn inks(mut self, inks: &'a [(core::ops::Range<usize>, u32)]) -> Self {
         self.inks = inks;
         self
     }
 
     /// The link a Control-press would follow, in the active document's
     /// bytes, underlined in `INK`, or paper under a focused selection.
-    pub fn link(mut self, link: Option<std::ops::Range<usize>>) -> Self {
+    pub fn link(mut self, link: Option<core::ops::Range<usize>>) -> Self {
         self.link = link;
         self
     }

@@ -3,16 +3,20 @@
 
 use crate::editor_error::{Error, Result};
 use crate::{editor_fill as fill, editor_text as text};
-use std::collections::{BTreeMap, VecDeque};
-use std::ops::Range;
-use std::sync::Arc;
+use core::ops::Range;
+use td_std::collections::{BTreeMap, VecDeque};
+use td_std::sync::Arc;
+use td_std::{
+    string::{String, ToString},
+    vec::Vec,
+};
 
 pub type TabId = u64;
 
 /// A tab at one revision, bound to the `Editor` that minted it. Its fields
 /// are read-only outside this crate, so a point cannot be retargeted:
 /// ```compile_fail,E0616
-/// fn retarget(point: &mut td_ui::editor_model::RevisionPoint) {
+/// fn retarget(point: &mut td_widgets::editor_model::RevisionPoint) {
 ///     point.revision = 1;
 /// }
 /// ```
@@ -183,11 +187,11 @@ impl Drop for Transaction {
 /// dead before the free. Buffers the string left behind as it grew are out
 /// of reach, so this is best effort, not erasure.
 pub(crate) fn wipe(text: &mut String) {
-    let mut bytes = std::mem::take(text).into_bytes();
+    let mut bytes = core::mem::take(text).into_bytes();
     let capacity = bytes.capacity();
     bytes.clear();
     bytes.resize(capacity, 0);
-    std::hint::black_box(bytes.as_slice());
+    core::hint::black_box(bytes.as_slice());
 }
 
 /// Worker completion. Only directory views can authorize in-place navigation;
@@ -394,8 +398,8 @@ impl Editor {
         } else {
             self.tabs
                 .range((
-                    std::ops::Bound::Excluded(active),
-                    std::ops::Bound::Unbounded,
+                    core::ops::Bound::Excluded(active),
+                    core::ops::Bound::Unbounded,
                 ))
                 .next()
                 .or_else(|| self.tabs.iter().next())

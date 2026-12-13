@@ -5,6 +5,7 @@
 use crate::editor::{Controller, Event};
 use crate::editor_error::{Error, Result};
 use crate::editor_model::{Command, Editor, RevisionPoint, Selection, TabId};
+use td_std::string::String;
 
 /// The longest query a find admits, in bytes.
 pub const QUERY_BYTES: usize = 4096;
