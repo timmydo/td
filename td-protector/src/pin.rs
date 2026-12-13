@@ -686,7 +686,7 @@ mod tests {
 
     mod emulator {
         use super::*;
-        use crate::tests::emulator::{fresh_state, Emulator};
+        use crate::tests::emulator::Emulator;
         use td_tpm::{CREATE, NULL, PASSWORD, POLICY_GET_DIGEST, START_AUTH_SESSION};
 
         /// The TPM's own digest of the tpm-pin policy: in a trial session
@@ -772,9 +772,8 @@ mod tests {
         }
 
         #[test]
-        #[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
         fn emulator_tpm_pin_policy_digest_and_chain_check() {
-            let tpm = Emulator::start(&fresh_state("pin"));
+            let tpm = Emulator::start();
             // The TPM computes the pinned literals itself.
             for (pcrs, values, expected) in [
                 (
@@ -812,8 +811,12 @@ mod tests {
             let policy = release_pin_policy(&mut tpm.client(), PinPcrs::Selector).unwrap();
             let auth = parsed(b"123456").auth_value(&[0x11; 32]);
             let sealed = create(&mut tpm.client(), &policy, &auth);
-            // The object fits a tpm-pin token's bounds (protected.rs).
-            assert_eq!((sealed.public.len(), sealed.private.len()), (78, 158));
+            // The object fits a tpm-pin token's bounds (protected.rs). A
+            // private area's layout is each TPM's own: td-vtpm's is 140
+            // bytes (td-vtpm/DESIGN.md), libtpms's 158.
+            assert_eq!((sealed.public.len(), sealed.private.len()), (78, 140));
+            assert!(sealed.public.len() <= crate::protected::MAX_PIN_PUBLIC_BYTES);
+            assert!(sealed.private.len() <= crate::protected::MAX_PIN_PRIVATE_BYTES);
             let token = crate::protected::Token::TpmPin(crate::protected::TpmPin {
                 keyslot: Some(1),
                 pcrs: PinPcrs::Selector,
@@ -843,7 +846,7 @@ mod tests {
             );
 
             // A fresh TPM state derives another storage primary.
-            let fresh = Emulator::start(&fresh_state("pin-fresh"));
+            let fresh = Emulator::start();
             assert_eq!(
                 chain_check(fresh.client(), PinPcrs::Selector, &name, &sealed),
                 Err(ChainError::OtherPrimary)

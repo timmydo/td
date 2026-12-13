@@ -2245,39 +2245,34 @@ mod tests {
         );
     }
 
-    /// The swtpm oracle over the release order: the first boot's seal,
+    /// The td-vtpm oracle over the release order: the first boot's seal,
     /// verification, cap and transition, the TPM's refusal after the cap,
     /// the next boot's release, a changed boot chain, and a cleared TPM.
     #[test]
-    #[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
     fn emulator_release_runs_the_first_boot_transition_and_then_releases() {
-        use crate::tests::emulator::{fresh_state, Emulator, Socket};
-        struct Swtpm(Emulator);
-        impl Tpm for Swtpm {
-            type Transport = Socket;
-            fn open(&mut self) -> Result<Client<Socket>, String> {
+        use crate::tests::emulator::{Emulator, InProcess};
+        struct Vtpm(Emulator);
+        impl Tpm for Vtpm {
+            type Transport = InProcess;
+            fn open(&mut self) -> Result<Client<InProcess>, String> {
                 Ok(self.0.client())
             }
         }
-        fn measure(tpm: &Swtpm, image: u8) {
+        fn measure(tpm: &Vtpm, image: u8) {
             tpm.0.client().extend_pcr(4, &[image; 32]).unwrap();
             tpm.0.client().extend_pcr(9, &[0x49; 32]).unwrap();
         }
         /// The disk model over the emulator: PCR 12 read through its own
         /// client before each cryptsetup command.
-        fn disk_over(tpm: &Swtpm) -> Disk {
+        fn disk_over(tpm: &Vtpm) -> Disk {
             let mut disk = Disk::new(&Scripted::new());
-            let socket = tpm.0.socket();
-            disk.pcr12 = Box::new(move || {
-                crate::tests::emulator::client_at(&socket)
-                    .read_pcr(CAP_PCR)
-                    .unwrap()
-            });
+            let emulator = tpm.0.clone();
+            disk.pcr12 = Box::new(move || emulator.client().read_pcr(CAP_PCR).unwrap());
             disk.tpm_commands = None;
             disk
         }
 
-        let mut tpm = Swtpm(Emulator::start(&fresh_state("release-oracle")));
+        let mut tpm = Vtpm(Emulator::start());
         measure(&tpm, 0x44);
         let mut disk = disk_over(&tpm);
         let _first = disk.enroll(&mut tpm, 0, 1, Role::FirstBoot);
@@ -2327,7 +2322,7 @@ mod tests {
         drop(tpm);
 
         // A cleared TPM: a fresh state's storage primary loads nothing.
-        let mut tpm = Swtpm(Emulator::start(&fresh_state("release-oracle-cleared")));
+        let mut tpm = Vtpm(Emulator::start());
         measure(&tpm, 0x44);
         match unseal_token(tpm.0.client(), &bound) {
             Err(UnsealError::LoadRefused(error)) => {

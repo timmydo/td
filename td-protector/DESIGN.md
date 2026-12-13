@@ -96,8 +96,8 @@ response code of the TPM refusal that ended the unseal, if one did:
     is the answer of a cleared or different TPM whose storage primary
     did not create the sealed object: the private area's integrity
     HMAC is keyed from the parent's seed, so a new seed fails there
-    before anything else is checked. swtpm 0.10.1 answers 0x1df, which
-    the emulator oracle pins. The code on a session position (0x89f
+    before anything else is checked. libtpms and td-vtpm answer 0x1df,
+    which the emulator oracle pins. The code on a session position (0x89f
     and up) is `Other`.
   - CreatePrimary of the owner storage primary refused by the owner
     hierarchy's state (`HIERARCHY_REFUSED`): `TPM_RC_BAD_AUTH`
@@ -493,7 +493,7 @@ step and inside a slot wipe, then cut a retry again before completing.
 Runner tests fail before and after each operation, check exact readback,
 refuse changed metadata and wrong recovery, and verify no TPM unseal,
 PCR read or extension. They model header commits; actual torn-header
-selection remains td-luks's reader/writer evidence. Full USB, swtpm and
+selection remains td-luks's reader/writer evidence. Full USB, TPM and
 hardware acceptance remains the installer workstream's later increment.
 
 ## Release orchestration
@@ -769,8 +769,11 @@ that the largest protected header leaves 1 KiB of the JSON area spare
 bytes, which `protected_auth_policy` enforces, and its private area
 follows the TCG reference layout every commercial TPM derives from, an
 integrity HMAC (2 + 32), an IV (2 + 16) and the encrypted sensitive area
-(106), 158 bytes, which swtpm 0.10.1 also writes (the emulator test pins
-both and encodes the token). A TPM whose object exceeds either bound is
+(106), 158 bytes, which libtpms writes; no oracle in the tree runs
+against libtpms now, so that figure is no longer measured. td-vtpm
+derives its IV rather than storing it and writes 140 (td-vtpm/DESIGN.md);
+the emulator test pins td-vtpm's 78 and 140, checks both bounds and
+encodes the token. A TPM whose object exceeds either bound is
 refused at the seal, before the cap and before any keyslot is added or
 header written, and is a TPM unusable for td (ENCRYPTION.md
 "Re-encrypting upgrade"): the tpm-pin seal pins that ordering. The
@@ -1180,7 +1183,7 @@ salted sessions (`dictionary_attack`, `primary_name`, `seal_pin`,
 `unseal_pin` and `lockout` with a `LockoutCommand`), so the release
 tests stand a model in for the sessions while the chain check, the PCR
 reads and the cap stay on the scripted wire; an emulator test runs the
-defaults against swtpm. `release` runs, before the cap, the chain check,
+defaults against td-vtpm. `release` runs, before the cap, the chain check,
 the warning, the TPM PIN, another way and the verified reseal, then the
 cap and the released keyslot's test; `finish`, after the selector opened
 the mapping with the volume key, confirms td-luks's metadata once
@@ -1544,9 +1547,11 @@ relative program refused, the exact fixed grammar pinned, and output
 bounded and cleared. No td-luks command exposes a volume key on standard
 output; export requires an exclusive destination file.
 
-```
-cargo test --frozen --manifest-path td-protector/Cargo.toml emulator_ -- --ignored
-```
+The `emulator_` tests run with every `cargo test` against td's own TPM,
+td-vtpm, in process (a dev-dependency): each starts a newly
+manufactured TPM no other test shares, driven by the host's entropy and
+a clock that stands still, and a restart is a power cycle without an
+orderly shutdown, the TPM rebuilt from its saved state and started.
 
 PIN tests pin the codec's bounds (0, 5, 6, 63 and 64 bytes, the length
 judged before the bytes, every byte value at one offset, 0x1f and 0x7f
@@ -1570,7 +1575,7 @@ reply to CreatePrimary or the Load; `NoSha256Bank` after the read
 alone; and `NotProtected` with no command for noDA or userWithAuth set,
 the device-bound attributes, adminWithPolicy clear, another type, name
 algorithm or scheme, a short authPolicy, a trailing byte and a truncated
-area. The ignored emulator test has the pinned swtpm compute both
+area. The emulator test has td-vtpm compute both
 policy digests in trial sessions, equal to the literals; with PCRs 4, 7
 and 9 extended and PCR 12 still at reset, a real policy session's
 PolicyPCR with an empty pcrDigest, where the TPM takes the composite of
@@ -1582,7 +1587,11 @@ an authValue: it passes, a 4,7,9 check and a changed PCR 4 are
 `ChangedChain`, a corrupted private area is a Load `LoadRefused`, and a
 fresh TPM state is `OtherPrimary`.
 
-A normal cargo pass with it ignored is not TPM integration evidence.
+What the emulator tests show is that td-protector agrees with td-vtpm.
+That is evidence about a real TPM only as far as td-vtpm is faithful to
+one: it follows the reference implementation, libtpms, wherever td
+relies on its behaviour (td-vtpm/DESIGN.md), and the policy literals
+above are also computed independently.
 
 Protected-token tests pin each protected token's exact encoding for
 fixed values and the largest encoding of each kind (tpm-pin 1038 bytes,

@@ -28,6 +28,9 @@ native-compositor-tests = true
 name = "td-portal"
 path = "src/main.rs"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(td_secret_no_vtpm)"] }
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
@@ -44,3 +47,6 @@ strip = true
 
 [dev-dependencies]
 td-test-compositor = { path = "../td-test-compositor" }
+# td's own TPM, which td-secret's TPM oracles, compiled here by #[path],
+# run against in process.
+td-vtpm = { path = "../td-vtpm" }

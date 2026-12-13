@@ -278,7 +278,7 @@ recovery nor the read-only status query recovers a lost TPM seed or a changed
 PCR policy. The TPM device stays root-owned; the portal receives only the
 volatile release, and applications receive only their credential bytes.
 `td-secret/DESIGN.md` specifies the memory, physical-bus, rollback and update
-boundaries and the separate pinned-emulator oracles.
+boundaries and the separate td-vtpm oracles.
 
 The secure-attention prerequisites reserve distinct compositor, broker
 and portal identities in immutable `/etc/td-principals.tsv`; application

@@ -3279,7 +3279,7 @@ marker and a clean guest exit without a kernel panic.
 These checks prove the kernel-facing authority and client boundaries;
 they do not claim token presence, a presented compositor prompt, TPM
 unseal, or a credential-store write. The public intake fixture explicitly
-stands in for the completion reply. Pinned-emulator tests in
+stands in for the completion reply. td-vtpm oracle tests in
 `td-secret/DESIGN.md` cover the separate cryptographic store operations.
 
 The same command then runs eleven fresh, diskless, TPM-free guests of

@@ -8,7 +8,10 @@ use std::path::{Component, Path, PathBuf};
 
 /// Every literal `#[path]`, `include!`, `include_str!` and
 /// `include_bytes!` in `text`, with any `cfg_attr` path, as the file
-/// spells it; a name built with `concat!` is not one.
+/// spells it; a name built with `concat!` is not one, and neither is a
+/// `path = "..."` that is not an attribute's, such as a `let path` or a
+/// manifest's `{ path = ...`. An attribute's follows `#[` or, in a
+/// `cfg_attr` rustfmt may split across lines, a comma.
 pub(crate) fn named(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     for marker in [
@@ -18,6 +21,10 @@ pub(crate) fn named(text: &str) -> Vec<&str> {
         "include_bytes!(\"",
     ] {
         for (at, _) in text.match_indices(marker) {
+            let before = text.get(..at).unwrap_or_default().trim_end();
+            if marker.starts_with("path") && !(before.ends_with("#[") || before.ends_with(',')) {
+                continue;
+            }
             let rest = text.get(at + marker.len()..).unwrap_or_default();
             if let Some(end) = rest.find('"') {
                 found.push(rest.get(..end).unwrap_or_default());
@@ -127,4 +134,20 @@ pub(crate) fn cargo_trees_named(crates: &[&str]) -> (BTreeSet<String>, usize) {
     let (mut trees, mounts) = trees_named(&refs);
     trees.extend(crates);
     (trees, mounts)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn named_takes_attribute_paths_and_include_macros_and_nothing_else() {
+        let text = concat!(
+            "#[path = \"a.rs\"]\nmod a;\n",
+            "#[cfg_attr(test, path = \"b.rs\")]\nmod b;\n",
+            "#[cfg_attr(\n    feature = \"x\",\n    path = \"e.rs\"\n)]\nmod e;\n",
+            "const C: &str = include_str!(\"c.txt\");\n",
+            "let path = \"/org/freedesktop/portal/desktop\";\n",
+            "Dependency { path = \"../d\" }\n",
+        );
+        assert_eq!(super::named(text), ["a.rs", "b.rs", "e.rs", "c.txt"]);
+    }
 }

@@ -87,6 +87,9 @@ mod primary_profile;
 mod principal_store;
 mod principals;
 mod saved;
+// td-fs's fixture guard, by the name td-secret's `#[path]` store tests use.
+#[cfg(test)]
+use td_fs as test_temp;
 #[path = "../../td-secret/src/store.rs"]
 #[allow(dead_code, reason = "the console and portal share store entry points")]
 mod secret_store;

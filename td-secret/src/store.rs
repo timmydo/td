@@ -1607,19 +1607,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
+    #[cfg(not(td_secret_no_vtpm))]
     fn emulator_token_store_reopens_and_releases_only_the_bound_role() {
         use crate::fido_metadata::{tests as fixtures, Protection, Role};
-        let root = std::env::temp_dir().join(format!(
-            "td-fido-store-{}-{}",
-            std::process::id(),
-            u64::from_le_bytes(random::<8>().unwrap())
-        ));
-        assert!(!root.exists());
-        fs::create_dir(&root).unwrap();
+        let temp = crate::test_temp::TempDir::new("td-fido-store").unwrap();
+        let root = temp.path().to_path_buf();
+        // The runtime base stands in for /run, which is exactly 0755.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         let owner = fs::metadata(&root).unwrap().uid();
         let uid = 1000;
-        let emulator = tpm::tests::Emulator::start(&root.join("tpm"));
+        let emulator = tpm::tests::Emulator::start();
         emulator.extend(&[9; 32]);
         let path = root.join("store");
         let store = Store::open_owned(&path, uid, owner, true).unwrap();
@@ -1713,7 +1710,6 @@ mod tests {
         drop(runtime);
         drop(store);
         drop(emulator);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1747,7 +1743,7 @@ mod tests {
                     crate::fido_metadata::tests::metadata_fixture(1001, false),
                     tpm::Pcrs::parse("7").unwrap(),
                     &runtime,
-                    || -> Result<tpm::Client<tpm::tests::Socket>, String> {
+                    || -> Result<tpm::Client<tpm::tests::NoIo>, String> {
                         panic!("refused metadata or protector reached the TPM");
                     },
                 )
@@ -1773,18 +1769,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
+    #[cfg(not(td_secret_no_vtpm))]
     fn emulator_enrolls_a_locked_tpm_store_without_a_portal_release() {
         use crate::fido_metadata::{tests as fixtures, Protection, Role};
-        let root = std::env::temp_dir().join(format!(
-            "td-enroll-locked-{}-{}",
-            std::process::id(),
-            u64::from_le_bytes(random::<8>().unwrap()),
-        ));
-        fs::create_dir(&root).unwrap();
+        let temp = crate::test_temp::TempDir::new("td-enroll-locked").unwrap();
+        let root = temp.path().to_path_buf();
+        // The runtime base stands in for /run, which is exactly 0755.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         let owner = fs::metadata(&root).unwrap().uid();
         let uid = 1000;
-        let emulator = tpm::tests::Emulator::start(&root.join("tpm"));
+        let emulator = tpm::tests::Emulator::start();
         emulator.extend(&[9; 32]);
         let pcrs = tpm::Pcrs::parse("7").unwrap();
         let runtime = runtime_directory_at(&root, owner, uid, true).unwrap();
@@ -1818,7 +1812,7 @@ mod tests {
                 fixtures::metadata_fixture(uid, true),
                 pcrs,
                 &runtime,
-                || Err::<tpm::Client<tpm::tests::Socket>, _>("TPM unavailable".into()),
+                || Err::<tpm::Client<tpm::tests::InProcess>, _>("TPM unavailable".into()),
             )
             .unwrap_err();
         assert_eq!(failed, "TPM unavailable");
@@ -1876,7 +1870,7 @@ mod tests {
                 fixtures::metadata_fixture(uid, false),
                 pcrs,
                 &runtime,
-                || -> Result<tpm::Client<tpm::tests::Socket>, String> {
+                || -> Result<tpm::Client<tpm::tests::InProcess>, String> {
                     panic!("token replacement reached the TPM");
                 },
             )
@@ -1887,17 +1881,17 @@ mod tests {
         drop(store);
         drop(runtime);
         drop(emulator);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
+    #[cfg(not(td_secret_no_vtpm))]
     fn emulator_migrates_real_store_without_persisting_the_new_master() {
-        let root = std::env::temp_dir().join(format!("td-tpm-store-{}", std::process::id()));
-        assert!(!root.exists());
-        fs::create_dir(&root).unwrap();
+        let temp = crate::test_temp::TempDir::new("td-tpm-store").unwrap();
+        let root = temp.path().to_path_buf();
+        // The runtime base stands in for /run, which is exactly 0755.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         let uid = fs::metadata(&root).unwrap().uid();
-        let emulator = tpm::tests::Emulator::start(&root.join("tpm"));
+        let emulator = tpm::tests::Emulator::start();
         emulator.extend(&[9; 32]);
         let path = root.join("store");
         let store = Store::open(&path, uid, true).unwrap();
@@ -1948,7 +1942,6 @@ mod tests {
         drop(runtime);
         drop(store);
         drop(emulator);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2114,17 +2107,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
+    #[cfg(not(td_secret_no_vtpm))]
     fn emulator_token_write_changes_one_record_without_releasing_the_store() {
         use crate::fido_metadata::{tests as fixtures, Protection, Role};
-        let root = std::env::temp_dir().join(format!(
-            "td-token-write-emulator-{}-{}",
-            std::process::id(),
-            u64::from_le_bytes(random::<8>().unwrap())
-        ));
-        fs::create_dir(&root).unwrap();
+        let temp = crate::test_temp::TempDir::new("td-token-write-emulator").unwrap();
+        let root = temp.path().to_path_buf();
+        // The runtime base stands in for /run, which is exactly 0755.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         let owner = fs::metadata(&root).unwrap().uid();
-        let emulator = tpm::tests::Emulator::start(&root.join("tpm"));
+        let emulator = tpm::tests::Emulator::start();
         emulator.extend(&[9; 32]);
         let path = root.join("store");
         let store = Store::open_owned(&path, 1000, owner, true).unwrap();
@@ -2227,7 +2218,6 @@ mod tests {
         drop(runtime);
         drop(store);
         drop(emulator);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

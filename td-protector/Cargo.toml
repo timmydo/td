@@ -17,6 +17,8 @@ td-tpm = { path = "../td-tpm" }
 
 [dev-dependencies]
 td-fs = { path = "../td-fs" }
+# td's own TPM, which the TPM oracle tests run against in process.
+td-vtpm = { path = "../td-vtpm" }
 
 [lints.rust]
 unsafe_code = "forbid"

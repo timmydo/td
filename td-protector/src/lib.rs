@@ -281,8 +281,8 @@ pub const UNSEAL_POLICY_REFUSED: Refusal = Refusal {
 /// `TPM_RC_INTEGRITY`, a format-1 code (`RC_FMT1` 0x080 + 0x01f) with no
 /// position. TPM2_Load answers it when the private area's integrity HMAC,
 /// keyed from the parent's seed, fails: a cleared or different TPM, whose
-/// new seed derives another storage primary. swtpm 0.10.1 answers 0x1df,
-/// on its first parameter `inPrivate` (the emulator oracle).
+/// new seed derives another storage primary. libtpms and td-vtpm answer
+/// 0x1df, on its first parameter `inPrivate` (the emulator oracle).
 pub const TPM_RC_INTEGRITY: u32 = 0x09f;
 /// A format-1 code's position bits: `TPM_RC_P` (0x040) and the number N
 /// (0xf00), a parameter's when P is set, else a handle's (N 1 to 7) or a
@@ -484,8 +484,8 @@ mod tests {
     const RC_VALUE: u32 = 0x1c4;
     const RC_POLICY_FAIL: u32 = 0x99d;
     const RC_LOCALITY: u32 = 0x907;
-    /// TPM_RC_INTEGRITY on parameter 1, as swtpm answers a private area
-    /// that fails Load.
+    /// TPM_RC_INTEGRITY on parameter 1, as libtpms and td-vtpm answer a
+    /// private area that fails Load.
     const RC_INTEGRITY: u32 = 0x1df;
 
     thread_local! {
@@ -1284,147 +1284,83 @@ mod tests {
         assert_ne!(*first.expose(), [0; SECRET_LEN]);
     }
 
-    /// The swtpm oracle, run as td-secret/DESIGN.md "TPM validation" runs
-    /// td-secret's, with swtpm 0.10.1 on PATH: `cargo test --frozen
-    /// --manifest-path td-protector/Cargo.toml emulator_ -- --ignored`.
+    /// td's own TPM in process (td-vtpm/DESIGN.md), the oracle these
+    /// `emulator_` tests run against with every `cargo test`: a TPM no
+    /// other test shares, driven by the host's entropy and a clock that
+    /// stands still.
     pub(crate) mod emulator {
         use super::*;
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
-        use std::path::{Path, PathBuf};
-        use std::process::{Child, Command, Stdio};
-        use std::time::{Duration, Instant};
+        use std::fs::File;
+        use td_vtpm::{Environment, Tpm, RESPONSE_MAX, STATE_MAX};
 
-        pub(crate) struct Socket(UnixStream);
-        impl Transport for Socket {
+        const STARTUP: u32 = 0x144;
+
+        struct Host;
+        impl Environment for Host {
+            fn random(&mut self, out: &mut [u8]) {
+                File::open("/dev/urandom")
+                    .and_then(|mut device| device.read_exact(out))
+                    .unwrap();
+            }
+
+            fn milliseconds(&mut self) -> u64 {
+                0
+            }
+        }
+
+        /// A transport into an emulator's TPM.
+        pub(crate) struct InProcess(Rc<RefCell<Tpm>>);
+        impl Transport for InProcess {
             fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
-                self.0.write_all(command).map_err(|e| e.to_string())?;
-                let mut header = [0; 10];
-                self.0.read_exact(&mut header).map_err(|e| e.to_string())?;
-                let size = u32::from_be_bytes(header[2..6].try_into().unwrap()) as usize;
-                if !(10..=td_tpm::MAX_PACKET).contains(&size) {
-                    return Err("invalid test TPM packet".into());
-                }
-                let mut reply = header.to_vec();
-                reply.resize(size, 0);
-                self.0
-                    .read_exact(&mut reply[10..])
-                    .map_err(|e| e.to_string())?;
-                Ok(reply)
+                let mut response = [0; RESPONSE_MAX];
+                let len = self
+                    .0
+                    .borrow_mut()
+                    .execute(&mut Host, 0, command, &mut response);
+                Ok(response[..len].to_vec())
             }
         }
 
-        pub(crate) struct Emulator {
-            child: Child,
-            state: PathBuf,
-            socket: PathBuf,
-        }
-
-        /// A fresh state directory under the temporary directory.
-        pub(crate) fn fresh_state(name: &str) -> PathBuf {
-            std::env::temp_dir().join(format!(
-                "td-protector-{name}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ))
-        }
-
-        /// The pinned swtpm 0.10.1, the first `swtpm` on PATH.
-        fn swtpm() -> PathBuf {
-            let Some(executable) = td_fs::executable_on_path("swtpm") else {
-                panic!("swtpm not found on PATH; the oracle needs swtpm 0.10.1");
-            };
-            let version = Command::new(&executable)
-                .arg("--version")
-                .output()
-                .unwrap_or_else(|e| panic!("{} --version: {e}", executable.display()));
-            let stdout = String::from_utf8_lossy(&version.stdout);
-            assert!(
-                version.status.success() && stdout.starts_with("TPM emulator version 0.10.1,"),
-                "{} is not swtpm 0.10.1: {stdout}",
-                executable.display()
-            );
-            executable
-        }
-
-        /// swtpm on `state`, its socket inside it, once the socket exists.
-        fn spawn(state: &Path, socket: &Path) -> Child {
-            let executable = swtpm();
-            let mut child = Command::new(executable)
-                .args(["socket", "--tpm2", "--tpmstate"])
-                .arg(format!("dir={},mode=0600", state.display()))
-                .arg("--server")
-                .arg(format!("type=unixio,path={}", socket.display()))
-                .args(["--flags", "not-need-init,startup-clear"])
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            // The socket path appears at bind(), before swtpm listens: wait
-            // for a connection it accepts, not for the path.
-            while std::os::unix::net::UnixStream::connect(socket).is_err() {
-                assert!(child.try_wait().unwrap().is_none(), "swtpm exited");
-                assert!(Instant::now() < deadline, "swtpm startup timeout");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            child
-        }
-
+        /// A handle on one TPM; a clone is another handle on the same one.
+        #[derive(Clone)]
+        pub(crate) struct Emulator(Rc<RefCell<Tpm>>);
         impl Emulator {
-            pub(crate) fn start(state: &Path) -> Self {
-                assert!(!state.exists());
-                std::fs::create_dir_all(state).unwrap();
-                let socket = state.join("socket");
-                Self {
-                    child: spawn(state, &socket),
-                    state: state.to_path_buf(),
-                    socket,
-                }
+            /// A newly manufactured TPM, started.
+            pub(crate) fn start() -> Self {
+                let emulator = Self(Rc::new(RefCell::new(Tpm::manufacture(&mut Host))));
+                emulator.startup();
+                emulator
             }
 
-            /// A platform reset: the same TPM state, its PCRs at reset.
+            fn startup(&self) {
+                let (_, out) = self
+                    .client()
+                    .call(STARTUP, &[], None, &[0, 0], false)
+                    .unwrap();
+                assert!(out.is_empty());
+            }
+
+            /// A platform reset without an orderly shutdown, as a power
+            /// cut is: the TPM rebuilt from its non-volatile state and
+            /// started, its PCRs at reset.
             pub(crate) fn restart(&mut self) {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                let _ = std::fs::remove_file(&self.socket);
-                self.child = spawn(&self.state, &self.socket);
+                {
+                    let mut tpm = self.0.borrow_mut();
+                    let mut state = [0; STATE_MAX];
+                    let len = tpm.save(&mut state).unwrap();
+                    *tpm = Tpm::restore(&state[..len]).unwrap();
+                }
+                self.startup();
             }
 
-            pub(crate) fn client(&self) -> Client<Socket> {
-                client_at(&self.socket)
-            }
-
-            pub(crate) fn socket(&self) -> PathBuf {
-                self.socket.clone()
-            }
-        }
-
-        /// A client on the emulator listening at `socket`.
-        pub(crate) fn client_at(socket: &Path) -> Client<Socket> {
-            let socket = UnixStream::connect(socket).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            socket
-                .set_write_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            Client::new(Socket(socket))
-        }
-        impl Drop for Emulator {
-            fn drop(&mut self) {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-                let _ = std::fs::remove_dir_all(&self.state);
+            pub(crate) fn client(&self) -> Client<InProcess> {
+                Client::new(InProcess(self.0.clone()))
             }
         }
 
         #[test]
-        #[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
         fn emulator_protectors_release_until_the_cap() {
-            let tpm = Emulator::start(&fresh_state("oracle"));
+            let tpm = Emulator::start();
             // The emulator has no firmware: the observed policy is refused
             // until fixture selector measurements reach PCRs 4 and 9.
             assert!(observed_policy(&mut tpm.client())

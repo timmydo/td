@@ -19,7 +19,11 @@ const MAIN_RS: &str = include_str!("../../../td-portal/src/main.rs");
 /// names. td-portal's dependencies are the roster siblings `td-ui` and
 /// `td-tpm`, so its lock lists only those, td-tpm's td-fido, td-ui's
 /// td-alloc, td-draw, td-keyboard, td-encoding, td-coverage, td-pixels, td-font, td-math and td-std, and itself
-/// (with its test-only compositor harness); the binary is linked
+/// (with its test-only compositor harness, and td-vtpm and its td-primitives,
+/// the TPM td-secret's `#[path]` oracles run against in its tests). Cargo
+/// resolves the root package's dev-dependencies even to build, so those
+/// trees are staged too, with td-fs, whose fixture guard its tests mount by
+/// `#[path]`; the binary is linked
 /// fully static, as every td-owned program on the image, so the system tree's
 /// `/bin/td-portal` needs no loader.
 ///
@@ -52,6 +56,9 @@ pub fn recipe() -> Recipe {
             "td-tpm",
             "td-fido",
             "td-test-compositor",
+            "td-vtpm",
+            "td-primitives",
+            "td-fs",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])
@@ -94,6 +101,9 @@ mod tests {
                 "td-tpm".to_string(),
                 "td-fido".to_string(),
                 "td-test-compositor".to_string(),
+                "td-vtpm".to_string(),
+                "td-primitives".to_string(),
+                "td-fs".to_string(),
             ])
         );
         assert_eq!(recipe.cargo_subdir.as_deref(), Some("td-portal"));
@@ -103,6 +113,24 @@ mod tests {
         // No fetch pin: the bytes are the committed trees, pinned by the
         // compiled seed-digest table.
         assert!(crate::source_pins::by_key("td-portal-source").is_none());
+    }
+
+    /// The trees td-portal's build reads are exactly the ones staged:
+    /// Cargo resolves td-portal's own dev-dependencies, though no
+    /// dependency's, even for `cargo build`, and every file the compiled crates
+    /// name by a literal `#[path]` or `include` macro, test code included,
+    /// lies in td-portal or a staged tree, and every staged tree is reached.
+    #[test]
+    fn the_staged_trees_are_the_closure_its_files_name() {
+        let (mut trees, mounts) = crate::source_closure::cargo_trees_named(&["td-portal"]);
+        assert!(mounts > 10, "{mounts}");
+        trees.remove("td-portal");
+        let staged: std::collections::BTreeSet<String> = recipe()
+            .local_source_trees
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        assert_eq!(trees, staged);
     }
 
     #[test]

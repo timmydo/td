@@ -342,8 +342,9 @@ If verification and cleanup both fail, the returned diagnostic includes
 both failures.
 
 The command profile supports TPM2_VerifySignature (0x177), as implemented
-by the pinned emulator and existing TPM 2.0 devices. TPM library revision
-185 deprecates it in favor of newer digest/sequence verification commands
+by td-vtpm, the swtpm the QEMU oracles attach and existing TPM 2.0
+devices. TPM library revision 185 deprecates it in favor of newer
+digest/sequence verification commands
 ([TCG command specification](https://trustedcomputinggroup.org/wp-content/uploads/Trusted-Platform-Module-2.0-Library-Part-3_Commands-V185-RC4_12Dec2025.pdf)).
 An unsupported command fails closed; this prerequisite does not claim
 support for a device that omits it. The consumers below separately validate CTAP CBOR, the enrolled
@@ -355,7 +356,7 @@ writes consume this transport under the contracts below.
 Tests cover report boundaries, literal wire encoding, sequence and channel
 substitution, keepalive state, initialization binding, malformed TPM Names
 and tickets, and cleanup failures. The target recipe compiles and runs the
-ordinary crate tests with td's Rust toolchain. The explicit
+ordinary crate tests with td's Rust toolchain. The
 `emulator_es256` oracle uses an independently generated OpenSSL P-256
 signature fixture, rejects changed public coordinates, digest and signature
 components, and repeats verification beyond the TPM transient-slot count.
@@ -601,7 +602,7 @@ The profile follows [CTAP 2.3 sections 6.2 and 8](https://fidoalliance.org/specs
 and [WebAuthn authenticator data](https://www.w3.org/TR/webauthn-3/#sctn-authenticator-data).
 Tests exercise independent literal request bytes, every truncation, canonical
 encoding and resource boundaries, identity/flag/extension substitutions, and
-DER/COSE rejection. An opt-in pinned TPM emulator test accepts a separately
+DER/COSE rejection. A TPM emulator test on td-vtpm accepts a separately
 OpenSSL-signed assertion and rejects changed client data, extension bytes and
 signature bytes. Only public fixture material is committed; OpenSSL is not a
 test dependency. This is a software protocol oracle, not a physical-token or
@@ -661,7 +662,7 @@ credential write; those consumers must perform the atomic policy cutover.
 The profile follows [CTAP 2.3 sections 6.1, 6.2 and 6.4](https://fidoalliance.org/specs/fido-v2.3-ps-20260226/fido-client-to-authenticator-protocol-v2.3-ps-20260226.html).
 Ordinary tests exercise policy refusal, negotiation defaults and limits,
 recovery exclusion, all authenticator-data truncations and substituted fields.
-An explicit pinned-emulator oracle uses the independent public OpenSSL fixture
+A td-vtpm oracle uses the independent public OpenSSL fixture
 to prove that enrollment requires the returned key and fresh proof challenge.
 
 ## TPM binding for enrollment metadata
@@ -712,7 +713,7 @@ Until publication completes, the old record must remain usable. Publishing
 new metadata alone would make the old child unloadable and lose the store.
 The current root/TPM/measurement trust boundary is unchanged.
 
-An opt-in pinned emulator oracle proves original-metadata release, changed
+A td-vtpm oracle proves original-metadata release, changed
 metadata-plus-envelope refusal, stripped-wrapper refusal, UID substitution
 refusal, restart persistence, and changed-PCR refusal. Ordinary tests cover
 complete codec bounds, metadata mismatch before any TPM I/O, exact primary
@@ -769,7 +770,7 @@ and request buffers are cleared on drop on a best-effort basis.
 
 Ordinary tests pin independent literal encoding and a Python hashlib
 binding vector, all truncations and record bounds, and malformed or
-ambiguous recovery records. The pinned-emulator oracle enrolls two
+ambiguous recovery records. The td-vtpm oracle enrolls two
 independently OpenSSL-signed public fixtures, releases through either role,
 and refuses changed challenges/signatures, the wrong role's key, removed
 recovery, substituted metadata plus envelope digest, and another UID.
@@ -824,7 +825,7 @@ also refuses automatic retry and requires explicit repair. This is missing-
 record protection, not an authenticated history marker: the credential
 service is trusted, and whole-store substitution retains the rollback limit.
 
-The pinned-emulator migration oracle starts with a locked TPM-only store,
+The td-vtpm migration oracle starts with a locked TPM-only store,
 converts two application records without a runtime release, reopens the
 published token store, and proves that both enrolled roles recover the
 original credentials. The old master cannot decrypt the new records. Failed
@@ -865,7 +866,7 @@ retain their existing limits. The token assertion is checked by td-owned
 software before TPM unseal, not by a TPM policy that understands FIDO.
 
 Ordinary fixtures cover atomic rotation, failed roundtrip preservation,
-complete format bounds and wrong-UID/version refusal. The pinned TPM
+complete format bounds and wrong-UID/version refusal. The td-vtpm
 emulator seals and reopens an actual encrypted store, releases it through
 both independently signed public token fixtures, and rejects changed
 signatures, another protector and changed PCRs while removing any prior
@@ -874,9 +875,38 @@ or trusted presentation demonstration.
 
 ## TPM validation
 
-The optional host oracle uses upstream swtpm 0.10.1 and libtpms 0.10.2,
-compiled only for the host. They are not target artifacts, recipe tools or
-Cargo dependencies. Source archives and SHA-256 pins:
+The `emulator_` tests run with every `cargo test` against td's own TPM,
+td-vtpm, in process (a dev-dependency): each starts a newly
+manufactured TPM no other test shares, driven by the host's entropy and
+a clock that stands still, and never opens a hardware TPM. A restart is
+a power cycle, the TPM rebuilt from its saved state and started; it is
+orderly only after the test's own TPM2_Shutdown. The emulator helper
+lives in td-secret's test module over td-tpm's public client, which
+td-firstboot and td-portal also compile. td-secret's recipe, which
+compiles these tests with rustc and stages no td-vtpm, leaves the
+helper and its tests out with `--cfg td_secret_no_vtpm`.
+
+The emulator tests cover restart, changed PCRs, a different TPM,
+private-blob tampering, unmeasured-PCR refusal, and migration plus
+volatile release of a real encrypted store without persisting the new
+master in its store directory. What they show is that td-secret agrees
+with td-vtpm. That is evidence about a real TPM only as far as td-vtpm
+is faithful to one: it follows the reference implementation, libtpms,
+wherever td relies on its behaviour (td-vtpm/DESIGN.md). Filesystem
+fixtures cover volatile release, fingerprint mismatch, missing keys,
+metadata, stale temporary cleanup, failed unseal, root identity, core
+limits, compiled-out and in-memory swap. The fixture paths and
+ownership enter private helpers; production callers retain the fixed
+`/run` path and root checks. Ordinary tests also exercise malformed
+envelopes and replies, backend selection, failed enrollment, master
+rotation and interrupted cleanup.
+
+### The host swtpm
+
+The QEMU oracles that attach a TPM through swtpm use upstream swtpm
+0.10.1 and libtpms 0.10.2, compiled only for the host. They are not
+target artifacts, recipe tools or Cargo dependencies. Source archives
+and SHA-256 pins:
 
 - `https://codeload.github.com/stefanberger/swtpm/tar.gz/refs/tags/v0.10.1`
   `f8da11cadfed27e26d26c5f58a7b8f2d14d684e691927348906b5891f525c684`
@@ -892,33 +922,7 @@ target graph. A host distribution's build of the same releases (swtpm
 same way, outside every td artifact. The oracles check only swtpm's
 `--version` line; swtpm reports no libtpms release (its `--print-info`
 names the TPM specification and firmware date, not the library), so the
-libtpms version is the operator's to match and is unchecked. Put that
-swtpm first on `PATH` and run:
-
-```
-cargo test --frozen --manifest-path td-secret/Cargo.toml emulator_ -- --ignored
-```
-
-The ignored tests take the first `swtpm` on `PATH`, refuse one that is
-missing or not 0.10.1 quoting the version line it printed, create fresh
-emulator state and Unix sockets, and never open a hardware TPM. The
-emulator helper lives in td-secret's test module over td-tpm's public
-client, which td-firstboot and td-portal also compile. td-tpm's own
-oracle runs in process against td-vtpm (td-tpm/DESIGN.md), so these
-swtpm oracles are td's remaining evidence against the reference TPM.
-The ignored emulator tests cover restart, changed PCRs, a different
-TPM, private-blob tampering, unmeasured-PCR refusal, and migration
-plus volatile release of a real encrypted store
-without persisting the new master in its store directory. Filesystem
-fixtures cover volatile release, fingerprint mismatch, missing keys,
-metadata, stale temporary cleanup, failed unseal, root identity, core
-limits, compiled-out and in-memory swap. The fixture paths and ownership
-enter
-private helpers; production callers retain the fixed `/run` path and root
-checks. Ordinary tests also exercise malformed envelopes and replies,
-backend selection, failed enrollment, master rotation and interrupted
-cleanup. A normal cargo pass with those tests ignored is not TPM
-integration evidence.
+libtpms version is the operator's to match and is unchecked.
 
 ### TPM through the guest device
 
@@ -1598,7 +1602,7 @@ existing fixed root device surfaces. Tests inspect the actual recovery
 makeCredential CBOR exclusion list, prove separate session ownership, and
 cover empty, primary-only, primary-plus-recovery and ambiguous discovery.
 The test TPM accepts structurally valid verification packets as a wiring
-stand-in; the separate pinned-emulator oracles establish real signature
+stand-in; the separate td-vtpm oracles establish real signature
 verification. Fixtures additionally prove metadata refusal precedes the
 commit invitation and lost completion does not undo a completed publication.
 The root startup oracle's fourteen executions contain twelve distinct cases:
@@ -1720,7 +1724,7 @@ This operation neither publishes nor reads a session release, and does not
 change any existing runtime key. The authority owns cancellation and session
 cleanup policy. Master and derived-key buffers are cleared on every return
 after acquisition, subject to the existing best-effort erasure limitation.
-A pinned-swtpm oracle uses independently signed primary and recovery fixtures
+A td-vtpm oracle uses independently signed primary and recovery fixtures
 to change one record in a locked store, verifies the other record is byte
 identical, rejects invalid signatures without publication, and proves that
 neither a runtime key nor persistent plaintext was produced. Host structural

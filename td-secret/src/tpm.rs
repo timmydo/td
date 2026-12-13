@@ -320,10 +320,6 @@ pub(crate) mod tests {
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Write};
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-    use std::os::unix::net::UnixStream;
-    use std::path::{Path, PathBuf};
-    use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant};
     use td_tpm::{
         CREATE, CREATE_PRIMARY, FLUSH_CONTEXT, LOAD, NO_SESSIONS, OWNER, PASSWORD, PCR_READ,
         POLICY_COMMAND_CODE, POLICY_GET_DIGEST, POLICY_PCR, SEALED_ATTRIBUTES, SESSIONS,
@@ -451,82 +447,97 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) struct Socket(UnixStream);
-    impl Transport for Socket {
-        fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
-            self.0.write_all(command).map_err(|e| e.to_string())?;
-            let mut header = [0; 10];
-            self.0.read_exact(&mut header).map_err(|e| e.to_string())?;
-            let size = u32::from_be_bytes(header[2..6].try_into().unwrap()) as usize;
-            if !(10..=MAX_PACKET).contains(&size) {
-                return Err("invalid test TPM packet".into());
+    /// td's own TPM in process (td-vtpm/DESIGN.md): a TPM no other test
+    /// shares, driven by the host's entropy and a clock that stands still.
+    /// td-secret's recipe, which compiles these tests with rustc and stages
+    /// no td-vtpm, leaves it and its oracles out with `--cfg
+    /// td_secret_no_vtpm`.
+    #[cfg(not(td_secret_no_vtpm))]
+    mod emulator {
+        use super::super::Client;
+        use std::cell::RefCell;
+        use std::fs::File;
+        use std::io::Read;
+        use std::rc::Rc;
+        use td_tpm::Transport;
+        use td_vtpm::{Environment, Tpm, RESPONSE_MAX, STATE_MAX};
+
+        const STARTUP: u32 = 0x144;
+
+        struct Host;
+        impl Environment for Host {
+            fn random(&mut self, out: &mut [u8]) {
+                File::open("/dev/urandom")
+                    .and_then(|mut device| device.read_exact(out))
+                    .unwrap();
             }
-            let mut reply = header.to_vec();
-            reply.resize(size, 0);
-            self.0
-                .read_exact(&mut reply[10..])
-                .map_err(|e| e.to_string())?;
-            Ok(reply)
+
+            fn milliseconds(&mut self) -> u64 {
+                0
+            }
         }
-    }
-    pub(crate) struct Emulator {
-        child: Child,
-        socket: PathBuf,
-    }
-    impl Emulator {
-        pub(crate) fn start(state: &Path) -> Self {
-            std::fs::create_dir_all(state).unwrap();
-            let socket = state.join("socket");
-            let _ = std::fs::remove_file(&socket);
-            // The spawn searches PATH itself; NotFound is "not on PATH".
-            let version = match Command::new("swtpm").arg("--version").output() {
-                Ok(version) => version,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    panic!("swtpm not found on PATH; the oracle needs swtpm 0.10.1")
+
+        /// A transport into an emulator's TPM.
+        pub(crate) struct InProcess(Rc<RefCell<Tpm>>);
+        impl Transport for InProcess {
+            fn exchange(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
+                let mut response = [0; RESPONSE_MAX];
+                let len = self
+                    .0
+                    .borrow_mut()
+                    .execute(&mut Host, 0, command, &mut response);
+                Ok(response[..len].to_vec())
+            }
+        }
+
+        pub(crate) struct Emulator(Rc<RefCell<Tpm>>);
+        impl Emulator {
+            /// A newly manufactured TPM, started.
+            pub(crate) fn start() -> Self {
+                let emulator = Self(Rc::new(RefCell::new(Tpm::manufacture(&mut Host))));
+                emulator.startup();
+                emulator
+            }
+
+            fn startup(&self) {
+                let (_, out) = self
+                    .client()
+                    .0
+                    .call(STARTUP, &[], None, &[0, 0], false)
+                    .unwrap();
+                assert!(out.is_empty());
+            }
+
+            /// A power cycle: the TPM rebuilt from its non-volatile state
+            /// and started, its PCRs at reset. The cycle is orderly only
+            /// after the test's own TPM2_Shutdown.
+            pub(crate) fn restart(&self) {
+                {
+                    let mut tpm = self.0.borrow_mut();
+                    let mut state = [0; STATE_MAX];
+                    let len = tpm.save(&mut state).unwrap();
+                    *tpm = Tpm::restore(&state[..len]).unwrap();
                 }
-                Err(e) => panic!("swtpm --version: {e}"),
-            };
-            let stdout = String::from_utf8_lossy(&version.stdout);
-            assert!(
-                version.status.success() && stdout.starts_with("TPM emulator version 0.10.1,"),
-                "the swtpm on PATH is not swtpm 0.10.1: {stdout}"
-            );
-            let child = Command::new("swtpm")
-                .args(["socket", "--tpm2", "--tpmstate"])
-                .arg(format!("dir={},mode=0600", state.display()))
-                .arg("--server")
-                .arg(format!("type=unixio,path={}", socket.display()))
-                .args(["--flags", "not-need-init,startup-clear"])
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap();
-            let mut result = Self { child, socket };
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !result.socket.exists() {
-                assert!(result.child.try_wait().unwrap().is_none(), "swtpm exited");
-                assert!(Instant::now() < deadline, "swtpm startup timeout");
-                std::thread::sleep(Duration::from_millis(10));
+                self.startup();
             }
-            result
-        }
-        pub(crate) fn client(&self) -> Client<Socket> {
-            let socket = UnixStream::connect(&self.socket).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            socket
-                .set_write_timeout(Some(Duration::from_secs(10)))
-                .unwrap();
-            Client::new(Socket(socket))
-        }
-        pub(crate) fn extend(&self, digest: &[u8; 32]) {
-            self.client().0.extend_pcr(7, digest).unwrap();
+
+            pub(crate) fn client(&self) -> Client<InProcess> {
+                Client::new(InProcess(self.0.clone()))
+            }
+
+            pub(crate) fn extend(&self, digest: &[u8; 32]) {
+                self.client().0.extend_pcr(7, digest).unwrap();
+            }
         }
     }
-    impl Drop for Emulator {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+    #[cfg(not(td_secret_no_vtpm))]
+    pub(crate) use emulator::{Emulator, InProcess};
+
+    /// A transport for a test whose TPM must never be reached.
+    pub(crate) struct NoIo(pub(crate) &'static str);
+    impl Transport for NoIo {
+        fn exchange(&mut self, _: &[u8]) -> Result<Vec<u8>, String> {
+            panic!("{}", self.0);
         }
     }
 
@@ -1076,12 +1087,6 @@ pub(crate) mod tests {
 
     #[test]
     fn bound_key_codec_rejects_truncation_and_mismatched_metadata_before_io() {
-        struct NoIo;
-        impl Transport for NoIo {
-            fn exchange(&mut self, _: &[u8]) -> Result<Vec<u8>, String> {
-                panic!("metadata mismatch reached TPM");
-            }
-        }
         let key = BoundKey {
             binding: [9; 32],
             key: SealedKey::decode(&fixture(1000)).unwrap(),
@@ -1104,22 +1109,15 @@ pub(crate) mod tests {
             BoundKey::decode(&oversized).err().unwrap(),
             "oversized bound TPM key"
         );
-        assert!(Client::new(NoIo).unseal_bound(&key, &[8; 32]).is_err());
+        assert!(Client::new(NoIo("metadata mismatch reached TPM"))
+            .unseal_bound(&key, &[8; 32])
+            .is_err());
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
+    #[cfg(not(td_secret_no_vtpm))]
     fn emulator_metadata_binding_survives_restart_and_refuses_substitution() {
-        struct Directory(PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = std::env::temp_dir().join(format!("td-bound-key-oracle-{}", std::process::id()));
-        assert!(!root.exists());
-        let _directory = Directory(root.clone());
-        let emulator = Emulator::start(&root);
+        let emulator = Emulator::start();
         emulator.extend(&[7; 32]);
         let original = crypto::digest(b"test token metadata: primary A, recovery B, uid 1000");
         let key = emulator
@@ -1155,17 +1153,16 @@ pub(crate) mod tests {
             emulator.client().unseal_bound(&key, &original).unwrap(),
             [0x34; 32]
         );
-        drop(emulator);
-        let restarted = Emulator::start(&root);
-        restarted.extend(&[7; 32]);
+        // A power cut, not an orderly shutdown: the seeds survive it.
+        emulator.restart();
+        emulator.extend(&[7; 32]);
         let key = BoundKey::decode(&bytes).unwrap();
         assert_eq!(
-            restarted.client().unseal_bound(&key, &original).unwrap(),
+            emulator.client().unseal_bound(&key, &original).unwrap(),
             [0x34; 32]
         );
-        restarted.extend(&[8; 32]);
-        assert!(restarted.client().unseal_bound(&key, &original).is_err());
-        drop(restarted);
+        emulator.extend(&[8; 32]);
+        assert!(emulator.client().unseal_bound(&key, &original).is_err());
     }
 
     fn es256_fixture() -> [[u8; 32]; 5] {
@@ -1183,11 +1180,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
+    #[cfg(not(td_secret_no_vtpm))]
     fn emulator_es256_verifies_mutations_and_retires_handles() {
-        let root = std::env::temp_dir().join(format!("td-es256-oracle-{}", std::process::id()));
-        assert!(!root.exists());
-        let emulator = Emulator::start(&root);
+        let emulator = Emulator::start();
         let mut client = emulator.client();
         let [x, y, digest, r, s] = es256_fixture();
         for _ in 0..16 {
@@ -1204,18 +1199,12 @@ pub(crate) mod tests {
             );
             assert_eq!(client.0.owned_handles(), 0);
         }
-        drop(client);
-        drop(emulator);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
+    #[cfg(not(td_secret_no_vtpm))]
     fn emulator_seals_reboots_and_refuses_changed_platform_or_tpm() {
-        let root = std::env::temp_dir().join(format!("td-tpm-oracle-{}", std::process::id()));
-        assert!(!root.exists());
-        let state = root.join("first");
-        let emulator = Emulator::start(&state);
+        let emulator = Emulator::start();
         let pcrs = Pcrs::parse("7").unwrap();
         assert!(
             emulator.client().seal(1000, pcrs, &[42; 32]).is_err(),
@@ -1244,8 +1233,7 @@ pub(crate) mod tests {
             .0
             .call(0x145, &[], None, &0u16.to_be_bytes(), false)
             .unwrap();
-        drop(emulator);
-        let emulator = Emulator::start(&state);
+        emulator.restart();
         emulator.extend(&[9; 32]);
         assert_eq!(emulator.client().unseal(&sealed).unwrap(), [42; 32]);
         emulator.extend(&[8; 32]);
@@ -1253,15 +1241,12 @@ pub(crate) mod tests {
             emulator.client().unseal(&sealed).is_err(),
             "changed PCR released key"
         );
-        let other = Emulator::start(&root.join("other"));
+        let other = Emulator::start();
         other.extend(&[9; 32]);
         assert!(
             other.client().unseal(&sealed).is_err(),
             "different TPM released key"
         );
-        drop(other);
-        drop(emulator);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn vm_guard(case: &str) {
@@ -1392,9 +1377,10 @@ pub(crate) mod tests {
     }
 }
 
-/// td-fido's codecs over this TPM verification, on the swtpm emulator:
+/// td-fido's codecs over this TPM verification, on td-vtpm in process:
 /// the independent OpenSSL assertion fixture both tests sign with.
 #[cfg(test)]
+#[cfg(not(td_secret_no_vtpm))]
 mod assertions {
     use super::super::fido_cbor::{self as cbor, Encoder, Value};
     use super::super::fido_ctap::{AssertionRequest, Es256PublicKey, RP_ID};
@@ -1421,7 +1407,6 @@ mod assertions {
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
     fn emulator_assertion_binds_challenge_extensions_and_signature() {
         // Independently signed using host OpenSSL 3.5.7; no private key or runtime dependency.
         let key = Es256PublicKey::from_cose(&cose()).unwrap();
@@ -1429,9 +1414,7 @@ mod assertions {
         let auth = hex("34e2ef54cd9003d2930734cfb0402ccab6a44dcb5024fc367878c413c78ce2dd8100000007a16b6372656450726f7465637401");
         let signature = hex("3045022100fcd359f2e59ed2e63367ec882724beae6d78fd876d9208b9ec0900b4114aa98c02205c58e5c6d917e85e879fed77b43f0b73cf4394eb1caadb657855e362e541b4f7");
         let client: [u8; 32] = client.try_into().unwrap();
-        let root = std::env::temp_dir().join(format!("td-ctap-oracle-{}", std::process::id()));
-        assert!(!root.exists());
-        let emulator = Emulator::start(&root);
+        let emulator = Emulator::start();
         let mut tpm = emulator.client();
         let response = |auth: &[u8], sig: &[u8]| {
             let mut out = Encoder::new();
@@ -1470,9 +1453,6 @@ mod assertions {
             .unwrap()
             .verify(&changed, &key, &mut tpm)
             .is_err());
-        drop(tpm);
-        drop(emulator);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn standard() -> Info {
@@ -1521,25 +1501,8 @@ mod assertions {
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
     fn emulator_enrollment_requires_fresh_proof_under_the_created_key() {
-        struct Directory(std::path::PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = std::env::temp_dir().join(format!(
-            "td-enrollment-oracle-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        assert!(!root.exists());
-        let _directory = Directory(root.clone());
-        let emulator = Emulator::start(&root);
+        let emulator = Emulator::start();
         let mut tpm = emulator.client();
         let client: [u8; 32] =
             hex("f3ad24f2731ea324507944e3ae1b9a172f14eaac6a57e004788390dc14a4c7ca")

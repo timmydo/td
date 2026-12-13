@@ -3881,24 +3881,23 @@ pub(crate) mod tests {
         ));
     }
 
-    /// The `Tpm` trait's td-tpm operations against the pinned swtpm: a
+    /// The `Tpm` trait's td-tpm operations against td-vtpm: a
     /// tpm-pin seal under the recorded primary passes the chain check, a
     /// wrong PIN is counted, the right one releases, the lockout's take,
     /// parameters, reset and proof hold under L and refuse another, and
     /// after the cap the post-cap check's PolicyPCR is refused with
     /// nothing loaded.
     #[test]
-    #[ignore = "needs the pinned swtpm 0.10.1 on PATH"]
     fn emulator_protected_operations() {
-        use crate::tests::emulator::{fresh_state, Emulator, Socket};
-        struct Swtpm(Emulator);
-        impl Tpm for Swtpm {
-            type Transport = Socket;
-            fn open(&mut self) -> Result<Client<Socket>, String> {
+        use crate::tests::emulator::{Emulator, InProcess};
+        struct Vtpm(Emulator);
+        impl Tpm for Vtpm {
+            type Transport = InProcess;
+            fn open(&mut self) -> Result<Client<InProcess>, String> {
                 Ok(self.0.client())
             }
         }
-        let mut tpm = Swtpm(Emulator::start(&fresh_state("protected-release")));
+        let mut tpm = Vtpm(Emulator::start());
         tpm.0.client().extend_pcr(4, &[0x44; 32]).unwrap();
         tpm.0.client().extend_pcr(9, &[0x49; 32]).unwrap();
         let policy = observe_pin(&mut tpm.0.client(), PinPcrs::Selector).unwrap();

@@ -7,11 +7,16 @@ name = "td-fido"
 version = "0.1.0"
 
 [[package]]
+name = "td-primitives"
+version = "0.1.0"
+
+[[package]]
 name = "td-secret"
 version = "0.1.0"
 dependencies = [
  "td-fido",
  "td-tpm",
+ "td-vtpm",
 ]
 
 [[package]]
@@ -19,4 +24,11 @@ name = "td-tpm"
 version = "0.1.0"
 dependencies = [
  "td-fido",
+]
+
+[[package]]
+name = "td-vtpm"
+version = "0.1.0"
+dependencies = [
+ "td-primitives",
 ]

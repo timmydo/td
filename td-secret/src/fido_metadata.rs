@@ -377,7 +377,6 @@ impl<'a> Reader<'a> {
 pub(crate) mod tests {
     use super::*;
     use crate::fido_cbor::Encoder;
-    use crate::fido_enroll::MakeCredential;
 
     const PRIMARY: &str = concat!(
         "a5010203262001215820",
@@ -611,38 +610,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "requires the pinned swtpm 0.10.1 on PATH; never accesses hardware"]
+    #[cfg(not(td_secret_no_vtpm))]
     fn emulator_release_requires_signed_presence_and_the_sealed_enrollment() {
-        struct Directory(std::path::PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = std::env::temp_dir().join(format!(
-            "td-meta-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        assert!(!root.exists());
-        let _directory = Directory(root.clone());
-        let emulator = tpm::tests::Emulator::start(&root);
+        let emulator = tpm::tests::Emulator::start();
         emulator.extend(&[7; 32]);
-        let primary = MakeCredential::primary(info(), [1; 32], [2; 32])
+        let primary = crate::fido_enroll::MakeCredential::primary(info(), [1; 32], [2; 32])
             .unwrap()
             .proof(&made(7, PRIMARY), challenge())
             .unwrap()
             .verify(&signed(PRIMARY_SIGNATURE), &mut emulator.client())
             .unwrap();
-        let recovery = MakeCredential::recovery(info(), [3; 32], [4; 32], &primary)
-            .unwrap()
-            .proof(&made(8, SECOND), challenge())
-            .unwrap()
-            .verify(&signed(SECOND_SIGNATURE), &mut emulator.client())
-            .unwrap();
+        let recovery =
+            crate::fido_enroll::MakeCredential::recovery(info(), [3; 32], [4; 32], &primary)
+                .unwrap()
+                .proof(&made(8, SECOND), challenge())
+                .unwrap()
+                .verify(&signed(SECOND_SIGNATURE), &mut emulator.client())
+                .unwrap();
         assert!(Metadata::new(1000, &primary, Recovery::SecondToken(&primary)).is_err());
         let metadata = Metadata::new(1000, &primary, Recovery::SecondToken(&recovery)).unwrap();
         let key = emulator

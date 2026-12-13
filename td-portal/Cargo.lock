@@ -77,7 +77,12 @@ dependencies = [
  "td-test-compositor",
  "td-tpm",
  "td-ui",
+ "td-vtpm",
 ]
+
+[[package]]
+name = "td-primitives"
+version = "0.1.0"
 
 [[package]]
 name = "td-std"
@@ -105,4 +110,11 @@ dependencies = [
  "td-font",
  "td-keyboard",
  "td-pixels",
+]
+
+[[package]]
+name = "td-vtpm"
+version = "0.1.0"
+dependencies = [
+ "td-primitives",
 ]

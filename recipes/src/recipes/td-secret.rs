@@ -562,6 +562,9 @@ pub fn recipe() -> Recipe {
                 "td_tpm={root}/test-deps/libtd_tpm.rlib",
                 "--extern",
                 "td_fido={root}/test-deps/libtd_fido.rlib",
+                // The in-process TPM oracles need td-vtpm, which this build lacks.
+                "--cfg",
+                "td_secret_no_vtpm",
                 "--target",
                 "x86_64-unknown-linux-gnu",
                 "-C",

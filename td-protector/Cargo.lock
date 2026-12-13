@@ -35,6 +35,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-primitives"
+version = "0.1.0"
+
+[[package]]
 name = "td-protector"
 version = "0.1.0"
 dependencies = [
@@ -42,6 +46,7 @@ dependencies = [
  "td-json",
  "td-luks",
  "td-tpm",
+ "td-vtpm",
 ]
 
 [[package]]
@@ -53,4 +58,11 @@ name = "td-tpm"
 version = "0.1.0"
 dependencies = [
  "td-fido",
+]
+
+[[package]]
+name = "td-vtpm"
+version = "0.1.0"
+dependencies = [
+ "td-primitives",
 ]

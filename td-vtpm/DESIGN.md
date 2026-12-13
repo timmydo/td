@@ -11,8 +11,9 @@ presents it to UEFI guests (`td-vmm/DESIGN.md`, "UEFI boot"),
 boots the installed selector against it (td-install/DESIGN.md),
 td-secret's direct-boot guests and full system guest
 (`native-secret`, `native-secret-system`, td-secret/DESIGN.md) seal,
-measure and recover through it, and td-tpm's client oracle runs
-against it in process (td-tpm/DESIGN.md).
+measure and recover through it, and the TPM oracles of td-tpm,
+td-protector and td-secret run against it in process
+(td-tpm/DESIGN.md).
 It implements only the part of TPM 2.0 (TCG TPM 2.0 Library, Parts 1
 to 3) that td, its firmware and its kernel use, and answers anything
 else as unimplemented.
@@ -295,10 +296,13 @@ clears the record. `Startup` after a non-orderly shutdown with the
 record set counts one failure, so a power cut cannot hide a failure
 that had not reached the state; as in the reference's `DAStartup`, it
 counts nothing when `recoveryTime` is zero or the counter is already
-at its limit. libtpms is the reference implementation: td-protector's
-and td-secret's remaining swtpm oracles run on it, and td-tpm's oracle
-expectations were written against it, so those expectations carry
-over.
+at its limit. libtpms is the reference implementation: the oracle
+expectations of td-tpm, td-protector and td-secret were written against
+it under swtpm, so those expectations carry over, with one exception.
+A sealed object's private area is td-vtpm's own layout ("Objects"),
+which derives its IV rather than storing one: 140 bytes for a tpm-pin
+object where libtpms writes 158, and td-protector's oracle pins td-vtpm's
+size. No oracle in the tree now runs against libtpms itself.
 
 **Signatures.** `LoadExternal` takes an empty private area, a P-256
 signing key's public area with its point, and `TPM_RH_NULL`; another

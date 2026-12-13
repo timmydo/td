@@ -227,9 +227,12 @@ unique). Its private area follows the TCG reference layout every
 commercial TPM derives from: an integrity HMAC (2 + 32 bytes), an IV
 (2 + 16) and the encrypted sensitive area (106: its size, type, a
 32-byte authValue, a 32-byte seed and the 32-byte secret), 158 bytes,
-which the pinned swtpm also writes. A TPM whose object exceeds either
-bound is refused at the seal, before the cap and before any keyslot is
-added or header written, and is a TPM unusable for td: the FIDO2 shape
+which libtpms writes (no oracle in the tree runs against libtpms now,
+so that figure is no longer measured); td-vtpm, which derives its IV,
+writes 140.
+A TPM whose object exceeds either bound is refused at the seal, before
+the cap and before any keyslot is added or header written, and is a
+TPM unusable for td: the FIDO2 shape
 and the recovery key remain, as for one without a SHA-256 bank, and
 tests pin that ordering. If a later measurement leaves less than 1 KiB,
 a bound or the token counts shrink in that commit, amending this

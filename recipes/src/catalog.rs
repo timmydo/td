@@ -762,6 +762,7 @@ mod tests {
                 "td-ui",
                 "td-url",
                 "td-util",
+                "td-vtpm",
                 "td-web",
                 "td-webp",
                 "td-woff",

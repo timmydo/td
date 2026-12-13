@@ -87,6 +87,9 @@ mod sys;
 #[cfg(test)]
 #[path = "../../td-fs/src/temp_dir.rs"]
 mod temp_dir;
+// The name td-secret's `#[path]` store tests use for that guard.
+#[cfg(test)]
+use temp_dir as test_temp;
 #[path = "../../td-secret/src/tpm.rs"]
 #[allow(
     dead_code,
