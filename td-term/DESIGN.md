@@ -207,7 +207,8 @@ The model's `new_in` admits the primary history and both grids under
 a caller reservation policy. The terminal cannot be cloned, so history
 retains that spare capacity. `resize_in` reserves both replacements
 before either screen, its saved cursors or its history changes. Both
-return `GridError` on refusal. The String wrappers return an empty
+return `GridError` on refusal. `row_text_in` validates the row before
+reserving four bytes per cell for UTF-8. The String wrappers return an empty
 error on storage refusal. A reset reuses the tab stops' storage.
 
 Exceeding a syntactic ceiling transitions to a sink state that consumes through

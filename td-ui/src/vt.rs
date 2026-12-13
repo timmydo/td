@@ -471,6 +471,8 @@ pub enum GridError {
     Empty,
     Dimensions(usize, usize),
     Limit(usize, usize),
+    Row(usize),
+    MissingCell(usize, usize),
     Storage,
 }
 
@@ -495,6 +497,16 @@ impl GridError {
             Self::Limit(rows, columns) => td_alloc::format_in(
                 &admission,
                 format_args!("terminal screen {rows}x{columns} exceeds the resource limit"),
+            )
+            .unwrap_or_default(),
+            Self::Row(row) => td_alloc::format_in(
+                &admission,
+                format_args!("terminal row {row} is out of bounds"),
+            )
+            .unwrap_or_default(),
+            Self::MissingCell(row, column) => td_alloc::format_in(
+                &admission,
+                format_args!("terminal cell {row},{column} is missing"),
             )
             .unwrap_or_default(),
             Self::Storage => String::new(),
@@ -1795,14 +1807,26 @@ impl Terminal {
     }
 
     pub fn row_text(&self, row: usize) -> Result<String, String> {
+        let admission = Alloc::UNLIMITED;
+        self.row_text_in(&admission, row)
+            .map_err(GridError::message)
+    }
+
+    /// Reserve room for one UTF-8 scalar per cell before copying the row.
+    pub fn row_text_in(
+        &self,
+        admission: &impl Reservations,
+        row: usize,
+    ) -> Result<String, GridError> {
         if row >= self.rows() {
-            return Err(format!("terminal row {row} is out of bounds"));
+            return Err(GridError::Row(row));
         }
-        let mut text = String::with_capacity(self.columns());
+        let mut text = String::new();
+        td_alloc::reserve_string_in(admission, &mut text, 4 * self.columns())?;
         for column in 0..self.columns() {
             let cell = self
                 .cell(row, column)
-                .ok_or_else(|| format!("terminal cell {row},{column} is missing"))?;
+                .ok_or(GridError::MissingCell(row, column))?;
             text.push(cell.scalar);
         }
         Ok(text)

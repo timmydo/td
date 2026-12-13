@@ -1697,6 +1697,19 @@ fn osc_refusal_preserves_complete_values_and_resynchronizes() {
 }
 
 #[test]
+fn a_row_of_four_byte_scalars_takes_one_reservation() {
+    let mut t = Terminal::new(1, 3).unwrap();
+    let blank = t.row_text_in(&Alloc::new(1), 0).unwrap();
+    assert!(blank.capacity() >= 4 * t.columns());
+    t.feed("🦀🦀🦀".as_bytes());
+    let none = Alloc::new(0);
+    assert_eq!(t.row_text_in(&none, 1), Err(GridError::Row(1)));
+    assert_eq!(t.row_text_in(&none, 0), Err(GridError::Storage));
+    assert_eq!(t.row_text_in(&Alloc::new(1), 0).unwrap(), "🦀🦀🦀");
+    assert_eq!(t.row_text(0).unwrap(), "🦀🦀🦀");
+}
+
+#[test]
 fn grid_refusal_keeps_both_screens_and_history() {
     let none = Alloc::new(0);
     assert_eq!(Terminal::new_in(&none, 0, 1), Err(GridError::Empty));
