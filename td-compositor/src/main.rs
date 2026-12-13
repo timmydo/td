@@ -3880,9 +3880,24 @@ pub struct MappedRegion {
             .split_once("\n    }\n")
             .unwrap()
             .0;
-        assert_eq!(occurrences(watch_check, "self.owed = true;"), 2);
-        assert_eq!(occurrences(input, ".owed = true"), 2);
+        // `owe` alone sets it, counting the suspend, and only that check
+        // calls it.
+        assert_eq!(occurrences(watch_check, "self.owe();"), 2);
+        assert_eq!(occurrences(input, "self.owe()"), 2);
+        assert_eq!(occurrences(input, ".owed = true"), 1);
+        assert!(input.contains(
+            "    fn owe(&mut self) {\n        if !self.owed {\n            \
+             self.resumes = self.resumes.saturating_add(1);\n        }\n        \
+             self.owed = true;\n    }\n"
+        ));
         assert_eq!(occurrences(input, ".owed |="), 0);
+        // The runtime's gate samples the clocks: `holds` checks, the check
+        // samples while the answer locks, and the sample compares readings.
+        assert!(input.contains(
+            "    pub(crate) fn holds(&self) -> bool {\n        let owed = self.check();\n"
+        ));
+        assert!(check.ends_with("        watch.check();\n        watch.owed"));
+        assert!(watch_check.starts_with("        match self.sample() {\n"));
         // A reader gates each batch before routing it, and its teardown
         // before releasing what its device held.
         let reader = input
@@ -3914,6 +3929,39 @@ pub struct MappedRegion {
         assert!(runtime.contains(
             "        !self.scene.private_screen() && self.resume.as_ref().is_some_and(|resume| resume.holds())\n"
         ));
+        // The backend paints in one place, the repaint, which asks the
+        // gate first; the `resume-state` count reads resume detection
+        // after the gate and before the paint, and is charged after it.
+        assert_eq!(occurrences(runtime, "self.backend.paint("), 1);
+        assert_eq!(occurrences(runtime, "self.backend.paint_clipped("), 1);
+        assert_eq!(occurrences(runtime, "self.backend.begin_frame("), 0);
+        assert_eq!(occurrences(runtime, "self.backend.present("), 0);
+        assert_eq!(occurrences(runtime, "self.resume_frames.submitted("), 1);
+        let repaint = runtime
+            .split_once(
+                "    fn repaint_with_damage(&mut self, damage: Damage) -> Result<(), String> {\n",
+            )
+            .unwrap()
+            .1
+            .split_once("\n    }\n")
+            .unwrap()
+            .0;
+        let seen = "        let seen = (!self.scene.private_screen())\n            \
+                    .then(|| self.resume.as_ref().map(|resume| resume.seen()))\n            \
+                    .flatten();\n";
+        assert!(repaint.contains(seen));
+        let at = |needle: &str| repaint.find(needle).unwrap();
+        let order = [
+            "if self.resume_withholds() {",
+            seen,
+            "self.backend.paint_clipped(",
+            "self.backend.paint(",
+            "submission.inspect_err(|_| self.owed_clip = None)?;",
+            "self.resume_frames.submitted(seen);",
+        ];
+        for pair in order.windows(2) {
+            assert!(at(pair[0]) < at(pair[1]), "{pair:?}");
+        }
         // Resume detection exists in the paired profile alone.
         assert_eq!(occurrences(input, "Resume::new("), 1);
         assert!(input.contains("    let resume = attention_enabled.then(|| {\n"));

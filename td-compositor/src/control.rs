@@ -102,6 +102,10 @@ pub enum Request {
     /// Report whether the lock surface is up: `locked` or `unlocked`. What
     /// the session's removable-media watcher reads before it mounts.
     LockState,
+    /// Report resume detection's count: `resumes N frames M`, the
+    /// suspends this generation has seen and the client frames submitted
+    /// while the last one's lock was owed (td-compositor/DESIGN.md item 7).
+    ResumeState,
     Workspace(u8),
     Send(u8),
     Focus(Direction),
@@ -370,6 +374,10 @@ pub const USAGE: &[(&str, &str)] = &[
         "lock-state",
         "report whether the session is locked: locked or unlocked",
     ),
+    (
+        "resume-state",
+        "report the suspends seen and the client frames painted before the last one's lock",
+    ),
     ("workspace <1-9>", "show that workspace"),
     (
         "send <1-9>",
@@ -511,6 +519,7 @@ impl Request {
         let request = match verb {
             "layout" => Request::Layout,
             "lock-state" => Request::LockState,
+            "resume-state" => Request::ResumeState,
             "workspace" => Request::Workspace(workspace(words.next(), verb)?),
             "send" => send_request(&mut words, verb)?,
             "focus" => focus_request(&mut words, verb)?,
@@ -633,6 +642,7 @@ impl std::fmt::Display for Request {
         match *self {
             Request::Layout => out.write_str("layout"),
             Request::LockState => out.write_str("lock-state"),
+            Request::ResumeState => out.write_str("resume-state"),
             Request::Workspace(number) => write!(out, "workspace {number}"),
             Request::Send(number) => write!(out, "send {number}"),
             Request::Focus(direction) => write!(out, "focus {}", direction_word(direction)),
@@ -1259,6 +1269,15 @@ pub fn apply(runtime: &mut Runtime, request: Request) -> Result<Answer, String> 
             };
             return Ok(Answer::Report(format!("{state}\n")));
         }
+        Request::ResumeState => {
+            let (resumes, frames) = runtime.resume_state();
+            let report = crate::allocation::format_in(
+                &runtime.admission,
+                format_args!("resumes {resumes} frames {frames}\n"),
+            )
+            .map_err(|_| String::new())?;
+            return Ok(Answer::Report(report));
+        }
         Request::Capture | Request::Observe | Request::ObserveClient { .. } => {
             return Ok(Answer::CaptureDisabled);
         }
@@ -1471,6 +1490,9 @@ fn apply_parsed(
             handle_word(child),
             handle_word(root)
         ),
+        // A refused reservation's empty reason: the caller writes the
+        // fixed out-of-memory reply, allocating nothing more.
+        Err(error) if error.is_empty() => String::new(),
         Err(error) => format!("unavailable {error}\n"),
     }
 }
@@ -1677,7 +1699,12 @@ fn converse(
         return write_answer(&mut stream, b"unavailable out of memory\n", deadline);
     }
     let reply = apply_parsed(runtime, request, seat);
-    write_answer(&mut stream, reply.as_bytes(), deadline)
+    let reply = if reply.is_empty() {
+        &b"unavailable out of memory\n"[..]
+    } else {
+        reply.as_bytes()
+    };
+    write_answer(&mut stream, reply, deadline)
 }
 
 /// How long an application request waits for the authority worker's
@@ -1976,6 +2003,10 @@ pub fn ask_in(
         let answer = ask_bounded(admission, path, b"lock-state\n", REQUEST_LIMIT)?;
         return take_answer_body(answer, decode_lock_state);
     }
+    if request == Request::ResumeState {
+        let answer = ask_bounded(admission, path, b"resume-state\n", REQUEST_LIMIT)?;
+        return take_answer_body(answer, decode_resume_state);
+    }
     if let Some((verb, kind, _, _)) = request.grant_parts() {
         let answer = ask_bounded(admission, path, line.as_bytes(), GRANTS_LIMIT)?;
         return decode_grant_answer_in(admission, answer, kind, verb);
@@ -2213,6 +2244,25 @@ fn decode_lock_state(answer: &[u8]) -> Result<&str, ControlFailure> {
         Some(body @ ("locked\n" | "unlocked\n")) => Ok(body),
         Some(_) => Err(bad()),
         None => split_answer_body(text, false).and_then(|_| Err(bad())),
+    }
+}
+
+/// `resume-state`'s answer: `resumes N frames M` with two decimal
+/// counts, or the status.
+fn decode_resume_state(answer: &[u8]) -> Result<&str, ControlFailure> {
+    let bad = || ControlFailure::Unreachable("malformed resume-state reply".into());
+    let text = std::str::from_utf8(answer).map_err(|_| bad())?;
+    let Some(body) = text.strip_prefix("ok\n") else {
+        return split_answer_body(text, false).and_then(|_| Err(bad()));
+    };
+    let count = |word: &str| parse_counter(word).is_some();
+    let fields = body
+        .strip_suffix('\n')
+        .and_then(|line| line.strip_prefix("resumes "))
+        .and_then(|rest| rest.split_once(" frames "));
+    match fields {
+        Some((resumes, frames)) if count(resumes) && count(frames) => Ok(body),
+        _ => Err(bad()),
     }
 }
 
@@ -3077,6 +3127,7 @@ mod tests {
         let every = [
             Request::Layout,
             Request::LockState,
+            Request::ResumeState,
             Request::Workspace(1),
             Request::Workspace(9),
             Request::Send(4),
@@ -6636,5 +6687,83 @@ mod tests {
         assert!(decode_lock_state(b"ok\nunlocked\nlocked\n").is_err());
         assert!(decode_lock_state(b"ok\n").is_err());
         assert!(decode_lock_state(b"error no such request 'lock-state'; try 'help'\n").is_err());
+    }
+
+    /// Outside the paired profile no suspend is watched, so the count is
+    /// none of either; the reply is two decimal counts and nothing else.
+    #[test]
+    fn resume_state_reports_two_counts() {
+        let (runtime, _cleanup) = session(SurfaceKey {
+            client: 1,
+            object: 3,
+        });
+        assert_eq!(
+            Request::parse("resume-state").unwrap(),
+            Request::ResumeState
+        );
+        match apply(&mut runtime.lock().unwrap(), Request::ResumeState).unwrap() {
+            Answer::Report(report) => assert_eq!(report, "resumes 0 frames 0\n"),
+            _ => panic!("resume-state answers a report"),
+        }
+        assert_eq!(
+            decode_resume_state(b"ok\nresumes 1 frames 0\n").ok(),
+            Some("resumes 1 frames 0\n")
+        );
+        for bad in [
+            &b"ok\nresumes 1 frames 0"[..],
+            b"ok\nresumes 1 frames\n",
+            b"ok\nresumes -1 frames 0\n",
+            b"ok\nresumes 1 frames 0 extra\n",
+            b"ok\nresumes  1 frames 0\n",
+            b"ok\nresumes 01 frames 0\n",
+            b"ok\nresumes 1 frames 00\n",
+            b"ok\n",
+            b"ok\nresumes 1 frames 0\n\n",
+            b"ok\nresumes 18446744073709551616 frames 0\n",
+        ] {
+            assert!(
+                matches!(
+                    decode_resume_state(bad),
+                    Err(ControlFailure::Unreachable(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(decode_resume_state(b"ok\nresumes 18446744073709551615 frames 0\n").is_ok());
+        assert!(matches!(
+            decode_resume_state(b"error no such request 'resume-state'; try 'help'\n"),
+            Err(ControlFailure::Refused(_))
+        ));
+        // Over the socket: the line td-ctl writes and the body it keeps.
+        let dir = crate::temp_dir::TempDir::new_in(Path::new("/tmp"), "td-ctl-resume").unwrap();
+        let socket = dir.join("control");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut got = vec![0; b"resume-state\n".len()];
+                stream.read_exact(&mut got).unwrap();
+                assert_eq!(got, b"resume-state\n");
+                stream.write_all(b"ok\nresumes 2 frames 0\n").unwrap();
+            });
+            assert_eq!(
+                ask_in(
+                    &crate::allocation::Alloc::UNLIMITED,
+                    &socket,
+                    Request::ResumeState
+                )
+                .unwrap(),
+                "resumes 2 frames 0\n"
+            );
+        });
+        // A refused reply allocation answers the fixed out-of-memory line.
+        runtime.lock().unwrap().admission = crate::allocation::Alloc::new(0);
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client.write_all(b"resume-state\n").unwrap();
+        let policy = crate::allocation::Alloc::UNLIMITED;
+        converse(&policy, server, &runtime, None, false, None).unwrap();
+        let mut body = String::new();
+        client.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "unavailable out of memory\n");
     }
 }

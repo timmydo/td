@@ -2484,11 +2484,21 @@ struct Watch {
     baseline: Option<Reading>,
     /// A suspend was seen, and its lock is not yet made.
     owed: bool,
+    /// Suspends seen this generation: each one that made `owed` true.
+    resumes: u64,
     /// The monitor is asked to check now.
     woken: bool,
 }
 
 impl Watch {
+    /// A suspend was seen: its lock is owed, and a new one is counted.
+    fn owe(&mut self) {
+        if !self.owed {
+            self.resumes = self.resumes.saturating_add(1);
+        }
+        self.owed = true;
+    }
+
     /// One sample, retaken while its monotonic reads are too far apart.
     fn sample(&mut self) -> Result<Reading, String> {
         for _ in 0..SAMPLE_RETAKES {
@@ -2512,14 +2522,14 @@ impl Watch {
                     let boot = reading.boot.saturating_sub(baseline.boot);
                     let awake = reading.monotonic.saturating_sub(baseline.monotonic);
                     if boot.saturating_sub(awake) > RESUME_GAP {
-                        self.owed = true;
+                        self.owe();
                     }
                 }
                 self.baseline = Some(reading);
             }
             Err(error) => {
                 if self.baseline.take().is_some() {
-                    self.owed = true;
+                    self.owe();
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "td-compositor: resume check unverifiable, locking: {error}"
@@ -2554,6 +2564,7 @@ impl Resume {
                 clocks,
                 baseline: None,
                 owed: false,
+                resumes: 0,
                 woken: false,
             }),
             wake: Condvar::new(),
@@ -2635,6 +2646,14 @@ impl Resume {
             self.wake.notify_one();
         }
         owed
+    }
+
+    /// Whether a suspend's lock is owed and how many suspends this
+    /// generation has seen, as last checked: read without sampling, so a
+    /// paint below the runtime's gate can ask without moving the check.
+    pub(crate) fn seen(&self) -> (bool, u64) {
+        let watch = self.watch();
+        (watch.owed, watch.resumes)
     }
 
     /// Waits out the monitor's period, or until a repaint wakes it.
@@ -17272,7 +17291,37 @@ mod tests {
             if *locks {
                 assert!(seat.glass() == seat.lock_surface());
             }
+            // `resume-state`: the suspend seen, and the held frame and the
+            // lock's own paint not counted.
+            assert_eq!(
+                seat.runtime.lock().unwrap().resume_state(),
+                if *locks { (1, 0) } else { (0, 0) },
+                "{state:?}"
+            );
         }
+    }
+
+    /// A suspend is counted once however often it is checked while its
+    /// lock is owed, and the next suspend is counted as another.
+    #[test]
+    fn each_suspend_is_counted_once() {
+        let seat = LockedSeat::open(&[]);
+        seat.login.answer(&root_answer(STATES[0].0)).unwrap();
+        assert!(STATES[0].1, "the first state locks");
+        let (resume, clocks) = seat.resume();
+        assert!(!resume.check());
+        assert_eq!(resume.seen(), (false, 0));
+        clocks.suspend(Duration::from_secs(3));
+        assert!(resume.check());
+        clocks.suspend(Duration::from_secs(3));
+        assert!(resume.check());
+        assert_eq!(resume.seen(), (true, 1));
+        made(&resume);
+        assert_eq!(resume.seen(), (false, 1));
+        assert_eq!(seat.runtime.lock().unwrap().resume_state(), (1, 0));
+        clocks.suspend(Duration::from_secs(3));
+        assert!(resume.check());
+        assert_eq!(seat.runtime.lock().unwrap().resume_state(), (2, 0));
     }
 
     /// Polls `done` for up to five seconds, answering how long it took.

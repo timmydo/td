@@ -849,6 +849,46 @@ impl PointerFailures {
     }
 }
 
+/// The client frames submitted while a suspend's lock was owed, counted
+/// per suspend (td-compositor/DESIGN.md item 7). Each call takes resume
+/// detection's `(owed, suspends seen)`, or none outside the paired
+/// profile, and a newer suspend starts the count again.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ResumeFrames {
+    /// The suspend the count is for.
+    resume: u64,
+    frames: u64,
+}
+
+impl ResumeFrames {
+    fn catch_up(&mut self, resumes: u64) {
+        if resumes != self.resume {
+            *self = Self {
+                resume: resumes,
+                frames: 0,
+            };
+        }
+    }
+
+    /// A public paint reached the backend.
+    fn submitted(&mut self, seen: Option<(bool, u64)>) {
+        if let Some((owed, resumes)) = seen {
+            self.catch_up(resumes);
+            if owed {
+                self.frames = self.frames.saturating_add(1);
+            }
+        }
+    }
+
+    /// The suspends seen and the last one's count.
+    fn state(&mut self, seen: Option<(bool, u64)>) -> (u64, u64) {
+        if let Some((_, resumes)) = seen {
+            self.catch_up(resumes);
+        }
+        (self.resume, self.frames)
+    }
+}
+
 pub struct Runtime {
     pub(crate) admission: crate::allocation::Alloc,
     desktop: crate::desktop::Seat,
@@ -1016,6 +1056,10 @@ pub struct Runtime {
     /// Resume detection, which a repaint that could show a client asks
     /// first (td-compositor/DESIGN.md item 7); the paired profile's alone.
     resume: Option<Arc<crate::input::Resume>>,
+    /// Client frames submitted while the last suspend's lock was owed,
+    /// and which suspend they count for: the guard behind "no new client
+    /// frame between the resume and the lock" (`resume-state`).
+    resume_frames: ResumeFrames,
     /// A compound-surface commit holds the runtime lock across every scene
     /// mutation and settles once. Calls made inside it record what they owe
     /// here instead of exposing a parent frame before its synchronized
@@ -1322,6 +1366,7 @@ impl Runtime {
             plane_shows: None,
             pointer_free_since: None,
             resume: None,
+            resume_frames: ResumeFrames::default(),
             compound_settle: None,
             application_ready: None,
             client_resources: BTreeMap::new(),
@@ -2493,6 +2538,13 @@ impl Runtime {
             (Damage::Unknown, Some(region)) if self.scene.clip_allowed() => Some(region),
             _ => None,
         };
+        // Below the gate above, so a client frame that escaped it is
+        // counted; read before the paint, so a suspend that begins during
+        // it is not charged to it. A private screen, the lock surface or
+        // the attention screen, shows no client, so it is not counted.
+        let seen = (!self.scene.private_screen())
+            .then(|| self.resume.as_ref().map(|resume| resume.seen()))
+            .flatten();
         let submission = match clip {
             Some(region) => self.backend.paint_clipped(&self.scene, &region),
             None => self.backend.paint(&self.scene, damage),
@@ -2500,6 +2552,7 @@ impl Runtime {
         // A paint that failed may have left its target half drawn.
         let submission = submission.inspect_err(|_| self.owed_clip = None)?;
         self.owed_clip = Some(DamageRegion::default());
+        self.resume_frames.submitted(seen);
         #[cfg(test)]
         if clip.is_some() {
             self.clipped_paints = self.clipped_paints.saturating_add(1);
@@ -4767,6 +4820,14 @@ impl Runtime {
     /// chord opens a login unlock instead of the menu.
     pub(crate) fn session_locked(&self) -> bool {
         self.scene.locked()
+    }
+
+    /// `resume-state`'s answer: the suspends this generation has seen and
+    /// the client frames submitted while the last one's lock was owed,
+    /// which item 7 says is none.
+    pub(crate) fn resume_state(&mut self) -> (u64, u64) {
+        let seen = self.resume.as_ref().map(|resume| resume.seen());
+        self.resume_frames.state(seen)
     }
 
     /// The generation's first paint (td-login/TOKEN-LOGIN.md, "Session
@@ -8913,6 +8974,30 @@ mod tests {
     use std::sync::mpsc::TryRecvError;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Only a public paint submitted while a lock is owed counts, each
+    /// suspend starts its own count, and without resume detection nothing
+    /// is counted.
+    #[test]
+    fn resume_frames_count_owed_paints_per_suspend() {
+        let mut frames = ResumeFrames::default();
+        frames.submitted(None);
+        assert_eq!(frames.state(None), (0, 0));
+        frames.submitted(Some((false, 0)));
+        assert_eq!(frames.state(Some((false, 0))), (0, 0));
+        // A suspend is seen: the count is for it, from zero.
+        assert_eq!(frames.state(Some((true, 1))), (1, 0));
+        frames.submitted(Some((true, 1)));
+        frames.submitted(Some((true, 1)));
+        // The lock made: later paints are not counted, the count stays.
+        frames.submitted(Some((false, 1)));
+        assert_eq!(frames.state(Some((false, 1))), (1, 2));
+        // The next suspend counts again from zero, even unread in between.
+        frames.submitted(Some((true, 2)));
+        assert_eq!(frames.state(Some((false, 2))), (2, 1));
+        assert_eq!(frames.state(Some((false, 3))), (3, 0));
+    }
+
     const APPLICATION_CONTENT_RGBS: [[u8; 3]; 2] = [[0xff, 0x00, 0xff], [0x00, 0xff, 0x00]];
 
     struct Cleanup(PathBuf);

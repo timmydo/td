@@ -6086,8 +6086,13 @@ the lock surface (td-login/TOKEN-LOGIN.md, "Session lock") is up, on the
 same admission as `layout`; a session that never locks answers
 `unlocked`. The session's removable-media watcher reads it before it
 mounts (td-disks/DESIGN.md, "Removable media"), and `td-ctl` accepts
-only those two words. Disposable `headless`
-sessions also offer separately enabled input and public capture, specified in
+only those two words. `resume-state` answers `resumes N frames M` on
+the same admission: the suspends resume detection has seen in this
+generation and the public paints submitted while the last one's lock
+was owed ("Session lock and login-key entry" item 7), both zero outside
+the paired profile; `td-ctl` accepts only that line. Disposable
+`headless` sessions also offer separately enabled input and public
+capture, specified in
 [AUTOMATION.md](AUTOMATION.md). Neither grant can be enabled by a request or
 reach physical-origin trusted attention.
 
@@ -8903,7 +8908,12 @@ excluded from every selection, confirmation and field below.
    the first check, and the output watchdog's recovery of a stalled flip
    sets the last submitted buffer again. Neither carries a frame
    composed after the suspend, though either may be one that had not
-   yet reached glass before it.
+   yet reached glass before it. The runtime counts the public paints it
+   submits to the backend while a suspend's lock is owed, below the
+   gate that withholds them, starting from zero at each suspend
+   detection sees; `resume-state` ("Control channel") reports the
+   generation's suspends and the last one's count, which this item says
+   is zero.
 
    This depends on `Instant` being `CLOCK_MONOTONIC` on Linux, which
    excludes suspended time; Rust documents whether `Instant` counts
