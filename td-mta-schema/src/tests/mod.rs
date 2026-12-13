@@ -4,6 +4,7 @@
 //! a model (tables, columns, defaults, named checks, keys, indexes,
 //! cascades), and the validated td-db tree.
 
+mod accounts;
 mod exec;
 mod hard;
 mod statements;

@@ -1,6 +1,7 @@
--- td-mta's statements, landing 4a: the shapes whose td-db form was
--- least certain, in two parts (the second from search on). Each names
--- the td-mta function and PostgreSQL it replaces. A PostgreSQL
+-- td-mta's statements: landing 4a's, the shapes whose td-db form was
+-- least certain, in two parts (the second from search on), then 4b's
+-- accounts, devices and configuration. Each names the td-mta function
+-- and PostgreSQL it replaces. A PostgreSQL
 -- publication (lock, receipt lookup, policy and
 -- device check, state compare, write) becomes a snapshot read of the
 -- queries here, the checks in td-mta, and one Txn whose first call is
@@ -1650,4 +1651,352 @@ command history_retire(after bytes(16)) for owner {
     let raised = update accounts set floor = sequence
         where id >= $after limit 256 returning id;
     return raised;
+}
+
+-- ---- accounts, devices and configuration (landing 4b) -------------------
+--
+-- The owner's administration (postgres_accounts, postgres_devices,
+-- postgres_configuration_store, postgres_selection and
+-- postgres_materials, reached through postgres_account_admin and the
+-- `td-mta postgres` verbs) and the audits of one account's usage
+-- (postgres_usage_audit, postgres_account_audit). Each PostgreSQL
+-- write here locked one row (the account or the selection FOR UPDATE),
+-- read its operation's receipt and wrote. Here td-mta reads the
+-- queries below in a snapshot, decides a retained operation's outcome
+-- from them as PostgreSQL decided it from the same rows (a matching
+-- row is its receipt), and otherwise sends one Txn of one command,
+-- whose guards hold what the snapshot decided. A refusal `stale` says
+-- the snapshot no longer holds: td-mta reads again and decides again,
+-- and finds what PostgreSQL's waiter found once the lock was its.
+-- These commands neither follow publish_begin nor write a mail row of
+-- an account that existed before them (account_create writes a new
+-- account's first rows at sequence 1), so gap 11's facade rule asks
+-- of them only that each be its Txn's one call. selection_publish's
+-- one later call is the service bindings' replacement, which the ACME
+-- and service-material landing ports. Each Txn carries an id its
+-- operation retains (the Inbox, device, revocation, version or
+-- selection operation id) as its op id, so an uncertain commit is
+-- settled by the engine's Resolve, where PostgreSQL's FOR SHARE waited
+-- out an in-flight COMMIT.
+
+-- postgres_schema::ledger's store epoch (`SELECT version,checksum,
+-- store_epoch FROM td_mta.schema_migrations ORDER BY version`), which
+-- every operation here compares with the epoch it was prepared under
+-- (Epoch). td-db's ledger numbers the versions (DESIGN.md 15); the
+-- epoch every PostgreSQL ledger row repeated is store_identity's row.
+query store_epoch() for frontend, receive, relay, migadu, acme, owner {
+    select epoch from store_identity where singleton = true
+}
+
+-- postgres_schema::migrate's install of a fresh epoch: the epoch, and
+-- the rows the migrations insert: postgres_selection.sql's `INSERT INTO
+-- td_mta.config_selection VALUES (true,decode('0000000000000000',
+-- 'hex'),NULL)`, postgres_runtime_barrier.sql's `VALUES(true,false)`,
+-- postgres_logs.sql's application_log_state `VALUES(true,1,0,0,0,0)`
+-- and postgres_queue_expiry.sql's queue_expiry_progress
+-- `VALUES(true,NULL)`. PostgreSQL refused an install over an existing
+-- schema (Exists).
+command store_install(epoch bytes(16)) for owner {
+    require none store_identity where singleton = true else conflict;
+    insert store_identity (singleton, epoch) values (true, $epoch);
+    insert config_selection (singleton, generation, version_id)
+        values (true, 0, null);
+    insert runtime_barrier (singleton, blocked) values (true, false);
+    insert application_log_state (singleton, next_id, window_ms, used,
+            suppressed, evicted)
+        values (true, 1, 0, 0, 0, 0);
+    insert queue_expiry_progress (singleton, published_at)
+        values (true, null);
+}
+
+-- postgres_accounts::publish's existing-account branch and inspect:
+-- `SELECT inbox FROM td_mta.account_bootstraps WHERE account=$1 LIMIT
+-- 2`.
+query account_bootstrap(account bytes(16))
+        for frontend, receive, relay, migadu, owner {
+    select inbox from account_bootstraps where account = $account
+}
+
+-- postgres_accounts::publish: `INSERT INTO td_mta.accounts (id,
+-- sequence,floor) VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING` at
+-- sequence 1 and floor 0, `INSERT INTO td_mta.account_usage
+-- VALUES($1,0,0,0,0,0)`, the Inbox (`INSERT INTO td_mta.mailboxes ..
+-- VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, format::row::INITIAL_INBOX's
+-- values, changed 1), its change (`INSERT INTO td_mta.changes ..
+-- VALUES ($1,$2,1,$3,1,$4)`: sequence 1, operation 1, kind 1 Mailbox,
+-- action 1 Created) and `INSERT INTO td_mta.account_bootstraps
+-- (account,inbox) VALUES ($1,$2)`. The conflict branch (an account
+-- there already: Ok with this Inbox's bootstrap, Conflict with
+-- another's, Exists with none) is td-mta's over account_state and
+-- account_bootstrap in the snapshot; an account created since is
+-- `stale`. A new account has no device, so this guards itself.
+command account_create(account bytes(16), inbox bytes(16), name text(1024),
+                       parent bytes(16)?, role text(64)?, sort_order u32,
+                       subscribed bool) for owner {
+    require none accounts where id = $account else stale;
+    insert accounts (id, sequence, floor) values ($account, 1, 0);
+    insert account_usage (account, body_bytes, blob_count, upload_bytes,
+            queue_bytes, queue_submissions)
+        values ($account, 0, 0, 0, 0, 0);
+    insert mailboxes (account, id, name, parent_id, role, sort_order,
+            subscribed, changed)
+        values ($account, $inbox, $name, $parent, $role, $sort_order,
+            $subscribed, 1);
+    insert changes (account, sequence, operation, kind, action, object)
+        values ($account, 1, 1, 1, 1, $inbox);
+    insert account_bootstraps (account, inbox) values ($account, $inbox);
+}
+
+-- postgres_devices::create's `SELECT creation_digest FROM
+-- td_mta.devices WHERE account=$1 AND id=$2 LIMIT 2`: a device's row
+-- is its creation's receipt, Recorded when the digest matches and
+-- Conflict when not. With none, td-mta refuses a Creation past
+-- CREATION_LIFETIME (Stale) and otherwise sends device_create.
+query device_creation(account bytes(16), device bytes(16)) for owner {
+    select creation_digest from devices
+    where account = $account and id = $device
+}
+
+-- The rest of create, under the account's FOR UPDATE (Missing without
+-- it): `DELETE FROM td_mta.devices WHERE account=$1 AND revoked_at<
+-- (extract(epoch FROM clock_timestamp())*1000)::bigint-$2::bigint`, $2
+-- REVOKED_RETENTION_MS (30 days) and the clock the store's; the counts
+-- `SELECT count(*) FILTER (WHERE revoked_at IS NULL),count(*) FROM
+-- (SELECT revoked_at .. LIMIT DEVICE_RECORDS+1) bounded`, each held
+-- under its cap, DEVICE_CAPACITY 256 active and DEVICE_RECORDS 320 in
+-- all (Capacity); and the INSERT. The total is held under 320 before
+-- every insert, so an account holds at most 320 rows: the retirement
+-- visits those and its end, and the active count, which runs once the
+-- total is under 320, at most 319 and its end.
+command device_create(account bytes(16), device bytes(16), salt bytes(32),
+                      verifier bytes(32), label text(128), created time,
+                      digest bytes(32)) for owner {
+    require one accounts where id = $account else missing;
+    require none devices where account = $account and id = $device
+        else stale;
+    delete from devices
+        where account = $account and revoked_at < now() - 2592000000
+        limit 320 scan 321;
+    let records = select count(*) from devices where account = $account
+        limit 320;
+    require one accounts where id = $account and records < 320
+        else capacity;
+    let active = select count(*) from devices
+        where account = $account and revoked_at is null
+        limit 256 scan 320;
+    require one accounts where id = $account and active < 256
+        else capacity;
+    insert devices (account, id, salt, verifier, label, created_at,
+            creation_digest)
+        values ($account, $device, $salt, $verifier, $label, $created,
+            $digest);
+}
+
+-- postgres_devices::revoke's `SELECT id,revocation_digest FROM
+-- td_mta.devices WHERE account=$1 AND revocation_id=$2 LIMIT 2` by its
+-- unique index: the revocation's receipt, Recorded when the device and
+-- digest match and Conflict when not. With none, td-mta reads the
+-- device's revoked_at through device_credential (`SELECT revoked_at ..
+-- WHERE account=$1 AND id=$2 LIMIT 2`): no row is Missing, a revoked
+-- device AlreadyRevoked, an active one revoked by device_revoke.
+query device_revocation(account bytes(16), operation bytes(16)) for owner {
+    select id, revocation_digest from devices
+        using devices_account_revocation_id_key
+    where account = $account and revocation_id = $operation
+}
+
+-- revoke's `UPDATE td_mta.devices SET revoked_at=(extract(epoch FROM
+-- clock_timestamp())*1000)::bigint,revocation_id=$3,
+-- revocation_digest=$4 WHERE account=$1 AND id=$2 AND revoked_at IS
+-- NULL` under the account's FOR UPDATE: the device still active and
+-- the operation id unused, as the snapshot found them, else `stale`.
+-- The store's clock dates the revocation, which retention counts from;
+-- publish_begin refuses the device from this commit on.
+command device_revoke(account bytes(16), device bytes(16),
+                      operation bytes(16), digest bytes(32)) for owner {
+    require one accounts where id = $account else missing;
+    require none devices using devices_account_revocation_id_key
+        where account = $account and revocation_id = $operation
+        else stale;
+    require one devices
+        where account = $account and id = $device and revoked_at is null
+        else stale;
+    update devices set revoked_at = now(), revocation_id = $operation,
+            revocation_digest = $digest
+        where account = $account and id = $device;
+}
+
+-- postgres_device_list::list: `SELECT id,label,created_at,revoked_at
+-- FROM td_mta.devices WHERE account=$1 ORDER BY id LIMIT $2`, $2
+-- DEVICE_RECORDS+1, a 321st row Capacity; the account's existence
+-- (Missing) is account_state's in the same snapshot.
+query device_list(account bytes(16)) for owner {
+    select id, label, created_at, revoked_at from devices
+    where account = $account
+    order by key limit 321
+}
+
+-- postgres_configuration_store::read_sources: `SELECT length,checksum,
+-- chunk_count FROM td_mta.config_versions WHERE id=$1 LIMIT 2` and
+-- `SELECT ordinal,bytes FROM td_mta.config_version_chunks WHERE
+-- version_id=$1 ORDER BY ordinal LIMIT 34`, the chunks now the content
+-- blob, which td-mta reads by BlobRead and holds to length and
+-- checksum as it held the chunks; also publish's re-read of an id
+-- that exists (`SELECT length,checksum,chunk_count .. WHERE id=$1`)
+-- and postgres_selection::publish's `SELECT checksum FROM
+-- td_mta.config_versions WHERE id=$1`.
+query config_version(id bytes(16))
+        for frontend, receive, relay, migadu, owner {
+    select length, checksum, content from config_versions where id = $id
+}
+
+-- postgres_configuration_store::publish's `INSERT INTO
+-- td_mta.config_versions (id,length,checksum,chunk_count) .. ON
+-- CONFLICT (id) DO NOTHING` and its chunks' INSERTs, one row and its
+-- content blob. An id there already is td-mta's over config_version in
+-- the snapshot (Ok when length and checksum match, Conflict when not);
+-- one stored since is `stale`. No statement can hold length or
+-- checksum to the blob (gap 17); every reader does.
+command config_version_add(id bytes(16), length u32, checksum bytes(32),
+                           content blob) for owner {
+    require none config_versions where id = $id else stale;
+    insert config_versions (id, length, checksum, content)
+        values ($id, $length, $checksum, $content);
+}
+
+-- postgres_selection::receipt: `SELECT generation,version_id,
+-- request_digest FROM td_mta.config_selection_receipts WHERE
+-- operation=$1 LIMIT 2`. td-mta compares the digest (Conflict), the
+-- generation and version (Integrity), and with selection_state decides
+-- Expired as inspect does.
+query selection_receipt(operation bytes(16)) for owner {
+    select generation, version_id, request_digest
+    from config_selection_receipts where operation = $operation
+}
+
+-- postgres_selection::publish under the selection's FOR UPDATE, its
+-- receipt absent: the current generation `expected` (else td-mta,
+-- reading again, answers Conflict or Expired); `DELETE FROM
+-- td_mta.config_selection_receipts WHERE generation<=$1`, $1 the new
+-- generation less RETAINED_GENERATIONS 64, saturating, which is
+-- `generation + 63 <= expected`; the count `SELECT count(*) FROM
+-- (SELECT operation .. LIMIT 1024) bounded` under MAX_RECEIPTS 1,024
+-- (Capacity); the version's `SELECT checksum ..` equal to the source
+-- digest (Conflict, a missing version too, where PostgreSQL's
+-- query_one failed Database); `UPDATE td_mta.config_selection SET
+-- generation=$1,version_id=$2 WHERE singleton=true` and the receipt's
+-- INSERT. Returns the new generation. The count holds the receipts
+-- under 1,024 before every insert, so the delete visits at most those
+-- and its end. The service bindings' replace_if_installed, between the
+-- checksum and the UPDATE, is a later call of this Txn (above).
+command selection_publish(operation bytes(16), digest bytes(32),
+                          expected u64, version bytes(16), source bytes(32))
+        for owner {
+    require one config_selection
+        where singleton = true and generation = $expected
+        else stale;
+    require none config_selection_receipts where operation = $operation
+        else stale;
+    delete from config_selection_receipts
+        where generation + 63 <= $expected
+        limit 1024 scan 1025;
+    let receipts = select count(*) from config_selection_receipts
+        limit 1024;
+    require one config_selection where singleton = true and receipts < 1024
+        else capacity;
+    require one config_versions where id = $version and checksum = $source
+        else conflict;
+    let selected = update config_selection
+        set generation = $expected + 1, version_id = $version
+        where singleton = true returning generation;
+    insert config_selection_receipts (operation, request_digest, generation,
+            version_id)
+        values ($operation, $digest, $expected + 1, $version);
+    return selected;
+}
+
+-- postgres_materials::read, the owner's: `SELECT kind,length,checksum,
+-- chunk_count FROM td_mta.config_materials WHERE id=$1 LIMIT 2` and
+-- `SELECT ordinal,bytes FROM td_mta.config_material_chunks WHERE
+-- material_id=$1 ORDER BY ordinal LIMIT 3`, the chunks now the content
+-- blob. td-mta holds the kind (Kind), length and checksum (Integrity)
+-- as it did. A service's read, through the td_mta_service views over
+-- its bindings, is the service-material landing's.
+query material(id bytes(16)) for owner {
+    select kind, length, checksum, content from config_materials
+    where id = $id
+}
+
+-- postgres_materials::insert: `INSERT INTO td_mta.config_materials (id,
+-- kind,length,checksum,chunk_count) VALUES ($1,$2,$3,$4,$5)` and its
+-- chunks' INSERTs, one row and its content blob, an empty signature an
+-- empty blob. No ON CONFLICT: a used id is refused by the primary key,
+-- as PostgreSQL's unique violation was (Database), and an uncertain
+-- insert is settled by reading the same id. Kind::accepts and the
+-- table's checks bound the length; gap 17 leaves the blob's to the
+-- reader.
+command material_add(id bytes(16), kind u8, length u32, checksum bytes(32),
+                     content blob) for owner {
+    insert config_materials (id, kind, length, checksum, content)
+        values ($id, $kind, $length, $checksum, $content);
+}
+
+-- postgres_usage_audit::audit's aggregate over the account's blobs:
+-- `coalesce(sum(b.length),0)`, `count(*)` and the lengths summed
+-- `FILTER (WHERE EXISTS (.. td_mta.leases ..))` and `FILTER (WHERE
+-- EXISTS (.. td_mta.submissions s .. s.transmitted_blob_id=b.id))`, as
+-- a row a blob that td-mta sums, in the snapshot that read
+-- account_state and account_usage. Pages run in id order from `after`
+-- inclusive (all zeros first): a cut page continues by token, and a
+-- whole page of 4,096 from the successor of its last id.
+query usage_blobs(account bytes(16), after bytes(16))
+        for frontend, relay, migadu, owner {
+    select b.id, b.length,
+        exists(select blob_id from leases as l
+            where l.account = b.account and l.blob_id = b.id) as leased,
+        exists(select id from submissions as s using submissions_blob
+            where s.account = b.account and s.transmitted_blob_id = b.id)
+            as queued
+    from blobs as b
+    where b.account = $account and b.id >= $after
+    order by key limit 4096
+}
+
+-- Its `(SELECT count(*) FROM td_mta.submissions s WHERE s.account=$1)`:
+-- the account's submission ids, which td-mta counts, paged as
+-- usage_blobs.
+query usage_submissions(account bytes(16), after bytes(16))
+        for frontend, relay, migadu, owner {
+    select id from submissions
+    where account = $account and id >= $after
+    order by key limit 4096
+}
+
+-- postgres_account_audit::inspect's `SELECT EXISTS (SELECT 1 FROM
+-- td_mta.mailboxes WHERE account=$1 AND role IS NOT NULL GROUP BY role
+-- COLLATE "C" HAVING count(*)>1)`: the account's mailboxes with a
+-- role, in id order from `after` inclusive and paged as usage_blobs,
+-- among which td-mta looks for a role named twice.
+query mailbox_roles(account bytes(16), after bytes(16))
+        for frontend, receive, relay, migadu, owner {
+    select id, role from mailboxes
+    where account = $account and id >= $after and role is not null
+    order by key limit 4096 scan 4096
+}
+
+-- postgres_account_audit::bodies: `SELECT a.sequence,a.floor,b.length,
+-- b.digest,b.created_at,b.chunk_count,b.changed,(SELECT count(*) FROM
+-- td_mta.blob_chunks c ..),b.id FROM td_mta.accounts a JOIN
+-- td_mta.blobs b ON b.account=a.id WHERE a.id=$1 AND ($2::bytea IS
+-- NULL OR b.id>$2) ORDER BY b.id LIMIT 1`, a blob a round trip; here a
+-- page of them from `after` inclusive, paged as usage_blobs, each with
+-- its body, which td-mta reads by BlobRead as with_verified_body read
+-- the chunks. The sequence and floor are account_state's in the same
+-- snapshot; the chunk count and ordinals are the blob's manifest,
+-- which td-db verifies on every read.
+query audit_blobs(account bytes(16), after bytes(16))
+        for frontend, relay, migadu, owner {
+    select id, length, digest, created_at, changed, body from blobs
+    where account = $account and id >= $after
+    order by key limit 256
 }

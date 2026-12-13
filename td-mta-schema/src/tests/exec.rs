@@ -353,6 +353,9 @@ pub struct Mta<'s> {
     pub s: &'s Schema<'s>,
     pub cat: &'s Catalog,
     pub ex: Executor<'s>,
+    /// The expiry its transactions carry: an hour past the store
+    /// clock a test last moved it to, [`NOW`] until then.
+    pub expires_ms: u64,
 }
 
 /// How a transaction ended, decoded.
@@ -368,7 +371,12 @@ pub enum End {
 impl<'s> Mta<'s> {
     pub fn new(s: &'s Schema<'s>, p: &'s Plans, cat: &'s Catalog) -> Self {
         let ex = Executor::new(s, p, cat, &key(), &budget()).unwrap();
-        Mta { s, cat, ex }
+        Mta {
+            s,
+            cat,
+            ex,
+            expires_ms: NOW as u64 + 3_600_000,
+        }
     }
 
     pub fn st(&self, name: &str) -> u16 {
@@ -483,7 +491,7 @@ impl<'s> Mta<'s> {
         let head = TxnHead {
             op_id: op,
             epoch,
-            expires_ms: NOW as u64 + 3_600_000,
+            expires_ms: self.expires_ms,
             deadline_ms: 10_000,
         };
         if let Err(e) = self.sendable(&head, &sts, calls) {
@@ -561,7 +569,7 @@ impl<'s> Mta<'s> {
                     role: ADMIN_ROLE,
                     op_id: [0; 16],
                     epoch,
-                    expires_ms: NOW as u64 + 3_600_000,
+                    expires_ms: self.expires_ms,
                     schema_version: version,
                     statements: &[],
                     request: &[],
@@ -646,6 +654,9 @@ pub fn upload<'d>(
 ) -> td_db::blob::Ticket<'d, &'d SimStorage, &'d SimClock> {
     let id = td_db::checksum::sha256(body);
     let mut up = db.begin_upload(body.len() as u64, &id, 60_000).unwrap();
-    up.write(body).unwrap();
+    // BlobData frames hold at most 64 KiB.
+    for frame in body.chunks(64 << 10) {
+        up.write(frame).unwrap();
+    }
     up.end().unwrap()
 }
