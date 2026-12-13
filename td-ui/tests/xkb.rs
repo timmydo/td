@@ -458,6 +458,39 @@ fn envelope_requires_one_self_contained_map_and_unique_components() {
 }
 
 #[test]
+fn sections_are_named_independently_of_order_and_geometry_is_optional() {
+    let parts = [
+        "xkb_keycodes",
+        "xkb_types",
+        "xkb_compatibility",
+        "xkb_symbols",
+    ];
+    let source = |names: &[&str]| {
+        let body: String = names
+            .iter()
+            .rev()
+            .map(|name| format!("{name} {{}};"))
+            .collect();
+        format!("xkb_keymap {{ {body} }};")
+    };
+    for name in parts {
+        let missing: Vec<_> = parts.into_iter().filter(|part| *part != name).collect();
+        let err = TypeCatalog::parse(&source(&missing)).unwrap_err();
+        assert_eq!(err.item, name);
+        assert_eq!(err.reason, "missing required section");
+    }
+    let mut names = parts.to_vec();
+    TypeCatalog::parse(&source(&names)).unwrap();
+    names.push("XKB_GEOMETRY");
+    TypeCatalog::parse(&source(&names)).unwrap();
+    names.push("xkb_geometry");
+    assert_eq!(
+        TypeCatalog::parse(&source(&names)).unwrap_err().reason,
+        "duplicate keymap section"
+    );
+}
+
+#[test]
 fn limits_are_enforced_at_and_beyond_the_boundary() {
     let sixteen = table("modifiers=Shift; map[Shift]=16;")
         .resolve("custom", &[])

@@ -4144,7 +4144,7 @@ td-ui/src/xkb_symbols.rs	allocating-conversion	1
 td-ui/src/xkb_symbols.rs	allocation-macro	1
 td-ui/src/xkb_syntax.rs	allocating-conversion	3
 td-ui/src/xkb_syntax.rs	heap-owner	1
-td-ui/src/xkb_syntax.rs	unchecked-growth-or-clone	3
+td-ui/src/xkb_syntax.rs	unchecked-growth-or-clone	2
 td-ui/tools/import-libvterm.rs	allocating-constructor	2
 td-ui/tools/import-libvterm.rs	allocating-conversion	73
 td-ui/tools/import-libvterm.rs	allocation-macro	112

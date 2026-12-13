@@ -162,10 +162,7 @@ impl TypeCatalog {
             types: BTreeMap::new(),
         };
         // Repeated virtual declarations across sections are normal serialized XKB.
-        for name in ["xkb_types", "xkb_compatibility", "xkb_symbols"] {
-            let section = sections
-                .get(name)
-                .ok_or_else(|| syntax::error("missing section"))?;
+        for section in [sections.types, sections.compatibility, sections.symbols] {
             for statement in syntax::statements(section)? {
                 if statement.first().is_some_and(|t| t.is("virtual_modifiers")) {
                     catalog.declare_virtuals(
@@ -176,10 +173,7 @@ impl TypeCatalog {
                 }
             }
         }
-        let types = sections
-            .get("xkb_types")
-            .ok_or_else(|| syntax::error("missing types"))?;
-        for statement in syntax::statements(types)? {
+        for statement in syntax::statements(sections.types)? {
             if statement.first().is_some_and(|t| t.is("virtual_modifiers")) {
                 continue;
             }

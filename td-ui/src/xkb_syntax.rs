@@ -1,7 +1,6 @@
 //! Bounded lexical structure for self-contained XKB text; no file lookups.
 
 use crate::xkb::{Diagnostic, Result};
-use std::collections::BTreeMap;
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_TOKENS: usize = 200_000;
@@ -365,7 +364,12 @@ pub(crate) fn group<'a, 's>(
     }
 }
 
-pub(crate) type Sections<'a, 's> = BTreeMap<&'static str, &'a [Token<'s>]>;
+pub(crate) struct Sections<'a, 's> {
+    pub keycodes: &'a [Token<'s>],
+    pub types: &'a [Token<'s>],
+    pub compatibility: &'a [Token<'s>],
+    pub symbols: &'a [Token<'s>],
+}
 
 pub(crate) fn sections<'a, 's>(tokens: &'a [Token<'s>]) -> Result<Sections<'a, 's>> {
     let mut outer = statements(tokens)?;
@@ -375,40 +379,41 @@ pub(crate) fn sections<'a, 's>(tokens: &'a [Token<'s>]) -> Result<Sections<'a, '
     }
     let (header, body) = block(map)?;
     named_header(header, "xkb_keymap")?;
-    let mut sections = BTreeMap::new();
+    let mut keycodes = None;
+    let mut types = None;
+    let mut compatibility = None;
+    let mut symbols = None;
+    let mut geometry = None;
     for statement in statements(body)? {
         let (header, body) = block(statement)?;
         let first = header.first().ok_or_else(|| error("missing section"))?;
-        let name = [
-            "xkb_keycodes",
-            "xkb_types",
-            "xkb_compatibility",
-            "xkb_symbols",
-            "xkb_geometry",
+        let (name, slot) = [
+            ("xkb_keycodes", &mut keycodes),
+            ("xkb_types", &mut types),
+            ("xkb_compatibility", &mut compatibility),
+            ("xkb_symbols", &mut symbols),
+            ("xkb_geometry", &mut geometry),
         ]
         .into_iter()
-        .find(|name| first.is(name))
+        .find(|(name, _)| first.is(name))
         .ok_or_else(|| first.error("unsupported keymap section"))?;
         named_header(header, name)?;
-        if sections.insert(name, body).is_some() {
+        if slot.is_some() {
             return Err(first.error("duplicate keymap section"));
         }
+        *slot = Some(body);
     }
-    for name in [
-        "xkb_keycodes",
-        "xkb_types",
-        "xkb_compatibility",
-        "xkb_symbols",
-    ] {
-        if !sections.contains_key(name) {
-            return Err(Diagnostic {
-                offset: 0,
-                item: name.to_owned(),
-                reason: "missing required section",
-            });
-        }
-    }
-    Ok(sections)
+    let missing = |name: &str| Diagnostic {
+        offset: 0,
+        item: name.to_owned(),
+        reason: "missing required section",
+    };
+    Ok(Sections {
+        keycodes: keycodes.ok_or_else(|| missing("xkb_keycodes"))?,
+        types: types.ok_or_else(|| missing("xkb_types"))?,
+        compatibility: compatibility.ok_or_else(|| missing("xkb_compatibility"))?,
+        symbols: symbols.ok_or_else(|| missing("xkb_symbols"))?,
+    })
 }
 
 fn named_header(header: &[Token<'_>], name: &str) -> Result<()> {

@@ -92,14 +92,8 @@ impl Keymap {
         }
         let sections = syntax::sections(&tokens)?;
         let types = TypeCatalog::from_sections(&sections)?;
-        let section = |name| {
-            sections
-                .get(name)
-                .copied()
-                .ok_or_else(|| syntax::error("missing section"))
-        };
-        let keys = xkb_keys::parse(section("xkb_keycodes")?, section("xkb_symbols")?, &types)?;
-        let compatibility = Compatibility::parse(section("xkb_compatibility")?)?;
+        let keys = xkb_keys::parse(sections.keycodes, sections.symbols, &types)?;
+        let compatibility = Compatibility::parse(sections.compatibility)?;
         let mut virtuals: BTreeMap<String, u32> = types
             .virtuals()
             .map(|(name, explicit)| (name.to_owned(), explicit))
