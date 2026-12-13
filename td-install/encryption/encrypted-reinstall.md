@@ -152,9 +152,10 @@ their dependencies exist:
    and kernel additions, followed by the complete graphical flow.
    These need their owning design/UNSAFE.md amendments before code;
    this design admits no new external dependency.
-4. A UEFI/swtpm live-USB oracle: install device-bound, keep a personal
-   canary and login/network settings, then reinstall from a newer image
-   with changed selector bytes. Require unchanged UUIDs, home inode,
+4. A UEFI live-USB oracle on td-vmm with td-vtpm: install
+   device-bound, keep a personal canary and login/network settings,
+   then reinstall from a newer image with changed selector bytes.
+   Require unchanged UUIDs, home inode,
    canary and saved settings, unchanged recovery key, successful boot
    without retyping it, and removal of old and first-boot protectors
    after the transition. Boot once more to prove device-bound release.

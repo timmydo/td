@@ -85,8 +85,9 @@ and reads `/proc/self/exe`, so the selector's initramfs needs `/run`
 (root:root 0755) and `/proc` mounted first; system-x86-64's tests pin
 them against td-fido's lock and the worker's path. The release over the
 real worker transport is 8h's evidence: the host's virtual FIDO2
-authenticator over QEMU `usb-redir` releases a protected header through
-the shipped selector's worker in `qemu-boot-protected`, since no other
+authenticator, which td-vmm presents as a USB HID FIDO device on its
+xHCI, releases a protected header through the shipped selector's worker
+in `native-boot-protected`, since no other
 oracle writes a protected header or attaches a CTAP 2.1 key to the
 guest. The CTAP code td-secret, td-boot, td-tpm and td-protector share
 (report framing, CBOR, the CTAP codecs, the PIN protocols, hmac-secret,

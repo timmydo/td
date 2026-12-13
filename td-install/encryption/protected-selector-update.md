@@ -35,8 +35,8 @@ device writes one 512-byte unit whole on power loss, whatever sector
 size the volume claims. NVMe's AWUPF covers at least one
 block; SATA and eMMC devices state no such unit, so the assumption is
 unproven there, and evidence for a device class is a power-cut series
-on it (`qemu` cannot provide one) or its documented atomic write unit.
-The review discloses it.
+on it (a virtual disk cannot provide one) or its documented atomic
+write unit. The review discloses it.
 
 The update takes one of two forms:
 

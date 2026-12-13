@@ -20,9 +20,10 @@ that index lists.
    initramfs runs `check integration` by hand, and `native-boot-encrypted`
    keeps passing unchanged on device-bound headers. Its commits, in
    order:
-   - **8h, the combined oracle.** The host's virtual FIDO2 authenticator
-     over QEMU `usb-redir` ("Acceptance evidence"); then
-     `qemu-boot-protected` with every leg below, which are also the
+   - **8h, the combined oracle.** td-vmm's USB HID FIDO device, which
+     presents the host's virtual FIDO2 authenticator on its xHCI, and
+     td-vmm's record of TPM traffic ("Acceptance evidence"); then
+     `native-boot-protected` with every leg below, which are also the
      evidence of a protected release over the selector's real FIDO2
      worker transport. The hardware evidence follows it and precedes
      item 9.

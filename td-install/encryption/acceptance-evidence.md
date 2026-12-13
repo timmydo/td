@@ -298,19 +298,18 @@ to mocks.
 
 Increment 8's evidence, by sub-increment:
 
-- **8h.** `td-recipe-eval qemu-boot-protected --tpm
-  /absolute/path/to/swtpm`, outside the integration tier and an
-  unprovisioned host gap without `--tpm`.
-  Its FIDO2 tokens are host-side virtual authenticators attached through
-  QEMU's `usb-redir` device to a socket the host serves, speaking the
-  usbredir protocol for one USB HID FIDO device each, so the shipped
-  selector and the running system see them as hardware keys behind
-  xHCI; their CTAP state machine is the virtual authenticator
-  (td-secret/DESIGN.md, "Virtual authenticator", then td-fido's), with
-  its test-only ES256 signer and persistent state, which the host
-  evaluator compiles as a host check source. A host QEMU built without
-  usbredir is an unprovisioned host gap (exit 69). Because the host
-  holds each virtual credential's secrets, it can compute every
+- **8h.** `td-recipe-eval native-boot-protected
+  /absolute/path/to/td-vmm`, a step of `check integration` like
+  `native-boot-encrypted`. Each machine's TPM is td-vmm's `--tpm` on
+  its own td-vtpm state file (td-vmm/DESIGN.md, td-vtpm/DESIGN.md).
+  Its FIDO2 tokens are host-side virtual authenticators that td-vmm
+  presents as USB HID FIDO devices on its xHCI, one per socket the host
+  serves, so the shipped selector and the running system see them as
+  hardware keys behind xHCI; their CTAP state machine is the virtual
+  authenticator (td-secret/DESIGN.md, "Virtual authenticator", then
+  td-fido's), with its test-only ES256 signer and persistent state,
+  which the host evaluator compiles as a host check source. Because the
+  host holds each virtual credential's secrets, it can compute every
   hmac-secret output and derived passphrase, and it searches for them
   as it searches for the recovery key. It installs device-bound as
   `native-boot-encrypted` does, seeds an enrolled login record as
@@ -334,15 +333,16 @@ Increment 8's evidence, by sub-increment:
     next boot converges to the same header shape and the system boots,
     the U5 copy with the PIN alone.
   - **PIN boot and one interaction.** The PIN alone releases; the first
-    frame (QMP `screendump`) is the session, not the lock surface;
+    frame, read as the compositor's state through td-ctl rather than
+    from pixels, is the session, not the lock surface;
     `Super+l` then locks. The record copied back into `/run/td-admit`
     by root within 300 seconds after consumption, followed by a restart
     of the paired pair, leaves the lock surface.
   - **Wrong PIN and lockout.** Wrong PINs lower the console's count; 32
-    lock the TPM out; the lockout persists across a QEMU and swtpm
-    restart; token A then releases as recovery, the first frame is the
-    lock surface, and the console reports the count and resets it, so
-    the next boot takes the PIN.
+    lock the TPM out; the lockout persists across a td-vmm restart on
+    the same td-vtpm state file; token A then releases as recovery, the
+    first frame is the lock surface, and the console reports the count
+    and resets it, so the next boot takes the PIN.
   - **Predicted update.** `selector-update` from an acknowledged
     deployment; the next boot asks for the PIN, pre-seals and commits;
     the boot after it asks for the PIN alone and retires the old
@@ -353,8 +353,8 @@ Increment 8's evidence, by sub-increment:
     `BOOTX64.EFI` and a load option each print the warning before any
     prompt and ask no PIN; token A releases, the reseal is confirmed
     with a new PIN and verified before the cap, and the next boot takes
-    that PIN. The recovery key does the same. A fresh swtpm state, a new
-    storage primary, prints the warning and the TPM line; token A
+    that PIN. The recovery key does the same. A fresh td-vtpm state, a
+    new storage primary, prints the warning and the TPM line; token A
     releases, no reseal is offered and no lockout taken, naming the
     other primary, and the header is unchanged; TPM re-enrollment,
     requested under token A on the running system, is confirmed at the
@@ -362,13 +362,14 @@ Increment 8's evidence, by sub-increment:
     new TPM's lockout; the boot after, by token A, offers the reseal,
     and the next boot takes that PIN. With no TPM attached token A
     releases and the console says the cap was skipped.
-  - **TPM td cannot prove.** On the same swtpm state, whose lockout td
+  - **TPM td cannot prove.** On the same td-vtpm state, whose lockout td
     took, the inspection guest removes the header's lockout token; on a
     changed chain the reseal is refused by the pre-cap rule before any
     new PIN, naming the reason, and token A and the recovery key still
-    boot. On a fresh swtpm state whose lockout authorization the host
-    set to a value of its own, with td-tpm's command compiled as a host
-    check source, TPM re-enrollment is refused, naming the reason.
+    boot. On a fresh td-vtpm state whose lockout authorization the host
+    set to a value of its own before the boot, running td-tpm's command
+    against td-vtpm in process, TPM re-enrollment is refused, naming the
+    reason.
   - **Tokens.** An unenrolled token C is refused as not enrolled; two
     keys at once and none are refused; a no-PIN assertion opens nothing.
   - **FIDO2 primary.** A second installation upgraded with A as primary
@@ -390,8 +391,14 @@ Increment 8's evidence, by sub-increment:
     output, the lockout authorization, the old or new volume key nor the
     recovery key appears on the whole disk, the ESP, the opened volume's
     plaintext, any console or any sampled `/proc/*/cmdline`, and the
-    swtpm channel's recorded traffic carries no protector secret in
-    clear; the record appears on no disk.
+    TPM traffic td-vmm recorded between the guest and td-vtpm carries no
+    protector secret in clear; the record appears on no disk.
+  The oracle needs from td-vmm, before it lands, the USB HID FIDO device
+  on its xHCI, served from a host socket, and a record of the TPM
+  command and response traffic; each is specified in td-vmm/DESIGN.md
+  when it is built. td-vtpm must answer every command these legs issue;
+  a command td-vtpm/DESIGN.md's table lacks is added to td-vtpm first,
+  not stood in for.
   The hardware evidence follows on a discrete TPM 2.0 machine (not the
   T430s, whose TPM is 1.2), a firmware-TPM machine, and a machine whose
   TPM a Windows installation provisioned (refused until cleared, then
@@ -403,19 +410,25 @@ Increment 8's evidence, by sub-increment:
   machine's TPM event log added to td-boot's prediction tests. The
   single-sector ESP commit stays a disclosed assumption on SATA and eMMC
   devices unless that evidence includes a power-cut series on one.
-- **8i.** OVMF's Secure Boot build with SMM (`TD_QEMU_EFI_CODE` naming
-  it; its absence an unprovisioned host gap): enrollment's first step
+- **8i.** Legs of `native-boot-protected` under td-vmm running a
+  pinned OVMF Secure Boot build with SMM: enrollment's first step
   as a predicted staged update that writes the first `config` tag and
   boots with the PIN alone, then its second from setup mode with KEK
   and db left populated, replaced whole and read back;
-  refusal with an option ROM in PCR 2's log (QEMU's `romfile` on a PCI
-  device); the sealed image booting with Secure Boot on after a reseal
-  naming PCR 7; an unsigned image refused by firmware with no td line on
-  the console; a replaced `TDCONFIG` booting the genuine selector, which
-  warns, releases nothing to the PIN, and after a token release halts
-  before selecting; a boot entry whose load options name `initrd=` an
-  initramfs whose `/init` writes a marker to the console, which never
-  appears while the built-in `/init`'s line does;
-  Secure Boot turned off refusing the tpm-pin protector; a staged signed
-  update predicted and released with the PIN alone; and a PIN change
-  after which the db key signs only under the new PIN.
+  refusal with an option ROM in PCR 2's log (an option ROM td-vmm
+  exposes on a PCI device); the sealed image booting with Secure Boot
+  on after a reseal naming PCR 7; an unsigned image refused by firmware
+  with no td line on the console; a replaced `TDCONFIG` booting the
+  genuine selector, which warns, releases nothing to the PIN, and after
+  a token release halts before selecting; a boot entry whose load
+  options name `initrd=` an initramfs whose `/init` writes a marker to
+  the console, which never appears while the built-in `/init`'s line
+  does; Secure Boot turned off refusing the tpm-pin protector; a staged
+  signed update predicted and released with the PIN alone; and a PIN
+  change after which the db key signs only under the new PIN.
+  These legs need, before they land: from td-vmm, SMM and a PCI
+  device's option ROM; the Secure Boot OVMF build pinned under
+  TRUST.md, "Guest firmware for hardware integration tests"; and from
+  td-vtpm, the commands 8i adds to td-tpm (RSA signing keys, TPM2_Sign
+  with them, PolicyOR and TPM2_ObjectChangeAuth), none of which
+  td-vtpm/DESIGN.md's table has.
