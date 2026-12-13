@@ -200,6 +200,17 @@ fn trial(
     });
     assert_eq!(git(&clone, &["rev-parse", "HEAD"]).trim(), last);
     git(&clone, &["fsck", "--strict"]);
+    if let Ok(path) = std::env::var("TD_FORGE_BENCH_PATH") {
+        let spec = format!("{last}:{path}");
+        let data = times.measure("cat-path", || {
+            if native {
+                forge(&["cat-path", "repo", TOPIC, last, &path])
+            } else {
+                super::git_bytes(&repo, &["cat-file", "blob", &spec])
+            }
+        });
+        assert_eq!(data, super::git_bytes(source, &["cat-file", "blob", &spec]));
+    }
     if let (Some(db), Some(before)) = (db.as_ref(), after_first) {
         let suffix = super::fetch_since(super::hold_fetch(db, root, TOPIC), last, first);
         assert_eq!(suffix.len() as u64, stored() - before);

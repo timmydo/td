@@ -34,6 +34,13 @@ fn commands_reject_device_paths() {
         &["upload-ref", "refs/heads/test", "/dev/null"],
         &["receive-pack", "refs/heads/topic", "/dev/null"],
         &["show-ref", "/dev/null"],
+        &[
+            "cat-path",
+            "/dev/null",
+            "refs/heads/a",
+            "0123456789012345678901234567890123456789",
+            "file",
+        ],
         &["ref-log", "/dev/null"],
         &[
             "cat-object",
@@ -75,6 +82,14 @@ fn validate_batch_before_opening_bundles() {
     error(&["update-refs", "missing"], "usage:");
     error(&["upload-ref", "bad", "missing"], "invalid branch");
     assert!(run(&["init", "repo", "sha1"]).status.success());
+    error(&["cat-path", "repo", a, "-"], "usage:");
+    error(&["cat-path", "repo", a, "-", "file", "extra"], "usage:");
+    error(&["cat-path", "repo", "bad", "-", "file"], "invalid branch");
+    error(&["cat-path", "repo", a, "-", "file"], "branch not found");
+    error(
+        &["cat-path", "repo", a, "-", &"a".repeat(4097)],
+        "repository path exceeds",
+    );
     error(&["fork-ref", "repo", "bad", "-", a], "invalid branch");
     error(&["fork-ref", "repo", a, "-"], "usage:");
     error(&["fork-ref", "repo", a, "-", a, "extra"], "usage:");
@@ -374,6 +389,106 @@ fn fork_shares_files_and_isolates_updates() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn read_literal_paths_at_a_pinned_topic_tip() {
+    use std::ffi::OsStr;
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    for format in ["sha1", "sha256"] {
+        let db = Database::start();
+        let scratch = TempDir::new("forge-path").unwrap();
+        let root = scratch.path();
+        let topic = "refs/heads/work/topic";
+        let url = format!("file://{}/repo", root.display());
+        let forge = || {
+            let mut cmd = Command::new(SERVER);
+            cmd.env("TD_FORGE_RUN", db.run()).current_dir(root);
+            cmd
+        };
+        assert!(forge()
+            .args(["init", "repo", format])
+            .status()
+            .unwrap()
+            .success());
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        let file = OsStr::from_bytes(b"sub/non-utf8-\xff");
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join(file), b"\0binary\xff").unwrap();
+        symlink("sub", root.join("link")).unwrap();
+        let push = |message: &str| {
+            git(root, &["add", "sub", "link"]);
+            git(root, &["commit", "-m", message]);
+            git_run(
+                root,
+                &["push", RECEIVE, &url, &format!("HEAD:{topic}")],
+                db.run(),
+            );
+            git(root, &["rev-parse", "HEAD"])
+        };
+        let read = |tip: &str, path: &OsStr, expected: Option<&[u8]>| {
+            let reply = forge()
+                .args(["cat-path", "repo", topic, tip.trim()])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert_eq!(
+                reply.status.success(),
+                expected.is_some(),
+                "{path:?}: {}",
+                String::from_utf8_lossy(&reply.stderr)
+            );
+            assert_eq!(reply.stdout, expected.unwrap_or_default());
+        };
+        let base = push("base");
+        read(&base, file, Some(b"\0binary\xff"));
+        git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{},submodule", base.trim()),
+            ],
+        );
+        fs::write(root.join("tool"), b"executable").unwrap();
+        git(root, &["add", "--chmod=+x", "tool"]);
+        fs::write(root.join("sub/change"), b"new\n").unwrap();
+        let tip = push("next");
+        read(&base, file, None);
+        let stale = forge()
+            .args(["cat-path", "repo", topic, base.trim(), "tool"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&stale.stderr).contains("branch tip does not match"));
+        read(&tip, OsStr::new("tool"), Some(b"executable"));
+        read(&tip, file, Some(b"\0binary\xff"));
+        read(&tip, OsStr::new("link"), Some(b"sub"));
+        for bad in [
+            "",
+            "sub",
+            "submodule",
+            "submodule/tool",
+            "link/change",
+            "../sub/change",
+            "/sub/change",
+            "sub//change",
+            "sub/./change",
+            "sub/change/",
+            ".git/config",
+            "absent",
+        ] {
+            read(&tip, OsStr::new(bad), None);
+        }
+        fs::remove_file(repo_entry(root, "verified-ref-")).unwrap();
+        read(&tip, OsStr::new("sub/change"), Some(b"new\n"));
+        fs::write(packs(root).pop().unwrap(), b"damaged").unwrap();
+        read(&tip, file, None);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn push_new_topic_then_advance_and_clone_it() {
     for format in ["sha1", "sha256"] {
         let db = Database::start();
@@ -444,6 +559,14 @@ fn push_new_topic_then_advance_and_clone_it() {
             .unwrap();
         let second = git(root, &["rev-parse", "HEAD"]);
         let second = second.trim();
+        let blob = Command::new(SERVER)
+            .env("TD_FORGE_RUN", db.run())
+            .current_dir(root)
+            .args(["cat-path", "repo", "refs/heads/work/topic", second, "data"])
+            .output()
+            .unwrap();
+        assert!(blob.status.success());
+        assert_eq!(blob.stdout, changed);
         let index = repo_entry(root, "verified-ref-");
         assert_ne!(fs::read(&index).unwrap(), original_index);
         fs::write(&index, &original_index).unwrap();

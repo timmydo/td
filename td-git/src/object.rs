@@ -155,6 +155,13 @@ pub struct TreeEntry<'a> {
     pub id: Id,
 }
 
+pub(crate) fn valid_component(name: &[u8]) -> bool {
+    !matches!(name, b"" | b"." | b"..")
+        && !name.contains(&b'/')
+        && !name.contains(&0)
+        && !name.eq_ignore_ascii_case(b".git")
+}
+
 impl<'a> TreeEntry<'a> {
     fn read(format: Format, data: &mut &'a [u8]) -> Option<Self> {
         let (mode, tail) = split(data, b' ')?;
@@ -167,10 +174,7 @@ impl<'a> TreeEntry<'a> {
             _ => return None,
         };
         let (name, mut tail) = split(tail, 0)?;
-        if matches!(name, b"" | b"." | b"..")
-            || name.contains(&b'/')
-            || name.eq_ignore_ascii_case(b".git")
-        {
+        if !valid_component(name) {
             return None;
         }
         let id = Id::read(format, &mut tail).ok()?;

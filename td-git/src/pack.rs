@@ -7,7 +7,7 @@ use td_std::vec::Vec;
 mod graph;
 mod index;
 mod snapshot;
-pub use index::Index;
+pub use index::{Index, RepoPath};
 use snapshot::Limits;
 pub use snapshot::{CachedIndex, SnapshotIndex};
 
@@ -103,6 +103,7 @@ pub enum Error {
     Read,
     Malformed(Kind),
     WrongKind,
+    NotFile,
     Unreachable,
     Cycle,
 }
@@ -574,18 +575,7 @@ impl Tip<'_> {
         }
         let count = count as u32;
         let new = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
-        let mut index = match cache
-            .map(|c| SnapshotIndex::decode(admission, old, base, &c.digest, &c.bytes, &hash))
-        {
-            // The cache proves that this exact pack, including its Git
-            // trailer, passed verification. The loader checked SHA-256.
-            Some(Ok(index)) => index,
-            Some(Err(Error::Allocation)) => return Err(Error::Allocation),
-            _ => {
-                self.check_trailer(&snapshot, &hash)?;
-                self.build_index(admission, base, old, &hash)?
-            }
-        };
+        let mut index = self.verified_index(admission, old, base, &snapshot, cache, &hash)?;
         let mut limits = index.limits;
         let objects = self.verify_section(
             admission,
@@ -613,6 +603,28 @@ impl Tip<'_> {
         }
         extend_from_slice_in(admission, &mut snapshot, trailer.as_bytes())?;
         Ok((snapshot, index))
+    }
+
+    fn verified_index(
+        self,
+        admission: &impl Reservations,
+        tip: Id,
+        section: Section<'_>,
+        pack: &[u8],
+        cache: Option<CachedIndex>,
+        hash: &impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<SnapshotIndex, Error> {
+        if let Some(c) = cache {
+            // The loader checked the pack SHA-256. A matching cache
+            // establishes that the Git trailer was verified too.
+            match SnapshotIndex::decode(admission, tip, section, &c.digest, &c.bytes, hash) {
+                Ok(index) => return Ok(index),
+                Err(Error::Allocation) => return Err(Error::Allocation),
+                Err(_) => {}
+            }
+        }
+        self.check_trailer(pack, hash)?;
+        self.build_index(admission, section, tip, hash)
     }
 
     /// Check a self-contained pack and index it by object ID. The caller
@@ -748,7 +760,7 @@ mod tests {
     use super::*;
     use td_alloc::Alloc;
 
-    const TIP: Tip<'static> = Tip {
+    pub(super) const TIP: Tip<'static> = Tip {
         format: Format::Sha1,
         id: "0101010101010101010101010101010101010101",
         reference: "refs/heads/main",
@@ -773,7 +785,7 @@ mod tests {
         out
     }
 
-    fn hash(_: Format, data: &[u8]) -> Id {
+    pub(super) fn hash(_: Format, data: &[u8]) -> Id {
         let marker = match data {
             b"commit 1\0a" => 1,
             b"commit 2\0ab" => 2,
@@ -783,7 +795,7 @@ mod tests {
         Id::Sha1([marker; 20])
     }
 
-    fn mixed() -> Vec<u8> {
+    pub(super) fn mixed() -> Vec<u8> {
         // Forward REF to the last entry, then OFS to the REF.
         let mut data = vec![0x76];
         data.extend([1; 20]);
@@ -1006,6 +1018,60 @@ mod tests {
         assert_eq!(old_checksums.get(), 0);
         let rebuilt = TIP.snapshot_index(&a, &full, digest).unwrap();
         assert_eq!(encode(&fast), encode(&rebuilt));
+        let read = |a: &Alloc, path: &[u8]| {
+            TIP.read_path(
+                a,
+                &full,
+                Some(CachedIndex {
+                    bytes: encode(&fast),
+                    digest: [7; 32],
+                }),
+                RepoPath::new(path)?,
+                digest,
+            )
+        };
+        old_hashes.set(0);
+        assert_eq!(read(&a, b"h").unwrap(), b"abde");
+        assert_eq!(old_hashes.get(), 0);
+        let mut broken = encode(&fast);
+        *broken.last_mut().unwrap() ^= 1;
+        for cache in [
+            None,
+            Some(CachedIndex {
+                digest: [7; 32],
+                bytes: broken,
+            }),
+            Some(CachedIndex {
+                digest: [0; 32],
+                bytes: encode(&fast),
+            }),
+        ] {
+            old_hashes.set(0);
+            assert_eq!(
+                TIP.read_path(&a, &full, cache, RepoPath::new(b"h").unwrap(), digest)
+                    .unwrap(),
+                b"abde"
+            );
+            assert_eq!(old_hashes.get(), 1);
+        }
+        let mut corrupt = full.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            TIP.read_path(&a, &corrupt, None, RepoPath::new(b"h").unwrap(), digest),
+            Err(Error::Checksum)
+        );
+        assert_eq!(read(&a, b"f/x"), Err(Error::NotFile));
+        assert_eq!(read(&a, b"missing"), Err(Error::NotFile));
+        assert_eq!(read(&a, &vec![b'a'; 4097]), Err(Error::Limit));
+        assert_eq!(read(&a, &b"f/".repeat(65)), Err(Error::Limit));
+        let success = (0..128).find(|&n| match read(&Alloc::new(n), b"f") {
+            Err(Error::Allocation) => false,
+            result => {
+                assert_eq!(result.unwrap(), b"abc");
+                true
+            }
+        });
+        assert!(success.is_some_and(|n| n > 0));
         assert_eq!(
             TIP.extend_snapshot(&a, Id::Sha256([2; 32]), &incoming, digest, |_| Err(
                 Error::Read

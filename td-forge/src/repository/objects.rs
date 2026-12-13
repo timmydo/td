@@ -438,6 +438,22 @@ impl Objects {
         Ok((id, pack))
     }
 
+    pub fn verified_input(
+        &self,
+        admission: &impl Reservations,
+        base: &Head,
+        name: &str,
+        limit: usize,
+    ) -> Result<(Vec<u8>, Option<pack::CachedIndex>), Failure> {
+        let snapshot = self.load_snapshot(admission, base, limit)?;
+        let cache = match self.read_index(admission, base, name) {
+            Ok(cache) => Some(cache),
+            Err(Failure::Io(_)) => None,
+            Err(e) => return Err(e),
+        };
+        Ok((snapshot, cache))
+    }
+
     pub fn receive_pack(
         &self,
         admission: &impl Reservations,
@@ -451,21 +467,9 @@ impl Objects {
                 index: None,
             });
         };
-        let (bytes, index) = tip.extend_snapshot(
-            admission,
-            base.id,
-            incoming,
-            hash,
-            |limit| -> Result<_, Failure> {
-                let snapshot = self.load_snapshot(admission, &base, limit)?;
-                let cache = match self.read_index(admission, &base, tip.reference()) {
-                    Ok(cache) => Some(cache),
-                    Err(Failure::Io(_)) => None,
-                    Err(e) => return Err(e),
-                };
-                Ok((snapshot, cache))
-            },
-        )?;
+        let (bytes, index) = tip.extend_snapshot(admission, base.id, incoming, hash, |limit| {
+            self.verified_input(admission, &base, tip.reference(), limit)
+        })?;
         if base.parts.len() == MAX_INCREMENTS {
             return Ok(Installed {
                 branch: self.store_root(admission, tip, &bytes, index)?,

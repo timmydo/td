@@ -1,8 +1,106 @@
-//! Git pack index v2, with 31-bit offsets (all admitted packs fit).
+//! Git v2 indexes and bounded object reads from verified snapshots.
 use super::*;
 
 const MAGIC: &[u8; 8] = b"\xfftOc\0\0\0\x02";
 const HEADER: usize = MAGIC.len() + 256 * 4;
+
+/// Literal repository-relative bytes, never interpreted by the host.
+pub struct RepoPath<'a>(&'a [u8]);
+
+impl<'a> RepoPath<'a> {
+    pub fn new(path: &'a [u8]) -> Result<Self, Error> {
+        if path.len() > 4096 {
+            return Err(Error::Limit);
+        }
+        for (i, name) in path.split(|&b| b == b'/').enumerate() {
+            if i == 64 {
+                return Err(Error::Limit);
+            }
+            if !crate::object::valid_component(name) {
+                return Err(Error::NotFile);
+            }
+        }
+        Ok(Self(path))
+    }
+}
+
+impl Tip<'_> {
+    /// Read a literal repository path at this tip. The cache, if supplied,
+    /// has the same trust and SHA-256 requirements as extend_snapshot.
+    /// Return a symlink's contents without following it.
+    pub fn read_path(
+        self,
+        admission: &impl Reservations,
+        pack: &[u8],
+        cache: Option<CachedIndex>,
+        path: RepoPath<'_>,
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Vec<u8>, Error> {
+        use crate::object::{tree, Commit, Link};
+        let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
+        let section = self.frame(pack)?;
+        let verified = self.verified_index(admission, tip, section, pack, cache, &hash)?;
+        let mut records = with_capacity_in(admission, section.count)?;
+        for r in verified.records {
+            // The complete pack was verified. There is no separate v2
+            // index CRC here. Lookup still verifies every object ID.
+            push_in(
+                admission,
+                &mut records,
+                Record {
+                    id: r.id,
+                    offset: r.offset,
+                    crc: None,
+                },
+            )?;
+        }
+        let index = Index::ordered(admission, self.format, 12 + section.data.len(), records)?;
+        let read = |offset: usize, dst: &mut [u8]| {
+            dst.copy_from_slice(
+                pack.get(offset..)
+                    .and_then(|s| s.get(..dst.len()))
+                    .ok_or(Error::Read)?,
+            );
+            Ok(())
+        };
+        let mut work = Work::new();
+        let mut lookup = |id, expected| {
+            let (kind, body) = index.lookup_in(admission, id, read, &hash, &mut work)?;
+            if kind != expected {
+                return Err(Error::WrongKind);
+            }
+            Ok(body)
+        };
+        let commit = lookup(tip, Kind::Commit)?;
+        let root = Commit::parse(self.format, &commit)
+            .ok_or(Error::Malformed(Kind::Commit))?
+            .tree;
+        drop(commit);
+        let mut link = Link {
+            id: root,
+            kind: Kind::Tree,
+        };
+        let mut prefixes = Vec::new();
+        for part in path.0.split(|&b| b == b'/') {
+            if link.kind != Kind::Tree {
+                return Err(Error::NotFile);
+            }
+            let body = lookup(link.id, Kind::Tree)?;
+            let mut found = None;
+            tree(admission, &mut prefixes, self.format, &body, |entry| {
+                if entry.name == part {
+                    found = entry.link();
+                }
+                Ok(())
+            })?;
+            link = found.ok_or(Error::NotFile)?;
+        }
+        if link.kind != Kind::Blob {
+            return Err(Error::NotFile);
+        }
+        lookup(link.id, Kind::Blob)
+    }
+}
 
 fn fanout(ids: impl Iterator<Item = Id>) -> Result<[u32; 256], Error> {
     let mut table = [0u32; 256];
@@ -79,7 +177,23 @@ impl Tip<'_> {
 struct Record {
     id: Id,
     offset: usize,
-    crc: u32,
+    crc: Option<u32>,
+}
+
+struct Work {
+    packed: usize,
+    inflation: Inflation,
+    remaining: u64,
+}
+
+impl Work {
+    fn new() -> Self {
+        Self {
+            packed: MAX_PACK,
+            inflation: Inflation::new(),
+            remaining: MAX_RECONSTRUCTED,
+        }
+    }
 }
 
 /// An index bound to one immutable pack. Resolve IDs in name order and
@@ -128,37 +242,58 @@ impl Index {
         let mut ids = take(&mut index, count * width)?;
         let mut crcs = take(&mut index, count * 4)?;
         let mut records = with_capacity_in::<Record>(admission, count)?;
-        let mut offsets = with_capacity_in(admission, count)?;
         let end = pack_len - width;
-        for i in 0..count {
+        for _ in 0..count {
             let id = Id::read(format, &mut ids)?;
             let crc = u32::from_be_bytes(bytes(&mut crcs)?);
             let offset = u32::from_be_bytes(bytes(&mut index)?) as usize;
             if !(12..end).contains(&offset) || records.last().is_some_and(|prev| prev.id >= id) {
                 return Err(Error::Index);
             }
-            push_in(admission, &mut records, Record { id, offset, crc })?;
-            push_in(admission, &mut offsets, (offset, i))?;
+            push_in(
+                admission,
+                &mut records,
+                Record {
+                    id,
+                    offset,
+                    crc: Some(crc),
+                },
+            )?;
+        }
+        if table != fanout(records.iter().map(|r| r.id))? {
+            return Err(Error::Index);
+        }
+        let index = Self::ordered(admission, format, end, records)?;
+        index
+            .named(Id::from_hex(format, tip.id).ok_or(Error::Tip)?)
+            .map_err(|_| Error::Tip)?;
+        Ok(index)
+    }
+
+    fn ordered(
+        admission: &impl Reservations,
+        format: Format,
+        end: usize,
+        records: Vec<Record>,
+    ) -> Result<Self, Error> {
+        let mut offsets = with_capacity_in(admission, records.len())?;
+        for (i, r) in records.iter().enumerate() {
+            push_in(admission, &mut offsets, (r.offset, i))?;
         }
         offsets.sort_unstable();
         if offsets.first().map(|r| r.0) != Some(12)
             || offsets
                 .windows(2)
                 .any(|pair| matches!(pair, [a,b] if a.0 == b.0))
-            || table != fanout(records.iter().map(|r| r.id))?
         {
             return Err(Error::Index);
         }
-        let index = Self {
+        Ok(Self {
             format,
             end,
             records,
             offsets,
-        };
-        index
-            .named(Id::from_hex(format, tip.id).ok_or(Error::Tip)?)
-            .map_err(|_| Error::Tip)?;
-        Ok(index)
+        })
     }
 
     fn named(&self, id: Id) -> Result<usize, Error> {
@@ -175,14 +310,23 @@ impl Index {
         &self,
         admission: &impl Reservations,
         id: Id,
-        mut read: impl FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        read: impl FnMut(usize, &mut [u8]) -> Result<(), Error>,
         hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<(Kind, Vec<u8>), Error> {
+        self.lookup_in(admission, id, read, &hash, &mut Work::new())
+    }
+
+    fn lookup_in(
+        &self,
+        admission: &impl Reservations,
+        id: Id,
+        mut read: impl FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        hash: &impl Fn(Format, &[u8]) -> Id,
+        work: &mut Work,
     ) -> Result<(Kind, Vec<u8>), Error> {
         let mut offset = self.named(id)?;
         let mut deltas = Vec::new();
         let mut scratch = Vec::new();
-        let mut remaining = Inflation::new();
-        let mut packed = MAX_PACK;
         let (kind, mut body, mut expected) = loop {
             let pos = self
                 .offsets
@@ -192,14 +336,20 @@ impl Index {
             let record = self.records.get(i).ok_or(Error::Index)?;
             let end = self.offsets.get(pos + 1).map_or(self.end, |next| next.0);
             let len = end.checked_sub(offset).ok_or(Error::Index)?;
-            packed = packed.checked_sub(len).ok_or(Error::Limit)?;
+            work.packed = work.packed.checked_sub(len).ok_or(Error::Limit)?;
             td_alloc::resize_in(admission, &mut scratch, len, 0)?;
             read(offset, &mut scratch)?;
-            if crc32::crc32(&scratch) != record.crc {
+            if record.crc.is_some_and(|crc| crc32::crc32(&scratch) != crc) {
                 return Err(Error::Checksum);
             }
             let mut input = scratch.as_slice();
-            let (base, data) = entry(admission, self.format, &mut input, offset, &mut remaining)?;
+            let (base, data) = entry(
+                admission,
+                self.format,
+                &mut input,
+                offset,
+                &mut work.inflation,
+            )?;
             if !input.is_empty() {
                 return Err(Error::Checksum);
             }
@@ -215,15 +365,85 @@ impl Index {
         };
         let mut available = MAX_CHAIN_BYTES;
         loop {
-            if identify(admission, &mut scratch, self.format, &hash, kind, &body)? != expected {
+            work.remaining = work
+                .remaining
+                .checked_sub(body.len() as u64)
+                .ok_or(Error::Limit)?;
+            if identify(admission, &mut scratch, self.format, hash, kind, &body)? != expected {
                 return Err(Error::Checksum);
             }
             let Some((target, program)) = deltas.pop() else {
                 return Ok((kind, body));
             };
             expected = target;
-            body = apply(admission, &program, &body, available)?;
+            let left = usize::try_from(work.remaining).unwrap_or(usize::MAX);
+            body = apply(admission, &program, &body, available.min(left))?;
             available -= body.len();
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::super::tests::{hash, mixed, TIP};
+    use super::*;
+    use td_alloc::Alloc;
+
+    #[test]
+    fn path_bounds_and_component_rules() {
+        assert!(RepoPath::new(&[b'a'; 4096]).is_ok());
+        let path = [b"a/".repeat(63).as_slice(), b"b"].concat();
+        assert!(RepoPath::new(&path).is_ok());
+        assert!(matches!(
+            RepoPath::new(&[path.as_slice(), b"/c"].concat()),
+            Err(Error::Limit)
+        ));
+        for bad in [b"dir/zero\0byte".as_slice(), b"dir/.GiT/index"] {
+            assert!(matches!(RepoPath::new(bad), Err(Error::NotFile)));
+        }
+    }
+
+    #[test]
+    fn repeated_delta_lookups_share_all_work_limits() {
+        let a = Alloc::UNLIMITED;
+        let data = mixed();
+        let rows = TIP.verify_pack(&a, &data, hash).unwrap();
+        let bytes = TIP.encode_index(&a, &data, hash, &rows).unwrap();
+        let index = Index::open(
+            &a,
+            TIP,
+            &bytes,
+            data.first_chunk().unwrap(),
+            data.len(),
+            data.last_chunk::<20>().unwrap(),
+            hash,
+        )
+        .unwrap();
+        let lookup = |work: &mut Work| {
+            index.lookup_in(
+                &a,
+                Id::Sha1([2; 20]),
+                |offset, dst| {
+                    dst.copy_from_slice(data.get(offset..offset + dst.len()).unwrap());
+                    Ok(())
+                },
+                &hash,
+                work,
+            )
+        };
+        let mut sample = Work::new();
+        assert_eq!(lookup(&mut sample).unwrap().1, b"ab");
+        for i in 0..4 {
+            let mut work = Work::new();
+            match i {
+                0 => work.packed = MAX_PACK - sample.packed,
+                1 => work.inflation.bytes = 7,
+                2 => work.inflation.blocks = 2,
+                _ => work.remaining = 5,
+            }
+            assert_eq!(lookup(&mut work).unwrap().1, b"ab");
+            assert_eq!(lookup(&mut work), Err(Error::Limit));
         }
     }
 }

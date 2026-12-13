@@ -6,7 +6,7 @@ const HEADER: usize = MAGIC.len() + 32 + 3 * 4 + 8;
 const CHECKSUM: usize = 32;
 
 pub(super) struct Record {
-    id: Id,
+    pub(super) id: Id,
     pub(super) kind: Kind,
     pub(super) offset: usize,
 }

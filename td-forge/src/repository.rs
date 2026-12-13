@@ -438,6 +438,49 @@ pub(super) fn list(path: &Path, history: bool, mut out: impl Write) -> Result<()
     Ok(out.flush()?)
 }
 
+fn selected(
+    admission: &impl Reservations,
+    path: &Path,
+    name: &str,
+) -> Result<(Objects, Format, Head), Failure> {
+    if !refs::valid_branch(name) {
+        return Err(Failure::BadBranch);
+    }
+    connect(|db| {
+        let objects = Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let (format, _) = current(db)?;
+            let head = branch(admission, db, format, name)?.ok_or(Failure::MissingBranch)?;
+            Ok((objects, format, head))
+        })
+    })
+}
+
+pub(super) fn cat_path(
+    admission: &impl Reservations,
+    path: &Path,
+    name: &str,
+    expected: &str,
+    file: &[u8],
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let file = td_git::pack::RepoPath::new(file).map_err(|e| match e {
+        td_git::pack::Error::Limit => Failure::PathLimit,
+        other => other.into(),
+    })?;
+    let (objects, format, head) = selected(admission, path, name)?;
+    let mut buf = [0; 64];
+    let actual = format_into(&mut buf, format_args!("{}", head.id)).map_err(|_| invalid())?;
+    if expected != actual {
+        return Err(Failure::StaleTip);
+    }
+    let tip = td_git::Tip::from_ref(format, actual, name).ok_or_else(invalid)?;
+    let (pack, index) = objects.verified_input(admission, &head, name, td_git::pack::MAX_PACK)?;
+    let body = tip.read_path(admission, &pack, index, file, crate::hash)?;
+    out.write_all(&body)?;
+    Ok(out.flush()?)
+}
+
 pub(super) fn upload(
     admission: &impl Reservations,
     path: &Path,
@@ -445,16 +488,6 @@ pub(super) fn upload(
     input: impl Read,
     out: impl Write,
 ) -> Result<(), Failure> {
-    if !refs::valid_branch(name) {
-        return Err(Failure::BadBranch);
-    }
-    let (objects, format, head) = connect(|db| {
-        let objects = Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| {
-            let (format, _) = current(db)?;
-            let head = branch(admission, db, format, name)?.ok_or(Failure::MissingBranch)?;
-            Ok((objects, format, head))
-        })
-    })?;
+    let (objects, format, head) = selected(admission, path, name)?;
     objects.upload(admission, name, format, &head, input, out)
 }

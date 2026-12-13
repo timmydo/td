@@ -206,6 +206,11 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   commit order. A shared number groups one atomic event. Use `-` for
   absence. Discard incomplete output on error. After losing an update
   reply, inspect both views before deciding whether to retry.
+- `cat-path REPO REF EXPECTED PATH` reads one file at an exact branch
+  tip. Supply a full branch name and the full commit ID from `show-ref`.
+  A missing branch or changed tip fails without output. Only the
+  selected branch's pinned snapshot participates. No checkout or host
+  path resolution is involved.
 - `upload-ref REF REPO` serves just the selected branch at the version
   pinned before discovery. It checks the pack before advertising.
   A concurrent replacement or deletion cannot switch an
@@ -285,6 +290,25 @@ trailer. Check both the individual file digests and the combined SHA-256
 before advertising. A fetch pins at most 65 files. After 64 increments
 the next advance stores a complete pack and resets the series, as does
 any replacement through `update-refs`.
+
+### Inspecting submitted files
+
+Use `cat-path` locally as the operator. It writes raw, potentially
+hostile blob bytes. Redirect to a file or a viewer that escapes them
+instead of displaying them directly on a terminal. Use a literal
+repository-relative byte path of at most 4,096 bytes and 64 components.
+Reject empty components, `.`, `..`, any ASCII case variant of `.git`
+and embedded NUL bytes. Read regular files,
+executables and the link text of symlinks. Never follow a symlink or
+gitlink. A directory itself has no file contents.
+
+The command checks the raw files and assembles the complete snapshot
+in memory. Use its trusted index or verify the whole closure on a miss.
+Walk from the commit through the selected trees to a blob. Verify each
+object ID and type before use. Share the packed byte, inflation, block
+and reconstructed byte limits across these lookups, charging repeated
+delta bases each time they are decoded. Write only after the entire
+lookup succeeds.
 
 ### Verified snapshot indexes
 
@@ -659,6 +683,9 @@ a trusted, complete local repository with at least three commits on
 the first-parent chain and within the verifier limits. Keep it stable
 during the run. The fixture borrows its objects through a disposable
 bare clone. No benchmark pushes to the original repository.
+Set `TD_FORGE_BENCH_PATH` to a regular file in the final revision to
+also compare `cat-path` and `git cat-file blob`. The trial verifies
+the bytes against the source outside the timings.
 
 ```sh
 TD_TEST_TRUSTED_ROOT=private TD_FORGE_BENCH_REPO="$PWD" cargo test --release --frozen \
