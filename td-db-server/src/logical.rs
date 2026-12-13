@@ -29,6 +29,7 @@
 //! what it made, but for a temporary name that is the published store's
 //! own file.
 
+mod objects;
 use crate::audit::Hex;
 use crate::catalog::{self, Catalog, LedgerRow, Prepared, SourceError, ADMIN_ROLE};
 use crate::exec::{
@@ -37,6 +38,7 @@ use crate::exec::{
 };
 use crate::file::{self, FileError, DEFAULT_SIZE, VERIFY_BUDGET};
 use crate::server::{on_blob, Set, Sets, SET_BYTES};
+pub use objects::objects;
 use std::cell::Cell;
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};

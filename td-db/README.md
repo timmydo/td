@@ -1426,6 +1426,26 @@ set it and then restart the server (or the clients).
 larger (a smaller size is refused: "a size of 8388608 bytes under the
 backup's store of 16777216").
 
+### External immutable files
+
+For services with the `external_objects` inventory in [§17](DESIGN.md#17-backup-shipping-and-export),
+back up the logical export and the files named by that exact export
+together. Keep the source files immutable and suspend any collection
+until copying completes. Writers may continue to register new files.
+
+```sh
+td-db-server export --run "$RUN" --out saved.export
+td-db-server copy-objects --in saved.export --dir objects --out saved.objects
+td-db-server verify-objects --in saved.export --dir saved.objects
+```
+
+Use a fresh destination in a private parent. To restore, verify the
+saved files, import the paired export and make the saved files
+available to the service before clearing the barrier. The physical
+`backup` command by itself contains only the database. A later export
+can describe different files from those a physical backup or archived
+commit needs.
+
 ### Export and import
 
 An export is a canonical logical dump: schema, rows by table in key

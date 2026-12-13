@@ -54,7 +54,8 @@ for the digest, and never links the engine. Tests use `td_fs::TempDir`.
 `#![forbid(unsafe_code)]`. `td-db-server` `deny`s it and carries exactly
 one recorded surface, the btrfs no-copy-on-write file flag (section 3,
 `unsafe/td-db-server.md`); section 20 states what evidence would justify
-proposing any other.
+proposing any other. The external object copier also calls td-fs's
+safe directory publication wrapper (section 17).
 
 Not goals: ad-hoc SQL, a query optimizer, interactive write transactions,
 multi-writer concurrency, network transports, multi-store servers,
@@ -168,8 +169,9 @@ compression for the file, which td-db's own checksums replace; a btrfs
 snapshot of the subvolume still makes the next write to each shared
 extent copy once, so a store must not live in a subvolume that is
 snapshotted while it serves. These four value-pinned calls are
-`td-db-server`'s whole unsafe surface (`unsafe/td-db-server.md`); the engine
-receives an opened `File` and never makes them. A later `ENOSPC` is an
+`td-db-server`'s only local raw calls (`unsafe/td-db-server.md`).
+Section 17 uses td-fs's existing safe rename operation. The engine
+receives an opened `File` and never makes these calls. A later `ENOSPC` is an
 I/O failure (section 7).
 
 `td-db-server create --store FILE [--size N] [--log N] [--schema
@@ -4330,6 +4332,48 @@ exactly the ones its live tables and columns, names and types, make.
 Rows' key order needs the schema; an import refuses a repeated key at
 its primary key probe and needs no order.
 
+*External immutable objects.* An application may include the following
+ordinary table in its schema and keep a directory of immutable files
+named by the lowercase hexadecimal SHA-256 of their contents.
+
+```text
+table external_objects {
+    digest bytes(32),
+    size u64,
+    primary key (digest),
+}
+```
+
+The application durably installs a file before committing its row and
+records application references in the same transaction as registration.
+It owns retention and must keep every file the exported rows name
+until copying finishes. The server takes no object directory at serve
+time. The engine, physical backups, archive and point-in-time recovery
+handle the rows only. There is no file pin or automatic reclamation.
+
+`td-db-server copy-objects --in EXPORT --dir SOURCE --out NEW` uses the
+completed logical export as its inventory. The input must be a real
+regular file. Check it as for verify-export before opening any objects,
+then reread the same descriptor and require an identical summary. Require
+exactly the live columns above in order, nonnullable, and strictly
+increasing digests. Open only real regular files under the operator's
+stable directory, verify size, EOF and digest while streaming into
+new private files, and sync each copy. Extra files are ignored.
+Memory fits the export verification budget with a 64 KiB copy buffer
+reusing the budget after schema verification. Work is linear in the
+export and named bytes.
+
+The destination's parent follows the import directory rule below.
+Sync the complete staged directory before calling the safe
+`td_fs::rename_entry` wrapper with one opened parent for both names
+(`unsafe/td-editor.md`). Sync that parent after the no-replace rename
+before success. Before publication a
+failure leaves NEW absent or unchanged. A crash may leave disposable
+`.objects-*` staging. On a failure after publication, inspect NEW
+before retrying. `verify-objects --in EXPORT --dir DIR` applies the same
+checks without writing. Neither command authenticates the export or
+checks application references outside the inventory.
+
 *Import*, `td-db-server import --in FILE --store NEW [--schema FILE]
 [--drop LIST] [--size N] [--log N]`, in order:
 
@@ -6215,7 +6259,10 @@ reached by three wrappers (`fstatfs`, `ioctl` pinned to
 `FS_IOC_GETFLAGS`, and `add_nocow`, whose one `FS_IOC_SETFLAGS` sets
 the flags it read itself with `FS_NOCOW_FL` added) on a borrowed
 `File`, with `file.rs` the only caller
-(`unsafe/td-db-server.md`). A proposal to add any other `unsafe` or
+(`unsafe/td-db-server.md`). Section 17's one caller of the safe
+`td_fs::rename_entry` is pinned by the server's confinement test.
+The shared boundary remains in td-fs (`unsafe/td-editor.md`).
+A proposal to add any other `unsafe` or
 syscall surface (explicit SIMD through `std::arch`, hardware CRC,
 `O_DIRECT`, `fallocate`, `io_uring`, `peer_cred` by syscall) must show
 all of:

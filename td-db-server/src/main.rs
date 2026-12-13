@@ -19,6 +19,8 @@
 //! td-db-server export --run DIR --out FILE
 //! td-db-server export --store FILE --out FILE
 //! td-db-server verify-export --in FILE
+//! td-db-server copy-objects --in FILE --dir DIR --out NEW
+//! td-db-server verify-objects --in FILE --dir DIR
 //! td-db-server import --in FILE --store NEW [--schema FILE] [--drop LIST]
 //!     [--size N] [--log N]
 //! td-db-server barrier --run DIR --clear|--set
@@ -79,6 +81,8 @@ const USAGE: &str = "usage: td-db-server create --store FILE [--size N] [--log N
        td-db-server backup|export --run DIR --out FILE
        td-db-server export --store FILE --out FILE
        td-db-server verify-export --in FILE
+       td-db-server copy-objects --in FILE --dir DIR --out NEW
+       td-db-server verify-objects --in FILE --dir DIR
        td-db-server import --in FILE --store NEW [--schema FILE] [--drop LIST]
            [--size N] [--log N]
        td-db-server barrier --run DIR --clear|--set
@@ -168,6 +172,8 @@ const COMMANDS: &[(&str, u32)] = &[
     ("export", RUN | OUT),
     ("export", STORE | OUT),
     ("verify-export", IN),
+    ("copy-objects", IN | DIR | OUT),
+    ("verify-objects", IN | DIR),
     ("import", IN | STORE | SCHEMA | DROP | SIZE | LOG),
     ("barrier", RUN | BARRIER),
     ("archive-enable", STORE | DIR),
@@ -301,6 +307,8 @@ fn main() -> ExitCode {
         Some("verify-backup") => verify_backup(&f),
         Some("export") if f.store.is_some() => export_store(&f),
         Some("verify-export") => verify_export(&f),
+        Some("copy-objects") if f.out.is_some() => objects(&f),
+        Some("verify-objects") => objects(&f),
         Some("import") => import(&f),
         Some("archive-enable") => archive_enable(&f),
         Some("archive-disable") => archive_disable(&f),
@@ -605,6 +613,30 @@ fn export_store(f: &Flags) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => fail(1, format_args!("{store}: {e}")),
+    }
+}
+
+fn objects(f: &Flags) -> ExitCode {
+    let (Some(input), Some(dir)) = (f.input.as_deref(), f.dir.as_deref()) else {
+        return usage();
+    };
+    let action = if f.out.is_some() {
+        "copied and verified"
+    } else {
+        "verified"
+    };
+    match logical::objects(
+        Path::new(input),
+        Path::new(dir),
+        f.out.as_deref().map(Path::new),
+        &mut print,
+    ) {
+        Ok(n) if print(format_args!("{n} external objects {action}")) => ExitCode::SUCCESS,
+        Ok(_) => fail(1, format_args!("objects {action} but report failed")),
+        Err(e) => match f.out.as_deref() {
+            Some(out) => fail(1, format_args!("{input}, {dir} to {out}: {e}")),
+            None => fail(1, format_args!("{input}, {dir}: {e}")),
+        },
     }
 }
 

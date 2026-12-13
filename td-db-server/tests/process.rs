@@ -6436,3 +6436,124 @@ fn a_primary_fixed_at_its_size_recovers_without_growing() {
     assert_eq!(std::fs::metadata(&store).unwrap().len(), 8 * MIB);
     assert_eq!(digests(&verify_offline(&store)), want, "{said}");
 }
+
+#[test]
+fn external_objects_follow_the_export_and_publish_only_after_verification() {
+    use std::os::unix::fs::PermissionsExt;
+    use td_primitives::sha::{Digest, Sha256};
+    let schema = "store objects version 1;
+role app;
+role ro;
+table external_objects { digest bytes(32), size u64, primary key (digest), }
+command register(d bytes(32), n u64) for app {
+    insert external_objects (digest, size) values ($d, $n);
+}
+";
+    let f = Fixture::new(Some(schema), &config(""));
+    let child = f.start();
+    let root = import_dir();
+    let source = root.join("source");
+    std::fs::create_dir(&source).unwrap();
+    let file = root.join("store.export");
+    let b = budget();
+    let s = Schema::parse(schema.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let epoch = c
+        .hello(&digest(schema.as_bytes()), "test")
+        .unwrap()
+        .store_epoch;
+    let stmt = c.statement("register").unwrap();
+    let mut register = |n, data: &[u8]| {
+        let id = Sha256::digest(data);
+        let path = source.join(format!("{}", td_db_server::audit::Hex(&id)));
+        std::fs::write(&path, data).unwrap();
+        let h = head(&mut c, epoch, op_id(n));
+        let args = [
+            Arg::Value(Value::Bytes(&id)),
+            Arg::Value(Value::Uint(data.len() as u64)),
+        ];
+        assert!(matches!(
+            c.txn(
+                &h,
+                &[CallIn {
+                    statement: stmt,
+                    args: &args
+                }]
+            ),
+            Outcome::Committed { .. }
+        ));
+        path
+    };
+    let blob = vec![23; 131073];
+    let first = register(1, &blob);
+    let empty = register(2, b"");
+    export_online(&f, &file);
+    let later = register(3, b"later");
+    drop(c);
+    assert!(f.stop(child).success());
+    let out = root.join("saved");
+    let copy = || {
+        run(&[
+            os("copy-objects"),
+            os("--in"),
+            file.as_os_str(),
+            os("--dir"),
+            source.as_os_str(),
+            os("--out"),
+            out.as_os_str(),
+        ])
+    };
+    let verify = || {
+        run(&[
+            os("verify-objects"),
+            os("--in"),
+            file.as_os_str(),
+            os("--dir"),
+            out.as_os_str(),
+        ])
+        .0
+        .success()
+    };
+    let (st, said) = copy();
+    assert!(st.success(), "{said}");
+    assert!(!copy().0.success());
+    assert!(verify());
+    let saved = out.join(first.file_name().unwrap());
+    assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        saved.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(std::fs::read(&saved).unwrap(), blob);
+    assert!(out.join(empty.file_name().unwrap()).exists());
+    assert!(!out.join(later.file_name().unwrap()).exists());
+    std::fs::write(&saved, vec![1; blob.len()]).unwrap();
+    assert!(!verify());
+    std::fs::remove_dir_all(&out).unwrap();
+    std::os::unix::fs::symlink(&source, &out).unwrap();
+    assert!(!copy().0.success());
+    assert!(out.is_symlink());
+    std::fs::remove_file(&out).unwrap();
+    for bad in [
+        vec![1; blob.len()],
+        vec![23; blob.len() - 1],
+        vec![23; blob.len() + 1],
+    ] {
+        std::fs::write(&first, bad).unwrap();
+        assert!(!copy().0.success());
+        assert!(!out.exists());
+    }
+    std::fs::remove_file(&first).unwrap();
+    assert!(!copy().0.success());
+    std::os::unix::fs::symlink(&later, &first).unwrap();
+    assert!(!copy().0.success());
+    assert!(!out.exists());
+    assert!(!root.read_dir().unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .as_encoded_bytes()
+        .starts_with(b".objects-")));
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&later, &file).unwrap();
+    assert!(!copy().0.success());
+}

@@ -38,8 +38,9 @@ The td-util tar writer also queries the opened archive and staged file for
 attributes before replacing a regular archive. It uses the same size-only
 wrapper.
 
-The editor file adapter, td-util tar writer and td-ssh-keygen signature
-publisher call `rename_entry`, borrowing opened source and destination
+The editor file adapter, td-util tar writer, td-ssh-keygen signature
+publisher and td-db-server external object copier call `rename_entry`,
+borrowing opened source and destination
 directories and two literal Unix basenames. The wrapper rejects empty,
 dot, dot-dot, slash-containing, NUL-containing and over-4096-byte names,
 owns both C strings across the call, pins the first and third arguments

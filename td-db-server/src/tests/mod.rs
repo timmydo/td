@@ -166,6 +166,11 @@ fn the_nocow_boundary_is_one_instruction_and_three_pinned_calls() {
             _ => 0,
         };
         assert_eq!(text.matches("unsafe").count(), unsafe_count, "{name}");
+        assert_eq!(
+            text.matches("rename_entry").count(),
+            usize::from(name == "logical/objects.rs"),
+            "{name}"
+        );
         let caller = matches!(name, "file.rs" | "lib.rs");
         assert!(
             name == "nocow_sys.rs" || text.contains("nocow_sys") == caller,
@@ -173,6 +178,10 @@ fn the_nocow_boundary_is_one_instruction_and_three_pinned_calls() {
         );
     }
     let file = include_str!("../file.rs");
+    let objects = include_str!("../logical/objects.rs");
+    let call = objects.split_once("td_fs::rename_entry(").unwrap().1;
+    let args = call.split_once(".map_err(io)?").unwrap().0;
+    assert_eq!(args.matches("&dst,").count(), 2);
     assert_eq!(file.matches("nocow_sys::fs_type(").count(), 1);
     assert_eq!(file.matches("nocow_sys::flags(").count(), 1);
     assert_eq!(file.matches("nocow_sys::add_nocow(").count(), 1);

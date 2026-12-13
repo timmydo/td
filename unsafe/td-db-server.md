@@ -42,3 +42,9 @@ that a new file takes the bit, that an open refuses a btrfs file
 without it, and that a file with bytes is refused. Another syscall,
 request, flag, caller or allowance amends this record and
 `td-db/DESIGN.md` §3 and §20 in the same landing.
+
+Separately, `src/logical/objects.rs` publishes a verified directory
+through the safe `td_fs::rename_entry` wrapper recorded in
+`unsafe/td-editor.md`. The source and destination are literal names
+under the same opened parent. The confinement test pins this single
+use. The shared wrapper owns the syscall and its no-replace flag.
