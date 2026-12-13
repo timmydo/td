@@ -3,6 +3,7 @@ use crate::{invalid, virtio::Descriptor};
 use std::{
     fs::File,
     io,
+    net::SocketAddrV4,
     os::unix::{fs::FileExt, net::UnixDatagram},
     time::Duration,
 };
@@ -45,6 +46,9 @@ pub(super) struct Nic {
     local: Address,
     other: Address,
     wire: Option<UnixDatagram>,
+    /// A user network's: the router's end of the wire until the router
+    /// takes it, and the host resolver.
+    user: Option<(Option<UnixDatagram>, Option<SocketAddrV4>)>,
 }
 
 impl Nic {
@@ -53,7 +57,35 @@ impl Nic {
             local: SERVER,
             other: CLIENT,
             wire: None,
+            user: None,
         }
+    }
+    /// The user network's NIC: every guest frame crosses the wire to the
+    /// router thread, which owns the segment (td-vmm/DESIGN.md, "User
+    /// network"); `router` hands out the router's end.
+    pub(super) fn user(resolver: Option<SocketAddrV4>) -> io::Result<Self> {
+        let (wire, router) = UnixDatagram::pair()?;
+        wire.set_read_timeout(Some(Duration::from_millis(100)))?;
+        wire.set_write_timeout(Some(Duration::from_millis(1)))?;
+        Ok(Self {
+            local: Address {
+                mac: MAC,
+                ip: crate::user_net::GUEST,
+                router: Some(crate::user_net::GATEWAY),
+            },
+            other: Address {
+                mac: PEER_MAC,
+                ip: crate::user_net::GATEWAY,
+                router: None,
+            },
+            wire: Some(wire),
+            user: Some((Some(router), resolver)),
+        })
+    }
+    /// Hands the router its end of the wire, once.
+    pub(super) fn router(&mut self) -> Option<(UnixDatagram, Option<SocketAddrV4>)> {
+        let (router, resolver) = self.user.as_mut()?;
+        Some((router.take()?, *resolver))
     }
     pub(super) fn paired(socket: UnixDatagram, client: bool) -> io::Result<Self> {
         crate::kvm::require_datagram(&socket)?;
@@ -74,6 +106,7 @@ impl Nic {
             local,
             other,
             wire: Some(socket),
+            user: None,
         })
     }
     pub(super) fn feed_pair(socket: UnixDatagram, serving: bool) -> io::Result<Self> {
@@ -102,6 +135,12 @@ impl Nic {
         self.wire.as_ref().map(UnixDatagram::try_clone).transpose()
     }
     pub(super) fn accepts(&self, frame: &[u8]) -> bool {
+        if self.user.is_some() {
+            // The router owns the segment: its unicast and its broadcasts.
+            return frame.len() >= 14
+                && frame.get(6..12) == Some(&self.other.mac)
+                && (frame.get(..6) == Some(&self.local.mac) || frame.get(..6) == Some(&BROADCAST));
+        }
         self.wire.is_some() && for_peer(frame, self.other, self.local)
     }
 }
@@ -149,7 +188,8 @@ pub(super) fn transmit<'a>(
         return Ok(None);
     }
     if let Some(wire) = &nic.wire {
-        if for_peer(ethernet, nic.local, nic.other) {
+        // On the user network every frame is the router's to answer.
+        if nic.user.is_some() || for_peer(ethernet, nic.local, nic.other) {
             match wire.send(ethernet) {
                 Ok(_) => (),
                 // Link congestion and a peer that has powered off lose the frame.
@@ -160,6 +200,7 @@ pub(super) fn transmit<'a>(
                             | io::ErrorKind::TimedOut
                             | io::ErrorKind::ConnectionRefused
                             | io::ErrorKind::NotConnected
+                            | io::ErrorKind::Interrupted
                     ) => {}
                 Err(e) => return Err(e),
             }
@@ -190,19 +231,19 @@ pub(super) fn receive(mem: &File, chain: &[Descriptor], mut packet: &[u8]) -> io
     Ok(len)
 }
 
-fn put(buf: &mut [u8], at: usize, data: &[u8]) -> Option<()> {
+pub(super) fn put(buf: &mut [u8], at: usize, data: &[u8]) -> Option<()> {
     buf.get_mut(at..)?
         .get_mut(..data.len())?
         .copy_from_slice(data);
     Some(())
 }
 
-fn word(buf: &[u8], at: usize) -> Option<u16> {
+pub(super) fn word(buf: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(*buf.get(at..)?.first_chunk()?))
 }
 
 /// Internet checksum with an optional IPv4 pseudo-header sum.
-fn checksum(buf: &[u8], mut sum: u32) -> u16 {
+pub(super) fn checksum(buf: &[u8], mut sum: u32) -> u16 {
     let (pairs, remainder) = buf.as_chunks::<2>();
     for pair in pairs {
         sum += u32::from(u16::from_be_bytes(*pair));
@@ -268,7 +309,7 @@ fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
             let (udpout, response) = rest.split_first_chunk_mut::<8>()?;
             let (size, dest) = match (word(ports, 0)?, word(ports, 2)?) {
                 (68, 67) if ip.get(16..20)? == [255; 4] || ip.get(16..20)? == local.host(1) => {
-                    let size = dhcp(local, data, response)?;
+                    let size = dhcp(local.lease(), data, response)?;
                     put(header, 0, &BROADCAST)?;
                     (size, [255; 4])
                 }
@@ -303,7 +344,30 @@ fn answer(local: Address, frame: &[u8], out: &mut [u8]) -> Option<usize> {
     }
 }
 
-fn dhcp(local: Address, request: &[u8], reply: &mut [u8]) -> Option<usize> {
+/// What a DHCP server offers its one client.
+#[derive(Clone, Copy)]
+pub(super) struct Lease {
+    pub(super) mac: [u8; 6],
+    pub(super) ip: [u8; 4],
+    pub(super) server: [u8; 4],
+    pub(super) dns: [u8; 4],
+    pub(super) router: Option<[u8; 4]>,
+}
+
+impl Address {
+    // The private segment's responder is the server, DNS and only router.
+    fn lease(self) -> Lease {
+        Lease {
+            mac: self.mac,
+            ip: self.ip,
+            server: self.host(1),
+            dns: self.host(1),
+            router: self.router,
+        }
+    }
+}
+
+pub(super) fn dhcp(local: Lease, request: &[u8], reply: &mut [u8]) -> Option<usize> {
     let (boot, mut opts) = request.split_first_chunk::<240>()?;
     let cookie = [99, 130, 83, 99];
     if boot.get(..3)? != [1, 1, 6] || boot.get(28..34)? != local.mac || boot.get(236..)? != cookie {
@@ -336,7 +400,7 @@ fn dhcp(local: Address, request: &[u8], reply: &mut [u8]) -> Option<usize> {
     }
     let ty = match kind? {
         1 => 2,
-        3 if server.is_none_or(|s| s == local.host(1))
+        3 if server.is_none_or(|s| s == local.server)
             && (requested == Some(local.ip.as_slice())
                 || (requested.is_none() && boot.get(12..16)? == local.ip)) =>
         {
@@ -352,11 +416,12 @@ fn dhcp(local: Address, request: &[u8], reply: &mut [u8]) -> Option<usize> {
     put(head, 16, &local.ip)?;
     put(head, 28, &local.mac)?;
     put(head, 236, &cookie)?;
-    // Only a cloud server routes off-subnet requests to its paired guest.
-    let [a, b, c, server] = local.host(1);
+    // Only a cloud server or the user network routes off-subnet traffic.
+    let [a, b, c, server] = local.server;
+    let [d, e, f, dns] = local.dns;
     let options = [
-        53, 1, ty, 54, 4, a, b, c, server, 1, 4, 255, 255, 255, 0, 6, 4, a, b, c, server, 51, 4, 0,
-        0, 14, 16,
+        53, 1, ty, 54, 4, a, b, c, server, 1, 4, 255, 255, 255, 0, 6, 4, d, e, f, dns, 51, 4, 0, 0,
+        14, 16,
     ];
     let pad = tail.get_mut(..60)?;
     pad.fill(0);
@@ -489,7 +554,7 @@ mod tests {
         packet[236..240].copy_from_slice(&[99, 130, 83, 99]);
         packet.extend_from_slice(&[53, 1, 3, 50, 4, 192, 0, 2, 2, 54, 4, 192, 0, 2, 1, 255]);
         let mut out = [0u8; 300];
-        assert_eq!(dhcp(SERVER, &packet, &mut out), Some(300));
+        assert_eq!(dhcp(SERVER.lease(), &packet, &mut out), Some(300));
         assert_eq!(&out[4..8], &[1, 2, 3, 4]);
         assert_eq!(&out[16..20], &LEASE);
         assert_eq!(out[242], 5);
@@ -499,12 +564,12 @@ mod tests {
         routed.cloud_route().unwrap();
         assert!(Nic::paired(client, true).unwrap().cloud_route().is_err());
         assert!(Nic::isolated().cloud_route().is_err());
-        assert_eq!(dhcp(routed.local, &packet, &mut out), Some(300));
+        assert_eq!(dhcp(routed.local.lease(), &packet, &mut out), Some(300));
         assert_eq!(&out[267..274], &[3, 4, 192, 0, 2, 3, 255]);
         packet[254] = 42;
-        assert_eq!(dhcp(SERVER, &packet, &mut out), None);
+        assert_eq!(dhcp(SERVER.lease(), &packet, &mut out), None);
         packet[254] = 1;
         packet[248] = 7;
-        assert_eq!(dhcp(SERVER, &packet, &mut out), None);
+        assert_eq!(dhcp(SERVER.lease(), &packet, &mut out), None);
     }
 }

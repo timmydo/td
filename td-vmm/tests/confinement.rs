@@ -157,6 +157,8 @@ fn only_the_kvm_module_owns_raw_resources() {
             "tis.rs",
             "tpm.rs",
             "usb_storage.rs",
+            "user_net.rs",
+            "user_tcp.rs",
             "vbe.rs",
             "virtio.rs",
             "xhci.rs"

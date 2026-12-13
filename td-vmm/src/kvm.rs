@@ -357,7 +357,7 @@ pub(super) struct Legacy {
 pub(super) fn execute(
     ram: Ram,
     mut boot: Boot,
-    bus: crate::virtio::Bus,
+    mut bus: crate::virtio::Bus,
     endpoints: crate::endpoint::Endpoints<'_>,
     mut tpm: Option<crate::tpm::Device>,
     acpi: bool,
@@ -476,6 +476,7 @@ pub(super) fn execute(
         .map(crate::input_endpoint)
         .transpose()?;
     let receiver = bus.receiver()?;
+    let router = bus.router();
     let pointer_socket = endpoints
         .pointer
         .as_ref()
@@ -588,6 +589,17 @@ pub(super) fn execute(
             std::thread::Builder::new().spawn_scoped(scope, || {
                 if let Err(e) = shared.listen(socket, &vm) {
                     eprintln!("td-vmm: Ethernet receiver: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
+        // The user network's router has no guest memory, bus or IRQ: only
+        // its end of the wire (td-vmm/DESIGN.md, "User network").
+        if let Some((socket, resolver)) = router {
+            let stopped = &shared.stopped;
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                if let Err(e) = crate::user_net::run(socket, resolver, stopped) {
+                    eprintln!("td-vmm: user network router: {e}");
                     std::process::exit(1);
                 }
             })?;

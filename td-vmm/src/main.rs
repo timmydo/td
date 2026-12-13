@@ -23,6 +23,8 @@ mod sound;
 mod tis;
 mod tpm;
 mod usb_storage;
+mod user_net;
+mod user_tcp;
 mod vbe;
 mod virtio;
 mod xhci;
@@ -99,7 +101,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -111,6 +113,8 @@ fn run() -> io::Result<()> {
     let mut bus_choice = None;
     let mut sata_cdrom = false;
     let mut nic = None;
+    let mut user_net = false;
+    let mut dns = None;
     let mut cloud = None;
     let mut endpoint_dir = None;
     let mut control = None;
@@ -157,7 +161,12 @@ fn run() -> io::Result<()> {
                 path.as_ref(),
                 false,
             )?));
-        } else if flag == "--net" && nic.is_none() {
+        } else if flag == "--net" && path.to_str() == Some("user") && nic.is_none() && !user_net {
+            user_net = true;
+        } else if flag == "--dns" && dns.is_none() {
+            let address = path.to_str().and_then(user_net::resolver_flag);
+            dns = Some(address.ok_or_else(usage)?);
+        } else if flag == "--net" && nic.is_none() && !user_net {
             nic = Some(match path.to_str() {
                 Some("isolated") => network::Nic::isolated(),
                 Some(role @ ("pair-server" | "pair-client")) => {
@@ -252,6 +261,13 @@ fn run() -> io::Result<()> {
         if let Some(virtio::Medium::Disk(other)) = &mut medium {
             other.set_sector_size(bytes)?;
         }
+    }
+    if user_net {
+        // No resolver still gives the guest everything but 10.0.2.3.
+        let resolver = dns.or_else(user_net::system_resolver);
+        nic = Some(network::Nic::user(resolver)?);
+    } else if dns.is_some() {
+        return Err(invalid("--dns requires --net user"));
     }
     if cloud.is_some() {
         nic.as_mut().ok_or_else(usage)?.cloud_route()?;
