@@ -9,8 +9,8 @@ use crate::source::Source;
 
 /// The SHA-256 of each of td-mta's migrations, version 1 first, as
 /// `postgres_schema::checksum` records it in `schema_migrations`. This
-/// crate does not build from td-mta's sources, so a migration changed
-/// there must be pinned here again.
+/// crate does not build from td-mta's sources; the PostgreSQL test
+/// (`tests/postgres.rs`) recomputes these from them at run time.
 pub const CHECKSUMS: &[&str] = &[
     "3b28a0dad91d0d90e7f166fb9b71d9eb2490185b13245001918864f27863cfd8",
     "a9da7c428798eec15643273984035b96a04dc72a923bdee4f01a65f9363693a6",

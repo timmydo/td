@@ -11,6 +11,12 @@ description = "Offline converter of the mail store from PostgreSQL into a td-db 
 
 [package.metadata.td-gate]
 clippy-all-targets = true
+# The real-server test (tests/postgres.rs, ignored but for the
+# integration tier) imports into a store, whose directory td-db holds
+# to the user alone: every ancestor root's or the user's and written
+# by no group or other, as the check host's identity map shows it only
+# under the private trusted root.
+trusted-test-root = "private"
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }

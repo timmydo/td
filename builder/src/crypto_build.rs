@@ -442,13 +442,25 @@ const BACKUP_TOOLS: &[&str] = &["pg_receivewal", "pg_basebackup", "pg_verifyback
 fn postgres_bin(path: &str, extra: &[&str]) -> Result<(PathBuf, String)> {
     let need =
         "native mail tests require the PostgreSQL 17 server, client and backup tools together";
+    postgres_tools(path, need, MAIL_POSTGRES_TOOLS, extra)
+}
+
+/// The directory of PATH's first initdb, holding `tools` and `extra`
+/// beside it and a PostgreSQL 17 `postgres`, and that server's version;
+/// `need` says what requires them.
+pub(crate) fn postgres_tools(
+    path: &str,
+    need: &str,
+    tools: &[&str],
+    extra: &[&str],
+) -> Result<(PathBuf, String)> {
     let initdb = crate::stage0::find_in_path(path, "initdb")
         .ok_or_else(|| format!("{need}: no initdb on PATH"))?;
     let bin = initdb
         .parent()
         .filter(|dir| dir.is_absolute())
         .ok_or_else(|| format!("{need}: initdb is in a relative PATH entry"))?;
-    for &name in MAIL_POSTGRES_TOOLS.iter().chain(extra) {
+    for &name in tools.iter().chain(extra) {
         if !crate::stage0::is_exec(&bin.join(name)) {
             return Err(format!(
                 "{need}: {} has initdb but no {name}",

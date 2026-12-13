@@ -10,7 +10,9 @@ the oracles, or to run the tier by hand.
 
 The PostgreSQL and system-level KVM oracles share the post-landing tier, `td-builder check
 integration`, which `check` alone does not include. It runs on the host,
-never in the gate sandbox. Each run checks the native PostgreSQL suite and
+never in the gate sandbox. Each run checks the native PostgreSQL suite,
+`pg2db-integration` (td-mta-pg2db's conversion, import and comparison of
+a td-mta store on a PostgreSQL 17 cluster, `td-mta-pg2db/DESIGN.md`) and
 `postgresql-x86-64-test#1`, the recipe-built server's cluster. The package
 step warms its declared closure and bypasses its recipe verdict memo. The
 `vm-workspace` step runs the VM workspace and Git enrollment assertions

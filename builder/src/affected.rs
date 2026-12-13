@@ -3590,6 +3590,12 @@ pub(crate) fn gate_crates_cli(
             Ok(code) => code,
             Err(e) => fail(&e),
         },
+        [op] if op == crate::integration::PG2DB => {
+            match crate::integration::pg2db(admission, &root) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            }
+        }
         [op] if op == "allocation-inventory" => match crate::allocation_guard::render(&root) {
             Ok(text) => {
                 print!("{text}");
@@ -3790,6 +3796,7 @@ pub(crate) fn gate_crates_cli(
             eprintln!("usage: td-builder gate-crates locks|allocations|allocation-inventory");
             eprintln!("       td-builder gate-crates cargo-cmds");
             eprintln!("       td-builder gate-crates crypto-cargo postgres-integration --manifest-path td-mta/Cargo.toml");
+            eprintln!("       td-builder gate-crates pg2db-integration");
             eprintln!("       td-builder gate-crates fmt --all [--write]");
             eprintln!("       td-builder gate-crates net-test");
             eprintln!("       td-builder gate-crates names");
@@ -6331,8 +6338,9 @@ const HOST_ONLY_ENGINE_SOURCES: &[&str] = &["builder/src/ready.rs"];
 /// precise: td-mta-schema reads only the migrations it names, so a change
 /// to td-mta's other existing `src` or `tests` `.rs` files leaves td-mta
 /// alone, and any other td-mta change takes td-mta-schema, its reader
-/// td-mta-pg2db, and the list. td-mta-pg2db names neither td-mta's
-/// directory nor td-mta, so that first hop stays precise.
+/// td-mta-pg2db, and the list. td-mta-pg2db reads td-mta's sources only
+/// at run time, through the variable its integration step sets, so that
+/// first hop stays precise.
 /// td-mta reads td-alloc, td-civil, td-crypto, td-header, td-html, td-json,
 /// td-mime, td-nfc and td-postgres directly, td-fs for fixtures, and td-mail
 /// through its native read fixture. td-agent left the list with its

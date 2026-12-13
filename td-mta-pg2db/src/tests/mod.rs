@@ -1,7 +1,10 @@
 //! The mapping's plan against td-mta-schema's `SCHEMA`, the pinned
 //! migration checksums' shape, the derived counters' rules at their
 //! boundaries, the value transforms' edges, the blob list, and
-//! compare's statements against the schema.
+//! compare's statements against the schema. What needs td-mta's own
+//! sources (the checksums' values, MAILBOXES' text) the PostgreSQL test
+//! checks, so that unrelated td-mta changes do not select this crate's
+//! checks.
 
 use crate::blobs::{Blobs, Locator};
 use crate::convert::{ceil_ms, narrow, Ctx, DEFAULT_MEMORY};
@@ -96,8 +99,8 @@ fn every_body_column_reads_its_chunks_keyed_by_its_rows_key() {
 
 #[test]
 fn a_checksum_for_each_migration_the_mapping_is_of() {
-    // Their shape only: this crate does not build from td-mta's
-    // sources.
+    // Their shape only: their values are held to td-mta's migrations
+    // by the PostgreSQL test, which reads td-mta's sources at run time.
     let sums = crate::ledger::CHECKSUMS;
     assert_eq!(sums.len(), td_mta_schema::SOURCE_VERSION as usize);
     for (i, sum) in sums.iter().enumerate() {

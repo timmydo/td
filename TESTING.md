@@ -298,6 +298,9 @@ read, plain-text send, foreground-service, schema-bounds, uploads,
 email-views, SMTP-owner, deployment WAL replay, service-login
 provisioning, socket writer fence and PostgreSQL minor-release check
 cases, each in its own process.
+The separate `pg2db-integration` step runs td-mta-pg2db's ignored
+real-PostgreSQL case with the same first `initdb` on PATH; it makes its
+store with td-mta's migrations, not the td-mta executable.
 Each requires a positive passing libtest summary and exit success. The
 other ignored `postgres_probe` cases, the performance harness aside,
 run only by hand: one `--exact` case per `cargo test --release` process,

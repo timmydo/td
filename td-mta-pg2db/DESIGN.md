@@ -45,8 +45,8 @@ Before reading rows, convert holds the store to the mapping:
 
 - `td_mta.schema_migrations` holds versions 1 to 46 exactly, each with
   the SHA-256 td-mta records for its migration (`ledger::CHECKSUMS`,
-  each of the 46 migrations' SHA-256 as td-mta's `postgres_schema.rs`
-  computes it), under one store epoch. Another
+  which the PostgreSQL test recomputes from td-mta's migrations as
+  `postgres_schema.rs` lists them), under one store epoch. Another
   version, a changed migration or a second epoch is refused.
 - Every column `map.rs` names exists with the PostgreSQL type the
   mapping expects, and no table carries a column the mapping does not
@@ -74,7 +74,8 @@ the format, which the server's own export also uses. Its header:
   schema's program digest and next role and statement ids).
 
 Nothing else in the stream depends on when or how often it is made, so
-one PostgreSQL state converts to the same bytes every time.
+one PostgreSQL state converts to the same bytes every time
+(verified by the integration test).
 
 ### Two passes
 
@@ -183,10 +184,10 @@ exact.
    table, row, column and both values.
 
    `mailbox_counts` is compared with MAILBOXES' own `counts`
-   aggregates and joins (`COUNTS_SQL` keeps the text of
-   `postgres_mailboxes.rs`'s aggregates and joins), grouped by account
-   and mailbox instead of one account's selected mailboxes, and
-   without its read-time
+   aggregates and joins (the PostgreSQL test holds `COUNTS_SQL` to the
+   text in `postgres_mailboxes.rs`), grouped by account and mailbox
+   instead of one account's selected mailboxes, and without its
+   read-time
    `valid` column, which needs a snapshot's sequence no stored row
    carries. `mailbox_threads` is compared with the same joins grouped
    by thread. So the counters are checked against what td-mta computed,
@@ -214,6 +215,29 @@ body is streamed a page of 64 chunks at a time and never held whole.
   mailboxes, two accounts sharing ids, disorder, a count at and past
   the limit); integer narrowing and lease rounding at their edges; blob
   settling; compare's statements cover every table.
+- `tests/postgres.rs`, ignored by default and run by the post-landing
+  `pg2db-integration` step (`INTEGRATION.md`): a PostgreSQL 17 cluster
+  made with td-mta's own migrations (applied and recorded as td-mta's
+  `initialize` does) and service schema, seeded by `tests/seed.sql`
+  with every transform and the counters' boundaries. It converts twice
+  and requires identical bytes, verifies, imports, compares, then
+  removes a membership (compare names `mailbox_counts` first), corrupts
+  a body chunk in place (convert refuses and leaves no file), drops
+  the service schema (its two tables convert empty, and convert says
+  so), and drops ledger version 46 (convert refuses). Driving the td-mta
+  executable would tie this crate's tests to td-mta's; the store is made
+  through td-mta's SQL instead.
+- What needs td-mta's own sources is checked there too, from the
+  directory the step names in `TD_MTA_PG2DB_SOURCES` (td-mta's `src`, a
+  relative path taken from this crate's directory):
+  the migrations are read as `postgres_schema.rs`'s MIGRATIONS lists
+  them and held to `ledger::CHECKSUMS`, and `COUNTS_SQL` to MAILBOXES'
+  aggregates and joins, each a contiguous block in both texts. This crate's sources never spell td-mta's directory, and
+  its manifest never names td-mta: either would make it a reader of
+  td-mta in `td-builder affected-checks`, and every td-mta change would
+  select this crate's checks. A change to td-mta's migrations still
+  does, through td-mta-schema, which reads them and which this crate
+  depends on.
 
 ## Cutover
 
