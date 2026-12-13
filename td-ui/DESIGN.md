@@ -513,7 +513,9 @@ of its own files may name each module.
 - `text`: `wrap`, the greedy word wrap of a string into rows of at most
   a number of characters (whitespace runs as one space, an overlong word
   split, empty text one empty row, no columns the whole text as one
-  row); pure. The key help, td-pass's prompt, td-setup's welcome page
+  row). The no_std `td_draw::cells::wrap` yields rows of characters
+  without allocating. `text::wrap` collects them for the toolkit.
+  The key help, td-pass's prompt, td-setup's welcome page
   and each line of td-pinentry's dialog text wrap through it.
 - `theme`: `Theme` (`name`, `colors` in `KEYS` order; `map`, a colour
   as the theme draws it; `primitive`, a draw's colours mapped; `next`),

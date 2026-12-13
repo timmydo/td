@@ -6,38 +6,9 @@
 /// split across rows. Empty text is one empty row; no columns is the
 /// whole text as one row, where splitting could never fit.
 pub fn wrap(text: &str, columns: usize) -> Vec<String> {
-    if columns == 0 {
-        return vec![text.to_owned()];
-    }
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    let mut width = 0;
-    for word in text.split_whitespace() {
-        let length = word.chars().count();
-        if width > 0 && width + 1 + length <= columns {
-            row.push(' ');
-            row.push_str(word);
-            width += 1 + length;
-            continue;
-        }
-        if width > 0 {
-            rows.push(std::mem::take(&mut row));
-        }
-        let mut rest = word;
-        while let Some((at, _)) = rest.char_indices().nth(columns) {
-            let Some((head, tail)) = rest.split_at_checked(at) else {
-                break;
-            };
-            rows.push(head.to_owned());
-            rest = tail;
-        }
-        row.push_str(rest);
-        width = rest.chars().count();
-    }
-    if width > 0 || rows.is_empty() {
-        rows.push(row);
-    }
-    rows
+    td_draw::cells::wrap(text, columns)
+        .map(|row| row.collect())
+        .collect()
 }
 
 #[cfg(test)]

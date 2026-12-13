@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod buffer;
+pub mod cells;
 pub mod hint;
 pub mod links;
 pub mod palette;
