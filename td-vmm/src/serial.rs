@@ -1,6 +1,84 @@
 //! COM1 with an optional host input stream; COM2 decodes the same
 //! registers by port offset (`Uart` matches `port & 7`).
 use std::io::{self, Write};
+
+/// The monitor's exit status when it cuts power at a console line.
+pub(super) const CUT_EXIT: i32 = 3;
+const CUT_TARGET_BYTES: usize = 255;
+const CUT_LINE_BYTES: usize = 1024;
+
+/// A COM1 line the monitor cuts power on (`--cut-at`): set once a line
+/// holding `target` ends with its newline. A line longer than
+/// `CUT_LINE_BYTES` never matches.
+pub(super) struct Cut {
+    target: [u8; CUT_TARGET_BYTES],
+    target_len: usize,
+    line: [u8; CUT_LINE_BYTES],
+    len: usize,
+    overflow: bool,
+    hit: bool,
+}
+
+impl Cut {
+    /// `None` for an empty target, one longer than 255 bytes, or one
+    /// holding a line break.
+    pub(super) fn new(target: &[u8]) -> Option<Self> {
+        if target.is_empty() || target.iter().any(|b| matches!(b, b'\n' | b'\r')) {
+            return None;
+        }
+        let mut cut = Self {
+            target: [0; CUT_TARGET_BYTES],
+            target_len: target.len(),
+            line: [0; CUT_LINE_BYTES],
+            len: 0,
+            overflow: false,
+            hit: false,
+        };
+        cut.target.get_mut(..target.len())?.copy_from_slice(target);
+        Some(cut)
+    }
+
+    fn feed(&mut self, byte: u8) {
+        if byte != b'\n' {
+            match self.line.get_mut(self.len) {
+                Some(slot) => {
+                    *slot = byte;
+                    self.len += 1;
+                }
+                None => self.overflow = true,
+            }
+            return;
+        }
+        let line = self.line.get(..self.len).unwrap_or_default();
+        let target = self.target.get(..self.target_len).unwrap_or_default();
+        if !self.overflow && !target.is_empty() && line.windows(target.len()).any(|w| w == target) {
+            self.hit = true;
+        }
+        self.len = 0;
+        self.overflow = false;
+    }
+}
+
+/// The console writer, feeding each transmitted byte to the cut.
+struct Scan<'a, W> {
+    out: &'a mut W,
+    cut: &'a mut Option<Cut>,
+}
+
+impl<W: Write> Write for Scan<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.out.write(buf)?;
+        if let Some(cut) = self.cut.as_mut() {
+            for byte in buf.get(..written).unwrap_or_default() {
+                cut.feed(*byte);
+            }
+        }
+        Ok(written)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
 #[derive(Default)]
 pub(super) struct Uart {
     ier: u8,
@@ -103,13 +181,24 @@ pub(super) struct Port {
     /// COM2, present only as the caller's side file: transmit only, and
     /// reached only from the vCPU thread.
     side: std::sync::Mutex<Option<(Uart, std::fs::File)>>,
+    /// The COM1 line to cut power on, matched under the COM1 lock.
+    cut: std::sync::Mutex<Option<Cut>>,
 }
 impl Port {
-    pub(super) fn with_side(side: Option<std::fs::File>) -> Self {
+    pub(super) fn new(side: Option<std::fs::File>, cut: Option<Cut>) -> Self {
         Self {
             side: std::sync::Mutex::new(side.map(|file| (Uart::default(), file))),
+            cut: std::sync::Mutex::new(cut),
             ..Self::default()
         }
+    }
+    /// Whether COM1 has transmitted the end of the line to cut power on.
+    pub(super) fn cut(&self) -> io::Result<bool> {
+        let cut = self
+            .cut
+            .lock()
+            .map_err(|_| crate::invalid("serial cut lock poisoned"))?;
+        Ok(cut.as_ref().is_some_and(|cut| cut.hit))
     }
     fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, Uart>> {
         self.uart
@@ -152,7 +241,15 @@ impl Port {
         if read {
             *value = uart.read(port);
         } else {
-            uart.write(port, *value, console)?;
+            let mut cut = self
+                .cut
+                .lock()
+                .map_err(|_| crate::invalid("serial cut lock poisoned"))?;
+            let mut scan = Scan {
+                out: console,
+                cut: &mut cut,
+            };
+            uart.write(port, *value, &mut scan)?;
         }
         if uart.received < before {
             self.space.notify_one();
@@ -228,6 +325,43 @@ mod tests {
         assert_eq!(uart.read(0x3fd), 0x60);
         assert_eq!(uart.read(0x3fa), 0xc2);
         assert!(!uart.irq());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cut_lands_on_the_newline_ending_a_line_that_holds_its_target() -> io::Result<()> {
+        assert!(Cut::new(b"").is_none());
+        assert!(Cut::new(b"a\nb").is_none());
+        assert!(Cut::new(b"a\rb").is_none());
+        assert!(Cut::new(&[b'x'; CUT_TARGET_BYTES + 1]).is_none());
+        let port = Port::new(None, Cut::new(b"step 2/6"));
+        let mut console = Vec::new();
+        let mut send = |bytes: &[u8]| -> io::Result<()> {
+            for byte in bytes {
+                let mut value = *byte;
+                port.port(0x3f8, false, &mut value, &mut console, |_| Ok(()))?;
+            }
+            Ok(())
+        };
+        send(b"td-boot: transition step 1/6: keyslot 1 tested\r\n")?;
+        send(b"td-boot: transition step 2/6: keyslot 2 added")?;
+        assert!(!port.cut()?, "not before the line ends");
+        send(b"\r\n")?;
+        assert!(port.cut()?);
+        assert!(console.ends_with(b"keyslot 2 added\r\n"));
+
+        let long = Port::new(None, Cut::new(b"marker"));
+        let mut sink = io::sink();
+        for byte in [b'x'; CUT_LINE_BYTES].iter().chain(b"marker\n") {
+            let mut value = *byte;
+            long.port(0x3f8, false, &mut value, &mut sink, |_| Ok(()))?;
+        }
+        assert!(!long.cut()?, "an overflowed line never matches");
+        for byte in b"marker\n" {
+            let mut value = *byte;
+            long.port(0x3f8, false, &mut value, &mut sink, |_| Ok(()))?;
+        }
+        assert!(long.cut()?, "the next whole line does");
         Ok(())
     }
 

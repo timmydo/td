@@ -346,7 +346,7 @@ pub(super) fn execute(
     endpoints: crate::endpoint::Endpoints<'_>,
     mut tpm: Option<crate::tpm::Device>,
     acpi: bool,
-    side: Option<File>,
+    serial: crate::serial::Port,
 ) -> io::Result<()> {
     let kvm = OpenOptions::new()
         .read(true)
@@ -494,7 +494,7 @@ pub(super) fn execute(
     let shared = SharedBus {
         bus: std::sync::Mutex::new(bus),
         power: &crate::firmware::POWER,
-        serial: crate::serial::Port::with_side(side),
+        serial,
         keyboard: key_socket
             .as_ref()
             .map(|_| crate::keyboard::Keyboard::default()),
@@ -552,8 +552,8 @@ pub(super) fn execute(
                     mem,
                     |level| set_irq(&vm, level),
                 );
-                // As the other workers do: the vCPU thread holds standard
-                // output, so its unflushed console tail is lost here.
+                // As the other workers do; the vCPU thread flushes the
+                // console on every COM1 write, so no console tail is lost.
                 if let Err(e) = served {
                     eprintln!("td-vmm: storage worker: {e}");
                     std::process::exit(1);
@@ -859,6 +859,19 @@ fn run_cpu(
                                     &mut console,
                                     |level| set_irq(vm, [4, u32::from(level)]),
                                 )?;
+                                // Each transmitted byte reaches standard
+                                // output at once: a prompt ends no line.
+                                if direction == 1 {
+                                    console.flush()?;
+                                }
+                                // A power cut lands here, before the guest
+                                // runs one more instruction: what it wrote
+                                // is already on the image and the TPM state.
+                                if shared.serial.cut()? {
+                                    console.flush()?;
+                                    eprintln!("td-vmm: power cut at the console line");
+                                    std::process::exit(crate::serial::CUT_EXIT);
+                                }
                             }
                             0x2f8..=0x2ff => {
                                 shared.serial.side(port, direction == 0, value, |level| {

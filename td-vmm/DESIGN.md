@@ -86,7 +86,9 @@ datagram on a private mode-0600 Unix socket. A datagram can hold up to
 bytes in order from ttyS0. The receiver holds up to 16 bytes with the
 FIFO enabled and one otherwise. The socket worker waits for space.
 A nonempty FIFO below its programmed trigger reports the receive
-timeout interrupt immediately. Output still goes to standard output.
+timeout interrupt immediately. Output still goes to standard output,
+each byte flushed as COM1 transmits it, so a prompt that ends no line
+reaches the host at once.
 Serial input works independently of the paired Ethernet link.
 
 With `--side-serial FILE`, COM2 exists at 0x2f8 with IRQ 3: the same
@@ -106,6 +108,20 @@ so no second monitor appends. Without the flag no UART answers at
 the vCPU runs on, so the file holds everything the UART has
 transmitted; a guest that must know its bytes arrived waits for its
 tty to drain, as closing the port does.
+
+With `--cut-at LINE`, the monitor cuts power when COM1 transmits the
+newline that ends a line containing `LINE` (1 to 255 bytes, no line
+break): the vCPU thread flushes the console, reports the cut on standard
+error and exits the process with status 3, before the guest runs another
+instruction. Every disk write the guest saw complete before printing
+the line is already in its image, and every TPM command in the TPM
+state, persisted per command. With the one vCPU, a transmitter that is
+empty as soon as it is written, and a guest that writes the line
+through its console as it commits, nothing the guest did after the
+line ran; output the guest buffered elsewhere is beyond this. A host
+test uses this to land a power cut exactly at a commit the guest
+reports, which no host-side poll of the console can. A line longer than
+1024 bytes never matches.
 
 ## UEFI boot
 

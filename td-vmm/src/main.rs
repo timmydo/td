@@ -98,7 +98,7 @@ fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|pair-server|pair-client|feed-guest|feed-server] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--memory-mib 256..4096]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -122,6 +122,7 @@ fn run() -> io::Result<()> {
     let mut memory_mib = None;
     let mut tpm_state = None;
     let mut side_serial = None;
+    let mut cut = None;
     let mut acpi = false;
     while let Some(flag) = args.next() {
         // The one flag without a value: ACPI tables for a direct boot.
@@ -224,6 +225,8 @@ fn run() -> io::Result<()> {
             tpm_state = Some(path);
         } else if flag == "--side-serial" && side_serial.is_none() {
             side_serial = Some(side_file(Path::new(&path))?);
+        } else if flag == "--cut-at" && cut.is_none() {
+            cut = Some(serial::Cut::new(path.as_bytes()).ok_or_else(usage)?);
         } else if flag == "--memory-mib" && memory_mib.is_none() {
             let mib = path
                 .to_str()
@@ -364,7 +367,7 @@ fn run() -> io::Result<()> {
         },
         tpm,
         acpi,
-        side_serial,
+        serial::Port::new(side_serial, cut),
     )
 }
 
