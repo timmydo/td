@@ -14,6 +14,7 @@ use crate::raster::{
     fill, text_run, Draw, GlyphStyle, Rect, Surface, ACCENT, BORDER, CHROME, PAPER, SELECTED,
 };
 use crate::{theme, CELL_WIDTH};
+pub use td_draw::cells::{MAX_KEYS_COLUMN, MIN_WRAP};
 pub use td_keyboard::help::{Help, Step, CHORD};
 use td_keyboard::shortcuts;
 pub use td_keyboard::shortcuts::{row, spelled, Row, SPACE, WORDS};
@@ -22,9 +23,6 @@ pub use td_keyboard::shortcuts::{row, spelled, Row, SPACE, WORDS};
 pub const BUTTON: &str = "Help";
 /// The label of the item that opens the list in a menu named `BUTTON`.
 pub const ITEM: &str = "Keys";
-/// The widest keys column the lines pad to; a wider keys cell runs into
-/// its description, two spaces after it.
-pub const MAX_KEYS_COLUMN: usize = 24;
 /// The panel's widest extent in cells.
 pub const MAX_COLUMNS: usize = 100;
 /// The panel's margin from the surface's edges, in cells.
@@ -33,10 +31,6 @@ pub const TITLE: &str = "Keys";
 /// How to close the list, at the title bar's right where it fits beside
 /// `TITLE`.
 pub const TITLE_HINT: &str = "F1, q, Escape or a click closes";
-/// The narrowest description a wrapped row keeps: below it the
-/// description runs on and the list clips it.
-pub const MIN_WRAP: usize = 16;
-
 /// A titled block of rows: a view's keys, a mode's, the window's.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Section {
@@ -111,13 +105,11 @@ pub struct Line {
 /// under it, a word wider than that at its width; the space left is at
 /// least `MIN_WRAP`.
 pub fn lines(sections: &[Section], columns: usize) -> Vec<Line> {
-    let width = sections
+    let keys = sections
         .iter()
         .flat_map(|section| &section.rows)
-        .map(|row| row.keys.chars().count())
-        .max()
-        .unwrap_or(0)
-        .min(MAX_KEYS_COLUMN);
+        .map(|row| row.keys);
+    let layout = td_draw::cells::KeyLayout::new(keys, columns);
     let mut out = Vec::new();
     let plain = |text: String| Line { text, title: false };
     for section in sections {
@@ -129,12 +121,11 @@ pub fn lines(sections: &[Section], columns: usize) -> Vec<Line> {
             title: true,
         });
         for row in &section.rows {
-            let head = format!("  {:width$}  ", row.keys);
-            let room = columns.saturating_sub(head.chars().count()).max(MIN_WRAP);
-            let mut parts = crate::text::wrap(&sentence(row.what), room).into_iter();
-            out.push(plain(format!("{head}{}", parts.next().unwrap_or_default())));
-            let indent = " ".repeat(width + 4);
-            out.extend(parts.map(|part| plain(format!("{indent}{part}"))));
+            out.extend(
+                layout
+                    .row(row.keys, row.what)
+                    .map(|line| plain(line.collect())),
+            );
         }
     }
     out

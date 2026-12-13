@@ -7,11 +7,21 @@ pub fn wrap(
     text: &str,
     columns: usize,
 ) -> impl Iterator<Item = impl Iterator<Item = char> + '_> + '_ {
-    let mut remaining = Some(Cells {
-        text: if columns == 0 { text } else { text.trim() },
-        collapse: columns != 0,
-        ..Cells::default()
-    });
+    rows(
+        Cells {
+            text: if columns == 0 { text } else { text.trim() },
+            collapse: columns != 0,
+            ..Cells::default()
+        },
+        columns,
+    )
+}
+
+fn rows(
+    source: Cells<'_>,
+    columns: usize,
+) -> impl Iterator<Item = impl Iterator<Item = char> + '_> + '_ {
+    let mut remaining = Some(source);
     core::iter::from_fn(move || {
         let mut tail = remaining.take()?;
         let start = tail;
@@ -52,6 +62,59 @@ pub fn wrap(
 /// the source has no closing punctuation. Inner whitespace is unchanged.
 pub fn sentence(text: &str) -> impl Iterator<Item = char> + '_ {
     Cells::sentence(text)
+}
+
+/// The widest keys column the lines pad to; a wider keys cell runs into
+/// its description, two spaces after it.
+pub const MAX_KEYS_COLUMN: usize = 24;
+/// The narrowest description a wrapped row keeps: below it the
+/// description runs on and the list clips it.
+pub const MIN_WRAP: usize = 16;
+
+/// Shared column geometry for all rows of a key list.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyLayout {
+    width: usize,
+    columns: usize,
+}
+
+impl KeyLayout {
+    /// Measure the keys across all sections before wrapping descriptions.
+    pub fn new<'a>(keys: impl IntoIterator<Item = &'a str>, columns: usize) -> Self {
+        let width = keys
+            .into_iter()
+            .map(|key| key.chars().take(MAX_KEYS_COLUMN).count())
+            .max()
+            .unwrap_or(0);
+        Self { width, columns }
+    }
+
+    /// Yield one or more indented lines for a row. Overlong keys reduce
+    /// this description's room but never widen the continuation indent.
+    pub fn row<'a>(
+        self,
+        keys: &'a str,
+        what: &'a str,
+    ) -> impl Iterator<Item = impl Iterator<Item = char> + 'a> + 'a {
+        let key_len = keys.chars().count();
+        let room = self
+            .columns
+            .saturating_sub(self.width.max(key_len))
+            .saturating_sub(4)
+            .max(MIN_WRAP);
+        let source = Cells {
+            collapse: true,
+            ..Cells::sentence(what)
+        };
+        rows(source, room).enumerate().map(move |(index, body)| {
+            let (label, used) = if index == 0 { (keys, key_len) } else { ("", 0) };
+            let pad = self.width.saturating_sub(used) + 2;
+            "  ".chars()
+                .chain(label.chars())
+                .chain(core::iter::repeat_n(' ', pad))
+                .chain(body)
+        })
+    }
 }
 
 /// A saved position in the source, including whitespace policy.
@@ -101,6 +164,21 @@ impl Iterator for Cells<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_rows_count_the_final_period_and_keep_blank_rows() {
+        let layout = KeyLayout::new(["é", "Esc"], 0);
+        let mut lines = layout.row("é", "abcdefghijklmnop");
+        assert!(lines
+            .next()
+            .is_some_and(|line| line.eq("  é    Abcdefghijklmnop".chars())));
+        assert!(lines.next().is_some_and(|line| line.eq("       .".chars())));
+        assert!(lines.next().is_none());
+        assert!(layout
+            .row("", "  ")
+            .next()
+            .is_some_and(|line| line.eq("       ".chars())));
+    }
 
     #[test]
     fn sentence_keeps_inner_whitespace_and_non_ascii_initials() {

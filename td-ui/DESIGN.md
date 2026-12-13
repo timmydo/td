@@ -515,8 +515,9 @@ of its own files may name each module.
   split, empty text one empty row, no columns the whole text as one
   row). The no_std `td_draw::cells::wrap` yields rows of characters
   without allocating. `text::wrap` collects them for the toolkit.
-  The key help, td-pass's prompt, td-setup's welcome page
-  and each line of td-pinentry's dialog text wrap through it.
+  The key list shares the row iterator. The toolkit adapter wraps
+  td-pass's prompt, td-setup's welcome page and each line of
+  td-pinentry's dialog text.
 - `theme`: `Theme` (`name`, `colors` in `KEYS` order; `map`, a colour
   as the theme draws it; `primitive`, a draw's colours mapped; `next`),
   `ROLES` and `KEYS`, the shared palette's colour for each role; the six
@@ -2921,13 +2922,14 @@ spelling: td-editor's key profiles, which keep `Ctrl+N` or `C-x C-s` as
 their menus show them. Each program's tests are to run one of them over
 every list it shows, as their landings follow increment 37.
 
-`lines` makes the text: each section's title, its rows indented with the
-keys padded to the widest of all the rows, at most `MAX_KEYS_COLUMN`
-cells, so one long key runs on rather than pushing every description
-right, and a blank line between sections. A description wider than the
-columns left beside its keys wraps at its spaces onto lines under it,
-aligned with it, a word wider than that at its width; at least
-`MIN_WRAP` columns are left, below which the list clips it. Every list
+`lines` adds the section titles and blank separators. The no_std
+`td_draw::cells::KeyLayout` yields each indented row as lines of
+characters. It pads keys to the widest key label across all sections,
+up to `MAX_KEYS_COLUMN` cells. A longer label only reduces the space
+available for its own description. Wrapped lines start under the shared
+description column. A description wraps at whitespace, splitting a word
+only when the word alone is too wide. The wrap width is at least
+`MIN_WRAP` columns. A narrower panel clips the result. Every list
 ends with `window`, the window's own `F1` and `F12`.
 
 The toolkit reexports `Help`, `Step` and `CHORD` from the no_std
