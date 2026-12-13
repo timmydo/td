@@ -24,6 +24,32 @@ pub(super) struct Objects(File);
 pub(super) struct Pack {
     pub digest: [u8; 32],
     pub size: u64,
+    pub extension: Option<Extension>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Extension {
+    pub root: [u8; 32],
+    pub series: u64,
+    pub envelope: Envelope,
+}
+
+struct Bodies(Vec<io::Take<File>>);
+
+impl Read for Bodies {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while let Some(file) = self.0.last_mut() {
+            if file.limit() != 0 {
+                let n = file.read(buf)?;
+                if n == 0 && !buf.is_empty() {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                return Ok(n);
+            }
+            self.0.pop();
+        }
+        Ok(0)
+    }
 }
 
 impl Objects {
@@ -74,24 +100,90 @@ impl Objects {
         Ok((file, size))
     }
 
-    fn verified(&self, digest: &[u8; 32]) -> Result<(File, u64), Failure> {
+    fn verified(
+        &self,
+        digest: &[u8; 32],
+        limit: usize,
+        mut assembly: Option<(&mut Sha256, usize)>,
+    ) -> Result<(File, u64), Failure> {
         let (mut file, size) = self.open_pack(digest)?;
         let mut sha = Sha256::new();
         let mut buf = [0; 65536];
-        let mut left = size as usize;
+        let (start, end) = match &assembly {
+            Some((_, width)) => (12, *width),
+            None => (0, 0),
+        };
+        let length = (size as usize)
+            .checked_sub(start + end)
+            .ok_or_else(invalid)?;
+        if length > limit {
+            return Err(pack::Error::Limit.into());
+        }
+        let prefix = buf.get_mut(..start).ok_or_else(invalid)?;
+        file.read_exact(prefix)?;
+        sha.update(prefix);
+        let mut left = length;
         while left > 0 {
             let n = left.min(buf.len());
             let bytes = buf.get_mut(..n).ok_or_else(invalid)?;
             file.read_exact(bytes)?;
             sha.update(bytes);
+            if let Some((combined, _)) = &mut assembly {
+                combined.update(bytes);
+            }
             left -= n;
         }
+        let trailer = buf.get_mut(..end).ok_or_else(invalid)?;
+        file.read_exact(trailer)?;
+        sha.update(trailer);
         crate::require_eof(&mut file)?;
         if sha.finalize() != *digest {
             return Err(pack::Error::Checksum.into());
         }
-        file.rewind()?;
-        Ok((file, size))
+        file.seek(io::SeekFrom::Start(start as u64))?;
+        Ok((file, length as u64))
+    }
+
+    // Pin every component before advertising. Only entry bytes cross
+    // the boundary between the verified combined prefix and trailer.
+    fn snapshot<'a>(
+        &self,
+        admission: &impl Reservations,
+        head: &'a Head,
+        limit: usize,
+    ) -> Result<(impl Read + 'a, u64), Failure> {
+        let mut files = td_alloc::with_capacity_in(admission, 1 + head.parts.len())
+            .map_err(pack::Error::from)?;
+        let (prefix, trailer): (&[u8], &[u8]) = match &head.envelope {
+            Some(e) => (
+                &e.prefix,
+                e.trailer
+                    .get(..head.id.as_bytes().len())
+                    .ok_or_else(invalid)?,
+            ),
+            None => (&[], &[]),
+        };
+        let mut size = prefix.len() + trailer.len();
+        let mut combined = Sha256::new();
+        combined.update(prefix);
+        for digest in std::iter::once(&head.digest).chain(&head.parts) {
+            let left = limit.checked_sub(size).ok_or(pack::Error::Limit)?;
+            let assembly = head
+                .envelope
+                .as_ref()
+                .map(|_| (&mut combined, trailer.len()));
+            let (file, n) = self.verified(digest, left, assembly)?;
+            td_alloc::push_in(admission, &mut files, file.take(n)).map_err(pack::Error::from)?;
+            size += n as usize;
+        }
+        if let Some(e) = &head.envelope {
+            combined.update(trailer);
+            if combined.finalize() != e.checksum {
+                return Err(pack::Error::Checksum.into());
+            }
+        }
+        files.reverse();
+        Ok((prefix.chain(Bodies(files)).chain(trailer), size as u64))
     }
 
     pub fn install(
@@ -133,21 +225,36 @@ impl Objects {
             incoming,
             hash,
             |limit| -> Result<_, Failure> {
-                let (mut file, size) = self.open_pack(&base.digest)?;
-                if size as usize > limit {
-                    return Err(pack::Error::Limit.into());
-                }
+                let (mut file, size) = self.snapshot(admission, &base, limit)?;
                 let mut snapshot =
                     td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
                 file.read_exact(&mut snapshot)?;
                 crate::require_eof(file)?;
-                if Sha256::digest(&snapshot) != base.digest {
-                    return Err(pack::Error::Checksum.into());
-                }
                 Ok(snapshot)
             },
         )?;
-        self.store_verified(tip, &bytes)
+        if base.parts.len() == MAX_INCREMENTS {
+            return self.store_verified(tip, &bytes);
+        }
+        let width = tip.format().width();
+        let mut trailer = [0; 32];
+        let start = bytes.len().checked_sub(width).ok_or_else(invalid)?;
+        trailer
+            .get_mut(..width)
+            .ok_or_else(invalid)?
+            .copy_from_slice(bytes.get(start..).ok_or_else(invalid)?);
+        let envelope = Envelope {
+            prefix: *bytes.first_chunk().ok_or_else(invalid)?,
+            trailer,
+            checksum: Sha256::digest(&bytes),
+        };
+        let (id, mut pack) = self.store_verified(tip, incoming)?;
+        pack.extension = Some(Extension {
+            root: base.digest,
+            series: base.series,
+            envelope,
+        });
+        Ok((id, pack))
     }
 
     fn store_verified(&self, tip: td_git::Tip<'_>, bytes: &[u8]) -> Result<(Id, Pack), Failure> {
@@ -156,8 +263,9 @@ impl Objects {
         let pack = Pack {
             digest,
             size: bytes.len() as u64,
+            extension: None,
         };
-        match self.verified(&digest) {
+        match self.verified(&digest, pack::MAX_PACK, None) {
             Ok((_, size)) if size == pack.size => {
                 self.0.sync_all()?;
                 return Ok((id, pack));
@@ -181,7 +289,7 @@ impl Objects {
         );
         match placed {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if self.verified(&digest)?.1 != bytes.len() as u64 {
+                if self.verified(&digest, pack::MAX_PACK, None)?.1 != bytes.len() as u64 {
                     return Err(invalid().into());
                 }
             }
@@ -193,14 +301,15 @@ impl Objects {
 
     pub fn upload(
         &self,
+        admission: &impl Reservations,
         name: &str,
         format: Format,
-        id: Id,
-        digest: &[u8; 32],
+        head: &Head,
         input: impl Read,
         out: impl Write,
     ) -> Result<(), Failure> {
-        let (file, size) = self.verified(digest)?;
+        let id = head.id;
+        let (file, size) = self.snapshot(admission, head, pack::MAX_PACK)?;
         let mut buf = [0; 512];
         let header = format_into(
             &mut buf,
@@ -216,5 +325,66 @@ impl Objects {
             input,
             out,
         )?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use td_alloc::Alloc;
+    use td_fs::TempDir;
+
+    #[test]
+    fn enforce_snapshot_size_digests_and_read_boundaries() {
+        let dir = TempDir::new("forge-parts").unwrap();
+        let objects = Objects(File::open(dir.path()).unwrap());
+        let save = |body: &[u8]| {
+            let raw = [&[0; 12][..], body, &[0; 20]].concat();
+            let digest = Sha256::digest(&raw);
+            fs::write(dir.join(format!("{}", Hex(&digest))), raw).unwrap();
+            digest
+        };
+        let expected = [&[1; 12][..], b"base+more", &[2; 20]].concat();
+        let size = expected.len();
+        let mut head = Head {
+            id: Id::Sha1([1; 20]),
+            digest: save(b"base"),
+            series: 1,
+            parts: vec![save(b"+more")],
+            envelope: Some(Envelope {
+                prefix: [1; 12],
+                trailer: [2; 32],
+                checksum: Sha256::digest(&expected),
+            }),
+        };
+        let a = Alloc::UNLIMITED;
+        assert!(matches!(
+            objects.snapshot(&Alloc::new(0), &head, size),
+            Err(Failure::Pack(pack::Error::Allocation))
+        ));
+        assert!(matches!(
+            objects.snapshot(&a, &head, size - 1),
+            Err(Failure::Pack(pack::Error::Limit))
+        ));
+        head.parts.push(save(b"extra"));
+        assert!(matches!(
+            objects.snapshot(&a, &head, size + 5),
+            Err(Failure::Pack(pack::Error::Checksum))
+        ));
+        let _ = head.parts.pop();
+        let (mut reader, n) = objects.snapshot(&a, &head, size).ok().unwrap();
+        assert_eq!(n, size as u64);
+        let mut actual = vec![0; 12];
+        reader.read_exact(&mut actual).unwrap();
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        reader.read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+        let (mut reader, _) = objects.snapshot(&a, &head, size).ok().unwrap();
+        fs::write(dir.join(format!("{}", Hex(&head.digest))), []).unwrap();
+        assert_eq!(
+            reader.read_to_end(&mut Vec::new()).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 }

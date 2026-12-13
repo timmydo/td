@@ -84,17 +84,17 @@ pub(crate) fn receive(
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _, refs) = state(db, admission)?;
-            let base = branch(db, format, name)?;
+            let base = branch(admission, db, format, name)?;
             refs.preflight(&[Change {
                 name,
-                old: base.map(|b| b.id),
+                old: base.as_ref().map(|b| b.id),
                 new: Some(()),
             }])?;
             Ok((db.ready, objects, format, base))
         })
     })?;
 
-    let old = base.map(|b| b.id);
+    let old = base.as_ref().map(|b| b.id);
     advertise(format, name, old, &mut out)?;
     let mut buf = [0; MAX_PAYLOAD];
     let command = read_packet(&mut input, &mut buf)?;

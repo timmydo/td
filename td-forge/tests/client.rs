@@ -155,11 +155,25 @@ fn git_output(dir: &Path, args: &[&str], db: &Path) -> std::process::Output {
         .unwrap()
 }
 
+const RECEIVE: &str = r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/work/topic"#;
+const UPLOAD_TOPIC: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/work/topic"#;
+
+fn packs(root: &Path) -> Vec<std::path::PathBuf> {
+    let objects = fs::read_dir(root.join("repo"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::read_dir(objects)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect()
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn push_new_topic_then_advance_and_clone_it() {
-    const RECEIVE: &str = r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/work/topic"#;
-    const UPLOAD_TOPIC: &str = r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/work/topic"#;
     for format in ["sha1", "sha256"] {
         let db = Database::start();
         let scratch = TempDir::new("forge-push").unwrap();
@@ -208,6 +222,7 @@ fn push_new_topic_then_advance_and_clone_it() {
         }
         assert_eq!(forge(&["ref-log", "repo"]), before);
         git_run(root, &["push", RECEIVE, &url, topic], db.run());
+        let initial = packs(root);
         let first = git(root, &["rev-parse", "HEAD"]);
         let first = first.trim();
         let mut changed = data;
@@ -215,11 +230,20 @@ fn push_new_topic_then_advance_and_clone_it() {
         fs::write(root.join("data"), &changed).unwrap();
         git(root, &["commit", "-am", "second"]);
         git_run(root, &["push", "--thin", RECEIVE, &url, topic], db.run());
+        let middle = packs(root)
+            .into_iter()
+            .find(|p| !initial.contains(p))
+            .unwrap();
         let second = git(root, &["rev-parse", "HEAD"]);
         let second = second.trim();
         git(root, &["commit", "--allow-empty", "-m", "later"]);
         git_run(root, &["push", "--no-thin", RECEIVE, &url, topic], db.run());
         git_run(root, &["push", RECEIVE, &url, topic], db.run());
+        let stored: u64 = packs(root)
+            .iter()
+            .map(|p| p.metadata().unwrap().len())
+            .sum();
+        assert!(stored < 200 * 1024, "stored {stored} bytes");
         let id = git(root, &["rev-parse", "HEAD"]);
         git_run(
             root,
@@ -230,6 +254,25 @@ fn push_new_topic_then_advance_and_clone_it() {
         git(&clone, &["fsck", "--strict"]);
         assert_eq!(git(&clone, &["rev-parse", "HEAD"]), id);
         assert_eq!(git_bytes(&clone, &["show", "HEAD:data"]), changed);
+        // A damaged component trailer doesn't appear in the assembled
+        // pack. It must still fail before discovery or another advance.
+        let original = fs::read(&middle).unwrap();
+        let mut damaged = original.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&middle, damaged).unwrap();
+        let failed = Command::new(SERVER)
+            .env("TD_FORGE_RUN", db.run())
+            .current_dir(root)
+            .args(["upload-ref", "refs/heads/work/topic", "repo"])
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        assert!(failed.stdout.is_empty());
+        git(root, &["commit", "--allow-empty", "-m", "blocked"]);
+        assert!(!git_output(root, &["push", RECEIVE, &url, topic], db.run())
+            .status
+            .success());
+        fs::write(&middle, original).unwrap();
         git(root, &["checkout", "--detach", first]);
         assert!(
             !git_output(root, &["push", "--force", RECEIVE, &url, topic], db.run())
@@ -247,6 +290,122 @@ fn push_new_topic_then_advance_and_clone_it() {
             format!("{before}2 refs/heads/work/topic - {first}\n3 refs/heads/work/topic {first} {second}\n4 refs/heads/work/topic {second} {id}")
         );
     }
+}
+
+fn hold_fetch(db: &Database, root: &Path, name: &str) -> std::process::Child {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut fetch = Command::new(SERVER)
+        .env("TD_FORGE_RUN", db.run())
+        .current_dir(root)
+        .args(["upload-ref", name, "repo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fetch
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut [0; 4])
+        .unwrap();
+    fetch
+}
+
+fn finish_fetch(mut fetch: std::process::Child, id: &str) -> Vec<u8> {
+    use std::io::Write;
+    let want = format!("want {id} ofs-delta\n");
+    writeln!(
+        fetch.stdin.take().unwrap(),
+        "{:04x}{want}00000009done",
+        want.len() + 4
+    )
+    .unwrap();
+    let old = fetch.wait_with_output().unwrap();
+    assert!(old.status.success());
+    old.stdout
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn extend_a_migrated_branch_through_a_checkpoint() {
+    let scratch = TempDir::new("forge-series").unwrap();
+    let root = scratch.path();
+    let url = format!("file://{}/repo", root.display());
+    let topic = "refs/heads/work/topic";
+    git(root, &["init", "--object-format=sha1", "-b", "main"]);
+    git(root, &["commit", "--allow-empty", "-m", "initial"]);
+    let initial = git(root, &["rev-parse", "HEAD"]);
+    let pack = git_bytes(root, &["pack-objects", "--stdout", "--all"]);
+    let db = Database::upgrade_v1(root, topic, initial.trim(), &pack);
+    for (command, expected) in [
+        ("show-ref", format!("{} {topic}\n", initial.trim())),
+        ("ref-log", format!("1 {topic} - {initial}")),
+    ] {
+        let run = Command::new(SERVER)
+            .env("TD_FORGE_RUN", db.run())
+            .current_dir(root)
+            .args([command, "repo"])
+            .output()
+            .unwrap();
+        assert!(run.status.success());
+        assert_eq!(run.stdout, expected.as_bytes());
+    }
+    assert!(finish_fetch(hold_fetch(&db, root, topic), initial.trim()).ends_with(&pack));
+    let push = || {
+        git(root, &["commit", "--allow-empty", "-m", "next"]);
+        git_run(
+            root,
+            &["push", RECEIVE, &url, "HEAD:refs/heads/work/topic"],
+            db.run(),
+        );
+    };
+    let original = packs(root).pop().unwrap();
+    for _ in 0..64 {
+        push();
+    }
+    // Each empty commit contributes one object. Only a checkpoint
+    // would contain more objects than the initial tree and commit.
+    let largest = || {
+        packs(root)
+            .into_iter()
+            .map(|path| {
+                let raw = fs::read(path).unwrap();
+                u32::from_be_bytes(raw.get(8..12).unwrap().try_into().unwrap())
+            })
+            .max()
+            .unwrap()
+    };
+    assert_eq!(largest(), 2);
+    let id = git(root, &["rev-parse", "HEAD"]);
+    let held = hold_fetch(&db, root, topic);
+    // The next push checkpoints the series. Later pushes and fetches
+    // must no longer depend on the original root.
+    push();
+    assert_eq!(largest(), 67);
+    fs::remove_file(original).unwrap();
+    let old = finish_fetch(held, id.trim());
+    let start = old.windows(4).position(|w| w == b"PACK").unwrap();
+    let header = format!("# v2 git bundle\n{} {topic}\n\n", id.trim());
+    let admission = Alloc::UNLIMITED;
+    Tip::from_bundle(header.as_bytes())
+        .unwrap()
+        .verify_snapshot(&admission, old.get(start..).unwrap(), |_, data| {
+            Id::Sha1(sha1(data))
+        })
+        .unwrap();
+    push();
+    git_run(
+        root,
+        &["clone", "--bare", "--no-local", UPLOAD_TOPIC, &url, "clone"],
+        db.run(),
+    );
+    let clone = root.join("clone");
+    git(&clone, &["fsck", "--strict"]);
+    assert_eq!(
+        git(&clone, &["rev-parse", "HEAD"]),
+        git(root, &["rev-parse", "HEAD"])
+    );
 }
 
 #[test]
@@ -401,6 +560,44 @@ fn only_acknowledge_verified_committed_pushes() {
             id.trim()
         )
     );
+
+    // Restoring the same tip from a full bundle must not let a held
+    // sender append to the superseded series.
+    let pending = start_at(topic, Some(new.trim()));
+    git(root.path(), &["branch", "topic"]);
+    git(root.path(), &["bundle", "create", "full.bundle", topic]);
+    for (old, source) in [(new.trim(), "-"), ("-", "full.bundle")] {
+        assert!(forge(&["update-refs", "repo", topic, old, source])
+            .status()
+            .unwrap()
+            .success());
+    }
+    git(root.path(), &["commit", "--allow-empty", "-m", "again"]);
+    git(
+        root.path(),
+        &[
+            "bundle",
+            "create",
+            "again.bundle",
+            "refs/heads/main",
+            "^HEAD~1",
+        ],
+    );
+    let bundle = fs::read(root.join("again.bundle")).unwrap();
+    let split = bundle.windows(2).position(|w| w == b"\n\n").unwrap();
+    let next = git(root.path(), &["rev-parse", "HEAD"]);
+    let change = format!("{} {} {topic}\0 report-status", new.trim(), next.trim());
+    let advance = format!("{:04x}{change}0000", change.len() + 4);
+    let send_next = |child| send(child, &advance, bundle.get(split + 2..).unwrap());
+    let stale = send_next(pending);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("Stale"));
+    assert!(stale
+        .stdout
+        .ends_with(b"ng refs/heads/topic branch update failed\n0000"));
+    assert!(send_next(start_at(topic, Some(new.trim())))
+        .status
+        .success());
 }
 
 #[test]
@@ -789,8 +986,6 @@ fn require_exact_branch_closure() {
 #[test]
 #[ignore = "requires host Git"]
 fn atomic_branch_batches_feed_a_pinned_clone() {
-    use std::io::{Read, Write};
-    use std::process::Stdio;
     const MAIN: &str = "refs/heads/main";
     const TOPIC: &str = "refs/heads/work/topic";
     for format in ["sha1", "sha256"] {
@@ -853,21 +1048,8 @@ fn atomic_branch_batches_feed_a_pinned_clone() {
         );
         let both = format!("{first} {MAIN}\n{first} {TOPIC}\n");
         assert_eq!(forge(true, &["show-ref", "repo"]), both);
-        let mut fetch = Command::new(SERVER)
-            .env("TD_FORGE_RUN", database.run())
-            .current_dir(root)
-            .args(["upload-ref", TOPIC, "repo"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
         // Hold this negotiation open through deletion of the selected ref.
-        fetch
-            .stdout
-            .as_mut()
-            .unwrap()
-            .read_exact(&mut [0; 4])
-            .unwrap();
+        let fetch = hold_fetch(&database, root, TOPIC);
         git(root, &["commit", "--allow-empty", "-m", "second"]);
         let second = git(root, &["rev-parse", "HEAD"]);
         let second = second.trim();
@@ -900,18 +1082,10 @@ fn atomic_branch_batches_feed_a_pinned_clone() {
             ],
         );
         forge(false, &["update-refs", "repo", MAIN, first, "-"]);
-        let want = format!("want {first} ofs-delta\n");
-        writeln!(
-            fetch.stdin.take().unwrap(),
-            "{:04x}{want}00000009done",
-            want.len() + 4
-        )
-        .unwrap();
-        let old = fetch.wait_with_output().unwrap();
-        assert!(old.status.success());
+        let old = finish_fetch(fetch, first);
         let original = fs::read(root.join("work.bundle")).unwrap();
         let offset = original.windows(2).position(|s| s == b"\n\n").unwrap() + 2;
-        assert!(old.stdout.ends_with(original.get(offset..).unwrap()));
+        assert!(old.ends_with(original.get(offset..).unwrap()));
         assert_eq!(
             forge(true, &["show-ref", "repo"]),
             format!("{second} {MAIN}\n")

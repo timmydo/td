@@ -112,6 +112,10 @@ impl Db<'_> {
                 reason: AbortReason::Constraint(1),
                 call: 0,
             } if guarded => Ok(false),
+            Outcome::Aborted {
+                reason: AbortReason::Constraint(3),
+                ..
+            } => Err(refs::Error::Stale.into()),
             Outcome::Aborted { reason, .. } => Err(Error::Aborted(reason).into()),
             Outcome::Refused(r) => Err(Error::Refused(r).into()),
             Outcome::NotSent(e) => Err(e.into()),

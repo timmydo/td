@@ -84,25 +84,76 @@ fn state(db: &mut Db<'_>, admission: &impl Reservations) -> Result<(Format, u64,
     Ok((format, generation, refs))
 }
 
+const MAX_INCREMENTS: usize = 64;
+
 #[derive(Clone, Copy)]
+struct Envelope {
+    prefix: [u8; 12],
+    trailer: [u8; 32],
+    checksum: [u8; 32],
+}
+
 struct Head {
     id: Id,
     digest: [u8; 32],
+    series: u64,
+    parts: Vec<[u8; 32]>,
+    envelope: Option<Envelope>,
 }
 
-fn branch(db: &mut Db<'_>, format: Format, name: &str) -> Result<Option<Head>, Failure> {
+fn bytes<const N: usize>(row: &Row<'_>, i: usize) -> Result<[u8; N], Failure> {
+    let Some(Bytes(data)) = row.get(i) else {
+        return Err(invalid().into());
+    };
+    Ok(data.try_into().map_err(|_| invalid())?)
+}
+
+fn branch(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    format: Format,
+    name: &str,
+) -> Result<Option<Head>, Failure> {
     let mut tip = None;
     db.query("branch", &[Arg::Value(Text(name))], |row| {
-        let id = Id::from_hex(format, text(&row, 0)?).ok_or_else(invalid)?;
-        let Some(Bytes(digest)) = row.get(1) else {
-            return Err(invalid().into());
-        };
+        let series = number(&row, 2)?;
         tip = Some(Head {
-            id,
-            digest: <[u8; 32]>::try_from(digest).map_err(|_| invalid())?,
+            id: Id::from_hex(format, text(&row, 0)?).ok_or_else(invalid)?,
+            digest: bytes(&row, 1)?,
+            series,
+            parts: Vec::new(),
+            envelope: if series == 0 {
+                if !(3..=5).all(|i| matches!(row.get(i), Some(Value::Null))) {
+                    return Err(invalid().into());
+                }
+                None
+            } else {
+                let trailer = bytes::<32>(&row, 4)?;
+                if trailer.iter().skip(format.width()).any(|&b| b != 0) {
+                    return Err(invalid().into());
+                }
+                Some(Envelope {
+                    prefix: bytes(&row, 3)?,
+                    trailer,
+                    checksum: bytes(&row, 5)?,
+                })
+            },
         });
         Ok(())
     })?;
+    if let Some(head) = tip.as_mut().filter(|h| h.series != 0) {
+        db.query("parts", &[Arg::Value(Uint(head.series))], |row| {
+            if head.parts.len() == MAX_INCREMENTS {
+                return Err(invalid().into());
+            }
+            td_alloc::push_in(admission, &mut head.parts, bytes(&row, 0)?)
+                .map_err(|_| refs::Error::Allocation)?;
+            Ok(())
+        })?;
+        if head.parts.is_empty() {
+            return Err(invalid().into());
+        }
+    }
     Ok(tip)
 }
 
@@ -116,9 +167,10 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
         args: &guard,
     };
     let mut calls = [first; MAX_CHANGES + 1];
-    let mut args = [[Arg::Value(Value::Null); 7]; MAX_CHANGES];
+    let mut args = [[Arg::Value(Value::Null); 13]; MAX_CHANGES];
     let mut ids = [[[0u8; 64]; 2]; MAX_CHANGES];
     let publish = db.statement("publish")?;
+    let extend = db.statement("extend")?;
     let remove = db.statement("remove")?;
     for (pos, (((c, slot), fields), [old, new])) in changes
         .iter()
@@ -131,7 +183,8 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
             Some(id) => format_into(old, format_args!("{id}")).map_err(|_| invalid())?,
             None => "-",
         };
-        let [g, i, name, prev, tip, digest, size] = fields;
+        let [g, i, name, prev, tip, digest, size, root, prior, series, prefix, trailer, checksum] =
+            fields;
         *g = Arg::Value(Uint(generation));
         *i = Arg::Value(Uint(pos as u64));
         *name = Arg::Value(Text(c.name));
@@ -142,9 +195,30 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
             ));
             *digest = Arg::Value(Bytes(&pack.digest));
             *size = Arg::Value(Uint(pack.size));
-            CallIn {
-                statement: publish,
-                args: fields,
+            if let Some(extension) = &pack.extension {
+                // Only receive-pack can start a series, one per generation.
+                if changes.len() != 1 {
+                    return Err(invalid().into());
+                }
+                *root = Arg::Value(Bytes(&extension.root));
+                *prior = Arg::Value(Uint(extension.series));
+                *series = Arg::Value(Uint(if extension.series == 0 {
+                    generation
+                } else {
+                    extension.series
+                }));
+                *prefix = Arg::Value(Bytes(&extension.envelope.prefix));
+                *trailer = Arg::Value(Bytes(&extension.envelope.trailer));
+                *checksum = Arg::Value(Bytes(&extension.envelope.checksum));
+                CallIn {
+                    statement: extend,
+                    args: fields,
+                }
+            } else {
+                CallIn {
+                    statement: publish,
+                    args: fields.get(..7).ok_or_else(invalid)?,
+                }
             }
         } else {
             CallIn {
@@ -288,6 +362,7 @@ pub(super) fn list(path: &Path, history: bool, mut out: impl Write) -> Result<()
 }
 
 pub(super) fn upload(
+    admission: &impl Reservations,
     path: &Path,
     name: &str,
     input: impl Read,
@@ -296,13 +371,13 @@ pub(super) fn upload(
     if !refs::valid_branch(name) {
         return Err(Failure::BadBranch);
     }
-    let (objects, format, id, digest) = connect(|db| {
+    let (objects, format, head) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let Head { id, digest } = branch(db, format, name)?.ok_or(Failure::MissingBranch)?;
-            Ok((objects, format, id, digest))
+            let head = branch(admission, db, format, name)?.ok_or(Failure::MissingBranch)?;
+            Ok((objects, format, head))
         })
     })?;
-    objects.upload(name, format, id, &digest, input, out)
+    objects.upload(admission, name, format, &head, input, out)
 }

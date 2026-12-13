@@ -230,6 +230,7 @@ fn run() -> Result<(), Failure> {
         }
         if command == "upload-ref" {
             return repository::upload(
+                &admission,
                 Path::new(&extra),
                 path.to_str().ok_or(Failure::Usage)?,
                 io::stdin().lock(),

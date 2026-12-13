@@ -214,6 +214,16 @@ running store between copies of that directory. The name detects
 accidental pairing with another store, but a restored copy retains the
 same ID.
 
+The forge client requires the exact schema. To upgrade a version 1
+store, pause forge sessions, take a backup and run the following
+against its running server. Resume with the version 2 client. Existing
+branches and events keep their complete packs with series zero.
+
+```sh
+"$db" prepare --run "$TD_FORGE_RUN" --schema "$src/td-forge/forge.tdb"
+"$db" activate --run "$TD_FORGE_RUN"
+```
+
 Writers check names, leases and the proposed namespace against a
 consistent snapshot of at most 1,024 live branches. They disconnect
 while checking each complete graph. Only the raw Git pack goes on disk,
@@ -227,10 +237,35 @@ branches and recheck the batch. In one td-db transaction, compare and
 advance the generation, register the packs, change the branches and
 record the ordered event. Only a generation conflict causes an automatic
 retry, with fresh checks and at most 32 attempts. Branch reads need no
-history replay. A fetch reads the tip and pack digest together, releases
-its database snapshot, checks the pack digest and streams that open file.
-There is no collection yet. Budget for every distinct full pack, even
-after branch deletion, and for unregistered files left by failed writes.
+history replay. A fetch reads the tip and ordered pack digests together,
+releases its database snapshot, checks each file and streams from those
+open descriptors. There is no collection yet. Budget for every distinct
+pack, even after branch deletion, and for unregistered files left by
+failed writes.
+
+### Pack storage
+
+A branch starts with one complete pack. Each fast-forward normally
+stores only the incoming Git pack, which may be thin. All files,
+including these increments, have rows in `external_objects` so the
+same export and copy procedure covers every revision.
+
+`branches.pack` and `events.pack` name the complete root. Series zero
+uses it alone. The first increment starts a series identified by its
+generation. Only a single-branch push can extend a series. Require the
+advertised root and series as well as the tip at commit so a replacement
+that restores the same commit cannot attach an update to different
+pack bytes. Read `increments` in generation order for that series,
+stopping at the event generation for a historical view.
+
+For a nonzero series, the branch and event carry the verified combined
+pack's 12-byte header, Git trailer (SHA-1 padded on the right with zeros
+to 32 bytes) and SHA-256. Strip each file's own header and trailer and
+stream its compressed entries between the combined header and unpadded
+trailer. Check both the individual file digests and the combined SHA-256
+before advertising. A fetch pins at most 65 files. After 64 increments
+the next advance stores a complete pack and resets the series, as does
+any replacement through `update-refs`.
 
 ### Local topic pushes
 
@@ -252,7 +287,7 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/work/topic" \
 Repeat the push after committing further changes. The receiver checks
 the target namespace before discovery. It refuses names conflicting with
 other branches and first components `main`, `HEAD` and `refs`. Discovery
-advertises only the chosen branch if it exists. The tip and pack digest
+advertises only the chosen branch if it exists. The tip and pack digests
 come from one database snapshot. A flush alone ends discovery, a dry run
 or an up-to-date push. Otherwise require one v0 command naming the
 advertised old ID (zero for a new branch), a different nonzero new ID,
@@ -276,8 +311,8 @@ object. A commit can reach another commit only through parents, so even
 a forced push cannot replace history. Keep the compressed entries in
 order, append the new entries after the old ones and write a combined
 count and checksum. This preserves relative delta offsets. Each update
-still verifies and stores a complete pack. Budget for the full history
-on disk and in memory even when very little crosses the wire.
+still assembles and verifies the full history in memory even when very
+little crosses the wire.
 
 Thin pushes can extend a delta chain across revisions. If the combined
 depth would exceed 64, retry with `git push --no-thin` to keep the new
