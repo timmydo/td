@@ -98,6 +98,7 @@ struct Head {
     digest: [u8; 32],
     series: u64,
     parts: Vec<[u8; 32]>,
+    bases: Vec<Id>,
     envelope: Option<Envelope>,
 }
 
@@ -122,6 +123,7 @@ fn branch(
             digest: bytes(&row, 1)?,
             series,
             parts: Vec::new(),
+            bases: Vec::new(),
             envelope: if series == 0 {
                 if !(3..=5).all(|i| matches!(row.get(i), Some(Value::Null))) {
                     return Err(invalid().into());
@@ -142,15 +144,25 @@ fn branch(
         Ok(())
     })?;
     if let Some(head) = tip.as_mut().filter(|h| h.series != 0) {
+        let mut last = None;
         db.query("parts", &[Arg::Value(Uint(head.series))], |row| {
-            if head.parts.len() == MAX_INCREMENTS {
+            let old = Id::from_hex(format, text(&row, 1)?).ok_or_else(invalid)?;
+            let new = Id::from_hex(format, text(&row, 2)?).ok_or_else(invalid)?;
+            if head.parts.len() == MAX_INCREMENTS
+                || bytes(&row, 3)? != head.digest
+                || last.is_some_and(|id| old != id)
+                || old == new
+            {
                 return Err(invalid().into());
             }
+            last = Some(new);
+            td_alloc::push_in(admission, &mut head.bases, old)
+                .map_err(|_| refs::Error::Allocation)?;
             td_alloc::push_in(admission, &mut head.parts, bytes(&row, 0)?)
                 .map_err(|_| refs::Error::Allocation)?;
             Ok(())
         })?;
-        if head.parts.is_empty() {
+        if last != Some(head.id) {
             return Err(invalid().into());
         }
     }

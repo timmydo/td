@@ -78,7 +78,7 @@ fn read_packet<'a>(input: &mut impl Read, body: &'a mut [u8; MAX_PAYLOAD]) -> io
 fn serve(
     mut source: impl Read,
     size: u64,
-    mut input: impl Read,
+    input: impl Read,
     mut out: impl Write,
 ) -> io::Result<()> {
     let mut buf = [0; 512];
@@ -90,11 +90,42 @@ fn serve(
     if !tip.accepts_pack(&prefix, pack_size) {
         return Err(invalid());
     }
+    match negotiate(tip, &[], input, &mut out)? {
+        Transfer::Finish => Ok(()),
+        Transfer::Since(_) => Err(invalid()),
+        Transfer::Full => {
+            out.write_all(&prefix)?;
+            copy_exact(limited, pack_size - 12, &mut out)
+        }
+    }
+}
+
+fn copy_exact(source: impl Read, size: u64, out: &mut impl Write) -> io::Result<()> {
+    if io::copy(&mut source.take(size), out)? != size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    out.flush()
+}
+
+enum Transfer {
+    Finish,
+    Full,
+    Since(usize),
+}
+
+fn negotiate(
+    tip: Tip<'_>,
+    bases: &[Id],
+    mut input: impl Read,
+    mut out: impl Write,
+) -> io::Result<Transfer> {
     packet(
         &mut out,
         &[
             tip.id(),
-            " HEAD\0ofs-delta symref=HEAD:",
+            " HEAD\0ofs-delta",
+            if bases.is_empty() { "" } else { " thin-pack" },
+            " symref=HEAD:",
             tip.reference(),
             " object-format=",
             tip.format().name(),
@@ -104,26 +135,29 @@ fn serve(
     out.write_all(b"0000")?;
     out.flush()?;
 
-    let mut fetch = Fetch::new(tip);
+    let mut fetch = Fetch::with_bases(tip, bases);
     let mut body = [0; MAX_PAYLOAD];
     loop {
         let payload = read_packet(&mut input, &mut body)?;
         match fetch.receive(payload).ok_or_else(invalid)? {
-            Reply::Finish => return Ok(()),
+            Reply::Finish => return Ok(Transfer::Finish),
             Reply::ReadMore => continue,
+            Reply::Ack(id) => {
+                let mut buf = [0; 64];
+                let id =
+                    td_alloc::format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
+                packet(&mut out, &["ACK ", id])?;
+                out.flush()?;
+            }
             Reply::Nak => {
                 out.write_all(b"0008NAK\n")?;
                 out.flush()?;
             }
             Reply::SendPack => {
                 out.write_all(b"0008NAK\n")?;
-                out.write_all(&prefix)?;
-                io::copy(&mut limited, &mut out)?;
-                if limited.limit() != 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-                return out.flush();
+                return Ok(Transfer::Full);
             }
+            Reply::SendSince(i) => return Ok(Transfer::Since(i)),
         }
     }
 }

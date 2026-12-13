@@ -159,7 +159,8 @@ impl Database {
         };
         for (version, schema) in [
             (2, include_bytes!("../../schema/v2.tdb").as_slice()),
-            (3, include_bytes!("../../forge.tdb").as_slice()),
+            (3, include_bytes!("../../schema/v3.tdb").as_slice()),
+            (4, include_bytes!("../../forge.tdb").as_slice()),
         ] {
             call(Admin::Prepare, &[&[1], schema]);
             call(Admin::Activate, &[&[admin::ACTIVATE], &[version; 16]]);

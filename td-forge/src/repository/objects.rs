@@ -1,6 +1,6 @@
 //! Immutable raw Git packs keyed by SHA-256 in both Git object formats.
 use super::*;
-use crate::{bundle, hash, serve};
+use crate::{bundle, copy_exact, hash, negotiate, Transfer};
 use std::fs;
 use std::io::{Read, Seek};
 use std::os::fd::AsRawFd;
@@ -59,6 +59,75 @@ pub(super) struct Extension {
 }
 
 struct Bodies(Vec<io::Take<File>>);
+
+struct Snapshot<'a> {
+    prefix: &'a [u8],
+    bodies: Bodies,
+    trailer: &'a [u8],
+}
+
+impl Read for Snapshot<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.prefix
+            .by_ref()
+            .chain(&mut self.bodies)
+            .chain(&mut self.trailer)
+            .read(buf)
+    }
+}
+
+impl Snapshot<'_> {
+    // The files are in reverse order. Drop the root and all increments
+    // covered by the acknowledged tip, keeping the pinned descriptors.
+    fn send_since(
+        mut self,
+        admission: &impl Reservations,
+        tip: td_git::Tip<'_>,
+        base: usize,
+        out: &mut impl Write,
+    ) -> Result<(), Failure> {
+        let files = &mut self.bodies.0;
+        let keep = base
+            .checked_add(1)
+            .and_then(|skip| files.len().checked_sub(skip))
+            .filter(|&n| n != 0)
+            .ok_or_else(invalid)?;
+        files.truncate(keep);
+
+        // OFS distances stay local. REF bases can be in the omitted
+        // closure, an earlier increment or the original input itself.
+        let mut len = 12usize;
+        let mut count = 0u32;
+        let width = tip.format().width();
+        for file in files.iter_mut() {
+            len = len
+                .checked_add(file.limit() as usize)
+                .filter(|&n| n <= pack::MAX_PACK - width)
+                .ok_or_else(invalid)?;
+            let mut prefix = [0; 12];
+            file.get_mut().rewind()?;
+            file.get_mut().read_exact(&mut prefix)?;
+            if !tip.accepts_pack(&prefix, 12 + file.limit() + width as u64) {
+                return Err(invalid().into());
+            }
+            let n = u32::from_be_bytes(*prefix.last_chunk().ok_or_else(invalid)?);
+            count = count.checked_add(n).ok_or_else(invalid)?;
+        }
+        if let [only] = files.as_mut_slice() {
+            only.get_mut().rewind()?;
+            return Ok(copy_exact(only.get_mut(), (len + width) as u64, out)?);
+        }
+        let mut bytes = td_alloc::filled_vec(admission, len, 0).map_err(pack::Error::from)?;
+        let mut dst = bytes.as_mut_slice();
+        dst.write_all(b"PACK\0\0\0\x02")?;
+        dst.write_all(&count.to_be_bytes())?;
+        self.bodies.read_exact(dst)?;
+        let trailer = hash(tip.format(), &bytes);
+        out.write_all(&bytes)?;
+        out.write_all(trailer.as_bytes())?;
+        Ok(out.flush()?)
+    }
+}
 
 impl Read for Bodies {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -223,7 +292,7 @@ impl Objects {
         admission: &impl Reservations,
         head: &'a Head,
         limit: usize,
-    ) -> Result<(impl Read + 'a, u64), Failure> {
+    ) -> Result<(Snapshot<'a>, u64), Failure> {
         let mut files = td_alloc::with_capacity_in(admission, 1 + head.parts.len())
             .map_err(pack::Error::from)?;
         let (prefix, trailer): (&[u8], &[u8]) = match &head.envelope {
@@ -255,7 +324,14 @@ impl Objects {
             }
         }
         files.reverse();
-        Ok((prefix.chain(Bodies(files)).chain(trailer), size as u64))
+        Ok((
+            Snapshot {
+                prefix,
+                bodies: Bodies(files),
+                trailer,
+            },
+            size as u64,
+        ))
     }
 
     pub fn install(
@@ -411,25 +487,25 @@ impl Objects {
         format: Format,
         head: &Head,
         input: impl Read,
-        out: impl Write,
+        mut out: impl Write,
     ) -> Result<(), Failure> {
-        let id = head.id;
-        let (file, size) = self.snapshot(admission, head, pack::MAX_PACK)?;
-        let mut buf = [0; 512];
-        let header = format_into(
-            &mut buf,
-            format_args!(
-                "# v3 git bundle\n@object-format={}\n{id} {name}\n\n",
-                format.name()
-            ),
-        )
-        .map_err(|_| invalid())?;
-        Ok(serve(
-            header.as_bytes().chain(file),
-            size + header.len() as u64,
-            input,
-            out,
-        )?)
+        let mut buf = [0; 64];
+        let id = format_into(&mut buf, format_args!("{}", head.id)).map_err(|_| invalid())?;
+        let tip = td_git::Tip::from_ref(format, id, name).ok_or_else(invalid)?;
+        let (mut snapshot, size) = self.snapshot(admission, head, pack::MAX_PACK)?;
+        let mut prefix = [0; 12];
+        snapshot.read_exact(&mut prefix)?;
+        if !tip.accepts_pack(&prefix, size) {
+            return Err(invalid().into());
+        }
+        match negotiate(tip, &head.bases, input, &mut out)? {
+            Transfer::Finish => Ok(()),
+            Transfer::Since(i) => snapshot.send_since(admission, tip, i, &mut out),
+            Transfer::Full => {
+                out.write_all(&prefix)?;
+                Ok(copy_exact(snapshot, size - 12, &mut out)?)
+            }
+        }
     }
 }
 
@@ -439,6 +515,51 @@ mod tests {
     use super::*;
     use td_alloc::Alloc;
     use td_fs::TempDir;
+
+    #[test]
+    fn suffix_checks_bounds_framing_and_short_reads() {
+        let dir = TempDir::new("forge-suffix").unwrap();
+        let path = dir.join("pack");
+        let raw = [b"PACK\0\0\0\x02\0\0\0\x01abc".as_slice(), &[0; 20]].concat();
+        fs::write(&path, &raw).unwrap();
+        let tip = td_git::Tip::from_ref(
+            Format::Sha1,
+            "1111111111111111111111111111111111111111",
+            "refs/heads/topic",
+        )
+        .unwrap();
+        let make = |size| Snapshot {
+            prefix: &[],
+            bodies: Bodies(
+                (0..3)
+                    .map(|_| File::open(&path).unwrap().take(size))
+                    .collect(),
+            ),
+            trailer: &[],
+        };
+        let a = Alloc::UNLIMITED;
+        let mut out = Vec::new();
+        assert!(matches!(
+            make(3).send_since(&Alloc::new(0), tip, 0, &mut out),
+            Err(Failure::Pack(pack::Error::Allocation))
+        ));
+        for i in [2, usize::MAX] {
+            assert!(make(3).send_since(&a, tip, i, &mut out).is_err());
+        }
+        assert!(make(pack::MAX_PACK as u64 - 12)
+            .send_since(&a, tip, 1, &mut out)
+            .is_err());
+        assert!(out.is_empty());
+        assert!(make(3).send_since(&Alloc::new(0), tip, 1, &mut out).is_ok());
+        assert_eq!(out, raw);
+        let pinned = make(3);
+        fs::write(&path, raw.get(..13).unwrap()).unwrap();
+        assert!(pinned.send_since(&a, tip, 0, &mut io::sink()).is_err());
+        fs::write(&path, [0; 35]).unwrap();
+        for i in 0..2 {
+            assert!(make(3).send_since(&a, tip, i, &mut io::sink()).is_err());
+        }
+    }
 
     #[test]
     fn enforce_snapshot_size_digests_and_read_boundaries() {
@@ -460,6 +581,7 @@ mod tests {
             digest: save(b"base"),
             series: 1,
             parts: vec![save(b"+more")],
+            bases: vec![Id::Sha1([2; 20])],
             envelope: Some(Envelope {
                 prefix: [1; 12],
                 trailer: [2; 32],

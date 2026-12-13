@@ -49,6 +49,14 @@ pub struct Tip<'a> {
 }
 
 impl<'a> Tip<'a> {
+    pub fn from_ref(format: Format, id: &'a str, reference: &'a str) -> Option<Self> {
+        (format.valid_id(id) && refs::valid_branch(reference)).then_some(Self {
+            format,
+            id,
+            reference,
+        })
+    }
+
     pub fn format(self) -> Format {
         self.format
     }
@@ -114,14 +122,7 @@ impl<'a> Tip<'a> {
             (format, line)
         };
         let (id, reference) = line.split_once(' ')?;
-        if !format.valid_id(id) || !refs::valid_branch(reference) {
-            return None;
-        }
-        Some(Self {
-            format,
-            id,
-            reference,
-        })
+        Self::from_ref(format, id, reference)
     }
 
     /// Framing check only. The publisher vouches for the entire pack.
@@ -152,8 +153,10 @@ pub fn request_length(prefix: &[u8; 4]) -> Option<usize> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
     ReadMore,
+    Ack(pack::Id),
     Nak,
     SendPack,
+    SendSince(usize),
     Finish,
 }
 
@@ -165,18 +168,30 @@ enum Phase {
     Closed,
 }
 
-/// A whole-pack server has no common base to negotiate. Even a long
-/// history of haves costs constant space. Failure closes the exchange.
+/// Single-ACK negotiation over a bounded list of verified pack boundaries.
+/// Even a long history of haves costs constant space.
 pub struct Fetch<'a> {
     tip: Tip<'a>,
+    bases: &'a [pack::Id],
+    thin: bool,
+    common: Option<usize>,
     phase: Phase,
     remaining: usize,
 }
 
 impl<'a> Fetch<'a> {
     pub fn new(tip: Tip<'a>) -> Self {
+        Self::with_bases(tip, &[])
+    }
+
+    /// Each base must cover all objects omitted by sending the suffix
+    /// at that position. Only advertise thin-pack with nonempty bases.
+    pub fn with_bases(tip: Tip<'a>, bases: &'a [pack::Id]) -> Self {
         Self {
             tip,
+            bases,
+            thin: false,
+            common: None,
             phase: Phase::First,
             // Without a common base Git can send its entire local history.
             remaining: 1 << 20,
@@ -194,6 +209,7 @@ impl<'a> Fetch<'a> {
             match phase {
                 Phase::First => (Phase::Closed, Reply::Finish),
                 Phase::Wants => (Phase::Haves, Reply::ReadMore),
+                Phase::Haves if self.common.is_some() => (Phase::Haves, Reply::ReadMore),
                 Phase::Haves => (Phase::Haves, Reply::Nak),
                 Phase::Closed => return None,
             }
@@ -210,9 +226,20 @@ impl<'a> Fetch<'a> {
                 Phase::Wants if line.strip_prefix("want ") == Some(self.tip.id) => {
                     (Phase::Wants, Reply::ReadMore)
                 }
-                Phase::Haves if line == "done" => (Phase::Closed, Reply::SendPack),
-                Phase::Haves if self.tip.format.valid_id(line.strip_prefix("have ")?) => {
-                    (Phase::Haves, Reply::ReadMore)
+                Phase::Haves if line == "done" => (
+                    Phase::Closed,
+                    self.common.map_or(Reply::SendPack, Reply::SendSince),
+                ),
+                Phase::Haves => {
+                    let id = pack::Id::from_hex(self.tip.format, line.strip_prefix("have ")?)?;
+                    let mut reply = Reply::ReadMore;
+                    if self.thin && self.common.is_none() {
+                        self.common = self.bases.iter().position(|&base| base == id);
+                        if self.common.is_some() {
+                            reply = Reply::Ack(id);
+                        }
+                    }
+                    (Phase::Haves, reply)
                 }
                 _ => return None,
             }
@@ -221,12 +248,14 @@ impl<'a> Fetch<'a> {
         Some(reply)
     }
 
-    fn accepts(&self, caps: &str) -> bool {
+    fn accepts(&mut self, caps: &str) -> bool {
         let mut offset = false;
         let mut saw_format = false;
         for cap in caps.split(' ') {
             if cap == "ofs-delta" && !offset {
                 offset = true;
+            } else if cap == "thin-pack" && !self.bases.is_empty() && !self.thin {
+                self.thin = true;
             } else if cap.strip_prefix("object-format=") == Some(self.tip.format.name())
                 && !saw_format
             {
@@ -248,6 +277,45 @@ mod tests {
     const ID: &str = "0123456789012345678901234567890123456789";
     const HEADER: &[u8] =
         b"# v2 git bundle\n0123456789012345678901234567890123456789 refs/heads/main\n\n";
+
+    #[test]
+    fn single_ack_selects_only_the_first_negotiated_boundary() {
+        let tip = Tip::from_bundle(HEADER).unwrap();
+        let first = pack::Id::Sha1([1; 20]);
+        let last = pack::Id::Sha1([2; 20]);
+        let bases = [first, last];
+        let thin = format!("want {ID} ofs-delta thin-pack");
+        let full = format!("want {ID} ofs-delta");
+        let have = format!("have {last}");
+        let mut fetch = Fetch::with_bases(tip, &bases);
+        assert_eq!(fetch.receive(thin.as_bytes()), Some(Reply::ReadMore));
+        assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
+        assert_eq!(
+            fetch.receive(format!("have {ID}").as_bytes()),
+            Some(Reply::ReadMore)
+        );
+        assert_eq!(fetch.receive(b""), Some(Reply::Nak));
+        assert_eq!(fetch.receive(have.as_bytes()), Some(Reply::Ack(last)));
+        assert_eq!(
+            fetch.receive(format!("have {first}").as_bytes()),
+            Some(Reply::ReadMore)
+        );
+        assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
+        assert_eq!(fetch.receive(b"done"), Some(Reply::SendSince(1)));
+        assert_eq!(fetch.receive(b"done"), None);
+        for (request, claim) in [(&full, &have), (&thin, &format!("have {ID}"))] {
+            let mut fetch = Fetch::with_bases(tip, &bases);
+            assert_eq!(fetch.receive(request.as_bytes()), Some(Reply::ReadMore));
+            assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
+            assert_eq!(fetch.receive(claim.as_bytes()), Some(Reply::ReadMore));
+            assert_eq!(fetch.receive(b"done"), Some(Reply::SendPack));
+        }
+        assert_eq!(Fetch::new(tip).receive(thin.as_bytes()), None);
+        assert_eq!(
+            Fetch::with_bases(tip, &bases).receive(format!("{thin} thin-pack").as_bytes()),
+            None
+        );
+    }
 
     #[test]
     fn only_an_unambiguous_push_with_report_status() {

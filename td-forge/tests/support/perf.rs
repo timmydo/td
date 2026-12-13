@@ -200,6 +200,14 @@ fn trial(
     });
     assert_eq!(git(&clone, &["rev-parse", "HEAD"]).trim(), last);
     git(&clone, &["fsck", "--strict"]);
+    if let (Some(db), Some(before)) = (db.as_ref(), after_first) {
+        let suffix = super::fetch_since(super::hold_fetch(db, root, TOPIC), last, first);
+        assert_eq!(suffix.len() as u64, stored() - before);
+        println!(
+            "  negotiated fetch pack bytes (separate replay): {}",
+            suffix.len()
+        );
+    }
 }
 
 #[test]

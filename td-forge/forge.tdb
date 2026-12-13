@@ -1,4 +1,4 @@
-store forge version 3;
+store forge version 4;
 
 role forge;
 abort moved = 1;
@@ -75,8 +75,9 @@ query branch(name text(211)) for forge {
 }
 
 query parts(s u64) for forge {
-    select pack from increments
-    where series = $s order by key limit 65
+    select i.pack, e.old_tip, e.new_tip, e.pack from increments as i
+        join events as e on e.generation = i.generation and e.position = 0
+    where i.series = $s order by key limit 65
 }
 
 query history(after u64, through u64) for forge {

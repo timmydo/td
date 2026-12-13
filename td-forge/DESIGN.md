@@ -223,11 +223,12 @@ same ID.
 
 The forge client requires the exact schema. Pause forge sessions and
 take a backup before upgrading the running server's store. Start at
-its current version and advance one version at a time. For version 1,
-first run the following pair with `schema/v2.tdb` in place of `forge.tdb`.
-Existing version 1 branches and events keep their complete packs with
-series zero. For version 2, run the pair as written. Check both commands
-for success before resuming with the version 3 client.
+its current version and advance one version at a time. Run the following
+pair for each step. Substitute `schema/v2.tdb` for `forge.tdb` to reach
+version 2 and `schema/v3.tdb` to reach version 3. Use the pair as written
+to reach version 4. Existing version 1 branches and events keep their
+complete packs with series zero. Version 4 changes only the parts query.
+Check both commands for success at each step before resuming.
 
 ```sh
 "$db" prepare --run "$TD_FORGE_RUN" --schema "$src/td-forge/forge.tdb"
@@ -476,10 +477,32 @@ payload and its format's trailer. The bundle header fits in 512 bytes.
 
 The server advertises HEAD as a symbolic ref and its one target.
 Only that exact tip can be requested. A fetch needs an offset-delta
-capable client because the pack is precomputed. The server selects no
-common base and streams the full pack unchanged after negotiation.
-Stock Git can warn about no common commits on an update. There is no
-shallow, partial, sideband or incremental transfer. The request allows
+capable client because the pack is precomputed. A standalone bundle
+or snapshot always sends its complete pack.
+
+For `upload-ref` with increments, offer `thin-pack`. Join each increment
+to its original advance event at position zero by generation, including
+those inherited through forks. Require the same root and an unbroken
+sequence of old and new IDs ending at the advertised tip. Each old ID
+identifies the exact closure just before that increment. Use only this
+pinned series for negotiation. Check all files before advertising, even
+when the client may need just the last one.
+
+If the client requests thin packs, acknowledge its first `have` at one
+of these boundaries. Follow the single-ACK rules in
+[Git pack transfer](https://git-scm.com/docs/gitprotocol-pack).
+Send NAK on a flush before a match. After ACK, consume further haves
+and flushes silently and send the pack on `done`. Without a match,
+send NAK and the complete pack on `done`. Older tips before a checkpoint
+and intermediate commits within a push need this fallback unless the
+client offers another matching tip.
+
+Stream a single remaining increment unchanged. For several increments,
+assemble their compressed entries in order in memory within the pack
+limit and write a new count and Git trailer. Each offset delta still
+points within its original increment. Every external reference base
+is covered by the acknowledged commit. Never search another branch.
+There is no shallow, partial or sideband transfer. The request allows
 up to 1,048,576 packets of at most 1024 payload bytes each. A malformed
 request or I/O failure ends the session. Supervisors must impose session
 deadlines and concurrency limits before exposing this transport.
@@ -656,7 +679,9 @@ client and server work, plus median milliseconds and the forge/Git
 ratio. Values above one mean the forge took longer. Store setup and
 td-db startup are outside the measurements. The forge pack sizes
 measure received pack payloads, excluding protocol overhead. Report
-the retained root and topic index sizes separately. The runs
+the retained root and topic index sizes separately. An untimed replay
+of a thin fetch from the first update checks the returned pack length
+against the final push. The runs
 share host caches and load. Repeat on an idle host before drawing
 conclusions. `TD_FORGE_BENCH_ROUNDS` takes an odd count from 1 to 31
 and defaults to 3. Without an input repository the test skips the

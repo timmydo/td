@@ -267,6 +267,18 @@ fn fork_shares_files_and_isolates_updates() {
             );
             git(root, &["rev-parse", "HEAD"])
         };
+        git_run(
+            root,
+            &[
+                "clone",
+                "--no-local",
+                "--bare",
+                UPLOAD_TOPIC,
+                &url,
+                "parent",
+            ],
+            db.run(),
+        );
         let first = push(topic, RECEIVE, "first");
         fork(false, topic, base, sibling);
         fork(true, topic, first.trim(), sibling);
@@ -302,6 +314,19 @@ fn fork_shares_files_and_isolates_updates() {
         );
         // A second fork inherits both the original and the sibling's increments.
         fork(true, sibling, other.trim(), "refs/heads/work/leaf");
+        let parent = root.join("parent");
+        git_run(
+            &parent,
+            &[
+                "fetch",
+                r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/work/sibling"#,
+                &url,
+                &format!("{sibling}:{topic}"),
+            ],
+            db.run(),
+        );
+        assert_eq!(git(&parent, &["rev-parse", "HEAD"]), other);
+        git(&parent, &["fsck", "--strict"]);
         forge(
             true,
             &[
@@ -403,6 +428,11 @@ fn push_new_topic_then_advance_and_clone_it() {
         let original_index = fs::read(&root_index).unwrap();
         let first = git(root, &["rev-parse", "HEAD"]);
         let first = first.trim();
+        git_run(
+            root,
+            &["clone", "--no-local", UPLOAD_TOPIC, &url, "behind"],
+            db.run(),
+        );
         let mut changed = data;
         changed.extend_from_slice(b"follow-up");
         fs::write(root.join("data"), &changed).unwrap();
@@ -427,6 +457,30 @@ fn push_new_topic_then_advance_and_clone_it() {
             .sum();
         assert!(stored < 200 * 1024, "stored {stored} bytes");
         let id = git(root, &["rev-parse", "HEAD"]);
+        let name = "refs/heads/work/topic";
+        let slice = fetch_since(hold_fetch(&db, root, name), id.trim(), first);
+        assert!(slice.len() < 32 * 1024);
+        let latest = fetch_since(hold_fetch(&db, root, name), id.trim(), second);
+        assert!(latest.len() < slice.len());
+        assert!(packs(root).iter().any(|p| fs::read(p).unwrap() == latest));
+        let behind = root.join("behind");
+        // Make Git flush a batch of haves before finding the shared tip.
+        for _ in 0..40 {
+            git(&behind, &["commit", "--allow-empty", "-m", "client only"]);
+        }
+        git_run(
+            &behind,
+            &[
+                "fetch",
+                UPLOAD_TOPIC,
+                &url,
+                &format!("{name}:refs/heads/result"),
+            ],
+            db.run(),
+        );
+        git(&behind, &["fsck", "--strict"]);
+        assert_eq!(git(&behind, &["rev-parse", "result"]), id);
+        assert_eq!(git_bytes(&behind, &["show", "result:data"]), changed);
         git_run(
             root,
             &["clone", "--bare", "--no-local", UPLOAD_TOPIC, &url, "clone"],
@@ -494,6 +548,28 @@ fn hold_fetch(db: &Database, root: &Path, name: &str) -> std::process::Child {
     fetch
 }
 
+fn fetch_since(mut fetch: std::process::Child, id: &str, old: &str) -> Vec<u8> {
+    use std::io::Write;
+    let want = format!("want {id} thin-pack ofs-delta\n");
+    let have = format!("have {old}\n");
+    writeln!(
+        fetch.stdin.take().unwrap(),
+        "{:04x}{want}0000{:04x}{have}00000009done",
+        want.len() + 4,
+        have.len() + 4
+    )
+    .unwrap();
+    let response = fetch.wait_with_output().unwrap();
+    assert!(response.status.success());
+    let ack = format!("ACK {old}\nPACK");
+    let pos = response
+        .stdout
+        .windows(ack.len())
+        .position(|b| b == ack.as_bytes())
+        .unwrap();
+    response.stdout.get(pos + ack.len() - 4..).unwrap().to_vec()
+}
+
 fn finish_fetch(mut fetch: std::process::Child, id: &str) -> Vec<u8> {
     use std::io::Write;
     let want = format!("want {id} ofs-delta\n");
@@ -534,6 +610,11 @@ fn extend_a_migrated_branch_through_a_checkpoint() {
         assert_eq!(run.stdout, expected.as_bytes());
     }
     assert!(finish_fetch(hold_fetch(&db, root, topic), initial.trim()).ends_with(&pack));
+    git_run(
+        root,
+        &["clone", "--bare", "--no-local", UPLOAD_TOPIC, &url, "early"],
+        db.run(),
+    );
     let push = || {
         git(root, &["commit", "--allow-empty", "-m", "next"]);
         git_run(
@@ -570,6 +651,7 @@ fn extend_a_migrated_branch_through_a_checkpoint() {
         .success());
     let copy = finish_fetch(hold_fetch(&db, root, fork), id.trim());
     let held = hold_fetch(&db, root, topic);
+    let thin = hold_fetch(&db, root, fork);
     // The next push checkpoints the series. Later pushes and fetches
     // must no longer depend on the original root.
     push();
@@ -585,6 +667,8 @@ fn extend_a_migrated_branch_through_a_checkpoint() {
         db.run(),
     );
     fs::remove_file(original).unwrap();
+    let incremental = fetch_since(thin, id.trim(), initial.trim());
+    assert_eq!(incremental.get(8..12).unwrap(), 64u32.to_be_bytes());
     let new = git(root, &["rev-parse", "HEAD"]);
     let _ = finish_fetch(hold_fetch(&db, root, fork), new.trim());
     let old = finish_fetch(held, id.trim());
@@ -599,6 +683,18 @@ fn extend_a_migrated_branch_through_a_checkpoint() {
         })
         .unwrap();
     push();
+    // The client has only the pre-checkpoint root. No boundary matches.
+    let early = root.join("early");
+    git_run(
+        &early,
+        &["fetch", UPLOAD_TOPIC, &url, &format!("{topic}:{topic}")],
+        db.run(),
+    );
+    assert_eq!(
+        git(&early, &["rev-parse", "HEAD"]),
+        git(root, &["rev-parse", "HEAD"])
+    );
+    git(&early, &["fsck", "--strict"]);
     git_run(
         root,
         &["clone", "--bare", "--no-local", UPLOAD_TOPIC, &url, "clone"],
