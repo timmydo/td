@@ -6330,7 +6330,9 @@ const HOST_ONLY_ENGINE_SOURCES: &[&str] = &["builder/src/ready.rs"];
 /// whole list without the list changing, except where the first hop is
 /// precise: td-mta-schema reads only the migrations it names, so a change
 /// to td-mta's other existing `src` or `tests` `.rs` files leaves td-mta
-/// alone, and any other td-mta change takes td-mta-schema and the list.
+/// alone, and any other td-mta change takes td-mta-schema, its reader
+/// td-mta-pg2db, and the list. td-mta-pg2db names neither td-mta's
+/// directory nor td-mta, so that first hop stays precise.
 /// td-mta reads td-alloc, td-civil, td-crypto, td-header, td-html, td-json,
 /// td-mime, td-nfc and td-postgres directly, td-fs for fixtures, and td-mail
 /// through its native read fixture. td-agent left the list with its
@@ -11054,6 +11056,7 @@ mod tests {
                 "td-mail",
                 "td-mixer",
                 "td-mta",
+                "td-mta-pg2db",
                 "td-mta-schema",
                 "td-news",
                 "td-open",
@@ -11098,12 +11101,13 @@ mod tests {
         // td-pdf-view for its window, with its native window case.
         // td-widgets mounts the launcher and report filters and contributes test and clippy.
         // td-mta-schema, reading td-mta's migrations, adds two on a later
-        // hop, where the closure is crate-wide.
+        // hop, where the closure is crate-wide, and td-mta-pg2db, reading
+        // td-mta-schema, two more.
         let declared = names(&comp)
             .iter()
             .filter(|name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name).unwrap())
             .count();
-        assert_eq!(comp.len(), 90 + declared, "{comp:?}");
+        assert_eq!(comp.len(), 92 + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11126,6 +11130,7 @@ mod tests {
                 "td-mail",
                 "td-mixer",
                 "td-mta",
+                "td-mta-pg2db",
                 "td-mta-schema",
                 "td-news",
                 "td-open",
@@ -11174,6 +11179,7 @@ mod tests {
                 "td-mail",
                 "td-mixer",
                 "td-mta",
+                "td-mta-pg2db",
                 "td-mta-schema",
                 "td-news",
                 "td-open",
@@ -12342,7 +12348,8 @@ mod tests {
             assert!(!output.contains("discovered crate"), "{output}");
         }
         // A change it may read, or one outside td-mta's sources, takes that
-        // reader and the workspace legs, as any read crate's does.
+        // reader, td-mta-schema's own reader td-mta-pg2db, and the
+        // workspace legs, as any read crate's does.
         for path in [
             "td-mta/src/postgres_schema.rs",
             "td-mta/src/postgres_mail.sql",
@@ -12356,7 +12363,11 @@ mod tests {
                 .collect();
             crates.sort_unstable();
             crates.dedup();
-            assert_eq!(crates, ["td-mta", "td-mta-schema"], "{path}");
+            assert_eq!(
+                crates,
+                ["td-mta", "td-mta-pg2db", "td-mta-schema"],
+                "{path}"
+            );
             assert!(commands.iter().any(|c| is_workspace_cmd(c)), "{path}");
             assert_ne!(commands, gate_cmds(), "{path}");
             let output = path_output(&root, path);
