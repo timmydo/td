@@ -177,7 +177,7 @@ fn verify(
 ) -> Result<(), Failure> {
     let mut buf = [0; 512];
     let (tip, bytes) = bundle(admission, source, size, &mut buf)?;
-    let objects = tip.verify_pack(admission, &bytes, hash)?;
+    let objects = tip.verify_snapshot(admission, &bytes, hash)?;
     let deltas = objects.iter().filter(|o| o.depth > 0).count();
     writeln!(
         out,

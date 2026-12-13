@@ -368,3 +368,82 @@ fn reopen_indexed_snapshot() {
         assert!(incomplete.stdout.is_empty());
     }
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn require_exact_branch_closure() {
+    for format in ["sha1", "sha256"] {
+        let scratch = TempDir::new("forge-closure").unwrap();
+        let root = scratch.path();
+        git(
+            root,
+            &["init", &format!("--object-format={format}"), "-b", "main"],
+        );
+        fs::write(root.join("file"), b"published").unwrap();
+        git(root, &["add", "file"]);
+        let external = "ab".repeat(if format == "sha1" { 20 } else { 32 });
+        git(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000",
+                &external,
+                "sub",
+            ],
+        );
+        git(root, &["commit", "-m", "public"]);
+        git(
+            root,
+            &["bundle", "create", "public.bundle", "refs/heads/main"],
+        );
+        let run = Command::new(SERVER)
+            .current_dir(root)
+            .args(["verify-bundle", "public.bundle"])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let tip = git(root, &["rev-parse", "HEAD"]);
+        let header = format!(
+            "# v3 git bundle\n@object-format={format}\n{} refs/heads/main\n\n",
+            tip.trim()
+        );
+        let reject = |pack: Vec<u8>, reason: &str| {
+            fs::write(root.join("bad.bundle"), [header.as_bytes(), &pack].concat()).unwrap();
+            for args in [
+                &["verify-bundle", "bad.bundle"][..],
+                &["import-bundle", "bad.bundle", "snapshot"],
+            ] {
+                let run = Command::new(SERVER)
+                    .current_dir(root)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(!run.status.success(), "accepted {reason} with {args:?}");
+                assert!(run.stdout.is_empty());
+                let diagnostic = String::from_utf8_lossy(&run.stderr);
+                assert!(diagnostic.contains(reason), "{diagnostic}");
+                assert!(!root.join("snapshot").exists());
+            }
+        };
+        reject(
+            git_bytes(
+                root,
+                &["pack-objects", "--stdout", "--all", "--filter=blob:none"],
+            ),
+            "Missing",
+        );
+        git(root, &["checkout", "-b", "private"]);
+        fs::write(root.join("file"), b"unpublished").unwrap();
+        git(root, &["commit", "-am", "private"]);
+        reject(
+            git_bytes(root, &["pack-objects", "--stdout", "--all"]),
+            "Unreachable",
+        );
+    }
+}

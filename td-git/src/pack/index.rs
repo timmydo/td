@@ -27,29 +27,39 @@ impl Tip<'_> {
         Ok(length(self.format, self.entry_count(prefix, pack_len)?))
     }
 
-    /// Verify the complete pack before emitting its matching v2 index.
+    /// Verify the complete branch snapshot before emitting its v2 index.
     pub fn index_pack(
         self,
         admission: &impl Reservations,
         pack: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Vec<u8>, Error> {
-        let objects = self.verify_pack(admission, pack, &hash)?;
+        let objects = self.verify_snapshot(admission, pack, &hash)?;
+        self.encode_index(admission, pack, hash, &objects)
+    }
+
+    pub(super) fn encode_index(
+        self,
+        admission: &impl Reservations,
+        pack: &[u8],
+        hash: impl Fn(Format, &[u8]) -> Id,
+        objects: &[Object],
+    ) -> Result<Vec<u8>, Error> {
         let mut out = with_capacity_in(admission, length(self.format, objects.len()))?;
         extend_from_slice_in(admission, &mut out, MAGIC)?;
         for n in fanout(objects.iter().map(|o| o.id))? {
             extend_from_slice_in(admission, &mut out, &n.to_be_bytes())?;
         }
-        for object in &objects {
+        for object in objects {
             if object.id.as_bytes().len() != self.format.width() {
                 return Err(Error::Index);
             }
             extend_from_slice_in(admission, &mut out, object.id.as_bytes())?;
         }
-        for object in &objects {
+        for object in objects {
             extend_from_slice_in(admission, &mut out, &object.crc.to_be_bytes())?;
         }
-        for object in &objects {
+        for object in objects {
             extend_from_slice_in(admission, &mut out, &(object.offset as u32).to_be_bytes())?;
         }
         let trailer = pack

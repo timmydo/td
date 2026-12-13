@@ -44,7 +44,7 @@ client. The executable consumes the Git interchange format directly.
 See [bundle format](https://git-scm.com/docs/gitformat-bundle) and
 [pack transfer](https://git-scm.com/docs/gitprotocol-pack).
 
-### Offline pack verification
+### Offline snapshot verification
 
 `td-forge verify-bundle FILE` reads one operator-selected snapshot and
 prints the object format, tip, branch, object count and delta count on
@@ -71,14 +71,42 @@ is capped at 64 with at most 256 MiB of results along one active path.
 All final object bodies together may total 8 GiB. These are data limits.
 Allow additional memory for allocator capacity, indexes and hash scratch.
 
-Success establishes pack integrity only. The verifier does not validate
-commit, tree or tag syntax, prove reachability or completeness, detect
-SHA-1 collision attacks, or authorize publication. A pack can still
-contain unrelated private bytes or omit referenced objects.
+The snapshot must contain exactly the objects reachable from its tip.
+td-git records typed links while each reconstructed body is available.
+After resolving all deltas it walks the graph iteratively, rejecting
+cycles, missing objects, mismatched types and unreachable objects.
+The graph may have at most 8,388,608 local links. A shared subtree or
+merge ancestor needs just one visit. A delta base does not become
+reachable merely because the pack compressor chose it.
+
+The structural checks cover a subset of [Git objects](https://git-scm.com/book/en/v2/Git-Internals-Git-Objects).
+
+- A commit starts with a tree, zero or more parents, an author and a
+  committer. Each identity has a name field, angle-bracketed email,
+  decimal nonnegative timestamp and signed four-digit time zone.
+  Headers may include continuation lines on extension fields, as for
+  signatures. A blank line separates headers from the message. Text
+  object IDs use the repository's full lowercase hexadecimal width.
+- Trees use Git byte ordering with a slash suffix for directories.
+  Names are unique, nonempty components other than dot, dot-dot or
+  ASCII case variants of `.git`. A directory points to a tree. Regular
+  files (100644 and 100755) and symlinks point to blobs. Gitlinks
+  (160000) name commits in another repository and add no local link.
+  Paths and messages do not require UTF-8.
+- The tag reader recognizes the target ID and type, name and optional
+  tagger. A branch-only snapshot has no tag roots, so even well-formed
+  annotated tags are unreachable here.
+
+These checks do not replace [git fsck](https://git-scm.com/docs/git-fsck).
+They do not check checkout safety on every filesystem, interpret
+submodule configuration, verify signatures, detect SHA-1 collision
+attacks or authorize publication. A reachable object can still contain
+private data. The lower-level `verify_pack` API checks pack integrity
+and tip type only. Use `verify_snapshot` for a complete branch.
 
 ### Immutable snapshot directories
 
-`td-forge import-bundle FILE DIR` runs the same verification and creates a
+`td-forge import-bundle FILE DIR` runs snapshot verification and creates a
 fresh directory for one snapshot. It preserves the compressed pack and
 builds a [Git v2 pack index](https://git-scm.com/docs/gitformat-pack).
 It never checks out files. The source bundle may be removed afterwards.
@@ -129,7 +157,8 @@ verify the object graph and pack integrity before installation. The
 upload-pack reader checks envelope syntax and pack framing only. It cannot
 establish reachability, object identity, checksum validity or completeness. Replace
 bundle files by atomic rename. Select a new snapshot directory for later
-sessions. Each session uses one open pack throughout.
+sessions. Each session uses one open pack throughout. Reimport older
+snapshots from their original bundles to apply the graph checks.
 
 The accepted subset is a v2 SHA-1 bundle or a v3 bundle declaring
 `@object-format=sha1` or `@object-format=sha256`, one nonzero lowercase

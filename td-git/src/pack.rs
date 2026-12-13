@@ -4,6 +4,7 @@ use crate::{crc32, Format, Tip};
 use td_alloc::{extend_from_slice_in, format_into, push_in, with_capacity_in, Reservations};
 use td_std::vec::Vec;
 
+mod graph;
 mod index;
 pub use index::Index;
 
@@ -38,7 +39,7 @@ impl Id {
         }
     }
 
-    fn read(format: Format, input: &mut &[u8]) -> Result<Self, Error> {
+    pub(crate) fn read(format: Format, input: &mut &[u8]) -> Result<Self, Error> {
         Ok(match format {
             Format::Sha1 => Self::Sha1(bytes(input)?),
             Format::Sha256 => Self::Sha256(bytes(input)?),
@@ -88,6 +89,10 @@ pub enum Error {
     Index,
     Missing,
     Read,
+    Malformed(Kind),
+    WrongKind,
+    Unreachable,
+    Cycle,
 }
 
 impl From<td_alloc::Error> for Error {
@@ -345,6 +350,7 @@ fn identify(
 
 struct Resolver<'a, A, H> {
     admission: &'a A,
+    graph: Option<&'a mut graph::Graph>,
     hash: H,
     format: Format,
     scratch: Vec<u8>,
@@ -380,6 +386,9 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
             kind,
             data,
         )?;
+        if let Some(graph) = &mut self.graph {
+            graph.record(self.admission, self.format, id, kind, data)?;
+        }
         push_in(
             self.admission,
             &mut self.objects,
@@ -438,6 +447,22 @@ impl Tip<'_> {
         Ok(count)
     }
 
+    /// Verify the pack and require exactly the closure of this branch.
+    pub fn verify_snapshot(
+        self,
+        admission: &impl Reservations,
+        pack: &[u8],
+        hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Vec<Object>, Error> {
+        let mut graph = graph::Graph::default();
+        let objects = self.resolve(admission, pack, hash, Some(&mut graph))?;
+        graph.check(
+            admission,
+            Id::from_hex(self.format, self.id).ok_or(Error::Tip)?,
+        )?;
+        Ok(objects)
+    }
+
     /// Check a self-contained pack and index it by object ID. The caller
     /// supplies the exact hash for the format. This checks the tip's type
     /// but does not parse object contents or establish graph closure.
@@ -446,6 +471,16 @@ impl Tip<'_> {
         admission: &impl Reservations,
         pack: &[u8],
         hash: impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<Vec<Object>, Error> {
+        self.resolve(admission, pack, hash, None)
+    }
+
+    fn resolve(
+        self,
+        admission: &impl Reservations,
+        pack: &[u8],
+        hash: impl Fn(Format, &[u8]) -> Id,
+        graph: Option<&mut graph::Graph>,
     ) -> Result<Vec<Object>, Error> {
         let prefix = pack.first_chunk::<12>().ok_or(Error::Framing)?;
         let count = self.entry_count(prefix, pack.len())?;
@@ -458,6 +493,7 @@ impl Tip<'_> {
         let entries = entries(admission, self.format, body, count)?;
         let mut resolver = Resolver {
             admission,
+            graph,
             hash,
             format: self.format,
             scratch: Vec::new(),
@@ -542,10 +578,85 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_checks_graph_and_index_under_allocation_refusal() {
+        fn whole(data: &mut Vec<u8>, kind: u8, body: &[u8]) {
+            let n = u8::try_from(body.len()).unwrap();
+            data.push(kind << 4 | n & 15 | if n >= 16 { 128 } else { 0 });
+            if n >= 16 {
+                data.push(n >> 4);
+            }
+            data.extend(stream(body));
+        }
+        let snapshot = |include_base: bool, tag: bool| {
+            let mut data = Vec::new();
+            let commit = format!(
+                "tree {}\nauthor T <a> 1 +0000\ncommitter T <a> 2 +0000\n\n",
+                "02".repeat(20)
+            );
+            whole(&mut data, 1, commit.as_bytes());
+            let mut tree = Vec::new();
+            if include_base {
+                tree.extend(b"100644 a\0");
+                tree.extend([3; 20]);
+            }
+            tree.extend(b"100644 b\0");
+            tree.extend([4; 20]);
+            whole(&mut data, 2, &tree);
+            whole(&mut data, 3, b"a");
+            data.push(0x76);
+            data.extend([3; 20]);
+            data.extend(stream(&[1, 2, 0x90, 1, 1, b'b']));
+            if tag {
+                let body = format!("object {}\ntype commit\ntag v1\n\n", TIP.id);
+                whole(&mut data, 4, body.as_bytes());
+            }
+            pack(if tag { 5 } else { 4 }, &data)
+        };
+        let digest = |_: Format, data: &[u8]| {
+            Id::Sha1(
+                [match data {
+                    b"blob 1\0a" => 3,
+                    b"blob 2\0ab" => 4,
+                    _ if data.starts_with(b"commit ") => 1,
+                    _ if data.starts_with(b"tree ") => 2,
+                    _ if data.starts_with(b"tag ") => 5,
+                    _ => 9,
+                }; 20],
+            )
+        };
+        let a = Alloc::UNLIMITED;
+        let valid = snapshot(true, false);
+        let objects = TIP.verify_snapshot(&a, &valid, digest).unwrap();
+        assert_eq!(objects.len(), 4);
+        assert_eq!(objects.last().unwrap().depth, 1);
+        let expected = TIP.index_pack(&a, &valid, digest).unwrap();
+        let success = (0..128).find(|&n| match TIP.index_pack(&Alloc::new(n), &valid, digest) {
+            Err(Error::Allocation) => false,
+            result => {
+                assert_eq!(result.unwrap(), expected);
+                true
+            }
+        });
+        assert!(success.is_some_and(|n| n > 0));
+        for extra in [snapshot(false, false), snapshot(true, true)] {
+            TIP.verify_pack(&a, &extra, digest).unwrap();
+            assert_eq!(
+                TIP.verify_snapshot(&a, &extra, digest).unwrap_err(),
+                Error::Unreachable
+            );
+            assert_eq!(TIP.index_pack(&a, &extra, digest), Err(Error::Unreachable));
+        }
+    }
+
+    #[test]
     fn indexed_reads_visit_only_the_requested_chain() {
         let pack = mixed();
         let admission = Alloc::UNLIMITED;
-        let index = TIP.index_pack(&admission, &pack, hash).unwrap();
+        let encode = |a: &Alloc| {
+            let objects = TIP.verify_pack(a, &pack, hash)?;
+            TIP.encode_index(a, &pack, hash, &objects)
+        };
+        let index = encode(&admission).unwrap();
         let open = |a: &Alloc, bytes: &[u8]| {
             Index::open(
                 a,
@@ -583,8 +694,7 @@ mod tests {
         let mut success = false;
         for attempts in 0..64 {
             let a = Alloc::new(attempts);
-            let result = TIP
-                .index_pack(&a, &pack, hash)
+            let result = encode(&a)
                 .and_then(|bytes| open(&a, &bytes))
                 .and_then(|idx| idx.lookup(&a, target, read, hash));
             if result == Err(Error::Allocation) {
@@ -692,14 +802,9 @@ mod tests {
             .index_length(pack.first_chunk().unwrap(), pack.len())
             .unwrap();
         assert_eq!(expected, 8 + 4 * 256 + 3 * 28 + 40);
+        let objects = TIP.verify_pack(&admission, &pack, hash).unwrap();
         assert_eq!(
-            TIP.index_pack(&admission, &pack, |format, data| {
-                if data.starts_with(b"\xfftOc") {
-                    Id::Sha256([9; 32])
-                } else {
-                    hash(format, data)
-                }
-            }),
+            TIP.encode_index(&admission, &pack, |_, _| Id::Sha256([9; 32]), &objects),
             Err(Error::Index)
         );
     }
