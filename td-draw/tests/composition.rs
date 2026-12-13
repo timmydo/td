@@ -93,13 +93,13 @@ fn borrowed_psf_capture_packs_the_painted_frame_in_caller_storage() {
     let cells = CellFont::new(&index, face.bitmaps().1).unwrap();
     let surface = Surface::new(2, 1, Default::default()).unwrap();
     let mut pixels = [0x78; 16];
-    let bad = Letter(Surface {
+    let smaller = Letter(Surface {
         width: 1,
         ..surface
     });
     assert!(XrgbBuffer::new(&mut pixels, surface, 12)
         .unwrap()
-        .capture_rgb(&bad, &cells)
+        .capture_rgb(&smaller, &cells)
         .is_err());
     assert_eq!(pixels, [0x78; 16]);
     let len = XrgbBuffer::new(&mut pixels, surface, 12)
@@ -112,4 +112,35 @@ fn borrowed_psf_capture_packs_the_painted_frame_in_caller_storage() {
         Some([1, 2, 3, 0x78, 0x78, 0x78].as_slice())
     );
     assert_eq!(pixels.get(8..), Some([0x78; 8].as_slice()));
+
+    let mut scratch = td_draw::FrameScratch::default();
+    let none = td_alloc::Alloc::new(0);
+    let bitmap = || CellFont::new(&index, face.bitmaps().1);
+    assert_eq!(
+        scratch.capture(&none, &Letter(surface), bitmap),
+        Err(td_font::prose::GeometryError::Limit)
+    );
+    let (_, rgb) = scratch
+        .capture(&td_alloc::Alloc::new(1), &Letter(surface), bitmap)
+        .unwrap();
+    assert_eq!(rgb, [1, 2, 3, 0, 0, 0]);
+    let ptr = rgb.as_ptr();
+    let invalid = Letter(Surface {
+        width: 0,
+        ..surface
+    });
+    let mut loaded = false;
+    assert_eq!(
+        scratch.capture(&none, &invalid, || {
+            loaded = true;
+            bitmap()
+        }),
+        Err(td_font::prose::GeometryError::InvalidArgument)
+    );
+    assert!(!loaded);
+    let (_, rgb) = scratch.capture(&none, &smaller, bitmap).unwrap();
+    assert_eq!(rgb, [1, 2, 3]);
+    let owned = scratch.into_storage();
+    assert_eq!(owned.as_ptr(), ptr);
+    assert_eq!(owned, [1, 2, 3]);
 }

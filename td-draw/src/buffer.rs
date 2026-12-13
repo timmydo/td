@@ -3,6 +3,41 @@ use core::cell::Cell;
 use td_font::prose::{GeometryError, CELL_HEIGHT, CELL_WIDTH};
 use td_font::style::Style;
 use td_pixels::Fitted;
+use td_std::vec::Vec;
+
+/// Reusable pixel storage for tight RGB captures of a scene over black.
+#[derive(Default)]
+pub struct FrameScratch {
+    pixels: Vec<u8>,
+}
+
+impl FrameScratch {
+    /// Check the surface before acquiring the bitmap face or growing storage.
+    /// The packed rows borrow this buffer until the next capture.
+    pub fn capture<'a, S: AsRef<[u32]> + 'a>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        scene: &(impl Composition + ?Sized),
+        font: impl FnOnce() -> Result<td_font::cell::CellFont<'a, S>, GeometryError>,
+    ) -> Result<(Surface, &[u8]), GeometryError> {
+        let surface = scene.surface();
+        surface.check()?;
+        let font = font()?;
+        let stride = surface.width * 4;
+        // A scene may leave pixels untouched, including after a shrink.
+        self.pixels.clear();
+        td_alloc::resize_in(admission, &mut self.pixels, stride * surface.height, 0)
+            .map_err(|_| GeometryError::Limit)?;
+        let len = XrgbBuffer::new(&mut self.pixels, surface, stride)?.capture_rgb(scene, &font)?;
+        self.pixels.truncate(len);
+        Ok((surface, &self.pixels))
+    }
+
+    /// Take the packed rows after success. Contents are unspecified on error.
+    pub fn into_storage(self) -> Vec<u8> {
+        self.pixels
+    }
+}
 
 /// A caller-owned XRGB frame with four-byte pixels in B, G, R, X order.
 pub struct XrgbBuffer<'a> {

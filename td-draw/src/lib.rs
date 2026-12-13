@@ -10,7 +10,7 @@ pub mod readback;
 mod runs;
 mod scrollbar;
 mod surface;
-pub use buffer::XrgbBuffer;
+pub use buffer::{FrameScratch, XrgbBuffer};
 pub use runs::{hint_run, text_run};
 pub use scrollbar::Scrollbar;
 pub use surface::{Surface, MAX_AXIS, MAX_FRAME_BYTES};

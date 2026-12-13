@@ -299,14 +299,14 @@ pub fn paint_in(
     let (surface, _) = scratch.capture(admission, composition)?;
     Ok(Frame {
         surface,
-        rgb: scratch.pixels,
+        rgb: scratch.buffer.into_storage(),
     })
 }
 
 /// Pixel storage for successive captures through the pinned bitmap face.
 #[derive(Default)]
 pub struct FrameScratch {
-    pixels: Vec<u8>,
+    buffer: td_draw::FrameScratch,
 }
 
 impl FrameScratch {
@@ -316,17 +316,7 @@ impl FrameScratch {
         admission: &dyn td_alloc::Reservations,
         composition: &dyn Composition,
     ) -> Result<(Surface, &[u8]), raster::Error> {
-        let surface = composition.surface();
-        surface.check()?;
-        let font = crate::pinned_face::bitmap()?;
-        let stride = surface.width * 4;
-        // A composition can leave pixels untouched, including on a shrink.
-        self.pixels.clear();
-        td_alloc::resize_in(admission, &mut self.pixels, stride * surface.height, 0)
-            .map_err(|_| raster::Error::Limit)?;
-        let len =
-            XrgbBuffer::new(&mut self.pixels, surface, stride)?.capture_rgb(composition, &font)?;
-        self.pixels.truncate(len);
-        Ok((surface, &self.pixels))
+        self.buffer
+            .capture(admission, composition, crate::pinned_face::bitmap)
     }
 }
