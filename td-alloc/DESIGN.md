@@ -158,8 +158,8 @@ test and paint, under td-web's page root. Cache admission failure falls
 back to uncached measurement. td-ui's
 prose pages of other sizes are a fixed array of at most `prose::PAGES`
 faces sharing one coverage scratch; each place's 1 MiB atlas page is
-allocated once, by
-the atlas's inventoried infallible `vec!`, and reused by every face made
+admitted through `filled_vec` together with its fixed shelf array
+and reused by every face made
 in that place after, so a page is allocated at most `PAGES` times a
 scale, whatever is drawn. Their dedicated modules have
 strict source guards. Each browser find takes a fresh 2 MiB child of the

@@ -1875,18 +1875,9 @@ fn the_selftest_finds_ink_only_in_the_first_cell() {
 
 // ---------------------------------------------------------- outline face
 
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
-#[path = "../../td-font/tests/fonts/mod.rs"]
-mod fonts;
-
 use crate::atlas::Style;
 use crate::face::{Face, Sizing};
-use fonts::{Builder, Glyph, Segment};
+use crate::test_fonts::{Builder, Glyph, Segment};
 
 /// A face whose every glyph advances 500 of 1000 units, so fitted to the
 /// 8x16 cell it is 16 px/em with the pen at 0 and the baseline at row 13,

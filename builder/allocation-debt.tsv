@@ -1521,7 +1521,7 @@ td-compositor/src/socket.rs	allocating-conversion	1
 td-compositor/src/socket.rs	allocation-macro	8
 td-compositor/src/sys.rs	allocating-conversion	11
 td-compositor/src/sys.rs	allocation-macro	25
-td-compositor/src/text.rs	allocating-conversion	2
+td-compositor/src/text.rs	allocating-conversion	1
 td-compositor/src/text.rs	allocation-macro	1
 td-compositor/src/ui.rs	allocating-conversion	11
 td-compositor/src/ui.rs	allocation-macro	6
@@ -4032,8 +4032,7 @@ td-txt/src/util.rs	allocating-conversion	12
 td-txt/src/util.rs	allocation-macro	2
 td-txt/src/util.rs	direct-reservation	2
 td-txt/src/util.rs	unchecked-growth-or-clone	41
-td-ui/src/atlas.rs	allocation-macro	1
-td-ui/src/atlas.rs	unchecked-growth-or-clone	3
+td-ui/src/atlas.rs	unchecked-growth-or-clone	2
 td-ui/src/client.rs	allocating-constructor	3
 td-ui/src/client.rs	allocating-conversion	6
 td-ui/src/client.rs	allocation-macro	19

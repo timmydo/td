@@ -2494,7 +2494,8 @@ consumer of a received right, through the pinned keymap reader with its
 format, size and regular-file checks and the send that hands its right on.
 For the terminal it pins the three public reexports and `vt_render`,
 the absence of a PTY module, and the renderer's purity and exact
-specification mount. The widget confinement suite pins the model,
+specification mount. Prose cache and renderer tests share a single
+test-only font encoder mount. The widget confinement suite pins the model,
 key encoder and terminfo codec to the same rule. No environment,
 filesystem, network, process, clock, I/O, embedded file, path mount
 or nested module enters their production code. The model mounts
@@ -4555,6 +4556,14 @@ scenes, `driven`'s text read-back and every draw-stream oracle are
 untouched by the face. The change is below the seam: `Raster` executes a
 `Glyph` through an outline face when it is given one.
 
+Both `Atlas::new` and `Atlas::with_keys` take a reservation policy
+and return a refusal if the coverage page or the fixed shelf array
+cannot be allocated. A reset retains both. Each nonempty mask needs
+one row plus its gutter, so at most 512 shelves are needed. Key map
+nodes still allocate on insertion. Pinned font loaders propagate a
+refused allocation as an empty error string. The startup adapters
+report the refusal with static text and fall back to Unifont.
+
 Per-frame text cost must not include rasterizing. `atlas` is one 8-bit
 coverage page of fixed extent, shelf-packed. Its entries are keyed by face
 style and glyph at the page's pixel size, and each entry records its
@@ -5026,10 +5035,11 @@ drop. The cache, Items and wrapping modules have strict allocation-source
 guards; font construction elsewhere in prose remains inventoried debt.
 The pages of other sizes (see "Sizes") are a fixed array under the
 strict guard that allocates nothing itself: each place's atlas page is
-allocated once, the atlas's inventoried allocation, and every face made
-in that place after covers into it, sharing one scratch, so the pages
-stay within `ATLAS`. Font parsing for a page made is the inventoried
-debt above.
+admitted once and every face made in that place after covers into it,
+sharing one scratch, so the pages stay within `ATLAS`. If admission
+fails the current and later lookups reuse only existing pages until
+the scale changes, falling back if none exist. Font parsing and map insertion remain
+inventoried debt.
 
 The default size is `SIZE`, 16 pixels per em at scale 1, the device size
 the scale times that; its line is 22 pixels with the baseline at 17.
@@ -5129,7 +5139,7 @@ size on the prose faces' pages of other sizes. Each page is one family
 own 1 MiB atlas page, holding at most `PAGE_KEYS` (1024) keys before it
 resets. There are at most `PAGES` (8), in a fixed array, and they cover
 their glyphs in one shared `face::Scratch`. A size no page holds takes
-an empty place, else the place of the page drawn from longest ago. The
+a spare atlas first, then an empty place, else the least recently used page. The
 new face covers into that place's atlas storage (`Face::sized_in`,
 `Face::into_atlas`), so after the first eight no page is allocated
 again however the pages turn over. The page let go is made again when

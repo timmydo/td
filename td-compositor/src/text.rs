@@ -59,9 +59,17 @@ pub(crate) fn load(setting: Option<&OsStr>, authority: bool) -> Text {
     };
     let loaded = dir.and_then(|dir| {
         let bytes = face_file::read(&dir, REGULAR)?;
-        Text::fitted(bytes.into()).map_err(|why| format!("{}: {why}", dir.join(REGULAR).display()))
+        Text::fitted(bytes.into()).map_err(|why| match why {
+            crate::sfnt::Error::Refused(_) => String::new(),
+            _ => format!("{}: {why}", dir.join(REGULAR).display()),
+        })
     });
     loaded.unwrap_or_else(|why| {
+        let why = if why.is_empty() {
+            "font storage refused"
+        } else {
+            &why
+        };
         eprintln!("td-compositor: the chrome draws with Unifont: {why}");
         Text::default()
     })
@@ -84,9 +92,8 @@ pub(crate) struct Text {
 
 impl Text {
     /// The pinned face's regular style, fitted to the cell.
-    pub(crate) fn fitted(regular: Arc<[u8]>) -> Result<Text, String> {
-        let face =
-            Face::fit(regular, None, CELL_WIDTH, CELL_HEIGHT).map_err(|why| why.to_string())?;
+    pub(crate) fn fitted(regular: Arc<[u8]>) -> Result<Text, crate::sfnt::Error> {
+        let face = Face::fit(regular, None, CELL_WIDTH, CELL_HEIGHT)?;
         Ok(Text {
             outline: RefCell::new(Some(face)),
         })

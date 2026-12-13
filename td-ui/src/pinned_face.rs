@@ -57,7 +57,10 @@ pub fn load_in(places: &[Place]) -> Result<Typeface, String> {
 /// refused face is an error naming the path.
 pub fn load_from(dir: &Path) -> Result<Typeface, String> {
     let bytes = face_file::read(dir, REGULAR)?;
-    Typeface::new(bytes, None).map_err(|why| format!("{}: {why}", dir.join(REGULAR).display()))
+    Typeface::new(bytes, None).map_err(|why| match why {
+        crate::sfnt::Error::Refused(_) => String::new(),
+        _ => format!("{}: {why}", dir.join(REGULAR).display()),
+    })
 }
 
 /// The four styles from `dir` as a widget program's `Typeface`, for one
@@ -149,8 +152,10 @@ fn four_styles<T>(
         read(ITALIC)?,
         read(BOLD_ITALIC)?,
     ];
-    make(bytes)
-        .map_err(|([first, second], why)| format!("{} ({first} or {second}): {why}", dir.display()))
+    make(bytes).map_err(|([first, second], why)| match why {
+        crate::sfnt::Error::Refused(_) => String::new(),
+        _ => format!("{} ({first} or {second}): {why}", dir.display()),
+    })
 }
 
 /// The four styles from the first of `places` that holds the regular
@@ -280,6 +285,11 @@ fn note_prose(program: &str, why: &str) {
 /// The one line a program that draws with Unifont for want of the face
 /// says; a failed write is ignored.
 fn note(program: &str, why: &str) {
+    let why = if why.is_empty() {
+        "font storage refused"
+    } else {
+        why
+    };
     let _ = writeln!(
         std::io::stderr(),
         "{program}: outline face unavailable ({why}); using Unifont: {INSTALL_HINT}"

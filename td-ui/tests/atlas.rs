@@ -12,8 +12,33 @@
 //! spent key budget, an atlas made for fewer keys, and the epoch that
 //! marks it.
 
+use td_alloc::Alloc;
 use td_ui::atlas::{Atlas, Entry, Slot, Style, MAX_KEYS, PAGE_HEIGHT, PAGE_WIDTH};
 use td_ui::coverage::Mask;
+
+static UNLIMITED: Alloc = Alloc::UNLIMITED;
+
+#[test]
+fn both_reservations_precede_placement_and_survive_reset() {
+    use td_ui::sfnt::Error;
+    assert!(matches!(
+        Atlas::new(&Alloc::new(0)),
+        Err(Error::Refused("atlas page"))
+    ));
+    assert!(matches!(
+        Atlas::new(&Alloc::new(1)),
+        Err(Error::Refused("atlas shelves"))
+    ));
+    let mut atlas = Atlas::new(&Alloc::new(2)).unwrap();
+    let strip = mask(PAGE_WIDTH - 1, 1, 5);
+    for i in 0..PAGE_HEIGHT / 2 {
+        let scalar = char::from_u32(i as u32).unwrap();
+        assert_eq!(entry(atlas.place(Style::Regular, scalar, &strip)).y, 2 * i);
+    }
+    assert_eq!(atlas.epoch(), 0);
+    assert_eq!(entry(atlas.place(Style::Bold, 'b', &strip)).y, 0);
+    assert_eq!(atlas.epoch(), 1);
+}
 
 fn mask(width: usize, height: usize, seed: u8) -> Mask {
     Mask {
@@ -43,7 +68,7 @@ fn copied(atlas: &Atlas, entry: Entry, mask: &Mask) -> bool {
 
 #[test]
 fn masks_are_copied_without_overlap_and_remembered() {
-    let mut atlas = Atlas::new();
+    let mut atlas = Atlas::new(&UNLIMITED).unwrap();
     assert_eq!(atlas.page().len(), PAGE_WIDTH * PAGE_HEIGHT);
     assert!(atlas.is_empty());
     let masks = [
@@ -97,7 +122,7 @@ fn masks_are_copied_without_overlap_and_remembered() {
 
 #[test]
 fn the_dirty_band_covers_what_was_written_since_taken() {
-    let mut atlas = Atlas::new();
+    let mut atlas = Atlas::new(&UNLIMITED).unwrap();
     assert_eq!(atlas.take_dirty(), None);
     let first = entry(atlas.place(Style::Regular, 'a', &mask(4, 10, 0)));
     let second = entry(atlas.place(Style::Regular, 'b', &mask(4, 30, 0)));
@@ -115,12 +140,23 @@ fn the_dirty_band_covers_what_was_written_since_taken() {
 
 #[test]
 fn empty_and_oversized_masks_take_no_space() {
-    let mut atlas = Atlas::new();
+    let mut atlas = Atlas::new(&UNLIMITED).unwrap();
     assert_eq!(
         atlas.place(Style::Regular, ' ', &Mask::default()),
         Slot::Blank
     );
     assert_eq!(atlas.get(Style::Regular, ' '), Some(Slot::Blank));
+    for (width, height) in [(usize::MAX, 1), (1, usize::MAX)] {
+        let invalid = Mask {
+            width,
+            height,
+            ..Mask::default()
+        };
+        assert_eq!(
+            atlas.place(Style::Italic, if width == 1 { 'i' } else { 'j' }, &invalid),
+            Slot::Missing
+        );
+    }
     let wide = mask(PAGE_WIDTH, 1, 0);
     assert_eq!(atlas.place(Style::Regular, 'w', &wide), Slot::Missing);
     let tall = mask(1, PAGE_HEIGHT, 0);
@@ -134,7 +170,7 @@ fn empty_and_oversized_masks_take_no_space() {
 
 #[test]
 fn a_full_page_resets_under_a_new_epoch() {
-    let mut atlas = Atlas::new();
+    let mut atlas = Atlas::new(&UNLIMITED).unwrap();
     let big = mask(500, 300, 9);
     let mut scalar = 'A';
     let mut placed = 0;
@@ -157,7 +193,7 @@ fn a_full_page_resets_under_a_new_epoch() {
 
 #[test]
 fn a_spent_key_budget_resets_before_recording() {
-    let mut atlas = Atlas::new();
+    let mut atlas = Atlas::new(&UNLIMITED).unwrap();
     for code in 0..MAX_KEYS as u32 {
         atlas.record(
             Style::Regular,
@@ -188,7 +224,7 @@ fn a_spent_key_budget_resets_before_recording() {
 
 #[test]
 fn a_new_epoch_zeroes_each_entry_gutter_and_repeats_are_idempotent() {
-    let mut atlas = Atlas::new();
+    let mut atlas = Atlas::new(&UNLIMITED).unwrap();
     let full = Mask {
         width: 100,
         height: 100,
@@ -229,10 +265,13 @@ fn a_new_epoch_zeroes_each_entry_gutter_and_repeats_are_idempotent() {
 
 #[test]
 fn an_atlas_holds_the_keys_it_was_made_for() {
-    assert_eq!(Atlas::new().keys(), MAX_KEYS);
-    assert_eq!(Atlas::with_keys(0).keys(), 1);
-    assert_eq!(Atlas::with_keys(usize::MAX).keys(), MAX_KEYS);
-    let mut atlas = Atlas::with_keys(3);
+    assert_eq!(Atlas::new(&UNLIMITED).unwrap().keys(), MAX_KEYS);
+    assert_eq!(Atlas::with_keys(&UNLIMITED, 0).unwrap().keys(), 1);
+    assert_eq!(
+        Atlas::with_keys(&UNLIMITED, usize::MAX).unwrap().keys(),
+        MAX_KEYS
+    );
+    let mut atlas = Atlas::with_keys(&UNLIMITED, 3).unwrap();
     for scalar in ['a', 'b', 'c'] {
         atlas.record(Style::Regular, scalar, Slot::Missing);
     }

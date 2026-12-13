@@ -85,7 +85,13 @@ impl Face {
     pub fn sized(regular: Arc<[u8]>, bold: Option<Arc<[u8]>>, size: f32) -> Result<Self, Error> {
         let regular = FaceBytes::from(regular);
         let cell = Cell::sized(&regular, size)?;
-        Self::build(regular, bold.map(FaceBytes::from), size, cell, Atlas::new())
+        Self::build(
+            regular,
+            bold.map(FaceBytes::from),
+            size,
+            cell,
+            Atlas::new(&GLYPH_ADMISSION)?,
+        )
     }
 
     /// `sized` covering into `atlas`, emptied first, rather than a new
@@ -131,7 +137,7 @@ impl Face {
             Sizing::Cell { width, height } => Self::fit_bytes(regular, bold, width, height),
             Sizing::PixelsPerEm(size) => {
                 let cell = Cell::sized(&regular, size)?;
-                Self::build(regular, bold, size, cell, Atlas::new())
+                Self::build(regular, bold, size, cell, Atlas::new(&GLYPH_ADMISSION)?)
             }
         }
     }
@@ -198,7 +204,13 @@ impl Face {
         if !range.contains(&pixels_per_em) {
             return Err(Error::Limit("pixels per em"));
         }
-        Self::build(regular, bold, pixels_per_em, cell.bounded()?, Atlas::new())
+        Self::build(
+            regular,
+            bold,
+            pixels_per_em,
+            cell.bounded()?,
+            Atlas::new(&GLYPH_ADMISSION)?,
+        )
     }
 
     fn build(

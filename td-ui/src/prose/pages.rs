@@ -1,6 +1,6 @@
 //! The prose faces at sizes other than a raster's own: one family at one
 //! size a page, at most `PAGES` pages, held in fixed storage, covering
-//! their glyphs in one shared scratch. A size no page holds takes an empty
+//! their glyphs in one shared scratch. A size no page holds takes a spare or empty
 //! place, else the place of the page drawn from longest ago, whose atlas
 //! storage the new face covers into, so after the first `PAGES` no page is
 //! allocated again; a page let go is made again when its size is next
@@ -34,6 +34,8 @@ enum Place {
 pub(super) struct Pages {
     held: [Option<Place>; PAGES],
     scratch: Scratch,
+    /// Stop requesting storage after a refusal until the scale changes.
+    refused: bool,
     /// Lookups so far: the age each page's `used` is read against.
     clock: u64,
     /// Pages made, each remade one counted again.
@@ -45,6 +47,7 @@ impl Default for Pages {
         Self {
             held: std::array::from_fn(|_| None),
             scratch: Scratch::default(),
+            refused: false,
             clock: 0,
             made: 0,
         }
@@ -56,9 +59,8 @@ impl Pages {
     /// are `bytes`, at `pixels` per em, with the atlas it is on: the page
     /// holding that face, else one made in an empty or spare place or in
     /// the place of the page drawn from longest ago. None when the face is
-    /// refused at the size, which `Faces::new`'s checks rule out for a
-    /// family; a page's own font that refuses it is refused before any
-    /// place is taken, so it evicts no page and gives up no atlas.
+    /// refused at the size or no storage is available. A page font that
+    /// refuses the size is rejected before any place is taken.
     pub(super) fn glyph(
         &mut self,
         bytes: Bytes<'_>,
@@ -78,21 +80,8 @@ impl Pages {
                 if !bytes.sizes(pixels) {
                     return None;
                 }
-                let index = self
-                    .held
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, place)| match place {
-                        Some(Place::Drawn(page)) => page.used,
-                        None | Some(Place::Spare(_)) => 0,
-                    })
-                    .map(|(index, _)| index)?;
+                let (index, atlas) = self.storage(&super::ATLAS_ADMISSION)?;
                 let place = self.held.get_mut(index)?;
-                let atlas = match place.take() {
-                    None => Atlas::with_keys(PAGE_KEYS),
-                    Some(Place::Spare(atlas)) => atlas,
-                    Some(Place::Drawn(page)) => page.face.into_atlas(),
-                };
                 let face = bytes.face_in(atlas, pixels).ok()?;
                 self.made = self.made.saturating_add(1);
                 *place = Some(Place::Drawn(Page {
@@ -110,6 +99,32 @@ impl Pages {
         page.used = clock;
         let slot = page.face.glyph_with(&mut self.scratch, style, scalar);
         Some((slot, page.face.atlas()))
+    }
+
+    fn storage(
+        &mut self,
+        admission: &(impl td_alloc::Reservations + ?Sized),
+    ) -> Option<(usize, Atlas)> {
+        loop {
+            let (index, place) = self
+                .held
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, place)| !self.refused || place.is_some())
+                .min_by_key(|(_, place)| match place {
+                    Some(Place::Spare(_)) => (0, 0),
+                    None => (1, 0),
+                    Some(Place::Drawn(page)) => (2, page.used),
+                })?;
+            match place.take() {
+                Some(Place::Spare(atlas)) => return Some((index, atlas)),
+                Some(Place::Drawn(page)) => return Some((index, page.face.into_atlas())),
+                None => match Atlas::with_keys(admission, PAGE_KEYS) {
+                    Ok(atlas) => return Some((index, atlas)),
+                    Err(_) => self.refused = true,
+                },
+            }
+        }
     }
 
     /// Lets go of every page of a page's own font, whose fonts have been
@@ -146,5 +161,47 @@ impl Pages {
     /// The most keys a page held resets at.
     pub(super) fn keys(&self) -> Option<usize> {
         self.drawn().map(|page| page.face.atlas().keys()).max()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use td_alloc::Alloc;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_spare_precedes_empty_slots_without_spending_admission() {
+        let mut pages = Pages::default();
+        let atlas = Atlas::with_keys(&Alloc::new(2), PAGE_KEYS).unwrap();
+        *pages.held.last_mut().unwrap() = Some(Place::Spare(atlas));
+        let admission = Alloc::new(2);
+        assert_eq!(pages.storage(&admission).unwrap().0, PAGES - 1);
+        assert!(pages.storage(&admission).is_some());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn refused_growth_reuses_drawn_pages_now_and_on_later_misses() {
+        use crate::test_fonts::{encoded, Glyph};
+        let bytes = encoded(&[('0', Glyph::Empty, 500)], 800, -200);
+        let mut pages = Pages::default();
+        let mut face = Face::new(bytes, None, 16).unwrap();
+        for (used, attempts) in [(1, 1), (2, 2)] {
+            let id = face.atlas().page().as_ptr();
+            *pages.held.last_mut().unwrap() = Some(Place::Drawn(Page {
+                family: TextFamily::Sans,
+                pixels: 16,
+                used,
+                face,
+            }));
+            let (slot, atlas) = pages.storage(&Alloc::new(attempts)).unwrap();
+            assert_eq!(slot, PAGES - 1);
+            assert_eq!(atlas.page().as_ptr(), id);
+            let bytes = encoded(&[('0', Glyph::Empty, 500)], 800, -200);
+            face = Face::sized_in(atlas, bytes.into(), None, 16.0).unwrap();
+        }
+        assert!(pages.storage(&Alloc::new(2)).is_none());
+        assert!(Pages::default().storage(&Alloc::new(2)).is_some());
     }
 }

@@ -8,7 +8,9 @@
 
 use std::collections::BTreeMap;
 
+use crate::allocation::{filled_vec, Reservations};
 use crate::coverage::Mask;
+use crate::sfnt::Error;
 pub use crate::style::Style;
 
 pub const PAGE_WIDTH: usize = 1024;
@@ -45,7 +47,7 @@ pub enum Slot {
     Missing,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Shelf {
     y: usize,
     height: usize,
@@ -56,6 +58,7 @@ struct Shelf {
 pub struct Atlas {
     page: Vec<u8>,
     shelves: Vec<Shelf>,
+    used: usize,
     slots: BTreeMap<(Style, char), Slot>,
     epoch: u64,
     dirty: Option<(usize, usize)>,
@@ -63,28 +66,27 @@ pub struct Atlas {
     keys: usize,
 }
 
-impl Default for Atlas {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Atlas {
-    pub fn new() -> Self {
-        Self::with_keys(MAX_KEYS)
+    pub fn new(admission: &(impl Reservations + ?Sized)) -> Result<Self, Error> {
+        Self::with_keys(admission, MAX_KEYS)
     }
 
-    /// An atlas holding at most `keys` keys, one to `MAX_KEYS`, before it
-    /// resets: its key map's memory bounded with its page's.
-    pub fn with_keys(keys: usize) -> Self {
-        Self {
-            page: vec![0; PAGE_WIDTH * PAGE_HEIGHT],
-            shelves: Vec::new(),
+    /// Admit the page and shelves together. Each shelf holds at least
+    /// one key and occupies at least one row plus its gutter.
+    pub fn with_keys(admission: &(impl Reservations + ?Sized), keys: usize) -> Result<Self, Error> {
+        let keys = keys.clamp(1, MAX_KEYS);
+        let shelves = keys.min(PAGE_HEIGHT / (1 + GUTTER));
+        Ok(Self {
+            page: filled_vec(admission, PAGE_WIDTH * PAGE_HEIGHT, 0)
+                .map_err(|_| Error::Refused("atlas page"))?,
+            shelves: filled_vec(admission, shelves, Shelf::default())
+                .map_err(|_| Error::Refused("atlas shelves"))?,
+            used: 0,
             slots: BTreeMap::new(),
             epoch: 0,
             dirty: None,
-            keys: keys.clamp(1, MAX_KEYS),
-        }
+            keys,
+        })
     }
 
     /// The keys it holds before it resets.
@@ -124,7 +126,7 @@ impl Atlas {
     /// Forgets every entry and starts a new epoch. The page's bytes stay
     /// until overwritten; no entry names them any more.
     pub fn reset(&mut self) {
-        self.shelves.clear();
+        self.used = 0;
         self.slots.clear();
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -151,8 +153,8 @@ impl Atlas {
             self.record(style, scalar, Slot::Blank);
             return Slot::Blank;
         }
-        if mask.width + GUTTER > PAGE_WIDTH
-            || mask.height + GUTTER > PAGE_HEIGHT
+        if mask.width > PAGE_WIDTH - GUTTER
+            || mask.height > PAGE_HEIGHT - GUTTER
             || mask.width.checked_mul(mask.height) != Some(mask.alpha.len())
         {
             self.record(style, scalar, Slot::Missing);
@@ -209,7 +211,8 @@ impl Atlas {
     /// mask's, else a new shelf of the mask's height below the last.
     fn allocate(&mut self, width: usize, height: usize) -> Option<(usize, usize)> {
         let (width, height) = (width + GUTTER, height + GUTTER);
-        for shelf in &mut self.shelves {
+        let shelves = self.shelves.get_mut(..self.used)?;
+        for shelf in &mut *shelves {
             if shelf.height >= height
                 && shelf.height <= height + height / 4
                 && PAGE_WIDTH - shelf.next >= width
@@ -219,18 +222,16 @@ impl Atlas {
                 return Some(at);
             }
         }
-        let y = self
-            .shelves
-            .last()
-            .map_or(0, |shelf| shelf.y + shelf.height);
+        let y = shelves.last().map_or(0, |shelf| shelf.y + shelf.height);
         if PAGE_HEIGHT.checked_sub(y)? < height {
             return None;
         }
-        self.shelves.push(Shelf {
+        *self.shelves.get_mut(self.used)? = Shelf {
             y,
             height,
             next: width,
-        });
+        };
+        self.used += 1;
         Some((0, y))
     }
 }

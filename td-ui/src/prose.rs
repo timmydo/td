@@ -12,6 +12,8 @@
 //! pinned ones).
 
 use td_alloc::Budget;
+
+static ATLAS_ADMISSION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 pub(crate) use td_font::metrics::pixels;
 pub use td_font::metrics::{LineBox, Reach, UNIT};
 mod pages;
@@ -44,7 +46,7 @@ const KEY_NODE: usize = 768;
 /// A page of another size at most: its coverage; its key map, whose
 /// nodes but the root hold at least five keys each, so at most a quarter
 /// of its keys in nodes, and two more; and its shelves, each at least two
-/// rows, their array's capacity at most twice their count.
+/// rows. The shelf allowance retains headroom over the fixed array.
 const PAGE_BYTES: usize =
     PAGE_WIDTH * PAGE_HEIGHT + (PAGE_KEYS / 4 + 2) * KEY_NODE + PAGE_HEIGHT * 48;
 /// The coverage scratch the pages share, at most: an accumulator of
@@ -166,7 +168,7 @@ impl Faces {
     }
 
     /// The faces sized at `scale`, made when the scale changes; none only
-    /// if one is refused there, which `new`'s checks rule out.
+    /// if sizing or atlas allocation was refused there.
     pub(crate) fn at(&mut self, scale: Scale) -> Option<&mut AtSize> {
         let value = scale.value();
         if self.at.as_ref().map(|(at, _)| *at) != Some(value) {
@@ -194,11 +196,11 @@ impl AtSize {
         let pixels = default_pixels(scale);
         Ok(Self {
             metrics: Metrics::from_data(Some(bytes), scale),
-            sans: face_in(bytes.sans(), Atlas::new(), pixels)?,
-            serif: face_in(bytes.serif(), Atlas::new(), pixels)?,
+            sans: face_in(bytes.sans(), Atlas::new(&ATLAS_ADMISSION)?, pixels)?,
+            serif: face_in(bytes.serif(), Atlas::new(&ATLAS_ADMISSION)?, pixels)?,
             mono: bytes
                 .mono()
-                .map(|mono| face_in(mono, Atlas::new(), pixels))
+                .map(|mono| face_in(mono, Atlas::new(&ATLAS_ADMISSION)?, pixels))
                 .transpose()?,
             pages: pages::Pages::default(),
         })

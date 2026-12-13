@@ -135,6 +135,16 @@ pub mod wire;
 pub mod xdg;
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+#[path = "../../td-font/tests/fonts/mod.rs"]
+mod test_fonts;
+
+#[cfg(test)]
 mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
