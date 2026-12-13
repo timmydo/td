@@ -3,8 +3,7 @@
 
 use crate::editor::{Controller, Event};
 use crate::editor_error::{Error, Result};
-use crate::editor_model::{Editor, RevisionPoint, TabId};
-use std::collections::BTreeSet;
+use crate::editor_model::{Editor, RevisionPoint, TabId, MAX_TABS};
 
 /// No public constructor: only a completed close dialog can approve discard.
 pub struct Discard {
@@ -98,13 +97,17 @@ pub enum Closed {
     Window,
 }
 
+struct Decision {
+    point: RevisionPoint,
+    discard: bool,
+}
+
 /// A close request: the dirty tabs it covers are asked about one at a
 /// time, the active one first, and nothing closes until every one is
 /// approved. Any edit to a covered tab makes it stale.
 pub struct Close {
     scope: Scope,
-    points: Vec<RevisionPoint>,
-    discarded: BTreeSet<TabId>,
+    decisions: [Option<Decision>; MAX_TABS],
 }
 
 impl Close {
@@ -115,31 +118,43 @@ impl Close {
 
     /// A request over `scope`, binding each covered tab's revision.
     pub fn new(editor: &Editor, scope: Scope) -> Result<Self> {
-        let mut points = match scope {
-            Scope::Tab { tab, revision } => vec![editor.revision_point(tab, revision)?],
-            Scope::Window => editor
-                .tabs()
-                .map(|(tab, doc)| editor.revision_point(tab, doc.revision()))
-                .collect::<Result<Vec<_>>>()?,
+        let mut decisions = core::array::from_fn(|_| None);
+        let mut slots = decisions.iter_mut();
+        let mut add = |tab, revision| {
+            let point = editor.revision_point(tab, revision)?;
+            *slots.next().ok_or(Error::Limit)? = Some(Decision {
+                point,
+                discard: false,
+            });
+            Ok::<(), Error>(())
         };
+        match scope {
+            Scope::Tab { tab, revision } => add(tab, revision)?,
+            Scope::Window => {
+                for (tab, doc) in editor.tabs() {
+                    add(tab, doc.revision())?;
+                }
+            }
+        }
         // Ask about the active document first without changing the selection,
         // current tab or any view state that Cancel must preserve.
-        if let Some(index) = points.iter().position(|p| Some(p.tab) == editor.active()) {
-            points.rotate_left(index);
+        if let Some(index) = decisions.iter().position(|d| {
+            d.as_ref()
+                .is_some_and(|d| Some(d.point.tab) == editor.active())
+        }) {
+            decisions.rotate_left(index);
         }
-        Ok(Self {
-            scope,
-            points,
-            discarded: BTreeSet::new(),
-        })
+        Ok(Self { scope, decisions })
     }
 
     fn validate(&self, editor: &Editor) -> Result<()> {
-        if matches!(self.scope, Scope::Window) && editor.tabs().count() != self.points.len() {
+        if matches!(self.scope, Scope::Window)
+            && editor.tabs().count() != self.decisions.iter().flatten().count()
+        {
             return Err(Error::StaleRevision);
         }
-        for point in &self.points {
-            editor.check_revision(point)?;
+        for decision in self.decisions.iter().flatten() {
+            editor.check_revision(&decision.point)?;
         }
         Ok(())
     }
@@ -147,8 +162,9 @@ impl Close {
     /// The next dirty tab to ask about, or none once all are approved.
     pub fn next(&self, editor: &Editor) -> Result<Option<Target>> {
         self.validate(editor)?;
-        for point in &self.points {
-            if editor.document(point.tab)?.dirty() && !self.discarded.contains(&point.tab) {
+        for decision in self.decisions.iter().flatten() {
+            let point = &decision.point;
+            if editor.document(point.tab)?.dirty() && !decision.discard {
                 return Ok(Some(Target {
                     tab: point.tab,
                     revision: point.revision,
@@ -163,7 +179,13 @@ impl Close {
         if self.next(editor)? != Some(target) {
             return Err(Error::StaleRevision);
         }
-        self.discarded.insert(target.tab);
+        let decision = self
+            .decisions
+            .iter_mut()
+            .flatten()
+            .find(|d| d.point.tab == target.tab)
+            .ok_or(Error::StaleRevision)?;
+        decision.discard = true;
         Ok(())
     }
 
@@ -178,7 +200,13 @@ impl Close {
                 if ui.editor().document(tab)?.dirty() {
                     // Tab scope has one point: next == None already proves
                     // that this still-dirty document was explicitly approved.
-                    let point = self.points.into_iter().next().ok_or(Error::MissingTab)?;
+                    let point = self
+                        .decisions
+                        .into_iter()
+                        .flatten()
+                        .next()
+                        .ok_or(Error::MissingTab)?
+                        .point;
                     ui.dispatch(Event::Discard(Discard { point }))?;
                 } else {
                     ui.dispatch(Event::Close { tab, revision })?;
@@ -285,6 +313,30 @@ mod tests {
         );
         assert_eq!(ui.editor().active(), Some(other));
         assert_eq!(ui.tab_view(other).unwrap(), other_view);
+    }
+
+    #[test]
+    fn every_tab_has_inline_space_for_its_own_decision() {
+        let mut ui = Controller::default();
+        assert!(Close::new(ui.editor(), Scope::Window)
+            .unwrap()
+            .next(ui.editor())
+            .unwrap()
+            .is_none());
+        let tabs: Vec<_> = (0..MAX_TABS).map(|_| dirty(&mut ui)).collect();
+        let mut close = Close::new(ui.editor(), Scope::Window).unwrap();
+        for &tab in tabs
+            .iter()
+            .rev()
+            .take(1)
+            .chain(tabs.iter().take(MAX_TABS - 1))
+        {
+            let target = close.next(ui.editor()).unwrap().unwrap();
+            assert_eq!(target.tab, tab);
+            close.discard(ui.editor(), target).unwrap();
+        }
+        assert!(close.next(ui.editor()).unwrap().is_none());
+        assert_eq!(ui.editor().tabs().count(), MAX_TABS);
     }
 
     #[test]

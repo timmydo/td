@@ -33,6 +33,8 @@ impl RevisionPoint {
     }
 }
 
+pub(crate) const MAX_TABS: usize = 64;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub file_bytes: usize,
@@ -47,7 +49,7 @@ impl Default for Limits {
         Self {
             file_bytes: text::MAX_FILE_BYTES,
             text_bytes: 64 * 1024 * 1024,
-            tabs: 64,
+            tabs: MAX_TABS,
             history_bytes: 64 * 1024 * 1024,
             transactions: 4096,
         }
