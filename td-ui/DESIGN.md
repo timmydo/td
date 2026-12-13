@@ -3225,8 +3225,9 @@ owned capacities for consumer budgets; borrowed labels remain their owner's
 responsibility. Construction refuses invalid
 trees, more than 256 entries, more than eight open panels,
 empty/control-bearing labels, labels over 256 bytes or shortcuts over 64
-bytes. Allocation is fallible; event handling and painting allocate no
-collections.
+bytes. `Model::new_in` and `Controller::new_in` can share a reservation
+allowance for the nodes, roots, labels and open path. Event handling and
+painting allocate no collections.
 
 `menus::Controller` owns the open path, enabled selection, scrolling,
 placement, keyboard and pointer navigation, and dismissal. Consumers

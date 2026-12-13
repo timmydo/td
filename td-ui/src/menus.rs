@@ -68,6 +68,16 @@ pub struct Model<'a, A, R> {
 
 impl<'a, A: Copy, R: Copy + Eq> Model<'a, A, R> {
     pub fn new(kind: Kind, revision: R, nodes: &[Node<'a, A>]) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(kind, revision, nodes, &admission)
+    }
+
+    pub fn new_in(
+        kind: Kind,
+        revision: R,
+        nodes: &[Node<'a, A>],
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
         if nodes.is_empty() {
             return Err(Error::InvalidModel);
         }
@@ -113,23 +123,12 @@ impl<'a, A: Copy, R: Copy + Eq> Model<'a, A, R> {
         let mut model = Self {
             kind,
             revision,
-            nodes: Vec::new(),
-            roots: Vec::new(),
-            labels: Vec::new(),
+            nodes: td_alloc::copy_vec(admission, nodes).map_err(|_| Error::Allocation)?,
+            roots: td_alloc::with_capacity_in(admission, nodes.len())
+                .map_err(|_| Error::Allocation)?,
+            labels: td_alloc::with_capacity_in(admission, nodes.len())
+                .map_err(|_| Error::Allocation)?,
         };
-        model
-            .nodes
-            .try_reserve_exact(nodes.len())
-            .map_err(|_| Error::Allocation)?;
-        model
-            .roots
-            .try_reserve_exact(nodes.len())
-            .map_err(|_| Error::Allocation)?;
-        model
-            .labels
-            .try_reserve_exact(nodes.len())
-            .map_err(|_| Error::Allocation)?;
-        model.nodes.extend_from_slice(nodes);
         for (index, node) in nodes.iter().enumerate().filter(|(_, n)| n.parent.is_none()) {
             model.roots.push(index);
             model.labels.push(node.row.label);
@@ -234,12 +233,20 @@ pub struct Controller<'a, A, R> {
 
 impl<'a, A: Copy, R: Copy + Eq> Controller<'a, A, R> {
     pub fn new(model: Model<'a, A, R>, surface: Surface, fit: Fit) -> Result<Self, Error> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        Self::new_in(model, surface, fit, &admission)
+    }
+
+    pub fn new_in(
+        model: Model<'a, A, R>,
+        surface: Surface,
+        fit: Fit,
+        admission: &dyn td_alloc::Reservations,
+    ) -> Result<Self, Error> {
         Surface::new(surface.width, surface.height, surface.scale)
             .map_err(|_| Error::InvalidSurface)?;
-        let mut levels = Vec::new();
-        levels
-            .try_reserve_exact(PANELS)
-            .map_err(|_| Error::Allocation)?;
+        let levels =
+            td_alloc::with_capacity_in(admission, PANELS).map_err(|_| Error::Allocation)?;
         Ok(Self {
             model,
             surface,

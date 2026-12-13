@@ -804,3 +804,38 @@ fn storage_accounting_tracks_nodes_while_labels_remain_borrowed() {
     let c = Model::new(Kind::Context, 1u64, &many).unwrap();
     assert!(c.storage_bytes() > a.storage_bytes());
 }
+
+#[test]
+fn model_and_open_path_share_one_reservation_allowance() {
+    let nodes = nodes();
+    for attempts in 0..=4 {
+        let admission = td_alloc::Alloc::new(attempts);
+        let model = Model::new_in(Kind::Bar, 9, &nodes, &admission);
+        if attempts < 3 {
+            assert!(matches!(model, Err(Error::Allocation)));
+            continue;
+        }
+        let controller = Controller::new_in(
+            model.unwrap(),
+            surface(800, 600, 1),
+            Fit::Adaptive,
+            &admission,
+        );
+        if attempts == 3 {
+            assert!(matches!(controller, Err(Error::Allocation)));
+        } else {
+            let mut menu = controller.unwrap();
+            menu.open_bar(0).unwrap();
+            assert!(menu.is_open());
+        }
+    }
+    assert!(matches!(
+        Model::new_in(
+            Kind::Bar,
+            9,
+            &[action(None, "bad", 1, true)],
+            &td_alloc::Alloc::new(0)
+        ),
+        Err(Error::InvalidModel)
+    ));
+}

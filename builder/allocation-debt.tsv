@@ -4077,8 +4077,7 @@ td-ui/src/keys.rs	allocating-constructor	1
 td-ui/src/keys.rs	allocating-conversion	3
 td-ui/src/keys.rs	allocation-macro	1
 td-ui/src/keys.rs	unchecked-growth-or-clone	6
-td-ui/src/menus.rs	direct-reservation	4
-td-ui/src/menus.rs	unchecked-growth-or-clone	6
+td-ui/src/menus.rs	unchecked-growth-or-clone	5
 td-ui/src/messages.rs	allocating-conversion	2
 td-ui/src/messages.rs	direct-reservation	10
 td-ui/src/messages.rs	heap-owner	6
