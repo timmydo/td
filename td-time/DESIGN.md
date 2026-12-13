@@ -106,15 +106,20 @@ and RTC readback, manual UTC, timezone-only changes, persisted settings and
 repair of an interrupted timezone publication on service restart. It does
 not claim a physical-attention UI test or a power-cycle persistence test.
 
-Build the host-only driver with Cargo's installed musl target:
+The guest boots under td-vmm with `--rtc-base 2026-10-29T23:11:00Z`,
+which starts its CMOS clock there and advances it with the host's
+monotonic clock; the guest's RTC writes stay inside the VM
+(td-vmm/DESIGN.md, "Real-time clock"). The driver is also the guest's
+`/init`, so it must be static: the `vm-fixture-runners` recipe builds it
+as `bin/clock-vm` with td's target toolchain, and nothing else consumes
+it. `td-recipe-eval build-run vm-fixture-runners` prints the recipe's
+output path.
 
-```text
-cargo build --release --manifest-path td-time/Cargo.toml --example clock-vm --target x86_64-unknown-linux-musl
-```
-
-Run `clock-vm KERNEL TD-INIT TD-TIME ZONEINFO NEW-LOG` with a target-built
-helper and `TMPDIR` set beneath the owning worktree's
-`.td-build-cache/agent-scratch/`. The driver owns and reaps only its QEMU child.
+Run `clock-vm TD-VMM KERNEL TD-INIT TD-TIME ZONEINFO NEW-LOG`, every path
+absolute, with linux-x86-64's kernel, td-init's and td-time's target
+binaries, tzdata's zoneinfo directory, and `TMPDIR` set beneath the
+owning worktree's `.td-build-cache/agent-scratch/`. The host must give
+td-vmm `/dev/kvm`. The driver owns and reaps only its td-vmm child.
 The raw clock boundary is absent from the driver; root inside the guest
 invokes the fixed production helper. Ordinary service filesystem operations
 and kernel teardown retain the kernel's uninterruptible-I/O limitations.

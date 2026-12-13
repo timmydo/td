@@ -3959,8 +3959,8 @@ td-test-compositor/src/lib.rs	allocating-conversion	10
 td-test-compositor/src/lib.rs	allocation-macro	9
 td-test-compositor/src/lib.rs	unchecked-growth-or-clone	2
 td-time/fixtures/clock_vm.rs	allocating-conversion	4
-td-time/fixtures/clock_vm.rs	allocation-macro	5
-td-time/fixtures/clock_vm.rs	unchecked-growth-or-clone	4
+td-time/fixtures/clock_vm.rs	allocation-macro	4
+td-time/fixtures/clock_vm.rs	unchecked-growth-or-clone	3
 td-time/src/clock_sys.rs	allocating-conversion	1
 td-time/src/main.rs	allocating-conversion	4
 td-time/src/ntp.rs	allocating-conversion	10

@@ -1,15 +1,23 @@
 //! Disposable clock/RTC oracle. Only its guest starts clock-changing helpers.
 #![forbid(unsafe_code)]
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "../../engine/src/cpio.rs"]
 #[allow(dead_code, reason = "oracle uses only the archive writer")]
 mod cpio;
+// Included by path so td's target rustc builds this runner alone
+// (vm-fixture-runners), as Cargo builds it as an example.
+#[path = "../src/request.rs"]
+#[allow(dead_code, reason = "oracle parses only UTC")]
+mod request;
+#[path = "../../td-fs/src/temp_dir.rs"]
+#[allow(dead_code, reason = "oracle uses only the scratch guard")]
+mod temp_dir;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -21,25 +29,49 @@ impl Drop for Process {
     }
 }
 
-fn run(program: &str, args: &[&str]) -> Result<String> {
-    let output = Command::new(program)
+fn output(program: &str, args: &[&str]) -> Result<Output> {
+    Ok(Command::new(program)
         .args(args)
         .stdin(Stdio::inherit())
-        .output()?;
+        .output()?)
+}
+
+fn failed(program: &str, args: &[&str], output: &Output) -> Box<dyn std::error::Error> {
+    format!(
+        "{program} {args:?}: {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    )
+    .into()
+}
+
+fn run(program: &str, args: &[&str]) -> Result<String> {
+    let output = output(program, args)?;
     if !output.status.success() {
-        return Err(format!(
-            "{program} {args:?}: {} {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
+        return Err(failed(program, args, &output));
     }
     Ok(String::from_utf8(output.stdout)?)
 }
 
+/// One change through the helper. td-time takes its state lock without
+/// waiting and refuses as busy while the service holds it, as it can just
+/// after a correction, so a busy refusal is retried within the same bound
+/// as the oracle's other waits; any other failure is the oracle's.
 fn apply(action: &str, value: &str) -> Result<()> {
-    run("/time-real", &["apply", action, value])?;
-    Ok(())
+    const BUSY: &[u8] = b"time management is busy";
+    let args = ["apply", action, value];
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let output = output("/time-real", &args)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let busy = output.stderr.windows(BUSY.len()).any(|bytes| bytes == BUSY);
+        if !busy || Instant::now() >= end {
+            return Err(failed("/time-real", &args, &output));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn utc() -> Result<u64> {
@@ -78,7 +110,7 @@ fn guest() -> Result<()> {
     for (kind, path) in [("devtmpfs", "/dev"), ("proc", "/proc"), ("sysfs", "/sys")] {
         run("/td-init", &["mount", "-t", kind, kind, path])?;
     }
-    let wrong = td_time::request::parse_utc("2026-10-29T23:11:00Z")?;
+    let wrong = request::parse_utc("2026-10-29T23:11:00Z")?;
     let correct = wrong + 7 * 3600;
     if utc()?.abs_diff(wrong) > 30 {
         return Err("VM did not start seven hours behind".into());
@@ -100,13 +132,15 @@ fn guest() -> Result<()> {
     fs::write("/query-mode", "ok")?;
     apply("automatic", "on")?;
     until(|| Ok(utc()?.abs_diff(correct) < 30))?;
-    let report = run("/time-real", &["status"])?;
-    if !report.contains("RTC saved in UTC") || !report.contains("Last sync age:") {
-        return Err(format!("missing successful RTC report: {report}").into());
-    }
+    // The service publishes its status after it moves the clock.
+    until(|| {
+        let report = run("/time-real", &["status"])?;
+        Ok(report.contains("RTC saved in UTC") && report.contains("Last sync age:"))
+    })
+    .map_err(|_| "missing successful RTC report")?;
     apply("automatic", "off")?;
     apply("set", "2026-10-30T07:00:00Z")?;
-    let manual = td_time::request::parse_utc("2026-10-30T07:00:00Z")?;
+    let manual = request::parse_utc("2026-10-30T07:00:00Z")?;
     if utc()?.abs_diff(manual) > 2 {
         return Err("manual UTC was not applied".into());
     }
@@ -134,7 +168,7 @@ fn guest() -> Result<()> {
         fs::read_to_string("/sys/class/rtc/rtc0/date")?.trim(),
         fs::read_to_string("/sys/class/rtc/rtc0/time")?.trim()
     );
-    if td_time::request::parse_utc(&rtc)?.abs_diff(utc()?) > 2 {
+    if request::parse_utc(&rtc)?.abs_diff(utc()?) > 2 {
         return Err("RTC no longer agrees with UTC after restart".into());
     }
     restarted.0.kill()?;
@@ -157,19 +191,27 @@ fn query_fixture() -> Result<()> {
         .split_once('.')
         .ok_or("uptime fraction")?;
     let millis = seconds.parse::<u64>()? * 1000 + hundredths.parse::<u64>()? * 10;
-    let base = td_time::request::parse_utc("2026-10-30T06:11:00Z")? * 1000;
+    let base = request::parse_utc("2026-10-30T06:11:00Z")? * 1000;
     writeln!(std::io::stdout(), "{} {millis}", base + millis)?;
     Ok(())
 }
 
 fn host(args: &[String]) -> Result<()> {
-    let [kernel, init, binary, zones, destination] = args else {
-        return Err("usage: clock-vm KERNEL TD-INIT TD-TIME ZONEINFO NEW-LOG".into());
+    let [vmm, kernel, init, binary, zones, destination] = args else {
+        return Err("usage: clock-vm TD-VMM KERNEL TD-INIT TD-TIME ZONEINFO NEW-LOG".into());
     };
-    if Path::new(destination).exists() {
-        return Err("log already exists".into());
+    if [vmm, kernel, init, binary, zones, destination]
+        .iter()
+        .any(|path| !Path::new(path).is_absolute())
+    {
+        return Err("every clock-vm path must be absolute".into());
     }
-    let scratch = td_fs::TempDir::new("td-time-clock-vm")?;
+    // Claimed now, so an existing log, or a link, is refused up front.
+    let mut kept = File::options()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let scratch = temp_dir::TempDir::new("td-time-clock-vm")?;
     let helper = fs::read(std::env::current_exe()?)?;
     let init = fs::read(init)?;
     let binary = fs::read(binary)?;
@@ -202,42 +244,48 @@ fn host(args: &[String]) -> Result<()> {
     let archive = scratch.path().join("initramfs");
     fs::write(&archive, cpio::build(&entries)?)?;
     let log = scratch.path().join("guest.log");
+    // One open file for both streams, so neither overwrites the other.
+    let output = File::create(&log)?;
+    let errors = output.try_clone()?;
+    // td-vmm's RTC starts seven hours behind and advances with the host's
+    // monotonic clock; the guest's writes stay inside the VM. ACPI lets
+    // td-init's power-off end the machine.
     let mut child = Process(
-        Command::new("qemu-system-x86_64")
-            .args([
-                "-enable-kvm",
-                "-m",
-                "256",
-                "-nographic",
-                "-no-reboot",
-                "-nic",
-                "none",
-                "-rtc",
-                "base=2026-10-29T23:11:00,clock=vm",
-                "-kernel",
-            ])
+        Command::new(vmm)
             .arg(kernel)
-            .arg("-initrd")
             .arg(archive)
-            .args(["-append", "console=ttyS0 panic=-1"])
+            .arg("console=ttyS0 panic=-1")
+            .args([
+                "--acpi",
+                "--memory-mib",
+                "256",
+                "--rtc-base",
+                "2026-10-29T23:11:00Z",
+            ])
             .stdin(Stdio::null())
-            .stdout(File::create(&log)?)
-            .stderr(File::options().append(true).open(&log)?)
+            .stdout(output)
+            .stderr(errors)
             .spawn()?,
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(status) = child.0.try_wait()? {
-            break status;
+            break Some(status);
         }
         if Instant::now() >= deadline {
-            fs::copy(&log, destination)?;
-            return Err(format!("QEMU timed out; see {destination}").into());
+            break None;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let bytes = fs::read(&log)?;
-    fs::write(destination, &bytes)?;
+    // td-vmm is reaped before its log is kept, so the copy is whole.
+    drop(child);
+    std::io::copy(&mut File::open(&log)?, &mut kept)?;
+    let Some(status) = status else {
+        return Err(format!("td-vmm timed out; see {destination}").into());
+    };
+    // The kept log is whole; the marker search reads at most 2 MiB of it.
+    let mut bytes = Vec::new();
+    File::open(&log)?.take(2 << 20).read_to_end(&mut bytes)?;
     if !status.success()
         || !String::from_utf8_lossy(&bytes)
             .lines()

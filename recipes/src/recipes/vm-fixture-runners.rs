@@ -1,8 +1,8 @@
 use crate::shared::{split_target_debug, target_rustc};
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
-// vm-fixture-runners: builds the static runners for td-svc's and td-authd's
-// disposable-VM proofs with td's target toolchain.
+// vm-fixture-runners: builds the static runners for td-svc's, td-authd's
+// and td-time's disposable-VM proofs with td's target toolchain.
 //
 // Each runner is both the host driver that boots its guest and the guest's
 // PID 1: it copies its own executable into the initramfs as
@@ -15,12 +15,13 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // `#[path]` modules resolve exactly as they do in the checkout.
 const TREE: &str = "{src}/tree";
 const MAIN_TREE: &str = "td-svc";
-const SIBLING_TREES: &[&str] = &["td-authd"];
+const SIBLING_TREES: &[&str] = &["td-authd", "td-time", "td-calendar", "td-fs", "engine"];
 
 /// Output name and crate source, by checkout path.
 const RUNNERS: &[(&str, &str)] = &[
     ("pair-vm", "td-svc/tests/pair_vm.rs"),
     ("terminal-vm", "td-authd/tests/launch_vm.rs"),
+    ("clock-vm", "td-time/fixtures/clock_vm.rs"),
 ];
 
 const PROFILE: &[&str] = &[

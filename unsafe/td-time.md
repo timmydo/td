@@ -22,6 +22,6 @@ Only the binary's runtime calls the wrappers, after either physical
 consent or the automatic synchronization policy. Confinement tests pin
 the complete raw module, instruction/allowance counts, constants, argument
 layouts and caller inventory. Host tests never issue clock_settime or a
-real RTC write. The QEMU oracle owns the mutable clocks. Any additional
+real RTC write. The td-vmm oracle owns the mutable clocks. Any additional
 syscall, request, clock ID, caller or allowance amends this section and
 `td-time/DESIGN.md` in the same landing.
