@@ -2792,6 +2792,16 @@ const STATEMENTS: &[(&str, &str)] = &[
         "replica_inventory_page",
         "frontend receive owner replica_reader",
     ),
+    ("delivery_body", "frontend relay migadu owner"),
+    ("blob_last", "frontend relay migadu owner"),
+    ("blob_scrub_page", "frontend relay migadu owner"),
+    ("backfill_blobs", "frontend relay migadu owner"),
+    ("search_prepare_blobs", "frontend owner"),
+    ("summary_put", "owner"),
+    ("interpretation_put", "owner"),
+    ("search_put", "owner"),
+    ("search_drop", "owner"),
+    ("route_open_submission", "frontend relay migadu owner"),
 ];
 
 #[test]

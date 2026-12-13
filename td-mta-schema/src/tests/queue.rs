@@ -3693,18 +3693,23 @@ fn a_failure_names_one_of_td_mta_s_reasons() {
 fn the_attempt_discovery_reads_are_postgres_s() {
     with_world(64, |m, _, e, clock| {
         claimed(m, e, 1);
-        // active's `.. route_name=$2 AND destination=$3 AND active`.
-        let active = |m: &mut Mta<'_>, route: &str, d: u8| {
-            m.query(
-                e,
-                RELAY,
-                "route_active_attempt",
-                &[acct(), s(route), a(dest(d))],
-            )
+        // The route's one active attempt, whatever its destination.
+        let route = |m: &mut Mta<'_>, e: &Eng<'_>, route: &str| {
+            m.query(e, RELAY, "route_active_attempt", &[acct(), s(route)])
         };
-        assert_eq!(active(m, ROUTE, DEST), [vec![id(ATT), V::U(1)]]);
-        assert!(active(m, ROUTE, 0xD1).is_empty());
-        assert!(active(m, "r2", DEST).is_empty());
+        assert_eq!(route(m, e, ROUTE), [vec![id(ATT), V::U(1), dest(DEST)]]);
+        // active's `.. route_name=$2 AND destination=$3 AND active`:
+        // td-mta compares the row's destination with the binding's.
+        let active = |m: &mut Mta<'_>, e: &Eng<'_>, r: &str, d: u8| -> Vec<Vec<V>> {
+            route(m, e, r)
+                .into_iter()
+                .filter(|row| row.get(2) == Some(&dest(d)))
+                .map(|row| row[..2].to_vec())
+                .collect()
+        };
+        assert_eq!(active(m, e, ROUTE, DEST), [vec![id(ATT), V::U(1)]]);
+        assert!(active(m, e, ROUTE, 0xD1).is_empty());
+        assert!(active(m, e, "r2", DEST).is_empty());
         // Three more active attempts: one of a current owner (r3's,
         // generation 1 as seeded), one whose owner moved on (r4's at 2),
         // one with no owner row (r5); and an inactive one of no owner.
@@ -3750,6 +3755,15 @@ fn the_attempt_discovery_reads_are_postgres_s() {
                 att(0xC6, "r6", false),
             ],
         ));
+        // scan's route-level check, `.. route_name=$2 AND active` with
+        // no destination: an attempt left active under a destination
+        // the route has since changed (C3's is DEST) keeps it busy,
+        // though recovery's active sees nothing under the new one.
+        let busy = |m: &mut Mta<'_>, e: &Eng<'_>, r: &str| !route(m, e, r).is_empty();
+        assert!(busy(m, e, "r3"));
+        assert!(active(m, e, "r3", 0xD1).is_empty());
+        assert_eq!(active(m, e, "r3", DEST), [vec![id(0xC3), V::U(1)]]);
+        assert!(!busy(m, e, "r6"));
         // reclaim_abandoned's `a.active AND NOT EXISTS(current owner)`.
         let abandoned = |m: &mut Mta<'_>, e: &Eng<'_>| -> Vec<V> {
             m.query(e, RELAY, "abandoned_attempts", &[acct()])

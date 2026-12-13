@@ -4,8 +4,9 @@
 -- and writes, then 4d's queue in two parts (outbound attempts and route
 -- health; the queue's lifecycle and uploads), then 4e's ACME, service
 -- materials, application log and maintenance, then its recovery release
--- and capacity counts, then 4f's replica. Each names the td-mta function
--- and PostgreSQL it replaces. A PostgreSQL publication (lock, receipt
+-- and capacity counts, then 4f's replica, then 4g's derived rows, body
+-- verification and delivery bodies. Each names the td-mta function and
+-- PostgreSQL it replaces. A PostgreSQL publication (lock, receipt
 -- lookup, policy and device check, state compare, write) becomes a
 -- snapshot read of the queries here, the checks in td-mta, and one Txn
 -- whose first call is publish_begin: its guards hold the snapshot's
@@ -595,7 +596,7 @@ command recipients_add(account bytes(16), next u64, submission bytes(16),
 -- about 40 round trips a page.
 --
 -- postgres_read.rs's calculate_total, the count of a query's matches,
--- has no statement yet.
+-- is 4c's email_total and email_total_in.
 
 -- ORDER BY e.received_at ASC, e.id ASC: from (at, after) inclusive,
 -- td-mta passing the successor of the last row's key to continue.
@@ -3293,17 +3294,22 @@ command attempts_reclaim(account bytes(16), route text(64)?)
     return reclaimed;
 }
 
--- postgres_attempt_recovery::active's `SELECT attempt_id,generation FROM
+-- The route's active attempt under any destination, for three reads:
+-- postgres_queue_candidates::scan's `SELECT EXISTS(SELECT 1 FROM
 -- td_mta.submission_attempts WHERE account=$1 AND route_name=$2 AND
--- destination=$3 AND active LIMIT 2`: active_route_attempt holds a
--- route to one active attempt, so more than one cannot be read.
-query route_active_attempt(account bytes(16), route text(64),
-                           destination bytes(32))
+-- active)`, busy on any row; postgres_attempt_recovery::active's
+-- `SELECT attempt_id,generation .. WHERE account=$1 AND route_name=$2
+-- AND destination=$3 AND active LIMIT 2` and idle_query's third
+-- disjunct (`.. AND destination=$3 AND active`), which compare the
+-- row's destination with the binding's. active_route_attempt holds a
+-- route to one active attempt whatever its destination, so more than
+-- one cannot be read; a destination filter here would hide the attempt
+-- that keeps a route whose destination changed busy.
+query route_active_attempt(account bytes(16), route text(64))
         for frontend, relay, migadu, owner {
-    select attempt_id, generation from submission_attempts
+    select attempt_id, generation, destination from submission_attempts
         using active_route_attempt
     where account = $account and route_name = $route and active
-        and destination = $destination
 }
 
 -- reclaim_abandoned's release_canceled candidates, `.. a.active AND
@@ -6495,4 +6501,283 @@ query replica_inventory_page(account bytes(16), upper bytes(16),
     where account = $account and id >= $start and id <= $upper
         and (changed <= $base or changed > $current)
     order by key limit 257 scan 4096
+}
+
+-- ---- derived rows, body verification and delivery bodies (landing 4g) -----
+--
+-- The owner's maintenance over immutable bodies: the summary backfill
+-- (postgres_summary_backfill), search preparation
+-- (postgres_search_prepare, postgres_search::store), the body scrub
+-- (postgres_blob_scrub) and one body's audit (postgres_blob_audit); and
+-- the relay's route-scoped body read (postgres_delivery_body). Each
+-- read a page in a REPEATABLE READ snapshot and verified each body by
+-- its chunks (postgres_body::with_verified_body, blob_metadata); here
+-- the body is the blob column, read by BlobRead with each chunk
+-- verified against the blob's SHA-256, and blob_metadata's checks
+-- (floor <= sequence, changed <= sequence, length <= MAX_BODY_BYTES)
+-- are td-mta's over the row and account_state read in the same
+-- snapshot. Its chunk count, `(SELECT count(*) FROM td_mta.blob_chunks
+-- ..)` against `chunk_count`, has no counterpart: the chunks are the
+-- blob, whose length is the writer's word (gap 17).
+--
+-- postgres_blob_audit::inspect's `SELECT a.sequence,a.floor,b.length,
+-- b.digest,b.created_at,b.chunk_count,b.changed,(chunks) FROM
+-- td_mta.accounts a JOIN td_mta.blobs b ON b.account=a.id WHERE a.id=$1
+-- AND b.id=$2 LIMIT 2` is 4c's blob_read with account_state, both the
+-- owner's, in one snapshot; an absent row is its Missing. The summary
+-- backfill's `SELECT id FROM td_mta.accounts WHERE id=$1` (Invalid when
+-- absent) is 4a's account_state.
+--
+-- The writes are one call a derived row (summary_put,
+-- interpretation_put, then search_put or search_drop), owner only,
+-- under the Preparation mode's owner check (the grant). PostgreSQL
+-- wrote a page of up to 16 blobs in one transaction; td-db holds 16
+-- uploads at once and a Txn's frame is 256 KiB, so td-mta splits a page
+-- into Txns that each upload at most 16 new blobs (the part table, the
+-- search fields and text: five blobs of every kind, eight of search
+-- alone) and encode in the frame (three blobs of four 16,384-byte
+-- fields), keeping a blob's calls together and its cursor at the last
+-- blob of a committed Txn (the commit's gaps 33 and 34). Each call
+-- guards itself, so no head is needed and gap 11 asks nothing of these:
+-- the store epoch td-mta compared (lock_and_inspect, whose shared
+-- migration lock PostgreSQL held for the transaction; Epoch), and the
+-- blob the snapshot read, present (stale: retired since, which td-mta's
+-- next page no longer finds) with its digest (Integrity: an id is never
+-- reused, so another digest is not the body td-mta derived from). A
+-- derived row is a function of the immutable body and its version, so
+-- an upsert over a row written since writes what that writer did, and
+-- none advances a sequence, as PostgreSQL's did not.
+--
+-- Search's trigram index. PostgreSQL's GIN index blob_search_candidates
+-- (pg_trgm) is mail.tdb's trigram index on candidate_text, a blob: its
+-- trigram set is extracted by the connection that uploads the text and
+-- stored by the upsert (td-db DESIGN.md 14); the delete drops the row's
+-- numbers, which vacuum later reclaims. No statement maintains the
+-- index, and search_put and search_drop are the row writes the GIN
+-- index followed. An upsert finding 1,024 rows pending is Busy, which
+-- td-mta retries; a text of more than 65,536 distinct trigrams is
+-- stored overflow, always a candidate, which search_page verifies.
+--
+-- Roles are 4a's rule, every role whose service.rs grants cover the
+-- statement's tables. None of these runs on a replica's paths: the
+-- read-only service has no relay and no Preparation mode, and the
+-- publisher's jobs read no page here, so none names replica_reader or
+-- replica_publisher; a replica's owner runs the maintenance as owner.
+
+-- postgres_delivery_body::with_submission's `SELECT a.sequence,a.floor,
+-- s.transmitted_blob_id,s.changed,b.length,b.digest,b.created_at,
+-- b.chunk_count,b.changed,(chunks) FROM td_mta.accounts a JOIN
+-- td_mta.submissions s .. JOIN td_mta.submission_routes r .. LEFT JOIN
+-- td_mta.blobs b .. WHERE a.id=$1 AND s.id=$2 AND r.route_name=$3 AND
+-- r.destination=$4 LIMIT 2`: 4d's attempt_body without its
+-- `completed_at IS NULL`, a read that grants no SMTP ownership. The
+-- body is the blob (submissions' foreign key holds it, so the LEFT
+-- JOIN always finds it); the account's columns are account_state's and
+-- the selection's selection_state's, all in one snapshot; no row is its
+-- Missing. td-mta keeps the relay role and maximum checks.
+query delivery_body(account bytes(16), submission bytes(16),
+                    route text(64), destination bytes(32))
+        for frontend, relay, migadu, owner {
+    select s.transmitted_blob_id, s.changed, b.length, b.digest, b.created_at,
+        b.changed as blob_changed, b.body
+    from submissions as s
+        join submission_routes as r
+            on r.account = s.account and r.submission_id = s.id
+                and r.route_name = $route and r.destination = $destination
+        join blobs as b on b.account = s.account and b.id = s.transmitted_blob_id
+    where s.account = $account and s.id = $submission
+}
+
+-- The scrub's and search preparation's upper key: `SELECT account,id
+-- FROM td_mta.blobs ORDER BY account DESC,id DESC LIMIT 1`.
+query blob_last() for frontend, relay, migadu, owner {
+    select account, id from blobs order by key desc limit 1
+}
+
+-- postgres_blob_scrub::inspect's page: `SELECT a.sequence,a.floor,
+-- b.length,b.digest,b.created_at,b.chunk_count,b.changed,(chunks),
+-- b.account,b.id FROM td_mta.blobs b JOIN td_mta.accounts a ON
+-- a.id=b.account WHERE ($1::bytea IS NULL OR (b.account,b.id)>($1,$2))
+-- AND (b.account,b.id)<=($3,$4) ORDER BY b.account,b.id LIMIT $5`, $5
+-- the maximum (1 to 256) and one. The cursor is inclusive: td-mta
+-- passes all zeros for none and otherwise the successor of the 32-byte
+-- key (account, id), and a cursor of all ones, or past `through`, is
+-- the end with no query. td-mta takes the first $5 rows. No residual:
+-- the page is whole.
+query blob_scrub_page(after_account bytes(16), after_blob bytes(16),
+                      through_account bytes(16), through_blob bytes(16))
+        for frontend, relay, migadu, owner {
+    select b.account, b.id, a.sequence, a.floor, b.length, b.digest,
+        b.created_at, b.changed, b.body
+    from blobs as b join accounts as a on a.id = b.account
+    where (b.account, b.id) >= ($after_account, $after_blob)
+        and (b.account, b.id) <= ($through_account, $through_blob)
+    order by key limit 257
+}
+
+-- postgres_summary_backfill::run_with_options's page: `SELECT
+-- a.sequence,a.floor,b.length,b.digest,b.created_at,b.chunk_count,
+-- b.changed,(chunks),b.id FROM td_mta.accounts a JOIN td_mta.blobs b ON
+-- b.account=a.id WHERE a.id=$1 AND ($2::bytea IS NULL OR b.id>$2) AND
+-- EXISTS(SELECT 1 FROM td_mta.emails e WHERE e.account=b.account AND
+-- e.blob_id=b.id) ORDER BY b.id LIMIT $3`, $3 the maximum (1 to 16) and
+-- one. `after` is inclusive, all zeros for none and the successor of
+-- the last id; sequence and floor are account_state's. The email test
+-- is a residual: a page cut by its scan, past bodies no email names
+-- (uploads, submissions' and notices' bodies), continues by token.
+query backfill_blobs(account bytes(16), after bytes(16))
+        for frontend, relay, migadu, owner {
+    select b.id, b.length, b.digest, b.created_at, b.changed, b.body
+    from blobs as b
+    where b.account = $account and b.id >= $after
+        and exists(select id from emails as e using emails_blob
+            where e.account = b.account and e.blob_id = b.id)
+    order by key limit 17 scan 4096
+}
+
+-- postgres_search_prepare::run's page: blob_scrub_page's, with `AND
+-- EXISTS(SELECT 1 FROM td_mta.emails e ..) AND NOT EXISTS(SELECT 1 FROM
+-- td_mta.blob_search s WHERE s.account=b.account AND s.blob_id=b.id AND
+-- s.version=$5 AND s.body_length=b.length AND s.body_digest=b.digest
+-- AND s.candidate_text IS NOT NULL)` and LIMIT $6, the maximum (1 to
+-- 16) and one. The cursor is blob_scrub_page's. Both tests are
+-- residuals: a page cut by its scan, past prepared or unnamed bodies,
+-- continues by token.
+query search_prepare_blobs(after_account bytes(16), after_blob bytes(16),
+                           through_account bytes(16), through_blob bytes(16),
+                           version u32) for frontend, owner {
+    select b.account, b.id, a.sequence, a.floor, b.length, b.digest,
+        b.created_at, b.changed, b.body
+    from blobs as b join accounts as a on a.id = b.account
+    where (b.account, b.id) >= ($after_account, $after_blob)
+        and (b.account, b.id) <= ($through_account, $through_blob)
+        and exists(select id from emails as e using emails_blob
+            where e.account = b.account and e.blob_id = b.id)
+        and not exists(select blob_id from blob_search as s
+            where s.account = b.account and s.blob_id = b.id
+                and s.version = $version and s.body_length = b.length
+                and s.body_digest = b.digest
+                and s.candidate_text is not null)
+    order by key limit 17 scan 4096
+}
+
+-- The backfill's `INSERT INTO td_mta.blob_summaries(account,blob_id,
+-- version,body_length,body_digest,fields) VALUES(..) ON CONFLICT(account,
+-- blob_id) DO UPDATE SET version=EXCLUDED.version,..`, when
+-- postgres_summaries::derive gives fields: the row, and its four fields
+-- as blob_summary_fields rows by ordinal, each replaced. A blob td-mta
+-- derives no fields for (skipped) is not written, as PostgreSQL wrote
+-- nothing.
+command summary_put(epoch bytes(16), account bytes(16), blob bytes(16),
+                    version u32, length u32, digest bytes(32),
+                    fields [bytes(..16384); 4]) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one blobs where account = $account and id = $blob else stale;
+    require one blobs where account = $account and id = $blob
+            and digest = $digest
+        else integrity;
+    require one store_identity where singleton = true and len($fields) = 4
+        else integrity;
+    insert blob_summaries (account, blob_id, version, body_length,
+            body_digest)
+        values ($account, $blob, $version, $length, $digest)
+        on conflict update set version = $version, body_length = $length,
+            body_digest = $digest;
+    for x, n in $fields {
+        insert blob_summary_fields (account, blob_id, ordinal, field)
+            values ($account, $blob, n, x)
+            on conflict update set field = x;
+    }
+}
+
+-- The backfill's `INSERT INTO td_mta.blob_interpretations(account,
+-- blob_id,version,body_length,body_digest,header_bytes,part_table,
+-- chunk_hashes,manifest_digest) VALUES(..) ON CONFLICT(account,blob_id)
+-- DO UPDATE SET ..=EXCLUDED..`, when the structure is asked for and
+-- postgres_mime_evidence::prepare_verified gives one; the part table is
+-- an upload.
+command interpretation_put(epoch bytes(16), account bytes(16),
+                           blob bytes(16), version u32, length u32,
+                           digest bytes(32), header_bytes u32,
+                           part_table blob, chunk_hashes bytes(..32768),
+                           manifest bytes(32)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one blobs where account = $account and id = $blob else stale;
+    require one blobs where account = $account and id = $blob
+            and digest = $digest
+        else integrity;
+    insert blob_interpretations (account, blob_id, version, body_length,
+            body_digest, header_bytes, part_table, chunk_hashes,
+            manifest_digest)
+        values ($account, $blob, $version, $length, $digest, $header_bytes,
+            $part_table, $chunk_hashes, $manifest)
+        on conflict update set version = $version, body_length = $length,
+            body_digest = $digest, header_bytes = $header_bytes,
+            part_table = $part_table, chunk_hashes = $chunk_hashes,
+            manifest_digest = $manifest;
+}
+
+-- postgres_search::store with a prepared value: `INSERT INTO
+-- td_mta.blob_search(account,blob_id,version,body_length,body_digest,
+-- fields,fields_digest,candidate_text) VALUES(..) ON CONFLICT(account,
+-- blob_id) DO UPDATE SET ..=EXCLUDED..`, from the backfill and search
+-- preparation. Both texts are uploads, the candidate text's carrying
+-- its trigram set. body_length is a u64, as blobs.length, so the blob is
+-- held to the length as well as the digest the row's currency compares.
+command search_put(epoch bytes(16), account bytes(16), blob bytes(16),
+                   version u32, length u64, digest bytes(32), fields blob,
+                   fields_digest bytes(32), text blob) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one blobs where account = $account and id = $blob else stale;
+    require one blobs where account = $account and id = $blob
+            and digest = $digest and length = $length
+        else integrity;
+    insert blob_search (account, blob_id, version, body_length, body_digest,
+            fields, fields_digest, candidate_text)
+        values ($account, $blob, $version, $length, $digest, $fields,
+            $fields_digest, $text)
+        on conflict update set version = $version, body_length = $length,
+            body_digest = $digest, fields = $fields,
+            fields_digest = $fields_digest, candidate_text = $text;
+}
+
+-- postgres_search::store's refusal: `DELETE FROM td_mta.blob_search
+-- WHERE account=$1 AND blob_id=$2`, so a refused rebuild keeps no
+-- earlier, incompatible evidence. No row, or no blob, deletes nothing,
+-- as PostgreSQL's did.
+command search_drop(epoch bytes(16), account bytes(16), blob bytes(16))
+        for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    delete from blob_search where account = $account and blob_id = $blob;
+}
+
+-- postgres_queue_candidates::idle_query's first disjunct, which the
+-- sweep found without a statement: `SELECT EXISTS(SELECT 1 FROM
+-- td_mta.submissions s JOIN td_mta.submission_routes r ON .. WHERE
+-- s.account=$1 AND r.route_name=$2 AND r.destination=$3 AND
+-- s.completed_at IS NULL) OR ..`, as the route's first open submission
+-- by submission_routes_destination; the open test is an exists, so it
+-- filters before the limit. Its other disjuncts are 4d's
+-- notice_candidates from all zeros (`completed_at IS NOT NULL AND
+-- notification=1`) and route_active_attempt (`AND active`), read in
+-- the same snapshot between check_locked's two samples; td-mta ORs the
+-- three. An account holds at most 10,000 submissions, an index entry
+-- and its row each, so the walk is whole at 20,001 visits (the exists'
+-- gets are its own lookups); a page cut by its storage reads continues
+-- by token.
+query route_open_submission(account bytes(16), route text(64),
+                            destination bytes(32))
+        for frontend, relay, migadu, owner {
+    select r.submission_id from submission_routes as r
+        using submission_routes_destination
+    where r.account = $account and r.route_name = $route
+        and r.destination = $destination
+        and exists(select id from submissions as s
+            where s.account = r.account and s.id = r.submission_id
+                and s.completed_at is null)
+    limit 1 scan 20001
 }
