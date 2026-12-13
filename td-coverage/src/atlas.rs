@@ -6,7 +6,8 @@
 //! uploads. Nothing here reads the environment, a clock, a descriptor or
 //! the filesystem.
 
-use std::collections::BTreeMap;
+use td_std::collections::BTreeMap;
+use td_std::vec::Vec;
 
 use crate::allocation::{filled_vec, Reservations};
 use crate::coverage::Mask;

@@ -96,7 +96,7 @@ use td_recipe::catalog;
 // workspace takes no crate beyond its own, so alloc stands in under that
 // name. td-encoding's tests hold it to those two; td-font's sfnt.rs,
 // mounted below, names only `vec` and `sync` (its `FaceBytes`'s `Arc`),
-// and td-coverage's coverage.rs only `vec`, as their own tests hold.
+// and td-coverage adds `collections` for the atlas.
 extern crate alloc as td_std;
 
 #[path = "td_recipe_eval/check_runner.rs"]
@@ -115,22 +115,22 @@ mod publish;
 mod seed_digests;
 #[path = "td_recipe_eval/warm.rs"]
 mod warm;
-// td-ui's outline face and td-compositor's Unifont, so a screen check draws
+// td-coverage's outline face and td-compositor's Unifont, so a screen check draws
 // the compositor's chrome text as td-compositor/src/text.rs draws it
 // (qemu_boot/update.rs, `BarText`). Each sits at the root, where its
 // `crate::` paths look: `face` and `font` get stand-ins from `style`,
-// `font` reads `font_data`, and `coverage` grows its scratch through `allocation`,
-// td-engine's mount of td-alloc, and rounds and roots through `math`.
-#[allow(dead_code, reason = "shared td-ui outline face")]
-#[path = "../../../td-ui/src/atlas.rs"]
+// `font` reads `font_data`, the mounts share `allocation`,
+// td-engine’s mount of td-alloc, and `face` and `coverage` share `math`.
+#[allow(dead_code, reason = "shared outline font modules")]
+#[path = "../../../td-coverage/src/atlas.rs"]
 mod atlas;
-#[allow(dead_code, reason = "shared td-ui outline face")]
+#[allow(dead_code, reason = "shared outline font modules")]
 #[path = "../../../td-coverage/src/coverage.rs"]
 mod coverage;
-#[allow(dead_code, reason = "shared td-ui outline face")]
-#[path = "../../../td-ui/src/face.rs"]
+#[allow(dead_code, reason = "shared outline font modules")]
+#[path = "../../../td-coverage/src/face.rs"]
 mod face;
-#[allow(dead_code, reason = "shared td-ui outline face")]
+#[allow(dead_code, reason = "shared outline font modules")]
 #[path = "../../../td-ui/src/face_file.rs"]
 mod face_file;
 #[allow(dead_code, reason = "shared td-compositor Unifont")]
@@ -144,7 +144,7 @@ mod font_data;
 mod math;
 #[path = "../../../td-font/src/psf2.rs"]
 mod psf2;
-#[allow(dead_code, reason = "shared td-ui outline face")]
+#[allow(dead_code, reason = "shared outline font modules")]
 #[path = "../../../td-font/src/sfnt.rs"]
 mod sfnt;
 #[path = "../../../td-font/src/style.rs"]

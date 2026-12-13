@@ -8040,14 +8040,14 @@ mod tests {
                 &paths(&[
                     "td-ui/src/lib.rs",
                     "td-compositor/src/main.rs",
-                    "td-ui/src/face.rs",
+                    "td-ui/src/face_file.rs",
                     "td-ui/src/lib.rs"
                 ]),
                 &check
             ),
             Some(paths(&[
                 "td-compositor/src/main.rs",
-                "td-ui/src/face.rs",
+                "td-ui/src/face_file.rs",
                 "td-ui/src/lib.rs"
             ]))
         );

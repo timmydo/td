@@ -7,21 +7,24 @@
 )]
 mod app_policy;
 
-// td-ui's outline face, mounted as td-ui mounts this crate's font and wire:
+// td-coverage's outline face, mounted as td-ui mounts this crate's font and wire:
 // the chrome's text draws through it (text.rs).
-#[allow(dead_code, reason = "shared td-ui outline face")]
-#[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/atlas.rs")]
+#[allow(dead_code, reason = "shared outline font modules")]
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-coverage/src/atlas.rs"
+)]
 mod atlas;
-#[allow(dead_code, reason = "shared td-ui outline face")]
+#[allow(dead_code, reason = "shared outline font modules")]
 #[cfg_attr(
     not(feature = "target-recipe"),
     path = "../../td-coverage/src/coverage.rs"
 )]
 mod coverage;
-#[allow(dead_code, reason = "shared td-ui outline face")]
-#[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/face.rs")]
+#[allow(dead_code, reason = "shared outline font modules")]
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-coverage/src/face.rs")]
 mod face;
-#[allow(dead_code, reason = "shared td-ui outline face")]
+#[allow(dead_code, reason = "shared outline font modules")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/face_file.rs")]
 mod face_file;
 // What `coverage` rounds and roots through, by std's methods.
@@ -33,7 +36,7 @@ mod face_file;
 mod math;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/psf2.rs")]
 mod psf2;
-#[allow(dead_code, reason = "shared td-ui outline face")]
+#[allow(dead_code, reason = "shared outline font modules")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/sfnt.rs")]
 mod sfnt;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/style.rs")]
@@ -1373,7 +1376,7 @@ mod confinement {
             "app_policy.rs",
             include_str!("../../td-busd/src/app_policy.rs"),
         ),
-        ("atlas.rs", include_str!("../../td-ui/src/atlas.rs")),
+        ("atlas.rs", include_str!("../../td-coverage/src/atlas.rs")),
         ("attention.rs", include_str!("attention.rs")),
         ("audio.rs", include_str!("audio.rs")),
         ("authority.rs", AUTHORITY),
@@ -1401,7 +1404,7 @@ mod confinement {
         ),
         ("drm.rs", include_str!("drm.rs")),
         ("fence.rs", include_str!("fence.rs")),
-        ("face.rs", include_str!("../../td-ui/src/face.rs")),
+        ("face.rs", include_str!("../../td-coverage/src/face.rs")),
         ("face_file.rs", include_str!("../../td-ui/src/face_file.rs")),
         ("filter.rs", include_str!("filter.rs")),
         ("font.rs", include_str!("font.rs")),

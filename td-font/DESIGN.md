@@ -292,7 +292,7 @@ into, or `Charged`, storage a caller holds and charges to its own budget
 until the last face or measure holding them drops. The `Arc` a charged
 owner is put behind is the allocation debt `builder/allocation-debt.tsv`
 records for `td-font/src/sfnt.rs`, its contents charged to the caller.
-The type lives in `sfnt.rs` because td-ui's `face`, which every mounter
+The type lives in `sfnt.rs` because td-coverage's `face`, which every mounter
 compiles beside it, holds it (td-ui/DESIGN.md, "Page faces").
 
 `prose::PageFaces` holds up to `MAX_PAGE_FACES` (16) of them, each one
@@ -355,11 +355,11 @@ the bitmap cell. The result keeps the selected outline or cell advance.
 ## 2. How it is consumed
 
 - **td-ui** depends on td-font and re-exports the module as
-  `td_ui::sfnt`, so its consumers, its own modules (`face`,
-  `face_file`) and td-coverage's `coverage` name it as before
+  `td_ui::sfnt`, so its consumers, its own
+  `face_file` and td-coverage's `coverage` and `face` name it as before
   (td-ui/DESIGN.md, "Reader and coverage").
 - **The compositor** mounts `src/sfnt.rs` by path, beside td-coverage's
-  `coverage` and td-ui's `atlas`, `face` and `face_file`, in its host
+  `coverage`, `atlas` and `face` and td-ui's `face_file`, in its host
   build and in its direct-rustc target build (td-compositor/DESIGN.md,
   "Chrome text"); the target build already links td-std's library.
 - **td-recipe-eval** mounts it by path too, for its screen oracles; the

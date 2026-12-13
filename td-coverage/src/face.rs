@@ -5,8 +5,9 @@
 //! environment, a clock, a descriptor or the filesystem: the consumer
 //! hands over the bytes.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
+use td_std::sync::Arc;
+use td_std::vec::Vec;
 
 use crate::atlas::{Atlas, Slot, Style};
 use crate::coverage::{Mask, Rasterizer, MAX_MASK_AXIS};
@@ -113,7 +114,7 @@ impl Face {
     /// its cell is not laid on (`Cell::page`: a font with neither `0` nor
     /// `M`, as an icon font is, takes half an em as its width, and one
     /// whose line box is empty an em as its height).
-    pub(crate) fn page_in(mut atlas: Atlas, regular: FaceBytes, size: f32) -> Result<Self, Error> {
+    pub fn page_in(mut atlas: Atlas, regular: FaceBytes, size: f32) -> Result<Self, Error> {
         atlas.reset();
         let cell = Cell::page(&regular, size)?;
         Self::build(regular, None, size, cell, atlas)
@@ -188,11 +189,11 @@ impl Face {
             .min(height as f64)
             .min(f64::from(MAX_PIXELS_PER_EM));
         let scale = pixels_per_em / units_per_em;
-        let pen = ((width as f64 - advance * scale) / 2.0).round().max(0.0);
+        let pen = crate::math::round((width as f64 - advance * scale) / 2.0).max(0.0);
         let middle = (f64::from(font.ascender()) + f64::from(font.descender())) / 2.0;
         // Below the cell when a tall line box leans up: centring decides
         // what is clipped, and the raster clips to the cell.
-        let baseline = (height as f64 / 2.0 + middle * scale).round().max(0.0);
+        let baseline = crate::math::round(height as f64 / 2.0 + middle * scale).max(0.0);
         let cell = Cell {
             width,
             height,
@@ -230,7 +231,7 @@ impl Face {
             styles: [bold, None, None],
             scale,
             size: pixels_per_em,
-            pixels_per_em: pixels_per_em.round() as u16,
+            pixels_per_em: crate::math::round32(pixels_per_em) as u16,
             cell,
             atlas,
             scratch: Scratch::default(),
@@ -336,7 +337,7 @@ impl Face {
     /// any later miss may cause: a caller holding entries across lookups
     /// compares `atlas().epoch()`.
     pub fn glyph(&mut self, style: Style, scalar: char) -> Slot {
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = core::mem::take(&mut self.scratch);
         let slot = self.glyph_with(&mut scratch, style, scalar);
         self.scratch = scratch;
         slot
@@ -400,7 +401,8 @@ fn fitted(outline: &Outline, scale: f32) -> f32 {
         return scale;
     };
     let axis = MAX_MASK_AXIS as f32;
-    let pixels = |low: f32, high: f32| (high * scale).ceil() - (low * scale).floor();
+    let pixels =
+        |low: f32, high: f32| crate::math::ceil32(high * scale) - crate::math::floor32(low * scale);
     if pixels(left, right) <= axis && pixels(bottom, top) <= axis {
         return scale;
     }

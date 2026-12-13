@@ -1542,6 +1542,9 @@ td-compositor/tools/import-unifont.rs	allocating-constructor	1
 td-compositor/tools/import-unifont.rs	allocating-conversion	6
 td-compositor/tools/import-unifont.rs	allocation-macro	27
 td-compositor/tools/import-unifont.rs	unchecked-growth-or-clone	19
+td-coverage/src/atlas.rs	unchecked-growth-or-clone	2
+td-coverage/src/face.rs	heap-owner	1
+td-coverage/src/face.rs	unchecked-growth-or-clone	2
 td-crypto/src/backend_tests.rs	allocating-conversion	9
 td-crypto/src/backend_tests.rs	allocation-macro	10
 td-crypto/src/backend_tests.rs	unchecked-growth-or-clone	25
@@ -4032,7 +4035,6 @@ td-txt/src/util.rs	allocating-conversion	12
 td-txt/src/util.rs	allocation-macro	2
 td-txt/src/util.rs	direct-reservation	2
 td-txt/src/util.rs	unchecked-growth-or-clone	41
-td-ui/src/atlas.rs	unchecked-growth-or-clone	2
 td-ui/src/client.rs	allocating-constructor	3
 td-ui/src/client.rs	allocating-conversion	6
 td-ui/src/client.rs	allocation-macro	19
@@ -4048,8 +4050,6 @@ td-ui/src/control_worker.rs	allocating-constructor	1
 td-ui/src/control_worker.rs	allocating-conversion	1
 td-ui/src/control_worker.rs	heap-owner	2
 td-ui/src/control_worker.rs	unchecked-growth-or-clone	1
-td-ui/src/face.rs	heap-owner	1
-td-ui/src/face.rs	unchecked-growth-or-clone	2
 td-ui/src/face_file.rs	allocating-conversion	12
 td-ui/src/face_file.rs	allocation-macro	7
 td-ui/src/face_file.rs	unchecked-growth-or-clone	5

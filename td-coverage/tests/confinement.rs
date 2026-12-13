@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-//! What the compiler cannot say about td-coverage: `coverage.rs` and
+//! What the compiler cannot say about td-coverage: `atlas.rs`, `face.rs`, `coverage.rs` and
 //! `std_math.rs`, which the compositor and the recipe evaluator mount by
 //! path and compile whole, name nothing but what those mounters give
-//! them at the same names; the two `math` modules give `coverage.rs` the
+//! them at the same names; the two `math` modules give those mounts the
 //! same functions; and the manifest, lock and sources are closed.
 
 use std::collections::BTreeSet;
@@ -133,6 +133,26 @@ fn the_mounted_files_name_only_what_their_mounters_give_them() {
     assert_eq!(after(&coverage, "td_std::"), set(&["vec"]));
     assert_eq!(coverage.matches("td_std").count(), 1);
     assert!(coverage.contains("use td_std::vec::Vec;"));
+    for (name, roots, imports) in [
+        (
+            "atlas.rs",
+            &["allocation", "coverage", "sfnt", "style"][..],
+            &["collections::BTreeMap", "vec::Vec"],
+        ),
+        (
+            "face.rs",
+            &["allocation", "atlas", "coverage", "math", "sfnt", "style"][..],
+            &["sync::Arc", "vec::Vec"],
+        ),
+    ] {
+        let text = code(name, &read(&format!("src/{name}")));
+        mountable(name, &text);
+        assert_eq!(after(&text, "crate::"), set(roots), "{name}");
+        for item in imports {
+            assert!(text.contains(&format!("use td_std::{item};")), "{name}");
+        }
+        assert_eq!(text.matches("td_std").count(), imports.len());
+    }
     let shim = code("std_math.rs", &read("src/std_math.rs"));
     mountable("std_math.rs", &shim);
     for ident in ["use", "crate", "td_std", "td_math"] {
@@ -143,7 +163,11 @@ fn the_mounted_files_name_only_what_their_mounters_give_them() {
 #[test]
 fn both_maths_give_what_coverage_takes() {
     let coverage = code("coverage.rs", &read("src/coverage.rs"));
-    let taken = after(&coverage, "crate::math::");
+    let mut taken = after(&coverage, "crate::math::");
+    taken.extend(after(
+        &code("face.rs", &read("src/face.rs")),
+        "crate::math::",
+    ));
     assert!(!taken.is_empty());
     let defined = |name: &str| after(&code(name, &read(&format!("src/{name}"))), "pub fn ");
     let own = defined("math.rs");
@@ -212,12 +236,18 @@ fn the_manifest_lock_and_sources_are_closed() {
     assert!(!lock.contains("source ="));
     let sources: BTreeSet<String> = std::fs::read_dir(root().join("src"))
         .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .map(|e| {
+            let entry = e.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            entry.file_name().to_string_lossy().into_owned()
+        })
         .collect();
     assert_eq!(
         sources,
         set(&[
+            "atlas.rs",
             "coverage.rs",
+            "face.rs",
             "lib.rs",
             "math.rs",
             "std_math.rs",

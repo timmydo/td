@@ -84,7 +84,8 @@ names `alloc` as `td_std` for it, which holds while the file names
 nothing of td-std but `vec` and `sync` (`Arc`, its `FaceBytes`), as
 td-font's test pins. td-coverage is a
 sixth, the same way: the compositor and the evaluator mount its
-`coverage.rs`, which names only td-std's `vec`, as its test pins.
+`coverage.rs`, `atlas.rs` and `face.rs`. Their source tests pin
+`vec::Vec`, `collections::BTreeMap` and `sync::Arc`.
 
 `td-civil` accepts TZif bytes from its caller. The compositor and time
 service mount its `tzif.rs` with td-std linked, and the recipe library

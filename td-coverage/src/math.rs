@@ -1,6 +1,6 @@
-//! The float arithmetic `coverage` and `stroke` take through
+//! The float arithmetic `coverage`, `face` and `stroke` take through
 //! `crate::math`, over td-math: core has no rounding or roots. The
-//! compositor and the recipe evaluator, which mount `coverage.rs` and
+//! compositor and the recipe evaluator, which mount `coverage.rs` and `face.rs` and
 //! link std, mount `std_math.rs` at the same name instead; a test holds
 //! the two to the same functions.
 
@@ -27,6 +27,10 @@ pub fn floor(value: f64) -> f64 {
 
 pub fn ceil(value: f64) -> f64 {
     td_math::f64::ceil(value)
+}
+
+pub fn round(value: f64) -> f64 {
+    td_math::f64::round(value)
 }
 
 pub fn sqrt(value: f64) -> f64 {
@@ -107,6 +111,7 @@ mod tests {
         for &v in EDGES {
             for v in [v, -v] {
                 assert_eq!(floor(v).to_bits(), v.floor().to_bits(), "floor {v:e}");
+                assert_eq!(round(v).to_bits(), v.round().to_bits(), "round {v:e}");
                 assert_eq!(ceil(v).to_bits(), v.ceil().to_bits(), "ceil {v:e}");
                 assert!(
                     sqrt(v).to_bits() == v.sqrt().to_bits() || v.sqrt().is_nan(),
@@ -132,6 +137,8 @@ mod tests {
         // Halves round away from zero, as std's.
         for w in [0.5f32, 1.5, 2.5, -0.5, -2.5, 8_388_607.5] {
             assert_eq!(round32(w), w.round(), "{w}");
+            let v = f64::from(w);
+            assert_eq!(round(v), v.round(), "{v}");
         }
     }
 }

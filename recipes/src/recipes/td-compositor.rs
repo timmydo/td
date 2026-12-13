@@ -22,7 +22,7 @@ const MODULES: &[(&str, &str)] = &[
         "app_policy",
         include_str!("../../../td-busd/src/app_policy.rs"),
     ),
-    ("atlas", include_str!("../../../td-ui/src/atlas.rs")),
+    ("atlas", include_str!("../../../td-coverage/src/atlas.rs")),
     (
         "attention",
         include_str!("../../../td-compositor/src/attention.rs"),
@@ -79,7 +79,7 @@ const MODULES: &[(&str, &str)] = &[
     ),
     ("drm", include_str!("../../../td-compositor/src/drm.rs")),
     ("fence", include_str!("../../../td-compositor/src/fence.rs")),
-    ("face", include_str!("../../../td-ui/src/face.rs")),
+    ("face", include_str!("../../../td-coverage/src/face.rs")),
     ("face_file", include_str!("../../../td-ui/src/face_file.rs")),
     (
         "filter",
@@ -287,7 +287,7 @@ const PULSE: &[(&str, &str)] = &[
 ];
 
 /// td-std, the heap facade the mounted DEFLATE and PNG encoders, td-font's
-/// sfnt reader, td-coverage's rasterizer (and,
+/// sfnt reader, td-coverage's rasterizer, atlas and face (and,
 /// in the session tests, td-inflate's gzip.rs) name their types through:
 /// compiled to an rlib both builds link, as td-pulse's is.
 const STD: &[(&str, &str)] = &[(
@@ -673,7 +673,7 @@ mod tests {
             .any(|pair| pair == ["-o", "{root}/session-tests"]));
     }
 
-    /// The mounted encoders, td-font's sfnt.rs, td-coverage's coverage.rs,
+    /// The mounted encoders, td-font's sfnt.rs, td-coverage's coverage.rs, atlas.rs, face.rs,
     /// and gzip.rs in the session
     /// tests, name
     /// td-std: both builds link its rlib, and what is staged is td-std's

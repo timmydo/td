@@ -426,10 +426,10 @@ const HOST_CHECK_SOURCES: &[&str] = &[
     "td-fs/src/temp_dir.rs",
     "td-authd/src/primary_account.rs",
     "td-encoding/src/encoding.rs",
-    "td-ui/src/atlas.rs",
+    "td-coverage/src/atlas.rs",
     "td-coverage/src/coverage.rs",
     "td-coverage/src/std_math.rs",
-    "td-ui/src/face.rs",
+    "td-coverage/src/face.rs",
     "td-ui/src/face_file.rs",
     "td-font/src/psf2.rs",
     "td-font/src/sfnt.rs",
@@ -798,7 +798,7 @@ fn evaluator_source_fingerprint(
         // Mounted into the evaluator by path (src/bin/td-recipe-eval.rs):
         // the screen oracles draw the compositor's chrome text, and
         // td-setup's recovery key, with them.
-        "td-ui/src/atlas.rs",
+        "td-coverage/src/atlas.rs",
         // Mounted by checks/provisioned_account.rs: key blobs and the
         // guest's primary-name grammar.
         "td-authd/src/primary_account.rs",
@@ -807,7 +807,7 @@ fn evaluator_source_fingerprint(
         "td-encoding/src/encoding.rs",
         "td-coverage/src/coverage.rs",
         "td-coverage/src/std_math.rs",
-        "td-ui/src/face.rs",
+        "td-coverage/src/face.rs",
         "td-ui/src/face_file.rs",
         "td-font/src/psf2.rs",
         "td-font/src/sfnt.rs",

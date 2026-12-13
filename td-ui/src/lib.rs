@@ -50,12 +50,10 @@
 /// testing, layout and painting agree on one grid.
 pub use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
 
-// td-alloc at the root as `allocation`, the path `coverage` grows its
-// scratch through: td-compositor and td-recipe-eval, which mount that
-// file, give the same name.
+// The compositor's bitmap font takes its storage through this name.
 use td_alloc as allocation;
 
-pub mod atlas;
+pub use td_coverage::atlas;
 pub use td_widgets::charts;
 pub use td_widgets::chrome;
 pub mod client;
@@ -65,7 +63,7 @@ pub use td_widgets::confirmations;
 pub mod control;
 pub mod control_socket;
 pub mod control_worker;
-// The rasterizer and stroker live in td-coverage, shared with the PDF
+// The atlas and face live alongside the rasterizer and stroker shared with the PDF
 // painter; their paths here are unchanged for every consumer.
 pub use td_coverage::{coverage, stroke};
 pub mod data;
@@ -82,7 +80,7 @@ pub use td_widgets::editor_render;
 pub use td_widgets::editor_search;
 pub use td_widgets::editor_text;
 pub use td_widgets::entry_model;
-pub mod face;
+pub use td_coverage::face;
 pub mod face_file;
 pub use td_widgets::filter;
 pub use td_widgets::finder;

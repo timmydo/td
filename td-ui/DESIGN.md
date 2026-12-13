@@ -275,11 +275,11 @@ td-setup, td-mixer and td-term are built that way. Each stages `td-ui`, `td-widg
 `td-keyboard` (XKB, translation and repeat), `td-draw` (drawing
 commands, fixed-cell and hint runs, and palette roles),
 `td-encoding` (the control protocol’s hex and framing codecs), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
-reader, rasterizer and stroker, their arithmetic and its heap facade),
+reader, rasterizer, stroker, glyph cache, their arithmetic and its heap facade),
 and `td-compositor` because td-ui mounts the font and wire modules from
 it, beside its own tree. td-portal, td-setup and td-agent stage further
 siblings of their own. In the other direction the compositor's flat
-recipe stages td-ui's three outline-face modules, td-coverage's
+recipe stages td-ui's `face_file.rs`, td-coverage's `atlas.rs`, `face.rs`,
 `coverage.rs` and `std_math.rs` and td-font's `sfnt.rs` and `style.rs` beside its own,
 since its chrome mounts them, and td-font's `tests/fonts/mod.rs` as
 `tests/fonts.rs` for its session-tests build, so an edit to that test
@@ -427,7 +427,7 @@ The toolkit owns the display connection and theme file paths.
   with the documentation increment.
 - `sfnt`: td-font's TrueType reader, re-exported (`pub use
   td_font::sfnt`), its surface and contract td-font/DESIGN.md §1's. td-ui
-  depends on td-font for it, on td-coverage for `coverage` and `stroke`,
+  depends on td-font for it, on td-coverage for `coverage`, `stroke`, `atlas` and `face`,
   on td-draw for drawing commands, on td-pixels for pictures, and on td-alloc.
 - `coverage`, re-exported from td-coverage (td-coverage/DESIGN.md):
   `Rasterizer` (`new`, `rasterize` an outline at a scale in
@@ -452,14 +452,14 @@ The toolkit owns the display connection and theme file paths.
   `dash_offset`), `Join` (`Miter`, `Round`, `Bevel`), `Cap` (`Butt`,
   `Round`, `Square`) and `Rasterizer::stroke` and `stroke_within`;
   under "Strokes".
-- `atlas`: `Atlas` (`new`, `with_keys` for an atlas resetting at fewer
+- `atlas`, re-exported from td-coverage: `Atlas` (`new`, `with_keys` for an atlas resetting at fewer
   keys, `keys`, `page`, `epoch`, `len`, `is_empty`, `get`, `record`,
   `place`, `reset` and `take_dirty`), `Style` (`Regular`,
   `Bold`, `Italic`, `BoldItalic`), `Slot` (`Placed` with its `Entry`,
   `Blank`, `Missing`),
   `Entry` (its rectangle on the page and its bearing), `PAGE_WIDTH`,
   `PAGE_HEIGHT` and `MAX_KEYS`.
-- `face`: `Face` (`new` over the regular style's bytes, an optional bold
+- `face`, re-exported from td-coverage: `Face` (`new` over the regular style's bytes, an optional bold
   style's and a pixel size; `sized`, the same over shared style bytes at
   a fractional size; `fit` over shared style bytes and a grid cell's
   width and height; `with_sizing`, `fit` or `sized` as a `Sizing` (`Cell`
@@ -472,7 +472,8 @@ The toolkit owns the display connection and theme file paths.
   italic ask for, as the face has it: bold italic falls to italic, then
   bold, and any style to regular), `glyph`, and `glyph_with` covering
   in a caller's `Scratch`; `sized_in`, `sized` in another face's atlas
-  storage, reset, and `into_atlas`, which gives it back), `Scratch` (the
+  storage, reset, `page_in` for a single page font in that storage,
+  and `into_atlas`, which gives it back), `Scratch` (the
   rasterizer, outline and mask a glyph is covered in), `Cell` (`width`,
   `height`, `baseline`, `pen`), `MIN_PIXELS_PER_EM`,
   `MAX_PIXELS_PER_EM` and `MAX_CELL_AXIS`; refusals are `sfnt::Error`.
@@ -4741,11 +4742,11 @@ The compositor's chrome fits the outline face to the same cell, through
 td-font's `sfnt` and `style`, `coverage` (td-coverage's
 `src/coverage.rs`, with its `src/std_math.rs` as `math`), `atlas`,
 `face` and `face_file` mounted by path (td-compositor/DESIGN.md, "Chrome
-text"); those modules name only each other, `font` (the
-compositor's own, which td-ui mounts), `allocation`, `std` and, for
-`sfnt` and `coverage`, `core` and `td_std`'s `vec` (td-font/DESIGN.md
-§2, td-coverage/DESIGN.md §1). `allocation` is td-alloc at the crate
-root: td-ui names it so, the compositor mounts it so, and td-recipe-eval
+text"). The toolkit re-exports `atlas` and `face` from td-coverage.
+The shared no_std modules use `core` and td-std's `vec`, `collections`
+and `sync` (td-font/DESIGN.md §2, td-coverage/DESIGN.md §1).
+`allocation` is td-alloc at the crate root. The compositor mounts it
+there and td-recipe-eval
 takes td-engine's mount of it. `coverage` states its region bound
 itself rather than reading `picture`, and a test holds the two equal.
 td-recipe-eval mounts them as well, to draw the status bar text its
@@ -5200,8 +5201,9 @@ one style of TrueType outlines, their bytes an `sfnt::FaceBytes`
 budget; a glyph names one by its place, `TextFamily::Page(n)`, and
 `Metrics` measures it where it maps the scalar (`Source::Page`), as
 Sans elsewhere. A `Face` holds `FaceBytes`, so a page font's charge
-lasts until the last face drawn from it drops; its public constructors
-take `Arc<[u8]>`, the pinned faces' bytes.
+lasts until the last face drawn from it drops. `Face::page_in` takes
+that owner directly. The pinned-font constructors take shared bytes
+(`Arc<[u8]>`) or owned vectors.
 
 `Raster::set_page` (for the faces at the raster's scale) and td-font's
 `Metrics::set_page` (on the metrics a td-ui `Metrics` wraps, reached

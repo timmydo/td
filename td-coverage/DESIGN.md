@@ -1,32 +1,31 @@
 # td-coverage
 
-td's antialiased coverage rasterizer and stroker: a bounded, `no_std`
-library over td-std, td-alloc, td-font and td-math that turns glyph
-outlines, paths and pens into exact area coverage, reported to a mask or
-a caller's `Spans`. It paints nothing itself, holds no pixels and opens
-nothing. It moved out of td-ui so that a painter with no window, the PDF
-painter, shares it with td-ui rather than linking the Wayland client.
-td-ui re-exports both modules as `td_ui::coverage` and `td_ui::stroke`,
-so every consumer names them as before; their behaviour is held by
-td-ui's golden masks, fills and stroke oracles through that re-export.
+td-coverage is a bounded `no_std` library over td-std, td-alloc,
+td-font and td-math. The rasterizer and stroker turn outlines, paths
+and pens into area coverage in a mask or a caller's `Spans`. The
+outline face caches masks in a glyph atlas. The caller supplies font
+bytes and paints the pixels. td-ui re-exports `coverage`, `stroke`,
+`atlas` and `face` and tests the public paths against its golden masks,
+fills, glyphs and stroke oracles. td-ui/DESIGN.md, “Outline faces and
+the glyph atlas”, specifies fitting, fallback, shelf packing and resets.
 
 ## 1. The crate and its mounts
 
-`coverage.rs` is also mounted by path by the compositor and the recipe
-evaluator, which link std, as they mount td-font's `sfnt.rs`. It names
+`atlas.rs`, `face.rs` and `coverage.rs` are also mounted by path by the compositor and the recipe
+evaluator, which link std, as they mount td-font's `sfnt.rs`. Each names
 only what its crate root gives it at fixed names, which each mounter
-gives it too: `allocation` (td-alloc), `sfnt` (td-font's reader), and
+gives it too: `allocation` (td-alloc), `sfnt` and `style` from td-font, sibling modules and
 `math`, the float arithmetic core lacks (`floor32`, `ceil32`,
-`round32`, `sqrt32`, `floor`, `ceil`, `sqrt`, `hypot`); and td-std's
-`Vec`. Here `math` is `math.rs`, over td-math (correctly rounded roots,
+`round32`, `sqrt32`, `floor`, `ceil`, `round`, `sqrt`, `hypot`).
+The heap types come from td-std's `vec`, `sync` and `collections`. Here `math` is `math.rs`, over td-math (correctly rounded roots,
 exact rounding); the mounters mount `std_math.rs`, the same functions by
-std's methods. `tests/confinement.rs` holds `coverage.rs` to those names
-and no others, `std_math.rs` to exactly the functions it takes, and
+std's methods. `tests/confinement.rs` holds the three mounts to those names
+and `std_math.rs` to exactly the functions they take, and
 `math.rs` to all of them. `stroke.rs` is td-coverage's alone and takes
 its roots and `rem_euclid` from `math.rs` too.
 
 `math.rs` gives each function as std's methods do. `floor32`, `ceil32`,
-`round32`, `floor` and `ceil` are exact, and `sqrt` and `sqrt32`
+`round32`, `floor`, `ceil` and `round` are exact, and `sqrt` and `sqrt32`
 correctly rounded, so they agree with std's to the bit. td-math's `hypot` is
 scaled by the larger magnitude and classifies overflow at the binary64
 rounding boundary. Infinities and NaN come out as std's. It rounds four
@@ -445,4 +444,3 @@ there.
   the 650 corpus drawings spent 37 million at 4096 pixels (p99 5.0
   million), 1/7.3 of it, and 148 million at 8192 (p99 20 million),
   1/1.8. The most edges one made was 2558 and 5118.
-
