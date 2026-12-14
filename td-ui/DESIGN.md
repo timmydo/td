@@ -3012,9 +3012,11 @@ zeroed then, as best it can be, since a closing window reports no
 error. A scrub attempts every released buffer and marks every attached
 one, reporting the first failure. A failed zeroing remains pending
 for another scrub or best-effort retry on close and on buffer drop,
-including when an error ends the event loop. A refused withdrawal
-ends the loop only after the scrub. The
-backing files are the consumer's
+including when an error ends the event loop. A failed clipboard request
+still permits local withdrawal and scrubbing after the callback,
+without another write to the failed connection. A refused withdrawal
+ends the loop only after the scrub. A scrub error takes precedence over
+an earlier request or withdrawal error. The backing files are the consumer's
 directory's: a consumer showing secrets gives a memory-backed one. What
 the compositor copied of a frame, a buffer retired by a resize before
 the request, and the pixel vector's earlier allocations, freed when a

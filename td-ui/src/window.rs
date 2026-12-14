@@ -330,9 +330,6 @@ impl<'h, H: Handler> Window<'h, H> {
         if let Some(notice) = self.board.notice.take() {
             self.handler.notice(notice.render(&mut [0; 128]));
         }
-        if let Some(error) = self.board.error.take() {
-            return Err(error);
-        }
         self.after_handler(flow)
     }
 
@@ -340,8 +337,12 @@ impl<'h, H: Handler> Window<'h, H> {
     fn after_handler(&mut self, flow: Flow) -> Result<()> {
         // A refused withdrawal ends the loop, but not before the frames
         // are cleared.
-        let withdrawn = self.withdraw();
+        let failed = self.board.error.take();
+        let withdrawn = self.withdraw(failed.is_none());
         self.scrub()?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
         withdrawn?;
         if flow == Flow::Quit {
             self.client.close();
@@ -562,7 +563,7 @@ impl<'h, H: Handler> Window<'h, H> {
     /// flight, the text kept for later sends, and the live source. A
     /// closed window is not asked; its source goes with its connection.
     /// A connection that refuses the destroy ends the loop.
-    fn withdraw(&mut self) -> Result<()> {
+    fn withdraw(&mut self, connected: bool) -> Result<()> {
         if self.client.closed() || !self.handler.take_withdrawal() {
             return Ok(());
         }
@@ -571,7 +572,10 @@ impl<'h, H: Handler> Window<'h, H> {
                 self.handler.notice("clipboard send cancellation failed");
             }
         }
-        self.client.withdraw_selection().map(drop)
+        if connected {
+            self.client.withdraw_selection()?;
+        }
+        Ok(())
     }
 
     /// Clears the frames kept when the handler asks. A closed window is

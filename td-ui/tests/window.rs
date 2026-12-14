@@ -2041,6 +2041,51 @@ fn a_copy_or_a_close_request_drops_the_paste_in_flight_with_a_notice() {
 }
 
 #[test]
+fn a_failed_clipboard_request_still_scrubs_the_frame_on_exit() {
+    let mut handler = Recorder::new();
+    handler.copy_on = Some(("a".into(), Arc::from("unsent")));
+    let (mut w, peer, keyboard, _, _) = clipboard_fixture(&mut handler);
+    focus_with_map(&mut w, &peer, keyboard);
+    configure(&mut w, 83, 35);
+    drain(&peer);
+    w.draw().unwrap();
+    let (_, files) = drain(&peer);
+    let mut bytes = vec![0; 83 * 35 * 4];
+    files[0].read_exact_at(&mut bytes, 0).unwrap();
+    assert!(bytes.iter().any(|&byte| byte != 0));
+    w.handler_mut().withdraw = true;
+    w.handler_mut().scrub = true;
+    drop(peer);
+    let outcome = w.event(message(keyboard, 3, &[12, 0, 30, 1]));
+    assert!(outcome.unwrap_err().contains("Wayland write"));
+    drop(w);
+    files[0].read_exact_at(&mut bytes, 0).unwrap();
+    assert!(bytes.iter().all(|&byte| byte == 0));
+    assert!(!handler.scrub && !handler.withdraw);
+}
+
+#[test]
+fn a_failed_receive_withdraws_locally_without_another_request() {
+    let mut handler = Recorder::new();
+    let text: Arc<str> = Arc::from("kept for sends");
+    handler.copy_on = Some(("a".into(), text.clone()));
+    handler.paste_on = Some("v".into());
+    let (mut w, peer, keyboard, _, device) = clipboard_fixture(&mut handler);
+    focus_with_map(&mut w, &peer, keyboard);
+    press(&mut w, keyboard, 11, 30);
+    let source = w.client().source().unwrap();
+    selection_offer(&mut w, device, 0xff00_0010, &[UTF8]);
+    drain(&peer);
+    let owners = Arc::strong_count(&text);
+    w.handler_mut().withdraw = true;
+    drop(peer);
+    let outcome = w.event(message(keyboard, 3, &[12, 0, 47, 1]));
+    assert!(outcome.unwrap_err().contains("Wayland write"));
+    assert_eq!(Arc::strong_count(&text) + 1, owners);
+    assert_eq!(w.client().source(), Some(source));
+}
+
+#[test]
 fn a_clipboard_request_the_connection_refuses_ends_the_loop() {
     let mut handler = Recorder::new();
     handler.copy_on = Some(("a".into(), Arc::from("unsent")));
