@@ -22,7 +22,7 @@ use crate::schema::{Body, Param, Schema, Statement};
 use core::fmt;
 
 /// The protocol `Hello` presents.
-pub const PROTOCOL: u16 = 2;
+pub const PROTOCOL: u16 = 3;
 /// The largest length word: what follows it, kind, flags and zero
 /// included.
 pub const FRAME_MAX: usize = 256 << 10;
@@ -69,6 +69,9 @@ pub const TXN_DEADLINE_MAX_MS: u32 = 10_000;
 pub const WAIT_MAX_MS: u32 = 30_000;
 /// The longest an upload may take (DESIGN.md §18).
 pub const UPLOAD_TIMEOUT_MAX_MS: u32 = 3_600_000;
+/// `Ready`'s `txn_pages` ceiling: half the server's most cache frames,
+/// 4,194,304 (DESIGN.md §18).
+pub const TXN_PAGES_MAX: u32 = 1 << 21;
 
 /// A frame's kind byte: requests from 0x01, answers from 0x40, the
 /// answers any request may get from 0x60.
@@ -1080,6 +1083,10 @@ pub struct Limits {
     pub txn_deadline_max_ms: u32,
     /// How long a connection may idle outside a snapshot.
     pub idle_ms: u32,
+    /// The most distinct pages one transaction's program may read, half
+    /// the server's cache frames: one more aborts it
+    /// [`AbortReason::Footprint`] (DESIGN.md §12).
+    pub txn_pages: u32,
 }
 
 /// `Hello`'s answer.
@@ -1119,6 +1126,10 @@ pub enum AbortReason {
     Mismatch,
     /// It named another store epoch.
     EpochChanged,
+    /// Its program reached more distinct pages than the server's cache
+    /// lets one transaction pin, `Ready`'s `txn_pages`: sent again as it
+    /// is, it ends the same way.
+    Footprint,
 }
 
 impl AbortReason {
@@ -1133,6 +1144,7 @@ impl AbortReason {
             AbortReason::Abandoned => 6,
             AbortReason::Mismatch => 7,
             AbortReason::EpochChanged => 8,
+            AbortReason::Footprint => 9,
         }
     }
 
@@ -1140,7 +1152,10 @@ impl AbortReason {
     pub fn has_call(self) -> bool {
         matches!(
             self,
-            AbortReason::Constraint(_) | AbortReason::Budget | AbortReason::Deadline
+            AbortReason::Constraint(_)
+                | AbortReason::Budget
+                | AbortReason::Deadline
+                | AbortReason::Footprint
         )
     }
 }
@@ -1221,6 +1236,7 @@ impl<'a> Answer<'a> {
                     )?,
                     txn_deadline_max_ms: range(r.u32()?, 1, TXN_DEADLINE_MAX_MS, "txn deadline")?,
                     idle_ms: r.u32()?,
+                    txn_pages: range(r.u32()?, 1, TXN_PAGES_MAX, "txn pages")?,
                 },
             }),
             Kind::Snapshot => Answer::Snapshot {
@@ -1276,6 +1292,7 @@ impl<'a> Answer<'a> {
                     6 => AbortReason::Abandoned,
                     7 => AbortReason::Mismatch,
                     8 => AbortReason::EpochChanged,
+                    9 => AbortReason::Footprint,
                     _ => return Err(WireError::Range("abort reason")),
                 };
                 if code != 0 && !matches!(reason, AbortReason::Constraint(_)) {
@@ -1390,6 +1407,7 @@ impl<'a> Answer<'a> {
                     "txn deadline",
                 )?)?;
                 w.u32(l.idle_ms)?;
+                w.u32(range(l.txn_pages, 1, TXN_PAGES_MAX, "txn pages")?)?;
             }
             Answer::Snapshot { commit_seq, now_ms } => {
                 w.u64(commit_seq)?;

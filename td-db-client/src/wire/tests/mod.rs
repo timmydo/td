@@ -464,6 +464,7 @@ fn every_frame_round_trips() {
             statement_deadline_ms: STATEMENT_DEADLINE_MAX_MS,
             txn_deadline_max_ms: TXN_DEADLINE_MAX_MS,
             idle_ms: u32::MAX,
+            txn_pages: TXN_PAGES_MAX,
         };
         let counters = [7u8; 64 * 8];
         let answers = [
@@ -546,6 +547,10 @@ fn every_frame_round_trips() {
             Answer::Aborted {
                 reason: AbortReason::EpochChanged,
                 call: 0,
+            },
+            Answer::Aborted {
+                reason: AbortReason::Footprint,
+                call: 3,
             },
             Answer::Absent,
             Answer::Forgotten,
@@ -1155,9 +1160,14 @@ fn malformed_frames_are_refused_by_rule() {
             WireError::Range("result"),
         ),
         (
-            "abort reason 9",
-            aborted(9, 0, 0),
+            "abort reason 10",
+            aborted(10, 0, 0),
             WireError::Range("abort reason"),
+        ),
+        (
+            "a code beside a footprint",
+            aborted(9, 1, 1),
+            WireError::Range("abort code"),
         ),
         (
             "a code beside another reason",
@@ -1205,9 +1215,42 @@ fn malformed_frames_are_refused_by_rule() {
                 let mut b = vec![0; 48];
                 b.extend((BLOB_MAX + 1).to_le_bytes());
                 b.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+                b.extend(1u32.to_le_bytes());
                 raw(Kind::Ready as u8, 0, &b)
             },
             WireError::Range("blob_max"),
+        ),
+        (
+            "ready of no transaction pages",
+            {
+                let mut b = vec![0; 48];
+                b.extend(0u64.to_le_bytes());
+                b.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+                b.extend(0u32.to_le_bytes());
+                raw(Kind::Ready as u8, 0, &b)
+            },
+            WireError::Range("txn pages"),
+        ),
+        (
+            "ready past its transaction pages",
+            {
+                let mut b = vec![0; 48];
+                b.extend(0u64.to_le_bytes());
+                b.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+                b.extend((TXN_PAGES_MAX + 1).to_le_bytes());
+                raw(Kind::Ready as u8, 0, &b)
+            },
+            WireError::Range("txn pages"),
+        ),
+        (
+            "ready of the previous protocol, short of its pages",
+            {
+                let mut b = vec![0; 48];
+                b.extend(0u64.to_le_bytes());
+                b.extend([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+                raw(Kind::Ready as u8, 0, &b)
+            },
+            WireError::Short,
         ),
         (
             "a ticket cut short",
@@ -1432,6 +1475,7 @@ fn corpus(s: &Schema<'_>) -> Vec<Vec<u8>> {
                 statement_deadline_ms: 7,
                 txn_deadline_max_ms: 8,
                 idle_ms: 9,
+                txn_pages: 10,
             },
         }),
     ] {

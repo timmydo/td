@@ -121,7 +121,7 @@ fn visit_within<S: Storage, R>(
         f(node)
     };
     if writer && unsealed(ptr) {
-        cache.read_unsealed(ptr.address, run)?
+        cache.read_unsealed_within(ptr.address, reads, run)?
     } else {
         cache.read_within(ptr, kind_at(level), reads, run)?
     }
@@ -148,7 +148,7 @@ fn fetch_within<S: Storage>(
     dst: &mut Block,
 ) -> Result<(), Error> {
     if writer && unsealed(ptr) {
-        cache.read_unsealed(ptr.address, |b| *dst = *b)?;
+        cache.read_unsealed_within(ptr.address, reads, |b| *dst = *b)?;
     } else {
         cache.read_within(ptr, kind_at(level), reads, |b| *dst = *b)?;
     }
@@ -197,7 +197,7 @@ fn read_page<S: Storage>(
         Ok(())
     };
     if writer && unsealed(ptr) {
-        cache.read_unsealed(ptr.address, copy)?
+        cache.read_unsealed_within(ptr.address, reads, copy)?
     } else {
         cache.read_within(ptr, Kind::Overflow, reads, copy)?
     }

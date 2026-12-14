@@ -45,6 +45,9 @@ pub enum Error {
     /// A transaction reached a run-time bound (DESIGN.md §12): it aborts
     /// with `Budget`.
     Budget,
+    /// A transaction's program reached more distinct pages than its
+    /// cache may pin (DESIGN.md §12): it aborts with `Footprint`.
+    Footprint,
     /// The engine stopped after an I/O failure and does nothing more.
     Failed,
     /// A lock was poisoned by a thread that panicked holding it.
@@ -133,6 +136,9 @@ impl fmt::Display for Error {
             Error::Space => f.write_str("no space in the store"),
             Error::Busy(what) => write!(f, "busy: {what}"),
             Error::Budget => f.write_str("transaction over its budget"),
+            Error::Footprint => {
+                f.write_str("transaction reads more pages than it may pin, half the cache")
+            }
             Error::Failed => f.write_str("store failed after an I/O error"),
             Error::Poisoned => f.write_str("lock poisoned"),
             Error::Discard(what) => write!(f, "discard the group: {what}"),

@@ -4,8 +4,8 @@
 //! between groups it runs one maintenance step, in the order §12, §14
 //! and §15 give: a checkpoint when due, the pending migration's next
 //! work, receipts past their horizon, then each trigram index's merge
-//! before its vacuum. A step aborted `Budget` runs again with half its
-//! slice; one that fails at its smallest backs off. Admin requests run
+//! before its vacuum. A step aborted `Budget` or `Footprint` runs again
+//! with half its slice; one that fails at its smallest backs off. Admin requests run
 //! here one at a time: a checkpoint, the last `Prepare` frame,
 //! `Activate`'s begin, cancel and activation, and `Grow`. Before each
 //! maintenance step it calls the engine's growth step and logs what
@@ -177,6 +177,7 @@ fn outcome_message(o: &Outcome) -> &'static str {
         Outcome::Committed(_) => "committed",
         Outcome::Aborted(Abort::SchemaChanged) => "the schema changed",
         Outcome::Aborted(Abort::Budget { .. }) => "a bound",
+        Outcome::Aborted(Abort::Footprint { .. }) => "more pages than a transaction may pin",
         Outcome::Aborted(Abort::Constraint { .. }) => "a constraint",
         Outcome::Aborted(_) => "aborted",
         Outcome::Rejected(Error::Invalid(m)) => m,
@@ -1440,9 +1441,18 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
         Ok(())
     }
 
-    /// Halve `slice` after a `Budget` abort, double it back toward `max`
-    /// after a commit. A step that aborts at a slice of 1, or fails,
-    /// backs its kind off for a while: true then.
+    /// Whether a step's slice is what to halve: it ended `Budget`, or
+    /// `Footprint`, whose pages a smaller slice reads fewer of.
+    fn over(o: &Outcome) -> bool {
+        matches!(
+            o,
+            Outcome::Aborted(Abort::Budget { .. } | Abort::Footprint { .. })
+        )
+    }
+
+    /// Halve `slice` after a `Budget` or `Footprint` abort, double it
+    /// back toward `max` after a commit. A step that aborts at a slice
+    /// of 1, or fails, backs its kind off for a while: true then.
     fn pace(slice: &mut u32, ok: bool, budget: bool, max: u32) -> bool {
         if budget {
             let stuck = *slice == 1;
@@ -1495,7 +1505,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             let worked = matches!(w, Ok(Work::Merge(_) | Work::Build | Work::Program));
             if worked {
                 let ok = matches!(done, Outcome::Committed(_));
-                let budget = matches!(done, Outcome::Aborted(Abort::Budget { .. }));
+                let budget = Self::over(&done);
                 let stuck = match kind {
                     Some((slice, max)) => Self::pace(slice, ok, budget, max),
                     None => !ok,
@@ -1569,7 +1579,7 @@ impl<'a, 'c, 'd, 's> Writer<'a, 'c, 'd, 's> {
             run_admin(self.engine, self.hub, self.gen, &p, [0; 16], &[])
         }?;
         let ok = matches!(o, Outcome::Committed(_));
-        let budget = matches!(o, Outcome::Aborted(Abort::Budget { .. }));
+        let budget = Self::over(&o);
         let (slice, max) = if merge {
             (&mut self.merge_slice, MERGE_SLICE)
         } else {

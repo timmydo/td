@@ -485,6 +485,8 @@ fn a_store_serves_its_roles_over_their_sockets() {
     let ready = app.hello(&dg, "t").unwrap();
     assert_eq!(ready.schema_version, 1);
     assert_eq!(ready.limits.statement_deadline_ms, 5_000);
+    // Half the configured 2,048 frames (DESIGN.md §12).
+    assert_eq!(ready.limits.txn_pages, 1_024);
     let epoch = ready.store_epoch;
     for id in 1..=10 {
         put(&mut app, epoch, id, id * 10).unwrap();
@@ -921,11 +923,12 @@ fn a_txn_of_its_most_calls_commits_and_names_each() {
     assert!(f.stop(child).success());
 }
 
-/// A `Hello` of protocol 1, whose `Txn` count and abort call were one
-/// byte each, is refused, so that no older client misreads a frame.
+/// A `Hello` of protocol 2, whose `Ready` had no `txn_pages` and whose
+/// aborts no `Footprint`, is refused, so that no older client misreads
+/// a frame.
 #[test]
 fn a_hello_of_the_previous_protocol_is_denied() {
-    assert_eq!(wire::PROTOCOL, 2);
+    assert_eq!(wire::PROTOCOL, 3);
     let f = Fixture::new(Some(V1), &config(""));
     let child = f.start();
     let dg = digest(V1.as_bytes());
@@ -933,7 +936,7 @@ fn a_hello_of_the_previous_protocol_is_denied() {
     raw.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut b = vec![0u8; BUF];
     let n = wire::Request::Hello {
-        protocol: 1,
+        protocol: 2,
         digest: &dg,
         name: "old",
     }
@@ -4935,6 +4938,81 @@ fn rows_txn(c: &mut Client<'_, Sock>, e: [u8; 16], from: u32, step: u32, v: Opti
     );
     assert!(committed || (budget && v.is_some()), "{o:?}");
     committed
+}
+
+/// A transaction whose program reaches more distinct pages than half the
+/// server's cache, the `txn_pages` its `Ready` reports, is answered
+/// `Aborted(Footprint)` over the wire by the send that reads past them,
+/// at most the second on a quiet store, and the same at every send after
+/// (DESIGN.md §12, the resend contract).
+#[test]
+fn a_transaction_past_half_the_cache_is_aborted_footprint() {
+    let g = gid();
+    let cfg = format!("connections 8\ncache-frames 1024\nrole app group {g} quota 6\n");
+    let f = Fixture::new(Some(VL), &cfg);
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(VL.as_bytes(), &b).unwrap();
+    let dg = digest(VL.as_bytes());
+    let mut app = connect(&f, "app", &s, &b);
+    let ready = app.hello(&dg, "app").unwrap();
+    assert_eq!(ready.limits.txn_pages, 512);
+    let e = ready.store_epoch;
+    let pad = [7u8; 850];
+    let fill = app.statement("fill").unwrap();
+    let touch = app.statement("touch").unwrap();
+    // 10,240 rows of some 860 bytes, a call of 1,024 a transaction.
+    for k in 0..10u32 {
+        let ids: Vec<Value<'_>> = (k * 1024..(k + 1) * 1024)
+            .map(|i| Value::Uint(i.into()))
+            .collect();
+        let args = [Arg::Array(&ids), Arg::Value(Value::Bytes(&pad))];
+        let h = head(&mut app, e, op_id(1));
+        let o = app.txn(
+            &h,
+            &[CallIn {
+                statement: fill,
+                args: &args,
+            }],
+        );
+        assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
+    }
+    // 1,024 rows ten apart, each on a leaf of its own: past 512 pages.
+    let ids: Vec<Value<'_>> = (0..1024u32)
+        .map(|i| Value::Uint((i * STRIDE).into()))
+        .collect();
+    let args = [Arg::Array(&ids), Arg::Value(Value::Uint(1))];
+    let mut ends = vec![];
+    for _ in 0..4 {
+        let h = TxnHead {
+            deadline_ms: 10_000,
+            ..head(&mut app, e, op_id(2))
+        };
+        let o = app.txn(
+            &h,
+            &[CallIn {
+                statement: touch,
+                args: &args,
+            }],
+        );
+        let end = match o {
+            Outcome::Aborted { reason, call } => (reason, call),
+            o => panic!("{o:?}"),
+        };
+        ends.push(end);
+    }
+    let footprint = (wire::AbortReason::Footprint, 0);
+    let first = ends.iter().position(|e| *e == footprint).unwrap();
+    assert!(first <= 1, "{ends:?}");
+    assert!(
+        ends[..first]
+            .iter()
+            .all(|e| *e == (wire::AbortReason::Budget, 0)),
+        "{ends:?}"
+    );
+    assert!(ends[first..].iter().all(|e| *e == footprint), "{ends:?}");
+    drop(app);
+    assert!(f.stop(child).success());
 }
 
 /// A primary whose cache is far larger than recovery's commits a group

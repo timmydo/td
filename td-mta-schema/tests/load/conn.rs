@@ -284,7 +284,10 @@ pub const BUSY_LIMIT: Duration = Duration::from_secs(120);
 /// that is a finding. td-db's writer aborts a transaction's 257th
 /// cache miss before it reads, keeping the pages it loaded, so that
 /// a resend proceeds (td-db DESIGN.md §12): each resend may load
-/// 256 more. Another bound aborts every resend alike.
+/// 256 more, and past half the cache's frames, 4,096 pages at the
+/// default, it ends `Footprint`, a finding, so 16 sends, 15 resends,
+/// reach one end or the other on a quiet store. Another bound aborts
+/// every resend alike.
 pub const BUDGET_RETRIES: u32 = 16;
 
 pub struct Sock(pub UnixStream);

@@ -395,6 +395,7 @@ fn outcome_message(o: &Outcome) -> &'static str {
     match o {
         Outcome::Committed(_) => "committed",
         Outcome::Aborted(Abort::Budget { .. }) => "a bound",
+        Outcome::Aborted(Abort::Footprint { .. }) => "more pages than a transaction may pin",
         Outcome::Aborted(Abort::Constraint { .. }) => "a constraint",
         Outcome::Aborted(Abort::SchemaChanged) => "the schema changed",
         Outcome::Aborted(Abort::Deadline { .. }) => "a deadline",
@@ -694,9 +695,9 @@ impl<'a, 'd, S: Storage + Copy, C: Clock> Loader<'a, 'd, '_, S, C> {
                     self.limit = self.limit.saturating_mul(2).min(IMPORT_ROWS);
                     busy = 0;
                 }
-                // A batch past a transaction's bounds, or past the whole
-                // log ring: halved.
-                Outcome::Aborted(Abort::Budget { .. })
+                // A batch past a transaction's bounds, the pages it may
+                // pin, or the whole log ring: halved.
+                Outcome::Aborted(Abort::Budget { .. } | Abort::Footprint { .. })
                 | Outcome::Rejected(Error::Invalid(LOG_TOO_LARGE)) => {
                     if take <= 1 {
                         return Err(self.bounds(first_row));
@@ -760,7 +761,9 @@ impl<'a, 'd, S: Storage + Copy, C: Clock> Loader<'a, 'd, '_, S, C> {
                     Outcome::Committed(_) => {
                         self.merge_slice = self.merge_slice.saturating_mul(2).min(MERGE_SLICE);
                     }
-                    Outcome::Aborted(Abort::Budget { .. }) if self.merge_slice > 1 => {
+                    Outcome::Aborted(Abort::Budget { .. } | Abort::Footprint { .. })
+                        if self.merge_slice > 1 =>
+                    {
                         self.merge_slice /= 2;
                     }
                     o => return Err(refused(Refusal::Engine(outcome_message(&o)))),

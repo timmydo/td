@@ -53,11 +53,14 @@
 //! merge's slice under way), so that largest destroy commits on
 //! td-db-server's default 64 MiB cache (8,192 frames); reading all 69
 //! parts a blob, it ended Budget on its 256 reads there, and the worst
-//! shape did at every one of 200 sends on a 128 MiB cache. What
-//! remains is td-db's general limit (its DESIGN.md §12, the resend
-//! contract): a Txn whose program reads more distinct pages than the
-//! cache has frames can end Budget at every send, td-db does not yet
-//! refuse one, and a Budget retry converges only below it.
+//! shape did at every one of 200 sends on a 128 MiB cache. td-db's
+//! general rule (its DESIGN.md §12, the resend contract) is what
+//! remains: a Txn whose program reads more distinct pages than half the
+//! server's cache frames, `Ready`'s `txn_pages` (4,096 at the default),
+//! ends `Footprint` at that page and at every send, never Budget for
+//! ever; one within them commits after a bounded number of Budget
+//! resends. The fit does not count pages, which its snapshot cannot
+//! see: they depend on where the batch's rows lie.
 
 /// Table rows a td-db transaction writes at most (td-db
 /// `txn::MAX_ROW_WRITES`, DESIGN.md section 12).

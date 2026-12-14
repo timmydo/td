@@ -163,6 +163,7 @@ impl<'a, 'd, 's> Server<'a, 'd, 's> {
                         statement_deadline_ms: 5_000,
                         txn_deadline_max_ms: 10_000,
                         idle_ms: 60_000,
+                        txn_pages: self.e.cache().txn_pages(),
                     },
                 }))
             }

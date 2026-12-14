@@ -76,6 +76,7 @@ pub fn txn<'a>(o: &'a Outcome, result: Option<&'a [u8]>) -> Answer<'a> {
         Outcome::Aborted(a) => match *a {
             Abort::Constraint { call, code } => aborted(AbortReason::Constraint(code), call),
             Abort::Budget { call } => aborted(AbortReason::Budget, call),
+            Abort::Footprint { call } => aborted(AbortReason::Footprint, call),
             Abort::Deadline { call } => aborted(AbortReason::Deadline, call),
             Abort::SchemaChanged => Answer::SchemaChanged,
             Abort::Expired => aborted(AbortReason::Expired, 0),

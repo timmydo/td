@@ -2846,7 +2846,7 @@ impl<'b> Sim<'b> {
                         return Err(self.fail(Oracle::Engine, "a refusal for space noted no need"));
                     }
                 }
-                Outcome::Aborted(Abort::Budget { .. }) => {
+                Outcome::Aborted(Abort::Budget { .. } | Abort::Footprint { .. }) => {
                     refused = true;
                     self.needs_checkpoint = true;
                     self.summary.refused_txns += 1;

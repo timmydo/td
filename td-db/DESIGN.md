@@ -1256,8 +1256,10 @@ checks.
 
 A fixed array of frames allocated at open: at least 1,024, default
 8,192 (64 MiB). A frame is a block of bytes under an `RwLock` with its
-address and state (free, loading, clean, dirty, unsealed), and an
-atomic reference bit. A fixed-capacity open-addressed table in 64
+address, an atomic pin stamp beside it in what was padding, so that a
+hit reads it on the line it reads the address from, and its state
+(free, loading, clean, dirty, unsealed), and an atomic reference bit.
+A fixed-capacity open-addressed table in 64
 mutex shards maps address to frame: Fibonacci hashing, linear probing,
 backward-shift deletion, per shard the power of two at or above 4
 slots per frame / 64, at least 16, one slot always empty. A shard that
@@ -1277,10 +1279,31 @@ address to it under the shard lock and keeps it write-locked while it
 reads the block, verifies it against the pointer that named it and
 checks it (section 8), so concurrent misses of one address wait on one
 frame instead of loading two; a failed load unmaps it. Eviction is a
-clock sweep using `try_write`: locked, loading and unsealed frames are
-skipped, a referenced one gets a second chance, and a dirty one is
-written to its address before it is unmapped. After four full sweeps
-without a victim the caller gets `Busy`.
+clock sweep using `try_write`: locked, loading, unsealed and pinned
+frames are skipped, a referenced one gets a second chance, and a dirty
+one is written to its address before it is unmapped. After four full
+sweeps without a victim the caller gets `Busy`.
+
+A pinned frame holds a page the writer's running program has reached
+(section 12, the resend contract). Each run takes a fresh `u32` stamp,
+which the cache holds as live while it runs and a frame takes when the
+run first reaches its page, under the frame's lock: a hit stamps it
+under the read lock, a load under the write lock. An eviction reads
+the live stamp only once it holds a frame's write lock, never at the
+start of its sweep: the lock orders a stamp, and the start of the run
+that made it, before the look, so a sweep begun before a run cannot
+evict what the run stamped since. The live stamp is published with
+release and read with acquire. A frame whose stamp is the live
+one is not evicted, and a run counts each frame it stamps, so a page
+counts once however often it is read: a stamped frame keeps its
+address while the run lasts, and a miss is always a page not yet
+reached. Ending the run clears the live stamp, which releases every
+pin at once whatever ended it; a guard clears it on unwinding too. The
+stamp that comes round after 2^32 runs first clears every frame's,
+and a frame the clock hands out for a load is cleared too, so no page
+inherits a stamp from a frame freed while a run was live. Nothing but
+the live stamp's run is pinned: readers, queries and a re-run's reads
+stamp nothing, and a hit that stamps nothing costs one branch.
 
 The writer installs an unsealed page at an address it allocated,
 replacing any frame for that address, mutates it in place, and seals
@@ -1770,27 +1793,74 @@ row it leads to, read by the planner, are two. A cache miss in the
 writer stalls every commit, so the 257th aborts before it reads; the
 pages loaded stay cached and a retry proceeds.
 
-That is the resend contract, and it binds every operation: a
-transaction td-db admits must commit after a bounded number of sends
-or be refused deterministically, never abort `Budget` at every send.
-Each send reads at most 256 pages the cache lacks and leaves them
-cached, a clock's second chance each, so sends converge while the
-distinct pages the program reads fit the frames beside what else holds
-them. Past the frames they stop converging: the clock evicts the pages
-a send read first to make room for its last, the next send misses them
-again, and one whose pages exceed the frames by more than its 256
-reads cannot commit at all. So no command's reads may grow with what
-one row holds. A trigram row's delete reads at most three of its
-pending parts however many it has (section 14): one reading all 69,
-69 leaves, would leave a destroy of more than about 120 fully pending
-rows unable to commit at the default 8,192 frames (19 at 1,024, 33 at
-2,048, measured). Application reads the rest outside the 256, as it
-reads a lost blob's manifest rows (above), within the tree operations
-the program counted. The planner's bounds do not yet hold a
-transaction's pages to the cache: its 65,536 visits may each reach
-another leaf, against 8,192 frames by default, and such a transaction
-aborts `Budget` at each send. Holding the pages a program reads to the
-frames, with a deterministic refusal past them, is not built.
+That is the resend contract, and it binds every operation: every
+transaction td-db admits commits within a bounded number of sends or
+is refused deterministically, never aborts `Budget` at every send.
+Each send reads at most 256 pages the cache lacks, so sends converge
+only while the pages earlier sends read are still cached. Two rules
+hold that:
+
+- A send's program pins every distinct page it reaches, a hit or a
+  load, sealed or unsealed, the directory's and overflow pages
+  included (section 10, "Page cache"). Nothing evicts a pinned page
+  while the run lasts, neither the run's own loads nor a reader's, so a
+  send never evicts what it read before, and the next send, reading
+  the same pages in the same order, hits all of them before its first
+  miss. Without the pins the clock evicts a send's first pages to load
+  its last once its pages near the frames, and every send after misses
+  them again, for ever.
+- A program may reach at most half the cache's frames in distinct
+  pages, `Cache::txn_pages`, 4,096 at the default 8,192 frames and 512
+  at the least, 1,024. The next distinct page aborts it `Footprint`,
+  naming its call, before the page is read or a storage read taken, so
+  the refusal falls at the same page of the program's reads whatever
+  the cache holds and is the answer at every send that reaches it.
+  What a run reads is the state's, its group's earlier members
+  included: a tree one of them looked up is found without the
+  directory's pages, so within those few pages of the bound one send
+  may be refused and another, grouped otherwise, commit.
+  Half leaves, beside the quarter an open group's unsealed pages may
+  pin when a transaction starts, a quarter of the frames for readers
+  and the program's own loads. `Footprint` is not `Budget`: the same
+  request at the same cache size ends the same way, and a client sends
+  a smaller one, or a larger cache serves it.
+
+So a transaction whose program reads P distinct pages, P at most
+`txn_pages`, commits by its ceil(P / 256)th send, and one reaching more
+is refused by the send that reads past them, which needs no storage
+read of its own: at most ceil(`txn_pages` / 256) sends either way, 16
+at the default cache and 2 at 1,024 frames, while other work evicts
+none of its pages between sends. Between its sends a transaction's
+pages are unpinned, each with the clock's second chance, and other
+work's loads (readers' misses, other transactions, application) can
+evict them; each one evicted costs a later send a read, so sends still
+progress while others evict fewer of its pages between two sends than
+its 256 reads. Pinning across sends, which would hold the bound under
+any load, is not built: it needs state per operation that outlives a
+send, and a release for a client that never sends again.
+
+The pins are the run's alone. They are taken when a program's first
+pass starts and released when it returns, however it ends: committed
+(application, which may evict them, comes after), aborted, refused, an
+error that fails the store, or unwinding. Nothing outlives the run, so
+a lost connection holds no pin and needs no release. A re-run of a
+discarded group's member, which passed both bounds once against the
+same state, pins and counts nothing. `Engine::pages` gives the
+distinct pages the last first pass reached, what a client measures a
+shape by; a server reports `txn_pages` in `Ready`'s limits (section
+16), so a client learns the bound of the configuration it talks to.
+
+No command's reads may grow with what one row holds, since a refusal
+grows with it too. A trigram row's delete reads at most three of its
+pending parts however many it has (section 14): one reading all 69, 69
+leaves, would put a destroy of 256 fully pending rows at some 17,700
+pages, refused below 35,400 frames. Application reads the rest outside
+the 256 storage reads and the pinned pages, as it reads a lost blob's
+manifest rows (above), within the tree operations the program
+counted. The planner's bounds do not hold a transaction's pages: its
+65,536 visits may each reach another leaf. Whether a command's pages
+fit is a matter of the data it reads, so such a transaction is refused
+`Footprint` at run time, deterministically, rather than at planning.
 
 A transaction whose
 deadline, on the monotonic clock, passed in the queue is dropped unrun
@@ -1805,16 +1875,17 @@ and a vacuum step makes some 65,000 calls.
 
 The engine's own answer per request is `Committed(commit_seq)`;
 `Aborted` with `EpochChanged`, `Expired`, `Mismatch`, `Abandoned`, or
-a program's `Constraint`, `Budget` or `Deadline` and its call, or its
-`SchemaChanged` (section 15);
+a program's `Constraint`, `Budget`, `Footprint` or `Deadline` and its
+call, or its `SchemaChanged` (section 15);
 `Rejected` with an engine refusal, nothing applied (`Invalid`, `Space`,
 `Busy`); and, for `Resolve`, `Absent` or `Forgotten`.
 
 The server answers a `Txn` `Committed(commit_seq, results)`;
 `Aborted(reason, call, code)`, the reason one of `Constraint` (with
 its declared code, or 0), `Budget`, `Deadline`, `Space`, `Invalid`,
-`Expired`, `Abandoned`, `Mismatch` or `EpochChanged`; `SchemaChanged`,
-a frame of its own; or a refusal such as `Busy`. Section 16,
+`Expired`, `Abandoned`, `Mismatch`, `EpochChanged` or `Footprint`;
+`SchemaChanged`, a frame of its own; or a refusal such as `Busy`.
+Section 16,
 "Protocol", gives the frames and the one table of what the client
 makes of each answer: `Committed`, `Aborted`, `Refused`, `NotSent`
 (not wholly written) or `Unknown` (sent, and its fate not known), each
@@ -3681,7 +3752,7 @@ withheld; `Corrupt` bit 0, a blob is named. Bodies:
 
 | Frame | Body |
 | --- | --- |
-| `Hello` | `protocol:u16` (2) `digest[32]` `name` |
+| `Hello` | `protocol:u16` (3) `digest[32]` `name` |
 | `Begin` | `max_age_ms:u32`, 1 to 300,000 |
 | `Query` | `statement:u16` arguments [continuation] |
 | `Txn` | `op_id[16] epoch[16] expires_ms:u64 deadline_ms:u32 n:u16` then `n` calls of `statement:u16` arguments |
@@ -3708,8 +3779,11 @@ withheld; `Corrupt` bit 0, a blob is named. Bodies:
 `name` and a message are `len:u8` and that many bytes of UTF-8; a
 `Hello` name, the client's own for `Stats`, at most 64. `Ready`'s
 limits are `blob_max:u64` (at most 1 GiB), `snapshot_age_max_ms:u32`,
-`statement_deadline_ms:u32`, `txn_deadline_max_ms:u32` and
-`idle_ms:u32`. A `Txn` carries 1 to 520 calls and a deadline of 1 to
+`statement_deadline_ms:u32`, `txn_deadline_max_ms:u32`,
+`idle_ms:u32` and `txn_pages:u32`, the distinct pages a transaction's
+program may read (section 12, the resend contract), half the server's
+`cache-frames`: 1 to 2,097,152 on the wire, 512 to 2,097,152 as
+served. A `Txn` carries 1 to 520 calls and a deadline of 1 to
 10,000 ms from its receipt; a `Wait` 1 to 64 channels by declaration
 index, ascending, and at most 30,000 ms; an upload at most 1 GiB and
 3,600,000 ms; a read 1 to 262,140 bytes. A continuation is 1 to 9,052
@@ -3717,8 +3791,9 @@ bytes, a `Committed` result at most 16 KiB and empty when withheld,
 `Done`'s rows at most 65,536. An abort's reasons are 0 `Constraint`
 (its code the declared abort code, or 0), 1 `Budget`, 2 `Deadline`,
 3 `Space`, 4 `Invalid`, 5 `Expired`, 6 `Abandoned`, 7 `Mismatch`,
-8 `EpochChanged`; only the first three name a call, only the first a
-code. `SchemaChanged` is its own frame, not a reason.
+8 `EpochChanged`, 9 `Footprint`; only the first three and `Footprint`
+name a call, only the first a code. `SchemaChanged` is its own frame,
+not a reason.
 
 | Request | Answer |
 | --- | --- |
@@ -4963,6 +5038,7 @@ before it was set keep their binding.
 | Values an expression program holds at once | 128 |
 | Plans of a schema | 4 MiB: at most 38,836 expressions, 108 B each |
 | Storage reads | 4,096 per query, a cut past them; 256 per transaction |
+| Distinct pages a transaction reads | half the cache frames, `Ready`'s `txn_pages`: 4,096 by default, 512 at 1,024 frames; one more aborts `Footprint` |
 | Row visits per transaction | 65,536 (section 12), a command's head get one |
 | Cursors a transaction holds open | 16 |
 | Calls per transaction | 520 |

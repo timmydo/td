@@ -99,6 +99,7 @@ fn ready() -> Answer<'static> {
             statement_deadline_ms: 5_000,
             txn_deadline_max_ms: 10_000,
             idle_ms: 60_000,
+            txn_pages: 4_096,
         },
     })
 }

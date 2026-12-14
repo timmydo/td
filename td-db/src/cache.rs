@@ -26,36 +26,111 @@ use crate::io::Storage;
 use crate::layout::{read_block, seal, write_block, Block, Kind, Pointer, BLOCK};
 use crate::page::Node;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, TryLockError};
 
 /// Storage reads a caller may still make: each cache miss takes one,
 /// and a miss with none left is [`Error::Budget`] with nothing read, so
 /// what was read before stays cached (DESIGN.md §12).
-pub struct Reads(Cell<u64>);
+///
+/// A program's reads also pin ([`Reads::pinned`]): each distinct page
+/// they reach marks its frame with the run's stamp, which no eviction
+/// takes while [`Cache::pin`]'s guard lives, and counts once; a page
+/// past `pages_max` is [`Error::Footprint`] with nothing read.
+pub struct Reads {
+    left: Cell<u64>,
+    /// The run's stamp, 0 for reads that pin nothing.
+    stamp: u32,
+    pages: Cell<u32>,
+    pages_max: u32,
+}
 
 impl Reads {
     pub const fn new(reads: u64) -> Self {
-        Self(Cell::new(reads))
+        Self {
+            left: Cell::new(reads),
+            stamp: 0,
+            pages: Cell::new(0),
+            pages_max: 0,
+        }
     }
 
     pub const fn unlimited() -> Self {
         Self::new(u64::MAX)
     }
 
+    /// `reads` misses, pinning each distinct page under `pin`'s stamp,
+    /// at most `pages_max` of them.
+    pub fn pinned(reads: u64, pin: &Pin<'_>, pages_max: u32) -> Self {
+        Self {
+            stamp: pin.stamp,
+            pages_max,
+            ..Self::new(reads)
+        }
+    }
+
     pub fn left(&self) -> u64 {
-        self.0.get()
+        self.left.get()
+    }
+
+    /// The distinct pages pinned reads reached.
+    pub fn pages(&self) -> u32 {
+        self.pages.get()
     }
 
     /// Take one read, or refuse.
     fn take(&self) -> Result<(), Error> {
-        match self.0.get().checked_sub(1) {
+        match self.left.get().checked_sub(1) {
             Some(left) => {
-                self.0.set(left);
+                self.left.set(left);
                 Ok(())
             }
             None => Err(Error::Budget),
         }
+    }
+
+    /// Room for one more distinct page, or refuse: checked before a
+    /// read is taken, so the refusal falls at the same page whatever
+    /// the cache holds.
+    fn room(&self) -> Result<(), Error> {
+        if self.stamp != 0 && self.pages.get() >= self.pages_max {
+            return Err(Error::Footprint);
+        }
+        Ok(())
+    }
+
+    /// Count `slot`'s page if this run has not reached it, and pin it.
+    /// The caller holds the frame's lock and has checked its address,
+    /// so an eviction (under the write lock) sees the stamp.
+    fn touch(&self, slot: &Slot) -> Result<(), Error> {
+        if self.stamp == 0 || slot.pin.load(Ordering::Relaxed) == self.stamp {
+            return Ok(());
+        }
+        self.room()?;
+        self.mark(slot);
+        Ok(())
+    }
+
+    /// Pin and count `slot`, whose page this run has not reached and
+    /// has room for.
+    fn mark(&self, slot: &Slot) {
+        if self.stamp != 0 {
+            slot.pin.store(self.stamp, Ordering::Relaxed);
+            self.pages.set(self.pages.get().saturating_add(1));
+        }
+    }
+}
+
+/// The writer's pins for one program run: frames stamped with its
+/// stamp stay mapped until it drops, on every way the run ends.
+pub struct Pin<'c> {
+    live: &'c AtomicU32,
+    stamp: u32,
+}
+
+impl Drop for Pin<'_> {
+    fn drop(&mut self) {
+        self.live.store(0, Ordering::Release);
     }
 }
 
@@ -86,6 +161,11 @@ enum State {
 
 struct Slot {
     address: u64,
+    /// The stamp of the last program run that reached the frame's page:
+    /// pinned while it is [`Cache`]'s live stamp. Beside the address a
+    /// hit reads, so a stamp's look costs no cache line more; atomic,
+    /// for a hit stamps under the read lock.
+    pin: AtomicU32,
     state: State,
     block: Block,
 }
@@ -215,6 +295,11 @@ pub struct Cache<S: Storage> {
     hand: AtomicUsize,
     dirty: AtomicUsize,
     unsealed: AtomicUsize,
+    /// The running program's stamp, 0 between runs: frames holding it
+    /// are not evicted.
+    live: AtomicU32,
+    /// The last stamp a run took.
+    stamps: AtomicU32,
     /// Set when the store failed: no frame is written after. A failed
     /// frame write sets it here, whoever's read or flush evicted the
     /// frame, so it is the store's one failure state (DESIGN.md §7).
@@ -276,6 +361,7 @@ impl<S: Storage> Cache<S> {
                 Frame {
                     slot: RwLock::new(Slot {
                         address: 0,
+                        pin: AtomicU32::new(0),
                         state: State::Free,
                         block: [0; BLOCK],
                     }),
@@ -299,6 +385,8 @@ impl<S: Storage> Cache<S> {
             hand: AtomicUsize::new(0),
             dirty: AtomicUsize::new(0),
             unsealed: AtomicUsize::new(0),
+            live: AtomicU32::new(0),
+            stamps: AtomicU32::new(0),
             stopped: AtomicBool::new(false),
         })
     }
@@ -347,6 +435,35 @@ impl<S: Storage> Cache<S> {
         self.unsealed.load(Ordering::Relaxed)
     }
 
+    /// The most distinct pages one program run may reach: half the
+    /// frames, so that with the quarter an open group's unsealed pages
+    /// may pin, a quarter stays for everyone else (DESIGN.md §12).
+    pub fn txn_pages(&self) -> u32 {
+        u32::try_from(self.frames.len() / 2).unwrap_or(u32::MAX)
+    }
+
+    /// Begin the writer's program run: a fresh stamp, live until the
+    /// guard drops. One writer runs one program at a time.
+    pub fn pin(&self) -> Pin<'_> {
+        let mut stamp = self.stamps.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if stamp == 0 {
+            // Once in 2^32 runs: no frame may keep a stamp that comes
+            // round again.
+            for f in &self.frames {
+                let slot = f.slot.read().unwrap_or_else(|e| e.into_inner());
+                slot.pin.store(0, Ordering::Relaxed);
+            }
+            stamp = self.stamps.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        }
+        // Released after any clearing above: a sweep that reads this
+        // stamp sees no frame still holding it from a run long ago.
+        self.live.store(stamp, Ordering::Release);
+        Pin {
+            live: &self.live,
+            stamp,
+        }
+    }
+
     fn shard(&self, address: u64) -> Result<MutexGuard<'_, Table>, Error> {
         self.shards
             .get(shard_of(address))
@@ -391,9 +508,22 @@ impl<S: Storage> Cache<S> {
                     Err(TryLockError::Poisoned(_)) => return Err(Error::Poisoned),
                 };
                 match slot.state {
-                    State::Free => return Ok((i, slot)),
+                    State::Free => {
+                        // A frame freed while a run was live may hold its
+                        // stamp: the page loaded here is not that run's.
+                        *slot.pin.get_mut() = 0;
+                        return Ok((i, slot));
+                    }
                     State::Loading | State::Unsealed => continue,
                     State::Clean | State::Dirty => {}
+                }
+                // Judged under the frame's lock, never before: a run that
+                // began since this sweep did may have stamped the frame,
+                // and the lock orders its stamp, and its start, before
+                // this look.
+                let live = self.live.load(Ordering::Acquire);
+                if live != 0 && slot.pin.load(Ordering::Relaxed) == live {
+                    continue;
                 }
                 if frame.referenced.swap(false, Ordering::Relaxed) {
                     continue;
@@ -408,6 +538,7 @@ impl<S: Storage> Cache<S> {
                 self.shard(slot.address)?.remove(slot.address, i);
                 slot.address = 0;
                 slot.state = State::Free;
+                *slot.pin.get_mut() = 0;
                 return Ok((i, slot));
             }
             std::thread::yield_now();
@@ -448,7 +579,7 @@ impl<S: Storage> Cache<S> {
         &self,
         ptr: Pointer,
         kind: Kind,
-        mut reads: Option<&Reads>,
+        reads: Option<&Reads>,
         f: impl FnOnce(&Block) -> R,
     ) -> Result<R, Error> {
         if ptr.is_null() {
@@ -460,6 +591,8 @@ impl<S: Storage> Cache<S> {
         if ptr.checksum == H128::ZERO {
             return Err(Error::corrupt("unsealed pointer", ptr.address));
         }
+        // A retry after a miss takes no second read.
+        let mut untaken = reads;
         for _ in 0..RETRIES {
             if let Some(i) = self.lookup(ptr.address)? {
                 let frame = self.frame(i)?;
@@ -474,10 +607,16 @@ impl<S: Storage> Cache<S> {
                 if slot.block.get(36) != Some(&(kind as u8)) {
                     return Err(Error::corrupt("block kind", ptr.address));
                 }
+                if let Some(r) = reads {
+                    r.touch(&slot)?;
+                }
                 frame.referenced.store(true, Ordering::Relaxed);
                 return Ok(f(&slot.block));
             }
-            if let Some(r) = reads.take() {
+            // A miss is a page this run has not reached: a pinned frame
+            // stays mapped.
+            if let Some(r) = untaken.take() {
+                r.room()?;
                 r.take()?;
             }
             let (i, mut slot) = self.victim()?;
@@ -499,7 +638,11 @@ impl<S: Storage> Cache<S> {
                 return Err(e);
             }
             slot.state = State::Clean;
-            self.frame(i)?.referenced.store(true, Ordering::Relaxed);
+            let frame = self.frame(i)?;
+            if let Some(r) = reads {
+                r.mark(&slot);
+            }
+            frame.referenced.store(true, Ordering::Relaxed);
             return Ok(f(&slot.block));
         }
         Err(Error::Busy(BUSY_CACHE))
@@ -558,12 +701,26 @@ impl<S: Storage> Cache<S> {
 
     /// Run `f` on the unsealed page at `address`.
     pub fn read_unsealed<R>(&self, address: u64, f: impl FnOnce(&Block) -> R) -> Result<R, Error> {
+        self.read_unsealed_within(address, None, f)
+    }
+
+    /// [`read_unsealed`](Self::read_unsealed), the page counted among
+    /// `reads`' distinct pages: it takes no read, being in memory.
+    pub fn read_unsealed_within<R>(
+        &self,
+        address: u64,
+        reads: Option<&Reads>,
+        f: impl FnOnce(&Block) -> R,
+    ) -> Result<R, Error> {
         let slot = self
             .unsealed_frame(address)?
             .slot
             .read()
             .map_err(|_| Error::Poisoned)?;
         Self::check_unsealed(&slot, address)?;
+        if let Some(r) = reads {
+            r.touch(&slot)?;
+        }
         Ok(f(&slot.block))
     }
 
@@ -697,6 +854,22 @@ impl<S: Storage> Cache<S> {
             let s = f.slot.read().unwrap_or_else(|e| e.into_inner());
             s.address == address && matches!(s.state, State::Dirty | State::Unsealed)
         })
+    }
+
+    /// Frames the running program has pinned: none between runs.
+    #[cfg(test)]
+    pub(crate) fn pinned(&self) -> usize {
+        let live = self.live.load(Ordering::Relaxed);
+        if live == 0 {
+            return 0;
+        }
+        self.frames
+            .iter()
+            .filter(|f| {
+                let s = f.slot.read().unwrap_or_else(|e| e.into_inner());
+                s.state != State::Free && s.pin.load(Ordering::Relaxed) == live
+            })
+            .count()
     }
 
     /// Frames holding `address`, in any state but free.
@@ -895,6 +1068,166 @@ pub(crate) mod tests {
         ));
     }
 
+    /// A program run's pins: a page it reached is not evicted while the
+    /// run lives, whoever misses; it counts once however often it is
+    /// read; one past the bound is refused before it is read, and
+    /// before a storage read is taken; and once the run ends every frame
+    /// is evictable again.
+    #[test]
+    fn a_run_pins_the_pages_it_reaches_until_it_ends() {
+        let s = storage(64);
+        let mut ptrs = Vec::new();
+        for a in 1..=12u64 {
+            let (b, p) = sealed(a, a * 7);
+            write_block(&s, &b).unwrap();
+            ptrs.push(p);
+        }
+        let cache = Cache::small(&s, 8).unwrap();
+        let io = || s.stats().unwrap().reads;
+        {
+            let pin = cache.pin();
+            let reads = Reads::pinned(5, &pin, 4);
+            for p in &ptrs[..4] {
+                cache
+                    .read_within(*p, Kind::Bitmap, Some(&reads), tag)
+                    .unwrap();
+            }
+            cache
+                .read_within(ptrs[0], Kind::Bitmap, Some(&reads), tag)
+                .unwrap();
+            assert_eq!((reads.pages(), reads.left(), cache.pinned()), (4, 1, 4));
+            // The fifth page: refused unread, its storage read untaken.
+            let before = io();
+            assert_eq!(
+                cache.read_within(ptrs[4], Kind::Bitmap, Some(&reads), tag),
+                Err(Error::Footprint)
+            );
+            assert_eq!((io(), reads.left(), reads.pages()), (before, 1, 4));
+            // Readers sweep the other four frames over and over: the
+            // run's four stay, and reading them again reads nothing.
+            for _ in 0..3 {
+                for p in &ptrs[4..] {
+                    cache.read(*p, Kind::Bitmap, tag).unwrap();
+                }
+            }
+            let before = io();
+            for p in &ptrs[..4] {
+                cache
+                    .read_within(*p, Kind::Bitmap, Some(&reads), tag)
+                    .unwrap();
+            }
+            assert_eq!(io(), before);
+        }
+        assert_eq!(cache.pinned(), 0);
+        // Ended: the same sweep evicts them.
+        for _ in 0..3 {
+            for p in &ptrs[4..] {
+                cache.read(*p, Kind::Bitmap, tag).unwrap();
+            }
+        }
+        let before = io();
+        cache.read(ptrs[0], Kind::Bitmap, tag).unwrap();
+        assert_eq!(io(), before + 1);
+        // A run pinning every frame leaves a reader's miss nothing to
+        // evict, `Busy`, until it ends.
+        {
+            let pin = cache.pin();
+            let reads = Reads::pinned(u64::MAX, &pin, 8);
+            for p in &ptrs[..8] {
+                cache
+                    .read_within(*p, Kind::Bitmap, Some(&reads), tag)
+                    .unwrap();
+            }
+            assert_eq!(cache.pinned(), 8);
+            assert_eq!(
+                cache.read(ptrs[8], Kind::Bitmap, tag),
+                Err(Error::Busy(BUSY_CACHE))
+            );
+        }
+        assert_eq!(cache.read(ptrs[8], Kind::Bitmap, tag).unwrap(), 9 * 7);
+        // Reads that do not pin count nothing and refuse nothing.
+        let plain = Reads::new(u64::MAX);
+        for p in &ptrs {
+            cache
+                .read_within(*p, Kind::Bitmap, Some(&plain), tag)
+                .unwrap();
+        }
+        assert_eq!((plain.pages(), cache.pinned()), (0, 0));
+    }
+
+    /// A run's unsealed pages count among its distinct pages once each,
+    /// taking no storage read.
+    #[test]
+    fn a_run_counts_the_unsealed_pages_it_reads() {
+        let s = storage(16);
+        let cache = Cache::small(&s, 8).unwrap();
+        for a in 1..=3u64 {
+            let mut b = [0u8; BLOCK];
+            Header::new(Kind::Leaf, a, 1).encode(&mut b);
+            cache.install(a, &b).unwrap();
+        }
+        let pin = cache.pin();
+        let reads = Reads::pinned(0, &pin, 2);
+        for a in [1, 2, 1, 2] {
+            cache.read_unsealed_within(a, Some(&reads), |_| ()).unwrap();
+        }
+        assert_eq!(reads.pages(), 2);
+        assert_eq!(
+            cache.read_unsealed_within(3, Some(&reads), |_| ()),
+            Err(Error::Footprint)
+        );
+    }
+
+    /// Once in 2^32 runs the stamp comes round: every frame's stamp is
+    /// cleared first, so a frame an old run stamped is counted again.
+    #[test]
+    fn a_stamp_that_comes_round_finds_no_frame_holding_it() {
+        let s = storage(16);
+        let (b, p) = sealed(1, 7);
+        write_block(&s, &b).unwrap();
+        let cache = Cache::small(&s, 8).unwrap();
+        cache.read(p, Kind::Bitmap, tag).unwrap();
+        // An old run's stamp 1 on the frame, and the counter at its end.
+        for f in &cache.frames {
+            f.slot.read().unwrap().pin.store(1, Ordering::Relaxed);
+        }
+        cache.stamps.store(u32::MAX - 1, Ordering::Relaxed);
+        drop(cache.pin());
+        let pin = cache.pin();
+        assert_eq!(pin.stamp, 1);
+        let reads = Reads::pinned(u64::MAX, &pin, 8);
+        cache
+            .read_within(p, Kind::Bitmap, Some(&reads), tag)
+            .unwrap();
+        assert_eq!(reads.pages(), 1);
+    }
+
+    /// A frame freed while a run is live, its page forgotten, holds the
+    /// run's stamp no longer once another page loads into it: the run
+    /// reaching that page counts it.
+    #[test]
+    fn a_frame_freed_under_a_live_run_carries_no_stamp_to_its_next_page() {
+        let s = storage(16);
+        let (ba, pa) = sealed(1, 1);
+        let (bb, pb) = sealed(2, 2);
+        write_block(&s, &ba).unwrap();
+        write_block(&s, &bb).unwrap();
+        let cache = Cache::small(&s, 1).unwrap();
+        let pin = cache.pin();
+        let reads = Reads::pinned(u64::MAX, &pin, 8);
+        cache
+            .read_within(pa, Kind::Bitmap, Some(&reads), tag)
+            .unwrap();
+        assert_eq!(reads.pages(), 1);
+        cache.forget(pa.address).unwrap();
+        // Another's read loads the other page into the one frame.
+        assert_eq!(cache.read(pb, Kind::Bitmap, tag).unwrap(), pb.address);
+        cache
+            .read_within(pb, Kind::Bitmap, Some(&reads), tag)
+            .unwrap();
+        assert_eq!(reads.pages(), 2);
+    }
+
     #[test]
     fn writer_pages_pin_seal_and_write_back() {
         let s = storage(64);
@@ -950,6 +1283,81 @@ pub(crate) mod tests {
         assert_eq!(cache.frames_holding(2), 0);
         assert!(cache.discard(2).is_err());
         assert_eq!(cache.unsealed(), 0);
+    }
+
+    /// Readers sweeping for victims while the writer starts, runs and
+    /// ends pinned runs evict none of a live run's pages: each run reads
+    /// its pages again and again without a storage read, and counts each
+    /// once. A sweep that judged the live stamp before it took a frame's
+    /// lock, from before the run began, could evict one the run had
+    /// stamped since.
+    #[test]
+    fn readers_sweeping_beside_runs_evict_no_pinned_page() {
+        use std::sync::atomic::AtomicBool;
+        let s = storage(96);
+        let mut ptrs = Vec::new();
+        for a in 1..90u64 {
+            let (b, p) = sealed(a, a);
+            write_block(&s, &b).unwrap();
+            ptrs.push(p);
+        }
+        let cache = Cache::small(&s, 16).unwrap();
+        let (mine, theirs) = ptrs.split_at(6);
+        let done = AtomicBool::new(false);
+        let (mut runs, mut evicted) = (0u32, 0u32);
+        std::thread::scope(|scope| {
+            for t in 0..4u64 {
+                let (cache, theirs, done) = (&cache, theirs, &done);
+                scope.spawn(move || {
+                    let mut rng = Rng::new(t + 40);
+                    while !done.load(Ordering::Relaxed) {
+                        let p = theirs[rng.below(theirs.len() as u64) as usize];
+                        match cache.read(p, Kind::Bitmap, tag) {
+                            Ok(v) => assert_eq!(v, p.address),
+                            Err(e) => assert!(matches!(e, Error::Busy(_)), "{e}"),
+                        }
+                    }
+                });
+            }
+            for _ in 0..100_000 {
+                let pin = cache.pin();
+                let reads = Reads::pinned(u64::MAX, &pin, mine.len() as u32);
+                let first = mine.iter().try_for_each(|p| {
+                    cache
+                        .read_within(*p, Kind::Bitmap, Some(&reads), tag)
+                        .map(drop)
+                });
+                if let Err(e) = first {
+                    // No frame free of the readers' locks: not this test's.
+                    assert!(matches!(e, Error::Busy(_)), "{e}");
+                    continue;
+                }
+                runs += 1;
+                let left = reads.left();
+                for _ in 0..4 {
+                    std::thread::yield_now();
+                    for p in mine {
+                        // Every page pinned: a hit, never Busy.
+                        match cache.read_within(*p, Kind::Bitmap, Some(&reads), tag) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                assert!(matches!(e, Error::Footprint), "{e}");
+                                evicted += 1;
+                            }
+                        }
+                    }
+                }
+                if reads.left() != left {
+                    evicted += 1;
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert!(runs > 1_000, "{runs} runs");
+        assert_eq!(
+            evicted, 0,
+            "{evicted} evictions of a live run's pages in {runs} runs"
+        );
     }
 
     #[test]

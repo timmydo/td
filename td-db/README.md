@@ -544,7 +544,7 @@ file, naming the line, and `serve` exits 2.
 | --- | --- | --- | --- |
 | `connections` | 128 | 1 to 508 | Connection slots, one thread each, shared by every role's clients. The admin socket has two more of its own. |
 | `executors` | the smaller of `connections` and 16 | 1 to `connections` | Query executors shared by all roles. A query finding none free waits up to 100 ms within its deadline, then is answered `Busy`. |
-| `cache-frames` | 8192 (64 MiB) | 1,024 to 4,194,304 | Page cache frames, 8 KiB each plus bookkeeping (8,280 bytes in all). |
+| `cache-frames` | 8192 (64 MiB) | 1,024 to 4,194,304 | Page cache frames, 8 KiB each plus bookkeeping (8,280 bytes in all); half of them are the distinct pages one transaction may read (`txn_pages`). |
 | `snapshot-max-ms` | 30000 | 1 to 300,000 | The oldest a `Begin` snapshot may get; a longer `max_age_ms` is cut to it. |
 | `statement-deadline-ms` | 5000 | 1 to 30,000 | A query's deadline, from its request's last byte. |
 | `blob-max` | 67108864 (64 MiB) | 1 to 1,073,741,824 | The largest blob an upload may declare; larger is `TooLarge`. |
@@ -994,8 +994,10 @@ An `Aborted { reason, call }` names the call that stopped. Its
 `AbortReason` is `Constraint(code)` (a `require ... else` code, or 0
 for a key, check, foreign key or overflow), `Budget` (a run-time bound),
 `Deadline`, `Space` (the store is full), `Invalid`, `Expired`,
-`Abandoned`, `Mismatch` (another operation holds that id) or
-`EpochChanged`.
+`Abandoned`, `Mismatch` (another operation holds that id),
+`EpochChanged` or `Footprint` (the program read more distinct pages
+than `Ready`'s `limits.txn_pages`, half the server's cache; sent again
+unchanged it ends the same way).
 
 ### Uploads and blobs
 
@@ -1839,10 +1841,13 @@ the quick start's 32 connections and 2,048 cache frames, 74,823,463.
 The main levers are `connections` (each slot has about 821 KiB of
 buffers and a 1 MiB thread stack) and `cache-frames` (8,280 bytes each).
 A transaction stopped `Aborted(Budget)` by its 256 storage reads leaves
-what it read cached, so sending it again gets further, but only while
-the pages it reads fit the cache: one reading more pages than
-`cache-frames` holds can abort at every send (§12, the resend contract).
-Size the cache above the pages your largest transaction reads.
+what it read cached, so sending it again gets further. One whose
+program reads more distinct pages than half of `cache-frames`, the
+`txn_pages` that `Ready`'s limits report, is `Aborted(Footprint)`
+instead, at that page and at every send after: send a smaller
+transaction, or serve it with a larger cache (§12, the resend
+contract). Size the cache at twice the pages your largest transaction
+reads.
 The free set is sized at start for `max-size`: 96 KiB for each GiB of
 it, 6 MiB at the default 64 GiB and 96 MiB at the 1 TiB ceiling, of
 which the part past the store's size is touched only as the store

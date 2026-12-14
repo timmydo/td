@@ -231,6 +231,10 @@ pub enum Abort {
     Constraint { call: u16, code: u16 },
     /// A run-time bound (DESIGN.md §12) stopped call `call`.
     Budget { call: u16 },
+    /// The program reached more distinct pages than half the cache's
+    /// frames at call `call` (DESIGN.md §12): at this cache size it can
+    /// never commit, so it is not to be sent again as it is.
+    Footprint { call: u16 },
     /// The program was compiled for another schema than the store's
     /// (DESIGN.md §15): an activation committed since its caller
     /// bound it.
@@ -762,6 +766,8 @@ pub struct Engine<'d, S: Storage + Copy, C: Clock> {
     /// one for a get's: a value in overflow pages is read whole.
     values: Vec<u8>,
     run: RunState,
+    /// The distinct pages the last first run reached.
+    pages: u32,
     /// What each member of a discarded group wrote and answered, to
     /// hold its re-application to.
     reapplied: [H128; GROUP_MAX],
@@ -1003,6 +1009,7 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
             },
             values: td_alloc::filled_vec(admission, (MAX_CURSORS + 1) * VALUE_MAX, 0)?,
             run: RunState::new(),
+            pages: 0,
             reapplied: [H128::ZERO; GROUP_MAX],
             txn_changed: false,
             txn_leave: Leave::None,
@@ -1156,6 +1163,13 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
 
     pub fn cache(&self) -> &'d Cache<S> {
         self.cache
+    }
+
+    /// The distinct pages the last program's first run reached, up to
+    /// its stop (DESIGN.md §12): what a client measures a shape's
+    /// footprint by, against [`Cache::txn_pages`].
+    pub fn pages(&self) -> u32 {
+        self.pages
     }
 
     /// What readers share; snapshots taken from it outlive no borrow of
@@ -1835,8 +1849,9 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
     }
 
     /// Run `t`'s program from scratch into the write set. On the first
-    /// pass the deadline and the storage reads bind; a re-run, of what
-    /// passed once, is held to the deterministic bounds alone.
+    /// pass the deadline, the storage reads and the distinct pages bind,
+    /// those pages pinned while it runs; a re-run, of what passed once,
+    /// is held to the deterministic bounds alone.
     fn run_program(
         &mut self,
         t: &TxnRequest<'_>,
@@ -1850,11 +1865,18 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         for c in self.cursors.iter_mut() {
             c.id = 0;
         }
+        // Dropped on every way the run ends, unwinding included: its
+        // frames are evictable again once it returns.
+        let pin = first.then(|| self.cache.pin());
+        let reads = match &pin {
+            Some(pin) => Reads::pinned(MAX_READS, pin, self.cache.txn_pages()),
+            None => Reads::unlimited(),
+        };
         self.run = RunState {
             now_ms: now,
             commit_seq: seq,
             deadline_ns: if first { t.deadline_ns } else { u64::MAX },
-            reads: Reads::new(if first { MAX_READS } else { u64::MAX }),
+            reads,
             answer: i,
             trees: self.trees,
             next_cursor: self.run.next_cursor,
@@ -1865,8 +1887,12 @@ impl<'d, S: Storage + Copy, C: Clock> Engine<'d, S, C> {
         for c in self.cursors.iter_mut() {
             c.id = 0;
         }
+        if first {
+            self.pages = self.run.reads.pages();
+        }
         // Directory loads outside the program are the engine's own.
         self.run.reads = Reads::unlimited();
+        drop(pin);
         match self.run.stop.or(r.err()) {
             None => Ok(()),
             Some(s) => Err(self.halt(s)),
@@ -4551,10 +4577,14 @@ impl<S: Storage + Copy, C: Clock> Engine<'_, S, C> {
         Ok(())
     }
 
-    /// Stop the transaction: a bound is its `Budget` abort.
+    /// Stop the transaction: a bound is its `Budget` abort, the cache's
+    /// its `Footprint`.
     fn halt(&mut self, s: Stop) -> Stop {
         let s = match s {
             Stop::Error(Error::Budget) => Stop::Abort(Abort::Budget {
+                call: self.run.call,
+            }),
+            Stop::Error(Error::Footprint) => Stop::Abort(Abort::Footprint {
                 call: self.run.call,
             }),
             s => s,
@@ -14178,19 +14208,143 @@ mod tests {
         assert!(matches!(o, Outcome::Committed(_)), "{o:?}");
         let rest = reads() - before;
         assert!(rest > 0 && rest < MAX_READS, "{rest}");
-        // The directory's pages, which open read, evicted by a scan of
-        // more leaves than frames: the program's loads of them count.
+        assert_eq!(e.cache().pinned(), 0);
+        // Past half the frames the same scan is refused `Footprint` at
+        // its 69th page, before its 256 reads; sent again it reads
+        // nothing, the pages it reached still cached, and is refused at
+        // the same page.
         drop(e);
         let db = new_db(&s, MIN_ENGINE_FRAMES, &clock);
         let (mut e, _) = Engine::open(&db).unwrap();
         assert_eq!(rows(&e, 16).len(), 400);
-        let t = with(&e, &p);
-        let before = reads();
-        assert_eq!(
-            one(&mut e, Request::Txn(t)),
-            Outcome::Aborted(Abort::Budget { call: 1 })
-        );
-        assert_eq!(reads() - before, MAX_READS);
+        let half = (MIN_ENGINE_FRAMES / 2) as u32;
+        for send in 0..2 {
+            let t = with(&e, &p);
+            let before = reads();
+            assert_eq!(
+                one(&mut e, Request::Txn(t)),
+                Outcome::Aborted(Abort::Footprint { call: 1 })
+            );
+            assert_eq!(e.pages(), half);
+            let read = reads() - before;
+            if send == 0 {
+                assert!(read > 0 && read <= u64::from(half), "{read}");
+            } else {
+                assert_eq!(read, 0);
+            }
+            assert_eq!(e.cache().pinned(), 0);
+        }
+    }
+
+    /// Rows of a leaf each, `leaves` of them in tree 16, written through
+    /// a cache of 2,048 frames and checkpointed.
+    fn leaf_rows(s: &SimStorage, clock: &SimClock, leaves: u32, size: u64) {
+        let db = new_db(s, 2048, clock);
+        let mut e = Engine::create(&db, &options(size)).unwrap();
+        let mut model = new_model();
+        commit_one(&mut e, &mut model, vec![O::New(16, 0)]);
+        for k in (0..leaves).step_by(20) {
+            commit_one(
+                &mut e,
+                &mut model,
+                puts(16, k..(k + 20).min(leaves), 3900, 1),
+            );
+            if e.needs_checkpoint() {
+                e.checkpoint().unwrap();
+            }
+        }
+        e.checkpoint().unwrap();
+    }
+
+    /// The resend contract (DESIGN.md §12) past the frames: a program
+    /// reading 1,400 leaves through 1,024 frames, which once aborted
+    /// `Budget` at every send, each send's last reads evicting its
+    /// first, is refused `Footprint` as soon as a send reaches its
+    /// 513th page, and at every send after; it is never sent for ever.
+    #[test]
+    fn a_program_past_the_frames_is_refused_not_resent_for_ever() {
+        let s = SimStorage::new(0, 48 << 20, 91).unwrap();
+        let clock = SimClock::new(1);
+        leaf_rows(&s, &clock, 1_400, 40 << 20);
+        let db = new_db(&s, 1_024, &clock);
+        let (mut e, _) = Engine::open(&db).unwrap();
+        assert_eq!(e.cache().txn_pages(), 512);
+        let keys: Vec<Vec<u8>> = (0..1_400).map(row_key).collect();
+        let p = Prog(|tx: &mut Tx<'_>| {
+            tx.set_call(1);
+            for k in &keys {
+                tx.get(16, k, |_| ())?;
+            }
+            Ok(())
+        });
+        let mut sends = Vec::new();
+        let mut pages = Vec::new();
+        for _ in 0..6 {
+            let t = with(&e, &p);
+            sends.push(one(&mut e, Request::Txn(t)));
+            pages.push(e.pages());
+            assert_eq!(e.cache().pinned(), 0);
+        }
+        let budget = Outcome::Aborted(Abort::Budget { call: 1 });
+        let refused = Outcome::Aborted(Abort::Footprint { call: 1 });
+        // The first send's 256 reads, beside the directory's pages open
+        // left cached; the second reads past them and stops at the
+        // 513th page.
+        assert_eq!(sends, [budget, refused, refused, refused, refused, refused]);
+        assert!((257..512).contains(&pages[0]), "{pages:?}");
+        assert!(pages[1..].iter().all(|&p| p == 512), "{pages:?}");
+    }
+
+    /// The bound's edge: a program reaching exactly half the frames runs
+    /// to its end, and with one frame fewer is refused `Footprint` at
+    /// that page, before reading it, the same at each send.
+    #[test]
+    fn the_footprint_bound_admits_half_the_frames_and_not_a_page_more() {
+        let s = SimStorage::new(0, 16 << 20, 92).unwrap();
+        let clock = SimClock::new(1);
+        leaf_rows(&s, &clock, 200, 12 << 20);
+        let keys: Vec<Vec<u8>> = (0..200).map(row_key).collect();
+        // It reads every row, then aborts: nothing applied, so each open
+        // finds the same pages.
+        let p = Prog(|tx: &mut Tx<'_>| {
+            tx.set_call(1);
+            for k in &keys {
+                tx.get(16, k, |_| ())?;
+            }
+            tx.set_call(2);
+            Err(Stop::Abort(Abort::Constraint { call: 2, code: 7 }))
+        });
+        let done = Outcome::Aborted(Abort::Constraint { call: 2, code: 7 });
+        let pages = {
+            let db = new_db(&s, 2048, &clock);
+            let (mut e, _) = Engine::open(&db).unwrap();
+            assert_eq!(once(&mut e, &p), done);
+            e.pages()
+        };
+        // The leaves, their tree's root and inner pages, and the
+        // directory's: fewer than a send's reads.
+        assert!(pages > 200 && u64::from(pages) < MAX_READS, "{pages}");
+        let reads = || s.stats().unwrap().reads;
+        let at = 2 * pages as usize;
+        for (frames, end, reached) in [
+            (at, done, pages),
+            (
+                at - 1,
+                Outcome::Aborted(Abort::Footprint { call: 1 }),
+                pages - 1,
+            ),
+        ] {
+            let db = new_db(&s, frames, &clock);
+            let (mut e, _) = Engine::open(&db).unwrap();
+            assert_eq!(e.cache().txn_pages(), (frames / 2) as u32);
+            for send in 0..2 {
+                let before = reads();
+                assert_eq!(once(&mut e, &p), end, "{frames} frames, send {send}");
+                assert_eq!(e.pages(), reached, "{frames} frames, send {send}");
+                assert!(reads() - before <= u64::from(reached));
+                assert_eq!(e.cache().pinned(), 0);
+            }
+        }
     }
 
     /// A program must be deterministic: a group re-applied after a
@@ -14809,12 +14963,17 @@ mod tests {
             }
             Ok(())
         });
-        let read = Prog(|tx: &mut Tx<'_>| {
-            for k in (0..480u32).step_by(2) {
-                tx.get(18, &row_key(k), |_| ())?;
-            }
-            Ok(())
-        });
+        // Four members read its 240 leaves, 60 each: one program may
+        // reach at most half the cache's pages (`Footprint`).
+        let quarter = |q: u32| {
+            Prog(move |tx: &mut Tx<'_>| {
+                for k in (q * 120..(q + 1) * 120).step_by(2) {
+                    tx.get(18, &row_key(k), |_| ())?;
+                }
+                Ok(())
+            })
+        };
+        let reads = [quarter(0), quarter(1), quarter(2), quarter(3)];
         // Puts that would pin past half the cache: refused part way.
         let pin = Prog(|tx: &mut Tx<'_>| {
             for k in 0..400u32 {
@@ -14826,16 +14985,19 @@ mod tests {
         let o = e
             .run_group(&[
                 Request::Txn(with(&e, &big)),
-                Request::Txn(with(&e, &read)),
+                Request::Txn(with(&e, &reads[0])),
+                Request::Txn(with(&e, &reads[1])),
+                Request::Txn(with(&e, &reads[2])),
+                Request::Txn(with(&e, &reads[3])),
                 Request::Txn(with(&e, &pin)),
             ])
             .unwrap();
         let r = o.results().to_vec();
         assert!(
-            matches!(r[..2], [Outcome::Committed(_), Outcome::Committed(_)]),
+            r[..5].iter().all(|o| matches!(o, Outcome::Committed(_))),
             "{r:?}"
         );
-        assert!(!matches!(r[2], Outcome::Committed(_)), "{r:?}");
+        assert!(!matches!(r[5], Outcome::Committed(_)), "{r:?}");
         assert_eq!(e.discards, 1);
         // One group, one sync, and no block written twice before it.
         assert_eq!(s.stats().unwrap().syncs, syncs + 1);

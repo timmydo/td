@@ -978,6 +978,7 @@ fn hello(
             statement_deadline_ms: hub.cfg.statement_deadline_ms,
             txn_deadline_max_ms: TXN_DEADLINE_MAX_MS,
             idle_ms,
+            txn_pages: hub.db.cache().txn_pages(),
         },
     });
     if admin {
