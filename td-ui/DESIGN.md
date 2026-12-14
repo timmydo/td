@@ -4904,9 +4904,12 @@ a program drawing no bold or italic glyph needs; one that draws them
 td-term reads them as its own face.
 A program calls `load_or_note` at startup with the value of
 `TD_UI_FACE`, which it reads as it reads the Wayland endpoint's
-variables: `bitmap` keeps it on Unifont without reading anything;
-otherwise, on any failure it says once on standard error that the
-program draws with Unifont and to run `./install-fonts`, and the program
+variables. The no_std `td_widgets::pinned::load` applies that choice to
+the regular, styled, terminal and prose loaders. With `bitmap` it calls
+neither the directory lookup nor the reporter. A failed outline load reports the
+Unifont fallback once on standard error. A failed proportional load
+reports that prose draws on the cell, which may still use the outline
+monospace face. Both messages suggest `./install-fonts` and the program
 starts. In-process tests and still-image previews never load it. The
 face reaches a window only when handed to it (`window::run`'s typeface,
 `Window::with_typeface`), so every in-process oracle and `--preview`

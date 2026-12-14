@@ -17,6 +17,7 @@
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
+use td_widgets::pinned;
 
 use crate::atlas::Style;
 use crate::face::{Face, Sizing};
@@ -25,6 +26,14 @@ use crate::face_file::{self, Family, Place, BOLD, BOLD_ITALIC, INSTALL_HINT, ITA
 use crate::prose::Faces;
 use crate::raster::TextFamily;
 use crate::typeface::Typeface;
+
+fn outline<T>(
+    program: &str,
+    setting: Option<&OsStr>,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Option<T> {
+    pinned::load(face_file::wanted(setting), read, |why| note(program, why))
+}
 
 /// The embedded face, parsed once per process, for every frame the seam
 /// paints.
@@ -85,7 +94,15 @@ pub fn load_styled_in(places: &[Place]) -> Result<Typeface, String> {
 /// face refused, as `styles_or_note` says, so the program's styled text
 /// never draws upright in an outline face beside a bitmap fallback.
 pub fn load_styled_or_note(program: &str, setting: Option<&OsStr>) -> Option<Typeface> {
-    load_styled_in_or_note(&face_file::host_places(), program, setting)
+    load_styled_with(program, setting, face_file::host_places)
+}
+
+fn load_styled_with(
+    program: &str,
+    setting: Option<&OsStr>,
+    places: impl FnOnce() -> Vec<Place>,
+) -> Option<Typeface> {
+    outline(program, setting, || load_styled_in(&places()))
 }
 
 /// `load_styled_or_note` from `places`.
@@ -94,12 +111,7 @@ pub fn load_styled_in_or_note(
     program: &str,
     setting: Option<&OsStr>,
 ) -> Option<Typeface> {
-    if !face_file::wanted(setting) {
-        return None;
-    }
-    load_styled_in(places)
-        .map_err(|why| note(program, &why))
-        .ok()
+    outline(program, setting, || load_styled_in(places))
 }
 
 /// `load`, or a line on standard error naming `program`, why it draws
@@ -107,10 +119,7 @@ pub fn load_styled_in_or_note(
 /// write is ignored, never a panic. A `setting` of `bitmap` asks for the
 /// bitmap face: nothing is read and nothing is said.
 pub fn load_or_note(program: &str, setting: Option<&OsStr>) -> Option<Typeface> {
-    if !face_file::wanted(setting) {
-        return None;
-    }
-    load_in_or_note(&face_file::host_places(), program, setting)
+    outline(program, setting, load)
 }
 
 /// `load_or_note` from `places`.
@@ -119,10 +128,7 @@ pub fn load_in_or_note(
     program: &str,
     setting: Option<&OsStr>,
 ) -> Option<Typeface> {
-    if !face_file::wanted(setting) {
-        return None;
-    }
-    load_in(places).map_err(|why| note(program, &why)).ok()
+    outline(program, setting, || load_in(places))
 }
 
 /// The pinned face's four styles from `dir`, sized as `sizing` asks; a
@@ -171,10 +177,9 @@ pub fn styles_in(places: &[Place], sizing: Sizing) -> Result<Face, String> {
 /// terminal draws in Unifont rather than in a face that cannot draw every
 /// rendition.
 pub fn styles_or_note(program: &str, sizing: Sizing, setting: Option<&OsStr>) -> Option<Face> {
-    if !face_file::wanted(setting) {
-        return None;
-    }
-    styles_in_or_note(&face_file::host_places(), program, sizing, setting)
+    outline(program, setting, || {
+        styles_in(&face_file::host_places(), sizing)
+    })
 }
 
 /// `styles_or_note` from `places`.
@@ -184,12 +189,7 @@ pub fn styles_in_or_note(
     sizing: Sizing,
     setting: Option<&OsStr>,
 ) -> Option<Face> {
-    if !face_file::wanted(setting) {
-        return None;
-    }
-    styles_in(places, sizing)
-        .map_err(|why| note(program, &why))
-        .ok()
+    outline(program, setting, || styles_in(places, sizing))
 }
 
 /// Noto Sans and Noto Serif, four styles each, as `prose::Faces`: each
@@ -238,10 +238,9 @@ pub fn prose_or_note(
     setting: Option<&OsStr>,
     mono: Option<&Typeface>,
 ) -> Option<Faces> {
-    if !face_file::wanted(setting) {
-        return None;
-    }
-    prose_in_or_note(&Family::SANS.host_places(), program, setting, mono)
+    prose_with(program, setting, mono, || {
+        prose_in(&Family::SANS.host_places())
+    })
 }
 
 /// `prose_or_note` from `places`.
@@ -251,12 +250,18 @@ pub fn prose_in_or_note(
     setting: Option<&OsStr>,
     mono: Option<&Typeface>,
 ) -> Option<Faces> {
-    if !face_file::wanted(setting) {
-        return None;
-    }
-    let faces = prose_in(places)
-        .map_err(|why| note_prose(program, &why))
-        .ok()?;
+    prose_with(program, setting, mono, || prose_in(places))
+}
+
+fn prose_with(
+    program: &str,
+    setting: Option<&OsStr>,
+    mono: Option<&Typeface>,
+    read: impl FnOnce() -> Result<Faces, String>,
+) -> Option<Faces> {
+    let faces = pinned::load(face_file::wanted(setting), read, |why| {
+        note_prose(program, why)
+    })?;
     let Some(mono) = mono else {
         return Some(faces);
     };
@@ -273,18 +278,9 @@ pub fn prose_in_or_note(
     }
 }
 
-fn reason(why: &str) -> &str {
-    if why.is_empty() {
-        "font storage refused"
-    } else {
-        why
-    }
-}
-
 /// The one line a program whose prose draws on the cell for want of the
 /// proportional faces says; a failed write is ignored.
 fn note_prose(program: &str, why: &str) {
-    let why = reason(why);
     let _ = writeln!(
         std::io::stderr(),
         "{program}: proportional faces unavailable ({why}); prose draws on the cell: {INSTALL_HINT}"
@@ -294,9 +290,24 @@ fn note_prose(program: &str, why: &str) {
 /// The one line a program that draws with Unifont for want of the face
 /// says; a failed write is ignored.
 fn note(program: &str, why: &str) {
-    let why = reason(why);
     let _ = writeln!(
         std::io::stderr(),
         "{program}: outline face unavailable ({why}); using Unifont: {INSTALL_HINT}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn styled_bitmap_skips_host_places() {
+        let mut lookups = 0;
+        let face = load_styled_with("test", Some(OsStr::new("bitmap")), || {
+            lookups += 1;
+            Vec::new()
+        });
+        assert!(face.is_none());
+        assert_eq!(lookups, 0);
+    }
 }

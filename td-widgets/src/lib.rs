@@ -48,6 +48,7 @@ pub mod menus;
 pub mod messages;
 pub mod open;
 pub mod outbox;
+pub mod pinned;
 pub mod pointer;
 pub mod present;
 pub mod prose;
