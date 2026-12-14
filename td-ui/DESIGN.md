@@ -1811,6 +1811,10 @@ and the packed RGB body from the original XRGB storage.
   wait; an event whose right has not arrived is parked in wire order,
   capping the wait by its remaining write deadline, and the consumer's
   `descriptor_wait` is told each turn it waits.
+- `td-widgets::client::Toplevel` stages the last complete toplevel
+  configure. Only a complete surface configure applies its activation
+  and consumes its size. A serial with no proposal keeps activation
+  unchanged and supplies no size.
 - The no_std `td-widgets::client::Globals` table validates a complete
   registry announcement before copying the name or adding an entry.
   It keeps up to `GLOBALS` entries in numeric order. The client reserves

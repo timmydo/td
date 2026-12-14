@@ -515,6 +515,24 @@ fn release_before_done_still_waits_and_matching_buffer_is_reused() {
 }
 
 #[test]
+fn malformed_configures_do_not_publish_or_replace_pending_state() {
+    let (mut p, _peer) = fixture();
+    let mut send = |object, words: &[u32]| p.client.handle(&message(object, 0, words), 0);
+    send(TOPLEVEL, &[300, 120, 4, 4]).unwrap();
+    assert!(send(TOPLEVEL, &[1, 2, 0, 9]).is_err());
+    assert!(send(XDG_SURFACE, &[88, 99]).is_err());
+    assert!(!p.client.activated());
+    assert!(matches!(
+        p.client.handle(&message(XDG_SURFACE, 0, &[89]), 0),
+        Ok(Handled::Configure {
+            size: Some((300, 120)),
+            serial: 89
+        })
+    ));
+    assert!(p.client.activated());
+}
+
+#[test]
 fn invalid_events_are_errors_and_ids_wait_for_delete() {
     let (mut p, peer) = fixture();
     drain(&peer);

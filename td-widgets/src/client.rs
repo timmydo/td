@@ -1,4 +1,4 @@
-//! Wayland object lifetimes, registry and keyboard events.
+//! Wayland object lifetimes, registry, configure and keyboard events.
 
 use crate::data::Board;
 use crate::wire::{Cursor, Message};
@@ -179,6 +179,72 @@ impl<T: Tag> Objects<T> {
         }
         *slot = Kind::Free;
         Ok(())
+    }
+}
+
+/// Latest complete toplevel proposal and the last applied activation state.
+#[derive(Debug, Default)]
+pub struct Toplevel {
+    pending: Option<Proposal>,
+    activated: bool,
+}
+
+#[derive(Debug)]
+struct Proposal {
+    size: (i32, i32),
+    activated: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Configure {
+    pub size: Option<(i32, i32)>,
+    pub serial: u32,
+}
+
+impl Toplevel {
+    pub fn activated(&self) -> bool {
+        self.activated
+    }
+
+    /// Stage xdg_toplevel.configure. A later complete proposal replaces it.
+    pub fn stage_in(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        payload: &[u8],
+    ) -> Result<(), String> {
+        const ACTIVATED: u32 = 4;
+        let mut cursor = Cursor::new_in(admission, payload);
+        let width = cursor.i32()?;
+        let height = cursor.i32()?;
+        let length = cursor.u32()?;
+        if width < 0 || height < 0 || length > 256 || length % 4 != 0 {
+            return Err(
+                td_alloc::string_in(admission, "invalid toplevel configure").unwrap_or_default()
+            );
+        }
+        let states = cursor.words(length as usize / 4)?;
+        cursor.finish()?;
+        self.pending = Some(Proposal {
+            size: (width, height),
+            activated: states.contains(&ACTIVATED.to_ne_bytes()),
+        });
+        Ok(())
+    }
+
+    /// Only a complete xdg_surface.configure consumes the pending size.
+    pub fn apply_in(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        payload: &[u8],
+    ) -> Result<Configure, String> {
+        let mut cursor = Cursor::new_in(admission, payload);
+        let serial = cursor.u32()?;
+        cursor.finish()?;
+        let size = self.pending.take().map(|proposal| {
+            self.activated = proposal.activated;
+            proposal.size
+        });
+        Ok(Configure { size, serial })
     }
 }
 
@@ -373,6 +439,51 @@ mod tests {
         assert!(table.allocate(Kind::Frame).is_err());
         table.delete(last).unwrap();
         assert_eq!(table.allocate(Kind::Frame), Ok(last));
+    }
+
+    #[test]
+    fn the_last_complete_proposal_applies_once_at_a_complete_serial() {
+        let no = Alloc::new(0);
+        let mut top = Toplevel::default();
+        let stage = |top: &mut Toplevel, words: &[u32]| top.stage_in(&no, &event(0, words).payload);
+        let apply = |top: &mut Toplevel, words: &[u32]| top.apply_in(&no, &event(0, words).payload);
+        let proposal = |bytes| {
+            let mut words = vec![1, 1, bytes];
+            words.resize(3 + bytes as usize / 4, 0);
+            words
+        };
+        stage(&mut top, &proposal(256)).unwrap();
+        stage(&mut top, &[0, 3, 8, 4, 99]).unwrap();
+        for bad in [
+            &[0, 1, 4][..],
+            &[1, 0, 0, 0],
+            &proposal(260),
+            &[0, 0, 2],
+            &[u32::MAX, 0, 0],
+        ] {
+            assert_eq!(stage(&mut top, bad), Err(String::new()));
+        }
+        assert_eq!(apply(&mut top, &[1, 2]), Err(String::new()));
+        assert!(!top.activated());
+        assert_eq!(
+            apply(&mut top, &[2]),
+            Ok(Configure {
+                serial: 2,
+                size: Some((0, 3))
+            })
+        );
+        assert!(top.activated());
+        assert_eq!(
+            apply(&mut top, &[3]),
+            Ok(Configure {
+                serial: 3,
+                size: None
+            })
+        );
+        assert!(top.activated());
+        stage(&mut top, &[0, 0, 0]).unwrap();
+        apply(&mut top, &[4]).unwrap();
+        assert!(!top.activated());
     }
 
     fn global(id: u32, name: &str, version: u32) -> Vec<u8> {

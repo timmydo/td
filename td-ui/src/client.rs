@@ -34,8 +34,6 @@ fn event_error(reason: &str) -> String {
     td_alloc::string_in(&EVENT_STORAGE, reason).unwrap_or_default()
 }
 
-/// `xdg_toplevel.state.activated`.
-const ACTIVATED: u32 = 4;
 pub use td_widgets::client::{
     Kind, Tag, COMPOSITOR, DISPLAY, GLOBALS, NAME_BYTES, OBJECTS, REGISTRY, SHM, SURFACE, SYNC,
     TOPLEVEL, WM, XDG_SURFACE,
@@ -193,9 +191,7 @@ pub struct Client<T: Tag> {
     buffers: Vec<Buffer>,
     repaint: td_draw::Repaint,
     configured: bool,
-    pending_size: Option<(i32, i32)>,
-    pending_activated: Option<bool>,
-    activated: bool,
+    toplevel: td_widgets::client::Toplevel,
     presented: Option<u32>,
     xrgb: bool,
     argb: bool,
@@ -370,9 +366,7 @@ impl<T: Tag> Client<T> {
             buffers: Vec::with_capacity(BUFFERS),
             repaint: td_draw::Repaint::default(),
             configured: false,
-            pending_size: None,
-            pending_activated: None,
-            activated: false,
+            toplevel: Default::default(),
             presented: None,
             pool_diagnostics,
             retry_live_pools: false,
@@ -1277,7 +1271,7 @@ impl<T: Tag> Client<T> {
     /// Whether the last applied toplevel configure carried the `activated`
     /// state: the window is the one the compositor directs input to.
     pub fn activated(&self) -> bool {
-        self.activated
+        self.toplevel.activated()
     }
 
     /// The buffer the last `present` attached, until another replaces it.
@@ -1745,30 +1739,16 @@ impl<T: Tag> Client<T> {
                 return Ok(Handled::Done);
             }
             (TOPLEVEL, 0) if self.bound => {
-                let width = cursor.i32()?;
-                let height = cursor.i32()?;
-                let length = cursor.u32()?;
-                if width < 0 || height < 0 || length > 256 || length % 4 != 0 {
-                    return Err("invalid toplevel configure".into());
-                }
-                let mut activated = false;
-                for _ in 0..length / 4 {
-                    activated |= cursor.u32()? == ACTIVATED;
-                }
-                self.pending_size = Some((width, height));
-                self.pending_activated = Some(activated);
-                Handled::Done
+                self.toplevel.stage_in(&EVENT_STORAGE, &message.payload)?;
+                return Ok(Handled::Done);
             }
             (TOPLEVEL, 1) if self.bound => Handled::CloseRequested,
             (XDG_SURFACE, 0) if self.bound => {
-                let serial = cursor.u32()?;
-                if let Some(activated) = self.pending_activated.take() {
-                    self.activated = activated;
-                }
-                Handled::Configure {
-                    size: self.pending_size.take(),
-                    serial,
-                }
+                let configure = self.toplevel.apply_in(&EVENT_STORAGE, &message.payload)?;
+                return Ok(Handled::Configure {
+                    size: configure.size,
+                    serial: configure.serial,
+                });
             }
             (SURFACE, 2) if self.prefer_buffer_scale => {
                 self.buffer_scale = u32::try_from(cursor.i32()?)
