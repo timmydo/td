@@ -2929,9 +2929,10 @@ clock values and unlimited attempts. A failed reservation discards the
 prefix and reports an out-of-memory error. Only a
 handler that asks for a picture receives one; decoding is the
 handler's, the toolkit holding no image format. Both
-transfers are stepped at the end of every idle turn under their own
-bounds, and at any turn once expired, the loop's wait capped at ten
-milliseconds while one is pending; a transfer that fails or expires is
+transfers follow `td_widgets::window::Turn`. An idle turn permits both
+transfer steps and key repeat in an open window. A busy turn steps only
+expired transfers and defers repeat. The wait is at least one millisecond
+and at most ten while either transfer is pending. Failure or expiry is
 a notice, never a partial text. A request the connection refuses (the
 source's requests, the receive) is refused to the handler as no device
 and ends the loop with the connection's error once the input is handled,

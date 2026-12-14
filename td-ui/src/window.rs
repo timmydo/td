@@ -32,17 +32,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, OfferError, Offered, Paste};
 use td_widgets::window::{
-    Frame, Painter, Pointer, PointerAction, PointerContext, Press, Repeat, Title,
+    Frame, Painter, Pointer, PointerAction, PointerContext, Press, Repeat, Title, Turn,
 };
 
 type Result<T> = std::result::Result<T, String>;
 
 static WINDOW_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
-
-/// The longest a turn waits while a clipboard transfer is pending: its
-/// endpoint is not in the loop's wait, so the transfer is stepped at
-/// this pace.
-const TRANSFER_WAIT: u64 = 10;
 
 pub use td_widgets::window::{
     Clipboard, Flow, Handler, Input, NoClipboard, PointerPhase, Refusal, DEFAULT_HEIGHT,
@@ -338,6 +333,11 @@ impl<'h, H: Handler> Window<'h, H> {
         if let Some(error) = self.board.error.take() {
             return Err(error);
         }
+        self.after_handler(flow)
+    }
+
+    /// Take the same requests after input and after polling.
+    fn after_handler(&mut self, flow: Flow) -> Result<()> {
         // A refused withdrawal ends the loop, but not before the frames
         // are cleared.
         let withdrawn = self.withdraw();
@@ -604,10 +604,9 @@ impl<'h, H: Handler> Window<'h, H> {
     /// drained, admits a paste, so a focus loss, a selection change or
     /// a close still queued is seen first; an expired transfer ends
     /// whatever the turn.
-    fn transfers(&mut self, now: u64, idle: bool) -> Result<()> {
-        let due = |expired: bool| idle || expired;
+    fn transfers(&mut self, now: u64, turn: Turn) -> Result<()> {
         match self.board.paste.advance(|incoming| {
-            if due(incoming.expired(now)) {
+            if turn.transfer_due(incoming.expired(now)) {
                 incoming.read_step(&WINDOW_STORAGE, now)
             } else {
                 Ok(false)
@@ -635,7 +634,7 @@ impl<'h, H: Handler> Window<'h, H> {
             .board
             .offered
             .advance(|outgoing| {
-                if due(outgoing.expired(now)) {
+                if turn.transfer_due(outgoing.expired(now)) {
                     outgoing.step(now)
                 } else {
                     Ok(false)
@@ -750,18 +749,11 @@ impl<H: Handler> App for Window<'_, H> {
         // before this turn steps a send of it.
         if !self.client.closed() {
             let flow = self.handler.poll(now);
-            let withdrawn = self.withdraw();
-            self.scrub()?;
-            withdrawn?;
-            if flow == Flow::Quit {
-                self.client.close();
-            }
-            if self.handler.take_show_keys() {
-                self.show_keys()?;
-            }
+            self.after_handler(flow)?;
         }
-        self.transfers(now, idle)?;
-        if idle && !self.client.closed() {
+        let turn = if idle { Turn::Idle } else { Turn::Busy };
+        self.transfers(now, turn)?;
+        if turn.may_repeat(self.client.closed()) {
             if let Some(stroke) = self.client.repeat(now)? {
                 match self.frame.route_repeat(&mut self.keys, &stroke.chord) {
                     Repeat::Consumed => {}
@@ -773,13 +765,14 @@ impl<H: Handler> App for Window<'_, H> {
                 }
             }
         }
-        let mut wait = self.client.wait_ms(now).min(self.handler.wait_ms(now));
-        if self.board.paste.active() || self.board.offered.sending() {
-            wait = wait.min(TRANSFER_WAIT);
-        }
+        let wait = Turn::wait_ms(
+            self.client.wait_ms(now),
+            self.handler.wait_ms(now),
+            self.board.paste.active() || self.board.offered.sending(),
+        );
         self.client
             .connection()
-            .set_wait(Duration::from_millis(wait.max(1)));
+            .set_wait(Duration::from_millis(wait));
         Ok(())
     }
 

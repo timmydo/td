@@ -18,6 +18,35 @@ pub enum Flow {
     Quit,
 }
 
+/// Whether the client drained the event queue this turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Turn {
+    Idle,
+    Busy,
+}
+
+impl Turn {
+    /// Process queued focus, selection and close events before delivery,
+    /// but never extend a deadline because the queue stays busy.
+    pub fn transfer_due(self, expired: bool) -> bool {
+        self == Self::Idle || expired
+    }
+
+    pub fn may_repeat(self, closed: bool) -> bool {
+        self == Self::Idle && !closed
+    }
+
+    /// Transfer endpoints are outside the connection's poll set.
+    pub fn wait_ms(client: u64, handler: u64, transferring: bool) -> u64 {
+        let wait = client.min(handler);
+        if transferring {
+            wait.clamp(1, 10)
+        } else {
+            wait.max(1)
+        }
+    }
+}
+
 /// What the window hands the handler. Pointer positions are the
 /// surface's physical pixels, signed so travel past an edge is
 /// representable.
@@ -541,6 +570,23 @@ impl Pointer {
 mod tests {
     use super::*;
     use crate::pointer::Event::*;
+
+    #[test]
+    fn queued_input_defers_delivery_and_repeat_but_never_deadlines() {
+        assert!(!Turn::Busy.transfer_due(false));
+        assert!(Turn::Idle.transfer_due(false));
+        assert!(Turn::Busy.transfer_due(true));
+        assert!(Turn::Idle.transfer_due(true));
+        assert!(!Turn::Busy.may_repeat(false));
+        assert!(!Turn::Idle.may_repeat(true));
+        assert!(Turn::Idle.may_repeat(false));
+        assert_eq!(Turn::wait_ms(u64::MAX, 75, false), 75);
+        assert_eq!(Turn::wait_ms(50, 75, false), 50);
+        assert_eq!(Turn::wait_ms(50, 75, true), 10);
+        assert_eq!(Turn::wait_ms(3, 75, true), 3);
+        assert_eq!(Turn::wait_ms(10, 0, true), 1);
+        assert_eq!(Turn::wait_ms(0, 75, false), 1);
+    }
 
     #[test]
     fn refused_geometry_never_survives_into_a_later_partial_configure(
