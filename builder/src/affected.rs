@@ -6371,12 +6371,66 @@ const WORKSPACE_EXEMPT: &[(&str, &[&str])] = &[(
     ],
 )];
 
+// The host forge reads td-git. Keep both sides pinned even when the
+// change only selects the consumer.
+const FORGE_EDGES: &[(&str, &[&str])] = &[
+    (
+        "td-forge",
+        &[
+            "td-alloc",
+            "td-db-client",
+            "td-db-server",
+            "td-db-types",
+            "td-fs",
+            "td-git",
+            "td-primitives",
+        ],
+    ),
+    (
+        "td-git",
+        &["td-alloc", "td-encoding", "td-inflate", "td-std"],
+    ),
+];
+
+fn forge_only(root: &Path, changed: &[String], selected: &[String]) -> bool {
+    selected.iter().any(|c| c == "td-forge")
+        && selected
+            .iter()
+            .all(|c| matches!(c.as_str(), "td-forge" | "td-git"))
+        && changed.iter().all(|path| {
+            let source = path.split_once('/').is_some_and(|(owner, file)| {
+                matches!(owner, "td-forge" | "td-git")
+                    && (file.starts_with("src/") || file.starts_with("tests/"))
+                    && file.ends_with(".rs")
+            });
+            (source || path == "td-forge/forge.tdb")
+                && root.to_str().is_some_and(|root| {
+                    let mut file = [0; 4096];
+                    allocation::format_into(&mut file, format_args!("{root}/{path}"))
+                        .is_ok_and(|p| Path::new(p).symlink_metadata().is_ok_and(|m| m.is_file()))
+                })
+        })
+}
+
+fn pinned_edges(readers: &[(String, Vec<String>)], name: &str, pinned: &[&str]) -> bool {
+    let mut count = 0;
+    for (read, consumers) in readers {
+        if consumers.iter().any(|c| c == name) {
+            if !pinned.contains(&read.as_str()) {
+                return false;
+            }
+            count += 1;
+        }
+    }
+    count == pinned.len()
+}
+
 /// The subset of the derived command list a diff over `changed` can actually
 /// invalidate.
 ///
-/// The workspace commands run unless reader closure leaves exactly one crate
-/// of `WORKSPACE_EXEMPT` and its outgoing edges are exactly the ones pinned
-/// there. A source change that alters that graph must still reach the
+/// The workspace commands run unless reader closure leaves an exempt
+/// crate or the host forge group with exactly the pinned dependencies.
+/// A source change that alters that graph must still reach the
 /// workspace's exact graph assertions, which name the crate once it reads
 /// another. Otherwise `recipes` embeds target crate sources and can be redded,
 /// and the builder's own tests name the one crate no recipe embeds. A path
@@ -6426,22 +6480,31 @@ fn cargo_test_cmds(
         [only] if !workspace => WORKSPACE_EXEMPT.iter().find(|(name, _)| name == only),
         _ => None,
     };
-    if let Some((name, pinned)) = exempt {
-        let mut edges: Vec<&str> = readers
-            .iter()
-            .filter(|(_, consumers)| consumers.iter().any(|c| c == name))
-            .map(|(read, _)| read.as_str())
-            .collect();
-        edges.sort_unstable();
-        if edges != *pinned {
-            return Ok(all);
-        }
+    let forge = forge_only(root, changed, &selected);
+    if exempt.is_some_and(|(name, pinned)| !pinned_edges(readers, name, pinned))
+        || (forge
+            && (graph.recipe_definitions
+                || graph
+                    .evaluator_readers
+                    .iter()
+                    .any(|c| matches!(c.as_str(), "td-forge" | "td-git"))
+                || !all
+                    .iter()
+                    .any(|cmd| cmd.ends_with(" no-std --manifest-path td-git/Cargo.toml"))
+                || all
+                    .iter()
+                    .any(|cmd| cmd.ends_with(" no-std --manifest-path td-forge/Cargo.toml"))
+                || !FORGE_EDGES
+                    .iter()
+                    .all(|(name, pins)| pinned_edges(readers, name, pins))))
+    {
+        return Ok(all);
     }
     let narrowed: Vec<String> = all
         .iter()
         .filter(|cmd| match cmd_manifest_crate(cmd) {
             Some(c) => selected.iter().any(|s| s == c),
-            None => exempt.is_none() || is_format_check(cmd),
+            None => (exempt.is_none() && !forge) || is_format_check(cmd),
         })
         .cloned()
         .collect();
@@ -12434,6 +12497,88 @@ mod tests {
         .unwrap();
         assert_eq!(cargo_test_cmds(&root, &changed).unwrap(), all);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn forge_checks_keep_the_consumer_and_require_the_exact_graph() {
+        let root = repo_root();
+        if !root.join("td-forge/Cargo.toml").is_file() {
+            return;
+        }
+        let roster = discover_gate_crates(&root).unwrap();
+        let readers = crate_readers(&root, &roster).unwrap();
+        for (name, edges) in FORGE_EDGES {
+            let actual: Vec<_> = readers
+                .iter()
+                .filter(|(_, cs)| cs.iter().any(|c| c == name))
+                .map(|(n, _)| n)
+                .collect();
+            assert!(pinned_edges(&readers, name, edges), "{name}: {actual:?}");
+        }
+        let git = "td-git/src/pack.rs".to_string();
+        let forge = "td-forge/src/main.rs".to_string();
+        for paths in [
+            vec![git.clone()],
+            vec![forge.clone(), git.clone()],
+            vec![git.clone(), forge.clone()],
+        ] {
+            let commands = cargo_test_cmds(&root, &paths).unwrap();
+            assert_eq!(commands.len(), 7, "{commands:?}");
+            assert!(commands
+                .iter()
+                .any(|c| c.contains("td-forge/Cargo.toml") && c.ends_with(" --bins")));
+            assert!(commands.iter().any(|c| is_format_check(c)));
+            assert!(commands
+                .iter()
+                .any(|c| c.contains("td-forge/Cargo.toml") && c.contains("--include-ignored")));
+            assert!(commands
+                .iter()
+                .any(|c| c.contains("no-std --manifest-path td-git/Cargo.toml")));
+            assert!(!commands.iter().any(|c| c.contains("--workspace")));
+        }
+        for path in [
+            "td-forge/src/main.rs",
+            "td-forge/tests/client.rs",
+            "td-forge/forge.tdb",
+        ] {
+            let single = cargo_test_cmds(&root, &[path.into()]).unwrap();
+            assert_eq!(single.len(), 4, "{path}");
+            assert!(single.iter().any(|c| c.ends_with(" --bins")));
+            assert!(!single.iter().any(|c| c.contains("--workspace")));
+        }
+        for path in [
+            "td-git/Cargo.toml",
+            "td-forge/Cargo.lock",
+            "td-forge/src/gone.rs",
+            "td-forge/schema/v3.tdb",
+            "builder/src/main.rs",
+            "td-review/src/land.rs",
+        ] {
+            let commands = cargo_test_cmds(&root, &[forge.clone(), path.into()]).unwrap();
+            assert!(commands.iter().any(|c| c.contains("--workspace")), "{path}");
+        }
+        let all = cargo_test_cmds_all(&root).unwrap();
+        let mut memo = ReaderGraphMemo::default();
+        memo.graph(&root, &roster).unwrap();
+        let select = |memo: &mut ReaderGraphMemo| {
+            super::cargo_test_cmds(
+                &allocation::Alloc::UNLIMITED,
+                Some(memo),
+                &root,
+                std::slice::from_ref(&git),
+            )
+            .unwrap()
+        };
+        memo.graph.recipe_definitions = true;
+        assert_eq!(select(&mut memo), all);
+        memo.graph.recipe_definitions = false;
+        memo.graph.evaluator_readers.push("td-forge".into());
+        assert_eq!(select(&mut memo), all);
+        memo.graph.evaluator_readers.retain(|s| s != "td-forge");
+        memo.graph
+            .readers
+            .push(("td-new".into(), vec!["td-git".into()]));
+        assert_eq!(select(&mut memo), all);
     }
 
     #[test]

@@ -376,6 +376,17 @@ Paths the mapping ignores, including documentation, do not broaden a
 mixed code diff. Thus a private SSH-policy edit in firstboot does not
 run consumers of its shared hostname parser.
 
+A change confined to the host forge's existing Rust sources and tests
+(`td-forge` and `td-git`) or the schema at `td-forge/forge.tdb`
+runs repository formatting and the selected crates' checks without
+the builder, recipes and engine workspace legs. A Git library change
+still runs the forge consumer including its real Git tests. The
+exemption requires the exact dependency sets in `FORGE_EDGES`, no
+recipe or evaluator reads by the pair, unchanged no-std coverage,
+no other selected consumer and no other mapped change. A changed edge
+on this path restores the entire Cargo list. Manifests, locks and
+deletions retain the workspace legs.
+
 A flat recipe definition at `recipes/src/recipes/<stem>.rs`, or the
 resolved config lock `<stem>.config` beside it, also runs
 the builder/recipes/engine workspace legs and repository formatting,
