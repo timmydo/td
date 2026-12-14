@@ -28,7 +28,7 @@ use td_widgets::client::{
     preferred_scale_in, seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot,
     Globals, KeyboardMessage, Objects, SeatMessage,
 };
-use td_widgets::present::{BufferState, CursorImage, Geometry, Layout};
+use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -220,7 +220,7 @@ pub struct Client<T: Tag> {
 
 #[derive(Default)]
 struct PoolRetry {
-    deadline: Option<Instant>,
+    timer: Retry<Instant>,
     named: Option<(PathBuf, File)>,
 }
 
@@ -241,10 +241,6 @@ impl Drop for PoolRetry {
 }
 
 impl PoolRetry {
-    fn due(&self) -> bool {
-        self.deadline.is_none_or(|time| Instant::now() >= time)
-    }
-
     fn cleanup(&mut self) {
         if let Some((path, file)) = &self.named {
             match same_pool(path, file) {
@@ -282,7 +278,7 @@ impl PoolRetry {
         }
         match error {
             PoolError::Unlink(path, file, error) => {
-                if self.deadline.is_none() {
+                if !self.timer.pending() {
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "unlink pool {}: {error}; waiting for space",
@@ -291,7 +287,7 @@ impl PoolRetry {
                 }
                 self.named = Some((path, file));
             }
-            other if self.deadline.is_none() => {
+            other if !self.timer.pending() => {
                 let _ = writeln!(
                     std::io::stderr().lock(),
                     "{}; waiting for space",
@@ -300,7 +296,7 @@ impl PoolRetry {
             }
             _ => {}
         }
-        self.deadline = Some(Instant::now() + Duration::from_secs(1));
+        self.timer.defer(|delay| Instant::now() + delay);
         Ok(())
     }
 }
@@ -1290,7 +1286,7 @@ impl<T: Tag> Client<T> {
     }
 
     pub(crate) fn frame_deferred(&self) -> bool {
-        self.frame_retry.deadline.is_some()
+        self.frame_retry.timer.pending()
     }
 
     /// Sets the pointer image at the pointer's enter serial, building the
@@ -1299,7 +1295,7 @@ impl<T: Tag> Client<T> {
     fn show_cursor(&mut self) -> Result<()> {
         let (Some(device), Some(serial), true) = (self.pointer, self.enter, self.argb) else {
             self.cursor_retry.cleanup();
-            self.cursor_retry.deadline = None;
+            self.cursor_retry.timer.clear();
             return Ok(());
         };
         if let Some(image) = &self.cursor_image {
@@ -1307,7 +1303,7 @@ impl<T: Tag> Client<T> {
                 self.connection.words(id, op, body)
             });
         }
-        if !self.cursor_retry.due() {
+        if !self.cursor_retry.timer.due(Instant::now) {
             return Ok(());
         }
         let file = match self
@@ -1327,7 +1323,7 @@ impl<T: Tag> Client<T> {
                 )
             }
         };
-        self.cursor_retry.deadline = None;
+        self.cursor_retry.timer.clear();
         let surface = self.allocate_kind(Kind::CursorSurface)?;
         let pool = self.allocate_kind(Kind::Pool)?;
         let buffer = self.allocate_kind(Kind::CursorBuffer)?;
@@ -1350,7 +1346,7 @@ impl<T: Tag> Client<T> {
             && self.xrgb
             && self.callback.is_none()
             && !self.closed
-            && self.frame_retry.due()
+            && self.frame_retry.timer.due(Instant::now)
     }
 
     /// Paints and submits one `width` by `height` XRGB frame when a buffer
@@ -1484,7 +1480,7 @@ impl<T: Tag> Client<T> {
             )?;
             return Ok(false);
         }
-        self.frame_retry.deadline = None;
+        self.frame_retry.timer.clear();
         let index = if let Some(file) = fresh {
             self.create_buffer(layout, file)?
         } else {
@@ -1876,25 +1872,16 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
         }
         // Queued releases and focus changes settle before a repeat can fire.
         app.end_turn(now()?, dispatch.idle())?;
-        if app.client().cursor_retry.deadline.is_some() {
+        if app.client().cursor_retry.timer.pending() {
             app.client().show_cursor()?;
         }
         app.draw()?;
         let client = app.client();
-        for retry in [client.frame_retry.deadline, client.cursor_retry.deadline]
-            .into_iter()
-            .flatten()
-        {
-            // A clean window at the old size may no longer need the pending frame.
-            let wait = retry
-                .checked_duration_since(Instant::now())
-                .unwrap_or(IDLE_WAIT);
-            client.connection.set_wait(
-                client
-                    .connection
-                    .wait()
-                    .min(wait.max(Duration::from_millis(1))),
-            );
+        for timer in [client.frame_retry.timer, client.cursor_retry.timer] {
+            let wait = timer.cap_wait(client.connection.wait(), IDLE_WAIT, |d| {
+                d.checked_duration_since(Instant::now())
+            });
+            client.connection.set_wait(wait);
         }
         if !app.client().closed && !dispatch.full() {
             if let Some(remaining) = dispatch.remaining(started.elapsed()).map_err(event_error)? {
@@ -2160,7 +2147,7 @@ mod tests {
         assert!(!client.can_present());
         assert!(client.buffers[0].state.held().is_none());
         client.buffers[0].file = file;
-        client.frame_retry.deadline = Some(Instant::now());
+        client.frame_retry.timer.defer(|_| Instant::now());
         assert!(client
             .present_changed(2, 2, &mut |p, held| {
                 assert!(!held);
@@ -2174,7 +2161,7 @@ mod tests {
             .read_exact_at(&mut contents, 0)
             .unwrap();
         assert_eq!(contents, [3; 16]);
-        assert!(client.frame_retry.deadline.is_none());
+        assert!(!client.frame_retry.timer.pending());
     }
 
     #[test]
@@ -2248,7 +2235,7 @@ mod tests {
         w.event(press()).unwrap();
         assert_eq!(w.handler().0, 0);
         w.client().buffers[0].file = original;
-        w.client().frame_retry.deadline = Some(Instant::now());
+        w.client().frame_retry.timer.defer(|_| Instant::now());
         w.draw().unwrap();
         w.event(press()).unwrap();
         assert_eq!(w.handler().0, 0, "a queued press preceded the callback");

@@ -1,7 +1,57 @@
 //! Wayland shared memory requests over caller-owned storage.
 use crate::client::SHM;
 use crate::pointer::{CURSOR_HEIGHT, CURSOR_WIDTH};
+use core::time::Duration;
 use td_draw::Surface;
+
+/// Pacing for one live pool (frame or cursor). The host supplies the
+/// monotonic clock and performs any diagnostic and file cleanup.
+#[derive(Clone, Copy)]
+pub struct Retry<D> {
+    deadline: Option<D>,
+}
+
+impl<D> Default for Retry<D> {
+    fn default() -> Self {
+        Self { deadline: None }
+    }
+}
+
+impl<D: Copy + Ord> Retry<D> {
+    pub fn pending(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    pub fn due(&self, now: impl FnOnce() -> D) -> bool {
+        self.deadline.is_none_or(|deadline| now() >= deadline)
+    }
+
+    pub fn defer(&mut self, after: impl FnOnce(Duration) -> D) {
+        self.deadline = Some(after(Duration::from_secs(1)));
+    }
+
+    pub fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    /// An overdue frame may no longer be wanted after a resize. Keep
+    /// polling at the idle cadence instead of spinning on the old time.
+    pub fn cap_wait(
+        &self,
+        wait: Duration,
+        idle: Duration,
+        remaining: impl FnOnce(D) -> Option<Duration>,
+    ) -> Duration {
+        let Some(deadline) = self.deadline else {
+            return wait;
+        };
+        wait.min(
+            remaining(deadline)
+                .unwrap_or(idle)
+                .max(Duration::from_millis(1)),
+        )
+    }
+}
 
 /// Tight four-byte pixels, bounded by the raster or fixed cursor extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -232,6 +282,33 @@ impl BufferState {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_pool_retries_are_independent_and_never_extend_the_wait() {
+        let ms = Duration::from_millis;
+        let mut frame = Retry::default();
+        let mut cursor = Retry::default();
+        let wait =
+            |r: &Retry<Duration>, limit, now| r.cap_wait(limit, ms(100), |d| d.checked_sub(now));
+        assert!(frame.due(|| ms(0)));
+        assert_eq!(wait(&frame, ms(500), ms(0)), ms(500));
+        frame.defer(|delay| ms(100) + delay);
+        cursor.defer(|delay| ms(120) + delay);
+        assert!(frame.pending());
+        assert!(!frame.due(|| ms(1099)));
+        assert!(frame.due(|| ms(1100)));
+        assert!(!cursor.due(|| ms(1100)));
+        assert_eq!(wait(&frame, ms(100), ms(1100)), ms(1));
+        assert_eq!(wait(&frame, ms(100), ms(1101)), ms(100));
+        assert_eq!(wait(&cursor, ms(100), ms(1101)), ms(19));
+        assert_eq!(wait(&cursor, ms(5), ms(1101)), ms(5));
+        frame.defer(|delay| ms(1101) + delay);
+        assert!(!frame.due(|| ms(1102)));
+        frame.clear();
+        assert!(!frame.pending());
+        assert!(frame.due(|| ms(1102)));
+        assert!(cursor.pending());
+    }
 
     #[test]
     fn cursor_role_precedes_attach_and_survives_one_release() {
