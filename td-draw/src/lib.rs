@@ -4,6 +4,7 @@
 
 mod buffer;
 pub mod cells;
+mod damage;
 pub mod hint;
 pub mod links;
 pub mod palette;
@@ -14,6 +15,7 @@ mod runs;
 mod scrollbar;
 mod surface;
 pub use buffer::{FrameScratch, XrgbBuffer};
+pub use damage::{Changed, DAMAGE_BANDS};
 pub use runs::{hint_run, text_run};
 pub use scrollbar::Scrollbar;
 pub use surface::{Surface, MAX_AXIS, MAX_FRAME_BYTES};

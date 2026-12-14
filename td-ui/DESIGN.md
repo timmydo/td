@@ -856,8 +856,11 @@ The toolkit owns the display connection and theme file paths.
   caller's closure into the reused raster and submits under the three-buffer
   rule; `present_changed`, the same for a closure told whether the raster
   holds the last frame at this extent that answers the pixel rows it
-  changed (`Changed`), at most `DAMAGE_BANDS` bands; `buffers`, `pixels`,
-  `frame_callback`, and `scrub_frames`). With `retry_live_pool_writes`, after
+  changed (`Changed`), at most `DAMAGE_BANDS` bands). The no_std
+  `td-draw::Changed::into_bands` clips, sorts and merges those ranges
+  in the painter's storage. Without a held frame the damage is full.
+  The client also exposes `buffers`, `pixels`,
+  `frame_callback`, and `scrub_frames`. With `retry_live_pool_writes`, after
   the first submitted frame a full pool filesystem or exhausted quota defers
   the frame or pointer image. The event loop keeps servicing input and other
   work, writes the storage error directly once per pending operation, and retries at

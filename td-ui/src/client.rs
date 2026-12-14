@@ -52,9 +52,7 @@ pub const GLOBALS: usize = 128;
 pub const NAME_BYTES: usize = 256;
 /// At most this many backing files stay live; a busy one is never rewritten.
 pub const BUFFERS: usize = 3;
-/// A frame damages at most this many bands of rows; more are one band from
-/// the first changed row to the last.
-pub const DAMAGE_BANDS: usize = 32;
+pub use td_draw::{Changed, DAMAGE_BANDS};
 /// Events processed before the turn checks redraw and close again.
 pub const MESSAGES_PER_TURN: usize = 256;
 /// The first buffer must be submitted this soon after the registry request.
@@ -109,14 +107,6 @@ pub struct Buffer {
     /// The frame, by the client's count, whose pixels the file holds; none
     /// for a new or zeroed file.
     holds: Option<u64>,
-}
-
-/// The pixel rows a paint changed in a raster that held the last frame:
-/// every row, or bands of rows, each `start..end`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Changed {
-    All,
-    Rows(Vec<std::ops::Range<usize>>),
 }
 
 impl Buffer {
@@ -1635,10 +1625,7 @@ impl<T: Tag> Client<T> {
         self.painted = Some((width, height));
         let frame = self.frame.checked_add(1).ok_or("frame count")?;
         self.frame = frame;
-        let bands = match changed {
-            Changed::Rows(bands) if held => Some(damage_bands(bands, height)),
-            _ => None,
-        };
+        let bands = changed.into_bands(height, held);
         match &bands {
             Some(bands) => {
                 for band in bands {
@@ -1718,14 +1705,8 @@ impl<T: Tag> Client<T> {
         self.connection.words(SURFACE, 1, &[id, 0, 0])?;
         // A frame that changed nothing still damages a row, so a compositor
         // that repaints only for damage still repaints and calls back.
-        let bands = bands.map(|bands| {
-            if bands.is_empty() {
-                std::iter::once(0..height.min(1)).collect()
-            } else {
-                bands
-            }
-        });
         match bands {
+            Some(bands) if bands.is_empty() => self.connection.words(SURFACE, 9, &[0, 0, w, 1])?,
             Some(bands) => {
                 for band in bands {
                     let top = u32::try_from(band.start).map_err(error)?;
@@ -2267,35 +2248,6 @@ pub fn run<A: App>(app: &mut A) -> Result<()> {
     Ok(())
 }
 
-/// `bands` clipped to `height`, sorted and merged where they touch, empty
-/// ones dropped; more than `DAMAGE_BANDS` become one band over them all.
-fn damage_bands(
-    mut bands: Vec<std::ops::Range<usize>>,
-    height: usize,
-) -> Vec<std::ops::Range<usize>> {
-    for band in &mut bands {
-        band.end = band.end.min(height);
-    }
-    bands.retain(|band| band.start < band.end);
-    bands.sort_by_key(|band| band.start);
-    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(bands.len());
-    for band in bands {
-        match merged.last_mut() {
-            Some(last) if band.start <= last.end => last.end = last.end.max(band.end),
-            _ => merged.push(band),
-        }
-    }
-    if merged.len() > DAMAGE_BANDS {
-        let start = merged.first().map_or(0, |band| band.start);
-        let end = merged.last().map_or(0, |band| band.end);
-        merged.truncate(1);
-        if let Some(band) = merged.first_mut() {
-            *band = start..end;
-        }
-    }
-    merged
-}
-
 fn write_pixels(
     file: &File,
     pixels: &[u8],
@@ -2674,17 +2626,5 @@ mod tests {
         assert_eq!(a.read(&mut [0]).unwrap(), 0);
         file.write_all_at(b"\0", 100).unwrap();
         assert!(read_keymap(file.into(), 1, size).is_err());
-    }
-
-    #[test]
-    fn damage_bands_are_clipped_sorted_merged_and_bounded() {
-        assert_eq!(
-            damage_bands(vec![6..9, 0..2, 2..3, 4..4, 12..20], 10),
-            [0..3, 6..9]
-        );
-        assert_eq!(damage_bands(vec![1..5, 3..7], 10), vec![(1..7)]);
-        let many: Vec<_> = (0..=DAMAGE_BANDS).map(|n| 2 * n..2 * n + 1).collect();
-        assert_eq!(damage_bands(many, 1000), vec![(0..2 * DAMAGE_BANDS + 1)]);
-        assert!(damage_bands(vec![3..3, 10..12], 10).is_empty());
     }
 }
