@@ -1997,7 +1997,9 @@ and the packed RGB body from the original XRGB storage.
   first failed request. The no_std `Board::publish_in` admits all four requests before
   the first send. `offer_selection` creates a source advertising `UTF8` then `PLAIN`
   and sets the selection at the consumer's serial, destroying the previous
-  source; `withdraw_selection` destroys the live source, if any, and sends
+  source. `Selections` switches the live source after publication and
+  retires the previous id after its destructor succeeds.
+  `withdraw_selection` destroys the live source, if any, and sends
   nothing else; a send on the live source for either MIME, in any ASCII
   case, pops its right and hands it on as `Send`, any other send (a
   retired source's, another MIME's) pops and drops exactly its right, and

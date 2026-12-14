@@ -28,7 +28,7 @@ use td_widgets::client::{
     KeyboardState, ObjectEvent, Objects, Removal, SurfaceEvent, SurfaceState,
 };
 use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
-use td_widgets::selection::{Binding, Selections};
+use td_widgets::selection::Selections;
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -669,13 +669,13 @@ impl<T: Tag> Client<T> {
     /// The live source, whose text the consumer keeps, until `Cancelled`
     /// or the next `offer_selection`.
     pub fn source(&self) -> Option<u32> {
-        self.selections.get(Board::Clipboard).and_then(|d| d.source)
+        self.selections.source(Board::Clipboard)
     }
 
     /// The primary selection's live source, until `Cancelled` or the next
     /// `offer_primary`.
     pub fn primary_source(&self) -> Option<u32> {
-        self.selections.get(Board::Primary).and_then(|d| d.source)
+        self.selections.source(Board::Primary)
     }
 
     /// Asks the selection's offer for its text over `endpoint`, the
@@ -726,31 +726,13 @@ impl<T: Tag> Client<T> {
     }
 
     fn offer(&mut self, board: Board, serial: u32) -> Result<u32> {
-        let (manager, device) = match self.selections.get(board) {
-            Some(Binding {
-                manager,
-                device: Some(device),
-                ..
-            }) => (*manager, *device),
-            _ => {
-                return Err(diagnostic_in(
-                    &EVENT_STORAGE,
-                    format_args!("no {} device", board.name()),
-                ))
-            }
-        };
-        let source = self.allocate_kind(Kind::DataSource(board))?;
-        board.publish_in(&EVENT_STORAGE, manager, device, source, serial, |request| {
-            self.connection.send_encoded(request, None)
-        })?;
-        let previous = self
-            .selections
-            .get_mut(board)
-            .and_then(|d| d.source.replace(source));
-        if let Some(previous) = previous {
-            self.destroy_source(board, previous)?;
-        }
-        Ok(source)
+        self.selections.publish_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            board,
+            serial,
+            |request| self.connection.send_encoded(request, None),
+        )
     }
 
     /// Destroys the clipboard's live source, whose destruction clears the
@@ -759,20 +741,16 @@ impl<T: Tag> Client<T> {
     /// source. The primary selection has none: the widget window never
     /// offers it.
     pub fn withdraw_selection(&mut self) -> Result<bool> {
-        match self
-            .selections
-            .get_mut(Board::Clipboard)
-            .and_then(|d| d.source.take())
-        {
-            Some(source) => self.destroy_source(Board::Clipboard, source).map(|()| true),
-            None => Ok(false),
-        }
+        self.withdraw(Board::Clipboard)
     }
 
-    /// Destroys a source; its id waits for `delete_id`.
-    fn destroy_source(&mut self, board: Board, id: u32) -> Result<()> {
-        self.connection.words(id, board.destroy_source(), &[])?;
-        self.retire(id)
+    fn withdraw(&mut self, board: Board) -> Result<bool> {
+        self.selections.withdraw_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            board,
+            |id, opcode, words| self.connection.words(id, opcode, words),
+        )
     }
 
     fn apply_offers(&mut self, board: Board, action: DeviceAction) -> Result<()> {
@@ -799,10 +777,7 @@ impl<T: Tag> Client<T> {
     /// and the offers still drain.
     fn release_data(&mut self, board: Board) -> Result<()> {
         self.clear_selection(board)?;
-        let source = self.selections.get_mut(board).and_then(|d| d.source.take());
-        if let Some(source) = source {
-            self.destroy_source(board, source)?;
-        }
+        self.withdraw(board)?;
         let device = self.selections.get_mut(board).and_then(|d| d.device.take());
         if let Some(device) = device {
             self.connection.words(device, board.release(), &[])?;
@@ -831,17 +806,14 @@ impl<T: Tag> Client<T> {
     /// exactly it; cancellation destroys the live source. A retired
     /// source's sends drop their rights.
     fn source_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let live = self.selections.get(board).and_then(|d| d.source);
+        let live = self.selections.source(board);
         let action = board.route_source_in(&EVENT_STORAGE, message, live, || {
             self.connection.pop_descriptor()
         })?;
         Ok(match action {
             SourceAction::Send(right) => outcome(board, ClipboardEvent::Send(right)),
             SourceAction::Cancel => {
-                let source = self.selections.get_mut(board).and_then(|d| d.source.take());
-                if let Some(source) = source {
-                    self.destroy_source(board, source)?;
-                }
+                self.withdraw(board)?;
                 outcome(board, ClipboardEvent::Cancelled)
             }
             SourceAction::Ignore => Handled::Done,

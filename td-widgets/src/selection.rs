@@ -8,9 +8,9 @@ use td_std::string::String;
 /// A binding outlives device release to drain the retired device's offers.
 pub struct Binding {
     global: u32,
-    pub manager: u32,
+    manager: u32,
     pub device: Option<u32>,
-    pub source: Option<u32>,
+    source: Option<u32>,
     pub offers: Offers,
 }
 
@@ -89,6 +89,57 @@ impl Selections {
         [Board::Clipboard, Board::Primary]
             .into_iter()
             .find(|board| self.get(*board).is_some_and(|d| d.offers.get(id).is_some()))
+    }
+
+    pub fn source(&self, board: Board) -> Option<u32> {
+        self.get(board)?.source
+    }
+
+    /// Keep the previous source live through all four publication requests.
+    /// Retire it only after its destructor reaches the connection.
+    pub fn publish_in<T: Tag>(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        objects: &mut Objects<T>,
+        board: Board,
+        serial: u32,
+        mut send: impl FnMut(&[u8]) -> Result<(), String>,
+    ) -> Result<u32, String> {
+        let missing = || {
+            td_alloc::format_in(admission, format_args!("no {} device", board.name()))
+                .unwrap_or_default()
+        };
+        let data = self.get_mut(board).ok_or_else(missing)?;
+        let device = data.device.ok_or_else(missing)?;
+        let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
+        let source = objects.allocate(Kind::DataSource(board)).map_err(error)?;
+        board.publish_in(admission, data.manager, device, source, serial, &mut send)?;
+        let previous = data.source;
+        data.source = Some(source);
+        if let Some(id) = previous {
+            let body = crate::wire::Builder::new_in(admission);
+            send(&body.message(id, board.destroy_source())?)?;
+            objects.retire(id).map_err(error)?;
+        }
+        Ok(source)
+    }
+
+    /// Cancellation and explicit withdrawal share the same destructor.
+    pub fn withdraw_in<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        board: Board,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let Some(source) = self.get_mut(board).and_then(|d| d.source.take()) else {
+            return Ok(false);
+        };
+        send(source, board.destroy_source(), &[])?;
+        objects
+            .retire(source)
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        Ok(true)
     }
 
     /// Apply the decoder's disposition. A null selection also clears a
@@ -269,6 +320,64 @@ mod tests {
             )
             .unwrap();
         (selections, objects)
+    }
+
+    #[test]
+    fn replacement_switches_sources_after_the_set_request_and_before_destroy() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        for board in [Board::Clipboard, Board::Primary] {
+            for fail in 1..=6 {
+                let (mut selections, mut objects) = bound();
+                let previous = selections
+                    .publish_in(&storage, &mut objects, board, 7, |_| Ok(()))
+                    .unwrap();
+                let mut count = 0;
+                let result = selections.publish_in(&storage, &mut objects, board, 8, |bytes| {
+                    count += 1;
+                    if count == 5 {
+                        let mut bytes = bytes.to_vec();
+                        let msg = crate::wire::take(&mut bytes).unwrap().unwrap();
+                        assert_eq!((msg.object, msg.opcode), (previous, board.destroy_source()));
+                        assert!(msg.payload.is_empty());
+                    }
+                    if count == fail {
+                        Err(String::new())
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(result.is_ok(), fail == 6);
+                assert_eq!(count, fail.min(5));
+                assert_eq!(
+                    selections.source(board),
+                    Some(if fail <= 4 { previous } else { previous + 1 })
+                );
+                assert_eq!(
+                    objects.get(previous),
+                    Some(if fail == 6 {
+                        Kind::RetiredDataSource(board)
+                    } else {
+                        Kind::DataSource(board)
+                    })
+                );
+            }
+            let (mut selections, mut objects) = bound();
+            let id = selections
+                .publish_in(&storage, &mut objects, board, 1, |_| Ok(()))
+                .unwrap();
+            let mut destroys = td_std::vec::Vec::new();
+            for live in [true, false] {
+                assert_eq!(
+                    selections.withdraw_in(&storage, &mut objects, board, |object, op, words| {
+                        destroys.push((object, op, words.len()));
+                        Ok(())
+                    }),
+                    Ok(live)
+                );
+            }
+            assert_eq!(destroys, [(id, board.destroy_source(), 0)]);
+            assert_eq!(objects.get(id), Some(Kind::RetiredDataSource(board)));
+        }
     }
 
     #[test]
