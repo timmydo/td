@@ -24,19 +24,27 @@ impl<'a> RepoPath<'a> {
     }
 }
 
+/// One pinned pack, its verified index and the work remaining for this request.
+pub struct Reader<'a, A, H> {
+    admission: &'a A,
+    pack: &'a [u8],
+    hash: H,
+    index: Index,
+    work: Work,
+    root: Id,
+    prefixes: Vec<usize>,
+}
+
 impl Tip<'_> {
-    /// Read a literal repository path at this tip. The cache, if supplied,
-    /// has the same trust and SHA-256 requirements as extend_snapshot.
-    /// Return a symlink's contents without following it.
-    pub fn read_path(
+    /// Bind all lookups to this tip. A cache has the same trust and
+    /// SHA-256 requirements as extend_snapshot.
+    pub fn reader<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id>(
         self,
-        admission: &impl Reservations,
-        pack: &[u8],
+        admission: &'a A,
+        pack: &'a [u8],
         cache: Option<CachedIndex>,
-        path: RepoPath<'_>,
-        hash: impl Fn(Format, &[u8]) -> Id,
-    ) -> Result<Vec<u8>, Error> {
-        use crate::object::{tree, Commit, Link};
+        hash: H,
+    ) -> Result<Reader<'a, A, H>, Error> {
         let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
         let section = self.frame(pack)?;
         let verified = self.verified_index(admission, tip, section, pack, cache, &hash)?;
@@ -55,50 +63,78 @@ impl Tip<'_> {
             )?;
         }
         let index = Index::ordered(admission, self.format, 12 + section.data.len(), records)?;
+        let mut reader = Reader {
+            admission,
+            pack,
+            hash,
+            index,
+            work: Work::new(),
+            root: tip,
+            prefixes: Vec::new(),
+        };
+        reader.root = reader.commit_tree(tip)?;
+        Ok(reader)
+    }
+}
+
+impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
+    fn lookup(&mut self, id: Id, expected: Kind) -> Result<Vec<u8>, Error> {
         let read = |offset: usize, dst: &mut [u8]| {
             dst.copy_from_slice(
-                pack.get(offset..)
+                self.pack
+                    .get(offset..)
                     .and_then(|s| s.get(..dst.len()))
                     .ok_or(Error::Read)?,
             );
             Ok(())
         };
-        let mut work = Work::new();
-        let mut lookup = |id, expected| {
-            let (kind, body) = index.lookup_in(admission, id, read, &hash, &mut work)?;
-            if kind != expected {
-                return Err(Error::WrongKind);
-            }
-            Ok(body)
-        };
-        let commit = lookup(tip, Kind::Commit)?;
-        let root = Commit::parse(self.format, &commit)
+        let (kind, body) =
+            self.index
+                .lookup_in(self.admission, id, read, &self.hash, &mut self.work)?;
+        if kind != expected {
+            return Err(Error::WrongKind);
+        }
+        Ok(body)
+    }
+
+    fn commit_tree(&mut self, id: Id) -> Result<Id, Error> {
+        let commit = self.lookup(id, Kind::Commit)?;
+        Ok(crate::object::Commit::parse(self.index.format, &commit)
             .ok_or(Error::Malformed(Kind::Commit))?
-            .tree;
-        drop(commit);
+            .tree)
+    }
+
+    /// Return the blob ID and contents. Never follow a symlink or gitlink.
+    pub fn read_path(&mut self, path: RepoPath<'_>) -> Result<(Id, Vec<u8>), Error> {
+        use crate::object::{tree, Link};
         let mut link = Link {
-            id: root,
+            id: self.root,
             kind: Kind::Tree,
         };
-        let mut prefixes = Vec::new();
         for part in path.0.split(|&b| b == b'/') {
             if link.kind != Kind::Tree {
                 return Err(Error::NotFile);
             }
-            let body = lookup(link.id, Kind::Tree)?;
+            let body = self.lookup(link.id, Kind::Tree)?;
             let mut found = None;
-            tree(admission, &mut prefixes, self.format, &body, |entry| {
-                if entry.name == part {
-                    found = entry.link();
-                }
-                Ok(())
-            })?;
+            tree(
+                self.admission,
+                &mut self.prefixes,
+                self.index.format,
+                &body,
+                |entry| {
+                    if entry.name == part {
+                        found = entry.link();
+                    }
+                    Ok(())
+                },
+            )?;
             link = found.ok_or(Error::NotFile)?;
         }
         if link.kind != Kind::Blob {
             return Err(Error::NotFile);
         }
-        lookup(link.id, Kind::Blob)
+        Ok((link.id, self.lookup(link.id, Kind::Blob)?))
     }
 }
 

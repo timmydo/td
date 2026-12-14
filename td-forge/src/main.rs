@@ -256,19 +256,17 @@ fn run() -> Result<(), Failure> {
     if command == "update-refs" {
         return repository::update(&admission, Path::new(&path), args);
     }
-    if command == "cat-path" {
-        use std::os::unix::ffi::OsStrExt;
-        let (Some(name), Some(expected), Some(file), None) =
-            (args.next(), args.next(), args.next(), args.next())
-        else {
+    if command == "cat-path" || command == "cat-paths" {
+        let (Some(name), Some(expected)) = (args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
-        return repository::cat_path(
+        return repository::cat_paths(
             &admission,
             Path::new(&path),
             name.to_str().ok_or(Failure::Usage)?,
             expected.to_str().ok_or(Failure::Usage)?,
-            file.as_bytes(),
+            args,
+            command == "cat-paths",
             out,
         );
     }
@@ -365,7 +363,7 @@ fn main() -> ExitCode {
                 Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
                 Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), check ref-log and show-ref before retrying"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

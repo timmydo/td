@@ -456,18 +456,34 @@ fn selected(
     })
 }
 
-pub(super) fn cat_path(
+pub(super) fn cat_paths(
     admission: &impl Reservations,
     path: &Path,
     name: &str,
     expected: &str,
-    file: &[u8],
+    files: impl Iterator<Item = OsString>,
+    batch: bool,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let file = td_git::pack::RepoPath::new(file).map_err(|e| match e {
-        td_git::pack::Error::Limit => Failure::PathLimit,
-        other => other.into(),
-    })?;
+    use std::os::unix::ffi::OsStrExt;
+    let mut names = [const { None }; 64];
+    let mut count = 0;
+    for file in files {
+        *names.get_mut(count).ok_or(Failure::Usage)? = Some(file);
+        count += 1;
+    }
+    if count == 0 || !batch && count != 1 {
+        return Err(Failure::Usage);
+    }
+    let mut paths = [const { None }; 64];
+    for (slot, name) in paths.iter_mut().zip(names.iter().flatten()) {
+        *slot = Some(
+            td_git::pack::RepoPath::new(name.as_bytes()).map_err(|e| match e {
+                td_git::pack::Error::Limit => Failure::PathLimit,
+                other => other.into(),
+            })?,
+        );
+    }
     let (objects, format, head) = selected(admission, path, name)?;
     let mut buf = [0; 64];
     let actual = format_into(&mut buf, format_args!("{}", head.id)).map_err(|_| invalid())?;
@@ -476,9 +492,33 @@ pub(super) fn cat_path(
     }
     let tip = td_git::Tip::from_ref(format, actual, name).ok_or_else(invalid)?;
     let (pack, index) = objects.verified_input(admission, &head, name, td_git::pack::MAX_PACK)?;
-    let body = tip.read_path(admission, &pack, index, file, crate::hash)?;
-    out.write_all(&body)?;
+    let mut reader = tip.reader(admission, &pack, index, crate::hash)?;
+    let mut left = td_git::pack::MAX_PACK;
+    for file in paths.into_iter().flatten() {
+        let (id, body) = reader.read_path(file)?;
+        write_blob(&mut out, &mut left, batch, id, &body)?;
+    }
     Ok(out.flush()?)
+}
+
+fn write_blob(
+    out: &mut impl Write,
+    left: &mut usize,
+    batch: bool,
+    id: Id,
+    body: &[u8],
+) -> Result<(), Failure> {
+    *left = left
+        .checked_sub(body.len())
+        .ok_or(td_git::pack::Error::Limit)?;
+    if batch {
+        writeln!(out, "{id} blob {}", body.len())?;
+    }
+    out.write_all(body)?;
+    if batch {
+        out.write_all(b"\n")?;
+    }
+    Ok(())
 }
 
 pub(super) fn upload(
@@ -490,4 +530,26 @@ pub(super) fn upload(
 ) -> Result<(), Failure> {
     let (objects, format, head) = selected(admission, path, name)?;
     objects.upload(admission, name, format, &head, input, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charge_blob_bytes_before_writing_a_batch_header() {
+        let mut out = Vec::new();
+        let id = Id::Sha1([1; 20]);
+        let mut left = 3;
+        for body in [b"ab".as_slice(), b"c", b""] {
+            assert!(write_blob(&mut out, &mut left, true, id, body).is_ok());
+        }
+        assert_eq!(left, 0);
+        let size = out.len();
+        assert!(matches!(
+            write_blob(&mut out, &mut left, true, id, b"d"),
+            Err(Failure::Pack(td_git::pack::Error::Limit))
+        ));
+        assert_eq!(out.len(), size);
+    }
 }

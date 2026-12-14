@@ -7,7 +7,7 @@ use td_std::vec::Vec;
 mod graph;
 mod index;
 mod snapshot;
-pub use index::{Index, RepoPath};
+pub use index::{Index, Reader, RepoPath};
 use snapshot::Limits;
 pub use snapshot::{CachedIndex, SnapshotIndex};
 
@@ -972,6 +972,7 @@ mod tests {
         whole(&mut extra, 1, commit(7, &parent).as_bytes());
         let incoming = pack(4, &extra);
         let old_hashes = Cell::new(0);
+        let tip_hashes = Cell::new(0);
         let old_checksums = Cell::new(0);
         let digest = |format: Format, bytes: &[u8]| {
             if bytes == base.get(..base.len() - 20).unwrap() {
@@ -993,7 +994,10 @@ mod tests {
                     old_hashes.set(old_hashes.get() + 1);
                     2
                 }
-                _ if bytes.starts_with(b"commit ") => 1,
+                _ if bytes.starts_with(b"commit ") => {
+                    tip_hashes.set(tip_hashes.get() + 1);
+                    1
+                }
                 _ => 9,
             };
             Id::Sha1([n; 20])
@@ -1019,16 +1023,18 @@ mod tests {
         let rebuilt = TIP.snapshot_index(&a, &full, digest).unwrap();
         assert_eq!(encode(&fast), encode(&rebuilt));
         let read = |a: &Alloc, path: &[u8]| {
-            TIP.read_path(
+            let path = RepoPath::new(path)?;
+            TIP.reader(
                 a,
                 &full,
                 Some(CachedIndex {
                     bytes: encode(&fast),
                     digest: [7; 32],
                 }),
-                RepoPath::new(path)?,
                 digest,
-            )
+            )?
+            .read_path(path)
+            .map(|(_, body)| body)
         };
         old_hashes.set(0);
         assert_eq!(read(&a, b"h").unwrap(), b"abde");
@@ -1047,19 +1053,24 @@ mod tests {
             }),
         ] {
             old_hashes.set(0);
-            assert_eq!(
-                TIP.read_path(&a, &full, cache, RepoPath::new(b"h").unwrap(), digest)
-                    .unwrap(),
-                b"abde"
-            );
+            tip_hashes.set(0);
+            let mut reader = TIP.reader(&a, &full, cache, digest).unwrap();
+            // One full verification and one indexed lookup of the tip.
+            assert_eq!(tip_hashes.get(), 2);
+            for _ in 0..2 {
+                let (id, body) = reader.read_path(RepoPath::new(b"h").unwrap()).unwrap();
+                assert_eq!(id, Id::Sha1([10; 20]));
+                assert_eq!(body, b"abde");
+            }
+            assert_eq!(tip_hashes.get(), 2);
             assert_eq!(old_hashes.get(), 1);
         }
         let mut corrupt = full.clone();
         *corrupt.last_mut().unwrap() ^= 1;
-        assert_eq!(
-            TIP.read_path(&a, &corrupt, None, RepoPath::new(b"h").unwrap(), digest),
+        assert!(matches!(
+            TIP.reader(&a, &corrupt, None, digest),
             Err(Error::Checksum)
-        );
+        ));
         assert_eq!(read(&a, b"f/x"), Err(Error::NotFile));
         assert_eq!(read(&a, b"missing"), Err(Error::NotFile));
         assert_eq!(read(&a, &vec![b'a'; 4097]), Err(Error::Limit));

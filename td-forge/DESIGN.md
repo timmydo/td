@@ -211,6 +211,12 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   A missing branch or changed tip fails without output. Only the
   selected branch's pinned snapshot participates. No checkout or host
   path resolution is involved.
+- `cat-paths REPO REF EXPECTED PATH...` reads 1–64 paths from that
+  same snapshot in argument order. It uses the blob framing of
+  `git cat-file --batch`. Each header contains the full blob ID,
+  `blob` and the decimal byte count, separated by spaces, then LF.
+  Read exactly that many bytes followed by LF. Discard the entire
+  batch on error, even if some records have already arrived.
 - `upload-ref REF REPO` serves just the selected branch at the version
   pinned before discovery. It checks the pack before advertising.
   A concurrent replacement or deletion cannot switch an
@@ -284,7 +290,7 @@ any replacement through `update-refs`.
 
 ### Inspecting submitted files
 
-Use `cat-path` locally as the operator. It writes raw, potentially
+Use `cat-path` and `cat-paths` locally as the operator. They write raw, potentially
 hostile blob bytes. Redirect to a file or a viewer that escapes them
 instead of displaying them directly on a terminal. Use a literal
 repository-relative byte path of at most 4,096 bytes and 64 components.
@@ -293,13 +299,15 @@ and embedded NUL bytes. Read regular files,
 executables and the link text of symlinks. Never follow a symlink or
 gitlink. A directory itself has no file contents.
 
-The command checks the raw files and assembles the complete snapshot
+Each invocation checks the raw files and assembles the complete snapshot
 in memory. Use its trusted index or verify the whole closure on a miss.
 Walk from the commit through the selected trees to a blob. Verify each
 object ID and type before use. Share the packed byte, inflation, block
 and reconstructed byte limits across these lookups, charging repeated
-delta bases each time they are decoded. Write only after the entire
-lookup succeeds.
+delta bases each time they are decoded. Write each file only after its
+lookup succeeds. A batch validates all path arguments before opening
+the repository and shares one verification, index, root tree ID and
+work budget across all paths. Limit total blob output to 256 MiB.
 
 ### Verified snapshot indexes
 
@@ -677,6 +685,11 @@ bare clone. No benchmark pushes to the original repository.
 Set `TD_FORGE_BENCH_PATH` to a regular file in the final revision to
 also compare `cat-path` and `git cat-file blob`. The trial verifies
 the bytes against the source outside the timings.
+For the batch comparison, select the first 32 eligible files from
+the final revision in tree order. Use UTF-8 paths without CR or LF within
+the path limits and blobs up to 128 KiB. Compare `cat-paths` against
+`git cat-file --batch` and check the complete response against the
+source outside the timings. Skip this sample if no files qualify.
 
 ```sh
 TD_TEST_TRUSTED_ROOT=private TD_FORGE_BENCH_REPO="$PWD" cargo test --release --frozen \

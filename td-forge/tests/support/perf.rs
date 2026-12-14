@@ -211,6 +211,59 @@ fn trial(
         });
         assert_eq!(data, super::git_bytes(source, &["cat-file", "blob", &spec]));
     }
+    let listing = super::git_bytes(source, &["ls-tree", "-rlz", last]);
+    let mut batch = vec!["cat-paths", "repo", TOPIC, last];
+    let mut requests = Vec::new();
+    for row in listing.split(|&b| b == 0) {
+        let Some((meta, name)) = std::str::from_utf8(row)
+            .ok()
+            .and_then(|s| s.split_once('\t'))
+        else {
+            continue;
+        };
+        let size = meta
+            .split_ascii_whitespace()
+            .nth(3)
+            .and_then(|s| s.parse::<usize>().ok());
+        if !matches!(size, Some(0..=131072))
+            || name.contains(['\r', '\n'])
+            || td_git::pack::RepoPath::new(name.as_bytes()).is_err()
+        {
+            continue;
+        }
+        batch.push(name);
+        writeln!(requests, "{last}:{name}").unwrap();
+        if batch.len() == 36 {
+            break;
+        }
+    }
+    if !requests.is_empty() {
+        let input = root.join("requests");
+        std::fs::write(&input, requests).unwrap();
+        let read = |dir: &Path| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["cat-file", "--batch"])
+                .stdin(std::fs::File::open(&input).unwrap())
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        println!("  batch paths: {}", batch.len() - 4);
+        let data = times.measure("cat-paths", || {
+            if native {
+                forge(&batch)
+            } else {
+                read(&repo)
+            }
+        });
+        assert_eq!(data, read(source));
+    }
     if let (Some(db), Some(before)) = (db.as_ref(), after_first) {
         let suffix = super::fetch_since(super::hold_fetch(db, root, TOPIC), last, first);
         assert_eq!(suffix.len() as u64, stored() - before);

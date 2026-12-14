@@ -86,6 +86,11 @@ fn validate_batch_before_opening_bundles() {
     error(&["cat-path", "repo", a, "-", "file", "extra"], "usage:");
     error(&["cat-path", "repo", "bad", "-", "file"], "invalid branch");
     error(&["cat-path", "repo", a, "-", "file"], "branch not found");
+    error(&["cat-paths", "missing", a, "-", "file", "../x"], "no file");
+    error(
+        &["cat-paths", "missing", a, "-", "file", &"x".repeat(4097)],
+        "repository path exceeds",
+    );
     error(
         &["cat-path", "repo", a, "-", &"a".repeat(4097)],
         "repository path exceeds",
@@ -455,6 +460,49 @@ fn read_literal_paths_at_a_pinned_topic_tip() {
         git(root, &["add", "--chmod=+x", "tool"]);
         fs::write(root.join("sub/change"), b"new\n").unwrap();
         let tip = push("next");
+        let batch = |id: &str, files: &[&OsStr]| {
+            forge()
+                .args(["cat-paths", "repo", topic, id.trim()])
+                .args(files)
+                .output()
+                .unwrap()
+        };
+        let blob = |path: &OsStr| {
+            let mut spec = std::ffi::OsString::from("HEAD:");
+            spec.push(path);
+            let out = Command::new("git")
+                .current_dir(root)
+                .arg("rev-parse")
+                .arg(spec)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let binary = blob(file);
+        let link = blob(OsStr::new("link"));
+        let row = [format!("{binary} blob 8\n").as_bytes(), b"\0binary\xff\n"].concat();
+        let reply = batch(&tip, &[file, OsStr::new("link"), file]);
+        assert!(reply.status.success(), "{:?}", reply.stderr);
+        assert_eq!(
+            reply.stdout,
+            [&row[..], format!("{link} blob 3\nsub\n").as_bytes(), &row].concat()
+        );
+        for reply in [
+            batch(&base, &[file]),
+            batch(&tip, &[]),
+            batch(&tip, &[file; 65]),
+            batch(&tip, &[file, OsStr::new("../escape")]),
+        ] {
+            assert!(!reply.status.success());
+            assert!(reply.stdout.is_empty());
+        }
+        let reply = batch(&tip, &[file; 64]);
+        assert!(reply.status.success());
+        assert_eq!(reply.stdout, row.repeat(64));
+        let reply = batch(&tip, &[file, OsStr::new("missing")]);
+        assert!(!reply.status.success());
+        assert_eq!(reply.stdout, row);
         read(&base, file, None);
         let stale = forge()
             .args(["cat-path", "repo", topic, base.trim(), "tool"])
