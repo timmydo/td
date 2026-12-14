@@ -496,8 +496,8 @@ recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocating-conversi
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	allocation-macro	16
 recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs	unchecked-growth-or-clone	7
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-constructor	7
-recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-conversion	197
-recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocation-macro	270
+recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocating-conversion	198
+recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	allocation-macro	278
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	direct-reservation	2
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	heap-owner	8
 recipes/src/bin/td_recipe_eval/checks/qemu_boot.rs	unchecked-growth-or-clone	37
@@ -1673,6 +1673,8 @@ td-disks/src/setting.rs	unchecked-growth-or-clone	2
 td-disks/src/table.rs	allocating-conversion	1
 td-disks/src/table.rs	allocation-macro	8
 td-disks/src/table.rs	unchecked-growth-or-clone	6
+td-dmabuf-probe/src/main.rs	allocating-conversion	3
+td-dmabuf-probe/src/sysfs.rs	allocating-conversion	2
 td-dom/src/tests.rs	allocating-conversion	7
 td-dom/src/tests.rs	allocation-macro	1
 td-dua/src/app.rs	allocating-conversion	17

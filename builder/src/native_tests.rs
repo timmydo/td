@@ -14,6 +14,7 @@ pub(crate) const NATIVE_HOTPLUG: &str = "native-boot-audio-hotplug";
 pub(crate) const NATIVE_REMOTE: &str = "native-remote-desktop";
 pub(crate) const NATIVE_SYSTEM: &str = "native-boot-system";
 pub(crate) const NATIVE_AUDIO: &str = "native-boot-audio";
+pub(crate) const NATIVE_DMABUF: &str = "native-boot-dmabuf";
 pub(crate) const NATIVE_INSTALL_SYSTEM: &str = "native-install-system";
 pub(crate) const NATIVE_LIVE: &str = "native-boot-live";
 pub(crate) const NATIVE_MEDIA: &str = "native-boot-media";
@@ -37,6 +38,7 @@ pub(crate) const NATIVE_BOOTS: &[&str] = &[
     NATIVE_REMOTE,
     NATIVE_SYSTEM,
     NATIVE_AUDIO,
+    NATIVE_DMABUF,
     NATIVE_INSTALL_SYSTEM,
     NATIVE_INSTALL_ENCRYPTED,
     NATIVE_BOOT_ENCRYPTED,

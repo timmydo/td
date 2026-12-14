@@ -597,7 +597,12 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
             (Runtime::new(kms), Some(flips), described)
         }
     };
-    runtime.set_dmabuf_feedback(dmabuf_feedback(card));
+    let dmabuf_test_mode = dmabuf::boot_test_mode(Path::new("/proc/cmdline"));
+    let feedback = dmabuf_feedback(card, dmabuf_test_mode);
+    // The `dmabuf` control report is the test boot's alone, and only when
+    // it names vgem's node.
+    runtime.set_dmabuf_test_mode(dmabuf_test_mode && feedback.is_some());
+    runtime.set_dmabuf_feedback(feedback);
     runtime.enable_attention(options.terminal_authority);
     runtime.set_text(text::load(
         env::var_os(face_file::SETTING).as_deref(),
@@ -744,12 +749,11 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
 }
 
 /// What `zwp_linux_dmabuf_v1` names, decided once at start: the driven
-/// card's render node, or vgem's in a test boot, whose command line is read
-/// for both of its words here and nowhere else. With no render node, or a
+/// card's render node, or vgem's in a test boot (`test_mode`, which the
+/// caller reads once from the command line). With no render node, or a
 /// format table td could not make, the global is not advertised and
 /// clients use shm; either is reported, never fatal.
-fn dmabuf_feedback(card: Option<&Path>) -> Option<Arc<dmabuf::Feedback>> {
-    let test_mode = dmabuf::boot_test_mode(Path::new("/proc/cmdline"));
+fn dmabuf_feedback(card: Option<&Path>, test_mode: bool) -> Option<Arc<dmabuf::Feedback>> {
     let Some(device) = dmabuf::render_node(Path::new("/sys"), card, test_mode) else {
         eprintln!("td-compositor: no render node to name; zwp_linux_dmabuf_v1 not advertised");
         return None;

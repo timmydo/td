@@ -106,8 +106,8 @@ in its commit message:
   - a fence that never signals;
   - a client that renders into a buffer again after committing it.
 
-  QEMU claims this from the increment that first advertises dmabuf, and
-  each later increment that adds a placement claims it again.
+  QEMU claims this through `native-boot-dmabuf` ("Testing"), and each
+  later increment that adds a placement claims it again.
 
 ## The software-phase seams
 
@@ -544,7 +544,8 @@ from the legacy `wl_drm`, which td never advertises.
   `td.autotest=1` and `td.vgem-dmabuf=1` names vgem's render node
   instead, found by name and never opened, so a QEMU check can run
   without a GPU ("Kernel", "Testing"). The compositor reads the command
-  line once at start; either word alone is a normal boot.
+  line once at start; either word alone is a normal boot. Only
+  `native-boot-dmabuf` appends the word, beside the autotest token.
 - The format table is a sealed, read-only memfd: sealed against
   shrinking, growing and writing, and sent as a read-only descriptor.
 - Its tranches list exactly what td can composite. Advertising a format
@@ -1002,7 +1003,9 @@ firmware is pinned.
   (`HELD_OFF`).
 - **Test nodes stay root's.** vgem's card and render nodes stay
   `root:root` 0600 and td-seatd grants them to no one, so only root can
-  open them. In a test boot the compositor names vgem's render node as
+  open them: in the test boot only the privileged test harness does,
+  `td-dmabuf-probe` as root, which then drops to the human's identity
+  ("Testing"). In a test boot the compositor names vgem's render node as
   `main_device` ("Accepting GPU buffers") and never opens it.
 - **New, if admitted.** `CGROUP_DMEM` would be a new enable, if its
   evaluation admits it ("Device memory").
@@ -1011,15 +1014,50 @@ QEMU runs without VirGL, so no GPU-rendering claim rests on QEMU.
 
 ## Testing
 
-- **QEMU.** A test client allocates linear dmabufs from vgem and
-  exercises the protocol, fences, pending commits, leases, the copy
-  helper and the device ceilings in the boot check, a test boot in which
-  the compositor names vgem's render node. Hostile variants:
-  - offer a memfd where a dmabuf belongs;
-  - attach a vgem fence that never signals;
-  - render again after commit.
+- **QEMU.** `native-boot-dmabuf`, a step of the integration tier
+  (`INTEGRATION.md`), boots the persistent system under td-vmm with
+  `td.autotest=1 td.vgem-dmabuf=1`, so the compositor names vgem's render
+  node. The test client, `td-dmabuf-probe` (`td-dmabuf-probe/DESIGN.md`),
+  is staged only on that disposable volume and run as root by the
+  `dmabuf-evidence` unit under both tokens. It opens vgem's card node,
+  drops to the human's identity, and makes linear dmabufs from vgem's dumb
+  buffers. It proves, reading the compositor's `dmabuf` control report,
+  which only this test boot answers, rather than the screen:
+  - `main_device` is vgem's render node, found by name;
+  - the import (`create` answered `created`) and its CPU composition
+    through the copy helper;
+  - a commit held on an unsignalled fence, applied once it signals;
+  - the leases: a replaced buffer is given back once its lease ends,
+    while the shown one is kept.
 
-  Atomic KMS runs on virtio-gpu.
+  Hostile variants, each refused or bounded:
+  - a memfd, a pipe and `/dev/null` where a dmabuf belongs, a stride
+    narrower than a row, and a width past the largest surface: `failed`
+    for `create`, the client living on; a memfd and that width through
+    `create_immed`: `invalid_wl_buffer`, ending the client;
+  - a buffer smaller than its declared rows (`out_of_bounds`), a format
+    and a modifier never advertised (`invalid_format`);
+  - the device ceiling: a commit of a buffer past the client's device
+    memory ceiling ends the client (a never-written vgem buffer, so the
+    guest spends nothing on it); the lease count and scene ceilings are
+    held by host tests;
+  - a vgem fence that never signals: each commit expires at the 3 s
+    bound with the previous content kept, and the third in a row ends the
+    client;
+  - rendering again after commit: an unsignalled write fence on a
+    committed buffer stalls the copy helper, the 1 s copy bound kills it,
+    and three such failures end the client;
+  - flooding: at most two commits held on a fence, every frame callback
+    answered once it signals; a client holds exactly 512 objects and the
+    513th ends it.
+
+  Trusted drawing itself is not observed. That nothing hostile leaves the
+  compositor unresponsive is inferred: a well-behaved client keeps
+  committing through every hostile variant with each frame callback
+  within 2 s, and the control socket answers each ask within 2 s. The
+  host requires every probe line in order and the compositor's own log of
+  naming vgem's node and of ending the ceiling, fence and copy clients,
+  each beside its client's lines. Atomic KMS runs on virtio-gpu.
 - **Plane assignment.** Host tests over plane shapes recorded from both
   targets.
 - **Hardware.** "Targets and acceptance" is the hardware oracle, run on

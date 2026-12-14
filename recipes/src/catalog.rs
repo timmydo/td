@@ -287,6 +287,7 @@ mod tests {
             "td-busd",
             "td-cloud-fixture",
             "td-compositor",
+            "td-dmabuf-probe",
             "td-firstboot",
             "td-init",
             "td-install",
@@ -785,7 +786,7 @@ mod tests {
         lone.dedup();
         assert_eq!(
             lone,
-            ["td-cloud-fixture", "td-install-qemu-test"],
+            ["td-cloud-fixture", "td-dmabuf-probe", "td-install-qemu-test"],
             "a lone local-source crate joined; add it to builder/src/affected.rs local_source_crate"
         );
     }

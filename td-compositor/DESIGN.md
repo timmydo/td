@@ -2495,6 +2495,13 @@ leave together.
   and none without one or with two. Either word alone is a normal boot,
   which names the card's node as above. The compositor reads nothing else
   of the line for this, and names vgem's node without ever opening it.
+  Only the dmabuf boot check (`native-boot-dmabuf`,
+  `applications/hardware-rendering.md`, "Testing") appends the word, and
+  its plan is refused without the autotest token. td-seatd never selects
+  or grants vgem's nodes, which stay `root:root` 0600, so the one opener
+  is root: the check's guest probe, `td-dmabuf-probe`, which opens vgem's
+  card node as root and drops to the human's identity before it connects
+  (`td-dmabuf-probe/DESIGN.md`).
 - **What is advertised.** Version 4. Feedback, default and per surface
   alike (a surface's scanout tranche comes with planes), is sent whole when
   the feedback object is made: `format_table`; `main_device`, the render
@@ -6327,9 +6334,21 @@ only those two words. `resume-state` answers `resumes N frames M` on
 the same admission: the suspends resume detection has seen in this
 generation and the public paints submitted while the last one's lock
 was owed ("Session lock and login-key entry" item 7), both zero outside
-the paired profile; `td-ctl` accepts only that line. Disposable
-`headless` sessions also offer separately enabled input and public
-capture, specified in
+the paired profile; `td-ctl` accepts only that line.
+`dmabuf` answers, on the same admission, a count
+line and one record per window in `layout`'s order: its handle, its
+client's commits held on a fence and run of expired fences, whether its
+own surface shows a client dmabuf, that dmabuf's landed copy's middle
+pixel as `rrggbb` (`none` before a copy lands), and its app id, last and
+cleaned as `layout` cleans it. It is the state the dmabuf boot check reads
+("A dmabuf is composited on the CPU"), so the check asks the compositor
+what it holds rather than looking at the screen. A sampled pixel is a
+window's content, which the control channel has no business telling, so
+only the dmabuf test boot answers `dmabuf` — the compositor in its test
+mode, naming vgem's node ("A dmabuf is imported"), set once at start;
+every other boot refuses it as it refuses a verb it does not know, locked
+or not. Disposable `headless`
+sessions also offer separately enabled input and public capture, specified in
 [AUTOMATION.md](AUTOMATION.md). Neither grant can be enabled by a request or
 reach physical-origin trusted attention.
 

@@ -1,0 +1,123 @@
+# td-dmabuf-probe
+
+The guest client of the dmabuf boot check, `native-boot-dmabuf`
+(`applications/hardware-rendering.md`, "Testing"; `INTEGRATION.md`). It
+proves `zwp_linux_dmabuf_v1` end to end against the real compositor, its
+copy helper and a real exporter, which no host test can: no host
+descriptor is a dma-buf. Its `unsafe` is recorded in
+`unsafe/td-dmabuf-probe.md`.
+
+## Where it runs
+
+The recipe builds a static binary from this crate's source. Only the
+check's disposable volume carries it, at `/var/lib/td-test/td-dmabuf-probe`,
+which the system's initramfs gives to root, mode 0555; no image ships it.
+The `dmabuf-evidence` unit runs it as root only when the kernel command
+line carries both `td.autotest=1` and `td.vgem-dmabuf=1`, the words that
+make the compositor name vgem's render node (`td-compositor/DESIGN.md`,
+"A dmabuf is imported"). The unit tells it the human's uid and gid and the
+compositor's Wayland and control sockets.
+
+## Identity
+
+vgem's card and render nodes stay `root:root` 0600: td-seatd never
+selects or grants them. The probe finds them in `/sys/class/drm` by name
+(the one card and the one render minor whose device, or that device's
+driver, is named `vgem`), never by number, and checks both are character
+devices, root's, 0600. It opens the card node as root, then drops to the
+human's uid and gid with no supplementary group, real, effective and
+saved alike, before it starts a thread or connects. The compositor's
+sockets admit the human alone, and that admission is unchanged: the
+probe speaks to it as the human, holding one descriptor root opened.
+After the drop it checks that opening either vgem node is refused.
+
+What keeps root the one opener is that the card descriptor never leaves
+the probe: it is opened close-on-exec, as std opens every file, and so
+are the PRIME exports and the memfd, so `td-ctl`, which the probe runs as
+the human, inherits none of them; and a process that drops from root is
+made non-dumpable by the kernel, so the human cannot reach the probe's
+descriptors through `/proc` or ptrace. Only dmabufs go to the
+compositor, never the card.
+
+Dumb buffers need the card node: DRM refuses `MODE_CREATE_DUMB` on a
+render node. The render node is only named, by the compositor; the probe
+reads its `dev_t` with `stat`.
+
+## What it proves
+
+Each proof is one line on standard output, its first word a marker the
+check requires in this order: `TD-DMABUF-NODES`, `-DEVICE`, `-IMPORT`,
+`-COMPOSITED`, `-FENCE`, `-RELEASE`, `-HOSTILE-MEMFD`, `-HOSTILE-STRIDE`,
+`-HOSTILE-FOREIGN`, `-HOSTILE-OVERSIZED`, `-HOSTILE-BOUNDS`,
+`-HOSTILE-FORMAT`, `-HOSTILE-IMMED`, `-HOSTILE-CEILING`,
+`-HOSTILE-UNSIGNALLED`, `-HOSTILE-REWRITE`, `-HOSTILE-FLOOD`,
+`-WITNESS`, then `TD-DMABUF-OK`. Any failure prints `TD-DMABUF-FAIL` and
+why instead. `TD-DMABUF-END` is always last; the check stops the guest
+on it.
+
+Buffers are 64 by 64 XRGB8888 vgem dumb buffers, exported through PRIME
+and filled with one colour each through a mapping of the exporter's
+whole size. What the compositor shows is read from its `dmabuf` control
+report (`td-ctl dmabuf`, asked as the human), which only this test boot
+answers: per window, the client's held commits and run of expired
+fences, whether the window's surface shows a dmabuf, and the landed
+copy's middle pixel. The probe reads state; it never looks at the screen.
+
+- The default feedback's `main_device` is vgem's render node.
+- `create` answers `created` with a server id, and the buffer's colour
+  reaches the window through the copy helper.
+- A commit whose buffer carries an unsignalled vgem write fence is held
+  (one held commit, the previous colour still shown, no frame callback),
+  and applies once the fence signals.
+- The leases: the buffer it replaced is released, the shown one is not.
+- Refused with `failed`, the client living on and still showing its
+  buffer, with a control-socket answer after: a memfd, a stride narrower
+  than a row, a pipe, `/dev/null`, and a width one past the compositor's
+  largest surface side.
+- Ended with its protocol error, each on its own connection: a buffer
+  smaller than its declared rows (`out_of_bounds`), NV12 and an invalid
+  modifier (`invalid_format`), and a memfd and the too-wide plane through
+  `create_immed` (`invalid_wl_buffer`).
+- The device ceiling: a commit of a 256 MiB vgem buffer, never written so
+  it costs the guest nothing, ends the client, past any client's device
+  ceiling at outputs up to 3840x2160.
+- A fence that never signals: each of two commits expires between 2.5 and
+  7 s after it (the bound is 3 s), the window keeps its colour, the run
+  counts, the buffer is given back; the third ends the client, no sooner
+  than 2.5 s after its commit.
+- Rendering again after commit: a role-less surface's committed buffer
+  gains an unsignalled write fence, then a new subsurface shows it, which
+  asks a copy no commit fenced. The helper's sync waits, the 1 s copy
+  bound kills it, and the client ends after three, no sooner than 2.5 s.
+- Flooding: forty commits behind one held fence never hold more than two,
+  none of their frame callbacks is answered while held, and all forty are
+  answered once it signals. Then the object bound: a connection holds six
+  objects once bound, 505 params objects and a round trip's callback make
+  512, which is admitted, and one more params object leaves the next
+  round trip's callback the 513th, which ends the client.
+- A well-behaved client, started before the first hostile client,
+  commits frame after frame through every hostile variant; its longest
+  wait for a frame callback and the control socket's slowest answer
+  stay within 2 s. Trusted drawing itself is not observed: the
+  compositor's responsiveness is inferred from that client's frames and
+  the control socket's answers.
+
+The check also requires the compositor's own log lines: naming vgem's
+render node (the same `226:N` the probe read), and ending the ceiling,
+fence and copy clients, each logged between the probe lines around its
+client, and the three clients all different ones.
+
+## Code
+
+`wire.rs` is the Wayland wire format, `conn.rs` one connection (pings
+answered, configures acknowledged and releases counted while it waits),
+`report.rs` the control report's grammar, `sysfs.rs` vgem's discovery
+and `sys.rs` the unsafe surface. Nothing allocates per event; requests
+and events live in fixed buffers.
+
+## Testing
+
+Host tests cover the wire codec, the report's grammar and refusals,
+vgem's discovery over a fixture sysfs, and the confinement contract.
+Everything else needs vgem and the compositor and runs in the boot
+check.

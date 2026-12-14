@@ -155,7 +155,14 @@ and console is searched for both keys
 `native-boot-system` step runs the transactional desktop boots on KVM,
 including the two physical-input Firefox sessions and the capture of the
 first session's audio. Its application feed is a private guest on the
-same isolated link. The `native-remote-desktop` step boots a second
+same isolated link. The `native-boot-dmabuf` step boots the persistent
+system once in the dmabuf test mode (`td.autotest=1 td.vgem-dmabuf=1`)
+with `td-dmabuf-probe` on its volume, and requires every line the probe
+prints, in order, and the compositor's log of naming vgem's render node
+and of ending the fence and copy runs
+(`applications/hardware-rendering.md`, "Testing"). Run it after warming
+with `td-recipe-eval native-boot-dmabuf /absolute/path/to/td-vmm`. The
+`native-remote-desktop` step boots a second
 guest with the viewer, its headless compositor and the pinned OpenSSH
 client. It checks the enrolled machine's physical lock and secure
 attention while the viewer edits files and exchanges clipboard contents

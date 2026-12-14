@@ -106,6 +106,10 @@ pub enum Request {
     /// suspends this generation has seen and the client frames submitted
     /// while the last one's lock was owed (td-compositor/DESIGN.md item 7).
     ResumeState,
+    /// Report, per window, what its own surface shows of a client dmabuf
+    /// and what its client holds on fences: the state the dmabuf boot
+    /// check reads (`DESIGN.md`, "A dmabuf is composited on the CPU").
+    Dmabuf,
     Workspace(u8),
     Send(u8),
     Focus(Direction),
@@ -378,6 +382,10 @@ pub const USAGE: &[(&str, &str)] = &[
         "resume-state",
         "report the suspends seen and the client frames painted before the last one's lock",
     ),
+    (
+        "dmabuf",
+        "in the dmabuf test boot only, report what each window shows of a client dmabuf",
+    ),
     ("workspace <1-9>", "show that workspace"),
     (
         "send <1-9>",
@@ -520,6 +528,7 @@ impl Request {
             "layout" => Request::Layout,
             "lock-state" => Request::LockState,
             "resume-state" => Request::ResumeState,
+            "dmabuf" => Request::Dmabuf,
             "workspace" => Request::Workspace(workspace(words.next(), verb)?),
             "send" => send_request(&mut words, verb)?,
             "focus" => focus_request(&mut words, verb)?,
@@ -643,6 +652,7 @@ impl std::fmt::Display for Request {
             Request::Layout => out.write_str("layout"),
             Request::LockState => out.write_str("lock-state"),
             Request::ResumeState => out.write_str("resume-state"),
+            Request::Dmabuf => out.write_str("dmabuf"),
             Request::Workspace(number) => write!(out, "workspace {number}"),
             Request::Send(number) => write!(out, "send {number}"),
             Request::Focus(direction) => write!(out, "focus {}", direction_word(direction)),
@@ -1189,6 +1199,57 @@ pub fn report(snapshot: &ControlSnapshot) -> String {
     out
 }
 
+/// One window's record in the `dmabuf` report: what its own surface shows
+/// and what its client holds, sampled under the runtime lock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DmabufWindow {
+    pub handle: u64,
+    /// The client's commits held on a fence now: at most two.
+    pub held: usize,
+    /// The client's run of fences that passed their bound, which three end.
+    pub expiries: u8,
+    /// Whether the window's own surface shows a client dmabuf.
+    pub dmabuf: bool,
+    /// That dmabuf's landed copy, sampled at its middle pixel as red,
+    /// green and blue; `None` with no copy landed or no dmabuf shown.
+    pub pixel: Option<[u8; 3]>,
+    pub app_id: Option<String>,
+}
+
+/// A sampled pixel as the `dmabuf` report spells it: `rrggbb`, or `none`.
+struct Pixel(Option<[u8; 3]>);
+
+impl std::fmt::Display for Pixel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some([red, green, blue]) => write!(f, "{red:02x}{green:02x}{blue:02x}"),
+            None => f.write_str("none"),
+        }
+    }
+}
+
+/// Render the `dmabuf` report: a count line, then one record per window in
+/// `layout`'s order, `app_id` last for the reason `report` gives `title`.
+pub fn dmabuf_report(windows: impl ExactSizeIterator<Item = DmabufWindow>) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    // Writing to a String cannot fail.
+    let _ = writeln!(out, "dmabuf windows={}", windows.len());
+    for window in windows {
+        let _ = writeln!(
+            out,
+            "dmabuf-window id=@{} held={} expiries={} shows={} pixel={} app_id={}",
+            window.handle,
+            window.held,
+            window.expiries,
+            if window.dmabuf { "dmabuf" } else { "other" },
+            Pixel(window.pixel),
+            clean_app_id(window.app_id.as_deref()),
+        );
+    }
+    out
+}
+
 /// A title fit to put on a line of a record: nothing a client sets can end the
 /// line early and write a record of its own, or misrepresent how the line
 /// reads, and it is bounded so nothing can make a report too long to read.
@@ -1261,6 +1322,12 @@ pub fn apply(runtime: &mut Runtime, request: Request) -> Result<Answer, String> 
                 .map(Answer::Report);
         }
         Request::Layout => return Ok(Answer::Report(report(&runtime.control_snapshot()))),
+        // A window's content is not the control channel's to tell: only the
+        // dmabuf test boot, whose oracle reads it, is answered.
+        Request::Dmabuf if !runtime.dmabuf_test_mode() => {
+            return Ok(Answer::NoSuchRequest(DMABUF_UNKNOWN));
+        }
+        Request::Dmabuf => return Ok(Answer::Report(dmabuf_report(runtime.dmabuf_windows()))),
         Request::LockState => {
             let state = if runtime.session_locked() {
                 "locked"
@@ -1357,6 +1424,10 @@ pub enum Answer {
     ApplicationsDisabled,
     InputRefused(String),
     CaptureDisabled,
+    /// A verb this compositor answers only in a mode it is not in, refused
+    /// as a verb it does not know: `dmabuf` outside the dmabuf test mode.
+    /// Carries the whole answer line, as the parser's refusal spells it.
+    NoSuchRequest(&'static str),
     Report(String),
     NoSuchWindow(u64),
     /// Named a window that IS there and cannot be arranged: a portal dialog.
@@ -1467,6 +1538,7 @@ fn apply_parsed(
         Ok(Answer::Ok) => "ok\n".to_string(),
         Ok(Answer::InputDisabled) => "error input automation is disabled\n".into(),
         Ok(Answer::CaptureDisabled) => "error capture automation is disabled\n".into(),
+        Ok(Answer::NoSuchRequest(line)) => line.into(),
         Ok(Answer::ApplicationsDisabled) => {
             "error application requests need the paired authority\n".into()
         }
@@ -1999,6 +2071,10 @@ pub fn ask_in(
     if request.input_session().is_some() {
         return ask_input(admission, path, request, line);
     }
+    if request == Request::Dmabuf {
+        let answer = ask_bounded(admission, path, b"dmabuf\n", DMABUF_LIMIT)?;
+        return take_answer_body(answer, decode_dmabuf_report);
+    }
     if request == Request::LockState {
         let answer = ask_bounded(admission, path, b"lock-state\n", REQUEST_LIMIT)?;
         return take_answer_body(answer, decode_lock_state);
@@ -2234,6 +2310,44 @@ fn decode_observation(body: &str) -> Result<(), ControlFailure> {
         return Err(bad());
     }
     Ok(())
+}
+
+/// A `dmabuf` answer's bound: a short fixed record per window, each with an
+/// app id of at most `TITLE_LIMIT` characters, with room.
+const DMABUF_LIMIT: usize = 64 * 1024;
+/// What every boot but the dmabuf test boot answers `dmabuf`: the parser's
+/// own refusal of a verb it does not know.
+const DMABUF_UNKNOWN: &str = "error no such request 'dmabuf'; try 'help'\n";
+
+/// A `dmabuf` answer's body: its count line, then exactly that many
+/// `dmabuf-window` records, each a whole line; an `error` or
+/// `unavailable` is the compositor's refusal.
+fn decode_dmabuf_report(answer: &[u8]) -> Result<&str, ControlFailure> {
+    let bad = || ControlFailure::Unreachable("malformed dmabuf report".into());
+    let text = std::str::from_utf8(answer).map_err(|_| bad())?;
+    let Some(body) = text.strip_prefix("ok\n") else {
+        return split_answer_body(text, false).and_then(|_| Err(bad()));
+    };
+    if !body.ends_with('\n') {
+        return Err(bad());
+    }
+    let mut lines = body.lines();
+    let promised: usize = lines
+        .next()
+        .and_then(|line| line.strip_prefix("dmabuf windows="))
+        .and_then(|count| count.parse().ok())
+        .ok_or_else(bad)?;
+    let mut carried = 0usize;
+    for line in lines {
+        if !line.starts_with("dmabuf-window ") {
+            return Err(bad());
+        }
+        carried += 1;
+    }
+    if carried != promised {
+        return Err(bad());
+    }
+    Ok(body)
 }
 
 /// `lock-state`'s answer: exactly one of its two words, or the status.
@@ -3128,6 +3242,7 @@ mod tests {
             Request::Layout,
             Request::LockState,
             Request::ResumeState,
+            Request::Dmabuf,
             Request::Workspace(1),
             Request::Workspace(9),
             Request::Send(4),
@@ -6765,5 +6880,130 @@ mod tests {
         let mut body = String::new();
         client.read_to_string(&mut body).unwrap();
         assert_eq!(body, "unavailable out of memory\n");
+    }
+
+    /// The `dmabuf` report says, per window, whether its own surface shows
+    /// a client dmabuf and, once a copy has landed, that copy's middle
+    /// pixel; a copy's surface and a dmabuf with no copy say `none`.
+    #[test]
+    fn the_dmabuf_report_samples_each_windows_landed_copy() {
+        let (runtime, _cleanup) = session(SurfaceKey {
+            client: 1,
+            object: 3,
+        });
+        let dmabuf = SurfaceKey {
+            client: 2,
+            object: 3,
+        };
+        let report = |runtime: &Arc<Mutex<Runtime>>| match apply(
+            &mut runtime.lock().unwrap(),
+            Request::Dmabuf,
+        )
+        .unwrap()
+        {
+            Answer::Report(report) => report,
+            _ => panic!("dmabuf answers a report"),
+        };
+        assert_eq!(Request::parse("dmabuf").unwrap(), Request::Dmabuf);
+        // Outside the dmabuf test boot the verb is refused as one the
+        // compositor does not know, over the socket too: a window's
+        // content is not the control channel's to tell.
+        assert!(matches!(
+            apply(&mut runtime.lock().unwrap(), Request::Dmabuf),
+            Ok(Answer::NoSuchRequest(DMABUF_UNKNOWN))
+        ));
+        let refused = temporary("control-dmabuf-refused");
+        serve(
+            &refused.0,
+            Arc::clone(&runtime),
+            SocketPolicy::Private,
+            None,
+        )
+        .expect("serve");
+        match ask(&refused.0, Request::Dmabuf) {
+            Err(ControlFailure::Refused(why)) => {
+                assert_eq!(why, "no such request 'dmabuf'; try 'help'")
+            }
+            other => panic!("dmabuf outside the test boot answered {other:?}"),
+        }
+        runtime.lock().unwrap().set_dmabuf_test_mode(true);
+        runtime
+            .lock()
+            .unwrap()
+            .commit(dmabuf, crate::buffer::Surface::dmabuf_for_test(4, 4, 64))
+            .unwrap();
+        let answered = report(&runtime);
+        let mut lines = answered.lines();
+        assert_eq!(lines.next(), Some("dmabuf windows=2"));
+        let records: Vec<&str> = lines.collect();
+        assert_eq!(records.len(), 2, "{answered}");
+        assert!(records
+            .iter()
+            .all(|line| line.starts_with("dmabuf-window id=@")));
+        assert!(
+            records
+                .iter()
+                .any(|line| line.ends_with(" held=0 expiries=0 shows=other pixel=none app_id=")),
+            "{answered}"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|line| line.ends_with(" held=0 expiries=0 shows=dmabuf pixel=none app_id=")),
+            "{answered}"
+        );
+        // A landed copy: the middle pixel of 4 by 4 is the eleventh, its
+        // bytes blue, green, red, then the fourth.
+        let mut pixels = vec![0u8; 64];
+        pixels[40..44].copy_from_slice(&[0x33, 0x22, 0x11, 0xff]);
+        let buffer = Arc::new(crate::buffer::DmabufBuffer::for_test(4, 4, 64));
+        runtime
+            .lock()
+            .unwrap()
+            .commit(
+                dmabuf,
+                crate::buffer::Surface::dmabuf_showing(buffer, None, Some(pixels)),
+            )
+            .unwrap();
+        let answered = report(&runtime);
+        assert!(
+            answered.contains(" shows=dmabuf pixel=112233 app_id=\n"),
+            "{answered}"
+        );
+        // td-ctl's own round trip: the body as the compositor wrote it.
+        let socket = temporary("control-dmabuf");
+        serve(&socket.0, Arc::clone(&runtime), SocketPolicy::Private, None).expect("serve");
+        assert_eq!(ask(&socket.0, Request::Dmabuf).expect("dmabuf"), answered);
+        // What td-ctl refuses: a count its records do not meet, a foreign
+        // record, a cut record, and the compositor's refusal.
+        assert_eq!(
+            decode_dmabuf_report(b"ok\ndmabuf windows=0\n").ok(),
+            Some("dmabuf windows=0\n")
+        );
+        for bad in [
+            &b"ok\ndmabuf windows=1\n"[..],
+            b"ok\ndmabuf windows=1\nwindow id=@1\n",
+            b"ok\ndmabuf windows=1\ndmabuf-window id=@1",
+            b"ok\nwindows=0\n",
+            b"error no such request 'dmabuf'; try 'help'\n",
+        ] {
+            assert!(decode_dmabuf_report(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            dmabuf_report(
+                [DmabufWindow {
+                    handle: 7,
+                    held: 2,
+                    expiries: 1,
+                    dmabuf: true,
+                    pixel: Some([0xab, 0, 0x0c]),
+                    app_id: Some("td dmabuf\nprobe".into()),
+                }]
+                .into_iter()
+            ),
+            "dmabuf windows=1\n\
+             dmabuf-window id=@7 held=2 expiries=1 shows=dmabuf pixel=ab000c \
+             app_id=td_dmabuf_probe\n"
+        );
     }
 }

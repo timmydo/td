@@ -97,7 +97,10 @@ record carrying no descriptors and ends cleanly when its socket closes.
 Sending descriptors from a host test needs a `sendmsg` this crate does
 not carry, so the descriptor path — the control-message parser, the
 adoption, and every call after it under the filter — and the copy of a
-real dma-buf, its sync and its bound run in the QEMU boot check.
+real dma-buf, its sync and its bound run in the dmabuf boot check,
+`native-boot-dmabuf`, whose client stalls a sync on an unsignalled vgem
+fence to reach the bound (`applications/hardware-rendering.md`,
+"Testing").
 
 The copy is one `pwrite` per row per 16 KiB and one mapping per
 request: correctness first, measured with the rest of the path

@@ -204,7 +204,7 @@ pub(crate) fn run(
         boot::VolumeLayout::Admin(work.to_path_buf()),
         false,
         &identity,
-        None,
+        boot::TestProbes::NONE,
         boot::VolumePurpose::Fixture,
         None,
         None,

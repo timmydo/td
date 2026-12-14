@@ -21,7 +21,8 @@ use td_engine::allocation::Alloc;
 use super::build_iso::{live_medium, publish, refuse_stale, staged_path, Admitted, LiveMedium};
 use super::{
     build_btrfs_tools, build_system_stem, create_persistent_volume_layout, create_scratch_dir,
-    media, provision_selector, RunVolume, Scratch, VerifiedSelector, VolumeLayout, VolumePurpose,
+    media, provision_selector, RunVolume, Scratch, TestProbes, VerifiedSelector, VolumeLayout,
+    VolumePurpose,
 };
 use crate::check_runner::RecipeCheckRunner;
 use crate::checks::provisioned_account::{check_keys, ProvisionedAccount, KEY_TYPE};
@@ -493,7 +494,7 @@ pub(crate) fn compose(
         VolumeLayout::Basic,
         false,
         identity,
-        None,
+        TestProbes::NONE,
         VolumePurpose::Image {
             bytes: volume_bytes,
         },

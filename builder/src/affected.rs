@@ -139,12 +139,16 @@ fn local_source_crate(p: &str) -> Option<&'static str> {
     if p.contains("..") {
         return None;
     }
-    ["td-cloud-fixture", "td-install-qemu-test"]
-        .into_iter()
-        .find(|name| {
-            p.strip_prefix(name)
-                .is_some_and(|rest| rest.starts_with('/'))
-        })
+    [
+        "td-cloud-fixture",
+        "td-dmabuf-probe",
+        "td-install-qemu-test",
+    ]
+    .into_iter()
+    .find(|name| {
+        p.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -1372,7 +1372,7 @@ pub(crate) fn run_deploy_rollback(
         super::VolumeLayout::Rollback,
         false,
         &identity,
-        None,
+        super::TestProbes::NONE,
         super::VolumePurpose::Fixture,
         None,
         None,

@@ -314,7 +314,7 @@ pub(crate) fn run(
         },
         false,
         &identity,
-        None,
+        boot::TestProbes::NONE,
         boot::VolumePurpose::Fixture,
         None,
         None,

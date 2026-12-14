@@ -858,6 +858,15 @@ pub fn native_boot_cli(
                 &["system-x86-64", "td-btrfs", "td-jail-seccomp-probe"],
                 crate::checks::qemu_boot::run_audio,
             ),
+            "native-boot-dmabuf" => (
+                &[
+                    "system-x86-64",
+                    "td-btrfs",
+                    "td-jail-seccomp-probe",
+                    "td-dmabuf-probe",
+                ],
+                crate::checks::qemu_boot::run_dmabuf,
+            ),
             "native-install-system" => (
                 &[
                     "system-x86-64",

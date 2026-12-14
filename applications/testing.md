@@ -273,8 +273,12 @@ and image commits — showing:
    verification off would prove nothing about the part that could plausibly be
    broken by confinement. The fixture listener binds IPv4 loopback only.
    `td.autotest=1` is an internal harness mode and is unsupported on a physical
-   or otherwise attached machine. Every boot that starts the applications
-   fetches them from the host's feed
+   or otherwise attached machine. Beside it, `td.vgem-dmabuf=1` runs the one
+   root test unit that drives the compositor as a client, `dmabuf-evidence`:
+   its probe exists only on the disposable test volume, opens vgem's
+   root-only card node as root and drops to the human's identity before it
+   connects (`applications/hardware-rendering.md`, "Testing"). Every boot
+   that starts the applications fetches them from the host's feed
    (`applications/updates.md#flathub-applications`): the system oracles
    from a private td-vmm feed guest over a socketpair, and the network
    oracle, the one plan whose evidence is public reachability, over

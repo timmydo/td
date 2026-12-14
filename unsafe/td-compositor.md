@@ -553,8 +553,8 @@ closed once. Only `server.rs` calls the export, and only on a plane the
 import admitted as a dma-buf. On a host the only descriptors a test has
 are not dma-bufs, so host tests reach its refusal alone, and the import's
 dma-buf admission likewise only its refusal; the success of both needs a
-real dma-buf, which only a boot check can offer
-(`applications/hardware-rendering.md`, "Testing").
+real dma-buf, which the dmabuf boot check, `native-boot-dmabuf`, offers
+with vgem's buffers (`applications/hardware-rendering.md`, "Testing").
 
 The trusted evdev profile selects `CLOCK_MONOTONIC` with the additional
 `EVIOCSCLOCKID` request `0x400445a0`. Its operand is one live four-byte

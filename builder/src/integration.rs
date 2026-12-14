@@ -1,7 +1,7 @@
 //! Post-landing PostgreSQL and hardware-accelerated system checks.
 
 use crate::native_tests::{
-    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_HOTPLUG,
+    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DMABUF, NATIVE_HOTPLUG,
     NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE, NATIVE_LOGIN,
     NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SECRET, NATIVE_SECRET_SYSTEM,
     NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
@@ -125,6 +125,11 @@ const STEPS: &[Step] = &[
         proves: "the system image boots to its services and session, installs Firefox \
                  through root's application-cache operation, and serves td-software's \
                  install and status requests from its control socket",
+    },
+    Step {
+        name: NATIVE_DMABUF,
+        argv: &[],
+        proves: "in the dmabuf test boot the compositor names vgem's root-only render node, imports, fences, composites and releases vgem dmabufs, and refuses or bounds every hostile client while a well-behaved one keeps drawing",
     },
     Step {
         name: NATIVE_REMOTE,
@@ -489,6 +494,7 @@ mod tests {
             VM_WORKSPACE,
             NATIVE_SYSTEM,
             NATIVE_AUDIO,
+            NATIVE_DMABUF,
             NATIVE_HOTPLUG,
             NATIVE_ROLLBACK,
             NATIVE_ADMIN,

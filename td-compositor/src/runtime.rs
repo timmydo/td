@@ -1123,6 +1123,7 @@ pub struct Runtime {
     /// The dmabuf feedback every client is told, when the compositor names
     /// a render node; with none, `zwp_linux_dmabuf_v1` is not advertised.
     dmabuf_feedback: Option<Arc<crate::dmabuf::Feedback>>,
+    dmabuf_test_mode: bool,
     /// Copy destinations to refuse, as an exhausted host would.
     #[cfg(test)]
     refused_destinations: usize,
@@ -1399,6 +1400,7 @@ impl Runtime {
             copy_workers: None,
             next_copy_ticket: 0,
             dmabuf_feedback: None,
+            dmabuf_test_mode: false,
             #[cfg(test)]
             refused_destinations: 0,
             dragging: None,
@@ -1968,6 +1970,16 @@ impl Runtime {
 
     pub(crate) fn dmabuf_feedback(&self) -> Option<Arc<crate::dmabuf::Feedback>> {
         self.dmabuf_feedback.clone()
+    }
+
+    /// Whether this is the dmabuf test boot, naming vgem's node: the one
+    /// boot whose control channel answers `dmabuf`. Set once at startup.
+    pub(crate) fn set_dmabuf_test_mode(&mut self, test_mode: bool) {
+        self.dmabuf_test_mode = test_mode;
+    }
+
+    pub(crate) fn dmabuf_test_mode(&self) -> bool {
+        self.dmabuf_test_mode
     }
 
     /// What a step placing a client dmabuf on `key` stores: the buffer
@@ -4724,6 +4736,19 @@ fn scan_application_content(
         );
     }
     Some(content_pixels)
+}
+
+/// A surface's landed pixels sampled at the middle, as red, green and blue:
+/// the advertised formats are XRGB8888 and ARGB8888, little-endian, so a
+/// pixel's bytes are blue, green, red and the fourth.
+fn middle_pixel(surface: &Surface) -> Option<[u8; 3]> {
+    let (width, height) = (surface.width(), surface.height());
+    let at = (height / 2)
+        .checked_mul(width)?
+        .checked_add(width / 2)?
+        .checked_mul(crate::buffer::SHM_BYTES_PER_PIXEL)?;
+    let [blue, green, red, _] = *surface.linear_bytes()?.get(at..)?.first_chunk::<4>()?;
+    Some([red, green, blue])
 }
 
 fn diagnostic_slot(application_ready: &mut Option<ApplicationReady>) -> bool {
@@ -7930,6 +7955,40 @@ impl Runtime {
         // a key now: an oracle presses only once it says so.
         snapshot.open_with = self.scene.open_with_report(Instant::now());
         snapshot
+    }
+
+    /// The `dmabuf` report's records, one per window `control_snapshot`
+    /// lists: whether the window's own surface shows a client dmabuf, its
+    /// landed copy's middle pixel, and the client's held commits and run of
+    /// expired fences. Sampled under the one lock, as the layout is.
+    pub fn dmabuf_windows(
+        &self,
+    ) -> impl ExactSizeIterator<Item = crate::control::DmabufWindow> + '_ {
+        let dimensions = self.desktop_dimensions();
+        self.scene
+            .control_snapshot(dimensions.width, dimensions.height)
+            .windows
+            .into_iter()
+            .map(move |window| {
+                let surface = self.scene.surface(window.key);
+                let dmabuf = surface.is_some_and(|surface| surface.is_dmabuf());
+                crate::control::DmabufWindow {
+                    handle: window.handle,
+                    held: self
+                        .held
+                        .iter()
+                        .filter(|held| held.client == window.key.client)
+                        .count(),
+                    expiries: self
+                        .fence_expiries
+                        .get(&window.key.client)
+                        .copied()
+                        .unwrap_or(0),
+                    dmabuf,
+                    pixel: surface.filter(|_| dmabuf).and_then(middle_pixel),
+                    app_id: window.app_id,
+                }
+            })
     }
 
     #[cfg(test)]

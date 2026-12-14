@@ -296,6 +296,9 @@ const FIREFOX_AUDIT_LOG_BUFFER_CMDLINE_TOKEN: &str =
 const TD_PROFILER_ATTRIBUTION_MARKER: &str = td_recipe::td_profiler_contract::ATTRIBUTION_MARKER;
 const TD_PROFILER_EVIDENCE_CONSOLE_PREFIX: &str = "profiler-evidence: ";
 const TD_JAIL_SECCOMP_PROBE_PATH: &str = "@var/lib/td-test/td-jail-seccomp-probe";
+/// Where the volume seed stages td-dmabuf-probe: `DMABUF_PROBE_PATH` under
+/// the `@var` subvolume.
+const TD_DMABUF_PROBE_SEED_PATH: &str = "@var/lib/td-test/td-dmabuf-probe";
 const ROOT_SSH_REFUSAL_PRIVATE_KEY_PATH: &str = "@var/lib/td-test/root-ssh-refusal-key";
 const ROOT_SSH_REFUSAL_AUTHORIZED_KEYS_PATH: &str = "@var/lib/td/ssh/authorized_keys";
 const ROOT_SSH_REFUSAL_PRIVATE_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n\
@@ -352,6 +355,7 @@ const TD_PDF_BOOT_MARKER: &str = td_recipe::shared::TD_PDF_BOOT_MARKER;
 const TD_PDF_CARD_READY_MARKER: &str = td_recipe::shared::TD_PDF_CARD_READY_MARKER;
 const TD_PDF_OPENED_MARKER: &str = td_recipe::shared::TD_PDF_OPENED_MARKER;
 const PDF_OPEN_CMDLINE_TOKEN: &str = td_recipe::shared::PDF_OPEN_CMDLINE_TOKEN;
+const VGEM_DMABUF_CMDLINE_TOKEN: &str = td_recipe::shared::VGEM_DMABUF_CMDLINE_TOKEN;
 const TD_APPLICATIONS_PLACED_MARKER: &str = td_recipe::shared::TD_APPLICATIONS_PLACED_MARKER;
 
 /// The line `/etc/rootcheck` prints once it has confirmed `/` is a READ-ONLY erofs
@@ -1127,7 +1131,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         VolumeLayout::Transactional,
         true,
         &identity,
-        Some(&seccomp_probe),
+        TestProbes::seccomp(&seccomp_probe),
         VolumePurpose::Fixture,
         None,
         None,
@@ -1370,7 +1374,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         VolumeLayout::Transactional,
         true,
         &identity,
-        Some(&seccomp_probe),
+        TestProbes::seccomp(&seccomp_probe),
         VolumePurpose::Fixture,
         None,
         None,
@@ -1565,7 +1569,7 @@ pub(crate) fn run_system(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
         VolumeLayout::CorruptCurrent,
         true,
         &identity,
-        Some(&seccomp_probe),
+        TestProbes::seccomp(&seccomp_probe),
         VolumePurpose::Fixture,
         None,
         None,
@@ -3490,6 +3494,193 @@ pub(crate) fn run_audio(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
     Ok(())
 }
 
+/// What td-compositor logs at start in the dmabuf test mode, before the
+/// render node's `226:MINOR`.
+const COMPOSITOR_NAMES_VGEM: &str = "td-compositor: zwp_linux_dmabuf_v1 names vgem render node ";
+/// What td-compositor logs when it ends a client for each bound the hostile
+/// clients reach: three expired fences and three failed copies in a row,
+/// each the line's end (a run continued across destroyed surfaces says
+/// more), and a commit past the client's device ceiling.
+const COMPOSITOR_FENCE_RUN: &str = "let 3 fences in a row pass their bound";
+const COMPOSITOR_COPY_RUN: &str = "failed 3 copies in a row";
+const COMPOSITOR_DEVICE_CEILING: &str = " device bytes, exceeding ";
+const COMPOSITOR_CLIENT: &str = " client ";
+
+/// The dmabuf check's console: every line td-dmabuf-probe prints, in its
+/// order, `TD-DMABUF-OK` among them and `TD-DMABUF-FAIL` not; the
+/// compositor naming vgem's render node, the same node the probe read as
+/// `main_device`; and the compositor ending each client the probe ended
+/// for a bound, each log line between the probe lines around its client:
+/// the device ceiling's between IMMED and UNSIGNALLED (an ended client's
+/// error is logged as its thread ends, before or after the probe saw the
+/// close), the fence run's between CEILING and UNSIGNALLED and the copy
+/// run's between UNSIGNALLED and REWRITE (each logged before its client
+/// is closed), the three ends three clients. Returns how many probe lines
+/// it read.
+fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
+    let lines = || console.lines().map(str::trim);
+    if let Some(failed) =
+        lines().find(|line| line.contains(td_recipe::shared::DMABUF_PROBE_FAIL_MARKER))
+    {
+        return Err(format!("td-dmabuf-probe failed: {failed}"));
+    }
+    fn first_word(line: &str) -> &str {
+        line.split_once(char::is_whitespace)
+            .map_or(line, |(word, _)| word)
+    }
+    let mut from = 0;
+    let mut device = None;
+    for marker in td_recipe::shared::DMABUF_PROBE_MARKERS {
+        let at = lines()
+            .skip(from)
+            .position(|line| first_word(line) == *marker)
+            .ok_or_else(|| {
+                format!("td-dmabuf-probe never printed {marker} after the lines before it")
+            })?;
+        from += at;
+        if *marker == "TD-DMABUF-DEVICE" {
+            device = lines()
+                .nth(from)
+                .and_then(|line| line.strip_prefix("TD-DMABUF-DEVICE main_device="))
+                .and_then(|rest| rest.split_whitespace().next());
+        }
+        from += 1;
+    }
+    let named = lines()
+        .find_map(|line| line.split_once(COMPOSITOR_NAMES_VGEM).map(|(_, node)| node))
+        .ok_or("td-compositor did not name vgem's render node")?;
+    let device = device.ok_or("td-dmabuf-probe's device line names no main device")?;
+    if named.split_whitespace().next() != Some(device) || !named.starts_with("226:") {
+        return Err(format!(
+            "td-compositor named {named} while td-dmabuf-probe read main_device {device}"
+        ));
+    }
+    // Where each probe line is; the walk above proved each is there once in
+    // order.
+    let at = |marker: &str| lines().position(|line| first_word(line) == marker);
+    // The compositor's line between the two probe lines, and its client.
+    let logged = |after: &str, before: &str, says: &dyn Fn(&str) -> bool| {
+        let (after, before) = (at(after)?, at(before)?);
+        lines()
+            .enumerate()
+            .skip(after + 1)
+            .take(before.saturating_sub(after + 1))
+            .find(|(_, line)| says(line))
+            .map(|(_, line)| line)
+    };
+    // The client a compositor line names: the digits after its first
+    // ` client ` (`client 12 let ...`, `Wayland client 11: ...`).
+    fn client(line: &str) -> Option<&str> {
+        let (_, rest) = line.split_once(COMPOSITOR_CLIENT)?;
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest.get(..digits).filter(|id| !id.is_empty())
+    }
+    let ceiling = logged(
+        "TD-DMABUF-HOSTILE-IMMED",
+        "TD-DMABUF-HOSTILE-UNSIGNALLED",
+        &|line| {
+            line.contains("td-compositor: ")
+                && client(line).is_some()
+                && line.contains(COMPOSITOR_DEVICE_CEILING)
+        },
+    )
+    .ok_or("td-compositor did not log the device ceiling it ended a client for")?;
+    let fences = logged(
+        "TD-DMABUF-HOSTILE-CEILING",
+        "TD-DMABUF-HOSTILE-UNSIGNALLED",
+        &|line| {
+            line.contains("td-compositor: ")
+                && client(line).is_some()
+                && line.ends_with(COMPOSITOR_FENCE_RUN)
+        },
+    )
+    .ok_or("td-compositor did not log ending the client whose fences never signal")?;
+    let copies = logged(
+        "TD-DMABUF-HOSTILE-UNSIGNALLED",
+        "TD-DMABUF-HOSTILE-REWRITE",
+        &|line| {
+            line.contains("td-compositor: ")
+                && client(line).is_some()
+                && line.ends_with(COMPOSITOR_COPY_RUN)
+        },
+    )
+    .ok_or("td-compositor did not log ending the client whose copies stall")?;
+    let ids = [client(ceiling), client(fences), client(copies)];
+    if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
+        return Err(format!(
+            "td-compositor ended one client for two bounds: {ceiling} / {fences} / {copies}"
+        ));
+    }
+    Ok(td_recipe::shared::DMABUF_PROBE_MARKERS.len())
+}
+
+/// Boot the persistent system in the dmabuf test mode, with td-dmabuf-probe
+/// on its volume, and read the probe's proofs and the compositor's
+/// (applications/hardware-rendering.md, "Testing").
+pub(crate) fn run_dmabuf(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
+    let probe = build_td_dmabuf_probe(runner)?;
+    let (bzimage, init_cpio, disk, _btrfs) = build_persistent_system_staging(runner, Some(&probe))?;
+    let tokens = format!(
+        "{AUTOTEST_CMDLINE_TOKEN} {} {VGEM_DMABUF_CMDLINE_TOKEN}",
+        autotest_wait_token(boot_timeout())
+    );
+    let result = native_live::Monitor::Native(vmm).boot(
+        runner.admission,
+        BootSource::Direct {
+            kernel: &bzimage,
+            initramfs: &init_cpio,
+        },
+        BootPlan {
+            disk: Some(BootDisk::new(&disk, false)),
+            mem: SYSTEM_GUEST_MEMORY_MIB,
+            target_marker: td_recipe::shared::DMABUF_PROBE_END_MARKER,
+            kill_on_marker: true,
+            extra_append: &tokens,
+            user_net: false,
+            audio: false,
+            physical_input: None,
+            capture_firefox_audio: false,
+            audio_switch: None,
+            tpm_socket: None,
+            answers: None,
+            cut: false,
+            keep_console: None,
+            screens: None,
+            devices: Devices::ALL,
+            screen: None,
+            shell: None,
+        },
+        boot_timeout(),
+    )?;
+    println!(
+        "   [native-boot-dmabuf] elapsed: {:.2}s",
+        result.elapsed.as_secs_f64()
+    );
+    for line in result.console.lines().filter(|line| {
+        line.contains("TD-DMABUF-")
+            || line.contains(COMPOSITOR_NAMES_VGEM)
+            || line.contains(COMPOSITOR_FENCE_RUN)
+            || line.contains(COMPOSITOR_COPY_RUN)
+            || line.contains(COMPOSITOR_DEVICE_CEILING)
+    }) {
+        println!("   [native-boot-dmabuf] guest: {}", line.trim());
+    }
+    let proofs = validate_dmabuf_console(&result.console).map_err(|error| {
+        format!(
+            "{error}. Last serial output:\n{}",
+            tail(&result.console, 80)
+        )
+    })?;
+    println!(
+        "PASS: td-compositor imported, fenced, composited and released vgem dmabufs and \
+         bounded every hostile client while a well-behaved one kept drawing ({} probe lines)",
+        proofs
+    );
+    Ok(())
+}
+
 use serial_shell::SlotAction;
 /// td-audio applies the cubic volume taper to the returning output.
 const HOTPLUG_LEVEL: &str = "80%";
@@ -4166,6 +4357,14 @@ fn build_system_stem(
 fn build_persistent_system(
     runner: &RecipeCheckRunner,
 ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
+    build_persistent_system_staging(runner, None)
+}
+
+/// The same, the volume also staging `dmabuf_probe` when given.
+fn build_persistent_system_staging(
+    runner: &RecipeCheckRunner,
+    dmabuf_probe: Option<&Path>,
+) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
     let (bzimage, selector, deployment) = build_system(runner)?;
     let (mkfs, btrfs) = build_btrfs_tools(runner)?;
     let seccomp_probe = build_td_jail_seccomp_probe(runner)?;
@@ -4181,13 +4380,30 @@ fn build_persistent_system(
         VolumeLayout::Basic,
         true,
         &identity,
-        Some(&seccomp_probe),
+        TestProbes {
+            seccomp: Some(&seccomp_probe),
+            dmabuf: dmabuf_probe,
+        },
         VolumePurpose::Fixture,
         None,
         None,
         None,
     )?;
     Ok((bzimage, initramfs, volume, btrfs))
+}
+
+fn build_td_dmabuf_probe(runner: &RecipeCheckRunner) -> Result<PathBuf, String> {
+    runner.prepare_recipe_target("td-dmabuf-probe")?;
+    let build_out = runner.build_plan("td-dmabuf-probe")?;
+    let tree = runner.ladder_out_from(&build_out, "td-dmabuf-probe")?;
+    let probe = tree.join("bin/td-dmabuf-probe");
+    if !is_executable(&probe) {
+        return Err(format!(
+            "td-dmabuf-probe output is missing its executable ({})",
+            probe.display()
+        ));
+    }
+    Ok(probe)
 }
 
 fn build_td_jail_seccomp_probe(runner: &RecipeCheckRunner) -> Result<PathBuf, String> {
@@ -4273,7 +4489,7 @@ pub(crate) fn create_persistent_volume(
         VolumeLayout::Basic,
         false,
         identity,
-        None,
+        TestProbes::NONE,
         purpose,
         None,
         None,
@@ -4299,7 +4515,7 @@ pub(crate) fn create_release_volume(
         VolumeLayout::Basic,
         false,
         identity,
-        None,
+        TestProbes::NONE,
         VolumePurpose::Published,
         Some(source),
         None,
@@ -4327,10 +4543,49 @@ struct VolumeFixture {
     alternate_id: String,
 }
 
+/// The test-only binaries a fixture volume stages under
+/// `@var/lib/td-test`, which the system's initramfs gives to root, mode
+/// 0555: td-jail's seccomp probe and the dmabuf probe. A published volume
+/// stages none.
+#[derive(Clone, Copy)]
+pub(crate) struct TestProbes<'a> {
+    pub(crate) seccomp: Option<&'a Path>,
+    pub(crate) dmabuf: Option<&'a Path>,
+}
+
+impl<'a> TestProbes<'a> {
+    pub(crate) const NONE: TestProbes<'static> = TestProbes {
+        seccomp: None,
+        dmabuf: None,
+    };
+
+    pub(crate) fn seccomp(probe: &'a Path) -> TestProbes<'a> {
+        TestProbes {
+            seccomp: Some(probe),
+            dmabuf: None,
+        }
+    }
+
+    /// Each probe given, with where the volume seed stages it and what it
+    /// is called in a diagnostic.
+    fn each(self) -> impl Iterator<Item = (&'a Path, &'static str, &'static str)> {
+        [
+            (
+                self.seccomp,
+                TD_JAIL_SECCOMP_PROBE_PATH,
+                "td-jail seccomp probe",
+            ),
+            (self.dmabuf, TD_DMABUF_PROBE_SEED_PATH, "td-dmabuf-probe"),
+        ]
+        .into_iter()
+        .filter_map(|(probe, target, name)| probe.map(|probe| (probe, target, name)))
+    }
+}
+
 fn persistent_fixture_payload_bytes(
     deployment: &Path,
     copies: u64,
-    seccomp_probe: Option<&Path>,
+    probes: TestProbes<'_>,
 ) -> Result<u64, String> {
     let mut payload_bytes = 0u64;
     for name in ["manifest", "bzImage", "initramfs.cpio", "root.erofs"] {
@@ -4345,15 +4600,16 @@ fn persistent_fixture_payload_bytes(
     let deployment_bytes = payload_bytes
         .checked_mul(copies)
         .ok_or_else(|| "persistent fixture payload size overflow".to_string())?;
-    let probe_bytes = match seccomp_probe {
-        Some(probe) => fs::metadata(probe)
-            .map_err(|e| format!("stat td-jail seccomp probe {}: {e}", probe.display()))?
-            .len(),
-        None => 0,
-    };
-    deployment_bytes
-        .checked_add(probe_bytes)
-        .ok_or_else(|| "persistent fixture payload size overflow".to_string())
+    let mut total = deployment_bytes;
+    for (probe, _, name) in probes.each() {
+        let bytes = fs::metadata(probe)
+            .map_err(|e| format!("stat {name} {}: {e}", probe.display()))?
+            .len();
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| "persistent fixture payload size overflow".to_string())?;
+    }
+    Ok(total)
 }
 
 fn create_persistent_volume_layout(
@@ -4364,7 +4620,7 @@ fn create_persistent_volume_layout(
     layout: VolumeLayout<'_>,
     system_runtime_fixtures: bool,
     identity: &RunVolume,
-    seccomp_probe: Option<&Path>,
+    probes: TestProbes<'_>,
     purpose: VolumePurpose,
     source: Option<&Path>,
     account: Option<&crate::checks::provisioned_account::ProvisionedAccount>,
@@ -4380,8 +4636,7 @@ fn create_persistent_volume_layout(
         VolumeLayout::Transactional => 3,
         VolumeLayout::CorruptCurrent | VolumeLayout::Rollback => 2,
     };
-    let mut fixture_payload_bytes =
-        persistent_fixture_payload_bytes(deployment, copies, seccomp_probe)?;
+    let mut fixture_payload_bytes = persistent_fixture_payload_bytes(deployment, copies, probes)?;
     if let Some(source) = source {
         fixture_payload_bytes = fixture_payload_bytes
             .checked_add(super::release_source::payload_bytes(source)?)
@@ -4424,8 +4679,8 @@ fn create_persistent_volume_layout(
     if system_runtime_fixtures {
         stage_root_ssh_refusal_fixture(&seed)?;
     }
-    if let Some(probe) = seccomp_probe {
-        stage_td_jail_seccomp_probe(&seed, probe)?;
+    for (probe, target, name) in probes.each() {
+        stage_test_probe(&seed, probe, target, name)?;
     }
     if let VolumeLayout::Desktop { keys, admission } = &layout {
         update::desktop::stage(admission, keys, &seed)?;
@@ -4581,43 +4836,31 @@ fn stage_root_ssh_refusal_fixture(seed: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn stage_td_jail_seccomp_probe(seed: &Path, probe: &Path) -> Result<(), String> {
+/// Copy one test-only probe to `target` under the volume seed, mode 0755
+/// beneath directories 0755; the initramfs makes it root's, 0555.
+fn stage_test_probe(seed: &Path, probe: &Path, target: &str, name: &str) -> Result<(), String> {
     if !is_executable(probe) {
-        return Err(format!(
-            "td-jail seccomp probe is not executable: {}",
-            probe.display()
-        ));
+        return Err(format!("{name} is not executable: {}", probe.display()));
     }
-    let target = seed.join(TD_JAIL_SECCOMP_PROBE_PATH);
-    let parent = target.parent().ok_or_else(|| {
-        format!(
-            "td-jail seccomp probe target has no parent: {}",
-            target.display()
-        )
-    })?;
+    let target = seed.join(target);
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("{name} target has no parent: {}", target.display()))?;
     for directory in [seed.join("@var/lib"), parent.to_path_buf()] {
-        fs::create_dir_all(&directory).map_err(|e| {
-            format!(
-                "create td-jail seccomp probe directory {}: {e}",
-                directory.display()
-            )
-        })?;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).map_err(|e| {
-            format!(
-                "chmod td-jail seccomp probe directory {}: {e}",
-                directory.display()
-            )
-        })?;
+        fs::create_dir_all(&directory)
+            .map_err(|e| format!("create {name} directory {}: {e}", directory.display()))?;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {name} directory {}: {e}", directory.display()))?;
     }
     fs::copy(probe, &target).map_err(|e| {
         format!(
-            "stage td-jail seccomp probe {} -> {}: {e}",
+            "stage {name} {} -> {}: {e}",
             probe.display(),
             target.display()
         )
     })?;
     fs::set_permissions(&target, fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("chmod td-jail seccomp probe {}: {e}", target.display()))
+        .map_err(|e| format!("chmod {name} {}: {e}", target.display()))
 }
 
 fn copy_candidate_payload(source: &Path, destination: &Path) -> Result<(), String> {
@@ -6324,6 +6567,13 @@ fn validate_boot_plan_tokens(extra_append: &str) -> Result<(), String> {
                     excludes Firefox's input token"
                 .into(),
         );
+    }
+    // The compositor names vgem's render node only beside the autotest
+    // token, so the dmabuf check's token alone would test nothing.
+    if has(VGEM_DMABUF_CMDLINE_TOKEN) && !has(AUTOTEST_CMDLINE_TOKEN) {
+        return Err(format!(
+            "the dmabuf check's {VGEM_DMABUF_CMDLINE_TOKEN} requires {AUTOTEST_CMDLINE_TOKEN}"
+        ));
     }
     let autotest = has(AUTOTEST_CMDLINE_TOKEN);
     let input = has(FIREFOX_INPUT_CMDLINE_TOKEN);
@@ -11640,38 +11890,65 @@ mod tests {
         );
     }
 
+    /// Each test-only probe is staged at its own path under the disposable
+    /// `@var` fixture, executable beneath directories every account can
+    /// traverse; the initramfs then makes each root's, 0555.
     #[test]
-    fn seccomp_probe_is_injected_only_into_the_disposable_var_fixture() {
-        let seq = AtomicU64::new(2300);
-        let dir = create_scratch_dir(&env::temp_dir(), &seq).unwrap();
-        let _guard = Scratch { dir: dir.clone() };
-        let source = dir.join("probe");
-        fs::write(&source, b"target-probe").unwrap();
-        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
-        let seed = dir.join("seed");
-        fs::create_dir(&seed).unwrap();
+    fn test_probes_are_injected_only_into_the_disposable_var_fixture() {
+        let dir = release_delivery::fixture_temp::TempDir::new("test-probes").unwrap();
+        let seccomp = dir.path().join("seccomp");
+        let dmabuf = dir.path().join("dmabuf");
+        for (source, bytes) in [(&seccomp, b"seccomp-probe"), (&dmabuf, b"dmabuf--probe")] {
+            fs::write(source, bytes).unwrap();
+            fs::set_permissions(source, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let seed = dir.path().join("seed");
         let td_test = seed.join("@var/lib/td-test");
         fs::create_dir_all(&td_test).unwrap();
-        fs::set_permissions(&seed.join("@var/lib"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(seed.join("@var/lib"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&td_test, fs::Permissions::from_mode(0o700)).unwrap();
 
-        stage_td_jail_seccomp_probe(&seed, &source).unwrap();
-        let target = seed.join(TD_JAIL_SECCOMP_PROBE_PATH);
-        assert_eq!(fs::read(&target).unwrap(), b"target-probe");
-        assert_eq!(
-            fs::metadata(target).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        let probes = TestProbes {
+            seccomp: Some(&seccomp),
+            dmabuf: Some(&dmabuf),
+        };
+        for (probe, target, name) in probes.each() {
+            stage_test_probe(&seed, probe, target, name).unwrap();
+        }
+        for (target, bytes) in [
+            (TD_JAIL_SECCOMP_PROBE_PATH, b"seccomp-probe"),
+            (TD_DMABUF_PROBE_SEED_PATH, b"dmabuf--probe"),
+        ] {
+            let target = seed.join(target);
+            assert_eq!(fs::read(&target).unwrap(), bytes);
+            assert_eq!(
+                fs::metadata(target).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
         for directory in [seed.join("@var/lib"), td_test] {
             assert_eq!(
                 fs::metadata(directory).unwrap().permissions().mode() & 0o777,
                 0o755
             );
         }
+        // The seed path is the guest's, under the @var subvolume.
+        assert_eq!(
+            Some(TD_DMABUF_PROBE_SEED_PATH),
+            td_recipe::shared::DMABUF_PROBE_PATH
+                .strip_prefix("/var/")
+                .map(|rest| format!("@var/{rest}"))
+                .as_deref()
+        );
+        assert_eq!(TestProbes::NONE.each().count(), 0);
+        assert_eq!(TestProbes::seccomp(&seccomp).each().count(), 1);
+        // A probe that is not executable is refused.
+        fs::set_permissions(&dmabuf, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(stage_test_probe(&seed, &dmabuf, TD_DMABUF_PROBE_SEED_PATH, "probe").is_err());
     }
 
     #[test]
-    fn persistent_fixture_capacity_accounts_for_the_injected_probe() {
+    fn persistent_fixture_capacity_accounts_for_the_injected_probes() {
         assert!(
             PERSISTENT_VOLUME_BYTES >= td_boot_protocol::MIN_VOLUME_BYTES,
             "the QEMU volume must still satisfy target-side admission"
@@ -11686,10 +11963,8 @@ mod tests {
             "transactional fixtures must fit three ceiling-sized debug trees plus non-debug \
              payloads and the applications' caches"
         );
-        let seq = AtomicU64::new(2400);
-        let dir = create_scratch_dir(&env::temp_dir(), &seq).unwrap();
-        let _guard = Scratch { dir: dir.clone() };
-        let deployment = dir.join("deployment");
+        let dir = release_delivery::fixture_temp::TempDir::new("fixture-capacity").unwrap();
+        let deployment = dir.path().join("deployment");
         fs::create_dir(&deployment).unwrap();
         for (name, bytes) in [
             ("manifest", 1usize),
@@ -11699,15 +11974,25 @@ mod tests {
         ] {
             fs::write(deployment.join(name), vec![0; bytes]).unwrap();
         }
-        let probe = dir.join("probe");
+        let probe = dir.path().join("probe");
         fs::write(&probe, vec![0; 7]).unwrap();
+        let dmabuf = dir.path().join("dmabuf");
+        fs::write(&dmabuf, vec![0; 11]).unwrap();
 
         assert_eq!(
-            persistent_fixture_payload_bytes(&deployment, 3, Some(&probe)).unwrap(),
+            persistent_fixture_payload_bytes(&deployment, 3, TestProbes::seccomp(&probe)).unwrap(),
             37
         );
+        let both = TestProbes {
+            seccomp: Some(&probe),
+            dmabuf: Some(&dmabuf),
+        };
         assert_eq!(
-            persistent_fixture_payload_bytes(&deployment, 3, None).unwrap(),
+            persistent_fixture_payload_bytes(&deployment, 3, both).unwrap(),
+            48
+        );
+        assert_eq!(
+            persistent_fixture_payload_bytes(&deployment, 3, TestProbes::NONE).unwrap(),
             30
         );
     }
@@ -13419,6 +13704,146 @@ mod tests {
             })
             .sum();
         assert_eq!(count, 1);
+    }
+
+    /// The dmabuf check's token needs the autotest token, which the
+    /// compositor's test mode needs beside it; the check's own plan
+    /// carries both.
+    #[test]
+    fn the_dmabuf_token_requires_the_autotest_token() {
+        assert!(validate_boot_plan_tokens(VGEM_DMABUF_CMDLINE_TOKEN).is_err());
+        assert!(validate_boot_plan_tokens(&format!(
+            "{PDF_OPEN_CMDLINE_TOKEN} {VGEM_DMABUF_CMDLINE_TOKEN}"
+        ))
+        .is_err());
+        let plan = format!(
+            "{AUTOTEST_CMDLINE_TOKEN} {} {VGEM_DMABUF_CMDLINE_TOKEN}",
+            autotest_wait_token(Duration::from_secs(600))
+        );
+        assert!(validate_boot_plan_tokens(&plan).is_ok());
+        assert_eq!(VGEM_DMABUF_CMDLINE_TOKEN, "td.vgem-dmabuf=1");
+        // The check's plan is that one.
+        let source = include_str!("qemu_boot.rs");
+        assert!(source.contains(
+            "\"{AUTOTEST_CMDLINE_TOKEN} {} {VGEM_DMABUF_CMDLINE_TOKEN}\",\n        autotest_wait_token(boot_timeout())"
+        ));
+    }
+
+    /// Every line the check reads is one td-dmabuf-probe prints.
+    #[test]
+    fn the_dmabuf_markers_are_the_probes_own_lines() {
+        const PROBE: &str = include_str!("../../../../../td-dmabuf-probe/src/main.rs");
+        for marker in td_recipe::shared::DMABUF_PROBE_MARKERS.iter().chain(&[
+            td_recipe::shared::DMABUF_PROBE_FAIL_MARKER,
+            td_recipe::shared::DMABUF_PROBE_END_MARKER,
+        ]) {
+            assert_eq!(PROBE.matches(&format!("\"{marker}")).count(), 1, "{marker}");
+        }
+        assert_eq!(
+            td_recipe::shared::DMABUF_PROBE_MARKERS.last(),
+            Some(&"TD-DMABUF-OK")
+        );
+        assert!(PROBE.contains("        \"TD-DMABUF-NODES card="));
+    }
+
+    /// The console the dmabuf check passes: each probe line in order, the
+    /// compositor naming the node the probe read, and its three ends, each
+    /// before the probe line of its client and after the one before; any
+    /// one missing, out of order, misplaced or contradicted fails, as does
+    /// the probe's failure line.
+    #[test]
+    fn the_dmabuf_console_needs_every_proof_in_order() {
+        let mut good = String::from(
+            "[    1.000000] Linux\nwayland: td-compositor: zwp_linux_dmabuf_v1 names vgem render node 226:129\n",
+        );
+        for marker in td_recipe::shared::DMABUF_PROBE_MARKERS {
+            match *marker {
+                "TD-DMABUF-HOSTILE-CEILING" => good.push_str(
+                    "wayland: td-compositor: Wayland client 8: client surfaces need \
+                     268435456 device bytes, exceeding 49938432\n",
+                ),
+                "TD-DMABUF-HOSTILE-UNSIGNALLED" => good.push_str(
+                    "wayland: td-compositor: client 9 let 3 fences in a row pass their bound\n",
+                ),
+                "TD-DMABUF-HOSTILE-REWRITE" => {
+                    good.push_str("wayland: td-compositor: client 10 failed 3 copies in a row\n")
+                }
+                _ => {}
+            }
+            if *marker == "TD-DMABUF-DEVICE" {
+                good.push_str("TD-DMABUF-DEVICE main_device=226:129 vgem=renderD129\n");
+            } else {
+                good.push_str(&format!("{marker} detail=1\n"));
+            }
+        }
+        good.push_str("TD-DMABUF-END\n");
+        let read = validate_dmabuf_console(&good).unwrap();
+        assert_eq!(read, td_recipe::shared::DMABUF_PROBE_MARKERS.len());
+        // A failure line, wherever it is.
+        assert!(validate_dmabuf_console(&format!("{good}TD-DMABUF-FAIL no vgem\n")).is_err());
+        // A line missing, or two out of order.
+        let missing = good.replace("TD-DMABUF-HOSTILE-FLOOD detail=1\n", "");
+        assert!(validate_dmabuf_console(&missing).is_err());
+        let swapped = good.replace("TD-DMABUF-IMPORT detail=1\n", "").replace(
+            "TD-DMABUF-RELEASE detail=1\n",
+            "TD-DMABUF-RELEASE detail=1\nTD-DMABUF-IMPORT detail=1\n",
+        );
+        assert!(validate_dmabuf_console(&swapped).is_err());
+        // A prefix of a marker is not the marker.
+        let longer = good.replace("TD-DMABUF-FENCE detail", "TD-DMABUF-FENCED detail");
+        assert!(validate_dmabuf_console(&longer).is_err());
+        // The compositor named another node, or none.
+        assert!(validate_dmabuf_console(&good.replace("node 226:129", "node 226:128")).is_err());
+        assert!(validate_dmabuf_console(&good.replace(COMPOSITOR_NAMES_VGEM, "")).is_err());
+        // Each end the compositor logs, missing.
+        for end in [
+            COMPOSITOR_FENCE_RUN,
+            COMPOSITOR_COPY_RUN,
+            COMPOSITOR_DEVICE_CEILING,
+        ] {
+            assert!(
+                validate_dmabuf_console(&good.replace(end, "")).is_err(),
+                "{end}"
+            );
+        }
+        // The copy run continued across destroyed surfaces is another line.
+        let across = good.replace(
+            "failed 3 copies in a row\n",
+            "failed 3 copies in a row across destroyed surfaces\n",
+        );
+        assert!(validate_dmabuf_console(&across).is_err());
+        // An end logged beside the wrong client's lines: the fence run after
+        // its probe line, the copy run before the fence client's.
+        let late = good
+            .replace(
+                "wayland: td-compositor: client 9 let 3 fences in a row pass their bound\n",
+                "",
+            )
+            .replace(
+                "TD-DMABUF-HOSTILE-UNSIGNALLED detail=1\n",
+                "TD-DMABUF-HOSTILE-UNSIGNALLED detail=1\n\
+                 wayland: td-compositor: client 9 let 3 fences in a row pass their bound\n",
+            );
+        assert!(validate_dmabuf_console(&late).is_err());
+        // One client named for two bounds.
+        let same = good.replace("client 10 failed", "client 9 failed");
+        assert!(validate_dmabuf_console(&same).is_err());
+        let same = good.replace("Wayland client 8:", "Wayland client 9:");
+        assert!(validate_dmabuf_console(&same).is_err());
+        // The ceiling's client ends as its thread does, so its line may
+        // follow the probe's; but not past the next client's line.
+        let ceiling = "wayland: td-compositor: Wayland client 8: client surfaces need \
+                       268435456 device bytes, exceeding 49938432\n";
+        let after = good.replace(ceiling, "").replace(
+            "TD-DMABUF-HOSTILE-CEILING detail=1\n",
+            &format!("TD-DMABUF-HOSTILE-CEILING detail=1\n{ceiling}"),
+        );
+        assert!(validate_dmabuf_console(&after).is_ok());
+        let past = good.replace(ceiling, "").replace(
+            "TD-DMABUF-HOSTILE-UNSIGNALLED detail=1\n",
+            &format!("TD-DMABUF-HOSTILE-UNSIGNALLED detail=1\n{ceiling}"),
+        );
+        assert!(validate_dmabuf_console(&past).is_err());
     }
 
     /// The PDF open evidence needs the autotest token and never shares a

@@ -424,7 +424,7 @@ fn main() {
                 die(&error);
             }
         }
-        Some(command @ ("native-remote-desktop" | "native-login-system" | "native-secret" | "native-secret-system" | "qemu-boot-system" | "native-boot-system" | "qemu-install-system" | "native-install-system" | "qemu-boot-live" | "qemu-boot-audio-hotplug" | "native-boot-audio-hotplug" | "qemu-boot-audio" | "native-boot-audio" | "native-boot-live" | "qemu-boot" | "qemu-boot-erofs" | "qemu-boot-kexec" | "native-admin-update" | "native-deploy-rollback" | "qemu-deploy-rollback" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-server" | "native-install" | "native-install-encrypted" | "native-boot-encrypted" | "native-boot-media" | "native-boot-uefi" | "native-boot-net")) => {
+        Some(command @ ("native-remote-desktop" | "native-login-system" | "native-secret" | "native-secret-system" | "qemu-boot-system" | "native-boot-system" | "qemu-install-system" | "native-install-system" | "qemu-boot-live" | "qemu-boot-audio-hotplug" | "native-boot-audio-hotplug" | "qemu-boot-audio" | "native-boot-audio" | "native-boot-dmabuf" | "native-boot-live" | "qemu-boot" | "qemu-boot-erofs" | "qemu-boot-kexec" | "native-admin-update" | "native-deploy-rollback" | "qemu-deploy-rollback" | "native-boot-kernel" | "native-boot-erofs" | "native-boot-kexec" | "native-boot-server" | "native-install" | "native-install-encrypted" | "native-boot-encrypted" | "native-boot-media" | "native-boot-uefi" | "native-boot-net")) => {
             if let Err(e) = check_runner::native_boot_cli(&admission, command, args.get(2..).unwrap_or(&[])) {
                 die_runner(&e);
             }
@@ -547,7 +547,7 @@ fn main() {
                 die(&e);
             }
         }
-        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|qemu-remote-desktop|qemu-update|native-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
+        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-dmabuf|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|qemu-remote-desktop|qemu-update|native-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
     }
 }
 

@@ -120,7 +120,10 @@ surface `unsafe/td-mta-allocation-probe.md`;
 retained test children; `unsafe/td-secret-pty-fixture.md` is
 td-secret's PTY fixture for its PIN-terminal tests;
 `unsafe/td-cloud-fixture.md` configures the two metadata addresses
-inside a disposable integration guest. They are absent from shipped
+inside a disposable integration guest; `unsafe/td-dmabuf-probe.md` is
+the dmabuf boot check's guest client, which makes vgem dumb buffers and
+fences, fills its own buffers, sends descriptors with Wayland requests
+and drops from root to the human's identity. They are absent from shipped
 binaries and libraries and do not add a target syscall exception to the
 roster.
 
@@ -260,7 +263,8 @@ its crate. The host-only records are `unsafe/td-vm-registrar.md`,
 `unsafe/td-vm.md`. The test-only records are
 `unsafe/td-mta-allocation-probe.md`,
 `unsafe/td-mta-termination-sender.md`,
-`unsafe/td-secret-pty-fixture.md` and `unsafe/td-cloud-fixture.md`.
+`unsafe/td-secret-pty-fixture.md`, `unsafe/td-cloud-fixture.md` and
+`unsafe/td-dmabuf-probe.md`.
 
 The control-plane exception (`builder/src/sys.rs`) is described under The
 rule above and is not part of this roster. This is a program-role boundary,

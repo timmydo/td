@@ -107,6 +107,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-desktop",
     "td-desktop-peer",
     "td-disks",
+    "td-dmabuf-probe",
     "td-dua",
     "td-editor",
     "td-firstboot",

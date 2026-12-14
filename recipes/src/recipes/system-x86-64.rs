@@ -12,7 +12,7 @@ use ssh_policy::SSHD_AUTHORIZED_KEYS;
 use crate::shared::{
     entry_program, post_rust_inputs, post_rust_tool_farm, AUTOTEST_CMDLINE_TOKEN,
     BOOT_FAIL_TARGET_CMDLINE_TOKEN, BOOT_SUCCESS_WAIT_CMDLINE_PREFIX, DEPLOY_INSTALL_CMDLINE_TOKEN,
-    FIREFOX_AUDIT_BACKLOG_CMDLINE_TOKEN, FIREFOX_AUDIT_CMDLINE_TOKEN,
+    DMABUF_PROBE_PATH, FIREFOX_AUDIT_BACKLOG_CMDLINE_TOKEN, FIREFOX_AUDIT_CMDLINE_TOKEN,
     FIREFOX_AUDIT_LOG_BUFFER_CMDLINE_TOKEN, FIREFOX_INPUT_CMDLINE_TOKEN,
     FIREFOX_NETWORK_RUNTIME_MARKER, GIT_HTTPS_RUNTIME_MARKER, GIT_HTTPS_TEST_URL,
     GIT_RUNTIME_MARKER, GREETER_MARKER, KERNEL_AUDIT_CMDLINE_TOKEN, NETTEST_CMDLINE_TOKEN,
@@ -37,7 +37,7 @@ use crate::shared::{
     TD_PORTAL_UNAVAILABLE_RUNTIME_MARKER, TD_SANDBOX_ACCOUNT_MARKER, TD_SANDBOX_KERNEL_MARKER,
     TD_SETUP_LIVE_MARKER, TD_SOFTWARE_INSTALL_MARKER, TD_TXT_RUNTIME_MARKER,
     TD_UTIL_RUNTIME_MARKER, TD_WEB_BOOT_MARKER, TD_WEB_ENTRY, TD_WEB_LINK_MARKER,
-    TD_WEB_LINK_TARGET, TD_WEB_NAME, UUTILS_RUNTIME_MARKER,
+    TD_WEB_LINK_TARGET, TD_WEB_NAME, UUTILS_RUNTIME_MARKER, VGEM_DMABUF_CMDLINE_TOKEN,
 };
 use crate::types::{Recipe, Step};
 use td_engine::allocation;
@@ -1713,6 +1713,7 @@ const TD_SVC_UNITS: &[&str] = &[
     "pdf-open-evidence",
     "shell-workspace",
     "placement-evidence",
+    "dmabuf-evidence",
     "setup",
     "setup-evidence",
     "firefox-tls-setup",
@@ -1809,6 +1810,11 @@ mod svc_timeouts {
     /// window's and the portal log's, with td-open answered between
     /// (pinned beside the unit's test).
     pub const PDF_OPEN_EVIDENCE: u32 = 200;
+    /// dmabuf-evidence: td-dmabuf-probe's steps, each bounded by the probe
+    /// at ten seconds or less, the longest the three fence expiries of
+    /// about 3 seconds each and the three 1-second copy bounds, with
+    /// headroom for a slow guest.
+    pub const DMABUF_EVIDENCE: u32 = 240;
     /// td-software's install of an installed Firefox, through the control
     /// socket and root: a check against the host's feed that finds both
     /// refs where they are, polled a second at a time.
@@ -2738,6 +2744,20 @@ fn build_desktop_td_svc_conf() -> String {
          requires=shell-workspace\n\
          timeout={application_place}\n\
          \n\
+         # Boot evidence under the autotest token and the dmabuf token only\n\
+         # (applications/hardware-rendering.md, \"Testing\"): td-dmabuf-probe,\n\
+         # which only the disposable test volume carries, runs as root, opens\n\
+         # vgem's card node, drops to the human's identity before it speaks\n\
+         # Wayland, and prints a TD-DMABUF- line for each proof: the import,\n\
+         # fences, CPU composition, release and each hostile client. Without\n\
+         # both tokens it exits 0 at once; with them and no probe it fails.\n\
+         [dmabuf-evidence]\n\
+         type=oneshot\n\
+         exec=/bin/sh -c 'line=\" $(/bin/cat /proc/cmdline) \"; case \"$line\" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; case \"$line\" in *\" {vgem_dmabuf_token} \"*) :;; *) exit 0;; esac; exec {dmabuf_probe} {ui_uid} {ui_gid} {wayland_socket} {control_socket}'\n\
+         after=wayland\n\
+         requires=wayland\n\
+         timeout={dmabuf_evidence}\n\
+         \n\
          # The installer wizard, on a live boot only (td-install/INSTALLER.md):\n\
          # the session's one window, on the first workspace, whole-output and\n\
          # holding the keyboard. The compositor's session is prepared, and with\n\
@@ -3099,6 +3119,9 @@ fn build_desktop_td_svc_conf() -> String {
         pdf_card_attempts = PDF_CARD_ATTEMPTS,
         pdf_open_attempts = PDF_OPEN_ATTEMPTS,
         pdf_open_evidence = svc_timeouts::PDF_OPEN_EVIDENCE,
+        vgem_dmabuf_token = VGEM_DMABUF_CMDLINE_TOKEN,
+        dmabuf_probe = DMABUF_PROBE_PATH,
+        dmabuf_evidence = svc_timeouts::DMABUF_EVIDENCE,
         web_link_marker = TD_WEB_LINK_MARKER,
         web_link = TD_WEB_LINK_TARGET,
         web_link_attempts = WEB_LINK_ATTEMPTS,
@@ -3371,6 +3394,13 @@ fn build_deployment_init(sys: &SystemDef) -> String {
          /sysroot/var/lib/td-test/td-jail-seccomp-probe\n\
          /bin/td-util chmod 0755 /sysroot/var/lib /sysroot/var/lib/td-test\n\
          /bin/td-util chmod 0555 /sysroot/var/lib/td-test/td-jail-seccomp-probe\n\
+         fi\n\
+         if /bin/td-util test -e /sysroot{DMABUF_PROBE_PATH}; then\n\
+         /bin/td-util test -f /sysroot{DMABUF_PROBE_PATH}\n\
+         /bin/td-util chown 0:0 /sysroot/var/lib /sysroot/var/lib/td-test \
+         /sysroot{DMABUF_PROBE_PATH}\n\
+         /bin/td-util chmod 0755 /sysroot/var/lib /sysroot/var/lib/td-test\n\
+         /bin/td-util chmod 0555 /sysroot{DMABUF_PROBE_PATH}\n\
          fi\n\
          if /bin/td-util test -e /sysroot{QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY}; then\n\
          /bin/td-util test -f /sysroot{QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY}\n\
@@ -11070,6 +11100,44 @@ mod tests {
         assert!((PDF_CARD_ATTEMPTS + PDF_OPEN_ATTEMPTS * 2) * 2 <= svc_timeouts::PDF_OPEN_EVIDENCE);
     }
 
+    /// The dmabuf probe runs only under both tokens, as root, from the test
+    /// volume's path, told the human's identity and the compositor's two
+    /// sockets; and the token is the compositor's own word.
+    #[test]
+    fn dmabuf_evidence_runs_the_probe_only_under_both_tokens() {
+        let exec = unit_key("dmabuf-evidence", "exec").unwrap_or_default();
+        assert_eq!(
+            exec,
+            format!(
+                "/bin/sh -c 'line=\" $(/bin/cat /proc/cmdline) \"; \
+                 case \"$line\" in *\" {AUTOTEST_CMDLINE_TOKEN} \"*) :;; *) exit 0;; esac; \
+                 case \"$line\" in *\" {VGEM_DMABUF_CMDLINE_TOKEN} \"*) :;; *) exit 0;; esac; \
+                 exec {DMABUF_PROBE_PATH} {UI_UID} {UI_GID} {WAYLAND_SOCKET} {CONTROL_SOCKET}'"
+            )
+        );
+        assert_eq!(DMABUF_PROBE_PATH, "/var/lib/td-test/td-dmabuf-probe");
+        assert_eq!(
+            unit_key("dmabuf-evidence", "type").as_deref(),
+            Some("oneshot")
+        );
+        assert_eq!(
+            unit_key("dmabuf-evidence", "requires").as_deref(),
+            Some("wayland")
+        );
+        assert_eq!(unit_after("dmabuf-evidence"), vec!["wayland"]);
+        // Root runs it: no unit key names another account or a cgroup.
+        assert_eq!(unit_key("dmabuf-evidence", "cgroup"), None);
+        assert!(!exec.contains("td-login"));
+        // The compositor reads the same word (its test mode).
+        const DMABUF: &str = include_str!("../../../td-compositor/src/dmabuf.rs");
+        assert!(DMABUF.contains(&format!(
+            "const VGEM_TOKEN: &str = \"{VGEM_DMABUF_CMDLINE_TOKEN}\";"
+        )));
+        assert!(DMABUF.contains(&format!(
+            "const AUTOTEST_TOKEN: &str = \"{AUTOTEST_CMDLINE_TOKEN}\";"
+        )));
+    }
+
     /// The document pdf-open-evidence writes is a PDF td-pdf-view opens
     /// without repair: each cross-reference offset names its object, and
     /// `startxref` names the table, counting the newline the unit prints
@@ -14999,6 +15067,14 @@ mod tests {
                 && init.contains("chmod 0700 /sysroot/var/root")
                 && init.contains("chown 0:0 /sysroot/var/lib /sysroot/var/lib/td-test")
                 && init.contains("chmod 0555 /sysroot/var/lib/td-test/td-jail-seccomp-probe")
+                && init.contains(&format!(
+                    "if /bin/td-util test -e /sysroot{DMABUF_PROBE_PATH}; then\n\
+                     /bin/td-util test -f /sysroot{DMABUF_PROBE_PATH}\n\
+                     /bin/td-util chown 0:0 /sysroot/var/lib /sysroot/var/lib/td-test \
+                     /sysroot{DMABUF_PROBE_PATH}\n\
+                     /bin/td-util chmod 0755 /sysroot/var/lib /sysroot/var/lib/td-test\n\
+                     /bin/td-util chmod 0555 /sysroot{DMABUF_PROBE_PATH}\nfi\n"
+                ))
                 && init.contains(&format!(
                     "chmod 0600 /sysroot{QEMU_ROOT_SSH_REFUSAL_PRIVATE_KEY}",
                 ))

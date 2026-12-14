@@ -1657,6 +1657,41 @@ pub const FIREFOX_INPUT_CMDLINE_TOKEN: &str = "td.firefox-input=1";
 // host presses the card's key when it is ready appends it, so no other boot
 // leaves a card waiting for a person.
 pub const PDF_OPEN_CMDLINE_TOKEN: &str = "td.pdf-open=1";
+/// Asks for the dmabuf boot check. Beside the autotest token, td-compositor
+/// names vgem's render node to dmabuf clients (td-compositor/DESIGN.md, "A
+/// dmabuf is imported"), which spells the same word, and `dmabuf-evidence`
+/// runs the probe; either token alone is an ordinary boot.
+pub const VGEM_DMABUF_CMDLINE_TOKEN: &str = "td.vgem-dmabuf=1";
+/// Where only the disposable test volume carries td-dmabuf-probe.
+pub const DMABUF_PROBE_PATH: &str = "/var/lib/td-test/td-dmabuf-probe";
+/// Each line td-dmabuf-probe prints, by its first word, in the order it
+/// prints them; the last is its pass (td-dmabuf-probe/DESIGN.md).
+pub const DMABUF_PROBE_MARKERS: &[&str] = &[
+    "TD-DMABUF-NODES",
+    "TD-DMABUF-DEVICE",
+    "TD-DMABUF-IMPORT",
+    "TD-DMABUF-COMPOSITED",
+    "TD-DMABUF-FENCE",
+    "TD-DMABUF-RELEASE",
+    "TD-DMABUF-HOSTILE-MEMFD",
+    "TD-DMABUF-HOSTILE-STRIDE",
+    "TD-DMABUF-HOSTILE-FOREIGN",
+    "TD-DMABUF-HOSTILE-OVERSIZED",
+    "TD-DMABUF-HOSTILE-BOUNDS",
+    "TD-DMABUF-HOSTILE-FORMAT",
+    "TD-DMABUF-HOSTILE-IMMED",
+    "TD-DMABUF-HOSTILE-CEILING",
+    "TD-DMABUF-HOSTILE-UNSIGNALLED",
+    "TD-DMABUF-HOSTILE-REWRITE",
+    "TD-DMABUF-HOSTILE-FLOOD",
+    "TD-DMABUF-WITNESS",
+    "TD-DMABUF-OK",
+];
+/// What td-dmabuf-probe prints instead of its pass, with why.
+pub const DMABUF_PROBE_FAIL_MARKER: &str = "TD-DMABUF-FAIL";
+/// td-dmabuf-probe's last line, after its pass or its failure: the check
+/// stops the guest on it.
+pub const DMABUF_PROBE_END_MARKER: &str = "TD-DMABUF-END";
 /// Selects the dedicated Firefox outer-filter audit variant.
 pub const FIREFOX_AUDIT_CMDLINE_TOKEN: &str = "td.firefox-seccomp-audit=1";
 /// Enables the kernel audit subsystem for that closed proof variant.
