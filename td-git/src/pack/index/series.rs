@@ -238,6 +238,40 @@ mod tests {
     }
 
     #[test]
+    fn review_overlap_shares_each_readers_lookup_limits_with_base_discovery() {
+        let a = Alloc::UNLIMITED;
+        let topic = fixture(false);
+        let mut data = Vec::new();
+        let mut sibling = body(2, false);
+        *sibling.last_mut().unwrap() = 5;
+        whole(&mut data, 1, &sibling);
+        whole(&mut data, 1, &body(3, false));
+        whole(&mut data, 2, b"");
+        let target = pack(3, &data);
+        let id_text = id(5).to_string();
+        let onto = Tip {
+            id: &id_text,
+            ..TIP
+        };
+        let mut out = vec![42];
+        // Each stored object costs one block. Finding commit 3 reads
+        // 1, 2 and 3 from the topic and 3 from the target. Each diff
+        // then reads the base once, with no trees needed for equal roots.
+        for (left, right, expected) in [
+            (3, 2, Err(Error::Limit)),
+            (4, 1, Err(Error::Limit)),
+            (4, 2, Ok(())),
+        ] {
+            let mut l = TIP.reader(&a, &topic, None, digest).unwrap();
+            let mut r = onto.reader(&a, &target, None, digest).unwrap();
+            l.work.inflation.blocks = left;
+            r.work.inflation.blocks = right;
+            assert_eq!(l.review_overlap(&mut r, &mut out), expected);
+            assert_eq!(out, [42]);
+        }
+    }
+
+    #[test]
     fn exact_limits_and_incomplete_series() {
         let bytes = body(1, false).len() + body(2, false).len();
         let run = |count, bytes| {

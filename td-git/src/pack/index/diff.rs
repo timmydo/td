@@ -14,6 +14,25 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         self.changes(Some(old), self.root, output)
     }
 
+    /// Append the topic's net changed paths that overlap target changes
+    /// since the review base. Include file/directory collisions and exact
+    /// matches, even if both tips contain identical file bytes.
+    pub fn review_overlap(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        output: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let base = self.review_base(target)?;
+        if base == self.tip || base == target.tip {
+            return Ok(());
+        }
+        let mut submitted = Vec::new();
+        let mut upstream = Vec::new();
+        self.diff_paths(base, &mut submitted)?;
+        target.diff_paths(base, &mut upstream)?;
+        overlap(self.admission, &submitted, &upstream, output)
+    }
+
     /// Compare a reachable commit with its sole parent or an empty tree
     /// for a root commit. There is no implicit choice of merge parent.
     pub fn diff_commit(&mut self, id: Id, output: &mut Vec<u8>) -> Result<(), Error> {
@@ -38,6 +57,63 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         }
         Ok(())
     }
+}
+
+// Our raw diff emits one header and one path per leaf, each terminated
+// by NUL, in byte order of the full paths. There are no rename records.
+fn paths(raw: &[u8]) -> impl Iterator<Item = &[u8]> {
+    raw.split(|&byte| byte == 0).skip(1).step_by(2)
+}
+
+fn intersects(path: &[u8], names: &[&[u8]]) -> bool {
+    if names.binary_search(&path).is_ok() {
+        return true;
+    }
+    for (i, &byte) in path.iter().enumerate() {
+        if byte == b'/'
+            && path
+                .get(..i)
+                .is_some_and(|ancestor| names.binary_search(&ancestor).is_ok())
+        {
+            return true;
+        }
+    }
+    // Seek to path + '/' directly. Siblings like a.c sort between a and a/b.
+    let at = names.partition_point(|&name| match name.strip_prefix(path) {
+        Some(rest) => rest < b"/".as_slice(),
+        None => name < path,
+    });
+    names
+        .get(at)
+        .and_then(|name| name.strip_prefix(path))
+        .is_some_and(|suffix| suffix.starts_with(b"/"))
+}
+
+fn overlap(
+    admission: &impl Reservations,
+    submitted: &[u8],
+    upstream: &[u8],
+    output: &mut Vec<u8>,
+) -> Result<(), Error> {
+    if submitted.is_empty() || upstream.is_empty() {
+        return Ok(());
+    }
+    let mut names = with_capacity_in(admission, paths(upstream).count())?;
+    for name in paths(upstream) {
+        push_in(admission, &mut names, name)?;
+    }
+    let start = output.len();
+    for path in paths(submitted) {
+        if intersects(path, &names) {
+            let result = extend_from_slice_in(admission, output, path)
+                .and_then(|_| push_in(admission, output, 0));
+            if let Err(error) = result {
+                output.truncate(start);
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 struct Diff<'a, A> {
@@ -238,6 +314,55 @@ mod tests {
 
     fn entry(name: &[u8], n: u8) -> Vec<u8> {
         [name, &[0], &[n; 20]].concat()
+    }
+
+    #[test]
+    fn overlap_search_matches_component_boundaries_on_sorted_byte_paths() {
+        let paths: &[&[u8]] = &[
+            b"a", b"a.c", b"a/b", b"a/b.c", b"a/b/c", b"a/bc", b"a0", b"b\n", b"\xff", b"\xff/a",
+        ];
+        for mask in 0..1 << paths.len() {
+            let names: Vec<_> = paths
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(i, name)| (mask & (1 << i) != 0).then_some(name))
+                .collect();
+            for &path in paths {
+                let expected = names.iter().any(|&name| {
+                    let mut left = name.split(|&b| b == b'/');
+                    let mut right = path.split(|&b| b == b'/');
+                    left.by_ref().zip(right.by_ref()).all(|(a, b)| a == b)
+                });
+                assert_eq!(intersects(path, &names), expected, "{path:?} {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_keeps_the_output_prefix_under_allocation_refusal() {
+        let submitted = b"h\0a\0h\0a.c\0h\0b\0h\0b/f\0h\0\xff\0";
+        let upstream = b"h\0a.c~\0h\0a/file\0h\0b\0h\0\xff\0";
+        let mut unchanged = vec![42];
+        overlap(&Alloc::new(0), &[], upstream, &mut unchanged).unwrap();
+        overlap(&Alloc::new(0), submitted, &[], &mut unchanged).unwrap();
+        assert_eq!(unchanged, [42]);
+        let first = (0..32).find(|&attempts| {
+            let mut out = vec![42];
+            let a = Alloc::new(attempts);
+            match overlap(&a, submitted, upstream, &mut out) {
+                Err(Error::Allocation) => {
+                    assert_eq!(out, [42]);
+                    false
+                }
+                result => {
+                    result.unwrap();
+                    assert_eq!(out, b"*a\0b\0b/f\0\xff\0");
+                    true
+                }
+            }
+        });
+        assert!(first.is_some_and(|n| n >= 3));
     }
 
     #[test]

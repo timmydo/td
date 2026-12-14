@@ -450,11 +450,17 @@ fn checked_tip<'a>(
     Ok(td_git::Tip::from_ref(format, expected, name).ok_or_else(invalid)?)
 }
 
-pub(super) fn review_base(
+pub(super) enum Review {
+    Base,
+    Overlap,
+}
+
+pub(super) fn review(
     admission: &impl Reservations,
     path: &Path,
     (topic, expected): (&str, &str),
     (target, against): (&str, &str),
+    mode: Review,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     if !refs::valid_branch(topic) || !refs::valid_branch(target) {
@@ -475,12 +481,23 @@ pub(super) fn review_base(
     })?;
     let tip = checked_tip(format, topic, expected, &submission)?;
     let onto = checked_tip(format, target, against, &upstream)?;
+    let mut paths = Vec::new();
     let base = objects.inspect(admission, &submission, tip, |reader| {
-        objects.inspect(admission, &upstream, onto, |other| {
-            Ok(timed("review-base", || reader.review_base(other))?)
+        objects.inspect(admission, &upstream, onto, |other| match mode {
+            Review::Base => Ok(Some(timed("review-base", || reader.review_base(other))?)),
+            Review::Overlap => {
+                timed("review-overlap", || {
+                    reader.review_overlap(other, &mut paths)
+                })?;
+                Ok(None)
+            }
         })
     })?;
-    writeln!(out, "{base}")?;
+    if let Some(base) = base {
+        writeln!(out, "{base}")?;
+    } else {
+        out.write_all(&paths)?;
+    }
     Ok(out.flush()?)
 }
 

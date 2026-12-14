@@ -248,6 +248,10 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   reachable from the target. Pin both full branch names to their
   respective full IDs, EXPECTED and AGAINST. Use the result as BASE
   for `series`, `diff-series` and `diff-paths` on the same topic tip.
+- `review-overlap REPO TOPIC EXPECTED TARGET AGAINST` uses the same
+  pinned pair and common base. It lists the topic's changed paths
+  that also changed on the target or intersect a change from a file
+  to a directory or vice versa. Each raw path ends in NUL.
 - `series REPO REF EXPECTED BASE` reads the commits after BASE through
   EXPECTED in replay order. Use full commit IDs. The range must be
   linear. Equal endpoints yield an empty series.
@@ -407,6 +411,20 @@ Escape them before display and discard the whole result on failure.
 Reading a trailer establishes no check result or approval.
 
 ### Changed paths
+
+For `review-overlap`, compare the net changes from the common base
+to each tip. Report a topic path once, in raw diff order, when the
+target also changed that path, a parent path or a path below it.
+For example, if the topic adds `a/file` and the target adds a file
+`a`, report `a/file`. A target change at `a.c` alone does not count.
+Include identical edits. Changes undone before a tip do not count.
+This helps prioritize review. It cannot establish mergeability.
+
+When either tip is the common base, there is no overlap. Otherwise
+apply the diff limits independently to both readers. Keep the two
+bounded diffs, a sorted list of borrowed target paths and the result,
+which fits within the topic diff. Share each reader's lookup budget
+with the base search. Complete both walks before writing any output.
 
 `diff-commit` compares the selected commit with its sole parent, using
 an empty tree for a root commit. Reject merges. Output matches
@@ -870,6 +888,11 @@ that range and `diff-commit` with `git diff-tree --root` for the
 first submitted commit. Compare `diff-series` with the same revision
 list passed to `git diff-tree --stdin`. Use ranges within the series
 and diff limits.
+For `review-overlap`, after the fetch and storage measurements,
+advance the target from `HEAD~2` to a new parallel commit with the
+tree of `HEAD~1`. Create it in the disposable clone only. Compare
+with `git merge-base` and two recursive `git diff-tree --name-only -z`
+calls followed by a component-wise comparison of the two lists.
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 

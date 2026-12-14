@@ -44,6 +44,14 @@ fn commands_reject_device_paths() {
             "-",
         ],
         &["diff-commit", "/dev/null", "refs/heads/a", "-", "-"],
+        &[
+            "review-overlap",
+            "/dev/null",
+            "refs/heads/a",
+            "-",
+            "refs/heads/b",
+            "-",
+        ],
         &["diff-series", "/dev/null", "refs/heads/a", "-", "-"],
         &["series", "/dev/null", "refs/heads/a", "-", "-"],
         &[
@@ -95,6 +103,19 @@ fn validate_batch_before_opening_bundles() {
     error(&["upload-ref", "bad", "missing"], "invalid branch");
     assert!(run(&["init", "repo", "sha1"]).status.success());
     error(&["cat-path", "repo", a, "-"], "usage:");
+    error(&["review-overlap", "repo", a, "-", a], "usage:");
+    error(
+        &["review-overlap", "repo", a, "-", a, "-", "extra"],
+        "usage:",
+    );
+    error(
+        &["review-overlap", "repo", "bad", "-", a, "-"],
+        "invalid branch",
+    );
+    error(
+        &["review-overlap", "repo", a, "-", "bad", "-"],
+        "invalid branch",
+    );
     error(&["diff-paths", "repo", a, "-"], "usage:");
     error(&["diff-paths", "repo", a, "-", "-", "extra"], "usage:");
     error(&["diff-paths", "repo", "bad", "-", "-"], "invalid branch");
@@ -344,9 +365,53 @@ fn fork_shares_files_and_isolates_updates() {
         fork(false, topic, base, sibling);
         fork(true, topic, first.trim(), sibling);
         assert_eq!(packs(root).len(), 2);
+        for file in ["a", "only-topic", "same", "line\nbreak"] {
+            fs::write(root.join(file), "topic").unwrap();
+            git(root, &["add", file]);
+        }
         let next = push(topic, RECEIVE, "later");
         git(root, &["checkout", "--detach", first.trim()]);
+        fs::create_dir(root.join("a")).unwrap();
+        for file in ["a.c", "a/file", "same", "line\nbreak"] {
+            fs::write(root.join(file), "topic").unwrap();
+            git(root, &["add", file]);
+        }
         let other = push(sibling, other_receive, "sibling");
+        let overlap = |ok, name: &str, tip: &str, target: &str, against: &str| {
+            forge(
+                ok,
+                &[
+                    "review-overlap",
+                    "repo",
+                    name,
+                    tip.trim(),
+                    target,
+                    against.trim(),
+                ],
+            )
+        };
+        assert_eq!(
+            overlap(true, topic, &next, sibling, &other),
+            "a\0change\0line\nbreak\0same\0"
+        );
+        assert_eq!(
+            overlap(true, sibling, &other, topic, &next),
+            "a/file\0change\0line\nbreak\0same\0"
+        );
+        assert_eq!(overlap(true, topic, &next, source, base), "");
+        assert_eq!(overlap(false, topic, &first, sibling, &other), "");
+        check_full(
+            &db,
+            root,
+            &[
+                "review-overlap",
+                "repo",
+                topic,
+                next.trim(),
+                sibling,
+                other.trim(),
+            ],
+        );
         assert_eq!(
             forge(
                 true,
@@ -716,8 +781,11 @@ fn pinned_review_base_matches_git_when_the_target_moves() {
             &["init", &format!("--object-format={format}"), "-b", "main"],
         );
         assert!(forge(&["init", "repo", format]).status.success());
-        let tree = git(root, &["write-tree"]);
-        let commit = |text: &str, parents: &[&str]| {
+        let empty = git(root, &["write-tree"]);
+        fs::write(root.join("tracked"), "change").unwrap();
+        git(root, &["add", "tracked"]);
+        let changed = git(root, &["write-tree"]);
+        let commit = |text: &str, tree: &str, parents: &[&str]| {
             let mut args = vec!["commit-tree", tree.trim(), "-m", text];
             for parent in parents {
                 args.extend(["-p", parent]);
@@ -731,13 +799,13 @@ fn pinned_review_base_matches_git_when_the_target_moves() {
                 .status
                 .success());
         };
-        let base = commit("base", &[]);
-        let first = commit("topic 1", &[&base]);
-        let last = commit("topic 2", &[&first]);
-        let other = commit("independent", &[&base]);
-        let merged = commit("land first", &[&other, &first]);
-        let after = commit("after merge", &[&merged]);
-        let unrelated = commit("new root", &[]);
+        let base = commit("base", &empty, &[]);
+        let first = commit("topic 1", &changed, &[&base]);
+        let last = commit("undo topic 1", &empty, &[&first]);
+        let other = commit("independent", &changed, &[&base]);
+        let merged = commit("land first", &changed, &[&other, &first]);
+        let after = commit("after merge", &changed, &[&merged]);
+        let unrelated = commit("new root", &empty, &[]);
         let find = |topic_id: &str, target_id: &str| {
             forge(&["review-base", "repo", topic, topic_id, target, target_id])
         };
@@ -752,9 +820,15 @@ fn pinned_review_base_matches_git_when_the_target_moves() {
                 out.stdout,
                 git(root, &["merge-base", topic_id, target_id]).as_bytes()
             );
+            let out = forge(&["review-overlap", "repo", topic, topic_id, target, target_id]);
+            assert!(out.status.success());
+            assert!(out.stdout.is_empty());
         };
         let reject = |topic_id: &str, target_id: &str| {
             let out = find(topic_id, target_id);
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            let out = forge(&["review-overlap", "repo", topic, topic_id, target, target_id]);
             assert!(!out.status.success());
             assert!(out.stdout.is_empty());
         };

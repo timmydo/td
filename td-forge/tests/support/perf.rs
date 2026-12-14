@@ -256,7 +256,8 @@ fn trial(
     });
     assert_eq!(changes, super::raw_diff(source, base, last));
     let range = format!("{base}..{last}");
-    if git(source, &["rev-list", "--merges", "-1", &range]).is_empty() {
+    let linear = git(source, &["rev-list", "--merges", "-1", &range]).is_empty();
+    if linear {
         let common = times.measure("review-base", || {
             if native {
                 forge(&["review-base", "repo", TOPIC, last, BASE, base])
@@ -376,6 +377,71 @@ fn trial(
             suffix.len()
         );
     }
+    // Advance the target independently after the storage and fetch checks.
+    // The temporary source borrows objects but owns the new commit.
+    if linear {
+        let tree = git(source, &["rev-parse", &format!("{first}^{{tree}}")]);
+        let target = git(
+            source,
+            &[
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                base,
+                "-m",
+                &format!("overlap fixture for {last}"),
+            ],
+        );
+        let target = target.trim();
+        push(target, BASE);
+        let common = times.measure("review-overlap", || {
+            if native {
+                forge(&["review-overlap", "repo", TOPIC, last, BASE, target])
+            } else {
+                git_overlap(&repo, last, target)
+            }
+        });
+        assert_eq!(common, git_overlap(source, last, target));
+    }
+}
+
+fn git_overlap(repo: &Path, topic: &str, target: &str) -> Vec<u8> {
+    use std::collections::BTreeSet;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let base = git(repo, &["merge-base", topic, target]);
+    let changed = |tip| {
+        super::git_bytes(
+            repo,
+            &[
+                "diff-tree",
+                "--name-only",
+                "--no-commit-id",
+                "--no-renames",
+                "-r",
+                "-z",
+                base.trim(),
+                tip,
+            ],
+        )
+    };
+    let bytes = changed(target);
+    let mut names = BTreeSet::new();
+    let mut directories = BTreeSet::new();
+    for name in bytes.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let path = Path::new(OsStr::from_bytes(name));
+        names.insert(path);
+        directories.extend(path.ancestors().skip(1));
+    }
+    let mut result = Vec::new();
+    for name in changed(topic).split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let path = Path::new(OsStr::from_bytes(name));
+        if directories.contains(path) || path.ancestors().any(|p| names.contains(p)) {
+            result.extend_from_slice(name);
+            result.push(0);
+        }
+    }
+    result
 }
 
 fn with_source(run: impl FnOnce(&Path, &str, [&str; 3], usize)) {
