@@ -1335,8 +1335,7 @@ fn the_ledgers_live_counts_are_postgres_s() {
                 assert_eq!(got, bounded(u64::from(live), 1024), "{name} at {live}");
             }
         }
-        // A count cut by its scan carries its running count across
-        // pages: 4,200 rows past the cutoff ahead of 30 live ones.
+        // The age index skips 4,200 expired rows in front of 30 live ones.
         let big = || a(id(OTHER));
         ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(4), ids(&[OTHER])])]));
         seed_ids(m, e, 0, 4200, 0x02, |ids| {
@@ -1346,6 +1345,16 @@ fn the_ledgers_live_counts_are_postgres_s() {
             ("s8_upload_receipts", vec![big(), t(CUTOFF), ids])
         });
         let (got, cuts) = count(m, e, "capacity_upload_receipts", &[big(), t(CUTOFF)]);
+        assert_eq!(got, 30);
+        assert_eq!(cuts, 0);
+        // A residual count must still carry its partial result over
+        // scan cuts. Keep live rows on both sides of the expired run.
+        for (start, n, at) in [(0, 10, CUTOFF), (10, 4200, CUTOFF - 1), (4210, 20, CUTOFF)] {
+            seed_ids(m, e, start, n, 0x03, |ids| {
+                ("s8_expiry_receipts", vec![big(), t(at), ids])
+            });
+        }
+        let (got, cuts) = count(m, e, "capacity_expiry_receipts", &[big(), t(CUTOFF)]);
         assert_eq!(got, 30);
         assert!(cuts > 0);
     });

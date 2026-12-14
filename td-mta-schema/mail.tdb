@@ -399,6 +399,7 @@ table flag_receipts {
     created_at time,
     primary key (account, operation),
     foreign key (account) references accounts,
+    index flag_receipts_age (account, created_at),
     check (new_sequence >= old_sequence),
 }
 
@@ -427,6 +428,7 @@ table upload_receipts {
     new_sequence u64,
     primary key (account, operation),
     foreign key (account) references accounts,
+    index upload_receipts_age (account, created_at),
     check (length <= 33554432),
     check (expires_at >= created_at),
     check (new_sequence > old_sequence),
@@ -446,6 +448,7 @@ table draft_receipts {
     new_sequence u64,
     primary key (account, operation),
     foreign key (account) references accounts,
+    index draft_receipts_age (account, created_at),
     check (length <= 33554432),
     check (new_sequence > old_sequence),
 }
@@ -460,6 +463,7 @@ table mailbox_create_receipts {
     created_at time,
     primary key (account, operation),
     foreign key (account) references accounts,
+    index mailbox_create_receipts_age (account, created_at),
     check (new_sequence >= old_sequence),
 }
 
@@ -476,8 +480,9 @@ table submission_receipts {
     new_sequence u64,
     primary key (account, operation),
     foreign key (account) references accounts,
+    index submission_receipts_age (account, send_at),
     -- Retention deletes a retired submission's receipts by it.
-    index submission_receipts_submission (account, submission_id),
+    index submission_receipts_submission (account, submission_id, send_at),
     check (length <= 33554432),
     check (expires_at >= send_at),
     check (new_sequence > old_sequence),
@@ -662,7 +667,7 @@ table submission_expiry_receipts {
     primary key (account, operation),
     foreign key (account) references accounts,
     -- Retention deletes a retired submission's receipts by it.
-    index submission_expiry_receipts_submission (account, submission_id),
+    index submission_expiry_receipts_submission (account, submission_id, published_at),
     check (recipient_count >= 1 and recipient_count <= 100),
     check (cutoff_at >= 0),
     check (published_at >= cutoff_at),
@@ -749,8 +754,9 @@ table submission_cancel_receipts {
     created_at time,
     primary key (account, operation),
     foreign key (account) references accounts,
+    index submission_cancel_receipts_age (account, created_at),
     -- Retention deletes a retired submission's receipts by it.
-    index submission_cancel_receipts_submission (account, submission_id),
+    index submission_cancel_receipts_submission (account, submission_id, created_at),
     check (recipient_count >= 1 and recipient_count <= 1000),
     check (changed_count <= recipient_count),
     check (old_sequence > 0),

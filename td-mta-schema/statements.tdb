@@ -231,11 +231,11 @@ query flag_receipt(account bytes(16), operation bytes(16)) for frontend, owner {
     from flag_receipts where account = $account and operation = $operation
 }
 
--- The last call of every flag publication, a batch that changes
--- nothing too: postgres_receipt_expiry::admit for Flags (receipts past
--- 60 s go, then at most MAX_RECEIPTS 1,024 live ones) and the INSERT
--- INTO td_mta.flag_receipts, stamped with the store clock. `results`
--- is publish_record's byte a update.
+-- All six HTTP receipt writers remove the oldest 64 expired rows
+-- for this account per insert. Age indexes skip live rows. Keep the
+-- strict 60 s cutoff even with a backlog and admit without a count.
+-- flag_receipt_add ends every flag publication including a no-op.
+-- results holds publish_record's byte per update.
 command flag_receipt_add(account bytes(16), next u64, operation bytes(16),
                          digest bytes(32), old u64, results bytes(..256))
         for frontend, owner {
@@ -244,12 +244,9 @@ command flag_receipt_add(account bytes(16), next u64, operation bytes(16),
     require one accounts where id = $account
             and ($old = $next or $old + 1 = $next)
         else integrity;
-    delete from flag_receipts
+    delete from flag_receipts using flag_receipts_age
         where account = $account and created_at < now() - 60000
-        limit 1024 scan 1025;
-    let live = select count(*) from flag_receipts where account = $account
-        limit 1024;
-    require one accounts where id = $account and live < 1024 else capacity;
+        limit 64;
     insert flag_receipts (account, operation, request_digest, old_sequence,
             new_sequence, results, created_at)
         values ($account, $operation, $digest, $old, $next, $results, now());
@@ -2779,8 +2776,7 @@ command mailbox_create(account bytes(16), next u64, ordinal u32,
 }
 
 -- publish's last writes for a creation or a deletion:
--- postgres_receipt_expiry::admit for Folders (receipts past 60 s go,
--- then at most MAX_RECEIPTS 1,024 live ones) and `INSERT INTO
+-- sweep expired receipts as in flag_receipt_add and `INSERT INTO
 -- td_mta.mailbox_create_receipts(..) VALUES(..)` at the store clock.
 -- A batch that creates nothing runs publish_begin with `advance` false
 -- and this at next == old, as PostgreSQL's next == old; receipt()
@@ -2794,12 +2790,9 @@ command mailbox_receipt_add(account bytes(16), next u64,
     require one accounts where id = $account
             and ($old = $next or $old + 1 = $next)
         else integrity;
-    delete from mailbox_create_receipts
+    delete from mailbox_create_receipts using mailbox_create_receipts_age
         where account = $account and created_at < now() - 60000
-        limit 1024 scan 1025;
-    let live = select count(*) from mailbox_create_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and live < 1024 else capacity;
+        limit 64;
     insert mailbox_create_receipts (account, operation, request_digest,
             old_sequence, new_sequence, results, created_at)
         values ($account, $operation, $digest, $old, $next, $results, now());
@@ -2940,7 +2933,7 @@ command draft_create(account bytes(16), next u64, email bytes(16),
     return now();
 }
 
--- publish's last writes: postgres_receipt_expiry::admit for Drafts and
+-- Sweep as in flag_receipt_add, then finish the draft publication with
 -- `INSERT INTO td_mta.draft_receipts VALUES(..)`, stamped with the
 -- store clock draft_create's email took. A draft always advances the
 -- sequence (receipt() refuses old + 1 != new as Integrity).
@@ -2951,12 +2944,9 @@ command draft_receipt_add(account bytes(16), next u64, operation bytes(16),
     require one accounts where id = $account and sequence = $next else stale;
     require one accounts where id = $account and $old + 1 = $next
         else integrity;
-    delete from draft_receipts
+    delete from draft_receipts using draft_receipts_age
         where account = $account and created_at < now() - 60000
-        limit 1024 scan 1025;
-    let live = select count(*) from draft_receipts where account = $account
-        limit 1024;
-    require one accounts where id = $account and live < 1024 else capacity;
+        limit 64;
     insert draft_receipts (account, operation, request_digest, email_id,
             blob_id, thread_id, mailbox_id, length, created_at, old_sequence,
             new_sequence)
@@ -4211,8 +4201,7 @@ command upload_publish(account bytes(16), next u64, device bytes(16),
     return now(), now() + $ttl;
 }
 
--- publish()'s last writes: postgres_receipt_expiry::admit for Uploads
--- (receipts past 60 s go, then at most MAX_RECEIPTS 1,024 live ones)
+-- The last writes of an upload sweep as in flag_receipt_add
 -- and `INSERT INTO td_mta.upload_receipts VALUES(..)`, created at the
 -- store clock upload_publish's blob took and expiring with the lease it
 -- wrote, which the call reads. An upload always advances the sequence
@@ -4227,12 +4216,9 @@ command upload_receipt_add(account bytes(16), next u64, operation bytes(16),
     require one leases
         where account = $account and blob_id = $blob and changed = $next
         else integrity;
-    delete from upload_receipts
+    delete from upload_receipts using upload_receipts_age
         where account = $account and created_at < now() - 60000
-        limit 1024 scan 1025;
-    let live = select count(*) from upload_receipts where account = $account
-        limit 1024;
-    require one accounts where id = $account and live < 1024 else capacity;
+        limit 64;
     let ends = select expires_at from leases
         where account = $account and blob_id = $blob;
     insert upload_receipts (account, operation, request_digest, blob_id,
@@ -4254,9 +4240,8 @@ query submission_receipt(account bytes(16), operation bytes(16))
     where account = $account and operation = $operation
 }
 
--- publish()'s last writes, after submission_publish: admit for
--- Submissions (`DELETE .. WHERE account=$1 AND send_at<$2`, receipts
--- past 60 s, then at most MAX_RECEIPTS 1,024 live ones) and `INSERT
+-- After submission_publish, sweep as in flag_receipt_add using
+-- send_at as the receipt timestamp, then `INSERT
 -- INTO td_mta.submission_receipts VALUES(..)` with the submission's
 -- send and expiry times, which submission_publish wrote at the store
 -- clock (admit's sample was sendAt) and the call reads, the submission
@@ -4273,12 +4258,9 @@ command submission_receipt_add(account bytes(16), next u64,
         where account = $account and id = $submission
             and transmitted_blob_id = $blob and changed = $next
         else integrity;
-    delete from submission_receipts
+    delete from submission_receipts using submission_receipts_age
         where account = $account and send_at < now() - 60000
-        limit 1024 scan 1025;
-    let live = select count(*) from submission_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and live < 1024 else capacity;
+        limit 64;
     let sent = select send_at, expires_at from submissions
         where account = $account and id = $submission;
     insert submission_receipts (account, operation, request_digest,
@@ -4697,9 +4679,7 @@ command recipients_cancel(account bytes(16), next u64, submission bytes(16),
 
 -- publish_inner's last writes, always (a cancel that changes nothing
 -- runs publish_begin with `advance` false, or a claim's relay_hold, and
--- this at next == old): postgres_receipt_expiry::admit for
--- Cancellations (receipts past 60 s go, then at most MAX_RECEIPTS 1,024
--- live ones), stamped with the store clock (admit's sample, created_at),
+-- this at next == old): sweep as in flag_receipt_add
 -- and `INSERT INTO td_mta.submission_cancel_receipts
 -- VALUES($1,..,$10)`, completed_at the submission's completion or else
 -- the clock (plan.completed_at). receipt()'s pairs are required:
@@ -4730,12 +4710,9 @@ command cancel_receipt_add(account bytes(16), next u64, operation bytes(16),
             and state != 6 and $changed = 0
         scan 1001
         else integrity;
-    delete from submission_cancel_receipts
+    delete from submission_cancel_receipts using submission_cancel_receipts_age
         where account = $account and created_at < now() - 60000
-        limit 1024 scan 1025;
-    let live = select count(*) from submission_cancel_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and live < 1024 else capacity;
+        limit 64;
     let done = select coalesce(completed_at, now()) as at from submissions
         where account = $account and id = $submission;
     insert submission_cancel_receipts (account, operation, request_digest,
@@ -4763,13 +4740,20 @@ command cancel_receipt_add(account bytes(16), next u64, operation bytes(16),
 -- submission's 64 attempts, at five visits each with their exists, and
 -- the first source's 101, which with them is within the plan's
 -- 65,536) or by its reads continues by token; the limit holds across
--- pages.
-query retention_candidates(account bytes(16), cutoff time)
+-- pages. Start at the minimum time and zero id. Process up to 64,
+-- then resume at the extra row's (completed_at, id) inclusively,
+-- even if every earlier candidate must wait for receipts to expire.
+-- The lower time bounds the index range. The id filters only ties.
+query retention_candidates(account bytes(16), cutoff time, lower time,
+                           first bytes(16))
         for relay, migadu, owner {
-    select s.id, s.recipient_count, b.length, s.transmitted_blob_id
+    select s.id, s.recipient_count, b.length, s.transmitted_blob_id,
+        s.completed_at
     from submissions as s using submissions_completed
         join blobs as b on b.account = s.account and b.id = s.transmitted_blob_id
     where s.account = $account and s.completed_at < $cutoff
+        and s.completed_at >= $lower
+        and (s.completed_at > $lower or s.id >= $first)
         and s.notification != 1
         and not exists(select attempt_id from submission_attempts as a
                 using submission_attempts_submission
@@ -4794,7 +4778,7 @@ query retention_candidates(account bytes(16), cutoff time)
                         where f.account = $account
                             and f.attempt_id = a.attempt_id))
             scan 129)
-    order by key limit 64 scan 101
+    order by key limit 65 scan 101
 }
 
 -- A submission's attempts, by submission_attempts_submission: the
@@ -4853,6 +4837,49 @@ command attempts_retire(account bytes(16), next u64,
     }
 }
 
+-- On capacity from submission_retire, commit a sweep separately.
+-- Relay callers start each such Txn with relay_hold. Another worker
+-- can retire the submission between sweeps, so absence is stale.
+-- Each returned count is one if more expired rows of that kind remain.
+-- Repeat while any remain, then retry retirement. If excess rows are
+-- still live, defer until they age out. Isolate the refused call by
+-- index and replan the other submissions without it. No parent is
+-- removed here.
+command submission_receipts_sweep(account bytes(16), submission bytes(16))
+        for relay, migadu, owner {
+    require one submissions
+        where account = $account and id = $submission else stale;
+    require one submissions
+        where account = $account and id = $submission
+            and completed_at is not null and notification != 1
+        else integrity;
+    delete from submission_receipts
+            using submission_receipts_submission
+        where account = $account and submission_id = $submission
+            and send_at < now() - 60000 limit 64;
+    let sent = select count(*) from submission_receipts
+            using submission_receipts_submission
+        where account = $account and submission_id = $submission
+            and send_at < now() - 60000 limit 1;
+    delete from submission_cancel_receipts
+            using submission_cancel_receipts_submission
+        where account = $account and submission_id = $submission
+            and created_at < now() - 60000 limit 64;
+    let cancelled = select count(*) from submission_cancel_receipts
+            using submission_cancel_receipts_submission
+        where account = $account and submission_id = $submission
+            and created_at < now() - 60000 limit 1;
+    delete from submission_expiry_receipts
+            using submission_expiry_receipts_submission
+        where account = $account and submission_id = $submission
+            and published_at < now() - 3600000 limit 64;
+    let expired = select count(*) from submission_expiry_receipts
+            using submission_expiry_receipts_submission
+        where account = $account and submission_id = $submission
+            and published_at < now() - 3600000 limit 1;
+    return sent, cancelled, expired;
+}
+
 -- The rest of retire_locked for one submission td-mta's snapshot took
 -- (retention_candidates in order, the MAX_RECIPIENTS 2,048 and
 -- MAX_BYTES fit applied), after its attempts_retire calls: none of its
@@ -4871,7 +4898,7 @@ command attempts_retire(account bytes(16), next u64,
 -- pending its notice (Integrity), and the primary key refusing a
 -- repeat. blobs_retire follows for the blobs: its body test reads queue
 -- bytes already released, as release() subtracted both at once. A
--- call plans at 4,077 row writes at most (1,000 recipients and 1,024 of
+-- call plans at 1,197 row writes at most (1,000 recipients and 64 of
 -- each receipt kind), of a statement's 4,096 and a transaction's
 -- 8,192: td-mta's fit counts a Txn's row writes and log, not only
 -- MAX_RECIPIENTS and MAX_BYTES (gap 25).
@@ -4893,14 +4920,27 @@ command submission_retire(account bytes(16), next u64, submission bytes(16),
     require none submission_attempts using submission_attempts_submission
         where account = $account and submission_id = $submission
         else integrity;
-    delete from submission_receipts using submission_receipts_submission
-        where account = $account and submission_id = $submission limit 1024;
+    delete from submission_receipts
+            using submission_receipts_submission
+        where account = $account and submission_id = $submission limit 64;
+    require none submission_receipts
+            using submission_receipts_submission
+        where account = $account and submission_id = $submission
+        else capacity;
     delete from submission_cancel_receipts
             using submission_cancel_receipts_submission
-        where account = $account and submission_id = $submission limit 1024;
+        where account = $account and submission_id = $submission limit 64;
+    require none submission_cancel_receipts
+            using submission_cancel_receipts_submission
+        where account = $account and submission_id = $submission
+        else capacity;
     delete from submission_expiry_receipts
             using submission_expiry_receipts_submission
-        where account = $account and submission_id = $submission limit 1024;
+        where account = $account and submission_id = $submission limit 64;
+    require none submission_expiry_receipts
+            using submission_expiry_receipts_submission
+        where account = $account and submission_id = $submission
+        else capacity;
     delete from recipients
         where account = $account and submission_id = $submission limit 1000;
     let blob = select transmitted_blob_id from submissions
@@ -5831,9 +5871,9 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
 -- 7), so cap+1 still tells exhausted from over the cap; a swept table's
 -- live rows (postgres_receipt_expiry::live and its siblings: `.. AND
 -- created_at>=now-retention`) take the cutoff td-mta computes from the
--- store clock and the table's retention, a residual whose page, cut by
--- its scan or storage reads, continues by token with its running
--- count. route_health and route_health_receipts are 4d's occupancy
+-- store clock and the table's retention. HTTP ledgers seek the cutoff
+-- by index. A residual count cut by its scan or storage reads continues
+-- by token with its running count. The route health tables use 4d's occupancy
 -- reads (route_health_keys, route_reserved, route_receipt_operations).
 -- The relation size and connection metrics (`pg_total_relation_size`,
 -- `pg_stat_activity`, `max_connections`) have no counterpart a role
@@ -5847,43 +5887,44 @@ query capacity_accounts() for owner {
     select id from accounts order by key limit 17
 }
 
--- The six HTTP write receipt ledgers' live rows.
+-- HTTP receipts retain the PostgreSQL diagnostic sample size.
+-- A count of 1,025 means at least that many live rows. It gates no write.
 query capacity_upload_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from upload_receipts
+    select count(*) from upload_receipts using upload_receipts_age
     where account = $account and created_at >= $cutoff
-    limit 1025 scan 4096
+    limit 1025
 }
 
 query capacity_draft_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from draft_receipts
+    select count(*) from draft_receipts using draft_receipts_age
     where account = $account and created_at >= $cutoff
-    limit 1025 scan 4096
+    limit 1025
 }
 
 query capacity_submission_receipts(account bytes(16), cutoff time)
         for owner {
-    select count(*) from submission_receipts
+    select count(*) from submission_receipts using submission_receipts_age
     where account = $account and send_at >= $cutoff
-    limit 1025 scan 4096
+    limit 1025
 }
 
 query capacity_flag_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from flag_receipts
+    select count(*) from flag_receipts using flag_receipts_age
     where account = $account and created_at >= $cutoff
-    limit 1025 scan 4096
+    limit 1025
 }
 
 query capacity_mailbox_create_receipts(account bytes(16), cutoff time)
         for owner {
-    select count(*) from mailbox_create_receipts
+    select count(*) from mailbox_create_receipts using mailbox_create_receipts_age
     where account = $account and created_at >= $cutoff
-    limit 1025 scan 4096
+    limit 1025
 }
 
 query capacity_cancel_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from submission_cancel_receipts
+    select count(*) from submission_cancel_receipts using submission_cancel_receipts_age
     where account = $account and created_at >= $cutoff
-    limit 1025 scan 4096
+    limit 1025
 }
 
 -- MAX_MAILBOXES 256.

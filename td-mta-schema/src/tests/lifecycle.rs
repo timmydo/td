@@ -70,13 +70,13 @@ command s6_cancel_receipts(account bytes(16), submission bytes(16),
     }
 }
 command s6_expiry_receipt(account bytes(16), operation bytes(16),
-                          submission bytes(16)) for owner {
+                          submission bytes(16), published time) for owner {
     insert submission_expiry_receipts (account, operation, request_digest,
             submission_id, recipient_count, cutoff_at, published_at,
             old_sequence, new_sequence)
         values ($account, $operation,
             x'8888888888888888888888888888888888888888888888888888888888888888',
-            $submission, 1, 0, 0, 1, 2);
+            $submission, 1, 0, $published, 1, 2);
 }
 command s6_progress(published time?) for owner {
     insert queue_expiry_progress (singleton, published_at)
@@ -663,20 +663,24 @@ fn an_upload_publishes_what_postgres_publishes() {
 }
 
 #[test]
-fn upload_receipts_are_admitted_as_postgres_admits_them() {
-    with_world(48, |m, db, e, clock| {
+fn upload_receipts_sweep_one_page() {
+    with_world(48, |m, db, e, _| {
         ok(m.txn(e, OWNER, &[usage(0, 0, 0, 0, 0)]));
         let caps = [1 << 30, 1 << 20, 1 << 30];
-        // admit(): 1,023 live receipts admit a 1,024th; the next is
-        // Capacity, nothing applied.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s6_upload_receipts",
-                vec![acct(), t(NOW), nids(0..1023, 0x31)],
-            )],
-        ));
+        for (age, range) in [
+            (60_000, 0..1024),
+            (60_001, 1024..1088),
+            (60_002, 1088..1089),
+        ] {
+            ok(m.txn(
+                e,
+                OWNER,
+                &[(
+                    "s6_upload_receipts",
+                    vec![acct(), t(NOW - age), nids(range, 0x31)],
+                )],
+            ));
+        }
         ok(txn_up(
             m,
             e,
@@ -684,45 +688,23 @@ fn upload_receipts_are_admitted_as_postgres_admits_them() {
             FRONTEND,
             &upload_txn(10, 0x61, 0x60, 5, caps),
         ));
-        let refused = End::Refused(2, m.code("capacity"));
-        refusals(
-            m,
-            e,
-            db,
-            FRONTEND,
-            vec![(
-                "1,024 live receipts",
-                upload_txn(11, 0x63, 0x62, 5, caps),
-                refused,
-            )],
-        );
-        // `created_at<$2`, $2 the clock less 60,000: a receipt exactly
-        // 60 s old is live and still refuses; a millisecond later it goes.
-        clock.advance_ms(60_000);
-        refusals(
-            m,
-            e,
-            db,
-            FRONTEND,
-            vec![(
-                "receipts 60 s old",
-                upload_txn(11, 0x63, 0x62, 5, caps),
-                End::Refused(2, m.code("capacity")),
-            )],
-        );
-        clock.advance_ms(1);
+        let left = m.all(e, OWNER, "d6_upload_receipts", &[a(id(ACCOUNT))]);
+        assert_eq!(left.len(), 1026);
+        let at = |age| left.iter().filter(|r| r[4] == V::T(NOW - age)).count();
+        assert_eq!(at(60_000), 1024);
+        assert_eq!(at(60_001), 1);
+        assert_eq!(at(0), 1);
         ok(txn_up(
             m,
             e,
             db,
             FRONTEND,
-            &upload_txn(11, 0x63, 0x62, 5, caps),
+            &upload_txn(11, 0x62, 0x63, 5, caps),
         ));
-        let left: Vec<V> = dump(m, e, "d6_upload_receipts")
-            .into_iter()
-            .map(|r| r[0].clone())
-            .collect();
-        assert_eq!(left, [id(0x63)]);
+        let left = m.all(e, OWNER, "d6_upload_receipts", &[a(id(ACCOUNT))]);
+        let at = |age| left.iter().filter(|r| r[4] == V::T(NOW - age)).count();
+        assert_eq!(at(60_001), 0);
+        assert_eq!(at(60_000), 1024);
     });
 }
 
@@ -961,7 +943,7 @@ fn submission_receipt_call(next: u64, op: u8, sub: u8, blob: u8, old: u64) -> Ca
 
 #[test]
 fn submission_receipts_are_postgres_s() {
-    with_world(48, |m, db, e, clock| {
+    with_world(48, |m, db, e, _| {
         ok(m.txn(e, OWNER, &[usage(0, 0, 0, 0, 0)]));
         let integrity = End::Refused(3, m.code("integrity"));
         refusals(
@@ -1037,42 +1019,20 @@ fn submission_receipts_are_postgres_s() {
                 End::Refused(1, m.code("integrity")),
             )],
         );
-        // admit for Submissions sweeps by send_at: 1,023 seeded and the
-        // publication's make 1,024 live, a further one refused; 60 s on
-        // they are live still; a millisecond past, swept.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s6_submission_receipts",
-                vec![acct(), a(id(0x41)), t(NOW), nids(0..1023, 0x32)],
-            )],
-        ));
-        let capacity = End::Refused(3, m.code("capacity"));
-        refusals(
-            m,
-            e,
-            db,
-            FRONTEND,
-            vec![(
-                "1,024 live receipts",
-                submit(11, 0x63, 0x46, 0x47, &["b@x.org"]),
-                capacity.clone(),
-            )],
-        );
-        clock.advance_ms(60_000);
-        refusals(
-            m,
-            e,
-            db,
-            FRONTEND,
-            vec![(
-                "receipts 60 s old",
-                submit(11, 0x63, 0x46, 0x47, &["b@x.org"]),
-                capacity,
-            )],
-        );
-        clock.advance_ms(1);
+        for (age, range) in [
+            (60_000, 0..1024),
+            (60_001, 1024..1088),
+            (60_002, 1088..1089),
+        ] {
+            ok(m.txn(
+                e,
+                OWNER,
+                &[(
+                    "s6_submission_receipts",
+                    vec![acct(), a(id(0x41)), t(NOW - age), nids(range, 0x32)],
+                )],
+            ));
+        }
         ok(txn_up(
             m,
             e,
@@ -1080,11 +1040,23 @@ fn submission_receipts_are_postgres_s() {
             FRONTEND,
             &submit(11, 0x63, 0x46, 0x47, &["b@x.org"]),
         ));
-        let left: Vec<V> = dump(m, e, "d6_submission_receipts")
-            .into_iter()
-            .map(|r| r[0].clone())
-            .collect();
-        assert_eq!(left, [id(0x63)]);
+        let left = m.all(e, OWNER, "d6_submission_receipts", &[a(id(ACCOUNT))]);
+        assert_eq!(left.len(), 1027);
+        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
+        assert_eq!(at(60_000), 1024);
+        assert_eq!(at(60_001), 1);
+        assert_eq!(at(0), 2);
+        ok(txn_up(
+            m,
+            e,
+            db,
+            FRONTEND,
+            &submit(12, 0x64, 0x48, 0x49, &["c@x.org"]),
+        ));
+        let left = m.all(e, OWNER, "d6_submission_receipts", &[a(id(ACCOUNT))]);
+        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
+        assert_eq!(at(60_001), 0);
+        assert_eq!(at(60_000), 1024);
     });
 }
 
@@ -2267,7 +2239,7 @@ fn a_cancel_writes_what_postgres_writes() {
 
 #[test]
 fn a_cancel_s_guards_refuse_and_apply_nothing() {
-    with_world(64, |m, db, e, clock| {
+    with_world(64, |m, db, e, _| {
         seed_owner(m, e, NOW - 10);
         let sub = id(SUB);
         let one = |n: u8, count, st, unc, att: Option<u8>, ph, next| {
@@ -2394,34 +2366,27 @@ fn a_cancel_s_guards_refuse_and_apply_nothing() {
             ),
         ];
         refusals(m, e, db, FRONTEND, cases);
-        // admit for Cancellations: 1,024 live receipts refuse, still at
-        // exactly 60 s; a millisecond past they go.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s6_cancel_receipts",
-                vec![acct(), a(id(0x91)), t(NOW), nids(0..1024, 0x34)],
-            )],
-        ));
-        refusals(
-            m,
-            e,
-            db,
-            FRONTEND,
-            vec![("1,024 live receipts", base(), call(m, 3, "capacity"))],
-        );
-        clock.advance_ms(60_000);
-        refusals(
-            m,
-            e,
-            db,
-            FRONTEND,
-            vec![("receipts 60 s old", base(), call(m, 3, "capacity"))],
-        );
-        clock.advance_ms(1);
+        for (age, range) in [
+            (60_000, 0..1024),
+            (60_001, 1024..1088),
+            (60_002, 1088..1089),
+        ] {
+            ok(m.txn(
+                e,
+                OWNER,
+                &[(
+                    "s6_cancel_receipts",
+                    vec![acct(), a(id(0x91)), t(NOW - age), nids(range, 0x34)],
+                )],
+            ));
+        }
         ok(m.txn(e, FRONTEND, &base()));
-        assert_eq!(dump(m, e, "d6_cancel_receipts").len(), 1);
+        let left = m.all(e, OWNER, "d6_cancel_receipts", &[a(id(ACCOUNT))]);
+        assert_eq!(left.len(), 1026);
+        let at = |age| left.iter().filter(|r| r[8] == V::T(NOW - age)).count();
+        assert_eq!(at(60_000), 1024);
+        assert_eq!(at(60_001), 1);
+        assert_eq!(at(0), 1);
         // 1,000 recipients, 256 a call: three calls leave 232 unwritten
         // (Integrity); four commit them all.
         let wide = id(0x97);
@@ -2459,6 +2424,10 @@ fn a_cancel_s_guards_refuse_and_apply_nothing() {
         ));
         let model: Vec<Vec<V>> = before.iter().map(|r| canceled(r, 12)).collect();
         assert_eq!(recipients_of(m, e, wide.clone()), model);
+        let left = m.all(e, OWNER, "d6_cancel_receipts", &[a(id(ACCOUNT))]);
+        let at = |age| left.iter().filter(|r| r[8] == V::T(NOW - age)).count();
+        assert_eq!(at(60_001), 0);
+        assert_eq!(at(60_000), 1024);
         // receipt() refuses an old sequence of 0.
         ok(m.txn(e, OWNER, &[("s5_sequence", vec![acct(), u(0)])]));
         refusals(
@@ -2556,13 +2525,25 @@ fn retention_candidates_are_postgres_s() {
             ],
         ));
         // retire_locked's WHERE and ORDER BY completed_at, id.
-        let row = |n: u8| vec![id(n), V::U(1), V::U(4), id(1)];
-        let small = vec![row(0x8A), row(0x87), row(0x88), row(0x83), row(0x80)];
-        let (got, _) = pages(m, e, RELAY, "retention_candidates", &[acct(), t(c)]);
+        let row = |n: u8, age| vec![id(n), V::U(1), V::U(4), id(1), V::T(c - age)];
+        let small = vec![
+            row(0x8A, 30),
+            row(0x87, 20),
+            row(0x88, 20),
+            row(0x83, 10),
+            row(0x80, 1),
+        ];
+        let (got, _) = pages(
+            m,
+            e,
+            RELAY,
+            "retention_candidates",
+            &[acct(), t(c), t(i64::MIN), a(id(0))],
+        );
         assert_eq!(got, small);
         // 900 submissions pending their notice completed before them all,
         // past the first source's scan of 101, and 70 more candidates:
-        // the page is cut, resumed by token, and LIMIT 64 holds across
+        // the page is cut, resumed by token, and LIMIT 65 holds across
         // the pages.
         ok(m.txn(
             e,
@@ -2581,14 +2562,261 @@ fn retention_candidates_are_postgres_s() {
             )],
         ));
         let mut model: Vec<Vec<V>> = (0..70)
-            .map(|n| vec![nid(n, 0x5F), V::U(1), V::U(4), id(1)])
+            .map(|n| vec![nid(n, 0x5F), V::U(1), V::U(4), id(1), V::T(c - 500)])
             .collect();
         model.extend(small);
-        model.truncate(64);
-        let (got, cuts) = pages(m, e, RELAY, "retention_candidates", &[acct(), t(c)]);
+        model.truncate(65);
+        let (got, cuts) = pages(
+            m,
+            e,
+            RELAY,
+            "retention_candidates",
+            &[acct(), t(c), t(i64::MIN), a(id(0))],
+        );
         assert_eq!(got, model);
         assert!(cuts > 0, "no page was cut");
         let _ = db;
+    });
+}
+
+#[test]
+fn retention_skips_a_full_page_of_deferred_submissions() {
+    with_world(96, |m, _, e, _| {
+        seed_owner(m, e, NOW - 10);
+        ok(m.txn(
+            e,
+            OWNER,
+            &[
+                usage(1_000, 10, 0, 4, 66),
+                (
+                    "s6_noticed",
+                    vec![acct(), t(NOW - 2), u(0), nids(0..65, 0x5F)],
+                ),
+                ("s6_noticed", vec![acct(), t(NOW - 1), u(0), ids(&[0])]),
+            ],
+        ));
+        for n in 0..64 {
+            let start = n * 65;
+            ok(m.txn(
+                e,
+                OWNER,
+                &[(
+                    "s6_cancel_receipts",
+                    vec![
+                        acct(),
+                        a(nid(n, 0x5F)),
+                        t(NOW),
+                        nids(start..start + 65, 0x34),
+                    ],
+                )],
+            ));
+        }
+        let first = m.all(
+            e,
+            RELAY,
+            "retention_candidates",
+            &[acct(), t(NOW), t(i64::MIN), a(id(0))],
+        );
+        assert_eq!(first.len(), 65);
+        for row in &first[..64] {
+            let calls = [relay_begin(10, NOW), retire_call(11, row[0].clone(), 0)];
+            assert_eq!(m.txn(e, RELAY, &calls), End::Refused(1, m.code("capacity")));
+        }
+        let next = &first[64];
+        let rest = m.all(
+            e,
+            RELAY,
+            "retention_candidates",
+            &[acct(), t(NOW), a(next[4].clone()), a(next[0].clone())],
+        );
+        assert_eq!(rest.len(), 2);
+        assert_eq!(&rest[0], next);
+        assert_eq!(rest[0][0], nid(64, 0x5F));
+        assert_eq!(rest[1][0], id(0));
+        ok(m.txn(
+            e,
+            RELAY,
+            &[
+                relay_begin(10, NOW),
+                retire_call(11, rest[0][0].clone(), 0),
+                retire_call(11, rest[1][0].clone(), 1),
+            ],
+        ));
+        // Another worker may have retired a submission between sweeps.
+        let sweep = [
+            relay_hold(NOW),
+            (
+                "submission_receipts_sweep",
+                vec![acct(), a(next[0].clone())],
+            ),
+        ];
+        assert_eq!(m.txn(e, RELAY, &sweep), End::Refused(1, m.code("stale")));
+    });
+}
+
+#[test]
+fn retirement_drains_receipts_without_orphans() {
+    for (slot, family) in ["submission", "cancel", "expiry"].into_iter().enumerate() {
+        with_world(64, |m, db, e, clock| {
+            seed_owner(m, e, NOW - 10);
+            ok(txn_up(
+                m,
+                e,
+                db,
+                OWNER,
+                &[
+                    blobs(100, ids(&[0x70])),
+                    usage(1_000, 10, 0, 100, 1),
+                    (
+                        "s2_submissions",
+                        vec![
+                            acct(),
+                            a(id(0x70)),
+                            t(0),
+                            t(LATE),
+                            t(NOW - 5),
+                            s(ROUTE),
+                            a(dest(DEST)),
+                            ids(&[0x80]),
+                        ],
+                    ),
+                ],
+            ));
+            let sub = || a(id(0x80));
+            let now = 3_600_000;
+            move_to(m, e, clock, NOW, now);
+            let name = format!("d6_{family}_receipts");
+            let count = |m: &mut Mta<'_>, e: &Eng<'_>| m.all(e, OWNER, &name, &[acct()]).len();
+            let cutoff = if family == "expiry" { 0 } else { now - 60_000 };
+            let seed = |m: &mut Mta<'_>, e: &mut Eng<'_>, range: std::ops::Range<u16>, at| {
+                if family == "expiry" {
+                    let calls: Vec<_> = range
+                        .map(|n| {
+                            (
+                                "s6_expiry_receipt",
+                                vec![acct(), a(nid(n, 0x34)), sub(), t(at)],
+                            )
+                        })
+                        .collect();
+                    ok(m.txn(e, OWNER, &calls));
+                } else {
+                    let insert = if family == "submission" {
+                        "s6_submission_receipts"
+                    } else {
+                        "s6_cancel_receipts"
+                    };
+                    ok(m.txn(
+                        e,
+                        OWNER,
+                        &[(insert, vec![acct(), sub(), t(at), nids(range, 0x34)])],
+                    ));
+                }
+            };
+            seed(m, e, 0..128, cutoff);
+            seed(m, e, 128..129, cutoff + 1);
+            seed(m, e, 129..193, cutoff + 2);
+            let total = 193;
+            let retire = |at| [relay_begin(10, at), retire_call(11, id(0x80), 0)];
+            let before = count(m, e);
+            assert_eq!(before, total);
+            assert_eq!(
+                m.txn(e, RELAY, &retire(now)),
+                End::Refused(1, m.code("capacity")),
+                "{family}"
+            );
+            assert_eq!(count(m, e), total);
+            let sweep = |at| {
+                [
+                    relay_hold(at),
+                    ("submission_receipts_sweep", vec![acct(), sub()]),
+                ]
+            };
+            let empty = [vec![V::U(0), V::U(0), V::U(0)]];
+            assert_eq!(ok(m.txn(e, RELAY, &sweep(now))), empty);
+            assert_eq!(count(m, e), total);
+            move_to(m, e, clock, now, now + 1);
+            let mut more = empty.clone();
+            more[0][slot] = V::U(1);
+            assert_eq!(ok(m.txn(e, RELAY, &sweep(now + 1))), more);
+            assert_eq!(count(m, e), 129);
+            assert_eq!(ok(m.txn(e, RELAY, &sweep(now + 1))), empty);
+            assert_eq!(count(m, e), 65);
+            assert_eq!(
+                m.txn(e, RELAY, &retire(now + 1)),
+                End::Refused(1, m.code("capacity"))
+            );
+            assert_eq!(count(m, e), 65);
+            move_to(m, e, clock, now + 1, now + 2);
+            assert_eq!(ok(m.txn(e, RELAY, &sweep(now + 2))), empty);
+            let kept = m.all(e, OWNER, &name, &[acct()]);
+            assert_eq!(kept.len(), 64);
+            for (row, n) in kept.iter().zip(129..193) {
+                assert_eq!(row[0], nid(n, 0x34));
+            }
+            ok(m.txn(e, RELAY, &retire(now + 2)));
+            assert_eq!(count(m, e), 0);
+        });
+    }
+}
+
+#[test]
+fn sustained_no_op_cancels_defer_only_their_submission() {
+    with_world(64, |m, db, e, clock| {
+        seed_owner(m, e, NOW - 10);
+        ok(txn_up(
+            m,
+            e,
+            db,
+            OWNER,
+            &[
+                blobs(100, ids(&[0x70])),
+                usage(1_000, 10, 0, 100, 2),
+                (
+                    "s2_submissions",
+                    vec![
+                        acct(),
+                        a(id(0x70)),
+                        t(0),
+                        t(LATE),
+                        t(NOW - 5),
+                        s(ROUTE),
+                        a(dest(DEST)),
+                        ids(&[0x80, 0x81]),
+                    ],
+                ),
+                recipient(id(0x80), 0, 6, false, None, 0, None, None, 7),
+            ],
+        ));
+        for n in 0..1088 {
+            let mut cancel = cancel_receipt_call(10, 0x75, id(0x80), 1, 0, 10);
+            cancel.1[2] = a(nid(n, 0x35));
+            ok(m.txn(e, FRONTEND, &[begin_front(10, false), cancel]));
+        }
+        let batch = [
+            relay_begin(10, NOW),
+            retire_call(11, id(0x81), 0),
+            retire_call(11, id(0x80), 1),
+        ];
+        assert_eq!(m.txn(e, RELAY, &batch), End::Refused(2, m.code("capacity")));
+        ok(m.txn(e, RELAY, &batch[..2]));
+        assert_eq!(m.all(e, OWNER, "d6_cancel_receipts", &[acct()]).len(), 1088);
+        move_to(m, e, clock, NOW, NOW + 60_001);
+        let sweep = [
+            relay_hold(NOW + 60_001),
+            ("submission_receipts_sweep", vec![acct(), a(id(0x80))]),
+        ];
+        for page in 1..=17 {
+            assert_eq!(
+                ok(m.txn(e, RELAY, &sweep)),
+                [vec![V::U(0), V::U(u64::from(page < 17)), V::U(0)]]
+            );
+        }
+        ok(m.txn(
+            e,
+            RELAY,
+            &[relay_begin(11, NOW + 60_001), retire_call(12, id(0x80), 0)],
+        ));
+        assert!(dump(m, e, "d6_cancel_receipts").is_empty());
     });
 }
 
@@ -2688,8 +2916,8 @@ fn a_retirement_writes_what_postgres_writes() {
                     "s6_cancel_receipts",
                     vec![a(id(0x83)), t(NOW), ids(&[0xD5])],
                 ),
-                each("s6_expiry_receipt", vec![a(id(0xD3)), a(id(0x80))]),
-                each("s6_expiry_receipt", vec![a(id(0xD6)), a(id(0x83))]),
+                each("s6_expiry_receipt", vec![a(id(0xD3)), a(id(0x80)), t(0)]),
+                each("s6_expiry_receipt", vec![a(id(0xD6)), a(id(0x83)), t(0)]),
             ],
         ));
         // The snapshot's attempt read.
@@ -2699,7 +2927,13 @@ fn a_retirement_writes_what_postgres_writes() {
         );
         // The snapshot's candidates (0x83 is one too, past the three
         // taken): their blobs, distinct, are blobs_retire's.
-        let (candidates, _) = pages(m, e, RELAY, "retention_candidates", &[acct(), t(NOW)]);
+        let (candidates, _) = pages(
+            m,
+            e,
+            RELAY,
+            "retention_candidates",
+            &[acct(), t(NOW), t(i64::MIN), a(id(0))],
+        );
         let taken: Vec<V> = candidates.iter().take(3).map(|r| r[0].clone()).collect();
         assert_eq!(taken, [id(0x80), id(0x81), id(0x82)]);
         assert_eq!(candidates[3][0], id(0x83));
@@ -2857,6 +3091,16 @@ fn a_retirement_s_guards_refuse_and_apply_nothing() {
                 submission(id(0x89), 1, LATE, Some(NOW - 5), 1),
             ],
         ));
+        for sub in [0xEE, 0x88, 0x89] {
+            let sweep = [
+                relay_hold(NOW),
+                ("submission_receipts_sweep", vec![acct(), a(id(sub))]),
+            ];
+            assert_eq!(
+                m.txn(e, RELAY, &sweep),
+                End::Refused(1, m.code(if sub == 0xEE { "stale" } else { "integrity" }))
+            );
+        }
         let rb = || relay_begin(10, NOW);
         let call = |m: &Mta<'_>, i: u16, n: &str| End::Refused(i, m.code(n));
         let cases = vec![

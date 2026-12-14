@@ -1070,7 +1070,10 @@ pub const TABLES: &[TableMap] = &[
 /// serve lease reclamation's, queue expiry's and retention's orders,
 /// which PostgreSQL sorted; and `recipients_pending`, partial on
 /// PostgreSQL's pending predicate, reads a submission's pending
-/// recipients without walking its final ones.
+/// recipients without walking its final ones. The HTTP receipt age
+/// indexes bound expiry by the number deleted, even with a large live
+/// set. The submission receipt indexes also order by age within a
+/// submission for retention's preliminary sweep.
 pub const ADDED_INDEXES: &[&str] = &[
     "config_selection_version_id_fk",
     "config_selection_receipts_version_id_fk",
@@ -1088,6 +1091,12 @@ pub const ADDED_INDEXES: &[&str] = &[
     "submissions_expiry",
     "submissions_completed",
     "recipients_pending",
+    "flag_receipts_age",
+    "draft_receipts_age",
+    "mailbox_create_receipts_age",
+    "upload_receipts_age",
+    "submission_receipts_age",
+    "submission_cancel_receipts_age",
     "submission_attempts_submission",
     "submission_receipts_submission",
     "submission_cancel_receipts_submission",

@@ -16,7 +16,7 @@
 //! TD_MTA_LOAD_MESSAGES=N    the generated store's messages
 //! TD_MTA_LOAD_CAP_KIB=N     the largest body drawn
 //! TD_MTA_LOAD_SECONDS=N     the mixed workload's duration
-//! TD_MTA_LOAD_SAMPLES=N     timing samples (commits at most 500)
+//! TD_MTA_LOAD_SAMPLES=N     timing samples
 //! TD_MTA_SOAK_SECONDS=N     the crash soak's duration
 //! TD_MTA_SOAK_MESSAGES=N    the soak store's generated messages
 //! TD_MTA_SOAK_CAP_KIB=N     the soak's largest body
@@ -501,10 +501,7 @@ fn mailbox_timing(o: &Opts, c: &mut conn::Conn<'_>) {
 fn commit_timing(o: &Opts, c: &mut conn::Conn<'_>, sh: &Shared, dir: &Path) {
     let stats = Stats::default();
     let mut r = Rng::new(o.seed);
-    // Each sample adds a flag receipt, and flag_receipt_add refuses past
-    // 1,024 live, kept 60 s: generation's last batches and 500 samples
-    // at some 10 ms each stay well inside that.
-    let flags = o.samples.clamp(1, 500);
+    let flags = o.samples.max(1);
     for _ in 0..flags {
         mail::flag_one(c, sh, &mut r, &stats).unwrap();
     }

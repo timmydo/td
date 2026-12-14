@@ -2795,39 +2795,40 @@ fn the_largest_folder_creation_is_one_txn() {
 }
 
 #[test]
-fn folder_receipts_are_admitted_as_postgres_admits_them() {
-    with_clock(64, |m, _, e, clock| {
-        let ops: Vec<V> = (0..1024).map(|n| nid(0xEE, n)).collect();
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                (
+fn folder_receipts_sweep_one_page() {
+    with_clock(64, |m, _, e, _| {
+        for (age, range) in [
+            (60_000, 0..512),
+            (60_000, 512..1024),
+            (60_001, 1024..1088),
+            (60_002, 1088..1089),
+        ] {
+            let ops = A::Arr(range.map(|n| nid(0xEE, n)).collect());
+            ok(m.txn(
+                e,
+                OWNER,
+                &[(
                     "s4_mailbox_receipts",
-                    vec![a(id(ACCOUNT)), t(NOW), arr(&ops[..512])],
-                ),
-                (
-                    "s4_mailbox_receipts",
-                    vec![a(id(ACCOUNT)), t(NOW), arr(&ops[512..])],
-                ),
-            ],
-        ));
+                    vec![a(id(ACCOUNT)), t(NOW - age), ops],
+                )],
+            ));
+        }
         let batch = entries(&[("Fresh", id(0x77))]);
-        let before = state(m, e, ACCOUNT);
         let (_, _, calls) = plan_create(m, e, ACCOUNT, &id(1), &batch);
-        let last = (calls.len() - 1) as u16;
-        // 1,024 live: Capacity, the creation undone with it.
-        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, last, "capacity"));
-        assert_eq!(state(m, e, ACCOUNT), before);
-        // created_at < now - 60 s goes: not yet at exactly 60 s.
-        clock.advance_ms(60_000);
-        assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, last, "capacity"));
-        clock.advance_ms(1);
         ok(m.txn(e, FRONTEND, &calls));
-        let left = m.query(e, OWNER, "d4_mailbox_receipts", &[a(id(ACCOUNT))]);
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0][0], id(1));
-        assert_eq!(left[0][5], V::T(NOW + 60_001));
+        let left = m.all(e, OWNER, "d4_mailbox_receipts", &[a(id(ACCOUNT))]);
+        assert_eq!(left.len(), 1026);
+        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
+        assert_eq!(at(60_000), 1024);
+        assert_eq!(at(60_001), 1);
+        assert_eq!(at(0), 1);
+        let batch = entries(&[("Another", id(0x78))]);
+        let (_, _, calls) = plan_create(m, e, ACCOUNT, &id(2), &batch);
+        ok(m.txn(e, FRONTEND, &calls));
+        let left = m.all(e, OWNER, "d4_mailbox_receipts", &[a(id(ACCOUNT))]);
+        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
+        assert_eq!(at(60_001), 0);
+        assert_eq!(at(60_000), 1024);
     });
 }
 
@@ -3279,45 +3280,38 @@ fn a_draft_s_guards_refuse_and_apply_nothing() {
 }
 
 #[test]
-fn draft_receipts_are_admitted_as_postgres_admits_them() {
-    with_clock(64, |m, db, e, clock| {
+fn draft_receipts_sweep_one_page() {
+    with_clock(64, |m, db, e, _| {
         draft_world(m, e);
-        let ops: Vec<V> = (0..1024).map(|n| nid(0xEE, n)).collect();
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                (
-                    "s4_draft_receipts",
-                    vec![a(id(ACCOUNT)), t(NOW), arr(&ops[..512])],
-                ),
-                (
-                    "s4_draft_receipts",
-                    vec![a(id(ACCOUNT)), t(NOW), arr(&ops[512..])],
-                ),
-            ],
-        ));
+        for (age, range) in [
+            (60_000, 0..512),
+            (60_000, 512..1024),
+            (60_001, 1024..1088),
+            (60_002, 1088..1089),
+        ] {
+            let ops = A::Arr(range.map(|n| nid(0xEE, n)).collect());
+            ok(m.txn(
+                e,
+                OWNER,
+                &[("s4_draft_receipts", vec![a(id(ACCOUNT)), t(NOW - age), ops])],
+            ));
+        }
         let d = draft(1);
-        let before = state(m, e, ACCOUNT);
         let (_, _, calls) = plan_draft(m, e, &d, (BODY_CAP, BLOB_CAP));
-        let last = (calls.len() - 1) as u16;
-        // 1,024 live: Capacity, draft_create's writes undone with it.
-        assert_eq!(
-            send_draft(m, db, e, &d, &calls),
-            refused_at(m, last, "capacity")
-        );
-        assert_eq!(state(m, e, ACCOUNT), before);
-        clock.advance_ms(60_000);
-        assert_eq!(
-            send_draft(m, db, e, &d, &calls),
-            refused_at(m, last, "capacity")
-        );
-        clock.advance_ms(1);
         ok(send_draft(m, db, e, &d, &calls));
-        let left = m.query(e, OWNER, "d4_draft_receipts", &[a(id(ACCOUNT))]);
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0][0], d.op);
-        assert_eq!(left[0][7], V::T(NOW + 60_001));
+        let left = m.all(e, OWNER, "d4_draft_receipts", &[a(id(ACCOUNT))]);
+        assert_eq!(left.len(), 1026);
+        let at = |age| left.iter().filter(|r| r[7] == V::T(NOW - age)).count();
+        assert_eq!(at(60_000), 1024);
+        assert_eq!(at(60_001), 1);
+        assert_eq!(at(0), 1);
+        let d = draft(2);
+        let (_, _, calls) = plan_draft(m, e, &d, (BODY_CAP, BLOB_CAP));
+        ok(send_draft(m, db, e, &d, &calls));
+        let left = m.all(e, OWNER, "d4_draft_receipts", &[a(id(ACCOUNT))]);
+        let at = |age| left.iter().filter(|r| r[7] == V::T(NOW - age)).count();
+        assert_eq!(at(60_001), 0);
+        assert_eq!(at(60_000), 1024);
     });
 }
 

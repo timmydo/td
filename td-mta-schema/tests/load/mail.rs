@@ -1749,7 +1749,10 @@ pub fn retire(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<(), Fail> 
         }
         let now = c.begin()?;
         let seq = account_seq(c)?;
-        let cands = c.rows("retention_candidates", &[acct(), t(now)])?;
+        let cands = c.rows(
+            "retention_candidates",
+            &[acct(), t(now), t(i64::MIN), by(&[0; 16])],
+        )?;
         let mut subs = Vec::new();
         let mut attempts = Vec::new();
         let mut blobs = Vec::new();

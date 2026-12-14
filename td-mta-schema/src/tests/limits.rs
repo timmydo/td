@@ -548,10 +548,7 @@ fn the_ratchet_reads_its_sources() {
     );
     let all = statements(STATEMENTS);
     let flag = all.iter().find(|(n, _)| n == "flag_receipt_add").unwrap();
-    assert_eq!(
-        flag.1,
-        [16, 16, 32, 256, 60_000, 1_024, 1_025, 1_024, 1_024]
-    );
+    assert_eq!(flag.1, [16, 16, 32, 256, 60_000, 64]);
     let config = "A {\n    x: 1,\n}\nB {\n    y: 2,\n}\n";
     assert_eq!(field(config, "A {", "x"), Ok(1));
     assert!(field(config, "A {", "y").is_err());

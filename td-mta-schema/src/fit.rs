@@ -8,11 +8,11 @@
 //! The mailbox counts (mail.tdb `mailbox_counts`) make a batch's row
 //! writes depend on its emails' memberships: each membership of an
 //! email whose `$seen` the batch changes moves two counter rows. A batch
-//! of 256 emails each in one or two mailboxes writes 5,890 rows at most
+//! of 256 emails each in one or two mailboxes writes 4,930 rows at most
 //! (each email moved out of two mailboxes into a third, and both of its
 //! keywords changed) and fits. With no moves, 256 emails whose `$seen`
-//! changes fit while they hold 2,943 memberships (11 mailboxes an email
-//! on average), and 16 emails while they hold 3,303. Sixteen emails in
+//! changes fit while they hold 3,423 memberships (13 mailboxes an email
+//! on average), and 16 emails while they hold 3,783. Sixteen emails in
 //! each of 256 mailboxes (4,096 memberships, 8,192 counter rows alone)
 //! do not fit.
 //!
@@ -21,11 +21,11 @@
 //! row deleted at total 0), and an email of its own thread and blob
 //! 18, reserving the authentication and derived rows their deletes
 //! cascade to, which the snapshot does not read. 256 emails each in
-//! one mailbox, of their own threads and blobs, fit with five keyword,
-//! anchor or receipt recipient rows each (7,940 rows); in two
-//! mailboxes 256 fit with one each (7,942), and 238 with four (8,170).
-//! 256 emails each in seven mailboxes are 12,816 rows by the fit and
-//! do not fit; 155 of them do.
+//! one mailbox, of their own threads and blobs, fit with nine keyword,
+//! anchor or receipt recipient rows each (8,004 rows); in two
+//! mailboxes 256 fit with five each (8,006), and 238 with eight (8,162).
+//! 256 emails each in seven mailboxes are 11,856 rows by the fit and
+//! do not fit; 176 of them do.
 //!
 //! td-db's other bounds do not bind a destroy that fits first, but
 //! tree operations come close. Blob changes are four a blob, 1,024 for
@@ -35,25 +35,16 @@
 //! rows, and at most 6 visits for the index, which reads two of the
 //! parts however many there are, three in a merge's slice under way
 //! (td-db-plan `TRIGRAM_DELETE_VISITS`).
-//! The most tree operations a fitting destroy takes (256 such blobs,
-//! 256 anchors and mailboxes, the rest memberships) measure 30,911 of
-//! a Txn's 32,768, and are 32,340 at most by the planner's bounds,
-//! which src/tests/hard.rs holds under td-db's limit given
-//! [`DestroyBatch::shaped`]'s caps. On that shape with 1,004-byte
-//! anchors and 1,024-byte mailbox names, and on one trading its extra
-//! memberships for 255-byte keywords, the log reaches 2.1 MB of 4 MiB
-//! and visits some 28,200 of 65,536: 45,650 measured while td-db read
-//! every pending part, less 68 a pending blob, the difference measured
-//! on src/tests/hard.rs's largest fitting destroy with its searches
-//! pending in 69 parts (44,020 visits then, 26,612 now). The planner's
-//! visit and log bounds are too coarse to hold those.
+//! With 256 blobs, anchors and mailboxes, the planner bounds the
+//! tree operations of a fitting destroy at 32,725 of a Txn's 32,768.
+//! src/tests/hard.rs checks this bound given [`DestroyBatch::shaped`]'s
+//! caps. The planner's visit and log bounds are too coarse for the fit.
 //!
 //! Storage reads are the cache's, not the fit's. Deleting a pending
 //! search row reads two leaves however many parts it has (three in a
-//! merge's slice under way), so that largest destroy commits on
-//! td-db-server's default 64 MiB cache (8,192 frames); reading all 69
-//! parts a blob, it ended Budget on its 256 reads there, and the worst
-//! shape did at every one of 200 sends on a 128 MiB cache. td-db's
+//! merge's slice under way). The 8,192-row destroy exercised by
+//! `the_largest_fitting_destroy_commits` commits with td-db-server's
+//! default 64 MiB cache (8,192 frames). td-db's
 //! general rule (its DESIGN.md §12, the resend contract) is what
 //! remains: a Txn whose program reads more distinct pages than half the
 //! server's cache frames, `Ready`'s `txn_pages` (4,096 at the default),
@@ -78,9 +69,9 @@ pub const TXN_CALLS: u64 = 520;
 pub const KEYWORD_CALL_MEMBERSHIPS: u64 = 1_023;
 
 /// flag_receipt_add's rows: its receipt, and the expired receipts it
-/// deletes first, 1,024 at most, which the snapshot cannot count (they
+/// deletes first, 64 at most, which the snapshot cannot count (they
 /// expire by the store clock).
-pub const RECEIPT_ROWS: u64 = 1 + 1_024;
+pub const RECEIPT_ROWS: u64 = 1 + 64;
 
 /// One flag publication's counts, read in td-mta's snapshot, the
 /// keyword calls after the membership calls as postgres_email_set.rs

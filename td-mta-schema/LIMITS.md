@@ -120,25 +120,21 @@ second. These sequence limits are exempt from sustained drain tests.
 
 ### Receipt ledgers of HTTP writes
 
-Each family's receipt settles only its own publication's uncertain
-commit; it dedupes no client retry. Its writer deletes the account's
-receipts of its table older than 60,000 ms (`limit 1024 scan 1025`
-over the account's primary-key prefix), counts the live ones (`limit
-1024`) and refuses at 1,024 (`postgres_receipt_expiry`, commit
-934ea75f1): a flood bound of 1,024 publications a minute, some 17 a
-second sustained. The cap is load-bearing twice: with more than 1,024
-rows in the prefix the delete's scan would abort `Budget` ("Category
-3"), and `submission_retire` plans at 4,077 of a statement's 4,096 row
-writes by counting 1,024 of each submission receipt kind.
+Each family's receipt settles an uncertain commit. It does not
+deduplicate a client retry. On each publication, the writer removes
+up to 64 of that account's oldest receipts in its ledger, strictly
+older than 60,000 ms. The age index skips live rows. A burst can
+leave a backlog until further publications, with no count on the
+write path. The owner queries retain their bounded diagnostic sample.
 
 | Name | Value | Meaning, where | Cat | At it | What clears it | Test |
 | --- | --- | --- | --- | --- | --- | --- |
-| `flag_receipt_add` | 16 / 16 / 32 / 256 / 60,000 / 1,024 / 1,025 / 1,024 / 1,024 | the window in ms, the sweep's limit and scan, the count's limit, the cap; `postgres_email_set::MAX_RECEIPTS` | 2 | Capacity/JMAP on every Email/set update and destroy of the account | receipts expire 60 s after their write and go at the family's next publication | `hard::a_fitting_destroy_s_tree_operations_are_within_a_txn_s` (1,024); `statements::flag_receipts_are_admitted_as_postgres_admits_them` (60,000, 1,024, 1,025); sustained: none |
-| `mailbox_receipt_add` | 16 / 16 / 32 / 4,352 / 60,000 / 1,024 / 1,025 / 1,024 / 1,024 | the same for folder creations; `postgres_mailbox_set::MAX_RECEIPTS` | 2 | Capacity/JMAP on Mailbox/set create | as above | `jmap::folder_receipts_are_admitted_as_postgres_admits_them` (60,000, 1,024, 1,025); sustained: none |
-| `draft_receipt_add` | 16 / 16 / 32 / 16 / 16 / 16 / 16 / 60,000 / 1,024 / 1,025 / 1,024 / 1,024 | the same for drafts; `postgres_drafts::MAX_RECEIPTS` | 2 | Capacity/JMAP on Email/set create (every send begins with one) | as above | `jmap::draft_receipts_are_admitted_as_postgres_admits_them` (60,000, 1,024, 1,025); sustained: none |
-| `upload_receipt_add` | 16 / 16 / 32 / 16 / 60,000 / 1,024 / 1,025 / 1,024 / 1,024 | the same for uploads; `postgres_uploads::MAX_RECEIPTS` | 2 | Capacity/upload | as above | `lifecycle::upload_receipts_are_admitted_as_postgres_admits_them` (60,000, 1,024, 1,025); sustained: none |
-| `submission_receipt_add` | 16 / 16 / 32 / 16 / 16 / 60,000 / 1,024 / 1,025 / 1,024 / 1,024 | the same for submissions, by `send_at`; `postgres_submissions::MAX_RECEIPTS` | 2 | Capacity/JMAP on EmailSubmission/set create | as above | `lifecycle::submission_receipts_are_postgres_s` (60,000, 1,024, 1,025); sustained: none |
-| `cancel_receipt_add` | 16 / 16 / 32 / 16 / 1,001 / 6 / 1,001 / 60,000 / 1,024 / 1,025 / 1,024 / 1,024 | the scans of the submission's recipients for receipt()'s two pairs (`integrity`), then the same as flag_receipt_add's for cancellations; `postgres_submission_cancel::MAX_RECEIPTS` | 2 | Capacity/JMAP on a submission's cancel | as above | `lifecycle::a_cancel_s_guards_refuse_and_apply_nothing` (1,001, 60,000, 1,024, 1,025); sustained: none |
+| `flag_receipt_add` | 16 / 16 / 32 / 256 / 60,000 / 64 | retention in ms by `created_at` and expired rows deleted per write | 1 | publication proceeds | n/a | `statements::flag_receipts_sweep_one_page` (60,000, 64); sustained: `statements::sustained_flag_receipts_drain_tied_timestamps` (60,000, 64) |
+| `mailbox_receipt_add` | 16 / 16 / 32 / 4,352 / 60,000 / 64 | retention in ms by `created_at` and expired rows deleted per write | 1 | publication proceeds | n/a | `jmap::folder_receipts_sweep_one_page` (60,000, 64) |
+| `draft_receipt_add` | 16 / 16 / 32 / 16 / 16 / 16 / 16 / 60,000 / 64 | retention in ms by `created_at` and expired rows deleted per write | 1 | publication proceeds | n/a | `jmap::draft_receipts_sweep_one_page` (60,000, 64) |
+| `upload_receipt_add` | 16 / 16 / 32 / 16 / 60,000 / 64 | retention in ms by `created_at` and expired rows deleted per write | 1 | publication proceeds | n/a | `lifecycle::upload_receipts_sweep_one_page` (60,000, 64) |
+| `submission_receipt_add` | 16 / 16 / 32 / 16 / 16 / 60,000 / 64 | retention in ms by `send_at` and expired rows deleted per write | 1 | publication proceeds | n/a | `lifecycle::submission_receipts_are_postgres_s` (60,000, 64) |
+| `cancel_receipt_add` | 16 / 16 / 32 / 16 / 1,001 / 6 / 1,001 / 60,000 / 64 | recipient scans for the cancellation guards, then retention in ms by `created_at` and expired rows deleted per write | 1 | publication proceeds | n/a | `lifecycle::a_cancel_s_guards_refuse_and_apply_nothing` (1,001, 60,000, 64) |
 
 ### A submission's recipients
 
@@ -160,7 +156,8 @@ the check stands.
 | `release_canceled` | 16 / 64 / 16 / 6 / 1,001 / 6 / 1,001 | the scans for the attempt's canceled recipients and for any not canceled | 1 | as above | n/a | none |
 | `recovery_quarantine` | 16 / 16 / 16 / 2 / 3 / 7 / 7 / 4 / 10 / 2 / 3 / 7 / 256 / 1,001 / 2 / 3 / 7 / 1,000 | recipients quarantined a call, the walk's scan by the primary key, the pending count deciding completion | 1 | a call takes 256; td-mta calls on from the last ordinal | n/a | `recovery::the_release_s_reads_continue_past_their_pages` (256, 1,001) |
 | `recipients_cancel` | 16 / 16 / 6 / 4 / 7 / 256 | recipients canceled a call from `first`; `cancel_receipt_add` refuses (`integrity`) a cancel that left any unwritten | 1 | td-mta calls from each 256th ordinal | n/a | `lifecycle::a_cancel_s_guards_refuse_and_apply_nothing` (256) |
-| `submission_retire` | 16 / 16 / 5 / 3 / 1,024 / 1,024 / 1,024 / 1,000 / 5 / 3 | a retired submission's submission, cancel and expiry receipts deleted, 1,024 each (each family's cap an account), then its recipients | 2 | nothing: none of the three receipt tables has a foreign key to `submissions` and no check follows the deletes, so rows past 1,024 of a submission stay behind silently, orphaned, and count against their ledger's cap until its age sweep takes them ("Category 3") | the ledger's age sweep, which runs only while the account holds at most 1,025 rows of the table | none; sustained: none |
+| `submission_receipts_sweep` | 16 / 16 / 60,000 / 64 / 60,000 / 60,000 / 64 / 60,000 / 3,600,000 / 64 / 3,600,000 | pre-retirement sweep of expired receipts by submission, cancellation and expiry, with age in ms and a check for more in each ledger | 1 | commit separately and repeat while any count is nonzero | n/a | `lifecycle::retirement_drains_receipts_without_orphans` (60,000, 64, 3,600,000) |
+| `submission_retire` | 16 / 16 / 5 / 3 / 64 / 64 / 64 / 1,000 / 5 / 3 | final deletes per submission of submission, cancel and expiry receipts, then recipients | 2 | Capacity/relay rolls back the whole transaction if any receipt remains | isolate the refused submission by call index, sweep expired receipts separately, defer while excess rows are live and replan the rest | `lifecycle::retirement_drains_receipts_without_orphans` (64); sustained: `lifecycle::sustained_no_op_cancels_defer_only_their_submission` (64) |
 
 ### The outbound queue
 
@@ -296,7 +293,7 @@ short or partial.
 | `expiry_candidates`, `expiry_candidates_tie` | 16 / 64 / 32 / 2 / 3 / 7 / 65 / 16,384; 16 / 64 / 32 / 16 / 2 / 3 / 7 / 65 / 16,384 | 64 submissions and one more, and the walk | 1 | the page ends | n/a | none |
 | `expiry_subset` | 16 / 16 / 1,025 | the walk over the account's final reservations, 1,024 at most (`attempt_reserve`'s cap), for the first of the submission's | 1 | the page ends | n/a | none |
 | `cancel_recipients` | 16 / 16 / 1,001 | a submission's 1,000 recipients and one more | 1 | the page is whole | n/a | none |
-| `retention_candidates` | 16 / 4 / 3 / 129 / 64 / 101 | the walk of a candidate's attempts; 64 candidates a page and their walk | 1 | the page ends partial and continues | n/a | `lifecycle::retention_candidates_are_postgres_s` (64) |
+| `retention_candidates` | 16 / 16 / 4 / 3 / 129 / 65 / 101 | attempt scan, 64 candidates plus one and the source scan | 1 | resume partial pages by token, then use the extra row's completion time and id even if all 64 were deferred | n/a | `lifecycle::retention_candidates_are_postgres_s` (65) |
 | `submission_attempt_ids` | 16 / 16 / 1,024 | 1,024 attempts a submission | 1 | the page is whole | n/a | none |
 | `notice_candidates` | 16 / 16 / 64 / 10,001 | 64 candidates a page, and the walk over 10,000 queued submissions | 1 | the page ends | n/a | `lifecycle::notice_candidates_and_recipients_are_postgres_s` (64) |
 | `route_open_submission` | 16 / 64 / 32 / 20,001 | the walk over 10,000 queued submissions | 1 | the page ends partial and continues | n/a | none |
@@ -304,7 +301,7 @@ short or partial.
 | `log_page` | 100 | a page of 100 events | 1 | the page ends | n/a | `service::log_pages_are_postgres_s` (100) |
 | `recovery_active_devices`, `recovery_accounts`, `recovery_pending` | 4,096; 16 / 4,096; 16 / 16 / 2 / 3 / 7 / 4,096 | recovery_active_devices: a walk of 4,096 devices for one unrevoked (`limit 1 scan 4096`); the others: a recovery page of 4,096 | 1 | the page ends | n/a | `recovery::the_release_s_reads_continue_past_their_pages` (recovery_pending 4,096) |
 | `capacity_accounts` | 17 | 16 accounts and one more | 1 | the page ends | n/a | `recovery::the_store_counts_are_postgres_s` (17) |
-| `capacity_upload_receipts`, `capacity_draft_receipts`, `capacity_submission_receipts`, `capacity_flag_receipts`, `capacity_mailbox_create_receipts`, `capacity_cancel_receipts`, `capacity_route_owner_receipts`, `capacity_expiry_receipts` | 16 / 1,025 / 4,096; 16 / 1,025 / 4,096; 16 / 1,025 / 4,096; 16 / 1,025 / 4,096; 16 / 1,025 / 4,096; 16 / 1,025 / 4,096; 16 / 1,025 / 4,096; 16 / 1,025 / 4,096 | a ledger's live receipts counted to its cap and one more, and the walk | 1 | the count stops one past the cap | n/a | `recovery::the_ledgers_live_counts_are_postgres_s` (capacity_upload_receipts 1,025; capacity_draft_receipts 1,025; capacity_submission_receipts 1,025; capacity_flag_receipts 1,025; capacity_mailbox_create_receipts 1,025; capacity_cancel_receipts 1,025; capacity_route_owner_receipts 1,025; capacity_expiry_receipts 1,025) |
+| `capacity_upload_receipts`, `capacity_draft_receipts`, `capacity_submission_receipts`, `capacity_flag_receipts`, `capacity_mailbox_create_receipts`, `capacity_cancel_receipts`, `capacity_route_owner_receipts`, `capacity_expiry_receipts` | 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025 / 4,096; 16 / 1,025 / 4,096 | live receipts sampled by age for HTTP writes and by scan for route owners and expiry | 1 | 1,025 means at least that many | n/a | `recovery::the_ledgers_live_counts_are_postgres_s` (capacity_upload_receipts 1,025; capacity_draft_receipts 1,025; capacity_submission_receipts 1,025; capacity_flag_receipts 1,025; capacity_mailbox_create_receipts 1,025; capacity_cancel_receipts 1,025; capacity_route_owner_receipts 1,025; capacity_expiry_receipts 1,025) |
 | `capacity_mailboxes`, `capacity_attempts`, `capacity_route_owners`, `capacity_reservations`, `capacity_phase_receipts`, `capacity_rcpt_receipts`, `capacity_command_receipts`, `capacity_acceptance_receipts`, `capacity_refusal_receipts`, `capacity_recovery_receipts` | 16 / 257; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 2,049; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025; 16 / 1,025 | an account's rows counted to their cap and one more | 1 | as above | n/a | `recovery::the_account_counts_are_postgres_s` (capacity_mailboxes 257; capacity_attempts 1,025; capacity_route_owners 1,025; capacity_reservations 1,025; capacity_phase_receipts 2,049; capacity_rcpt_receipts 1,025; capacity_command_receipts 1,025; capacity_acceptance_receipts 1,025; capacity_refusal_receipts 1,025; capacity_recovery_receipts 1,025) |
 | `capacity_devices`, `capacity_active_devices` | 16 / 321 / 4,096; 16 / 257 / 4,096 | devices counted to their caps and one more, and the walk | 1 | as above | n/a | `recovery::the_device_counts_are_postgres_s` (capacity_devices 321; capacity_active_devices 257) |
 | `capacity_selection_receipts`, `capacity_log_slots` | 1,025; 4,096 | selection receipts to 1,024 and one more; the log's slots a page | 1 | as above | n/a | `recovery::the_store_counts_are_postgres_s` (capacity_selection_receipts 1,025; capacity_log_slots 4,096) |
@@ -329,7 +326,7 @@ checks (`td_db_server::exec::FK_CHECKS`).
 | `fit::TXN_CALLS` | 520 | td-db's calls a Txn | 1 | as above | a smaller batch | `statements::the_largest_flag_batch_is_one_txn` |
 | `fit::TXN_BLOB_CHANGES` | 1,024 | td-db's blob changes a Txn | 1 | as above | a smaller destroy | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::KEYWORD_CALL_MEMBERSHIPS` | 1,023 | memberships a `$seen`/`$draft` call, under `keywords_add`'s 1,024 | 1 | a further call, no refusal | n/a | none |
-| `fit::RECEIPT_ROWS` | 1,025 | flag_receipt_add's insert and the 1,024 its sweep may delete | 1 | counted against the 8,192 | n/a | `hard::destroy_fit_sizes_are_the_planner_s` |
+| `fit::RECEIPT_ROWS` | 65 | flag_receipt_add's insert and the 64 its sweep may delete | 1 | counted against the 8,192 | n/a | `hard::destroy_fit_sizes_are_the_planner_s` |
 | `fit::DESTROY_EMAILS` | 256 | Email/destroy's ids (`postgres_email_set::MAX_UPDATES`, advertised as `maxObjectsInSet`) | 1 | `requestTooLarge` before storage | a smaller batch | `hard::a_fitting_destroy_s_tree_operations_are_within_a_txn_s` |
 | `fit::DESTROY_MAILBOXES` | 256 | mailboxes an account (`postgres_mailboxes::MAX_MAILBOXES`) | 1 | an input to the fit; the cap itself is `mailbox_create`'s | n/a | `hard::a_fitting_destroy_s_tree_operations_are_within_a_txn_s` |
 | `fit::DESTROY_CALL_EMAILS`, `fit::DESTROY_MEMBERSHIPS`, `fit::DESTROY_KEYWORDS`, `fit::DESTROY_RECIPIENTS` | 16; 16; 16; 16 | an `email_destroy` call's emails, and an email's rows past which it takes an `email_destroy_wide` call | 1 | shapes calls, no refusal | n/a | `hard::destroy_fit_sizes_are_the_planner_s` (`DESTROY_CALL_EMAILS`, `DESTROY_MEMBERSHIPS`, `DESTROY_KEYWORDS`, `DESTROY_RECIPIENTS`) |
@@ -465,7 +462,7 @@ not change, so their Test cells cite nothing:
   raised configuration ceiling, make the statement fail at every
   publication of its kind:
   - the receipt sweeps, `limit 1024 scan 1025` over the account's
-    prefix (the six HTTP ledgers, `route_owner_receipt_add`,
+    prefix (`route_owner_receipt_add`,
     `attempt_reserve`, `expiry_receipt_add`), resting on their caps;
   - `route_receipts_expire` (1,025), on 1,024 health receipts;
   - `selection_publish`'s sweep (1,025), on its 1,024 receipts;
@@ -507,14 +504,9 @@ not change, so their Test cells cite nothing:
   key to the parent, rows past the `limit` are not refused: the parent
   goes and they stay behind, silently, a category 2 leak counted
   against their ledger's cap. Every capped delete or update of
-  statements.tdb was read for this; four commands remove a parent:
-  - `submission_retire` deletes 1,024 each of a submission's
-    submission, cancel and expiry receipts, then the submission; the
-    three tables reference only `accounts`. Orphans count against
-    their ledger's cap until its age sweep (60 s, or an hour for
-    expiry receipts) takes them, which it can only while the account
-    holds at most 1,025 of the table's rows: past the cap, the sweep's
-    scan aborts first (above).
+  statements.tdb was read for this. The three remaining cases are
+  below. `submission_retire` checks all three receipt tables after
+  deletion and refuses the transaction if any row remains.
   - `route_health_retire` deletes 1,024 repair receipts of a retired
     route_health row; `route_health_receipts` references only
     `accounts`. `route_repair_receipt_expire` takes those its snapshot

@@ -200,7 +200,8 @@ fn relay(ctx: &Ctx<'_>, mix: Mix, seed: u64) -> Result<(), Fail> {
     while !ctx.stop.load(Ordering::Relaxed) {
         if mail::relay(&mut c, ctx.sh, ctx.stats)? {
             delivered += 1;
-            if delivered.is_multiple_of(8) {
+            // Exercise retirement even in a short smoke run.
+            if delivered == 1 || delivered.is_multiple_of(8) {
                 mail::retire(&mut c, ctx.sh, ctx.stats)?;
             }
         }

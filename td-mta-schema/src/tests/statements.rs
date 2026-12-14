@@ -244,7 +244,7 @@ command seed_flag_receipts(account bytes(16), at time,
 query dump_flag_receipts(account bytes(16)) for owner {
     select operation, request_digest, old_sequence, new_sequence, results,
         created_at
-    from flag_receipts where account = $account order by key limit 1024
+    from flag_receipts where account = $account order by key limit 4096
 }
 query dump_changes(account bytes(16)) for owner {
     select sequence, operation, kind, action, object from changes
@@ -1122,7 +1122,7 @@ fn flag_publication_writes_what_postgres_writes() {
 /// an email and gains one, and sets or clears `$seen` or `$flagged`.
 /// That is publish_begin, emails_touch, 256 memberships_remove and 256
 /// memberships_add calls, four keyword calls, mailboxes_touch and
-/// flag_receipt_add: 520 calls, td-db's most, and 4,354 rows by
+/// flag_receipt_add: 520 calls, td-db's most, and 3,394 rows by
 /// td-mta's fit (fit.rs). One call more is not a Txn a client sends.
 #[test]
 fn the_largest_flag_batch_is_one_txn() {
@@ -1265,7 +1265,7 @@ fn the_largest_flag_batch_is_one_txn() {
             mailboxes_left: N as u64,
             mailboxes_gained: N as u64,
         };
-        assert_eq!((fit.rows(), fit.calls()), (Some(4_354), Some(520)));
+        assert_eq!((fit.rows(), fit.calls()), (Some(3_394), Some(520)));
         assert!(fit.fits());
 
         let before = dumps(m, e);
@@ -1331,7 +1331,7 @@ fn the_largest_flag_batch_is_one_txn() {
 
 /// The mailbox counts make a flag batch's row writes depend on its
 /// emails' memberships, and td-mta's fit (fit.rs) holds a batch to one
-/// Txn: 16 unread emails holding 3,303 memberships over 256 mailboxes,
+/// Txn: 16 unread emails holding 3,783 memberships over 256 mailboxes,
 /// `$seen` set on all of them, are 8,192 rows by the fit and commit,
 /// as does clearing it; one membership more is refused by the fit; and
 /// 16 emails in each of 256 mailboxes, which td-mta must refuse
@@ -1403,8 +1403,8 @@ fn a_flag_batch_fits_one_txn_by_its_memberships() {
                 ok(m.txn(e, OWNER, chunk));
             }
         };
-        // 3,303 memberships: seven emails in 207 mailboxes, nine in 206.
-        let fitting = |k: usize| if k < 7 { 207 } else { 206 };
+        // 3,783 memberships: seven emails in 237 mailboxes, nine in 236.
+        let fitting = |k: usize| if k < 7 { 237 } else { 236 };
         file(m, e, &|_| 1, &fitting);
         let seen = |on: bool| -> Vec<Update> {
             mails.iter().map(|&x| (x, Some(on), None, None)).collect()
@@ -1412,7 +1412,7 @@ fn a_flag_batch_fits_one_txn_by_its_memberships() {
         let fit = crate::fit::FlagBatch {
             changed: 16,
             keyword_rows: 16,
-            seen_memberships: 3_303,
+            seen_memberships: 3_783,
             mailboxes: 256,
             keyword_calls: 4,
             ..Default::default()
@@ -1435,17 +1435,17 @@ fn a_flag_batch_fits_one_txn_by_its_memberships() {
         // One membership more: 8,194 rows by the fit, refused Capacity.
         file(m, e, &fitting, &|k| fitting(k) + usize::from(k == 0));
         let p = plan_flags(m, e, DEVICE, 3, &seen(true));
-        assert_eq!(p.fit.seen_memberships, 3_304);
+        assert_eq!(p.fit.seen_memberships, 3_784);
         assert_eq!(p.fit.rows(), Some(8_194));
         assert!(!p.fit.fits());
         // Sixteen emails in each of 256 mailboxes: 4,096 memberships,
         // five `$seen` calls of three emails' 768 and a sixth of one
-        // email's 256, 9,778 rows by the fit. Sent anyway, the Txn ends
+        // email's 256, 8,818 rows by the fit. Sent anyway, the Txn ends
         // Budget, nothing applied.
         file(m, e, &|k| fitting(k) + usize::from(k == 0), &|_| 256);
         let p = plan_flags(m, e, DEVICE, 3, &seen(true));
         assert_eq!(p.fit.seen_memberships, 4_096);
-        assert_eq!((p.fit.rows(), p.fit.keyword_calls), (Some(9_778), 6));
+        assert_eq!((p.fit.rows(), p.fit.keyword_calls), (Some(8_818), 6));
         assert!(!p.fit.fits());
         let before = dumps(m, e);
         let end = m.txn(e, FRONTEND, &p.calls);
@@ -1463,7 +1463,7 @@ fn flag_fit_sizes_are_fit_rs_s() {
     use crate::fit::{FlagBatch, TXN_CALLS, TXN_ROW_WRITES};
     assert_eq!(TXN_ROW_WRITES, td_db::txn::MAX_ROW_WRITES);
     assert_eq!(TXN_CALLS, td_db_client::wire::CALLS_MAX as u64);
-    // 256 emails' `$seen`, no moves: 2,943 memberships fit, 2,944 not.
+    // 256 emails' `$seen`, no moves: 3,423 memberships fit, 3,424 not.
     let flip = |held| FlagBatch {
         changed: 256,
         keyword_rows: 256,
@@ -1472,9 +1472,9 @@ fn flag_fit_sizes_are_fit_rs_s() {
         keyword_calls: 4,
         ..Default::default()
     };
-    assert!(flip(2_943).fits() && !flip(2_944).fits());
+    assert!(flip(3_423).fits() && !flip(3_424).fits());
     // 256 emails each moved out of two mailboxes into a third, both
-    // keywords changed: 5,890 rows.
+    // keywords changed: 4,930 rows.
     let moved = FlagBatch {
         changed: 256,
         keyword_rows: 512,
@@ -1486,7 +1486,7 @@ fn flag_fit_sizes_are_fit_rs_s() {
         mailboxes_left: 255,
         mailboxes_gained: 1,
     };
-    assert_eq!(moved.rows(), Some(5_890));
+    assert_eq!(moved.rows(), Some(4_930));
     assert!(moved.fits());
     // Calls: four keyword and 512 membership calls fit, 513 not.
     let calls = |left| FlagBatch {
@@ -1505,44 +1505,81 @@ fn flag_fit_sizes_are_fit_rs_s() {
     assert!(!huge.fits());
 }
 
-/// postgres_receipt_expiry::admit for flag receipts: at 1,024 live ones
-/// a publication is refused Capacity; past 60 s they go, and it commits.
+fn receipt_op(n: u16) -> V {
+    let mut v = vec![0xEE; 16];
+    v[..2].copy_from_slice(&n.to_be_bytes());
+    V::By(v)
+}
+
 #[test]
-fn flag_receipts_are_admitted_as_postgres_admits_them() {
-    with_fixture(|m, _, e, clock| {
-        let acct = || a(id(ACCOUNT));
-        let ops: Vec<V> = (0..1024u16)
-            .map(|n| {
-                let mut v = vec![0xEE; 16];
-                v[..2].copy_from_slice(&n.to_be_bytes());
-                V::By(v)
-            })
-            .collect();
-        ok(m.txn(
-            e,
-            OWNER,
-            &[("seed_flag_receipts", vec![acct(), t(NOW), A::Arr(ops)])],
-        ));
+fn flag_receipts_sweep_one_page() {
+    with_fixture(|m, _, e, _| {
+        for (age, range) in [
+            (60_000, 0..1024),
+            (60_001, 1024..1088),
+            (60_002, 1088..1089),
+        ] {
+            let ops = A::Arr(range.map(receipt_op).collect());
+            ok(m.txn(
+                e,
+                OWNER,
+                &[(
+                    "seed_flag_receipts",
+                    vec![a(id(ACCOUNT)), t(NOW - age), ops],
+                )],
+            ));
+        }
         let p = plan_flags(m, e, DEVICE, 1, BATCH);
-        let before = dumps(m, e);
-        let last = (p.calls.len() - 1) as u16;
-        assert_eq!(
-            m.txn(e, FRONTEND, &p.calls),
-            End::Refused(last, m.code("capacity"))
-        );
-        assert_eq!(dumps(m, e), before);
-        // created_at < now - 60 s goes: not yet at exactly 60 s.
+        assert_eq!(ok(m.txn(e, FRONTEND, &p.calls)), [vec![V::U(11)]]);
+        let left = m.all(e, OWNER, "dump_flag_receipts", &[a(id(ACCOUNT))]);
+        assert_eq!(left.len(), 1026);
+        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
+        assert_eq!(at(60_000), 1024);
+        assert_eq!(at(60_001), 1);
+        assert_eq!(at(0), 1);
+        let p = plan_flags(m, e, DEVICE, 2, BATCH);
+        ok(m.txn(e, FRONTEND, &p.calls));
+        let left = m.all(e, OWNER, "dump_flag_receipts", &[a(id(ACCOUNT))]);
+        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
+        assert_eq!(at(60_001), 0);
+        assert_eq!(at(60_000), 1024);
+    });
+}
+
+#[test]
+fn sustained_flag_receipts_drain_tied_timestamps() {
+    with_fixture(|m, _, e, clock| {
+        let receipt = |n| {
+            (
+                "flag_receipt_add",
+                vec![
+                    a(id(ACCOUNT)),
+                    u(10),
+                    a(receipt_op(n)),
+                    a(bytes(0xD1, 32)),
+                    u(10),
+                    a(V::By(vec![1])),
+                ],
+            )
+        };
+        for start in (0..2048).step_by(32) {
+            let calls: Vec<_> = (start..start + 32).map(receipt).collect();
+            ok(m.txn(e, FRONTEND, &calls));
+        }
         clock.advance_ms(60_000);
+        ok(m.txn(e, FRONTEND, &[receipt(2048)]));
         assert_eq!(
-            m.txn(e, FRONTEND, &p.calls),
-            End::Refused(last, m.code("capacity"))
+            m.all(e, OWNER, "dump_flag_receipts", &[a(id(ACCOUNT))])
+                .len(),
+            2049
         );
         clock.advance_ms(1);
-        assert_eq!(ok(m.txn(e, FRONTEND, &p.calls)), [vec![V::U(11)]]);
-        let left = m.query(e, OWNER, "dump_flag_receipts", &[acct()]);
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0][0], id(1));
-        assert_eq!(left[0][5], V::T(NOW + 60_001));
+        for n in 2049..2081 {
+            ok(m.txn(e, FRONTEND, &[receipt(n)]));
+        }
+        let left = m.all(e, OWNER, "dump_flag_receipts", &[a(id(ACCOUNT))]);
+        assert_eq!(left.len(), 33);
+        assert!(left.iter().all(|r| r[5] != V::T(NOW)));
     });
 }
 
@@ -3018,6 +3055,7 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("retention_candidates", "relay migadu owner"),
     ("submission_attempt_ids", "frontend relay migadu owner"),
     ("attempts_retire", "relay migadu owner"),
+    ("submission_receipts_sweep", "relay migadu owner"),
     ("submission_retire", "relay migadu owner"),
     ("notice_candidates", "frontend relay migadu owner"),
     ("notice_recipients", "frontend relay migadu owner"),
