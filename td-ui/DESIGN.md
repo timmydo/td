@@ -2784,7 +2784,12 @@ is unchanged; a second press while held, a release without a press,
 the right and middle buttons' releases, their presses while the left
 is held or the list is open, and every other button are nothing.
 
-The loop, turn by turn: on `Bound` the window sets the title and app id,
+The no_std `td_widgets::window::Frame` keeps the last accepted surface,
+the redraw flag and the pause that follows a deferred frame. It checks
+both axes together and uses the accepted surface for every omitted axis.
+The window handles the compositor callback that ends the pause.
+
+On `Bound` the window sets the title and app id,
 commits, and hands the handler the default `Resize`; on `Configure` it
 lays the surface out for the extent (a zero axis keeps the current one;
 an extent the raster refuses keeps the last surface, is reported through

@@ -4058,8 +4058,8 @@ td-ui/src/wayland.rs	allocating-conversion	3
 td-ui/src/wayland.rs	allocation-macro	6
 td-ui/src/wayland.rs	heap-owner	1
 td-ui/src/wayland.rs	unchecked-growth-or-clone	3
-td-ui/src/window.rs	allocating-conversion	5
-td-ui/src/window.rs	allocation-macro	7
+td-ui/src/window.rs	allocating-conversion	4
+td-ui/src/window.rs	allocation-macro	6
 td-ui/src/window.rs	unchecked-growth-or-clone	1
 td-ui/src/xdg.rs	allocating-conversion	2
 td-ui/src/xdg.rs	allocation-macro	1

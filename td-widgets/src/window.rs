@@ -173,6 +173,84 @@ pub trait Handler {
     }
 }
 
+/// Display-independent geometry and presentation state. Input remains
+/// paused until the compositor acknowledges a recovered frame.
+pub struct Frame {
+    surface: Surface,
+    dirty: bool,
+    paused: bool,
+}
+
+impl Frame {
+    pub fn new() -> Result<Self, crate::raster::Error> {
+        Ok(Self {
+            surface: Surface::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, Default::default())?,
+            dirty: true,
+            paused: false,
+        })
+    }
+
+    pub fn surface(&self) -> Surface {
+        self.surface
+    }
+
+    /// A nonpositive axis keeps its current size. Validate both axes
+    /// together before publishing any change.
+    pub fn configure(
+        &mut self,
+        width: i32,
+        height: i32,
+    ) -> Result<Option<Surface>, crate::raster::Error> {
+        let axis = |requested: i32, current| {
+            if requested > 0 {
+                requested as usize
+            } else {
+                current
+            }
+        };
+        let surface = Surface::new(
+            axis(width, self.surface.width),
+            axis(height, self.surface.height),
+            self.surface.scale,
+        )?;
+        if surface == self.surface {
+            return Ok(None);
+        }
+        self.surface = surface;
+        self.invalidate();
+        Ok(Some(surface))
+    }
+
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn needs_redraw(&self) -> bool {
+        self.dirty
+    }
+
+    /// Successful submission clears dirtiness. Only an unobscured
+    /// submission is evidence the handler's content was presented.
+    pub fn submitted(&mut self, keys_open: bool) -> Option<Surface> {
+        self.dirty = false;
+        (!keys_open).then_some(self.surface)
+    }
+
+    /// Signal gesture cancellation only on the first deferred paint.
+    pub fn deferred(&mut self) -> bool {
+        self.dirty = true;
+        !core::mem::replace(&mut self.paused, true)
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn frame_done(&mut self) {
+        self.paused = false;
+    }
+}
+
 /// Window state at one pointer event.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PointerContext {
@@ -304,6 +382,40 @@ impl Pointer {
 mod tests {
     use super::*;
     use crate::pointer::Event::*;
+
+    #[test]
+    fn refused_geometry_never_survives_into_a_later_partial_configure(
+    ) -> Result<(), crate::raster::Error> {
+        let mut frame = super::Frame::new()?;
+        let original = frame.surface();
+        assert!(frame.needs_redraw());
+        assert_eq!(frame.submitted(false), Some(original));
+        assert!(frame.configure(8192, 8192).is_err());
+        assert_eq!(frame.configure(0, 0)?, None);
+        assert!(!frame.needs_redraw());
+        let resized = Surface::new(original.width, 32, original.scale)?;
+        assert_eq!(frame.configure(0, 32)?, Some(resized));
+        assert!(frame.needs_redraw());
+        assert_eq!(frame.submitted(true), None);
+        assert!(!frame.needs_redraw());
+        assert_eq!(frame.configure(original.width as i32, 32)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_submission_waits_for_the_callback_before_input() -> Result<(), crate::raster::Error>
+    {
+        let mut frame = super::Frame::new()?;
+        assert!(frame.deferred());
+        assert!(!frame.deferred());
+        assert!(frame.needs_redraw() && frame.paused());
+        assert_eq!(frame.submitted(false), Some(frame.surface()));
+        assert!(frame.paused());
+        frame.frame_done();
+        assert!(!frame.paused());
+        assert!(frame.deferred());
+        Ok(())
+    }
 
     fn left(pressed: bool) -> crate::pointer::Event {
         Button {

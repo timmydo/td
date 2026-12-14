@@ -22,7 +22,7 @@ use crate::font::Font;
 use crate::keys::{self, Help, Overlay, Step};
 use crate::pointer;
 use crate::prose::Faces;
-use crate::raster::{Raster, Scale, Surface};
+use crate::raster::{Raster, Surface};
 use crate::theme::{self, Theme};
 use crate::theme_file::Kept;
 use crate::typeface::Typeface;
@@ -31,9 +31,11 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use td_widgets::window::{Pointer, PointerAction, PointerContext};
+use td_widgets::window::{Frame, Pointer, PointerAction, PointerContext};
 
 type Result<T> = std::result::Result<T, String>;
+
+static WINDOW_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 /// The longest a turn waits while a clipboard transfer is pending: its
 /// endpoint is not in the loop's wait, so the transfer is stepped at
@@ -220,16 +222,12 @@ pub struct Window<'h, H: Handler> {
     /// when the window was given one.
     theme: Kept,
     clock: u64,
-    surface: Surface,
-    /// The configured extent; a refused one is put back to the surface's.
-    size: (usize, usize),
+    frame: Frame,
     pointer: Pointer,
     /// The position the handler was last told Control is held over.
     hover: Option<(i64, i64)>,
     /// The position the handler was last told the pointer moves over.
     moved: Option<(i64, i64)>,
-    dirty: bool,
-    input_paused: bool,
     /// The title the toplevel was last given, re-read from the handler
     /// before each present.
     title: String,
@@ -242,8 +240,9 @@ pub struct Window<'h, H: Handler> {
 
 impl<'h, H: Handler> Window<'h, H> {
     pub fn new(handler: &'h mut H, stream: UnixStream, temporary: PathBuf) -> Result<Self> {
-        let surface = Surface::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, Scale::default())
-            .map_err(|why| why.to_string())?;
+        let frame = Frame::new().map_err(|why| {
+            td_alloc::format_in(&WINDOW_STORAGE, format_args!("{why}")).unwrap_or_default()
+        })?;
         let mut client = Client::new(stream, temporary)?;
         if handler.retry_live_pool_writes() {
             client.retry_live_pool_writes();
@@ -256,13 +255,10 @@ impl<'h, H: Handler> Window<'h, H> {
             prose: None,
             theme: Kept::default(),
             clock: 0,
-            surface,
-            size: (DEFAULT_WIDTH, DEFAULT_HEIGHT),
+            frame,
             pointer: Pointer::default(),
             hover: None,
             moved: None,
-            dirty: true,
-            input_paused: false,
             title: String::new(),
             focused: false,
             board: Board::default(),
@@ -313,7 +309,7 @@ impl<'h, H: Handler> Window<'h, H> {
         self.handler
     }
     pub fn surface(&self) -> Surface {
-        self.surface
+        self.frame.surface()
     }
 
     /// Hands the handler an input, unless the window is closed: a handler
@@ -409,7 +405,7 @@ impl<'h, H: Handler> Window<'h, H> {
     fn pointer_context(&self) -> PointerContext {
         PointerContext {
             entered: self.client.entered().is_some(),
-            paused: self.input_paused,
+            paused: self.frame.paused(),
             keys_open: self.keys.is_open(),
             modifiers: self.client.input().held(),
         }
@@ -445,30 +441,22 @@ impl<'h, H: Handler> Window<'h, H> {
     /// compositors send for activation and tiling changes, tells the
     /// handler nothing.
     fn resize(&mut self, width: i32, height: i32) -> Result<()> {
-        if width > 0 {
-            self.size.0 = width as usize;
-        }
-        if height > 0 {
-            self.size.1 = height as usize;
-        }
-        if self.size == (self.surface.width, self.surface.height) {
-            return Ok(());
-        }
-        match Surface::new(self.size.0, self.size.1, Scale::default()) {
-            Ok(surface) => self.surface = surface,
+        let surface = match self.frame.configure(width, height) {
+            Ok(Some(surface)) => surface,
+            Ok(None) => return Ok(()),
             Err(why) => {
-                // The surface is as it was, so the handler hears of the
-                // refusal and of no new extent.
-                self.size = (self.surface.width, self.surface.height);
-                self.handler
-                    .notice(&format!("window extent refused: {why}"));
+                let mut scratch = [0; 64];
+                let message = td_alloc::format_into(
+                    &mut scratch,
+                    format_args!("window extent refused: {why}"),
+                )
+                .unwrap_or("window extent refused");
+                self.handler.notice(message);
                 return Ok(());
             }
-        }
-        self.dirty = true;
-        self.keys.lay_out(self.surface);
+        };
+        self.keys.lay_out(surface);
         self.cancel_pointer()?;
-        let surface = self.surface;
         self.deliver(Input::Resize(surface))
     }
 
@@ -480,23 +468,23 @@ impl<'h, H: Handler> Window<'h, H> {
             return Ok(());
         }
         self.cancel_pointer()?;
-        self.keys.open(self.handler.keys(), self.surface);
-        self.dirty = true;
+        self.keys.open(self.handler.keys(), self.frame.surface());
+        self.frame.invalidate();
         self.moved();
         Ok(())
     }
 
     /// A chord the open key list takes in the handler's stead.
     fn help_key(&mut self, chord: &str) -> Step {
-        let step = self.keys.key(chord, self.surface);
+        let step = self.keys.key(chord, self.frame.surface());
         if step != Step::Kept {
-            self.dirty = true;
+            self.frame.invalidate();
         }
         step
     }
 
     fn next_theme(&mut self) {
-        self.dirty = true;
+        self.frame.invalidate();
         if let Err(why) = self.theme.advance() {
             self.handler.notice(&why);
         }
@@ -504,7 +492,7 @@ impl<'h, H: Handler> Window<'h, H> {
 
     fn keyboard(&mut self, event: KeyboardEvent) -> Result<()> {
         match event {
-            KeyboardEvent::Key { .. } if self.input_paused => {}
+            KeyboardEvent::Key { .. } if self.frame.paused() => {}
             KeyboardEvent::Key {
                 serial,
                 key,
@@ -571,12 +559,12 @@ impl<'h, H: Handler> Window<'h, H> {
             Some(PointerAction::CloseKeys) => {
                 if self.keys.press() == Step::Closed {
                     self.client.cancel_repeat();
-                    self.dirty = true;
+                    self.frame.invalidate();
                 }
             }
             Some(PointerAction::ScrollKeys(rows)) => {
-                self.keys.wheel(rows, self.surface);
-                self.dirty = true;
+                self.keys.wheel(rows, self.frame.surface());
+                self.frame.invalidate();
             }
             None => {}
         }
@@ -747,7 +735,7 @@ impl<H: Handler> App for Window<'_, H> {
                 // The surface the window was laid out for, so the handler
                 // has seen an extent before it is first asked to paint,
                 // even when the compositor's configure names none.
-                let surface = self.surface;
+                let surface = self.frame.surface();
                 self.deliver(Input::Resize(surface))?;
             }
             Handled::Configure { size, serial } => {
@@ -795,7 +783,7 @@ impl<H: Handler> App for Window<'_, H> {
             }
             // Input already in the socket can precede the recovered frame.
             // The compositor orders its callback among those input events.
-            Handled::FrameDone => self.input_paused = false,
+            Handled::FrameDone => self.frame.frame_done(),
             Handled::Done | Handled::GlobalRemoved { .. } => {}
         }
         // Whatever moved the pointer, Control, focus or the devices: the
@@ -849,9 +837,9 @@ impl<H: Handler> App for Window<'_, H> {
 
     fn draw(&mut self) -> Result<()> {
         if self.handler.needs_redraw() {
-            self.dirty = true;
+            self.frame.invalidate();
         }
-        if !self.dirty || !self.client.can_present() {
+        if !self.frame.needs_redraw() || !self.client.can_present() {
             return Ok(());
         }
         // The title goes out before the frame's commit; a retitle made
@@ -862,7 +850,7 @@ impl<H: Handler> App for Window<'_, H> {
         }
         // The handler paints only into a buffer: a frame refused for
         // want of one asks for no paint and leaves the window dirty.
-        let surface = self.surface;
+        let surface = self.frame.surface();
         let Window {
             client,
             handler,
@@ -884,12 +872,10 @@ impl<H: Handler> App for Window<'_, H> {
             Ok(())
         })?;
         if presented {
-            self.dirty = false;
-            if !self.keys.is_open() {
+            if let Some(surface) = self.frame.submitted(self.keys.is_open()) {
                 self.handler.frame_submitted(surface);
             }
-        } else if !self.input_paused && self.client.frame_deferred() {
-            self.input_paused = true;
+        } else if self.client.frame_deferred() && self.frame.deferred() {
             // A paint can advance a handler's hit targets before the file
             // write fails. Discard gestures aimed at the old frame.
             self.client.cancel_repeat();
