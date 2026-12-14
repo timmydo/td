@@ -128,7 +128,7 @@ fn booted(guest: &mut Guest, expected: &str) -> Result<()> {
 }
 fn reboot(mut guest: Guest) -> Result<()> {
     guest.send(&format!("{SSH} reboot"))?;
-    shutdown(guest)
+    guest.shutdown()
 }
 pub(crate) fn run(
     runner: &crate::check_runner::RecipeCheckRunner,
@@ -214,11 +214,9 @@ pub(crate) fn run(
         kernel,
         selector,
         disk: volume,
-        format: "raw".into(),
         work: work.to_path_buf(),
         timeout: Duration::from_secs(7200),
-        rollback: false,
-        accel: "kvm",
+        profile: super::super::native::Profile::Fixture,
     };
     let deadline = Instant::now() + vm.timeout;
     let boot = |pass| {

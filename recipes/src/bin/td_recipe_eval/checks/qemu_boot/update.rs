@@ -1,15 +1,15 @@
-//! Host-only release update oracle over a disposable overlay of an installation,
+//! Host-only release update oracle over a private raw copy of an installation,
 //! and `native-deploy-rollback`, which drives request `1d` on the system image.
-use super::{find_host_tool, find_qemu, qmp_deadline, qmp_json_path, Qmp, QMP_IO_TIMEOUT};
-use std::ffi::{OsStr, OsString};
+use super::{fixture_path, native_console::error};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::Child;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use td_engine::allocation::Alloc;
 use td_recipe::{shared, td_boot_protocol};
 pub(crate) mod admin;
 pub(crate) mod desktop;
@@ -19,7 +19,7 @@ use crate::atlas::{Slot, Style, PAGE_WIDTH};
 use crate::face::Face;
 
 type Result<T> = std::result::Result<T, String>;
-const USAGE: &str = "usage: qemu-update --kernel FILE --selector FILE --disk FILE --format raw|qcow2 --work NEW-DIR [--timeout SECONDS] [--rollback yes|no] [--accel tcg|kvm]";
+const USAGE: &str = "usage: native-update TD-VMM --kernel FILE --selector FILE --disk RAW --work NEW-DIR [--timeout SECONDS] [--rollback yes|no]";
 const READY_NOTICE: &str = " is ready. Press Ctrl+Alt+Escape, then I to review it.";
 const LINE_LIMIT: usize = 1024 * 1024;
 const LOG_LIMIT: u64 = 256 * 1024 * 1024;
@@ -28,14 +28,18 @@ struct Options {
     kernel: PathBuf,
     selector: PathBuf,
     disk: PathBuf,
-    format: String,
     work: PathBuf,
     timeout: Duration,
-    rollback: bool,
-    accel: &'static str,
+    profile: native::Profile,
 }
 
-fn options(args: &[String]) -> Result<Options> {
+fn options(args: &[String]) -> Result<(&str, Options, bool)> {
+    let [vmm, args @ ..] = args else {
+        return Err(USAGE.into());
+    };
+    if vmm.is_empty() || vmm.starts_with('-') {
+        return Err(USAGE.into());
+    }
     let mut values = std::collections::BTreeMap::new();
     for pair in args.chunks(2) {
         let [key, value] = pair else {
@@ -43,14 +47,7 @@ fn options(args: &[String]) -> Result<Options> {
         };
         if !matches!(
             key.as_str(),
-            "--kernel"
-                | "--selector"
-                | "--disk"
-                | "--format"
-                | "--work"
-                | "--timeout"
-                | "--rollback"
-                | "--accel"
+            "--kernel" | "--selector" | "--disk" | "--work" | "--timeout" | "--rollback"
         ) || values.insert(key.as_str(), value.as_str()).is_some()
         {
             return Err(USAGE.into());
@@ -69,10 +66,6 @@ fn options(args: &[String]) -> Result<Options> {
         }
         Ok(path)
     };
-    let format = get("--format")?;
-    if !matches!(format, "raw" | "qcow2") {
-        return Err(USAGE.into());
-    }
     let timeout = values
         .get("--timeout")
         .unwrap_or(&"21600")
@@ -86,21 +79,18 @@ fn options(args: &[String]) -> Result<Options> {
         "no" => false,
         _ => return Err(USAGE.into()),
     };
-    let accel = match values.get("--accel").copied().unwrap_or("tcg") {
-        "tcg" => "tcg",
-        "kvm" => "kvm",
-        _ => return Err(USAGE.into()),
-    };
-    Ok(Options {
-        kernel: input("--kernel")?,
-        selector: input("--selector")?,
-        disk: input("--disk")?,
-        format: format.into(),
-        work: PathBuf::from(get("--work")?),
-        timeout: Duration::from_secs(timeout),
+    Ok((
+        vmm.as_str(),
+        Options {
+            kernel: input("--kernel")?,
+            selector: input("--selector")?,
+            disk: input("--disk")?,
+            work: PathBuf::from(get("--work")?),
+            timeout: Duration::from_secs(timeout),
+            profile: native::Profile::Release,
+        },
         rollback,
-        accel,
-    })
+    ))
 }
 
 fn private_file(path: &Path) -> Result<File> {
@@ -115,17 +105,11 @@ fn create_private(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-enum Input<'a> {
-    Pipe(ChildStdin),
-    Native(native::Desktop<'a>),
-}
-
 struct Guest<'a> {
     child: Child,
-    input: Input<'a>,
+    input: native::Desktop<'a>,
     lines: Option<Receiver<String>>,
     reader: Option<JoinHandle<Result<()>>>,
-    qmp: Option<Qmp>,
     deadline: Instant,
     sequence: u64,
 }
@@ -185,153 +169,25 @@ fn serial_lines(
     }
 }
 
-fn overlay_drive(disk: &Path) -> OsString {
-    super::drive_arg_with_format(disk, false, crate::checks::vm_profile::DRIVE_ID, "qcow2")
+// With panic=-1 even a late kernel panic may reset the machine and exit 0.
+fn check_shutdown(line: &str) -> Result<()> {
+    if line.contains("Kernel panic") {
+        return Err("kernel panic during VM shutdown".into());
+    }
+    Ok(())
 }
 
 impl<'a> Guest<'a> {
-    fn start(options: &Options, pass: u64, deadline: Instant) -> Result<Self> {
-        Self::healthy(
-            options,
-            pass,
-            deadline,
-            &overlay_drive(&options.work.join("disk.qcow2")),
-            |_| Ok(()),
-        )
-    }
-
-    fn healthy(
-        options: &Options,
-        pass: u64,
-        deadline: Instant,
-        drive: &OsStr,
-        mut observe: impl FnMut(&str) -> Result<()>,
-    ) -> Result<Self> {
-        let mut guest = Self::spawn(options, pass, deadline, drive, "")?;
-        guest.until(Duration::from_secs(1800), |line| {
-            observe(line)?;
-            Ok(super::reports_marker(line, shared::SYSTEM_BOOT_SUCCESS_MARKER).then_some(()))
-        })?;
-        guest.qmp = Some(Qmp::connect_until(
-            &options.work.join(format!("qmp-{pass}.sock")),
-            deadline.min(qmp_deadline(QMP_IO_TIMEOUT)?),
-        )?);
-        println!("[qemu-update] boot {pass} healthy");
-        Ok(guest)
-    }
-
-    fn spawn(
-        options: &Options,
-        pass: u64,
-        deadline: Instant,
-        drive: &OsStr,
-        extra: &str,
-    ) -> Result<Self> {
-        Self::spawn_network(options, pass, deadline, drive, extra, "user,id=net0")
-    }
-
-    fn spawn_network(
-        options: &Options,
-        pass: u64,
-        deadline: Instant,
-        drive: &OsStr,
-        extra: &str,
-        netdev: &str,
-    ) -> Result<Self> {
-        let socket = options.work.join(format!("qmp-{pass}.sock"));
-        let log = private_file(&options.work.join(format!("serial-{pass}.log")))?;
-        let mut error = private_file(&options.work.join(format!("qemu-{pass}.log")))?;
-        writeln!(
-            error,
-            "[qemu-update] boot {pass} accelerator={}",
-            options.accel
-        )
-        .map_err(|e| format!("record update VM accelerator: {e}"))?;
-        let mut command = Command::new(find_qemu()?);
-        command
-            .args([
-                "-M",
-                "pc",
-                "-accel",
-                if options.accel == "tcg" {
-                    "tcg,thread=multi"
-                } else {
-                    "kvm"
-                },
-                "-smp",
-                "4",
-                "-m",
-                "12288",
-                "-no-reboot",
-                "-no-user-config",
-                "-vga",
-                "none",
-                "-netdev",
-                netdev,
-                "-device",
-                "virtio-net-pci,netdev=net0",
-                "-device",
-                "virtio-vga",
-                "-audiodev",
-                "none,id=audio0",
-                "-device",
-                "intel-hda",
-                "-device",
-                "hda-output,audiodev=audio0",
-                "-device",
-                "virtio-tablet-pci",
-                "-display",
-                "none",
-                "-serial",
-                "stdio",
-                "-monitor",
-                "none",
-            ])
-            .arg("-qmp")
-            .arg(format!("unix:{},server=on,wait=off", socket.display()))
-            .arg("-kernel")
-            .arg(&options.kernel)
-            .arg("-initrd")
-            .arg(&options.selector)
-            .arg("-append")
-            .arg(format!("console=ttyS0 rdinit=/init {extra}"))
-            .arg("-drive")
-            .arg(drive)
-            .args(["-device", "virtio-blk-pci,drive=disk0"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(error);
-        println!("[qemu-update] boot {pass} accelerator={}", options.accel);
-        let child = command
-            .spawn()
-            .map_err(|e| format!("start update VM: {e}"))?;
-        Self::from_child(child, log, deadline, |child| {
-            child
-                .stdin
-                .take()
-                .map(Input::Pipe)
-                .ok_or_else(|| "VM has no serial input".into())
-        })
-    }
-
     fn from_child(
         mut child: Child,
         log: File,
         deadline: Instant,
-        input: impl FnOnce(&mut Child) -> Result<Input<'a>>,
+        input: native::Desktop<'a>,
     ) -> Result<Self> {
-        let pipes = (|| {
-            let input = input(&mut child)?;
-            let output = child.stdout.take().ok_or("VM has no serial output")?;
-            Ok::<_, String>((input, output))
-        })();
-        let (input, output) = match pipes {
-            Ok(parts) => parts,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
+        let Some(output) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("VM has no serial output".into());
         };
         let (send, lines) = mpsc::sync_channel(64);
         let reader = thread::spawn(move || serial_lines(output, log, send));
@@ -340,52 +196,59 @@ impl<'a> Guest<'a> {
             input,
             lines: Some(lines),
             reader: Some(reader),
-            qmp: None,
             deadline,
             sequence: 0,
         };
         Ok(guest)
     }
 
-    fn failed_boot(mut self, expected: &str, remaining: u8) -> Result<()> {
+    fn failed_boot(self, expected: &str, remaining: u8) -> Result<()> {
         let end = self
             .deadline
             .min(Instant::now() + Duration::from_secs(1800));
         let mut evidence = FailureEvidence::default();
+        self.wait_exit(end, |line| evidence.observe(line, expected, remaining))?;
+        evidence.finish()
+    }
+
+    // Drain through EOF so the final shutdown lines cannot block the monitor.
+    fn wait_exit(
+        mut self,
+        end: Instant,
+        mut observe: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
         loop {
             let budget = end
                 .checked_duration_since(Instant::now())
-                .ok_or("failed boot did not shut down before its deadline")?;
+                .ok_or("VM did not shut down before its deadline")?;
             match self
                 .lines
                 .as_ref()
                 .ok_or("VM serial receiver closed")?
                 .recv_timeout(budget.min(Duration::from_secs(1)))
             {
-                Ok(line) => evidence.observe(&line, expected, remaining)?,
+                Ok(line) => observe(&line)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         self.lines.take();
         if let Some(reader) = self.reader.take() {
-            reader
-                .join()
-                .map_err(|_| "failed-boot serial reader failed")??;
+            reader.join().map_err(|_| "VM serial reader failed")??;
         }
         loop {
             if let Some(status) = self
                 .child
                 .try_wait()
-                .map_err(|e| format!("wait for failed boot: {e}"))?
+                .map_err(|e| format!("wait for VM exit: {e}"))?
             {
                 if !status.success() {
-                    return Err(format!("failed boot did not exit cleanly: {status}"));
+                    return Err(format!("VM did not exit cleanly: {status}"));
                 }
-                return evidence.finish();
+                return Ok(());
             }
             if Instant::now() >= end {
-                return Err("failed boot closed serial without exiting".into());
+                return Err("VM closed serial without exiting".into());
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -424,15 +287,7 @@ impl<'a> Guest<'a> {
     }
 
     fn send(&mut self, command: &str) -> Result<()> {
-        let input = match &mut self.input {
-            Input::Native(desktop) => return desktop.command(command, self.deadline),
-            Input::Pipe(pipe) => pipe,
-        };
-        input
-            .write_all(command.as_bytes())
-            .and_then(|()| input.write_all(b"\n"))
-            .and_then(|()| input.flush())
-            .map_err(|e| format!("send VM command: {e}"))
+        self.input.command(command, self.deadline)
     }
 
     fn command(&mut self, command: &str) -> Result<Vec<String>> {
@@ -497,65 +352,35 @@ impl<'a> Guest<'a> {
         Ok(result)
     }
 
-    fn qmp(&mut self) -> Result<&mut Qmp> {
-        self.qmp
-            .as_mut()
-            .ok_or_else(|| "VM monitor is not connected".into())
-    }
-
-    /// One QMP exchange's bound, within the boot's deadline. A window a
-    /// screen is awaited in is checked between captures, so a capture
-    /// begun inside it that a loaded host slows is judged rather than
-    /// taken for a hang.
     fn exchange_deadline(&self) -> Result<Instant> {
-        Ok(self.deadline.min(qmp_deadline(QMP_IO_TIMEOUT)?))
+        Ok(self.deadline.min(super::native_deadline()?))
     }
 
     fn key(&mut self, keys: &[&str]) -> Result<()> {
-        let end = self.exchange_deadline()?;
-        match &self.input {
-            Input::Native(desktop) => desktop.key(keys, end),
-            Input::Pipe(_) => self.qmp()?.key_chord_until(keys, end),
-        }
+        self.input.key(keys, self.exchange_deadline()?)
     }
 
-    fn stop(mut self) -> Result<()> {
+    fn finish_release(mut self) -> Result<()> {
+        self.command("sync")?;
+        self.send("exit 0")?;
+        self.shutdown()
+    }
+
+    fn shutdown(mut self) -> Result<()> {
+        self.until(Duration::from_secs(600), |line| {
+            check_shutdown(line)?;
+            Ok(super::reports_marker(line, shared::SYSTEM_SHUTDOWN_MARKER).then_some(()))
+        })?;
+        let end = self.deadline.min(Instant::now() + Duration::from_secs(60));
+        self.wait_exit(end, check_shutdown)
+    }
+
+    fn stop(self) -> Result<()> {
         let end = self.deadline.min(Instant::now() + Duration::from_secs(30));
-        match &self.input {
-            Input::Native(desktop) => desktop.cut(end)?,
-            Input::Pipe(_) => {
-                self.qmp()?.exchange_until(r#"{"execute":"quit"}"#, end)?;
-            }
-        }
-        self.lines.take();
-        loop {
-            if let Some(status) = self
-                .child
-                .try_wait()
-                .map_err(|e| format!("wait for VM exit: {e}"))?
-            {
-                if !status.success() {
-                    return Err(format!("VM exit failed: {status}"));
-                }
-                return Ok(());
-            }
-            if Instant::now() >= end {
-                return Err("VM did not exit after power cut".into());
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        self.input.cut(end)?;
+        self.wait_exit(end, |_| Ok(()))
     }
 
-    fn park_pointer(&mut self, end: Instant) -> Result<()> {
-        // The native machine is keyboard-only. A QEMU tablet can obscure text.
-        if matches!(self.input, Input::Pipe(_)) {
-            self.qmp()?.move_absolute_until(0, 0, end)?;
-        }
-        Ok(())
-    }
-
-    /// A screendump within `budget` that `accept` takes, captured as fast
-    /// as QMP gives them.
     fn screen_until(
         &mut self,
         path: &Path,
@@ -567,15 +392,7 @@ impl<'a> Guest<'a> {
         let mut bytes = Vec::new();
         loop {
             let exchange = self.exchange_deadline()?;
-            match &self.input {
-                Input::Native(desktop) => desktop.capture(path, exchange, &mut bytes)?,
-                Input::Pipe(_) => {
-                    let filename = qmp_json_path(path)?;
-                    self.qmp()?.exchange_until(&format!("{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"), exchange)
-                        .map_err(|error| format!("capture {what}: {error}"))?;
-                    bytes = read_capture(path)?;
-                }
-            };
+            self.input.capture(path, exchange, &mut bytes)?;
             if accept(ppm(&bytes)?)? {
                 return Ok(bytes);
             }
@@ -592,13 +409,11 @@ impl<'a> Guest<'a> {
     fn rollback_prompt(&mut self, path: &Path, current: &str, previous: &str) -> Result<()> {
         for _ in 0..20 {
             self.key(&["ctrl", "alt", "esc"])?;
-            let end = self.exchange_deadline()?;
-            self.park_pointer(end)?;
             self.screen_until(
                 path,
                 Duration::from_secs(20),
                 "secure-attention menu",
-                |pixels| menu_pixels_match(pixels),
+                menu_pixels_match,
             )?;
             self.key(&["b"])?;
             let mut shown = false;
@@ -635,8 +450,6 @@ impl<'a> Guest<'a> {
                 },
             )?;
             self.key(&["ctrl", "alt", "esc"])?;
-            let end = self.exchange_deadline()?;
-            self.park_pointer(end)?;
             let mut shown = false;
             self.screen_until(
                 path,
@@ -810,29 +623,12 @@ impl<'a> Guest<'a> {
     /// the key asks root either way.
     fn prompt(&mut self, id: &str, path: &Path) -> Result<()> {
         self.key(&["ctrl", "alt", "esc"])?;
-        let end = self.deadline.min(Instant::now() + Duration::from_secs(20));
-        let exchange = self.exchange_deadline()?;
-        self.qmp()?.move_absolute_until(0, 0, exchange)?;
-        let filename = qmp_json_path(path)?;
-        loop {
-            let exchange = self.exchange_deadline()?;
-            self.qmp()?
-                .exchange_until(
-                    &format!(
-                        "{{\"execute\":\"screendump\",\"arguments\":{{\"filename\":{filename}}}}}"
-                    ),
-                    exchange,
-                )
-                .map_err(|error| format!("capture secure-attention menu: {error}"))?;
-            let bytes = read_capture(path)?;
-            if menu_matches(&bytes)? {
-                break;
-            }
-            if Instant::now() >= end {
-                return Err("secure-attention menu did not appear".into());
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        self.screen_until(
+            path,
+            Duration::from_secs(20),
+            "secure-attention menu",
+            menu_pixels_match,
+        )?;
         self.key(&["i"])?;
         self.screen_until(
             path,
@@ -1233,7 +1029,7 @@ fn boot_id(guest: &mut Guest) -> Result<String> {
     )
 }
 
-/// Ctrl+Alt+Delete, sent as QEMU keys through the guest's keyboard, so the
+/// Ctrl+Alt+Delete, sent through the guest's keyboard, so the
 /// kernel's keymap delivers its Ctrl-Alt-Del to td-svc's sentinel as well as
 /// the compositor its evdev chord: the attention menu shows, Escape closes
 /// it, and with the compositor's unit running td-svc reboots nothing, so the
@@ -1241,8 +1037,6 @@ fn boot_id(guest: &mut Guest) -> Result<String> {
 fn ctrl_alt_delete_opens_attention(guest: &mut Guest, capture: &Path) -> Result<()> {
     let before = boot_id(guest)?;
     guest.key(&["ctrl", "alt", "delete"])?;
-    let end = guest.exchange_deadline()?;
-    guest.park_pointer(end)?;
     guest.screen_until(
         capture,
         Duration::from_secs(20),
@@ -1391,11 +1185,9 @@ pub(crate) fn run_deploy_rollback(
         kernel,
         selector: initramfs,
         disk: volume,
-        format: "raw".into(),
         work,
         timeout: Duration::from_secs(5400),
-        rollback: false,
-        accel: "kvm",
+        profile: native::Profile::Fixture,
     };
     let deadline = Instant::now()
         .checked_add(options.timeout)
@@ -1531,7 +1323,7 @@ fn update_backoff(guest: &mut Guest, id: &str, admitted: u64) -> Result<()> {
         ));
     }
     println!(
-        "[qemu-update] the cancelled request counted: the queue refused the next as backing off"
+        "[native-update] the cancelled request counted: the queue refused the next as backing off"
     );
     loop {
         let at = guest_time(guest)?;
@@ -1672,19 +1464,98 @@ impl RollbackEvidence {
     }
 }
 
-fn overlay(backing: &Path, format: &str, disk: &Path) -> Result<()> {
-    let image = find_host_tool("qemu-img").ok_or("qemu-img is required")?;
-    let status = Command::new(image)
-        .args(["create", "-f", "qcow2", "-F", format, "-b"])
-        .arg(backing)
-        .arg(disk)
-        .stdin(Stdio::null())
-        .status()
-        .map_err(|e| format!("create test overlay: {e}"))?;
-    if !status.success() {
-        return Err(format!("qemu-img create failed: {status}"));
+/// Read from the same descriptor on which we exclude a td-vmm writer.
+/// Never propagate the original's mode to the guest's writable copy.
+fn copy_disk(
+    admission: &Alloc,
+    source: &Path,
+    destination: &Path,
+    deadline: Instant,
+) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let input = OpenOptions::new()
+        .read(true)
+        .custom_flags(0o400000 | 0o4000)
+        .open(source)
+        .map_err(|e| error(admission, "open raw installation", e))?;
+    input
+        .try_lock_shared()
+        .map_err(|e| error(admission, "lock stopped installation", e))?;
+    let meta = input
+        .metadata()
+        .map_err(|e| error(admission, "inspect installation", e))?;
+    if !meta.is_file() || meta.len() == 0 || !meta.len().is_multiple_of(512) {
+        return Err("expected a nonempty sector-aligned raw installation".into());
     }
-    Ok(())
+    let mut magic = [0u8; 4];
+    input
+        .read_exact_at(&mut magic, 0)
+        .map_err(|e| error(admission, "read disk header", e))?;
+    if &magic == b"QFI\xfb" {
+        return Err("expected a raw installation, found qcow".into());
+    }
+    write_copy(admission, &input, meta.len(), destination, deadline)
+}
+
+fn write_copy(
+    admission: &Alloc,
+    input: impl Read,
+    length: u64,
+    destination: &Path,
+    deadline: Instant,
+) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err("installation copy deadline expired".into());
+    }
+    let output = private_file(destination)?;
+    let result = (|| {
+        let copied =
+            crate::checks::bundle::copy_sparse_data(input.take(length), &output, Some(deadline))
+                .map_err(|e| error(admission, "copy installation", e))?;
+        if copied != length {
+            return Err("short read copying installation".into());
+        }
+        output
+            .sync_all()
+            .map_err(|e| error(admission, "flush installation copy", e))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
+fn initial_copy(
+    admission: &Alloc,
+    source: &Path,
+    work: &Path,
+    rollback: bool,
+    deadline: Instant,
+) -> Result<PathBuf> {
+    let disk = fixture_path(
+        admission,
+        work,
+        if rollback { "pending.raw" } else { "disk.raw" },
+    )?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(work)
+        .map_err(|e| error(admission, "create new oracle directory", e))?;
+    if let Err(reason) = copy_disk(admission, source, &disk, deadline) {
+        // Only remove the empty directory this call created.
+        let _ = fs::remove_dir(work);
+        return Err(reason);
+    }
+    Ok(disk)
+}
+
+fn fork_pending(admission: &Alloc, options: &mut Options, deadline: Instant) -> Result<PathBuf> {
+    let healthy = fixture_path(admission, &options.work, "disk.raw")?;
+    let rollback = fixture_path(admission, &options.work, "rollback.raw")?;
+    copy_disk(admission, &options.disk, &healthy, deadline)?;
+    copy_disk(admission, &options.disk, &rollback, deadline)?;
+    options.disk = healthy;
+    Ok(rollback)
 }
 
 fn verify_persistence(guest: &mut Guest, expected: &str, source: &str, token: &str) -> Result<()> {
@@ -1718,21 +1589,22 @@ fn verify_build_reported(guest: &mut Guest) -> Result<()> {
 }
 
 fn rollback(
+    admission: &Alloc,
+    vmm: &Path,
     options: &Options,
     deadline: Instant,
-    initial: &str,
-    successor: &str,
+    (initial, successor): (&str, &str),
     source: &str,
     token: &str,
 ) -> Result<()> {
-    let disk = overlay_drive(&options.work.join("rollback.qcow2"));
     for attempt in 0..td_boot_protocol::DEFAULT_BOOT_ATTEMPTS {
         let pass = u64::from(attempt) + 3;
-        let guest = Guest::spawn(
+        let guest = native::Desktop::spawn(
+            admission,
+            vmm,
             options,
             pass,
             deadline,
-            &disk,
             shared::BOOT_FAIL_TARGET_CMDLINE_TOKEN,
         )?;
         guest.failed_boot(
@@ -1740,30 +1612,55 @@ fn rollback(
             td_boot_protocol::DEFAULT_BOOT_ATTEMPTS - attempt - 1,
         )?;
         println!(
-            "[qemu-update] failed successor boot {} consumed its durable attempt",
+            "[native-update] failed successor boot {} consumed its durable attempt",
             attempt + 1
         );
     }
     for (offset, first) in [true, false].into_iter().enumerate() {
         let pass = u64::from(td_boot_protocol::DEFAULT_BOOT_ATTEMPTS) + 3 + offset as u64;
         let mut evidence = RollbackEvidence::default();
-        let mut guest = Guest::healthy(options, pass, deadline, &disk, |line| {
-            evidence.observe(line, successor, initial, first)
-        })?;
+        let mut guest = native::Desktop::boot(
+            admission,
+            vmm,
+            options,
+            pass,
+            deadline,
+            native::Link::Isolated,
+            |line| evidence.observe(line, successor, initial, first),
+        )?;
         evidence.finish(first)?;
         verify_persistence(&mut guest, initial, source, token)?;
         if selector(&mut guest, "current")? != initial {
             return Err("automatic rollback did not persist current".into());
         }
-        guest.command("sync")?;
-        guest.stop()?;
+        guest.finish_release()?;
     }
-    println!("[qemu-update] automatic rollback and its next boot preserved user state");
+    println!("[native-update] automatic rollback and its next boot preserved user state");
     Ok(())
 }
 
-pub(crate) fn run_cli(args: &[String]) -> Result<()> {
-    let mut options = options(args)?;
+/// Resolve the operator's monitor before creating an update fixture or copying a disk.
+pub(crate) fn monitor<'a>(admission: &Alloc, vmm: &'a str) -> Result<std::borrow::Cow<'a, Path>> {
+    use std::borrow::Cow;
+    let unavailable =
+        || crate::check_runner::command_diagnostic(admission, &["cannot execute TD-VMM: ", vmm]);
+    if vmm.contains('/') {
+        let path = Path::new(vmm);
+        if !crate::check_runner::is_executable(path) {
+            return Err(unavailable());
+        }
+        Ok(Cow::Borrowed(path))
+    } else {
+        let resolved = super::find_host_tool(vmm).ok_or_else(unavailable)?;
+        Ok(Cow::Owned(PathBuf::from(resolved)))
+    }
+}
+
+pub(crate) fn run_cli(admission: &Alloc, args: &[String]) -> Result<()> {
+    let (vmm, mut options, check_rollback) = options(args)?;
+    crate::checks::accel::require_native_kvm(admission)?;
+    let monitor = monitor(admission, vmm)?;
+    let vmm = monitor.as_ref();
     let name = options
         .work
         .file_name()
@@ -1777,26 +1674,16 @@ pub(crate) fn run_cli(args: &[String]) -> Result<()> {
         .canonicalize()
         .map_err(|e| format!("resolve oracle parent: {e}"))?;
     options.work = parent.join(name);
-    if options.work.as_os_str().as_encoded_bytes().len() > 70
-        || options.work.to_string_lossy().contains(',')
-    {
-        return Err(
-            "oracle directory must fit a Unix socket path (at most 70 bytes) and contain no comma"
-                .into(),
-        );
-    }
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&options.work)
-        .map_err(|e| format!("create new oracle directory: {e}"))?;
-    overlay(
-        &options.disk,
-        &options.format,
-        &options.work.join("disk.qcow2"),
-    )?;
     let deadline = Instant::now()
         .checked_add(options.timeout)
         .ok_or("oracle deadline overflow")?;
+    options.disk = initial_copy(
+        admission,
+        &options.disk,
+        &options.work,
+        check_rollback,
+        deadline,
+    )?;
     let mut nonce = [0u8; 8];
     File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut nonce))
@@ -1806,25 +1693,32 @@ pub(crate) fn run_cli(args: &[String]) -> Result<()> {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let token = format!("td-update-oracle-{nonce}");
-    let mut guest = Guest::start(&options, 1, deadline)?;
-    println!("[qemu-update] waiting for the guest source checkout");
+    let mut guest = native::Desktop::boot(
+        admission,
+        vmm,
+        &options,
+        1,
+        deadline,
+        native::Link::User,
+        |_| Ok(()),
+    )?;
+    println!("[native-update] waiting for the guest source checkout");
     let source_wait = Instant::now();
     guest.wait_for_source()?;
     println!(
-        "[qemu-update] guest source checkout ready after {}s",
+        "[native-update] guest source checkout ready after {}s",
         source_wait.elapsed().as_secs()
     );
     guest.command("cd /var/home/tester/src/td && test -L update")?;
     let initial = selector(&mut guest, "current")?;
     let previous = selector(&mut guest, "previous")?;
-    // Only the disposable overlay's checkout is edited; the input disk is a
-    // read-only backing file. A unique HELP marker distinguishes a real build.
+    // A unique HELP marker in the private copy distinguishes a real build.
     guest.command(&format!("test \"$(grep -c '^const HELP: ' td-update/src/main.rs)\" = 1 && sed '/^const HELP: /s/usage: td-update/usage: {token}/' td-update/src/main.rs > td-update/src/main.rs.oracle && mv td-update/src/main.rs.oracle td-update/src/main.rs"))?;
     guest.command(&format!(
         "printf '%s\\n' {token} > /var/home/tester/{token}"
     ))?;
     let source = guest.scalar("git hash-object td-update/src/main.rs", git_id)?;
-    println!("[qemu-update] building successor from the guest checkout");
+    println!("[native-update] building successor from the guest checkout");
     let successor = guest.update_ready(1)?;
     let admitted = guest_time(&mut guest)?;
     if initial == successor {
@@ -1835,7 +1729,7 @@ pub(crate) fn run_cli(args: &[String]) -> Result<()> {
     // which only a commit clears and the refusal below needs.
     let capture = options.work.join("cancel.ppm");
     guest.prompt(&successor, &capture)?;
-    println!("[qemu-update] prompt names {successor}, asking for Enter");
+    println!("[native-update] prompt names {successor}, asking for Enter");
     guest.decline()?;
     guest.update_done(1, false)?;
     if selector(&mut guest, "current")? != initial || selector(&mut guest, "previous")? != previous
@@ -1844,43 +1738,56 @@ pub(crate) fn run_cli(args: &[String]) -> Result<()> {
     }
     update_backoff(&mut guest, &successor, admitted)?;
     println!(
-        "[qemu-update] a letter pressed first installed nothing; the ended request kept both \
+        "[native-update] a letter pressed first installed nothing; the ended request kept both \
          selectors and the backoff count; requesting installation"
     );
     if guest.update_ready(2)? != successor {
         return Err("unchanged checkout produced a different deployment".into());
     }
     guest.prompt(&successor, &options.work.join("install.ppm"))?;
-    println!("[qemu-update] approving with Enter");
+    println!("[native-update] approving with Enter");
     guest.approve()?;
     guest.update_done(2, true)?;
     if selector(&mut guest, "current")? != successor || selector(&mut guest, "previous")? != initial
     {
         return Err("installation did not publish the expected current/previous pair".into());
     }
-    guest.command("sync")?;
-    guest.stop()?;
-    if options.rollback {
-        let pending = options.work.join("pending.qcow2");
-        fs::rename(options.work.join("disk.qcow2"), &pending)
-            .map_err(|e| format!("preserve the stopped pending installation: {e}"))?;
-        overlay(&pending, "qcow2", &options.work.join("disk.qcow2"))?;
-        overlay(&pending, "qcow2", &options.work.join("rollback.qcow2"))?;
-    }
-    let mut guest = Guest::start(&options, 2, deadline)?;
+    guest.finish_release()?;
+    let recovery = if check_rollback {
+        Some(fork_pending(admission, &mut options, deadline)?)
+    } else {
+        None
+    };
+    let mut guest = native::Desktop::boot(
+        admission,
+        vmm,
+        &options,
+        2,
+        deadline,
+        native::Link::Isolated,
+        |_| Ok(()),
+    )?;
     verify_persistence(&mut guest, &successor, &source, &token)?;
     verify_build_reported(&mut guest)?;
     guest.command(&format!("/bin/td-update --help | grep -q {token}"))?;
-    guest.command("sync")?;
-    guest.stop()?;
-    if options.rollback {
-        rollback(&options, deadline, &initial, &successor, &source, &token)?;
+    guest.finish_release()?;
+    if let Some(disk) = recovery {
+        options.disk = disk;
+        rollback(
+            admission,
+            vmm,
+            &options,
+            deadline,
+            (&initial, &successor),
+            &source,
+            &token,
+        )?;
     }
-    let report = format!("initial={initial}\nsuccessor={successor}\nsource={source}\nletter_preserved_selectors=true\nbackoff_refused_within_window=true\nphysical_prompt_verified=true\nother_key_ended=true\nenter_installed=true\ninstalled_and_booted=true\nuser_data_preserved=true\nautomatic_rollback_verified={}\naccelerator={}\n", options.rollback, options.accel);
+    let report = format!("initial={initial}\nsuccessor={successor}\nsource={source}\nletter_preserved_selectors=true\nbackoff_refused_within_window=true\nphysical_prompt_verified=true\nother_key_ended=true\nenter_installed=true\ninstalled_and_booted=true\nuser_data_preserved=true\nautomatic_rollback_verified={check_rollback}\naccelerator=kvm\n");
     private_file(&options.work.join("result.txt"))?
         .write_all(report.as_bytes())
         .map_err(|e| format!("write oracle result: {e}"))?;
-    println!("[qemu-update] PASS: native build, a letter ending the request, backoff, Enter-approved installation, reboot and persistence");
+    println!("[native-update] PASS: native build, a letter ending the request, backoff, Enter-approved installation, reboot and persistence");
     Ok(())
 }
 
@@ -1889,7 +1796,8 @@ pub(crate) fn run_cli(args: &[String]) -> Result<()> {
 // and their Unicode mapping to that face.
 const ASCII_HEX: &str = "000000000000000000000000000000000000000008080808080808000808000000002222222200000000000000000000000000001212127e24247e484848000000000000083e4948380e09493e08000000000000314a4a340808162929460000000000001c222214182945424639000000000808080800000000000000000000000000040808101010101010080804000000002010100808080808081010200000000000000008492a1c2a49080000000000000000000808087f080808000000000000000000000000000000180808100000000000000000003c000000000000000000000000000000000000181800000000000002020408081010204040000000000000182442464a52624224180000000000000818280808080808083e0000000000003c4242020c102040407e0000000000003c4242021c020242423c000000000000040c142444447e0404040000000000007e4040407c020202423c0000000000001c2040407c424242423c0000000000007e0202040404080808080000000000003c4242423c424242423c0000000000003c4242423e02020204380000000000000000181800000018180000000000000000001818000000180808100000000000000204081020100804020000000000000000007e0000007e0000000000000000004020100804081020400000000000003c4242020408080008080000000000001c224a565252524e201e00000000000018242442427e424242420000000000007c4242427c424242427c0000000000003c42424040404042423c000000000000784442424242424244780000000000007e4040407c404040407e0000000000007e4040407c40404040400000000000003c424240404e4242463a000000000000424242427e42424242420000000000003e08080808080808083e0000000000001f040404040404444438000000000000424448506060504844420000000000004040404040404040407e000000000000424266665a5a4242424200000000000042626252524a4a4646420000000000003c42424242424242423c0000000000007c4242427c40404040400000000000003c4242424242425a663c0300000000007c4242427c48444442420000000000003c424240300c0242423c0000000000007f0808080808080808080000000000004242424242424242423c00000000000041414122222214140808000000000000424242425a5a6666424200000000000042422424181824244242000000000000414122221408080808080000000000007e02020408102040407e00000000000e080808080808080808080e0000000000404020101008080402020000000000701010101010101010101070000000182442000000000000000000000000000000000000000000000000007f00002010080000000000000000000000000000000000003c42023e4242463a00000000004040405c6242424242625c00000000000000003c4240404040423c00000000000202023a4642424242463a00000000000000003c42427e4040423c00000000000c1010107c10101010101000000000000000023a44444438203c42423c0000004040405c624242424242420000000000080800180808080808083e00000000000404000c04040404040404483000000040404044485060504844420000000000180808080808080808083e0000000000000000764949494949494900000000000000005c6242424242424200000000000000003c4242424242423c00000000000000005c6242424242625c40400000000000003a4642424242463a02020000000000005c6242404040404000000000000000003c4240300c02423c0000000000001010107c10101010100c0000000000000000424242424242463a00000000000000004242422424241818000000000000000041494949494949360000000000000000424224181824424200000000000000004242424242261a02023c0000000000007e0204081020407e00000000000c10100808102010080810100c000008080808080808080808080808080000003008081010080408101008083000000031494600000000000000000000";
 
-pub(super) fn read_capture(path: &Path) -> Result<Vec<u8>> {
+#[cfg(test)]
+fn read_capture(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|file| file.take(1280 * 800 * 3 + 128).read_to_end(&mut bytes))
@@ -1900,9 +1808,9 @@ pub(super) fn read_capture(path: &Path) -> Result<Vec<u8>> {
 pub(super) fn ppm(bytes: &[u8]) -> Result<&[u8]> {
     let body = bytes
         .strip_prefix(b"P6\n1280 800\n255\n")
-        .ok_or("expected a 1280x800 RGB QMP screenshot")?;
+        .ok_or("expected a 1280x800 RGB PPM screenshot")?;
     if body.len() != 1280 * 800 * 3 {
-        return Err("truncated or oversized QMP screenshot".into());
+        return Err("truncated or oversized PPM screenshot".into());
     }
     Ok(body)
 }
@@ -2212,6 +2120,7 @@ pub(super) fn mix(from: [u8; 3], to: [u8; 3], alpha: u8) -> [u8; 3] {
     color
 }
 
+#[cfg(test)]
 fn menu_matches(bytes: &[u8]) -> Result<bool> {
     menu_pixels_match(ppm(bytes)?)
 }
@@ -2236,20 +2145,6 @@ pub(super) fn prompt_pixels_match(pixels: &[u8], id: &str) -> Result<bool> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
-
-    #[test]
-    fn raw_fixtures_and_update_overlays_keep_their_format_and_path_bytes() {
-        use std::os::unix::ffi::OsStrExt;
-        let path = Path::new(OsStr::from_bytes(b"/private/disk,\xff"));
-        assert_eq!(
-            super::super::drive_arg(path, false).as_bytes(),
-            b"if=none,format=raw,id=disk0,file=/private/disk,,\xff"
-        );
-        assert_eq!(
-            overlay_drive(path).as_bytes(),
-            b"if=none,format=qcow2,id=disk0,file=/private/disk,,\xff"
-        );
-    }
 
     fn failure_lines(id: &str) -> Vec<String> {
         let mut lines: Vec<String> = FAILURE_MARKERS.iter().map(|m| m.to_string()).collect();
@@ -2422,7 +2317,7 @@ mod tests {
         let chrome = include_str!("../../../../../../td-compositor/src/ui.rs");
         let mut pixels = [24, 32, 40].repeat(1280 * 800);
         // These complete row hashes came from the failed native menu capture.
-        // The rest of that final capture was truncated at its QMP deadline.
+        // The rest of that final capture was truncated at its deadline.
         for (top, text, captured) in [
             (
                 276,
@@ -2836,7 +2731,7 @@ mod tests {
         assert!(!rollback_prompt_shown(&pixels, &current, &previous).unwrap());
     }
 
-    /// The key that ends a request is pressed through QMP as a letter:
+    /// The key that ends a request is pressed as a letter:
     /// neither Enter nor Escape, nor a selection key of the menu or
     /// prompts it can reach.
     #[test]
@@ -2997,7 +2892,7 @@ mod tests {
         assert!(install_prompt_shown(&pixels, "AB").is_err());
     }
 
-    /// qemu-update cannot run without an operator's installation, so its
+    /// native-update cannot run without an operator's installation, so its
     /// order is pinned here: a letter pressed first ends the first attempt
     /// unsuccessful with both selectors and the backoff's refusal intact;
     /// the second attempt is installed by Enter alone.
@@ -3011,14 +2906,23 @@ mod tests {
             run.find(needle).unwrap()
         };
         let order = [
+            "native::Link::User,",
+            "guest.wait_for_source()?",
             "guest.update_ready(1)?",
+            "guest.prompt(&successor, &capture)?",
             "guest.decline()?;",
             "guest.update_done(1, false)?;",
             "\"a letter pressed first changed the deployment selectors\"",
             "update_backoff(&mut guest, &successor, admitted)?;",
             "guest.update_ready(2)?",
+            "guest.prompt(&successor, &options.work.join(\"install.ppm\"))?",
             "guest.approve()?;",
             "guest.update_done(2, true)?;",
+            "fork_pending(",
+            "native::Link::Isolated,",
+            "verify_build_reported(",
+            "rollback(",
+            "result.txt",
         ];
         for pair in order.windows(2) {
             assert!(at(pair[0]) < at(pair[1]), "{} before {}", pair[0], pair[1]);
@@ -3030,7 +2934,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an actual QMP installation prompt capture"]
+    #[ignore = "requires an actual installation prompt capture"]
     fn captured_installation_prompt_matches() {
         let path = std::env::var("TD_UPDATE_PROMPT_CAPTURE").unwrap();
         let id = std::env::var("TD_UPDATE_PROMPT_ID").unwrap();
@@ -3071,9 +2975,9 @@ mod tests {
     #[test]
     fn duplicate_or_unknown_options_are_rejected_before_opening_inputs() {
         for args in [
-            vec!["--kernel"],
-            vec!["--unknown", "value"],
-            vec!["--kernel", "missing", "--kernel", "missing"],
+            vec!["td-vmm", "--kernel"],
+            vec!["td-vmm", "--unknown", "value"],
+            vec!["td-vmm", "--kernel", "missing", "--kernel", "missing"],
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             assert_eq!(options(&args).err().unwrap(), USAGE);
@@ -3081,29 +2985,181 @@ mod tests {
     }
 
     #[test]
-    fn accelerator_defaults_to_tcg_and_refuses_implicit_fallbacks() {
+    fn release_requires_a_monitor_and_drops_qemu_options() {
         let input = std::env::current_exe().unwrap().display().to_string();
         let mut args = vec![
+            "td-vmm".into(),
             "--kernel".into(),
             input.clone(),
             "--selector".into(),
             input.clone(),
             "--disk".into(),
             input,
-            "--format".into(),
-            "qcow2".into(),
             "--work".into(),
             "unused".into(),
         ];
-        assert_eq!(options(&args).unwrap().accel, "tcg");
-        args.extend(["--accel".into(), "kvm".into()]);
-        assert_eq!(options(&args).unwrap().accel, "kvm");
-        *args.last_mut().unwrap() = "tcg".into();
-        assert_eq!(options(&args).unwrap().accel, "tcg");
-        for invalid in ["kvm:tcg", "tcg,thread=multi", "auto", ""] {
-            *args.last_mut().unwrap() = invalid.into();
-            assert_eq!(options(&args).err().unwrap(), USAGE);
+        let (monitor, vm, rollback) = options(&args).unwrap();
+        assert_eq!(monitor, "td-vmm");
+        assert!(matches!(vm.profile, native::Profile::Release));
+        assert_eq!(vm.timeout.as_secs(), 21600);
+        assert!(!rollback);
+        assert!(options(&args[1..]).is_err());
+        for (flag, value) in [
+            ("--accel", "kvm"),
+            ("--accel", "tcg"),
+            ("--format", "qcow2"),
+            ("--format", "raw"),
+            ("--timeout", "59"),
+            ("--rollback", "1"),
+        ] {
+            let mut bad = args.clone();
+            bad.extend([flag.into(), value.into()]);
+            assert_eq!(options(&bad).err().unwrap(), USAGE);
         }
+        args.extend(["--rollback".into(), "yes".into()]);
+        assert!(options(&args).unwrap().2);
+    }
+
+    // Exercise the release machine without a warm guest checkout.
+    #[test]
+    #[ignore = "requires TD_UPDATE_VMM and TD_UPDATE_FIXTURE with kernel, selector and disk.raw"]
+    fn release_machine_reboots_through_the_serial_session() -> Result<()> {
+        let admission = &Alloc::UNLIMITED;
+        let fixture = PathBuf::from(std::env::var_os("TD_UPDATE_FIXTURE").unwrap());
+        let monitor = PathBuf::from(std::env::var_os("TD_UPDATE_VMM").unwrap());
+        let dir =
+            super::super::release_delivery::fixture_temp::TempDir::new("td-update-boot").unwrap();
+        let vm = Options {
+            kernel: fixture.join("kernel"),
+            selector: fixture.join("selector"),
+            disk: dir.path().join("disk.raw"),
+            work: dir.path().to_owned(),
+            profile: native::Profile::Release,
+            timeout: Duration::from_secs(600),
+        };
+        let deadline = Instant::now() + vm.timeout;
+        copy_disk(admission, &fixture.join("disk.raw"), &vm.disk, deadline)?;
+        let boot = |pass| {
+            native::Desktop::boot(
+                admission,
+                &monitor,
+                &vm,
+                pass,
+                deadline,
+                native::Link::Isolated,
+                |_| Ok(()),
+            )
+        };
+        let mut guest = boot(1)?;
+        let first = boot_id(&mut guest)?;
+        guest.command("test \"$(cat /sys/devices/system/cpu/online)\" = 0-3")?;
+        guest.key(&["ctrl", "alt", "esc"])?;
+        guest.screen_until(
+            &vm.work.join("menu.ppm"),
+            Duration::from_secs(20),
+            "secure-attention menu",
+            menu_pixels_match,
+        )?;
+        guest.key(&["esc"])?;
+        guest.finish_release()?;
+        let mut guest = boot(2)?;
+        assert_ne!(boot_id(&mut guest)?, first);
+        guest.finish_release()
+    }
+
+    #[test]
+    fn update_copies_are_private_and_fork_before_acknowledgement() {
+        use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+        let dir =
+            super::super::release_delivery::fixture_temp::TempDir::new("td-update-copy").unwrap();
+        let work = dir.path().join("a,very,long,work,directory".repeat(4));
+        fs::create_dir(&work).unwrap();
+        let source = dir.path().join("source");
+        let disk = work.join("pending.raw");
+        let admission = &Alloc::UNLIMITED;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut bytes = vec![0; 1024 * 1024 + 512];
+        bytes[123456] = 1;
+        fs::write(&source, &bytes).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o444)).unwrap();
+        let locked = File::open(&source).unwrap();
+        locked.try_lock().unwrap();
+        assert!(copy_disk(admission, &source, &disk, deadline).is_err());
+        assert!(!disk.exists());
+        drop(locked);
+        copy_disk(admission, &source, &disk, deadline).unwrap();
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+        let meta = fs::metadata(&disk).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert!(meta.blocks() * 512 < meta.len());
+        let mark = |path: &Path, value: u8| {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .write_all_at(&[value], 123456)
+                .unwrap();
+        };
+        mark(&disk, 2);
+        assert!(copy_disk(admission, &source, &disk, deadline).is_err());
+        let mut vm = Options {
+            kernel: PathBuf::new(),
+            selector: PathBuf::new(),
+            disk: disk.clone(),
+            work,
+            profile: native::Profile::Release,
+            timeout: Duration::from_secs(30),
+        };
+        let rollback = fork_pending(admission, &mut vm, deadline).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        bytes[123456] = 2;
+        assert_eq!(fs::read(&vm.disk).unwrap(), bytes);
+        mark(&vm.disk, 3);
+        assert_eq!(fs::read(&rollback).unwrap(), bytes);
+        mark(&rollback, 4);
+        assert_eq!(fs::read(&disk).unwrap(), bytes);
+        assert_eq!(fs::read(&vm.disk).unwrap()[123456], 3);
+    }
+
+    #[test]
+    fn update_refuses_invalid_raw_images_and_expired_copies() {
+        let dir = super::super::release_delivery::fixture_temp::TempDir::new("td-update-invalid")
+            .unwrap();
+        let source = dir.path().join("source");
+        let disk = dir.path().join("disk.raw");
+        let copy = |deadline| copy_disk(&Alloc::UNLIMITED, &source, &disk, deadline);
+        for bytes in [
+            vec![],
+            vec![0; 513],
+            [b"QFI\xfb".as_slice(), &[0; 508]].concat(),
+        ] {
+            fs::write(&source, bytes).unwrap();
+            assert!(copy(Instant::now() + Duration::from_secs(30)).is_err());
+            assert!(!disk.exists());
+        }
+        fs::write(&source, [0; 512]).unwrap();
+        assert!(copy(Instant::now()).is_err());
+        assert!(!disk.exists());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert!(write_copy(&Alloc::UNLIMITED, &b"short"[..], 512, &disk, deadline).is_err());
+        assert!(!disk.exists());
+        let work = dir.path().join("work");
+        let start = || initial_copy(&Alloc::UNLIMITED, &source, &work, true, deadline);
+        let locked = File::open(&source).unwrap();
+        locked.try_lock().unwrap();
+        assert!(start().is_err());
+        assert!(!work.exists());
+        drop(locked);
+        assert_eq!(start().unwrap(), work.join("pending.raw"));
+        assert!(start().is_err());
+        assert!(work.join("pending.raw").exists());
+    }
+
+    #[test]
+    fn a_shutdown_marker_does_not_excuse_a_late_panic() {
+        assert!(check_shutdown(shared::SYSTEM_SHUTDOWN_MARKER).is_ok());
+        assert!(check_shutdown("[ 100.0] Kernel panic - not syncing").is_err());
     }
 
     #[test]

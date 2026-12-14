@@ -32,7 +32,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -437,11 +437,6 @@ const GUEST_WAIT_MARGIN_SECS: u64 = td_recipe::shared::QEMU_GUEST_WAIT_MARGIN_SE
 pub(crate) const SYSTEM_GUEST_MEMORY_MIB: &str = "2048";
 pub(crate) const QEMU_USER_NETDEV: &str = "user,id=net0";
 pub(crate) const QEMU_USER_NET_DEVICE: &str = "virtio-net-pci,netdev=net0";
-/// One QMP exchange's bound, which only a hung QEMU should reach. QEMU
-/// answers its monitor from the main loop that also scans the display out,
-/// so on a loaded host a full-frame screendump, or an input event queued
-/// behind one, can take several seconds.
-const QMP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long one capture or input exchange on td-vmm's sockets may take.
 const NATIVE_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -450,8 +445,6 @@ fn native_deadline() -> Result<Instant, String> {
         .checked_add(NATIVE_IO_TIMEOUT)
         .ok_or("native I/O deadline overflow")?)
 }
-const MAX_QMP_LINE_BYTES: usize = 64 * 1024;
-const MAX_QMP_RESPONSE_LINES: usize = 32;
 const QMP_ABSOLUTE_EXTENT: u32 = 32_768;
 const QMP_OUTPUT_WIDTH: u32 = 1_280;
 const FIREFOX_AUDIO_RATE: u32 = 48_000;
@@ -8220,11 +8213,7 @@ pub(crate) fn drive_arg(disk: &Path, read_only: bool) -> OsString {
 }
 
 fn drive_arg_with_id(disk: &Path, read_only: bool, id: &str) -> OsString {
-    drive_arg_with_format(disk, read_only, id, "raw")
-}
-
-fn drive_arg_with_format(disk: &Path, read_only: bool, id: &str, format: &str) -> OsString {
-    let mut out = OsString::from(format!("if=none,format={format},id={id}"));
+    let mut out = OsString::from(format!("if=none,format=raw,id={id}"));
     if read_only {
         out.push(",readonly=on");
     }
@@ -8757,204 +8746,6 @@ fn download_is_armed(phase: PhysicalInputPhase, evidence: &ConsoleEvidence) -> b
 /// presses, so the PS/2 controller's small queue never overflows.
 const VT_KEY_PACE: Duration = Duration::from_millis(50);
 
-struct Qmp {
-    stream: UnixStream,
-}
-
-impl Qmp {
-    fn connect_until(path: &Path, deadline: Instant) -> Result<Self, String> {
-        let stream = UnixStream::connect(path)
-            .map_err(|error| format!("connect QMP socket {}: {error}", path.display()))?;
-        let mut qmp = Self { stream };
-        let greeting = qmp.read_line_until(deadline)?;
-        if !greeting.starts_with(b"{\"QMP\":") {
-            return Err(format!(
-                "QMP sent an unexpected greeting: {}",
-                String::from_utf8_lossy(&greeting)
-            ));
-        }
-        qmp.exchange_until(r#"{"execute":"qmp_capabilities"}"#, deadline)?;
-        Ok(qmp)
-    }
-
-    fn move_absolute_until(&mut self, x: u16, y: u16, deadline: Instant) -> Result<(), String> {
-        self.exchange_until(&format!(
-            "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{{\"type\":\"abs\",\"data\":{{\"axis\":\"x\",\"value\":{x}}}}},{{\"type\":\"abs\",\"data\":{{\"axis\":\"y\",\"value\":{y}}}}}]}}}}"
-        ), deadline)
-    }
-
-    fn key_chord_until(&mut self, keys: &[&str], deadline: Instant) -> Result<(), String> {
-        if keys.is_empty()
-            || keys.len() > 3
-            || keys.iter().any(|key| {
-                !matches!(
-                    *key,
-                    "ctrl"
-                        | "alt"
-                        | "esc"
-                        | "i"
-                        | "shift"
-                        | "meta_l"
-                        | "c"
-                        | "d"
-                        | "e"
-                        | "l"
-                        | "m"
-                        | "o"
-                        | "ret"
-                        | "t"
-                        | "v"
-                        | "w"
-                        | "x"
-                        // `native-deploy-rollback`'s `B` and `H`, and the
-                        // letter that ends a request unapproved.
-                        | "b"
-                        | "h"
-                        | "q"
-                        // `native-admin-update`'s trusted-main update.
-                        | "u"
-                        // The compositor's volume key, before Firefox's tone.
-                        | "volumedown"
-                        // `native-deploy-rollback`'s Ctrl+Alt+Delete, the
-                        // second attention chord.
-                        | "delete"
-                )
-            })
-        {
-            return Err("QMP input chord is outside the closed set".to_string());
-        }
-        let mut events = Vec::with_capacity(keys.len().saturating_mul(2));
-        for key in keys {
-            events.push(format!(
-                "{{\"type\":\"key\",\"data\":{{\"down\":true,\"key\":{{\"type\":\"qcode\",\"data\":\"{key}\"}}}}}}"
-            ));
-        }
-        for key in keys.iter().rev() {
-            events.push(format!(
-                "{{\"type\":\"key\",\"data\":{{\"down\":false,\"key\":{{\"type\":\"qcode\",\"data\":\"{key}\"}}}}}}"
-            ));
-        }
-        self.exchange_until(
-            &format!(
-                "{{\"execute\":\"input-send-event\",\"arguments\":{{\"events\":[{}]}}}}",
-                events.join(",")
-            ),
-            deadline,
-        )
-    }
-
-    fn exchange_until(&mut self, command: &str, deadline: Instant) -> Result<(), String> {
-        self.query_until(command, deadline).map(|_| ())
-    }
-
-    fn query_until(&mut self, command: &str, deadline: Instant) -> Result<Vec<u8>, String> {
-        if command.len() > MAX_QMP_LINE_BYTES || command.contains(['\n', '\r']) {
-            return Err("QMP command is over limit or multiline".to_string());
-        }
-        let mut wire = Vec::with_capacity(command.len().saturating_add(1));
-        wire.extend_from_slice(command.as_bytes());
-        wire.push(b'\n');
-        self.write_all_until(&wire, deadline)?;
-        for _ in 0..MAX_QMP_RESPONSE_LINES {
-            let response = self.read_line_until(deadline)?;
-            if contains(&response, b"\"return\"") {
-                return Ok(response);
-            }
-            if contains(&response, b"\"error\"") {
-                return Err(format!(
-                    "QMP refused a command: {}",
-                    String::from_utf8_lossy(&response)
-                ));
-            }
-        }
-        Err("QMP response exceeded its line-count bound".to_string())
-    }
-
-    fn write_all_until(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), String> {
-        let mut written = 0usize;
-        while written < bytes.len() {
-            let remaining = qmp_remaining(deadline)?;
-            self.stream
-                .set_write_timeout(Some(remaining))
-                .map_err(|error| format!("set QMP write timeout: {error}"))?;
-            let pending = bytes
-                .get(written..)
-                .ok_or_else(|| "QMP write accounting escaped its buffer".to_string())?;
-            match self.stream.write(pending) {
-                Ok(0) => return Err("QMP command socket closed during write".to_string()),
-                Ok(count) => {
-                    written = written
-                        .checked_add(count)
-                        .ok_or_else(|| "QMP write accounting overflow".to_string())?;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    return Err("QMP I/O deadline expired during write".to_string());
-                }
-                Err(error) => return Err(format!("write QMP command: {error}")),
-            }
-        }
-        Ok(())
-    }
-
-    fn read_line_until(&mut self, deadline: Instant) -> Result<Vec<u8>, String> {
-        let mut line = Vec::new();
-        loop {
-            if line.len() >= MAX_QMP_LINE_BYTES {
-                return Err("QMP line exceeded its byte bound".to_string());
-            }
-            let remaining = qmp_remaining(deadline)?;
-            self.stream
-                .set_read_timeout(Some(remaining))
-                .map_err(|error| format!("set QMP read timeout: {error}"))?;
-            let mut byte = [0_u8; 1];
-            if let Err(error) = self.stream.read_exact(&mut byte) {
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) {
-                    return Err("QMP I/O deadline expired during read".to_string());
-                }
-                return Err(format!("read QMP line: {error}"));
-            }
-            if byte[0] == b'\n' {
-                return Ok(line);
-            }
-            if byte[0] != b'\r' {
-                line.push(byte[0]);
-            }
-        }
-    }
-}
-
-fn qmp_json_path(path: &Path) -> Result<String, String> {
-    let text = path
-        .to_str()
-        .ok_or_else(|| format!("QMP screenshot path is not UTF-8: {}", path.display()))?;
-    let mut escaped = String::with_capacity(text.len().saturating_add(2));
-    escaped.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            value if (value as u32) < 0x20 => {
-                escaped.push_str(&format!("\\u{:04x}", value as u32));
-            }
-            value => escaped.push(value),
-        }
-    }
-    escaped.push('"');
-    Ok(escaped)
-}
-
 fn validate_portal_frame(bytes: &[u8], presentation: PortalPresentation) -> Result<(), String> {
     let (width, height, pixels) = parse_ppm(bytes)?;
     if width != QMP_OUTPUT_WIDTH as usize || height != QMP_OUTPUT_HEIGHT as usize {
@@ -9124,19 +8915,6 @@ fn ppm_pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> Result<[u8; 3],
     Ok([*red, *green, *blue])
 }
 
-fn qmp_deadline(timeout: Duration) -> Result<Instant, String> {
-    Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| "QMP I/O deadline overflow".to_string())
-}
-
-fn qmp_remaining(deadline: Instant) -> Result<Duration, String> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| "QMP I/O deadline expired".to_string())
-}
-
 /// Create a fresh per-boot directory under `base` with 0700 permissions using
 /// EXCLUSIVE creation (`mkdir`, which fails if the path already exists) so this
 /// process is provably the sole creator. `AlreadyExists` — a leftover from a
@@ -9237,7 +9015,6 @@ fn tail(text: &str, n: usize) -> String {
 mod tests {
     use super::*;
     static TEST_ADMISSION: Alloc = Alloc::UNLIMITED;
-    use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
 
     /// Firefox's memory scales with the machine, but on these guests both
@@ -11124,39 +10901,6 @@ mod tests {
         let editor = include_str!("../../../../../td-sh/src/line.rs");
         assert!(editor.contains("// Ctrl-L: clear the screen and redraw on the top line."));
         assert!(editor.contains("let _ = write!(out, \"\\x1b[H\\x1b[2J\");"));
-    }
-
-    #[test]
-    fn qmp_greeting_has_one_total_deadline_not_one_timeout_per_byte() {
-        let seq = AtomicU64::new(8_250);
-        let dir = create_scratch_dir(&env::temp_dir(), &seq).unwrap();
-        let _guard = Scratch { dir: dir.clone() };
-        let path = dir.join("qmp-drip.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            for byte in b"{\"QMP\":{\"version\":{}}}\r\n" {
-                if stream.write_all(&[*byte]).is_err() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            let mut command = String::new();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            if reader.read_line(&mut command).is_ok() {
-                let _ = stream.write_all(b"{\"return\": {}}\r\n");
-            }
-        });
-
-        let start = Instant::now();
-        let deadline = qmp_deadline(Duration::from_millis(80)).unwrap();
-        let error = match Qmp::connect_until(&path, deadline) {
-            Ok(_) => panic!("a drip-fed greeting escaped the total deadline"),
-            Err(error) => error,
-        };
-        assert!(error.contains("deadline expired"), "{error}");
-        assert!(start.elapsed() < Duration::from_millis(400));
-        server.join().unwrap();
     }
 
     #[test]

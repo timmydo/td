@@ -237,26 +237,6 @@ fn prepare(
     Ok((first, second))
 }
 
-fn shutdown(mut guest: Guest) -> Result<()> {
-    guest.until(Duration::from_secs(600), |line| {
-        Ok(boot::reports_marker(line, td_recipe::shared::SYSTEM_SHUTDOWN_MARKER).then_some(()))
-    })?;
-    let end = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = guest.child.try_wait().map_err(|e| e.to_string())? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(format!("guest reboot: {status}"))
-            };
-        }
-        if Instant::now() >= end {
-            return Err("guest did not exit after orderly reboot".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 pub(crate) fn from_checkout(admission: &Alloc, builder: &Path) -> Result<()> {
     let failed = |e: std::io::Error| {
         td_engine::allocation::format_in(admission, format_args!("native-admin-update: {e}"))
@@ -325,11 +305,9 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
         kernel,
         selector,
         disk: volume,
-        format: "raw".into(),
         work: work.to_path_buf(),
         timeout: Duration::from_secs(5400),
-        rollback: false,
-        accel: "kvm",
+        profile: super::native::Profile::Fixture,
     };
     let deadline = Instant::now() + options.timeout;
     let result = (|| {
@@ -366,7 +344,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
         }
         println!("TD-ADMIN-PUBLIC-LINE");
         guest.send(&format!("{CLIENT} reboot"))?;
-        shutdown(guest)?;
+        guest.shutdown()?;
         let mut guest = super::native::Desktop::boot(
             runner.admission,
             vmm,
@@ -384,7 +362,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
         guest.until(Duration::from_secs(60), |line| {
             Ok(boot::reports_marker(line, "TD-ADMIN-DEFAULT-REBOOT-SUBMITTED").then_some(()))
         })?;
-        shutdown(guest)?;
+        guest.shutdown()?;
         for (pass, remaining) in [(3, 2), (4, 1), (5, 0)] {
             super::native::Desktop::spawn(
                 runner.admission,

@@ -226,30 +226,27 @@ alone does not prove a complete system build or installation.
 
 ## Native release regression
 
-`td-recipe-eval qemu-update --kernel FILE --selector FILE --disk FILE
---format raw|qcow2 --work NEW-DIR [--timeout SECONDS] [--accel tcg|kvm]`
-runs the complete
-update path on a disposable qcow2 overlay of a stopped private installation.
-The supplied kernel and selector must match that installation. This is a
-host-side QEMU oracle over operator-selected inputs, outside recipe gates;
-it does not establish those inputs' source provenance. Keep the backing
-files stable for the run and while retaining its overlay.
+`td-recipe-eval native-update TD-VMM --kernel FILE --selector FILE
+--disk RAW --work NEW-DIR [--timeout SECONDS] [--rollback yes|no]`
+runs the update on a private copy of a stopped raw installation. The
+kernel and selector must match that installation. The operator supplies
+these inputs and the monitor. This host oracle runs outside recipe gates
+and establishes no provenance for them. Keep the inputs stable during
+the run. The disk must be a nonempty, sector-aligned regular file. The
+oracle takes a shared lock while copying to exclude td-vmm writers.
 
-The oracle uses four CPUs and 12 GiB of guest memory. TCG is the default;
-`--accel kvm` selects hardware virtualization explicitly. KVM must be
-available to the invoking process; QEMU failure is fatal, with no TCG
-fallback. Each boot log and the completed result name the accelerator.
-On a host where the account has just joined the kvm group, invoke through
-`sg kvm -c 'COMMAND'` or a fresh login; querying `id USER` does not change
-an existing process's group membership.
+Each boot uses KVM, four CPUs and 12 GiB of memory. Only the initial
+build boot uses `--net user` for outbound access. Subsequent boots use
+an isolated link. The new private work directory retains the writable
+`disk.raw`, serial and monitor logs and prompt captures. Each sparse
+copy scans the full logical size of its source and skips zero blocks.
+Allow space for the data in each copy and for the guest's build.
 
-The new private work directory retains the overlay, serial logs and prompt captures. The
-path must fit a Unix socket name: at most 70 bytes, with no comma. The
-six-hour default deadline can be set explicitly between 60 seconds and
-seven days. Every boot has an additional 30-minute health deadline.
-Serial output is bounded to 256 MiB per boot and one MiB per line. A
-64-line queue applies backpressure; teardown closes it before joining the
-reader, so a blocked producer cannot prevent cleanup.
+The six-hour default deadline includes disk copies and can be set between
+60 seconds and seven days. Every boot has an additional 30-minute health
+deadline. Serial output is bounded to 256 MiB per boot and one MiB per
+line. A 64-line queue applies backpressure. Normal shutdown drains it
+through EOF. Failure teardown closes it before joining the reader.
 
 The guest uses its own source checkout, its own toolchain and local
 caches. No host executable or store output is imported by this command.
@@ -265,9 +262,9 @@ Existing checkouts are immediately eligible; missing source companions or
 failed initialization time out. The oracle does not retry initialization,
 change service ordering, or reset existing source.
 
-Inside the disposable overlay, the oracle changes the updater's HELP text
+Inside the disposable copy, the oracle changes the updater's HELP text
 to a unique marker and leaves a unique user file. It runs `./update`,
-waits for the installation request, uses QMP physical keys to open secure
+waits for the installation request, uses the virtual keyboard to open secure
 attention and select I, then checks the complete expected deployment ID,
 owner, operation, rollback/restart notice and the approval rows
 against the actual 1280x800 framebuffer. The expected text is independent of the compositor's
@@ -291,31 +288,30 @@ needs an operator's installation. After an
 explicit VM restart, boot health, kernel deployment ID, installed HELP
 marker, user file and source edit must all agree, and `/etc/os-release` must
 name the checkout's commit as dirty, which needs a guest source new enough to
-have that step. `result.txt`
-exists only after the complete sequence succeeds. Normal restarts sync the guest, request QMP quit and require a successful
-QEMU exit so its block driver can flush and close the overlay. This is a
-host-directed restart, not a guest filesystem unmount. Failure teardown
-kills only its owned child; source disks and selectors are never rewritten.
+have that step. `result.txt` exists only after the complete sequence
+succeeds. For a normal restart the oracle syncs the guest and exits the
+serial session. It requires the supervised shutdown marker and a successful
+td-vmm exit before reusing or copying the disk. Failure teardown kills
+only its owned child. The supplied disk and selector remain untouched.
 
-Add `--rollback yes` to exercise automatic recovery as part of the same
-native release cycle. The default is `--rollback no`. After installation
-and QEMU's successful exit, the oracle freezes the pending disk as
-`pending.qcow2` and creates two children. `disk.qcow2` performs the healthy
-successor boot above. `rollback.qcow2` exercises failed boots independently;
-neither child modifies the frozen backing file, so acknowledging the healthy
-branch cannot clear the failure branch's pending attempt state.
+With `--rollback yes`, the first boot writes `pending.raw` instead of
+`disk.raw`. After installation and shutdown the oracle preserves that
+pending disk and makes two independent copies. `disk.raw` performs the
+healthy successor boot above. `rollback.raw` exercises failed boots, so
+acknowledging the healthy branch cannot clear the failure branch's pending
+attempt state. The default is `--rollback no`.
 
 The failure branch uses the existing `td.boot-fail-target=1` fixture token.
 Every configured attempt must select the successor, report the exact
 remaining durable budget, establish read-only root and writable owned state,
-then shut down with a successful QEMU exit before greeter or boot health.
+then shut down with a successful td-vmm exit before greeter or boot health.
 Missing, duplicate, wrong-deployment or premature exhaustion evidence fails.
 The next ordinary boot must report exhausted attempts and select the initial
 deployment as previous, reach health and persist it as current. Another boot
 must select it as current without consuming or exhausting an attempt. Both
 recovery boots verify the user file and edited source.
 The result records `automatic_rollback_verified=true` only after both pass.
-Keep all three overlays with their backing files when retaining this evidence.
+Keep all three raw disks when retaining this evidence.
 
 ## Recovering an older runtime linker
 

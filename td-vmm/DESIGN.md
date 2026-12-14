@@ -773,6 +773,15 @@ downloads a signed release over HTTPS and retries from its cache. The
 installed release and rollback boots use isolated networking. The
 restricted SSH session stays on guest loopback.
 
+The operator command
+[`native-update TD-VMM …`](../td-update/DESIGN.md#native-release-regression)
+boots a private raw copy of an installation with four vCPUs and 12 GiB
+of RAM. The guest builds its own successor with user networking. The
+host reads the attention menu and installation prompt from the display
+and presses keys through the keyboard socket. Normal restarts use the
+serial session's orderly shutdown because the SMP guest has no control
+socket.
+
 The independent `native-boot-server` integration step builds the runner
 and the server image, provisions the selector with a fresh volume UUID
 and boots the same private writable disk twice with 2 GiB of RAM. Each

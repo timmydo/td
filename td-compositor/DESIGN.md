@@ -8108,7 +8108,7 @@ attempt a press, and that the rule above is the only approval.
 prompts and the `H` row off the screen and shows that injected input
 and a non-Enter key first commit nothing and that production's control
 socket refuses key requests outright (td-authd/DESIGN.md, "Elevation
-operations"); `qemu-update` approves an update with Enter
+operations"); `native-update` approves an update with Enter
 (td-update/DESIGN.md). Both press Enter about 700 ms after the prompt
 is on glass, to allow the 500 ms settle. Host tests exercise the timing boundary.
 

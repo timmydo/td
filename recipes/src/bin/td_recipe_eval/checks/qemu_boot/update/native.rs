@@ -1,5 +1,5 @@
 //! Physical keyboard, scanout, ttyS0 and power for the native desktop oracle.
-use super::{Guest, Input, Options, Result};
+use super::{Guest, Options, Result};
 use crate::checks::qemu_boot::{native_console::Endpoints, native_input, native_server::child};
 use std::{
     fs,
@@ -9,6 +9,29 @@ use std::{
     time::{Duration, Instant},
 };
 use td_engine::allocation::Alloc;
+
+pub(super) enum Profile {
+    Fixture,
+    Release,
+}
+
+impl Profile {
+    fn arguments(&self) -> &'static [&'static str] {
+        match self {
+            Self::Fixture => &["--memory-mib", "2048", "--control", "power"],
+            // SMP excludes the control socket. End a normal boot through ttyS0.
+            Self::Release => &[
+                "--acpi",
+                "--cpus",
+                "4",
+                "--memory-mib",
+                "12288",
+                "--sound",
+                "silent",
+            ],
+        }
+    }
+}
 
 pub(super) enum Link {
     Isolated,
@@ -35,7 +58,7 @@ pub(super) struct Desktop<'a> {
     serial: PathBuf,
     keyboard: PathBuf,
     screen: PathBuf,
-    control: PathBuf,
+    control: Option<PathBuf>,
     tx: UnixDatagram,
 }
 
@@ -111,7 +134,10 @@ impl<'a> Desktop<'a> {
             serial: child(admission, sockets, "serial")?,
             keyboard: child(admission, sockets, "keyboard")?,
             screen: child(admission, sockets, "screen")?,
-            control: child(admission, sockets, "power")?,
+            control: match options.profile {
+                Profile::Fixture => Some(child(admission, sockets, "power")?),
+                Profile::Release => None,
+            },
             tx: UnixDatagram::unbound()
                 .map_err(|e| error(admission, "open desktop control sender", e))?,
             dir,
@@ -137,7 +163,8 @@ impl<'a> Desktop<'a> {
         cmd.arg(&options.kernel)
             .arg(&options.selector)
             .arg(append)
-            .args(["--memory-mib", "2048", "--net", network]);
+            .args(options.profile.arguments())
+            .args(["--net", network]);
         if let Some(disk) = disk {
             cmd.arg("--disk-rw").arg(disk);
         }
@@ -150,22 +177,27 @@ impl<'a> Desktop<'a> {
                 "keyboard",
                 "--screen",
                 "screen",
-                "--control",
-                "power",
             ])
             .stdin(input)
             .stdout(Stdio::piped())
             .stderr(err)
             .spawn()
             .map_err(|e| error(admission, "start native desktop", e))?;
-        Guest::from_child(machine, log, deadline, |_| Ok(Input::Native(desktop)))
+        Guest::from_child(machine, log, deadline, desktop)
     }
 
     pub(super) fn command(&self, command: &str, end: Instant) -> Result<()> {
         native_input::line(self.admission, &self.tx, &self.serial, command, end)
     }
     pub(super) fn cut(&self, end: Instant) -> Result<()> {
-        native_input::send(self.admission, &self.tx, &self.control, b"stop", end)
+        let socket = self.control.as_deref().ok_or_else(|| {
+            error(
+                self.admission,
+                "power cut",
+                "release guests require serial shutdown",
+            )
+        })?;
+        native_input::send(self.admission, &self.tx, socket, b"stop", end)
     }
     pub(super) fn key(&self, keys: &[&str], end: Instant) -> Result<()> {
         native_input::key(self.admission, &self.tx, &self.keyboard, keys, end)
@@ -190,8 +222,16 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(
+            include_str!("../update.rs")
+                .split_once("\nmod tests {")
+                .unwrap()
+                .0
+                .matches("Link::User")
+                .count(),
+            1
+        );
         for caller in [
-            include_str!("../update.rs"),
             include_str!("admin.rs"),
             include_str!("admin/local.rs"),
             include_str!("desktop.rs"),

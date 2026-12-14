@@ -487,17 +487,30 @@ fn move_into_place(from: &Path, to: &Path) -> Result<(), String> {
 /// Scan the private staged file, leaving all-zero chunks unallocated. This
 /// still reads its full logical length; it bounds writes, not read time.
 pub(super) fn copy_sparse_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut source = fs::File::open(from)?;
+    let source = fs::File::open(from)?;
     let permissions = source.metadata()?.permissions();
-    let mut destination = fs::OpenOptions::new()
+    let destination = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(to)?;
-    let mut buffer = vec![0u8; 1024 * 1024];
+    copy_sparse_data(source, &destination, None)?;
+    destination.set_permissions(permissions)
+}
+
+/// The caller owns both open files and the fresh destination's permissions.
+pub(super) fn copy_sparse_data(
+    mut source: impl Read,
+    mut destination: &fs::File,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<u64> {
+    let mut buffer = [0u8; 64 * 1024];
     let mut length = 0u64;
     let mut written_position = 0u64;
     loop {
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         let count = match source.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => count,
@@ -507,24 +520,21 @@ pub(super) fn copy_sparse_new(from: &Path, to: &Path) -> std::io::Result<()> {
         let chunk = buffer
             .get(..count)
             .ok_or_else(|| std::io::Error::other("sparse copy read exceeded its buffer"))?;
-        // Small metadata islands should not allocate a whole read buffer.
-        for block in chunk.chunks(64 * 1024) {
-            let end = length
-                .checked_add(block.len() as u64)
-                .ok_or_else(|| std::io::Error::other("sparse copy length overflow"))?;
-            if block.iter().any(|byte| *byte != 0) {
-                if written_position != length {
-                    destination.seek(SeekFrom::Start(length))?;
-                }
-                destination.write_all(block)?;
-                written_position = end;
+        let end = length
+            .checked_add(count as u64)
+            .ok_or_else(|| std::io::Error::other("sparse copy length overflow"))?;
+        if chunk.iter().any(|byte| *byte != 0) {
+            if written_position != length {
+                destination.seek(SeekFrom::Start(length))?;
             }
-            length = end;
+            destination.write_all(chunk)?;
+            written_position = end;
         }
+        length = end;
     }
     // Seeking over the last hole alone does not extend the file.
     destination.set_len(length)?;
-    destination.set_permissions(permissions)
+    Ok(length)
 }
 
 /// The nearest existing ancestor of `path`, canonicalised.

@@ -762,18 +762,8 @@ pub fn native_boot_cli(
         } else {
             Some(public::Public::parse(admission, tail)?)
         };
-        let unavailable = || command_diagnostic(admission, &["cannot execute TD-VMM: ", vmm]);
-        let resolved;
-        let monitor = if vmm.contains('/') {
-            let path = Path::new(vmm);
-            if !is_executable(path) {
-                return Err(unavailable());
-            }
-            path
-        } else {
-            resolved = crate::checks::qemu_boot::find_host_tool(vmm).ok_or_else(unavailable)?;
-            Path::new(&resolved)
-        };
+        let monitor = crate::checks::qemu_boot::update::monitor(admission, vmm)?;
+        let monitor = monitor.as_ref();
         return match options {
             Some(options) => {
                 native_fixture(admission, "native-public-admin", ADMIN_TARGETS, |runner| {

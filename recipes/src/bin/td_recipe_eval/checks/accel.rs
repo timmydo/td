@@ -1,5 +1,5 @@
 //! `run` and `test-iso` prefer KVM with a TCG fallback unless TD_QEMU_ACCEL
-//! pins one accelerator. `qemu-update` takes --accel. Native boots require KVM.
+//! pins one accelerator. Native boots require KVM.
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 

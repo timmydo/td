@@ -3399,7 +3399,7 @@ before the queue is touched, and only a commit clearing the count,
 before the helper starts or instead of it. Confinement pins hold the
 queue's backoff row and table, the grant and then the write ending
 admission, the reply byte, the clear before the spawn, and the table
-before the queue in request 19. `qemu-update` (td-update/DESIGN.md)
+before the queue in request 19. `native-update` (td-update/DESIGN.md)
 reads a booted system's prompt, shows a cancelled request refusing the
 next inside its window, and approves with Enter.
 

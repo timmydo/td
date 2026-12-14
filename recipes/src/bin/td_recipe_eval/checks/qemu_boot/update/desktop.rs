@@ -325,11 +325,9 @@ pub(crate) fn run(
         kernel,
         selector,
         disk,
-        format: allocation::string_in(admission, "raw").map_err(no_storage)?,
         work: child(admission, work, "")?,
         timeout: Duration::from_secs(600),
-        rollback: false,
-        accel: "kvm",
+        profile: super::native::Profile::Fixture,
     };
     let (peer_kernel, peer_initrd) =
         viewer_peer(admission, runner, work, &compositor, viewer, &host_editor)?;
