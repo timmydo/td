@@ -1891,6 +1891,9 @@ and the packed RGB body from the original XRGB storage.
   board.
 - The repeat policy (`repeat`) keeps up to 768 distinct keys in reusable
   storage. The focus snapshot is capped at 768 entries before deduplication.
+  The no_std `td-widgets::client` decoder borrows native-endian words
+  from a complete keyboard event. `Input::focus_words_in` decodes them
+  directly into the held-key buffer after admitting its growth.
   Refused held-key growth returns an empty error string and preserves the
   prior state. For empty press or keymap errors the widget window uses a
   static `keyboard: storage refused` notice so the pinentry filter still

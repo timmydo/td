@@ -9,7 +9,7 @@
 //! the transport's are.
 
 use crate::data::{Board, DeviceEvent, Offer, SourceRef, OFFER_LIMIT, PLAIN, UTF8};
-use crate::keyboard::{Held, Keymap, Modifiers, Stroke};
+use crate::keyboard::{Held, Keymap, Stroke};
 use crate::pointer;
 use crate::raster::{MAX_AXIS, MAX_FRAME_BYTES};
 use crate::repeat::Input;
@@ -26,8 +26,9 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use td_widgets::client::{keyboard_message, KeyboardMessage};
 
-static SELECTION_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 /// The fixed ids every consumer publishes in this order: the display and
 /// registry the server owns, the initial sync callback, the three bound
@@ -503,18 +504,18 @@ impl<T: Tag> Client<T> {
     /// table does not know is not the client's.
     pub fn needs_descriptor(&self, message: &Message) -> Result<bool> {
         if let Some(board) = self.offer_board(message.object) {
-            board.offer_ref(&SELECTION_STORAGE, message)?;
+            board.offer_ref(&EVENT_STORAGE, message)?;
             return Ok(false);
         }
         match (self.objects.get(message.object as usize), message.opcode) {
             (Some(Kind::Keyboard | Kind::RetiredKeyboard), 0) => {
-                keyboard_message(message)?;
+                keyboard_message(&EVENT_STORAGE, message)?;
                 Ok(true)
             }
             (Some(Kind::DataSource(board) | Kind::RetiredDataSource(board)), opcode)
                 if opcode == board.send() =>
             {
-                board.source_ref(&SELECTION_STORAGE, message)?;
+                board.source_ref(&EVENT_STORAGE, message)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1103,14 +1104,14 @@ impl<T: Tag> Client<T> {
     /// A server offer's events: its MIME announcements under the budgets;
     /// a core offer's actions are validated and ignored.
     fn offer_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let mime = board.offer_ref(&SELECTION_STORAGE, message)?;
+        let mime = board.offer_ref(&EVENT_STORAGE, message)?;
         let offer = self
             .board_mut(board)
             .and_then(|d| d.offers.get_mut(&message.object))
             .ok_or_else(|| format!("unknown {} offer", board.name()))?;
         if let Some(mime) = mime {
             offer
-                .announce_in(&SELECTION_STORAGE, mime)
+                .announce_in(&EVENT_STORAGE, mime)
                 .map_err(|_| String::new())?;
         }
         Ok(Handled::Done)
@@ -1208,7 +1209,7 @@ impl<T: Tag> Client<T> {
     /// exactly it; cancellation destroys the live source. A retired
     /// source's sends drop their rights.
     fn source_event(&mut self, board: Board, id: u32, message: &Message) -> Result<Handled> {
-        let event = board.source_ref(&SELECTION_STORAGE, message)?;
+        let event = board.source_ref(&EVENT_STORAGE, message)?;
         let active = self.board(board).and_then(|d| d.source) == Some(id);
         Ok(match event {
             SourceRef::Send(mime) => {
@@ -1238,7 +1239,7 @@ impl<T: Tag> Client<T> {
     /// keyboard's are schema-checked and drained, a keymap's right dropped
     /// unread. `now` retimes an armed repeat when the timing changes.
     fn keyboard_event(&mut self, id: u32, message: &Message, now: u64) -> Result<Handled> {
-        let event = keyboard_message(message)?;
+        let event = keyboard_message(&EVENT_STORAGE, message)?;
         let active = self.keyboard == Some(id);
         Ok(match event {
             KeyboardMessage::Map(format, size) => {
@@ -1261,7 +1262,7 @@ impl<T: Tag> Client<T> {
                 if surface != SURFACE {
                     return Err("keyboard enter for unknown surface".into());
                 }
-                self.input.focus(&keys, true)?;
+                self.input.focus_words_in(&EVENT_STORAGE, keys)?;
                 self.focus_serial = Some(serial);
                 Handled::Keyboard(KeyboardEvent::Focus(true))
             }
@@ -2008,63 +2009,6 @@ impl<T: Tag> Client<T> {
         cursor.finish()?;
         Ok(handled)
     }
-}
-
-enum KeyboardMessage {
-    Map(u32, u32),
-    Enter(u32, u32, Vec<u32>),
-    Leave(u32),
-    Key(u32, u32, bool),
-    Modifiers(Modifiers),
-    Timing(i32, i32),
-}
-
-/// The complete `wl_keyboard` v5 through v7 event schema.
-fn keyboard_message(message: &Message) -> Result<KeyboardMessage> {
-    let mut cursor = Cursor::new(&message.payload);
-    let event = match message.opcode {
-        0 => KeyboardMessage::Map(cursor.u32()?, cursor.u32()?),
-        1 => {
-            let serial = cursor.u32()?;
-            let surface = cursor.u32()?;
-            let bytes = cursor.u32()?;
-            if bytes % 4 != 0 || bytes > 768 * 4 {
-                return Err("keyboard enter array budget".into());
-            }
-            let mut keys = Vec::with_capacity(bytes as usize / 4);
-            for _ in 0..bytes / 4 {
-                keys.push(cursor.u32()?);
-            }
-            KeyboardMessage::Enter(serial, surface, keys)
-        }
-        2 => {
-            cursor.u32()?;
-            KeyboardMessage::Leave(cursor.u32()?)
-        }
-        3 => {
-            let serial = cursor.u32()?;
-            cursor.u32()?; // Server timestamps have an unrelated, wrapping epoch.
-            let key = cursor.u32()?;
-            let state = cursor.u32()?;
-            if state > 1 {
-                return Err("invalid keyboard state for v5-v7".into());
-            }
-            KeyboardMessage::Key(serial, key, state == 1)
-        }
-        4 => {
-            cursor.u32()?;
-            KeyboardMessage::Modifiers(Modifiers {
-                depressed: cursor.u32()?,
-                latched: cursor.u32()?,
-                locked: cursor.u32()?,
-                group: cursor.u32()?,
-            })
-        }
-        5 => KeyboardMessage::Timing(cursor.i32()?, cursor.i32()?),
-        _ => return Err("unknown keyboard event".into()),
-    };
-    cursor.finish()?;
-    Ok(event)
 }
 
 /// The keymap consumer UNSAFE.md, td-ui records: the one right of a

@@ -96,23 +96,30 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn u32(&mut self) -> Result<u32, String> {
-        let end = self
-            .offset
-            .checked_add(4)
-            .ok_or_else(|| self.error("Wayland cursor overflow"))?;
-        let raw = self
-            .bytes
-            .get(self.offset..end)
-            .and_then(|field| field.first_chunk::<4>())
-            .ok_or_else(|| self.error("truncated Wayland u32"))?;
-        let value = u32::from_ne_bytes(*raw);
-        self.offset = end;
-        Ok(value)
+        self.words(1)?
+            .first()
+            .copied()
+            .map(u32::from_ne_bytes)
+            .ok_or_else(|| self.error("truncated Wayland u32"))
     }
 
     pub fn i32(&mut self) -> Result<i32, String> {
         let value = self.u32()?;
         Ok(i32::from_ne_bytes(value.to_ne_bytes()))
+    }
+
+    /// Borrow complete native-endian words without alignment assumptions.
+    pub fn words(&mut self, count: usize) -> Result<&'a [[u8; 4]], String> {
+        let end = count
+            .checked_mul(4)
+            .and_then(|len| self.offset.checked_add(len))
+            .ok_or_else(|| self.error("Wayland word count overflow"))?;
+        let raw = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or_else(|| self.error("truncated Wayland u32"))?;
+        self.offset = end;
+        Ok(raw.as_chunks::<4>().0)
     }
 
     pub fn string(&mut self) -> Result<String, String> {
@@ -432,6 +439,18 @@ mod tests {
         assert!(body.string(&"x".repeat(data.len())).is_err());
         assert!(body.bytes.is_empty());
         assert!(body.message(5, 8).is_err());
+    }
+
+    #[test]
+    fn word_ranges_leave_the_cursor_on_the_same_field_on_error() {
+        let bytes = 123u32.to_ne_bytes();
+        let no = Alloc::new(0);
+        let mut cursor = Cursor::new_in(&no, &bytes);
+        assert_eq!(cursor.words(usize::MAX), Err(String::new()));
+        assert_eq!(cursor.words(2), Err(String::new()));
+        assert_eq!(cursor.u32(), Ok(123));
+        assert!(cursor.words(0).unwrap().is_empty());
+        cursor.finish().unwrap();
     }
 
     #[test]

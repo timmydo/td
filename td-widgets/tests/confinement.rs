@@ -191,7 +191,8 @@ mod test_fonts;"#;
         if name.starts_with("editor")
             || matches!(
                 name.as_str(),
-                "clipboard.rs"
+                "client.rs"
+                    | "clipboard.rs"
                     | "clipboard_text.rs"
                     | "data.rs"
                     | "control.rs"
@@ -259,6 +260,7 @@ mod test_fonts;"#;
         [
             "charts.rs",
             "chrome.rs",
+            "client.rs",
             "clipboard.rs",
             "clipboard_text.rs",
             "confirmations.rs",

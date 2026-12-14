@@ -4,7 +4,8 @@ use crate::keyboard::{Held, Keymap, Modifiers, Stroke};
 use td_alloc::{Alloc, Reservations};
 use td_std::prelude::*;
 
-const MAX_DOWN: usize = 768;
+/// Maximum snapshot length before deduplication and maximum distinct held keys.
+pub const MAX_DOWN: usize = 768;
 
 #[derive(Default)]
 pub struct Input {
@@ -44,11 +45,32 @@ impl Input {
         focused: bool,
         admission: &dyn Reservations,
     ) -> Result<(), String> {
+        self.set_focus(keys, focused, admission, core::convert::identity)
+    }
+
+    /// Install a native-endian focus snapshot straight into the held-key buffer.
+    pub fn focus_words_in(
+        &mut self,
+        admission: &dyn Reservations,
+        keys: &[[u8; 4]],
+    ) -> Result<(), String> {
+        self.set_focus(keys, true, admission, u32::from_ne_bytes)
+    }
+
+    fn set_focus<T: Copy>(
+        &mut self,
+        keys: &[T],
+        focused: bool,
+        admission: &dyn Reservations,
+        decode: fn(T) -> u32,
+    ) -> Result<(), String> {
         if keys.len() > MAX_DOWN {
-            return Err("held-key budget".into());
+            return Err(td_alloc::string_in(admission, "held-key budget").unwrap_or_default());
         }
         td_alloc::resize_in(admission, &mut self.down, keys.len(), 0).map_err(|_| String::new())?;
-        self.down.copy_from_slice(keys);
+        for (key, raw) in self.down.iter_mut().zip(keys) {
+            *key = decode(*raw);
+        }
         self.down.sort_unstable();
         self.down.dedup();
         self.cancel_repeat();
@@ -168,6 +190,28 @@ mod tests {
         assert_eq!(input.down, [u32::MAX]);
         input.focus_in(&[42], true, &deny).unwrap();
         assert_eq!(input.down, [42]);
+    }
+
+    #[test]
+    fn borrowed_snapshot_reuses_storage_and_refuses_before_changing_state() {
+        let mut input = Input::default();
+        let keys = [u32::MAX, 7, 7, 0x1234].map(u32::to_ne_bytes);
+        let no = Alloc::new(0);
+        assert_eq!(input.focus_words_in(&no, &keys), Err(String::new()));
+        assert!(!input.focused);
+        input.focus_words_in(&Alloc::new(1), &keys).unwrap();
+        assert_eq!(input.down, [7, 0x1234, u32::MAX]);
+        assert!(input.focused);
+        input.modifiers(Modifiers::default());
+        assert_eq!(
+            input.focus_words_in(&no, &[[0; 4]; MAX_DOWN + 1]),
+            Err(String::new())
+        );
+        assert!(input.synchronized);
+        assert_eq!(input.down, [7, 0x1234, u32::MAX]);
+        input.focus_words_in(&no, &[9u32.to_ne_bytes()]).unwrap();
+        assert!(!input.synchronized);
+        assert_eq!(input.down, [9]);
     }
 
     #[test]
