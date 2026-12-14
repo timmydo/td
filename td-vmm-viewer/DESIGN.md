@@ -1,0 +1,57 @@
+# td-vmm-viewer
+
+This host program opens a Wayland window on an already running td-vmm.
+It needs the three private sockets described in `td-vmm/DESIGN.md`.
+Build it with
+
+```sh
+cargo build --frozen --release --manifest-path td-vmm-viewer/Cargo.toml
+```
+
+Give the monitor `--screen "$dir/screen" --keyboard "$dir/keys"
+--pointer "$dir/tablet"`, where `dir` is an absolute path to a private
+mode-0700 directory. Once the three sockets exist, run
+
+```sh
+td-vmm-viewer/target/release/td-vmm-viewer "$dir/screen" "$dir/keys" "$dir/tablet"
+```
+
+The launcher owns the guest and the directory. Closing the window
+detaches. Removing or closing the screen listener ends the viewer.
+All three sockets must belong to that guest. Use one input source at
+a time. Root and the current user are trusted namespace writers.
+
+## Display
+
+The capture thread checks the screen socket on every connection and
+stops at a change of device or inode. It takes at most one capture
+at a time with a two-second connect and read deadline and waits 40 ms
+between captures. The reader accepts the monitor's exact P6 header,
+up to 2048 columns and 1,048,576 pixels, and requires EOF after the
+RGB bytes. Empty EOF is the firmware's unavailable mode. It blanks
+the window until scanout resumes.
+
+Two fixed buffers and their handoff share a 7 MiB allowance. Under
+a mutex the reader swaps in the latest complete changed image and wakes
+the Wayland loop. td-ui owns the window and its separate raster and
+presentation storage. The picture is centered and scaled to fit, with
+black bars outside it. Each output pixel samples the nearest source
+pixel, including both edges when the drawn axis has at least two pixels.
+
+## Input
+
+Connected datagram sockets carry physical AT keyboard and absolute
+tablet input. New presses require a displayed image. Keys use evdev
+positions, including modifiers and the extended navigation keys.
+The guest chooses its layout. Repeat uses the host keymap and timing.
+Shortcuts intercepted by the host compositor stay on the host.
+There is no clipboard exchange or input grab.
+
+The tablet maps clicks through the displayed image's sampling transform.
+It forwards left and right buttons and up to eight vertical wheel steps
+per frame. A release outside the picture uses the last position.
+Pointer leave releases buttons. Keyboard focus loss, display loss
+and window shutdown release forwarded keys and buttons while the
+sockets are writable. A failed input send during the session
+ends the viewer with an error. Final releases are best effort on
+devices that have not already failed.

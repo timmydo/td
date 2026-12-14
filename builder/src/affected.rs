@@ -7988,6 +7988,7 @@ mod tests {
                 "td-ui",
                 "td-vm",
                 "td-vm-guest",
+                "td-vmm-viewer",
                 "td-web",
                 "td-widgets"
             ]
@@ -11252,12 +11253,14 @@ mod tests {
                 "td-update",
                 "td-vm",
                 "td-vm-guest",
+                "td-vmm-viewer",
                 "td-web",
                 "td-widgets"
             ]
         );
         // td-agent's, td-photo's, td-mail's, td-pass's, td-pinentry's and
-        // td-web's native cases make their commands three, as td-setup's are;
+        // td-web's native cases make their commands three, as do those for
+        // td-setup and td-vmm-viewer.
         // td-dua, td-news, td-review, td-software and td-term, toolkit
         // consumers with no native case, add two each.
         // td-crypto's test-only P-256 oracle is td-fido's, which reads no
@@ -11286,7 +11289,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 92 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 95 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11331,6 +11334,7 @@ mod tests {
                 "td-update",
                 "td-vm",
                 "td-vm-guest",
+                "td-vmm-viewer",
                 "td-web",
                 "td-widgets"
             ]
@@ -11380,6 +11384,7 @@ mod tests {
                 "td-update",
                 "td-vm",
                 "td-vm-guest",
+                "td-vmm-viewer",
                 "td-web",
                 "td-widgets"
             ]
