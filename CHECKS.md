@@ -365,6 +365,13 @@ readers also include test-only and prose readers, and readers no recipe
 builds at all. A scope none of whose crates any recipe reads runs every
 check and says so.
 
+No distribution recipe reads `td-db`, `td-db-types`, `td-db-client`,
+`td-db-plan`, `td-db-server`, `td-mta-schema` or `td-mta-pg2db`.
+Changes confined to these crates select the host Cargo preflight with
+workspace checks and the affected readers, including Forge when it
+reads the changed database code. Other paths in the same change still
+select their usual gates. The PostgreSQL conversion oracle runs on main.
+
 A file under `builder/src/`, or `builder/Cargo.toml`, runs the
 builder/recipes/engine workspace legs, not every crate's, unless it is
 part of how crate legs are built or checked or runs code only they

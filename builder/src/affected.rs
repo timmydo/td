@@ -1512,9 +1512,23 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // td-mta has no distribution recipe or downstream consumer. Its portable
-    // musl qualification is separate from distribution recipe checks.
-    if p.starts_with("td-mta/") && !p.contains("..") {
+    // No recipe stages the mail server, its converter or the database
+    // crates they share with Forge. Cargo still follows their readers.
+    if !p.contains("..")
+        && p.split_once('/').is_some_and(|(name, _)| {
+            matches!(
+                name,
+                "td-mta"
+                    | "td-mta-schema"
+                    | "td-mta-pg2db"
+                    | "td-db"
+                    | "td-db-types"
+                    | "td-db-client"
+                    | "td-db-plan"
+                    | "td-db-server"
+            )
+        })
+    {
         sel.add_preflight("cargo-test");
         return;
     }
@@ -12126,6 +12140,12 @@ mod tests {
                 "td_forge",
                 "td-git/",
                 "td_git",
+                "td-db",
+                "td_db",
+                "td-mta-schema",
+                "td_mta_schema",
+                "td-mta-pg2db",
+                "td_mta_pg2db",
             ] {
                 assert!(
                     !text.contains(spelling),
@@ -12135,8 +12155,70 @@ mod tests {
             }
         }
         let staged = std::fs::read_to_string(root.join("seed/local-source-roster.txt")).unwrap();
-        for name in ["td-pinentry", "td-forge", "td-git"] {
+        for name in [
+            "td-pinentry",
+            "td-forge",
+            "td-git",
+            "td-db",
+            "td-mta-schema",
+            "td-mta-pg2db",
+        ] {
             assert!(!staged.contains(name), "{name} now enters a recipe closure");
+        }
+    }
+
+    #[test]
+    fn database_edits_keep_workspace_and_host_readers() {
+        let root = repo_root();
+        if !root.join("td-db-types/Cargo.toml").is_file() {
+            return;
+        }
+        for path in [
+            "td-db/src/lib.rs",
+            "td-db-types/Cargo.toml",
+            "td-db-plan/Cargo.lock",
+            "td-db-client/src/lib.rs",
+            "td-db-server/src/lib.rs",
+            "td-mta-schema/statements.tdb",
+            "td-mta-pg2db/tests/postgres.rs",
+        ] {
+            let selection = compute_selection(&root, &[path.into()]);
+            assert_eq!(selection.preflights, ["cargo-test"], "{path}");
+            assert!(
+                selection.targets.is_empty(),
+                "{path}: {:?}",
+                selection.targets
+            );
+        }
+        let commands = cargo_test_cmds(&root, &["td-db-types/Cargo.toml".into()]).unwrap();
+        let mut crates: Vec<_> = commands
+            .iter()
+            .filter_map(|c| cmd_manifest_crate(c))
+            .collect();
+        crates.sort_unstable();
+        crates.dedup();
+        assert_eq!(
+            crates,
+            [
+                "td-db",
+                "td-db-client",
+                "td-db-plan",
+                "td-db-server",
+                "td-db-types",
+                "td-forge",
+                "td-mta-pg2db",
+                "td-mta-schema",
+            ]
+        );
+        assert!(commands.iter().any(|c| c.contains("--workspace")));
+        assert!(commands.iter().any(|c| is_format_check(c)));
+        for other in [
+            "td-db-extra/src/lib.rs",
+            "td-db/../td-web/src/lib.rs",
+            "td-web/src/lib.rs",
+        ] {
+            let mixed = compute_selection(&root, &["td-db/src/lib.rs".into(), other.into()]);
+            assert!(mixed.targets.iter().any(|t| t == "check"), "{other}");
         }
     }
 
