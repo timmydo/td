@@ -6,12 +6,12 @@ use crate::wire::Message;
 use td_std::string::String;
 
 /// A binding outlives device release to drain the retired device's offers.
-pub struct Binding {
+struct Binding {
     global: u32,
     manager: u32,
-    pub device: Option<u32>,
+    device: Option<u32>,
     source: Option<u32>,
-    pub offers: Offers,
+    offers: Offers,
 }
 
 #[derive(Default)]
@@ -69,14 +69,14 @@ impl Selections {
         }
     }
 
-    pub fn get(&self, board: Board) -> Option<&Binding> {
+    fn get(&self, board: Board) -> Option<&Binding> {
         match board {
             Board::Clipboard => self.clipboard.as_ref(),
             Board::Primary => self.primary.as_ref(),
         }
     }
 
-    pub fn get_mut(&mut self, board: Board) -> Option<&mut Binding> {
+    fn get_mut(&mut self, board: Board) -> Option<&mut Binding> {
         self.pair(board).0.as_mut()
     }
 
@@ -89,6 +89,54 @@ impl Selections {
         [Board::Clipboard, Board::Primary]
             .into_iter()
             .find(|board| self.get(*board).is_some_and(|d| d.offers.get(id).is_some()))
+    }
+
+    pub fn offers(&self, board: Board) -> Option<&Offers> {
+        Some(&self.get(board)?.offers)
+    }
+
+    /// Keyboard focus loss invalidates both selections in protocol order.
+    pub fn clear_in<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for board in [Board::Clipboard, Board::Primary] {
+            self.apply_in(
+                admission,
+                objects,
+                board,
+                DeviceAction::Select(0),
+                &mut send,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Clear offers first. The inert binding remains to drain late events.
+    pub fn release_in<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        board: Board,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.apply_in(
+            admission,
+            objects,
+            board,
+            DeviceAction::Select(0),
+            &mut send,
+        )?;
+        self.withdraw_in(admission, objects, board, &mut send)?;
+        if let Some(device) = self.get_mut(board).and_then(|d| d.device.take()) {
+            send(device, board.release(), &[])?;
+            objects
+                .retire(device)
+                .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        }
+        Ok(())
     }
 
     pub fn source(&self, board: Board) -> Option<u32> {
@@ -144,7 +192,7 @@ impl Selections {
 
     /// Apply the decoder's disposition. A null selection also clears a
     /// board on focus loss, including a board that was never bound.
-    pub fn apply_in<T: Tag>(
+    fn apply_in<T: Tag>(
         &mut self,
         admission: &dyn td_alloc::Reservations,
         objects: &mut Objects<T>,
@@ -252,12 +300,15 @@ impl Selections {
             .map_err(|_| String::new())
     }
 
-    pub fn device_in(
+    /// Return whether the consumer should receive a selection change.
+    pub fn device_in<T: Tag>(
         &mut self,
         admission: &(dyn td_alloc::Reservations + Sync),
+        objects: &mut Objects<T>,
         board: Board,
         message: &Message,
-    ) -> Result<DeviceAction, String> {
+        send: impl FnMut(u32, u16, &[u32]) -> Result<(), String>,
+    ) -> Result<bool, String> {
         let (data, other) = self.pair(board);
         let data = data.as_mut().ok_or_else(|| {
             td_alloc::format_in(
@@ -266,13 +317,16 @@ impl Selections {
             )
             .unwrap_or_default()
         })?;
-        board.route_device_in(
+        let action = board.route_device_in(
             admission,
             message,
             data.device,
             &mut data.offers,
             other.as_mut().map(|d| &mut d.offers),
-        )
+        )?;
+        let selected = matches!(action, DeviceAction::Select(_));
+        self.apply_in(admission, objects, board, action, send)?;
+        Ok(selected)
     }
 }
 
@@ -320,6 +374,53 @@ mod tests {
             )
             .unwrap();
         (selections, objects)
+    }
+
+    #[test]
+    fn release_drains_late_offers_after_the_source_and_device_are_gone() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        for (board, device) in [(Board::Clipboard, 12), (Board::Primary, 14)] {
+            let (mut selections, mut objects) = bound();
+            let source = selections
+                .publish_in(&storage, &mut objects, board, 2, |_| Ok(()))
+                .unwrap();
+            let mut sent = td_std::vec::Vec::new();
+            let mut send = |id, op, words: &[u32]| {
+                sent.push((id, op, words.first().copied()));
+                Ok(())
+            };
+            let offer = |id: u32| Message {
+                object: device,
+                opcode: 0,
+                payload: id.to_ne_bytes().to_vec(),
+            };
+            let first = 0xff00_0000;
+            assert!(!selections
+                .device_in(&storage, &mut objects, board, &offer(first), &mut send)
+                .unwrap());
+            selections
+                .release_in(&storage, &mut objects, board, &mut send)
+                .unwrap();
+            assert_eq!(selections.active_manager(board), None);
+            assert_eq!(selections.source(board), None);
+            assert_eq!(objects.get(device), Some(Kind::RetiredDataDevice(board)));
+            assert!(!selections
+                .device_in(&storage, &mut objects, board, &offer(first + 1), &mut send)
+                .unwrap());
+            selections
+                .release_in(&storage, &mut objects, board, &mut send)
+                .unwrap();
+            assert_eq!(
+                sent,
+                [
+                    (first, board.destroy_offer(), None),
+                    (DISPLAY, 0, Some(16)),
+                    (source, board.destroy_source(), None),
+                    (device, board.release(), None),
+                    (first + 1, board.destroy_offer(), None),
+                ]
+            );
+        }
     }
 
     #[test]

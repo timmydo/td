@@ -8,7 +8,7 @@
 //! and `handle` hands their events back untouched. Errors are strings, as
 //! the transport's are.
 
-use crate::data::{Board, DeviceAction, Offer, SourceAction};
+use crate::data::{Board, Offer, SourceAction};
 use crate::keyboard::{Keymap, Stroke};
 use crate::pointer;
 use crate::repeat::Input;
@@ -629,17 +629,13 @@ impl<T: Tag> Client<T> {
     }
 
     fn live(&self, board: Board) -> bool {
-        self.selections
-            .get(board)
-            .is_some_and(|d| d.device.is_some())
+        self.selections.active_manager(board).is_some()
     }
 
     /// The seat's selection: the server offer to receive from, kept while
     /// focus lasts, or nothing.
     pub fn selection(&self) -> Option<u32> {
-        self.selections
-            .get(Board::Clipboard)
-            .and_then(|d| d.offers.selection())
+        self.selections.offers(Board::Clipboard)?.selection()
     }
 
     /// The selection's supported text MIME in the spelling it was
@@ -657,13 +653,17 @@ impl<T: Tag> Client<T> {
     /// The selection's supported picture MIME in the spelling it was
     /// announced with, PNG preferred; none when it announced neither.
     pub fn selection_image_mime(&self) -> Option<&str> {
-        let data = self.selections.get(Board::Clipboard)?;
-        data.offers.selected().and_then(Offer::image_mime)
+        self.selections
+            .offers(Board::Clipboard)?
+            .selected()
+            .and_then(Offer::image_mime)
     }
 
     fn mime(&self, board: Board) -> Option<&str> {
-        let data = self.selections.get(board)?;
-        data.offers.selected().and_then(Offer::mime)
+        self.selections
+            .offers(board)?
+            .selected()
+            .and_then(Offer::mime)
     }
 
     /// The live source, whose text the consumer keeps, until `Cancelled`
@@ -694,20 +694,15 @@ impl<T: Tag> Client<T> {
     /// picture MIME, over `endpoint`; the MIME asked for.
     pub fn receive_image(&mut self, endpoint: &File) -> Result<String> {
         let board = Board::Clipboard;
-        let (offer, body, mime) = board.image_request_in(
-            &EVENT_STORAGE,
-            self.selections.get(board).map(|d| &d.offers),
-        )?;
+        let (offer, body, mime) =
+            board.image_request_in(&EVENT_STORAGE, self.selections.offers(board))?;
         self.connection
             .send(offer, board.receive(), body, Some(endpoint))?;
         Ok(mime)
     }
 
     fn receive_text(&mut self, board: Board, endpoint: &File) -> Result<()> {
-        let (offer, body) = board.text_request_in(
-            &EVENT_STORAGE,
-            self.selections.get(board).map(|d| &d.offers),
-        )?;
+        let (offer, body) = board.text_request_in(&EVENT_STORAGE, self.selections.offers(board))?;
         self.connection
             .send(offer, board.receive(), body, Some(endpoint))
     }
@@ -753,37 +748,20 @@ impl<T: Tag> Client<T> {
         )
     }
 
-    fn apply_offers(&mut self, board: Board, action: DeviceAction) -> Result<()> {
-        self.selections.apply_in(
+    fn clear_selections(&mut self) -> Result<()> {
+        self.selections
+            .clear_in(&EVENT_STORAGE, &mut self.objects, |id, opcode, words| {
+                self.connection.words(id, opcode, words)
+            })
+    }
+
+    fn release_data(&mut self, board: Board) -> Result<()> {
+        self.selections.release_in(
             &EVENT_STORAGE,
             &mut self.objects,
             board,
-            action,
             |id, opcode, words| self.connection.words(id, opcode, words),
         )
-    }
-
-    /// Focus loss invalidates both selections: every offer is retired.
-    fn clear_selections(&mut self) -> Result<()> {
-        self.clear_selection(Board::Clipboard)?;
-        self.clear_selection(Board::Primary)
-    }
-
-    fn clear_selection(&mut self, board: Board) -> Result<()> {
-        self.apply_offers(board, DeviceAction::Select(0))
-    }
-
-    /// Releases a board's device and its source; the manager stays inert,
-    /// and the offers still drain.
-    fn release_data(&mut self, board: Board) -> Result<()> {
-        self.clear_selection(board)?;
-        self.withdraw(board)?;
-        let device = self.selections.get_mut(board).and_then(|d| d.device.take());
-        if let Some(device) = device {
-            self.connection.words(device, board.release(), &[])?;
-            self.retire(device)?;
-        }
-        Ok(())
     }
 
     /// A device's events, live or retired: an offer is recorded under the
@@ -791,9 +769,13 @@ impl<T: Tag> Client<T> {
     /// retires every other offer; a drag's offer is retired without
     /// accepting or finishing it and is never the selection.
     fn device_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let action = self.selections.device_in(&EVENT_STORAGE, board, message)?;
-        let selected = matches!(action, DeviceAction::Select(_));
-        self.apply_offers(board, action)?;
+        let selected = self.selections.device_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            board,
+            message,
+            |id, opcode, words| self.connection.words(id, opcode, words),
+        )?;
         Ok(if selected {
             outcome(board, ClipboardEvent::Selection)
         } else {

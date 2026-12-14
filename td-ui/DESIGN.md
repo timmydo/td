@@ -2034,7 +2034,10 @@ and the packed RGB body from the original XRGB storage.
   from a complete keyboard event. Its `KeyboardState` owns focus, repeat
   and modifier transitions. A complete keymap event consumes one right
   even on a retired keyboard. Only the live keyboard calls the host
-  reader. The host clears both selections on focus loss.
+  reader. On focus loss the host calls `Selections::clear_in` to
+  clear the clipboard then the primary selection. Device release in
+  `Selections` clears offers and withdraws the live source before the
+  device destructor. The binding stays available for late offers.
   `Input::focus_words_in` decodes the words
   directly into the held-key buffer after admitting its growth.
   `keymap_in` validates the wire format and advertised size before
