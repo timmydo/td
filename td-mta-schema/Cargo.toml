@@ -22,6 +22,14 @@ gate-test-args = "-- --test-threads=4"
 # trusted root's `/` and `/tmp` are mode 1777.
 trusted-test-root = "private"
 
+# Run the full log ring and load tests with optimized database code.
+# Keep local schema and fixture edits cheap to rebuild and debug.
+[profile.test]
+opt-level = 1
+
+[profile.test.package.td-mta-schema]
+opt-level = 0
+
 [dev-dependencies]
 td-alloc = { path = "../td-alloc" }
 td-db = { path = "../td-db" }
