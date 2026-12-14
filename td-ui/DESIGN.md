@@ -1423,6 +1423,13 @@ expiry or a full consumer queue close the connection without a
 guaranteed error frame. Successful output closes after its one complete
 frame, without waiting for the peer to close.
 
+The worker's stop flag and each connection's liveness token share a
+fallible td-alloc budget with no additional byte cap. A token stays
+charged until both the connection and any job release it. Refusing a
+token closes that incoming stream and pauses acceptance for this turn.
+Existing connections still advance. The thread and channel internals
+remain host allocations.
+
 Eight typed jobs fit in the consumer's queue; submission is nonblocking
 and a full/disconnected queue closes that connection. Each job has a
 one-element response channel and a liveness token combining the

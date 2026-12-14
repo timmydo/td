@@ -8,9 +8,9 @@ use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Instant;
+use td_alloc::{Budget, BudgetShared};
 use td_encoding::control::worker::{Attempt, Connections, Response, Session, IO_BYTES};
 use td_encoding::control::OwnedFrame;
 use td_widgets::control_worker::{next_live, poll_interval, respond_in, Live, DEADLINE};
@@ -23,7 +23,7 @@ pub use td_encoding::control::worker::CONNECTIONS;
 #[derive(Debug)]
 pub struct Job<R> {
     request: R,
-    live: Arc<Live<Instant>>,
+    live: BudgetShared<Live<Instant>>,
     reply: Option<SyncSender<OwnedFrame>>,
     worker: Thread,
 }
@@ -76,7 +76,7 @@ impl<R> Drop for Job<R> {
 #[derive(Debug)]
 pub struct Worker<R> {
     requests: Receiver<Job<R>>,
-    stop: Arc<AtomicBool>,
+    stop: BudgetShared<AtomicBool>,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -95,11 +95,23 @@ impl<R: Parse> Worker<R> {
         socket: Socket,
         provide: impl FnMut(usize) -> Option<Vec<u8>> + Send + 'static,
     ) -> io::Result<Self> {
+        let budget = Budget::new(usize::MAX).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        Self::start_in(budget, socket, provide)
+    }
+
+    fn start_in(
+        budget: Budget,
+        socket: Socket,
+        provide: impl FnMut(usize) -> Option<Vec<u8>> + Send + 'static,
+    ) -> io::Result<Self> {
+        let name = td_alloc::string_in(&budget, "td-ui-control")
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let stop = BudgetShared::new(&budget, AtomicBool::new(false))
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let stopping = stop.try_clone().map_err(|_| io::ErrorKind::OutOfMemory)?;
         let (sender, requests) = mpsc::sync_channel(CONNECTIONS);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
         let thread = thread::Builder::new()
-            .name("td-ui-control".into())
+            .name(name)
             .spawn(move || run(socket, sender, &stopping, provide))?;
         Ok(Self {
             requests,
@@ -150,20 +162,24 @@ impl<R> Drop for Worker<R> {
 
 struct Connection {
     stream: UnixStream,
-    live: Arc<Live<Instant>>,
+    live: BudgetShared<Live<Instant>>,
     session: Session<Receiver<OwnedFrame>>,
 }
 
 impl Connection {
-    fn new(stream: UnixStream, now: Instant) -> io::Result<Self> {
+    fn accept_in(budget: &Budget, stream: UnixStream, now: Instant) -> io::Result<Option<Self>> {
         let deadline = now
             .checked_add(DEADLINE)
             .ok_or_else(|| io::Error::other("control deadline overflow"))?;
-        Ok(Self {
+        // Refusal closes just the new stream and ends admission this turn.
+        let Ok(live) = BudgetShared::new(budget, Live::new(deadline)) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
             stream,
-            live: Arc::new(Live::new(deadline)),
+            live,
             session: Session::default(),
-        })
+        }))
     }
 
     fn step_with<R: Parse>(
@@ -183,10 +199,11 @@ impl Connection {
             |buf| attempt(reader.read(buf)),
             provide,
             |request| {
+                let live = self.live.try_clone().ok()?;
                 let (reply, response) = mpsc::sync_channel(1);
                 let job = Job {
                     request,
-                    live: Arc::clone(&self.live),
+                    live,
                     reply: Some(reply),
                     worker: thread::current(),
                 };
@@ -240,7 +257,7 @@ fn retry_accept(error: &io::Error) -> bool {
 fn run<R: Parse>(
     socket: Socket,
     requests: SyncSender<Job<R>>,
-    stop: &AtomicBool,
+    stop: &BudgetShared<AtomicBool>,
     mut provide: impl FnMut(usize) -> Option<Vec<u8>>,
 ) -> io::Result<()> {
     let mut connections = Connections::default();
@@ -248,7 +265,7 @@ fn run<R: Parse>(
     while !stop.load(Ordering::Relaxed) {
         connections.turn(
             || match socket.accept() {
-                Ok(stream) => Connection::new(stream, Instant::now()).map(Some),
+                Ok(stream) => Connection::accept_in(stop.budget(), stream, Instant::now()),
                 Err(error) if retry_accept(&error) => Ok(None),
                 Err(error) => Err(error),
             },
@@ -325,7 +342,13 @@ mod tests {
         let (server, peer) = UnixStream::pair().unwrap();
         server.set_nonblocking(true).unwrap();
         peer.set_nonblocking(true).unwrap();
-        (Connection::new(server, now).unwrap(), peer)
+        let budget = Budget::new(usize::MAX).unwrap();
+        (
+            Connection::accept_in(&budget, server, now)
+                .unwrap()
+                .unwrap(),
+            peer,
+        )
     }
 
     fn request(connection: &mut Connection, peer: &mut UnixStream, now: Instant) -> Job<Toy> {
@@ -333,6 +356,32 @@ mod tests {
         peer.write_all(&frame(b"1\t7\tstate").unwrap()).unwrap();
         assert!(connection.step(now, &mut [0; IO_BYTES], &tx));
         rx.try_recv().unwrap()
+    }
+
+    #[test]
+    fn a_refused_token_closes_only_the_new_stream_and_a_job_retains_its_charge() {
+        let now = Instant::now();
+        let budget = Budget::with_reservation_limit(usize::MAX, 1).unwrap();
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut active = Connection::accept_in(&budget, server, now)
+            .unwrap()
+            .unwrap();
+        let held = budget.used();
+        assert!(held > Budget::metadata_bytes());
+        let (second, mut refused) = UnixStream::pair().unwrap();
+        refused.set_nonblocking(true).unwrap();
+        assert!(Connection::accept_in(&budget, second, now)
+            .unwrap()
+            .is_none());
+        assert_eq!(refused.read(&mut [0]).unwrap(), 0);
+        let job = request(&mut active, &mut peer, now);
+        drop(active);
+        assert!(!job.is_live());
+        assert_eq!(budget.used(), held);
+        drop(job);
+        assert_eq!(budget.used(), Budget::metadata_bytes());
     }
 
     #[test]
@@ -503,7 +552,8 @@ mod tests {
         let (tx, requests) = mpsc::sync_channel::<Job<Toy>>(CONNECTIONS);
         let worker = Worker {
             requests,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: BudgetShared::new(&Budget::new(usize::MAX).unwrap(), AtomicBool::new(false))
+                .unwrap(),
             thread: None,
         };
         let mut connections = Vec::new();
@@ -522,7 +572,7 @@ mod tests {
         assert!(worker.try_request().unwrap().is_none());
         let (mut expired, mut peer) = connection(now);
         let mut job = request(&mut expired, &mut peer, now);
-        job.live = Arc::new(Live::new(now));
+        job.live = BudgetShared::new(job.live.budget(), Live::new(now)).unwrap();
         assert!(!job.is_live());
         assert!(!job.respond(b"late").unwrap());
         drop(tx);
@@ -546,6 +596,19 @@ mod tests {
             }
             assert!(Instant::now() < until, "worker request timeout");
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn startup_refusal_returns_the_socket_name_before_spawning() {
+        let dir = directory();
+        let path = dir.path().join("control");
+        for attempts in [0, 1] {
+            let budget = Budget::with_reservation_limit(usize::MAX, attempts).unwrap();
+            let socket = Socket::bind(&path).unwrap();
+            let result = Worker::<Toy>::start_in(budget, socket, |_| None);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+            assert!(!path.try_exists().unwrap());
         }
     }
 
@@ -859,7 +922,8 @@ mod tests {
         let (_sender, requests) = mpsc::sync_channel::<Job<Toy>>(CONNECTIONS);
         let worker = Worker {
             requests,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: BudgetShared::new(&Budget::new(usize::MAX).unwrap(), AtomicBool::new(false))
+                .unwrap(),
             thread: Some(thread::spawn(|| {
                 Err(io::Error::from(io::ErrorKind::PermissionDenied))
             })),
