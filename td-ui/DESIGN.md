@@ -3957,7 +3957,10 @@ face and theme files' reads are pinned with them), the `WAYLAND_SOCKET`
 removal and the named `WAYLAND_DISPLAY`.
 
 `viewer` opens PDFs for td-mail and td-web on a host (td-pdf/DESIGN.md
-§8.5). A document is a PDF by its declared type (`application/pdf`,
+§8.5). The no_std `td_widgets::viewer` checks document bytes and type,
+the viewer entry's supplied metadata and the child exit code. The host
+looks up the entry without following links and runs the viewer.
+A document is a PDF by its declared type (`application/pdf`,
 its type and subtype compared without case and its parameters ignored,
 or `application/octet-stream` with a name ending `.pdf`) and `%PDF-`
 in its first `HEAD` (1024) bytes together: a signature alone, in an

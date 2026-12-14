@@ -6,36 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-/// The viewer's program name, beside the program that runs it.
-pub const PROGRAM: &str = "td-pdf-view";
-
-/// How much of a document the PDF test reads: its first 1024 bytes.
-pub const HEAD: usize = 1024;
-
-/// The exit status td-pdf-view ends with when it refuses a document before
-/// any window (one that does not open, is encrypted, or is too large): the
-/// one ending for which `open_file` hands the file back to the program.
-pub const REFUSED: u8 = 2;
-
-/// Whether a document is a PDF: declared one (`declared`, the media type
-/// `application/pdf`, its type and subtype compared without case and its
-/// parameters ignored, or `application/octet-stream` with a `name`
-/// ending `.pdf`, without case), and holding `%PDF-` in its first
-/// `HEAD` bytes of `head`. Neither alone is enough: a signature in an
-/// HTML page or a text file never makes it one.
-pub fn is_pdf(declared: &str, name: Option<&str>, head: &[u8]) -> bool {
-    let essence = declared.split(';').next().unwrap_or("").trim();
-    let named_pdf = name.is_some_and(|name| {
-        name.len() >= 4
-            && name
-                .get(name.len() - 4..)
-                .is_some_and(|end| end.eq_ignore_ascii_case(".pdf"))
-    });
-    let typed = essence.eq_ignore_ascii_case("application/pdf")
-        || (essence.eq_ignore_ascii_case("application/octet-stream") && named_pdf);
-    let head = head.get(..head.len().min(HEAD)).unwrap_or(head);
-    typed && head.windows(5).any(|w| w == b"%PDF-")
-}
+pub use td_widgets::viewer::{is_pdf, HEAD, PROGRAM, REFUSED};
 
 /// The viewer beside this program's own file (`beside`), when the
 /// program is not on a `WAYLAND_SOCKET` descriptor: that is its own
@@ -64,8 +35,7 @@ pub fn beside(exe: &Path) -> Option<PathBuf> {
     // name any file the owner may run.
     let meta = std::fs::symlink_metadata(&viewer).ok()?;
     let mode = meta.permissions().mode();
-    let trusted = meta.uid() == owner && mode & 0o022 == 0;
-    (meta.is_file() && mode & 0o100 != 0 && trusted).then_some(viewer)
+    td_widgets::viewer::suitable(owner, meta.uid(), meta.is_file(), mode).then_some(viewer)
 }
 
 /// Why the viewer was not started.
@@ -122,7 +92,7 @@ pub fn open_file(
     let _ = std::thread::Builder::new().spawn(move || {
         if child
             .wait()
-            .is_ok_and(|status| status.code() == Some(i32::from(REFUSED)))
+            .is_ok_and(|status| td_widgets::viewer::refused(status.code()))
         {
             refused();
         }
@@ -143,30 +113,6 @@ pub fn open_stdin(viewer: &Path) -> Result<Child, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_pdf_is_declared_one_and_signed_so() {
-        let pdf = b"%PDF-1.7\n";
-        assert!(is_pdf("application/pdf", None, pdf));
-        assert!(is_pdf("Application/PDF; name=a.pdf", None, pdf));
-        assert!(is_pdf(" application/pdf ", None, pdf));
-        assert!(is_pdf("application/octet-stream", Some("A.PDF"), pdf));
-        // The signature anywhere in the first 1024 bytes, after junk.
-        let mut late = vec![b' '; 1000];
-        late.extend_from_slice(pdf);
-        assert!(is_pdf("application/pdf", None, &late));
-        // Not past them.
-        let mut later = vec![b' '; 1024];
-        later.extend_from_slice(pdf);
-        assert!(!is_pdf("application/pdf", None, &later));
-        // A signature alone is never enough, nor a type alone.
-        assert!(!is_pdf("text/html", None, pdf));
-        assert!(!is_pdf("text/plain", Some("a.pdf"), pdf));
-        assert!(!is_pdf("application/octet-stream", Some("a.txt"), pdf));
-        assert!(!is_pdf("application/octet-stream", None, pdf));
-        assert!(!is_pdf("application/pdf", None, b"<html>"));
-        assert!(!is_pdf("application/pdfx", None, pdf));
-    }
 
     #[test]
     fn the_viewer_is_started_without_the_programs_display_connection() {

@@ -63,6 +63,7 @@ mod tree_table_geometry;
 mod tree_table_model;
 mod tree_table_paint;
 pub mod typeface;
+pub mod viewer;
 pub mod vt;
 pub mod vt_keys;
 pub mod vt_render;

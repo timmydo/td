@@ -199,6 +199,7 @@ mod test_fonts;"#;
                     | "driven.rs"
                     | "messages.rs"
                     | "open.rs"
+                    | "viewer.rs"
                     | "outbox.rs"
                     | "pointer.rs"
                     | "present.rs"
@@ -313,6 +314,7 @@ mod test_fonts;"#;
             "tree_table_model.rs",
             "tree_table_paint.rs",
             "typeface.rs",
+            "viewer.rs",
             "vt.rs",
             "vt_keys.rs",
             "vt_render.rs",
