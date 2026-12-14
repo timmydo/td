@@ -1453,24 +1453,19 @@ impl<T: Tag> Client<T> {
                         td_alloc::string_in(&admission, "frame size").unwrap_or_default()
                     }
                 })?;
-        let stride = width * 4;
         let buffer = reusable.and_then(|index| self.buffers.get(index));
         let file = fresh
             .as_ref()
             .or_else(|| buffer.map(|b| &b.file))
             .ok_or("buffer slot")?;
-        let mut written = Ok(());
-        for run in painted.stale_rows(buffer.and_then(|b| b.holds)) {
-            let start = run.start * stride;
-            let rows = painted
-                .pixels
-                .get(start..run.end * stride)
-                .ok_or("raster rows")?;
-            written = write_pixels(file, rows, start as u64, "write Wayland frame");
-            if written.is_err() {
-                break;
-            }
-        }
+        let written = painted
+            .write_stale(buffer.and_then(|b| b.holds), |offset, rows| {
+                write_pixels(file, rows, offset, "write Wayland frame")
+            })
+            .map_err(|error| match error {
+                td_draw::UpdateError::Raster => PoolError::Other("raster rows"),
+                td_draw::UpdateError::Write(error) => error,
+            });
         let frame = painted.frame;
         let bands = painted.bands;
         if let Err(error) = written {

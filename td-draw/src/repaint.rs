@@ -28,9 +28,39 @@ pub struct Painted<'a> {
     pub pixels: &'a [u8],
     pub bands: Option<Vec<Range<usize>>>,
     rows: &'a [u64],
+    stride: usize,
+}
+
+/// A malformed raster is rejected before any writes. A sink error
+/// may have left a prefix in the backing store.
+#[derive(Debug, Eq, PartialEq)]
+pub enum UpdateError<E> {
+    Raster,
+    Write(E),
 }
 
 impl Painted<'_> {
+    /// Supply tight four-byte pixel runs at their byte offsets. The
+    /// backing store must forget its frame after any failed update.
+    pub fn write_stale<E>(
+        &self,
+        held: Option<u64>,
+        mut write: impl FnMut(u64, &[u8]) -> Result<(), E>,
+    ) -> Result<(), UpdateError<E>> {
+        if self.pixels.len() != self.rows.len() * self.stride {
+            return Err(UpdateError::Raster);
+        }
+        for run in self.stale_rows(held) {
+            let offset = run.start * self.stride;
+            let bytes = self
+                .pixels
+                .get(offset..run.end * self.stride)
+                .ok_or(UpdateError::Raster)?;
+            write(offset as u64, bytes).map_err(UpdateError::Write)?;
+        }
+        Ok(())
+    }
+
     /// Maximal runs to update in a buffer holding an older frame from
     /// this raster. A fresh buffer needs every row.
     pub fn stale_rows(&self, held: Option<u64>) -> impl Iterator<Item = Range<usize>> + '_ {
@@ -108,6 +138,7 @@ impl Repaint {
             bands,
             pixels: &self.pixels,
             rows: &self.rows,
+            stride: surface.width * 4,
         })
     }
 }
@@ -120,6 +151,45 @@ mod tests {
 
     fn surface(height: usize) -> Surface {
         Surface::new(3, height, Default::default()).unwrap()
+    }
+
+    #[test]
+    fn byte_runs_use_the_original_stride_and_stop_at_the_first_failure() {
+        let mut raster = Repaint::default();
+        let budget = Alloc::new(2);
+        let frame = raster
+            .paint_in(&budget, surface(8), |_, _| Ok::<_, ()>(Changed::All))
+            .unwrap()
+            .frame;
+        let mut painted = raster
+            .paint_in(&budget, surface(8), |_, _| {
+                Ok::<_, ()>(Changed::Rows(vec![1..3, 4..5, 7..8]))
+            })
+            .unwrap();
+        let mut seen = Vec::new();
+        let result = painted.write_stale(Some(frame), |offset, bytes| {
+            seen.push((offset, bytes.len()));
+            if offset == 48 {
+                Err("full")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result, Err(UpdateError::Write("full")));
+        assert_eq!(seen, [(12, 24), (48, 12)]);
+        seen.clear();
+        painted
+            .write_stale(None, |offset, bytes| {
+                seen.push((offset, bytes.len()));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(seen, [(0, 96)]);
+        painted.pixels = &[];
+        assert_eq!(
+            painted.write_stale(None, |_, _| Err("unexpected write")),
+            Err(UpdateError::Raster)
+        );
     }
 
     #[test]

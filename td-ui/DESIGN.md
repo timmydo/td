@@ -1856,7 +1856,9 @@ and the packed RGB body from the original XRGB storage.
   into the buffer's file: whole when the file holds no frame (new, or
   zeroed by a scrub), otherwise only the pixel rows changed since the
   frame it holds, by the client's count of frames and the frame each
-  row last changed in. The no_std `Geometry` keeps window dimensions in
+  row last changed in. The no_std `td_draw::Painted` supplies stale byte
+  runs at the original raster stride. A failed write invalidates both
+  the repaint and the backing buffer’s frame. The no_std `Geometry` keeps window dimensions in
   surface coordinates and emits damage in buffer pixels, then requests
   the callback before committing. It damages the rows the paint answered,
   one row when it answered none, or the whole buffer. A paint that fails
