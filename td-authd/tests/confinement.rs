@@ -1236,11 +1236,13 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // The only two accounts td-app runs as: an application's, by the UID
     // its admission or an install's allocation selected, and the compiled
     // runtime account.
-    assert_eq!(cache.matches("\n    td_app(").count(), 2);
-    assert!(cache.contains("    td_app(&format!(\"tda{uid}\"), &arguments)\n"));
-    assert!(cache.contains("    td_app(RUNTIME_ACCOUNT, &arguments)\n"));
+    assert_eq!(cache.matches("td_app_command(").count(), 3);
+    assert!(cache.contains("    td_app_command(&format!(\"tda{uid}\"), &arguments)\n"));
+    assert!(cache.contains(
+        "let mut command = td_app_command(RUNTIME_ACCOUNT, &[\"runtime\", word, name]);\n    command.args(flags);"
+    ));
+    assert_eq!(cache.matches(".args(").count(), 3);
     assert!(cache.contains("let mut arguments = vec![word, name];"));
-    assert!(cache.contains("let mut arguments = vec![\"runtime\", word, runtime.name];"));
     assert_eq!(cache.matches(".spawn(").count(), 1);
     assert_eq!(cache.matches(".env_clear()").count(), 1);
     assert_eq!(cache.matches(".stdin(Stdio::null())").count(), 1);
@@ -1271,7 +1273,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         "crate::launch::require_operation_startup()",
         // An application the image ships is admitted and has no cache.
         "crate::application::admitted_uid(admission, &request.name)?",
-        "operate(&mut System(admission), &request, source, deadline)",
+        "operate(\n        admission,\n        &mut System(admission),\n        &request,\n        source,\n        deadline,",
     ]
     .map(|call| application.find(call).unwrap());
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
@@ -1285,6 +1287,10 @@ fn the_production_source_and_raw_boundary_are_closed() {
         "Some(_) => host.admitted_uid(&request.name)?,",
         "None => return Err(format!(\"{} is not installed\", request.name)),",
         "host.td_app(",
+        "runtime_command(source.runtime.name, RuntimeVerb::Update)",
+        "host.td_app(command(), false, deadline, &what)?;",
+        "if let Some(driver) = source.driver()",
+        "runtime_command(driver.name, RuntimeVerb::Update)",
     ]
     .map(|call| operation.find(call).unwrap());
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?}");
@@ -1962,7 +1968,7 @@ const LOGIN_STATE_FINGERPRINT: u64 = 0x10b1af1d87d02b94;
 const SHARED_LOGIN_STATE_FINGERPRINT: u64 = 0xdd45f7b51b1271d8;
 const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
-const CACHE_FINGERPRINT: u64 = 0x7a89543a2b70237c;
+const CACHE_FINGERPRINT: u64 = 0x9088d4cbbbc3ec2d;
 const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
 const LAUNCH_FINGERPRINT: u64 = 0x07d37fc369aaaa6c;
 const MAIN_FINGERPRINT: u64 = 0xa59ae134f9e404f7;

@@ -222,6 +222,24 @@ pub fn flathub_source(name: &str) -> Option<FlathubSource> {
         .copied()
 }
 
+impl FlathubSource {
+    /// Only a Firefox install or update requests the Platform's driver.
+    pub fn driver(self) -> Option<GlExtension> {
+        if Some(self) == flathub_source("firefox") {
+            gl_extension(self.runtime)
+        } else {
+            None
+        }
+    }
+
+    /// Refs to warm and snapshot for the guest's install.
+    pub fn install_refs(self) -> impl Iterator<Item = &'static str> {
+        [self.runtime.exact_ref, self.application]
+            .into_iter()
+            .chain(self.driver().map(|driver| driver.exact_ref))
+    }
+}
+
 /// Where a spec's trees come from. A `/td/store` runtime path takes both
 /// from the store and carries no `source=`; any other `runtime=` must be the
 /// declaration's runtime ref beside `source=` its app ref: the application
@@ -1327,6 +1345,23 @@ mod tests {
         let sdk = flathub_runtime("freedesktop-sdk-25-08").unwrap();
         assert_eq!(sdk.exact_ref, "runtime/org.freedesktop.Sdk/x86_64/25.08");
         assert!(FLATHUB_SOURCES.iter().all(|source| source.runtime != sdk));
+    }
+
+    #[test]
+    fn only_firefox_adds_the_platform_driver_to_the_feed() {
+        let firefox = flathub_source("firefox").unwrap();
+        let platform = firefox.runtime.exact_ref;
+        assert!(firefox.install_refs().eq([
+            platform,
+            firefox.application,
+            "runtime/org.freedesktop.Platform.GL.default/x86_64/25.08"
+        ]));
+        let sibling = FlathubSource {
+            name: "photo",
+            application: "app/org.example.Photo/x86_64/stable",
+            ..firefox
+        };
+        assert!(sibling.install_refs().eq([platform, sibling.application]));
     }
 
     #[test]

@@ -2095,9 +2095,6 @@ fn export(
         remove_tree(&work)?;
     }
     private_dir(&work)?;
-    let deadline = Instant::now()
-        .checked_add(RESOLVE_TIME)
-        .ok_or("resolve deadline overflows")?;
     // The graphs this export may remove later: those it recorded before
     // and those it creates now. A graph already in the store, such as one
     // another export placed, is never its own.
@@ -2122,7 +2119,7 @@ fn export(
     };
     let mut resolved = Vec::with_capacity(refs.len());
     for &exact_ref in refs {
-        let candidate = resolve(admission, &work, exact_ref, &[], now, deadline)?;
+        let candidate = resolve(admission, &work, exact_ref, &[], now, deadline()?)?;
         let commit = Checksum::from_hex(&candidate.admitted.commit)?;
         let spec = AcquireSpec::parse(
             admission.repository,
@@ -2259,7 +2256,7 @@ pub(crate) fn export_to(store: &Path) -> Result<Vec<String>, String> {
     };
     let mut refs: Vec<&str> = flathub_app::FLATHUB_SOURCES
         .iter()
-        .flat_map(|source| [source.application, source.runtime.exact_ref])
+        .flat_map(|source| source.install_refs())
         .collect();
     refs.sort_unstable();
     refs.dedup();

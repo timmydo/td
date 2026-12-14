@@ -203,7 +203,8 @@ are the only ways anything runs as the account (td-authd/DESIGN.md).
 The same account owns the separate GL.default extension store for the
 25.08 Platform. Only td-app's runtime verbs recognize the extension
 name. It cannot supply a workspace runtime or appear in the runtime
-roster. Neither root operation requests the extension yet.
+roster. Only Firefox's `application-cache` install and update request
+it, as the runtime account, after the Platform and Firefox succeed.
 
 Each runtime keeps its `current` and `previous` generations and any
 generation a running launch or an application's validation holds

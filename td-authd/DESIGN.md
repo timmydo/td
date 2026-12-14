@@ -1799,7 +1799,21 @@ runtime account, `/bin/td-login exec-service-as td-runtimes --
 runtime's td name, and the application's only once that succeeds, since
 td-app validates the application against the runtime store's `current`
 (`applications/updates.md#flathub-applications`); a failed runtime check
-fails the operation with td-app's diagnostic. An application's `remove`
+fails the operation with td-app's diagnostic.
+
+For Firefox alone, after both checks succeed, root runs the same
+runtime update command as `td-runtimes` with the compiled GL.default
+store name. This applies on every machine. A failure in this last
+step leaves both earlier publications in place. The direct boot
+service logs the helper cause and then the fixed diagnostic. Software
+retains only the last line as the operation failure. It says Firefox
+is installed, the graphics driver update failed and Check now retries.
+If allocating that line fails the helper cause remains the last line.
+The driver has no separate request or status entry. A standalone
+runtime operation cannot select it. Removing Firefox or its Platform
+leaves the driver store in place.
+
+An application's `remove`
 keeps its shared runtime: workspaces may still need it. Only explicit
 `runtime-cache remove` removes it, after checking every declared
 application that uses it: a registry, policy, admission or status that
@@ -1813,7 +1827,7 @@ generation. A root operation outside that dispatcher can still race the
 check, so a concurrent external install may fail until retried; runtime
 leases keep running launches intact.
 Every one of these runs
-through one command builder (`td_app`), the credential drop into exactly
+through one command builder (`td_app_command`), the credential drop into exactly
 an admitted or allocated `tdaUID` or the compiled `td-runtimes`, and one
 spawn. The environment is cleared, the working directory is `/` and stdin is null;
 td-login supplies the account's home, its other identity variables and
@@ -1826,12 +1840,12 @@ record's name has the registry grammar, so root's own `kind=image`
 record exists for every registry name. For the other verbs stdout is
 null and stderr the socket; root keeps only its last 512 bytes, and on a
 failed exit reports the last line as printable ASCII in its own
-diagnostic. A failed `status` reports only td-app's exit. Either failure
+diagnostic, except for the fixed driver failure above. A failed
+`status` reports only td-app's exit. Either failure
 exits 1; success of a verb other than `status` prints nothing.
 
 Each operation is bounded, every td-app run it makes sharing the bound:
-an hour for `install` and `update`, a download of about a gigabyte on a
-slow link and the validator over it, ten minutes for `remove` and
+an hour for `install` and `update`, including the driver, ten minutes for `remove` and
 `delete-data`, and 60 seconds for `status`, whose deploy-size walk runs
 on every poll. At the bound root kills and reaps td-app; td-app's cache
 lock and generation leases make a killed run safe to repeat. The bound
@@ -5198,7 +5212,8 @@ generation's and a cancelled unlock's), the three fixed `umount` runs,
 and, through the bounded inspection launcher, the power request, the
 revocation's `console-login-state` and its `td-svc` clients. td-app's
 cache operations and td-software's requests give their last line
-unquoted, as the refusal's reason, a quotation mark kept. A last line
+unquoted, as the refusal's reason, a quotation mark kept. The final
+Firefox driver check uses the fixed reason above instead. A last line
 that is Rust's panic note says only that it panicked, since the message
 above it may quote what the process held. The launcher's other helpers
 keep a tail that no text quotes yet, since root reports their outcome

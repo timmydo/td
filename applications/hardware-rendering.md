@@ -429,10 +429,13 @@ The extension is a separate class of foreign payload under
 `TRUST.md`'s "Foreign application payloads". td-app's runtime verbs
 admit the driver and record the exact Platform commit used for its ELF
 check. A Platform change requires a fresh check even when the driver
-commit stays the same. The jail has the lease, mount and profile paths
-below. No root operation requests the driver and the render-node grant
-is still unavailable, so launches use the software profile. The driver
-is never a recipe input, and no td process loads it.
+commit stays the same. Firefox's Install and Check now request the
+driver on every machine after the Platform and Firefox succeed. A driver
+failure leaves both updated and reaches Software through the existing
+operation error. Launch never fetches it. The jail has the lease, mount
+and profile paths below. The render-node grant is still unavailable,
+so launches use the software profile. The driver is never a recipe
+input, and no td process loads it.
 
 **Mounts.** td-jail holds the extension's current generation just as
 it holds the Platform. Its recorded Platform row must equal the one

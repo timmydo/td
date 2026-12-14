@@ -1,7 +1,7 @@
 //! Serve the warmed, signed application refs on a private guest-to-guest link.
 use super::super::{
     build_kernel,
-    native_console::{error, fd_path, FD_PATH_BYTES},
+    native_console::{context, error, fd_path, FD_PATH_BYTES},
     native_server::{child, Guest},
     *,
 };
@@ -202,61 +202,62 @@ fn disk(admission: &Alloc, mkfs: &Path, root: &Path) -> Result<PathBuf, String> 
     const HEADS: &str = "flathub/refs/heads/";
     let mut ref_storage = [0; HEADS.len() + td_engine::flathub_app::MAX_REF_BYTES];
     let mut side_storage = [0; td_engine::flathub_app::MAX_REF_BYTES + ".sha256".len()];
-    for source in td_engine::flathub_app::FLATHUB_SOURCES {
-        for name in [source.application, source.runtime.exact_ref] {
-            let path = allocation::format_into(&mut ref_storage, format_args!("{HEADS}{name}"))
+    let mut stage = |name: &str| -> Result<(), String> {
+        let path = allocation::format_into(&mut ref_storage, format_args!("{HEADS}{name}"))
+            .map_err(|_| String::new())?;
+        let dest = child(admission, &tree, path)?;
+        if dest.exists() {
+            return Ok(());
+        }
+        let dest_parent = dest.parent().ok_or("invalid feed ref")?;
+        directory(admission, dest_parent)?;
+        let rel = Path::new(path);
+        let parent = pinned_dir(admission, &store, rel.parent().ok_or("invalid ref parent")?)?;
+        let mut directory_path = [0; FD_PATH_BYTES];
+        let src = fd_path(&parent, &mut directory_path)?;
+        let leaf = rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("invalid ref leaf")?;
+        let _published_ref = publication_lock(admission, src)?;
+        let mut input = [0; 66];
+        let mut data = regular(admission, &child(admission, src, leaf)?)?.take(66);
+        let mut cursor = std::io::Cursor::new(&mut input[..]);
+        let size = std::io::copy(&mut data, &mut cursor)
+            .map_err(|e| error(admission, "read application ref", e))? as usize;
+        let raw = input.get(..size).ok_or("invalid feed ref length")?;
+        let id = std::str::from_utf8(raw.strip_suffix(b"\n").unwrap_or(raw))
+            .map_err(|e| error(admission, "parse application ref", e))?;
+        if !td_engine::flathub_app::valid_hex64(id) {
+            return Err(error(admission, "application feed", "invalid commit"));
+        }
+        let mut object_buffer = [0; "ostree//objects".len() + 64];
+        let object_dir =
+            allocation::format_into(&mut object_buffer, format_args!("ostree/{id}/objects"))
                 .map_err(|_| String::new())?;
-            let dest = child(admission, &tree, path)?;
-            if dest.exists() {
-                continue;
-            }
-            let dest_parent = dest.parent().ok_or("invalid feed ref")?;
-            directory(admission, dest_parent)?;
-            let rel = Path::new(path);
-            let parent = pinned_dir(admission, &store, rel.parent().ok_or("invalid ref parent")?)?;
-            let mut directory_path = [0; FD_PATH_BYTES];
-            let src = fd_path(&parent, &mut directory_path)?;
-            let leaf = rel
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("invalid ref leaf")?;
-            let _published_ref = publication_lock(admission, src)?;
-            let mut input = [0; 66];
-            let mut data = regular(admission, &child(admission, src, leaf)?)?.take(66);
-            let mut cursor = std::io::Cursor::new(&mut input[..]);
-            let size = std::io::copy(&mut data, &mut cursor)
-                .map_err(|e| error(admission, "read application ref", e))?
-                as usize;
-            let raw = input.get(..size).ok_or("invalid feed ref length")?;
-            let id = std::str::from_utf8(raw.strip_suffix(b"\n").unwrap_or(raw))
-                .map_err(|e| error(admission, "parse application ref", e))?;
-            if !td_engine::flathub_app::valid_hex64(id) {
-                return Err(error(admission, "application feed", "invalid commit"));
-            }
-            let mut object_buffer = [0; "ostree//objects".len() + 64];
-            let object_dir =
-                allocation::format_into(&mut object_buffer, format_args!("ostree/{id}/objects"))
-                    .map_err(|_| String::new())?;
-            let objects = child(admission, &tree, object_dir)?;
-            if !objects.exists() {
-                bytes = bytes
-                    .checked_add(object_tree(
-                        admission,
-                        &pinned_dir(admission, &store, Path::new(object_dir))?,
-                        &objects,
-                    )?)
-                    .ok_or("application feed size overflow")?;
-            }
-            let leaf_side =
-                allocation::format_into(&mut side_storage, format_args!("{leaf}.sha256"))
-                    .map_err(|_| String::new())?;
-            copy(
-                admission,
-                &child(admission, src, leaf_side)?,
-                &child(admission, dest_parent, leaf_side)?,
-                65,
-            )?;
-            fs::write(dest, raw).map_err(|e| error(admission, "stage application ref", e))?;
+        let objects = child(admission, &tree, object_dir)?;
+        if !objects.exists() {
+            bytes = bytes
+                .checked_add(object_tree(
+                    admission,
+                    &pinned_dir(admission, &store, Path::new(object_dir))?,
+                    &objects,
+                )?)
+                .ok_or("application feed size overflow")?;
+        }
+        let leaf_side = allocation::format_into(&mut side_storage, format_args!("{leaf}.sha256"))
+            .map_err(|_| String::new())?;
+        copy(
+            admission,
+            &child(admission, src, leaf_side)?,
+            &child(admission, dest_parent, leaf_side)?,
+            65,
+        )?;
+        fs::write(dest, raw).map_err(|e| error(admission, "stage application ref", e))
+    };
+    for source in td_engine::flathub_app::FLATHUB_SOURCES {
+        for name in source.install_refs() {
+            stage(name).map_err(|e| context(admission, name, e))?;
         }
     }
     let image = child(admission, root, "feed.btrfs")?;

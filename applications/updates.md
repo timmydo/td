@@ -1486,8 +1486,14 @@ an unchanged driver commit. Its status uses the runtime format and
 Platform's serving `current`. A driver launch must hold a shared lock
 on the driver's selection and compare the recorded Platform row with
 the Platform generation held for this application. The same collection
-rules protect the driver lease. Root operations do not request the
-driver yet and it has no entry in the runtime roster.
+rules protect the driver lease. The driver has no runtime roster entry.
+Only Firefox's install and update request it through root. On every
+machine, once the Platform and application checks succeed, root runs
+`td-app runtime update freedesktop-platform-25-08-gl-default --force`
+as the runtime account. Failure here leaves Firefox and its Platform
+updated and returns a driver failure through the application operation.
+Check now repeats all three checks. No removal through Software deletes
+the separate driver store.
 
 td-authd's `application-cache` operation is the root path to `update
 --force`, `remove`, `delete-data` and `status`, selecting the account
@@ -1690,7 +1696,8 @@ named to the guest by a `td.feed=` token beside the autotest one (an
 oracle runs no VM bridge to name it), which the deployment init writes
 to `/run/td-feed` for td-app to read when no VM bridge gave one: the
 integration tier's warm, `td-recipe-eval warm system-x86-64 --flathub`,
-runs `td-feed export flathub`, which resolves every declared ref against
+runs `td-feed export flathub`, which resolves each application's install
+refs (for Firefox, the Platform, application and GL.default) against
 Flathub under rules 1–2, fetches its graph, and publishes the graph, its
 detached metadata and last the ref into the feed, and the guest
 re-verifies everything, signature included, under all five rules before

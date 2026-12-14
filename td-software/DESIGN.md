@@ -269,7 +269,7 @@ which fetches nothing, for up to two minutes.
   no `current`. Every admission rule of
   `applications/updates.md#flathub-applications` applies unchanged,
   including the feed transport under the autotest token. The runtime's
-  separately polled status supplies progress during this first half.
+  separately polled status supplies progress during this first step.
 - **Update** is the same command on an installed account, and the only
   way an installed application updates. It replaced the launcher's
   per-application UPDATE row and the daily check beside a launch, and
@@ -277,6 +277,14 @@ which fetches nothing, for up to two minutes.
   update NAME --force` is the one update form, and every one asks.
   td-software offers "Check now" per application and shows `checked`;
   it schedules nothing in the background.
+- For Firefox, **Install** and **Check now** also check GL.default as
+  the runtime account after the Platform and Firefox succeed, on every
+  machine. During this step the operation stays active without a
+  separate driver progress record or catalog entry. A driver failure
+  appears in the existing operation error with a reminder to retry
+  through Check now. Firefox remains installed and the launcher follows
+  its `current` as usual. Removing Firefox or the Platform keeps the
+  driver store. Launch still fetches nothing.
 - **Remove** is a new td-app verb. It clears `current` and `previous`,
   and collects every generation, deploy and object graph that no launch
   holds. Held generations follow
@@ -601,7 +609,7 @@ can be installed at every commit.
    td-software's window: a GUI-driven install would need the screen
    oracles' input path for a second program, and the request it would
    make is exactly this one. Because Firefox is installed by then, the
-   install is a check that finds both refs where they are; the oracles'
+   install checks the same three refs again. The oracles'
    first install, through the same operation, is `firefox-fetch`'s.
    `DEFAULT_BOOT_TIMEOUT_SECS` grows by the stage's 120 seconds.
 

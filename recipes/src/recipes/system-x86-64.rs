@@ -1816,7 +1816,7 @@ mod svc_timeouts {
     /// headroom for a slow guest.
     pub const DMABUF_EVIDENCE: u32 = 240;
     /// td-software's install of an installed Firefox, through the control
-    /// socket and root: a check against the host's feed that finds both
+    /// socket and root: a check against the host's feed that finds all three
     /// refs where they are, polled a second at a time.
     pub const SOFTWARE_EVIDENCE: u32 = 120;
     /// A directory made as the human, then grant-request's bounded

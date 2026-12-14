@@ -9,17 +9,16 @@ use crate::flathub_app::{
     self, CacheStatus, FlathubRuntime, FlathubSource, RuntimeStatus, Status, RUNTIME_ACCOUNT,
 };
 use crate::stderr_tail;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// An install or update's bound: resolving the runtime's ref and then the
-/// application's and, when either moved, downloading and materializing a
-/// runtime or application of about a gigabyte on a slow link, then the
-/// dynamic validator over both.
+/// One bound covers the Platform, application and any driver check.
 const CHECK_TIME: Duration = Duration::from_secs(3600);
+const DRIVER_FAILURE: &str =
+    "Firefox is installed. Graphics driver update failed. Use Check now to retry.";
 /// Removing generations or an application's state, and a runtime no
 /// installed application names.
 const REMOVE_TIME: Duration = Duration::from_secs(600);
@@ -161,7 +160,7 @@ impl RuntimeRequest {
 /// The fixed credential drop into `account`, which runs td-app with the
 /// account's own home and nothing of root's: an admitted application's
 /// account, or the runtime account.
-fn td_app(account: &str, arguments: &[&str]) -> Command {
+fn td_app_command(account: &str, arguments: &[&str]) -> Command {
     let mut command = Command::new("/bin/td-login");
     command
         .args(["exec-service-as", account, "--", "/bin/td-app"])
@@ -174,15 +173,15 @@ fn application_command(uid: u32, verb: Verb, name: &str) -> Command {
     let (word, flags) = verb.td_app();
     let mut arguments = vec![word, name];
     arguments.extend_from_slice(flags);
-    td_app(&format!("tda{uid}"), &arguments)
+    td_app_command(&format!("tda{uid}"), &arguments)
 }
 
-/// td-app's runtime `verb` for `runtime`, as the runtime account.
-fn runtime_command(runtime: FlathubRuntime, verb: RuntimeVerb) -> Command {
+/// The compiled name of a runtime or its driver, as the runtime account.
+fn runtime_command(name: &'static str, verb: RuntimeVerb) -> Command {
     let (word, flags) = verb.td_app();
-    let mut arguments = vec!["runtime", word, runtime.name];
-    arguments.extend_from_slice(flags);
-    td_app(RUNTIME_ACCOUNT, &arguments)
+    let mut command = td_app_command(RUNTIME_ACCOUNT, &["runtime", word, name]);
+    command.args(flags);
+    command
 }
 
 struct Guard(Child);
@@ -396,7 +395,13 @@ pub(crate) fn run(
     let deadline = Instant::now()
         .checked_add(request.verb.lifetime())
         .ok_or("application cache deadline overflow")?;
-    operate(&mut System(admission), &request, source, deadline)
+    operate(
+        admission,
+        &mut System(admission),
+        &request,
+        source,
+        deadline,
+    )
 }
 
 /// A Flathub application's operation. An install first allocates the
@@ -405,9 +410,11 @@ pub(crate) fn run(
 /// application with an account, and one without was never installed here.
 /// An install or update then runs the declared runtime's check, as the
 /// runtime account: the application is validated against the runtime
-/// store's `current`. A removal keeps the account and its home, and
+/// store's `current`. Firefox checks the driver last, after publishing
+/// the application. A removal keeps the account and its home, and
 /// keeps its runtime for workspaces until explicitly removed.
 fn operate(
+    admission: &dyn crate::allocation::Reservations,
     host: &mut impl Host,
     request: &Request,
     source: FlathubSource,
@@ -426,12 +433,29 @@ fn operate(
     match request.verb {
         Verb::Install | Verb::Update => {
             host.td_app(
-                runtime_command(source.runtime, RuntimeVerb::Update),
+                runtime_command(source.runtime.name, RuntimeVerb::Update),
                 false,
                 deadline,
                 &format!("runtime update {}", source.runtime.name),
             )?;
             host.td_app(command(), false, deadline, &what)?;
+            // Firefox is usable even if the separate driver check fails.
+            if let Some(driver) = source.driver() {
+                host.td_app(
+                    runtime_command(driver.name, RuntimeVerb::Update),
+                    false,
+                    deadline,
+                    "graphics driver update",
+                )
+                .map_err(|why| {
+                    // firefox-fetch logs both lines. Software keeps only the last.
+                    crate::allocation::string_in(admission, DRIVER_FAILURE)
+                        .inspect(|_| {
+                            let _ = writeln!(std::io::stderr().lock(), "td-authd: {why}");
+                        })
+                        .unwrap_or(why)
+                })?;
+            }
         }
         // Runtimes are shared with workspaces and are removed explicitly.
         Verb::Remove => {
@@ -485,7 +509,7 @@ fn operate_runtime(
     }
     let status = request.verb == RuntimeVerb::Status;
     let output = host.td_app(
-        runtime_command(runtime, request.verb),
+        runtime_command(runtime.name, request.verb),
         status,
         deadline,
         &what,
@@ -655,7 +679,7 @@ mod tests {
         ] {
             let request = RuntimeRequest::parse(&arguments(&[runtime.name, verb])).unwrap();
             assert_eq!(request.runtime, runtime);
-            let command = runtime_command(request.runtime, request.verb);
+            let command = runtime_command(request.runtime.name, request.verb);
             assert_eq!(command.get_program(), "/bin/td-login");
             let args: Vec<&str> = command.get_args().map(|s| s.to_str().unwrap()).collect();
             let mut wanted = vec![
@@ -677,6 +701,7 @@ mod tests {
             vec![runtime.name, "ready"],
             vec![runtime.name, "revalidate"],
             vec!["1000", runtime.name, "status"],
+            vec!["freedesktop-platform-25-08-gl-default", "update"],
         ] {
             assert!(RuntimeRequest::parse(&arguments(&bad)).is_err(), "{bad:?}");
         }
@@ -717,6 +742,7 @@ mod tests {
         account: fn(&str) -> Result<Option<u32>, String>,
         answer: fn(&[String]) -> Result<Vec<u8>, String>,
         runs: Vec<Vec<String>>,
+        deadlines: Vec<Instant>,
         admissions: usize,
     }
 
@@ -729,6 +755,7 @@ mod tests {
                 account: |_| Ok(Some(65536)),
                 answer,
                 runs: Vec::new(),
+                deadlines: Vec::new(),
                 admissions: 0,
             }
         }
@@ -739,9 +766,10 @@ mod tests {
             &mut self,
             command: Command,
             _status: bool,
-            _deadline: Instant,
+            deadline: Instant,
             _what: &str,
         ) -> Result<Vec<u8>, String> {
+            self.deadlines.push(deadline);
             assert_eq!(command.get_program(), "/bin/td-login");
             let args: Vec<String> = command
                 .get_args()
@@ -797,6 +825,8 @@ mod tests {
     }
 
     const RUNTIME_UPDATE: &str = "td-runtimes runtime update freedesktop-platform-25-08 --force";
+    const DRIVER_UPDATE: &str =
+        "td-runtimes runtime update freedesktop-platform-25-08-gl-default --force";
     const RUNTIME_REMOVE: &str = "td-runtimes runtime remove freedesktop-platform-25-08";
     const STATUS: &str = "tda65536 status firefox";
 
@@ -807,7 +837,8 @@ mod tests {
         };
         let source = flathub_app::flathub_source("firefox").unwrap();
         let far = Instant::now() + Duration::from_secs(60);
-        operate(host, &request, source, far)
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        operate(&admission, host, &request, source, far)
     }
 
     fn runtime_removal(host: &mut Script) -> Result<Vec<u8>, String> {
@@ -818,11 +849,7 @@ mod tests {
         operate_runtime(host, &request, Instant::now() + Duration::from_secs(60))
     }
 
-    /// An install or update checks the runtime before the application,
-    /// and the application's half runs only once the runtime's succeeded;
-    /// a removal removes the runtime only after the application's
-    /// removal succeeded, and then only because no other declaration
-    /// names it (only Firefox names its runtime today).
+    /// Only an explicit runtime removal touches the shared store on removal.
     #[test]
     fn the_runtime_comes_first_and_is_removed_only_explicitly() {
         for (verb, first) in [
@@ -832,7 +859,22 @@ mod tests {
             let mut host = Script::new(ok);
             operation(verb, &mut host).unwrap();
             let mut wanted = first.to_vec();
-            wanted.extend([RUNTIME_UPDATE, "tda65536 update firefox --force"]);
+            wanted.extend([
+                RUNTIME_UPDATE,
+                "tda65536 update firefox --force",
+                DRIVER_UPDATE,
+            ]);
+            assert_eq!(host.runs, runs(&wanted));
+            assert!(matches!(host.deadlines.as_slice(), [a, b, c] if a == b && b == c));
+            let mut host = Script::new(|run| match verb_of(run) {
+                "update" => Err("application failed".into()),
+                _ => Ok(Vec::new()),
+            });
+            assert_eq!(
+                operation(verb, &mut host).unwrap_err(),
+                "application failed"
+            );
+            wanted.pop();
             assert_eq!(host.runs, runs(&wanted));
             let mut host = Script::new(|run| match verb_of(run) {
                 "runtime" => Err("offline".into()),
@@ -875,6 +917,69 @@ mod tests {
             .map(|other| other.name)
             .collect();
         assert_eq!(others, ["firefox"]);
+    }
+
+    #[test]
+    fn sharing_a_platform_does_not_enable_driver_updates() {
+        let mut host = Script::new(ok);
+        let request = Request {
+            name: "photo".into(),
+            verb: Verb::Update,
+        };
+        let source = FlathubSource {
+            name: "photo",
+            application: "app/org.example.Photo/x86_64/stable",
+            ..flathub_app::flathub_source("firefox").unwrap()
+        };
+        let admission = crate::allocation::Alloc::new(0);
+        operate(&admission, &mut host, &request, source, Instant::now()).unwrap();
+        assert_eq!(
+            host.runs,
+            runs(&[RUNTIME_UPDATE, "tda65536 update photo --force"])
+        );
+    }
+
+    #[test]
+    fn driver_failure_keeps_firefox_and_check_now_retries() {
+        for verb in [Verb::Install, Verb::Update] {
+            let mut host = Script::new(|run| {
+                if run.join(" ") == DRIVER_UPDATE {
+                    return Err("download failed ".repeat(40));
+                }
+                Ok(Vec::new())
+            });
+            let reason = operation(verb, &mut host).unwrap_err();
+            assert!(reason.starts_with("Firefox is installed. Graphics driver update failed."));
+            assert!(reason.contains("Check now"));
+            assert!(reason.len() <= crate::software::REASON_BYTES);
+            let mut wanted = Vec::new();
+            if verb == Verb::Install {
+                wanted.push("allocate firefox");
+            }
+            let checks = [
+                RUNTIME_UPDATE,
+                "tda65536 update firefox --force",
+                DRIVER_UPDATE,
+            ];
+            wanted.extend(checks);
+            assert_eq!(host.runs, runs(&wanted));
+            let mut refused = Script::new(host.answer);
+            host.answer = ok;
+            operation(Verb::Update, &mut host).unwrap();
+            wanted.extend(checks);
+            assert_eq!(host.runs, runs(&wanted));
+            let request = Request {
+                name: "firefox".into(),
+                verb,
+            };
+            let source = flathub_app::flathub_source("firefox").unwrap();
+            let admission = crate::allocation::Alloc::new(0);
+            assert!(
+                operate(&admission, &mut refused, &request, source, Instant::now())
+                    .unwrap_err()
+                    .starts_with("download failed ")
+            );
+        }
     }
 
     fn record(current: bool, progress: bool) -> Vec<u8> {
@@ -1028,7 +1133,8 @@ mod tests {
             runs(&[
                 "allocate firefox",
                 RUNTIME_UPDATE,
-                "tda66560 update firefox --force"
+                "tda66560 update firefox --force",
+                DRIVER_UPDATE
             ])
         );
         assert_eq!(host.admissions, 0);
@@ -1049,7 +1155,8 @@ mod tests {
                 "tda66560 remove firefox",
                 "allocate firefox",
                 RUNTIME_UPDATE,
-                "tda66560 update firefox --force"
+                "tda66560 update firefox --force",
+                DRIVER_UPDATE
             ])
         );
     }

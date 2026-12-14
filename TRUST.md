@@ -146,7 +146,9 @@ dependencies must close against the extension and Platform together.
 It may enter only an application jail with an effective render-node
 grant. Workspaces cannot select it. No recipe, image or td process
 uses its libraries. Only the runtime account's updater accepts the
-driver store name. No root operation requests it or mounts its tree.
+driver store name. Root requests that update only as the last step of
+Firefox's explicit install or update, on every machine. Root never
+mounts its tree.
 
 The image asserts that a dynamic payload's `PT_INTERP` is absent from the
 image root, but this does not prove the bytes can execute only in a jail: an
