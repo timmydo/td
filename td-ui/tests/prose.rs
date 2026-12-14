@@ -1460,6 +1460,23 @@ fn faces_refuse_a_family_that_does_not_size_at_either_end_of_the_bound() {
     ] {
         let typeface = Typeface::new(bytes, None).unwrap();
         assert_eq!(faces().with_mono(&typeface).unwrap_err(), error);
+
+        let mut loaded = faces_with_mono();
+        let surface = Surface::new(400, 400, scale(1)).unwrap();
+        let draws = frame(&[(TextFamily::Mono, 20)]);
+        let before = painted(surface, Some(&mut loaded), &draws);
+        let original = loaded.data().mono().unwrap().styles().0.clone();
+        assert_eq!(loaded.pages_held(), 1);
+        assert_eq!(loaded.set_mono(&typeface), Err(error));
+        assert_eq!(loaded.data().mono().unwrap().styles().0, &original);
+        assert_eq!(loaded.pages_held(), 1);
+        assert_eq!(painted(surface, Some(&mut loaded), &draws), before);
+        assert_eq!(loaded.pages_made(), 1);
+
+        let replacement = Typeface::new(sans(), None).unwrap();
+        loaded.set_mono(&replacement).unwrap();
+        assert_eq!((loaded.pages_held(), loaded.pages_made()), (0, 0));
+        assert_eq!(loaded.data().mono().unwrap().styles().0.as_ref(), sans());
     }
 }
 

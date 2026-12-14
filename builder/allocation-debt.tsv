@@ -4040,7 +4040,6 @@ td-ui/src/control_socket.rs	allocating-conversion	5
 td-ui/src/control_socket.rs	allocation-macro	3
 td-ui/src/control_worker.rs	allocating-conversion	1
 td-ui/src/control_worker.rs	heap-owner	2
-td-ui/src/pinned_face.rs	unchecked-growth-or-clone	1
 td-ui/src/sys.rs	unchecked-growth-or-clone	1
 td-ui/src/wayland.rs	heap-owner	1
 td-ui/src/wayland.rs	unchecked-growth-or-clone	3

@@ -280,23 +280,19 @@ fn prose_with(
     mono: Option<&Typeface>,
     read: impl FnOnce() -> Result<Faces, String>,
 ) -> Option<Faces> {
-    let faces = pinned::load(face_file::wanted(setting), read, |why| {
+    let mut faces = pinned::load(face_file::wanted(setting), read, |why| {
         note_prose(program, why)
     })?;
-    let Some(mono) = mono else {
-        return Some(faces);
-    };
-    match faces.clone().with_mono(mono) {
-        Ok(faces) => Some(faces),
-        Err(why) => {
+    if let Some(mono) = mono {
+        if let Err(why) = faces.set_mono(mono) {
             let _ = writeln!(
                 std::io::stderr(),
                 "{program}: monospace face refused at a prose size ({why}); \
                  prose in it draws from the bitmap face"
             );
-            Some(faces)
         }
     }
+    Some(faces)
 }
 
 /// The one line a program whose prose draws on the cell for want of the

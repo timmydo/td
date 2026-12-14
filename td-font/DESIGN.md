@@ -274,6 +274,8 @@ one as the minimum zoom.
 monospace styles in shared byte slices. Every supplied style parses and
 each regular face admits the supported range of sizes. A raster can
 share its file handles, and a layout can borrow the same families.
+`FontData::set_mono` validates the incoming styles before replacing the
+monospace family. On failure the previous bytes remain available.
 
 The budgeted `prose::Metrics` cache retains at most 8192 selected glyph
 advances. A refused reservation continues with exact uncached lookup.

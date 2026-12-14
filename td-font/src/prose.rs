@@ -183,9 +183,15 @@ impl FontData {
     }
 
     pub fn with_mono(mut self, styles: impl Into<StyleBytes>) -> Result<Self, Error> {
+        self.set_mono(styles)?;
+        Ok(self)
+    }
+
+    /// Replace the monospace family only after every supplied style passes.
+    pub fn set_mono(&mut self, styles: impl Into<StyleBytes>) -> Result<(), Error> {
         let (regular, others) = styles.into();
         self.mono = Some(Styles::checked(regular, others).map_err(|(_, why)| why)?);
-        Ok(self)
+        Ok(())
     }
 }
 /// What the raster refuses: an argument outside its contract, or a size

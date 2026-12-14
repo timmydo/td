@@ -133,8 +133,16 @@ impl Faces {
         Ok(Self::from_data(FontData::from_families(sans, serif)))
     }
 
-    pub fn with_mono(self, typeface: &Typeface) -> Result<Self, Error> {
-        self.bytes.with_mono(typeface).map(Self::from_data)
+    pub fn with_mono(mut self, typeface: &Typeface) -> Result<Self, Error> {
+        self.set_mono(typeface)?;
+        Ok(self)
+    }
+
+    /// Replace the monospace styles, retaining the family and sized faces on refusal.
+    pub fn set_mono(&mut self, typeface: &Typeface) -> Result<(), Error> {
+        self.bytes.set_mono(typeface)?;
+        self.at = None;
+        Ok(())
     }
 
     /// Whether the monospace face is among them.

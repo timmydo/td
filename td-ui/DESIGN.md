@@ -521,7 +521,9 @@ to `PathBuf`, handles file I/O and owns the display connection.
   each, refused as a `Refused` naming the family, style and
   `sfnt::Error`; `with_mono`, the monospace face's styles shared from a
   `Typeface`, refused with the `sfnt::Error` of a style or size it
-  fails at; `has_mono`; `pages_held`, `pages_made` and `page_keys`,
+  fails at; `set_mono` for replacement in place with sized faces and
+  pages discarded only on success; `has_mono`;
+  `pages_held`, `pages_made` and `page_keys`,
   the pages of other sizes held and made and the keys they reset at; a
   clone shares the bytes and sizes its own
   faces), `Size` (`DEFAULT`, `new` refusing a size outside the bound,
@@ -5169,9 +5171,9 @@ family that does not size at the prose size at scales one and four, by
 family and style; the loader names the file. A missing or refused
 family is the whole set missing: the program says so once on standard
 error, naming `./install-fonts`, and its prose draws on the cell. The
-monospace typeface's style bytes are shared, not read again
-(`Faces::with_mono`); a monospace face refused at a prose size is
-said, and the faces keep without it. `bitmap` reads and says nothing. A
+loader shares the monospace typeface's style bytes through
+`Faces::set_mono`. If a prose size fails, it reports the failure and
+keeps the proportional faces. `bitmap` reads and says nothing. A
 host-packaged Noto found first is parsed under the same bounds and only
 changes the measurements and the glyphs (see "Delivery and trust
 position").
@@ -5346,8 +5348,8 @@ At the greatest size a page holds most of a Latin alphabet's 52
 letters, not all of them in Serif Bold; a heading that needs more resets
 its page as it draws, which costs time, not correctness. Covering the 52
 letters takes 1.8 to 2.2 ms at 192 and 0.2 ms at 16. `Faces::new` and
-`with_mono` refuse a family that does not size at `MIN_SIZE` and
-`MAX_SIZE`, beside the prose size at scales one and four.
+both monospace setters refuse a family that does not size at
+`MIN_SIZE` and `MAX_SIZE`, beside the prose size at scales one and four.
 
 `Metrics` measures at a size with `advance_at`, `width_at` and
 `line_at`; `advance`, `width` and `line` are those at `Size::DEFAULT`.
