@@ -1,22 +1,21 @@
 //! Private Linux x86-64 Unix socket publication. No worker or consumer access.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use td_widgets::control_socket::{
-    overflow_uid, status_uid, unambiguous_uid, RecordError, STATUS_BYTES, UID_BYTES,
+    overflow_uid, socket_name, status_uid, unambiguous_uid, DescriptorPath, RecordError,
+    PATH_BYTES, STATUS_BYTES, UID_BYTES,
 };
 
 const O_DIRECTORY: i32 = 0o200000;
 const O_NOFOLLOW: i32 = 0o400000;
 const O_PATH: i32 = 0o10000000;
-const PATH_BYTES: usize = 107;
-const NAME_BYTES: usize = 80;
 
 /// Owns the listener and pins both its parent and filesystem socket inode.
 /// Explicit close reports cleanup errors; Drop attempts the same check.
@@ -24,7 +23,7 @@ const NAME_BYTES: usize = 80;
 pub struct Socket {
     listener: UnixListener,
     parent: File,
-    name: OsString,
+    pinned_path: PinnedPath,
     node: File,
     cleanup: bool,
 }
@@ -41,30 +40,17 @@ impl Socket {
         uid: u32,
         before_check: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<Self> {
-        let raw = path.as_os_str().as_bytes();
-        let leaf = raw.rsplit(|b| *b == b'/').next().unwrap_or_default();
-        if !path.is_absolute()
-            || raw.len() > PATH_BYTES
-            || leaf.len() > NAME_BYTES
-            || raw.contains(&0)
-            || matches!(leaf, b"" | b"." | b"..")
-        {
-            return Err(invalid(
-                "control socket needs an absolute non-NUL path of at most 107 bytes and a basename of at most 80 bytes",
-            ));
-        }
-        let name = path
-            .file_name()
-            .ok_or_else(|| invalid("missing socket name"))?
-            .to_owned();
+        let name = socket_name(path.as_os_str().as_bytes()).ok_or_else(|| invalid(
+            "control socket needs an absolute non-NUL path of at most 107 bytes and a basename of at most 80 bytes",
+        ))?;
         let parent_path = path
             .parent()
             .ok_or_else(|| invalid("missing socket parent"))?;
         let parent = directory(parent_path, uid)?;
         let original_parent = parent.metadata()?;
         private_parent(&original_parent, uid)?;
-        let pinned_path = descriptor_path(&parent).join(&name);
-        if pinned_path.as_os_str().as_bytes().len() > PATH_BYTES {
+        let pinned_path = descriptor_path(&parent, Some(name))?;
+        if pinned_path.0.bytes().len() > PATH_BYTES {
             return Err(invalid(
                 "descriptor-pinned socket path exceeds Linux pathname limit",
             ));
@@ -98,12 +84,15 @@ impl Socket {
         let socket = Self {
             listener,
             parent,
-            name,
+            pinned_path,
             node,
             cleanup: true,
         };
         // The kernel procfs link addresses the pinned inode, not a renamed leaf.
-        fs::set_permissions(descriptor_path(&socket.node), Permissions::from_mode(0o600))?;
+        fs::set_permissions(
+            descriptor_path(&socket.node, None)?,
+            Permissions::from_mode(0o600),
+        )?;
         let metadata = socket.node.metadata()?;
         if metadata.mode() & 0o7777 != 0o600 || metadata.uid() != uid {
             return Err(io::Error::other(
@@ -137,7 +126,7 @@ impl Socket {
     }
 
     fn check_name(&self) -> io::Result<()> {
-        let named = fs::symlink_metadata(descriptor_path(&self.parent).join(&self.name))?;
+        let named = fs::symlink_metadata(&self.pinned_path)?;
         if !named.file_type().is_socket() || identity(&named) != identity(&self.node.metadata()?) {
             return Err(io::Error::other(
                 "control socket name no longer identifies the owned inode",
@@ -149,11 +138,11 @@ impl Socket {
     fn remove_named(&self) -> io::Result<()> {
         let result = self
             .check_name()
-            .and_then(|()| fs::remove_file(descriptor_path(&self.parent).join(&self.name)));
+            .and_then(|()| fs::remove_file(&self.pinned_path));
         match result {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // Distinguish an absent leaf from lost procfs descriptor access.
-                fs::metadata(descriptor_path(&self.parent)).map_err(|error| {
+                fs::metadata(descriptor_path(&self.parent, None)?).map_err(|error| {
                     io::Error::other(format!("control cleanup parent is unavailable: {error}"))
                 })?;
                 Ok(())
@@ -190,8 +179,19 @@ fn private_parent(metadata: &Metadata, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn descriptor_path(file: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+#[derive(Debug)]
+struct PinnedPath(DescriptorPath);
+
+impl AsRef<Path> for PinnedPath {
+    fn as_ref(&self) -> &Path {
+        Path::new(OsStr::from_bytes(self.0.bytes()))
+    }
+}
+
+fn descriptor_path(file: &File, child: Option<&[u8]>) -> io::Result<PinnedPath> {
+    DescriptorPath::new(file.as_raw_fd(), child)
+        .map(PinnedPath)
+        .ok_or_else(|| invalid("invalid control descriptor path"))
 }
 
 fn directory(path: &Path, uid: u32) -> io::Result<File> {
@@ -210,7 +210,7 @@ fn directory(path: &Path, uid: u32) -> io::Result<File> {
         match component {
             Component::RootDir => {}
             Component::Normal(name) => {
-                current = open(&descriptor_path(&current).join(name))?;
+                current = open(descriptor_path(&current, Some(name.as_bytes()))?.as_ref())?;
                 trusted_ancestor(&current.metadata()?, uid)?;
             }
             _ => {
@@ -284,7 +284,9 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::{symlink, DirBuilderExt};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use td_widgets::control_socket::NAME_BYTES;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
     struct Directory(PathBuf);

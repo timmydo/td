@@ -723,6 +723,9 @@ fn control_socket_publication_keeps_kernel_path_and_identity_checks_explicit() {
         .next()
         .unwrap();
     for pin in [
+        "const PATH_BYTES: usize = 107;",
+        "const NAME_BYTES: usize = 80;",
+        "/proc/self/fd/{fd}",
         "const STATUS_BYTES: usize = 64 * 1024;",
         "const UID_BYTES: usize = 11;",
         "bytes.len() > STATUS_BYTES",
@@ -738,8 +741,10 @@ fn control_socket_publication_keeps_kernel_path_and_identity_checks_explicit() {
         "const O_DIRECTORY: i32 = 0o200000;",
         "const O_NOFOLLOW: i32 = 0o400000;",
         "const O_PATH: i32 = 0o10000000;",
-        "const PATH_BYTES: usize = 107;",
-        "const NAME_BYTES: usize = 80;",
+        "socket_name(path.as_os_str().as_bytes())",
+        "descriptor_path(&parent, Some(name))?",
+        "fs::symlink_metadata(&self.pinned_path)",
+        "fs::remove_file(&self.pinned_path)",
         "filled_vec(admission, STATUS_BYTES + 1, 0)",
         "UnixListener::bind(&pinned_path)",
         "custom_flags(O_PATH | O_DIRECTORY | O_NOFOLLOW)",
@@ -752,7 +757,7 @@ fn control_socket_publication_keeps_kernel_path_and_identity_checks_explicit() {
         "unambiguous_uid(uid, overflow).map_err(record_error)",
         "Permissions::from_mode(0o600)",
         "identity(&named) != identity(&self.node.metadata()?)",
-        "fs::metadata(descriptor_path(&self.parent)).map_err",
+        "fs::metadata(descriptor_path(&self.parent, None)?).map_err",
         "control cleanup parent is unavailable",
         "trusted_ancestor(&current.metadata()?, uid)?",
         "metadata.uid() != uid && metadata.uid() != 0",

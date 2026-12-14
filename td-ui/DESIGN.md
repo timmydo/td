@@ -1260,7 +1260,10 @@ repeated separators have ordinary `Path` normalization; there is no shell
 expansion or canonicalization through symlinks. Non-UTF-8 names remain
 literal OS bytes. The basename cap keeps the internal descriptor-relative
 bind name within Linux's pathname socket limit independently of the
-current descriptor number.
+current descriptor number. The no_std `control_socket::socket_name`
+borrows the basename. `DescriptorPath` writes the descriptor number and
+optional component into inline storage. The host retains the bound
+path beside its open parent for identity checks and cleanup.
 
 The final parent must already exist, belong to the calling UID and have
 mode exactly 0700, including no special bits. The binder neither creates
