@@ -178,14 +178,15 @@ fn guard_netns_probe() -> Result<(), String> {
 /// A host with no toolchain to compile it is the loop's one provisioning gap
 /// (`Unprovisioned`, exit 69: nothing could run here); a toolchain that is
 /// present and fails is `Fatal`.
-fn provision_stage0(root: &Path) -> Result<(String, String), CheckError> {
+fn provision_stage0(root: &Path, cold: bool) -> Result<(String, String), CheckError> {
     let base = root.join(".td-build-cache/stage0");
     if let Some(other) = std::env::var_os("TD_STAGE0_BASE").filter(|v| !v.is_empty()) {
         if root.join(other) != base {
             return Err(fatal("check requires the worktree's .td-build-cache/stage0 for sandbox gates. Unset TD_STAGE0_BASE").into());
         }
     }
-    let cb = crate::stage0::stage0_place(root, &base).map_err(|e| stage0_place_error(&e))?;
+    let cb =
+        crate::stage0::stage0_for_check(root, &base, cold).map_err(|e| stage0_place_error(&e))?;
     let placed = Path::new(&cb)
         .file_name()
         .ok_or_else(|| fatal("stage0 placement returned a malformed store path"))?;
@@ -991,17 +992,17 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
             return Ok(0);
         }
         let provision = start(Phase::Provision);
-        let placed = crate::stage0::recipe_eval_place(&root, &eval_base);
+        let placed = crate::stage0::recipe_eval_for_check(&root, &eval_base);
         drop(provision);
         return integration_tier(&root, placed);
     }
     let provision = start(Phase::Provision);
     guard_netns_probe()?;
-    let (tb, stage0_canon) = provision_stage0(&root)?;
+    let (tb, stage0_canon) = provision_stage0(&root, plan.cold)?;
     let placed = if listing_only {
         String::new()
     } else {
-        crate::stage0::recipe_eval_place(&root, &eval_base).map_err(preparation_error)?
+        crate::stage0::recipe_eval_for_check(&root, &eval_base).map_err(preparation_error)?
     };
     drop(provision);
     let cold = if plan.cold {

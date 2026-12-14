@@ -90,7 +90,9 @@ rows from the outside in.
     that succeeded, including unmapped changes and the search limits.
   - `no_pass` means no standing pass in this host journal for the command.
 - Inside `targets_ms`, the hosted check reports provisioning of stage0
-  and the evaluator, host work in `preflight_ms`, warming inputs and computing the journal key, then
+  and the evaluator (`stage0_ms` and `evaluator_ms` within
+  `provision_ms`), host work in `preflight_ms`, warming inputs and
+  computing the journal key, then
   `gates_ms` for the sandbox. See the worktree's
   `.td-build-cache/gate-timing/run-*.log` for individual gate spans and
   the recipe-check history below for cache misses. Runs requesting the
@@ -102,6 +104,32 @@ These spans nest. Adding them counts work multiple times. Zero can mean
 a skipped phase or less than a millisecond. History is best effort and
 append-only. Missing or unwritable HOME, interruptions and a host request
 at its environment limit can leave incomplete groups. No check reads it.
+
+## Host tool placement
+
+`stage0_source` and `evaluator_source` report `local` for a worktree memo,
+`waited` for a memo found after taking the placement lock, `shared` for
+a copy from another check, `built` for a compile, `failed` for a placement
+error and an empty string for a skipped placement.
+
+On a local miss, the host check prelude can reuse the last successful
+static build of each tool in `~/.td/check-tools-v1`. Each slot has a
+single writer and at most one temporary file. This uses the same trusted
+user as the local build caches. HOME and the cache directories must
+be owned by the current user and deny group and world writes. Sharing
+requires a matching control-plane target and checkout-relative source
+digest, including repository and ancestor Cargo configurations. The
+release evaluator build starts with a cleared environment like stage0. The
+copy must match its SHA-256 and pass the static
+ELF check. Stage0 also needs existing lineage for the copied tree before
+it may execute. Each checkout retains its own store, database, binaries
+and memos. A cache miss falls back to the normal build. Standalone
+placement commands and `TD_CHECK_FULL` do not consult the shared slots.
+For `stage0-cold-start` both stage0 builds must come from this checkout.
+The warm baseline ignores shared slots and rebuilds any worktree memo
+whose origin is shared or unknown. This keeps toolchain and path
+differences out of the exact comparison. The evaluator can still reuse
+a shared build independently.
 
 # Reusing passes
 

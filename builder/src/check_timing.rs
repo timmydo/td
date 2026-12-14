@@ -33,6 +33,8 @@ struct Times {
     cargo_workers: Duration,
     targets: Duration,
     provision: Duration,
+    stage0: (Duration, &'static str),
+    evaluator: (Duration, &'static str),
     warm: Duration,
     gates: Duration,
     cargo_selected: usize,
@@ -85,6 +87,18 @@ impl Drop for Span {
     }
 }
 
+pub(crate) fn stage0(elapsed: Duration, source: &'static str) {
+    let mut times = TIMES.get();
+    times.stage0 = (elapsed, source);
+    TIMES.set(times);
+}
+
+pub(crate) fn recipe_eval(elapsed: Duration, source: &'static str) {
+    let mut times = TIMES.get();
+    times.evaluator = (elapsed, source);
+    TIMES.set(times);
+}
+
 pub(crate) fn cargo(selected: usize, reused: usize, key: Option<&str>, misses: Misses) {
     let mut times = TIMES.get();
     times.cargo_selected = selected;
@@ -134,6 +148,11 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
     ] {
         if !span.is_zero() {
             let _ = write!(out, " {label}={}ms", span.as_millis());
+        }
+    }
+    for (name, (elapsed, source)) in [("stage0", t.stage0), ("evaluator", t.evaluator)] {
+        if !source.is_empty() {
+            let _ = write!(out, " {name}={}ms({source})", elapsed.as_millis());
         }
     }
     if t.cargo_selected > 0 {
@@ -212,11 +231,13 @@ impl Row<'_> {
                  \"cargo_setup_ms\":{},\"cargo_workers_ms\":{},\"cargo_selected\":{},\"cargo_reused\":{},\
                 \"cargo_host\":\"{:016x}\",\"cargo_misses\":{{\"forced\":{},\"unavailable\":{},\
                 \"empty\":{},\"blocked\":{},\"no_pass\":{},\"not_compared\":{},\"affected\":{}}},\
+                \"stage0_ms\":{},\"stage0_source\":\"{}\",\"evaluator_ms\":{},\"evaluator_source\":\"{}\",\
                 \"targets_ms\":{},\"provision_ms\":{},\"warm_ms\":{},\"gates_ms\":{}}}\n",
                 self.id, self.at, self.verb, self.role, self.ok, self.elapsed.as_millis(),
                 t.forward.as_millis(), t.selection.as_millis(), t.preflight.as_millis(),
                 t.cargo_setup.as_millis(), t.cargo_workers.as_millis(), t.cargo_selected, t.cargo_reused,
                 t.host_key, m.forced, m.unavailable, m.empty, m.blocked, m.no_pass, m.not_compared, m.affected,
+                t.stage0.0.as_millis(), t.stage0.1, t.evaluator.0.as_millis(), t.evaluator.1,
                 t.targets.as_millis(), t.provision.as_millis(), t.warm.as_millis(), t.gates.as_millis(),
             ),
         ) else { return };
@@ -279,6 +300,8 @@ mod tests {
                 preflight: Duration::from_millis(50),
                 cargo_workers: Duration::from_millis(45),
                 cargo_selected: 12,
+                stage0: (Duration::from_millis(2), "shared"),
+                evaluator: (Duration::from_millis(3), "local"),
                 cargo_reused: 7,
                 host_key: 0xabc,
                 misses: Misses {
@@ -312,10 +335,20 @@ mod tests {
             rows[0].get("cargo_misses").unwrap().get("blocked"),
             Some(&Json::Num("5".into()))
         );
+        assert_eq!(
+            rows[0].get("stage0_source"),
+            Some(&Json::Str("shared".into()))
+        );
+        assert_eq!(
+            rows[0].get("evaluator_source"),
+            Some(&Json::Str("local".into()))
+        );
         assert_eq!(rows[1].get("ok"), Some(&Json::Bool(true)));
         assert_eq!(rows[0].get("run"), Some(&Json::Str(u128::MAX.to_string())));
         for (key, value) in [
             ("wall_ms", 60),
+            ("stage0_ms", 2),
+            ("evaluator_ms", 3),
             ("preflight_ms", 50),
             ("cargo_workers_ms", 45),
             ("cargo_selected", 12),

@@ -51,6 +51,8 @@
 //!   via its own `store-add-builder` — no guix-built td-builder anywhere.
 //!   Stale placements from earlier fingerprints are swept (#309).
 
+mod shared;
+use shared::{Slot, Tool};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -992,11 +994,24 @@ fn ensure_builder_lineage(db: &Path, cb: &str, source_fp: &str) -> Result<(), St
 
 /// A valid memo: the recorded fingerprint matches AND the placement + db are
 /// present and intact. Returns the memoized canonical store path.
+#[derive(Clone, Copy)]
+enum Stage0Use {
+    Standalone,
+    Check,
+    ColdBaseline,
+}
+
 /// The memo, or WHY it could not be reused. A miss costs a compile, which in the
 /// loop sandbox is not merely slow but impossible (no toolchain there), so the
 /// reason has to be legible — "unprovisioned" alone sends the reader looking for
 /// a missing toolchain when the real event is a memo that did not match.
-fn stage0_memo_hit(meta: &Path, fp: &str, store: &Path, db: &Path) -> Result<String, String> {
+fn stage0_memo_hit(
+    meta: &Path,
+    fp: &str,
+    store: &Path,
+    db: &Path,
+    usage: Stage0Use,
+) -> Result<String, String> {
     let text =
         std::fs::read_to_string(meta).map_err(|e| format!("no memo at {}: {e}", meta.display()))?;
     let mut lines = text.lines();
@@ -1014,6 +1029,10 @@ fn stage0_memo_hit(meta: &Path, fp: &str, store: &Path, db: &Path) -> Result<Str
         return Err(format!(
             "builder source fingerprint moved (memo {old_fp}, tree {fp})"
         ));
+    }
+    // The cold gate compares exact bytes, including host-specific symbols.
+    if matches!(usage, Stage0Use::ColdBaseline) && lines.next() != Some("built") {
+        return Err("cold comparison requires a worktree-built baseline".into());
     }
     let name = Path::new(cb)
         .file_name()
@@ -1039,7 +1058,13 @@ fn builder_paths(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
 /// Gate bodies only consume the placements prepared before entering the sandbox.
 pub(crate) fn prepared_builder(root: &Path, base: &Path) -> Result<String, String> {
     let (store, db, meta) = builder_paths(base);
-    stage0_memo_hit(&meta, &builder_source_fingerprint(root)?, &store, &db)
+    stage0_memo_hit(
+        &meta,
+        &builder_source_fingerprint(root)?,
+        &store,
+        &db,
+        Stage0Use::Standalone,
+    )
 }
 
 pub(crate) fn prepared_evaluator(root: &Path, base: &Path) -> Result<String, String> {
@@ -1181,6 +1206,23 @@ fn recipe_eval_memo_hit(meta: &Path, fp: &str) -> Result<String, String> {
 /// has none, by design — can reuse what the host prelude built. A MISS still
 /// needs a compiler, so only the prelude can serve one.
 pub(crate) fn recipe_eval_place(root: &Path, base: &Path) -> Result<String, String> {
+    recipe_eval_inner(root, base, false, &mut "")
+}
+
+pub(crate) fn recipe_eval_for_check(root: &Path, base: &Path) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    let mut source = "failed";
+    let result = recipe_eval_inner(root, base, true, &mut source);
+    crate::check_timing::recipe_eval(started.elapsed(), source);
+    result
+}
+
+fn recipe_eval_inner(
+    root: &Path,
+    base: &Path,
+    share: bool,
+    source: &mut &'static str,
+) -> Result<String, String> {
     let meta = base.join(".recipe-eval-meta");
     let fp = crate::tree_fingerprint(&recipe_eval_fp_roots(root)?)?;
 
@@ -1188,6 +1230,7 @@ pub(crate) fn recipe_eval_place(root: &Path, base: &Path) -> Result<String, Stri
     // lock wait).
     if let Ok(bin) = recipe_eval_memo_hit(&meta, &fp) {
         ensure_recipe_eval_sentinel(base, &bin)?;
+        *source = "local";
         return Ok(bin);
     }
 
@@ -1204,25 +1247,44 @@ pub(crate) fn recipe_eval_place(root: &Path, base: &Path) -> Result<String, Stri
     lock_file
         .lock()
         .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    let fp = crate::tree_fingerprint(&recipe_eval_fp_roots(root)?)?;
     let why = match recipe_eval_memo_hit(&meta, &fp) {
         Ok(bin) => {
             ensure_recipe_eval_sentinel(base, &bin)?;
+            *source = "waited";
             return Ok(bin);
         }
         Err(why) => why,
     };
-    eprintln!(
-        "td-builder: recipe-eval-place: rebuilding under {} — {why}",
-        base.display()
-    );
-
-    let built = build_recipe_eval(root, base, &ProvisionEnv::from_env(root))?;
+    let penv = ProvisionEnv::from_env(root);
+    let slot = share
+        .then(|| Slot::for_check(root, &penv, Tool::Evaluator))
+        .flatten();
+    let (built, how) = match slot.as_ref().and_then(|s| s.restore(base)) {
+        Some(path) => (path, "shared"),
+        None => {
+            eprintln!(
+                "td-builder: recipe-eval-place: rebuilding under {} — {why}",
+                base.display()
+            );
+            (build_recipe_eval(root, base, &penv)?, "built")
+        }
+    };
     let bin = built.to_str().ok_or("evaluator path is not UTF-8")?;
     let digest =
         crate::sha256::sha256_file(Path::new(bin)).map_err(|e| format!("sha256 {bin}: {e}"))?;
+    if crate::tree_fingerprint(&recipe_eval_fp_roots(root)?)? != fp
+        || slot.as_ref().is_some_and(|s| !s.matches(root, &penv))
+    {
+        return Err("evaluator inputs changed during placement".into());
+    }
     std::fs::write(&meta, format!("{fp}\n{bin}\n{digest}\n"))
         .map_err(|e| format!("write {}: {e}", meta.display()))?;
     ensure_recipe_eval_sentinel(base, bin)?;
+    if how == "built" {
+        let _ = slot.and_then(|s| s.publish(root, &penv, &built));
+    }
+    *source = how;
     Ok(bin.to_string())
 }
 
@@ -1268,6 +1330,7 @@ fn evaluator_cargo(
     let mut cargo = Command::new(cargo);
     let log_path = base.join("build.log");
     if release {
+        cargo.env_clear().env("HOME", &home);
         let log = std::fs::File::create(&log_path)
             .map_err(|error| format!("create evaluator log {}: {error}", log_path.display()))?;
         let stderr = log
@@ -1280,7 +1343,12 @@ fn evaluator_cargo(
     } else {
         cargo.arg("test").stderr(Stdio::inherit());
     }
-    let separator = if penv.search_path.is_empty() { "" } else { ":" };
+    let suffix = if release {
+        ""
+    } else {
+        penv.search_path.as_str()
+    };
+    let separator = if suffix.is_empty() { "" } else { ":" };
     crate::sandbox::die_with_parent(&mut cargo);
     let output = cargo
         .args([
@@ -1294,10 +1362,7 @@ fn evaluator_cargo(
         .arg("--target-dir")
         .arg(&target_dir)
         .current_dir(root)
-        .env(
-            "PATH",
-            format!("{rustpath}:{ccpath}{separator}{}", penv.search_path),
-        )
+        .env("PATH", format!("{rustpath}:{ccpath}{separator}{suffix}"))
         .env("RUSTC", rustc)
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
@@ -1390,12 +1455,15 @@ const BUILDER_FP_ROOTS: &[&str] = &[
     "recipes/src/debian-root.lock",
 ];
 
-fn builder_source_fingerprint(root: &Path) -> Result<String, String> {
-    let fp_roots: Vec<String> = BUILDER_FP_ROOTS
+fn builder_fp_roots(root: &Path) -> Vec<String> {
+    BUILDER_FP_ROOTS
         .iter()
         .map(|p| root.join(p).to_string_lossy().into_owned())
-        .collect();
-    crate::tree_fingerprint(&fp_roots)
+        .collect()
+}
+
+fn builder_source_fingerprint(root: &Path) -> Result<String, String> {
+    crate::tree_fingerprint(&builder_fp_roots(root))
 }
 
 /// Produce a stage0 td-builder and PLACE it into a td-owned store under BASE
@@ -1403,13 +1471,35 @@ fn builder_source_fingerprint(root: &Path) -> Result<String, String> {
 /// guix-built td-builder anywhere). Writes BASE/{store/<base>/…, builder.db,
 /// .stage0-meta} and returns the placed builder's canonical store path (Cb).
 ///
-/// Memoized: .stage0-meta records (builder-source fingerprint, Cb); a call
+/// Memoized: .stage0-meta records (builder-source fingerprint, Cb, origin); a call
 /// whose fingerprint matches AND whose placement is intact reuses it, so warm
 /// loops skip the ~8s compile. Concurrent placers sharing BASE serialize on
 /// BASE/.stage0.lock (double-checked memo after the lock) — the check-engine
 /// smoke tier runs several stage0-using gates at once, and unserialized
 /// `store-add-builder`s collide ("File exists").
 pub(crate) fn stage0_place(root: &Path, base: &Path) -> Result<String, String> {
+    stage0_inner(root, base, Stage0Use::Standalone, &mut "")
+}
+
+pub(crate) fn stage0_for_check(root: &Path, base: &Path, cold: bool) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    let mut source = "failed";
+    let usage = if cold {
+        Stage0Use::ColdBaseline
+    } else {
+        Stage0Use::Check
+    };
+    let result = stage0_inner(root, base, usage, &mut source);
+    crate::check_timing::stage0(started.elapsed(), source);
+    result
+}
+
+fn stage0_inner(
+    root: &Path,
+    base: &Path,
+    usage: Stage0Use,
+    source: &mut &'static str,
+) -> Result<String, String> {
     let penv = ProvisionEnv::from_env(root);
     let (store, db, meta) = builder_paths(base);
 
@@ -1437,8 +1527,9 @@ pub(crate) fn stage0_place(root: &Path, base: &Path) -> Result<String, String> {
 
     // Fast path: a valid memo needs no lock (warm loops skip the compile AND
     // the lock wait).
-    if let Ok(cb) = stage0_memo_hit(&meta, &fp, &store, &db) {
+    if let Ok(cb) = stage0_memo_hit(&meta, &fp, &store, &db, usage) {
         ensure_builder_lineage(&db, &cb, &fp)?;
+        *source = "local";
         return Ok(cb);
     }
 
@@ -1456,26 +1547,35 @@ pub(crate) fn stage0_place(root: &Path, base: &Path) -> Result<String, String> {
         .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
     // Double-checked: a placer that waited for the lock may now find the
     // holder's fresh memo — reuse it rather than rebuild+re-place.
-    let why = match stage0_memo_hit(&meta, &fp, &store, &db) {
+    let fp = builder_source_fingerprint(root)?;
+    let why = match stage0_memo_hit(&meta, &fp, &store, &db, usage) {
         Ok(cb) => {
             ensure_builder_lineage(&db, &cb, &fp)?;
+            *source = "waited";
             return Ok(cb);
         }
         Err(why) => why,
     };
-    // About to COMPILE. Say so and say why the memo did not serve, because in the
-    // loop sandbox this cannot succeed and the bare provisioning error that
-    // follows names a missing toolchain rather than the reuse that failed.
-    eprintln!(
-        "td-builder: stage0-place: rebuilding under {} — {why}",
-        base.display()
-    );
-
-    // 1. cargo-compile stage0 from builder/ source (guix/Guile-free, offline).
     let work = scratch_dir("stage0-place")?;
     let _work_guard = RemoveOnDrop(work.clone());
     let s0_dir = work.join("s0");
-    let s0 = bootstrap_stage0(root, &penv, &s0_dir)?;
+    let slot = matches!(usage, Stage0Use::Check)
+        .then(|| Slot::for_check(root, &penv, Tool::Builder))
+        .flatten();
+    let (s0, how) = match slot.as_ref().and_then(|s| s.restore(&s0_dir)) {
+        Some(path) => (path, "shared"),
+        None => {
+            // Discard any incomplete restoration before the cold build.
+            if s0_dir.exists() {
+                std::fs::remove_dir_all(&s0_dir).map_err(|_| "clear stage0 scratch")?;
+            }
+            eprintln!(
+                "td-builder: stage0-place: rebuilding under {} — {why}",
+                base.display()
+            );
+            (bootstrap_stage0(root, &penv, &s0_dir)?, "built")
+        }
+    };
     if !is_exec(&s0) {
         return Err("bootstrap produced no stage0 td-builder".to_string());
     }
@@ -1489,6 +1589,22 @@ pub(crate) fn stage0_place(root: &Path, base: &Path) -> Result<String, String> {
     std::fs::create_dir_all(&store).map_err(|e| format!("mkdir {}: {e}", store.display()))?;
     let seedscan = work.join("empty-seedscan");
     std::fs::create_dir_all(&seedscan).map_err(|e| format!("mkdir {}: {e}", seedscan.display()))?;
+    let unchanged = || -> Result<(), String> {
+        if builder_source_fingerprint(root)? != fp
+            || slot.as_ref().is_some_and(|s| !s.matches(root, &penv))
+        {
+            return Err("builder inputs changed during placement".into());
+        }
+        Ok(())
+    };
+    unchanged()?;
+    // store-add-builder replaces the single-row database. Never leave
+    // an old memo pointing into it if placement fails or is interrupted.
+    match std::fs::remove_file(&meta) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("could not invalidate the previous stage0 memo".into()),
+    }
     let place = Command::new(&s0)
         .args(["store-add-builder", "td-builder-0.1.0"])
         .arg(&s0_dir)
@@ -1521,13 +1637,16 @@ pub(crate) fn stage0_place(root: &Path, base: &Path) -> Result<String, String> {
     if !is_exec(&store.join(&cur).join("bin/td-builder")) {
         return Err(format!("stage0 not restored under {}", store.display()));
     }
-    std::fs::write(&meta, format!("{fp}\n{cb}\n"))
+    unchanged()?;
+    std::fs::write(&meta, format!("{fp}\n{cb}\n{how}\n"))
         .map_err(|e| format!("write {}: {e}", meta.display()))?;
-    // The LINEAGE record (re #469 round-10 P0 #2): this is the only writer —
-    // the placement above was compiled from THIS repo's builder/ source by
-    // this very fn, which is exactly the origin claim `ControlPlaneBuilder`
-    // typing verifies against. `store-add-builder` alone mints no authority.
+    // A shared copy must already have lineage before it can run.
+    // Only a fresh bootstrap publishes bytes for other checkouts.
     ensure_builder_lineage(&db, &cb, &fp)?;
+    if how == "built" {
+        let _ = slot.and_then(|s| s.publish(root, &penv, &s0));
+    }
+    *source = how;
 
     // 3. GC stale placements (#309): this slow path just placed the CURRENT
     //    stage0 and store-add-builder rewrote builder.db to reference ONLY it,
@@ -2359,23 +2478,30 @@ mod tests {
         std::fs::write(&db, "x").unwrap();
         std::fs::write(&meta, format!("fp1\n{cb}\n")).unwrap();
         assert_eq!(
-            stage0_memo_hit(&meta, "fp1", &store, &db),
+            stage0_memo_hit(&meta, "fp1", &store, &db, Stage0Use::Check),
             Ok(cb.to_string())
         );
+        let cold = || stage0_memo_hit(&meta, "fp1", &store, &db, Stage0Use::ColdBaseline);
+        assert!(cold().is_err(), "missing origin");
+        std::fs::write(&meta, format!("fp1\n{cb}\nshared\n")).unwrap();
+        assert!(cold().is_err());
+        assert!(stage0_memo_hit(&meta, "fp1", &store, &db, Stage0Use::Check).is_ok());
+        std::fs::write(&meta, format!("fp1\n{cb}\nbuilt\n")).unwrap();
+        assert_eq!(cold().unwrap(), cb);
         // A CHANGED builder-source fingerprint must rebuild — and SAY so. A miss
         // costs a compile, which in the loop sandbox is impossible, so the reason
         // is what tells the reader this was reuse and not a missing toolchain.
-        let moved = stage0_memo_hit(&meta, "fp2", &store, &db).unwrap_err();
+        let moved = stage0_memo_hit(&meta, "fp2", &store, &db, Stage0Use::Check).unwrap_err();
         assert!(moved.contains("fingerprint moved"), "{moved}");
         // A memo whose placement bytes are gone must rebuild, not be trusted.
         std::fs::remove_dir_all(store.join("abc123-td-builder-0.1.0")).unwrap();
-        let gone = stage0_memo_hit(&meta, "fp1", &store, &db).unwrap_err();
+        let gone = stage0_memo_hit(&meta, "fp1", &store, &db, Stage0Use::Check).unwrap_err();
         assert!(gone.contains("is missing"), "{gone}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A tree holding one file under each builder fingerprint root.
-    fn builder_fp_fixture(tag: &str) -> crate::test_temp::TempDir {
+    pub(super) fn builder_fp_fixture(tag: &str) -> crate::test_temp::TempDir {
         let d = scratch(tag);
         for rel in BUILDER_FP_ROOTS {
             let file = if rel.ends_with("/src") {
