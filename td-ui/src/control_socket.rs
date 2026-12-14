@@ -8,14 +8,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
+use td_widgets::control_socket::{
+    overflow_uid, status_uid, unambiguous_uid, RecordError, STATUS_BYTES, UID_BYTES,
+};
 
 const O_DIRECTORY: i32 = 0o200000;
 const O_NOFOLLOW: i32 = 0o400000;
 const O_PATH: i32 = 0o10000000;
 const PATH_BYTES: usize = 107;
 const NAME_BYTES: usize = 80;
-const STATUS_BYTES: usize = 64 * 1024;
-const UID_BYTES: usize = 11;
 
 /// Owns the listener and pins both its parent and filesystem socket inode.
 /// Explicit close reports cleanup errors; Drop attempts the same check.
@@ -240,73 +241,20 @@ fn current_uid() -> io::Result<u32> {
     File::open("/proc/self/status")?
         .take(STATUS_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > STATUS_BYTES {
-        return Err(invalid("process status exceeds 64 KiB"));
-    }
-    let uid = status_uid(&bytes)?;
+    let uid = status_uid(&bytes).map_err(record_error)?;
     let mut bytes = Vec::with_capacity(UID_BYTES + 1);
     File::open("/proc/sys/kernel/overflowuid")?
         .take(UID_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    unambiguous_uid(uid, overflow_uid(&bytes)?)
+    let overflow = overflow_uid(&bytes).map_err(record_error)?;
+    unambiguous_uid(uid, overflow).map_err(record_error)
 }
 
-fn overflow_uid(bytes: &[u8]) -> io::Result<u32> {
-    if bytes.len() > UID_BYTES {
-        return Err(invalid("overflow UID record exceeds 11 bytes"));
+fn record_error(error: RecordError) -> io::Error {
+    match error {
+        RecordError::Invalid(message) => invalid(message),
+        RecordError::Denied(message) => io::Error::new(io::ErrorKind::PermissionDenied, message),
     }
-    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    let value = std::str::from_utf8(bytes).map_err(|_| invalid("invalid overflow UID"))?;
-    u32::try_from(crate::control::decimal(value).map_err(|_| invalid("invalid overflow UID"))?)
-        .map_err(|_| invalid("overflow UID is out of range"))
-}
-
-fn unambiguous_uid(uid: u32, overflow: u32) -> io::Result<u32> {
-    if overflow == uid || overflow == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "overflow UID aliases a trusted owner; control socket ownership is ambiguous",
-        ));
-    }
-    Ok(uid)
-}
-
-fn status_uid(bytes: &[u8]) -> io::Result<u32> {
-    let mut found = None;
-    for line in bytes.split(|b| *b == b'\n') {
-        let Some(fields) = line.strip_prefix(b"Uid:") else {
-            continue;
-        };
-        if found.is_some() {
-            return Err(invalid("duplicate process UID record"));
-        }
-        let fields =
-            std::str::from_utf8(fields).map_err(|_| invalid("invalid process UID record"))?;
-        let mut ids = fields.split_ascii_whitespace();
-        let first = ids.next().ok_or_else(|| invalid("missing process UID"))?;
-        let uid = u32::try_from(
-            crate::control::decimal(first).map_err(|_| invalid("invalid process UID"))?,
-        )
-        .map_err(|_| invalid("process UID overflow"))?;
-        for _ in 0..3 {
-            let id = ids
-                .next()
-                .ok_or_else(|| invalid("short process UID record"))?;
-            if crate::control::decimal(id).map_err(|_| invalid("invalid process UID"))?
-                != u64::from(uid)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "mixed process credentials refuse a control socket",
-                ));
-            }
-        }
-        if ids.next().is_some() {
-            return Err(invalid("extra process UID fields"));
-        }
-        found = Some(uid);
-    }
-    found.ok_or_else(|| invalid("process UID record missing"))
 }
 
 #[cfg(test)]
@@ -543,54 +491,15 @@ mod tests {
     }
 
     #[test]
-    fn overflow_uid_parsing_and_trusted_owner_collisions_refuse() {
-        assert_eq!(overflow_uid(b"65534\n").unwrap(), 65534);
-        assert_eq!(overflow_uid(b"4294967295\n").unwrap(), u32::MAX);
-        assert_eq!(overflow_uid(b"0").unwrap(), 0);
-        for value in [
-            b"".as_slice(),
-            b"\n",
-            b"-1\n",
-            b"+1\n",
-            b" 1\n",
-            b"1 \n",
-            b"1\n\n",
-            b"1\t2\n",
-            b"4294967296\n",
-            b"000000000000",
-            b"\xff\n",
-        ] {
-            assert!(overflow_uid(value).is_err(), "{value:?}");
-        }
-        assert_eq!(unambiguous_uid(0, 65534).unwrap(), 0);
-        assert_eq!(unambiguous_uid(1001, 65534).unwrap(), 1001);
-        for (uid, overflow) in [(1001, 1001), (65534, 65534), (1001, 0), (0, 0)] {
-            assert_eq!(
-                unambiguous_uid(uid, overflow).unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied
-            );
-        }
-    }
-
-    #[test]
-    fn process_uid_parsing_requires_one_complete_unmixed_identity() {
+    fn malformed_and_denied_records_keep_their_error_kinds() {
         assert_eq!(
-            status_uid(b"Name:\t\xff\nUid:\t12\t12\t12\t12\n").unwrap(),
-            12
+            record_error(status_uid(b"").unwrap_err()).kind(),
+            io::ErrorKind::InvalidInput
         );
-        assert_eq!(status_uid(b"Uid:\t0\t0\t0\t0\n").unwrap(), 0);
-        for status in [
-            b"".as_slice(),
-            b"Uid: 1 1 1",
-            b"Uid: 1 1 1 1 1",
-            b"Uid: 1 1 1 1\nUid: 1 1 1 1",
-            b"Uid: 1 0 1 1",
-            b"Uid: +1 1 1 1",
-            b"Uid: 4294967296 4294967296 4294967296 4294967296",
-            b"Uid: \xff 1 1 1",
-        ] {
-            assert!(status_uid(status).is_err());
-        }
+        assert_eq!(
+            record_error(unambiguous_uid(1, 1).unwrap_err()).kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

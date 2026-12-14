@@ -200,6 +200,7 @@ mod test_fonts;"#;
                     | "clipboard_text.rs"
                     | "data.rs"
                     | "control.rs"
+                    | "control_socket.rs"
                     | "driven.rs"
                     | "messages.rs"
                     | "open.rs"
@@ -280,6 +281,7 @@ mod test_fonts;"#;
             "clipboard_text.rs",
             "confirmations.rs",
             "control.rs",
+            "control_socket.rs",
             "data.rs",
             "digits.rs",
             "driven.rs",

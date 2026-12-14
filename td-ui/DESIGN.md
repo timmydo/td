@@ -1298,6 +1298,11 @@ roots for permission tests"). That is a test environment, not a
 production admission; the socket module reads no such variable and its
 confinement test pins that.
 
+The no_std `td_widgets::control_socket` parses both records from byte
+slices and rejects overflow aliases. The first failure determines the
+error. Bad syntax or a first UID outside the u32 range gives invalid
+input. A later decimal UID differing from the first, even above that
+range, or an ambiguous owner gives permission denied.
 The UID comes from a bounded `/proc/self/status` read (64 KiB plus one
 byte for overflow detection): exactly one complete `Uid:` record with four
 equal representable `u32` values, real, effective, saved and filesystem.

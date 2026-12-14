@@ -718,22 +718,38 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
 fn control_socket_publication_keeps_kernel_path_and_identity_checks_explicit() {
     let source = include_str!("../src/control_socket.rs");
     let production = source.split("#[cfg(test)]").next().unwrap();
+    let policy = include_str!("../../td-widgets/src/control_socket.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    for pin in [
+        "const STATUS_BYTES: usize = 64 * 1024;",
+        "const UID_BYTES: usize = 11;",
+        "bytes.len() > STATUS_BYTES",
+        "bytes.len() > UID_BYTES",
+        "overflow == uid || overflow == 0",
+    ] {
+        assert!(policy.contains(pin), "{pin}");
+    }
+    for forbidden in ["65534", "TD_TEST_TRUSTED_ROOT", "env::", "UnixListener"] {
+        assert!(!policy.contains(forbidden), "{forbidden}");
+    }
     for pin in [
         "const O_DIRECTORY: i32 = 0o200000;",
         "const O_NOFOLLOW: i32 = 0o400000;",
         "const O_PATH: i32 = 0o10000000;",
         "const PATH_BYTES: usize = 107;",
         "const NAME_BYTES: usize = 80;",
-        "const STATUS_BYTES: usize = 64 * 1024;",
+        ".take(STATUS_BYTES as u64 + 1)",
         "UnixListener::bind(&pinned_path)",
         "custom_flags(O_PATH | O_DIRECTORY | O_NOFOLLOW)",
         "custom_flags(O_PATH | O_NOFOLLOW)",
         "File::open(\"/proc/self/status\")",
         "File::open(\"/proc/sys/kernel/overflowuid\")",
-        "const UID_BYTES: usize = 11;",
         ".take(UID_BYTES as u64 + 1)",
-        "unambiguous_uid(uid, overflow_uid(&bytes)?)",
-        "overflow == uid || overflow == 0",
+        "status_uid(&bytes).map_err(record_error)?",
+        "overflow_uid(&bytes).map_err(record_error)?",
+        "unambiguous_uid(uid, overflow).map_err(record_error)",
         "Permissions::from_mode(0o600)",
         "identity(&named) != identity(&self.node.metadata()?)",
         "fs::metadata(descriptor_path(&self.parent)).map_err",
