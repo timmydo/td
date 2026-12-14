@@ -2,7 +2,7 @@
 //! consumer state: it parses each request as the consumer's `Parse` type on
 //! its own thread and hands typed jobs to the consumer's turn loop.
 
-use crate::control::{Decoder, Error, ErrorCode, Parse, Refusal, MAX_FRAME};
+use crate::control::Parse;
 use crate::control_socket::Socket;
 use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
-use td_encoding::control::worker::{Attempt, Output, IO_BYTES};
+use td_encoding::control::worker::{Attempt, Response, Session, IO_BYTES};
 use td_encoding::control::OwnedFrame;
 
 pub const CONNECTIONS: usize = 8;
@@ -167,17 +167,10 @@ impl<R> Drop for Worker<R> {
     }
 }
 
-enum Phase {
-    Reading(Decoder),
-    Waiting(Receiver<OwnedFrame>),
-    Writing(Output),
-    Closed,
-}
-
 struct Connection {
     stream: UnixStream,
     live: Arc<Live>,
-    phase: Phase,
+    session: Session<Receiver<OwnedFrame>>,
 }
 
 impl Connection {
@@ -191,89 +184,44 @@ impl Connection {
                 active: AtomicBool::new(true),
                 deadline,
             }),
-            phase: Phase::Reading(Decoder::default()),
+            session: Session::default(),
         })
     }
 
     fn step_with<R: Parse>(
         &mut self,
         now: Instant,
-        scratch: &mut [u8],
+        scratch: &mut [u8; IO_BYTES],
         requests: &SyncSender<Job<R>>,
         provide: &mut impl FnMut(usize) -> Option<Vec<u8>>,
     ) -> bool {
         if !self.live.at(now) {
             return false;
         }
-        match &mut self.phase {
-            Phase::Reading(decoder) => match self.stream.read(scratch) {
-                Ok(0) => self.refuse(Refusal {
-                    id: 0,
-                    error: Error::Protocol,
-                }),
-                Ok(count) => {
-                    let Some(bytes) = scratch.get(..count) else {
-                        return false;
-                    };
-                    if let Err(error) = decoder.push_with(bytes, |size| {
-                        provide(size).filter(|bytes| bytes.capacity() <= MAX_FRAME)
-                    }) {
-                        return self.refuse(Refusal { id: 0, error });
-                    }
-                    if decoder.payload().is_none() {
-                        return true;
-                    }
-                    let payload = match std::mem::take(decoder).finish() {
-                        Ok(payload) => payload,
-                        Err(error) => return self.refuse(Refusal { id: 0, error }),
-                    };
-                    let request = match R::parse_owned(payload) {
-                        Ok(request) => request,
-                        Err(refusal) => return self.refuse(refusal),
-                    };
-                    let (reply, response) = mpsc::sync_channel(1);
-                    let job = Job {
-                        request,
-                        live: Arc::clone(&self.live),
-                        reply: Some(reply),
-                        worker: thread::current(),
-                    };
-                    if requests.try_send(job).is_err() {
-                        return false;
-                    }
-                    self.phase = Phase::Waiting(response);
-                    true
-                }
-                Err(error) => transient(&error),
+        let mut reader = &self.stream;
+        let mut writer = &self.stream;
+        self.session.step(
+            scratch,
+            |buf| attempt(reader.read(buf)),
+            provide,
+            |request| {
+                let (reply, response) = mpsc::sync_channel(1);
+                let job = Job {
+                    request,
+                    live: Arc::clone(&self.live),
+                    reply: Some(reply),
+                    worker: thread::current(),
+                };
+                requests.try_send(job).ok()?;
+                Some(response)
             },
-            Phase::Waiting(response) => match response.try_recv() {
-                Ok(reply) => {
-                    self.phase = Phase::Writing(Output::reply(reply));
-                    self.write()
-                }
-                Err(TryRecvError::Empty) => true,
-                Err(TryRecvError::Disconnected) => false,
+            |response| match response.try_recv() {
+                Ok(reply) => Response::Ready(reply),
+                Err(TryRecvError::Empty) => Response::Pending,
+                Err(TryRecvError::Disconnected) => Response::Abandoned,
             },
-            Phase::Writing(_) => self.write(),
-            // A failed refusal frame leaves this defensive terminal state.
-            Phase::Closed => false,
-        }
-    }
-
-    fn write(&mut self) -> bool {
-        match &mut self.phase {
-            Phase::Writing(output) => write_step(&mut self.stream, output),
-            _ => false,
-        }
-    }
-
-    fn refuse<E: ErrorCode>(&mut self, refusal: Refusal<E>) -> bool {
-        self.phase = Phase::Closed;
-        let Ok(output) = Output::refusal(refusal) else {
-            return false;
-        };
-        self.phase = Phase::Writing(output);
-        true
+            |head, body| write_step(&mut writer, head, body),
+        )
     }
 }
 
@@ -283,19 +231,20 @@ impl Drop for Connection {
     }
 }
 
-fn write_step(stream: &mut impl Write, output: &mut Output) -> bool {
-    output.write_with(|head, body| {
-        let result = if head.is_empty() {
-            stream.write(body)
-        } else {
-            stream.write_vectored(&[IoSlice::new(head), IoSlice::new(body)])
-        };
-        match result {
-            Ok(count) => Attempt::Count(count),
-            Err(error) if transient(&error) => Attempt::Retry,
-            Err(_) => Attempt::Failed,
-        }
+fn write_step(stream: &mut impl Write, head: &[u8], body: &[u8]) -> Attempt {
+    attempt(if head.is_empty() {
+        stream.write(body)
+    } else {
+        stream.write_vectored(&[IoSlice::new(head), IoSlice::new(body)])
     })
+}
+
+fn attempt(result: io::Result<usize>) -> Attempt {
+    match result {
+        Ok(count) => Attempt::Count(count),
+        Err(error) if transient(&error) => Attempt::Retry,
+        Err(_) => Attempt::Failed,
+    }
 }
 
 fn transient(error: &io::Error) -> bool {
@@ -351,10 +300,10 @@ mod temp_dir;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::control::{envelope, frame, Envelope};
+    use crate::control::{envelope, frame, Envelope, Error, ErrorCode, Refusal, MAX_FRAME};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use td_encoding::control::worker::REFUSAL_BYTES;
+    use td_encoding::control::worker::{Output, REFUSAL_BYTES};
 
     /// A consumer's request in miniature: three verbs, `insert` carrying one
     /// decoded field, every other verb taking none.
@@ -394,7 +343,7 @@ mod tests {
         fn step<R: Parse>(
             &mut self,
             now: Instant,
-            scratch: &mut [u8],
+            scratch: &mut [u8; IO_BYTES],
             requests: &SyncSender<Job<R>>,
         ) -> bool {
             self.step_with(now, scratch, requests, &mut |size| Some(vec![0; size]))
@@ -677,7 +626,7 @@ mod tests {
         };
         assert!(connection.step_with(now, &mut [0; IO_BYTES], &tx, &mut provide));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-        assert!(!connection.write());
+        assert!(!connection.step(now, &mut [0; IO_BYTES], &tx));
         let expected = frame(
             Refusal {
                 id: 0,
@@ -707,8 +656,8 @@ mod tests {
         let expected = frame(refusal.response().as_bytes()).unwrap();
         assert_eq!(expected.len(), REFUSAL_BYTES);
         let (mut connection, mut peer) = connection(Instant::now());
-        assert!(connection.refuse(refusal));
-        assert!(!connection.write());
+        let mut output = Output::refusal(refusal).unwrap();
+        assert!(!output.write_with(|head, body| write_step(&mut connection.stream, head, body)));
         let mut bytes = [0; REFUSAL_BYTES];
         peer.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes.as_slice(), expected);
@@ -858,14 +807,13 @@ mod tests {
         for capacity in [32, MAX_FRAME + 1] {
             let now = Instant::now();
             let (mut connection, mut peer) = connection(now);
-            let job = request(&mut connection, &mut peer, now);
+            let mut job = request(&mut connection, &mut peer, now);
+            let (sender, receiver) = mpsc::sync_channel(1);
+            job.reply = Some(sender);
             let mut text = String::with_capacity(capacity);
             text.push_str("1\t7\tok\tchanged");
             let ptr = text.as_ptr();
             assert!(job.respond_with(|_| text).unwrap());
-            let Phase::Waiting(receiver) = &connection.phase else {
-                panic!("no reply")
-            };
             let reply = receiver.try_recv().unwrap();
             assert_eq!(reply.payload(), b"1\t7\tok\tchanged");
             assert_eq!(
@@ -896,7 +844,10 @@ mod tests {
         let mut reply = Output::reply(OwnedFrame::take_in(&no, b"abc".to_vec()).unwrap());
         let expected = frame(b"abc").unwrap();
         for position in 1..=expected.len() {
-            assert_eq!(write_step(&mut sink, &mut reply), position < expected.len());
+            assert_eq!(
+                reply.write_with(|head, body| write_step(&mut sink, head, body)),
+                position < expected.len()
+            );
             assert_eq!(sink.0.len(), position);
         }
         assert_eq!(sink.0, expected);

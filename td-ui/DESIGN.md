@@ -1384,6 +1384,11 @@ legitimate clients in the backlog. Deadlines bound each admitted
 connection, not a peer's share of future admissions. A full consumer
 queue closes without an error frame.
 
+The no_std `td_encoding::control::worker::Session` advances one
+connection at a time. The worker checks the deadline before each step
+and supplies nonblocking read, storage, queue, response and write
+callbacks. A session owns its decoder, then one response handle, then
+one output cursor. Once closed it cannot resume or invoke a callback.
 One complete request dispatches at most once, without requiring write
 EOF. The shared decoder rejects zero/oversized frames and extra bytes
 delivered in the same read. After completion no further request bytes

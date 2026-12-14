@@ -743,7 +743,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     let production = source.split("#[cfg(test)]").next().unwrap();
     for pin in [
         "pub const CONNECTIONS: usize = 8;",
-        "output.write_with(",
+        "self.session.step(",
         "let mut scratch = [0; IO_BYTES];",
         ".name(\"td-ui-control\".into())",
         "Duration::from_secs(5)",
@@ -754,7 +754,6 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         "requests.try_send(job)",
         "self.requests.try_recv()",
         "reply.try_send(response)",
-        "R::parse_owned(payload)",
         "thread::park_timeout(poll_interval(connections.is_empty()))",
         "Duration::from_millis(100)",
         ".join()",
@@ -768,7 +767,12 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     assert!(policy.contains("refusal.response_into(&mut line)?"));
     // The worker parses only through the consumer's `Parse` and touches no
     // consumer state: the one generic parameter is the request type.
-    assert_eq!(production.matches("R::parse_owned(").count(), 1);
+    assert_eq!(policy.matches("R::parse_owned(payload)").count(), 1);
+    assert!(!policy.contains("Controller"));
+    assert!(!policy.contains("App"));
+    assert!(!production.contains("::parse_owned("));
+    assert!(policy.contains("bytes.capacity() <= MAX_FRAME"));
+    assert!(policy.contains("scratch: &mut [u8; IO_BYTES]"));
     assert!(!production.contains("Controller"));
     assert!(!production.contains("App"));
     let socket = include_str!("../src/control_socket.rs");
