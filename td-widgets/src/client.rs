@@ -410,6 +410,28 @@ impl<T: Tag> Objects<T> {
         Ok(())
     }
 
+    /// Only a complete delete_id can release a retired slot.
+    pub fn display_in(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+    ) -> Result<(), String> {
+        match display_message(admission, message)? {
+            DisplayMessage::ProtocolError {
+                object,
+                code,
+                detail,
+            } => Err(td_alloc::format_in(
+                admission,
+                format_args!("Wayland protocol error on object {object}, code {code}: {detail:?}"),
+            )
+            .unwrap_or_default()),
+            DisplayMessage::Delete(id) => self
+                .delete(id)
+                .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default()),
+        }
+    }
+
     pub fn delete(&mut self, id: u32) -> Result<(), &'static str> {
         let slot = self.slot(id)?;
         let retired = match *slot {
@@ -597,6 +619,13 @@ pub fn bind_request_in<'a>(
     Ok(body)
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum Removal {
+    Seat(u32),
+    Manager(Board),
+    Global { id: u32, required: bool },
+}
+
 /// A registry is ordered by numeric name, even for out-of-order announcements.
 #[derive(Debug, Default)]
 pub struct Globals {
@@ -682,6 +711,31 @@ impl Globals {
         td_alloc::reserve_vec(admission, &mut self.required, 1).map_err(|_| String::new())?;
         send(global)?;
         td_alloc::push_in(admission, &mut self.required, global).map_err(|_| String::new())
+    }
+
+    /// Validate the removal before mutating the registry. A required
+    /// seat remains registered until the host has released its devices.
+    pub fn withdraw_in(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        has_seat: bool,
+        active_manager: impl Fn(Board) -> Option<u32>,
+    ) -> Result<Removal, String> {
+        let id = event_word(admission, message)?;
+        let required = self.withdrawn(id);
+        if required {
+            if has_seat && self.name(id) == Some("wl_seat") {
+                return Ok(Removal::Seat(id));
+            }
+        } else {
+            for board in [Board::Clipboard, Board::Primary] {
+                if active_manager(board) == Some(id) {
+                    return Ok(Removal::Manager(board));
+                }
+            }
+        }
+        Ok(Removal::Global { id, required })
     }
 
     /// A required global stays visible until the consumer has released
@@ -1220,6 +1274,45 @@ mod tests {
                 seat: Some(5)
             }
         );
+    }
+
+    #[test]
+    fn malformed_removals_keep_the_slot_and_global_until_complete() {
+        let mut objects = Objects::<bool>::default();
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let id = objects.allocate(Kind::Buffer).unwrap();
+        objects.retire(id).unwrap();
+        assert!(objects.display_in(&alloc, &event(1, &[id, 0])).is_err());
+        assert_eq!(objects.get(id), Some(Kind::RetiredBuffer));
+        objects.display_in(&alloc, &event(1, &[id])).unwrap();
+        assert_eq!(objects.get(id), Some(Kind::Free));
+
+        let mut globals = Globals::default();
+        globals
+            .announce_in(&alloc, &global(4, "wl_seat", 7))
+            .unwrap();
+        globals.bind_in(&alloc, "wl_seat", 7, |_| Ok(())).unwrap();
+        let (name, version) = Board::Primary.global();
+        globals
+            .announce_in(&alloc, &global(8, name, version))
+            .unwrap();
+        let remove = |globals: &mut Globals, words: &[u32]| {
+            let mut message = event(1, words);
+            message.object = REGISTRY;
+            globals.withdraw_in(&alloc, &message, true, |board| {
+                (board == Board::Primary).then_some(8)
+            })
+        };
+        assert!(remove(&mut globals, &[8, 0]).is_err());
+        assert_eq!(globals.name(8), Some(name));
+        assert_eq!(
+            remove(&mut globals, &[8]),
+            Ok(Removal::Manager(Board::Primary))
+        );
+        assert_eq!(globals.name(8), None);
+        assert_eq!(remove(&mut globals, &[4]), Ok(Removal::Seat(4)));
+        assert_eq!(globals.name(4), Some("wl_seat"));
+        assert_eq!(globals.required(), [4]);
     }
 
     #[test]

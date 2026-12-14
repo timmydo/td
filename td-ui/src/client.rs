@@ -24,8 +24,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, display_message, event_word, frame_slot, Dispatch, DisplayMessage, FrameSlot,
-    Globals, KeyboardState, ObjectEvent, Objects, SurfaceEvent, SurfaceState,
+    bind_request_in, event_word, frame_slot, Dispatch, FrameSlot, Globals, KeyboardState,
+    ObjectEvent, Objects, Removal, SurfaceEvent, SurfaceState,
 };
 use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
 
@@ -1408,45 +1408,39 @@ impl<T: Tag> Client<T> {
             return self.offer_event(board, message);
         }
         match (message.object, message.opcode) {
-            (DISPLAY, _) => match display_message(&EVENT_STORAGE, message)? {
-                DisplayMessage::ProtocolError {
-                    object,
-                    code,
-                    detail,
-                } => Err(diagnostic_in(
-                    &EVENT_STORAGE,
-                    format_args!(
-                        "Wayland protocol error on object {object}, code {code}: {detail:?}"
-                    ),
-                )),
-                DisplayMessage::Delete(id) => {
-                    self.objects.delete(id).map_err(event_error)?;
-                    Ok(Handled::Done)
-                }
-            },
+            (DISPLAY, _) => {
+                self.objects.display_in(&EVENT_STORAGE, message)?;
+                Ok(Handled::Done)
+            }
             (REGISTRY, 0) => {
                 self.globals.announce_in(&EVENT_STORAGE, &message.payload)?;
                 Ok(Handled::Done)
             }
             (REGISTRY, 1) => {
-                let id = event_word(&EVENT_STORAGE, message)?;
-                let required = self.globals.withdrawn(id);
-                if !required {
-                    for board in [Board::Clipboard, Board::Primary] {
-                        if self
-                            .board(board)
-                            .is_some_and(|d| d.global == id && d.device.is_some())
-                        {
-                            self.release_data(board)?;
-                            return Ok(outcome(board, ClipboardEvent::Released));
-                        }
+                let removal = self.globals.withdraw_in(
+                    &EVENT_STORAGE,
+                    message,
+                    self.seat.is_some(),
+                    |board| {
+                        let data = match board {
+                            Board::Clipboard => self.data.as_ref(),
+                            Board::Primary => self.primary.as_ref(),
+                        }?;
+                        data.device.map(|_| data.global)
+                    },
+                )?;
+                match removal {
+                    Removal::Manager(board) => {
+                        self.release_data(board)?;
+                        Ok(outcome(board, ClipboardEvent::Released))
                     }
-                } else if self.seat.is_some() && self.global_name(id) == Some("wl_seat") {
-                    self.release_seat()?;
-                    self.forget_global(id);
-                    return Ok(Handled::SeatRemoved);
+                    Removal::Seat(id) => {
+                        self.release_seat()?;
+                        self.forget_global(id);
+                        Ok(Handled::SeatRemoved)
+                    }
+                    Removal::Global { id, required } => Ok(Handled::GlobalRemoved { id, required }),
                 }
-                Ok(Handled::GlobalRemoved { id, required })
             }
             (SYNC, 0) if !self.bound => {
                 event_word(&EVENT_STORAGE, message)?;
