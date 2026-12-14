@@ -520,7 +520,9 @@ and it stays in the software profile.
 - **`/dev`.** td-jail binds the node at its own name under `/dev/dri`.
   It is one row in `device_nodes()`, so the mount, the readback and the
   mountinfo check all cover it. td-jail checks the node's `rdev` against
-  the selected card's render minor before binding.
+  the selected card's render minor before binding. The jail checks
+  the node again after binding. Its internal launch record pairs the
+  canonical render name and PCI slot with the driver profile.
 - **`/sys`.** The application path binds no host `/sys`
   (`applications/jail.md`). The DRM discovery view is built the way the
   security-key view is: a data table of read-only binds and symlinks,
@@ -535,6 +537,12 @@ and it stays in the software profile.
     the render minor.
   - `/sys/bus/pci/devices/<slot>` is a symlink, kept as a row because
     Firefox's startup probe reads PCI devices through it.
+
+  The PCI directory is synthetic at `/sys/devices/<slot>`. Its eight
+  attribute mounts, including the render minor's two, are the only
+  host files involved. The profile and device rows are implemented
+  together. No launch can select them until policy and group
+  assignment are in place.
 - **Seccomp needs no change.** The filter is a deny-list whose only
   `ioctl` rules are the two terminal requests, so DRM, dma-buf, sync_file
   and amdgpu requests already pass. That is a constraint on the filter:

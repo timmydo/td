@@ -49,6 +49,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-authd/src/primary_account.rs"),
     ),
     (
+        "render_node",
+        include_str!("../../../engine/src/render_node.rs"),
+    ),
+    (
         "sandbox_layout",
         include_str!("../../../engine/src/sandbox_layout.rs"),
     ),

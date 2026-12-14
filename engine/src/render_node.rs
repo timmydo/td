@@ -26,11 +26,17 @@ fn number(name: &str, prefix: &str) -> Option<u32> {
     digits.parse().ok().filter(|n| *n <= MAX_MINOR)
 }
 
-fn pci_slot(slot: &str) -> bool {
+/// The kernel's canonical PCI address, with no path syntax.
+pub fn pci_slot(slot: &str) -> bool {
     let hex = |byte: &u8| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase();
     matches!(slot.as_bytes(),
         [a, b, c, d, b':', e, f, b':', b'0'..=b'1', h, b'.', b'0'..=b'7']
         if [a, b, c, d, e, f, h].into_iter().all(hex))
+}
+
+/// Only canonical DRM render names in the legacy or extended range.
+pub fn render_minor(name: &str) -> Option<u32> {
+    number(name, "renderD").filter(|minor| *minor >= 128)
 }
 
 /// The caller must check the node again at assignment or bind time.
@@ -184,8 +190,8 @@ fn discover(
         if !name.starts_with("renderD") {
             continue;
         }
-        let minor = number(name, "renderD")?;
-        if found.is_some() || minor < 128 || !entry.file_type().ok()?.is_dir() {
+        let minor = render_minor(name)?;
+        if found.is_some() || !entry.file_type().ok()?.is_dir() {
             return None;
         }
         require_minor(sys, base, name, minor)?;

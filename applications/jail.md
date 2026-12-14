@@ -210,7 +210,17 @@ on a load-bearing bind is fatal, never degraded:
         /sys holds only data-table views, each read back: the
         security-key view, and under an effective `devices=dri` the
         DRM discovery view (`applications/hardware-rendering.md`,
-        "The render-node grant").
+        "The render-node grant"). The latter builds a synthetic
+        /sys/devices/<slot>/drm/renderDN tree. Only the six PCI and
+        two DRM attribute files are bound from sysfs. Stage 1 checks
+        each bind source. Stage 2 verifies the exact entries, the
+        four links, file types, read-only nosuid/nodev/noexec mounts
+        and each mount root under one physical PCI directory.
+        After checking each required mount exactly once it counts
+        mounts under /sys and /dev/dri, including those directories
+        themselves, to refuse any additional mount.
+        When there are security keys, their physical paths can also
+        contribute children of /sys/devices.
 10  /dev   tmpfs 0755, nosuid/noexec, containing ONLY bind-mounted host
         nodes:
         null zero full random urandom, plus tty (5,0) under `devices=tty`
@@ -221,11 +231,16 @@ on a load-bearing bind is fatal, never degraded:
         /dev/fd -> /proc/self/fd, stdin/stdout/stderr symlinks
         NO fb0, NO input/*, NO kmsg, NO disks, NO /dev/snd (the app's only
         route to sound is td-audio's socket — `applications/audio.md`)
-        `devices=dri` is PARSED and REFUSED with a named diagnostic,
-        so honouring it later (binding the selected card's render
-        node only, never card*) is a policy-table flip, not a parser
-        change (`applications/hardware-rendering.md`, "The render-node
-        grant")
+        `devices=dri` is still PARSED and REFUSED. The prepared
+        driver profile requires the selected amdgpu render node
+        alone under /dev/dri. Stage 1 identifies it before entering
+        the user namespace, checks the inode, rdev and 0660 mode on
+        each side of the bind and sends the canonical device name
+        and PCI slot to stage 2. Stage 2 requires those fields exactly
+        with the GL library path and checks the device list, rdev
+        and read-only devtmpfs bind. No workspace or software launch
+        includes the node (`applications/hardware-rendering.md`,
+        "The render-node grant").
 11  /tmp, /var/tmp   tmpfs rw 1777, noexec, 256 MiB ceiling each;
         /var/lib, /var/cache  empty tmpfs
 12  /run   tmpfs, 64 MiB ceiling;  /run/user/1000 mode 0700

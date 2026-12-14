@@ -2064,7 +2064,7 @@ td-jail/src/seccomp.rs	unchecked-growth-or-clone	5
 td-jail/src/sys.rs	allocation-macro	4
 td-jail/src/transition.rs	allocating-constructor	2
 td-jail/src/transition.rs	allocating-conversion	87
-td-jail/src/transition.rs	allocation-macro	368
+td-jail/src/transition.rs	allocation-macro	367
 td-jail/src/transition.rs	heap-owner	3
 td-jail/src/transition.rs	unchecked-growth-or-clone	69
 td-jail/src/workspace.rs	allocating-conversion	17

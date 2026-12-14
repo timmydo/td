@@ -424,6 +424,7 @@ pub enum Mode {
 /// indirection costs a pointer hop on a path that runs a single time.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Stage2Launch {
+    render: Option<RenderView>,
     security_keys: Vec<u8>,
     entry: String,
     resolv_conf: bool,
@@ -568,6 +569,7 @@ struct EtcBinding<'a> {
 
 #[derive(Clone, Copy)]
 struct Stage2MountBinding<'a> {
+    render: Option<&'a RenderView>,
     security_keys: &'a [SecurityKey],
     filesystems: &'a [FilesystemGrant],
     resolv_conf: bool,
@@ -1086,13 +1088,25 @@ where
         if cgroup_membership != NO_CGROUP_MEMBERSHIP {
             cgroup::validate_expected_membership(&cgroup_membership)?;
         }
-        if loader_library_path.as_deref() == Some(crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)
-            && (entry != "/app/bin/firefox"
-                || application_filter != authority::ApplicationFilter::Standard
-                || cgroup_membership == NO_CGROUP_MEMBERSHIP)
+        let render = if loader_library_path.as_deref()
+            == Some(crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)
         {
-            return Err(usage_error());
-        }
+            if entry != "/app/bin/firefox"
+                || application_filter != authority::ApplicationFilter::Standard
+                || cgroup_membership == NO_CGROUP_MEMBERSHIP
+                || args.next().as_deref() != Some(OsStr::new("--render-node"))
+            {
+                return Err(usage_error());
+            }
+            let mut word = || {
+                args.next()
+                    .and_then(|arg| arg.into_string().ok())
+                    .ok_or_else(usage_error)
+            };
+            Some(RenderView::parse(word()?, word()?)?)
+        } else {
+            None
+        };
         let mut security_keys = Vec::new();
         let mut delimiter = args.next();
         while delimiter.as_deref() == Some(OsStr::new("--security-key")) {
@@ -1120,6 +1134,7 @@ where
             return Err(usage_error());
         }
         return Ok(Stage2Action::Launch(Box::new(Stage2Launch {
+            render,
             security_keys,
             entry,
             resolv_conf,
@@ -1289,8 +1304,8 @@ fn stage2_launch_arguments(
         environment,
         arguments,
     } = invocation;
-    // Up to 44 fixed words when both optional paths are present.
-    let capacity = 44usize
+    // Up to 47 fixed words including both optional paths and DRM.
+    let capacity = 47usize
         .saturating_add(environment.len().saturating_mul(2))
         .saturating_add(mounts.filesystems.len().saturating_mul(2))
         .saturating_add(mounts.security_keys.len().saturating_mul(2))
@@ -1359,6 +1374,11 @@ fn stage2_launch_arguments(
     out.number(resources.limits.cpu_quota_usec)?;
     out.number(resources.limits.cpu_period_usec)?;
     out.word(resources.membership)?;
+    if let Some(view) = mounts.render {
+        out.word("--render-node")?;
+        out.word(&view.device)?;
+        out.word(&view.slot)?;
+    }
     for key in mounts.security_keys {
         out.word("--security-key")?;
         out.number(key.index)?;
@@ -2495,7 +2515,7 @@ fn prepare_etc(application: &LaunchPlan) -> io::Result<()> {
 /// executable anyway.
 fn prepare_base_mounts(
     identity: Identity,
-    terminal: bool,
+    devices: Devices<'_>,
     executable_scratch: bool,
     scratch: ScratchMounts,
 ) -> io::Result<String> {
@@ -2503,7 +2523,11 @@ fn prepare_base_mounts(
     mount_tmpfs(&dev, sys::MS_NOSUID | sys::MS_NOEXEC, "mode=0755")?;
     create_dir(&format!("{dev}/pts"), 0o755)?;
     create_dir(&format!("{dev}/shm"), 0o1777)?;
-    for (name, _, _) in device_nodes(terminal) {
+    if devices.render.is_some() {
+        let mut storage = [0; 128];
+        create_dir(drm_path(&mut storage, format_args!("{dev}/dri"))?, 0o755)?;
+    }
+    for (name, _, _) in device_nodes(devices) {
         let target = format!("{dev}/{name}");
         OpenOptions::new()
             .write(true)
@@ -2558,6 +2582,317 @@ fn prepare_base_mounts(
         )?;
     }
     Ok(dev)
+}
+
+fn drm_path<'a>(bytes: &'a mut [u8], args: std::fmt::Arguments<'_>) -> io::Result<&'a str> {
+    crate::allocation::format_into(bytes, args).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+struct RenderBind {
+    node: crate::render_node::RenderNode,
+    view: RenderView,
+}
+
+impl RenderBind {
+    fn acquire(admission: &impl crate::allocation::Reservations) -> io::Result<Self> {
+        let node = crate::render_node::selected(crate::permissions::TD_COMPOSITOR_UID)
+            .ok_or_else(|| io::Error::other("selected render node changed"))?;
+        let mut path = [0; 64];
+        let device = node
+            .path(&mut path)
+            .and_then(|value| value.strip_prefix("/dev/"))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let slot = node
+            .pci()
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let view = RenderView::copy_in(admission, device, slot)?;
+        if view.minor != node.minor() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let bind = Self { node, view };
+        bind.check_node("")?;
+        Ok(bind)
+    }
+
+    fn check_node(&self, prefix: &str) -> io::Result<()> {
+        let mut path = [0; 128];
+        let meta = fs::symlink_metadata(drm_path(
+            &mut path,
+            format_args!("{prefix}/dev/{}", self.view.device),
+        )?)?;
+        if !self.node.matches(&meta) || meta.mode() & 0o7777 != 0o660 {
+            return Err(io::Error::other("render node changed identity or mode"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct RenderView {
+    device: String,
+    minor: u32,
+    slot: String,
+}
+
+#[derive(Clone, Copy)]
+enum SysfsStep<'a> {
+    Mount(&'a Path),
+    Sources(&'a Path, &'a str),
+    Verify(&'a str),
+}
+
+fn require_drm_dir(path: &str, names: &[&str]) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::other("invalid DRM view directory"));
+    }
+    require_mode(path, 0o755)?;
+    require_names(path, names)
+}
+
+const PCI_ATTRIBUTES: &[&str] = &[
+    "vendor",
+    "device",
+    "revision",
+    "subsystem_vendor",
+    "subsystem_device",
+    "uevent",
+];
+const DRM_ATTRIBUTES: &[&str] = &["dev", "uevent"];
+
+// Every planned leaf must already have passed require_mount exactly once.
+// No other mount, including one on a parent directory, may remain.
+fn require_device_mount_counts(info: &str, render: bool, keys: usize) -> io::Result<()> {
+    let mut sys = 0usize;
+    let mut dri = 0usize;
+    for line in info.lines() {
+        let field = line
+            .split_ascii_whitespace()
+            .nth(4)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let path = Path::new(field);
+        if path.starts_with("/sys") {
+            sys += 1;
+        } else if path.starts_with("/dev/dri") {
+            dri += 1;
+        }
+    }
+    let attributes = if render {
+        PCI_ATTRIBUTES.len() + DRM_ATTRIBUTES.len()
+    } else {
+        0
+    };
+    if sys != keys.saturating_add(attributes) || dri != usize::from(render) {
+        return Err(io::Error::other("unexpected sysfs or DRM mount"));
+    }
+    Ok(())
+}
+
+fn pci_source(path: &Path, suffix: &str) -> bool {
+    let Some(parents) = path
+        .to_str()
+        .and_then(|value| value.strip_prefix("/devices/"))
+        .and_then(|value| value.strip_suffix(suffix))
+        .and_then(|value| value.strip_suffix('/'))
+    else {
+        return false;
+    };
+    let mut components = parents.split('/');
+    let Some(bridge) = components.next().and_then(|name| name.strip_prefix("pci")) else {
+        return false;
+    };
+    let Some((domain, bus)) = bridge.split_once(':') else {
+        return false;
+    };
+    domain.len() == 4
+        && bus.len() == 2
+        && domain
+            .bytes()
+            .chain(bus.bytes())
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        && components.all(crate::render_node::pci_slot)
+}
+
+impl RenderView {
+    fn copy_in(
+        admission: &impl crate::allocation::Reservations,
+        device: &str,
+        slot: &str,
+    ) -> io::Result<Self> {
+        Self::parse(
+            crate::allocation::string_in(admission, device)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+            crate::allocation::string_in(admission, slot)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?,
+        )
+    }
+
+    fn require_shared_devices(&self, devices: &Path, keys: &[PathBuf]) -> io::Result<()> {
+        let metadata = fs::symlink_metadata(devices)?;
+        if !metadata.is_dir() || metadata.mode() & 0o7777 != 0o755 {
+            return Err(io::Error::other("invalid shared devices directory"));
+        }
+        for entry in fs::read_dir(devices)? {
+            let name = entry?.file_name();
+            if name == self.slot.as_str() {
+                continue;
+            }
+            if !keys.iter().any(|key| {
+                key.strip_prefix("/sys/devices")
+                    .is_ok_and(|rest| rest.starts_with(Path::new(&name)))
+            }) {
+                return Err(io::Error::other("unplanned sysfs device"));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse(device: String, slot: String) -> io::Result<Self> {
+        let minor = device
+            .strip_prefix("dri/")
+            .and_then(crate::render_node::render_minor)
+            .ok_or_else(usage_error)?;
+        if !crate::render_node::pci_slot(&slot) {
+            return Err(usage_error());
+        }
+        Ok(Self {
+            device,
+            minor,
+            slot,
+        })
+    }
+
+    fn leaf(&self) -> io::Result<&str> {
+        self.device.strip_prefix("dri/").ok_or_else(usage_error)
+    }
+
+    // Only the PCI leaf is reconstructed. Its host ancestors may also
+    // contain unrelated hardware, including the security-key view.
+    fn sysfs(&self, prefix: &str, keys: bool, step: SysfsStep<'_>) -> io::Result<()> {
+        let slot = self.slot.as_str();
+        let leaf = self.leaf()?;
+        let mut number = [0; 20];
+        let number = drm_path(&mut number, format_args!("226:{}", self.minor))?;
+        let mut pci = [0; 64];
+        let pci = drm_path(&mut pci, format_args!("/sys/devices/{slot}"))?;
+        let mut drm = [0; 80];
+        let drm = drm_path(&mut drm, format_args!("{pci}/drm"))?;
+        let mut render = [0; 96];
+        let render = drm_path(&mut render, format_args!("{drm}/{leaf}"))?;
+        let mut target = [0; 256];
+        let mut directory = |name: &str, children: &[&str], shared: bool| -> io::Result<()> {
+            let path = drm_path(&mut target, format_args!("{prefix}{name}"))?;
+            match step {
+                SysfsStep::Mount(_) if !shared => create_dir(path, 0o755),
+                SysfsStep::Mount(_) => fs::set_permissions(path, fs::Permissions::from_mode(0o755)),
+                SysfsStep::Verify(_) if name != "/sys/devices" || !keys => {
+                    require_drm_dir(path, children)
+                }
+                _ => Ok(()),
+            }
+        };
+        let sys: &[&str] = if keys {
+            &["bus", "class", "dev", "devices"]
+        } else {
+            &["bus", "dev", "devices"]
+        };
+        directory("/sys", sys, keys)?;
+        directory("/sys/bus", &["pci"], keys)?;
+        directory("/sys/bus/pci", &["devices"], false)?;
+        directory("/sys/bus/pci/devices", &[slot], false)?;
+        directory("/sys/dev", &["char"], false)?;
+        directory("/sys/dev/char", &[number], false)?;
+        directory("/sys/devices", &[slot], keys)?;
+        directory(
+            pci,
+            &[
+                "drm",
+                "subsystem",
+                "vendor",
+                "device",
+                "revision",
+                "subsystem_vendor",
+                "subsystem_device",
+                "uevent",
+            ],
+            false,
+        )?;
+        directory(drm, &[leaf], false)?;
+        directory(render, &["dev", "uevent", "device"], false)?;
+
+        for (parent, name, destination) in [
+            ("/sys/bus/pci/devices", slot, pci),
+            ("/sys/dev/char", number, render),
+            (pci, "subsystem", "/sys/bus/pci"),
+            (render, "device", pci),
+        ] {
+            let path = drm_path(&mut target, format_args!("{prefix}{parent}/{name}"))?;
+            match step {
+                SysfsStep::Mount(_) => symlink(destination, path)?,
+                SysfsStep::Verify(_) if fs::read_link(path)?.as_os_str() != destination => {
+                    return Err(io::Error::other("DRM discovery link mismatch"));
+                }
+                _ => {}
+            }
+        }
+        let mut physical = None;
+        for (dir, attributes) in [(pci, PCI_ATTRIBUTES), (render, DRM_ATTRIBUTES)] {
+            for name in attributes {
+                let path = drm_path(&mut target, format_args!("{prefix}{dir}/{name}"))?;
+                let tail = dir.strip_prefix(pci).ok_or(io::ErrorKind::InvalidData)?;
+                match step {
+                    SysfsStep::Mount(base) | SysfsStep::Sources(base, _) => {
+                        let base = base.to_str().ok_or(io::ErrorKind::InvalidData)?;
+                        let mut source = [0; 4096];
+                        let source =
+                            Path::new(drm_path(&mut source, format_args!("{base}{tail}/{name}"))?);
+                        if let SysfsStep::Sources(_, info) = step {
+                            require_bind_source(info, source, Path::new(path))?;
+                        } else {
+                            if !fs::symlink_metadata(source)?.is_file() {
+                                return Err(io::Error::other("invalid DRM attribute"));
+                            }
+                            fs::File::create_new(path)?;
+                            mount_private_bind(source, path, true)?;
+                        }
+                    }
+                    SysfsStep::Verify(info) => {
+                        if !fs::symlink_metadata(path)?.is_file() {
+                            return Err(io::Error::other("DRM attribute type mismatch"));
+                        }
+                        require_mount(
+                            info,
+                            path,
+                            Some("sysfs"),
+                            &["ro", "nosuid", "nodev", "noexec"],
+                            &["rw"],
+                        )?;
+                        let mut source = mount_identity_for_path(info, Path::new(path))?;
+                        let mut suffix = [0; 128];
+                        let suffix = drm_path(&mut suffix, format_args!("{slot}{tail}/{name}"))?;
+                        if !pci_source(&source.root, suffix) {
+                            return Err(io::Error::other("wrong DRM attribute source"));
+                        }
+                        // All eight attributes must come from one PCI directory.
+                        source.root.pop();
+                        if dir == render {
+                            source.root.pop();
+                            source.root.pop();
+                        }
+                        if physical
+                            .as_ref()
+                            .is_some_and(|expected| expected != &source)
+                        {
+                            return Err(io::Error::other("mixed DRM attribute sources"));
+                        }
+                        physical = Some(source);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // Stage 1 holds the actual hidraw files for the lifetime of the instance.
@@ -2660,6 +2995,7 @@ fn prepare_mount_plan(
     executable: &Path,
     application: Option<&LaunchPlan>,
     security_keys: &[SecurityKey],
+    render: Option<&RenderBind>,
 ) -> io::Result<()> {
     let root = cstring("/")?;
     sys::mount(None, &root, None, sys::MS_REC | sys::MS_PRIVATE, None)
@@ -2697,9 +3033,29 @@ fn prepare_mount_plan(
     }
 
     let terminal = application.is_some_and(|plan| plan.terminal);
-    let dev = prepare_base_mounts(identity, terminal, false, ScratchMounts::Ephemeral)?;
+    if render.is_some() != application.is_some_and(|plan| plan.gl.is_some()) {
+        return Err(io::Error::other(
+            "render node and driver must be held together",
+        ));
+    }
+    if let Some(bind) = render {
+        bind.check_node("")?;
+    }
+    let devices = Devices {
+        terminal,
+        render: render.map(|bind| &bind.view),
+    };
+    let dev = prepare_base_mounts(identity, devices, false, ScratchMounts::Ephemeral)?;
     for key in security_keys {
         key.mount(admission)?;
+    }
+    if let Some(bind) = render {
+        bind.check_node(NEW_ROOT)?;
+        bind.view.sysfs(
+            NEW_ROOT,
+            !security_keys.is_empty(),
+            SysfsStep::Mount(bind.node.pci()),
+        )?;
     }
     if let Some(application) = application {
         if let Some(probe) = &application.firefox_seccomp_probe {
@@ -2819,6 +3175,13 @@ fn prepare_mount_plan(
             mount_filesystem_grant(filesystem)?;
         }
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        if let Some(bind) = render {
+            bind.view.sysfs(
+                NEW_ROOT,
+                !security_keys.is_empty(),
+                SysfsStep::Sources(bind.node.pci(), &mountinfo),
+            )?;
+        }
         if let Some(gl) = &application.gl {
             let target = crate::text_in(
                 admission,
@@ -3327,19 +3690,28 @@ fn device_numbers(raw: u64) -> (u64, u64) {
     (major, minor)
 }
 
-/// The device nodes a plan binds: the fixed five, plus `/dev/tty` under the
-/// terminal grant. One function feeds the mount, the readback and the
-/// mountinfo check so the three cannot disagree about the sixth node.
-fn device_nodes(terminal: bool) -> impl Iterator<Item = (&'static str, u64, u64)> {
+#[derive(Clone, Copy)]
+struct Devices<'a> {
+    terminal: bool,
+    render: Option<&'a RenderView>,
+}
+
+/// The mount, device readback and mountinfo checks share one list.
+fn device_nodes(devices: Devices<'_>) -> impl Iterator<Item = (&str, u64, u64)> {
     DEVICE_NODES
         .iter()
         .copied()
-        .chain(terminal.then_some(TERMINAL_NODE))
+        .chain(devices.terminal.then_some(TERMINAL_NODE))
+        .chain(
+            devices
+                .render
+                .map(|view| (view.device.as_str(), 226, u64::from(view.minor))),
+        )
 }
 
 fn require_devices(
     admission: &impl crate::allocation::Reservations,
-    terminal: bool,
+    devices: Devices<'_>,
     key_names: &[String],
     kvm: bool,
 ) -> io::Result<()> {
@@ -3347,7 +3719,8 @@ fn require_devices(
         "fd", "full", "null", "ptmx", "pts", "random", "shm", "stderr", "stdin", "stdout",
         "urandom", "zero",
     ];
-    let extra = usize::from(terminal) + usize::from(kvm);
+    let Devices { terminal, render } = devices;
+    let extra = usize::from(terminal) + usize::from(kvm) + usize::from(render.is_some());
     let count = key_names
         .len()
         .checked_add(BASE.len() + extra)
@@ -3360,15 +3733,19 @@ fn require_devices(
         .then_some(TERMINAL_NODE.0)
         .into_iter()
         .chain(kvm.then_some("kvm"))
+        .chain(render.map(|_| "dri"))
         .chain(key_names.iter().map(String::as_str))
     {
         crate::allocation::push_in(admission, &mut names, name)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
     }
     require_names("/dev", &names)?;
-    for (name, expected_major, expected_minor) in device_nodes(terminal) {
+    if let Some(view) = render {
+        require_drm_dir("/dev/dri", &[view.leaf()?])?;
+    }
+    for (name, expected_major, expected_minor) in device_nodes(devices) {
         let path = crate::text_in(admission, format_args!("/dev/{name}"))?;
-        let metadata = fs::metadata(&path)?;
+        let metadata = fs::symlink_metadata(&path)?;
         if !metadata.file_type().is_char_device() {
             return Err(crate::error_in(
                 admission,
@@ -4024,7 +4401,7 @@ fn require_runtime_etc_binds(mountinfo: &str, runtime_etc: &[RuntimeEtcEntry]) -
 }
 
 struct Stage2MountExpectation<'a> {
-    gl: bool,
+    render: Option<&'a RenderView>,
     security_keys: &'a [u8],
     filesystems: Option<&'a [Stage2Filesystem]>,
     etc: EtcBinding<'a>,
@@ -4044,7 +4421,7 @@ fn require_base_plan(
     key_names: &[String],
     kvm: bool,
     token: &[u8; TOKEN_LEN],
-    terminal: bool,
+    devices: Devices<'_>,
     executable_scratch: bool,
     scratch: ScratchMounts,
 ) -> io::Result<String> {
@@ -4053,7 +4430,7 @@ fn require_base_plan(
     require_mode("/dev/shm", 0o1777)?;
     require_mode("/tmp", 0o1777)?;
     require_mode("/var/tmp", 0o1777)?;
-    require_devices(admission, terminal, key_names, kvm)?;
+    require_devices(admission, devices, key_names, kvm)?;
 
     let numeric = read_dir_names("/proc")?
         .into_iter()
@@ -4136,14 +4513,25 @@ fn require_base_plan(
         &["rw", "nosuid", "noexec"],
         &["ro", "nodev"],
     )?;
-    for (name, _, _) in device_nodes(terminal) {
+    for (name, _, _) in device_nodes(devices) {
+        let path = crate::text_in(admission, format_args!("/dev/{name}"))?;
         require_mount(
             &mountinfo,
-            &format!("/dev/{name}"),
-            None,
+            &path,
+            name.starts_with("dri/").then_some("devtmpfs"),
             &["ro", "nosuid", "noexec"],
             &["rw", "nodev"],
         )?;
+        if name.starts_with("dri/")
+            && mount_identity_for_path(&mountinfo, Path::new(&path))?
+                .root
+                .as_os_str()
+                .to_str()
+                .and_then(|value| value.strip_prefix('/'))
+                != Some(name)
+        {
+            return Err(io::Error::other("unexpected render bind source"));
+        }
     }
     Ok(mountinfo)
 }
@@ -4155,7 +4543,7 @@ fn require_mount_plan(
 ) -> io::Result<()> {
     let admission = crate::allocation::Alloc::UNLIMITED;
     let Stage2MountExpectation {
-        gl,
+        render,
         security_keys,
         filesystems,
         etc,
@@ -4180,7 +4568,7 @@ fn require_mount_plan(
         firefox_seccomp_probe,
         filesystems.unwrap_or_default(),
     )? {
-        if !security_keys.is_empty() && path == Path::new("/") {
+        if (!security_keys.is_empty() || render.is_some()) && path == Path::new("/") {
             expected.insert(crate::text_in(&admission, format_args!("sys"))?);
         }
         let path_text = path
@@ -4205,13 +4593,17 @@ fn require_mount_plan(
         &key_names,
         false,
         token,
-        terminal,
+        Devices { terminal, render },
         false,
         ScratchMounts::Ephemeral,
     )?;
-    if !key_names.is_empty() {
+    if let Some(view) = render {
+        view.sysfs("", !key_names.is_empty(), SysfsStep::Verify(&mountinfo))?;
+    } else if !key_names.is_empty() {
         require_names("/sys", &["bus", "class", "devices"])?;
         require_names("/sys/bus", &[])?;
+    }
+    if !key_names.is_empty() {
         require_names("/sys/class", &["hidraw"])?;
         for name in &key_names {
             crate::allocation::push_in(&admission, &mut class_names, name.as_str())
@@ -4219,6 +4611,7 @@ fn require_mount_plan(
         }
         require_names("/sys/class/hidraw", &class_names)?;
     }
+    let mut key_leaves = Vec::new();
     for (index, name) in security_keys.iter().zip(&key_names) {
         let path = crate::text_in(&admission, format_args!("/dev/{name}"))?;
         let meta = fs::symlink_metadata(&path)?;
@@ -4248,7 +4641,15 @@ fn require_mount_plan(
             &["ro", "nosuid", "nodev", "noexec"],
             &["rw"],
         )?;
+        if render.is_some() {
+            crate::allocation::push_in(&admission, &mut key_leaves, leaf)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
     }
+    if let Some(view) = render.filter(|_| !key_leaves.is_empty()) {
+        view.require_shared_devices(Path::new("/sys/devices"), &key_leaves)?;
+    }
+    require_device_mount_counts(&mountinfo, render.is_some(), key_names.len())?;
 
     if application {
         let filesystems = filesystems.unwrap_or_default();
@@ -4257,6 +4658,7 @@ fn require_mount_plan(
             token,
             application_runtime_aliases(runtime_aliases),
         )?;
+        let gl = render.is_some();
         require_gl_mounts(&mountinfo, gl)?;
         if gl {
             gl_links(&admission, crate::flathub_app::GL_ROOT, false)?;
@@ -4872,7 +5274,7 @@ fn start_probe_instance(
         require_descriptor_closed(descriptor)?;
     }
     let admission = crate::allocation::Alloc::UNLIMITED;
-    prepare_mount_plan(&admission, identity, &executable, None, &[])?;
+    prepare_mount_plan(&admission, identity, &executable, None, &[], None)?;
     prepare_capability_bridge()?;
 
     let (proof_reader, mut proof_writer) = io::pipe()?;
@@ -6057,8 +6459,10 @@ pub fn run_stage2(
         };
     require_mount_plan(
         Stage2MountExpectation {
-            gl: matches!(&action, Stage2Action::Launch(launch) if launch.environment.iter()
-                .any(|(key, value)| key == "LD_LIBRARY_PATH" && value == crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)),
+            render: match &action {
+                Stage2Action::Launch(launch) => launch.render.as_ref(),
+                _ => None,
+            },
             security_keys: match &action {
                 Stage2Action::Launch(launch) => &launch.security_keys,
                 _ => &[],
@@ -6105,6 +6509,7 @@ pub fn run_stage2(
             // mistake this very commit had to be threaded through twice to
             // avoid making.
             let Stage2Launch {
+                render: _,
                 security_keys: _,
                 entry,
                 resolv_conf: _,
@@ -6855,6 +7260,11 @@ pub fn launch_application(
         crate::bus::require_accepting_endpoint(socket, FETCH_CONNECT_TIMEOUT, what)?;
     }
     let security_keys = SecurityKey::acquire(admission, &application)?;
+    let render = application
+        .gl
+        .as_ref()
+        .map(|_| RenderBind::acquire(admission))
+        .transpose()?;
     let inside_identity = Identity {
         uid: application.inside_uid,
         gid: application.inside_gid,
@@ -6972,6 +7382,7 @@ pub fn launch_application(
             &executable,
             Some(&application),
             &security_keys,
+            render.as_ref(),
         )?;
         prepare_capability_bridge()?;
 
@@ -6990,6 +7401,7 @@ pub fn launch_application(
                 arguments: &application.arguments,
             },
             Stage2MountBinding {
+                render: render.as_ref().map(|bind| &bind.view),
                 security_keys: &security_keys,
                 filesystems: &application.filesystems,
                 resolv_conf: application.resolv_conf.is_some(),
@@ -7791,7 +8203,10 @@ fn prepare_workspace_mount_plan(
     }
     let dev = prepare_base_mounts(
         identity,
-        plan.development,
+        Devices {
+            terminal: plan.development,
+            render: None,
+        },
         true,
         ScratchMounts::for_workspace(plan),
     )?;
@@ -8323,7 +8738,10 @@ fn require_workspace_mount_plan(
         &[],
         plan.kvm,
         token,
-        plan.development,
+        Devices {
+            terminal: plan.development,
+            render: None,
+        },
         true,
         plan.scratch,
     )?;
@@ -9821,6 +10239,179 @@ mod tests {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn drm_device_names_and_pci_addresses_are_closed() {
+        let slot = "0000:c3:00.0";
+        let name = "dri/renderD128";
+        let view = RenderView::parse(name.into(), slot.into()).unwrap();
+        for limit in 0..2 {
+            assert_eq!(
+                RenderView::copy_in(&crate::allocation::Alloc::new(limit), name, slot)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::OutOfMemory
+            );
+        }
+        assert_eq!(
+            RenderView::copy_in(&crate::allocation::Alloc::new(2), name, slot).unwrap(),
+            view
+        );
+        let devices = Devices {
+            terminal: false,
+            render: Some(&view),
+        };
+        assert_eq!(device_nodes(devices).count(), DEVICE_NODES.len() + 1);
+        assert_eq!(device_nodes(devices).last(), Some((name, 226, 128)));
+        for bad in [
+            "kfd",
+            "dri/card0",
+            "dri/renderD0128",
+            "dri/renderD127",
+            "dri/renderD128/..",
+            "dri/renderD1048576",
+            "/dev/dri/renderD128",
+        ] {
+            assert!(RenderView::parse(bad.into(), slot.into()).is_err());
+        }
+        for bad in ["..", "0000:c3:00.0/..", "0000:c3:00.8", "0000:c3:20.0"] {
+            assert!(RenderView::parse(name.into(), bad.into()).is_err());
+        }
+    }
+
+    #[test]
+    fn drm_sysfs_readback_checks_links_attributes_and_mount_sources() -> io::Result<()> {
+        let dir = crate::test_temp::TempDir::new("drm-readback")?;
+        let prefix = dir.path().to_str().unwrap();
+        let view = RenderView::parse("dri/renderD128".into(), "0000:c3:00.0".into())?;
+        let pci = "/sys/devices/0000:c3:00.0";
+        let render = "/sys/devices/0000:c3:00.0/drm/renderD128";
+        for path in [
+            "/sys",
+            "/sys/bus",
+            "/sys/bus/pci",
+            "/sys/bus/pci/devices",
+            "/sys/dev",
+            "/sys/dev/char",
+            "/sys/devices",
+            pci,
+            &format!("{pci}/drm"),
+            render,
+        ] {
+            create_dir(&format!("{prefix}{path}"), 0o755)?;
+        }
+        for (path, target) in [
+            ("/sys/dev/char/226:128", render),
+            ("/sys/bus/pci/devices/0000:c3:00.0", pci),
+            (&format!("{render}/device"), pci),
+            (&format!("{pci}/subsystem"), "/sys/bus/pci"),
+        ] {
+            symlink(target, format!("{prefix}{path}"))?;
+        }
+        let mut info = "1 0 0:1 / / ro - tmpfs tmpfs ro\n".to_string();
+        let base = "/devices/pci0000:00/0000:00:08.1/0000:c3:00.0";
+        for (i, name) in [
+            "vendor",
+            "device",
+            "revision",
+            "subsystem_vendor",
+            "subsystem_device",
+            "uevent",
+            "drm/renderD128/dev",
+            "drm/renderD128/uevent",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let file = format!("{prefix}{pci}/{name}");
+            fs::write(&file, "")?;
+            info.push_str(&format!(
+                "{} 1 0:2 {base}/{name} {file} ro,nosuid,nodev,noexec - sysfs sysfs rw\n",
+                i + 3
+            ));
+        }
+        let verify = |info: &str| view.sysfs(prefix, false, SysfsStep::Verify(info));
+        verify(&info)?;
+        let host = format!("/sys{base}");
+        let sources =
+            |info: &str| view.sysfs(prefix, false, SysfsStep::Sources(Path::new(&host), info));
+        let pre = format!("2 1 0:2 / /sys rw - sysfs sysfs rw\n{info}");
+        sources(&pre)?;
+        assert!(
+            sources(&pre.replace(&format!("{base}/vendor "), &format!("{base}/device "))).is_err()
+        );
+        let post = format!("12 1 0:3 /dri/renderD128 /dev/dri/renderD128 ro,nosuid,noexec - devtmpfs devtmpfs rw\n{}", info.replace(prefix,""));
+        require_device_mount_counts(&post, true, 0)?;
+        require_device_mount_counts("", false, 0)?;
+        assert!(require_device_mount_counts(&post, false, 0).is_err());
+        for parent in [
+            "/sys",
+            "/sys/devices",
+            pci,
+            render,
+            "/sys/devices/pci0000:00",
+            "/dev/dri",
+            "/dev/dri/card0",
+        ] {
+            let extra = format!("{post}13 1 0:5 / {parent} rw - tmpfs tmpfs rw\n");
+            assert!(require_device_mount_counts(&extra, true, 0).is_err());
+            assert!(require_device_mount_counts(extra.lines().last().unwrap(), false, 0).is_err());
+        }
+        let with_key = format!(
+            "{post}13 1 0:2 /devices/usb/hidraw2 /sys/devices/usb/hidraw2 ro - sysfs sysfs rw\n"
+        );
+        require_device_mount_counts(&with_key, true, 1)?;
+        assert!(require_device_mount_counts(&with_key, true, 0).is_err());
+        for bad in [
+            info.replace(" ro,", " rw,"),
+            info.replace("nodev,", ""),
+            info.replace("nosuid,", ""),
+            info.replace(",noexec", ""),
+            info.replace(base, "/devices/virtual/0000:c3:00.0"),
+            info.replace(base, "/devices/0000:c3:00.0"),
+            info.replace(base, "/devices/pci0000:00//0000:c3:00.0"),
+            info.replacen("0:2 ", "0:4 ", 1),
+            info.replacen(base, "/devices/pci0000:00/0000:c3:00.0", 1),
+            info.replace(" - sysfs", " - tmpfs"),
+            info.replace(&format!("{base}/vendor "), &format!("{base}/device ")),
+            info.replace(
+                &format!("{base}/drm/renderD128/dev "),
+                &format!("{base}/drm/renderD129/dev "),
+            ),
+            format!("{info}{info}"),
+        ] {
+            assert!(verify(&bad).is_err(), "{bad}");
+        }
+        let vendor = format!("{prefix}{pci}/vendor");
+        fs::remove_file(&vendor)?;
+        symlink("device", &vendor)?;
+        assert!(verify(&info).is_err());
+        fs::remove_file(&vendor)?;
+        fs::write(&vendor, "")?;
+        let other = format!("{prefix}{pci}/drm/card0");
+        fs::create_dir(&other)?;
+        assert!(verify(&info).is_err());
+        fs::remove_dir(other)?;
+        create_dir(&format!("{prefix}/sys/class"), 0o755)?;
+        assert!(verify(&info).is_err());
+        view.sysfs(prefix, true, SysfsStep::Verify(&info))?;
+        let devices = dir.join("sys/devices");
+        fs::create_dir(devices.join("pci0000:00"))?;
+        let keys = [PathBuf::from(
+            "/sys/devices/pci0000:00/usb/0003:a/hidraw/hidraw2",
+        )];
+        view.require_shared_devices(&devices, &keys)?;
+        fs::set_permissions(&devices, fs::Permissions::from_mode(0o700))?;
+        assert!(view.require_shared_devices(&devices, &keys).is_err());
+        fs::set_permissions(&devices, fs::Permissions::from_mode(0o755))?;
+        fs::create_dir(devices.join("0000:c4:00.0"))?;
+        assert!(view.require_shared_devices(&devices, &keys).is_err());
+        let link = format!("{prefix}/sys/dev/char/226:128");
+        fs::remove_file(&link)?;
+        symlink("/sys/devices/0000:c4:00.0/drm/renderD128", link)?;
+        assert!(view.sysfs(prefix, true, SysfsStep::Verify(&info)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn gl_mounts_are_exact_and_never_present_for_software() {
         use crate::flathub_app::{GL_DEFAULT, GL_ROOT};
         let base =
@@ -10439,6 +11030,7 @@ mod tests {
                 action: Stage2Action::Launch(launch),
                 ..
             } if *launch == Stage2Launch {
+                render: None,
                 security_keys: Vec::new(),
                 entry: "/app/bin/app".into(),
                 resolv_conf: true,
@@ -10764,6 +11356,7 @@ mod tests {
         }];
         let emit_in = |admission: &crate::allocation::Alloc,
                        keys: &[SecurityKey],
+                       render: Option<&RenderView>,
                        entry: &str,
                        firefox_seccomp_probe,
                        application_filter| {
@@ -10780,6 +11373,7 @@ mod tests {
                     arguments: &arguments,
                 },
                 Stage2MountBinding {
+                    render,
                     security_keys: keys,
                     filesystems: &filesystems,
                     resolv_conf: false,
@@ -10801,21 +11395,39 @@ mod tests {
             )
         };
         let emit = |probe, filter| {
-            emit_in(&MOUNT_ADMISSION, &[], "/app/bin/app", probe, filter)
+            emit_in(&MOUNT_ADMISSION, &[], None, "/app/bin/app", probe, filter)
                 .unwrap()
                 .iter()
                 .map(OsStr::to_os_string)
                 .collect::<Vec<_>>()
         };
         let gpu = crate::flathub_app::FIREFOX_GL_LIBRARY_PATH;
-        let mut driver_words = emit(false, authority::ApplicationFilter::Standard);
+        let view = RenderView::parse("dri/renderD128".into(), "0000:c3:00.0".into()).unwrap();
+        let mut driver_words = emit_in(
+            &MOUNT_ADMISSION,
+            &[],
+            Some(&view),
+            "/app/bin/firefox",
+            false,
+            authority::ApplicationFilter::Standard,
+        )
+        .unwrap()
+        .iter()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
+        assert!(parse_mode(driver_words.clone().into_iter()).is_err());
         for word in &mut driver_words {
-            if word == "/app/bin/app" {
-                *word = "/app/bin/firefox".into();
-            } else if word == "/app/lib:/app/lib/firefox" {
+            if word == "/app/lib:/app/lib/firefox" {
                 *word = gpu.into();
             }
         }
+        let mut missing = driver_words.clone();
+        let position = missing
+            .iter()
+            .position(|word| word == "--render-node")
+            .unwrap();
+        missing.drain(position..position + 3);
+        assert!(parse_mode(missing.into_iter()).is_err());
         let Mode::Stage2 {
             action: Stage2Action::Launch(launch),
             ..
@@ -10823,6 +11435,7 @@ mod tests {
         else {
             panic!()
         };
+        assert_eq!(launch.render.as_ref().unwrap().minor, 128);
         assert!(launch
             .environment
             .iter()
@@ -10850,6 +11463,8 @@ mod tests {
         );
         for (from, to) in [
             ("/app/bin/firefox", "/app/bin/other"),
+            ("dri/renderD128", "dri/card0"),
+            ("0000:c3:00.0", "../slot"),
             ("standard", "mail"),
             (membership, NO_CGROUP_MEMBERSHIP),
         ] {
@@ -10871,6 +11486,7 @@ mod tests {
                 let words = emit_in(
                     &admission,
                     std::slice::from_ref(&key),
+                    None,
                     "/app/bin/firefox",
                     false,
                     authority::ApplicationFilter::Standard,
@@ -11019,6 +11635,7 @@ mod tests {
                 arguments: &arguments,
             },
             Stage2MountBinding {
+                render: None,
                 security_keys: &[],
                 filesystems: &filesystems,
                 resolv_conf: false,
@@ -11169,6 +11786,7 @@ mod tests {
                 arguments: &arguments,
             },
             Stage2MountBinding {
+                render: None,
                 security_keys: &[],
                 filesystems: &filesystems,
                 resolv_conf: false,
@@ -11201,6 +11819,7 @@ mod tests {
                 identity,
                 outside_identity,
                 action: Stage2Action::Launch(Box::new(Stage2Launch {
+                    render: None,
                     security_keys: Vec::new(),
                     entry: "/app/bin/app".into(),
                     resolv_conf: false,
@@ -11351,10 +11970,14 @@ mod tests {
         assert!(require_terminal_numbers("x", (4, 64), 0x0440).is_err());
         assert!(require_terminal_numbers("x", (136, 3), -1).is_err());
         // The sixth node exists only under the grant, and it is /dev/tty.
-        assert_eq!(device_nodes(false).count(), DEVICE_NODES.len());
-        assert_eq!(device_nodes(true).count(), DEVICE_NODES.len() + 1);
-        assert_eq!(device_nodes(true).last(), Some(("tty", 5, 0)));
-        assert!(device_nodes(false).all(|node| node != TERMINAL_NODE));
+        let devices = |terminal| Devices {
+            terminal,
+            render: None,
+        };
+        assert_eq!(device_nodes(devices(false)).count(), DEVICE_NODES.len());
+        assert_eq!(device_nodes(devices(true)).count(), DEVICE_NODES.len() + 1);
+        assert_eq!(device_nodes(devices(true)).last(), Some(("tty", 5, 0)));
+        assert!(device_nodes(devices(false)).all(|node| node != TERMINAL_NODE));
         // This test process has no controlling terminal of its own to read
         // back, so the acquisition itself is proved by the image oracle;
         // what is pinned here is that stage 2's readback refuses the null

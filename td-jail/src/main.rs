@@ -59,6 +59,11 @@ mod mount_identity;
     path = "../../td-authd/src/primary_account.rs"
 )]
 mod primary_account;
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../engine/src/render_node.rs"
+)]
+mod render_node;
 #[allow(dead_code, reason = "sandbox clients also encode the layout")]
 #[cfg_attr(
     not(feature = "target-recipe"),
@@ -364,11 +369,61 @@ mod confinement {
             "ifgl.is_some(){apply_gl_profile(admission,&mutenvironment,&mutspec.loader_library_path)?;}"
         ));
         let stage2 = compact_body(&transition, "fn run_stage2(");
-        assert!(stage2.contains(concat!(
-            "gl:matches!(&action,Stage2Action::Launch(launch)iflaunch.environment.iter()",
-            ".any(|(key,value)|key==\"LD_LIBRARY_PATH\"&&value==crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)),"
-        )));
+        assert!(stage2.contains("Stage2Action::Launch(launch)=>launch.render.as_ref(),"));
+        let parse = compact_body(&transition, "fn parse_stage2_action");
+        assert!(parse.contains("letrender=ifloader_library_path.as_deref()==Some(crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)"));
+        assert!(parse.contains("Some(RenderView::parse(word()?,word()?)?)"));
         let readback = compact_body(&transition, "fn require_mount_plan(");
+        assert!(readback.contains("letgl=render.is_some();"));
+        assert!(readback.contains("SysfsStep::Verify(&mountinfo)"));
+        assert!(readback
+            .contains("view.require_shared_devices(Path::new(\"/sys/devices\"),&key_leaves)?"));
+        assert!(readback
+            .contains("require_device_mount_counts(&mountinfo,render.is_some(),key_names.len())?"));
+        let start = compact_body(&transition, "fn launch_application(");
+        let before = |body: &str, steps: &[&str]| {
+            let mut rest = body;
+            for step in steps {
+                rest = rest
+                    .split_once(step)
+                    .unwrap_or_else(|| panic!("missing or out of order: {step}"))
+                    .1;
+            }
+        };
+        before(
+            &start,
+            &[
+                "application.gl.as_ref().map(|_|RenderBind::acquire(admission)).transpose()?",
+                "sys::unshare_namespaces(",
+                "prepare_mount_plan(",
+                "&security_keys,render.as_ref(),",
+                "stage2_launch_arguments(",
+                "render:render.as_ref().map(|bind|&bind.view)",
+            ],
+        );
+        let plan = compact_body(&transition, "fn prepare_mount_plan(");
+        before(
+            &plan,
+            &[
+                "ifrender.is_some()!=application.is_some_and(|plan|plan.gl.is_some())",
+                "bind.check_node(\"\")?",
+                "prepare_base_mounts(",
+                "bind.check_node(NEW_ROOT)?",
+                "SysfsStep::Mount(bind.node.pci())",
+                "SysfsStep::Sources(bind.node.pci(),&mountinfo)",
+            ],
+        );
+        let devices = compact_body(&transition, "fn require_devices(");
+        assert!(devices.contains("require_drm_dir(\"/dev/dri\",&[view.leaf()?])?"));
+        let base = compact_body(&transition, "fn require_base_plan(");
+        assert!(base.contains("name.starts_with(\"dri/\").then_some(\"devtmpfs\")"));
+        assert!(base.contains(".and_then(|value|value.strip_prefix('/'))!=Some(name)"));
+        for body in [
+            "fn prepare_workspace_mount_plan(",
+            "fn require_workspace_mount_plan(",
+        ] {
+            assert!(compact_body(&transition, body).contains("render:None"));
+        }
         for mount in ["GL_ROOT", "GL_DEFAULT"] {
             assert!(readback.contains(&format!(
                 "require_read_only_mount(crate::flathub_app::{mount},token)?;"
@@ -415,10 +470,7 @@ mod confinement {
         assert_eq!(TRANSITION.matches("unsafe {").count(), 0);
         assert!(!WORKSPACE.contains("unsafe"));
         assert!(!WORKSPACE.contains("sys::"));
-        // The application policy and the ledger reader it joins read two
-        // root-owned files, the grant table's format and the mountinfo
-        // derivation read none, and all four run nothing; the root includes
-        // each once.
+        // Shared readers and parsers run no programs. Include each once.
         for (name, shared) in [
             (
                 "app_policy.rs",
@@ -435,6 +487,10 @@ mod confinement {
             (
                 "mount_identity.rs",
                 include_str!("../../engine/src/mount_identity.rs"),
+            ),
+            (
+                "render_node.rs",
+                include_str!("../../engine/src/render_node.rs"),
             ),
         ] {
             for forbidden in ["unsafe", "Command", "std::process", "#[path", "include!"] {
