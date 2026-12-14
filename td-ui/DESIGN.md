@@ -1830,7 +1830,11 @@ and the packed RGB body from the original XRGB storage.
   timeout installation, writes and sleep. Socket and wake diagnostics
   report an OS code or error kind under the transport allowance. If the
   diagnostic is refused it is empty.
-  Reads use the same remaining startup budget. A 16
+  The no_std inbox caps each read and write by the remaining startup
+  budget. It rejects expiry even for a zero wait. A direct read uses
+  the smallest positive timeout for a zero wait, subject to the kernel's
+  timer resolution. Only an unpolled read can sleep for the remainder
+  of the requested wait after a would-block result. A 16
   KiB read feeds a 128 KiB pending-byte budget and an eight-right FIFO; the
   idle reader waits `IDLE_WAIT` through a socket timeout, or elapsed-time
   backoff for an inherited nonblocking socket whose shared status flags it

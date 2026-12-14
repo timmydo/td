@@ -10,6 +10,47 @@ pub const READ_BYTES: usize = 16 * 1024;
 pub const PENDING_BYTES: usize = 128 * 1024;
 pub const DESCRIPTORS: usize = 8;
 
+/// A zero scheduling interval is valid, but an expired startup deadline
+/// must stop even a zero-wait turn.
+pub fn budget<D>(
+    deadline: Option<D>,
+    limit: Duration,
+    remaining: impl FnOnce(D) -> Option<Duration>,
+) -> Result<Duration, &'static str> {
+    let Some(deadline) = deadline else {
+        return Ok(limit);
+    };
+    remaining(deadline)
+        .filter(|d| !d.is_zero())
+        .map(|d| d.min(limit))
+        .ok_or("Wayland initial commit deadline")
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ReadWait {
+    Direct(Duration),
+    Polled(Duration),
+}
+
+impl ReadWait {
+    /// The kernel socket timeout must be positive, including a direct
+    /// receive when the application asks for zero idle time.
+    pub fn timeout(self) -> Duration {
+        match self {
+            Self::Direct(wait) | Self::Polled(wait) => wait.max(Duration::from_nanos(1)),
+        }
+    }
+
+    /// An inherited nonblocking socket may return immediately. A poll
+    /// already waited for readiness, so it never incurs a second delay.
+    pub fn backoff(self, elapsed: impl FnOnce() -> Duration) -> Option<Duration> {
+        let Self::Direct(wait) = self else {
+            return None;
+        };
+        wait.checked_sub(elapsed()).filter(|left| !left.is_zero())
+    }
+}
+
 /// Poll both endpoints once. A wake costs at most 64 drain attempts,
 /// including interruptions. A queued wake beyond that ends the next wait.
 pub fn wait_for_stream<E>(
@@ -162,6 +203,33 @@ impl<R> Inbox<R> {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn expiry_precedes_even_a_zero_wait() {
+        let idle = Duration::from_millis(100);
+        let soon = Duration::from_millis(2);
+        assert_eq!(budget(None, idle, |_: ()| None), Ok(idle));
+        assert_eq!(budget(Some(soon), idle, Some), Ok(soon));
+        assert_eq!(budget(Some(idle), soon, Some), Ok(soon));
+        assert_eq!(budget(Some(soon), Duration::ZERO, Some), Ok(Duration::ZERO));
+        assert!(budget(Some(Duration::ZERO), Duration::ZERO, Some).is_err());
+        assert!(budget(Some(soon), idle, |_| None).is_err());
+    }
+
+    #[test]
+    fn backoff_counts_only_unspent_direct_wait() {
+        let idle = Duration::from_millis(100);
+        let spent = Duration::from_millis(30);
+        let direct = ReadWait::Direct(idle);
+        assert_eq!(direct.timeout(), idle);
+        assert_eq!(direct.backoff(|| spent), Some(idle - spent));
+        assert_eq!(direct.backoff(|| idle), None);
+        assert_eq!(direct.backoff(|| Duration::MAX), None);
+        assert_eq!(ReadWait::Polled(idle).backoff(|| spent), None);
+        let zero = ReadWait::Direct(Duration::ZERO);
+        assert!(!zero.timeout().is_zero());
+        assert_eq!(zero.backoff(|| Duration::ZERO), None);
+    }
 
     #[test]
     fn wake_drain_is_bounded_and_charged_against_the_poll() {

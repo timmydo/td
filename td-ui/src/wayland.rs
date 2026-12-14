@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use td_widgets::inbox::{Error as InboxError, Inbox};
+use td_widgets::inbox::{Error as InboxError, Inbox, ReadWait};
 pub use td_widgets::inbox::{DESCRIPTORS, PENDING_BYTES, READ_BYTES};
 
 use td_widgets::outbox::{self, Error as WriteError};
@@ -274,8 +274,8 @@ impl Connection {
     /// waker, a wake also ends the wait, having drained at most 64 queued
     /// wakes; one left queued ends the next wait.
     pub fn read_more(&mut self) -> Result<()> {
-        let mut wait = self.budget(self.wait)?;
-        if let Some((own, _)) = &self.waker {
+        let wait = self.budget(self.wait)?;
+        let read_wait = if let Some((own, _)) = &self.waker {
             let polled = Instant::now();
             let Some(remaining) = td_widgets::inbox::wait_for_stream(
                 wait,
@@ -294,10 +294,12 @@ impl Connection {
             else {
                 return Ok(());
             };
-            wait = remaining;
-        }
+            ReadWait::Polled(remaining)
+        } else {
+            ReadWait::Direct(wait)
+        };
         self.stream
-            .set_read_timeout(Some(wait))
+            .set_read_timeout(Some(read_wait.timeout()))
             .map_err(|e| io_error_in(&STORAGE, "Wayland", e))?;
         let start = Instant::now();
         match sys::receive(&self.stream, &mut self.read) {
@@ -323,10 +325,10 @@ impl Connection {
                         | io::ErrorKind::Interrupted
                 ) =>
             {
-                // Inherited nonblocking sockets do not honor SO_RCVTIMEO;
-                // with a waker the poll already spent the wait.
-                if e.kind() == io::ErrorKind::WouldBlock && self.waker.is_none() {
-                    std::thread::sleep(wait.saturating_sub(start.elapsed()));
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    if let Some(left) = read_wait.backoff(|| start.elapsed()) {
+                        std::thread::sleep(left);
+                    }
                 }
                 Ok(())
             }
@@ -337,17 +339,10 @@ impl Connection {
     /// `limit`, or what is left of the startup deadline if that is less;
     /// an expired startup deadline is the error.
     pub fn budget(&self, limit: Duration) -> Result<Duration> {
-        match self.startup_deadline {
-            Some(deadline) => deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .map(|d| d.min(limit))
-                .ok_or_else(|| {
-                    td_alloc::string_in(&STORAGE, "Wayland initial commit deadline")
-                        .unwrap_or_default()
-                }),
-            None => Ok(limit),
-        }
+        td_widgets::inbox::budget(self.startup_deadline, limit, |deadline| {
+            deadline.checked_duration_since(Instant::now())
+        })
+        .map_err(|why| td_alloc::string_in(&STORAGE, why).unwrap_or_default())
     }
 
     /// The oldest received right not yet consumed, if any; an event's
@@ -713,6 +708,20 @@ mod tests {
         let start = Instant::now();
         connection.read_more().unwrap();
         assert!(start.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn zero_direct_wait_can_still_receive_a_queued_event() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut connection = Connection::new(stream).unwrap();
+        connection.set_wait(Duration::ZERO);
+        peer.write_all(&Builder::new().message(1, 2).unwrap())
+            .unwrap();
+        connection.read_more().unwrap();
+        let received = connection.take().unwrap().unwrap();
+        assert_eq!((received.object, received.opcode), (1, 2));
+        connection.read_more().unwrap();
+        assert!(connection.take().unwrap().is_none());
     }
 
     #[test]
