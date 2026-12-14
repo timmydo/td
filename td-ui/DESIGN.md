@@ -1766,7 +1766,10 @@ and the packed RGB body from the original XRGB storage.
   otherwise an absolute `WAYLAND_DISPLAY` needs no `XDG_RUNTIME_DIR`, a
   relative one (default `wayland-0`) is joined to an absolute
   `XDG_RUNTIME_DIR`, and an invalid explicit value fails without trying
-  another display. `backing_file` creates a pool file with `create_new` and
+  another display. The no_std `td_widgets::endpoint` selector accepts
+  Unix path bytes, reuses an absolute path or joins a relative path in
+  the runtime directory buffer under caller admission.
+  `backing_file` creates a pool file with `create_new` and
   mode 0600 in the directory the consumer names, under a checked
   process-local serial with 64 collision attempts, unlinks it at once, and
   hands back the owned `File` through which alone it is sized and written;

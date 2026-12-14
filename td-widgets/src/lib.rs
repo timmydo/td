@@ -31,6 +31,7 @@ pub mod editor_model;
 pub mod editor_render;
 pub mod editor_search;
 pub mod editor_text;
+pub mod endpoint;
 pub mod entry_model;
 #[path = "../../td-compositor/src/filter.rs"]
 pub mod filter;

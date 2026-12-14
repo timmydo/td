@@ -200,6 +200,7 @@ mod test_fonts;"#;
                     | "messages.rs"
                     | "outbox.rs"
                     | "pointer.rs"
+                    | "endpoint.rs"
                     | "entry_model.rs"
                     | "inbox.rs"
                     | "prose.rs"
@@ -282,6 +283,7 @@ mod test_fonts;"#;
             "editor_render.rs",
             "editor_search.rs",
             "editor_text.rs",
+            "endpoint.rs",
             "entry_model.rs",
             "finder.rs",
             "inbox.rs",

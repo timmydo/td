@@ -88,31 +88,19 @@ pub fn endpoint(
     display: Option<OsString>,
     runtime: Option<OsString>,
 ) -> Result<Endpoint> {
-    if let Some(socket) = socket {
-        let value = socket
-            .to_str()
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or("invalid WAYLAND_SOCKET")?
-            .parse::<i32>()
-            .map_err(error)?;
-        if value < 3 {
-            return Err("WAYLAND_SOCKET must name a descriptor >= 3".into());
-        }
-        return Ok(Endpoint::Inherited(value));
-    }
-    let display = PathBuf::from(display.unwrap_or_else(|| "wayland-0".into()));
-    if display.as_os_str().is_empty() {
-        return Err("empty WAYLAND_DISPLAY".into());
-    }
-    if display.is_absolute() {
-        return Ok(Endpoint::Path(display));
-    }
-    let runtime =
-        PathBuf::from(runtime.ok_or("relative WAYLAND_DISPLAY requires XDG_RUNTIME_DIR")?);
-    if !runtime.is_absolute() {
-        return Err("XDG_RUNTIME_DIR must be absolute".into());
-    }
-    Ok(Endpoint::Path(runtime.join(display)))
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use td_widgets::endpoint::{select_in, Endpoint as Selected};
+    Ok(
+        match select_in(
+            &STORAGE,
+            socket.as_deref().map(OsStrExt::as_bytes),
+            display.map(OsStringExt::into_vec),
+            runtime.map(OsStringExt::into_vec),
+        )? {
+            Selected::Inherited(fd) => Endpoint::Inherited(fd),
+            Selected::Path(bytes) => Endpoint::Path(PathBuf::from(OsString::from_vec(bytes))),
+        },
+    )
 }
 
 /// An inherited descriptor is duplicated close-on-exec, never adopted; a
