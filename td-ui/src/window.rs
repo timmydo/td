@@ -31,7 +31,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Callback, Cancel, StartError, Transfers};
-use td_widgets::window::{Action, PointerContext, Presenter, Submission, Turn, View};
+use td_widgets::window::{Action, PointerContext, Presenter, Step, Submission, Turn, View};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -476,13 +476,7 @@ impl<'h, H: Handler> Window<'h, H> {
             .release(Outgoing::cancel, |why| self.handler.notice(why));
     }
 
-    /// Steps the pending transfers at the turn's clock: a paste that is
-    /// whole reaches the handler, a send that is done is over, and a
-    /// failure of either is a notice. Only an idle turn, its queue
-    /// drained, admits a paste, so a focus loss, a selection change or
-    /// a close still queued is seen first; an expired transfer ends
-    /// whatever the turn.
-    fn transfers(&mut self, now: u64, turn: Turn) -> Result<()> {
+    fn receive_paste(&mut self, now: u64, turn: Turn) -> Result<()> {
         match self.board.paste.receive(
             turn,
             self.focused,
@@ -494,12 +488,24 @@ impl<'h, H: Handler> Window<'h, H> {
             Ok(Some(payload)) => self.deliver(payload.input())?,
             Err(notice) => self.handler.notice(notice.render(&mut [0; 128])),
         }
+        Ok(())
+    }
+
+    fn send_copy(&mut self, now: u64, turn: Turn) {
         self.board.write(
             turn,
             |outgoing| outgoing.expired(now),
             |outgoing| outgoing.step(now),
             |why| self.handler.notice(why),
         );
+    }
+
+    fn repeat_key(&mut self, now: u64) -> Result<()> {
+        let mut storage = [0; crate::keyboard::KEY_BYTES];
+        if let Some(chord) = self.client.repeat_chord_into(now, &mut storage)? {
+            let action = self.view.repeat_key(chord);
+            self.act(action)?;
+        }
         Ok(())
     }
 }
@@ -592,33 +598,38 @@ impl<H: Handler> App for Window<'_, H> {
 
     fn end_turn(&mut self, now: u64, idle: bool) -> Result<()> {
         self.clock = now;
-        // Polled first, so a lock its timers decide withdraws a copy
-        // before this turn steps a send of it.
-        if !self.client.closed() {
-            let flow = self.handler.poll(now);
-            self.after_handler(flow, Ok(()))?;
-        }
         let turn = if idle { Turn::Idle } else { Turn::Busy };
-        self.transfers(now, turn)?;
-        if turn.may_repeat(self.client.closed()) {
-            let mut storage = [0; crate::keyboard::KEY_BYTES];
-            if let Some(chord) = self.client.repeat_chord_into(now, &mut storage)? {
-                let action = self.view.repeat_key(chord);
-                self.act(action)?;
+        for step in turn.steps() {
+            if self.client.closed() {
+                break;
+            }
+            match step {
+                Step::Poll => {
+                    let flow = self.handler.poll(now);
+                    self.after_handler(flow, Ok(()))?;
+                }
+                Step::Paste => self.receive_paste(now, turn)?,
+                Step::Send => self.send_copy(now, turn),
+                Step::Repeat => self.repeat_key(now)?,
+                Step::Wait => {
+                    let wait = Turn::wait_ms(
+                        self.client.wait_ms(now),
+                        self.handler.wait_ms(now),
+                        self.board.pending(),
+                    );
+                    self.client
+                        .connection()
+                        .set_wait(Duration::from_millis(wait));
+                }
             }
         }
-        let wait = Turn::wait_ms(
-            self.client.wait_ms(now),
-            self.handler.wait_ms(now),
-            self.board.pending(),
-        );
-        self.client
-            .connection()
-            .set_wait(Duration::from_millis(wait));
         Ok(())
     }
 
     fn draw(&mut self) -> Result<()> {
+        if self.client.closed() {
+            return Ok(());
+        }
         if self.view.draw_in(
             &WINDOW_STORAGE,
             &mut self.client,

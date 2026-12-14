@@ -97,6 +97,7 @@ struct Recorder {
     quit_at_poll: Option<u64>,
     wait: u64,
     redraw: bool,
+    redraw_queries: std::cell::Cell<usize>,
     paints: Vec<Surface>,
     submitted: usize,
     title: String,
@@ -139,6 +140,7 @@ impl Recorder {
             quit_at_poll: None,
             wait: 5000,
             redraw: false,
+            redraw_queries: std::cell::Cell::new(0),
             paints: Vec::new(),
             submitted: 0,
             title: "Recorder".into(),
@@ -301,6 +303,7 @@ impl Handler for Recorder {
         self.wait
     }
     fn needs_redraw(&self) -> bool {
+        self.redraw_queries.set(self.redraw_queries.get() + 1);
         self.redraw
     }
     fn paint(&mut self, raster: &mut Raster<'_, '_>, surface: Surface) -> Result<(), String> {
@@ -1421,10 +1424,16 @@ fn every_turn_polls_the_handler_under_its_bounded_wait_and_it_may_quit() {
     let seen = w.handler().inputs.len();
     w.event(message(seat, 0, &[0])).unwrap();
     assert_eq!(w.handler().inputs.len(), seen, "lost once");
+    let wait = w.client().connection().wait();
+    let queries = w.handler().redraw_queries.get();
+    w.handler_mut().wait = 5;
     w.handler_mut().quit_at_poll = Some(40);
     w.end_turn(40, true).unwrap();
     assert!(w.client().closed());
     w.end_turn(50, true).unwrap();
+    assert_eq!(w.client().connection().wait(), wait, "no wait after quit");
+    w.draw().unwrap();
+    assert_eq!(w.handler().redraw_queries.get(), queries);
     assert_eq!(
         w.handler().polls,
         [10, 20, 30, 40],

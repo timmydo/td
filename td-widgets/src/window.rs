@@ -25,6 +25,16 @@ pub enum Turn {
     Busy,
 }
 
+/// Work to attempt in order while the window remains open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    Poll,
+    Paste,
+    Send,
+    Repeat,
+    Wait,
+}
+
 impl Turn {
     /// Process queued focus, selection and close events before delivery,
     /// but never extend a deadline because the queue stays busy.
@@ -32,8 +42,13 @@ impl Turn {
         self == Self::Idle || expired
     }
 
-    pub fn may_repeat(self, closed: bool) -> bool {
-        self == Self::Idle && !closed
+    /// Poll before sending so a timer can withdraw a copy. Both kinds
+    /// of turn visit transfers to enforce their deadlines.
+    pub fn steps(self) -> impl Iterator<Item = Step> {
+        [Step::Poll, Step::Paste, Step::Send]
+            .into_iter()
+            .chain((self == Self::Idle).then_some(Step::Repeat))
+            .chain(core::iter::once(Step::Wait))
     }
 
     /// Transfer endpoints are outside the connection's poll set.
@@ -1239,9 +1254,9 @@ mod tests {
         assert!(Turn::Idle.transfer_due(false));
         assert!(Turn::Busy.transfer_due(true));
         assert!(Turn::Idle.transfer_due(true));
-        assert!(!Turn::Busy.may_repeat(false));
-        assert!(!Turn::Idle.may_repeat(true));
-        assert!(Turn::Idle.may_repeat(false));
+        use Step::*;
+        assert!(Turn::Busy.steps().eq([Poll, Paste, Send, Wait]));
+        assert!(Turn::Idle.steps().eq([Poll, Paste, Send, Repeat, Wait]));
         assert_eq!(Turn::wait_ms(u64::MAX, 75, false), 75);
         assert_eq!(Turn::wait_ms(50, 75, false), 50);
         assert_eq!(Turn::wait_ms(50, 75, true), 10);

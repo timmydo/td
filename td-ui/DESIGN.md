@@ -2983,9 +2983,10 @@ clock values and unlimited attempts. A failed reservation discards the
 prefix and reports an out-of-memory error. Only a
 handler that asks for a picture receives one; decoding is the
 handler's, the toolkit holding no image format. Both
-transfers follow `td_widgets::window::Turn`. An idle turn permits both
-transfer steps and key repeat in an open window. A busy turn steps only
-expired transfers and defers repeat. The wait is at least one millisecond
+transfers follow `td_widgets::window::Turn`. It schedules a poll, a
+paste, a send, an idle turn's repeat and finally the wait calculation.
+A busy turn steps only expired transfers. Closing the window stops that
+sequence and skips the redraw query. The wait is at least one millisecond
 and at most ten while either transfer is pending. Failure or expiry is
 a notice, never a partial text. A request the connection refuses (the
 source's requests, the receive) is refused to the handler as no device
