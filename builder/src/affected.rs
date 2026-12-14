@@ -13530,10 +13530,11 @@ mod tests {
             let args = declared_test_args(&host, name).unwrap();
             assert_eq!(
                 args,
-                if name == "td-vm" {
-                    "--include-ignored --skip vm_integration_ --skip graphical_integration_"
-                } else {
-                    "--include-ignored"
+                match name {
+                    "td-vm" =>
+                        "--include-ignored --skip vm_integration_ --skip graphical_integration_",
+                    "td-forge" => "--include-ignored --test-threads=4",
+                    _ => "--include-ignored",
                 }
             );
         }
