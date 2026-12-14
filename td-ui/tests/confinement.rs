@@ -23,13 +23,7 @@ fn compact(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-const PURE: &[&str] = &[
-    "control.rs",
-    "driven.rs",
-    "hint.rs",
-    "messages.rs",
-    "theme.rs",
-];
+const PURE: &[&str] = &["driven.rs", "hint.rs", "messages.rs", "theme.rs"];
 
 #[test]
 fn source_inventory_and_shared_mounts_are_closed() {
@@ -277,7 +271,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 assert!(compact.contains(&format!("pubusetd_widgets::{terminal};")));
             }
             for module in [
-                "data", "pointer", "prose", "raster", "text", "typeface", "wire",
+                "control", "data", "pointer", "prose", "raster", "text", "typeface", "wire",
             ] {
                 assert!(compact.contains(&format!("pubusetd_widgets::{module};")));
             }
@@ -712,7 +706,7 @@ fn control_socket_publication_keeps_kernel_path_and_identity_checks_explicit() {
     for other in [
         include_str!("../src/control_worker.rs"),
         include_str!("../src/replay.rs"),
-        include_str!("../src/control.rs"),
+        include_str!("../../td-widgets/src/control.rs"),
     ] {
         assert!(!other.contains("UnixListener"));
     }

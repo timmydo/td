@@ -1,69 +1,11 @@
-//! The driven UI's semantic seam: the half a consumer implements once so an
-//! agent or a test can operate it without a protocol of its own. A consumer
-//! gives a `Controller` over its own closed action type, a table of
-//! `Binding`s naming those actions, its `state` body and its current
-//! `Composition`; the toolkit routes the generic verbs (`state`, `actions`,
-//! `action`, `key`, `held`, `pointer`, `wheel`, `resize`, `focus`, `tick`,
-//! `text`, `frame`, `frame-page`) over `control`'s envelope, reads text
-//! back from the draw stream and paints the frame for inspection. Whether
-//! a verb reads or acts stays the consumer's: the router borrows for the
-//! reading verbs and passes acting ones through the consumer's own
-//! dispatch.
-
-use crate::control::{self, ErrorCode};
-use crate::raster::{self, Composition, Scale, Surface};
-pub use td_draw::readback::TextScratch;
-use td_draw::XrgbBuffer;
-use td_encoding::control::driven::{self, Capture, Command, Readback, RgbFrame, Target};
-
-pub use td_encoding::control::actions::{bound, check, help, Binding, BindingError, KEY_BYTES};
-
-pub use td_encoding::control::driven::{
-    fnv1a64, CustomReply, Fnv1a64, Input, Outcome, Payload, PointerPhase, StateReply, StateWriter,
-    ARGUMENTS, PAGE_BYTES, VERBS, WHEEL_LIMIT,
+//! Driven requests with the toolkit's process-wide pinned face.
+use crate::raster::{self, Composition, Surface};
+use td_widgets::driven;
+pub use td_widgets::driven::{
+    bound, check, fnv1a64, help, text, text_in, Binding, BindingError, Controller, CustomReply,
+    Fnv1a64, Frame, Input, Outcome, Payload, PointerPhase, StateReply, StateWriter, TextScratch,
+    ARGUMENTS, KEY_BYTES, PAGE_BYTES, VERBS, WHEEL_LIMIT,
 };
-
-/// A consumer's driven surface. The reading verbs borrow; `action` and
-/// `input` are the consumer's own admission, the same its keyboard uses.
-pub trait Controller {
-    type Error: ErrorCode + From<control::Error>;
-    /// The closed action table; `check` holds it to the grammar.
-    fn bindings(&self) -> &'static [Binding];
-    /// Admission for reply storage independent of scene composition.
-    fn reply_reservations(&self) -> &dyn td_alloc::Reservations {
-        static DEFAULT: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
-        &DEFAULT
-    }
-    /// Apply one named action with the fields the request carried.
-    fn action(&mut self, name: &str, arguments: &[&str]) -> Result<Outcome, Self::Error>;
-    /// Deliver one input through the consumer's own key and pointer paths.
-    fn input(&mut self, input: Input<'_>) -> Result<Outcome, Self::Error>;
-    /// Send the consumer's tab-separated facts through the supplied reply.
-    fn state(&self, reply: StateReply<'_>) -> Result<(), Self::Error>;
-    /// One reading of what the window shows now, for `text`, `frame` and
-    /// `frame-page`: `view` runs once over the composition. A consumer
-    /// whose scene borrows its model builds the scene here, per request,
-    /// and may fail with its own error.
-    fn compose<R>(&self, view: impl FnOnce(&dyn Composition) -> R) -> Result<R, Self::Error>;
-    /// Supplies the reservation allowance for text readback and frame pixel storage.
-    fn compose_with_reservations<R>(
-        &self,
-        view: impl FnOnce(&dyn td_alloc::Reservations, &dyn Composition) -> R,
-    ) -> Result<R, Self::Error> {
-        let admission = td_alloc::Alloc::UNLIMITED;
-        self.compose(|scene| view(&admission, scene))
-    }
-    /// A verb outside the generic set; unknown verbs are `protocol`.
-    fn request(
-        &mut self,
-        name: &str,
-        arguments: &[&str],
-        reply: CustomReply<'_>,
-    ) -> Result<(), Self::Error> {
-        let _ = (name, arguments, reply);
-        Err(control::Error::Protocol.into())
-    }
-}
 
 /// One request over the generic verbs, answered as `control` frames it.
 /// A consumer's replay and socket both hand their payloads here.
@@ -80,194 +22,17 @@ pub fn request_into<C: Controller>(controller: &mut C, input: &[u8], out: &mut S
 
 /// Retains readback capacity for one session. Drop it to release the buffers.
 #[derive(Default)]
-pub struct Scratch {
-    text: TextScratch,
-    frame: FrameScratch,
-}
+pub struct Scratch(driven::Scratch);
 
 impl Scratch {
-    /// Replace the reply and read the current scene afresh on every capture.
     pub fn request_into<C: Controller>(
         &mut self,
         controller: &mut C,
         input: &[u8],
         out: &mut String,
     ) {
-        driven::request_into(&mut Adapter(controller), self, input, out);
-    }
-
-    fn capture<C: Controller>(
-        &mut self,
-        controller: &C,
-        request: Capture,
-        id: u64,
-        out: &mut String,
-    ) -> Result<(), C::Error> {
-        controller
-            .compose_with_reservations(|admission, scene| match request {
-                Capture::Text => {
-                    let visible = self.text.read(admission, scene).map_err(wire)?;
-                    let grid = visible.grid();
-                    Readback::Text {
-                        rows: grid.rows(),
-                        columns: grid.columns(),
-                    }
-                    .reply(id, visible.utf8_len())?
-                    .append_text(admission, out, visible.chars())
-                }
-                Capture::Frame(request) => {
-                    let (surface, rgb) = self.frame.capture(admission, scene).map_err(wire)?;
-                    request.append_in(
-                        admission,
-                        out,
-                        id,
-                        RgbFrame {
-                            width: surface.width,
-                            height: surface.height,
-                            scale: surface.scale.value(),
-                            rgb,
-                        },
-                    )
-                }
-            })?
-            .map_err(Into::into)
-    }
-}
-
-struct Adapter<'a, C>(&'a mut C);
-
-impl<C: Controller> Target for Adapter<'_, C> {
-    type Error = C::Error;
-    type Scratch = Scratch;
-
-    fn bindings(&self) -> &[Binding] {
-        self.0.bindings()
-    }
-
-    fn reply_reservations(&self) -> &dyn td_alloc::Reservations {
-        self.0.reply_reservations()
-    }
-
-    fn state(&self, reply: StateReply<'_>) -> Result<(), Self::Error> {
-        self.0.state(reply)
-    }
-
-    fn validate_resize(&self, width: usize, height: usize, scale: u8) -> control::Result<()> {
-        Surface::new(width, height, Scale::new(scale).map_err(wire)?).map_err(wire)?;
-        Ok(())
-    }
-
-    fn apply(&mut self, command: Command<'_>) -> Result<Outcome, Self::Error> {
-        match command {
-            Command::Action(action, rest) => self.0.action(action, rest),
-            Command::Input(input) => self.0.input(input),
-        }
-    }
-
-    fn capture(
-        &self,
-        scratch: &mut Scratch,
-        request: Capture,
-        id: u64,
-        out: &mut String,
-    ) -> Result<(), Self::Error> {
-        scratch.capture(self.0, request, id, out)
-    }
-
-    fn request(
-        &mut self,
-        name: &str,
-        arguments: &[&str],
-        reply: CustomReply<'_>,
-    ) -> Result<(), Self::Error> {
-        self.0.request(name, arguments, reply)
-    }
-}
-
-/// The raster's refusals on the wire: an argument outside its contract is
-/// `protocol`, a size past a ceiling `limit`.
-fn wire(error: raster::Error) -> control::Error {
-    match error {
-        raster::Error::InvalidArgument => control::Error::Protocol,
-        raster::Error::Limit => control::Error::Limit,
-    }
-}
-
-/// The text a composition shows, read from its draw stream onto the
-/// surface's cell grid at its scale: every glyph lands in the cell its
-/// origin names (an origin off the grid, a glyph straddling the top or
-/// left edge included, names none), later draws over earlier ones, a fill
-/// clears every cell it wholly covers, wholly clipped glyphs are absent,
-/// rows are trimmed on the right and trailing blank rows dropped.
-///
-/// A proportional glyph (any family but the cell's) stands at a pixel,
-/// not a cell, so it is read once the stream ends (`td_draw::readback::Grid::place_prose`): a scalar
-/// a cell, in the order of its line, never over text drawn after it,
-/// and a line may run past the grid's columns, to twice them, rather than
-/// lose its end. Returns the grid's rows and columns and the text, of at
-/// most that many lines.
-pub fn text(composition: &dyn Composition) -> Result<(usize, usize, String), raster::Error> {
-    let admission = td_alloc::Alloc::UNLIMITED;
-    text_in(&admission, composition)
-}
-
-/// Reads the text with the caller's reservation allowance for temporary
-/// storage and the returned UTF-8 string.
-pub fn text_in(
-    admission: &dyn td_alloc::Reservations,
-    composition: &dyn Composition,
-) -> Result<(usize, usize, String), raster::Error> {
-    let mut scratch = TextScratch::default();
-    let visible = scratch.read(admission, composition)?;
-    let mut text = String::new();
-    let refused = |_| raster::Error::Limit;
-    td_alloc::reserve_string_in(admission, &mut text, visible.utf8_len()).map_err(refused)?;
-    for scalar in visible.chars() {
-        td_alloc::push_str_in(admission, &mut text, scalar.encode_utf8(&mut [0; 4]))
-            .map_err(refused)?;
-    }
-    Ok((visible.grid().rows(), visible.grid().columns(), text))
-}
-
-/// One painted frame: its surface and its pixels as tight RGB rows.
-pub struct Frame {
-    pub surface: Surface,
-    pub rgb: Vec<u8>,
-}
-
-impl Frame {
-    /// Adopt a painted XRGB buffer, dropping padding and retaining its capacity.
-    pub fn from_xrgb(
-        surface: Surface,
-        stride: usize,
-        mut pixels: Vec<u8>,
-    ) -> Result<Self, raster::Error> {
-        let len = XrgbBuffer::new(&mut pixels, surface, stride)?.pack_rgb();
-        pixels.truncate(len);
-        Ok(Self {
-            surface,
-            rgb: pixels,
-        })
-    }
-
-    /// The frame as a binary PPM.
-    pub fn ppm(&self) -> Vec<u8> {
-        raster::ppm(self.surface, &self.rgb)
-    }
-
-    /// Consumes the RGB frame, reusing its storage for the P6 header and body.
-    pub fn into_ppm(self) -> Result<Vec<u8>, raster::Error> {
-        let admission = td_alloc::Alloc::UNLIMITED;
-        self.into_ppm_in(&admission)
-    }
-
-    pub fn into_ppm_in(
-        mut self,
-        admission: &dyn td_alloc::Reservations,
-    ) -> Result<Vec<u8>, raster::Error> {
-        self.surface
-            .prepend_ppm_header_in(admission, &mut self.rgb)?;
-        Ok(self.rgb)
+        self.0
+            .request_into(controller, input, out, crate::pinned_face::bitmap);
     }
 }
 
@@ -283,12 +48,7 @@ pub fn paint_in(
     admission: &dyn td_alloc::Reservations,
     composition: &dyn Composition,
 ) -> Result<Frame, raster::Error> {
-    let mut scratch = FrameScratch::default();
-    let (surface, _) = scratch.capture(admission, composition)?;
-    Ok(Frame {
-        surface,
-        rgb: scratch.buffer.into_storage(),
-    })
+    driven::paint_in(admission, composition, crate::pinned_face::bitmap)
 }
 
 /// Pixel storage for successive captures through the pinned bitmap face.

@@ -194,6 +194,8 @@ mod test_fonts;"#;
                 "clipboard.rs"
                     | "clipboard_text.rs"
                     | "data.rs"
+                    | "control.rs"
+                    | "driven.rs"
                     | "pointer.rs"
                     | "entry_model.rs"
                     | "prose.rs"
@@ -258,8 +260,10 @@ mod test_fonts;"#;
             "clipboard.rs",
             "clipboard_text.rs",
             "confirmations.rs",
+            "control.rs",
             "data.rs",
             "digits.rs",
+            "driven.rs",
             "editor.rs",
             "editor_clipboard.rs",
             "editor_dialog.rs",

@@ -1080,6 +1080,35 @@ fn session_scratch_reuses_both_readbacks_without_reusing_results() {
 }
 
 #[test]
+fn frame_requests_alone_need_the_callers_font_and_can_retry() {
+    let mut c = Counter::new();
+    let mut scratch = td_widgets::driven::Scratch::default();
+    let mut out = String::new();
+    let count = std::cell::Cell::new(0);
+    let face = td_ui::font::pinned().unwrap();
+    let get = || {
+        count.set(count.get() + 1);
+        td_ui::raster::cell_font(&face)
+    };
+    for verb in ["state", "text", "frame\textra", "frame-page\t0\t0"] {
+        let line = format!("1\t7\t{verb}");
+        scratch.request_into(&mut c, line.as_bytes(), &mut out, get);
+        assert_eq!(out, ask(&mut Counter::new(), &line));
+    }
+    assert_eq!(count.get(), 0);
+    scratch.request_into(&mut c, b"1\t7\tframe", &mut out, || {
+        Err(td_ui::raster::Error::Limit)
+    });
+    assert_eq!(out, refusal(7, "limit"));
+    for verb in ["frame", "frame-page\t0\t5"] {
+        let line = format!("1\t7\t{verb}");
+        scratch.request_into(&mut c, line.as_bytes(), &mut out, get);
+        assert_eq!(out, ask(&mut Counter::new(), &line));
+    }
+    assert_eq!(count.get(), 2);
+}
+
+#[test]
 fn only_well_formed_capture_verbs_borrow_the_scene_once() {
     let mut c = Counter::new();
     for verb in [

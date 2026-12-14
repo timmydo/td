@@ -1130,8 +1130,9 @@ against that one-MiB allocation, not against bytes received so far.
 Payloads are ASCII tab-separated records: `1 ID NAME ARGS...` with literal
 Tab separators. Literal control bytes other than Tab, DEL and non-ASCII
 bytes are refused. The no_std `td-encoding::control` module owns the
-scalar grammar and the transport's error codes. The UI supplies the
-wheel magnitude bound. `decimal` fields contain one or more digits only:
+scalar grammar and the transport's error codes. Its driven parser enforces the
+wheel magnitude bound. `td-widgets::control` exposes the scalar grammar.
+`decimal` fields contain one or more digits only:
 leading zeros are accepted; signs, spaces, exponents and overflow are
 refused. IDs fit `u64`; `size` additionally fits the host's `usize`;
 `boolean` is `0` or `1`. Byte strings are lowercase `hex`, two digits per
@@ -1655,7 +1656,9 @@ toolkit already has: every widget emits its text as Unicode scalars, so nothing
 is retyped for the agent. `paint_in` takes the controller's reservation
 allowance for one XRGB pixel buffer. `XrgbBuffer::capture_rgb` borrows
 the embedded cell rows from `pinned_face`, which parses the bitmap
-face once per process. `driven::FrameScratch` supplies that face to
+face once per process. The no_std `td-widgets::driven` controller and
+request dispatcher accept a font provider. The toolkit binds it to that
+cache for frame requests alone. `driven::FrameScratch` supplies the face to
 `td_draw::FrameScratch` after surface validation. The no_std buffer
 clears the active pixels before each capture and lends tight RGB rows
 packed in place. Only growth needs admission. `paint_in` hands the buffer
@@ -2623,8 +2626,9 @@ one, exactly as a raster with that face paints it, and a prose glyph
 beside it drawn through prose faces when the window is given them,
 exactly as a raster lent them paints it, and as a cell glyph without.
 
-`tests/confinement.rs` holds `window.rs` among the adapters, adds
-`control.rs` and `driven.rs` to the pure set and the three adapters to
+The widget confinement test covers `control.rs` and driven dispatch.
+`tests/confinement.rs` holds `window.rs` among the adapters, keeps
+`driven.rs` in the pure set and the three adapters in
 the inventory, and carries td-editor's pins over the moved modules: the
 socket's open flags, path and identity constants, procfs reads, mode and
 identity checks, and the absence of `connect`, environment reads,

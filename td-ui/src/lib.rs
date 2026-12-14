@@ -56,7 +56,7 @@ pub use td_widgets::chrome;
 pub mod client;
 pub mod clipboard;
 pub use td_widgets::confirmations;
-pub mod control;
+pub use td_widgets::control;
 pub mod control_socket;
 pub mod control_worker;
 // The atlas and face live alongside the rasterizer and stroker shared with the PDF

@@ -11,6 +11,7 @@ pub use td_encoding::control::{
     valid_code, Decoder, Envelope, Error, ErrorCode, Field, Fields, HexField, Parse, Pending,
     Refusal, Reply, Result, TextField, MAX_FRAME, MAX_PENDING, MAX_REFUSAL,
 };
+use td_std::{string::String, vec::Vec};
 
 /// `1 ID ok BODY`, the success line every consumer answers with.
 pub fn ok(id: u64, body: &str) -> String {
