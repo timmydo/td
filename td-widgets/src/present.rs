@@ -162,6 +162,72 @@ impl Geometry {
     }
 }
 
+/// Storage remains unavailable until the compositor releases it and
+/// any requested zeroing has completed successfully.
+#[derive(Debug, Default)]
+pub struct BufferState {
+    attached: bool,
+    pending: bool,
+    frame: Option<u64>,
+}
+
+impl BufferState {
+    pub fn busy(&self) -> bool {
+        self.attached
+    }
+    pub fn available(&self) -> bool {
+        !self.attached && !self.pending
+    }
+    pub fn held(&self) -> Option<u64> {
+        self.frame
+    }
+
+    pub fn invalidate(&mut self) {
+        self.frame = None;
+    }
+
+    /// Record a completed write and attach only after a successful commit.
+    pub fn submit<T, E>(
+        &mut self,
+        frame: u64,
+        commit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        if !self.available() {
+            return Ok(None);
+        }
+        self.frame = Some(frame);
+        let result = commit()?;
+        self.attached = true;
+        Ok(Some(result))
+    }
+
+    pub fn scrub<E>(&mut self, zero: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        self.pending = true;
+        self.invalidate();
+        if self.attached {
+            return Ok(());
+        }
+        self.finish_scrub(zero)
+    }
+
+    pub fn release<E>(&mut self, zero: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        if !core::mem::take(&mut self.attached) {
+            return Ok(false);
+        }
+        self.finish_scrub(zero)?;
+        Ok(true)
+    }
+
+    /// Also used on close, when there will be no later release.
+    pub fn finish_scrub<E>(&mut self, zero: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        if self.pending {
+            zero()?;
+            self.pending = false;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -258,6 +324,28 @@ mod tests {
                 .unwrap();
             assert_eq!(damage, [vec![0, 0, 64, rows]]);
         }
+    }
+
+    #[test]
+    fn scrub_failure_blocks_reuse_until_zeroing_succeeds() {
+        let mut state = BufferState::default();
+        assert!(state.available());
+        assert_eq!(state.submit(1, || Err::<(), _>("send")), Err("send"));
+        assert!(state.available());
+        assert_eq!(state.held(), Some(1));
+        assert_eq!(state.submit(2, || Ok::<_, ()>(1)), Ok(Some(1)));
+        assert!(state.busy());
+        assert_eq!(state.scrub(|| Err("too soon")), Ok(()));
+        assert_eq!(state.held(), None);
+        assert_eq!(state.release(|| Err("full")), Err("full"));
+        assert!(!state.available());
+        assert_eq!(state.submit(3, || Err::<(), _>("pending")), Ok(None));
+        assert!(!state.busy());
+        assert_eq!(state.release(|| Err("duplicate")), Ok(false));
+        assert_eq!(state.scrub(|| Err("full")), Err("full"));
+        state.finish_scrub(|| Ok::<_, ()>(())).unwrap();
+        assert!(state.available());
+        assert_eq!(state.finish_scrub(|| Err("already cleared")), Ok(()));
     }
 
     #[test]

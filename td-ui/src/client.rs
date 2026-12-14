@@ -28,7 +28,7 @@ use td_widgets::client::{
     preferred_scale_in, seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot,
     Globals, KeyboardMessage, Objects, SeatMessage,
 };
-use td_widgets::present::{CursorImage, Geometry, Layout};
+use td_widgets::present::{BufferState, CursorImage, Geometry, Layout};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -56,15 +56,21 @@ pub struct Buffer {
     height: usize,
     /// The backing file's length.
     bytes: usize,
-    busy: bool,
-    /// Zeroed when the compositor releases it: a scrub found it attached.
-    scrub: bool,
-    /// The frame, by the client's count, whose pixels the file holds; none
-    /// for a new or zeroed file.
-    holds: Option<u64>,
+    state: BufferState,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // An error may unwind the event loop before Client::close.
+        self.finish_scrub();
+    }
 }
 
 impl Buffer {
+    fn finish_scrub(&mut self) {
+        let _ = self.state.finish_scrub(|| zero(&self.file, self.bytes));
+    }
+
     pub fn id(&self) -> u32 {
         self.id
     }
@@ -75,7 +81,7 @@ impl Buffer {
 
     /// Attached and not yet released by the compositor.
     pub fn busy(&self) -> bool {
-        self.busy
+        self.state.busy()
     }
 }
 
@@ -1255,10 +1261,7 @@ impl<T: Tag> Client<T> {
     pub fn close(&mut self) {
         self.closed = true;
         for buffer in &mut self.buffers {
-            if buffer.scrub && zero(&buffer.file, buffer.bytes).is_ok() {
-                buffer.scrub = false;
-                buffer.holds = None;
-            }
+            buffer.finish_scrub();
         }
     }
 
@@ -1399,7 +1402,7 @@ impl<T: Tag> Client<T> {
             return Ok(false);
         }
         let (surface, slot) = frame_slot(width, height, &self.buffers, |b| {
-            (!b.busy).then_some(b.size())
+            b.state.available().then_some(b.size())
         })
         .map_err(event_error)?;
         let layout = Layout::frame(surface).map_err(event_error)?;
@@ -1459,7 +1462,7 @@ impl<T: Tag> Client<T> {
             .or_else(|| buffer.map(|b| &b.file))
             .ok_or("buffer slot")?;
         let written = painted
-            .write_stale(buffer.and_then(|b| b.holds), |offset, rows| {
+            .write_stale(buffer.and_then(|b| b.state.held()), |offset, rows| {
                 write_pixels(file, rows, offset, "write Wayland frame")
             })
             .map_err(|error| match error {
@@ -1471,7 +1474,7 @@ impl<T: Tag> Client<T> {
         if let Err(error) = written {
             self.repaint.invalidate();
             if let Some(buffer) = reusable.and_then(|index| self.buffers.get_mut(index)) {
-                buffer.holds = None;
+                buffer.state.invalidate();
             }
             self.frame_retry.failed(
                 &self.pool_diagnostics,
@@ -1485,20 +1488,27 @@ impl<T: Tag> Client<T> {
         let index = if let Some(file) = fresh {
             self.create_buffer(layout, file)?
         } else {
-            reusable.ok_or("buffer slot")?
+            reusable.ok_or_else(|| event_error("buffer slot"))?
         };
-        let buffer = self.buffers.get_mut(index).ok_or("buffer slot")?;
-        buffer.holds = Some(frame);
+        let buffer = self
+            .buffers
+            .get_mut(index)
+            .ok_or_else(|| event_error("buffer slot"))?;
         let id = buffer.id;
-        let callback = self.allocate_kind(Kind::Frame)?;
-        geometry.submit(
-            layout,
-            id,
-            callback,
-            bands.as_deref(),
-            |object, opcode, body| self.connection.words(object, opcode, body),
-        )?;
-        self.buffers.get_mut(index).ok_or("buffer slot")?.busy = true;
+        let callback = buffer
+            .state
+            .submit(frame, || {
+                let callback = self.objects.allocate(Kind::Frame).map_err(event_error)?;
+                geometry.submit(
+                    layout,
+                    id,
+                    callback,
+                    bands.as_deref(),
+                    |object, opcode, body| self.connection.words(object, opcode, body),
+                )?;
+                Ok::<_, String>(callback)
+            })?
+            .ok_or_else(|| event_error("buffer unavailable"))?;
         self.presented = Some(id);
         // Occluded surfaces may receive no callback until visible. Only the
         // initial handshake and submission have a deadline.
@@ -1513,16 +1523,12 @@ impl<T: Tag> Client<T> {
     /// the compositor made of a frame are its own.
     pub fn scrub_frames(&mut self) -> Result<()> {
         self.repaint.scrub();
+        let mut result = Ok(());
         for buffer in &mut self.buffers {
-            if buffer.busy {
-                buffer.scrub = true;
-            } else {
-                zero(&buffer.file, buffer.bytes)
-                    .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))?;
-                buffer.holds = None;
-            }
+            let cleared = buffer.state.scrub(|| zero(&buffer.file, buffer.bytes));
+            result = result.and(cleared);
         }
-        Ok(())
+        result.map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))
     }
 
     fn publish_buffer(
@@ -1555,9 +1561,7 @@ impl<T: Tag> Client<T> {
                 width,
                 height,
                 bytes: size,
-                busy: false,
-                scrub: false,
-                holds: None,
+                state: BufferState::default(),
             },
         )
         .map_err(|_| String::new())?;
@@ -1694,15 +1698,12 @@ impl<T: Tag> Client<T> {
                     .iter_mut()
                     .find(|b| b.id == id)
                     .ok_or_else(|| event_error("missing buffer"))?;
-                if !buffer.busy {
+                let released = buffer
+                    .state
+                    .release(|| zero(&buffer.file, buffer.bytes))
+                    .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))?;
+                if !released {
                     return Err(event_error("duplicate buffer release"));
-                }
-                buffer.busy = false;
-                if buffer.scrub {
-                    zero(&buffer.file, buffer.bytes)
-                        .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))?;
-                    buffer.scrub = false;
-                    buffer.holds = None;
                 }
                 Ok(Handled::Done)
             }
@@ -1993,6 +1994,63 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_immediate_scrub_is_retried_on_close_or_drop() {
+        for explicit_close in [false, true] {
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            let mut client = Client::<Never>::new(stream, std::env::temp_dir()).unwrap();
+            client.xrgb = true;
+            client.configured = true;
+            for _ in 0..3 {
+                assert!(client
+                    .present(2, 2, &mut |pixels| {
+                        pixels.fill(9);
+                        Ok(())
+                    })
+                    .unwrap());
+                let done = Message {
+                    object: client.frame_callback().unwrap(),
+                    opcode: 0,
+                    payload: 0u32.to_ne_bytes().to_vec(),
+                };
+                client.handle(&done, 0).unwrap();
+            }
+            for index in 0..2 {
+                let release = Message {
+                    object: client.buffers[index].id,
+                    opcode: 0,
+                    payload: Vec::new(),
+                };
+                client.handle(&release, 0).unwrap();
+            }
+            let full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let original = std::mem::replace(&mut client.buffers[0].file, full);
+            assert!(client.scrub_frames().is_err());
+            client.buffers[0].file = original;
+            let pixels = |b: &Buffer| {
+                let mut pixels = [9; 16];
+                b.file.read_exact_at(&mut pixels, 0).unwrap();
+                pixels
+            };
+            assert_eq!(pixels(&client.buffers[1]), [0; 16]);
+            assert_eq!(pixels(&client.buffers[2]), [9; 16]);
+            let attached = client.buffers[2].file.try_clone().unwrap();
+            if explicit_close {
+                client.close();
+                for buffer in &client.buffers {
+                    assert_eq!(pixels(buffer), [0; 16]);
+                }
+            }
+            drop(client);
+            let mut remaining = [9; 16];
+            attached.read_exact_at(&mut remaining, 0).unwrap();
+            assert_eq!(remaining, [0; 16]);
+        }
+    }
+
+    #[test]
     fn pool_diagnostics_cover_cursor_and_both_scrub_paths() {
         let directory = std::path::Path::new("/dev/null");
         for attempts in [0, 32] {
@@ -2033,7 +2091,7 @@ mod tests {
                 );
                 client.pool_diagnostics = td_alloc::Alloc::new(1);
                 client.close();
-                assert!(client.buffers[0].scrub);
+                assert!(!client.buffers[0].state.available());
                 assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
             }
         }
@@ -2082,7 +2140,7 @@ mod tests {
             .unwrap());
         let original = client.presented();
         client.callback = None;
-        client.buffers[0].busy = false;
+        assert!(client.buffers[0].state.release(|| Ok::<_, ()>(())).unwrap());
         let full = std::fs::OpenOptions::new()
             .write(true)
             .open("/dev/full")
@@ -2100,7 +2158,7 @@ mod tests {
         assert_eq!(client.presented(), original);
         assert!(client.callback.is_none());
         assert!(!client.can_present());
-        assert!(client.buffers[0].holds.is_none());
+        assert!(client.buffers[0].state.held().is_none());
         client.buffers[0].file = file;
         client.frame_retry.deadline = Some(Instant::now());
         assert!(client

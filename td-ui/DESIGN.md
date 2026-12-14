@@ -1847,6 +1847,8 @@ and the packed RGB body from the original XRGB storage.
   and pixel format for both XRGB frames and the ARGB cursor. Only the
   first request borrows the file. The host retires the pool id after
   sending the buffer creation and pool destruction requests.
+  The no_std `BufferState` records the written frame before submission,
+  marks it attached only on success and excludes pending scrubs from reuse.
   A submitted buffer is immutable until
   `wl_buffer.release`, a frame callback does not release it, a free buffer
   of the frame's pixel extent is preferred (the extent alone sizes the pool,
@@ -3000,7 +3002,11 @@ attached frame is released, and so zeroed, once the handler's next
 frame replaces it, so a handler clearing what it shows also asks a
 redraw. A buffer still awaiting its release when the window closes is
 zeroed then, as best it can be, since a closing window reports no
-error. A refused withdrawal ends the loop only after the scrub. The
+error. A scrub attempts every released buffer and marks every attached
+one, reporting the first failure. A failed zeroing remains pending
+for another scrub or best-effort retry on close and on buffer drop,
+including when an error ends the event loop. A refused withdrawal
+ends the loop only after the scrub. The
 backing files are the consumer's
 directory's: a consumer showing secrets gives a memory-backed one. What
 the compositor copied of a frame, a buffer retired by a resize before
