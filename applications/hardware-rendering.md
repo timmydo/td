@@ -428,9 +428,11 @@ the application and its runtime:
 - Updates and rollback follow the runtime's (`applications/updates.md`).
 
 The extension is a separate class of foreign payload under
-`TRUST.md`'s "Foreign application payloads". The declaration, metadata
-check and offline ELF check are implemented. No installer or launcher
-selects it yet. It is never a recipe input, and no td process loads it.
+`TRUST.md`'s "Foreign application payloads". td-app's runtime verbs
+admit the driver and record the exact Platform commit used for its ELF
+check. A Platform change requires a fresh check even when the driver
+commit stays the same. No root operation or launcher selects it yet.
+It is never a recipe input, and no td process loads it.
 
 **Mounts.** td-jail binds the extension generation's `files/` read-only
 at `/usr/lib/x86_64-linux-gnu/GL/default`. This is step 7 of

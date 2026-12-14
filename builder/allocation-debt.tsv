@@ -283,8 +283,8 @@ engine/src/ostree.rs	allocating-conversion	33
 engine/src/ostree.rs	allocation-macro	77
 engine/src/ostree.rs	unchecked-growth-or-clone	22
 engine/src/ostree_deploy.rs	allocating-constructor	1
-engine/src/ostree_deploy.rs	allocating-conversion	32
-engine/src/ostree_deploy.rs	allocation-macro	56
+engine/src/ostree_deploy.rs	allocating-conversion	31
+engine/src/ostree_deploy.rs	allocation-macro	55
 engine/src/ostree_deploy.rs	unchecked-growth-or-clone	13
 engine/src/permissions.rs	allocating-conversion	10
 engine/src/permissions.rs	allocation-macro	62

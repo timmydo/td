@@ -27,21 +27,22 @@
 )]
 
 use std::collections::BTreeSet;
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use td_engine::allocation::{self, Alloc};
 use td_engine::application_spec::dynamic_application_policy;
 use td_engine::flathub_app::{
     self, Admitted, CacheStatus, DeployStatus, FlathubRuntime, FlathubSource, GenerationStatus,
-    Part, Progress, Refusal, RuntimeGenerationStatus, RuntimeSelection, RuntimeStatus, Selection,
-    Stage, Status, ADMITTED, CACHE_DIR, CACHE_ENTRIES, CHECKED, CURRENT, DEPLOY, FILES,
+    GlExtension, Part, Progress, Refusal, RuntimeGenerationStatus, RuntimeSelection, RuntimeStatus,
+    Selection, Stage, Status, ADMITTED, CACHE_DIR, CACHE_ENTRIES, CHECKED, CURRENT, DEPLOY, FILES,
     GENERATIONS, LOCK, OBJECTS, PREVIOUS, PROGRESS, REFUSED, RUNTIME_ACCOUNT, RUNTIME_STORE,
     RUNTIME_UID, SELECTION, WORK,
 };
@@ -158,7 +159,58 @@ fn unix_now() -> Result<u64, String> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
     Application,
-    Runtime,
+    Runtime(RuntimeItem),
+}
+
+/// Only the updater resolves both kinds of runtime-account store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RuntimeItem {
+    Base(FlathubRuntime),
+    Gl(GlExtension),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct StoredRuntime {
+    selection: RuntimeSelection,
+    platform: Option<Admitted>,
+    current_validator: bool,
+}
+
+impl RuntimeItem {
+    fn lookup(name: &str) -> Option<Self> {
+        flathub_app::flathub_runtime(name)
+            .map(Self::Base)
+            .or_else(|| {
+                flathub_app::gl_extensions()
+                    .find(|driver| driver.name == name)
+                    .map(Self::Gl)
+            })
+    }
+
+    fn identity(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Base(runtime) => (runtime.name, runtime.exact_ref),
+            Self::Gl(driver) => (driver.name, driver.exact_ref),
+        }
+    }
+
+    fn parse(self, text: &str) -> Result<StoredRuntime, String> {
+        match self {
+            Self::Base(_) => Ok(StoredRuntime {
+                selection: RuntimeSelection::parse(text)?,
+                platform: None,
+                current_validator: true,
+            }),
+            Self::Gl(driver) => {
+                let (selection, platform, validator) = driver.parse_stored(text)?;
+                Ok(StoredRuntime {
+                    selection,
+                    platform: Some(platform),
+                    current_validator: validator == flathub_app::GL_VALIDATOR,
+                })
+            }
+        }
+    }
 }
 
 /// A cache td-app writes, which its verbs take rather than each deriving
@@ -176,11 +228,24 @@ impl Store {
         }
     }
 
-    fn runtime(root: PathBuf) -> Store {
+    fn runtime(root: PathBuf, item: RuntimeItem) -> Store {
         Store {
             root,
-            kind: Kind::Runtime,
+            kind: Kind::Runtime(item),
         }
+    }
+
+    fn item(&self) -> Result<RuntimeItem, String> {
+        match self.kind {
+            Kind::Runtime(item) => Ok(item),
+            Kind::Application => Err("expected a runtime store".into()),
+        }
+    }
+
+    /// Both stores belong to the same runtime account.
+    fn platform_view(&self, driver: GlExtension) -> Result<RuntimeView, String> {
+        let home = self.root.parent().ok_or("missing runtime store root")?;
+        Ok(runtime_view(home, driver.platform, process_uid()?))
     }
 
     /// The mode of the root, `deploy/` and `generations/`: a runtime store
@@ -190,7 +255,7 @@ impl Store {
     fn reader_mode(&self) -> u32 {
         match self.kind {
             Kind::Application => 0o700,
-            Kind::Runtime => 0o755,
+            Kind::Runtime(_) => 0o755,
         }
     }
 
@@ -200,7 +265,7 @@ impl Store {
     fn kept(&self, text: &str) -> Result<String, String> {
         Ok(match self.kind {
             Kind::Application => Selection::parse(text)?.application.commit,
-            Kind::Runtime => RuntimeSelection::parse(text)?.runtime.commit,
+            Kind::Runtime(item) => item.parse(text)?.selection.runtime.commit,
         })
     }
 }
@@ -210,6 +275,13 @@ impl Store {
 struct RuntimeView {
     root: PathBuf,
     owner: u32,
+}
+
+fn runtime_view(home: &Path, runtime: FlathubRuntime, owner: u32) -> RuntimeView {
+    RuntimeView {
+        root: home.join(runtime.name),
+        owner,
+    }
 }
 
 fn private_dir(path: &Path) -> Result<(), String> {
@@ -375,12 +447,9 @@ fn read_pointer(cache: &Path, name: &str) -> Result<Option<(u64, Selection)>, St
 }
 
 /// The generation a pointer of a runtime store names, and its selection.
-fn read_runtime_pointer(
-    cache: &Path,
-    name: &str,
-) -> Result<Option<(u64, RuntimeSelection)>, String> {
-    read_pointer_text(cache, name)?
-        .map(|(generation, text)| Ok((generation, RuntimeSelection::parse(&text)?)))
+fn read_runtime_pointer(store: &Store, name: &str) -> Result<Option<(u64, StoredRuntime)>, String> {
+    read_pointer_text(&store.root, name)?
+        .map(|(generation, text)| Ok((generation, store.item()?.parse(&text)?)))
         .transpose()
 }
 
@@ -536,11 +605,33 @@ impl RefCheck<'_> {
     /// exists. Publication is one rename, so an existing `files/` is
     /// complete; a deploy without one holds only what an interrupted run
     /// left.
-    fn deploy(&self, candidate: &Candidate, part: Part) -> Result<PathBuf, String> {
+    fn deploy(
+        &self,
+        candidate: &Candidate,
+        part: Part,
+        platform: Option<&HeldRuntime>,
+    ) -> Result<PathBuf, String> {
         let (admission, cache, tracker) = (self.admission, &self.store.root, self.tracker);
+        if matches!(self.store.kind, Kind::Runtime(RuntimeItem::Gl(_))) != platform.is_some() {
+            return Err("GL deploy requires its held Platform".into());
+        }
+        let alloc = Alloc::UNLIMITED;
+        let validate = |files: &Path| {
+            if let Some(parent) = platform {
+                tracker.set(Stage::Validate, None);
+                td_engine::dynamic_application::validate_gl_extension(
+                    files,
+                    &files_path(&alloc, &parent.deploy)?,
+                )?;
+            }
+            Ok(())
+        };
         let hex = &candidate.admitted.commit;
         let out = deploy_path(cache, hex);
         if deployed(cache, hex) {
+            if platform.is_some() {
+                validate(&files_path(&alloc, &out)?)?;
+            }
             return Ok(out);
         }
         if fs::symlink_metadata(&out).is_ok() {
@@ -577,6 +668,7 @@ impl RefCheck<'_> {
             &candidate.content.to_hex(),
             &out.join(FILES),
             rename_absent,
+            validate,
         )?;
         for warning in stats.warnings {
             eprintln!("td-app: {warning}");
@@ -637,9 +729,10 @@ fn serves(
 }
 
 /// A runtime store's generation still serves its declaration.
-fn runtime_serves(cache: &Path, selection: &RuntimeSelection, runtime: FlathubRuntime) -> bool {
-    selection.name == runtime.name
-        && selection.runtime.exact_ref == runtime.exact_ref
+fn runtime_serves(cache: &Path, selection: &RuntimeSelection, item: RuntimeItem) -> bool {
+    let (name, exact_ref) = item.identity();
+    selection.name == name
+        && selection.runtime.exact_ref == exact_ref
         && deployed(cache, &selection.runtime.commit)
 }
 
@@ -650,7 +743,7 @@ fn runtime_serving(view: &RuntimeView, runtime: FlathubRuntime) -> Option<Admitt
     read_pointer_settled(&view.root, CURRENT, RuntimeSelection::parse)
         .ok()
         .flatten()
-        .filter(|(_, selection)| runtime_serves(&view.root, selection, runtime))
+        .filter(|(_, selection)| runtime_serves(&view.root, selection, RuntimeItem::Base(runtime)))
         .map(|(_, selection)| selection.runtime)
 }
 
@@ -672,7 +765,7 @@ fn hold_runtime(view: &RuntimeView, runtime: FlathubRuntime) -> Result<HeldRunti
     for _ in 0..POINTER_ATTEMPTS {
         let Some(generation) = pointer(&view.root, CURRENT)? else {
             return Err(format!(
-                "runtime {} is not installed; update the application to install it",
+                "runtime {} is not installed; install it in td-software",
                 runtime.name
             ));
         };
@@ -1226,16 +1319,11 @@ fn update(
 }
 
 /// `td-app runtime update`: the runtime account's store for one runtime.
-fn runtime_update(
-    admission: &Admission<'_>,
-    store: &Store,
-    runtime: FlathubRuntime,
-    now: u64,
-) -> Result<Outcome, String> {
+fn runtime_update(admission: &Admission<'_>, store: &Store, now: u64) -> Result<Outcome, String> {
     checked_run(store, now, |tracker| {
-        let current = read_runtime_pointer(&store.root, CURRENT)?;
-        let previous = read_runtime_pointer(&store.root, PREVIOUS)?;
-        runtime_check(admission, store, runtime, (current, previous), now, tracker)
+        let current = read_runtime_pointer(store, CURRENT)?;
+        let previous = read_runtime_pointer(store, PREVIOUS)?;
+        runtime_check(admission, store, (current, previous), now, tracker)
     })
 }
 
@@ -1271,29 +1359,36 @@ fn deadline() -> Result<Instant, String> {
         .ok_or_else(|| "resolve deadline overflows".to_string())
 }
 
-type RuntimePointers = (
-    Option<(u64, RuntimeSelection)>,
-    Option<(u64, RuntimeSelection)>,
-);
+type RuntimePointers = (Option<(u64, StoredRuntime)>, Option<(u64, StoredRuntime)>);
+
+fn files_path(alloc: &Alloc, deploy: &Path) -> Result<PathBuf, String> {
+    let mut bytes =
+        allocation::copy_vec(alloc, deploy.as_os_str().as_bytes()).map_err(|_| String::new())?;
+    allocation::push_in(alloc, &mut bytes, b'/').map_err(|_| String::new())?;
+    allocation::extend_from_slice_in(alloc, &mut bytes, FILES.as_bytes())
+        .map_err(|_| String::new())?;
+    Ok(OsString::from_vec(bytes).into())
+}
 
 /// Rules 1–3 for what the runtime's ref names now, its deploy, then
-/// publication and collection, under the store's lock. The runtime has no
-/// validator of its own: rule 5's runs per application, against whatever
-/// `current` it follows.
+/// publication and collection, under the store's lock. A GL extension
+/// also needs its signed parent binding and a closed ELF graph over
+/// the Platform generation held through publication.
 fn runtime_check(
     admission: &Admission<'_>,
     store: &Store,
-    runtime: FlathubRuntime,
     (current, previous): RuntimePointers,
     now: u64,
     tracker: &Tracker,
 ) -> Result<Outcome, String> {
     let cache = &store.root;
-    let mut admitted = admitted_rows(cache, runtime.exact_ref)?;
+    let item = store.item()?;
+    let (name, exact_ref) = item.identity();
+    let mut admitted = admitted_rows(cache, exact_ref)?;
     let known: Vec<&Admitted> = admitted
         .iter()
-        .chain(current.iter().map(|(_, selection)| &selection.runtime))
-        .chain(previous.iter().map(|(_, selection)| &selection.runtime))
+        .chain(current.iter().map(|(_, stored)| &stored.selection.runtime))
+        .chain(previous.iter().map(|(_, stored)| &stored.selection.runtime))
         .collect();
     let refs = RefCheck {
         admission,
@@ -1303,37 +1398,66 @@ fn runtime_check(
         now,
         deadline: deadline()?,
     };
-    let candidate = refs.admit(runtime.exact_ref, Part::Runtime, &known)?;
+    let candidate = refs.admit(exact_ref, Part::Runtime, &known)?;
     drop(known);
+    let held = match item {
+        RuntimeItem::Base(_) => None,
+        RuntimeItem::Gl(driver) => {
+            driver.check_metadata(
+                candidate
+                    .metadata
+                    .as_deref()
+                    .ok_or("GL commit lacks xa.metadata")?,
+            )?;
+            Some(hold_runtime(
+                &store.platform_view(driver)?,
+                driver.platform,
+            )?)
+        }
+    };
     let selection = RuntimeSelection {
-        name: runtime.name.to_string(),
+        name: name.to_string(),
         runtime: candidate.admitted.clone(),
     };
-    admitted.retain(|row| row.exact_ref != runtime.exact_ref);
+    admitted.retain(|row| row.exact_ref != exact_ref);
     admitted.push(candidate.admitted.clone());
     let admitted_text = flathub_app::render_admitted(&admitted);
     let outcome = (|| {
-        let same = current
-            .as_ref()
-            .is_some_and(|(_, selected)| *selected == selection);
-        if same && runtime_serves(cache, &selection, runtime) {
+        let platform = held.as_ref().map(|parent| &parent.selection.runtime);
+        let same = current.as_ref().is_some_and(|(_, stored)| {
+            stored.current_validator
+                && stored.selection == selection
+                && stored.platform.as_ref() == platform
+        });
+        if !same || held.is_some() || !deployed(cache, &selection.runtime.commit) {
+            refs.deploy(&candidate, Part::Runtime, held.as_ref())?;
+        }
+        if same {
             write_state(&cache.join(ADMITTED), &admitted_text)?;
             return Ok(Outcome::Unchanged);
         }
-        refs.deploy(&candidate, Part::Runtime)?;
-        write_state(&cache.join(ADMITTED), &admitted_text)?;
-        if same {
-            // Restored in place.
-            return Ok(Outcome::Unchanged);
+        let mut text = selection.render();
+        if let Some(row) = platform {
+            let alloc = Alloc::UNLIMITED;
+            allocation::write_fmt_in(
+                &alloc,
+                &mut text,
+                format_args!(
+                    "platform={}\t{}\t{}\nvalidator={}\n",
+                    row.exact_ref,
+                    row.commit,
+                    row.timestamp,
+                    flathub_app::GL_VALIDATOR
+                ),
+            )
+            .map_err(|_| String::new())?;
         }
+        write_state(&cache.join(ADMITTED), &admitted_text)?;
         tracker.set(Stage::Publish, None);
-        let generation = publish(
-            cache,
-            &selection.render(),
-            current.as_ref().map(|(number, _)| *number),
-        )?;
+        let generation = publish(cache, &text, current.as_ref().map(|(number, _)| *number))?;
         Ok(Outcome::Selected(generation))
     })();
+    drop(held);
     tracker.set(Stage::Collect, None);
     let collection = collect(store, std::slice::from_ref(&candidate.admitted.commit));
     collected(outcome, collection)
@@ -1409,7 +1533,7 @@ fn check(
             write_state(&cache.join(ADMITTED), &admitted_text)?;
             return Ok(Outcome::Unchanged);
         }
-        let application_out = refs.deploy(&application, Part::Application)?;
+        let application_out = refs.deploy(&application, Part::Application, None)?;
         tracker.set(Stage::Validate, None);
         (admission.validate)(
             &application_out,
@@ -1500,7 +1624,7 @@ fn deploy_bytes(files: &Path) -> Result<u64, String> {
 fn read_pointer_settled<T>(
     cache: &Path,
     name: &str,
-    parse: fn(&str) -> Result<T, String>,
+    parse: impl Fn(&str) -> Result<T, String>,
 ) -> Result<Option<(u64, T)>, String> {
     let mut attempts = 0;
     loop {
@@ -1602,21 +1726,28 @@ fn status(store: &Store, view: &RuntimeView, source: FlathubSource) -> Result<St
 }
 
 /// `td-app runtime status`: one runtime store as `status` reads a cache.
-fn runtime_status(store: &Store, runtime: FlathubRuntime) -> Result<RuntimeStatus, String> {
+fn runtime_status(store: &Store) -> Result<RuntimeStatus, String> {
     let cache = &store.root;
+    let item = store.item()?;
+    let platform = match item {
+        RuntimeItem::Base(_) => None,
+        RuntimeItem::Gl(driver) => runtime_serving(&store.platform_view(driver)?, driver.platform),
+    };
     let generation = |pointer| -> Result<Option<RuntimeGenerationStatus>, String> {
         Ok(
-            read_pointer_settled(cache, pointer, RuntimeSelection::parse)?.map(
-                |(generation, selection)| RuntimeGenerationStatus {
+            read_pointer_settled(cache, pointer, |text| item.parse(text))?.map(
+                |(generation, stored)| RuntimeGenerationStatus {
                     generation,
-                    serves: runtime_serves(cache, &selection, runtime),
-                    runtime: deploy_status(cache, &selection.runtime),
+                    serves: stored.current_validator
+                        && stored.platform == platform
+                        && runtime_serves(cache, &stored.selection, item),
+                    runtime: deploy_status(cache, &stored.selection.runtime),
                 },
             ),
         )
     };
     Ok(RuntimeStatus {
-        name: runtime.name.to_string(),
+        name: item.identity().0.to_string(),
         current: generation(CURRENT)?,
         previous: generation(PREVIOUS)?,
         checked: read_checked(cache)?,
@@ -2226,10 +2357,7 @@ fn run_application(home: &Path, verb: Verb, source: FlathubSource) -> Result<Out
     };
     let admission = admission(feed.as_deref());
     let cache = Store::application(home.join(CACHE_DIR));
-    let view = RuntimeView {
-        root: Path::new(RUNTIME_STORE).join(source.runtime.name),
-        owner: RUNTIME_UID,
-    };
+    let view = runtime_view(Path::new(RUNTIME_STORE), source.runtime, RUNTIME_UID);
     match verb {
         Verb::Update => update(&admission, &cache, &view, source, unix_now()?),
         Verb::Ready => ready(&cache, &view, source).map(Outcome::Ready),
@@ -2243,16 +2371,16 @@ fn run_application(home: &Path, verb: Verb, source: FlathubSource) -> Result<Out
 }
 
 /// A runtime's verbs, as the runtime account, on its store.
-fn run_runtime(home: &Path, verb: RuntimeVerb, runtime: FlathubRuntime) -> Result<Outcome, String> {
+fn run_runtime(home: &Path, verb: RuntimeVerb, item: RuntimeItem) -> Result<Outcome, String> {
     runtime_account(process_uid()?, home, home_owner(home)?)?;
-    let store = Store::runtime(home.join(runtime.name));
+    let store = Store::runtime(home.join(item.identity().0), item);
     match verb {
         RuntimeVerb::Update => {
             let feed = crate::feed::provisioned_feed_base()?;
-            runtime_update(&admission(feed.as_deref()), &store, runtime, unix_now()?)
+            runtime_update(&admission(feed.as_deref()), &store, unix_now()?)
         }
         RuntimeVerb::Status => {
-            runtime_status(&store, runtime).map(|status| Outcome::RuntimeStatus(Box::new(status)))
+            runtime_status(&store).map(|status| Outcome::RuntimeStatus(Box::new(status)))
         }
         RuntimeVerb::Remove => remove(&store),
     }
@@ -2282,7 +2410,7 @@ pub fn run(args: &[String]) {
             )
         }
         Request::Runtime(verb, name) => {
-            let Some(runtime) = flathub_app::flathub_runtime(name) else {
+            let Some(runtime) = RuntimeItem::lookup(name) else {
                 eprintln!("td-app: {name} is not a declared Flathub runtime");
                 std::process::exit(2);
             };
@@ -2532,7 +2660,7 @@ mod tests {
         }
 
         fn runtime_store(&self) -> Store {
-            Store::runtime(self.runtime_cache())
+            Store::runtime(self.runtime_cache(), RuntimeItem::Base(source().runtime))
         }
 
         /// The store as the application's verbs see it; the test's own
@@ -2552,7 +2680,9 @@ mod tests {
         }
 
         fn update_runtime(&self, runtime: FlathubRuntime, now: u64) -> Result<Outcome, String> {
-            runtime_update(&self.admission(), &self.runtime_store(), runtime, now)
+            let store =
+                Store::runtime(self.runtimes.join(runtime.name), RuntimeItem::Base(runtime));
+            runtime_update(&self.admission(), &store, now)
         }
 
         fn update_application(&self, source: FlathubSource, now: u64) -> Result<Outcome, String> {
@@ -2564,7 +2694,9 @@ mod tests {
         }
 
         fn runtime_current(&self) -> Option<(u64, RuntimeSelection)> {
-            read_runtime_pointer(&self.runtime_cache(), CURRENT).unwrap()
+            read_runtime_pointer(&self.runtime_store(), CURRENT)
+                .unwrap()
+                .map(|(n, stored)| (n, stored.selection))
         }
 
         fn names(&self, area: &str) -> Vec<String> {
@@ -2654,6 +2786,135 @@ mod tests {
         assert_eq!(mode(&fixture.cache()), 0o700);
     }
 
+    #[test]
+    fn gl_requires_an_admitted_platform_and_rechecks_each_pair() {
+        let fixture = Fixture::new("gl");
+        let platform = flathub_app::flathub_runtime(source().runtime.name).unwrap();
+        let gl = flathub_app::gl_extension(platform).unwrap();
+        let item = RuntimeItem::lookup(gl.name).unwrap();
+        assert_eq!(item, RuntimeItem::Gl(gl));
+        assert_eq!(RuntimeItem::lookup(gl.exact_ref), None);
+        assert_eq!(flathub_app::flathub_runtime(gl.name), None);
+        let store = Store::runtime(fixture.runtimes.join(gl.name), item);
+        let metadata = "[Runtime]\nname=org.freedesktop.Platform.GL.default\n\
+            runtime=org.freedesktop.Platform/x86_64/25.08\n\
+            [ExtensionOf]\nref=runtime/org.freedesktop.Platform/x86_64/25.08\n";
+        let publish = |time, binding: Option<&str>, signature: &[u8]| {
+            publish_commit(
+                &fixture.repository,
+                gl.exact_ref,
+                b"mesa",
+                time,
+                binding,
+                signature,
+            )
+        };
+        let update = || runtime_update(&fixture.admission(), &store, NOW);
+        let status = || runtime_status(&store).unwrap();
+        let floor = || admitted_rows(&store.root, gl.exact_ref).unwrap();
+        publish(30, Some(metadata), b"bad");
+        assert!(update().unwrap_err().contains("signature"));
+        publish(30, None, b"signed");
+        assert!(update().unwrap_err().contains("xa.metadata"));
+        publish(30, Some(&metadata.replace("25.08", "24.08")), b"signed");
+        assert!(update().unwrap_err().contains("Platform"));
+        let driver = publish(20, Some(metadata), b"signed");
+        assert!(update().unwrap_err().contains("not installed"));
+        assert!(!deployed(&store.root, &driver));
+
+        // The synthetic graphs carry a single file. Supply the directory
+        // layout separately to exercise the real validator on cache hits.
+        let install_platform = |time| {
+            let commit = publish_commit(
+                &fixture.repository,
+                platform.exact_ref,
+                b"usr",
+                time,
+                None,
+                b"signed",
+            );
+            fixture.update_runtime(platform, NOW).unwrap();
+            let files = deploy_path(&fixture.runtime_cache(), &commit).join(FILES);
+            for dir in ["bin", "lib64", "sbin", "lib/x86_64-linux-gnu/GL"] {
+                fs::create_dir_all(files.join(dir)).unwrap();
+            }
+            commit
+        };
+        let first = install_platform(10);
+        assert!(update().unwrap_err().contains("library root"));
+        assert_eq!(status().current, None);
+        assert!(floor().is_empty());
+        assert!(!deployed(&store.root, &driver));
+        let lib = deploy_path(&store.root, &driver).join("files/lib");
+        fs::create_dir_all(&lib).unwrap();
+        assert_eq!(update(), Ok(Outcome::Selected(1)));
+        assert_eq!(update(), Ok(Outcome::Unchanged));
+        assert!(status().current.unwrap().serves);
+        let record = status();
+        assert_eq!(RuntimeStatus::parse(&record.render()).unwrap(), record);
+        let selection = |pointer| read_runtime_pointer(&store, pointer).unwrap().unwrap().1;
+        assert_eq!(selection(CURRENT).platform.unwrap().commit, first);
+        assert_eq!(selection(CURRENT).selection.runtime.commit, driver);
+        assert_eq!(floor(), [selection(CURRENT).selection.runtime]);
+
+        fs::remove_dir(&lib).unwrap();
+        assert!(update().unwrap_err().contains("library root"));
+        let second = install_platform(11);
+        assert!(!status().current.unwrap().serves);
+        assert!(update().is_err());
+        assert_eq!(selection(CURRENT).platform.unwrap().commit, first);
+        fs::create_dir(&lib).unwrap();
+        assert_eq!(update(), Ok(Outcome::Selected(2)));
+        assert_eq!(selection(CURRENT).platform.unwrap().commit, second);
+        assert_eq!(selection(PREVIOUS).platform.unwrap().commit, first);
+        assert!(status().current.unwrap().serves);
+        assert!(!status().previous.unwrap().serves);
+
+        publish(21, Some(metadata), b"signed");
+        assert!(update().unwrap_err().contains("library root"));
+        publish(19, Some(metadata), b"signed");
+        assert!(update().unwrap_err().contains("does not supersede"));
+        assert_eq!(status().current.unwrap().generation, 2);
+        assert_eq!(floor(), [selection(CURRENT).selection.runtime]);
+        let current = selection_path(&store.root, 2);
+        let text = fs::read_to_string(&current).unwrap();
+        let version = flathub_app::GL_VALIDATOR;
+        fs::write(
+            &current,
+            text.replace(
+                &format!("validator={version}"),
+                &format!("validator={}", version + 1),
+            ),
+        )
+        .unwrap();
+        assert!(!status().current.unwrap().serves);
+        publish(20, Some(metadata), b"signed");
+        assert_eq!(update(), Ok(Outcome::Selected(3)));
+        assert!(!status().previous.unwrap().serves);
+        assert!(status().current.unwrap().serves);
+        // Restoring the missing deploy from the unmodified synthetic
+        // graph must not make it visible if validation fails.
+        let path = deploy_path(&store.root, &driver);
+        remove_tree(&path).unwrap();
+        publish(20, Some(metadata), b"signed");
+        assert!(!status().current.unwrap().serves);
+        assert!(update().unwrap_err().contains("library root"));
+        assert!(!status().current.unwrap().serves);
+        assert!(!deployed(&store.root, &driver));
+        fs::create_dir_all(&lib).unwrap();
+        assert_eq!(update(), Ok(Outcome::Unchanged));
+        let lease = File::open(selection_path(&store.root, 3)).unwrap();
+        lease.lock_shared().unwrap();
+        assert_eq!(remove(&fixture.runtime_store()), Ok(Outcome::Removed));
+        assert!(!status().current.unwrap().serves);
+        assert_eq!(remove(&store), Ok(Outcome::Removed));
+        assert!(deployed(&store.root, &driver));
+        drop(lease);
+        assert_eq!(remove(&store), Ok(Outcome::Removed));
+        assert!(!deployed(&store.root, &driver));
+        assert_eq!(floor().first().unwrap().commit, driver);
+    }
+
     /// The runtime store is the runtime account's and every account reads
     /// it: the root, `deploy/` and `generations/` are 0755 whatever the
     /// umask or an earlier run left, and what only the writer needs stays
@@ -2705,7 +2966,7 @@ mod tests {
             fixture.update_runtime(source().runtime, NOW + 1),
             Ok(Outcome::Unchanged)
         );
-        let status = runtime_status(&fixture.runtime_store(), source().runtime).unwrap();
+        let status = runtime_status(&fixture.runtime_store()).unwrap();
         assert_eq!(RuntimeStatus::parse(&status.render()).unwrap(), status);
         let current = status.current.unwrap();
         assert_eq!(current.generation, 1);
@@ -2719,7 +2980,7 @@ mod tests {
             .update_runtime(source().runtime, NOW + 2)
             .unwrap_err();
         assert!(error.contains("does not supersede"), "{error}");
-        let refused = runtime_status(&fixture.runtime_store(), source().runtime)
+        let refused = runtime_status(&fixture.runtime_store())
             .unwrap()
             .refused
             .unwrap();

@@ -87,7 +87,49 @@ pub fn gl_extension(runtime: FlathubRuntime) -> Option<GlExtension> {
     (runtime == GL_DEFAULT_25_08.platform).then_some(GL_DEFAULT_25_08)
 }
 
+pub fn gl_extensions() -> impl Iterator<Item = GlExtension> {
+    FLATHUB_RUNTIMES.iter().copied().filter_map(gl_extension)
+}
+
+/// Advance whenever the GL validator or the overlay it checks changes.
+pub const GL_VALIDATOR: u64 = 1;
+
 impl GlExtension {
+    /// A driver generation also records the Platform it was checked
+    /// against. The extra row keeps it out of ordinary runtime readers.
+    pub fn parse_selection(self, text: &str) -> Result<(RuntimeSelection, Admitted), String> {
+        let (selection, platform, validator) = self.parse_stored(text)?;
+        if validator != GL_VALIDATOR {
+            return Err("GL selection needs revalidation".into());
+        }
+        Ok((selection, platform))
+    }
+
+    /// The updater must retain and collect generations checked by older
+    /// validators, even though the jail may no longer use them.
+    pub fn parse_stored(self, text: &str) -> Result<(RuntimeSelection, Admitted, u64), String> {
+        if gl_extension(self.platform) != Some(self) {
+            return Err("undeclared GL extension".into());
+        }
+        if text.len() > MAX_STATE_BYTES {
+            return Err("GL selection exceeds the state limit".into());
+        }
+        let body = text.strip_suffix('\n').ok_or("incomplete GL selection")?;
+        let (body, version) = body.rsplit_once('\n').ok_or("missing GL validator")?;
+        let validator =
+            generation_number(field(Some(version), "validator")?).ok_or("invalid GL validator")?;
+        let line = body.rsplit('\n').next().ok_or("missing Platform row")?;
+        let driver = RuntimeSelection::parse(body.strip_suffix(line).ok_or("missing driver")?)?;
+        let platform = parse_row(field(Some(line), "platform")?)?;
+        if driver.name != self.name
+            || driver.runtime.exact_ref != self.exact_ref
+            || platform.exact_ref != self.platform.exact_ref
+        {
+            return Err("GL selection does not match its declaration".into());
+        }
+        Ok((driver, platform, validator))
+    }
+
     /// Check xa.metadata after authenticating the commit and its ref.
     /// The Runtime group omits the kind, whereas ExtensionOf includes it.
     pub fn check_metadata(self, metadata: &str) -> Result<(), &'static str> {
@@ -1320,6 +1362,43 @@ mod tests {
             gl.exact_ref
         )
         .is_err());
+    }
+
+    #[test]
+    fn gl_selections_require_the_exact_driver_and_platform_rows() {
+        let gl = gl_extension(PLATFORM_25_08).unwrap();
+        let commit = "a".repeat(64);
+        let driver = format!(
+            "format=1\nname={}\nruntime={}\t{commit}\t9\n",
+            gl.name, gl.exact_ref,
+        );
+        let parent = format!("platform={}\t{commit}\t12\n", gl.platform.exact_ref);
+        let valid = format!("{driver}{parent}validator={GL_VALIDATOR}\n");
+        let (selected, platform) = gl.parse_selection(&valid).unwrap();
+        assert_eq!(selected.render(), driver);
+        assert_eq!(platform.timestamp, 12);
+        let other = format!("{driver}{parent}validator={}\n", GL_VALIDATOR + 1);
+        assert!(gl.parse_stored(&other).is_ok());
+        assert!(gl.parse_selection(&other).is_err());
+        let fabricated = GlExtension { name: "fake", ..gl };
+        assert!(fabricated
+            .parse_stored(&valid.replace(gl.name, "fake"))
+            .is_err());
+        assert!(RuntimeSelection::parse(&valid).is_err());
+        for bad in [
+            driver,
+            valid.replace(gl.name, gl.platform.name),
+            valid.replace(gl.exact_ref, gl.platform.exact_ref),
+            valid.replace(gl.platform.exact_ref, SDK_25_08.exact_ref),
+            valid.replace("platform=", "runtime="),
+            valid.replace(&format!("validator={GL_VALIDATOR}"), "validator=0"),
+            valid.trim_end().to_owned(),
+            format!("{valid}{parent}"),
+            format!("{valid}\n"),
+            format!("{valid}{}", "x".repeat(MAX_STATE_BYTES)),
+        ] {
+            assert!(gl.parse_selection(&bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

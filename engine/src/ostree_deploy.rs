@@ -43,6 +43,7 @@ pub type RenameNoReplace = fn(&CStr, &CStr) -> std::io::Result<()>;
 pub(crate) enum DeployRoot {
     App,
     Runtime,
+    Gl,
 }
 
 impl DeployRoot {
@@ -50,15 +51,21 @@ impl DeployRoot {
         ostree::validate_exact_ref(exact_ref)?;
         match exact_ref.split('/').next() {
             Some("app") => Ok(Self::App),
+            Some("runtime")
+                if crate::flathub_app::gl_extensions().any(|gl| gl.exact_ref == exact_ref) =>
+            {
+                Ok(Self::Gl)
+            }
             Some("runtime") => Ok(Self::Runtime),
             _ => Err("validated OSTree ref lost its app/runtime kind".into()),
         }
     }
 
-    fn component(self) -> &'static str {
+    fn mount(self) -> &'static str {
         match self {
-            Self::App => "app",
-            Self::Runtime => "usr",
+            Self::App => "/app",
+            Self::Runtime => "/usr",
+            Self::Gl => crate::flathub_app::GL_DEFAULT,
         }
     }
 }
@@ -516,7 +523,7 @@ fn validate_absolute_target(target: &str) -> Result<(), String> {
 }
 
 fn validate_relative_target(root: DeployRoot, link_path: &str, target: &str) -> Result<(), String> {
-    let mut parts = vec![root.component().to_string()];
+    let mut parts = normalize_absolute(Path::new(root.mount()))?;
     if let Some(parent) = Path::new(link_path).parent() {
         for component in parent.components() {
             if let Component::Normal(value) = component {
@@ -798,6 +805,7 @@ pub fn materialize(
     content: &str,
     destination: &Path,
     rename: RenameNoReplace,
+    validate: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<MaterializedStats, String> {
     let root = DeployRoot::from_exact_ref(exact_ref)?;
     let commit = Checksum::from_hex(commit)?;
@@ -818,6 +826,8 @@ pub fn materialize(
         let (regular_files, symlinks) =
             materialize_files(cache, &staging, &files, &mut budget, root)?;
         seal_directories(&staging.tree, &directories)?;
+        // A restored tree may already be named by a live selection.
+        validate(&staging.tree)?;
         let directories_count = directories
             .len()
             .checked_sub(1)
@@ -1178,6 +1188,20 @@ mod tests {
     }
 
     #[test]
+    fn gl_relative_links_start_at_the_driver_mount() {
+        let gl = crate::flathub_app::gl_extension(
+            crate::flathub_app::flathub_source("firefox")
+                .unwrap()
+                .runtime,
+        )
+        .unwrap();
+        let root = DeployRoot::from_exact_ref(gl.exact_ref).unwrap();
+        assert!(validate_symlink_target(root, "lib/a", "../../../libbar.so").is_ok());
+        assert!(validate_symlink_target(root, "a", "../default/lib/x").is_ok());
+        assert!(validate_symlink_target(root, "a", "../../../../../run/host/lib").is_err());
+    }
+
+    #[test]
     fn symlink_policy_separates_current_roots_and_required_aliases() {
         assert_eq!(
             CURRENT_JAIL_ROOTS,
@@ -1456,6 +1480,7 @@ mod tests {
             &fixture.content.to_hex(),
             &destination,
             rename_absent,
+            |_| Ok(()),
         )
         .unwrap();
 
@@ -1506,6 +1531,7 @@ mod tests {
             &fixture.content.to_hex(),
             &destination,
             rename_absent,
+            |_| Ok(()),
         )
         .unwrap();
 
@@ -1567,6 +1593,7 @@ mod tests {
             &fixture.content.to_hex(),
             &destination,
             rename_absent,
+            |_| Ok(()),
         )
         .unwrap_err();
         assert!(error.contains("/run/host"), "{error}");
@@ -1592,6 +1619,7 @@ mod tests {
             &fixture.content.to_hex(),
             &second,
             rename_absent,
+            |_| Ok(()),
         )
         .unwrap_err();
         assert!(error.contains("checksum mismatch"), "{error}");

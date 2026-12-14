@@ -1304,8 +1304,15 @@ An application's `selection` is `format=1`, `name=` the declaration,
 entry and the dynamic-library policy), then `app=REF<TAB>COMMIT<TAB>TIME`
 and `runtime=` in the same row form: the runtime store's `current` it was
 validated against, whose tree is the store's. A runtime's is
-`format=1`, `name=` the runtime's td name and its `runtime=` row. A
-pointer names exactly `generations/<n>` with no leading zero. All three
+`format=1`, `name=` the runtime's td name and its `runtime=` row.
+The GL extension uses its own name and ref in that format and appends
+`platform=` in the same row form for the Platform it was checked
+against, then `validator=` with the GL validation policy version.
+Advance `GL_VALIDATOR` when that policy changes. The updater reads
+older generations for the floor and collection, but they cannot serve
+or launch until a fresh check publishes a current version. Ordinary
+runtime readers reject the extra rows. A pointer
+names exactly `generations/<n>` with no leading zero. These records
 are parsed by `engine/src/flathub_app.rs`, which uses no other module so
 that td-jail can include it, and which compiles the runtime account's
 name, UID and store root.
@@ -1321,8 +1328,9 @@ the store root. An application's generation keeps only its own commit:
 a runtime deploy and object graph an application cache holds from
 before the runtime store, when both trees lived there, go at that
 cache's next update or removal, or the next revalidation that publishes.
-A refused candidate therefore keeps its deploy for the next attempt, and
-only the latest refused one survives. A deploy or object graph is
+A refused candidate therefore keeps its completed deploy for the next
+attempt, and only the latest refused one survives. A driver refused in
+staging keeps only the fetched graph. A deploy or object graph is
 renamed aside before it is deleted, so an interrupted removal never
 leaves a `files/` that reads as complete. A deploy of `current` found
 missing is restored in place, with no new generation. A crash between
@@ -1459,6 +1467,22 @@ generation names the declared ref with a complete deploy; and `td-app
 runtime remove RUNTIME`, `remove` for the store, which keeps a
 generation a launch or an application's validation holds. A runtime has
 no `delete-data`, `ready` or `revalidate`.
+
+Only td-app's runtime verbs also accept the driver store name
+`freedesktop-platform-25-08-gl-default`. Its update requires rules 1–3
+and the signed extension metadata in `applications/hardware-rendering.md`,
+"Client drivers". It holds the Platform's `current` as for an application
+and validates the driver ELF graph against it on every check, including
+an unchanged driver. Relative links start at the actual GL/default
+mount. A fresh or restored deploy is checked in staging before its
+`files/` becomes visible, even when a selection already names it.
+Only after validation can the driver floor advance
+or a generation be published. The driver store retains only its own
+commits. A new Platform pairing publishes a new generation, even for
+an unchanged driver commit. Its status uses the runtime format and
+`serves` also requires the recorded Platform row to match the installed
+Platform's serving `current`. Root operations do not request the driver
+yet and it has no entry in the runtime roster.
 
 td-authd's `application-cache` operation is the root path to `update
 --force`, `remove`, `delete-data` and `status`, selecting the account

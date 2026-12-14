@@ -200,6 +200,11 @@ makes the store root and the account's cgroup delegation; root's
 `runtime-cache` operation, and `application-cache`'s install and update,
 are the only ways anything runs as the account (td-authd/DESIGN.md).
 
+The same account owns the separate GL.default extension store for the
+25.08 Platform. Only td-app's runtime verbs recognize the extension
+name. It cannot supply a workspace runtime or appear in the runtime
+roster. Neither root operation requests the extension yet.
+
 Each runtime keeps its `current` and `previous` generations and any
 generation a running launch or an application's validation holds
 (`applications/updates.md#flathub-applications`'s shared `flock`).
