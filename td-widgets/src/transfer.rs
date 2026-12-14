@@ -1,8 +1,9 @@
 //! Bounded clipboard transfers. The caller supplies a monotonic clock and
 //! performs one nonblocking I/O attempt per callback.
 
+use crate::clipboard::OwnedText;
 use td_alloc::Reservations;
-use td_std::vec::Vec;
+use td_std::{sync::Arc, vec::Vec};
 
 pub const MAX_IMAGE_BYTES: usize = 32 << 20;
 const CHUNK: usize = 16 * 1024;
@@ -74,6 +75,108 @@ impl Clock {
             return Err(Error::Deadline);
         }
         Ok(false)
+    }
+}
+
+/// The legacy and budget-owned sources use the same transfer lifecycle.
+pub enum Source {
+    Legacy(Arc<str>),
+    Owned(OwnedText),
+}
+impl Source {
+    pub fn try_clone(&self) -> Result<Self, td_alloc::BudgetError> {
+        match self {
+            Self::Legacy(text) => Ok(Self::Legacy(Arc::clone(text))),
+            Self::Owned(text) => Ok(Self::Owned(text.try_clone()?)),
+        }
+    }
+}
+impl core::ops::Deref for Source {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::Legacy(text) => text,
+            Self::Owned(text) => text,
+        }
+    }
+}
+
+/// An offered payload and a bounded write cursor. A successful final
+/// write completes in the same turn, even on the fourth attempt.
+pub struct Sender {
+    source: Source,
+    offset: usize,
+    clock: Clock,
+}
+
+impl Sender {
+    /// Reject oversized text and deadlines that cannot be represented.
+    pub fn new(source: Source, now: u64) -> Option<Self> {
+        if source.len() > crate::clipboard::MAX_BYTES {
+            return None;
+        }
+        Some(Self {
+            source,
+            offset: 0,
+            clock: Clock::new(now).ok()?,
+        })
+    }
+
+    pub fn expired(&self, now: u64) -> bool {
+        self.clock.expired(now)
+    }
+
+    /// Finish the endpoint exactly once on completion or error. A failure
+    /// to restore it takes precedence over any write error.
+    pub fn step<D, E>(
+        &mut self,
+        now: u64,
+        destination: &mut D,
+        mut write: impl FnMut(&mut D, &[u8]) -> Attempt<E>,
+        finish: impl FnOnce(&mut D) -> Result<(), E>,
+    ) -> Result<bool, Error<E>> {
+        match self.clock.state {
+            State::Complete => return Ok(true),
+            State::Failed => return Err(Error::Failed),
+            State::Pending => {}
+        }
+        let result = self.write(now, |bytes| write(destination, bytes));
+        if matches!(result, Ok(false)) {
+            return result;
+        }
+        self.clock.state = State::Failed;
+        finish(destination).map_err(Error::Io)?;
+        if result.is_ok() {
+            self.clock.state = State::Complete;
+        }
+        result
+    }
+
+    fn write<E>(
+        &mut self,
+        now: u64,
+        mut write: impl FnMut(&[u8]) -> Attempt<E>,
+    ) -> Result<bool, Error<E>> {
+        self.clock.done(now)?;
+        for _ in 0..4 {
+            if self.offset == self.source.len() {
+                return Ok(true);
+            }
+            let end = self.offset.saturating_add(CHUNK).min(self.source.len());
+            let bytes = self
+                .source
+                .as_bytes()
+                .get(self.offset..end)
+                .ok_or(Error::Length)?;
+            match write(bytes) {
+                Attempt::Count(count) if count > 0 && count <= bytes.len() => self.offset += count,
+                Attempt::Count(_) => return Err(Error::Length),
+                Attempt::Interrupted => continue,
+                Attempt::Blocked => break,
+                Attempt::Failed(error) => return Err(Error::Io(error)),
+            }
+        }
+        Ok(self.offset == self.source.len())
     }
 }
 
@@ -188,6 +291,64 @@ impl Receiver {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn interrupted_writes_count_and_partial_utf8_resumes_at_the_exact_offset() {
+        let mut sender = Sender::new(Source::Legacy(Arc::from("猫!")), 9).unwrap();
+        let mut out = Vec::new();
+        let mut calls = 0;
+        assert_eq!(
+            sender.step(
+                10,
+                &mut out,
+                |bytes, chunk| {
+                    calls += 1;
+                    if calls == 1 {
+                        bytes.push(*chunk.first().unwrap());
+                        Attempt::Count(1)
+                    } else {
+                        Attempt::Interrupted
+                    }
+                },
+                |_| Err(())
+            ),
+            Ok(false)
+        );
+        assert_eq!(calls, 4);
+        assert_eq!(
+            sender.step(
+                11,
+                &mut out,
+                |bytes, chunk| {
+                    bytes.extend_from_slice(chunk);
+                    Attempt::Count(chunk.len())
+                },
+                |_| Ok::<_, ()>(())
+            ),
+            Ok(true)
+        );
+        assert_eq!(out, "猫!".as_bytes());
+        assert_eq!(
+            sender.step(0, &mut out, |_, _| Attempt::Failed(()), |_| Err(())),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn restoration_failure_wins_and_is_terminal() {
+        for reply in [Attempt::Count(1), Attempt::Count(0), Attempt::Failed(1)] {
+            let mut sender = Sender::new(Source::Legacy(Arc::from("a")), 0).unwrap();
+            let mut once = Some(reply);
+            assert_eq!(
+                sender.step(1, &mut (), |_, _| once.take().unwrap(), |_| Err(2)),
+                Err(Error::Io(2))
+            );
+            assert_eq!(
+                sender.step(2, &mut (), |_, _| Attempt::Failed(3), |_| Err(4)),
+                Err(Error::Failed)
+            );
+        }
+    }
 
     #[test]
     fn refusal_at_start_or_after_a_prefix_never_publishes_bytes() {

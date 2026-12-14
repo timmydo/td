@@ -30,8 +30,9 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 pub use td_widgets::clipboard::{OwnedText, TextError, MAX_BYTES};
+pub(crate) use td_widgets::transfer::Source as Text;
 pub use td_widgets::transfer::MAX_IMAGE_BYTES;
-use td_widgets::transfer::{Attempt, BeginError, Error, Receiver};
+use td_widgets::transfer::{Attempt, BeginError, Error, Receiver, Sender};
 
 static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -44,40 +45,8 @@ fn attempt(result: io::Result<usize>) -> Attempt<io::Error> {
     }
 }
 
-const CHUNK: usize = 16 * 1024;
-const DEADLINE_MS: u64 = 5000;
 const O_NONBLOCK: usize = 0o4000;
 const O_ACCMODE: usize = 3;
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum State {
-    Pending,
-    Complete,
-    Failed,
-}
-
-/// The legacy and budget-owned sources use the same transfer lifecycle.
-pub(crate) enum Text {
-    Legacy(Arc<str>),
-    Owned(OwnedText),
-}
-impl Text {
-    pub(crate) fn try_clone(&self) -> Result<Self, td_alloc::BudgetError> {
-        match self {
-            Self::Legacy(text) => Ok(Self::Legacy(Arc::clone(text))),
-            Self::Owned(text) => Ok(Self::Owned(text.try_clone()?)),
-        }
-    }
-}
-impl std::ops::Deref for Text {
-    type Target = str;
-    fn deref(&self) -> &str {
-        match self {
-            Self::Legacy(text) => text,
-            Self::Owned(text) => text,
-        }
-    }
-}
 
 /// The received write endpoint, never a regular file or a device. Its
 /// status flags are the open-file description's, shared with whoever
@@ -152,17 +121,13 @@ impl Drop for Destination {
 /// embedders must not restore the default signal action.
 pub struct Outgoing {
     destination: Destination,
-    text: Text,
-    offset: usize,
-    deadline: u64,
-    clock: u64,
-    state: State,
+    sender: Sender,
 }
 
 impl Outgoing {
     /// Whether a pending transfer must time out without writing more.
     pub fn expired(&self, now: u64) -> bool {
-        self.state == State::Pending && now >= self.deadline
+        self.sender.expired(now)
     }
 
     /// Owns the exact destination, refusing a non-pipe/socket or a
@@ -178,19 +143,11 @@ impl Outgoing {
     }
 
     pub(crate) fn begin_text(fd: OwnedFd, text: Text, now: u64) -> io::Result<Self> {
-        if text.len() > MAX_BYTES {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        let deadline = now
-            .checked_add(DEADLINE_MS)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let sender =
+            Sender::new(text, now).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(Self {
             destination: Destination::new(fd)?,
-            text,
-            offset: 0,
-            deadline,
-            clock: now,
-            state: State::Pending,
+            sender,
         })
     }
 
@@ -198,61 +155,18 @@ impl Outgoing {
     /// is permanent and closes the endpoint; the peer may have received
     /// a prefix.
     pub fn step(&mut self, now: u64) -> io::Result<bool> {
-        match self.state {
-            State::Complete => return Ok(true),
-            State::Failed => return Err(io::Error::from(io::ErrorKind::InvalidData)),
-            State::Pending => {}
-        }
-        if now < self.clock {
-            return self.failed(io::Error::from(io::ErrorKind::InvalidData));
-        }
-        self.clock = now;
-        if now >= self.deadline {
-            return self.failed(io::Error::from(io::ErrorKind::TimedOut));
-        }
-        for _ in 0..4 {
-            if self.offset == self.text.len() {
-                return self.complete();
-            }
-            let end = self.offset.saturating_add(CHUNK).min(self.text.len());
-            let Some(bytes) = self.text.as_bytes().get(self.offset..end) else {
-                return self.failed(io::Error::from(io::ErrorKind::InvalidData));
-            };
-            match self.destination.write(bytes) {
-                Ok(0) => return self.failed(io::Error::from(io::ErrorKind::InvalidData)),
-                Ok(count) if count <= bytes.len() => self.offset += count,
-                Ok(_) => return self.failed(io::Error::from(io::ErrorKind::InvalidData)),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Err(e) => return self.failed(e),
-            }
-        }
-        if self.offset == self.text.len() {
-            self.complete()
-        } else {
-            Ok(false)
-        }
-    }
-
-    fn complete(&mut self) -> io::Result<bool> {
-        match self.destination.close() {
-            Ok(()) => {
-                self.state = State::Complete;
-                Ok(true)
-            }
-            Err(error) => {
-                self.state = State::Failed;
-                Err(error)
-            }
-        }
-    }
-
-    fn failed(&mut self, error: io::Error) -> io::Result<bool> {
-        self.state = State::Failed;
-        match self.destination.close() {
-            Ok(()) => Err(error),
-            Err(restore) => Err(restore),
-        }
+        self.sender
+            .step(
+                now,
+                &mut self.destination,
+                |destination, bytes| attempt(destination.write(bytes)),
+                Destination::close,
+            )
+            .map_err(|error| match error {
+                Error::Deadline => io::Error::from(io::ErrorKind::TimedOut),
+                Error::Io(error) => error,
+                _ => io::Error::from(io::ErrorKind::InvalidData),
+            })
     }
 
     /// Closes early, reporting a restoration that failed. Bytes already

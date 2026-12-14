@@ -2806,13 +2806,16 @@ available. Payload construction has a strict source allocation guard.
 The window and `Outgoing::begin_owned` retain this owner through every send;
 source cancellation leaves an already started send's owner alive, and release,
 withdrawal, replacement, completion and errors drop their respective owners.
-The legacy Arc entry points share this same transfer state machine. Custom
+The legacy Arc entry points share the no_std `td-widgets::transfer::Sender`
+with budget-owned text. It advances by bytes, including across partial
+UTF-8 writes, and asks the host to restore the endpoint on success or
+failure. Cancel and drop remain the host's responsibility. Custom
 clipboard adapters default to `UnsupportedOwnership` for an owned copy until
 they explicitly support retaining it; `NoClipboard` returns `NoDevice`.
 Outgoing errors use nonallocating I/O error kinds or OS errors. If restoration
 also fails, its error takes precedence. Window send notices are static.
-Wayland request/dispatch storage and incoming paste storage retain their
-existing allocation contracts.
+Clipboard ownership does not fund Wayland framing or incoming paste
+storage. Those have their own reservation policies.
 
 `copy` offers a text as the
 seat's selection at the serial of the key or button press being
