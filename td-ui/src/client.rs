@@ -25,8 +25,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
     bind_request_in, display_message, empty_event, event_word, frame_slot, preferred_scale_in,
-    seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot, Globals, KeyboardState,
-    Objects, SeatMessage,
+    Dispatch, DisplayMessage, FrameSlot, Globals, KeyboardState, ObjectEvent, Objects,
 };
 use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
 
@@ -1500,104 +1499,59 @@ impl<T: Tag> Client<T> {
                 event_word(&EVENT_STORAGE, message)?;
                 Ok(Handled::Done)
             }
-            (id, 2 | 3) if self.prefer_buffer_scale && self.kind(id)? == Kind::CursorSurface => {
-                event_word(&EVENT_STORAGE, message)?;
-                Ok(Handled::Done)
-            }
             (SURFACE, 0 | 1) if self.bound => {
                 event_word(&EVENT_STORAGE, message)?;
                 Ok(Handled::Done)
             }
-            (id, 0 | 1) if self.kind(id)? == Kind::CursorSurface => {
-                event_word(&EVENT_STORAGE, message)?;
-                Ok(Handled::Done)
-            }
-            (id, 0) if self.kind(id)? == Kind::CursorBuffer => {
-                empty_event(&EVENT_STORAGE, message)?;
-                if !self
-                    .cursor_image
-                    .as_mut()
-                    .is_some_and(|image| image.release(id))
-                {
-                    return Err(event_error("unexpected cursor buffer release"));
-                }
-                Ok(Handled::Done)
-            }
-            (id, 0) if self.kind(id)? == Kind::Frame && self.callback == Some(id) => {
-                event_word(&EVENT_STORAGE, message)?;
-                self.callback = None;
-                self.retire(id)?;
-                Ok(Handled::FrameDone)
-            }
-            (id, 0) if self.kind(id)? == Kind::Buffer => {
-                empty_event(&EVENT_STORAGE, message)?;
-                let buffer = self
-                    .buffers
-                    .iter_mut()
-                    .find(|b| b.id == id)
-                    .ok_or_else(|| event_error("missing buffer"))?;
-                let released = buffer
-                    .state
-                    .release(|| zero(&buffer.file, buffer.bytes))
-                    .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))?;
-                if !released {
-                    return Err(event_error("duplicate buffer release"));
-                }
-                Ok(Handled::Done)
-            }
-            (id, 0) if self.kind(id)? == Kind::RetiredBuffer => {
-                empty_event(&EVENT_STORAGE, message)?;
-                Ok(Handled::Done)
-            }
-            (id, _) if self.seat == Some(id) || self.kind(id)? == Kind::RetiredSeat => {
-                match seat_message(&EVENT_STORAGE, message)? {
-                    SeatMessage::Capabilities(capabilities) if self.seat == Some(id) => {
-                        self.capabilities(id, capabilities)
+            (id, _) => match self.objects.route_in(
+                &EVENT_STORAGE,
+                message,
+                self.seat,
+                self.callback,
+                self.prefer_buffer_scale,
+            )? {
+                ObjectEvent::Ignore => Ok(Handled::Done),
+                ObjectEvent::CursorRelease => {
+                    if !self
+                        .cursor_image
+                        .as_mut()
+                        .is_some_and(|image| image.release(id))
+                    {
+                        return Err(event_error("unexpected cursor buffer release"));
                     }
-                    SeatMessage::Name | SeatMessage::Capabilities(_) => Ok(Handled::Done),
+                    Ok(Handled::Done)
                 }
-            }
-            (id, _) if matches!(self.kind(id)?, Kind::Keyboard | Kind::RetiredKeyboard) => {
-                self.keyboard_event(message, now)
-            }
-            (id, _) if matches!(self.kind(id)?, Kind::Pointer | Kind::RetiredPointer) => {
-                self.pointer_event(message)
-            }
-            (id, _)
-                if matches!(
-                    self.kind(id)?,
-                    Kind::DataDevice(_) | Kind::RetiredDataDevice(_)
-                ) =>
-            {
-                let board = self
-                    .kind(id)?
-                    .board()
-                    .ok_or_else(|| event_error("data device"))?;
-                self.device_event(board, message)
-            }
-            (id, _)
-                if matches!(
-                    self.kind(id)?,
-                    Kind::DataSource(_) | Kind::RetiredDataSource(_)
-                ) =>
-            {
-                let board = self
-                    .kind(id)?
-                    .board()
-                    .ok_or_else(|| event_error("data source"))?;
-                self.source_event(board, message)
-            }
-            (id, 0) if matches!(self.kind(id)?, Kind::DataSync(_)) => {
-                event_word(&EVENT_STORAGE, message)?;
-                let board = self
-                    .kind(id)?
-                    .board()
-                    .ok_or_else(|| event_error("data sync"))?;
-                self.barrier_done(board, id)?;
-                Ok(Handled::Done)
-            }
-            (id, _) if matches!(self.kind(id)?, Kind::App(_)) => Ok(Handled::Unhandled),
-            _ => Err(unexpected_event_in(&EVENT_STORAGE, message)),
+                ObjectEvent::FrameDone => {
+                    self.callback = None;
+                    self.retire(id)?;
+                    Ok(Handled::FrameDone)
+                }
+                ObjectEvent::BufferRelease => {
+                    let buffer = self
+                        .buffers
+                        .iter_mut()
+                        .find(|b| b.id == id)
+                        .ok_or_else(|| event_error("missing buffer"))?;
+                    let released = buffer
+                        .state
+                        .release(|| zero(&buffer.file, buffer.bytes))
+                        .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))?;
+                    if !released {
+                        return Err(event_error("duplicate buffer release"));
+                    }
+                    Ok(Handled::Done)
+                }
+                ObjectEvent::Capabilities(bits) => self.capabilities(id, bits),
+                ObjectEvent::Keyboard => self.keyboard_event(message, now),
+                ObjectEvent::Pointer => self.pointer_event(message),
+                ObjectEvent::Device(board) => self.device_event(board, message),
+                ObjectEvent::Source(board) => self.source_event(board, message),
+                ObjectEvent::Barrier(board) => {
+                    self.barrier_done(board, id)?;
+                    Ok(Handled::Done)
+                }
+                ObjectEvent::App => Ok(Handled::Unhandled),
+            },
         }
     }
 }

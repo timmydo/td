@@ -219,6 +219,23 @@ impl<T> Kind<T> {
     }
 }
 
+/// Effect of a client-id event after fixed protocol events and server
+/// offers have been handled. Device-specific decoders consume the message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectEvent {
+    Ignore,
+    CursorRelease,
+    FrameDone,
+    BufferRelease,
+    Capabilities(u32),
+    Keyboard,
+    Pointer,
+    Device(Board),
+    Source(Board),
+    Barrier(Board),
+    App,
+}
+
 pub struct Objects<T: Tag> {
     slots: [Kind<T>; OBJECTS],
 }
@@ -240,6 +257,66 @@ impl<T: Tag> Default for Objects<T> {
 impl<T: Tag> Objects<T> {
     pub fn get(&self, id: u32) -> Option<Kind<T>> {
         self.slots.get(id as usize).copied()
+    }
+
+    /// Route by the slot's retained schema. Validate a completion before
+    /// the caller retires its id, releases storage or changes capabilities.
+    pub fn route_in(
+        &self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        seat: Option<u32>,
+        callback: Option<u32>,
+        prefer_buffer_scale: bool,
+    ) -> Result<ObjectEvent, String> {
+        let id = message.object;
+        let kind = self.get(id).ok_or_else(|| {
+            td_alloc::string_in(admission, "unknown Wayland object").unwrap_or_default()
+        })?;
+        Ok(match (kind, message.opcode) {
+            (Kind::CursorSurface, 0..=3) if message.opcode < 2 || prefer_buffer_scale => {
+                event_word(admission, message)?;
+                ObjectEvent::Ignore
+            }
+            (Kind::CursorBuffer, 0) => {
+                empty_event(admission, message)?;
+                ObjectEvent::CursorRelease
+            }
+            (Kind::Frame, 0) if callback == Some(id) => {
+                event_word(admission, message)?;
+                ObjectEvent::FrameDone
+            }
+            (Kind::Buffer, 0) => {
+                empty_event(admission, message)?;
+                ObjectEvent::BufferRelease
+            }
+            (Kind::RetiredBuffer, 0) => {
+                empty_event(admission, message)?;
+                ObjectEvent::Ignore
+            }
+            (Kind::RetiredSeat, _) => {
+                seat_message(admission, message)?;
+                ObjectEvent::Ignore
+            }
+            (Kind::Seat, _) if seat == Some(id) => match seat_message(admission, message)? {
+                SeatMessage::Capabilities(bits) => ObjectEvent::Capabilities(bits),
+                _ => ObjectEvent::Ignore,
+            },
+            (Kind::Keyboard | Kind::RetiredKeyboard, _) => ObjectEvent::Keyboard,
+            (Kind::Pointer | Kind::RetiredPointer, _) => ObjectEvent::Pointer,
+            (Kind::DataDevice(board) | Kind::RetiredDataDevice(board), _) => {
+                ObjectEvent::Device(board)
+            }
+            (Kind::DataSource(board) | Kind::RetiredDataSource(board), _) => {
+                ObjectEvent::Source(board)
+            }
+            (Kind::DataSync(board), 0) => {
+                event_word(admission, message)?;
+                ObjectEvent::Barrier(board)
+            }
+            (Kind::App(_), _) => ObjectEvent::App,
+            _ => return Err(unexpected_event_in(admission, message)),
+        })
     }
 
     /// Check the entire descriptor-bearing schema before parking a message.
@@ -1194,6 +1271,52 @@ mod tests {
         globals.remove(1);
         globals.announce_in(&unlimited, &extra).unwrap();
         assert_eq!(globals.advertised().count(), GLOBALS);
+    }
+
+    #[test]
+    fn routes_completions_only_for_their_exact_slot_and_schema() {
+        let none = td_alloc::Alloc::new(0);
+        let mut slots = Objects::<bool>::default();
+        let seat = slots.allocate(Kind::Seat).unwrap();
+        let frame = slots.allocate(Kind::Frame).unwrap();
+        let cursor = slots.allocate(Kind::CursorSurface).unwrap();
+        let buffer = slots.allocate(Kind::Buffer).unwrap();
+        let barrier = slots.allocate(Kind::DataSync(Board::Primary)).unwrap();
+        let check = |slots: &Objects<bool>, id, opcode, words: &[u32], scale| {
+            let mut message = event(opcode, words);
+            message.object = id;
+            slots.route_in(&none, &message, Some(seat), Some(frame), scale)
+        };
+        for (id, action) in [
+            (seat, ObjectEvent::Capabilities(7)),
+            (frame, ObjectEvent::FrameDone),
+            (barrier, ObjectEvent::Barrier(Board::Primary)),
+        ] {
+            assert_eq!(check(&slots, id, 0, &[7], false), Ok(action));
+            assert_eq!(check(&slots, id, 0, &[7, 8], false), Err(String::new()));
+        }
+        let other = slots.allocate(Kind::Frame).unwrap();
+        assert!(check(&slots, other, 0, &[7], false).is_err());
+        assert!(check(&slots, cursor, 2, &[7], false).is_err());
+        assert_eq!(
+            check(&slots, cursor, 2, &[7], true),
+            Ok(ObjectEvent::Ignore)
+        );
+        assert_eq!(
+            check(&slots, buffer, 0, &[], false),
+            Ok(ObjectEvent::BufferRelease)
+        );
+        slots.retire(buffer).unwrap();
+        assert_eq!(
+            check(&slots, buffer, 0, &[], false),
+            Ok(ObjectEvent::Ignore)
+        );
+        assert!(check(&slots, buffer, 0, &[7], false).is_err());
+        slots.retire(seat).unwrap();
+        assert_eq!(check(&slots, seat, 0, &[7], false), Ok(ObjectEvent::Ignore));
+        assert!(check(&slots, seat, 0, &[], false).is_err());
+        slots.retire(barrier).unwrap();
+        assert!(check(&slots, barrier, 0, &[7], false).is_err());
     }
 
     #[test]
