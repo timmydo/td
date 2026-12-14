@@ -62,10 +62,108 @@ impl Layout {
     }
 }
 
+/// One immutable pointer image. Re-entering reasserts the role with
+/// the new serial, without attaching the buffer a second time.
+#[derive(Debug, Eq, PartialEq)]
+pub struct CursorImage {
+    surface: u32,
+    buffer: u32,
+    busy: bool,
+}
+
+impl CursorImage {
+    pub fn ids(&self) -> (u32, u32) {
+        (self.surface, self.buffer)
+    }
+
+    pub fn attach<E>(
+        surface: u32,
+        buffer: u32,
+        device: u32,
+        serial: u32,
+        mut send: impl FnMut(u32, u16, &[u32]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let image = Self {
+            surface,
+            buffer,
+            busy: true,
+        };
+        image.show(device, serial, &mut send)?;
+        send(surface, 1, &[buffer, 0, 0])?;
+        send(
+            surface,
+            2,
+            &[0, 0, Layout::CURSOR.width, Layout::CURSOR.height],
+        )?;
+        send(surface, 6, &[])?;
+        Ok(image)
+    }
+
+    pub fn show<E>(
+        &self,
+        device: u32,
+        serial: u32,
+        send: impl FnOnce(u32, u16, &[u32]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        send(device, 0, &[serial, self.surface, 0, 0])
+    }
+
+    pub fn release(&mut self, id: u32) -> bool {
+        id == self.buffer && core::mem::take(&mut self.busy)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_role_precedes_attach_and_survives_one_release() {
+        let mut seen = Vec::new();
+        let mut image = CursorImage::attach(9, 11, 13, 15, |id, op, body| {
+            seen.push((id, op, body.to_vec()));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                (13, 0, vec![15, 9, 0, 0]),
+                (9, 1, vec![11, 0, 0]),
+                (9, 2, vec![0, 0, 16, 24]),
+                (9, 6, vec![])
+            ]
+        );
+        assert_eq!(image.ids(), (9, 11));
+        assert!(!image.release(10));
+        assert!(image.release(11));
+        assert!(!image.release(11));
+        seen.clear();
+        image
+            .show(14, 17, |id, op, body| {
+                seen.push((id, op, body.to_vec()));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(seen, [(14, 0, vec![17, 9, 0, 0])]);
+        assert!(!image.release(11));
+        for stop in 1..=4 {
+            let mut calls = 0;
+            assert_eq!(
+                CursorImage::attach(9, 11, 13, 15, |_, _, _| {
+                    calls += 1;
+                    if calls == stop {
+                        Err("send")
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Err("send")
+            );
+            assert_eq!(calls, stop);
+        }
+    }
 
     #[test]
     fn only_pool_creation_carries_a_right_and_failures_stop_the_sequence() {

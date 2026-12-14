@@ -1860,8 +1860,10 @@ and the packed RGB body from the original XRGB storage.
   one row when it answered none, or the whole buffer. A paint that fails
   leaves the raster holding no frame, as a scrub does, so the next paint
   is told so. The pointer image is one immutable 1536-byte ARGB8888 pool
-  built on the first `show_cursor` after ARGB is advertised, its role set
-  before its first attach; later calls only re-send `set_cursor` with the new
+  built on the first `show_cursor` after ARGB is advertised.
+  The no_std `CursorImage` sets the role before attaching, retains the
+  ids after a single release and refuses a second release.
+  Later calls only re-send `set_cursor` with the new
   serial, relying on core wl_surface content staying attached across pointer
   leave and unmapping (enter makes the pointer-image association undefined,
   not the cursor surface's committed contents). `run` starts every turn from

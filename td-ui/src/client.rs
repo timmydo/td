@@ -13,8 +13,7 @@ use crate::keyboard::{Held, Keymap, Stroke};
 use crate::pointer;
 use crate::repeat::Input;
 use crate::wayland::{
-    cursor_pixels, try_backing_file, Connection, PoolError, Result, CURSOR_HEIGHT, CURSOR_WIDTH,
-    IDLE_WAIT, WRITE_DEADLINE,
+    cursor_pixels, try_backing_file, Connection, PoolError, Result, IDLE_WAIT, WRITE_DEADLINE,
 };
 use crate::wire::{Builder, Message};
 use std::fs::File;
@@ -29,7 +28,7 @@ use td_widgets::client::{
     preferred_scale_in, seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot,
     Globals, KeyboardMessage, Objects, SeatMessage,
 };
-use td_widgets::present::Layout;
+use td_widgets::present::{CursorImage, Layout};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -78,12 +77,6 @@ impl Buffer {
     pub fn busy(&self) -> bool {
         self.busy
     }
-}
-
-struct CursorImage {
-    surface: u32,
-    buffer: u32,
-    busy: bool,
 }
 
 /// What the live keyboard did, after the client applied it to its `Input`.
@@ -1285,9 +1278,7 @@ impl<T: Tag> Client<T> {
 
     /// The cursor surface and buffer ids once the pointer image exists.
     pub fn cursor(&self) -> Option<(u32, u32)> {
-        self.cursor_image
-            .as_ref()
-            .map(|image| (image.surface, image.buffer))
+        self.cursor_image.as_ref().map(CursorImage::ids)
     }
 
     /// Keep an already mapped session alive when local frame storage fills.
@@ -1309,8 +1300,9 @@ impl<T: Tag> Client<T> {
             return Ok(());
         };
         if let Some(image) = &self.cursor_image {
-            let surface = image.surface;
-            return self.connection.words(device, 0, &[serial, surface, 0, 0]);
+            return image.show(device, serial, |id, op, body| {
+                self.connection.words(id, op, body)
+            });
         }
         if !self.cursor_retry.due() {
             return Ok(());
@@ -1338,17 +1330,13 @@ impl<T: Tag> Client<T> {
         let buffer = self.allocate_kind(Kind::CursorBuffer)?;
         self.connection.words(COMPOSITOR, 0, &[surface])?;
         self.publish_buffer(Layout::CURSOR, pool, buffer, &file)?;
-        let (width, height) = (CURSOR_WIDTH as u32, CURSOR_HEIGHT as u32);
-        // Establish the cursor role before publishing its first buffer.
-        self.connection.words(device, 0, &[serial, surface, 0, 0])?;
-        self.connection.words(surface, 1, &[buffer, 0, 0])?;
-        self.connection.words(surface, 2, &[0, 0, width, height])?;
-        self.connection.words(surface, 6, &[])?;
-        self.cursor_image = Some(CursorImage {
+        self.cursor_image = Some(CursorImage::attach(
             surface,
             buffer,
-            busy: true,
-        });
+            device,
+            serial,
+            |id, op, body| self.connection.words(id, op, body),
+        )?);
         Ok(())
     }
 
@@ -1714,12 +1702,13 @@ impl<T: Tag> Client<T> {
             }
             (id, 0) if self.kind(id)? == Kind::CursorBuffer => {
                 empty_event(&EVENT_STORAGE, message)?;
-                let image = self
+                if !self
                     .cursor_image
                     .as_mut()
-                    .filter(|image| image.buffer == id && image.busy)
-                    .ok_or_else(|| event_error("unexpected cursor buffer release"))?;
-                image.busy = false;
+                    .is_some_and(|image| image.release(id))
+                {
+                    return Err(event_error("unexpected cursor buffer release"));
+                }
                 Ok(Handled::Done)
             }
             (id, 0) if self.kind(id)? == Kind::Frame && self.callback == Some(id) => {
