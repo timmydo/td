@@ -280,7 +280,7 @@ fn commit(db: &mut Db<'_>, previous: u64, changes: &[Edit<'_>]) -> Result<bool, 
 }
 
 pub(super) fn update(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<(), Failure> {
@@ -443,14 +443,14 @@ fn revision<'a>(
 }
 
 pub(super) fn fsck(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     name: &str,
     expected: &str,
 ) -> Result<(), Failure> {
     let (tip, objects, head) = revision(admission, path, name, expected)?;
     let pack = objects.load_snapshot(admission, &head, td_git::pack::MAX_PACK)?;
-    tip.verify_snapshot(admission, &pack, crate::hash)?;
+    tip.verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
     Ok(())
 }
 

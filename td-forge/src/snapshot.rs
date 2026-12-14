@@ -47,14 +47,16 @@ fn install(directory: &File, name: &str, data: &[u8], suffix: &[u8]) -> io::Resu
 }
 
 pub(super) fn import(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     source: &Path,
     dest: &Path,
 ) -> Result<(), Failure> {
     let (file, meta) = td_fs::open_real_file(source, "bundle")?;
     let mut buf = [0; 512];
     let (tip, pack) = bundle(admission, file, meta.len(), &mut buf)?;
-    let index = tip.index_pack(admission, &pack, hash)?;
+    let index = tip
+        .verify_with(admission, &pack, hash, &crate::workers::Threads)?
+        .encode_index(admission)?;
     let width = tip.format().width();
     let header = buf
         .get(..meta.len() as usize - pack.len())

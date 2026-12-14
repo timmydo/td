@@ -7,8 +7,53 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "../../src/workers.rs"]
+mod workers;
+use td_git::pack::{Error, Workers};
+
+struct Trial {
+    limit: Option<usize>,
+    jobs: std::cell::Cell<usize>,
+}
+
+impl Workers for Trial {
+    fn parallelism(&self, bytes: usize) -> usize {
+        self.limit
+            .unwrap_or_else(|| workers::Threads.parallelism(bytes))
+    }
+
+    fn run<T: Send>(&self, jobs: &mut [T], work: impl Fn(&mut T) + Sync) -> Result<(), Error> {
+        self.jobs.set(jobs.len());
+        workers::Threads.run(jobs, work)
+    }
+}
+
 const BASE: &str = "refs/heads/base";
 const TOPIC: &str = "refs/heads/work/topic";
+
+fn hash(format: td_git::Format, data: &[u8]) -> td_git::pack::Id {
+    use td_git::{pack::Id, Format};
+    use td_primitives::sha::{sha1, Digest, Sha256};
+    match format {
+        Format::Sha1 => Id::Sha1(sha1(data)),
+        Format::Sha256 => Id::Sha256(Sha256::digest(data)),
+    }
+}
+
+pub(super) fn compare_threaded_index(tip: td_git::Tip<'_>, input: &[u8]) {
+    let trial = Trial {
+        limit: Some(2),
+        jobs: std::cell::Cell::new(1),
+    };
+    let a = td_alloc::Alloc::UNLIMITED;
+    let checked = tip.verify_with(&a, input, hash, &trial).unwrap();
+    assert_eq!(trial.jobs.get(), 2);
+    assert!(checked.objects().iter().any(|o| o.depth > 0));
+    assert_eq!(
+        checked.encode_index(&a).unwrap(),
+        tip.index_pack(&a, input, hash).unwrap()
+    );
+}
 
 #[derive(Default)]
 struct Samples(BTreeMap<&'static str, Vec<Duration>>);
@@ -414,8 +459,7 @@ fn compare_index() {
 }
 
 fn index_trials(root: &Path, format: &str, base: &str, rounds: usize) {
-    use td_git::{pack::Id, Format, Tip};
-    use td_primitives::sha::{sha1, Digest, Sha256};
+    use td_git::{Format, Tip};
 
     let format = [Format::Sha1, Format::Sha256]
         .into_iter()
@@ -424,21 +468,43 @@ fn index_trials(root: &Path, format: &str, base: &str, rounds: usize) {
     let tip = Tip::from_ref(format, base, BASE).unwrap();
     let a = td_alloc::Alloc::UNLIMITED;
     let mut times = Samples::default();
-    let mut order = ["git", "git-single", "td-git"];
+    let mut order = vec![
+        ("git", None),
+        ("td-git", None),
+        ("git-single", Some(1)),
+        ("td-git-single", Some(1)),
+    ];
+    if std::env::var_os("TD_FORGE_BENCH_SCALE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        order.extend([
+            ("git-2", Some(2)),
+            ("td-git-2", Some(2)),
+            ("git-4", Some(4)),
+            ("td-git-4", Some(4)),
+            ("git-8", Some(8)),
+            ("td-git-8", Some(8)),
+        ]);
+    }
+    let mut jobs = BTreeMap::new();
     let output = root.join("result.idx");
     let mut expected = None;
     for round in 0..rounds {
         println!("round {}", round + 1);
-        for op in order {
+        for &(op, limit) in &order {
+            let trial = Trial {
+                limit,
+                jobs: std::cell::Cell::new(1),
+            };
             times.measure(op, || {
-                if op == "td-git" {
+                if op.starts_with("td-git") {
                     let pack = fs::read(root.join("input.pack")).unwrap();
-                    let index = tip
-                        .index_pack(&a, &pack, |format, data| match format {
-                            Format::Sha1 => Id::Sha1(sha1(data)),
-                            Format::Sha256 => Id::Sha256(Sha256::digest(data)),
-                        })
-                        .unwrap();
+                    let index = if limit == Some(1) {
+                        tip.index_pack(&a, &pack, hash).unwrap()
+                    } else {
+                        tip.verify_with(&a, &pack, hash, &trial)
+                            .unwrap()
+                            .encode_index(&a)
+                            .unwrap()
+                    };
                     let mut file = File::create_new(&output).unwrap();
                     file.write_all(&index).unwrap();
                     file.sync_all().unwrap();
@@ -449,13 +515,21 @@ fn index_trials(root: &Path, format: &str, base: &str, rounds: usize) {
                         "--no-rev-index",
                         "--index-version=2",
                     ];
-                    if op == "git-single" {
-                        args.push("--threads=1");
+                    let flag;
+                    if let Some(n) = limit {
+                        flag = format!("--threads={n}");
+                        args.push(&flag);
                     }
                     args.extend(["-o", "result.idx", "input.pack"]);
                     git(root, &args);
                 }
             });
+            if op.starts_with("td-git") {
+                let n = trial.jobs.get();
+                let (low, high) = jobs.entry(op).or_insert((n, n));
+                *low = (*low).min(n);
+                *high = (*high).max(n);
+            }
             let index = fs::read(&output).unwrap();
             if let Some(want) = &expected {
                 assert!(want == &index, "{op} index differs from Git");
@@ -464,16 +538,25 @@ fn index_trials(root: &Path, format: &str, base: &str, rounds: usize) {
             }
             fs::remove_file(&output).unwrap();
         }
-        order.rotate_left(1);
+        order.rotate_left(2);
+        for pair in order.as_chunks_mut::<2>().0 {
+            pair.reverse();
+        }
     }
-    let mut ms = |op| median(times.0.get_mut(op).unwrap(), rounds);
-    let (git, single, td) = (ms("git"), ms("git-single"), ms("td-git"));
-    println!(
-        "index-pack median of {rounds} in ms: git {git:.3}, git-single {single:.3}, td-git {td:.3}"
-    );
-    println!(
-        "td-git/git {:.2}x, td-git/git-single {:.2}x",
-        td / git,
-        td / single
-    );
+    println!("index-pack median of {rounds} in ms");
+    println!("mode git_ms td_git_ms td/git td_jobs");
+    for (mode, op, native) in [
+        ("default", "git", "td-git"),
+        ("single", "git-single", "td-git-single"),
+        ("2", "git-2", "td-git-2"),
+        ("4", "git-4", "td-git-4"),
+        ("8", "git-8", "td-git-8"),
+    ] {
+        if let Some(samples) = times.0.get_mut(op) {
+            let git = median(samples, rounds);
+            let td = median(times.0.get_mut(native).unwrap(), rounds);
+            let (low, high) = jobs.get(native).unwrap();
+            println!("{mode} {git:.3} {td:.3} {:.2} {low}-{high}", td / git);
+        }
+    }
 }

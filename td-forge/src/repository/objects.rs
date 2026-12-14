@@ -480,7 +480,7 @@ impl Objects {
 
     pub fn install(
         &self,
-        admission: &impl Reservations,
+        admission: &(impl Reservations + Sync),
         source: &Path,
         format: Format,
         name: &str,
@@ -496,11 +496,14 @@ impl Objects {
 
     fn install_pack(
         &self,
-        admission: &impl Reservations,
+        admission: &(impl Reservations + Sync),
         tip: td_git::Tip<'_>,
         bytes: &[u8],
     ) -> Result<(Id, Pack), Failure> {
-        let index = timed("verify-root", || tip.snapshot_index(admission, bytes, hash))?;
+        let index = timed("verify-root", || {
+            tip.verify_with(admission, bytes, hash, &crate::workers::Threads)?
+                .into_snapshot_index(admission)
+        })?;
         self.store_root(admission, tip, bytes, index)
     }
 
@@ -563,7 +566,7 @@ impl Objects {
 
     pub fn receive_pack(
         &self,
-        admission: &impl Reservations,
+        admission: &(impl Reservations + Sync),
         base: Option<Head>,
         tip: td_git::Tip<'_>,
         incoming: &[u8],

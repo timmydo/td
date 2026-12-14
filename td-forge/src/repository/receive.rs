@@ -65,7 +65,7 @@ fn read_pack(
 }
 
 pub(crate) fn receive(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     name: &str,
     mut input: impl Read,

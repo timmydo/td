@@ -87,6 +87,13 @@ caller must finish every job before returning success. Missing results
 or a failed job abort verification. The verifier checks duplicates and
 reachability across all workers together.
 
+For initial pushes, complete bundle verification or installation and
+repository fsck, td-forge uses up to the available parallelism capped
+at eight threads including the caller. Packs smaller than 1 MiB run on
+the caller alone.
+If the OS refuses to start a thread the caller takes the remaining work.
+Incremental verification keeps its serial walk over selected bases.
+
 The snapshot must contain exactly the objects reachable from its tip.
 td-git records typed links while each reconstructed body is available.
 After resolving all deltas it walks the graph iteratively, rejecting
@@ -820,8 +827,15 @@ and waiting for the client. Timings never gate a build.
 For pack indexing alone, substitute `perf::compare_index` for
 `perf::compare_git` in the same command. Build one self-contained
 pack at `HEAD~2` outside the timed section. Rotate the order of
-`git index-pack --strict`, the same command with `--threads=1` and
-the single-threaded `td_git::Tip::index_pack`. Each reads that pack
+Git and td-git at their defaults and with one thread. Git runs
+`index-pack --strict` and td-git uses the forge scheduler or the
+serial `Tip::index_pack`. Set `TD_FORGE_BENCH_SCALE=1` to include
+comparisons requesting two, four and eight threads on each side.
+The last column gives the observed range of td-git job counts including
+the calling thread. Alternate which implementation runs first in each
+pair and rotate the pairs between rounds.
+The verifier can reduce this count to respect the pack's structure
+and memory bounds. Each implementation reads that pack
 and writes a v2 index in an empty repository. Compare the full index
 bytes after each run. Git runs as a subprocess and td-git runs inside
 the test process, so process startup can dominate small samples.

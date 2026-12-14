@@ -1468,8 +1468,13 @@ fn compare_objects(root: &Path, bundle: &[u8]) {
     let start = bundle.windows(2).position(|s| s == b"\n\n").unwrap() + 2;
     let (header, pack) = bundle.split_at(start);
     let admission = Alloc::UNLIMITED;
-    let objects = Tip::from_bundle(header)
-        .unwrap()
+    let tip = Tip::from_bundle(header).unwrap();
+    let packed = git_bytes(
+        root,
+        &["pack-objects", "--stdout", "--all", "--delta-base-offset"],
+    );
+    perf::compare_threaded_index(tip, &packed);
+    let objects = tip
         .verify_pack(&admission, pack, |format, data| match format {
             Format::Sha1 => Id::Sha1(sha1(data)),
             Format::Sha256 => Id::Sha256(Sha256::digest(data)),
@@ -1503,6 +1508,8 @@ fn verify_git_bundles() {
             root,
             &["init", &format!("--object-format={format}"), "-b", "main"],
         );
+        fs::write(root.join("second"), b"independent blob").unwrap();
+        git(root, &["add", "second"]);
         for n in 1..=3 {
             fs::write(
                 root.join("data"),
@@ -1533,10 +1540,11 @@ fn verify_git_bundles() {
         let id = git(root, &["rev-parse", "HEAD"]);
         let summary = String::from_utf8(run.stdout).unwrap();
         assert!(summary.contains(id.trim()));
-        assert!(summary.contains("9 objects"));
+        assert!(summary.contains("10 objects"));
         assert!(!summary.contains(" 0 deltas"));
         let original = fs::read(&snapshot).unwrap();
         compare_objects(root, &original);
+
         let mut corrupt = original.clone();
         *corrupt.last_mut().unwrap() ^= 1;
         fs::write(&snapshot, corrupt).unwrap();

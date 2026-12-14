@@ -13,6 +13,7 @@ use td_primitives::sha::{sha1, Digest, Sha256};
 
 mod repository;
 mod snapshot;
+mod workers;
 
 fn timed<T>(stage: &'static str, run: impl FnOnce() -> T) -> T {
     if env::var_os("TD_FORGE_TIMINGS").is_none() {
@@ -239,14 +240,15 @@ fn bundle<'a>(
 }
 
 fn verify(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     source: impl Read,
     size: u64,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let mut buf = [0; 512];
     let (tip, bytes) = bundle(admission, source, size, &mut buf)?;
-    let objects = tip.verify_snapshot(admission, &bytes, hash)?;
+    let verified = tip.verify_with(admission, &bytes, hash, &workers::Threads)?;
+    let objects = verified.objects();
     let deltas = objects.iter().filter(|o| o.depth > 0).count();
     writeln!(
         out,
