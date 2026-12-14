@@ -67,6 +67,7 @@ fn trial(
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        super::print_timings(&output.stderr);
         output.stdout
     };
     if native {

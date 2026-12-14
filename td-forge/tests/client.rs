@@ -163,6 +163,7 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
 }
 fn git_run(dir: &Path, args: &[&str], db: &Path) -> Vec<u8> {
     let run = git_output(dir, args, db);
+    print_timings(&run.stderr);
     assert!(
         run.status.success(),
         "{args:?}: {}",
@@ -171,11 +172,24 @@ fn git_run(dir: &Path, args: &[&str], db: &Path) -> Vec<u8> {
     run.stdout
 }
 
+fn print_timings(stderr: &[u8]) {
+    if std::env::var_os("TD_FORGE_TIMINGS").is_some() {
+        for line in String::from_utf8_lossy(stderr)
+            .lines()
+            .filter(|s| s.starts_with("td-forge-stage "))
+        {
+            println!("  {line}");
+        }
+    }
+}
+
 fn git_output(dir: &Path, args: &[&str], db: &Path) -> std::process::Output {
-    Command::new("git")
-        .current_dir(dir)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).env_clear();
+    if std::env::var_os("TD_FORGE_TIMINGS").is_some() {
+        cmd.env("TD_FORGE_TIMINGS", "1");
+    }
+    cmd.env("PATH", std::env::var_os("PATH").unwrap())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("TD_FORGE_TEST", SERVER)
@@ -805,6 +819,24 @@ fn push_new_topic_then_advance_and_clone_it() {
         let original_index = fs::read(&root_index).unwrap();
         let first = git(root, &["rev-parse", "HEAD"]);
         let first = first.trim();
+        let reject_damage = |path: &Path, tip: &str, old: Option<&str>| {
+            let raw = fs::read(path).unwrap();
+            let mut damaged = raw.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            fs::write(path, damaged).unwrap();
+            let failed = request_pack(hold_fetch(&db, root, "refs/heads/work/topic"), tip, old);
+            assert!(!failed.status.success());
+            assert!(!failed.stdout.windows(4).any(|b| b == b"PACK"));
+            fs::write(path, raw).unwrap();
+        };
+        reject_damage(
+            initial
+                .iter()
+                .find(|p| fs::metadata(p).unwrap().len() > 65536)
+                .unwrap(),
+            first,
+            None,
+        );
         git_run(
             root,
             &["clone", "--no-local", UPLOAD_TOPIC, &url, "behind"],
@@ -875,16 +907,35 @@ fn push_new_topic_then_advance_and_clone_it() {
         git(&clone, &["fsck", "--strict"]);
         assert_eq!(git(&clone, &["rev-parse", "HEAD"]), id);
         assert_eq!(git_bytes(&clone, &["show", "HEAD:data"]), changed);
-        // A damaged component trailer doesn't appear in the assembled
-        // pack. It must still fail before discovery or another advance.
+        let last = packs(root)
+            .into_iter()
+            .find(|p| fs::read(p).unwrap() == latest)
+            .unwrap();
+        reject_damage(&last, id.trim(), Some(second));
+        let cache = fs::read(&index).unwrap();
+        fs::write(&index, b"broken").unwrap();
+        assert_eq!(forge(&["fsck", "repo", name, id.trim()]), "");
+        fs::write(&index, cache).unwrap();
+        // This trailer is absent from the assembled pack. Only transfers
+        // that include its component need to read and authenticate it.
         let original = fs::read(&middle).unwrap();
         let mut damaged = original.clone();
         *damaged.last_mut().unwrap() ^= 1;
         fs::write(&middle, damaged).unwrap();
+        git_run(root, &["ls-remote", UPLOAD_TOPIC, &url], db.run());
+        assert_eq!(
+            fetch_since(hold_fetch(&db, root, name), id.trim(), second),
+            latest
+        );
+        for old in [None, Some(first)] {
+            let failed = request_pack(hold_fetch(&db, root, name), id.trim(), old);
+            assert!(!failed.status.success());
+            assert!(!failed.stdout.windows(4).any(|b| b == b"PACK"));
+        }
         let failed = Command::new(SERVER)
             .env("TD_FORGE_RUN", db.run())
             .current_dir(root)
-            .args(["upload-ref", "refs/heads/work/topic", "repo"])
+            .args(["fsck", "repo", name, id.trim()])
             .output()
             .unwrap();
         assert!(!failed.status.success());
@@ -933,18 +984,27 @@ fn hold_fetch(db: &Database, root: &Path, name: &str) -> std::process::Child {
     fetch
 }
 
-fn fetch_since(mut fetch: std::process::Child, id: &str, old: &str) -> Vec<u8> {
+fn request_pack(
+    mut fetch: std::process::Child,
+    id: &str,
+    old: Option<&str>,
+) -> std::process::Output {
     use std::io::Write;
-    let want = format!("want {id} thin-pack ofs-delta\n");
-    let have = format!("have {old}\n");
-    writeln!(
-        fetch.stdin.take().unwrap(),
-        "{:04x}{want}0000{:04x}{have}00000009done",
-        want.len() + 4,
-        have.len() + 4
-    )
-    .unwrap();
-    let response = fetch.wait_with_output().unwrap();
+    let thin = if old.is_some() { "thin-pack " } else { "" };
+    let want = format!("want {id} {thin}ofs-delta\n");
+    let mut input = fetch.stdin.take().unwrap();
+    write!(input, "{:04x}{want}0000", want.len() + 4).unwrap();
+    if let Some(old) = old {
+        let have = format!("have {old}\n");
+        write!(input, "{:04x}{have}0000", have.len() + 4).unwrap();
+    }
+    writeln!(input, "0009done").unwrap();
+    drop(input);
+    fetch.wait_with_output().unwrap()
+}
+
+fn fetch_since(fetch: std::process::Child, id: &str, old: &str) -> Vec<u8> {
+    let response = request_pack(fetch, id, Some(old));
     assert!(response.status.success());
     let ack = format!("ACK {old}\nPACK");
     let pos = response
@@ -955,16 +1015,8 @@ fn fetch_since(mut fetch: std::process::Child, id: &str, old: &str) -> Vec<u8> {
     response.stdout.get(pos + ack.len() - 4..).unwrap().to_vec()
 }
 
-fn finish_fetch(mut fetch: std::process::Child, id: &str) -> Vec<u8> {
-    use std::io::Write;
-    let want = format!("want {id} ofs-delta\n");
-    writeln!(
-        fetch.stdin.take().unwrap(),
-        "{:04x}{want}00000009done",
-        want.len() + 4
-    )
-    .unwrap();
-    let old = fetch.wait_with_output().unwrap();
+fn finish_fetch(fetch: std::process::Child, id: &str) -> Vec<u8> {
+    let old = request_pack(fetch, id, None);
     assert!(old.status.success());
     old.stdout
 }
@@ -1803,6 +1855,8 @@ fn atomic_branch_batches_feed_a_pinned_clone() {
             second
         );
         assert_eq!(forge(false, &["upload-ref", TOPIC, "repo"]), "");
+        assert_eq!(forge(true, &["fsck", "repo", MAIN, second]), "");
+        forge(false, &["fsck", "repo", MAIN, first]);
         for command in ["ref-log", "show-ref"] {
             let run = Command::new(SERVER)
                 .env("TD_FORGE_RUN", database.run())

@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{Read, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::FileExt;
 use td_git::pack;
 
 struct Hex<'a>(&'a [u8]);
@@ -77,6 +78,50 @@ impl Read for Snapshot<'_> {
 }
 
 impl Snapshot<'_> {
+    fn header(&self) -> io::Result<[u8; 12]> {
+        if let Some(prefix) = self.prefix.first_chunk() {
+            return Ok(*prefix);
+        }
+        let mut prefix = [0; 12];
+        self.bodies
+            .0
+            .last()
+            .ok_or_else(invalid)?
+            .get_ref()
+            .read_exact_at(&mut prefix, 0)?;
+        Ok(prefix)
+    }
+
+    fn verify_full(&mut self, head: &Head) -> Result<(), Failure> {
+        Objects::verify_snapshot(head, self, &mut io::sink())?;
+        for file in &mut self.bodies.0 {
+            file.get_mut()
+                .seek(io::SeekFrom::Start(self.prefix.len() as u64))?;
+        }
+        Ok(())
+    }
+
+    fn verify_since(&mut self, head: &Head, base: usize) -> Result<(), Failure> {
+        if self.bodies.0.len() != 1 + head.parts.len() || head.envelope.is_none() {
+            return Err(invalid().into());
+        }
+        let parts = head
+            .parts
+            .get(base..)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(invalid)?;
+        let files = self.bodies.0.get_mut(..parts.len()).ok_or_else(invalid)?;
+        for (file, digest) in files.iter_mut().zip(parts.iter().rev()) {
+            let size = usize::try_from(file.limit())
+                .ok()
+                .and_then(|n| n.checked_add(self.prefix.len() + self.trailer.len()))
+                .filter(|&n| n <= pack::MAX_PACK)
+                .ok_or_else(invalid)?;
+            Objects::verify(file.get_mut(), digest, size, None, &mut io::sink())?;
+        }
+        Ok(())
+    }
+
     // The files are in reverse order. Drop the root and all increments
     // covered by the acknowledged tip, keeping the pinned descriptors.
     fn send_since(
@@ -366,6 +411,7 @@ impl Objects {
         Ok(())
     }
 
+    #[cfg(test)]
     fn snapshot<'a>(
         &self,
         admission: &impl Reservations,
@@ -373,15 +419,11 @@ impl Objects {
         limit: usize,
     ) -> Result<(Snapshot<'a>, u64), Failure> {
         let (mut snapshot, size) = self.pin(admission, head, limit)?;
-        Self::verify_snapshot(head, &mut snapshot, &mut io::sink())?;
-        for file in &mut snapshot.bodies.0 {
-            file.get_mut()
-                .seek(io::SeekFrom::Start(snapshot.prefix.len() as u64))?;
-        }
+        snapshot.verify_full(head)?;
         Ok((snapshot, size))
     }
 
-    fn load_snapshot(
+    pub(super) fn load_snapshot(
         &self,
         admission: &impl Reservations,
         head: &Head,
@@ -420,7 +462,7 @@ impl Objects {
         tip: td_git::Tip<'_>,
         bytes: &[u8],
     ) -> Result<(Id, Pack), Failure> {
-        let index = tip.snapshot_index(admission, bytes, hash)?;
+        let index = timed("verify-root", || tip.snapshot_index(admission, bytes, hash))?;
         self.store_root(admission, tip, bytes, index)
     }
 
@@ -445,8 +487,10 @@ impl Objects {
         name: &str,
         limit: usize,
     ) -> Result<(Vec<u8>, Option<pack::CachedIndex>), Failure> {
-        let snapshot = self.load_snapshot(admission, base, limit)?;
-        let cache = match self.read_index(admission, base, name) {
+        let snapshot = timed("verify-and-assemble", || {
+            self.load_snapshot(admission, base, limit)
+        })?;
+        let cache = match timed("read-index", || self.read_index(admission, base, name)) {
             Ok(cache) => Some(cache),
             Err(Failure::Io(_)) => None,
             Err(e) => return Err(e),
@@ -467,8 +511,10 @@ impl Objects {
                 index: None,
             });
         };
-        let (bytes, index) = tip.extend_snapshot(admission, base.id, incoming, hash, |limit| {
-            self.verified_input(admission, &base, tip.reference(), limit)
+        let (bytes, index) = timed("extend", || {
+            tip.extend_snapshot(admission, base.id, incoming, hash, |limit| {
+                self.verified_input(admission, &base, tip.reference(), limit)
+            })
         })?;
         if base.parts.len() == MAX_INCREMENTS {
             return Ok(Installed {
@@ -486,10 +532,12 @@ impl Objects {
         let envelope = Envelope {
             prefix: *bytes.first_chunk().ok_or_else(invalid)?,
             trailer,
-            checksum: Sha256::digest(&bytes),
+            checksum: timed("combined-sha256", || Sha256::digest(&bytes)),
         };
         drop(bytes);
-        let encoded = index.encode(admission, &envelope.checksum, Sha256::digest)?;
+        let encoded = timed("encode-index", || {
+            index.encode(admission, &envelope.checksum, Sha256::digest)
+        })?;
         let (id, mut pack) = self.store_verified(tip, incoming)?;
         pack.extension = Some(Extension {
             root: base.digest,
@@ -556,18 +604,20 @@ impl Objects {
         let mut buf = [0; 64];
         let id = format_into(&mut buf, format_args!("{}", head.id)).map_err(|_| invalid())?;
         let tip = td_git::Tip::from_ref(format, id, name).ok_or_else(invalid)?;
-        let (mut snapshot, size) = self.snapshot(admission, head, pack::MAX_PACK)?;
-        let mut prefix = [0; 12];
-        snapshot.read_exact(&mut prefix)?;
-        if !tip.accepts_pack(&prefix, size) {
+        let (mut snapshot, size) =
+            timed("pin-upload", || self.pin(admission, head, pack::MAX_PACK))?;
+        if !tip.accepts_pack(&snapshot.header()?, size) {
             return Err(invalid().into());
         }
         match negotiate(tip, &head.bases, input, &mut out)? {
             Transfer::Finish => Ok(()),
-            Transfer::Since(i) => snapshot.send_since(admission, tip, i, &mut out),
+            Transfer::Since(i) => {
+                timed("verify-suffix", || snapshot.verify_since(head, i))?;
+                snapshot.send_since(admission, tip, i, &mut out)
+            }
             Transfer::Full => {
-                out.write_all(&prefix)?;
-                Ok(copy_exact(snapshot, size - 12, &mut out)?)
+                timed("verify-full", || snapshot.verify_full(head))?;
+                Ok(copy_exact(snapshot, size, &mut out)?)
             }
         }
     }
@@ -702,6 +752,13 @@ mod tests {
             envelope: None,
         };
         let raw = objects.load_snapshot(&a, &standalone, size).ok().unwrap();
+        let (mut single, _) = objects.pin(&a, &standalone, size).ok().unwrap();
+        assert_eq!(single.header().unwrap(), [0; 12]);
+        assert!(single.verify_since(&head, 0).is_err());
+        let (mut all, _) = objects.pin(&a, &head, size).ok().unwrap();
+        assert_eq!(all.header().unwrap(), [1; 12]);
+        assert!(all.verify_since(&head, 1).is_err());
+        assert!(all.verify_since(&head, 0).is_ok());
         assert_eq!(Sha256::digest(&raw), standalone.digest);
         let root = dir.join(format!("{}", Hex(&standalone.digest)));
         let mut damaged = raw.clone();

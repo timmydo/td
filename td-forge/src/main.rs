@@ -14,6 +14,20 @@ use td_primitives::sha::{sha1, Digest, Sha256};
 mod repository;
 mod snapshot;
 
+fn timed<T>(stage: &'static str, run: impl FnOnce() -> T) -> T {
+    if env::var_os("TD_FORGE_TIMINGS").is_none() {
+        return run();
+    }
+    let start = std::time::Instant::now();
+    let result = run();
+    let _ = writeln!(
+        io::stderr().lock(),
+        "td-forge-stage {stage} {} us",
+        start.elapsed().as_micros()
+    );
+    result
+}
+
 fn hash(format: Format, data: &[u8]) -> Id {
     match format {
         Format::Sha1 => Id::Sha1(sha1(data)),
@@ -276,6 +290,17 @@ fn run() -> Result<(), Failure> {
             out,
         );
     }
+    if command == "fsck" {
+        let (Some(name), Some(expected), None) = (args.next(), args.next(), args.next()) else {
+            return Err(Failure::Usage);
+        };
+        return repository::fsck(
+            &admission,
+            Path::new(&path),
+            name.to_str().ok_or(Failure::Usage)?,
+            expected.to_str().ok_or(Failure::Usage)?,
+        );
+    }
     if command == "diff-paths" {
         let (Some(name), Some(expected), Some(base), None) =
             (args.next(), args.next(), args.next(), args.next())
@@ -384,7 +409,7 @@ fn main() -> ExitCode {
                 Failure::Database(e) => writeln!(err, "td-forge: database: {e}"),
                 Failure::Uncertain(e) => writeln!(err, "td-forge: unknown transaction outcome ({e}), check ref-log and show-ref before retrying"),
                 Failure::Committed(e) => writeln!(err, "td-forge: branch committed but status delivery failed ({e}), check ref-log and show-ref"),
-                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
+                Failure::Usage => writeln!(err, "usage: td-forge upload-pack FILE|DIR | verify-bundle FILE | import-bundle FILE DIR | cat-object DIR ID | cat-path REPO REF EXPECTED PATH | cat-paths REPO REF EXPECTED PATH... | cat-blobs REPO REF EXPECTED ID... | diff-paths REPO REF EXPECTED BASE | init REPO sha1|sha256 | update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...] | fork-ref REPO SOURCE EXPECTED TOPIC | fsck REPO REF EXPECTED | show-ref REPO | ref-log REPO | upload-ref REF REPO | receive-pack REF REPO"),
             };
             ExitCode::FAILURE
         }

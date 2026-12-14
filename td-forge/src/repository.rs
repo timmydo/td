@@ -1,5 +1,5 @@
 //! One td-db store per repository, with immutable packs on local disk.
-use super::{directory, invalid, Failure};
+use super::{directory, invalid, timed, Failure};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -462,12 +462,24 @@ fn revision<'a>(
     name: &'a str,
     expected: &'a str,
 ) -> Result<(td_git::Tip<'a>, Objects, Head), Failure> {
-    let (objects, format, head) = selected(admission, path, name)?;
+    let (objects, format, head) = timed("select", || selected(admission, path, name))?;
     if Id::from_hex(format, expected) != Some(head.id) {
         return Err(Failure::StaleTip);
     }
     let tip = td_git::Tip::from_ref(format, expected, name).ok_or_else(invalid)?;
     Ok((tip, objects, head))
+}
+
+pub(super) fn fsck(
+    admission: &impl Reservations,
+    path: &Path,
+    name: &str,
+    expected: &str,
+) -> Result<(), Failure> {
+    let (tip, objects, head) = revision(admission, path, name, expected)?;
+    let pack = objects.load_snapshot(admission, &head, td_git::pack::MAX_PACK)?;
+    tip.verify_snapshot(admission, &pack, crate::hash)?;
+    Ok(())
 }
 
 pub(super) fn diff_paths(
@@ -481,9 +493,11 @@ pub(super) fn diff_paths(
     let (tip, objects, head) = revision(admission, path, name, expected)?;
     let base = Id::from_hex(tip.format(), base).ok_or(Failure::Usage)?;
     let (pack, index) = objects.verified_input(admission, &head, name, td_git::pack::MAX_PACK)?;
-    let mut reader = tip.reader(admission, &pack, index, crate::hash)?;
+    let mut reader = timed("reader", || {
+        tip.reader(admission, &pack, index, crate::hash)
+    })?;
     let mut changes = Vec::new();
-    reader.diff_paths(base, &mut changes)?;
+    timed("diff", || reader.diff_paths(base, &mut changes))?;
     out.write_all(&changes)?;
     Ok(out.flush()?)
 }
@@ -540,16 +554,20 @@ pub(super) fn cat(
         }
     }
     let (pack, index) = objects.verified_input(admission, &head, name, td_git::pack::MAX_PACK)?;
-    let mut reader = tip.reader(admission, &pack, index, crate::hash)?;
+    let mut reader = timed("reader", || {
+        tip.reader(admission, &pack, index, crate::hash)
+    })?;
     let mut left = td_git::pack::MAX_PACK;
-    for item in requests.into_iter().flatten() {
-        let (id, body) = match item {
-            Request::Path(path) => reader.read_path(path)?,
-            Request::Blob(id) => (id, reader.read_blob(id)?),
-        };
-        write_blob(&mut out, &mut left, batch, id, &body)?;
-    }
-    Ok(out.flush()?)
+    timed("lookup-and-write", || {
+        for item in requests.into_iter().flatten() {
+            let (id, body) = match item {
+                Request::Path(path) => reader.read_path(path)?,
+                Request::Blob(id) => (id, reader.read_blob(id)?),
+            };
+            write_blob(&mut out, &mut left, batch, id, &body)?;
+        }
+        Ok(out.flush()?)
+    })
 }
 
 fn write_blob(

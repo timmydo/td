@@ -225,8 +225,14 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   from the verified history of that tip. Use the same framing, limits
   and error handling as `cat-paths`. This gives the trusted operator
   access to earlier versions, including deleted files.
+- `fsck REPO REF EXPECTED` checks the current tip against the given ID,
+  authenticates all raw files and the combined pack, and verifies the
+  complete Git closure without consulting the index. Success is silent.
+  For periodic scrubbing run it for each pair from `show-ref`, refreshing
+  the pair if the branch moved. This covers live snapshots only. Use
+  the inventory checks below for retained files outside those snapshots.
 - `upload-ref REF REPO` serves just the selected branch at the version
-  pinned before discovery. It checks the pack before advertising.
+  pinned before discovery. Discovery checks framing and size only.
   A concurrent replacement or deletion cannot switch an
   open fetch to another pack. The example uses a fixed operator command.
   Never interpolate client input into it.
@@ -259,8 +265,8 @@ advance the generation, register the packs, change the branches and
 record the ordered event. Only a generation conflict causes an automatic
 retry, with fresh checks and at most 32 attempts. Branch reads need no
 history replay. A fetch reads the tip and ordered pack digests together,
-releases its database snapshot, checks each file and streams from those
-open descriptors. There is no collection yet. Budget for every distinct
+releases its database snapshot, pins each file and verifies the files
+selected for transfer. There is no collection yet. Budget for every distinct
 pack, even after branch deletion, and for unregistered files left by
 failed writes.
 
@@ -279,7 +285,8 @@ copy the envelope and at most 64 increment references, preserving their
 original generations. Inherited increments therefore predate their
 series. Advancing or deleting either branch leaves the other intact.
 Forking trusts the existing metadata and neither copies nor revalidates
-pack files. A damaged file will still prevent a fetch or advance.
+pack files. Damage blocks a fetch that includes the file and fails
+a scrub of the affected snapshot.
 
 Only a single-branch push can extend a series. Require the
 advertised root and series as well as the tip at commit so a replacement
@@ -292,7 +299,7 @@ pack's 12-byte header, Git trailer (SHA-1 padded on the right with zeros
 to 32 bytes) and SHA-256. Strip each file's own header and trailer and
 stream its compressed entries between the combined header and unpadded
 trailer. Check both the individual file digests and the combined SHA-256
-before advertising. A fetch pins at most 65 files. After 64 increments
+before sending a full pack. A fetch pins at most 65 files. After 64 increments
 the next advance stores a complete pack and resets the series, as does
 any replacement through `update-refs`.
 
@@ -554,8 +561,10 @@ to its original advance event at position zero by generation, including
 those inherited through forks. Require the same root and an unbroken
 sequence of old and new IDs ending at the advertised tip. Each old ID
 identifies the exact closure just before that increment. Use only this
-pinned series for negotiation. Check all files before advertising, even
-when the client may need just the last one.
+pinned series for negotiation. Before sending any pack bytes verify
+the raw SHA-256 of every file in the negotiated suffix, including
+headers and trailers. Damage to an omitted file can go undetected
+until a full fetch or scrub.
 
 If the client requests thin packs, acknowledge its first `have` at one
 of these boundaries. Follow the single-ACK rules in
@@ -765,7 +774,10 @@ against the final push. The runs
 share host caches and load. Repeat on an idle host before drawing
 conclusions. `TD_FORGE_BENCH_ROUNDS` takes an odd count from 1 to 31
 and defaults to 3. Without an input repository the test skips the
-comparison. Timings never gate a build.
+comparison. Set `TD_FORGE_TIMINGS=1` to also print forge stages in
+microseconds on stderr. Stages can nest (for example, the time to
+extend a snapshot includes loading the old state). Timings never gate
+a build.
 
 ## Qualification
 
