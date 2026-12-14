@@ -52,6 +52,7 @@ pub mod rich;
 pub mod split;
 pub mod text;
 pub mod theme;
+pub mod transfer;
 pub mod tree_table;
 mod tree_table_geometry;
 mod tree_table_model;

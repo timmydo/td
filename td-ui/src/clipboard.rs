@@ -30,13 +30,21 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 pub use td_widgets::clipboard::{OwnedText, TextError, MAX_BYTES};
+pub use td_widgets::transfer::MAX_IMAGE_BYTES;
+use td_widgets::transfer::{Attempt, BeginError, Error, Receiver};
 
-/// The most a picture paste carries: a screenshot's PNG, whole.
-pub const MAX_IMAGE_BYTES: usize = 32 << 20;
+static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+fn attempt(result: io::Result<usize>) -> Attempt<io::Error> {
+    match result {
+        Ok(n) => Attempt::Count(n),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Attempt::Interrupted,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Attempt::Blocked,
+        Err(e) => Attempt::Failed(e),
+    }
+}
+
 const CHUNK: usize = 16 * 1024;
-/// A picture's read size, so its larger budget arrives within the
-/// same deadline at the loop's transfer pace.
-const IMAGE_CHUNK: usize = 256 * 1024;
 const DEADLINE_MS: u64 = 5000;
 const O_NONBLOCK: usize = 0o4000;
 const O_ACCMODE: usize = 3;
@@ -261,18 +269,13 @@ impl Outgoing {
 /// a missed deadline poisons the transfer for good.
 pub struct Incoming {
     stream: UnixStream,
-    bytes: Vec<u8>,
-    limit: usize,
-    deadline: u64,
-    clock: u64,
-    read: Box<[u8]>,
-    state: State,
+    receiver: Receiver,
 }
 
 impl Incoming {
     /// Whether a pending transfer must time out without reading more.
     pub fn expired(&self, now: u64) -> bool {
-        self.state == State::Pending && now >= self.deadline
+        self.receiver.expired(now)
     }
 
     /// The receiver and the producer endpoint to hand the selection's
@@ -284,96 +287,37 @@ impl Incoming {
 
     /// Receive UTF-8 text with a smaller application-specific byte limit.
     pub fn begin_bounded(now: u64, limit: usize) -> io::Result<(Self, File)> {
-        Self::open(now, limit.min(MAX_BYTES), CHUNK)
+        Self::open(Receiver::text_in(&STORAGE, now, limit))
     }
 
     /// The same for a picture, under `MAX_IMAGE_BYTES`.
     pub fn begin_image(now: u64) -> io::Result<(Self, File)> {
-        Self::open(now, MAX_IMAGE_BYTES, IMAGE_CHUNK)
+        Self::open(Receiver::image_in(&STORAGE, now))
     }
 
-    fn open(now: u64, limit: usize, chunk: usize) -> io::Result<(Self, File)> {
-        let deadline = now
-            .checked_add(DEADLINE_MS)
-            .ok_or_else(|| io::Error::other("clipboard clock exhausted"))?;
+    fn open(receiver: Result<Receiver, BeginError>) -> io::Result<(Self, File)> {
+        let receiver = receiver.map_err(|error| match error {
+            BeginError::Clock => io::Error::other("clipboard clock exhausted"),
+            BeginError::Storage => io::Error::from(io::ErrorKind::OutOfMemory),
+        })?;
         let (stream, peer) = UnixStream::pair()?;
         stream.set_nonblocking(true)?;
-        Ok((
-            Self {
-                stream,
-                bytes: Vec::new(),
-                limit,
-                deadline,
-                clock: now,
-                read: vec![0; chunk].into_boxed_slice(),
-                state: State::Pending,
-            },
-            File::from(OwnedFd::from(peer)),
-        ))
+        Ok((Self { stream, receiver }, File::from(OwnedFd::from(peer))))
     }
 
     /// True only after EOF. A failure is permanent.
     pub fn step(&mut self, now: u64) -> io::Result<bool> {
-        match self.state {
-            State::Complete => return Ok(true),
-            State::Failed => return Err(io::Error::other("clipboard read already failed")),
-            State::Pending => {}
-        }
-        match self.read(now) {
-            Ok(done) => {
-                if done {
-                    self.state = State::Complete;
-                }
-                Ok(done)
-            }
-            Err(e) => {
-                self.state = State::Failed;
-                self.bytes = Vec::new();
-                Err(e)
-            }
-        }
-    }
-
-    fn read(&mut self, now: u64) -> io::Result<bool> {
-        if now < self.clock {
-            return Err(io::Error::other("clipboard clock moved backwards"));
-        }
-        self.clock = now;
-        if now >= self.deadline {
-            return Err(io::Error::other("clipboard read deadline"));
-        }
-        // Four bounded reads per turn, Interrupted included: a peer that
-        // keeps the endpoint full cannot starve the loop's own events.
-        for _ in 0..4 {
-            match self.stream.read(&mut self.read) {
-                Ok(0) => return Ok(true),
-                Ok(count) => {
-                    let bytes = self
-                        .read
-                        .get(..count)
-                        .ok_or_else(|| io::Error::other("clipboard read length"))?;
-                    let needed = self.bytes.len().saturating_add(count);
-                    if needed > self.limit {
-                        return Err(io::Error::other("clipboard paste byte budget"));
-                    }
-                    // Doubled as a Vec grows, but never past the budget,
-                    // and a failed allocation fails the paste.
-                    if needed > self.bytes.capacity() {
-                        let want = needed
-                            .max(self.bytes.capacity().saturating_mul(2))
-                            .min(self.limit);
-                        self.bytes
-                            .try_reserve_exact(want - self.bytes.len())
-                            .map_err(|_| io::Error::other("clipboard paste memory"))?;
-                    }
-                    self.bytes.extend_from_slice(bytes);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(false)
+        self.receiver
+            .step_in(&STORAGE, now, |bytes| attempt(self.stream.read(bytes)))
+            .map_err(|error| match error {
+                Error::Failed => io::Error::other("clipboard read already failed"),
+                Error::Backwards => io::Error::other("clipboard clock moved backwards"),
+                Error::Deadline => io::Error::other("clipboard read deadline"),
+                Error::Length => io::Error::other("clipboard read length"),
+                Error::Limit => io::Error::other("clipboard paste byte budget"),
+                Error::Storage => io::Error::from(io::ErrorKind::OutOfMemory),
+                Error::Io(error) => error,
+            })
     }
 
     /// The text, whole, of a transfer that reached EOF; not UTF-8 is a
@@ -385,9 +329,8 @@ impl Incoming {
 
     /// The bytes, whole, of a transfer that reached EOF.
     pub fn finish_bytes(self) -> io::Result<Vec<u8>> {
-        if self.state != State::Complete {
-            return Err(io::Error::other("clipboard transfer has no successful EOF"));
-        }
-        Ok(self.bytes)
+        self.receiver
+            .finish()
+            .ok_or_else(|| io::Error::other("clipboard transfer has no successful EOF"))
     }
 }

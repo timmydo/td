@@ -2852,7 +2852,11 @@ it offers `image/png` or `image/jpeg` (PNG preferred, in the spelling
 announced), refused as `NoImage` otherwise; the bytes, undecoded and at
 most `clipboard::MAX_IMAGE_BYTES` (32 MiB) in a buffer grown fallibly
 and never past that, arrive whole as `Input::PasteImage` with the MIME
-the receive named, kept with the transfer, under the same rules. Only a
+the receive named, kept with the transfer, under the same rules. The
+no_std `td-widgets::transfer::Receiver` admits its scratch and payload
+through caller reservations. The toolkit supplies the socket reader,
+clock values and unlimited attempts. A failed reservation discards the
+prefix and reports an out-of-memory error. Only a
 handler that asks for a picture receives one; decoding is the
 handler's, the toolkit holding no image format. Both
 transfers are stepped at the end of every idle turn under their own

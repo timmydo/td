@@ -152,7 +152,11 @@ impl WindowClipboard<'_> {
         let (incoming, peer) = match begun {
             Ok(pair) => pair,
             Err(e) => {
-                self.board.notice = Some(format!("paste refused: clipboard endpoint: {e}").into());
+                self.board.notice = Some(if e.kind() == std::io::ErrorKind::OutOfMemory {
+                    "paste refused: clipboard endpoint: storage refused".into()
+                } else {
+                    format!("paste refused: clipboard endpoint: {e}").into()
+                });
                 return Err(Refusal::NoEndpoint);
             }
         };
@@ -690,6 +694,9 @@ impl<'h, H: Handler> Window<'h, H> {
                             Err(e) => self.handler.notice(&format!("paste failed: {e}")),
                         },
                     },
+                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                        self.handler.notice("paste failed: storage refused");
+                    }
                     Err(e) => self.handler.notice(&format!("paste failed: {e}")),
                 }
             }

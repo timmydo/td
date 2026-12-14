@@ -204,6 +204,7 @@ mod test_fonts;"#;
                     | "prose/pages.rs"
                     | "raster.rs"
                     | "text.rs"
+                    | "transfer.rs"
                     | "typeface.rs"
                     | "window.rs"
                     | "wire.rs"
@@ -294,6 +295,7 @@ mod test_fonts;"#;
             "split.rs",
             "text.rs",
             "theme.rs",
+            "transfer.rs",
             "tree_table.rs",
             "tree_table_geometry.rs",
             "tree_table_model.rs",
