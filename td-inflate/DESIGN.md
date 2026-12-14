@@ -48,10 +48,13 @@ for existing callers and are outside the allocation-free error guarantee.
 
 Input is bounded at 257 MiB, gzip members at 4096 and DEFLATE blocks at
 2^20 per decode, shared across gzip members. Huffman lookup is bounded by
-15 code bits. Each tree keeps a fixed 512-byte table for codes of up
-to eight bits. A lookup may peek at the next byte but consumes only
-the code, preserving the exact prefix length. Longer codes, holes and
-the end of input use the bit reader. Code-length trees must be complete.
+15 code bits. Each tree keeps a fixed 1 KiB table for codes of up
+to nine bits. Longer codes and holes use the bit reader. The reader
+buffers up to 47 bits, fetching four little-endian bytes at a time
+or a shorter final fragment. A short lookup requires all bits of its
+code even at the end of input. Both the consumed prefix and the start
+of a stored block exclude unread whole bytes in the buffer.
+Code-length trees must be complete.
 Literal/length and
 distance trees may also have just one one-bit code. A distance tree
 may be empty if no match needs a distance. The literal/length tree

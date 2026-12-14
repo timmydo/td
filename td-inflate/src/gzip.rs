@@ -769,7 +769,7 @@ fn output_limit_error(max_output_bytes: usize) -> RawError {
 struct BitReader<'a> {
     input: &'a [u8],
     pos: usize,
-    bits: u32,
+    bits: u64,
     bit_count: u8,
 }
 
@@ -784,43 +784,47 @@ impl<'a> BitReader<'a> {
     }
 
     fn byte_position(&self) -> usize {
-        self.pos
+        // Unread whole bytes may belong to the next member or its envelope.
+        self.pos - usize::from(self.bit_count / 8)
     }
 
-    fn read_bits(&mut self, mut n: u8) -> Result<u16, RawError> {
+    // Called with fewer than 16 bits. Even a full refill leaves at
+    // most 47 live bits, with the next field at the low end.
+    fn refill(&mut self) {
+        let Some(rest) = self.input.get(self.pos..) else {
+            return;
+        };
+        if let Some(next) = rest.first_chunk::<4>() {
+            self.bits |= u64::from(u32::from_le_bytes(*next)) << self.bit_count;
+            self.bit_count += 32;
+            self.pos += 4;
+        } else {
+            for &byte in rest {
+                self.bits |= u64::from(byte) << self.bit_count;
+                self.bit_count += 8;
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn read_bits(&mut self, n: u8) -> Result<u16, RawError> {
         if n > 16 {
             return Err(RawError::Value("cannot read", n as usize));
         }
-        let mut out = 0u32;
-        let mut shift = 0u8;
-        while n > 0 {
-            if self.bit_count == 0 {
-                self.bits = u32::from(
-                    *self
-                        .input
-                        .get(self.pos)
-                        .ok_or(RawError::Message("truncated DEFLATE stream"))?,
-                );
-                self.pos = self
-                    .pos
-                    .checked_add(1)
-                    .ok_or(RawError::Message("DEFLATE byte position overflow"))?;
-                self.bit_count = 8;
+        if self.bit_count < n {
+            self.refill();
+            if self.bit_count < n {
+                return Err(RawError::Message("truncated DEFLATE stream"));
             }
-            let take = n.min(self.bit_count);
-            let mask = (1u32 << take) - 1;
-            out |= (self.bits & mask) << shift;
-            self.bits >>= take;
-            self.bit_count -= take;
-            n -= take;
-            shift = shift
-                .checked_add(take)
-                .ok_or(RawError::Message("bit shift overflow"))?;
         }
-        u16::try_from(out).map_err(|_| RawError::Message("bit value did not fit u16"))
+        let value = self.bits & ((1 << n) - 1);
+        self.bits >>= n;
+        self.bit_count -= n;
+        Ok(value as u16)
     }
 
     fn align_to_byte(&mut self) {
+        self.pos = self.byte_position();
         self.bits = 0;
         self.bit_count = 0;
     }
@@ -856,11 +860,14 @@ enum Alphabet {
     Distances,
 }
 
+const SHORT_BITS: u8 = 9;
+const SHORT_CODES: usize = 1 << SHORT_BITS;
+
 struct Huffman {
     counts: [u16; MAX_BITS + 1],
     symbols: Vec<u16>,
     // Symbol above a four-bit length. Zero falls through to the bit reader.
-    short: [u16; 256],
+    short: [u16; SHORT_CODES],
 }
 
 impl Huffman {
@@ -963,10 +970,15 @@ impl Huffman {
         }
         // Replicate short canonical codes across all unused high bits.
         // The first bit of each code is the low bit in the stream.
-        let mut short = [0u16; 256];
+        let mut short = [0u16; SHORT_CODES];
         let mut codes = symbols.iter();
         let mut code = 0u16;
-        for (len, &count) in counts.iter().enumerate().take(9).skip(1) {
+        for (len, &count) in counts
+            .iter()
+            .enumerate()
+            .take(usize::from(SHORT_BITS) + 1)
+            .skip(1)
+        {
             code <<= 1;
             for _ in 0..count {
                 let symbol = codes
@@ -987,24 +999,20 @@ impl Huffman {
     }
 
     fn decode(&self, bits: &mut BitReader<'_>) -> Result<u16, RawError> {
-        if let Some(&next) = bits.input.get(bits.pos) {
-            let word = bits.bits | (u32::from(next) << bits.bit_count);
-            let entry = *self
-                .short
-                .get(usize::from(word as u8))
-                .ok_or(RawError::Message("invalid prefix"))?;
-            let len = (entry & 15) as u8;
-            if len != 0 {
-                // Keep pos at the first untouched byte, even on a prefix read.
-                if len > bits.bit_count {
-                    bits.pos += 1;
-                    bits.bit_count += 8;
-                    bits.bits = word;
-                }
-                bits.bits >>= len;
-                bits.bit_count -= len;
-                return Ok(entry >> 4);
-            }
+        if bits.bit_count < SHORT_BITS {
+            bits.refill();
+        }
+        let prefix = bits.bits as usize & (SHORT_CODES - 1);
+        let entry = *self
+            .short
+            .get(prefix)
+            .ok_or(RawError::Message("invalid prefix"))?;
+        let len = (entry & 15) as u8;
+        // At EOF the unused high bits are zero. They cannot complete a code.
+        if len != 0 && len <= bits.bit_count {
+            bits.bits >>= len;
+            bits.bit_count -= len;
+            return Ok(entry >> 4);
         }
         self.decode_with_steps(bits).map(|(symbol, _)| symbol)
     }
@@ -1106,6 +1114,12 @@ fn skip_zero_terminated(input: &[u8], pos: usize, what: &str) -> Result<usize, S
 
 #[cfg(test)]
 mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        clippy::borrow_interior_mutable_const
+    )]
+
     use super::*;
     #[test]
     fn preallocated_raw_output_has_bounded_capacity_and_fallible_admission() {
@@ -1354,7 +1368,70 @@ mod tests {
     }
 
     #[test]
-    fn byte_lookup_matches_bit_reader_and_leaves_trailers_untouched() {
+    fn buffered_fields_match_the_input_at_every_bit_offset() {
+        let data = [
+            0x58, 0xb6, 0x7e, 0x13, 0xe5, 0x73, 0xfe, 0x28, 0xc7, 0x8c, 0x24,
+        ];
+        for end in 0..=data.len() {
+            let input = &data[..end];
+            for offset in 0..=end * 8 {
+                for n in 0..=16 {
+                    let mut reader = BitReader::new(input);
+                    for _ in 0..offset {
+                        reader.read_bits(1).unwrap();
+                    }
+                    let field = reader.read_bits(n);
+                    let next = offset + usize::from(n);
+                    if next > end * 8 {
+                        assert_eq!(field, Err(RawError::Message("truncated DEFLATE stream")));
+                        continue;
+                    }
+                    let expected = (offset..next).fold(0u16, |value, i| {
+                        value | (u16::from((data[i / 8] >> (i % 8)) & 1) << (i - offset))
+                    });
+                    assert_eq!(field, Ok(expected));
+                    let aligned = next.div_ceil(8);
+                    assert_eq!(reader.byte_position(), aligned);
+                    reader.align_to_byte();
+                    assert_eq!(reader.read_aligned_u8().ok(), input.get(aligned).copied());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_then_stored_keeps_payload_and_trailer_bytes() {
+        let a = allocation::Alloc::UNLIMITED;
+        for count in 1..=16 {
+            let mut data = Vec::new();
+            let mut at = 0;
+            // A nine-bit literal in the second pass covers the even
+            // alignments of the following stored block, including zero.
+            let literal = count > 8;
+            for block in 0..count {
+                push_test_bits(&mut data, &mut at, 2, 3);
+                if literal && block == 0 {
+                    push_test_bits(&mut data, &mut at, 0b000_010_011, 9);
+                }
+                push_test_bits(&mut data, &mut at, 0, 7);
+            }
+            push_test_bits(&mut data, &mut at, 1, 3);
+            data.extend([3, 0, 252, 255, b'a', b'b', b'c']);
+            let consumed = data.len();
+            data.extend([0x78, 1, 1, 0, 0, 255, 255]);
+            let expected: &[u8] = if literal { b"\x90abc" } else { b"abc" };
+            let (out, used, blocks) =
+                decompress_raw_prefix_bounded(&a, &data, expected.len(), count + 1).unwrap();
+            assert_eq!(out, expected);
+            assert_eq!((used, blocks), (consumed, count + 1));
+            for end in 0..consumed {
+                assert!(decompress_raw_prefix_checked(&a, &data[..end], expected.len()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn short_lookup_matches_bit_reader_and_leaves_trailers_untouched() {
         let a = allocation::Alloc::UNLIMITED;
         let (lit, dist) = fixed_trees(&a).unwrap();
         let mixed = Huffman::from_lengths(
@@ -1366,14 +1443,16 @@ mod tests {
         let single = Huffman::from_lengths(&a, Alphabet::Distances, &[1]).unwrap();
         let empty = Huffman::from_lengths(&a, Alphabet::Distances, &[0]).unwrap();
         for tree in [lit, dist, mixed, single, empty] {
-            for pending in 0..8 {
-                for prefix in 0..=255u32 {
-                    let tail = [((prefix | 0xa500) >> pending) as u8, 0xff, 0xa5];
-                    for n in 0..=tail.len() {
+            for pending in (0..=10).chain([15, 31, 39]) {
+                for prefix in 0..SHORT_CODES as u64 {
+                    let value = prefix | 0x79bc_25e7_ff00_fa00;
+                    let tail = (value >> (pending % 8)).to_le_bytes();
+                    let pos = usize::from(pending / 8);
+                    for n in pos..=tail.len() {
                         let reader = || BitReader {
                             input: tail.get(..n).unwrap(),
-                            pos: 0,
-                            bits: prefix & ((1 << pending) - 1),
+                            pos,
+                            bits: value & ((1 << pending) - 1),
                             bit_count: pending,
                         };
                         let mut fast = reader();
@@ -1382,10 +1461,14 @@ mod tests {
                             tree.decode(&mut fast),
                             tree.decode_with_steps(&mut slow).map(|p| p.0)
                         );
-                        assert_eq!(
-                            (fast.pos, fast.bits, fast.bit_count),
-                            (slow.pos, slow.bits, slow.bit_count)
-                        );
+                        // Different refill points can buffer different amounts.
+                        let state = |r: &BitReader<'_>| {
+                            let n = r.bit_count % 8;
+                            let unread = &r.input[r.byte_position()..r.pos];
+                            assert_eq!(unread, &(r.bits >> n).to_le_bytes()[..unread.len()]);
+                            (r.byte_position(), r.bits & ((1 << n) - 1), n)
+                        };
+                        assert_eq!(state(&fast), state(&slow));
                     }
                 }
             }
@@ -1513,8 +1596,7 @@ mod tests {
 
     fn hex_bytes(hex: &str) -> Vec<u8> {
         let mut out = Vec::new();
-        let mut chars = hex.as_bytes().chunks(2);
-        while let Some(pair) = chars.next() {
+        for pair in hex.as_bytes().chunks(2) {
             let s = std::str::from_utf8(pair).unwrap();
             out.push(u8::from_str_radix(s, 16).unwrap());
         }
@@ -1523,7 +1605,7 @@ mod tests {
 
     fn push_test_bits(output: &mut Vec<u8>, bit_len: &mut usize, value: u16, count: u8) {
         for shift in 0..count {
-            if *bit_len % 8 == 0 {
+            if (*bit_len).is_multiple_of(8) {
                 output.push(0);
             }
             if value & (1u16 << shift) != 0 {
