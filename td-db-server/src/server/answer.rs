@@ -2,7 +2,8 @@
 //! mapping from the executor's and the engine's outcomes to frames,
 //! shared by the serving process and the in-memory wire tests.
 //!
-//! A query aborts only `Constraint`, `Budget` or `Invalid`, call 0, and
+//! A query aborts with `Constraint`, `Budget`, `Invalid` or the
+//! connection's `Handles` refusal, all at call 0, and
 //! its `SchemaChanged` is that frame; a store error under a query, a
 //! resolve or a group that failed whole is `Busy` (an expired snapshot
 //! too), `Corrupt`, or else `Fatal`; only a transaction the engine

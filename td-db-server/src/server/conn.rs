@@ -10,7 +10,7 @@ use super::answer;
 use super::growlog::unpack;
 use super::{
     encode, lock, Conn, Gen, Held, Hub, Refused, SSnap, Slot, St, Uploading, DONE_AT, GROW_AT_MAX,
-    GROW_FILLING, GROW_OFF, GROW_WAITING, HANDLES, SNAPSHOT_IDLE, TICK,
+    GROW_FILLING, GROW_OFF, GROW_WAITING, SNAPSHOT_IDLE, TICK,
 };
 use crate::exec::{Call, ExecError, Executor};
 use std::fmt::Write as _;
@@ -1072,6 +1072,10 @@ fn query<'d>(
     let held_write = st.write_limit.min(HELD_WRITE);
     let mut used = 0usize;
     let mut late = false;
+    // Remember a page only on Done. Even a refusal after streamed
+    // frames leaves all earlier pages' grants intact.
+    let mut page_len = st.handles_len;
+    let mut full = false;
     let mut lost = false;
     let r = {
         let St {
@@ -1079,7 +1083,6 @@ fn query<'d>(
             out,
             scratch,
             handles,
-            handles_len,
             ..
         } = &mut *st;
         let mut sink = |row: &[u8]| -> Result<(), ExecError> {
@@ -1111,7 +1114,12 @@ fn query<'d>(
                 .copy_from_slice(row);
             used = end;
             if held {
-                record(shape.as_ref(), row, handles, handles_len);
+                let shape = shape.as_ref().ok_or(ExecError::Invalid("query shape"))?;
+                let rows = Rows::new(shape, row).map_err(|_| ExecError::Invalid("query row"))?;
+                if !record(rows, handles, &mut page_len) {
+                    full = true;
+                    return Err(ExecError::Budget("snapshot handles"));
+                }
             }
             Ok(())
         };
@@ -1121,6 +1129,7 @@ fn query<'d>(
     let mut rows_len = 0;
     let mut done_len = 0;
     if let (Ok(d), false, false) = (&r, lost, late) {
+        st.handles_len = page_len;
         let St { out, scratch, .. } = &mut *st;
         if used > 0 {
             let rows = scratch.as_slice().get(..used).unwrap_or_default();
@@ -1158,29 +1167,34 @@ fn query<'d>(
             rows: rows_len,
             done: done_len,
         },
+        Err(_) if full => refusal(
+            st,
+            &Answer::Aborted {
+                reason: AbortReason::Handles,
+                call: 0,
+            },
+        ),
         Err(e) => refusal(st, &answer::query_error(&e)),
     }
 }
 
 /// Remember the blob ids of a row the snapshot's query gave.
-fn record(shape: Option<&Shape>, row: &[u8], handles: &mut [[u8; 32]], len: &mut usize) {
-    let Some(shape) = shape else { return };
-    let Ok(rows) = Rows::new(shape, row) else {
-        return;
-    };
+fn record(rows: Rows<'_>, handles: &mut [[u8; 32]], len: &mut usize) -> bool {
     for r in rows {
         for v in r.iter() {
             if let td_db_types::Value::Blob(id) = v {
-                let known = handles.get(..*len).unwrap_or_default().contains(id);
-                if !known && *len < HANDLES {
-                    if let Some(h) = handles.get_mut(*len) {
-                        *h = *id;
-                        *len += 1;
-                    }
+                if handles.get(..*len).is_some_and(|seen| seen.contains(id)) {
+                    continue;
                 }
+                let Some(slot) = handles.get_mut(*len) else {
+                    return false;
+                };
+                *slot = *id;
+                *len += 1;
             }
         }
     }
+    true
 }
 
 fn blob_read(

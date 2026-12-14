@@ -552,6 +552,10 @@ fn every_frame_round_trips() {
                 reason: AbortReason::Footprint,
                 call: 3,
             },
+            Answer::Aborted {
+                reason: AbortReason::Handles,
+                call: 0,
+            },
             Answer::Absent,
             Answer::Forgotten,
             Answer::Uploading,
@@ -1160,9 +1164,19 @@ fn malformed_frames_are_refused_by_rule() {
             WireError::Range("result"),
         ),
         (
-            "abort reason 10",
-            aborted(10, 0, 0),
+            "abort reason 11",
+            aborted(11, 0, 0),
             WireError::Range("abort reason"),
+        ),
+        (
+            "a call beside Handles",
+            aborted(10, 1, 0),
+            WireError::Range("abort call"),
+        ),
+        (
+            "a code beside Handles",
+            aborted(10, 0, 1),
+            WireError::Range("abort code"),
         ),
         (
             "a code beside a footprint",
@@ -1243,7 +1257,7 @@ fn malformed_frames_are_refused_by_rule() {
             WireError::Range("txn pages"),
         ),
         (
-            "ready of the previous protocol, short of its pages",
+            "ready of protocol 2, short of its pages",
             {
                 let mut b = vec![0; 48];
                 b.extend(0u64.to_le_bytes());

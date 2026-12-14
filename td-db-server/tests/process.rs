@@ -923,12 +923,10 @@ fn a_txn_of_its_most_calls_commits_and_names_each() {
     assert!(f.stop(child).success());
 }
 
-/// A `Hello` of protocol 2, whose `Ready` had no `txn_pages` and whose
-/// aborts no `Footprint`, is refused, so that no older client misreads
-/// a frame.
+/// Protocol 3 cannot decode Handles. Refuse it at Hello.
 #[test]
 fn a_hello_of_the_previous_protocol_is_denied() {
-    assert_eq!(wire::PROTOCOL, 3);
+    assert_eq!(wire::PROTOCOL, 4);
     let f = Fixture::new(Some(V1), &config(""));
     let child = f.start();
     let dg = digest(V1.as_bytes());
@@ -936,7 +934,7 @@ fn a_hello_of_the_previous_protocol_is_denied() {
     raw.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut b = vec![0u8; BUF];
     let n = wire::Request::Hello {
-        protocol: 2,
+        protocol: 3,
         digest: &dg,
         name: "old",
     }
@@ -1320,6 +1318,86 @@ fn upload(c: &mut Client<'_, Sock>, data: &[u8], timeout_ms: u32) -> Result<[u8;
     c.blob_begin(data.len() as u64, &digest(data), timeout_ms)?;
     c.blob_data(data)?;
     c.blob_end()
+}
+
+#[test]
+fn a_snapshot_refuses_a_page_beyond_its_handle_limit() {
+    let source = format!("{V1}query page(lo u32, hi u32) for app {{ select b from t where id >= $lo and id < $hi limit 1025 scan 1026 }}
+        query wide() for app {{ select b,b,b,b,b,b,b,b,b from t order by key limit 1025 }}");
+    let f = Fixture::with_args(Some(&source), &config(""), &["--size", "96M"]);
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(source.as_bytes(), &b).unwrap();
+    let mut c = connect(&f, "app", &s, &b);
+    let epoch = c
+        .hello(&digest(source.as_bytes()), "c")
+        .unwrap()
+        .store_epoch;
+    let pb = s.statement("putb").unwrap();
+    let page = s.statement("page").unwrap();
+    let mut handles = Vec::new();
+    for n in 0..1025u64 {
+        let ticket = upload(&mut c, &n.to_le_bytes(), 60_000).unwrap();
+        let args = [Arg::Value(Value::Uint(n)), Arg::Value(Value::Blob(&ticket))];
+        let h = head(&mut c, epoch, op_id(7));
+        let o = c.txn(
+            &h,
+            &[CallIn {
+                statement: pb,
+                args: &args,
+            }],
+        );
+        assert!(matches!(o, Outcome::Committed { .. }), "{n}: {o:?}");
+        handles.push(ticket);
+    }
+    let query = |c: &mut Client<'_, Sock>, lo, hi| {
+        let args = [Arg::Value(Value::Uint(lo)), Arg::Value(Value::Uint(hi))];
+        c.query(page, &args, &mut Continuation::new(), &mut |_| {})
+            .map(|d| d.rows)
+    };
+    let mut out = [0; 8];
+    c.begin(10_000).unwrap();
+    // Nine projections force an earlier Rows frame onto the wire.
+    // Even a handle delivered in that frame must remain ungranted.
+    let mut seen = 0;
+    assert_eq!(
+        c.query(
+            s.statement("wide").unwrap(),
+            &[],
+            &mut Continuation::new(),
+            &mut |_| seen += 1
+        ),
+        Err(Error::Aborted(wire::AbortReason::Handles))
+    );
+    assert!(seen > 0);
+    assert_eq!(
+        c.blob_read(&handles[0], 0, &mut out),
+        Err(Error::Aborted(wire::AbortReason::Invalid))
+    );
+    assert_eq!(query(&mut c, 0, 1023), Ok(1023));
+    assert_eq!(
+        query(&mut c, 1023, 1025),
+        Err(Error::Aborted(wire::AbortReason::Handles))
+    );
+    // Neither new handle was granted. Previous grants remain valid.
+    for id in &handles[1023..] {
+        assert_eq!(
+            c.blob_read(id, 0, &mut out),
+            Err(Error::Aborted(wire::AbortReason::Invalid))
+        );
+    }
+    assert_eq!(c.blob_read(&handles[0], 0, &mut out), Ok(8));
+    assert_eq!(query(&mut c, 1023, 1024), Ok(1));
+    assert_eq!(query(&mut c, 0, 1024), Ok(1024));
+    assert_eq!(c.blob_read(&handles[1023], 0, &mut out), Ok(8));
+    c.end().unwrap();
+    assert_eq!(query(&mut c, 0, 1025), Ok(1025));
+    c.begin(10_000).unwrap();
+    assert_eq!(query(&mut c, 1024, 1025), Ok(1));
+    assert_eq!(c.blob_read(&handles[1024], 0, &mut out), Ok(8));
+    c.end().unwrap();
+    drop(c);
+    assert!(f.stop(child).success());
 }
 
 /// An upload the store has no room for, and that nothing held would

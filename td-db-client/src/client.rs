@@ -576,7 +576,10 @@ impl<'s, T: Transport> Client<'s, T> {
                 Answer::Aborted { reason, call } => {
                     let ok = matches!(
                         reason,
-                        AbortReason::Constraint(_) | AbortReason::Budget | AbortReason::Invalid
+                        AbortReason::Constraint(_)
+                            | AbortReason::Budget
+                            | AbortReason::Invalid
+                            | AbortReason::Handles
                     );
                     if !ok || call != 0 {
                         return Err(self.broken_at(WireError::Unexpected(Kind::Aborted)));
@@ -632,7 +635,9 @@ impl<'s, T: Transport> Client<'s, T> {
                     let statements = ids.get(..calls.len()).unwrap_or_default();
                     wire::results(schema, statements, result, &mut |_, _| {}).map(|()| commit_seq)
                 }
-                Ok(Answer::Aborted { reason, call }) if usize::from(call) < calls.len() => {
+                Ok(Answer::Aborted { reason, call })
+                    if reason != AbortReason::Handles && usize::from(call) < calls.len() =>
+                {
                     return Outcome::Aborted { reason, call }
                 }
                 Ok(

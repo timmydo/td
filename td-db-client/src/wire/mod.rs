@@ -22,7 +22,7 @@ use crate::schema::{Body, Param, Schema, Statement};
 use core::fmt;
 
 /// The protocol `Hello` presents.
-pub const PROTOCOL: u16 = 3;
+pub const PROTOCOL: u16 = 4;
 /// The largest length word: what follows it, kind, flags and zero
 /// included.
 pub const FRAME_MAX: usize = 256 << 10;
@@ -1130,6 +1130,8 @@ pub enum AbortReason {
     /// lets one transaction pin, `Ready`'s `txn_pages`: sent again as it
     /// is, it ends the same way.
     Footprint,
+    /// The page would exceed the snapshot's distinct blob handle limit.
+    Handles,
 }
 
 impl AbortReason {
@@ -1145,6 +1147,7 @@ impl AbortReason {
             AbortReason::Mismatch => 7,
             AbortReason::EpochChanged => 8,
             AbortReason::Footprint => 9,
+            AbortReason::Handles => 10,
         }
     }
 
@@ -1293,6 +1296,7 @@ impl<'a> Answer<'a> {
                     7 => AbortReason::Mismatch,
                     8 => AbortReason::EpochChanged,
                     9 => AbortReason::Footprint,
+                    10 => AbortReason::Handles,
                     _ => return Err(WireError::Range("abort reason")),
                 };
                 if code != 0 && !matches!(reason, AbortReason::Constraint(_)) {

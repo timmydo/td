@@ -240,6 +240,11 @@ fn queries_page_and_carry_their_continuation_verbatim() {
             continuation: &token,
         })
         .answer(Answer::Rows(&four))
+        .answer(Answer::Aborted {
+            reason: AbortReason::Handles,
+            call: 0,
+        })
+        .answer(Answer::Rows(&four))
         .answer(Answer::Done {
             partial: false,
             rows: 1,
@@ -268,6 +273,11 @@ fn queries_page_and_carry_their_continuation_verbatim() {
             }
         );
         assert_eq!(cont.as_bytes(), token);
+        assert_eq!(
+            c.query(many, &args, &mut cont, &mut sink),
+            Err(Error::Aborted(AbortReason::Handles))
+        );
+        assert_eq!(cont.as_bytes(), token);
         let d = c.query(many, &args, &mut cont, &mut sink).unwrap();
         assert!(!d.partial && d.rows == 1);
         assert!(cont.is_empty());
@@ -285,10 +295,13 @@ fn queries_page_and_carry_their_continuation_verbatim() {
             Err(Error::Request(WireError::Statement))
         );
     }
-    assert_eq!(got, [r(1, Some("a")), r(2, None), three, four]);
+    assert_eq!(
+        got,
+        [r(1, Some("a")), r(2, None), three, four.clone(), four]
+    );
     let frames = sc.frames();
-    assert_eq!(frames.len(), 4);
-    let (h, body) = split(&frames[1]).unwrap();
+    assert_eq!(frames.len(), 5);
+    let (h, body) = split(&frames[2]).unwrap();
     let Request::Query { continuation, .. } = Request::decode(h, body, &s).unwrap() else {
         panic!()
     };
@@ -497,6 +510,15 @@ fn transactions_classify_as_designed() {
             },
             "Aborted",
             NotApplied,
+            Resolve,
+        ),
+        (
+            Answer::Aborted {
+                reason: AbortReason::Handles,
+                call: 0,
+            },
+            "Unknown",
+            Resolve,
             Resolve,
         ),
         (msg("queue"), "Refused", Retry, Resolve),

@@ -1554,6 +1554,13 @@ backup atomically).
 
 Read path: a query that returns a `blob` column yields a handle bound to
 the connection's snapshot (`Snapshot::blob`, a `BlobReader`).
+In a `Begin` snapshot, a successful page grants its handles until
+the snapshot ends. A page that would take the snapshot past 1,024
+distinct handles aborts `Handles`. A refused page grants none and
+preserves earlier grants while the snapshot lasts. Repeated ids cost
+no slot. A query outside `Begin` grants no handles and has no such
+limit. To read more, open a new snapshot and check the application
+state again.
 `BlobRead(handle, offset, length ≤ 256 KiB)` verifies each touched
 chunk against the manifest before sending; a mismatch is
 `BlobCorrupt` naming the blob and chunk, and no byte of the read is
@@ -3753,7 +3760,7 @@ withheld; `Corrupt` bit 0, a blob is named. Bodies:
 
 | Frame | Body |
 | --- | --- |
-| `Hello` | `protocol:u16` (3) `digest[32]` `name` |
+| `Hello` | `protocol:u16` (4) `digest[32]` `name` |
 | `Begin` | `max_age_ms:u32`, 1 to 300,000 |
 | `Query` | `statement:u16` arguments [continuation] |
 | `Txn` | `op_id[16] epoch[16] expires_ms:u64 deadline_ms:u32 n:u16` then `n` calls of `statement:u16` arguments |
@@ -3792,9 +3799,9 @@ bytes, a `Committed` result at most 16 KiB and empty when withheld,
 `Done`'s rows at most 65,536. An abort's reasons are 0 `Constraint`
 (its code the declared abort code, or 0), 1 `Budget`, 2 `Deadline`,
 3 `Space`, 4 `Invalid`, 5 `Expired`, 6 `Abandoned`, 7 `Mismatch`,
-8 `EpochChanged`, 9 `Footprint`; only the first three and `Footprint`
-name a call, only the first a code. `SchemaChanged` is its own frame,
-not a reason.
+8 `EpochChanged`, 9 `Footprint`, 10 `Handles`. Only the first three and
+`Footprint` name a call. Only the first names a code. `SchemaChanged` is
+a separate frame.
 
 | Request | Answer |
 | --- | --- |
@@ -3812,9 +3819,10 @@ not a reason.
 
 `BlobData` frames take no answer. A server refusing an upload part way
 reads its remaining data to `BlobEnd`, which the declared length
-bounds, and answers that. A `Query` aborts `Constraint`, `Budget` or
-`Invalid` (a continuation that is not this call's), call 0; rows
-already sent were an incomplete page. `BlobBegin` aborts `Space`,
+bounds, and answers that. A `Query` aborts `Constraint`, `Budget`,
+`Invalid` (a continuation that is not this call's) or `Handles`
+(section 11), call 0. Discard any rows already sent for this page.
+`BlobBegin` aborts `Space`,
 call 0, when the store has not the room and nothing held would free it
 (sections 6, 11): unlike `Busy`, sending it again finds none until the
 store grows. `BlobEnd` aborts

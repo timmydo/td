@@ -1011,7 +1011,11 @@ unchanged it ends the same way).
 
 To read, run a query inside `begin` that returns the blob column, then
 `blob_read(&handle, offset, &mut buf)` for up to 262,140 bytes at a
-time. Outside a snapshot a read is `Aborted(Invalid)`.
+time. Outside a snapshot a read is `Aborted(Invalid)`. A snapshot
+grants up to 1,024 distinct handles. If a page would exceed this
+limit, the query aborts with `Handles`. Discard the entire page.
+Earlier grants remain valid. To read more handles, start a new
+snapshot and recheck application state.
 
 ### Waiting for changes
 
@@ -1050,7 +1054,8 @@ Any request may be refused. `Error::Refused(r)` carries a `Refusal`;
 | `Fatal` | The store failed (an I/O error). | The server exits; reconnect after it is restarted. |
 
 `Error::Aborted(reason)` from a query is `Budget`, `Invalid` (a
-continuation not this call's) or `Constraint`; from `blob_begin` it is
+continuation not this call's), `Handles` or `Constraint`. From
+`blob_begin` it is
 `Space`, the store has no room for the upload and nothing would free
 it. On a store that can grow, the refusal has started a growth of what
 it lacked, and the same call sent again once the store has grown

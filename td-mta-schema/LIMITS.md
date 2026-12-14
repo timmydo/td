@@ -57,6 +57,8 @@ window's length.
   stays queued and is retried, and its sender sees nothing unless the
   queue's expiry later bounces it.
 - **Capacity/owner**: an operator or maintenance command fails.
+- **Handles** refuses a query page that would exceed the snapshot's
+  distinct blob handle limit.
 - **Budget**, **Footprint**, **Busy**, **Space**: td-db's own
   outcomes (td-db DESIGN.md §12, §16). The client classifies `Busy`
   as retry and an aborted `Budget` or `Footprint` as not applied;
@@ -395,7 +397,7 @@ statements above cap ("Category 3").
 | `td_db_server::exec::write::TRIGRAMS_MAX` | 65,536 | trigrams indexed a row | 1 | the row is `overflow`, found by scan rather than its postings | n/a | td-db-server `an_empty_body_a_full_set_and_an_overflow` |
 | `td_db_server::config::Config.statement_deadline_ms`, `td_db_client::wire::STATEMENT_DEADLINE_MAX_MS`, `td_db_client::wire::TXN_DEADLINE_MAX_MS`, `td_db_client::wire::WAIT_MAX_MS` | 5,000; 30,000; 10,000; 30,000 | a statement's deadline by default and at most, a Txn's at most, a `Wait`'s at most, in ms | 1 | a page or Txn ends Deadline (a Txn's is unknown, resolved by its receipt) | a retry | none |
 | `td_db::db::DEFAULT_SNAPSHOT_MAX_MS`, `td_db_server::config::Config.snapshot_max_ms`, `td_db_client::wire::SNAPSHOT_AGE_MAX_MS`, `td_db_server::server::SNAPSHOT_IDLE` | 30,000; 30,000; 300,000; 10,000 | a snapshot's age in ms, by default and at most; ms a connection may idle inside one | 1 | past its age Busy `snapshot expired`, and td-mta reads again; idle past 10 s the server closes the connection | a new snapshot, or a new connection | none |
-| `td_db_server::server::HANDLES` | 1,024 | distinct blob handles a connection's snapshot remembers from its queries' rows, for `BlobRead` | 3 | nothing at the query: a 1,025th handle is silently not recorded, and its `BlobRead` answers `Invalid`, as for a handle never given ("Category 3") | a new snapshot that reads fewer | none |
+| `td_db_server::server::HANDLES` | 1,024 | distinct blob handles a connection's snapshot remembers for `BlobRead` | 1 | `Handles` at the query, no grants from the refused page | a new snapshot, rechecking account state | td-db-server `a_snapshot_refuses_a_page_beyond_its_handle_limit` (1,024) |
 | `td_db_server::config::Config.connections`, `td_db_server::config::CONNECTIONS_MAX`, `td_db_server::server::serve::READERS_PER_SLOT`, `td_db::db::MAX_READERS` | 128; 508; 2; 1,024 | connections by default and at most; readers, two a connection slot and four more, 1,024 in all | 2 | Busy at connect at a role's quota or when its reserve is used and the shared pool is full. The server reserves enough readers for every admitted slot | a connection closing; idle ones close after the role's idle time | none; sustained: none |
 | `td_db_server::config::Role.idle_ms`, `td_db_server::config::Config.write_timeout_ms` | 60,000; 10,000 | ms a role's connection may idle, and a write to a client may take | 1 | the server closes the connection; td-mta connects again | a new connection | none |
 | `td_db_server::server::conn::HELD_WRITE` | 1,000 | ms per Rows frame sent while holding an executor, or the configured write timeout if shorter | 1 | the server closes the connection | a new connection | none |
@@ -455,20 +457,12 @@ not change, so their Test cells cite nothing:
 - **Trigram merges that cannot finish.** Search-row inserts answer Busy
   while 1,024 rows pend and only merge steps drain them; a merge step
   that cannot commit leaves search preparation Busy for good.
-- **A blob handle dropped without a refusal.** A connection's snapshot
-  remembers 1,024 distinct blob handles (`HANDLES`); the query that
-  returns a 1,025th succeeds, the handle is not recorded, and its
-  `BlobRead` answers `Invalid`, which a client cannot tell from a
-  handle never given. A read that returns more than 1,024 bodies'
-  handles in one snapshot before reading them fails so at every
-  attempt. `audit_blobs`' comment puts one in a snapshot: the account
-  audit pages an account's blobs with their bodies in the snapshot
-  that read `account_state`, so an account with more than 1,024 blobs
-  reaches it unless td-mta's facade opens a new snapshot first; a
-  search that reads more candidates' `fields` (`search_descriptors`)
-  in one snapshot would too. td-db-server answering the query with a
-  refusal naming the cap, or remembering every handle a snapshot
-  returned, would make it a category 1 refusal.
+- **Silent handle loss, fixed.** `audit_blobs` and
+  `search_descriptors` can return more than 1,024 distinct blob ids
+  across pages. `Handles` ends the page. The facade must discard the
+  incomplete page and recheck account state in a new snapshot before
+  continuing. An operation requiring one snapshot must refuse if it
+  cannot stay within the limit.
 - **Scans whose bound rests on a cap.** A command walking past its
   `scan` aborts Budget at every send. These hold only while the cap
   under them holds; rows past it, from an import, a restore or a
