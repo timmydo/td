@@ -3152,6 +3152,8 @@ fn plan_destroy(m: &mut Mta<'_>, e: &Eng<'_>, emails: &[V]) -> DestroyPlan {
         for r in m.all(e, FRONTEND, "email_memberships", &[acct(), arr(chunk)]) {
             members.entry(r[0].clone()).or_default().push(r[1].clone());
         }
+    }
+    for chunk in emails.chunks(3) {
         for r in m.all(e, FRONTEND, "email_keywords", &[acct(), arr(chunk)]) {
             *words.entry(r[0].clone()).or_default() += 1;
         }
@@ -3360,6 +3362,63 @@ fn seed_expired_receipts(m: &mut Mta<'_>, e: &mut Eng<'_>) {
     ));
 }
 
+#[test]
+fn a_destroy_detects_an_oversized_import_before_deletion() {
+    with_world(48, |m, db, e, _| {
+        destroy_world(m, db, e);
+        let words: Vec<V> = (0..1026).map(|n| txt(&format!("k{n:04}"))).collect();
+        for chunk in words.chunks(300) {
+            ok(m.txn(
+                e,
+                OWNER,
+                &[("s2_keywords", vec![a(id(ACCOUNT)), a(id(2)), arr(chunk)])],
+            ));
+        }
+        let rows = m.all(e, FRONTEND, "email_keywords", &[a(id(ACCOUNT)), ids(&[2])]);
+        assert_eq!(rows.len(), 1025);
+        let p = plan_destroy(m, e, &[id(2)]);
+        let before = state(m, e, ACCOUNT);
+        assert_eq!(m.txn(e, FRONTEND, &p.calls), End::Refused(1, 0));
+        assert_eq!(state(m, e, ACCOUNT), before);
+    });
+}
+
+#[test]
+fn a_destroy_counts_and_removes_all_keywords_after_both_flags() {
+    with_world(48, |m, db, e, _| {
+        destroy_world(m, db, e);
+        let acct = || a(id(ACCOUNT));
+        let words: Vec<V> = (0..1022).map(|n| txt(&format!("k{n:04}"))).collect();
+        for chunk in words.chunks(300) {
+            ok(m.txn(
+                e,
+                OWNER,
+                &[("s2_keywords", vec![acct(), a(id(2)), arr(chunk)])],
+            ));
+        }
+        ok(m.txn(
+            e,
+            FRONTEND,
+            &[
+                begin(10),
+                ("keywords_add", vec![acct(), u(11), s("$seen"), ids(&[2])]),
+                (
+                    "keywords_add",
+                    vec![acct(), u(11), s("$flagged"), ids(&[2])],
+                ),
+            ],
+        ));
+        let p = plan_destroy(m, e, &[id(2)]);
+        assert_eq!(p.fit.keywords, 1024);
+        assert!(p.fit.fits());
+        ok(m.txn(e, FRONTEND, &p.calls));
+        assert!(dump(m, e, "d2_emails", ACCOUNT)
+            .iter()
+            .all(|row| row[0] != id(2)));
+        super::counters::assert_counted(m, e, &id(ACCOUNT), "destroyed");
+    });
+}
+
 /// A destroy that reaches every reserve the fit holds is 8,192 rows by
 /// the fit, and as many by td-db, and commits: 256 emails of their own
 /// threads and blobs, each with its authentication's five rows and its
@@ -3539,7 +3598,7 @@ fn destroy_fit_sizes_are_the_planner_s() {
         wide: 1,
         memberships: 256,
         mailbox_threads: 256,
-        keywords: 256,
+        keywords: 1_024,
         anchors: 1,
         recipients: 1_000,
         ..Default::default()
@@ -3776,7 +3835,7 @@ fn a_fitting_destroy_s_tree_operations_are_within_a_txn_s() {
         DESTROY_CALL_EMAILS * per_email(DESTROY_MEMBERSHIPS, DESTROY_KEYWORDS, DESTROY_RECIPIENTS),
         planned("email_destroy")
     );
-    assert_eq!(per_email(256, 256, 1_000), planned("email_destroy_wide"));
+    assert_eq!(per_email(256, 1_024, 1_000), planned("email_destroy_wide"));
     assert_eq!(TOUCH_CALL_MAILBOXES * mailbox.0, planned("mailboxes_touch"));
     assert_eq!(SETTLE_CALL_THREADS * thread.0, planned("threads_settle"));
     assert_eq!(RETIRE_CALL_BLOBS * blob.0, planned("blobs_retire"));

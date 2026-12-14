@@ -1582,18 +1582,16 @@ query destroy_rows(account bytes(16), ids [bytes(16); 256])
     limit 256
 }
 
--- Its `CROSS JOIN LATERAL (SELECT count(*) n,coalesce(bool_and(changed
--- <=$3),true) .. FROM td_mta.keywords .. LIMIT 257)`: each email's
--- keyword rows, 257 at most, so that td-mta sees more than 256
--- (Capacity).
-query email_keywords(account bytes(16), ids [bytes(16); 15])
+-- Count every keyword the wide delete can remove, plus one to
+-- detect excess. Three emails keep the join below 4,096 rows.
+query email_keywords(account bytes(16), ids [bytes(16); 3])
         for frontend, owner {
     select e.id, k.keyword, k.changed
     from emails as e
-        join keywords as k limit 257
+        join keywords as k limit 1025
             on k.account = e.account and k.email_id = e.id
     where e.account = $account and e.id in $ids
-    limit 15
+    limit 3
 }
 
 -- The same over td_mta.thread_anchors, LIMIT 2: td-mta refuses an email
@@ -1723,7 +1721,7 @@ command email_destroy(account bytes(16), next u64, first u32,
 }
 
 -- One email at td-mta's own bounds: 256 memberships (MAX_MAILBOXES),
--- 256 keywords (apply_ids's Capacity past them), one anchor and the
+-- 1,024 keywords including both flags, one anchor and the
 -- 1,000 receipt recipients receipt_count allows; its mailbox counts as
 -- email_destroy's. One call an email past email_destroy's bounds, its
 -- rows and the call counted and fitted as email_destroy's (fit.rs
@@ -1769,7 +1767,7 @@ command email_destroy_wide(account bytes(16), next u64, first u32,
                 and thread_id = mail.thread_id and left.total = 0;
     }
     delete from keywords where account = $account and email_id = $email
-        limit 256;
+        limit 1024;
     delete from thread_anchors using anchors_email
         where account = $account and email_id = $email limit 1;
     delete from smtp_receipt_recipients
@@ -2711,8 +2709,7 @@ query audit_imports(account bytes(16), instance bytes(16), kind u8,
 -- td_mta.emails e LEFT JOIN td_mta.keywords k .. k.keyword='$draft'
 -- LEFT JOIN td_mta.keywords s .. s.keyword='$seen' ..`, the keywords'
 -- half (the email's is emails_changed): each by its key, however many
--- other keywords the email holds, which 4a's email_keywords pages at
--- 257.
+-- other keywords the email holds, which email_keywords reads up to 1,025.
 query filing_keywords(account bytes(16), email bytes(16))
         for frontend, owner {
     select keyword, changed from keywords
@@ -6570,7 +6567,7 @@ command replica_mailboxes_held(account bytes(16), old u64,
 -- relations()'s `INSERT INTO td_mta.memberships SELECT $1,$2,id,$4 FROM
 -- unnest($3::bytea[])` and history()'s rows (0,3,1|2,email) and
 -- (1,2,1|2,thread). An email holds at most 256 memberships (mailboxes()'s
--- Capacity) and here 1,024 keywords, fewer of 255 bytes, which the
+-- Capacity) and here 1,022 keywords, fewer of 255 bytes, which the
 -- Txn's 256 KiB frame bounds (946 beside the largest change's other
 -- calls; gap 30); more refuse Capacity, the frame's in td-mta. The
 -- mailbox counts (mailbox_count_list) lose the old memberships as the
@@ -6670,12 +6667,11 @@ command replica_email_put(account bytes(16), next u64, email bytes(16),
 -- relations()'s `INSERT INTO td_mta.keywords SELECT $1,$2,keyword,$4
 -- FROM unnest($3::text[])` after replica_email_put; none is no call
 -- (gap 2). The email must be this Txn's (its changed the sequence) and
--- hold no keyword yet: one call an email, so no Txn stores more than
--- the 1,024 replica_email_put and replica_email_remove can delete
--- (Capacity). With `$seen` or `$draft` among them the email turns read
--- in each of its mailboxes' counts (mailbox_count_list).
+-- hold no keyword yet. One call leaves two of the 1,024 slots for
+-- later $seen and $flagged writes. With `$seen` or `$draft` among them
+-- the email turns read in each of its mailboxes' counts (mailbox_count_list).
 command replica_keywords(account bytes(16), next u64, email bytes(16),
-                         keywords [text(255); 1024])
+                         keywords [text(255); 1022])
         for replica_publisher, owner {
     require one accounts where id = $account and sequence = $next else stale;
     require one emails where account = $account and id = $email

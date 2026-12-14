@@ -1615,8 +1615,9 @@ apply a record's ops without counting them.
 
 Table-row writes are sized for td-mta's largest replica effect, which
 publishes as one transaction for the same reasons: an email's 256
-memberships and 1,024 keywords replaced by as many others, the 512
-mailboxes touched, and the mailbox counts each membership gained or
+memberships and 1,024 keywords replaced by 256 memberships and 1,022
+keywords (leaving room for `$seen` and `$flagged`), the 512 mailboxes
+touched, and the mailbox counts each membership gained or
 lost moves (two or three rows) and each it holds when its email turns
 read (two), some 5,400 rows: 8,192 a transaction. Planning holds a
 statement's own to 4,096 (section 13), so only several calls reach the

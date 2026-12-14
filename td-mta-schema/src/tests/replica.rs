@@ -2090,9 +2090,8 @@ fn plan_apply_with(
                         ids(&ml.mailboxes),
                     ],
                 ));
-                // An email holds 1,024 keywords at most (gap 30), in one
-                // call; none is no call (gap 2).
-                if ml.keywords.len() > 1024 {
+                // Leave two slots for $seen and $flagged.
+                if ml.keywords.len() > 1022 {
                     return Err("capacity");
                 }
                 if !ml.keywords.is_empty() {
@@ -2931,15 +2930,15 @@ fn boxes(tag: u8) -> Vec<V> {
         .collect()
 }
 
-/// An email at the bounds: 256 memberships and 1,024 keywords replaced
-/// by 256 others and 1,024 others, 512 mailboxes touched in two calls,
-/// one Txn; one membership or keyword more refuses Capacity.
+/// Replace 256 memberships and 1,024 keywords including both flags
+/// with 256 new memberships and 1,022 keywords in one transaction.
+/// Each excess stored membership or keyword blocks replacement.
 #[test]
 fn the_largest_effect_is_one_txn() {
     with_replica(|m, db, e, _| {
         let (old_boxes, new_boxes) = (boxes(0xB0), boxes(0xC0));
         let words =
-            |tag: &str| -> Vec<String> { (0..1024).map(|n| format!("{tag}{n:04}")).collect() };
+            |tag: &str| -> Vec<String> { (0..1022).map(|n| format!("{tag}{n:04}")).collect() };
         ok(m.txn(
             e,
             OWNER,
@@ -2988,6 +2987,21 @@ fn the_largest_effect_is_one_txn() {
             vec![acct(), u(2), u(2), arr(old_boxes.clone())],
         ));
         ok(send(m, db, e, &plan));
+        // Fill both flag slots before replacing the email.
+        ok(m.txn(
+            e,
+            "frontend",
+            &[
+                (
+                    "keywords_add",
+                    vec![acct(), u(2), a(txt("$seen")), ids(&[0x40])],
+                ),
+                (
+                    "keywords_add",
+                    vec![acct(), u(2), a(txt("$flagged")), ids(&[0x40])],
+                ),
+            ],
+        ));
         let s1 = state(m, e, ACCT);
         super::counters::assert_counted(m, e, &id(ACCT), "256 memberships");
         assert_eq!(s1["memberships"].len(), 256);
@@ -3033,7 +3047,7 @@ fn the_largest_effect_is_one_txn() {
                 .map(|b| vec![id(0x40), b.clone(), V::U(3)])
                 .collect::<Vec<_>>()
         );
-        assert_eq!(s2["keywords"].len(), 1024);
+        assert_eq!(s2["keywords"].len(), 1022);
         assert!(s2["keywords"]
             .iter()
             .all(|k| matches!(&k[1], V::S(w) if w.starts_with('b'))));
@@ -3042,7 +3056,7 @@ fn the_largest_effect_is_one_txn() {
             514
         );
         // The Txn's 256 KiB frame bounds keywords of 255 bytes short of
-        // 1,024 (gap 30): beside the change's other calls it holds
+        // 1,022 (gap 30): beside the change's other calls it holds
         // WIDE_KEYWORDS of them, and not one more.
         let wide = |n: usize| -> Vec<Call> {
             let mut calls = plan.calls.clone();
@@ -3068,7 +3082,7 @@ fn the_largest_effect_is_one_txn() {
                     acct(),
                     u(1),
                     a(id(1)),
-                    arr((0..1025).map(|n| txt(&format!("{n}"))).collect())
+                    arr((0..1023).map(|n| txt(&format!("{n}"))).collect())
                 ]
             )
             .is_err());
@@ -3732,20 +3746,19 @@ fn a_graph_of_wide_names_is_bounded_by_the_frame() {
     });
 }
 
-/// An email holds at most 1,024 keywords (gap 30): td-mta refuses more,
-/// and a second replica_keywords call for one email, which would store
-/// more than replica_email_put can later replace, refuses Capacity.
+/// A replica publication accepts at most 1,022 keywords. A second
+/// call for that email cannot consume the space reserved for flags.
 #[test]
-fn an_email_s_keywords_stop_at_1024() {
+fn an_email_s_keywords_stop_at_1022() {
     with_replica(|m, db, e, _| {
-        let words: Vec<String> = (0..1025).map(|n| format!("k{n:04}")).collect();
+        let words: Vec<String> = (0..1023).map(|n| format!("k{n:04}")).collect();
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
         let many = mail(0x60, 0x50, &[M_INBOX], &refs, b"one");
         assert_eq!(
             plan_apply(m, e, &effect(0x40, 21, 0xD1, Some(many))).err(),
             Some("capacity")
         );
-        let most = mail(0x60, 0x50, &[M_INBOX], &refs[..1024], b"one");
+        let most = mail(0x60, 0x50, &[M_INBOX], &refs[..1022], b"one");
         let mut plan = plan_apply(m, e, &effect(0x40, 21, 0xD1, Some(most))).unwrap();
         let k = plan
             .calls
@@ -3753,13 +3766,13 @@ fn an_email_s_keywords_stop_at_1024() {
             .position(|c| c.0 == "replica_keywords")
             .unwrap();
         let mut extra = plan.calls[k].clone();
-        extra.1[3] = arr(vec![txt(&words[1024])]);
+        extra.1[3] = arr(vec![txt(&words[1022])]);
         plan.calls.insert(k + 1, extra);
         let before = state(m, e, ACCT);
         refused(send(m, db, e, &plan), k as u16 + 1, m.code("capacity"));
         assert_eq!(state(m, e, ACCT), before);
         plan.calls.remove(k + 1);
         ok(send(m, db, e, &plan));
-        assert_eq!(state(m, e, ACCT)["keywords"].len(), 1024);
+        assert_eq!(state(m, e, ACCT)["keywords"].len(), 1022);
     });
 }

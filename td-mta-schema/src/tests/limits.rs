@@ -147,6 +147,11 @@ const TD_DB: &[(&str, &str, &[&str])] = &[
         &["SNAPSHOT_IDLE", "HANDLES", "EXEC_WAIT"],
     ),
     (
+        "td_db_server::server::conn",
+        include_str!("../../../td-db-server/src/server/conn.rs"),
+        &["HELD_WRITE"],
+    ),
+    (
         "td_db_server::server::writer",
         include_str!("../../../td-db-server/src/server/writer.rs"),
         &["GROUP"],
@@ -275,13 +280,18 @@ fn eval(expr: &str) -> Option<u128> {
 /// `name`'s value in a Rust `source`, from its `const NAME: T = ..;`
 /// line, comments skipped.
 fn constant(source: &str, name: &str) -> Result<u128, String> {
-    let line = code(source, "//")
-        .find(|l| {
-            l.split("const ")
-                .nth(1)
-                .is_some_and(|r| r.starts_with(&format!("{name}:")))
-        })
+    let prefix = format!("{name}:");
+    let mut definitions = code(source, "//").flat_map(|line| {
+        line.split("const ")
+            .skip(1)
+            .filter(|rest| rest.starts_with(&prefix))
+    });
+    let line = definitions
+        .next()
         .ok_or_else(|| format!("no `const {name}`"))?;
+    if definitions.next().is_some() {
+        return Err(format!("more than one `const {name}`"));
+    }
     let expr = line
         .split_once('=')
         .and_then(|(_, r)| r.split_once(';'))
@@ -526,6 +536,7 @@ fn the_ratchet_reads_its_sources() {
         bounds("command f(a [bytes(16); 64], b text(..256))"),
         [16, 64, 256]
     );
+    assert!(constant("const A: u64 = 1;\nconst A: u64 = 2;\n", "A").is_err());
     let tdb = "abort capacity 6\n\
         query a(x u64) {\n  select 1 limit 7;\n}\n\
         command b() {\n  -- limit 9\n  require none t where n < 1024 else capacity;\n}\n\
