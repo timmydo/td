@@ -1802,7 +1802,10 @@ and the packed RGB body from the original XRGB storage.
   wake ends it after draining at most 64 queued wakes, so wakes sent
   together are one, a wake sent before the wait is not lost and one left
   queued is another turn, and the stream is read only when poll reports
-  it, for what is left of the budget. A program whose work arrives on
+  it, for what is left of the budget. The no_std inbox computes the poll
+  timeout and remaining read wait and counts interrupted drains against
+  the wake limit. The host supplies the poll, receive and elapsed time.
+  A program whose work arrives on
   another thread (td-term's PTY output) wakes the loop when it sends
   instead of being served on a short wait. A waker whose connection has
   gone reports an error, without a `SIGPIPE`, rather than blocking.

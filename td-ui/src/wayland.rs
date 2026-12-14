@@ -259,34 +259,22 @@ impl Connection {
     pub fn read_more(&mut self) -> Result<()> {
         let mut wait = self.budget(self.wait)?;
         if let Some((own, _)) = &self.waker {
-            // Rounded up, so the poll never ends before the budget does.
-            let partial = u128::from(wait.subsec_nanos() % 1_000_000 != 0);
-            let millis =
-                u16::try_from(wait.as_millis().saturating_add(partial)).unwrap_or(u16::MAX);
             let polled = Instant::now();
-            let [stream, woken] = sys::readable(&self.stream, own, millis).map_err(error)?;
-            if woken {
-                // A bounded drain: a wake left queued is another turn, not
-                // a lost one. The connection keeps a clone of its waker,
-                // so the sending end cannot close under it.
-                let mut drained = [0u8; 1];
-                for _ in 0..64 {
-                    match own.recv(&mut drained) {
-                        Ok(_) => {}
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(format!("waker: {e}")),
-                    }
-                }
-            }
-            if !stream {
+            let Some(remaining) = td_widgets::inbox::wait_for_stream(
+                wait,
+                |millis| sys::readable(&self.stream, own, millis).map_err(error),
+                || match own.recv(&mut [0; 1]) {
+                    Ok(_) => Ok(true),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(true),
+                    Err(e) => Err(format!("waker: {e}")),
+                },
+                || polled.elapsed(),
+            )?
+            else {
                 return Ok(());
-            }
-            // The stream is readable, so the receive only needs what is
-            // left of the budget; a socket timeout cannot be zero.
-            wait = wait
-                .saturating_sub(polled.elapsed())
-                .max(Duration::from_millis(1));
+            };
+            wait = remaining;
         }
         self.stream.set_read_timeout(Some(wait)).map_err(error)?;
         let start = Instant::now();

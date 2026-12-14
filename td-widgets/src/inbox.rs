@@ -2,12 +2,35 @@
 //! may arrive on different reads, so the consumer drains each in order.
 
 use crate::wire::{self, Message};
+use core::time::Duration;
 use td_alloc::Reservations;
 use td_std::{string::String, vec::Vec};
 
 pub const READ_BYTES: usize = 16 * 1024;
 pub const PENDING_BYTES: usize = 128 * 1024;
 pub const DESCRIPTORS: usize = 8;
+
+/// Poll both endpoints once. A wake costs at most 64 drain attempts,
+/// including interruptions. A queued wake beyond that ends the next wait.
+pub fn wait_for_stream<E>(
+    wait: Duration,
+    poll: impl FnOnce(u16) -> Result<[bool; 2], E>,
+    mut drain: impl FnMut() -> Result<bool, E>,
+    elapsed: impl FnOnce() -> Duration,
+) -> Result<Option<Duration>, E> {
+    let partial = u128::from(!wait.subsec_nanos().is_multiple_of(1_000_000));
+    let millis = u16::try_from(wait.as_millis().saturating_add(partial)).unwrap_or(u16::MAX);
+    let [stream, woken] = poll(millis)?;
+    if woken {
+        for _ in 0..64 {
+            if !drain()? {
+                break;
+            }
+        }
+    }
+    // A socket timeout cannot be zero, even on a zero-wait probe.
+    Ok(stream.then(|| wait.saturating_sub(elapsed()).max(Duration::from_millis(1))))
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
@@ -97,6 +120,67 @@ impl<R> Inbox<R> {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn wake_drain_is_bounded_and_charged_against_the_poll() {
+        for (wait, millis) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_micros(1001), 2),
+            (Duration::MAX, u16::MAX),
+        ] {
+            let mut attempts = 0;
+            assert_eq!(
+                wait_for_stream(
+                    wait,
+                    |ms| {
+                        assert_eq!(ms, millis);
+                        Ok::<_, ()>([false, true])
+                    },
+                    || {
+                        attempts += 1;
+                        Ok(true)
+                    },
+                    || Duration::ZERO
+                ),
+                Ok(None)
+            );
+            assert_eq!(attempts, 64);
+        }
+        let mut attempts = 0;
+        let ms = Duration::from_millis;
+        let remaining = wait_for_stream(
+            ms(20),
+            |n| {
+                assert_eq!(n, 20);
+                Ok::<_, ()>([true, true])
+            },
+            || {
+                attempts += 1;
+                Ok(attempts < 4)
+            },
+            || ms(8),
+        );
+        assert_eq!(remaining, Ok(Some(ms(12))));
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            wait_for_stream(
+                ms(2),
+                |_| Ok([true, false]),
+                || Err("unexpected wake"),
+                || ms(3)
+            ),
+            Ok(Some(ms(1)))
+        );
+        assert_eq!(
+            wait_for_stream(ms(2), |_| Ok([true, true]), || Err("drain"), || ms(1)),
+            Err("drain")
+        );
+        assert_eq!(
+            wait_for_stream(ms(2), |_| Err("poll"), || Err("drain"), || ms(1)),
+            Err("poll")
+        );
+    }
 
     #[test]
     fn a_split_message_keeps_its_right_until_consumed_even_on_refusal() {
