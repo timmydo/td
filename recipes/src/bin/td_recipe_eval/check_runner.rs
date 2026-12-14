@@ -675,23 +675,6 @@ fn reject_unsafe_clear_target(lw: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A host oracle's needs, checked before it builds anything: no host qemu,
-/// no KVM (`accel::headless_from_env`), or (for a UEFI boot) no firmware
-/// the host search finds, is a host gap the integration tier counts apart,
-/// not a failure. Firmware named by `TD_QEMU_EFI_CODE`/`TD_QEMU_EFI_VARS`
-/// that does not check out stays an error, as a misconfiguration is no
-/// host gap.
-fn oracle_host(uefi: bool) -> Result<(), String> {
-    crate::checks::accel::headless_from_env()?;
-    let qemu = crate::checks::qemu_boot::find_qemu().map_err(|e| format!("{HOST_GAP}{e}"))?;
-    let named =
-        env::var_os("TD_QEMU_EFI_CODE").is_some() || env::var_os("TD_QEMU_EFI_VARS").is_some();
-    if uefi && !named {
-        crate::checks::qemu_boot::efi::firmware(&qemu).map_err(|e| format!("{HOST_GAP}{e}"))?;
-    }
-    Ok(())
-}
-
 const ADMIN_TARGETS: &[&str] = &["system-x86-64", "td-btrfs", "td-install-qemu-test"];
 
 /// Limit each boot to the declared targets and their inputs.
@@ -751,32 +734,6 @@ fn native_desktop_cli(
     crate::checks::qemu_boot::update::desktop::run(admission, &runner, vmm, viewer)
 }
 
-pub fn qemu_admin_update_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
-        let root = env::current_dir().map_err(|e| {
-            allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
-        })?;
-        return crate::checks::qemu_boot::update::admin::from_checkout(
-            admission,
-            &checkout_builder(&root)?,
-        );
-    }
-    let public = crate::checks::qemu_boot::update::admin::public::Public::parse(args)?;
-    oracle_host(false)?;
-    let targets = ADMIN_TARGETS;
-    ensure_targets_provenance(targets)?;
-    let root = env::current_dir().map_err(|error| {
-        allocation::format_in(admission, format_args!("{error}")).unwrap_or_default()
-    })?;
-    let name = scratch_name("qemu-admin-update", &["system-x86-64"]);
-    let runner = RecipeCheckRunner::new(admission, root, &name)?
-        .with_streamed_progress()
-        .with_allowed_builds(oracle_reach(targets)?);
-    warm_operator_inputs(&runner, targets);
-    let _lock = lock_ladder_for_run(&runner)?;
-    crate::checks::qemu_boot::update::admin::public::run(&runner, &public)
-}
-
 /// Boot a native integration fixture with the specified td-vmm.
 pub fn native_boot_cli(
     admission: &allocation::Alloc,
@@ -791,6 +748,42 @@ pub fn native_boot_cli(
             ));
         };
         return native_desktop_cli(admission, Path::new(vmm), None);
+    }
+    if command == "native-admin-update" {
+        use crate::checks::qemu_boot::update::admin::public;
+        let [vmm, tail @ ..] = args else {
+            return Err(command_diagnostic(admission, &[public::USAGE]));
+        };
+        if vmm.is_empty() || vmm.starts_with('-') {
+            return Err(command_diagnostic(admission, &[public::USAGE]));
+        }
+        let options = if tail.is_empty() {
+            None
+        } else {
+            Some(public::Public::parse(admission, tail)?)
+        };
+        let unavailable = || command_diagnostic(admission, &["cannot execute TD-VMM: ", vmm]);
+        let resolved;
+        let monitor = if vmm.contains('/') {
+            let path = Path::new(vmm);
+            if !is_executable(path) {
+                return Err(unavailable());
+            }
+            path
+        } else {
+            resolved = crate::checks::qemu_boot::find_host_tool(vmm).ok_or_else(unavailable)?;
+            Path::new(&resolved)
+        };
+        return match options {
+            Some(options) => {
+                native_fixture(admission, "native-public-admin", ADMIN_TARGETS, |runner| {
+                    public::run(runner, monitor, &options)
+                })
+            }
+            None => native_fixture(admission, command, ADMIN_TARGETS, |runner| {
+                crate::checks::qemu_boot::update::admin::run(runner, monitor)
+            }),
+        };
     }
     let legacy = match command {
         "qemu-boot-system" => Some(("native-boot-system", "system-x86-64")),
@@ -888,7 +881,6 @@ pub fn native_boot_cli(
                 &["linux-x86-64", "ovmf-test-firmware"],
                 crate::checks::qemu_boot::media::run,
             ),
-            "native-admin-update" => (ADMIN_TARGETS, crate::checks::qemu_boot::update::admin::run),
             "native-login-system" => (
                 crate::checks::qemu_boot::secret::SYSTEM_TARGETS,
                 crate::checks::qemu_boot::secret::login_system::run,
@@ -1003,6 +995,7 @@ fn native_fixture(
             | "native-boot-kexec"
             | "native-secret"
             | "native-boot-net"
+            | "native-public-admin"
     ) {
         warm_operator_inputs(&runner, targets);
     } else {
@@ -6929,6 +6922,16 @@ mod tests {
     fn native_usage_errors_spend_the_command_allowance() {
         for (command, args, expected) in [
             (
+                "native-admin-update",
+                &["td-vmm".into(), "--public".into()][..],
+                crate::checks::qemu_boot::update::admin::public::USAGE,
+            ),
+            (
+                "native-admin-update",
+                &["/".into()][..],
+                "cannot execute TD-VMM: /",
+            ),
+            (
                 "native-boot-system",
                 &[][..],
                 "usage: native-boot-system TD-VMM",
@@ -11341,7 +11344,6 @@ chmod 755 '{}'
             "bundle_usage",
             "parse_bundle_args",
             "native_boot_cli",
-            "qemu_admin_update_cli",
             "qemu_remote_desktop_cli",
             "record_eventlog_cli",
             "run_cli",
@@ -11349,7 +11351,6 @@ chmod 755 '{}'
             "native_desktop_cli",
             // Called from those commands alone.
             "native_fixture",
-            "oracle_host",
         ]
         .into_iter()
         .map(str::to_string)
@@ -11529,27 +11530,48 @@ chmod 755 '{}'
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/td_recipe_eval/check_runner.rs"),
         )
         .unwrap();
-        let mut seen = 0;
-        for chunk in text.split("\npub fn qemu_").skip(1) {
-            let body = chunk.split("\n}\n").next().unwrap();
-            let name = body.split('(').next().unwrap();
-            let asked = [
-                "headless_from_env()?",
-                "oracle_host(",
-                "native_desktop_cli(",
-            ]
-            .iter()
-            .filter_map(|a| body.find(a))
-            .min()
-            .unwrap_or_else(|| panic!("qemu_{name} never asks for KVM"));
+        let (text, _) = text.split_once("\nmod tests {").unwrap();
+        let routes = [
+            ("native_fixture", "require_native_kvm("),
+            ("native_desktop_cli", "require_native_kvm("),
+            ("qemu_remote_desktop_cli", "native_desktop_cli("),
+            ("native_boot_cli", "native_fixture("),
+            ("record_eventlog_cli", "native_fixture("),
+        ];
+        for declaration in text.split("\npub fn ").skip(1) {
+            let (name, _) = declaration.split_once('(').unwrap();
+            if ["native_", "qemu_", "record_eventlog_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
+                assert!(
+                    routes.iter().any(|(route, _)| *route == name),
+                    "unchecked boot route {name}"
+                );
+            }
+        }
+        for (name, check) in routes {
+            let body = text
+                .split_once(&format!("\nfn {name}("))
+                .or_else(|| text.split_once(&format!("\npub fn {name}(")))
+                .unwrap()
+                .1
+                .split("\n}\n")
+                .next()
+                .unwrap();
+            let asked = body
+                .find(check)
+                .unwrap_or_else(|| panic!("{name} never asks for KVM"));
             for builds in ["ensure_targets_provenance(", "RecipeCheckRunner::new("] {
                 if let Some(at) = body.find(builds) {
-                    assert!(asked < at, "qemu_{name} reaches {builds} before KVM");
+                    assert_eq!(
+                        check, "require_native_kvm(",
+                        "{name} bypasses its KVM wrapper"
+                    );
+                    assert!(asked < at, "{name} reaches {builds} before KVM");
                 }
             }
-            seen += 1;
         }
-        assert!(seen >= 2, "{seen} boot commands");
     }
 
     /// A nested build counts once, at the outermost call; the phases print

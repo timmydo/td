@@ -32,7 +32,7 @@ use std::process::Command;
 
 use crate::check_runner::RecipeCheckRunner;
 use crate::checks::qemu_boot::{
-    build_btrfs_tools, create_release_volume, find_qemu_tool, provision_selector,
+    build_btrfs_tools, create_release_volume, find_host_tool, provision_selector,
     verify_deployment, verify_selector, RunVolume,
 };
 use crate::checks::release_source::ReleaseSource;
@@ -583,7 +583,7 @@ fn copy_into(source: &Path, destination: &Path) -> Result<(), String> {
 /// `bundle_cli` resolves it before anything is fetched or built, so a host
 /// without one learns it in microseconds.
 pub(crate) fn qemu_img() -> Result<String, &'static str> {
-    find_qemu_tool("qemu-img").ok_or(
+    find_host_tool("qemu-img").ok_or(
         "qemu-img is required: td-vm's import reads the qcow2 volume `bundle` writes, \
          and runs qemu-img itself",
     )

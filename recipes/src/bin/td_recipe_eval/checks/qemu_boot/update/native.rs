@@ -10,6 +10,25 @@ use std::{
 };
 use td_engine::allocation::Alloc;
 
+pub(super) enum Link {
+    Isolated,
+    User,
+    Server(UnixDatagram),
+    Client(UnixDatagram),
+}
+
+impl Link {
+    fn transport(self) -> (Stdio, &'static str) {
+        let (socket, role) = match self {
+            Self::Isolated => return (Stdio::null(), "isolated"),
+            Self::User => return (Stdio::null(), "user"),
+            Self::Server(socket) => (socket, "pair-server"),
+            Self::Client(socket) => (socket, "pair-client"),
+        };
+        (Stdio::from(std::os::fd::OwnedFd::from(socket)), role)
+    }
+}
+
 pub(super) struct Desktop<'a> {
     admission: &'a Alloc,
     dir: Endpoints,
@@ -28,9 +47,19 @@ impl<'a> Desktop<'a> {
         options: &Options,
         pass: u64,
         deadline: Instant,
+        link: Link,
         mut observe: impl FnMut(&str) -> Result<()>,
     ) -> Result<Guest<'a>> {
-        let mut guest = Self::spawn(admission, vmm, options, pass, deadline, "")?;
+        let mut guest = Self::spawn_link(
+            admission,
+            vmm,
+            options,
+            pass,
+            deadline,
+            "",
+            link,
+            Some(&options.disk),
+        )?;
         guest.until(Duration::from_secs(1800), |line| {
             observe(line)?;
             Ok(crate::checks::qemu_boot::reports_marker(
@@ -57,7 +86,7 @@ impl<'a> Desktop<'a> {
             pass,
             deadline,
             extra,
-            None,
+            Link::Isolated,
             Some(&options.disk),
         )
     }
@@ -69,13 +98,10 @@ impl<'a> Desktop<'a> {
         pass: u64,
         deadline: Instant,
         extra: &str,
-        peer: Option<(UnixDatagram, &str)>,
+        link: Link,
         disk: Option<&Path>,
     ) -> Result<Guest<'a>> {
-        let (input, network) = match peer {
-            Some((socket, role)) => (Stdio::from(std::os::fd::OwnedFd::from(socket)), role),
-            None => (Stdio::null(), "isolated"),
-        };
+        let (input, network) = link.transport();
         // Pathname sockets have a 107-byte limit independent of the volume path.
         let dir = Endpoints::new(admission, "td-rb")?;
         let mut directory = [0; crate::checks::qemu_boot::native_console::FD_PATH_BYTES];
@@ -149,5 +175,37 @@ impl<'a> Desktop<'a> {
         native_console::screen(self.admission, &self.screen, end, bytes)?;
         fs::write(path, bytes)
             .map_err(|e| error(self.admission, "retain native display capture", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_user_link_uses_the_host_network() {
+        assert_eq!(
+            include_str!("admin/public.rs")
+                .matches("Link::User")
+                .count(),
+            1
+        );
+        for caller in [
+            include_str!("../update.rs"),
+            include_str!("admin.rs"),
+            include_str!("admin/local.rs"),
+            include_str!("desktop.rs"),
+        ] {
+            assert!(!caller.contains("Link::User"));
+        }
+        let (server, client) = UnixDatagram::pair().unwrap();
+        for (link, expected) in [
+            (Link::Isolated, "isolated"),
+            (Link::User, "user"),
+            (Link::Server(server), "pair-server"),
+            (Link::Client(client), "pair-client"),
+        ] {
+            assert_eq!(link.transport().1, expected);
+        }
     }
 }

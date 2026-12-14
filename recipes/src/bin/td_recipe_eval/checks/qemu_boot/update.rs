@@ -1,6 +1,6 @@
 //! Host-only release update oracle over a disposable overlay of an installation,
 //! and `native-deploy-rollback`, which drives request `1d` on the system image.
-use super::{find_qemu, find_qemu_tool, qmp_deadline, qmp_json_path, Qmp, QMP_IO_TIMEOUT};
+use super::{find_host_tool, find_qemu, qmp_deadline, qmp_json_path, Qmp, QMP_IO_TIMEOUT};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -1402,10 +1402,15 @@ pub(crate) fn run_deploy_rollback(
         .ok_or("oracle deadline overflow")?;
     let run = || -> Result<()> {
         let mut ready = None;
-        let mut guest =
-            native::Desktop::boot(runner.admission, vmm, &options, 1, deadline, |line| {
-                hostname_ready(&mut ready, line)
-            })?;
+        let mut guest = native::Desktop::boot(
+            runner.admission,
+            vmm,
+            &options,
+            1,
+            deadline,
+            native::Link::Isolated,
+            |line| hostname_ready(&mut ready, line),
+        )?;
         let old = ready.ok_or("the first boot reported no TD-HOSTNAME-READY")?;
         if old == NEW_HOSTNAME {
             return Err("the fixture already has the oracle's name".into());
@@ -1419,10 +1424,15 @@ pub(crate) fn run_deploy_rollback(
         guest.command("sync")?;
         guest.stop()?;
         let mut ready = None;
-        let mut guest =
-            native::Desktop::boot(runner.admission, vmm, &options, 2, deadline, |line| {
-                hostname_ready(&mut ready, line)
-            })?;
+        let mut guest = native::Desktop::boot(
+            runner.admission,
+            vmm,
+            &options,
+            2,
+            deadline,
+            native::Link::Isolated,
+            |line| hostname_ready(&mut ready, line),
+        )?;
         if ready.as_deref() != Some(old.as_str()) {
             return Err("the second boot did not keep the old name".into());
         }
@@ -1435,10 +1445,15 @@ pub(crate) fn run_deploy_rollback(
         guest.command("sync")?;
         guest.stop()?;
         let mut ready = None;
-        let mut guest =
-            native::Desktop::boot(runner.admission, vmm, &options, 3, deadline, |line| {
-                hostname_ready(&mut ready, line)
-            })?;
+        let mut guest = native::Desktop::boot(
+            runner.admission,
+            vmm,
+            &options,
+            3,
+            deadline,
+            native::Link::Isolated,
+            |line| hostname_ready(&mut ready, line),
+        )?;
         if ready.as_deref() != Some(NEW_HOSTNAME) {
             return Err(format!(
                 "the boot after the change reported {ready:?}, not TD-HOSTNAME-READY {NEW_HOSTNAME}"
@@ -1658,7 +1673,7 @@ impl RollbackEvidence {
 }
 
 fn overlay(backing: &Path, format: &str, disk: &Path) -> Result<()> {
-    let image = find_qemu_tool("qemu-img").ok_or("qemu-img is required")?;
+    let image = find_host_tool("qemu-img").ok_or("qemu-img is required")?;
     let status = Command::new(image)
         .args(["create", "-f", "qcow2", "-F", format, "-b"])
         .arg(backing)

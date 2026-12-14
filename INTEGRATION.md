@@ -113,7 +113,10 @@ The `native-admin-update` step tests signed updates over guest loopback,
 with the real admin daemon, SSH server, physical approval and automatic
 rollback. It runs six boots on a private disk. `publish --test` builds
 td-vmm from the checkout and runs the same local oracle. The separate
-operator command `qemu-admin-update --public` retains its public network.
+operator command `native-admin-update TD-VMM --public …` uses td-vmm's
+user network for a signed HTTPS update and cached retry, then isolates
+the installed release and rollback boots
+([arguments](td-update/ADMIN.md#installed-machine-oracle)).
 The `native-boot-audio` step switches a playing stream between two
 virtio outputs and checks the waveform in both captures.
 `native-boot-audio-hotplug` adds, removes and reinserts the second output

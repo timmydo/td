@@ -1,6 +1,8 @@
 //! Operator-run public HTTPS acquisition on an older, disposable deployment.
 use super::*;
 
+pub(crate) const USAGE: &str = "usage: native-admin-update TD-VMM [--public BASE_DEPLOYMENT ROOT HTTPS_URL COMMIT DEPLOYMENT_ID]";
+
 pub(crate) struct Public {
     base: PathBuf,
     root: PathBuf,
@@ -9,12 +11,15 @@ pub(crate) struct Public {
     deployment: String,
 }
 impl Public {
-    pub(crate) fn parse(args: &[String]) -> Result<Self> {
+    pub(crate) fn parse(admission: &Alloc, args: &[String]) -> Result<Self> {
+        let usage = || crate::check_runner::command_diagnostic(admission, &[USAGE]);
         let [flag, base, root, url, commit, deployment] = args else {
-            return Err("usage: qemu-admin-update --public BASE_DEPLOYMENT ROOT HTTPS_URL COMMIT DEPLOYMENT_ID".into());
+            return Err(usage());
         };
-        if flag != "--public"
-            || !url.starts_with("https://")
+        if flag != "--public" {
+            return Err(usage());
+        }
+        if !url.starts_with("https://")
             || url.len() > 2048
             || url.chars().any(char::is_whitespace)
             || url.contains(['\r', '\n', '#', '?', '@'])
@@ -125,18 +130,17 @@ fn reboot(mut guest: Guest) -> Result<()> {
     guest.send(&format!("{SSH} reboot"))?;
     shutdown(guest)
 }
-pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Public) -> Result<()> {
+pub(crate) fn run(
+    runner: &crate::check_runner::RecipeCheckRunner,
+    vmm: &Path,
+    options: &Public,
+) -> Result<()> {
     boot::verify_deployment(&options.base)?;
     let old =
         crate::sha256::sha256_file(&options.base.join("manifest")).map_err(|e| e.to_string())?;
     if old == options.deployment {
         return Err("public update oracle needs an older, different deployment".into());
     }
-    let accel = match crate::checks::accel::headless_from_env()?.names {
-        ["kvm"] => "kvm",
-        ["tcg"] => "tcg",
-        _ => return Err("one accelerator required".into()),
-    };
     let (kernel, template, _) = boot::build_system(runner)?;
     let (mkfs, btrfs) = boot::build_btrfs_tools(runner)?;
     let owned = boot::release_delivery::fixture_temp::TempDir::new("td-public-admin-oracle")
@@ -164,7 +168,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Pub
         format!("{}\n", options.url),
     )
     .map_err(|e| e.to_string())?;
-    let keygen = boot::find_qemu_tool("ssh-keygen").ok_or("ssh-keygen required")?;
+    let keygen = boot::find_host_tool("ssh-keygen").ok_or("ssh-keygen required")?;
     let status = Command::new(keygen)
         .args([
             "-q",
@@ -214,12 +218,27 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Pub
         work: work.to_path_buf(),
         timeout: Duration::from_secs(7200),
         rollback: false,
-        accel,
+        accel: "kvm",
     };
     let deadline = Instant::now() + vm.timeout;
-    let disk = super::super::super::drive_arg(&vm.disk, false);
+    let boot = |pass| {
+        use super::super::native::Link;
+        super::super::native::Desktop::boot(
+            runner.admission,
+            vmm,
+            &vm,
+            pass,
+            deadline,
+            if pass == 1 {
+                Link::User
+            } else {
+                Link::Isolated
+            },
+            |_| Ok(()),
+        )
+    };
     let result = (|| {
-        let mut guest = Guest::healthy(&vm, 1, deadline, &disk, |_| Ok(()))?;
+        let mut guest = boot(1)?;
         booted(&mut guest, &old)?;
         guest.command("mkdir -p /var/home/tester/.td-admin-oracle && chmod 700 /var/home/tester/.td-admin-oracle && cp /run/td-volume/td/admin-fixture/ssh-key /var/home/tester/.td-admin-oracle/key && chmod 600 /var/home/tester/.td-admin-oracle/key")?;
         let mut previous = 0;
@@ -243,7 +262,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Pub
         }
         println!("TD-PUBLIC-UPDATE-CACHE-REUSED\n{cached}");
         reboot(guest)?;
-        let mut guest = Guest::healthy(&vm, 2, deadline, &disk, |_| Ok(()))?;
+        let mut guest = boot(2)?;
         booted(&mut guest, &options.deployment)?;
         let build = guest.scalar("cat /etc/os-release", |line| line.starts_with("BUILD_ID="))?;
         if build != format!("BUILD_ID=\"{}\"", options.commit) {
@@ -252,7 +271,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Pub
         println!("TD-PUBLIC-UPDATE-BOOTED {build}");
         job(&mut guest, "rollback --no-reboot", &mut previous)?;
         reboot(guest)?;
-        let mut guest = Guest::healthy(&vm, 3, deadline, &disk, |_| Ok(()))?;
+        let mut guest = boot(3)?;
         booted(&mut guest, &old)?;
         guest.stop()?;
         println!("PASS: public HTTPS admin update from {old} to {}, cached retry, healthy reboot and rollback",options.deployment);
@@ -261,7 +280,7 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Pub
     let logs = runner.scratch_dir().join("public-admin-update");
     fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
     for pass in 1..=3 {
-        for prefix in ["serial", "qemu"] {
+        for prefix in ["serial", "vmm"] {
             let name = format!("{prefix}-{pass}.log");
             if work.join(&name).exists() {
                 fs::copy(work.join(&name), logs.join(name)).map_err(|e| e.to_string())?;
@@ -275,6 +294,23 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, options: &Pub
 mod tests {
     use super::*;
     #[test]
+    fn malformed_public_invocations_never_start_a_local_boot() {
+        use crate::check_runner::native_boot_cli;
+        for args in [
+            vec![],
+            vec!["--public"],
+            vec!["td-vmm", "--public"],
+            vec!["td-vmm", "--invalid"],
+            vec!["td-vmm", "--invalid", ".", ".", "url", "commit", "id"],
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            assert_eq!(
+                native_boot_cli(&Alloc::UNLIMITED, "native-admin-update", &args).unwrap_err(),
+                USAGE
+            );
+        }
+    }
+    #[test]
     fn public_arguments_bind_expected_identity_and_refuse_non_https() {
         let temp = boot::release_delivery::fixture_temp::TempDir::new("public-admin-args").unwrap();
         let root = temp.path().join("root");
@@ -287,7 +323,16 @@ mod tests {
             "a".repeat(40),
             "b".repeat(64),
         ];
-        assert!(Public::parse(&args).is_ok());
+        assert!(Public::parse(&Alloc::UNLIMITED, &args).is_ok());
+        let mut invocation = vec![root.display().to_string()];
+        invocation.extend_from_slice(&args);
+        let error = crate::check_runner::native_boot_cli(
+            &Alloc::UNLIMITED,
+            "native-admin-update",
+            &invocation,
+        )
+        .unwrap_err();
+        assert!(error.starts_with("cannot execute TD-VMM:"), "{error}");
         for url in [
             "http://releases.example.org",
             "https://user@host",
@@ -296,15 +341,15 @@ mod tests {
             "https://host/\nsecond",
         ] {
             args[3] = url.into();
-            assert!(Public::parse(&args).is_err());
+            assert!(Public::parse(&Alloc::UNLIMITED, &args).is_err());
         }
         args[3] = "https://releases.example.org".into();
         args[4] = "A".repeat(40);
-        assert!(Public::parse(&args).is_err());
+        assert!(Public::parse(&Alloc::UNLIMITED, &args).is_err());
         args[4] = "a".repeat(40);
         args[5] = "b".repeat(63);
-        assert!(Public::parse(&args).is_err());
-        assert!(Public::parse(&[]).is_err());
+        assert!(Public::parse(&Alloc::UNLIMITED, &args).is_err());
+        assert!(Public::parse(&Alloc::UNLIMITED, &[]).is_err());
     }
     #[test]
     fn duplicate_chunk_cache_hits_do_not_prove_installed_deployment_seeding() {

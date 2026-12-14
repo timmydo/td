@@ -1,4 +1,4 @@
-//! Guest-side SSH client and faulty loopback repository for qemu-admin-update.
+//! Guest-side SSH client and faulty loopback repository for native-admin-update.
 //! This executable is staged only on the disposable oracle volume.
 use std::ffi::OsStr;
 use std::fs::{self, File};

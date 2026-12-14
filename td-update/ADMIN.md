@@ -399,10 +399,13 @@ The fixture executable and keys are absent from distribution images.
 For an operator-run public-hosting check, use:
 
 ```text
-td-recipe-eval qemu-admin-update --public BASE_DEPLOYMENT ROOT HTTPS_URL COMMIT DEPLOYMENT_ID
+td-recipe-eval native-admin-update /absolute/path/to/td-vmm --public BASE_DEPLOYMENT ROOT HTTPS_URL COMMIT DEPLOYMENT_ID
 ```
 
-This boots the supplied older deployment on a disposable volume, provisions
+All three boots use td-vmm on KVM. Only the first boot uses `--net user`.
+It can reach the host's loopback services and outbound network, so use
+trusted images. The installed release and rollback boots run isolated.
+The check boots the supplied older deployment on a disposable volume, provisions
 only the explicitly trusted public root and an ephemeral SSH administrator
 key, and runs the installed downloader against that HTTPS repository. It
 requires the expected signed commit/deployment, nonzero local byte reuse,

@@ -130,7 +130,7 @@ fn prepare(
         b"http://127.0.0.1:28180\n",
     )
     .map_err(|e| e.to_string())?;
-    let keygen = boot::find_qemu_tool("ssh-keygen").ok_or("ssh-keygen required")?;
+    let keygen = boot::find_host_tool("ssh-keygen").ok_or("ssh-keygen required")?;
     let key = work.join("ssh-key");
     let status = Command::new(keygen)
         .args([
@@ -333,8 +333,15 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
     };
     let deadline = Instant::now() + options.timeout;
     let result = (|| {
-        let mut guest =
-            super::native::Desktop::boot(runner.admission, vmm, &options, 1, deadline, |_| Ok(()))?;
+        let mut guest = super::native::Desktop::boot(
+            runner.admission,
+            vmm,
+            &options,
+            1,
+            deadline,
+            super::native::Link::Isolated,
+            |_| Ok(()),
+        )?;
         guest.command("mkdir -p /var/home/tester/.td-admin-oracle && chmod 700 /var/home/tester/.td-admin-oracle && cp /run/td-volume/td/admin-fixture/client /var/home/tester/.td-admin-oracle/client && chmod 700 /var/home/tester/.td-admin-oracle/client")?;
         local::run(&mut guest, work)?;
         let lines = guest.command(&format!("{CLIENT} exercise"))?;
@@ -360,8 +367,15 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
         println!("TD-ADMIN-PUBLIC-LINE");
         guest.send(&format!("{CLIENT} reboot"))?;
         shutdown(guest)?;
-        let mut guest =
-            super::native::Desktop::boot(runner.admission, vmm, &options, 2, deadline, |_| Ok(()))?;
+        let mut guest = super::native::Desktop::boot(
+            runner.admission,
+            vmm,
+            &options,
+            2,
+            deadline,
+            super::native::Link::Isolated,
+            |_| Ok(()),
+        )?;
         let cmdline = guest.scalar("cat /proc/cmdline", |line| super::kernel_id(line).is_some())?;
         if super::kernel_id(&cmdline) != Some(first.as_str()) {
             return Err("downloaded candidate did not boot".into());
@@ -383,10 +397,15 @@ pub(crate) fn run(runner: &crate::check_runner::RecipeCheckRunner, vmm: &Path) -
             .failed_boot(&second, remaining)?;
         }
         let mut evidence = super::RollbackEvidence::default();
-        let guest =
-            super::native::Desktop::boot(runner.admission, vmm, &options, 6, deadline, |line| {
-                evidence.observe(line, &second, &first, true)
-            })?;
+        let guest = super::native::Desktop::boot(
+            runner.admission,
+            vmm,
+            &options,
+            6,
+            deadline,
+            super::native::Link::Isolated,
+            |line| evidence.observe(line, &second, &first, true),
+        )?;
         evidence.finish(true)?;
         guest.stop()?;
         println!("PASS: native-admin-update: local H approval, status-only primary account and U, guest SSH update, expiry, interrupted HTTP/cache resume, root rotation/rollback refusal, default reboot, health and automatic rollback");

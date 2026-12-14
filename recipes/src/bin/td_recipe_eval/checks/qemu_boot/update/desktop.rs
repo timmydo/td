@@ -343,7 +343,7 @@ pub(crate) fn run(
         1,
         deadline,
         "",
-        Some((server, "pair-server")),
+        super::native::Link::Server(server),
         Some(&options.disk),
     )?;
     guest.until(options.timeout, |line| {
@@ -358,7 +358,7 @@ pub(crate) fn run(
         2,
         deadline,
         "rdinit=/desktop-peer-init",
-        Some((client, "pair-client")),
+        super::native::Link::Client(client),
         None,
     )?;
     let actions: &[&str] = &[

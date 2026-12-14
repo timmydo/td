@@ -439,11 +439,6 @@ fn main() {
                 die_runner(&error);
             }
         }
-        Some("qemu-admin-update") => {
-            if let Err(e) = check_runner::qemu_admin_update_cli(&admission, args.get(2..).unwrap_or(&[])) {
-                die_runner(&e);
-            }
-        }
         Some("run") => {
             let rest = args.get(2..).unwrap_or(&[]);
             if let Err(e) = check_runner::run_cli(&admission, rest) {
@@ -552,7 +547,7 @@ fn main() {
                 die(&e);
             }
         }
-        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|qemu-admin-update|native-remote-desktop|qemu-remote-desktop|qemu-update|native-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
+        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|qemu-remote-desktop|qemu-update|native-boot-net|native-boot-kexec|run|bundle|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
     }
 }
 

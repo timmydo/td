@@ -1,11 +1,5 @@
-//! The qemu accelerator the evaluator's boots choose, shared by the
-//! interactive runner (`run`), the headless system oracles (`qemu_boot`) and
-//! the ISO launcher test (`qemu_boot::test_iso`), so they cannot drift apart
-//! in what they probe or how they explain it. An operator's launch (`run`,
-//! `test-iso`) takes KVM when this host can hand it to qemu with TCG behind
-//! it; a check's boot takes KVM alone and is a host gap without it
-//! (`headless_from_env`). `TD_QEMU_ACCEL` pins either. `qemu-update` is told
-//! its accelerator by `--accel` instead.
+//! `run` and `test-iso` prefer KVM with a TCG fallback unless TD_QEMU_ACCEL
+//! pins one accelerator. `qemu-update` takes --accel. Native boots require KVM.
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 
@@ -224,16 +218,6 @@ fn launch_plan(plan: AccelPlan, probe: impl FnOnce() -> KvmStatus) -> Result<Acc
     Ok(plan)
 }
 
-/// The plan for a check's boot: KVM with nothing behind it. TCG runs these
-/// boots several times slower, hours for the system oracles, and a pass says
-/// nothing of it, so a host that cannot hand qemu KVM is a host gap, refused
-/// before anything is created. `TD_QEMU_ACCEL=tcg` is the explicit way to
-/// emulate one anyway.
-pub(crate) fn headless_from_env() -> Result<AccelPlan, String> {
-    let forced = std::env::var_os(ACCEL_ENV);
-    headless_plan(kvm_status, forced_accel(forced.as_deref())?)
-}
-
 /// The `-accel` value for `name` on a q35 firmware boot. Under KVM the
 /// PIC, IOAPIC and PIT move into qemu (`kernel-irqchip=split`): with them in
 /// the host kernel, QEMU 10.2.1 on Linux 7.0 left OVMF polling an AHCI
@@ -246,34 +230,6 @@ pub(crate) fn q35_accel_arg(name: &str) -> String {
         "kvm,kernel-irqchip=split".to_string()
     } else {
         name.to_string()
-    }
-}
-
-fn headless_plan(
-    probe: impl FnOnce() -> KvmStatus,
-    forced: Option<&str>,
-) -> Result<AccelPlan, String> {
-    match forced.map(str::trim) {
-        // A pinned tcg, or the error an unknown value earns; neither probes.
-        Some(pin) if pin != "kvm" => accel_plan(probe, forced),
-        _ => match probe().refusal() {
-            None => Ok(AccelPlan {
-                names: &["kvm"],
-                label: "KVM",
-                hint: None,
-                forced: forced.is_some(),
-            }),
-            Some(why) => Err(format!(
-                "{HOST_GAP}a check's boot runs on KVM alone{pinned}, and this host cannot \
-                 hand qemu KVM: {why}. {ACCEL_ENV}=tcg emulates it instead, several times \
-                 slower",
-                pinned = if forced.is_some() {
-                    format!(" ({ACCEL_ENV}=kvm pins it)")
-                } else {
-                    String::new()
-                }
-            )),
-        },
     }
 }
 
@@ -477,51 +433,6 @@ mod tests {
         assert_eq!(q35_accel_arg("tcg"), "tcg");
         let boot = include_str!("qemu_boot/test_iso.rs");
         assert!(boot.contains(".arg(crate::checks::accel::q35_accel_arg(name))"));
-    }
-
-    #[test]
-    fn a_check_boot_runs_on_kvm_alone() {
-        // Probed or pinned, a usable KVM is the whole list: with tcg behind it
-        // a kernel that refused KVM would send the boot to hours of emulation
-        // that its pass never mentions.
-        for forced in [None, Some("kvm"), Some(" kvm ")] {
-            let plan = headless_plan(|| KvmStatus::Usable, forced).unwrap();
-            assert_eq!(plan.names, ["kvm"], "{forced:?}");
-            assert_eq!(plan.label, "KVM");
-            assert_eq!(plan.forced, forced.is_some());
-        }
-        let probed = headless_plan(|| KvmStatus::Usable, None).unwrap();
-        assert_eq!(describe(&probed), "accelerator: KVM");
-    }
-
-    #[test]
-    fn a_check_boot_without_kvm_is_a_host_gap_not_an_emulated_run() {
-        // Probed or pinned: a pinned kvm the host lacks is the same gap.
-        for forced in [None, Some("kvm")] {
-            for (status, cue) in [
-                (KvmStatus::NodeUnavailable, "/dev/kvm"),
-                (KvmStatus::WrongArch, "architecture"),
-            ] {
-                let err = headless_plan(|| status, forced).unwrap_err();
-                assert!(err.starts_with(HOST_GAP), "{forced:?} {status:?}: {err}");
-                assert!(err.contains(cue), "{status:?} names its reason: {err}");
-                assert!(err.contains("TD_QEMU_ACCEL=tcg"), "names the opt-in: {err}");
-                assert_eq!(err.contains("TD_QEMU_ACCEL=kvm"), forced.is_some(), "{err}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_pinned_tcg_still_emulates_a_check_boot_and_never_probes() {
-        let tcg = headless_plan(|| panic!("tcg is not probed"), Some("tcg")).unwrap();
-        assert_eq!(tcg.names, ["tcg"]);
-        assert_eq!(describe(&tcg), "accelerator: TCG (TD_QEMU_ACCEL)");
-        // An unknown value is the operator's error, not a host gap.
-        let err = headless_plan(|| panic!("not probed"), Some("kvm:tcg")).unwrap_err();
-        assert!(
-            !err.starts_with(HOST_GAP) && err.contains(ACCEL_ENV),
-            "{err}"
-        );
     }
 
     #[test]

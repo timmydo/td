@@ -757,6 +757,13 @@ on loopback. Six boots cover request approval, rejection of expired
 metadata, interrupted transfer and resume, root rotation and refusal of
 root rollback, reboot, boot failure and recovery to the previous system.
 
+The operator command
+[`native-admin-update TD-VMM --public …`](../td-update/ADMIN.md#installed-machine-oracle)
+uses the user network on the first boot of a disposable disk. The guest
+downloads a signed release over HTTPS and retries from its cache. The
+installed release and rollback boots use isolated networking. The
+restricted SSH session stays on guest loopback.
+
 The independent `native-boot-server` integration step builds the runner
 and the server image, provisions the selector with a fresh volume UUID
 and boots the same private writable disk twice with 2 GiB of RAM. Each

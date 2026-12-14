@@ -5181,7 +5181,7 @@ fn build_probe_image(runner: &RecipeCheckRunner, scratch: &Path) -> Result<PathB
 /// the tool is known to require it rather than green-washing the boot.
 pub(crate) fn find_qemu() -> Result<String, String> {
     const NAME: &str = "qemu-system-x86_64";
-    find_qemu_tool(NAME).ok_or_else(|| {
+    find_host_tool(NAME).ok_or_else(|| {
         format!(
             "{NAME} not found on PATH or the standard host locations — the linux-x86-64 qemu boot \
              tool requires host qemu as a control-plane test tool (run outside the sandbox)"
@@ -5189,14 +5189,14 @@ pub(crate) fn find_qemu() -> Result<String, String> {
     })
 }
 
-/// Locate one program from the host qemu installation: `PATH` first, then the
+/// Locate a host program: `PATH` first, then the
 /// standard host locations for a bare `PATH`.
 ///
 /// `Option`, not `Result`, because each caller names its own absence: a
 /// missing `qemu-system-x86_64` ends a boot through `find_qemu`, and
 /// `checks/bundle.rs` and the update oracles say why they need `qemu-img` or
-/// `ssh-keygen`.
-pub(crate) fn find_qemu_tool(name: &str) -> Option<String> {
+/// `ssh-keygen`. The admin oracles also resolve a bare TD-VMM here.
+pub(crate) fn find_host_tool(name: &str) -> Option<String> {
     if let Ok(path) = env::var("PATH") {
         for dir in path.split(':').filter(|d| !d.is_empty()) {
             let cand = Path::new(dir).join(name);
