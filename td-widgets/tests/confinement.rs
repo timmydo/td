@@ -100,6 +100,10 @@ fn widgets_take_no_host_or_embedded_inputs() {
             "special or symlinked source: {name}"
         );
         let mut source = std::fs::read_to_string(&path).unwrap();
+        if name == "font_search.rs" {
+            assert_eq!(source.matches("td_std").count(), 1);
+            assert!(source.contains("use td_std::vec::Vec;"));
+        }
         if name == "font.rs" {
             // td-recipe-eval provides these through alloc as td_std.
             assert_eq!(source.matches("td_std").count(), 2);
@@ -200,6 +204,7 @@ mod test_fonts;"#;
                     | "messages.rs"
                     | "open.rs"
                     | "viewer.rs"
+                    | "font_search.rs"
                     | "outbox.rs"
                     | "pointer.rs"
                     | "present.rs"
@@ -291,6 +296,7 @@ mod test_fonts;"#;
             "endpoint.rs",
             "entry_model.rs",
             "finder.rs",
+            "font_search.rs",
             "inbox.rs",
             "keys.rs",
             "lib.rs",

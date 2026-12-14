@@ -40,6 +40,7 @@ pub mod finder;
 pub mod font;
 #[path = "../../td-compositor/src/font_data.rs"]
 mod font_data;
+pub mod font_search;
 pub mod inbox;
 pub mod keys;
 pub mod list_model;

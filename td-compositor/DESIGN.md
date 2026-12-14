@@ -1450,9 +1450,9 @@ the frame. Characters are not case-folded: a title shows as its client
 wrote it.
 
 The compositor mounts td-font's `sfnt` and `style`, td-coverage's
-`coverage`, `atlas`, `face` and `std_math` (as `math`), and td-ui's
-`face_file` by path. The target recipe stages them flat like any
-module. They use only `std`, td-alloc, `core` and td-std's `vec`,
+`coverage`, `atlas`, `face` and `std_math` (as `math`), td-ui's
+`face_file` and td-widgets' `font_search` by path. The target recipe stages
+them flat like any module. They use only `std`, td-alloc, `core` and td-std's `vec`,
 `collections`, `string` and `sync`, carry no `unsafe` and name only each other,
 this crate's `allocation` (its mount of td-alloc) and `math`. The bitmap
 and outline faces use td-font's `style::stand_in` for a missing symbol.

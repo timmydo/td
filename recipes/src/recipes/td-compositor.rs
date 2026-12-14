@@ -95,6 +95,10 @@ const MODULES: &[(&str, &str)] = &[
     ("face", include_str!("../../../td-coverage/src/face.rs")),
     ("face_file", include_str!("../../../td-ui/src/face_file.rs")),
     (
+        "font_search",
+        include_str!("../../../td-widgets/src/font_search.rs"),
+    ),
+    (
         "filter",
         include_str!("../../../td-compositor/src/filter.rs"),
     ),

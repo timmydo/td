@@ -27,6 +27,11 @@ mod face;
 #[allow(dead_code, reason = "shared outline font modules")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-ui/src/face_file.rs")]
 mod face_file;
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-widgets/src/font_search.rs"
+)]
+mod font_search;
 // What `coverage` rounds and roots through, by std's methods.
 #[allow(dead_code, reason = "shared td-coverage arithmetic")]
 #[cfg_attr(
@@ -1421,6 +1426,7 @@ mod confinement {
         "deflate.rs",
         "face.rs",
         "face_file.rs",
+        "font_search.rs",
         "gregorian.rs",
         "gzip.rs",
         "math.rs",
@@ -1476,6 +1482,10 @@ mod confinement {
         ("fence.rs", include_str!("fence.rs")),
         ("face.rs", include_str!("../../td-coverage/src/face.rs")),
         ("face_file.rs", include_str!("../../td-ui/src/face_file.rs")),
+        (
+            "font_search.rs",
+            include_str!("../../td-widgets/src/font_search.rs"),
+        ),
         ("filter.rs", include_str!("filter.rs")),
         ("font.rs", include_str!("font.rs")),
         ("font_data.rs", include_str!("font_data.rs")),

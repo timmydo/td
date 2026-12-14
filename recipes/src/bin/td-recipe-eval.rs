@@ -140,6 +140,9 @@ mod font;
 #[allow(dead_code, reason = "shared td-compositor Unifont")]
 #[path = "../../../td-compositor/src/font_data.rs"]
 mod font_data;
+#[allow(dead_code, reason = "shared outline font modules")]
+#[path = "../../../td-widgets/src/font_search.rs"]
+mod font_search;
 #[allow(dead_code, reason = "shared td-coverage arithmetic")]
 #[path = "../../../td-coverage/src/std_math.rs"]
 mod math;

@@ -278,7 +278,8 @@ reader, rasterizer, stroker, glyph cache, their arithmetic and its heap facade),
 and `td-compositor` because td-widgets mounts the font and wire codec from
 it, beside its own tree. td-portal, td-setup and td-agent stage further
 siblings of their own. In the other direction the compositor's flat
-recipe stages td-ui's `face_file.rs`, td-coverage's `atlas.rs`, `face.rs`,
+recipe stages td-ui's `face_file.rs`, td-widgets' `font_search.rs`,
+td-coverage's `atlas.rs`, `face.rs`,
 `coverage.rs` and `std_math.rs` and td-font's `sfnt.rs` and `style.rs` beside its own,
 since its chrome mounts them, and td-font's `tests/fonts/mod.rs` as
 `tests/fonts.rs` for its session-tests build, so an edit to that test
@@ -4723,7 +4724,11 @@ install is never taken. A symbolic link to a directory is followed,
 since a Guix or Nix profile's font directories are links, and the depth
 bounds a cycle. The whole search reads at most 16384 directory entries,
 and the one entry read past that stops this walk and every later one.
-The search lists directories and looks for the one name; it opens only
+The no_std `td_widgets::font_search::Search` controls level order and
+counts entries before filtering. It sorts each parent's children in
+place and reuses two levels of storage across roots. The host supplies
+directory entries, follows directory links and tests the regular name.
+The search opens only
 the files the consumer then reads, under the reader's bounds. Those are
 host paths, so `read` checks a file is regular and within bound both
 before it opens it and on the opened descriptor, and opens it without

@@ -273,9 +273,18 @@ pub fn prose_in_or_note(
     }
 }
 
+fn reason(why: &str) -> &str {
+    if why.is_empty() {
+        "font storage refused"
+    } else {
+        why
+    }
+}
+
 /// The one line a program whose prose draws on the cell for want of the
 /// proportional faces says; a failed write is ignored.
 fn note_prose(program: &str, why: &str) {
+    let why = reason(why);
     let _ = writeln!(
         std::io::stderr(),
         "{program}: proportional faces unavailable ({why}); prose draws on the cell: {INSTALL_HINT}"
@@ -285,11 +294,7 @@ fn note_prose(program: &str, why: &str) {
 /// The one line a program that draws with Unifont for want of the face
 /// says; a failed write is ignored.
 fn note(program: &str, why: &str) {
-    let why = if why.is_empty() {
-        "font storage refused"
-    } else {
-        why
-    };
+    let why = reason(why);
     let _ = writeln!(
         std::io::stderr(),
         "{program}: outline face unavailable ({why}); using Unifont: {INSTALL_HINT}"

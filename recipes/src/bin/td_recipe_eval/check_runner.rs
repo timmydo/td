@@ -11254,6 +11254,7 @@ chmod 755 '{}'
             "face_file",
             "font",
             "font_data",
+            "font_search",
             "sfnt",
             "style",
         ];

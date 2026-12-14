@@ -4,13 +4,18 @@
 //! outside the image looks in, its styles' names, and the bounded read of
 //! one of them. `pinned_face` reads the monospace family through it.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::allocation;
+use crate::font_search::Search;
 use crate::sfnt::MAX_FONT_BYTES;
+
+static STORAGE: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
 pub const DIR: &str = "/etc/fonts/jetbrains-mono-nerd";
 /// The same directory under a host user's XDG data home, where
@@ -206,9 +211,22 @@ pub fn find(places: &[Place]) -> Result<PathBuf, String> {
 /// names the face's directory and nothing is read from it here.
 fn family_find(family: Family, places: &[Place]) -> Result<PathBuf, String> {
     let regular = family.regular;
-    let mut budget = Some(SEARCH_ENTRIES);
+    let mut search = Search::new(SEARCH_ENTRIES);
     for place in places {
-        if let Some(dir) = search(&place.dir, place.depth, regular, &mut budget) {
+        let bytes = allocation::copy_vec(&STORAGE, place.dir.as_os_str().as_bytes())
+            .map_err(|_| String::new())?;
+        let root = PathBuf::from(OsString::from_vec(bytes));
+        if let Some(dir) = search
+            .find_in(
+                &STORAGE,
+                root,
+                place.depth,
+                |dir| Ok(fs::metadata(dir.join(regular)).is_ok_and(|m| m.is_file())),
+                |dir| fs::read_dir(dir).ok(),
+                |entry| Ok(subdir(entry)),
+            )
+            .map_err(|_| String::new())?
+        {
             return Ok(dir);
         }
     }
@@ -216,9 +234,10 @@ fn family_find(family: Family, places: &[Place]) -> Result<PathBuf, String> {
         .iter()
         .map(|place| place.dir.display().to_string())
         .collect();
-    let stopped = match budget {
-        Some(_) => String::new(),
-        None => format!(" (stopped after {SEARCH_ENTRIES} entries)"),
+    let stopped = if search.stopped() {
+        format!(" (stopped after {SEARCH_ENTRIES} entries)")
+    } else {
+        String::new()
     };
     Err(format!(
         "{regular} is in none of {}{stopped}",
@@ -226,60 +245,20 @@ fn family_find(family: Family, places: &[Place]) -> Result<PathBuf, String> {
     ))
 }
 
-/// The first directory at most `depth` levels under `root`, `root` itself
-/// first, that holds `regular`. A directory with more entries than the
-/// budget has left spends it, `None` thereafter, which ends this walk and
-/// every later one, so where the search stops does not depend on the order
-/// a directory lists its entries in.
-fn search(root: &Path, depth: usize, regular: &str, budget: &mut Option<usize>) -> Option<PathBuf> {
-    let mut level = vec![root.to_path_buf()];
-    for below in (0..=depth).rev() {
-        if let Some(dir) = level
-            .iter()
-            .find(|dir| fs::metadata(dir.join(regular)).is_ok_and(|m| m.is_file()))
-        {
-            return Some(dir.clone());
-        }
-        if below == 0 {
-            break;
-        }
-        let mut next = Vec::new();
-        for dir in &level {
-            next.extend(subdirs(dir, budget)?);
-        }
-        level = next;
+fn subdir(entry: std::io::Result<fs::DirEntry>) -> Option<PathBuf> {
+    let entry = entry.ok()?;
+    if entry.file_name().as_encoded_bytes().starts_with(b".") {
+        return None;
+    }
+    let kind = entry.file_type().ok()?;
+    if kind.is_dir() {
+        return Some(entry.path());
+    }
+    if kind.is_symlink() {
+        let path = entry.path();
+        return path.is_dir().then_some(path);
     }
     None
-}
-
-/// `dir`'s directories that are not hidden, in name order, each entry read
-/// taken from the budget; none, with the budget spent, when it runs out,
-/// and none at all once it is spent: the entry that finds it out is the
-/// one read past it.
-fn subdirs(dir: &Path, budget: &mut Option<usize>) -> Option<Vec<PathBuf>> {
-    budget.as_ref()?;
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Some(out);
-    };
-    for entry in entries {
-        *budget = budget.and_then(|left| left.checked_sub(1));
-        budget.as_ref()?;
-        let Ok(entry) = entry else { continue };
-        if entry.file_name().as_encoded_bytes().starts_with(b".") {
-            continue;
-        }
-        let directory = match entry.file_type() {
-            Ok(kind) if kind.is_dir() => true,
-            Ok(kind) if kind.is_symlink() => entry.path().is_dir(),
-            _ => false,
-        };
-        if directory {
-            out.push(entry.path());
-        }
-    }
-    out.sort();
-    Some(out)
 }
 
 /// The bytes of `name` in `dir`: a regular file of at most the reader's
