@@ -155,23 +155,20 @@ fn source_inventory_and_shared_mounts_are_closed() {
             assert_eq!(compact.matches("file.metadata()").count(), 1);
             assert_eq!(compact.matches("fs::metadata(").count(), 2);
             assert_eq!(
-                compact.matches("fs::metadata(dir.join(regular))").count(),
+                compact
+                    .matches("fs::metadata(OsStr::from_bytes(&candidate))")
+                    .count(),
                 1
             );
             assert_eq!(compact.matches("fs::read_dir(").count(), 1);
             assert!(compact.contains(".take(MAX_FONT_BYTESasu64+1)"));
-            let joined: BTreeSet<&str> = compact
-                .match_indices(".join(")
-                .filter_map(|(at, _)| compact.get(at + ".join(".len()..)?.split(')').next())
-                .collect();
-            assert_eq!(
-                joined,
-                BTreeSet::from([
-                    "\",\"", // the error's list of places, a string join
-                    "name", "regular",
-                ]),
-                "the paths face_file builds"
-            );
+            assert!(!compact.contains(".join("));
+            assert_eq!(compact.matches("path_into(").count(), 1);
+            assert!(compact.contains(
+                "path_into(&STORAGE,&mutcandidate,dir.as_os_str().as_bytes(),&[regular]"
+            ));
+            assert_eq!(compact.matches("path_in(").count(), 1);
+            assert!(compact.contains("path_in(&STORAGE,dir.as_os_str().as_bytes(),&[name])"));
             assert_eq!(compact.matches("env::").count(), 3);
             for read in ["HOME", "XDG_DATA_HOME", "XDG_DATA_DIRS"] {
                 assert_eq!(

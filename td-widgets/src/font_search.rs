@@ -19,20 +19,43 @@ pub fn path_in(
     root: &[u8],
     parts: &[&str],
 ) -> Result<Vec<u8>, allocation::Error> {
-    let size = parts.iter().fold(root.len(), |size, s| {
-        size.saturating_add(1).saturating_add(s.len())
-    });
-    let mut path = allocation::with_capacity_in(admission, size)?;
-    allocation::extend_from_slice_in(admission, &mut path, root)?;
-    for part in parts {
-        if part.starts_with('/') {
-            path.clear();
-        } else if !path.is_empty() && !path.ends_with(b"/") {
-            allocation::push_in(admission, &mut path, b'/')?;
-        }
-        allocation::extend_from_slice_in(admission, &mut path, part.as_bytes())?;
-    }
+    let mut path = Vec::new();
+    path_into(admission, &mut path, root, parts)?;
     Ok(path)
+}
+
+/// Replace the scratch path only after admitting the entire new name.
+pub fn path_into(
+    admission: &dyn Reservations,
+    path: &mut Vec<u8>,
+    root: &[u8],
+    parts: &[&str],
+) -> Result<(), allocation::Error> {
+    let (root, parts) = parts
+        .iter()
+        .rposition(|s| s.starts_with('/'))
+        .and_then(|index| parts.get(index..)?.split_first())
+        .map_or((root, parts), |(absolute, rest)| {
+            (absolute.as_bytes(), rest)
+        });
+    let mut size = root.len();
+    let mut slash = !root.is_empty() && !root.ends_with(b"/");
+    for part in parts {
+        size = size
+            .saturating_add(usize::from(slash))
+            .saturating_add(part.len());
+        slash = size > 0 && !part.is_empty() && !part.ends_with('/');
+    }
+    allocation::reserve_vec(admission, path, size.saturating_sub(path.len()))?;
+    path.clear();
+    allocation::extend_from_slice_in(admission, path, root)?;
+    for part in parts {
+        if !path.is_empty() && !path.ends_with(b"/") {
+            allocation::push_in(admission, path, b'/')?;
+        }
+        allocation::extend_from_slice_in(admission, path, part.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Unix environment values borrowed for one search.
@@ -162,6 +185,20 @@ impl<P: Ord> Search<P> {
 mod tests {
     use super::*;
     use allocation::{Alloc, Error};
+
+    #[test]
+    fn candidate_reuses_exact_capacity_and_retains_its_name_on_refusal() -> Result<(), Error> {
+        let none = Alloc::new(0);
+        let mut name = b"/x/first".to_vec();
+        let long = vec![b'x'; name.capacity() + 1];
+        assert!(path_into(&none, &mut name, &long, &["file"]).is_err());
+        assert_eq!(name, b"/x/first");
+        path_into(&none, &mut name, b"/y/", &["other"])?;
+        assert_eq!(name, b"/y/other");
+        path_into(&none, &mut name, &long, &["/r", "", "x"])?;
+        assert_eq!(name, b"/r/x");
+        Ok(())
+    }
 
     #[test]
     fn locations_preserve_bytes_and_the_first_depth_and_never_return_a_prefix() -> Result<(), Error>

@@ -12,10 +12,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::allocation;
-use crate::font_search::{Roots, Search};
+use crate::font_search::{path_in, path_into, Roots, Search};
+use crate::sfnt::MAX_FONT_BYTES;
+
 pub const SEARCH_DEPTH: usize = crate::font_search::SEARCH_DEPTH;
 pub const SEARCH_ENTRIES: usize = crate::font_search::SEARCH_ENTRIES;
-use crate::sfnt::MAX_FONT_BYTES;
 
 static STORAGE: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
@@ -175,6 +176,7 @@ fn family_find(family: Family, places: &[Place]) -> Result<PathBuf, String> {
     }
     let regular = family.regular;
     let mut search = Search::new(SEARCH_ENTRIES);
+    let mut candidate = Vec::new();
     for place in places {
         let bytes = allocation::copy_vec(&STORAGE, place.dir.as_os_str().as_bytes())
             .map_err(|_| String::new())?;
@@ -184,7 +186,15 @@ fn family_find(family: Family, places: &[Place]) -> Result<PathBuf, String> {
                 &STORAGE,
                 root,
                 place.depth,
-                |dir| Ok(fs::metadata(dir.join(regular)).is_ok_and(|m| m.is_file())),
+                |dir| {
+                    path_into(
+                        &STORAGE,
+                        &mut candidate,
+                        dir.as_os_str().as_bytes(),
+                        &[regular],
+                    )?;
+                    Ok(fs::metadata(OsStr::from_bytes(&candidate)).is_ok_and(|m| m.is_file()))
+                },
                 |dir| fs::read_dir(dir).ok(),
                 |entry| Ok(subdir(entry)),
             )
@@ -193,19 +203,20 @@ fn family_find(family: Family, places: &[Place]) -> Result<PathBuf, String> {
             return Ok(dir);
         }
     }
-    let named: Vec<String> = places
-        .iter()
-        .map(|place| place.dir.display().to_string())
-        .collect();
-    let stopped = if search.stopped() {
-        format!(" (stopped after {SEARCH_ENTRIES} entries)")
-    } else {
-        String::new()
-    };
-    Err(format!(
-        "{regular} is in none of {}{stopped}",
-        named.join(", ")
-    ))
+    let missing = std::fmt::from_fn(|f| {
+        write!(f, "{regular} is in none of ")?;
+        for (index, place) in places.iter().enumerate() {
+            if index != 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{}", place.dir.display())?;
+        }
+        if search.stopped() {
+            write!(f, " (stopped after {SEARCH_ENTRIES} entries)")?;
+        }
+        Ok(())
+    });
+    Err(allocation::format_in(&STORAGE, format_args!("{missing}")).unwrap_or_default())
 }
 
 fn subdir(entry: std::io::Result<fs::DirEntry>) -> Option<PathBuf> {
@@ -229,9 +240,12 @@ fn subdir(entry: std::io::Result<fs::DirEntry>) -> Option<PathBuf> {
 /// refused rather than opened and an oversized file is never read, and
 /// checked again once open, so a file swapped for another between the two
 /// is refused too. The open does not wait, so a pipe swapped in cannot
-/// hold a program's start. Errors name the path.
+/// hold a program's start. Errors name the path unless storage is
+/// refused, which returns an empty message.
 pub fn read(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let path = dir.join(name);
+    let path = path_in(&STORAGE, dir.as_os_str().as_bytes(), &[name])
+        .map(|bytes| PathBuf::from(OsString::from_vec(bytes)))
+        .map_err(|_| String::new())?;
     let named = |why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
     let check = |metadata: fs::Metadata| {
         if !metadata.is_file() {
