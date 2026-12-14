@@ -195,6 +195,7 @@ pub(super) struct Platform {
     start: Instant,
     boot_order: Option<&'static BootOrder>,
     acpi: crate::acpi::Tables,
+    cpus: [u8; 2],
     directory: [u8; DIRECTORY_LEN],
     directory_len: usize,
     extended: [u8; 2],
@@ -217,10 +218,11 @@ impl Platform {
         boot_order: Option<&'static BootOrder>,
         tpm: Option<crate::tpm::Device>,
         sleep: bool,
+        cpus: u8,
     ) -> io::Result<Self> {
         let low_end = address_end.min(crate::boot::LOW_LIMIT);
         // main places the same tables for a direct boot; keep the inputs equal.
-        let acpi = crate::acpi::Tables::new(low_end, tpm.is_some(), sleep)
+        let acpi = crate::acpi::Tables::new(low_end, tpm.is_some(), sleep, cpus)
             .ok_or_else(|| invalid("ACPI tables exceed their storage"))?;
         let files = [
             (
@@ -263,6 +265,7 @@ impl Platform {
             start: Instant::now(),
             boot_order,
             acpi,
+            cpus: [cpus, 0],
             directory,
             directory_len: 4 + count * DIRECTORY_ENTRY,
             extended: ((low_end.saturating_sub(16 << 20) >> 16) as u16).to_le_bytes(),
@@ -302,9 +305,9 @@ impl Platform {
             }
             (0x511, [value], true) => {
                 let item: &[u8] = match self.selector {
-                    0 => b"QEMU",       // fw_cfg signature
-                    1 => &[1, 0, 0, 0], // read-only PIO interface
-                    5 | 0xf => &[1, 0], // boot CPUs and maximum CPUs
+                    0 => b"QEMU",          // fw_cfg signature
+                    1 => &[1, 0, 0, 0],    // read-only PIO interface
+                    5 | 0xf => &self.cpus, // boot CPUs and maximum CPUs
                     0x19 => self.directory.get(..self.directory_len).unwrap_or_default(),
                     ORDER_ITEM => self.boot_order.map_or(&[][..], |entry| entry.path),
                     RSDP_ITEM => self.acpi.rsdp(),
@@ -548,7 +551,7 @@ mod tests {
             Some(USB),
             Some(SATA_OPTICAL),
         ] {
-            let mut pc = Platform::new(2048 << 20, expected, None, false).unwrap();
+            let mut pc = Platform::new(2048 << 20, expected, None, false, 1).unwrap();
             let files = directory(&mut pc);
             let names: Vec<_> = files.iter().map(|(_, _, name)| name.as_str()).collect();
             let acpi = ["etc/acpi/rsdp", "etc/acpi/tables", "etc/table-loader"];
@@ -596,8 +599,20 @@ mod tests {
     }
 
     #[test]
+    fn boot_and_maximum_cpu_counts_match() {
+        for count in [1, 3, 8] {
+            let mut pc = Platform::new(2048 << 20, None, None, false, count).unwrap();
+            for selector in [5, 0xf] {
+                let mut bytes = [0xff; 2];
+                read(&mut pc, selector, &mut bytes);
+                assert_eq!(bytes, [count, 0]);
+            }
+        }
+    }
+
+    #[test]
     fn acpi_files_read_back_whole_through_their_selectors() {
-        let mut pc = Platform::new(2048 << 20, None, None, false).unwrap();
+        let mut pc = Platform::new(2048 << 20, None, None, false, 1).unwrap();
         let expected = [
             pc.acpi.rsdp().to_vec(),
             pc.acpi.tables().to_vec(),
@@ -615,10 +630,10 @@ mod tests {
     #[test]
     fn a_direct_boot_suspends_on_s3_and_reports_its_wake_once() {
         // S3 exists only where the monitor resumes the guest itself.
-        let mut firmware = Platform::new(2048 << 20, None, None, false).unwrap();
+        let mut firmware = Platform::new(2048 << 20, None, None, false, 1).unwrap();
         firmware.port(0xb005, &mut [0x24], false);
         assert!(!firmware.take_suspend() && !firmware.powered_off());
-        let mut direct = Platform::new(2048 << 20, None, None, true).unwrap();
+        let mut direct = Platform::new(2048 << 20, None, None, true, 1).unwrap();
         direct.port(0xb004, &mut [0x01, 0x24], false);
         assert!(direct.take_suspend());
         assert!(!direct.take_suspend() && !direct.powered_off());
@@ -666,7 +681,7 @@ mod tests {
 
     #[test]
     fn pm1_control_reports_acpi_mode_and_never_latches_sleep() {
-        let mut pc = Platform::new(2048 << 20, None, None, false).unwrap();
+        let mut pc = Platform::new(2048 << 20, None, None, false, 1).unwrap();
         let mut control = [0xff; 2];
         pc.port(0xb004, &mut control, true);
         assert_eq!(control, [1, 0]);
@@ -688,20 +703,21 @@ mod tests {
         // SLP_TYP 0 with SLP_EN, written as one word or its high byte.
         pc.port(0xb004, &mut [0x01, 0x20], false);
         assert!(pc.powered_off());
-        let mut byte = Platform::new(2048 << 20, None, None, false).unwrap();
+        let mut byte = Platform::new(2048 << 20, None, None, false, 1).unwrap();
         byte.port(0xb005, &mut [0x20], false);
         assert!(byte.powered_off());
     }
 
     #[test]
     fn firmware_can_discover_memory_and_reread_fw_cfg_items() {
-        let mut pc = Platform::new(2048 << 20, None, None, false).unwrap();
+        let mut pc = Platform::new(2048 << 20, None, None, false, 1).unwrap();
         assert_eq!(
             (pc.memory_cmos(0x34), pc.memory_cmos(0x35)),
             (Some(0), Some(0x7f))
         );
         assert_eq!(pc.memory_cmos(0x36), None);
-        let large = Platform::new(crate::boot::HIGH_BASE + (1 << 30), None, None, false).unwrap();
+        let large =
+            Platform::new(crate::boot::HIGH_BASE + (1 << 30), None, None, false, 1).unwrap();
         assert_eq!(
             (large.memory_cmos(0x34), large.memory_cmos(0x35)),
             (Some(0), Some(0xbf))
@@ -715,7 +731,8 @@ mod tests {
             (Some(0), Some(0x40), Some(0))
         );
         // A 12 GiB guest has 9 GiB above the PCI hole, in 64 KiB units.
-        let build = Platform::new(crate::boot::HIGH_BASE + (9 << 30), None, None, false).unwrap();
+        let build =
+            Platform::new(crate::boot::HIGH_BASE + (9 << 30), None, None, false, 1).unwrap();
         assert_eq!(
             (
                 build.memory_cmos(0x5b),

@@ -70,7 +70,7 @@ fn only_the_kvm_module_owns_raw_resources() {
                     "&vm",
                     "input::<KVM_CREATE_PIT2,_>(&pit)",
                 ),
-                ("CREATE_VCPU", "0xae41", "&vm", "0"),
+                ("CREATE_VCPU", "0xae41", "&vm", "usize::from(id)"),
                 ("RUN", "0xae80", "cpu", "0"),
                 (
                     "IRQ_LINE",
@@ -120,7 +120,14 @@ fn only_the_kvm_module_owns_raw_resources() {
                 "Mapping::map(len,&file)",
                 "Mapping::map(len,&cpu)",
                 "fresh(ioctl(&kvm,KVM_CREATE_VM,0)?)",
-                "fresh(ioctl(&vm,KVM_CREATE_VCPU,0)?)",
+                "letcount=acpi.unwrap_or(1);if!(1..=8).contains(&count){returnErr(invalid(\"invalidCPUcount\"));}",
+                concat!(
+                    "letmutcpus:[Option<File>;8]=std::array::from_fn(|_|None);",
+                    "foridin0..count{letslot=cpus.get_mut(usize::from(id))",
+                    ".ok_or_else(||invalid(\"toomanyCPUs\"))?;",
+                    "letcpu=fresh(ioctl(&vm,KVM_CREATE_VCPU,usize::from(id))?)?;",
+                    "set_cpu(&kvm,&cpu,&boot,id,count)?;*slot=Some(cpu);}",
+                ),
                 "std::slice::from_raw_parts_mut(self.address.as_ptr(),self.len)",
             ] {
                 assert!(compact.contains(shape), "{shape}");

@@ -17,7 +17,7 @@ the guest's evidence. A process exit alone establishes no guest verdict.
 
 ## Direct boot
 
-One vCPU starts in 32-bit protected mode with a flat GDT, paging off,
+The bootstrap vCPU starts in 32-bit protected mode with a flat GDT, paging off,
 the Linux boot parameters in ESI and the protected-mode payload at
 its preferred address (its linked address for a fixed kernel). The loader prepares a zeroed parameter page, a bounded command
 line, an E820 memory map and a page-aligned initramfs below the kernel's
@@ -31,6 +31,15 @@ are read only. The guest can address only its own memory. KVM supplies the PIC,
 IOAPIC, local APIC and PIT. A CMOS real-time clock supplies UTC by default (see "Real-time clock"). COM1 provides transmit and its IRQ on line
 4. The machine terminates on a guest keyboard-controller reset or, under UEFI or `--acpi`, ACPI soft-off (see "UEFI boot"). A KVM
 shutdown exit, including a triple fault, is an error.
+
+The default is one vCPU. A direct boot with `--acpi` accepts
+`--cpus N` from 1 through 8. Multiple vCPUs exclude `--cut-at` and
+`--control` because precise cuts and S3 resume require one execution
+context. Firmware boots keep one vCPU. For a multicore guest the MADT
+names each enabled local APIC, the I/O APIC, the PIT override to pin 2
+and the level-triggered PCI and SCI lines. CPUID presents one thread
+per core in one socket. Each application processor waits for the
+guest's INIT and SIPI before running.
 
 The ABI follows the [Linux x86 boot protocol](https://docs.kernel.org/arch/x86/boot.html)
 and the [Linux KVM API](https://docs.kernel.org/virt/kvm/api.html).
@@ -828,8 +837,13 @@ requesting a stop. The guest has no access to this host endpoint.
 Only `src/kvm.rs` can enter the kernel through raw calls, adopt a newly
 created descriptor, or borrow a mapping as bytes. It opens the fixed
 `/dev/kvm` path without following its final link, verifies character
-device 10:232 and API 12, and passes only value-pinned requests. Only the vCPU thread enters the vCPU. The audio clock, the storage worker and the link, PCIe slot, keyboard, pointer and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
-both descriptors. Userspace borrows RAM before registration and the
+device 10:232 and API 12, and passes only value-pinned requests. Each vCPU has one thread that alone enters it. A mutex serializes
+port and MMIO exits across vCPUs. Guest execution proceeds on other
+cores while an exit is handled. On a multicore machine the first
+vCPU to finish terminates the monitor process, including peers that
+may remain halted inside KVM. Reset and soft-off flush the console.
+A disk operation still in flight at reset may be incomplete. The audio clock, the storage worker and the link, PCIe slot, keyboard, pointer and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
+the VM and all vCPU descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file.
 The optional TPM state is too, beside which the monitor derives only

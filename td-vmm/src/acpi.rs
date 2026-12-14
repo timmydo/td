@@ -47,7 +47,7 @@ impl Tables {
     /// TPM's device and TPM2 table when `tpm` is set, and suspend-to-RAM
     /// (S3) when `sleep` is set: a direct boot, whose resume the monitor
     /// performs itself.
-    pub(super) fn new(low_end: usize, tpm: bool, sleep: bool) -> Option<Self> {
+    pub(super) fn new(low_end: usize, tpm: bool, sleep: bool, cpus: u8) -> Option<Self> {
         let window = u32::try_from(low_end)
             .ok()
             .filter(|start| *start < WINDOW_END)?;
@@ -71,9 +71,32 @@ impl Tables {
         } else {
             None
         };
+        let madt = if cpus > 1 {
+            let start = out.len;
+            out.header(b"APIC", 5)?;
+            out.u32(0xfee0_0000)?;
+            out.u32(1)?; // dual 8259
+            for id in 0..cpus {
+                out.bytes(&[0, 8, id, id])?;
+                out.u32(1)?; // enabled local APIC
+            }
+            out.bytes(&[1, 12, cpus, 0])?;
+            out.u32(0xfec0_0000)?;
+            out.u32(0)?;
+            // The KVM PIT reaches pin 2. PCI and SCI are level triggered.
+            for (irq, pin, flags) in [(0, 2, 0), (PCI_IRQ, PCI_IRQ, 13), (SCI_IRQ, SCI_IRQ, 13)] {
+                out.bytes(&[2, 10, 0, irq])?;
+                out.u32(u32::from(pin))?;
+                out.u16(flags)?;
+            }
+            out.finish(start)?;
+            Some(start)
+        } else {
+            None
+        };
         let rsdt = out.len;
         out.header(b"RSDT", 1)?;
-        for table in [Some(fadt), tpm2].into_iter().flatten() {
+        for table in [Some(fadt), tpm2, madt].into_iter().flatten() {
             out.u32(u32::try_from(table).ok()?)?;
         }
         out.finish(rsdt)?;
@@ -100,7 +123,10 @@ impl Tables {
         if let Some(tpm2) = tpm2 {
             commands.checksum(&tables, tpm2)?;
         }
-        for entry in 0..1 + usize::from(tpm2.is_some()) {
+        if let Some(madt) = madt {
+            commands.checksum(&tables, madt)?;
+        }
+        for entry in 0..1 + usize::from(tpm2.is_some()) + usize::from(madt.is_some()) {
             commands.pointer(TABLES_FILE, rsdt + HEADER_LEN + 4 * entry, TABLES_FILE, 4)?;
         }
         commands.checksum(&tables, rsdt)?;
@@ -611,10 +637,38 @@ mod tests {
     }
 
     fn linked(low_end: usize) -> (Blobs, Vec<u8>, Vec<u8>) {
-        let blobs = load(&Tables::new(low_end, false, false).unwrap());
+        let blobs = load(&Tables::new(low_end, false, false, 1).unwrap());
         let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
         let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
         (blobs, rsdt, fadt)
+    }
+
+    #[test]
+    fn multicore_tables_link_every_apic_and_interrupt_override() {
+        for count in [2, 3, 4, 8] {
+            let blobs = load(&Tables::new(256 << 20, true, false, count).unwrap());
+            let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
+            assert_eq!(rsdt.len(), HEADER_LEN + 12);
+            table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN + 4)), b"TPM2");
+            let madt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN + 8)), b"APIC");
+            assert_eq!(read_u32(&madt, HEADER_LEN), 0xfee0_0000);
+            assert_eq!(read_u32(&madt, HEADER_LEN + 4), 1);
+            let mut records = &madt[HEADER_LEN + 8..];
+            for id in 0..count {
+                assert_eq!(records[..8], [0, 8, id, id, 1, 0, 0, 0]);
+                records = &records[8..];
+            }
+            assert_eq!(records[..4], [1, 12, count, 0]);
+            assert_eq!(read_u32(records, 4), 0xfec0_0000);
+            assert_eq!(read_u32(records, 8), 0);
+            assert_eq!(
+                records[12..],
+                [
+                    2, 10, 0, 0, 2, 0, 0, 0, 0, 0, 2, 10, 0, 11, 11, 0, 0, 0, 13, 0, 2, 10, 0, 9,
+                    9, 0, 0, 0, 13, 0,
+                ]
+            );
+        }
     }
 
     #[test]
@@ -803,7 +857,7 @@ mod tests {
 
     #[test]
     fn a_tpm_adds_its_table_and_its_device_beside_the_root_bridge() {
-        let blobs = load(&Tables::new(2048 << 20, true, false).unwrap());
+        let blobs = load(&Tables::new(2048 << 20, true, false, 1).unwrap());
         let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
         assert_eq!(rsdt.len(), HEADER_LEN + 8);
         let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
@@ -835,7 +889,7 @@ mod tests {
         let s3 = b"\x08\\_S3_\x12\x06\x04\x01\x01\x00\x00";
         for (sleep, offered) in [(false, false), (true, true)] {
             let (blobs, _, fadt) = {
-                let blobs = load(&Tables::new(256 << 20, false, sleep).unwrap());
+                let blobs = load(&Tables::new(256 << 20, false, sleep, 1).unwrap());
                 let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
                 let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
                 (blobs, rsdt, fadt)
@@ -854,43 +908,45 @@ mod tests {
 
     #[test]
     fn a_direct_boot_places_linked_tables_where_linux_scans() {
-        let tables = Tables::new(256 << 20, true, true).unwrap();
-        let mut ram = vec![0u8; 1 << 20];
-        tables.place(&mut ram).unwrap();
-        let len = tables.tables().len();
-        let placed: Blobs = [
-            (RSDP_AT as u64, ram[RSDP_AT..RSDP_AT + RSDP_LEN].to_vec()),
-            (TABLES_AT as u64, ram[TABLES_AT..TABLES_AT + len].to_vec()),
-        ];
-        // The same links and checksums the firmware loader produces.
-        assert_eq!(placed, load_at(&tables, RSDP_AT as u64, TABLES_AT as u64));
-        let rsdp = &placed[0].1;
-        assert_eq!((&rsdp[..8], checksum(rsdp)), (&b"RSD PTR "[..], 0));
-        assert_eq!(RSDP_AT % 16, 0);
-        let rsdt = table(&placed, u64::from(read_u32(rsdp, 16)), b"RSDT");
-        let fadt = table(&placed, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
-        table(&placed, u64::from(read_u32(&rsdt, HEADER_LEN + 4)), b"TPM2");
-        table(&placed, u64::from(read_u32(&fadt, 40)), b"DSDT");
-        table(&placed, u64::from(read_u32(&fadt, 36)), b"FACS");
-        assert!(TABLES_AT + len <= PLACED_END);
-        // Nothing outside the two blobs is written.
-        assert!(ram[..RSDP_AT].iter().all(|byte| *byte == 0));
-        assert!(ram[RSDP_AT + RSDP_LEN..TABLES_AT]
-            .iter()
-            .all(|byte| *byte == 0));
-        assert!(ram[TABLES_AT + len..].iter().all(|byte| *byte == 0));
-        // RAM ending inside the window refuses before writing anything.
-        let mut short = vec![0u8; TABLES_AT + 16];
-        assert!(tables.place(&mut short).is_none());
-        assert!(short.iter().all(|byte| *byte == 0));
+        for (sleep, count) in [(true, 1), (false, 8)] {
+            let tables = Tables::new(256 << 20, true, sleep, count).unwrap();
+            let mut ram = vec![0u8; 1 << 20];
+            tables.place(&mut ram).unwrap();
+            let len = tables.tables().len();
+            let placed: Blobs = [
+                (RSDP_AT as u64, ram[RSDP_AT..RSDP_AT + RSDP_LEN].to_vec()),
+                (TABLES_AT as u64, ram[TABLES_AT..TABLES_AT + len].to_vec()),
+            ];
+            // The same links and checksums the firmware loader produces.
+            assert_eq!(placed, load_at(&tables, RSDP_AT as u64, TABLES_AT as u64));
+            let rsdp = &placed[0].1;
+            assert_eq!((&rsdp[..8], checksum(rsdp)), (&b"RSD PTR "[..], 0));
+            assert_eq!(RSDP_AT % 16, 0);
+            let rsdt = table(&placed, u64::from(read_u32(rsdp, 16)), b"RSDT");
+            let fadt = table(&placed, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
+            table(&placed, u64::from(read_u32(&rsdt, HEADER_LEN + 4)), b"TPM2");
+            table(&placed, u64::from(read_u32(&fadt, 40)), b"DSDT");
+            table(&placed, u64::from(read_u32(&fadt, 36)), b"FACS");
+            assert!(TABLES_AT + len <= PLACED_END);
+            // Nothing outside the two blobs is written.
+            assert!(ram[..RSDP_AT].iter().all(|byte| *byte == 0));
+            assert!(ram[RSDP_AT + RSDP_LEN..TABLES_AT]
+                .iter()
+                .all(|byte| *byte == 0));
+            assert!(ram[TABLES_AT + len..].iter().all(|byte| *byte == 0));
+            // RAM ending inside the window refuses before writing anything.
+            let mut short = vec![0u8; TABLES_AT + 16];
+            assert!(tables.place(&mut short).is_none());
+            assert!(short.iter().all(|byte| *byte == 0));
+        }
     }
 
     #[test]
     fn the_memory_window_starts_at_the_end_of_low_ram() {
-        assert!(Tables::new(0xfec0_0000, false, false).is_none());
-        assert!(Tables::new(usize::MAX, true, true).is_none());
+        assert!(Tables::new(0xfec0_0000, false, false, 1).is_none());
+        assert!(Tables::new(usize::MAX, true, true, 1).is_none());
         for low_end in [256 << 20, 2048 << 20, 3 << 30] {
-            assert!(Tables::new(low_end, true, true).is_some());
+            assert!(Tables::new(low_end, true, true, 1).is_some());
         }
     }
 }

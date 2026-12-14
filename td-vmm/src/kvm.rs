@@ -1,4 +1,4 @@
-//! Linux x86-64 KVM ABI. One thread owns the vCPU and every mapping.
+//! Linux x86-64 KVM ABI. Each vCPU thread owns its run mapping.
 use crate::{boot, invalid};
 use std::{
     fs::{File, OpenOptions},
@@ -205,7 +205,40 @@ fn reassert(vm: &File, [line, _]: [u32; 2]) -> io::Result<()> {
     set_irq(vm, [line, 1])
 }
 
-fn set_cpu(kvm: &File, cpu: &File, boot: &Boot) -> io::Result<()> {
+// One socket, one thread per core, densely numbered APIC IDs.
+fn topology(entry: &mut [u32; 10], id: u8, count: u8) {
+    let [leaf, index, _, eax, ebx, ecx, edx, _, _, _] = entry;
+    let width = u32::from(count).next_power_of_two().trailing_zeros();
+    let id = u32::from(id);
+    let count = u32::from(count);
+    match *leaf {
+        1 => {
+            *ebx = (*ebx & 0xffff) | (count << 16) | (id << 24);
+            *edx |= 1 << 28;
+        }
+        0x8000_001d if *eax & 31 != 0 => *eax &= 0x3fff,
+        4 if *eax & 31 != 0 => {
+            *eax = (*eax & 0x3fff) | ((count - 1) << 26);
+        }
+        0xb | 0x1f => {
+            (*eax, *ebx, *ecx) = match *index {
+                0 => (0, 1, 1 << 8),
+                1 => (width, count, (2 << 8) | 1),
+                n => (0, 0, n & 255),
+            };
+            *edx = id;
+        }
+        0x8000_0008 => *ecx = (*ecx & !0xf0ff) | (width << 12) | (count - 1),
+        0x8000_001e => {
+            *eax = id;
+            *ebx = id;
+            *ecx = 0;
+        }
+        _ => {}
+    }
+}
+
+fn set_cpu(kvm: &File, cpu: &File, boot: &Boot, id: u8, count: u8) -> io::Result<()> {
     #[repr(C)]
     struct CpuId {
         count: u32,
@@ -228,7 +261,11 @@ fn set_cpu(kvm: &File, cpu: &File, boot: &Boot) -> io::Result<()> {
     }
     // KVM's supported CPUID can carry the host processor's initial APIC ID.
     // OVMF compares it to the sole guest LAPIC's ID across its PEI/DXE handoff.
-    if matches!(boot, Boot::Ovmf(_)) {
+    if count > 1 {
+        for entry in supported.entries.iter_mut().take(supported.count as usize) {
+            topology(entry, id, count);
+        }
+    } else if matches!(boot, Boot::Ovmf(_)) {
         for [leaf, _, _, _, ebx, _, edx, _, _, _] in
             supported.entries.iter_mut().take(supported.count as usize)
         {
@@ -240,6 +277,10 @@ fn set_cpu(kvm: &File, cpu: &File, boot: &Boot) -> io::Result<()> {
         }
     }
     ioctl(cpu, KVM_SET_CPUID2, (&raw const supported) as usize)?;
+    if id != 0 {
+        // KVM starts application processors waiting for INIT/SIPI.
+        return Ok(());
+    }
     let Boot::Linux(entry) = boot else {
         // A newly created bootstrap vCPU is already at the x86 reset vector.
         return Ok(());
@@ -360,9 +401,13 @@ pub(super) fn execute(
     mut bus: crate::virtio::Bus,
     endpoints: crate::endpoint::Endpoints<'_>,
     mut tpm: Option<crate::tpm::Device>,
-    acpi: bool,
+    acpi: Option<u8>,
     legacy: Legacy,
 ) -> io::Result<()> {
+    let count = acpi.unwrap_or(1);
+    if !(1..=8).contains(&count) {
+        return Err(invalid("invalid CPU count"));
+    }
     let kvm = OpenOptions::new()
         .read(true)
         .write(true)
@@ -441,9 +486,20 @@ pub(super) fn execute(
     ioctl(&vm, KVM_CREATE_IRQCHIP, 0)?;
     let pit = [0u32; 16];
     ioctl(&vm, KVM_CREATE_PIT2, input::<KVM_CREATE_PIT2, _>(&pit))?;
-    let cpu = fresh(ioctl(&vm, KVM_CREATE_VCPU, 0)?)?;
-    set_cpu(&kvm, &cpu, &boot)?;
-    let mut run = Mapping::map(len, &cpu)?;
+
+    let mut cpus: [Option<File>; 8] = std::array::from_fn(|_| None);
+    for id in 0..count {
+        let slot = cpus
+            .get_mut(usize::from(id))
+            .ok_or_else(|| invalid("too many CPUs"))?;
+        let cpu = fresh(ioctl(&vm, KVM_CREATE_VCPU, usize::from(id))?)?;
+        set_cpu(&kvm, &cpu, &boot, id, count)?;
+        *slot = Some(cpu);
+    }
+    let mut cpus = cpus.into_iter().flatten();
+    let cpu = cpus
+        .next()
+        .ok_or_else(|| invalid("missing bootstrap CPU"))?;
 
     if let Some(path) = &endpoints.control {
         crate::listen_control(path, &crate::firmware::POWER)?;
@@ -492,22 +548,25 @@ pub(super) fn execute(
     // its ACPI tables in reserved RAM, when asked.
     let firmware = match &mut boot {
         Boot::Ovmf(crate::firmware::Image { vars, .. }) => Some((
-            crate::firmware::Platform::new(ram.0.len, bus.boot_order, tpm.take(), false)?,
+            crate::firmware::Platform::new(ram.0.len, bus.boot_order, tpm.take(), false, count)?,
             Some(vars),
         )),
         // main placed this boot's tables in RAM before registration.
-        Boot::Linux(_) if acpi => Some((
+        Boot::Linux(_) if acpi.is_some() => Some((
             crate::firmware::Platform::new(
                 ram.0.len,
                 None,
                 tpm.take(),
                 endpoints.control.is_some(),
+                count,
             )?,
             None,
         )),
         Boot::Linux(_) => None,
     };
+    let firmware = std::sync::Mutex::new(firmware);
     let shared = SharedBus {
+        multicore: count > 1,
         bus: std::sync::Mutex::new(bus),
         power: &crate::firmware::POWER,
         serial: legacy.serial,
@@ -604,15 +663,25 @@ pub(super) fn execute(
                 }
             })?;
         }
-        run_cpu(
-            &cpu,
-            &vm,
-            &mut run,
-            mem,
-            &shared,
-            firmware,
-            display.as_mut(),
-        )
+        let (vm, shared, firmware) = (&vm, &shared, &firmware);
+        // Serialize setup and entry failures with any exit already in progress.
+        let finish = |result| -> ! {
+            let _guard = firmware.lock().unwrap_or_else(|e| e.into_inner());
+            end_machine(result)
+        };
+        for ap in cpus {
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                finish(run_cpu(ap, vm, len, mem, shared, firmware, None))
+            });
+            if let Err(error) = spawned {
+                finish(Err(error));
+            }
+        }
+        let result = run_cpu(cpu, vm, len, mem, shared, firmware, display.as_mut());
+        if count > 1 {
+            finish(result);
+        }
+        result
     })
 }
 
@@ -632,8 +701,9 @@ impl Drop for StopReceivers<'_> {
 }
 
 struct SharedBus {
+    multicore: bool,
     serial: crate::serial::Port,
-    /// Taken only on the vCPU thread, for a port 0x70 or 0x71 access.
+    /// Shared across vCPUs for port 0x70 and 0x71 accesses.
     clock: std::sync::Mutex<crate::rtc::Clock>,
     keyboard: Option<crate::keyboard::Keyboard>,
     bus: std::sync::Mutex<crate::virtio::Bus>,
@@ -792,184 +862,128 @@ impl SharedBus {
     }
 }
 
+// A peer can be inside KVM_RUN indefinitely, even before its first SIPI.
+// Power off the whole machine together while all mappings are still live.
+fn end_machine(result: io::Result<()>) -> ! {
+    if let Err(error) = result {
+        eprintln!("td-vmm: {error}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+type Platform<'a> = Option<(
+    crate::firmware::Platform,
+    Option<&'a mut crate::firmware::Flash>,
+)>;
+
 fn run_cpu(
+    cpu: File,
+    vm: &File,
+    len: usize,
+    mem: &File,
+    shared: &SharedBus,
+    devices: &std::sync::Mutex<Platform<'_>>,
+    mut display: Option<&mut FirmwareDisplay>,
+) -> io::Result<()> {
+    let mut run = Mapping::map(len, &cpu)?;
+    loop {
+        match enter(&cpu) {
+            // A secondary processor can return EAGAIN while awaiting SIPI.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            result => result?,
+        };
+        let mut guard = devices
+            .lock()
+            .map_err(|_| invalid("platform lock poisoned"))?;
+        let result = match handle_exit(
+            &cpu,
+            vm,
+            &mut run,
+            mem,
+            shared,
+            &mut guard,
+            display.as_deref_mut(),
+        ) {
+            Ok(false) => continue,
+            Ok(true) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if shared.multicore {
+            // Commit the terminal exit before another vCPU can service I/O.
+            end_machine(result);
+        }
+        return result;
+    }
+}
+
+fn handle_exit(
     cpu: &File,
     vm: &File,
     run: &mut Mapping,
     mem: &File,
     shared: &SharedBus,
-    mut firmware: Option<(
-        crate::firmware::Platform,
-        Option<&mut crate::firmware::Flash>,
-    )>,
+    firmware: &mut Platform<'_>,
     mut display: Option<&mut FirmwareDisplay>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut console = io::stdout().lock();
-    loop {
-        match enter(cpu) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        let map = run.bytes();
-        match u32::from_le_bytes(field(map, 8)?) {
-            2 => {
-                let [direction, width] = field(map, 32)?;
-                let port = u16::from_le_bytes(field(map, 34)?);
-                let count = u32::from_le_bytes(field(map, 36)?) as usize;
-                let offset = usize::try_from(u64::from_le_bytes(field(map, 40)?))
-                    .map_err(|_| invalid("bad I/O offset"))?;
-                if !matches!(width, 1 | 2 | 4) || direction > 1 {
-                    return Err(invalid("bad KVM I/O exit"));
-                }
-                let size = count
-                    .checked_mul(usize::from(width))
-                    .ok_or_else(|| invalid("bad I/O count"))?;
-                let data = map
-                    .get_mut(offset..)
-                    .and_then(|b| b.get_mut(..size))
-                    .ok_or_else(|| invalid("bad I/O range"))?;
-                for word in data.chunks_exact_mut(usize::from(width)) {
-                    if direction == 0 {
-                        word.fill(0xff);
-                    }
-                    {
-                        let mut bus = crate::virtio::wait_for_storage(
-                            shared.lock()?,
-                            &shared.storage_changed,
-                            port,
-                            direction == 0,
-                        )?;
-                        let pending = bus.pending();
-                        let before = bus.irq();
-                        let sources = bus.sources();
-                        let deadline = bus.sound_deadline();
-                        let slot_irq = bus.slot_irq();
-                        bus.port(port, word, direction == 0, mem)?;
-                        if slot_irq != bus.slot_irq() {
-                            set_irq(vm, bus.slot_irq())?;
-                        }
-                        if deadline != bus.sound_deadline() {
-                            shared.sound_changed.notify_one();
-                        }
-                        if let Some(display) = display.as_deref_mut() {
-                            if let Some(offset) = bus.display_config(port) {
-                                display.card.config(offset, word, direction == 0);
-                                if direction == 1 {
-                                    display.update_mapping(vm)?;
-                                }
-                            } else {
-                                display.card.port(port, word, direction == 0);
-                            }
-                        }
-                        let irq = bus.irq();
-                        if irq != before {
-                            set_irq(vm, irq)?;
-                        } else if crate::virtio::reedge(sources, bus.sources()) {
-                            reassert(vm, irq)?;
-                        }
-                        if pending {
-                            shared.consumed.notify_one();
-                        }
-                        if bus.disk_kicked() {
-                            shared.storage_changed.notify_all();
-                        }
-                    }
-                    if let Some((platform, _)) = &mut firmware {
-                        platform.port(port, word, direction == 0);
-                        // ACPI soft-off ends the machine as a reset does.
-                        if platform.powered_off() {
-                            return console.flush();
-                        }
-                    }
-                    if let [value] = word {
-                        match port {
-                            0x3f8..=0x3ff => {
-                                shared.serial.port(
-                                    port,
-                                    direction == 0,
-                                    value,
-                                    &mut console,
-                                    |level| set_irq(vm, [4, u32::from(level)]),
-                                )?;
-                                // Each transmitted byte reaches standard
-                                // output at once: a prompt ends no line.
-                                if direction == 1 {
-                                    console.flush()?;
-                                }
-                                // A power cut lands here, before the guest
-                                // runs one more instruction: what it wrote
-                                // is already on the image and the TPM state.
-                                if shared.serial.cut()? {
-                                    console.flush()?;
-                                    eprintln!("td-vmm: power cut at the console line");
-                                    std::process::exit(crate::serial::CUT_EXIT);
-                                }
-                            }
-                            0x2f8..=0x2ff => {
-                                shared.serial.side(port, direction == 0, value, |level| {
-                                    set_irq(vm, [3, u32::from(level)])
-                                })?;
-                            }
-                            0x70 | 0x71 => {
-                                let mut clock = shared
-                                    .clock
-                                    .lock()
-                                    .map_err(|_| invalid("real-time clock lock poisoned"))?;
-                                match (port, direction) {
-                                    (0x70, 1) => clock.select(*value),
-                                    // Only firmware, which has the flash, reads memory sizing.
-                                    (0x71, 0) => {
-                                        let index = clock.selected();
-                                        *value = firmware
-                                            .as_ref()
-                                            .and_then(|(p, flash)| {
-                                                flash.as_ref().and(p.memory_cmos(index))
-                                            })
-                                            .unwrap_or_else(|| clock.read());
-                                    }
-                                    (0x71, _) => clock.write(*value),
-                                    _ => {}
-                                }
-                            }
-                            0x64 if direction == 1 && *value == 0xfe => return console.flush(),
-                            0x60 | 0x64 => {
-                                if let Some(keys) = &shared.keyboard {
-                                    keys.port(port, direction == 0, value, |level| {
-                                        set_irq(vm, [1, u32::from(level)])
-                                    })?;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+    let map = run.bytes();
+    match u32::from_le_bytes(field(map, 8)?) {
+        2 => {
+            let [direction, width] = field(map, 32)?;
+            let port = u16::from_le_bytes(field(map, 34)?);
+            let count = u32::from_le_bytes(field(map, 36)?) as usize;
+            let offset = usize::try_from(u64::from_le_bytes(field(map, 40)?))
+                .map_err(|_| invalid("bad I/O offset"))?;
+            if !matches!(width, 1 | 2 | 4) || direction > 1 {
+                return Err(invalid("bad KVM I/O exit"));
             }
-            6 => {
-                let addr = u64::from_le_bytes(field(map, 32)?);
-                let len = u32::from_le_bytes(field(map, 48)?) as usize;
-                let [write] = field(map, 52)?;
-                let data = map
-                    .get_mut(40..48)
-                    .and_then(|s| s.get_mut(..len))
-                    .ok_or_else(|| invalid("invalid MMIO size"))?;
-                if write == 0 {
-                    data.fill(0xff);
+            let size = count
+                .checked_mul(usize::from(width))
+                .ok_or_else(|| invalid("bad I/O count"))?;
+            let data = map
+                .get_mut(offset..)
+                .and_then(|b| b.get_mut(..size))
+                .ok_or_else(|| invalid("bad I/O range"))?;
+            for word in data.chunks_exact_mut(usize::from(width)) {
+                if direction == 0 {
+                    word.fill(0xff);
                 }
                 {
-                    let mut bus = shared.lock()?;
+                    let mut bus = crate::virtio::wait_for_storage(
+                        shared.lock()?,
+                        &shared.storage_changed,
+                        port,
+                        direction == 0,
+                    )?;
+                    let pending = bus.pending();
                     let before = bus.irq();
                     let sources = bus.sources();
                     let deadline = bus.sound_deadline();
-                    bus.sound_access(addr, data, write != 0, mem)?;
-                    bus.storage_access(addr, data, write != 0, mem)?;
-                    if let Some(pointer) = &mut bus.pointer {
-                        pointer.access(addr, data, write != 0, mem)?;
-                        if write != 0 {
-                            shared.pointer_changed.notify_one();
-                        }
+                    let slot_irq = bus.slot_irq();
+                    bus.port(port, word, direction == 0, mem)?;
+                    if slot_irq != bus.slot_irq() {
+                        set_irq(vm, bus.slot_irq())?;
                     }
-                    if bus.sound_deadline() != deadline {
+                    if deadline != bus.sound_deadline() {
                         shared.sound_changed.notify_one();
+                    }
+                    if let Some(display) = display.as_deref_mut() {
+                        if let Some(offset) = bus.display_config(port) {
+                            display.card.config(offset, word, direction == 0);
+                            if direction == 1 {
+                                display.update_mapping(vm)?;
+                            }
+                        } else {
+                            display.card.port(port, word, direction == 0);
+                        }
                     }
                     let irq = bus.irq();
                     if irq != before {
@@ -977,35 +991,147 @@ fn run_cpu(
                     } else if crate::virtio::reedge(sources, bus.sources()) {
                         reassert(vm, irq)?;
                     }
-                }
-                if let Some((platform, vars)) = &mut firmware {
-                    if let Some(vars) = vars {
-                        vars.access(addr, data, write != 0);
+                    if pending {
+                        shared.consumed.notify_one();
                     }
-                    platform.mmio(addr, data, write != 0)?;
+                    if bus.disk_kicked() {
+                        shared.storage_changed.notify_all();
+                    }
                 }
-            }
-            8 => return Err(invalid("KVM guest shutdown (possible triple fault)")),
-            reason => {
-                eprintln!("td-vmm: KVM exit {reason}");
-                return Err(invalid("unhandled KVM exit"));
+                if let Some((platform, _)) = firmware {
+                    platform.port(port, word, direction == 0);
+                    // ACPI soft-off ends the machine as a reset does.
+                    if platform.powered_off() {
+                        return console.flush().map(|()| true);
+                    }
+                }
+                if let [value] = word {
+                    match port {
+                        0x3f8..=0x3ff => {
+                            shared.serial.port(
+                                port,
+                                direction == 0,
+                                value,
+                                &mut console,
+                                |level| set_irq(vm, [4, u32::from(level)]),
+                            )?;
+                            // Each transmitted byte reaches standard
+                            // output at once: a prompt ends no line.
+                            if direction == 1 {
+                                console.flush()?;
+                            }
+                            // A power cut lands here, before the guest
+                            // runs one more instruction: what it wrote
+                            // is already on the image and the TPM state.
+                            if shared.serial.cut()? {
+                                console.flush()?;
+                                eprintln!("td-vmm: power cut at the console line");
+                                std::process::exit(crate::serial::CUT_EXIT);
+                            }
+                        }
+                        0x2f8..=0x2ff => {
+                            shared.serial.side(port, direction == 0, value, |level| {
+                                set_irq(vm, [3, u32::from(level)])
+                            })?;
+                        }
+                        0x70 | 0x71 => {
+                            let mut clock = shared
+                                .clock
+                                .lock()
+                                .map_err(|_| invalid("real-time clock lock poisoned"))?;
+                            match (port, direction) {
+                                (0x70, 1) => clock.select(*value),
+                                // Only firmware, which has the flash, reads memory sizing.
+                                (0x71, 0) => {
+                                    let index = clock.selected();
+                                    *value = firmware
+                                        .as_ref()
+                                        .and_then(|(p, flash)| {
+                                            flash.as_ref().and(p.memory_cmos(index))
+                                        })
+                                        .unwrap_or_else(|| clock.read());
+                                }
+                                (0x71, _) => clock.write(*value),
+                                _ => {}
+                            }
+                        }
+                        0x64 if direction == 1 && *value == 0xfe => {
+                            return console.flush().map(|()| true)
+                        }
+                        0x60 | 0x64 => {
+                            if let Some(keys) = &shared.keyboard {
+                                keys.port(port, direction == 0, value, |level| {
+                                    set_irq(vm, [1, u32::from(level)])
+                                })?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
-        // S3: the machine waits for its wake, then resumes where firmware
-        // would hand over, at the guest's real-mode waking vector.
-        if let Some((platform, _)) = &mut firmware {
-            if platform.take_suspend() {
-                console.flush()?;
-                // The host's record that the guest made its last port
-                // write before sleeping, as a QEMU monitor's run state would
-                // say; printed too when a kept wake means it never parks.
-                let _ = writeln!(io::stderr(), "td-vmm: suspended to RAM");
-                shared.power.suspend_until_woken()?;
-                platform.resumed();
-                resume_real_mode(cpu, run, mem)?;
+        6 => {
+            let addr = u64::from_le_bytes(field(map, 32)?);
+            let len = u32::from_le_bytes(field(map, 48)?) as usize;
+            let [write] = field(map, 52)?;
+            let data = map
+                .get_mut(40..48)
+                .and_then(|s| s.get_mut(..len))
+                .ok_or_else(|| invalid("invalid MMIO size"))?;
+            if write == 0 {
+                data.fill(0xff);
             }
+            {
+                let mut bus = shared.lock()?;
+                let before = bus.irq();
+                let sources = bus.sources();
+                let deadline = bus.sound_deadline();
+                bus.sound_access(addr, data, write != 0, mem)?;
+                bus.storage_access(addr, data, write != 0, mem)?;
+                if let Some(pointer) = &mut bus.pointer {
+                    pointer.access(addr, data, write != 0, mem)?;
+                    if write != 0 {
+                        shared.pointer_changed.notify_one();
+                    }
+                }
+                if bus.sound_deadline() != deadline {
+                    shared.sound_changed.notify_one();
+                }
+                let irq = bus.irq();
+                if irq != before {
+                    set_irq(vm, irq)?;
+                } else if crate::virtio::reedge(sources, bus.sources()) {
+                    reassert(vm, irq)?;
+                }
+            }
+            if let Some((platform, vars)) = firmware {
+                if let Some(vars) = vars {
+                    vars.access(addr, data, write != 0);
+                }
+                platform.mmio(addr, data, write != 0)?;
+            }
+        }
+        8 => return Err(invalid("KVM guest shutdown (possible triple fault)")),
+        reason => {
+            eprintln!("td-vmm: KVM exit {reason}");
+            return Err(invalid("unhandled KVM exit"));
         }
     }
+    // S3: the machine waits for its wake, then resumes where firmware
+    // would hand over, at the guest's real-mode waking vector.
+    if let Some((platform, _)) = firmware {
+        if platform.take_suspend() {
+            console.flush()?;
+            // The host's record that the guest made its last port
+            // write before sleeping, as a QEMU monitor's run state would
+            // say; printed too when a kept wake means it never parks.
+            let _ = writeln!(io::stderr(), "td-vmm: suspended to RAM");
+            shared.power.suspend_until_woken()?;
+            platform.resumed();
+            resume_real_mode(cpu, run, mem)?;
+        }
+    }
+    Ok(false)
 }
 
 impl Segment {
@@ -1100,4 +1226,56 @@ fn field<const N: usize>(bytes: &[u8], start: usize) -> io::Result<[u8; N]> {
         .and_then(|b| b.get(..N))
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| invalid("short KVM run mapping"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topology_uses_guest_apic_ids_and_one_thread_per_core() {
+        for count in 2u8..=8 {
+            for id in 0..count {
+                let leaf = |function, index| {
+                    let eax = if matches!(function, 4 | 0x8000_001d) {
+                        0xffff_c001
+                    } else {
+                        1
+                    };
+                    let ecx = if function == 0x8000_0008 {
+                        0x0001_f0ff
+                    } else {
+                        0
+                    };
+                    let mut entry = [function, index, 0, eax, u32::MAX, ecx, 0, 0, 0, 0];
+                    topology(&mut entry, id, count);
+                    [entry[3], entry[4], entry[5], entry[6]]
+                };
+                let width = u32::from(count).next_power_of_two().trailing_zeros();
+                let id = u32::from(id);
+                let count = u32::from(count);
+                assert_eq!(
+                    leaf(1, 0),
+                    [1, (id << 24) | (count << 16) | 0xffff, 0, 1 << 28]
+                );
+                for number in [0xb, 0x1f] {
+                    assert_eq!(leaf(number, 0), [0, 1, 0x100, id]);
+                    assert_eq!(leaf(number, 1), [width, count, 0x201, id]);
+                    assert_eq!(leaf(number, 2), [0, 0, 2, id]);
+                }
+                assert_eq!(leaf(4, 0)[0], ((count - 1) << 26) | 1);
+                assert_eq!(leaf(0x8000_001d, 0)[0], 1);
+                for cache in [4, 0x8000_001d] {
+                    let mut end = [cache, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                    topology(&mut end, id as u8, count as u8);
+                    assert_eq!(end[3], 0);
+                }
+                assert_eq!(
+                    leaf(0x8000_0008, 0)[2],
+                    0x10000 | (width << 12) | (count - 1)
+                );
+                assert_eq!(leaf(0x8000_001e, 0), [id, id, 0, 0]);
+            }
+        }
+    }
 }

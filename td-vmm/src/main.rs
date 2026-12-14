@@ -104,11 +104,15 @@ fn guest_bytes(mib: &str) -> Option<usize> {
         .map(|n| n << 20)
 }
 
+fn cpu_count(text: &str) -> Option<u8> {
+    text.parse().ok().filter(|n| (1..=8).contains(n))
+}
+
 fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -131,6 +135,7 @@ fn run() -> io::Result<()> {
     let mut pointer = None;
     let mut keyboard = None;
     let mut serial_input = None;
+    let mut cpus = None;
     let mut memory_bytes = None;
     let mut tpm_state = None;
     let mut side_serial = None;
@@ -247,6 +252,8 @@ fn run() -> io::Result<()> {
             cut = Some(serial::Cut::new(path.as_bytes()).ok_or_else(usage)?);
         } else if flag == "--rtc-base" && rtc_base.is_none() {
             rtc_base = Some(path.to_str().and_then(rtc_time).ok_or_else(usage)?);
+        } else if flag == "--cpus" && cpus.is_none() {
+            cpus = Some(path.to_str().and_then(cpu_count).ok_or_else(usage)?);
         } else if flag == "--memory-mib" && memory_bytes.is_none() {
             memory_bytes = Some(path.to_str().and_then(guest_bytes).ok_or_else(usage)?);
         } else {
@@ -284,6 +291,12 @@ fn run() -> io::Result<()> {
     if ovmf && (cloud.is_some() || !has_medium) {
         return Err(invalid(
             "OVMF requires a boot medium and does not accept --cloud",
+        ));
+    }
+    let cpus = cpus.unwrap_or(1);
+    if cpus > 1 && (!acpi || control.is_some() || cut.is_some()) {
+        return Err(invalid(
+            "multiple CPUs require a direct --acpi boot without --control or --cut-at",
         ));
     }
     let bytes = memory_bytes.unwrap_or(256 << 20);
@@ -363,6 +376,7 @@ fn run() -> io::Result<()> {
             bytes.min(boot::LOW_LIMIT),
             tpm_state.is_some(),
             control.is_some(),
+            cpus,
         )
         .and_then(|tables| tables.place(memory.bytes()))
         .ok_or_else(|| invalid("ACPI tables do not fit the direct-boot window"))?;
@@ -388,7 +402,7 @@ fn run() -> io::Result<()> {
             pointer: endpoint(&pointer)?,
         },
         tpm,
-        acpi,
+        acpi.then_some(cpus),
         kvm::Legacy {
             serial: serial::Port::new(side_serial, cut),
             clock: rtc::Clock::new(rtc_base),
@@ -469,6 +483,16 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_counts_fit_the_machine() {
+        for count in 1..=8 {
+            assert_eq!(cpu_count(&count.to_string()), Some(count));
+        }
+        for invalid in ["0", "9", "256", "-1", "1.5", ""] {
+            assert_eq!(cpu_count(invalid), None);
+        }
+    }
 
     #[test]
     fn guest_memory_is_bounded_before_conversion_to_bytes() {

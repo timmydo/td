@@ -32,14 +32,23 @@ relocating the BAR removes the old slot before a new one is registered.
 The video mapping also outlives the VM. The VMX identity map is at
 0xff7fc000 and the three TSS pages start at 0xff7fd000, below either
 supported ROM. The monitor drives COM1 IRQ 4, the optional COM2 side
-port's IRQ 3 from the vCPU thread, and the shared virtio
+port's IRQ 3 on serialized vCPU exits, and the shared virtio
 interrupt on IRQ 11. Under the bus lock, the playback clock reads
 bounded descriptor and sample ranges through the RAM file, publishes the
 used entry, then tests interrupt suppression and updates IRQ 11. The
 clock only borrows file descriptors. The registered mapping and the vCPU
-descriptor remain on the vCPU thread. The optional pointer receiver
+descriptors have separate owners. The creating thread keeps the RAM
+mapping and creates all vCPUs after CREATE_IRQCHIP. CREATE_VCPU
+takes dense IDs from zero up to the requested count minus one, with
+at most eight entries. Each vCPU descriptor moves to its sole run
+thread. That thread maps its own run page and borrows it only between
+synchronous entries. The VM and RAM outlive every run. Multicore
+shutdown ends the process with the mappings live, since a peer may
+remain halted in KVM. Each CPU holds the shared platform lock across
+a terminal exit and process termination. CPU startup and entry failures
+take the same lock before terminating. The optional pointer receiver
 writes complete virtio-input events into bounds-checked guest buffers
-through the RAM file under that same lock. It borrows the VM descriptor
+through the RAM file under the bus lock. It borrows the VM descriptor
 for IRQ 11 and never receives the vCPU. The storage worker serves a
 notified virtio disk queue: under the bus lock it copies the queue's
 ring and cursor and duplicates the disk's descriptor, then reads
@@ -47,8 +56,8 @@ descriptors, transfers sectors and writes used entries through the RAM
 file's positioned I/O with the lock released, and under the lock again
 stores the cursor and drives IRQ 11 through the borrowed VM descriptor.
 It never receives the vCPU or the registered mapping, and takes a queue
-only while the driver is ready and bus mastering is on. The vCPU thread
-waits, releasing the lock, before a reset or queue move of a disk the
+only while the driver is ready and bus mastering is on. A vCPU
+waits, releasing the bus lock, before a reset or queue move of a disk the
 worker is serving and before a write to that disk's PCI command
 register. The optional PCIe slot receiver
 updates slot presence and drives IRQ 10 under the bus lock. It has no

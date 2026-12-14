@@ -179,7 +179,7 @@ pub(super) struct Port {
     uart: std::sync::Mutex<Uart>,
     space: std::sync::Condvar,
     /// COM2, present only as the caller's side file: transmit only, and
-    /// reached only from the vCPU thread.
+    /// reached only during serialized vCPU exits.
     side: std::sync::Mutex<Option<(Uart, std::fs::File)>>,
     /// The COM1 line to cut power on, matched under the COM1 lock.
     cut: std::sync::Mutex<Option<Cut>>,
