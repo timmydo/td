@@ -327,12 +327,16 @@ For a path, walk from the commit through the selected trees to a blob.
 For an ID, look it up directly in the snapshot index. Verify each
 object ID and type before use. Share the packed byte, inflation, block
 and reconstructed byte limits across these lookups, charging repeated
-delta bases each time they are decoded. Within one reader, retain at
-most one verified tree per level for the first eight levels, each
+delta bases each time they are decoded. During an indexed delta walk,
+alternate two buffers for the base and next hash input. Verify every
+intermediate ID before using its body and copy out only the requested
+body so that the caller retains no ancestor buffers.
+Within one reader, retain at most one verified tree per level for
+the first eight levels, each
 with at most 256 KiB of buffer capacity. Match by object ID and
 charge the tree size against reconstructed bytes on every reuse.
-Write each file only after its
-lookup succeeds. A batch validates all path arguments before opening
+Write each file only after its lookup succeeds. A batch validates
+all path arguments before opening
 the repository. A batch of IDs checks every spelling against the
 repository format before loading the pack. Both share one verification,
 index and work budget across all lookups. Limit total blob output

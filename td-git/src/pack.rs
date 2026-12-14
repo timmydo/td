@@ -451,24 +451,14 @@ fn copy_field(input: &mut &[u8], flags: u8, width: u32) -> Result<usize, Error> 
     Ok(value)
 }
 
-fn apply(
-    admission: &impl Reservations,
-    input: &[u8],
-    base: &[u8],
-    available: usize,
-) -> Result<Vec<u8>, Error> {
-    reconstruct(admission, input, base, available, None).map(|(body, _)| body)
-}
-
-// Indexed reads return a raw body. Verification can build the hash
-// input directly and lend just the body to the graph and child deltas.
 fn reconstruct(
     admission: &impl Reservations,
     mut input: &[u8],
     base: &[u8],
     available: usize,
-    header: Option<Kind>,
-) -> Result<(Vec<u8>, usize), Error> {
+    kind: Kind,
+    out: &mut Vec<u8>,
+) -> Result<usize, Error> {
     // Git patch-delta rejects instruction streams shorter than four bytes.
     if input.len() < 4 {
         return Err(Error::Delta);
@@ -484,17 +474,12 @@ fn reconstruct(
     }
     // Check the entire delta before reserving its advertised result.
     segments(input, base, len, |_| Ok(()))?;
-    let mut out = Vec::new();
-    if let Some(kind) = header {
-        begin_object(admission, &mut out, kind, len)?;
-    } else {
-        td_alloc::reserve_vec_exact(admission, &mut out, len)?;
-    }
+    begin_object(admission, out, kind, len)?;
     let start = out.len();
     segments(input, base, len, |data| {
-        extend_from_slice_in(admission, &mut out, data).map_err(Error::from)
+        extend_from_slice_in(admission, out, data).map_err(Error::from)
     })?;
-    Ok((out, start))
+    Ok(start)
 }
 
 fn segments(
@@ -587,16 +572,16 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
         } else {
             &mut self.remaining
         };
-        let result;
+        let mut result = Vec::new();
         let (id, data) = if let Some(base) = parent {
             let left = usize::try_from(*remaining).unwrap_or(usize::MAX);
-            let start;
-            (result, start) = reconstruct(
+            let start = reconstruct(
                 self.admission,
                 &item.data,
                 base,
                 available.min(left),
-                Some(kind),
+                kind,
+                &mut result,
             )?;
             let data = result.get(start..).ok_or(Error::Delta)?;
             available -= data.len();
@@ -1006,6 +991,17 @@ mod tests {
             _ => 9,
         };
         Id::Sha1([marker; 20])
+    }
+
+    fn apply(
+        admission: &Alloc,
+        input: &[u8],
+        base: &[u8],
+        available: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let mut bytes = Vec::new();
+        let start = reconstruct(admission, input, base, available, Kind::Blob, &mut bytes)?;
+        Ok(bytes.get(start..).unwrap().to_vec())
     }
 
     pub(super) fn mixed() -> Vec<u8> {
@@ -1643,6 +1639,90 @@ mod tests {
             );
             assert_eq!(TIP.index_pack(&a, &extra, digest), Err(Error::Unreachable));
         }
+    }
+
+    #[test]
+    fn indexed_delta_walk_reuses_buffers_and_returns_only_the_last_body() {
+        use core::cell::Cell;
+        struct Count(Cell<usize>);
+        impl Reservations for Count {
+            fn admit_allocation(&self) -> Result<(), td_alloc::Error> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        let a = Alloc::UNLIMITED;
+        let mut data = Vec::new();
+        whole(&mut data, 1, &[1; 64]);
+        let mut previous = 0;
+        for n in 2..=5 {
+            let offset = data.len();
+            data.extend([0x66, (offset - previous) as u8]);
+            data.extend(stream(&[if n == 2 { 64 } else { 2 }, 2, 0x90, 1, 1, n]));
+            previous = offset;
+        }
+        let full = pack(5, &data);
+        let digest = |_: Format, bytes: &[u8]| {
+            let n = if bytes.starts_with(b"commit ") {
+                *bytes.last().unwrap()
+            } else {
+                9
+            };
+            Id::Sha1([n; 20])
+        };
+        let rows = TIP.verify_pack(&a, &full, digest).unwrap();
+        let bytes = TIP.encode_index(&a, &full, digest, &rows).unwrap();
+        let index = Index::open(
+            &a,
+            TIP,
+            &bytes,
+            full.first_chunk().unwrap(),
+            full.len(),
+            full.last_chunk::<20>().unwrap(),
+            digest,
+        )
+        .unwrap();
+        let count = Count(Cell::new(0));
+        let hashes = Cell::new(0u8);
+        let walk = |bad| {
+            hashes.set(0);
+            index.lookup(
+                &count,
+                Id::Sha1([5; 20]),
+                |offset, dst| {
+                    dst.copy_from_slice(full.get(offset..offset + dst.len()).unwrap());
+                    Ok(())
+                },
+                |format, bytes| {
+                    let n = hashes.get() + 1;
+                    hashes.set(n);
+                    if n == 1 {
+                        assert_eq!(bytes.strip_prefix(b"commit 64\0").unwrap(), &[1; 64]);
+                    } else {
+                        assert_eq!(bytes.strip_prefix(b"commit 2\0").unwrap(), &[1, n]);
+                    }
+                    let id = digest(format, bytes);
+                    if id == Id::Sha1([1; 20]) {
+                        count.0.set(0);
+                    }
+                    if id == Id::Sha1([bad; 20]) {
+                        Id::Sha1([0; 20])
+                    } else {
+                        id
+                    }
+                },
+            )
+        };
+        for bad in 1..=5 {
+            assert_eq!(walk(bad), Err(Error::Checksum));
+            assert_eq!(hashes.get(), bad);
+        }
+        let body = walk(0).unwrap().1;
+        assert_eq!(hashes.get(), 5);
+        assert_eq!(body, [1, 5]);
+        assert_eq!(body.capacity(), 2);
+        // Both buffers fit every delta. Only the returned bytes need storage.
+        assert_eq!(count.0.get(), 1);
     }
 
     #[test]

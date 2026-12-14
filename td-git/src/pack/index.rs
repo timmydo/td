@@ -498,7 +498,7 @@ trait Directory {
         let mut wanted = Some(id);
         let mut deltas = Vec::new();
         let mut scratch = Vec::new();
-        let (kind, mut body, mut expected) = loop {
+        let (kind, mut body, expected) = loop {
             let (record, end) = self.extent(offset)?;
             if wanted.is_some_and(|id| id != record.id) {
                 return Err(Error::Index);
@@ -531,20 +531,40 @@ trait Directory {
             }
             push_in(admission, &mut deltas, (record.id, data))?;
         };
+        work.charge(body.len())?;
+        if identify(admission, &mut scratch, self.format(), hash, kind, &body)? != expected {
+            return Err(Error::Checksum);
+        }
+        if deltas.is_empty() {
+            return Ok((kind, body));
+        }
         let mut available = MAX_CHAIN_BYTES;
-        loop {
-            work.charge(body.len())?;
-            if identify(admission, &mut scratch, self.format(), hash, kind, &body)? != expected {
+        // The whole base has no header. Subsequent bases occupy
+        // alternating hash inputs, with their headers skipped.
+        let mut start = 0;
+        while let Some((target, program)) = deltas.pop() {
+            let left = usize::try_from(work.remaining).unwrap_or(usize::MAX);
+            let base = body.get(start..).ok_or(Error::Delta)?;
+            start = reconstruct(
+                admission,
+                &program,
+                base,
+                available.min(left),
+                kind,
+                &mut scratch,
+            )?;
+            let len = scratch.len().checked_sub(start).ok_or(Error::Delta)?;
+            work.charge(len)?;
+            available -= len;
+            if hash(self.format(), &scratch) != target {
                 return Err(Error::Checksum);
             }
-            let Some((target, program)) = deltas.pop() else {
-                return Ok((kind, body));
-            };
-            expected = target;
-            let left = usize::try_from(work.remaining).unwrap_or(usize::MAX);
-            body = apply(admission, &program, &body, available.min(left))?;
-            available -= body.len();
+            core::mem::swap(&mut body, &mut scratch);
         }
+        // A small result must not retain a large ancestor's capacity.
+        drop(scratch);
+        let data = body.get(start..).ok_or(Error::Delta)?;
+        Ok((kind, td_alloc::copy_vec(admission, data)?))
     }
 }
 
