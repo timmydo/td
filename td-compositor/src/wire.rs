@@ -194,72 +194,113 @@ impl<'a> Cursor<'a> {
     }
 }
 
-pub struct Builder {
+/// Encode directly into the outgoing message, leaving room for its header.
+/// A failed write poisons the builder so a partial message cannot be sent.
+pub struct Builder<'a> {
+    admission: &'a (dyn Reservations + Sync),
     bytes: Vec<u8>,
+    failure: Option<&'static str>,
 }
 
-impl Default for Builder {
+impl Default for Builder<'_> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Builder {
-    pub fn new() -> Builder {
-        Builder { bytes: Vec::new() }
+impl<'a> Builder<'a> {
+    pub fn new() -> Self {
+        Self::new_in(&ADMISSION)
     }
 
+    pub fn new_in(admission: &'a (dyn Reservations + Sync)) -> Self {
+        Self {
+            admission,
+            bytes: Vec::new(),
+            failure: None,
+        }
+    }
+
+    // A field is admitted whole, including its padding. Only the first
+    // field has to account for the header.
+    fn field(&mut self, size: usize) -> Result<&mut [u8], &'static str> {
+        if let Some(reason) = self.failure {
+            return Err(reason);
+        }
+        let start = self.bytes.len().max(HEADER_SIZE);
+        let Some(end) = start.checked_add(size).filter(|&end| end <= MAX_MESSAGE) else {
+            self.failure = Some("Wayland event is too large");
+            return Err("Wayland event is too large");
+        };
+        let growth = end - self.bytes.len();
+        if allocation::reserve_vec(self.admission, &mut self.bytes, growth).is_err()
+            || allocation::resize_in(self.admission, &mut self.bytes, end, 0).is_err()
+        {
+            self.failure = Some("");
+            return Err("");
+        }
+        self.bytes.get_mut(start..).ok_or("")
+    }
+
+    /// Word writes report any storage refusal at message completion.
     pub fn u32(&mut self, value: u32) {
-        self.bytes.extend_from_slice(&value.to_ne_bytes());
+        if let Ok(word) = self.field(4) {
+            word.copy_from_slice(&value.to_ne_bytes());
+        }
     }
 
     pub fn i32(&mut self, value: i32) {
-        self.bytes.extend_from_slice(&value.to_ne_bytes());
+        self.u32(value as u32);
     }
 
     pub fn string(&mut self, value: &str) -> Result<(), String> {
-        let length = value
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| "Wayland string length overflow".to_string())?;
-        self.u32(u32::try_from(length).map_err(|_| "Wayland string is too long".to_string())?);
-        self.bytes.extend_from_slice(value.as_bytes());
-        self.bytes.push(0);
-        while !self.bytes.len().is_multiple_of(4) {
-            self.bytes.push(0);
-        }
-        Ok(())
+        self.sequence(value.as_bytes(), true)
     }
 
     pub fn array(&mut self, value: &[u8]) -> Result<(), String> {
-        self.u32(u32::try_from(value.len()).map_err(|_| "Wayland array is too long".to_string())?);
-        self.bytes.extend_from_slice(value);
-        while !self.bytes.len().is_multiple_of(4) {
-            self.bytes.push(0);
-        }
+        self.sequence(value, false)
+    }
+
+    fn sequence(&mut self, value: &[u8], terminated: bool) -> Result<(), String> {
+        let admission = self.admission;
+        // Slice lengths fit isize. Zero initialization supplies both the
+        // optional terminator and any trailing alignment bytes.
+        let len = value.len() + usize::from(terminated);
+        let field = self
+            .field(4 + len.next_multiple_of(4))
+            .map_err(|why| allocation::string_in(admission, why).unwrap_or_default())?;
+        let (length, data) = field.split_first_chunk_mut::<4>().ok_or_else(String::new)?;
+        *length = (len as u32).to_ne_bytes();
+        data.get_mut(..value.len())
+            .ok_or_else(String::new)?
+            .copy_from_slice(value);
         Ok(())
     }
 
-    pub fn message(self, object: u32, opcode: u16) -> Result<Vec<u8>, String> {
+    pub fn message(mut self, object: u32, opcode: u16) -> Result<Vec<u8>, String> {
+        let admission = self.admission;
         if object == 0 {
-            return Err("Wayland event object id 0 is invalid".into());
+            return Err(
+                allocation::string_in(admission, "Wayland event object id 0 is invalid")
+                    .unwrap_or_default(),
+            );
         }
-        let size = self
+        // Even an empty message needs a header. Also check for a refused word.
+        self.field(0)
+            .map_err(|why| allocation::string_in(admission, why).unwrap_or_default())?;
+        let header = ((self.bytes.len() as u32) << 16) | u32::from(opcode);
+        let [id, word] = self
             .bytes
-            .len()
-            .checked_add(HEADER_SIZE)
-            .ok_or_else(|| "Wayland event size overflow".to_string())?;
-        if size > MAX_MESSAGE || size % 4 != 0 {
-            return Err(format!("Wayland event size {size} is invalid"));
-        }
-        let mut message = Vec::with_capacity(size);
-        message.extend_from_slice(&object.to_ne_bytes());
-        let header = (u32::try_from(size).map_err(|_| "Wayland event is too large".to_string())?
-            << 16)
-            | u32::from(opcode);
-        message.extend_from_slice(&header.to_ne_bytes());
-        message.extend_from_slice(&self.bytes);
-        Ok(message)
+            .first_chunk_mut::<HEADER_SIZE>()
+            .ok_or_else(String::new)?
+            .as_chunks_mut::<4>()
+            .0
+        else {
+            return Err(String::new());
+        };
+        *id = object.to_ne_bytes();
+        *word = header.to_ne_bytes();
+        Ok(self.bytes)
     }
 }
 
@@ -334,7 +375,7 @@ mod tests {
         builder.u32(0);
         builder.string("").unwrap();
         builder.string("猫").unwrap();
-        let mut cursor = Cursor::new(&builder.bytes);
+        let mut cursor = Cursor::new(builder.bytes.get(HEADER_SIZE..).unwrap());
         assert_eq!(cursor.optional_string_ref().unwrap(), None);
         assert_eq!(cursor.optional_string_ref().unwrap(), Some(""));
         assert_eq!(cursor.string_ref().unwrap(), "猫");
@@ -342,7 +383,55 @@ mod tests {
         let mut builder = Builder::new();
         builder.string("x").unwrap();
         builder.bytes.pop();
-        assert!(Cursor::new(&builder.bytes).string_ref().is_err());
+        assert!(Cursor::new(builder.bytes.get(HEADER_SIZE..).unwrap())
+            .string_ref()
+            .is_err());
+    }
+
+    #[test]
+    fn encoding_admits_the_header_with_its_body_and_never_emits_a_partial_message() {
+        let none = Alloc::new(0);
+        assert_eq!(Builder::new_in(&none).message(1, 0), Err(String::new()));
+        let mut refused = Builder::new_in(&none);
+        refused.u32(1);
+        assert_eq!(refused.string("later"), Err(String::new()));
+        assert_eq!(refused.message(1, 0), Err(String::new()));
+
+        let one = Alloc::new(1);
+        let mut body = Builder::new_in(&one);
+        body.string("ab").unwrap();
+        let allocated = body.bytes.as_ptr();
+        let encoded = body.message(7, 4).unwrap();
+        assert_eq!(encoded.as_ptr(), allocated);
+        assert_eq!(header(&encoded), Ok(Some((7, 4, 16))));
+        assert_eq!(encoded.get(12..), Some(&b"ab\0\0"[..]));
+
+        let one = Alloc::new(1);
+        let mut body = Builder::new_in(&one);
+        body.i32(-1);
+        assert_eq!(body.array(&[3; 256]), Err(String::new()));
+        assert_eq!(body.message(7, 4), Err(String::new()));
+    }
+
+    #[test]
+    fn encoding_counts_the_header_length_word_and_padding_toward_the_wire_limit() {
+        let largest = MAX_MESSAGE & !3;
+        let data = vec![5; largest - HEADER_SIZE - 4];
+        let mut body = Builder::new();
+        body.array(&data).unwrap();
+        let bytes = body.message(5, 8).unwrap();
+        assert_eq!(header(&bytes), Ok(Some((5, 8, largest))));
+        assert_eq!(bytes.get(12..), Some(data.as_slice()));
+
+        let mut body = Builder::new();
+        body.array(&data).unwrap();
+        body.u32(1);
+        assert!(body.message(5, 8).is_err());
+
+        let mut body = Builder::new();
+        assert!(body.string(&"x".repeat(data.len())).is_err());
+        assert!(body.bytes.is_empty());
+        assert!(body.message(5, 8).is_err());
     }
 
     #[test]

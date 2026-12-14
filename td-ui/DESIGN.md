@@ -313,6 +313,10 @@ The toolkit owns the display connection and theme file paths.
   and `optional_string_ref` lend validated fields from the message.
   `Cursor::new_in` takes the reservation policy for owned strings and
   diagnostics. Refused diagnostics still return an error with empty text.
+  `Builder::new_in` admits outgoing fields including their padding and
+  the header on first growth. It fills the header in the same buffer.
+  A failed write prevents sending the message, including when a word
+  setter has no immediate error return.
 - `reportable`: the compositor's report-text predicate, mounted by `td-widgets` from
   `td-compositor/src/reportable.rs` unchanged, which says whether a
   character may appear in a line a reader parses as a record; td-term
