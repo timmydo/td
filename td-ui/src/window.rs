@@ -31,7 +31,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use td_widgets::window::{Frame, Pointer, PointerAction, PointerContext};
+use td_widgets::window::{Frame, Pointer, PointerAction, PointerContext, Title};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -230,7 +230,7 @@ pub struct Window<'h, H: Handler> {
     moved: Option<(i64, i64)>,
     /// The title the toplevel was last given, re-read from the handler
     /// before each present.
-    title: String,
+    title: Title,
     /// Whether the handler was last told it has keyboard focus.
     focused: bool,
     board: Board,
@@ -259,7 +259,7 @@ impl<'h, H: Handler> Window<'h, H> {
             pointer: Pointer::default(),
             hover: None,
             moved: None,
-            title: String::new(),
+            title: Title::default(),
             focused: false,
             board: Board::default(),
             keys: Overlay::default(),
@@ -728,8 +728,10 @@ impl<H: Handler> App for Window<'_, H> {
     fn event(&mut self, message: Message) -> Result<()> {
         match self.client.handle(&message, self.clock)? {
             Handled::Bound => {
-                self.title = self.handler.title().to_string();
-                self.client.set_title(&self.title)?;
+                self.title
+                    .send_in(&WINDOW_STORAGE, self.handler.title(), |title| {
+                        self.client.set_title(title)
+                    })?;
                 self.client.set_app_id(self.handler.app_id())?;
                 self.client.commit()?;
                 // The surface the window was laid out for, so the handler
@@ -844,10 +846,10 @@ impl<H: Handler> App for Window<'_, H> {
         }
         // The title goes out before the frame's commit; a retitle made
         // while painting rides the next frame.
-        if self.handler.title() != self.title {
-            self.title = self.handler.title().to_string();
-            self.client.set_title(&self.title)?;
-        }
+        self.title
+            .send_in(&WINDOW_STORAGE, self.handler.title(), |title| {
+                self.client.set_title(title)
+            })?;
         // The handler paints only into a buffer: a frame refused for
         // want of one asks for no paint and leaves the window dirty.
         let surface = self.frame.surface();

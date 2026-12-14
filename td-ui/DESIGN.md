@@ -2827,7 +2827,10 @@ the refusals the loop absorbs are the extent's and the frame's. The title
 is read before every attempted present, which is when the window is dirty
 and a frame can be presented, and sent then when it changed, ahead of the
 frame's commit when a frame follows and alone when none can; a retitle
-made while painting rides the next attempt.
+made while painting rides the next attempt. The no_std `Title` cache
+reserves room before asking the host to send a changed title and records
+it only on success. It retains capacity across changes and sends the
+initial title even when empty.
 
 The no_std `td-widgets::clipboard` module owns the text payload, its
 size bound, the clipboard trait, refusals and the headless adapter.

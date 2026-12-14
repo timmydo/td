@@ -173,6 +173,40 @@ pub trait Handler {
     }
 }
 
+/// The last title accepted by the transport. An empty first title still
+/// needs a request. Failed sends leave the last accepted spelling intact.
+#[derive(Default)]
+pub struct Title {
+    last: String,
+    sent: bool,
+}
+
+impl Title {
+    pub fn send_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        title: &str,
+        send: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.sent && self.last == title {
+            return Ok(());
+        }
+        if title.len() > crate::wire::MAX_MESSAGE {
+            return Err(
+                td_alloc::string_in(admission, "Wayland event is too large").unwrap_or_default()
+            );
+        }
+        let growth = title.len().saturating_sub(self.last.len());
+        td_alloc::reserve_string_in(admission, &mut self.last, growth)
+            .map_err(|_| String::new())?;
+        send(title)?;
+        self.last.clear();
+        td_alloc::push_str_in(admission, &mut self.last, title).map_err(|_| String::new())?;
+        self.sent = true;
+        Ok(())
+    }
+}
+
 /// Display-independent geometry and presentation state. Input remains
 /// paused until the compositor acknowledges a recovered frame.
 pub struct Frame {
@@ -415,6 +449,37 @@ mod tests {
         assert!(!frame.paused());
         assert!(frame.deferred());
         Ok(())
+    }
+
+    #[test]
+    fn a_title_is_sent_once_and_capacity_is_reused_after_a_failed_request() {
+        let mut title = Title::default();
+        let no = td_alloc::Alloc::new(0);
+        let one = td_alloc::Alloc::new(1);
+        let mut sent = Vec::new();
+        let mut send = |s: &str| {
+            sent.push(s.to_string());
+            Ok(())
+        };
+        assert_eq!(title.send_in(&no, "", &mut send), Ok(()));
+        assert_eq!(title.send_in(&no, "", &mut send), Ok(()));
+        assert_eq!(title.send_in(&no, "old", &mut send), Err(String::new()));
+        assert_eq!(title.send_in(&one, "old", &mut send), Ok(()));
+        assert_eq!(
+            title.send_in(&no, "new", |_| Err("socket".into())),
+            Err("socket".into())
+        );
+        assert_eq!(title.send_in(&no, "old", &mut send), Ok(()));
+        assert_eq!(title.send_in(&no, "new", &mut send), Ok(()));
+        assert_eq!(title.send_in(&no, "é", &mut send), Ok(()));
+        assert!(title
+            .send_in(
+                &td_alloc::Alloc::new(1),
+                &"z".repeat(crate::wire::MAX_MESSAGE + 1),
+                &mut send
+            )
+            .is_err());
+        assert_eq!(sent, ["", "old", "new", "é"]);
     }
 
     fn left(pressed: bool) -> crate::pointer::Event {
