@@ -163,6 +163,25 @@ fn a_switch_sums_the_closure_and_gin_rebuild_on_one_filesystem() {
 }
 
 #[test]
+fn the_td_db_jobs_keep_the_reserve_where_they_write() {
+    let admission = &td_alloc::Alloc::new(usize::MAX);
+    // The bench writes one case's store at a time in the job directory
+    // and on the recovery volume.
+    let verdicts = assess(
+        admission,
+        &writes(admission, Job::Bench, &Sizes::default()).unwrap(),
+        production(9 * GIB, 30 * GIB),
+    )
+    .unwrap();
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(verdicts[0].mount, "/");
+    assert_eq!(verdicts[0].needed, BENCH + RESERVE);
+    assert_eq!(verdicts[1].mount, "/data");
+    assert_eq!(verdicts[1].needed, BENCH + RESERVE);
+    assert!(!Job::Bench.measures_data());
+}
+
+#[test]
 fn each_place_is_looked_up_once_and_overflow_refuses() {
     let admission = &td_alloc::Alloc::new(usize::MAX);
     let asked = RefCell::new(Vec::new());

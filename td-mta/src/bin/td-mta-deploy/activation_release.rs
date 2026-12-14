@@ -40,7 +40,7 @@ impl Builder {
 }
 
 impl Deployment<'_> {
-    fn build_command(&self) -> Command {
+    pub(super) fn build_command(&self) -> Command {
         let b = &self.builder;
         let mut cmd = self.host.cmd("/usr/sbin/runuser");
         cmd.env_clear()
@@ -83,6 +83,26 @@ impl Deployment<'_> {
                 Json::Str(hash),
             );
         }
+        let hash = self.in_checkout(revision, |d, source, prefix| {
+            d.build_in(source, prefix, tree, revision)
+        })?;
+        set_in(
+            admission,
+            &mut self.record,
+            "binary_sha256",
+            Json::Str(hash),
+        )
+    }
+
+    /// `build` run in a fresh detached checkout of `revision` that the
+    /// build account makes in its candidate directory and removes after,
+    /// with that checkout and its private build directory.
+    pub(super) fn in_checkout<T>(
+        &self,
+        revision: &str,
+        build: impl FnOnce(&Self, &Path, &Path) -> R<T>,
+    ) -> R<T> {
+        let admission = self.host.admission();
         let b = &self.builder;
         let uid = self
             .host
@@ -122,7 +142,7 @@ impl Deployment<'_> {
         );
         let mut clean = Ok(());
         let result = if checkout.is_ok() {
-            let result = self.build_in(&source, &prefix, tree, revision);
+            let result = build(self, &source, &prefix);
             // Release the worktree as its owner even when a build is interrupted.
             clean = self
                 .host
@@ -145,15 +165,10 @@ impl Deployment<'_> {
             Duration::from_secs(120),
             true,
         );
-        let hash = result?;
+        let built = result?;
         clean?;
         remove?;
-        set_in(
-            admission,
-            &mut self.record,
-            "binary_sha256",
-            Json::Str(hash),
-        )
+        Ok(built)
     }
 
     fn build_in(&self, source: &Path, prefix: &Path, tree: &str, revision: &str) -> R<String> {
@@ -200,7 +215,7 @@ impl Deployment<'_> {
             .ok_or("missing build hash")?;
         require(lower_hex(expected, 64), "invalid build hash")?;
         let stage = td_fs::TempDir::new_in(Path::new(RELEASES), "stage")?;
-        self.import_files(parent(&binary)?, stage.path())?;
+        self.import_files(parent(&binary)?, stage.path(), &["td-mta"])?;
         require(
             child_in(admission, stage.path(), "BUILD-INPUTS")?.is_file()
                 && child_in(admission, stage.path(), "notices")?.is_dir()
@@ -233,9 +248,10 @@ impl Deployment<'_> {
     }
 
     // The build account enumerates and reads its own tree. Only regular files
-    // and directories enter root's private stage. Never give an unprivileged
-    // process a writable descriptor to an inode that will become executable.
-    fn import_files(&self, source: &Path, stage: &Path) -> R<()> {
+    // and directories enter root's private stage, `executables` mode 0755.
+    // Never give an unprivileged process a writable descriptor to an inode
+    // that will become executable.
+    pub(super) fn import_files(&self, source: &Path, stage: &Path, executables: &[&str]) -> R<()> {
         let admission = self.host.admission();
         let limit = Instant::now() + Duration::from_secs(120);
         let manifest = self.host.exec(
@@ -290,11 +306,13 @@ impl Deployment<'_> {
             let mut output = create_file(&target, 0o600)?;
             let size = io::copy(&mut input.take(remaining + 1), &mut output)?;
             remaining = remaining.checked_sub(size).ok_or("release size limit")?;
-            output.set_permissions(fs::Permissions::from_mode(if relative == "td-mta" {
-                0o755
-            } else {
-                0o644
-            }))?;
+            output.set_permissions(fs::Permissions::from_mode(
+                if executables.contains(&relative) {
+                    0o755
+                } else {
+                    0o644
+                },
+            ))?;
         }
         Ok(())
     }

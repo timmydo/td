@@ -26,6 +26,15 @@ pub(super) const PG_DROPIN: &str =
     "/etc/systemd/system/td-mta-postgres.service.d/90-td-mta-socket.conf";
 pub(super) const VOLUME: &str = "/data/td-mta-physical-recovery";
 pub(super) const GIB: u64 = 1024 * 1024 * 1024;
+/// The td-db jobs' scratch on the recovery volume: never rollback
+/// material (`material_name` takes only `deploy-`), and stale once the
+/// job that made it has ended.
+pub(super) const SCRATCH: &str = "tddb-";
+/// A job's own td-db scratch directory inside its job directory.
+pub(super) const JOB_SCRATCH: &str = "tddb";
+/// A td-db job's runtime directory in /run, apart from recovery copies':
+/// this and 24 hex digits.
+pub(super) const RUN_SCRATCH: &str = "td-mta-tddb-";
 
 const SETTINGS: &str = "SELECT current_setting('wal_level') IN ('replica','logical'),
     current_setting('full_page_writes'),current_setting('synchronous_standby_names')='',
@@ -244,7 +253,7 @@ fn read_manifest(
 
 /// The recovery volume is a private root directory on another device
 /// than the live cluster's.
-fn recovery_volume(admission: &td_alloc::Alloc) -> R<()> {
+pub(super) fn recovery_volume(admission: &td_alloc::Alloc) -> R<()> {
     let meta = match fs::symlink_metadata(VOLUME) {
         Ok(meta) => meta,
         Err(e) => {
@@ -1155,6 +1164,90 @@ fn stop_recorded_units(
     result
 }
 
+/// Whether `name` is a td-db scratch directory's: `SCRATCH` and 24 hex
+/// digits, as `private_dir_in` names them.
+pub(super) fn scratch_name(name: &str) -> bool {
+    named(name, SCRATCH)
+}
+
+fn named(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|n| n.len() == 24 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Every td-db runtime directory a killed job left in `run`
+/// (`RUN_SCRATCH`), removed under the activation lock as
+/// `remove_scratch` removes the rest. The paths removed.
+pub(super) fn remove_run_scratch(admission: &td_alloc::Alloc, run: &Path) -> R<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for entry in fs::read_dir(run)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| named(n, RUN_SCRATCH))
+        {
+            continue;
+        }
+        let path = entry.path();
+        require(
+            fs::symlink_metadata(&path)?.is_dir(),
+            "a td-db scratch path is not a directory",
+        )?;
+        remove_directory(&path)?;
+        td_alloc::push_in(admission, &mut removed, path)?;
+    }
+    Ok(removed)
+}
+
+/// Every td-db scratch a job left: each scratch directory on `volume`,
+/// and the `JOB_SCRATCH` inside each job directory in `jobs` named by
+/// `job_name`. Run under the activation lock, so no job is using any;
+/// the caller has stopped any lingering units. The paths removed; a
+/// volume or job directory not there holds none.
+pub(super) fn remove_scratch(
+    admission: &td_alloc::Alloc,
+    volume: &Path,
+    jobs: &Path,
+    job_name: impl Fn(&str) -> bool,
+) -> R<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for (dir, inside) in [(volume, false), (jobs, true)] {
+        let entries = match fs::read_dir(dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            // A job's directory is entered only as one, never by a link.
+            if inside && !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(name) = entry
+                .file_name()
+                .to_str()
+                .map(|n| (scratch_name(n), job_name(n)))
+            else {
+                continue;
+            };
+            let path = match (inside, name) {
+                (false, (true, _)) => entry.path(),
+                (true, (_, true)) => child_in(admission, &entry.path(), JOB_SCRATCH)?,
+                _ => continue,
+            };
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err("a td-db scratch path is not a directory".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+            remove_directory(&path)?;
+            td_alloc::push_in(admission, &mut removed, path)?;
+        }
+    }
+    Ok(removed)
+}
+
 fn remove_directory(path: &Path) -> R<()> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1224,7 +1317,7 @@ pub(super) fn stop_unit(h: &Host, unit: &str) -> R<()> {
             std::str::from_utf8(&state.stdout)?.trim(),
             "inactive" | "failed"
         ),
-        "isolated PostgreSQL or its holder still running",
+        "a transient unit still running after systemctl stop",
     )
 }
 

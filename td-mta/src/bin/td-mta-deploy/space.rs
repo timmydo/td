@@ -92,6 +92,9 @@ pub(crate) enum Job {
     ToDebian,
     /// The launcher's NAR upload ahead of a switch.
     Upload,
+    /// td-db's bench: its stores in the job directory and on the recovery
+    /// volume, one case at a time.
+    Bench,
 }
 
 impl Job {
@@ -105,9 +108,14 @@ impl Job {
             Job::Switch => "the PostgreSQL switch's rehearsal and closure",
             Job::ToDebian => "the return to the Debian PostgreSQL",
             Job::Upload => "the PostgreSQL closure's upload",
+            Job::Bench => "the td-db bench",
         }
     }
 }
+
+/// What td-db's bench writes at once in one place: the largest case's
+/// store and log, with room to spare.
+pub(crate) const BENCH: u64 = GIB;
 
 const fn write(place: Place, copies: u64, size: u64, what: &'static str, keep: u64) -> Write {
     Write {
@@ -202,6 +210,14 @@ pub(crate) fn writes(admission: &td_alloc::Alloc, job: Job, sizes: &Sizes) -> R<
         (
             Job::Upload,
             write(Place::Store, 1, sizes.unpack, "unpacked closure", RESERVE),
+        ),
+        (
+            Job::Bench,
+            write(Place::Jobs, 1, BENCH, "td-db bench stores", RESERVE),
+        ),
+        (
+            Job::Bench,
+            write(Place::Recovery, 1, BENCH, "td-db bench stores", RESERVE),
         ),
     ];
     let mut out = Vec::new();

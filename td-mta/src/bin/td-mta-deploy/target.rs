@@ -434,7 +434,7 @@ impl HostConfig {
     }
 }
 
-fn owned_path(admission: &Alloc, path: &Path) -> R<PathBuf> {
+pub(crate) fn owned_path(admission: &Alloc, path: &Path) -> R<PathBuf> {
     Ok(PathBuf::from(OsString::from_vec(td_alloc::copy_vec(
         admission,
         path.as_os_str().as_bytes(),

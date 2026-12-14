@@ -36,6 +36,8 @@ mod recover;
 mod release;
 #[path = "activation_retire.rs"]
 mod retire;
+#[path = "activation_tddb.rs"]
+mod tddb_jobs;
 #[path = "activation_transport.rs"]
 mod transport;
 pub(super) use transport::read_file;
@@ -291,7 +293,7 @@ pub(super) fn run(host: &Host, work: &Path, job: Json, mode: &str) -> R<()> {
     // Reserve the job's receipt under the host lock. A repeated invocation
     // must leave the original event and recovery evidence intact.
     start_receipt(admission, &deployment.receipt, &deployment.record)?;
-    let result = match mode {
+    let result = deployment.clear_scratch().and_then(|()| match mode {
         "refresh-notifications" => deployment.refresh_notifications(),
         "restore-shared-services" => deployment.restore_shared_services(),
         "activate" | "rollback" => deployment.execute(),
@@ -300,8 +302,9 @@ pub(super) fn run(host: &Host, work: &Path, job: Json, mode: &str) -> R<()> {
         "retire-rollback" => deployment.retire_rollback(),
         "recover" => deployment.recover(),
         "converge-config" => deployment.converge_config(),
+        "tddb-bench" => deployment.tddb_bench(),
         _ => Err("unknown deployment operation".into()),
-    };
+    });
     if let Err(ref error) = result {
         let report = record_failure(host, &deployment.receipt, &mut deployment.record, &**error);
         if let Err(report) = report {

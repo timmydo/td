@@ -68,6 +68,7 @@ pub const HOST_ONLY: &[&str] = &[
     "install_mta_operations.rs",
     "install_mta_restore_engine.rs",
     "install_mta_setup.rs",
+    "install_mta_tddb.rs",
     "install_fonts.rs",
     "integration.rs",
     "main_integration.rs",

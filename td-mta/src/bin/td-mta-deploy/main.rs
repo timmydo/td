@@ -17,6 +17,7 @@ mod service_database;
 mod signal_sys;
 mod space;
 mod target;
+mod tddb;
 #[cfg(test)]
 #[path = "tests/tls_fixture.rs"]
 mod tls_fixture;
@@ -131,7 +132,8 @@ fn check_mode(admission: &Alloc, job: &td_json::Json, mode: &str) -> R<()> {
                 | "rollback"
                 | "restore-shared-services"
                 | "refresh-notifications"
-                | "converge-config" => Some(mode),
+                | "converge-config"
+                | "tddb-bench" => Some(mode),
                 _ => None,
             },
         "job operation does not match the requested mode",
@@ -226,6 +228,7 @@ fn run() -> R<()> {
         [s] if s == "--converge-config" => supervise(&host, "converge-config"),
         [s] if s == "--restore-shared-services" => supervise(&host, "restore-shared-services"),
         [s] if s == "--refresh-notifications" => supervise(&host, "refresh-notifications"),
+        [s] if s == "--td-db-bench" => supervise(&host, "tddb-bench"),
         [s, rest @ ..]
             if Path::new(s)
                 .file_name()
@@ -361,6 +364,11 @@ mod tests {
         assert!(check_mode(&UNLIMITED, &converge, "activate").is_err());
         assert!(check_mode(&UNLIMITED, &plain, "converge-config").is_err());
         assert!(check_mode(&UNLIMITED, &binaries, "converge-config").is_err());
+        let bench = td_json::parse(r#"{"revision":"r","mode":"tddb-bench"}"#)?;
+        check_mode(&UNLIMITED, &bench, "tddb-bench")?;
+        assert!(check_mode(&UNLIMITED, &plain, "tddb-bench").is_err());
+        assert!(check_mode(&UNLIMITED, &bench, "activate").is_err());
+        assert!(check_mode(&UNLIMITED, &converge, "tddb-bench").is_err());
         for other in ["recover", "rollback"] {
             let job = td_json::parse(&format!(r#"{{"revision":"r","mode":"{other}"}}"#))?;
             assert!(check_mode(&UNLIMITED, &job, "converge-config").is_err());

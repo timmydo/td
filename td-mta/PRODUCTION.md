@@ -34,6 +34,7 @@ decision.
 | Supervisor's host description | `/var/lib/td-mta-operator/host.json` |
 | Selected executable | `/opt/td-mta/bin/td-mta` (symlink) |
 | Retained binaries and build notices | `/opt/td-mta/lib/td-mta/releases/` |
+| td-db measurement tools (no service) | `/opt/td-mta/lib/td-db/git-REVISION/` |
 | Installed maintenance helper | `/opt/td-mta/bin/td-mta-operator` |
 | Mail state root | `/var/lib/td-mta/mail` |
 | Private PostgreSQL connection files | `/var/lib/td-mta/mail/runtime-connection`, `/var/lib/td-mta/mail/owner-connection` |
@@ -363,6 +364,7 @@ so writes on one add up.
 | `--postgres-binaries` | 2 × `BASE` (rehearsal base backup and trial) + 2 × `GIN` (the trial's rebuild) + 4 GiB | 2 × `GIN` (production's rebuild) + 4 GiB | the NARs of closure paths not yet in `/td/store` + 4 GiB |
 | `--postgres-binaries --to-debian` | | 1 GiB (no copy; PostgreSQL restarts) | |
 | Closure upload (the launcher, after the build) | | | the NARs into the job directory + those it will unpack into `/td/store` + 4 GiB |
+| `--td-db-bench` | 1 GiB (one bench store at a time) + 4 GiB | | 1 GiB + 4 GiB |
 
 `GIN` is the size of the GIN indexes a minor-release note rebuilds, 0
 for none; a rebuild writes each new index beside the old one, and its
@@ -393,6 +395,9 @@ paths:
   its NARs), again for the upload, and in the controller before it
   installs anything.
 - `--to-debian`, in the controller before its fence.
+- `--td-db-bench`, in the controller before it builds the tools, since
+  the build writes on the root too, and so before its stores ("td-db
+  measurements").
 
 Jobs that copy nothing measure nothing: a binary-only activation,
 `--converge-config` with or without `--plan`, `--recover`,
@@ -1030,6 +1035,103 @@ slower reload fails verification and is restored. Preflight restarts
 nothing: a serving unit that had already failed refuses the job until
 `systemctl reset-failed` and `systemctl start` bring it back.
 
+### td-db measurements
+
+td-mta will move from PostgreSQL to td-db. Before that cutover is
+planned, a job measures td-db on this host. It does not fence, stop or
+change a service, and it does not reach PostgreSQL. It is a job of its
+own: it keeps the live release, runs under the activation lock, refuses
+while a deployment fence is held, and takes no option but `--config`:
+
+```text
+./td-mta/deploy --td-db-bench
+```
+
+It does not check public JMAP, because it touches no service. It ends
+with the usual outcome line. A failure has `next` null: no fence
+is left, so the job can be run again once its error is dealt with.
+
+**Tools.** The job runs programs that serve no mail. It uses the build
+of td-db-server, td-db-bench and td-mta-pg2db of the live release's
+revision kept in `/opt/td-mta/lib/td-db/git-REVISION/`. The first job
+on a revision builds it. The build account builds it the way it builds
+td-mta: in a fresh checkout of that revision from the build mirror, with
+`./install-td-mta --td-db-tools --prefix DIR`, from the checkout's
+frozen dependencies and with the provisioned Rust toolchain. Nothing
+enters `/td/store`. The controller copies the three executables into a
+root-owned directory along with td-mta-schema's schema text
+(`schema.tdb`) and the build's command record (`BUILD-INPUTS`).
+`deployment-inputs.json` records the revision, tree and each file's
+SHA-256. The tools run as `td-mta`, so `/opt/td-mta/lib/td-db`, each
+release and its executables are root's and 0755, `schema.tdb` and
+`BUILD-INPUTS` 0644. `deployment-inputs.json`, which only the
+controller reads, is root's and 0600.
+Every td-db job sets `/opt/td-mta/lib/td-db` to 0755 if it is root's
+and no one else may write it, and refuses it otherwise (`td-db tools
+directory ownership`). A later job checks each release's ownership,
+modes, provenance and hashes before running anything from it (`td-db
+tools release ownership or mode`). A file that changed refuses
+the job (`td-db tools file changed since it was built`). A live
+release older than the installer option refuses (`the live release
+predates the td-db tools`). `tddb-build.log` in the job directory
+holds the build's output. A job that builds a new release keeps it and
+the most recently installed one before it, and removes the others and
+any staging directory an interrupted install left. The receipt's
+`tddb_tools.pruned` lists what it removed.
+
+td-db-server refuses root. Each tool runs as `td-mta` in a transient
+unit bound to the job's own unit, with no network, the system
+read-only, `/var/lib/td-mta`, `/var/lib/td-mta-operator` and `/data`
+hidden, and only the job's scratch directories writable. Each file it
+writes is held below what would eat the 4 GiB reserve
+(`LimitFSIZE`). The server admits a connection to a role's socket by
+the socket's group. Each step's output is kept in the job directory as
+`tddb-STEP.log`, the running server's as `tddb-serve.log`. A failed
+step's error names that log and its last line. A server that stops
+before its admin socket is up fails the job at once, with its log's
+last line.
+
+**Scratch.** Everything the td-db jobs write outside their job
+directory is scratch, not rollback material: their directories on the
+recovery volume are named `tddb-` and 24 hex digits, which
+`--retire-rollback` never counts. A job removes its scratch before it
+ends, whether it passed or failed. A controller killed mid-job stops
+its units with it (they are bound to its unit), though systemd may
+still be stopping them, and leaves its scratch. So every job, of any
+mode, first stops any td-db unit still running (`td-mta-tddb-*`), then
+removes each `tddb-` directory on the recovery volume, each earlier
+job directory's `tddb/`
+and each td-db runtime directory, `/run/td-mta-tddb-*`, under the
+activation lock, before it does anything else. Its receipt lists them
+in `stale_tddb_scratch`, with the event `removed stale td-db scratch`.
+
+**Bench.** `--td-db-bench` runs `td-db-bench commit` once on a store
+in the job directory, on the root filesystem, and once on the
+recovery volume. It then measures the server's memory: an empty
+256 MiB store of td-mta's schema served at the candidate
+configuration. That configuration gives every role td-mta-schema
+declares to `td-mta`'s group and sets `connections 64`, sized to
+td-mta's pools (32 SMTP sessions, 16 HTTPS connections and 8 event
+streams, plus the relays, ACME and maintenance). The cutover adopts or
+amends it. The receipt holds:
+
+- `tddb_tools`: the tools' revision, directory, whether this job built
+  them, and each file's SHA-256;
+- `tddb_bench`: for each filesystem, its `mount` and the file system
+  td-db-bench named, then `samples`, `median_ns` and `p99_ns` for:
+  - `commit`: a one-transaction commit;
+  - `sync`: its device sync;
+  - `beside_sync`: the commit's work beside that sync;
+  - `group_of_64`: a group commit of 64;
+  - `device_sync`: a plain 4 KiB overwrite and `sync_data`;
+- `tddb_memory`: the configuration measured, the server's own charge
+  (`memory_bytes`, from `stats`), and its resident and peak resident
+  set from `/proc` (`resident_bytes`, `peak_resident_bytes`).
+
+Events name the median sync on each filesystem and the charged MiB.
+The stores, the configuration and the run directory are removed
+before the job ends, whether it passed or failed.
+
 ### Deploy target configuration
 
 The tool takes its host, accounts, key and public names only from two
@@ -1179,8 +1281,8 @@ configuration"; every other mode holds the following:
   values), or `refused` for any other refusal. Every other mode runs a
   job and gives:
   - `succeeded`: the job finished, and the launcher's public JMAP check
-    after it passed (`--refresh-notifications` touches no service and
-    makes none);
+    after it passed (`--refresh-notifications` and `--td-db-bench`
+    touch no service and make none);
   - `failed`: the job failed. A job refused with a message naming a
     command (`run td-mta/deploy --FLAG`) has that command as `next`,
     unless it names `--irreversible`;

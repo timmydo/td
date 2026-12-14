@@ -38,6 +38,8 @@ const OPERATORS: &str = "/opt/td-mta/lib/td-mta/deploy";
 const UNNAMED: &str = "an irreversible deployment names its migration: pass --irreversible --schema-target N --revision HEX together";
 /// The refusal when main no longer selects an authorised revision.
 const MOVED: &str = "main no longer selects the revision --revision authorised: its migration needs its own decision";
+/// A td-db job's refusal of any other operation or option.
+const TDDB_ALONE: &str = "a td-db job is its own job: it keeps the live release, touches no service and takes only --config";
 /// An `--all` job whose receipt does not say it retired early.
 const NOT_EARLY: &str = "the job finished without recording an early retirement (rollback_retire_mode is not all): its receipt says what it removed";
 const HELP: &str = "Usage: td-mta/deploy [--skip-tests] [OPTIONS]
@@ -47,6 +49,7 @@ const HELP: &str = "Usage: td-mta/deploy [--skip-tests] [OPTIONS]
        td-mta/deploy --rollback [OPTIONS]
        td-mta/deploy --restore-shared-services [OPTIONS]
        td-mta/deploy --refresh-notifications [--config FILE]
+       td-mta/deploy --td-db-bench [--config FILE]
        td-mta/deploy --converge-config [--plan | --expect-digest HEX] [OPTIONS]
        td-mta/deploy --write-target --host HOST --host-name NAME --account ACCOUNT
          --identity KEY --jmap-account ACCOUNT --jmap-url URL
@@ -73,6 +76,10 @@ when that activation migrated nothing. --restore-shared-services returns
 from the identity cutover that installed the live release to the shared
 service identities; --refresh-notifications rederives the isolated
 notification configuration from the managed config.json.
+--td-db-bench builds the td-db tools from the live release's revision if
+absent and records td-db's commit and sync latency on this host's disks and
+its server's memory at td-mta's candidate configuration; it touches no
+service.
 --converge-config converges the selected configuration to the live release's
 defaults plus its td-mta/production-overrides.conf; --plan only reports, and
 --expect-digest applies only the configuration a plan reported.
@@ -100,6 +107,8 @@ struct Options<'a> {
     rollback: bool,
     restore: bool,
     refresh: bool,
+    /// td-db's bench on this host.
+    bench: bool,
     irreversible: bool,
     converge: bool,
     plan: bool,
@@ -124,6 +133,7 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
         rollback: false,
         restore: false,
         refresh: false,
+        bench: false,
         irreversible: false,
         converge: false,
         plan: false,
@@ -154,6 +164,7 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
             "--rollback" => out.rollback = true,
             "--restore-shared-services" => out.restore = true,
             "--refresh-notifications" => out.refresh = true,
+            "--td-db-bench" => out.bench = true,
             "--irreversible" => out.irreversible = true,
             "--converge-config" => out.converge = true,
             "--plan" => out.plan = true,
@@ -247,6 +258,12 @@ fn parse<'a>(admission: &td_alloc::Alloc, args: &'a [String]) -> R<Options<'a>> 
         admission,
         !(out.refresh && (others || out.window || out.account.is_some())),
         "refreshing notifications is its own job and touches no service",
+    )?;
+    require_in(
+        admission,
+        !(out.bench
+            && (others || out.restore || out.refresh || out.window || out.account.is_some())),
+        TDDB_ALONE,
     )?;
     require_in(
         admission,
@@ -1241,7 +1258,7 @@ fn deploy(
     };
     // A held fence keeps the services, and so public JMAP, down; a
     // rollback may be leaving a failing release.
-    let before = if opts.recover || opts.refresh {
+    let before = if opts.recover || opts.refresh || opts.bench {
         None
     } else if opts.rollback || opts.restore {
         crate::common::optional(local.qualify_jmap(account, &target.jmap_url))?
@@ -1379,6 +1396,14 @@ fn deploy(
             &mut spec,
             "mode",
             Json::Str(owned_in(admission, "refresh-notifications")?),
+        )?;
+    }
+    if opts.bench {
+        set_in(
+            admission,
+            &mut spec,
+            "mode",
+            Json::Str(owned_in(admission, "tddb-bench")?),
         )?;
     }
     set_in(
@@ -1544,6 +1569,8 @@ fn deploy(
                 "--restore-shared-services"
             } else if opts.refresh {
                 "--refresh-notifications"
+            } else if opts.bench {
+                "--td-db-bench"
             } else {
                 "--activate"
             },
@@ -1553,7 +1580,7 @@ fn deploy(
     state.launched = Some(launch);
     let status = child.wait()?;
     let exit = status.code();
-    let post = if opts.refresh {
+    let post = if opts.refresh || opts.bench {
         None
     } else {
         match local.qualify_jmap(account, &target.jmap_url) {
@@ -1785,6 +1812,7 @@ fn activation(opts: &Options<'_>) -> bool {
         || opts.rollback
         || opts.restore
         || opts.refresh
+        || opts.bench
         || opts.converge)
 }
 

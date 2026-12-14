@@ -6407,7 +6407,8 @@ const HOST_ONLY_ENGINE_SOURCES: &[&str] = &["builder/src/ready.rs"];
 /// first hop stays precise.
 /// td-mta reads td-alloc, td-civil, td-crypto, td-header, td-html, td-json,
 /// td-mime, td-nfc and td-postgres directly, td-fs for fixtures, and td-mail
-/// through its native read fixture. td-agent left the list with its
+/// through its native read fixture and td-mta-schema through its deployment
+/// test. td-agent left the list with its
 /// packaging (td-agent/DESIGN.md §17).
 const WORKSPACE_EXEMPT: &[(&str, &[&str])] = &[(
     "td-mta",
@@ -6422,6 +6423,7 @@ const WORKSPACE_EXEMPT: &[(&str, &[&str])] = &[(
         "td-json",
         "td-mail",
         "td-mime",
+        "td-mta-schema",
         "td-nfc",
         "td-postgres",
     ],
@@ -12206,6 +12208,7 @@ mod tests {
                 "td-db-server",
                 "td-db-types",
                 "td-forge",
+                "td-mta",
                 "td-mta-pg2db",
                 "td-mta-schema",
             ]
@@ -12524,6 +12527,15 @@ mod tests {
             assert!(!output.contains("td-builder check"), "{output}");
             assert!(!output.contains("discovered crate"), "{output}");
         }
+        // The deployment test reads both parts of the live schema.
+        for path in ["td-mta-schema/mail.tdb", "td-mta-schema/statements.tdb"] {
+            let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
+            assert!(
+                commands.iter().any(|c| c
+                    .contains(" gate-crates crypto-cargo test --manifest-path td-mta/Cargo.toml")),
+                "{path}: {commands:?}"
+            );
+        }
         // A change it may read, or one outside td-mta's sources, takes that
         // reader, td-mta-schema's own reader td-mta-pg2db, and the
         // workspace legs, as any read crate's does.
@@ -12591,6 +12603,7 @@ mod tests {
             "td-json",
             "td-mail",
             "td-mime",
+            "td-mta-schema",
             "td-nfc",
             "td-postgres",
             "td-authd",
@@ -12605,6 +12618,11 @@ mod tests {
             std::fs::write(base.join("Cargo.toml"), manifest).unwrap();
             std::fs::write(base.join("src/lib.rs"), "").unwrap();
         }
+        std::fs::write(
+            root.join("td-mta/src/schema_test.rs"),
+            "const SCHEMA: &str = include_str!(\"../../td-mta-schema/mail.tdb\");\n",
+        )
+        .unwrap();
         std::fs::write(
             root.join("td-mta/src/lib.rs"),
             "const CLIENT: &str = \"td-mail/Cargo.toml\";\n",

@@ -16,6 +16,8 @@ mod install_mta_operations;
 mod install_mta_restore_engine;
 #[path = "install_mta_setup.rs"]
 mod install_mta_setup;
+#[path = "install_mta_tddb.rs"]
+mod install_mta_tddb;
 #[path = "install_mta_backup/restore_layout.rs"]
 pub(crate) mod restore_layout;
 const HELP: &str = "Usage: ./install-td-mta [--prefix PATH]
@@ -43,6 +45,7 @@ Use --backup --help for bounded host PostgreSQL logical backups.
 Use --backup-status --help for read-only backup freshness checks.
 Use --restore-drill --help to verify the newest scheduled dump in an isolated cluster.
 Use --pull-backup --help for off-host copies through an export-only SSH identity.
+Use --td-db-tools --help to build the td-db tools the storage migration measures with.
 ";
 
 #[derive(Debug)]
@@ -529,6 +532,9 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
     if args.first().is_some_and(|v| v == "--setup-replica") {
         return install_mta_setup::run_replica(args.get(1..).unwrap_or_default());
+    }
+    if args.first().is_some_and(|v| v == "--td-db-tools") {
+        return install_mta_tddb::run(admission, args.get(1..).unwrap_or_default());
     }
     if args.first().is_some_and(|v| v == "--setup-local") {
         return install_mta_setup::run(args.get(1..).unwrap_or_default());

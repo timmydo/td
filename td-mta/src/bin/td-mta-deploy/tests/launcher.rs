@@ -1381,6 +1381,39 @@ fn the_restore_and_the_refresh_are_jobs_of_their_own() {
     );
 }
 
+/// `flag` alone, or with --config, is a td-db job; with any other
+/// operation or option it is refused.
+fn runs_alone(flag: &str, field: fn(&Options<'_>) -> bool) {
+    let alone = options(&[flag]).unwrap();
+    assert!(field(&alone) && !activation(&alone), "{flag}");
+    assert!(field(&options(&[flag, "--config", "/t.json"]).unwrap()));
+    for other in [
+        &["--skip-tests"][..],
+        &["--window-seconds", "90"],
+        &["--jmap-account", "a"],
+        &["--postgres-binaries"],
+        &["--retire-rollback", "--irreversible"],
+        &["--recover"],
+        &["--rollback"],
+        &["--restore-shared-services"],
+        &["--refresh-notifications"],
+        &["--converge-config"],
+    ] {
+        let mut args = vec![flag];
+        args.extend_from_slice(other);
+        let refused = options(&args).err().map(|e| e.to_string());
+        assert!(refused.is_some(), "{args:?}");
+        if !matches!(other[0], "--irreversible" | "--retire-rollback") {
+            assert_eq!(refused.as_deref(), Some(TDDB_ALONE), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn each_td_db_job_runs_alone_on_the_live_release() {
+    runs_alone("--td-db-bench", |o| o.bench);
+}
+
 #[test]
 fn a_refusal_names_the_command_it_asks_for() {
     fn named(error: &str) -> Option<Vec<&str>> {
