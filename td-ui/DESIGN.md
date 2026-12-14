@@ -2835,7 +2835,11 @@ is held or the list is open, and every other button are nothing.
 The no_std `td_widgets::window::Frame` keeps the last accepted surface,
 the redraw flag and the pause that follows a deferred frame. It checks
 both axes together and uses the accepted surface for every omitted axis.
-The window handles the compositor callback that ends the pause. The
+The window handles the compositor callback that ends the pause.
+`View::draw_in` checks readiness and sends the title before painting
+through the host `Presenter`. A missing buffer keeps the frame dirty.
+Only the first deferral cancels gestures, and only an unobscured
+submission reaches `Handler::frame_submitted`. The
 no_std `Painter` holds the pinned font, optional typeface and prose
 faces. It validates the pixel buffer before invoking the handler and
 draws the key list over the result only if the handler succeeded.

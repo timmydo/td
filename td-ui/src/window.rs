@@ -18,7 +18,7 @@
 
 use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
 use crate::clipboard::{Incoming, Outgoing, OwnedText, PasteError, Text};
-use crate::keys::{Help, Overlay, Step};
+use crate::keys::{Help, Step};
 use crate::pointer;
 use crate::prose::Faces;
 use crate::raster::Surface;
@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use td_widgets::clipboard::{Access, Callback, Cancel, StartError, Transfers};
 use td_widgets::window::{
-    Frame, Painter, Pointer, PointerAction, PointerContext, Press, Repeat, Title, Turn,
+    Pointer, PointerAction, PointerContext, Presenter, Press, Repeat, Submission, Turn, View,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -138,31 +138,46 @@ impl Tag for Object {
     }
 }
 
+impl Presenter for Client<Object> {
+    fn ready(&self) -> bool {
+        self.can_present()
+    }
+
+    fn title(&mut self, title: &str) -> Result<()> {
+        self.set_title(title)
+    }
+
+    fn submit(
+        &mut self,
+        surface: Surface,
+        paint: &mut dyn FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Submission> {
+        Ok(if self.present(surface.width, surface.height, paint)? {
+            Submission::Presented
+        } else if self.frame_deferred() {
+            Submission::Deferred
+        } else {
+            Submission::NoBuffer
+        })
+    }
+}
+
 pub struct Window<'h, H: Handler> {
     client: Client<Object>,
     handler: &'h mut H,
-    painter: Painter,
+    view: View,
     /// The theme every frame is painted in, and the file it is kept in
     /// when the window was given one.
     theme: Kept,
     clock: u64,
-    frame: Frame,
     pointer: Pointer,
-    /// The title the toplevel was last given, re-read from the handler
-    /// before each present.
-    title: Title,
     /// Whether the handler was last told it has keyboard focus.
     focused: bool,
     board: Board,
-    /// The key list over the frame.
-    keys: Overlay,
 }
 
 impl<'h, H: Handler> Window<'h, H> {
     pub fn new(handler: &'h mut H, stream: UnixStream, temporary: PathBuf) -> Result<Self> {
-        let frame = Frame::new().map_err(|why| {
-            td_alloc::format_in(&WINDOW_STORAGE, format_args!("{why}")).unwrap_or_default()
-        })?;
         let mut client = Client::new(stream, temporary)?;
         if handler.retry_live_pool_writes() {
             client.retry_live_pool_writes();
@@ -170,29 +185,26 @@ impl<'h, H: Handler> Window<'h, H> {
         Ok(Self {
             client,
             handler,
-            painter: Painter::new_in(&WINDOW_STORAGE)?,
+            view: View::new_in(&WINDOW_STORAGE)?,
             theme: Kept::default(),
             clock: 0,
-            frame,
             pointer: Pointer::default(),
-            title: Title::default(),
             focused: false,
             board: Board::default(),
-            keys: Overlay::default(),
         })
     }
 
     /// Draws the window's text in `typeface`'s outline face, fitted to the
     /// grid at the surface's scale, instead of the bitmap face.
     pub fn with_typeface(mut self, typeface: Typeface) -> Self {
-        self.painter.typeface = Some(typeface);
+        self.view.painter.typeface = Some(typeface);
         self
     }
 
     /// Draws the window's prose glyphs (`raster::TextFamily`) from
     /// `faces`, sized at the surface's scale, instead of as cells.
     pub fn with_prose(mut self, faces: Faces) -> Self {
-        self.painter.prose = Some(faces);
+        self.view.painter.prose = Some(faces);
         self
     }
 
@@ -215,7 +227,7 @@ impl<'h, H: Handler> Window<'h, H> {
 
     /// The key list's state: whether it is shown, and from which line.
     pub fn help(&self) -> Help {
-        self.keys.help()
+        self.view.keys.help()
     }
 
     pub fn handler(&self) -> &H {
@@ -225,7 +237,7 @@ impl<'h, H: Handler> Window<'h, H> {
         self.handler
     }
     pub fn surface(&self) -> Surface {
-        self.frame.surface()
+        self.view.frame.surface()
     }
 
     /// Hands the handler an input, unless the window is closed: a handler
@@ -330,8 +342,8 @@ impl<'h, H: Handler> Window<'h, H> {
     fn pointer_context(&self) -> PointerContext {
         PointerContext {
             entered: self.client.entered().is_some(),
-            paused: self.frame.paused(),
-            keys_open: self.keys.is_open(),
+            paused: self.view.frame.paused(),
+            keys_open: self.view.keys.is_open(),
             modifiers: self.client.input().held(),
         }
     }
@@ -363,7 +375,7 @@ impl<'h, H: Handler> Window<'h, H> {
     /// compositors send for activation and tiling changes, tells the
     /// handler nothing.
     fn resize(&mut self, width: i32, height: i32) -> Result<()> {
-        let surface = match self.frame.configure(width, height) {
+        let surface = match self.view.frame.configure(width, height) {
             Ok(Some(surface)) => surface,
             Ok(None) => return Ok(()),
             Err(why) => {
@@ -377,7 +389,7 @@ impl<'h, H: Handler> Window<'h, H> {
                 return Ok(());
             }
         };
-        self.keys.lay_out(surface);
+        self.view.keys.lay_out(surface);
         self.cancel_pointer()?;
         self.deliver(Input::Resize(surface))
     }
@@ -394,8 +406,10 @@ impl<'h, H: Handler> Window<'h, H> {
         if self.client.closed() {
             return Ok(());
         }
-        self.keys.open(self.handler.keys(), self.frame.surface());
-        self.frame.invalidate();
+        self.view
+            .keys
+            .open(self.handler.keys(), self.view.frame.surface());
+        self.view.frame.invalidate();
         self.moved();
         Ok(())
     }
@@ -414,8 +428,9 @@ impl<'h, H: Handler> Window<'h, H> {
                 stroke,
             } => {
                 match self
+                    .view
                     .frame
-                    .press(&mut self.keys, &stroke.chord, stroke.repeat)
+                    .press(&mut self.view.keys, &stroke.chord, stroke.repeat)
                 {
                     Press::Theme => self.next_theme(),
                     Press::OpenKeys => self.show_keys()?,
@@ -430,7 +445,7 @@ impl<'h, H: Handler> Window<'h, H> {
                             },
                         )?;
                         // A key that opened the list repeats nowhere.
-                        if stroke.repeat && !self.client.closed() && !self.keys.is_open() {
+                        if stroke.repeat && !self.client.closed() && !self.view.keys.is_open() {
                             self.client.arm(key, self.clock);
                         }
                     }
@@ -462,14 +477,14 @@ impl<'h, H: Handler> Window<'h, H> {
                 self.deliver_with(None, |handler, _| handler.middle(x, y))?;
             }
             Some(PointerAction::CloseKeys) => {
-                if self.keys.press() == Step::Closed {
+                if self.view.keys.press() == Step::Closed {
                     self.client.cancel_repeat();
-                    self.frame.invalidate();
+                    self.view.frame.invalidate();
                 }
             }
             Some(PointerAction::ScrollKeys(rows)) => {
-                self.keys.wheel(rows, self.frame.surface());
-                self.frame.invalidate();
+                self.view.keys.wheel(rows, self.view.frame.surface());
+                self.view.frame.invalidate();
             }
             None => {}
         }
@@ -575,16 +590,14 @@ impl<H: Handler> App for Window<'_, H> {
     fn event(&mut self, message: Message) -> Result<()> {
         match self.client.handle(&message, self.clock)? {
             Handled::Bound => {
-                self.title
-                    .send_in(&WINDOW_STORAGE, self.handler.title(), |title| {
-                        self.client.set_title(title)
-                    })?;
+                self.view
+                    .title_in(&WINDOW_STORAGE, &mut self.client, self.handler.title())?;
                 self.client.set_app_id(self.handler.app_id())?;
                 self.client.commit()?;
                 // The surface the window was laid out for, so the handler
                 // has seen an extent before it is first asked to paint,
                 // even when the compositor's configure names none.
-                let surface = self.frame.surface();
+                let surface = self.view.frame.surface();
                 self.deliver(Input::Resize(surface))?;
             }
             Handled::Configure { size, serial } => {
@@ -634,7 +647,7 @@ impl<H: Handler> App for Window<'_, H> {
             }
             // Input already in the socket can precede the recovered frame.
             // The compositor orders its callback among those input events.
-            Handled::FrameDone => self.frame.frame_done(),
+            Handled::FrameDone => self.view.frame.frame_done(),
             Handled::Done | Handled::GlobalRemoved { .. } => {}
         }
         // Whatever moved the pointer, Control, focus or the devices: the
@@ -655,7 +668,11 @@ impl<H: Handler> App for Window<'_, H> {
         self.transfers(now, turn)?;
         if turn.may_repeat(self.client.closed()) {
             if let Some(stroke) = self.client.repeat(now)? {
-                match self.frame.route_repeat(&mut self.keys, &stroke.chord) {
+                match self
+                    .view
+                    .frame
+                    .route_repeat(&mut self.view.keys, &stroke.chord)
+                {
                     Repeat::Consumed => {}
                     Repeat::Cancel => self.client.cancel_repeat(),
                     Repeat::Deliver => self.deliver(Input::Key {
@@ -677,45 +694,12 @@ impl<H: Handler> App for Window<'_, H> {
     }
 
     fn draw(&mut self) -> Result<()> {
-        if self.handler.needs_redraw() {
-            self.frame.invalidate();
-        }
-        if !self.frame.needs_redraw() || !self.client.can_present() {
-            return Ok(());
-        }
-        // The title goes out before the frame's commit; a retitle made
-        // while painting rides the next frame.
-        self.title
-            .send_in(&WINDOW_STORAGE, self.handler.title(), |title| {
-                self.client.set_title(title)
-            })?;
-        // The handler paints only into a buffer: a frame refused for
-        // want of one asks for no paint and leaves the window dirty.
-        let surface = self.frame.surface();
-        let Window {
-            client,
-            handler,
-            frame,
-            painter,
-            theme,
-            keys,
-            ..
-        } = self;
-        let presented = client.present(surface.width, surface.height, &mut |pixels| {
-            painter.paint_in(
-                &WINDOW_STORAGE,
-                pixels,
-                frame,
-                theme.theme(),
-                keys,
-                |raster, extent| handler.paint(raster, extent),
-            )
-        })?;
-        if presented {
-            if let Some(surface) = self.frame.submitted(self.keys.is_open()) {
-                self.handler.frame_submitted(surface);
-            }
-        } else if self.client.frame_deferred() && self.frame.deferred() {
+        if self.view.draw_in(
+            &WINDOW_STORAGE,
+            &mut self.client,
+            self.handler,
+            self.theme.theme(),
+        )? {
             // A paint can advance a handler's hit targets before the file
             // write fails. Discard gestures aimed at the old frame.
             self.client.cancel_repeat();

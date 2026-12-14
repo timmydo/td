@@ -277,6 +277,93 @@ impl Title {
     }
 }
 
+/// The host lends a frame buffer only when it can attempt submission.
+pub trait Presenter {
+    fn ready(&self) -> bool;
+    fn title(&mut self, title: &str) -> Result<(), String>;
+    fn submit(
+        &mut self,
+        surface: Surface,
+        paint: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    ) -> Result<Submission, String>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Submission {
+    Presented,
+    NoBuffer,
+    Deferred,
+}
+
+/// Geometry, title, content and key list must advance together.
+pub struct View {
+    pub frame: Frame,
+    pub painter: Painter,
+    pub keys: crate::keys::Overlay,
+    title: Title,
+}
+
+impl View {
+    pub fn new_in(admission: &dyn td_alloc::Reservations) -> Result<Self, String> {
+        let frame = Frame::new().map_err(|why| {
+            td_alloc::format_in(admission, format_args!("{why}")).unwrap_or_default()
+        })?;
+        Ok(Self {
+            frame,
+            painter: Painter::new_in(admission)?,
+            keys: Default::default(),
+            title: Title::default(),
+        })
+    }
+
+    pub fn title_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        presenter: &mut impl Presenter,
+        title: &str,
+    ) -> Result<(), String> {
+        self.title.send_in(admission, title, |s| presenter.title(s))
+    }
+
+    /// Return true on entering the storage pause, so the caller cancels
+    /// gestures once. A retitle during paint rides the next attempt.
+    pub fn draw_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        presenter: &mut impl Presenter,
+        handler: &mut impl Handler,
+        theme: &'static crate::theme::Theme,
+    ) -> Result<bool, String> {
+        if handler.needs_redraw() {
+            self.frame.invalidate();
+        }
+        if !self.frame.needs_redraw() || !presenter.ready() {
+            return Ok(false);
+        }
+        self.title_in(admission, presenter, handler.title())?;
+        let result = presenter.submit(self.frame.surface(), &mut |pixels| {
+            self.painter.paint_in(
+                admission,
+                pixels,
+                &self.frame,
+                theme,
+                &mut self.keys,
+                |raster, extent| handler.paint(raster, extent),
+            )
+        })?;
+        match result {
+            Submission::Presented => {
+                if let Some(surface) = self.frame.submitted(self.keys.is_open()) {
+                    handler.frame_submitted(surface);
+                }
+            }
+            Submission::Deferred => return Ok(self.frame.deferred()),
+            Submission::NoBuffer => {}
+        }
+        Ok(false)
+    }
+}
+
 /// Display-independent geometry and presentation state. Input remains
 /// paused until the compositor acknowledges a recovered frame.
 pub struct Frame {
@@ -570,6 +657,113 @@ impl Pointer {
 mod tests {
     use super::*;
     use crate::pointer::Event::*;
+
+    #[derive(Default)]
+    struct Content {
+        painted: usize,
+        submitted: usize,
+        dirty: bool,
+    }
+
+    impl Handler for Content {
+        fn app_id(&self) -> &str {
+            "test"
+        }
+        fn title(&self) -> &str {
+            if self.painted == 0 {
+                "initial"
+            } else {
+                "updated"
+            }
+        }
+        fn input(&mut self, _: Input<'_>, _: &mut dyn Clipboard) -> Flow {
+            Flow::Continue
+        }
+        fn poll(&mut self, _: u64) -> Flow {
+            Flow::Continue
+        }
+        fn wait_ms(&self, _: u64) -> u64 {
+            10
+        }
+        fn needs_redraw(&self) -> bool {
+            self.dirty
+        }
+        fn paint(&mut self, _: &mut Raster<'_, '_>, _: Surface) -> Result<(), String> {
+            self.painted += 1;
+            self.dirty = false;
+            Ok(())
+        }
+        fn frame_submitted(&mut self, _: Surface) {
+            self.submitted += 1;
+        }
+    }
+
+    struct Display {
+        ready: bool,
+        result: Submission,
+        requests: Vec<String>,
+    }
+
+    impl Presenter for Display {
+        fn ready(&self) -> bool {
+            self.ready
+        }
+        fn title(&mut self, title: &str) -> Result<(), String> {
+            self.requests.push(title.into());
+            Ok(())
+        }
+        fn submit(
+            &mut self,
+            surface: Surface,
+            paint: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+        ) -> Result<Submission, String> {
+            self.requests.push("submit".into());
+            if self.result != Submission::NoBuffer {
+                paint(&mut vec![0; surface.width * surface.height * 4])?;
+            }
+            Ok(self.result)
+        }
+    }
+
+    #[test]
+    fn view_submits_only_ready_dirty_frames_and_pauses_once() -> Result<(), String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut view = View::new_in(&admission)?;
+        let mut display = Display {
+            ready: false,
+            result: Submission::NoBuffer,
+            requests: Vec::new(),
+        };
+        let mut handler = Content::default();
+        let draw = |view: &mut View, display: &mut Display, handler: &mut Content| {
+            view.draw_in(&admission, display, handler, &crate::theme::SAND)
+        };
+        assert!(!draw(&mut view, &mut display, &mut handler)?);
+        assert!(display.requests.is_empty());
+        display.ready = true;
+        assert!(!draw(&mut view, &mut display, &mut handler)?);
+        assert_eq!(display.requests, ["initial", "submit"]);
+        assert_eq!(handler.painted, 0);
+        display.result = Submission::Deferred;
+        assert!(draw(&mut view, &mut display, &mut handler)?);
+        assert!(!draw(&mut view, &mut display, &mut handler)?);
+        assert_eq!(
+            display.requests,
+            ["initial", "submit", "submit", "updated", "submit"]
+        );
+        assert_eq!(handler.submitted, 0);
+        display.result = Submission::Presented;
+        assert!(!draw(&mut view, &mut display, &mut handler)?);
+        assert!(view.frame.paused());
+        view.frame.frame_done();
+        assert!(!draw(&mut view, &mut display, &mut handler)?);
+        assert_eq!((handler.painted, handler.submitted), (3, 1));
+        handler.dirty = true;
+        view.keys.open(Vec::new(), view.frame.surface());
+        assert!(!draw(&mut view, &mut display, &mut handler)?);
+        assert_eq!((handler.painted, handler.submitted), (4, 1));
+        Ok(())
+    }
 
     #[test]
     fn queued_input_defers_delivery_and_repeat_but_never_deadlines() {
