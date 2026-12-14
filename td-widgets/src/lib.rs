@@ -60,6 +60,7 @@ pub mod vt;
 pub mod vt_keys;
 pub mod vt_render;
 pub mod vt_terminfo;
+pub mod window;
 #[path = "../../td-compositor/src/wire.rs"]
 pub mod wire;
 

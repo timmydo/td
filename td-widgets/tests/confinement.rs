@@ -204,6 +204,7 @@ mod test_fonts;"#;
                     | "raster.rs"
                     | "text.rs"
                     | "typeface.rs"
+                    | "window.rs"
                     | "wire.rs"
             )
         {
@@ -301,7 +302,8 @@ mod test_fonts;"#;
             "vt_render.rs",
             "vt_render_spec.rs",
             "vt_spec.rs",
-            "vt_terminfo.rs"
+            "vt_terminfo.rs",
+            "window.rs"
         ]
     );
 }

@@ -1,0 +1,174 @@
+//! Window handler and events independent of the display connection.
+
+pub use crate::clipboard::{Clipboard, NoClipboard, Refusal};
+pub use crate::driven::PointerPhase;
+use crate::keys::Section;
+use crate::raster::{Raster, Surface};
+use td_std::{string::String, vec::Vec};
+
+/// The extent a toplevel is laid out for until the compositor's first
+/// configure names one.
+pub const DEFAULT_WIDTH: usize = 800;
+pub const DEFAULT_HEIGHT: usize = 600;
+
+/// What a handler answers: keep going, or close the window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Flow {
+    Continue,
+    Quit,
+}
+
+/// What the window hands the handler. Pointer positions are the
+/// surface's physical pixels, signed so travel past an edge is
+/// representable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Input<'a> {
+    /// A press as the keymap spells it (`a`, `C-x`, `S-Right`), `repeat`
+    /// for a delivery the repeat clock made.
+    Key {
+        chord: &'a str,
+        repeat: bool,
+    },
+    /// The left button; `extend` is Shift and `follow` Control held at
+    /// the press, read from the keyboard's synchronized modifier state
+    /// while the window has focus, and both false on a move or a release.
+    /// A handler follows the link under a `follow` press (`links`, `open`)
+    /// and takes the press as a plain one where there is none.
+    Pointer {
+        phase: PointerPhase,
+        x: i64,
+        y: i64,
+        extend: bool,
+        follow: bool,
+    },
+    /// The right button's press, at the pointer, while the left is not
+    /// held and the key list is closed: the handler opens the context
+    /// menu of what lies there. Its release is nothing, and holding it
+    /// is no drag: a menu it opens is chosen from by a click.
+    Context {
+        x: i64,
+        y: i64,
+    },
+    /// The pointer left, or the device went, while the button was held:
+    /// the handler ends its drag without a release.
+    CancelPointer,
+    /// The pointer's position while Control is held and the pointer has
+    /// entered the surface (a held button's grab keeps it entered past an
+    /// edge), the window focused, so a handler can mark the link a
+    /// Control-press there would follow; `None` once any of that ends.
+    /// Delivered on a change only, button held or not.
+    Hover(Option<(i64, i64)>),
+    /// Wheel travel per frame in cell rows and columns.
+    Wheel {
+        rows: isize,
+        columns: isize,
+    },
+    /// The surface the handler paints and lays out for.
+    Resize(Surface),
+    Focus(bool),
+    /// The compositor asks the window to close: `Flow::Quit` closes it,
+    /// and `Flow::Continue` keeps it, for a handler with something to
+    /// ask about first; the request comes again when it is repeated.
+    Close,
+    /// The selection's text, whole, that `Clipboard::paste` asked for.
+    Paste(&'a str),
+    /// The selection's picture, whole and undecoded, that
+    /// `Clipboard::paste_image` asked for, and the MIME it came as
+    /// (`data::PNG` or `data::JPEG`, in the offer's spelling).
+    PasteImage {
+        mime: &'a str,
+        bytes: &'a [u8],
+    },
+}
+
+/// The program behind a widget window. It names the toplevel, reads the
+/// window's inputs, is polled each turn, and paints the surface when it
+/// says it must.
+pub trait Handler {
+    /// Keep a mapped window alive while frame or cursor storage is full.
+    fn retry_live_pool_writes(&self) -> bool {
+        false
+    }
+    /// Called after an unobscured handler frame was submitted. A deferred paint has
+    /// not been shown and cannot establish when an action became visible.
+    fn frame_submitted(&mut self, _surface: Surface) {}
+
+    fn app_id(&self) -> &str;
+    /// The toplevel's title, read at binding and again before every
+    /// present, so a handler may retitle the window from its state.
+    fn title(&self) -> &str;
+    /// An input, with the clipboard to copy to or paste from while it
+    /// is handled.
+    fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow;
+    /// Each turn, with monotonic milliseconds since the loop began: read
+    /// what arrived elsewhere, run timers.
+    fn poll(&mut self, now: u64) -> Flow;
+    /// How long the loop may wait before the next poll. The client's own
+    /// wait, at most `wayland::IDLE_WAIT` and shorter under an armed
+    /// repeat or a pending clipboard transfer, bounds it from above; the
+    /// floor is one millisecond.
+    fn wait_ms(&self, now: u64) -> u64;
+    /// Whether the surface must be painted again before the next present.
+    fn needs_redraw(&self) -> bool;
+    /// Paints the surface whole into a raster over it; the window presents
+    /// it. A paint, not a frame: the window calls it again when the client
+    /// had no buffer to present the last one in, so it must be repeatable.
+    /// A paint that fails ends the loop with its error: a program that
+    /// cannot paint its surface has nothing to show.
+    fn paint(&mut self, raster: &mut Raster<'_, '_>, surface: Surface) -> Result<(), String>;
+    /// A diagnostic from the window: a refused keymap or press, an extent
+    /// the raster refused, a clipboard transfer that failed or was
+    /// cancelled.
+    fn notice(&mut self, _message: &str) {}
+    /// Where the pointer is over the surface while it is entered with no
+    /// button held and the key list closed, and `None` once any of that
+    /// ends (it leaves, the device or seat goes, the left button is held,
+    /// the list opens; a context press does not end it, the handler hearing
+    /// `Context`): for what a hover shows, a tooltip, never a drag, which
+    /// `Pointer` carries. Worked out as `Hover` is, after each event and
+    /// before it, so a release or the list closing tells the pointer's
+    /// place again without its moving. Delivered on a change only; a
+    /// handler with no use for it leaves it as it is.
+    fn motion(&mut self, _at: Option<(i64, i64)>) {}
+    /// A middle-button press at a point of the surface, while the left
+    /// button is not held and the key list is closed, as `Context` is
+    /// the right's; its release is nothing. Not an `Input`, so a handler
+    /// that does not take it is unchanged: by default it does nothing.
+    fn middle(&mut self, _x: i64, _y: i64) -> Flow {
+        Flow::Continue
+    }
+    /// Takes a request to withdraw the text the handler copied, asked
+    /// after every input and after every poll before that turn steps a
+    /// send, so a lock or a timer can take a secret back. An edge, not a
+    /// state: answer true once per request, as by taking a flag, since
+    /// true while locked would withdraw every later copy too. The window
+    /// cancels a send in flight, drops the text it kept and destroys its
+    /// source, which clears the selection if it still names it. Bytes a
+    /// send already wrote are the requester's; a paste is not touched.
+    fn take_withdrawal(&mut self) -> bool {
+        false
+    }
+    /// Takes a request to clear the frames the window keeps, asked with
+    /// `take_withdrawal` and, like it, an edge answered once per request,
+    /// as a lock does. The window zeroes the raster's pixels and every
+    /// buffer the compositor has released at once, and a buffer still
+    /// attached when it is released; the next frame is painted as usual.
+    /// What the compositor copied of a frame is beyond the window.
+    fn take_scrub(&mut self) -> bool {
+        false
+    }
+    /// The keys the program binds, as the key list shows them above the
+    /// window's own: read each time the list opens, so a program may list
+    /// what its current view binds first.
+    fn keys(&self) -> Vec<Section> {
+        Vec::new()
+    }
+    /// Takes a request to show the key list, asked after every input: a
+    /// program's own help key, or a press on its `keys::BUTTON`, opens
+    /// the window's list with it. An edge, answered once per request. A
+    /// program sets it from the live pointer or the physical keyboard
+    /// only, never from its control socket or a replay.
+    fn take_show_keys(&mut self) -> bool {
+        false
+    }
+}

@@ -2661,7 +2661,10 @@ A program that lays the toolkit's widgets out over its surface, td-news
 and td-mail with their lists and the editor core's document pane, has no grid
 to draw in: it paints compositions into a raster over the surface and
 reads its input in surface pixels. `window` is the window over the
-client for such a program. Its `Handler` names the toplevel and its
+client for such a program. It reexports the no_std handler contract,
+input events and default dimensions from `td-widgets::window`.
+The client gets its fixed cursor image through `wayland` from
+`td-widgets::pointer`. The `Handler` names the toplevel and its
 title, reads each `Input`, is polled every turn with the loop's clock,
 says how long the loop may wait, says when the surface must be painted
 again, and paints it whole through `paint`, which receives a `Raster`

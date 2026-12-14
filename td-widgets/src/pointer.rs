@@ -4,6 +4,55 @@ use crate::wire::{Cursor, Message};
 pub use td_draw::pointer::{DoubleClick, Event, Wheel};
 use td_std::string::String;
 
+pub const CURSOR_WIDTH: usize = 16;
+pub const CURSOR_HEIGHT: usize = 24;
+
+/// The pointer image: a 16x24 ARGB8888 arrow in the palette's ink and a
+/// paper-white fill, transparent elsewhere.
+pub fn cursor_pixels() -> [u8; CURSOR_WIDTH * CURSOR_HEIGHT * 4] {
+    let rows: &[&str] = &[
+        "#",
+        "##",
+        "#+#",
+        "#++#",
+        "#+++#",
+        "#++++#",
+        "#+++++#",
+        "#++++++#",
+        "#+++++++#",
+        "#++++++++#",
+        "#+++++++++#",
+        "#++++++++++#",
+        "#+++++++#####",
+        "#++++#++#",
+        "#+++# #++#",
+        "#++#  #++#",
+        "#+#    #++#",
+        "##     #++#",
+        "#      ####",
+        "",
+        "",
+        "",
+        "",
+        "",
+    ];
+    let mut pixels = [0; CURSOR_WIDTH * CURSOR_HEIGHT * 4];
+    for (row, output) in rows
+        .iter()
+        .zip(pixels.as_chunks_mut::<{ CURSOR_WIDTH * 4 }>().0)
+    {
+        for (cell, pixel) in row.bytes().zip(output.as_chunks_mut::<4>().0) {
+            let value: u32 = match cell {
+                b'#' => 0xff48453f,
+                b'+' => 0xfff0eadf,
+                _ => 0,
+            };
+            pixel.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    pixels
+}
+
 fn diagnostic(text: &str) -> String {
     let admission = td_alloc::Alloc::UNLIMITED;
     td_alloc::string_in(&admission, text).unwrap_or_default()

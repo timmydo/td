@@ -449,51 +449,7 @@ pub(crate) fn unlink_and_size(
     Ok(file)
 }
 
-pub const CURSOR_WIDTH: usize = 16;
-pub const CURSOR_HEIGHT: usize = 24;
-
-/// The pointer image: a 16x24 ARGB8888 arrow in the palette's ink and a
-/// paper-white fill, transparent elsewhere.
-pub fn cursor_pixels() -> [u8; CURSOR_WIDTH * CURSOR_HEIGHT * 4] {
-    let rows = [
-        "#",
-        "##",
-        "#+#",
-        "#++#",
-        "#+++#",
-        "#++++#",
-        "#+++++#",
-        "#++++++#",
-        "#+++++++#",
-        "#++++++++#",
-        "#+++++++++#",
-        "#++++++++++#",
-        "#+++++++#####",
-        "#++++#++#",
-        "#+++# #++#",
-        "#++#  #++#",
-        "#+#    #++#",
-        "##     #++#",
-        "#      ####",
-        "",
-        "",
-        "",
-        "",
-        "",
-    ];
-    let mut pixels = [0; CURSOR_WIDTH * CURSOR_HEIGHT * 4];
-    for (row, output) in rows.iter().zip(pixels.as_chunks_mut::<64>().0) {
-        for (cell, pixel) in row.bytes().zip(output.as_chunks_mut::<4>().0) {
-            let value: u32 = match cell {
-                b'#' => 0xff48453f,
-                b'+' => 0xfff0eadf,
-                _ => 0,
-            };
-            pixel.copy_from_slice(&value.to_le_bytes());
-        }
-    }
-    pixels
-}
+pub use td_widgets::pointer::{cursor_pixels, CURSOR_HEIGHT, CURSOR_WIDTH};
 
 /// The scripted peer's side of a socket pair, for a consumer's tests: what
 /// the client sent, as events and as the files it passed, and a right
