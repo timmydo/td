@@ -17,7 +17,7 @@
 //! input.
 
 use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
-use crate::clipboard::{Incoming, Outgoing, OwnedText, Text};
+use crate::clipboard::{Incoming, Outgoing, OwnedText, PasteError, Text};
 use crate::keys::{Help, Overlay, Step};
 use crate::pointer;
 use crate::prose::Faces;
@@ -116,7 +116,7 @@ impl WindowClipboard<'_> {
             }
         }
         if self.board.paste.cancel() {
-            self.board.notice = Some("paste cancelled: a copy replaced the selection".into());
+            self.board.notice = Some(Notice::Replaced);
         }
         Ok(())
     }
@@ -130,12 +130,8 @@ impl WindowClipboard<'_> {
             error,
             ..
         } = self.board;
-        let endpoint = |e: std::io::Error| {
-            *notice = Some(if e.kind() == std::io::ErrorKind::OutOfMemory {
-                "paste refused: clipboard endpoint: storage refused".into()
-            } else {
-                format!("paste refused: clipboard endpoint: {e}").into()
-            });
+        let endpoint = |e| {
+            *notice = Some(Notice::Endpoint(e));
             Refusal::NoEndpoint
         };
         let transport = |e| {
@@ -144,16 +140,49 @@ impl WindowClipboard<'_> {
         };
         if image {
             paste.image(access, self.client.selection_image_mime().is_some(), || {
-                let (incoming, peer) = Incoming::begin_image(self.clock).map_err(endpoint)?;
+                let (incoming, peer) =
+                    Incoming::open_image(&WINDOW_STORAGE, self.clock).map_err(endpoint)?;
                 let mime = self.client.receive_image(&peer).map_err(transport)?;
                 Ok((incoming, mime))
             })
         } else {
             paste.text(access, self.client.selection_mime().is_some(), || {
-                let (incoming, peer) = Incoming::begin(self.clock).map_err(endpoint)?;
+                let (incoming, peer) =
+                    Incoming::open_text(&WINDOW_STORAGE, self.clock, crate::clipboard::MAX_BYTES)
+                        .map_err(endpoint)?;
                 self.client.receive(&peer).map_err(transport)?;
                 Ok(incoming)
             })
+        }
+    }
+}
+
+fn keyboard_notice(storage: &dyn td_alloc::Reservations, why: &str) -> Option<String> {
+    if why.is_empty() {
+        return None;
+    }
+    td_alloc::format_in(storage, format_args!("keyboard: {why}")).ok()
+}
+
+enum Notice {
+    Replaced,
+    Endpoint(PasteError),
+    Failed(PasteError),
+}
+
+impl Notice {
+    fn render(self, scratch: &mut [u8; 128]) -> &str {
+        match self {
+            Self::Replaced => "paste cancelled: a copy replaced the selection",
+            Self::Endpoint(error) => td_alloc::format_into(
+                scratch,
+                format_args!("paste refused: clipboard endpoint: {error}"),
+            )
+            .unwrap_or("paste refused: clipboard endpoint"),
+            Self::Failed(error) => {
+                td_alloc::format_into(scratch, format_args!("paste failed: {error}"))
+                    .unwrap_or("paste failed")
+            }
         }
     }
 }
@@ -165,7 +194,7 @@ struct Board {
     paste: Paste<Incoming>,
     /// A notice a request raised, given to the handler once the input
     /// it came from is handled.
-    notice: Option<std::borrow::Cow<'static, str>>,
+    notice: Option<Notice>,
     /// A connection error a request met, which ends the loop once the
     /// input it came from is handled.
     error: Option<String>,
@@ -310,7 +339,7 @@ impl<'h, H: Handler> Window<'h, H> {
         };
         let flow = tell(handler, &mut clipboard);
         if let Some(notice) = self.board.notice.take() {
-            self.handler.notice(&notice);
+            self.handler.notice(notice.render(&mut [0; 128]));
         }
         if let Some(error) = self.board.error.take() {
             return Err(error);
@@ -477,11 +506,9 @@ impl<'h, H: Handler> Window<'h, H> {
             }
             KeyboardEvent::Focus(focused) => self.focus(focused)?,
             KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {
-                if why.is_empty() {
-                    self.handler.notice("keyboard: storage refused");
-                } else {
-                    self.handler.notice(&format!("keyboard: {why}"));
-                }
+                let message = keyboard_notice(&WINDOW_STORAGE, &why);
+                self.handler
+                    .notice(message.as_deref().unwrap_or("keyboard: storage refused"));
             }
             // The widget window has no hint layer yet: held roles reach a
             // handler only under a key and a press, and Control as `hover`.
@@ -590,31 +617,28 @@ impl<'h, H: Handler> Window<'h, H> {
         let due = |expired: bool| idle || expired;
         match self.board.paste.advance(|incoming| {
             if due(incoming.expired(now)) {
-                incoming.step(now)
+                incoming.read_step(&WINDOW_STORAGE, now)
             } else {
                 Ok(false)
             }
         }) {
             Ok(None) => {}
             Ok(Some((incoming, image))) => match image {
-                Some(mime) => match incoming.finish_bytes() {
+                Some(mime) => match incoming.into_bytes() {
                     Ok(bytes) if self.focused => self.deliver(Input::PasteImage {
                         mime: &mime,
                         bytes: &bytes,
                     })?,
                     Ok(_) => self.handler.notice("paste cancelled: focus lost"),
-                    Err(e) => self.handler.notice(&format!("paste failed: {e}")),
+                    Err(e) => self.handler.notice(Notice::Failed(e).render(&mut [0; 128])),
                 },
-                None => match incoming.finish() {
+                None => match incoming.into_text() {
                     Ok(text) if self.focused => self.deliver(Input::Paste(&text))?,
                     Ok(_) => self.handler.notice("paste cancelled: focus lost"),
-                    Err(e) => self.handler.notice(&format!("paste failed: {e}")),
+                    Err(e) => self.handler.notice(Notice::Failed(e).render(&mut [0; 128])),
                 },
             },
-            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                self.handler.notice("paste failed: storage refused");
-            }
-            Err(e) => self.handler.notice(&format!("paste failed: {e}")),
+            Err(e) => self.handler.notice(Notice::Failed(e).render(&mut [0; 128])),
         }
         if self
             .board
@@ -702,13 +726,21 @@ impl<H: Handler> App for Window<'_, H> {
                 self.focus(false)?;
             }
             Handled::GlobalRemoved { required: true, .. } => {
-                return Err("required Wayland global was removed".into())
+                return Err(td_alloc::string_in(
+                    &WINDOW_STORAGE,
+                    "required Wayland global was removed",
+                )
+                .unwrap_or_default())
             }
             Handled::Unhandled => {
-                return Err(format!(
-                    "unexpected Wayland event {}:{}",
-                    message.object, message.opcode
-                ))
+                return Err(td_alloc::format_in(
+                    &WINDOW_STORAGE,
+                    format_args!(
+                        "unexpected Wayland event {}:{}",
+                        message.object, message.opcode
+                    ),
+                )
+                .unwrap_or_default())
             }
             // Input already in the socket can precede the recovered frame.
             // The compositor orders its callback among those input events.
@@ -848,4 +880,35 @@ pub fn run_with_prose<H: Handler>(
         window = window.with_theme_file(path);
     }
     crate::client::run(&mut window)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn paste_notices_keep_static_reasons_and_numeric_io_failures() {
+        let mut scratch = [0; 128];
+        assert_eq!(
+            Notice::Failed(PasteError::Reason("clipboard text is not UTF-8")).render(&mut scratch),
+            "paste failed: clipboard text is not UTF-8"
+        );
+        assert_eq!(
+            Notice::Endpoint(io::Error::from_raw_os_error(24).into()).render(&mut scratch),
+            "paste refused: clipboard endpoint: os error 24"
+        );
+        assert_eq!(
+            Notice::Failed(io::Error::from(io::ErrorKind::OutOfMemory).into()).render(&mut scratch),
+            "paste failed: storage refused"
+        );
+    }
+    #[test]
+    fn keyboard_refusal_needs_no_second_allocation() {
+        assert_eq!(
+            keyboard_notice(&WINDOW_STORAGE, "bad map").as_deref(),
+            Some("keyboard: bad map")
+        );
+        assert_eq!(keyboard_notice(&WINDOW_STORAGE, ""), None);
+        assert_eq!(keyboard_notice(&td_alloc::Alloc::new(0), "bad map"), None);
+    }
 }

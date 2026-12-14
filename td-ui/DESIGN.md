@@ -2935,7 +2935,10 @@ source's requests, the receive) is refused to the handler as no device
 and ends the loop with the connection's error once the input is handled,
 as the editor's window ends on it; a paste's private endpoint the process
 cannot make is a refusal with a notice, and the window goes on, as the
-editor's does. The tests pin the copy's requests and its text crossing
+editor's does. The window renders paste failures in fixed storage,
+preserving the transfer's reason and using the OS code or error kind
+for I/O failures. Other consumers still receive `io::Error` from
+`Incoming`. The tests pin the copy's requests and its text crossing
 the send's right, the paste's request and its text arriving as an input,
 each refusal but the endpoint's (which needs the process's descriptors
 exhausted), the idle-turn admission, the cancellations, the seat's

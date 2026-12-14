@@ -186,6 +186,44 @@ pub struct Incoming {
     receiver: Receiver,
 }
 
+/// Keep known failures inline until a caller actually needs an io::Error.
+#[derive(Debug)]
+pub(crate) enum PasteError {
+    Reason(&'static str),
+    Io(io::Error),
+}
+
+impl From<io::Error> for PasteError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl PasteError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Reason(reason) => io::Error::other(reason),
+            Self::Io(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for PasteError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reason(reason) => out.write_str(reason),
+            Self::Io(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+                out.write_str("storage refused")
+            }
+            // The OS description may itself require a heap allocation.
+            Self::Io(error) => match error.raw_os_error() {
+                Some(code) => write!(out, "os error {code}"),
+                None => write!(out, "{:?}", error.kind()),
+            },
+        }
+    }
+}
+
 impl Incoming {
     /// Whether a pending transfer must time out without reading more.
     pub fn expired(&self, now: u64) -> bool {
@@ -201,18 +239,31 @@ impl Incoming {
 
     /// Receive UTF-8 text with a smaller application-specific byte limit.
     pub fn begin_bounded(now: u64, limit: usize) -> io::Result<(Self, File)> {
-        Self::open(Receiver::text_in(&STORAGE, now, limit))
+        Self::open_text(&STORAGE, now, limit).map_err(PasteError::into_io)
+    }
+    pub(crate) fn open_text(
+        storage: &dyn td_alloc::Reservations,
+        now: u64,
+        limit: usize,
+    ) -> Result<(Self, File), PasteError> {
+        Self::open(Receiver::text_in(storage, now, limit))
     }
 
     /// The same for a picture, under `MAX_IMAGE_BYTES`.
     pub fn begin_image(now: u64) -> io::Result<(Self, File)> {
-        Self::open(Receiver::image_in(&STORAGE, now))
+        Self::open_image(&STORAGE, now).map_err(PasteError::into_io)
+    }
+    pub(crate) fn open_image(
+        storage: &dyn td_alloc::Reservations,
+        now: u64,
+    ) -> Result<(Self, File), PasteError> {
+        Self::open(Receiver::image_in(storage, now))
     }
 
-    fn open(receiver: Result<Receiver, BeginError>) -> io::Result<(Self, File)> {
+    fn open(receiver: Result<Receiver, BeginError>) -> Result<(Self, File), PasteError> {
         let receiver = receiver.map_err(|error| match error {
-            BeginError::Clock => io::Error::other("clipboard clock exhausted"),
-            BeginError::Storage => io::Error::from(io::ErrorKind::OutOfMemory),
+            BeginError::Clock => PasteError::Reason("clipboard clock exhausted"),
+            BeginError::Storage => PasteError::Io(io::ErrorKind::OutOfMemory.into()),
         })?;
         let (stream, peer) = UnixStream::pair()?;
         stream.set_nonblocking(true)?;
@@ -221,30 +272,60 @@ impl Incoming {
 
     /// True only after EOF. A failure is permanent.
     pub fn step(&mut self, now: u64) -> io::Result<bool> {
+        self.read_step(&STORAGE, now).map_err(PasteError::into_io)
+    }
+    pub(crate) fn read_step(
+        &mut self,
+        storage: &dyn td_alloc::Reservations,
+        now: u64,
+    ) -> Result<bool, PasteError> {
         self.receiver
-            .step_in(&STORAGE, now, |bytes| attempt(self.stream.read(bytes)))
+            .step_in(storage, now, |bytes| attempt(self.stream.read(bytes)))
             .map_err(|error| match error {
-                Error::Failed => io::Error::other("clipboard read already failed"),
-                Error::Backwards => io::Error::other("clipboard clock moved backwards"),
-                Error::Deadline => io::Error::other("clipboard read deadline"),
-                Error::Length => io::Error::other("clipboard read length"),
-                Error::Limit => io::Error::other("clipboard paste byte budget"),
-                Error::Storage => io::Error::from(io::ErrorKind::OutOfMemory),
-                Error::Io(error) => error,
+                Error::Failed => PasteError::Reason("clipboard read already failed"),
+                Error::Backwards => PasteError::Reason("clipboard clock moved backwards"),
+                Error::Deadline => PasteError::Reason("clipboard read deadline"),
+                Error::Length => PasteError::Reason("clipboard read length"),
+                Error::Limit => PasteError::Reason("clipboard paste byte budget"),
+                Error::Storage => PasteError::Io(io::ErrorKind::OutOfMemory.into()),
+                Error::Io(error) => PasteError::Io(error),
             })
     }
 
     /// The text, whole, of a transfer that reached EOF; not UTF-8 is a
     /// failure, as an unfinished transfer is.
     pub fn finish(self) -> io::Result<String> {
-        String::from_utf8(self.finish_bytes()?)
-            .map_err(|_| io::Error::other("clipboard text is not UTF-8"))
+        self.into_text().map_err(PasteError::into_io)
+    }
+    pub(crate) fn into_text(self) -> Result<String, PasteError> {
+        String::from_utf8(self.into_bytes()?)
+            .map_err(|_| PasteError::Reason("clipboard text is not UTF-8"))
     }
 
     /// The bytes, whole, of a transfer that reached EOF.
     pub fn finish_bytes(self) -> io::Result<Vec<u8>> {
-        self.receiver
-            .finish()
-            .ok_or_else(|| io::Error::other("clipboard transfer has no successful EOF"))
+        self.into_bytes().map_err(PasteError::into_io)
+    }
+    pub(crate) fn into_bytes(self) -> Result<Vec<u8>, PasteError> {
+        self.receiver.finish().ok_or(PasteError::Reason(
+            "clipboard transfer has no successful EOF",
+        ))
+    }
+}
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn caller_can_refuse_either_scratch_or_payload() {
+        let none = td_alloc::Alloc::new(0);
+        let refused = |error: PasteError| error.into_io().kind() == io::ErrorKind::OutOfMemory;
+        assert!(Incoming::open_text(&none, 0, MAX_BYTES).is_err_and(refused));
+        assert!(Incoming::open_image(&none, 0).is_err_and(refused));
+        let (mut incoming, mut peer) = Incoming::open_text(&STORAGE, 0, MAX_BYTES).unwrap();
+        peer.write_all(b"prefix").unwrap();
+        assert!(incoming.read_step(&none, 0).is_err_and(refused));
+        assert!(incoming.finish_bytes().is_err());
     }
 }

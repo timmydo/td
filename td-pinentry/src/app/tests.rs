@@ -418,16 +418,23 @@ fn a_refused_key_is_reported_without_naming_it() {
 fn td_ui_still_begins_every_keyboard_notice_with_the_prefix() {
     let window = include_str!("../../../td-ui/src/window.rs");
     // Both the static fallback and the detailed notice must be filtered.
-    let arm = format!(
-        r#"KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {{
-                if why.is_empty() {{
-                    self.handler.notice("{KEYBOARD}storage refused");
-                }} else {{
-                    self.handler.notice(&format!("{KEYBOARD}{{why}}"));
-                }}
+    let notices = format!(
+        r#"fn keyboard_notice(storage: &dyn td_alloc::Reservations, why: &str) -> Option<String> {{
+    if why.is_empty() {{
+        return None;
+    }}
+    td_alloc::format_in(storage, format_args!("{KEYBOARD}{{why}}")).ok()
+}}
+
+KeyboardEvent::Keymap(Err(why)) | KeyboardEvent::Refused(why) => {{
+                let message = keyboard_notice(&WINDOW_STORAGE, &why);
+                self.handler
+                    .notice(message.as_deref().unwrap_or("{KEYBOARD}storage refused"));
             }}"#
     );
-    assert_eq!(window.matches(&arm).count(), 1, "{arm}");
+    for part in notices.split("\n\n") {
+        assert_eq!(window.matches(part).count(), 1, "{part}");
+    }
     assert_eq!(window.matches("KeyboardEvent::Refused(").count(), 1);
     assert_eq!(window.matches("KeyboardEvent::Keymap(Err(").count(), 1);
 }
