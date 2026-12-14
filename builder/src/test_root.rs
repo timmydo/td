@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{ExitCode, ExitStatus};
 
 pub const ENV: &str = "TD_TEST_TRUSTED_ROOT";
 
@@ -248,7 +248,7 @@ pub fn child(args: &[String]) -> ExitCode {
         eprintln!("td-builder test-root-child: missing test executable");
         return ExitCode::FAILURE;
     };
-    match Command::new(program).args(rest).status() {
+    match crate::run_capped::test_command(program, rest).status() {
         Ok(status) => exit_code(status),
         Err(error) => {
             eprintln!("td-builder test-root-child: {error}");
@@ -275,6 +275,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
+    use std::process::Command;
 
     #[test]
     fn opt_in_is_explicit_and_invalid_values_fail_closed() {

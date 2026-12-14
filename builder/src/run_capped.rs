@@ -48,7 +48,7 @@ const CONTROL_PLANE: &[&str] = &["td-builder", "td-recipe", "td-engine"];
 /// a safety that can be switched off is one that eventually is.
 const OVERRIDE_ENV: &str = "TD_RUN_CAPPED_MIB";
 
-/// True when `path` names a cargo TEST artifact.
+/// The target stem when `path` names a cargo TEST artifact.
 ///
 /// Cargo gives every test and bench binary a `-C metadata` suffix (`-` plus 16
 /// lowercase hex) and gives a directly-run binary none:
@@ -72,17 +72,17 @@ const OVERRIDE_ENV: &str = "TD_RUN_CAPPED_MIB";
 /// does, and `no_runnable_target_name_looks_like_a_test_artifact` keeps that
 /// true for every crate at the top level (it does not descend into nested
 /// fixture crates).
-pub fn is_test_artifact(path: &str) -> bool {
-    let name = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let Some((stem, hash)) = name.rsplit_once('-') else {
-        return false;
-    };
-    !stem.is_empty()
+fn test_artifact_stem(path: &str) -> Option<&str> {
+    let name = Path::new(path).file_name()?.to_str()?;
+    let (stem, hash) = name.rsplit_once('-')?;
+    (!stem.is_empty()
         && hash.len() == 16
-        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(stem)
+}
+
+fn is_test_artifact(path: &str) -> bool {
+    test_artifact_stem(path).is_some()
 }
 
 /// The ceiling this invocation should apply, in MiB.
@@ -131,6 +131,36 @@ pub fn effective_limits(want_bytes: u64, ambient: (u64, u64)) -> (u64, u64) {
 
 fn shell_corpus_generator(program: &Path, package: Option<&str>) -> bool {
     package == Some("td-sh") && program.ends_with("examples/gen_expectations")
+}
+
+pub(crate) fn test_command(program: &str, args: &[String]) -> Command {
+    let package = std::env::var("CARGO_PKG_NAME").ok();
+    test_command_for(program, args, package.as_deref(), || {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        (cpus, std::env::var_os("RUST_TEST_THREADS").is_some())
+    })
+}
+
+fn test_command_for(
+    program: &str,
+    args: &[String],
+    package: Option<&str>,
+    host: impl FnOnce() -> (usize, bool),
+) -> Command {
+    let mut command = Command::new(program);
+    // Parallel catalog tests can exhaust the evaluator's data ceiling on large hosts.
+    if package == Some("td-recipe") && test_artifact_stem(program) == Some("td_recipe_eval") {
+        let (cpus, threads_set) = host();
+        let explicit = args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--test-threads" || arg.starts_with("--test-threads="));
+        if cpus > 16 && !threads_set && !explicit {
+            command.arg("--test-threads=16");
+        }
+    }
+    command.args(args);
+    command
 }
 
 pub fn main(args: &[String]) -> ExitCode {
@@ -202,7 +232,7 @@ pub fn main(args: &[String]) -> ExitCode {
 
     // exec, not spawn: no wrapper left in the process tree, and the exit status
     // is the test binary's own rather than something we forward and get wrong.
-    let e = Command::new(program).args(rest).exec();
+    let e = test_command(program, rest).exec();
     eprintln!("td-builder run-capped: exec {program}: {e}");
     ExitCode::FAILURE
 }
@@ -210,6 +240,58 @@ pub fn main(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EVAL: &str = "target/debug/deps/td_recipe_eval-0123456789abcdef";
+
+    fn argv(command: Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn only_the_evaluator_test_artifact_gets_a_thread_default() {
+        let args = ["--".into(), "--test-threads=8".into()];
+        let launch =
+            |program, package| argv(test_command_for(program, &args, package, || (32, false)));
+        let package = Some("td-recipe");
+        assert_eq!(
+            launch(EVAL, package),
+            ["--test-threads=16", "--", "--test-threads=8"]
+        );
+        assert_eq!(launch(EVAL, Some("td-builder")), args);
+        assert_eq!(launch(EVAL, None), args);
+        for other in [
+            "target/release/td-recipe-eval",
+            "td_recipe_eval",
+            "td_recipe_eval-xyz",
+            "td_recipe-0123456789abcdef",
+            "td_recipe_eval_extra-0123456789abcdef",
+        ] {
+            assert_eq!(launch(other, package), args);
+        }
+    }
+
+    #[test]
+    fn evaluator_threads_respect_smaller_hosts_and_explicit_settings() {
+        let launch = |args: &[String], cpus, threads_set| {
+            argv(test_command_for(EVAL, args, Some("td-recipe"), || {
+                (cpus, threads_set)
+            }))
+        };
+        assert_eq!(launch(&[], 32, false), ["--test-threads=16"]);
+        assert!(launch(&[], 16, false).is_empty());
+        assert!(launch(&[], 4, false).is_empty());
+        assert!(launch(&[], 32, true).is_empty());
+        for args in [
+            vec!["--test-threads=8".into()],
+            vec!["--test-threads".into(), "24".into()],
+            vec!["--test-threads=invalid".into()],
+        ] {
+            assert_eq!(launch(&args, 32, false), args);
+        }
+    }
 
     #[test]
     fn test_artifacts_are_capped_and_run_binaries_are_not() {

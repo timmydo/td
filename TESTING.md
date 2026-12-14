@@ -70,6 +70,12 @@ host's cores, pins its threads instead (`test-args` and `gate-test-args`,
 as td-db, td-layout and td-install do): a higher ceiling only moves the
 core count at which it fails.
 
+The workspace runs several test binaries in one Cargo command. On
+hosts with more than 16 available CPUs, the runner defaults only the
+`td-recipe-eval` test binary to 16 libtest threads. An explicit
+`--test-threads` or `RUST_TEST_THREADS` takes precedence. This reduces
+memory use during parallel catalog tests. The 2 GiB ceiling still applies.
+
 Doctests do not reach the runner and run uncapped — cargo wires a runner into
 rustdoc only when cross-compiling.
 
