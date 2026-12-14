@@ -3510,13 +3510,9 @@ const COMPOSITOR_CLIENT: &str = " client ";
 /// order, `TD-DMABUF-OK` among them and `TD-DMABUF-FAIL` not; the
 /// compositor naming vgem's render node, the same node the probe read as
 /// `main_device`; and the compositor ending each client the probe ended
-/// for a bound, each log line between the probe lines around its client:
-/// the device ceiling's between IMMED and UNSIGNALLED (an ended client's
-/// error is logged as its thread ends, before or after the probe saw the
-/// close), the fence run's between CEILING and UNSIGNALLED and the copy
-/// run's between UNSIGNALLED and REWRITE (each logged before its client
-/// is closed), the three ends three clients. Returns how many probe lines
-/// it read.
+/// for a bound. The two services' logs reach the console independently.
+/// Each end can appear on either side of its probe line, between that
+/// line's neighbours. The three ends must name distinct clients in order.
 fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
     let lines = || console.lines().map(str::trim);
     if let Some(failed) =
@@ -3558,7 +3554,7 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
     // Where each probe line is; the walk above proved each is there once in
     // order.
     let at = |marker: &str| lines().position(|line| first_word(line) == marker);
-    // The compositor's line between the two probe lines, and its client.
+    // Keep the absolute line number to order ends in overlapping windows.
     let logged = |after: &str, before: &str, says: &dyn Fn(&str) -> bool| {
         let (after, before) = (at(after)?, at(before)?);
         lines()
@@ -3566,7 +3562,6 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
             .skip(after + 1)
             .take(before.saturating_sub(after + 1))
             .find(|(_, line)| says(line))
-            .map(|(_, line)| line)
     };
     // The client a compositor line names: the digits after its first
     // ` client ` (`client 12 let ...`, `Wayland client 11: ...`).
@@ -3577,7 +3572,7 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
             .unwrap_or(rest.len());
         rest.get(..digits).filter(|id| !id.is_empty())
     }
-    let ceiling = logged(
+    let (ceiling_at, ceiling) = logged(
         "TD-DMABUF-HOSTILE-IMMED",
         "TD-DMABUF-HOSTILE-UNSIGNALLED",
         &|line| {
@@ -3587,9 +3582,9 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
         },
     )
     .ok_or("td-compositor did not log the device ceiling it ended a client for")?;
-    let fences = logged(
+    let (fences_at, fences) = logged(
         "TD-DMABUF-HOSTILE-CEILING",
-        "TD-DMABUF-HOSTILE-UNSIGNALLED",
+        "TD-DMABUF-HOSTILE-REWRITE",
         &|line| {
             line.contains("td-compositor: ")
                 && client(line).is_some()
@@ -3597,9 +3592,9 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
         },
     )
     .ok_or("td-compositor did not log ending the client whose fences never signal")?;
-    let copies = logged(
+    let (copies_at, copies) = logged(
         "TD-DMABUF-HOSTILE-UNSIGNALLED",
-        "TD-DMABUF-HOSTILE-REWRITE",
+        "TD-DMABUF-HOSTILE-FLOOD",
         &|line| {
             line.contains("td-compositor: ")
                 && client(line).is_some()
@@ -3607,6 +3602,9 @@ fn validate_dmabuf_console(console: &str) -> Result<usize, String> {
         },
     )
     .ok_or("td-compositor did not log ending the client whose copies stall")?;
+    if ceiling_at >= fences_at || fences_at >= copies_at {
+        return Err("td-compositor logged the three client ends out of order".into());
+    }
     let ids = [client(ceiling), client(fences), client(copies)];
     if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
         return Err(format!(
@@ -13747,10 +13745,8 @@ mod tests {
     }
 
     /// The console the dmabuf check passes: each probe line in order, the
-    /// compositor naming the node the probe read, and its three ends, each
-    /// before the probe line of its client and after the one before; any
-    /// one missing, out of order, misplaced or contradicted fails, as does
-    /// the probe's failure line.
+    /// compositor naming the node the probe read, and its three ends in
+    /// order beside their probe lines.
     #[test]
     fn the_dmabuf_console_needs_every_proof_in_order() {
         let mut good = String::from(
@@ -13812,38 +13808,49 @@ mod tests {
             "failed 3 copies in a row across destroyed surfaces\n",
         );
         assert!(validate_dmabuf_console(&across).is_err());
-        // An end logged beside the wrong client's lines: the fence run after
-        // its probe line, the copy run before the fence client's.
-        let late = good
-            .replace(
-                "wayland: td-compositor: client 9 let 3 fences in a row pass their bound\n",
-                "",
-            )
-            .replace(
-                "TD-DMABUF-HOSTILE-UNSIGNALLED detail=1\n",
-                "TD-DMABUF-HOSTILE-UNSIGNALLED detail=1\n\
-                 wayland: td-compositor: client 9 let 3 fences in a row pass their bound\n",
-            );
-        assert!(validate_dmabuf_console(&late).is_err());
         // One client named for two bounds.
         let same = good.replace("client 10 failed", "client 9 failed");
         assert!(validate_dmabuf_console(&same).is_err());
         let same = good.replace("Wayland client 8:", "Wayland client 9:");
         assert!(validate_dmabuf_console(&same).is_err());
-        // The ceiling's client ends as its thread does, so its line may
-        // follow the probe's; but not past the next client's line.
-        let ceiling = "wayland: td-compositor: Wayland client 8: client surfaces need \
-                       268435456 device bytes, exceeding 49938432\n";
-        let after = good.replace(ceiling, "").replace(
-            "TD-DMABUF-HOSTILE-CEILING detail=1\n",
-            &format!("TD-DMABUF-HOSTILE-CEILING detail=1\n{ceiling}"),
-        );
-        assert!(validate_dmabuf_console(&after).is_ok());
-        let past = good.replace(ceiling, "").replace(
-            "TD-DMABUF-HOSTILE-UNSIGNALLED detail=1\n",
-            &format!("TD-DMABUF-HOSTILE-UNSIGNALLED detail=1\n{ceiling}"),
-        );
-        assert!(validate_dmabuf_console(&past).is_err());
+        // Each log may trail its own probe line, but must stay between
+        // the neighbouring probe lines.
+        for (end, previous, own, next) in [
+            (COMPOSITOR_COPY_RUN, "UNSIGNALLED", "REWRITE", "FLOOD"),
+            (COMPOSITOR_FENCE_RUN, "CEILING", "UNSIGNALLED", "REWRITE"),
+            (COMPOSITOR_DEVICE_CEILING, "IMMED", "CEILING", "UNSIGNALLED"),
+        ] {
+            let log = good.lines().find(|line| line.contains(end)).unwrap();
+            let without = good.replace(&format!("{log}\n"), "");
+            let move_log = |marker: &str, before: bool| {
+                let line = format!("TD-DMABUF-HOSTILE-{marker} detail=1\n");
+                let pair = if before {
+                    format!("{log}\n{line}")
+                } else {
+                    format!("{line}{log}\n")
+                };
+                without.replace(&line, &pair)
+            };
+            // Just before the next marker, this end still fits its window
+            // but follows the next client's end in the overlap.
+            if end != COMPOSITOR_COPY_RUN {
+                let reversed = move_log(next, true);
+                let error = validate_dmabuf_console(&reversed).unwrap_err();
+                assert!(error.contains("out of order"), "{end}: {error}");
+            }
+            assert!(
+                validate_dmabuf_console(&move_log(own, false)).is_ok(),
+                "{end}"
+            );
+            assert!(
+                validate_dmabuf_console(&move_log(previous, true)).is_err(),
+                "{end}"
+            );
+            assert!(
+                validate_dmabuf_console(&move_log(next, false)).is_err(),
+                "{end}"
+            );
+        }
     }
 
     /// The PDF open evidence needs the autotest token and never shares a

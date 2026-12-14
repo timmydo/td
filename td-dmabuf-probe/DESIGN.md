@@ -104,8 +104,10 @@ copy's middle pixel. The probe reads state; it never looks at the screen.
 
 The check also requires the compositor's own log lines: naming vgem's
 render node (the same `226:N` the probe read), and ending the ceiling,
-fence and copy clients, each logged between the probe lines around its
-client, and the three clients all different ones.
+fence and copy clients in that order, with three distinct client IDs.
+The two services' output can reach the console in either order. Each
+end must fall after the preceding case's probe line and before the
+following case's line, on either side of its own case's line.
 
 ## Code
 
