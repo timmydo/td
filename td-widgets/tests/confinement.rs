@@ -211,6 +211,7 @@ mod test_fonts;"#;
                     | "outbox.rs"
                     | "pointer.rs"
                     | "present.rs"
+                    | "selection.rs"
                     | "endpoint.rs"
                     | "entry_model.rs"
                     | "inbox.rs"
@@ -317,6 +318,7 @@ mod test_fonts;"#;
             "prose/pages.rs",
             "raster.rs",
             "rich.rs",
+            "selection.rs",
             "split.rs",
             "text.rs",
             "theme.rs",

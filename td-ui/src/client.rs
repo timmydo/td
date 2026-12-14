@@ -8,7 +8,7 @@
 //! and `handle` hands their events back untouched. Errors are strings, as
 //! the transport's are.
 
-use crate::data::{Board, DeviceAction, Offer, Offers, SourceAction};
+use crate::data::{Board, DeviceAction, Offer, SourceAction};
 use crate::keyboard::{Keymap, Stroke};
 use crate::pointer;
 use crate::repeat::Input;
@@ -28,6 +28,7 @@ use td_widgets::client::{
     KeyboardState, ObjectEvent, Objects, Removal, SurfaceEvent, SurfaceState,
 };
 use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
+use td_widgets::selection::{Binding, Selections};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -167,8 +168,7 @@ pub struct Client<T: Tag> {
     pointer: Option<u32>,
     keys: KeyboardState,
     enter: Option<u32>,
-    data: Option<Data>,
-    primary: Option<Data>,
+    selections: Selections,
     wants_primary: bool,
     bound: bool,
     closed: bool,
@@ -262,31 +262,6 @@ impl PoolRetry {
     }
 }
 
-/// One of the seat's selections: its seat-bound device, its live
-/// source, the selection among the server-created offers, and the
-/// barriers behind which destroyed offers' ids are dropped. It outlives
-/// the device's release, because a retired device's offers still arrive
-/// and must be destroyed.
-struct Data {
-    global: u32,
-    manager: u32,
-    device: Option<u32>,
-    source: Option<u32>,
-    offers: Offers,
-}
-
-impl Data {
-    fn new(global: u32, manager: u32, device: u32) -> Self {
-        Self {
-            global,
-            manager,
-            device: Some(device),
-            source: None,
-            offers: Offers::default(),
-        }
-    }
-}
-
 /// A board's outcome, under the variant that names it.
 fn outcome(board: Board, event: ClipboardEvent) -> Handled {
     match board {
@@ -327,8 +302,7 @@ impl<T: Tag> Client<T> {
             pointer: None,
             keys: KeyboardState::default(),
             enter: None,
-            data: None,
-            primary: None,
+            selections: Selections::default(),
             wants_primary: false,
             bound: false,
             closed: false,
@@ -373,8 +347,11 @@ impl<T: Tag> Client<T> {
     /// before any wait, a server offer's included; another object the
     /// table does not know is not the client's.
     pub fn needs_descriptor(&self, message: &Message) -> Result<bool> {
-        self.objects
-            .needs_descriptor_in(&EVENT_STORAGE, message, self.offer_board(message.object))
+        self.objects.needs_descriptor_in(
+            &EVENT_STORAGE,
+            message,
+            self.selections.offer_board(message.object),
+        )
     }
 
     /// The seat bound on the initial roundtrip: the lowest global offering
@@ -564,29 +541,16 @@ impl<T: Tag> Client<T> {
             self.surface.prefer_buffer_scale,
             |request| Self::send_initial(&mut self.connection, request),
         )?;
-        // One seat-bound data device over core v3, capped there and not
-        // required; a manager advertised later is not bound. The primary
-        // selection's follows the same rules at v1, when asked for.
-        self.data = self.bind_board(Board::Clipboard)?;
-        if self.wants_primary {
-            self.primary = self.bind_board(Board::Primary)?;
-        }
+        self.selections.bind_in(
+            &EVENT_STORAGE,
+            &self.globals,
+            &mut self.objects,
+            self.seat,
+            self.wants_primary,
+            |request| Self::send_initial(&mut self.connection, request),
+        )?;
         self.bound = true;
         Ok(())
-    }
-
-    /// Binds a board's manager at its version and gets the seat's device,
-    /// taking the next two ids; nothing without a seat or the global.
-    fn bind_board(&mut self, board: Board) -> Result<Option<Data>> {
-        let (name, version) = board.global();
-        let (Some(seat), Some((global, _))) = (self.seat, self.find_global(name, version)) else {
-            return Ok(None);
-        };
-        let manager = self.allocate_kind(Kind::DataManager(board))?;
-        let device = self.allocate_kind(Kind::DataDevice(board))?;
-        Self::bind_global(&mut self.connection, global, name, version, manager)?;
-        self.connection.words(manager, 1, &[device, seat])?;
-        Ok(Some(Data::new(global, manager, device)))
     }
 
     /// Asks for the primary selection beside the clipboard. Called before
@@ -595,20 +559,6 @@ impl<T: Tag> Client<T> {
     /// Called after, it does nothing: a manager is bound only then.
     pub fn want_primary(&mut self) {
         self.wants_primary = true;
-    }
-
-    fn board(&self, board: Board) -> Option<&Data> {
-        match board {
-            Board::Clipboard => self.data.as_ref(),
-            Board::Primary => self.primary.as_ref(),
-        }
-    }
-
-    fn board_mut(&mut self, board: Board) -> Option<&mut Data> {
-        match board {
-            Board::Clipboard => self.data.as_mut(),
-            Board::Primary => self.primary.as_mut(),
-        }
     }
 
     /// Creates or releases the seat's devices as `capabilities` says: the
@@ -679,13 +629,17 @@ impl<T: Tag> Client<T> {
     }
 
     fn live(&self, board: Board) -> bool {
-        self.board(board).is_some_and(|d| d.device.is_some())
+        self.selections
+            .get(board)
+            .is_some_and(|d| d.device.is_some())
     }
 
     /// The seat's selection: the server offer to receive from, kept while
     /// focus lasts, or nothing.
     pub fn selection(&self) -> Option<u32> {
-        self.data.as_ref().and_then(|d| d.offers.selection())
+        self.selections
+            .get(Board::Clipboard)
+            .and_then(|d| d.offers.selection())
     }
 
     /// The selection's supported text MIME in the spelling it was
@@ -703,25 +657,25 @@ impl<T: Tag> Client<T> {
     /// The selection's supported picture MIME in the spelling it was
     /// announced with, PNG preferred; none when it announced neither.
     pub fn selection_image_mime(&self) -> Option<&str> {
-        let data = self.board(Board::Clipboard)?;
+        let data = self.selections.get(Board::Clipboard)?;
         data.offers.selected().and_then(Offer::image_mime)
     }
 
     fn mime(&self, board: Board) -> Option<&str> {
-        let data = self.board(board)?;
+        let data = self.selections.get(board)?;
         data.offers.selected().and_then(Offer::mime)
     }
 
     /// The live source, whose text the consumer keeps, until `Cancelled`
     /// or the next `offer_selection`.
     pub fn source(&self) -> Option<u32> {
-        self.data.as_ref().and_then(|d| d.source)
+        self.selections.get(Board::Clipboard).and_then(|d| d.source)
     }
 
     /// The primary selection's live source, until `Cancelled` or the next
     /// `offer_primary`.
     pub fn primary_source(&self) -> Option<u32> {
-        self.primary.as_ref().and_then(|d| d.source)
+        self.selections.get(Board::Primary).and_then(|d| d.source)
     }
 
     /// Asks the selection's offer for its text over `endpoint`, the
@@ -740,16 +694,20 @@ impl<T: Tag> Client<T> {
     /// picture MIME, over `endpoint`; the MIME asked for.
     pub fn receive_image(&mut self, endpoint: &File) -> Result<String> {
         let board = Board::Clipboard;
-        let (offer, body, mime) =
-            board.image_request_in(&EVENT_STORAGE, self.board(board).map(|d| &d.offers))?;
+        let (offer, body, mime) = board.image_request_in(
+            &EVENT_STORAGE,
+            self.selections.get(board).map(|d| &d.offers),
+        )?;
         self.connection
             .send(offer, board.receive(), body, Some(endpoint))?;
         Ok(mime)
     }
 
     fn receive_text(&mut self, board: Board, endpoint: &File) -> Result<()> {
-        let (offer, body) =
-            board.text_request_in(&EVENT_STORAGE, self.board(board).map(|d| &d.offers))?;
+        let (offer, body) = board.text_request_in(
+            &EVENT_STORAGE,
+            self.selections.get(board).map(|d| &d.offers),
+        )?;
         self.connection
             .send(offer, board.receive(), body, Some(endpoint))
     }
@@ -768,8 +726,8 @@ impl<T: Tag> Client<T> {
     }
 
     fn offer(&mut self, board: Board, serial: u32) -> Result<u32> {
-        let (manager, device) = match self.board(board) {
-            Some(Data {
+        let (manager, device) = match self.selections.get(board) {
+            Some(Binding {
                 manager,
                 device: Some(device),
                 ..
@@ -785,7 +743,10 @@ impl<T: Tag> Client<T> {
         board.publish_in(&EVENT_STORAGE, manager, device, source, serial, |request| {
             self.connection.send_encoded(request, None)
         })?;
-        let previous = self.board_mut(board).and_then(|d| d.source.replace(source));
+        let previous = self
+            .selections
+            .get_mut(board)
+            .and_then(|d| d.source.replace(source));
         if let Some(previous) = previous {
             self.destroy_source(board, previous)?;
         }
@@ -798,7 +759,11 @@ impl<T: Tag> Client<T> {
     /// source. The primary selection has none: the widget window never
     /// offers it.
     pub fn withdraw_selection(&mut self) -> Result<bool> {
-        match self.data.as_mut().and_then(|d| d.source.take()) {
+        match self
+            .selections
+            .get_mut(Board::Clipboard)
+            .and_then(|d| d.source.take())
+        {
             Some(source) => self.destroy_source(Board::Clipboard, source).map(|()| true),
             None => Ok(false),
         }
@@ -814,7 +779,8 @@ impl<T: Tag> Client<T> {
     /// is dropped behind, once per batch.
     fn destroy_offer(&mut self, board: Board, id: u32) -> Result<()> {
         let first = self
-            .board_mut(board)
+            .selections
+            .get_mut(board)
             .and_then(|d| d.offers.retire(id))
             .ok_or_else(|| {
                 diagnostic_in(
@@ -838,7 +804,7 @@ impl<T: Tag> Client<T> {
     /// retired so far, by id and generation; later retirements wait for
     /// its callback.
     fn queue_barrier(&mut self, board: Board) -> Result<()> {
-        let Some(data) = self.board(board) else {
+        let Some(data) = self.selections.get(board) else {
             return Ok(());
         };
         if !data.offers.needs_barrier() {
@@ -846,7 +812,8 @@ impl<T: Tag> Client<T> {
         }
         let barrier = self.allocate_kind(Kind::DataSync(board))?;
         if !self
-            .board_mut(board)
+            .selections
+            .get_mut(board)
             .is_some_and(|data| data.offers.start_barrier(barrier))
         {
             return Err(event_error("cannot queue offer barrier"));
@@ -857,7 +824,7 @@ impl<T: Tag> Client<T> {
     /// The barrier's callback: the offers it covered are dropped, unless
     /// a newer generation reused the id, and the next barrier goes out.
     fn barrier_done(&mut self, board: Board, id: u32) -> Result<()> {
-        let data = self.board_mut(board).ok_or_else(|| {
+        let data = self.selections.get_mut(board).ok_or_else(|| {
             diagnostic_in(
                 &EVENT_STORAGE,
                 format_args!("{} barrier without a device", board.name()),
@@ -880,7 +847,7 @@ impl<T: Tag> Client<T> {
     }
 
     fn clear_selection(&mut self, board: Board) -> Result<()> {
-        if self.board(board).is_none() {
+        if self.selections.get(board).is_none() {
             return Ok(());
         }
         self.select_offer(board, 0)
@@ -888,7 +855,8 @@ impl<T: Tag> Client<T> {
 
     fn select_offer(&mut self, board: Board, id: u32) -> Result<()> {
         let offers = self
-            .board_mut(board)
+            .selections
+            .get_mut(board)
             .and_then(|d| d.offers.select(id))
             .ok_or_else(|| event_error("selection names unknown or retired offer"))?;
         for offer in offers.into_iter().flatten() {
@@ -901,11 +869,11 @@ impl<T: Tag> Client<T> {
     /// and the offers still drain.
     fn release_data(&mut self, board: Board) -> Result<()> {
         self.clear_selection(board)?;
-        let source = self.board_mut(board).and_then(|d| d.source.take());
+        let source = self.selections.get_mut(board).and_then(|d| d.source.take());
         if let Some(source) = source {
             self.destroy_source(board, source)?;
         }
-        let device = self.board_mut(board).and_then(|d| d.device.take());
+        let device = self.selections.get_mut(board).and_then(|d| d.device.take());
         if let Some(device) = device {
             self.connection.words(device, board.release(), &[])?;
             self.retire(device)?;
@@ -913,55 +881,12 @@ impl<T: Tag> Client<T> {
         Ok(())
     }
 
-    /// The board whose offers include `id`, if any.
-    fn offer_board(&self, id: u32) -> Option<Board> {
-        [Board::Clipboard, Board::Primary]
-            .into_iter()
-            .find(|board| {
-                self.board(*board)
-                    .is_some_and(|d| d.offers.get(id).is_some())
-            })
-    }
-
-    /// A server offer's events: its MIME announcements under the budgets;
-    /// a core offer's actions are validated and ignored.
-    fn offer_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let mime = board.offer_ref(&EVENT_STORAGE, message)?;
-        self.board_mut(board)
-            .and_then(|d| d.offers.announce_in(&EVENT_STORAGE, message.object, mime))
-            .ok_or_else(|| {
-                diagnostic_in(
-                    &EVENT_STORAGE,
-                    format_args!("unknown {} offer", board.name()),
-                )
-            })?
-            .map_err(|_| String::new())?;
-        Ok(Handled::Done)
-    }
-
     /// A device's events, live or retired: an offer is recorded under the
     /// budgets, and retired at once on a retired device; the selection
     /// retires every other offer; a drag's offer is retired without
     /// accepting or finishing it and is never the selection.
     fn device_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let name = board.name();
-        let (data, other) = match board {
-            Board::Clipboard => (&mut self.data, &mut self.primary),
-            Board::Primary => (&mut self.primary, &mut self.data),
-        };
-        let data = data.as_mut().ok_or_else(|| {
-            diagnostic_in(
-                &EVENT_STORAGE,
-                format_args!("{name} device without a manager"),
-            )
-        })?;
-        match board.route_device_in(
-            &EVENT_STORAGE,
-            message,
-            data.device,
-            &mut data.offers,
-            other.as_mut().map(|d| &mut d.offers),
-        )? {
+        match self.selections.device_in(&EVENT_STORAGE, board, message)? {
             DeviceAction::Retire(id) => {
                 self.retire_offer(board, id)?;
                 Ok(Handled::Done)
@@ -979,14 +904,14 @@ impl<T: Tag> Client<T> {
     /// exactly it; cancellation destroys the live source. A retired
     /// source's sends drop their rights.
     fn source_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let live = self.board(board).and_then(|d| d.source);
+        let live = self.selections.get(board).and_then(|d| d.source);
         let action = board.route_source_in(&EVENT_STORAGE, message, live, || {
             self.connection.pop_descriptor()
         })?;
         Ok(match action {
             SourceAction::Send(right) => outcome(board, ClipboardEvent::Send(right)),
             SourceAction::Cancel => {
-                let source = self.board_mut(board).and_then(|d| d.source.take());
+                let source = self.selections.get_mut(board).and_then(|d| d.source.take());
                 if let Some(source) = source {
                     self.destroy_source(board, source)?;
                 }
@@ -1409,8 +1334,10 @@ impl<T: Tag> Client<T> {
     /// the consumer's clock, the millisecond its `tick` last saw, which
     /// retimes an armed repeat when the keyboard's timing changes.
     pub fn handle(&mut self, message: &Message, now: u64) -> Result<Handled> {
-        if let Some(board) = self.offer_board(message.object) {
-            return self.offer_event(board, message);
+        if let Some(board) = self.selections.offer_board(message.object) {
+            self.selections
+                .announce_in(&EVENT_STORAGE, board, message)?;
+            return Ok(Handled::Done);
         }
         match (message.object, message.opcode) {
             (DISPLAY, _) => {
@@ -1426,13 +1353,7 @@ impl<T: Tag> Client<T> {
                     &EVENT_STORAGE,
                     message,
                     self.seat.is_some(),
-                    |board| {
-                        let data = match board {
-                            Board::Clipboard => self.data.as_ref(),
-                            Board::Primary => self.primary.as_ref(),
-                        }?;
-                        data.device.map(|_| data.global)
-                    },
+                    |board| self.selections.active_manager(board),
                 )?;
                 match removal {
                     Removal::Manager(board) => {

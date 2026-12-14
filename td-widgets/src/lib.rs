@@ -58,6 +58,7 @@ pub mod raster;
 #[path = "../../td-compositor/src/reportable.rs"]
 pub mod reportable;
 pub mod rich;
+pub mod selection;
 pub mod split;
 pub mod text;
 pub mod theme;

@@ -2021,7 +2021,9 @@ and the packed RGB body from the original XRGB storage.
   it has a destructor. The boards share the server's id space, so an offer
   id one board holds live is an error on the other, and one it holds
   retired, its barrier still out, is dropped there and owned by the newer
-  board.
+  board. The no_std `td_widgets::selection::Selections` binds each
+  optional manager and device in order, owns both boards, and checks
+  device and offer events against their shared namespace.
 - The repeat policy (`repeat`) keeps up to 768 distinct keys in reusable
   storage. The focus snapshot is capped at 768 entries before deduplication.
   The no_std `td-widgets::client` decoder borrows native-endian words
