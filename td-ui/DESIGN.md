@@ -360,7 +360,7 @@ The toolkit owns the display connection and theme file paths.
   `cancel_repeat`, and `held`, the roles the synchronized snapshot holds
   while focused, which a pointer press reads (none unfocused, before the
   snapshot or without a map).
-- `pointer::decode` reads `wl_pointer` v5 through v7 events. The toolkit
+- `pointer::decode` in `td-widgets` reads `wl_pointer` v5 through v7 events. The toolkit
   reexports `Event` and `Wheel` from the no_std `td_draw::pointer` module.
   `Wheel` accumulates smooth and discrete axis input into whole cell rows
   and columns per frame. `try_update` returns static errors.
@@ -382,7 +382,14 @@ The toolkit owns the display connection and theme file paths.
   `image_mime`, its preferred picture type, and `announce` under the
   budgets; `UTF8` and `PLAIN`, the two text MIMEs a consumer offers and
   accepts; `PNG` and `JPEG`, the two picture MIMEs a paste may ask for;
-  `OFFER_LIMIT`, `ANNOUNCEMENTS` and `MIME_BYTES`.
+  `OFFER_LIMIT`, `ANNOUNCEMENTS` and `MIME_BYTES`. The toolkit reexports
+  `data` from `td-widgets`. The client uses `Board::source_ref` and
+  `offer_ref` to validate complete events while borrowing send and offer
+  MIME types from the message. `SourceRef` is the borrowed source event.
+  Both methods admit diagnostics under the supplied policy. An empty
+  error string reports a refused diagnostic.
+  `Offer::announce_in` copies only the first supported spelling under the
+  caller’s allowance. Refusal preserves the record and announcement count.
 - `raster`: `Rect`, `Scale` (1 through 4), `Weight`, `GlyphStyle` (its
   ink, background, weight, `font_style`, an `atlas::Style`, `family`,
   a `TextFamily`, and `size`, a `prose::Size`; `medium` and `regular`

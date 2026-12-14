@@ -7,6 +7,12 @@
 //! display, descriptor, environment or clock is accessed.
 
 use crate::wire::{Cursor, Message};
+use td_std::string::String;
+
+static ADMISSION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+fn owned(value: &str) -> Result<String, String> {
+    td_alloc::string_in(&ADMISSION, value).map_err(|_| String::new())
+}
 
 /// The explicit UTF-8 text MIME, preferred when an offer carries both.
 pub const UTF8: &str = "text/plain;charset=utf-8";
@@ -117,18 +123,40 @@ impl Board {
 
     /// A source event under this board's schema.
     pub fn source(self, message: &Message) -> Result<SourceEvent, String> {
+        match self.source_ref(&ADMISSION, message)? {
+            SourceRef::Send(mime) => Ok(SourceEvent::Send(owned(mime)?)),
+            SourceRef::Cancel => Ok(SourceEvent::Cancel),
+            SourceRef::Other => Ok(SourceEvent::Other),
+        }
+    }
+
+    /// Validate the entire event and lend the send MIME from its message.
+    pub fn source_ref<'a>(
+        self,
+        admission: &'a (dyn td_alloc::Reservations + Sync),
+        message: &'a Message,
+    ) -> Result<SourceRef<'a>, String> {
         match self {
-            Board::Clipboard => source(message),
-            Board::Primary => primary_source(message),
+            Board::Clipboard => source_ref(admission, message),
+            Board::Primary => primary_source_ref(admission, message),
         }
     }
 
     /// An offer event under this board's schema: its MIME, if it
     /// announced one.
     pub fn offer(self, message: &Message) -> Result<Option<String>, String> {
+        self.offer_ref(&ADMISSION, message)?.map(owned).transpose()
+    }
+
+    /// Validate an offer without allocating a copy of its MIME.
+    pub fn offer_ref<'a>(
+        self,
+        admission: &'a (dyn td_alloc::Reservations + Sync),
+        message: &'a Message,
+    ) -> Result<Option<&'a str>, String> {
         match self {
-            Board::Clipboard => offer(message),
-            Board::Primary => primary_offer(message),
+            Board::Clipboard => offer_ref(admission, message),
+            Board::Primary => primary_offer_ref(admission, message),
         }
     }
 }
@@ -173,22 +201,46 @@ impl Offer {
     /// `ANNOUNCEMENTS` inspected, longer ones and later duplicates ignored,
     /// nothing retained on a retired offer.
     pub fn announce(&mut self, mime: String) {
-        if self.count >= ANNOUNCEMENTS {
-            return;
+        if let Some(slot) = self.destination(&mime) {
+            *slot = Some(mime);
         }
-        self.count += 1;
-        if mime.len() > MIME_BYTES || self.retired {
-            return;
+        if self.count < ANNOUNCEMENTS {
+            self.count += 1;
         }
-        if mime.eq_ignore_ascii_case(UTF8) && self.utf8.is_none() {
-            self.utf8 = Some(mime);
-        } else if mime.eq_ignore_ascii_case(PLAIN) && self.plain.is_none() {
-            self.plain = Some(mime);
-        } else if mime.eq_ignore_ascii_case(PNG) && self.png.is_none() {
-            self.png = Some(mime);
-        } else if mime.eq_ignore_ascii_case(JPEG) && self.jpeg.is_none() {
-            self.jpeg = Some(mime);
+    }
+
+    /// Copy only a new supported spelling. Refusal preserves the offer
+    /// and its remaining announcement budget.
+    pub fn announce_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        mime: &str,
+    ) -> Result<(), td_alloc::Error> {
+        if let Some(slot) = self.destination(mime) {
+            *slot = Some(td_alloc::string_in(admission, mime)?);
         }
+        if self.count < ANNOUNCEMENTS {
+            self.count += 1;
+        }
+        Ok(())
+    }
+
+    fn destination(&mut self, mime: &str) -> Option<&mut Option<String>> {
+        if self.count >= ANNOUNCEMENTS || mime.len() > MIME_BYTES || self.retired {
+            return None;
+        }
+        let slot = if mime.eq_ignore_ascii_case(UTF8) {
+            &mut self.utf8
+        } else if mime.eq_ignore_ascii_case(PLAIN) {
+            &mut self.plain
+        } else if mime.eq_ignore_ascii_case(PNG) {
+            &mut self.png
+        } else if mime.eq_ignore_ascii_case(JPEG) {
+            &mut self.jpeg
+        } else {
+            return None;
+        };
+        slot.is_none().then_some(slot)
     }
 }
 
@@ -222,7 +274,7 @@ pub fn device(message: &Message) -> Result<DeviceEvent, String> {
             DeviceEvent::Drag
         }
         5 => DeviceEvent::Selection(c.u32()?),
-        _ => return Err("unknown data-device event".into()),
+        _ => return Err(owned("unknown data-device event").unwrap_or_default()),
     };
     c.finish()?;
     Ok(event)
@@ -235,57 +287,88 @@ pub enum SourceEvent {
     Other,
 }
 
-fn mime(value: String) -> Result<String, String> {
+/// A source event that borrows its send MIME from the message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceRef<'a> {
+    Send(&'a str),
+    Cancel,
+    Other,
+}
+
+fn mime<'a>(admission: &dyn td_alloc::Reservations, value: &'a str) -> Result<&'a str, String> {
     if value.is_empty() || value.chars().any(char::is_control) {
-        return Err("invalid clipboard MIME".into());
+        return Err(td_alloc::string_in(admission, "invalid clipboard MIME").unwrap_or_default());
     }
     Ok(value)
 }
 
-fn action(value: u32) -> Result<(), String> {
+fn action(admission: &dyn td_alloc::Reservations, value: u32) -> Result<(), String> {
     if !matches!(value, 0 | 1 | 2 | 4) {
-        return Err("invalid data action".into());
+        return Err(td_alloc::string_in(admission, "invalid data action").unwrap_or_default());
     }
     Ok(())
 }
 
 pub fn source(message: &Message) -> Result<SourceEvent, String> {
-    let mut c = Cursor::new(&message.payload);
+    Board::Clipboard.source(message)
+}
+
+fn source_ref<'a>(
+    admission: &'a (dyn td_alloc::Reservations + Sync),
+    message: &'a Message,
+) -> Result<SourceRef<'a>, String> {
+    let mut c = Cursor::new_in(admission, &message.payload);
     let event = match message.opcode {
         0 => {
-            if let Some(value) = c.optional_string()? {
-                mime(value)?;
+            if let Some(value) = c.optional_string_ref()? {
+                mime(admission, value)?;
             }
-            SourceEvent::Other
+            SourceRef::Other
         }
-        1 => SourceEvent::Send(mime(c.string()?)?),
-        2 => SourceEvent::Cancel,
-        3 | 4 => SourceEvent::Other,
+        1 => SourceRef::Send(mime(admission, c.string_ref()?)?),
+        2 => SourceRef::Cancel,
+        3 | 4 => SourceRef::Other,
         5 => {
-            action(c.u32()?)?;
-            SourceEvent::Other
+            action(admission, c.u32()?)?;
+            SourceRef::Other
         }
-        _ => return Err("unknown data-source event".into()),
+        _ => {
+            return Err(
+                td_alloc::string_in(admission, "unknown data-source event").unwrap_or_default()
+            )
+        }
     };
     c.finish()?;
     Ok(event)
 }
 
 pub fn offer(message: &Message) -> Result<Option<String>, String> {
-    let mut c = Cursor::new(&message.payload);
+    Board::Clipboard.offer(message)
+}
+
+fn offer_ref<'a>(
+    admission: &'a (dyn td_alloc::Reservations + Sync),
+    message: &'a Message,
+) -> Result<Option<&'a str>, String> {
+    let mut c = Cursor::new_in(admission, &message.payload);
     let result = match message.opcode {
-        0 => Some(mime(c.string()?)?),
+        0 => Some(mime(admission, c.string_ref()?)?),
         1 => {
             if c.u32()? & !7 != 0 {
-                return Err("invalid data-offer actions".into());
+                return Err(td_alloc::string_in(admission, "invalid data-offer actions")
+                    .unwrap_or_default());
             }
             None
         }
         2 => {
-            action(c.u32()?)?;
+            action(admission, c.u32()?)?;
             None
         }
-        _ => return Err("unknown data-offer event".into()),
+        _ => {
+            return Err(
+                td_alloc::string_in(admission, "unknown data-offer event").unwrap_or_default()
+            )
+        }
     };
     c.finish()?;
     Ok(result)
@@ -297,7 +380,7 @@ pub fn primary_device(message: &Message) -> Result<DeviceEvent, String> {
     let event = match message.opcode {
         0 => DeviceEvent::Offer(c.u32()?),
         1 => DeviceEvent::Selection(c.u32()?),
-        _ => return Err("unknown primary-selection device event".into()),
+        _ => return Err(owned("unknown primary-selection device event").unwrap_or_default()),
     };
     c.finish()?;
     Ok(event)
@@ -305,11 +388,23 @@ pub fn primary_device(message: &Message) -> Result<DeviceEvent, String> {
 
 /// `zwp_primary_selection_source_v1`: a send, or the cancel.
 pub fn primary_source(message: &Message) -> Result<SourceEvent, String> {
-    let mut c = Cursor::new(&message.payload);
+    Board::Primary.source(message)
+}
+
+fn primary_source_ref<'a>(
+    admission: &'a (dyn td_alloc::Reservations + Sync),
+    message: &'a Message,
+) -> Result<SourceRef<'a>, String> {
+    let mut c = Cursor::new_in(admission, &message.payload);
     let event = match message.opcode {
-        0 => SourceEvent::Send(mime(c.string()?)?),
-        1 => SourceEvent::Cancel,
-        _ => return Err("unknown primary-selection source event".into()),
+        0 => SourceRef::Send(mime(admission, c.string_ref()?)?),
+        1 => SourceRef::Cancel,
+        _ => {
+            return Err(
+                td_alloc::string_in(admission, "unknown primary-selection source event")
+                    .unwrap_or_default(),
+            )
+        }
     };
     c.finish()?;
     Ok(event)
@@ -317,10 +412,22 @@ pub fn primary_source(message: &Message) -> Result<SourceEvent, String> {
 
 /// `zwp_primary_selection_offer_v1`: a MIME announcement, its only event.
 pub fn primary_offer(message: &Message) -> Result<Option<String>, String> {
-    let mut c = Cursor::new(&message.payload);
+    Board::Primary.offer(message)
+}
+
+fn primary_offer_ref<'a>(
+    admission: &'a (dyn td_alloc::Reservations + Sync),
+    message: &'a Message,
+) -> Result<Option<&'a str>, String> {
+    let mut c = Cursor::new_in(admission, &message.payload);
     let result = match message.opcode {
-        0 => Some(mime(c.string()?)?),
-        _ => return Err("unknown primary-selection offer event".into()),
+        0 => Some(mime(admission, c.string_ref()?)?),
+        _ => {
+            return Err(
+                td_alloc::string_in(admission, "unknown primary-selection offer event")
+                    .unwrap_or_default(),
+            )
+        }
     };
     c.finish()?;
     Ok(result)
@@ -348,6 +455,52 @@ mod tests {
         wire::take(&mut body.message(10, opcode).unwrap())
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn malformed_mimes_and_truncation_reject_without_diagnostic_storage() {
+        let none = td_alloc::Alloc::new(0);
+        for board in [Board::Clipboard, Board::Primary] {
+            for mut message in [text(0, "x\ny"), words(0, &[8])] {
+                assert_eq!(board.offer_ref(&none, &message), Err(String::new()));
+                message.opcode = board.send();
+                assert_eq!(board.source_ref(&none, &message), Err(String::new()));
+            }
+        }
+        assert_eq!(
+            Board::Clipboard.offer_ref(&none, &words(2, &[7])),
+            Err(String::new())
+        );
+    }
+
+    #[test]
+    fn borrows_validated_mimes_and_charges_only_for_retained_spellings() {
+        let none = td_alloc::Alloc::new(0);
+        for board in [Board::Clipboard, Board::Primary] {
+            let send = text(board.send(), PLAIN);
+            let event = board.source_ref(&none, &send).unwrap();
+            assert_eq!(event, SourceRef::Send(PLAIN));
+            let message = text(0, "Text/Plain");
+            let mime = board.offer_ref(&none, &message).unwrap().unwrap();
+            assert_eq!(mime.as_ptr(), message.payload.get(4..).unwrap().as_ptr());
+            let mut offer = Offer::default();
+            assert!(offer.announce_in(&none, mime).is_err());
+            assert_eq!(offer, Offer::default());
+            offer.announce_in(&td_alloc::Alloc::new(1), mime).unwrap();
+            for ignored in [PLAIN, "other/type", &"x".repeat(MIME_BYTES + 1)] {
+                offer.announce_in(&none, ignored).unwrap();
+            }
+            assert_eq!(offer.mime(), Some(mime));
+            assert_eq!(offer.count, 4);
+            offer.retired = true;
+            offer.announce_in(&none, PNG).unwrap();
+            assert!(offer.png.is_none());
+            offer.retired = false;
+            offer.count = ANNOUNCEMENTS;
+            offer.announce_in(&none, PNG).unwrap();
+            assert_eq!(offer.count, ANNOUNCEMENTS);
+            assert!(offer.png.is_none());
+        }
     }
 
     fn copy(message: &Message) -> Message {

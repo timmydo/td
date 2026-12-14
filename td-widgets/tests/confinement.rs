@@ -193,6 +193,8 @@ mod test_fonts;"#;
                 name.as_str(),
                 "clipboard.rs"
                     | "clipboard_text.rs"
+                    | "data.rs"
+                    | "pointer.rs"
                     | "entry_model.rs"
                     | "prose.rs"
                     | "prose/pages.rs"
@@ -256,6 +258,7 @@ mod test_fonts;"#;
             "clipboard.rs",
             "clipboard_text.rs",
             "confirmations.rs",
+            "data.rs",
             "digits.rs",
             "editor.rs",
             "editor_clipboard.rs",
@@ -274,6 +277,7 @@ mod test_fonts;"#;
             "lib.rs",
             "list_model.rs",
             "menus.rs",
+            "pointer.rs",
             "prose.rs",
             "prose/pages.rs",
             "raster.rs",

@@ -62,7 +62,7 @@ pub mod control_worker;
 // The atlas and face live alongside the rasterizer and stroker shared with the PDF
 // painter; their paths here are unchanged for every consumer.
 pub use td_coverage::{coverage, stroke};
-pub mod data;
+pub use td_widgets::data;
 pub mod driven;
 pub use td_coverage::face;
 pub use td_widgets::editor;
@@ -92,7 +92,7 @@ pub mod notices;
 pub mod open;
 pub use td_pixels as picture;
 pub mod pinned_face;
-pub mod pointer;
+pub use td_widgets::pointer;
 #[path = "../../td-compositor/src/proc_status.rs"]
 pub mod proc_status;
 pub use td_widgets::prose;

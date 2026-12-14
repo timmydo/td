@@ -8,7 +8,7 @@
 //! and `handle` hands their events back untouched. Errors are strings, as
 //! the transport's are.
 
-use crate::data::{Board, DeviceEvent, Offer, SourceEvent, OFFER_LIMIT, PLAIN, UTF8};
+use crate::data::{Board, DeviceEvent, Offer, SourceRef, OFFER_LIMIT, PLAIN, UTF8};
 use crate::keyboard::{Held, Keymap, Modifiers, Stroke};
 use crate::pointer;
 use crate::raster::{MAX_AXIS, MAX_FRAME_BYTES};
@@ -26,6 +26,8 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+static SELECTION_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 /// The fixed ids every consumer publishes in this order: the display and
 /// registry the server owns, the initial sync callback, the three bound
@@ -519,7 +521,7 @@ impl<T: Tag> Client<T> {
     /// table does not know is not the client's.
     pub fn needs_descriptor(&self, message: &Message) -> Result<bool> {
         if let Some(board) = self.offer_board(message.object) {
-            board.offer(message)?;
+            board.offer_ref(&SELECTION_STORAGE, message)?;
             return Ok(false);
         }
         match (self.objects.get(message.object as usize), message.opcode) {
@@ -530,7 +532,7 @@ impl<T: Tag> Client<T> {
             (Some(Kind::DataSource(board) | Kind::RetiredDataSource(board)), opcode)
                 if opcode == board.send() =>
             {
-                board.source(message)?;
+                board.source_ref(&SELECTION_STORAGE, message)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1119,13 +1121,15 @@ impl<T: Tag> Client<T> {
     /// A server offer's events: its MIME announcements under the budgets;
     /// a core offer's actions are validated and ignored.
     fn offer_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
-        let mime = board.offer(message)?;
+        let mime = board.offer_ref(&SELECTION_STORAGE, message)?;
         let offer = self
             .board_mut(board)
             .and_then(|d| d.offers.get_mut(&message.object))
             .ok_or_else(|| format!("unknown {} offer", board.name()))?;
         if let Some(mime) = mime {
-            offer.announce(mime);
+            offer
+                .announce_in(&SELECTION_STORAGE, mime)
+                .map_err(|_| String::new())?;
         }
         Ok(Handled::Done)
     }
@@ -1222,10 +1226,10 @@ impl<T: Tag> Client<T> {
     /// exactly it; cancellation destroys the live source. A retired
     /// source's sends drop their rights.
     fn source_event(&mut self, board: Board, id: u32, message: &Message) -> Result<Handled> {
-        let event = board.source(message)?;
+        let event = board.source_ref(&SELECTION_STORAGE, message)?;
         let active = self.board(board).and_then(|d| d.source) == Some(id);
         Ok(match event {
-            SourceEvent::Send(mime) => {
+            SourceRef::Send(mime) => {
                 let right = self
                     .connection
                     .pop_descriptor()
@@ -1237,7 +1241,7 @@ impl<T: Tag> Client<T> {
                     Handled::Done
                 }
             }
-            SourceEvent::Cancel if active => {
+            SourceRef::Cancel if active => {
                 let source = self.board_mut(board).and_then(|d| d.source.take());
                 if let Some(source) = source {
                     self.destroy_source(board, source)?;
@@ -2003,7 +2007,7 @@ impl<T: Tag> Client<T> {
                         return self.capabilities(id, capabilities);
                     }
                     1 => {
-                        if cursor.string()?.len() > NAME_BYTES {
+                        if cursor.string_ref()?.len() > NAME_BYTES {
                             return Err("seat name budget".into());
                         }
                         Handled::Done

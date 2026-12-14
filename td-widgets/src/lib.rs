@@ -15,6 +15,7 @@ pub mod chrome;
 pub mod clipboard;
 mod clipboard_text;
 pub mod confirmations;
+pub mod data;
 mod digits;
 pub mod editor;
 pub mod editor_clipboard;
@@ -38,6 +39,7 @@ mod font_data;
 pub mod keys;
 pub mod list_model;
 pub mod menus;
+pub mod pointer;
 pub mod prose;
 pub mod raster;
 #[path = "../../td-compositor/src/reportable.rs"]

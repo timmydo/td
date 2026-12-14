@@ -25,11 +25,9 @@ fn compact(text: &str) -> String {
 
 const PURE: &[&str] = &[
     "control.rs",
-    "data.rs",
     "driven.rs",
     "hint.rs",
     "messages.rs",
-    "pointer.rs",
     "theme.rs",
 ];
 
@@ -278,7 +276,9 @@ fn source_inventory_and_shared_mounts_are_closed() {
             for terminal in ["vt", "vt_keys", "vt_render", "vt_terminfo"] {
                 assert!(compact.contains(&format!("pubusetd_widgets::{terminal};")));
             }
-            for module in ["prose", "raster", "text", "typeface", "wire"] {
+            for module in [
+                "data", "pointer", "prose", "raster", "text", "typeface", "wire",
+            ] {
                 assert!(compact.contains(&format!("pubusetd_widgets::{module};")));
             }
             assert!(compact.contains("pubusetd_widgets::filter;"));

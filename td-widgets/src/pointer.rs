@@ -2,6 +2,12 @@
 
 use crate::wire::{Cursor, Message};
 pub use td_draw::pointer::{DoubleClick, Event, Wheel};
+use td_std::string::String;
+
+fn diagnostic(text: &str) -> String {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    td_alloc::string_in(&admission, text).unwrap_or_default()
+}
 
 pub fn decode(message: &Message) -> Result<Event, String> {
     let mut c = Cursor::new(&message.payload);
@@ -27,7 +33,7 @@ pub fn decode(message: &Message) -> Result<Event, String> {
             let pressed = match c.u32()? {
                 0 => false,
                 1 => true,
-                _ => return Err("invalid pointer button state".into()),
+                _ => return Err(diagnostic("invalid pointer button state")),
             };
             Event::Button {
                 serial,
@@ -43,7 +49,7 @@ pub fn decode(message: &Message) -> Result<Event, String> {
         6 => {
             let source = c.u32()?;
             if source > 3 {
-                return Err("invalid pointer axis source".into());
+                return Err(diagnostic("invalid pointer axis source"));
             }
             Event::Source(source)
         }
@@ -52,7 +58,7 @@ pub fn decode(message: &Message) -> Result<Event, String> {
             Event::Stop(axis(c.u32()?)?)
         }
         8 => Event::Discrete(axis(c.u32()?)?, c.i32()?),
-        _ => return Err("unknown pointer event".into()),
+        _ => return Err(diagnostic("unknown pointer event")),
     };
     c.finish()?;
     Ok(event)
@@ -62,11 +68,12 @@ fn axis(value: u32) -> Result<usize, String> {
     if value <= 1 {
         Ok(value as usize)
     } else {
-        Err("invalid pointer axis".into())
+        Err(diagnostic("invalid pointer axis"))
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
