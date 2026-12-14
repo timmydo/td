@@ -24,9 +24,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, display_message, empty_event, event_word, frame_slot, keyboard_message,
-    preferred_scale_in, seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot,
-    Globals, KeyboardState, Objects, SeatMessage,
+    bind_request_in, display_message, empty_event, event_word, frame_slot, preferred_scale_in,
+    seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot, Globals, KeyboardState,
+    Objects, SeatMessage,
 };
 use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
 
@@ -382,23 +382,8 @@ impl<T: Tag> Client<T> {
     /// before any wait, a server offer's included; another object the
     /// table does not know is not the client's.
     pub fn needs_descriptor(&self, message: &Message) -> Result<bool> {
-        if let Some(board) = self.offer_board(message.object) {
-            board.offer_ref(&EVENT_STORAGE, message)?;
-            return Ok(false);
-        }
-        match (self.objects.get(message.object), message.opcode) {
-            (Some(Kind::Keyboard | Kind::RetiredKeyboard), 0) => {
-                keyboard_message(&EVENT_STORAGE, message)?;
-                Ok(true)
-            }
-            (Some(Kind::DataSource(board) | Kind::RetiredDataSource(board)), opcode)
-                if opcode == board.send() =>
-            {
-                board.source_ref(&EVENT_STORAGE, message)?;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        self.objects
+            .needs_descriptor_in(&EVENT_STORAGE, message, self.offer_board(message.object))
     }
 
     /// The seat bound on the initial roundtrip: the lowest global offering

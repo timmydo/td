@@ -242,6 +242,33 @@ impl<T: Tag> Objects<T> {
         self.slots.get(id as usize).copied()
     }
 
+    /// Check the entire descriptor-bearing schema before parking a message.
+    /// Server offers have their own namespace and never carry a right.
+    pub fn needs_descriptor_in(
+        &self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        offer: Option<Board>,
+    ) -> Result<bool, String> {
+        if let Some(board) = offer {
+            board.offer_ref(admission, message)?;
+            return Ok(false);
+        }
+        match (self.get(message.object), message.opcode) {
+            (Some(Kind::Keyboard | Kind::RetiredKeyboard), 0) => {
+                keyboard_message(admission, message)?;
+                Ok(true)
+            }
+            (Some(Kind::DataSource(board) | Kind::RetiredDataSource(board)), opcode)
+                if opcode == board.send() =>
+            {
+                board.source_ref(admission, message)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn slot(&mut self, id: u32) -> Result<&mut Kind<T>, &'static str> {
         self.slots
             .get_mut(id as usize)
@@ -1167,6 +1194,55 @@ mod tests {
         globals.remove(1);
         globals.announce_in(&unlimited, &extra).unwrap();
         assert_eq!(globals.advertised().count(), GLOBALS);
+    }
+
+    #[test]
+    fn descriptor_preflight_validates_live_and_retired_objects_before_waiting() {
+        let none = td_alloc::Alloc::new(0);
+        let mut objects = Objects::<bool>::default();
+        let text = [4, u32::from_ne_bytes(*b"a/b\0")];
+        for (kind, opcode, words) in [
+            (Kind::Keyboard, 0, [1, 40]),
+            (
+                Kind::DataSource(Board::Clipboard),
+                Board::Clipboard.send(),
+                text,
+            ),
+            (
+                Kind::DataSource(Board::Primary),
+                Board::Primary.send(),
+                text,
+            ),
+        ] {
+            let mut message = event(opcode, &words);
+            message.object = objects.allocate(kind).unwrap();
+            for retired in [false, true] {
+                if retired {
+                    objects.retire(message.object).unwrap();
+                }
+                assert_eq!(objects.needs_descriptor_in(&none, &message, None), Ok(true));
+                message.payload.push(0);
+                assert_eq!(
+                    objects.needs_descriptor_in(&none, &message, None),
+                    Err(String::new())
+                );
+                message.payload.pop();
+            }
+        }
+        let mut offer = event(0, &text);
+        offer.object = u32::MAX;
+        for board in [Board::Clipboard, Board::Primary] {
+            assert_eq!(
+                objects.needs_descriptor_in(&none, &offer, Some(board)),
+                Ok(false)
+            );
+            offer.payload.push(0);
+            assert!(objects
+                .needs_descriptor_in(&none, &offer, Some(board))
+                .is_err());
+            assert_eq!(objects.needs_descriptor_in(&none, &offer, None), Ok(false));
+            offer.payload.pop();
+        }
     }
 
     #[test]
