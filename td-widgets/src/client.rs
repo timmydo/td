@@ -403,6 +403,26 @@ pub fn keymap_in(
     Keymap::parse(source).map_err(|err| err.message_in(admission))
 }
 
+/// A callback, ping or other event carrying exactly one word. Check
+/// the end before the caller acknowledges it or retires an object.
+pub fn event_word(
+    admission: &(dyn td_alloc::Reservations + Sync),
+    message: &Message,
+) -> Result<u32, String> {
+    let mut cursor = Cursor::new_in(admission, &message.payload);
+    let word = cursor.u32()?;
+    cursor.finish()?;
+    Ok(word)
+}
+
+/// Check a no-argument event before releasing any backing storage.
+pub fn empty_event(
+    admission: &(dyn td_alloc::Reservations + Sync),
+    message: &Message,
+) -> Result<(), String> {
+    Cursor::new_in(admission, &message.payload).finish()
+}
+
 /// Decoded only after the entire display event has been validated.
 #[derive(Debug, Eq, PartialEq)]
 pub enum DisplayMessage<'a> {
@@ -695,6 +715,19 @@ mod tests {
         globals.remove(1);
         globals.announce_in(&unlimited, &extra).unwrap();
         assert_eq!(globals.advertised().count(), GLOBALS);
+    }
+
+    #[test]
+    fn fixed_event_sizes_are_exact_even_without_diagnostic_storage() {
+        let none = td_alloc::Alloc::new(0);
+        let empty = event(0, &[]);
+        let single = event(0, &[123]);
+        let double = event(0, &[123, 4]);
+        assert_eq!(event_word(&none, &empty), Err(String::new()));
+        assert_eq!(event_word(&none, &single), Ok(123));
+        assert_eq!(event_word(&none, &double), Err(String::new()));
+        assert_eq!(empty_event(&none, &empty), Ok(()));
+        assert_eq!(empty_event(&none, &single), Err(String::new()));
     }
 
     #[test]

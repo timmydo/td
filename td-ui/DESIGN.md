@@ -1816,6 +1816,9 @@ and the packed RGB body from the original XRGB storage.
   global the consumer does not forget ends the connection with a diagnostic.
   The no_std `td_widgets::client::display_message` checks the whole
   event before returning a borrowed protocol error or an id to release.
+  The same module checks the exact payload size before a ping reply,
+  callback retirement, format change or buffer release. A malformed
+  release cannot clear the busy flag or trigger a pending scrub.
   Diagnostics use the client's allowance, with an empty string on refusal.
   At most 256 events are dispatched before the turn ends and draws again.
   The first buffer must be submitted within 20 seconds of the registry

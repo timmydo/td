@@ -25,8 +25,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    display_message, frame_slot, keyboard_message, unexpected_event_in, DisplayMessage, FrameSlot,
-    Globals, KeyboardMessage, Objects,
+    display_message, empty_event, event_word, frame_slot, keyboard_message, unexpected_event_in,
+    DisplayMessage, FrameSlot, Globals, KeyboardMessage, Objects,
 };
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -1647,31 +1647,30 @@ impl<T: Tag> Client<T> {
         }
         let mut cursor = Cursor::new(&message.payload);
         let handled = match (message.object, message.opcode) {
-            (DISPLAY, _) => {
-                match display_message(&EVENT_STORAGE, message)? {
-                    DisplayMessage::ProtocolError {
-                        object,
-                        code,
-                        detail,
-                    } => return Err(diagnostic_in(
+            (DISPLAY, _) => match display_message(&EVENT_STORAGE, message)? {
+                DisplayMessage::ProtocolError {
+                    object,
+                    code,
+                    detail,
+                } => {
+                    return Err(diagnostic_in(
                         &EVENT_STORAGE,
                         format_args!(
                             "Wayland protocol error on object {object}, code {code}: {detail:?}"
                         ),
-                    )),
-                    DisplayMessage::Delete(id) => {
-                        self.objects.delete(id).map_err(event_error)?;
-                        return Ok(Handled::Done);
-                    }
+                    ))
                 }
-            }
+                DisplayMessage::Delete(id) => {
+                    self.objects.delete(id).map_err(event_error)?;
+                    return Ok(Handled::Done);
+                }
+            },
             (REGISTRY, 0) => {
                 self.globals.announce_in(&EVENT_STORAGE, &message.payload)?;
                 return Ok(Handled::Done);
             }
             (REGISTRY, 1) => {
-                let id = cursor.u32()?;
-                cursor.finish()?;
+                let id = event_word(&EVENT_STORAGE, message)?;
                 let required = self.required.contains(&id);
                 if !required {
                     self.globals.remove(id);
@@ -1692,20 +1691,18 @@ impl<T: Tag> Client<T> {
                 return Ok(Handled::GlobalRemoved { id, required });
             }
             (SYNC, 0) if !self.bound => {
-                cursor.u32()?;
+                event_word(&EVENT_STORAGE, message)?;
                 self.retire(SYNC)?;
-                cursor.finish()?;
                 self.initialize()?;
                 return Ok(Handled::Bound);
             }
             (WM, 0) if self.bound => {
-                let serial = cursor.u32()?;
+                let serial = event_word(&EVENT_STORAGE, message)?;
                 self.connection.words(WM, 3, &[serial])?;
-                Handled::Done
+                return Ok(Handled::Done);
             }
             (SHM, 0) if self.bound => {
-                let format = cursor.u32()?;
-                cursor.finish()?;
+                let format = event_word(&EVENT_STORAGE, message)?;
                 self.xrgb |= format == 1;
                 if format == 0 && !self.argb {
                     self.argb = true;
@@ -1750,21 +1747,23 @@ impl<T: Tag> Client<T> {
                 Handled::Done
             }
             (id, 0) if self.kind(id)? == Kind::CursorBuffer => {
+                empty_event(&EVENT_STORAGE, message)?;
                 let image = self
                     .cursor_image
                     .as_mut()
                     .filter(|image| image.buffer == id && image.busy)
                     .ok_or("unexpected cursor buffer release")?;
                 image.busy = false;
-                Handled::Done
+                return Ok(Handled::Done);
             }
             (id, 0) if self.kind(id)? == Kind::Frame && self.callback == Some(id) => {
-                cursor.u32()?;
+                event_word(&EVENT_STORAGE, message)?;
                 self.callback = None;
                 self.retire(id)?;
-                Handled::FrameDone
+                return Ok(Handled::FrameDone);
             }
             (id, 0) if self.kind(id)? == Kind::Buffer => {
+                empty_event(&EVENT_STORAGE, message)?;
                 let buffer = self
                     .buffers
                     .iter_mut()
@@ -1780,9 +1779,12 @@ impl<T: Tag> Client<T> {
                     buffer.scrub = false;
                     buffer.holds = None;
                 }
-                Handled::Done
+                return Ok(Handled::Done);
             }
-            (id, 0) if self.kind(id)? == Kind::RetiredBuffer => Handled::Done,
+            (id, 0) if self.kind(id)? == Kind::RetiredBuffer => {
+                empty_event(&EVENT_STORAGE, message)?;
+                return Ok(Handled::Done);
+            }
             (id, opcode) if self.seat == Some(id) || self.kind(id)? == Kind::RetiredSeat => {
                 match opcode {
                     0 => {
@@ -1827,8 +1829,7 @@ impl<T: Tag> Client<T> {
                 return self.source_event(board, id, message);
             }
             (id, 0) if matches!(self.kind(id)?, Kind::DataSync(_)) => {
-                cursor.u32()?;
-                cursor.finish()?;
+                event_word(&EVENT_STORAGE, message)?;
                 let board = self.kind(id)?.board().ok_or("data sync")?;
                 self.barrier_done(board, id)?;
                 return Ok(Handled::Done);

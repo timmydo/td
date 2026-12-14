@@ -533,6 +533,39 @@ fn malformed_configures_do_not_publish_or_replace_pending_state() {
 }
 
 #[test]
+fn trailing_ping_never_sends_a_pong() {
+    let (mut p, peer) = fixture();
+    drain(&peer);
+    assert!(p.event(message(WM, 0, &[123, 4])).is_err());
+    assert!(drain(&peer).0.is_empty());
+}
+
+#[test]
+fn trailing_callback_never_completes_a_frame() {
+    let (mut p, peer) = fixture();
+    configure(&mut p, 16, 16);
+    p.draw().unwrap();
+    drain(&peer);
+    let id = p.client.frame_callback().unwrap();
+    assert!(p.event(message(id, 0, &[0, 1])).is_err());
+    assert_eq!(p.client.frame_callback(), Some(id));
+    done(&mut p);
+}
+
+#[test]
+fn trailing_release_never_frees_a_buffer() {
+    let (mut p, peer) = fixture();
+    configure(&mut p, 16, 16);
+    p.draw().unwrap();
+    drain(&peer);
+    let id = p.client.buffers()[0].id();
+    assert!(p.event(message(id, 0, &[1])).is_err());
+    assert!(p.client.buffers()[0].busy());
+    p.event(message(id, 0, &[])).unwrap();
+    assert!(!p.client.buffers()[0].busy());
+}
+
+#[test]
 fn invalid_events_are_errors_and_ids_wait_for_delete() {
     let (mut p, peer) = fixture();
     drain(&peer);
