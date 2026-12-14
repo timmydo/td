@@ -2878,10 +2878,12 @@ delivered there reaches the handler's next poll a turn later, up to its
 `wait_ms` later. The connection then waits for the lesser of the
 client's wait (a hundred milliseconds, or the armed repeat's remainder)
 and the handler's `wait_ms`, floored at one millisecond; a closed window
-neither repeats nor polls. A handler that answers `Flow::Quit` hears
-nothing more: the window is closed, and the inputs that would have
-followed, a resize after the cancel it quit on or the focus loss after
-a seat's removal, are not delivered. The surface is presented when the
+neither repeats nor polls. On `Flow::Quit` the window drops a pending
+paste and cancels any send before closing, including when the poll or a
+paste delivery ends the turn. Only an explicit withdrawal asks the
+compositor to retire the source. The window delivers no further input,
+including a resize after the cancel it quit on or focus loss after a
+seat's removal. The surface is presented when the
 handler says it needs a redraw or the window's own state changed, once a
 frame can be presented, into a raster over the pool file at the surface's
 own stride; the handler paints only into a buffer, so a frame refused by

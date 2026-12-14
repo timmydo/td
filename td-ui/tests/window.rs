@@ -1920,6 +1920,47 @@ fn a_release_and_an_unfocused_window_have_no_clipboard_authority() {
 }
 
 #[test]
+fn quitting_during_poll_or_paste_stops_the_turn_before_it_writes() {
+    for quit_in_poll in [false, true] {
+        let mut handler = Recorder::new();
+        handler.copy_on = Some(("a".into(), Arc::from("unsent")));
+        handler.paste_on = Some("v".into());
+        let (mut w, peer, keyboard, _, device) = clipboard_fixture(&mut handler);
+        w.tick(100).unwrap();
+        focus_with_map(&mut w, &peer, keyboard);
+        drain(&peer);
+        press(&mut w, keyboard, 12, 30);
+        release(&mut w, keyboard, 13, 30);
+        let source = w.client().source().unwrap();
+        drain(&peer);
+        let (mut reader, writer) = endpoint();
+        send_right(&mut w, &peer, source, UTF8, &writer);
+        drop(writer);
+        selection_offer(&mut w, device, 0xff00_0010, &[UTF8]);
+        drain(&peer);
+        press(&mut w, keyboard, 14, 47);
+        let (_, files) = drain(&peer);
+        let mut file = files.into_iter().next().unwrap();
+        file.write_all(b"quit").unwrap();
+        let paste = Record::Paste("quit".into());
+        if quit_in_poll {
+            w.handler_mut().quit_at_poll = Some(150);
+            w.end_turn(150, true).unwrap();
+            assert!(file.write_all(b"more").is_err(), "paste still open");
+        } else {
+            drop(file);
+            w.handler_mut().quit_on = Some(paste.clone());
+            w.end_turn(150, true).unwrap();
+        }
+        assert!(w.client().closed());
+        assert_eq!(last(&w) == Some(&paste), !quit_in_poll);
+        let mut written = Vec::new();
+        reader.read_to_end(&mut written).unwrap();
+        assert!(written.is_empty(), "{written:?}");
+    }
+}
+
+#[test]
 fn a_withdrawal_after_a_poll_or_an_input_takes_back_the_copy() {
     let secret: Arc<str> = Arc::from("x".repeat(MAX_BYTES));
     let mut handler = Recorder::new();

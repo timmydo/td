@@ -223,8 +223,14 @@ pub fn finish_callback<I, O, E>(
     if control.closed() {
         return result.map(|()| false);
     }
-    let result = if handler.take_withdrawal() {
+    let withdraw = handler.take_withdrawal();
+    if flow == Flow::Quit {
+        transfers.paste.cancel();
+    }
+    if withdraw || flow == Flow::Quit {
         transfers.withdraw(cancel, |why| handler.notice(why));
+    }
+    let result = if withdraw {
         result.and_then(|()| control.withdraw())
     } else {
         result
