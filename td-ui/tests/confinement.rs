@@ -631,13 +631,13 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
     assert!(read_more.contains("sys::readable(&self.stream, own, millis)"));
     assert_eq!(
         transport
-            .matches("use super::{sys, wire, Connection, Message, Result, DESCRIPTORS, PENDING_BYTES, READ_BYTES};")
+            .matches("use super::{receive_error, sys, Connection, Inbox, Message, Result, READ_BYTES, STORAGE};")
             .count(),
         1
     );
     assert!(!transport.contains("from_raw_fd"));
     assert!(
-        !transport.contains("&mut VecDeque"),
+        !compact(transport).contains("&mutInbox") && !transport.contains("&mut VecDeque"),
         "the FIFO is never lent out"
     );
     let production = transport.split("#[cfg(test)]").next().unwrap();
@@ -645,15 +645,32 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         !production.contains("as_raw_fd"),
         "no raw number leaves sys"
     );
+    let inbox = include_str!("../../td-widgets/src/inbox.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
     for pin in [
         "pub const DESCRIPTORS: usize = 8;",
-        "pub fn pop_descriptor(&mut self) -> Option<OwnedFd>",
-        "pub fn descriptors(&self) -> usize",
-        "if connection.descriptors.len() >= DESCRIPTORS {",
-        "if bytes.len().saturating_add(count) > PENDING_BYTES",
-        "|| files.len().saturating_add(fds.len()) > DESCRIPTORS",
         "pub const PENDING_BYTES: usize = 128 * 1024;",
         "pub const READ_BYTES: usize = 16 * 1024;",
+        "rights: [Option<R>; DESCRIPTORS]",
+        "if bytes.len() > READ_BYTES",
+        "|| bytes.len() > PENDING_BYTES.saturating_sub(self.pending.len())",
+        "|| rights.len() > DESCRIPTORS.saturating_sub(start)",
+        ".find(|slot| slot.is_none())",
+        "let right = self.rights.first_mut()?.take()?;",
+        "self.rights.rotate_left(1);",
+    ] {
+        assert!(inbox.contains(pin), "{pin}");
+    }
+    let tight = compact(production);
+    assert_eq!(tight.matches(".receive_in(&STORAGE,bytes,fds)").count(), 2);
+    assert_eq!(tight.matches("self.inbox.pop()").count(), 1);
+    assert_eq!(tight.matches("connection.inbox.push(fd)").count(), 1);
+    for pin in [
+        "inbox: Inbox<OwnedFd>",
+        "pub fn pop_descriptor(&mut self) -> Option<OwnedFd>",
+        "pub fn descriptors(&self) -> usize",
         "pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);",
         "pub const CONNECT_DEADLINE: Duration = Duration::from_secs(5);",
         ".create_new(true)",

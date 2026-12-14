@@ -8,8 +8,7 @@
 //! diagnostic.
 
 use crate::sys;
-use crate::wire::{self, Builder, Message};
-use std::collections::VecDeque;
+use crate::wire::{Builder, Message};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -20,15 +19,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use td_widgets::inbox::{Error as InboxError, Inbox};
+pub use td_widgets::inbox::{DESCRIPTORS, PENDING_BYTES, READ_BYTES};
 
 pub type Result<T> = std::result::Result<T, String>;
 
-/// One receive fills at most `READ_BYTES`; unparsed bytes wait in a queue
-/// of at most `PENDING_BYTES`; at most `DESCRIPTORS` received rights wait
-/// for the events that consume them.
-pub const READ_BYTES: usize = 16 * 1024;
-pub const PENDING_BYTES: usize = 128 * 1024;
-pub const DESCRIPTORS: usize = 8;
+static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+fn receive_error(
+    admission: &dyn td_alloc::Reservations,
+    error: InboxError,
+    budget: &'static str,
+) -> String {
+    match error {
+        InboxError::Storage => String::new(),
+        InboxError::Budget => td_alloc::string_in(admission, budget).unwrap_or_default(),
+    }
+}
 /// Every request has this absolute write deadline, retries included,
 /// capped by the startup deadline while one is set.
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);
@@ -138,10 +145,9 @@ impl Waker {
 /// a consumer has asked for one.
 pub struct Connection {
     stream: UnixStream,
-    pending: Vec<u8>,
+    inbox: Inbox<OwnedFd>,
     read: [u8; READ_BYTES],
     startup_deadline: Option<Instant>,
-    descriptors: VecDeque<OwnedFd>,
     wait: Duration,
     waker: Option<(UnixDatagram, Waker)>,
 }
@@ -151,10 +157,9 @@ impl Connection {
         stream.set_read_timeout(Some(IDLE_WAIT)).map_err(error)?;
         Ok(Self {
             stream,
-            pending: Vec::with_capacity(PENDING_BYTES),
+            inbox: Inbox::new_in(&STORAGE).map_err(|_| String::new())?,
             read: [0; READ_BYTES],
             startup_deadline: None,
-            descriptors: VecDeque::with_capacity(DESCRIPTORS),
             wait: IDLE_WAIT,
             waker: None,
         })
@@ -239,7 +244,7 @@ impl Connection {
 
     /// The next complete event, if the pending bytes hold one.
     pub fn take(&mut self) -> Result<Option<Message>> {
-        wire::take(&mut self.pending)
+        self.inbox.take_in(&STORAGE)
     }
 
     /// Waits at most the idle wait (capped by the startup deadline) for
@@ -283,15 +288,10 @@ impl Connection {
         match sys::receive(&self.stream, &mut self.read) {
             Ok((0, _)) => Err("Wayland compositor disconnected".into()),
             Ok((count, fds)) => {
-                if self.pending.len().saturating_add(count) > PENDING_BYTES
-                    || self.descriptors.len().saturating_add(fds.len()) > DESCRIPTORS
-                {
-                    return Err("Wayland receive budget".into());
-                }
-                self.descriptors.extend(fds);
-                self.pending
-                    .extend_from_slice(self.read.get(..count).ok_or("Wayland receive length")?);
-                Ok(())
+                let bytes = self.read.get(..count).ok_or("Wayland receive length")?;
+                self.inbox
+                    .receive_in(&STORAGE, bytes, fds)
+                    .map_err(|e| receive_error(&STORAGE, e, "Wayland receive budget"))
             }
             Err(e)
                 if matches!(
@@ -328,13 +328,13 @@ impl Connection {
     /// The oldest received right not yet consumed, if any; an event's
     /// consumer pops its own. Nothing else reorders or extends the FIFO.
     pub fn pop_descriptor(&mut self) -> Option<OwnedFd> {
-        self.descriptors.pop_front()
+        self.inbox.pop()
     }
 
     /// How many received rights wait for their events, at most
     /// `DESCRIPTORS`.
     pub fn descriptors(&self) -> usize {
-        self.descriptors.len()
+        self.inbox.descriptors()
     }
 
     pub fn wait(&self) -> Duration {
@@ -455,7 +455,7 @@ pub use td_widgets::pointer::{cursor_pixels, CURSOR_HEIGHT, CURSOR_WIDTH};
 /// the client sent, as events and as the files it passed, and a right
 /// delivered to the client without a socket.
 pub mod peer {
-    use super::{sys, wire, Connection, Message, Result, DESCRIPTORS, PENDING_BYTES, READ_BYTES};
+    use super::{receive_error, sys, Connection, Inbox, Message, Result, READ_BYTES, STORAGE};
     use std::fs::File;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -463,11 +463,10 @@ pub mod peer {
     /// Queues one right as if the compositor had sent it, under the same
     /// bound the reader enforces.
     pub fn push_descriptor(connection: &mut Connection, fd: OwnedFd) -> Result<()> {
-        if connection.descriptors.len() >= DESCRIPTORS {
-            return Err("Wayland receive budget".into());
-        }
-        connection.descriptors.push_back(fd);
-        Ok(())
+        connection
+            .inbox
+            .push(fd)
+            .map_err(|e| receive_error(&STORAGE, e, "Wayland receive budget"))
     }
 
     /// Reads until the client's side goes quiet, then parses every complete
@@ -482,20 +481,16 @@ pub mod peer {
                 .set_read_timeout(Some(super::IDLE_WAIT))
                 .map_err(super::error)?;
         }
-        let mut bytes = Vec::new();
-        let mut files = Vec::new();
+        let mut inbox = Inbox::default();
         let mut buffer = [0; READ_BYTES];
         loop {
             match sys::receive(stream, &mut buffer) {
                 Ok((0, _)) => break,
                 Ok((count, fds)) => {
-                    if bytes.len().saturating_add(count) > PENDING_BYTES
-                        || files.len().saturating_add(fds.len()) > DESCRIPTORS
-                    {
-                        return Err("peer receive budget".into());
-                    }
-                    bytes.extend_from_slice(buffer.get(..count).ok_or("peer receive length")?);
-                    files.extend(fds.into_iter().map(File::from));
+                    let bytes = buffer.get(..count).ok_or("peer receive length")?;
+                    inbox
+                        .receive_in(&STORAGE, bytes, fds)
+                        .map_err(|e| receive_error(&STORAGE, e, "peer receive budget"))?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e)
@@ -510,11 +505,15 @@ pub mod peer {
             }
         }
         let mut messages = Vec::new();
-        while let Some(message) = wire::take(&mut bytes)? {
-            messages.push(message);
+        while let Some(message) = inbox.take_in(&STORAGE)? {
+            td_alloc::push_in(&STORAGE, &mut messages, message).map_err(|_| String::new())?;
         }
-        if !bytes.is_empty() {
+        if inbox.has_bytes() {
             return Err("peer received a partial request".into());
+        }
+        let mut files = Vec::new();
+        while let Some(fd) = inbox.pop() {
+            td_alloc::push_in(&STORAGE, &mut files, File::from(fd)).map_err(|_| String::new())?;
         }
         Ok((messages, files))
     }
@@ -524,6 +523,7 @@ pub mod peer {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::wire;
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 

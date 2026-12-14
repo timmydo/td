@@ -1749,10 +1749,14 @@ and the packed RGB body from the original XRGB storage.
   mode 0600 in the directory the consumer names, under a checked
   process-local serial with 64 collision attempts, unlinks it at once, and
   hands back the owned `File` through which alone it is sized and written;
-  an unlink failure reports the residual name. Every received right is owned
-  at once in the eight-right FIFO, independent of message boundaries, and
-  overflow, parse failure, protocol failure and disconnect close every
-  retained right. `connect` gives a path connection attempt one bounded
+  an unlink failure reports the residual name. The live client and scripted
+  peer share the no_std `td-widgets::inbox` queue. It admits the bytes and
+  rights of a read together. The client reserves the full byte limit at
+  startup. The peer grows its queue on demand. A refused read drops its new
+  rights immediately. The eight-right FIFO owns previously admitted rights
+  independently of message boundaries. Overflow, parse failure, protocol
+  failure and disconnect require teardown to close the remaining rights.
+  `connect` gives a path connection attempt one bounded
   worker under `CONNECT_DEADLINE` and drops any late result; each outgoing
   message has one absolute `WRITE_DEADLINE`, including retries after
   temporary backpressure, capped by the remaining startup deadline while the

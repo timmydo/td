@@ -89,9 +89,13 @@ the walk; Linux supplies conforming framing and closes rights that do not
 fit. Truncation, unknown control kinds, invalid entries and broken framing
 are refused after ownership has been established, so drops close all
 delivered descriptors. Valid rights move into the connection's FIFO, bounded
-to eight pending descriptors independently of its byte queue. Queue
-overflow, parse failure, disconnect and connection teardown drop all
-remaining owners. The FIFO is never lent out: the client pops one right at
+to eight pending descriptors independently of its byte queue. The
+no_std `td-widgets::inbox::Inbox` holds those owners in fixed slots.
+The connection and the scripted peer use separate queues under the same
+limits. A refused read drops its new rights and appends no bytes. Earlier
+rights stay in the FIFO until consumed or dropped with the connection.
+Overflow, parse failure and disconnect require connection teardown.
+The FIFO is private. The client pops one right at
 a time in arrival order, and its only other writer is the test-support
 `peer::push_descriptor`, held to the same bound. The client's two consumers,
 the keymap reader and the data source's send, are recorded below; a
