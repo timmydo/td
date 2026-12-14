@@ -51,12 +51,10 @@ The maintainer made these decisions, for these reasons:
 
 - **Firefox's grant may ship before GPU memory is bounded.** On both
   targets the GPU's memory is ordinary system RAM, and the jail's memory
-  cap may not bound it ("Device memory").
+  cap does not bound all of it ("Device memory").
   - The maintainer accepted that gap for Firefox alone, so hardware
     video need not wait on a kernel controller.
-  - The increment that enables the grant first establishes whether the
-    kernel already charges that memory to the cgroup, and records the
-    answer.
+  - Recheck the pinned kernel's accounting before extending the grant.
   - Every other application's grant waits for a bound.
 
 ## Targets and acceptance
@@ -977,26 +975,33 @@ overwrite a frame on glass.
 
 ## Device memory
 
-The jail's memory controller bounds what an application maps on the
-CPU. It may not bound the GTT that amdgpu allocates on its behalf.
+On both APUs the GPU uses system RAM for GTT backing pages and for
+the VRAM carve-out. The application's `memory.max` cannot bound all
+that RAM. This conclusion follows from the pinned Linux 7.3.1 source
+and the resolved `recipes/src/recipes/linux-x86-64.config` lock.
 
-- On these APUs, GTT is ordinary system RAM, and the VRAM carve-out is
-  RAM too.
-- An application with the grant may therefore be able to take memory
-  outside `memory.max`. That would cut against premise 6
-  (`applications/resource-caps.md`).
+- **GTT.** For ordinary driver-allocated backing pages,
+  `amdgpu_ttm_tt_populate` in `drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c`
+  calls `ttm_pool_alloc`. In `drivers/gpu/drm/ttm/ttm_pool.c`,
+  `__ttm_pool_alloc` reuses pool pages without charging the requesting
+  cgroup. For fresh pages it starts with `GFP_USER` and adds DMA32 or
+  high-memory flags. Neither those flags (`include/linux/gfp_types.h`)
+  nor `ttm_pool_alloc_page` requests `__GFP_ACCOUNT`, which gates the
+  kernel memory charge in `mm/page_alloc.c`. The lock enables
+  `CONFIG_MEMCG`. That alone supplies no per-application GTT bound.
+  This finding concerns the driver's allocations. User pointers and
+  imported buffers have separate backing.
+- **Device controller.** The lock leaves `CONFIG_CGROUP_DMEM` off.
+  Even with it enabled, amdgpu registers only `drm/%s/vram` in
+  `amdgpu_vram_mgr.c`. Its GTT manager has no region. The charge path
+  in `drivers/gpu/drm/ttm/ttm_resource.c` returns without charging
+  when the manager has no region.
 
-Two kernel mechanisms may close the gap; whether either does in 7.3.1
-is under "Unverified":
-
-- TTM charging GTT pages to the allocating cgroup's memory controller;
-- the device-memory controller (`CGROUP_DMEM`), which accounts VRAM
-  regions and may not cover GTT at all.
-
-The maintainer accepted the gap for Firefox ("Decisions"). The grant's
-increment records which mechanism, if any, already bounds it. Any other
-application's grant waits for a bound. On the compositor side,
-`device_bytes` ceilings bound what each client can make td hold.
+The maintainer accepted the premise 6 exception for Firefox alone
+(`applications/resource-caps.md`). Every other application's grant
+waits for a bound. The compositor's `device_bytes` ceilings limit
+what a client can make td retain. A client can allocate buffers it
+never submits to td.
 
 ## Kernel
 
@@ -1157,8 +1162,6 @@ increment claims anything:
   - whether an explicit plane in-fence still waits on kernel fences,
     such as a buffer move at pin time, that could depend on client work;
   - whether amdgpu's overlay planes report a `zpos` above the primary on
-    both targets;
-  - whether 7.3.1's TTM charges amdgpu's GTT pages to the allocating
-    cgroup, and whether `CGROUP_DMEM` covers anything beyond VRAM.
+    both targets.
 - **Cost:**
   - the copy path's per-frame cost.
