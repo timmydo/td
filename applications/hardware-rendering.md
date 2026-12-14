@@ -439,8 +439,8 @@ input, and no td process loads it.
 
 **Mounts.** td-jail holds the extension's current generation just as
 it holds the Platform. Its recorded Platform row must equal the one
-already held for the application. A missing or stale driver leaves the
-launch in the software profile. With a match, the shared lock lasts
+already held for the application. A missing or stale driver at the
+initial check selects the software profile. With a match the launch lock lasts
 through the launch. td-jail binds the generation's `files/` read-only
 at `/usr/lib/x86_64-linux-gnu/GL/default`. This is step 7 of
 `applications/jail.md`'s mount plan. Flatpak merges each extension's
@@ -498,9 +498,18 @@ device numbers and inode at assignment or bind time. Its host owner
 may be unmapped after the jail enters its user namespace.
 Discovery opens neither device and confers no permission.
 
-When any condition fails, the launch proceeds without the grant in the
-software profile and says so in its log. A policy that asks for a GPU
-the machine cannot honour is therefore not a launch failure.
+Before assigning credentials, check eligibility as the application
+account without the render group. If any condition fails, launch
+without the grant in the software profile and log the fallback.
+`td-jail --probe-firefox-gl` checks the selected node, its host
+ownership and mode, and briefly leases the Platform and driver.
+It runs no application and fetches nothing.
+
+After assignment, check again against the probe result with the
+launch leases held. If the node changed, either commit changed or a
+lease failed, refuse this launch. A retry starts with a fresh probe.
+The unprivileged jail cannot drop a supplementary group to fall back
+at this point. No process needs to carry leases across the switch.
 
 The grant gives exactly one device node: that card's render node. It
 never gives `card*`, `/dev/kfd`, `/dev/udmabuf` or another GPU.

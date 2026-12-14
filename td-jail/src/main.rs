@@ -169,6 +169,7 @@ fn run() -> std::io::Result<()> {
         transition::Mode::ProcessTokenProbe { application, token } => {
             transition::probe_process_token(&application, &token)
         }
+        transition::Mode::FirefoxGlProbe => transition::probe_firefox_gl(&admission),
         transition::Mode::FirefoxSupportProbe => transition::probe_firefox_support(),
         transition::Mode::FirefoxNetworkProbe => transition::probe_firefox_network(),
         transition::Mode::FirefoxSoakProbe => transition::probe_firefox_soak(),
@@ -350,7 +351,7 @@ mod confinement {
         assert!(shipped.contains("file.lock_shared()?;"));
         let authority = strip_comments(AUTHORITY.split_once("#[cfg(test)]\nmod tests").unwrap().0);
         assert!(authority.contains("generation: generation.holds(),"));
-        assert!(authority.contains("crate::flathub::hold_gl(driver, runtime)"));
+        assert!(authority.contains("Some(crate::flathub::hold_gl(driver, runtime)?)"));
         assert!(authority.contains("runtime_files,\n        gl,\n        ca_bundle:"));
         let transition = strip_comments(TRANSITION.split_once("mod tests").unwrap().0);
         let compact_body = |source: &str, function: &str| -> String {
@@ -390,6 +391,25 @@ mod confinement {
                     .1;
             }
         };
+        let eligibility = compact_body(&authority, "fn require_firefox_probe(");
+        assert!(eligibility.contains("require_application_account(\"firefox\")?;"));
+        assert!(eligibility
+            .contains("!crate::workload_accounts::application_groups_match(&status,uid,false)"));
+        let leases = compact_body(&shipped, "fn probe_firefox_gl(");
+        assert!(leases.ends_with("letplatform=hold_store_current(&runtime_store(driver.platform))?;letgl=hold_gl(driver,&platform.generation)?;Ok((platform,gl))"));
+        let bind = compact_body(&transition, "impl RenderBind {");
+        assert!(bind.contains("require_render_owner(meta.uid(),meta.gid())?;Ok(bind)"));
+        before(
+            &compact_body(&transition, "fn probe_firefox_gl("),
+            &[
+                "authority::require_firefox_probe()?;",
+                "RenderBind::acquire(admission)?;",
+                "crate::flathub::probe_firefox_gl()?;",
+                "render.check_node(\"\")?;",
+                "require_render_owner(node.uid(),node.gid())?;",
+                "stdout.write_all(snapshot.as_bytes())?;stdout.flush()",
+            ],
+        );
         before(
             &start,
             &[

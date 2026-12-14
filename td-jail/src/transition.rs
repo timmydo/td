@@ -25,6 +25,7 @@ pub const RESOURCE_PROBE_ARG: &str = "--probe-resource-caps";
 pub const PROCESS_TOKEN_PROBE_ARG: &str = "--probe-process-token";
 pub const APPLICATION_FILTER_PROBE_ARG: &str = "--probe-application-filter";
 pub const FIREFOX_SUPPORT_PROBE_ARG: &str = "--probe-firefox-support";
+pub const FIREFOX_GL_PROBE_ARG: &str = "--probe-firefox-gl";
 pub const FIREFOX_NETWORK_PROBE_ARG: &str = "--probe-firefox-network";
 pub const FIREFOX_SOAK_PROBE_ARG: &str = "--probe-firefox-soak";
 pub const FIREFOX_SECCOMP_AUDIT_PROBE_ARG: &str = "--probe-firefox-seccomp-audit";
@@ -377,6 +378,7 @@ pub enum Mode {
         token: String,
     },
     FirefoxSupportProbe,
+    FirefoxGlProbe,
     FirefoxNetworkProbe,
     FirefoxSoakProbe,
     FirefoxSeccompAuditProbe {
@@ -676,6 +678,12 @@ where
             return Err(usage_error());
         }
         return Ok(Mode::ProcessTokenProbe { application, token });
+    }
+    if mode == FIREFOX_GL_PROBE_ARG {
+        if args.next().is_some() {
+            return Err(usage_error());
+        }
+        return Ok(Mode::FirefoxGlProbe);
     }
     if mode == FIREFOX_SUPPORT_PROBE_ARG {
         if args.next().is_some() {
@@ -1407,7 +1415,7 @@ fn parse_count(value: Option<OsString>, name: &str) -> io::Result<usize> {
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "bare td-jail accepts only --probe-transition, --probe-kill-reaps, --probe-resource-caps NAME, --probe-process-token NAME TOKEN, --probe-application-filter NAME FILTER, --probe-firefox-support, --probe-firefox-network, --probe-firefox-soak, --probe-firefox-seccomp-audit PID, --probe-firefox-download, or --probe-firefox-input arm|focus|menu|final|clipboard-refocus-arm|clipboard-refocus|clipboard|download|file-chooser|file-chooser-focus|file-chooser-result; installed applications are selected by argv[0]",
+        "bare td-jail accepts only --probe-transition, --probe-kill-reaps, --probe-resource-caps NAME, --probe-process-token NAME TOKEN, --probe-application-filter NAME FILTER, --probe-firefox-support, --probe-firefox-gl, --probe-firefox-network, --probe-firefox-soak, --probe-firefox-seccomp-audit PID, --probe-firefox-download, or --probe-firefox-input arm|focus|menu|final|clipboard-refocus-arm|clipboard-refocus|clipboard|download|file-chooser|file-chooser-focus|file-chooser-result; installed applications are selected by argv[0]",
     )
 }
 
@@ -2596,7 +2604,7 @@ struct RenderBind {
 impl RenderBind {
     fn acquire(admission: &impl crate::allocation::Reservations) -> io::Result<Self> {
         let node = crate::render_node::selected(crate::permissions::TD_COMPOSITOR_UID)
-            .ok_or_else(|| io::Error::other("selected render node changed"))?;
+            .ok_or_else(|| io::Error::other("no eligible amdgpu render node"))?;
         let mut path = [0; 64];
         let device = node
             .path(&mut path)
@@ -2612,11 +2620,12 @@ impl RenderBind {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let bind = Self { node, view };
-        bind.check_node("")?;
+        let meta = bind.check_node("")?;
+        require_render_owner(meta.uid(), meta.gid())?;
         Ok(bind)
     }
 
-    fn check_node(&self, prefix: &str) -> io::Result<()> {
+    fn check_node(&self, prefix: &str) -> io::Result<fs::Metadata> {
         let mut path = [0; 128];
         let meta = fs::symlink_metadata(drm_path(
             &mut path,
@@ -2625,8 +2634,59 @@ impl RenderBind {
         if !self.node.matches(&meta) || meta.mode() & 0o7777 != 0o660 {
             return Err(io::Error::other("render node changed identity or mode"));
         }
-        Ok(())
+        Ok(meta)
     }
+}
+
+// Only the initial user namespace can see the host uid and group.
+fn require_render_owner(uid: u32, gid: u32) -> io::Result<()> {
+    if uid != 0 || gid != crate::workload_accounts::RENDER_GID {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+// A comparison value, never authority. All three paths are checked anew
+// for launch. Re-publishing the same two commits is harmless.
+fn render_snapshot<'a>(
+    storage: &'a mut [u8],
+    node: &fs::Metadata,
+    platform: &Path,
+    driver: &Path,
+) -> io::Result<&'a str> {
+    fn commit(files: &Path) -> io::Result<&str> {
+        files
+            .parent()
+            .filter(|_| files.file_name() == Some(OsStr::new(crate::flathub_app::FILES)))
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .filter(|s| crate::flathub_app::valid_hex64(s))
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+    drm_path(
+        storage,
+        format_args!(
+            "{:016x}{:016x}{:016x}{}{}",
+            node.dev(),
+            node.ino(),
+            node.rdev(),
+            commit(platform)?,
+            commit(driver)?
+        ),
+    )
+}
+
+pub fn probe_firefox_gl(admission: &impl crate::allocation::Reservations) -> io::Result<()> {
+    authority::require_firefox_probe()?;
+    let render = RenderBind::acquire(admission)?;
+    let (platform, driver) = crate::flathub::probe_firefox_gl()?;
+    let node = render.check_node("")?;
+    require_render_owner(node.uid(), node.gid())?;
+    let mut storage = [0; 3 * 16 + 2 * 64];
+    let snapshot = render_snapshot(&mut storage, &node, &platform.files, &driver.files)?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(snapshot.as_bytes())?;
+    stdout.flush()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -11983,6 +12043,75 @@ mod tests {
         // what is pinned here is that stage 2's readback refuses the null
         // device it would otherwise be handed.
         assert!(require_terminal_numbers("x", (1, 3), 0).is_err());
+    }
+
+    #[test]
+    fn the_gl_probe_records_the_exact_node_and_both_deploys() {
+        let matches = crate::workload_accounts::application_groups_match;
+        assert!(matches("Groups:\t65536 \n", 65536, false));
+        assert!(matches("Groups:\t983 65536 \n", 65536, true));
+        for groups in ["", "0 65536", "983 65536", "65536 983", "65537", "65536 x"] {
+            assert!(!matches(&format!("Groups: {groups}\n"), 65536, false));
+        }
+        assert!(require_render_owner(0, 983).is_ok());
+        for (uid, gid) in [(0, 0), (0, 982), (1000, 983)] {
+            assert!(require_render_owner(uid, gid).is_err());
+        }
+        let first = fs::symlink_metadata("/dev/null").unwrap();
+        let other = fs::symlink_metadata("/dev/zero").unwrap();
+        let platform = Path::new(
+            "/runtime/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/files",
+        );
+        let driver =
+            Path::new("/gl/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/files");
+        let mut storage = [0; 176];
+        let value = render_snapshot(&mut storage, &first, platform, driver).unwrap();
+        assert_eq!(
+            value,
+            format!(
+                "{:016x}{:016x}{:016x}{}{}",
+                first.dev(),
+                first.ino(),
+                first.rdev(),
+                "a".repeat(64),
+                "b".repeat(64)
+            )
+        );
+        assert_eq!(value.len(), 176);
+        assert!(value
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        for (node, base, gl) in [
+            (&other, platform, driver),
+            (&first, driver, driver),
+            (&first, platform, platform),
+        ] {
+            assert_ne!(
+                value,
+                render_snapshot(&mut [0; 176], node, base, gl).unwrap()
+            );
+        }
+        assert!(render_snapshot(&mut [0; 175], &first, platform, driver).is_err());
+        for bad in [
+            Path::new("/gl/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/files"),
+            Path::new("/gl/x/files"),
+            Path::new("/gl/other"),
+            Path::new("/"),
+        ] {
+            assert!(render_snapshot(&mut [0; 176], &first, platform, bad).is_err());
+            assert!(render_snapshot(&mut [0; 176], &first, bad, driver).is_err());
+        }
+    }
+
+    #[test]
+    fn the_firefox_gl_probe_takes_no_paths_or_arguments() {
+        assert_eq!(
+            parse_mode(args(&["--probe-firefox-gl"])).unwrap(),
+            Mode::FirefoxGlProbe
+        );
+        for extra in ["firefox", "/dev/dri/renderD128", "--", ""] {
+            assert!(parse_mode(args(&["--probe-firefox-gl", extra])).is_err());
+        }
     }
 
     #[test]

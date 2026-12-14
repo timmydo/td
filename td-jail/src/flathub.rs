@@ -141,14 +141,29 @@ pub(crate) fn hold_generation(
     home: &Path,
     uid: u32,
 ) -> io::Result<Generation> {
-    let runtime = RuntimeStore {
-        declared: source.runtime,
-        root: Path::new(RUNTIME_STORE).join(source.runtime.name),
-        owner: RUNTIME_UID,
-    };
+    let runtime = runtime_store(source.runtime);
     hold_with(source.name, home, uid, &runtime, |ask| {
         answer(ask, source.name, home)
     })
+}
+
+fn runtime_store(declared: FlathubRuntime) -> RuntimeStore {
+    RuntimeStore {
+        declared,
+        root: Path::new(RUNTIME_STORE).join(declared.name),
+        owner: RUNTIME_UID,
+    }
+}
+
+/// Check the same selections as launch, without running td-app or reading
+/// the application cache. These temporary leases end with the probe.
+pub(crate) fn probe_firefox_gl() -> io::Result<(HeldRuntime, HeldGl)> {
+    let driver = flathub_app::flathub_source("firefox")
+        .and_then(FlathubSource::driver)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let platform = hold_store_current(&runtime_store(driver.platform))?;
+    let gl = hold_gl(driver, &platform.generation)?;
+    Ok((platform, gl))
 }
 
 /// Where a declared runtime's store is and whose it must be.

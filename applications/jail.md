@@ -690,6 +690,18 @@ the render-node grant may the jail drop that override and append
 second profile. Stage 2 ties the exact library path to the mount plan,
 the Firefox entry, the standard application filter and a managed cgroup.
 
+The offline `td-jail --probe-firefox-gl` takes no operands and
+requires Firefox's application account. It checks the selected
+amdgpu render node (root, GID 983, mode 0660) without opening it
+and holds the two matching runtime selections just for this check.
+Its answer is 176 lowercase hexadecimal bytes without a newline.
+The first three 16-digit fields are the node's filesystem device,
+inode and device number. The last two are the Platform and driver
+commits, 64 digits each. This value is only for comparison at launch.
+It cannot grant a device. An unavailable driver permits a software
+launch before assigning the render group. With the grant the jail
+requires a driver lease and refuses a mismatch for retry.
+
 ## The seccomp filter
 
 **The standard program is a Flatpak-derived, deliberately stricter deny list,

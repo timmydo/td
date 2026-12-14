@@ -508,6 +508,19 @@ pub(crate) fn require_application_account(name: &str) -> io::Result<()> {
     application_account(uid, name, &policy)
 }
 
+pub(crate) fn require_firefox_probe() -> io::Result<()> {
+    require_application_account("firefox")?;
+    let status = read_bounded("/proc/self/status", MAX_STATUS_BYTES)?;
+    let uid = status_id(&status, "Uid:")?;
+    if uid == 0
+        || status_id(&status, "Gid:")? != uid
+        || !crate::workload_accounts::application_groups_match(&status, uid, false)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 /// The one rule every product-launch check applies: the human session's
 /// policy assigns `uid` to `name`.
 fn application_account(uid: u32, name: &str, policy: &crate::app_policy::Policy) -> io::Result<()> {
@@ -978,14 +991,9 @@ fn resolve_trees(
             if Some(source) == flathub_app::flathub_source("firefox")
                 && flathub_app::gl_extension(source.runtime) == Some(driver) =>
         {
-            match crate::flathub::hold_gl(driver, runtime) {
-                Ok(held) => Some(held),
-                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => return Err(error),
-                Err(_) => {
-                    let _ = crate::write_stderr_line("td-jail: GL driver unavailable for this Platform, using software rendering");
-                    None
-                }
-            }
+            // Once credentials include the render group, fallback would
+            // keep it. Refuse a lost lease and recheck on the next launch.
+            Some(crate::flathub::hold_gl(driver, runtime)?)
         }
         Some(_) => return Err(invalid("GL driver has no profile for this application")),
     };

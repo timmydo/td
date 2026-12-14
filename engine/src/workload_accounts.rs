@@ -70,6 +70,19 @@ pub const WORKLOAD_UIDS: RangeInclusive<u32> = 98304..=131071;
 pub const LEDGER_UIDS: RangeInclusive<u32> = 65536..=131071;
 /// td-render is a launch-only group. No account table assigns it.
 pub const RENDER_GID: u32 = 983;
+
+/// Linux reports supplementary groups in numeric order. td-login
+/// includes the primary group and, for a render launch only, td-render.
+pub fn application_groups_match(status: &str, uid: u32, render: bool) -> bool {
+    let Some(line) = status.lines().find_map(|line| line.strip_prefix("Groups:")) else {
+        return false;
+    };
+    let mut groups = line.split_ascii_whitespace().map(str::parse::<u32>);
+    (!render || groups.next() == Some(Ok(RENDER_GID)))
+        && groups.next() == Some(Ok(uid))
+        && groups.next().is_none()
+}
+
 /// The reserved name of an application account: this, then its uid.
 pub const APPLICATION_ACCOUNT_PREFIX: &str = "tda";
 /// The reserved name of a sandbox or workspace account: this, then its uid.
