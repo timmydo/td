@@ -30,7 +30,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use td_widgets::clipboard::{Access, OfferError, Offered};
+use td_widgets::clipboard::{Access, OfferError, Offered, Paste};
 use td_widgets::window::{
     Frame, Painter, Pointer, PointerAction, PointerContext, Press, Repeat, Title,
 };
@@ -72,7 +72,7 @@ impl Clipboard for WindowClipboard<'_> {
     }
 
     fn pasting(&self) -> bool {
-        self.board.incoming.is_some()
+        self.board.paste.active()
     }
 
     fn copy(&mut self, text: Arc<str>) -> std::result::Result<(), Refusal> {
@@ -115,7 +115,7 @@ impl WindowClipboard<'_> {
                 return Err(Refusal::NoDevice);
             }
         }
-        if self.board.incoming.take().is_some() {
+        if self.board.paste.cancel() {
             self.board.notice = Some("paste cancelled: a copy replaced the selection".into());
         }
         Ok(())
@@ -123,60 +123,38 @@ impl WindowClipboard<'_> {
 
     /// A paste of the selection's text, or its picture.
     fn begin_paste(&mut self, image: bool) -> std::result::Result<(), Refusal> {
-        if self.board.error.is_some() {
-            return Err(Refusal::NoDevice);
-        }
-        if !self.client.clipboard() {
-            return Err(Refusal::NoDevice);
-        }
-        if !self.client.input().focused {
-            return Err(Refusal::NoFocus);
-        }
-        if self.board.incoming.is_some() {
-            return Err(Refusal::Pasting);
-        }
-        if image && self.client.selection_image_mime().is_none() {
-            return Err(Refusal::NoImage);
-        }
-        if !image && self.client.selection_mime().is_none() {
-            return Err(Refusal::NoSelection);
-        }
-        // An endpoint the process cannot make is the paste's refusal,
-        // not the connection's failure: the window goes on, as the
-        // editor's does.
-        let begun = if image {
-            Incoming::begin_image(self.clock)
+        let access = self.access();
+        let Board {
+            paste,
+            notice,
+            error,
+            ..
+        } = self.board;
+        let endpoint = |e: std::io::Error| {
+            *notice = Some(if e.kind() == std::io::ErrorKind::OutOfMemory {
+                "paste refused: clipboard endpoint: storage refused".into()
+            } else {
+                format!("paste refused: clipboard endpoint: {e}").into()
+            });
+            Refusal::NoEndpoint
+        };
+        let transport = |e| {
+            *error = Some(e);
+            Refusal::NoDevice
+        };
+        if image {
+            paste.image(access, self.client.selection_image_mime().is_some(), || {
+                let (incoming, peer) = Incoming::begin_image(self.clock).map_err(endpoint)?;
+                let mime = self.client.receive_image(&peer).map_err(transport)?;
+                Ok((incoming, mime))
+            })
         } else {
-            Incoming::begin(self.clock)
-        };
-        let (incoming, peer) = match begun {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.board.notice = Some(if e.kind() == std::io::ErrorKind::OutOfMemory {
-                    "paste refused: clipboard endpoint: storage refused".into()
-                } else {
-                    format!("paste refused: clipboard endpoint: {e}").into()
-                });
-                return Err(Refusal::NoEndpoint);
-            }
-        };
-        // A picture keeps the MIME its receive named, so what arrives is
-        // delivered as what was asked for.
-        let asked = if image {
-            self.client.receive_image(&peer).map(Some)
-        } else {
-            self.client.receive(&peer).map(|()| None)
-        };
-        let mime = match asked {
-            Ok(mime) => mime,
-            Err(e) => {
-                self.board.error = Some(e);
-                return Err(Refusal::NoDevice);
-            }
-        };
-        drop(peer);
-        self.board.incoming = Some((incoming, mime));
-        Ok(())
+            paste.text(access, self.client.selection_mime().is_some(), || {
+                let (incoming, peer) = Incoming::begin(self.clock).map_err(endpoint)?;
+                self.client.receive(&peer).map_err(transport)?;
+                Ok(incoming)
+            })
+        }
     }
 }
 
@@ -184,9 +162,7 @@ impl WindowClipboard<'_> {
 #[derive(Default)]
 struct Board {
     offered: Offered<Outgoing>,
-    /// The paste in flight, with the picture MIME it asked for (none for
-    /// text), kept together so neither outlives the other.
-    incoming: Option<(Incoming, Option<String>)>,
+    paste: Paste<Incoming>,
     /// A notice a request raised, given to the handler once the input
     /// it came from is handled.
     notice: Option<std::borrow::Cow<'static, str>>,
@@ -370,7 +346,7 @@ impl<'h, H: Handler> Window<'h, H> {
             return Ok(());
         }
         self.focused = focused;
-        if !focused && self.board.incoming.take().is_some() {
+        if !focused && self.board.paste.cancel() {
             self.handler.notice("paste cancelled: focus lost");
         }
         self.deliver(Input::Focus(focused))
@@ -545,7 +521,7 @@ impl<'h, H: Handler> Window<'h, H> {
     fn clipboard(&mut self, event: ClipboardEvent) {
         match event {
             ClipboardEvent::Selection => {
-                if self.board.incoming.take().is_some() {
+                if self.board.paste.cancel() {
                     self.handler
                         .notice("paste cancelled: the selection changed");
                 }
@@ -592,7 +568,7 @@ impl<'h, H: Handler> Window<'h, H> {
     /// The data device went with its seat or its manager: the transfers
     /// end and the text behind the source is dropped.
     fn release_clipboard(&mut self) {
-        if self.board.incoming.take().is_some() {
+        if self.board.paste.cancel() {
             self.handler
                 .notice("paste cancelled: the clipboard went away");
         }
@@ -612,36 +588,33 @@ impl<'h, H: Handler> Window<'h, H> {
     /// whatever the turn.
     fn transfers(&mut self, now: u64, idle: bool) -> Result<()> {
         let due = |expired: bool| idle || expired;
-        if self
-            .board
-            .incoming
-            .as_ref()
-            .is_some_and(|(incoming, _)| due(incoming.expired(now)))
-        {
-            if let Some((mut incoming, image)) = self.board.incoming.take() {
-                match incoming.step(now) {
-                    Ok(false) => self.board.incoming = Some((incoming, image)),
-                    Ok(true) => match image {
-                        Some(mime) => match incoming.finish_bytes() {
-                            Ok(bytes) if self.focused => self.deliver(Input::PasteImage {
-                                mime: &mime,
-                                bytes: &bytes,
-                            })?,
-                            Ok(_) => self.handler.notice("paste cancelled: focus lost"),
-                            Err(e) => self.handler.notice(&format!("paste failed: {e}")),
-                        },
-                        None => match incoming.finish() {
-                            Ok(text) if self.focused => self.deliver(Input::Paste(&text))?,
-                            Ok(_) => self.handler.notice("paste cancelled: focus lost"),
-                            Err(e) => self.handler.notice(&format!("paste failed: {e}")),
-                        },
-                    },
-                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                        self.handler.notice("paste failed: storage refused");
-                    }
-                    Err(e) => self.handler.notice(&format!("paste failed: {e}")),
-                }
+        match self.board.paste.advance(|incoming| {
+            if due(incoming.expired(now)) {
+                incoming.step(now)
+            } else {
+                Ok(false)
             }
+        }) {
+            Ok(None) => {}
+            Ok(Some((incoming, image))) => match image {
+                Some(mime) => match incoming.finish_bytes() {
+                    Ok(bytes) if self.focused => self.deliver(Input::PasteImage {
+                        mime: &mime,
+                        bytes: &bytes,
+                    })?,
+                    Ok(_) => self.handler.notice("paste cancelled: focus lost"),
+                    Err(e) => self.handler.notice(&format!("paste failed: {e}")),
+                },
+                None => match incoming.finish() {
+                    Ok(text) if self.focused => self.deliver(Input::Paste(&text))?,
+                    Ok(_) => self.handler.notice("paste cancelled: focus lost"),
+                    Err(e) => self.handler.notice(&format!("paste failed: {e}")),
+                },
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                self.handler.notice("paste failed: storage refused");
+            }
+            Err(e) => self.handler.notice(&format!("paste failed: {e}")),
         }
         if self
             .board
@@ -704,7 +677,7 @@ impl<H: Handler> App for Window<'_, H> {
             // editor drops its own: a handler that keeps the window
             // asks again.
             Handled::CloseRequested => {
-                if self.board.incoming.take().is_some() {
+                if self.board.paste.cancel() {
                     self.handler.notice("paste cancelled: close requested");
                 }
                 self.deliver(Input::Close)?;
@@ -778,7 +751,7 @@ impl<H: Handler> App for Window<'_, H> {
             }
         }
         let mut wait = self.client.wait_ms(now).min(self.handler.wait_ms(now));
-        if self.board.incoming.is_some() || self.board.offered.sending() {
+        if self.board.paste.active() || self.board.offered.sending() {
             wait = wait.min(TRANSFER_WAIT);
         }
         self.client
@@ -831,7 +804,7 @@ impl<H: Handler> App for Window<'_, H> {
             // write fails. Discard gestures aimed at the old frame.
             self.client.cancel_repeat();
             self.reset_pointer()?;
-            if self.board.incoming.take().is_some() {
+            if self.board.paste.cancel() {
                 self.handler.notice("paste cancelled: frame storage full");
             }
             self.moved();

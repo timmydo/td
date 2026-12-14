@@ -1,7 +1,7 @@
 //! Clipboard requests independent of the display transport.
 pub use crate::clipboard_text::{OwnedText, TextError, MAX_BYTES};
 use crate::transfer::Source;
-use td_std::sync::Arc;
+use td_std::{string::String, sync::Arc};
 
 /// Why the clipboard refused a copy or a paste; `Display` says it for a
 /// status line.
@@ -157,6 +157,81 @@ impl<O> Offered<O> {
     }
 }
 
+/// One incoming transfer. Only a successful image request can attach
+/// a MIME type, and the spelling lives exactly as long as the transfer.
+pub struct Paste<I> {
+    pending: Option<(I, Option<String>)>,
+}
+
+impl<I> Default for Paste<I> {
+    fn default() -> Self {
+        Self { pending: None }
+    }
+}
+
+impl<I> Paste<I> {
+    pub fn active(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
+    fn check(&self, access: Access) -> Result<(), Refusal> {
+        access.check()?;
+        if self.active() {
+            return Err(Refusal::Pasting);
+        }
+        Ok(())
+    }
+
+    pub fn text(
+        &mut self,
+        access: Access,
+        available: bool,
+        start: impl FnOnce() -> Result<I, Refusal>,
+    ) -> Result<(), Refusal> {
+        self.check(access)?;
+        if !available {
+            return Err(Refusal::NoSelection);
+        }
+        self.pending = Some((start()?, None));
+        Ok(())
+    }
+
+    pub fn image(
+        &mut self,
+        access: Access,
+        available: bool,
+        start: impl FnOnce() -> Result<(I, String), Refusal>,
+    ) -> Result<(), Refusal> {
+        self.check(access)?;
+        if !available {
+            return Err(Refusal::NoImage);
+        }
+        let (transfer, mime) = start()?;
+        self.pending = Some((transfer, Some(mime)));
+        Ok(())
+    }
+
+    /// Leave the endpoint and MIME paired until completion. A failed
+    /// step discards both and can never publish a partial payload.
+    pub fn advance<E>(
+        &mut self,
+        step: impl FnOnce(&mut I) -> Result<bool, E>,
+    ) -> Result<Option<(I, Option<String>)>, E> {
+        let Some((mut transfer, mime)) = self.pending.take() else {
+            return Ok(None);
+        };
+        if step(&mut transfer)? {
+            return Ok(Some((transfer, mime)));
+        }
+        self.pending = Some((transfer, mime));
+        Ok(None)
+    }
+}
+
 /// The clipboard as a handler reaches it with each input: a copy offers
 /// text as the seat's selection, a paste asks the selection for its
 /// text, which arrives as `Input::Paste` once it is whole, or for its
@@ -227,6 +302,75 @@ impl Clipboard for NoClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paste_authority_and_exclusivity_precede_endpoint_creation() {
+        let mut paste = Paste::default();
+        let mut access = Access {
+            device: false,
+            focused: false,
+        };
+        let mut calls = 0;
+        let mut start = || {
+            calls += 1;
+            Ok(())
+        };
+        assert_eq!(paste.text(access, true, &mut start), Err(Refusal::NoDevice));
+        access.device = true;
+        assert_eq!(paste.text(access, true, &mut start), Err(Refusal::NoFocus));
+        access.focused = true;
+        assert_eq!(
+            paste.text(access, false, &mut start),
+            Err(Refusal::NoSelection)
+        );
+        assert_eq!(
+            paste.image(access, false, || Err(Refusal::NoEndpoint)),
+            Err(Refusal::NoImage)
+        );
+        assert_eq!(paste.text(access, true, &mut start), Ok(()));
+        assert_eq!(paste.text(access, false, &mut start), Err(Refusal::Pasting));
+        assert_eq!(calls, 1);
+        assert!(paste.cancel());
+        assert!(!paste.cancel());
+        assert_eq!(
+            paste.text(access, true, || Err(Refusal::NoEndpoint)),
+            Err(Refusal::NoEndpoint)
+        );
+        assert!(!paste.active());
+    }
+
+    #[test]
+    fn only_the_completed_picture_reports_its_mime() {
+        let mut paste = Paste::default();
+        let access = Access {
+            device: true,
+            focused: true,
+        };
+        assert_eq!(
+            paste.image(access, true, || Ok((1, String::from("IMAGE/PNG")))),
+            Ok(())
+        );
+        assert_eq!(
+            paste.advance(|n| {
+                *n += 1;
+                Ok::<_, ()>(false)
+            }),
+            Ok(None)
+        );
+        assert!(paste.active());
+        assert_eq!(
+            paste.advance(|_| Ok::<_, ()>(true)),
+            Ok(Some((2, Some(String::from("IMAGE/PNG")))))
+        );
+        assert!(!paste.active());
+        assert_eq!(
+            paste.image(access, true, || Ok((3, String::from("image/jpeg")))),
+            Ok(())
+        );
+        assert_eq!(paste.advance(|_| Err(9)), Err(9));
+        assert_eq!(paste.text(access, true, || Ok(4)), Ok(()));
+        assert_eq!(paste.advance(|_| Ok::<_, ()>(true)), Ok(Some((4, None))));
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn the_delivery_keeps_one_owner_after_source_cancellation() {
