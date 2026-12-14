@@ -2787,7 +2787,13 @@ is held or the list is open, and every other button are nothing.
 The no_std `td_widgets::window::Frame` keeps the last accepted surface,
 the redraw flag and the pause that follows a deferred frame. It checks
 both axes together and uses the accepted surface for every omitted axis.
-The window handles the compositor callback that ends the pause.
+The window handles the compositor callback that ends the pause. The
+no_std `Painter` holds the pinned font, optional typeface and prose
+faces. It validates the pixel buffer before invoking the handler and
+draws the key list over the result only if the handler succeeded.
+Construction admits pinned font storage under the caller's policy.
+Painting uses that call's allowance for raster diagnostics. The handler
+and the font caches retain their own storage policies.
 
 On `Bound` the window sets the title and app id,
 commits, and hands the handler the default `Resize`; on `Configure` it

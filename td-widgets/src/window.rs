@@ -173,6 +173,47 @@ pub trait Handler {
     }
 }
 
+/// Window fonts and the composition order shared by presented frames.
+pub struct Painter {
+    font: crate::font::Font,
+    pub typeface: Option<crate::typeface::Typeface>,
+    pub prose: Option<crate::prose::Faces>,
+}
+
+impl Painter {
+    pub fn new_in(admission: &dyn td_alloc::Reservations) -> Result<Self, String> {
+        Ok(Self {
+            font: crate::font::pinned_in(admission)?,
+            typeface: None,
+            prose: None,
+        })
+    }
+
+    /// The caller supplies a tight XRGB buffer for the accepted surface.
+    /// Draw the key list only after the content succeeded.
+    pub fn paint_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        pixels: &mut [u8],
+        frame: &Frame,
+        theme: &'static crate::theme::Theme,
+        keys: &mut crate::keys::Overlay,
+        paint: impl FnOnce(&mut Raster<'_, '_>, Surface) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let surface = frame.surface();
+        let mut raster = Raster::new(pixels, &self.font, surface, surface.width * 4)
+            .map_err(|why| {
+                td_alloc::format_in(admission, format_args!("{why}")).unwrap_or_default()
+            })?
+            .with_typeface(self.typeface.as_mut())
+            .with_prose(self.prose.as_mut())
+            .with_theme(theme);
+        paint(&mut raster, surface)?;
+        keys.emit(surface, surface.bounds(), &mut |draw| raster.draw(draw));
+        Ok(())
+    }
+}
+
 /// The last title accepted by the transport. An empty first title still
 /// needs a request. Failed sends leave the last accepted spelling intact.
 #[derive(Default)]
@@ -480,6 +521,47 @@ mod tests {
             )
             .is_err());
         assert_eq!(sent, ["", "old", "new", "é"]);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn painting_requires_valid_storage_and_draws_the_overlay_only_after_success() {
+        let no = td_alloc::Alloc::new(0);
+        assert!(matches!(Painter::new_in(&no),Err(why) if why.is_empty()));
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut painter = Painter::new_in(&admission).unwrap();
+        let mut frame = super::Frame::new().unwrap();
+        frame.configure(400, 300).unwrap();
+        let surface = frame.surface();
+        let mut keys = crate::keys::Overlay::default();
+        keys.open(Vec::new(), surface);
+        let theme = &crate::theme::SAND;
+        let mut short = [123; 4];
+        let mut paints = 0;
+        assert_eq!(
+            painter.paint_in(&no, &mut short, &frame, theme, &mut keys, |_, _| {
+                paints += 1;
+                Ok(())
+            }),
+            Err(String::new())
+        );
+        assert_eq!(paints, 0);
+        assert_eq!(short, [123; 4]);
+        let mut pixels = vec![0; surface.width * surface.height * 4];
+        assert_eq!(
+            painter.paint_in(&no, &mut pixels, &frame, theme, &mut keys, |_, _| Err(
+                "paint".into()
+            )),
+            Err("paint".into())
+        );
+        assert!(pixels.iter().all(|&byte| byte == 0));
+        painter
+            .paint_in(&no, &mut pixels, &frame, theme, &mut keys, |_, extent| {
+                assert_eq!(extent, surface);
+                Ok(())
+            })
+            .unwrap();
+        assert!(pixels.iter().any(|&byte| byte != 0));
     }
 
     fn left(pressed: bool) -> crate::pointer::Event {

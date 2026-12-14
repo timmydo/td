@@ -18,11 +18,10 @@
 
 use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
 use crate::clipboard::{Incoming, Outgoing, OwnedText, Text, MAX_BYTES};
-use crate::font::Font;
 use crate::keys::{self, Help, Overlay, Step};
 use crate::pointer;
 use crate::prose::Faces;
-use crate::raster::{Raster, Surface};
+use crate::raster::Surface;
 use crate::theme::{self, Theme};
 use crate::theme_file::Kept;
 use crate::typeface::Typeface;
@@ -31,7 +30,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use td_widgets::window::{Frame, Pointer, PointerAction, PointerContext, Title};
+use td_widgets::window::{Frame, Painter, Pointer, PointerAction, PointerContext, Title};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -211,13 +210,7 @@ impl Tag for Object {
 pub struct Window<'h, H: Handler> {
     client: Client<Object>,
     handler: &'h mut H,
-    font: Font,
-    /// The outline face glyphs are executed through, when the window was
-    /// given one; else the bitmap face draws them.
-    typeface: Option<Typeface>,
-    /// The proportional faces prose glyphs are drawn from, when the window
-    /// was given them; else prose draws as cells.
-    prose: Option<Faces>,
+    painter: Painter,
     /// The theme every frame is painted in, and the file it is kept in
     /// when the window was given one.
     theme: Kept,
@@ -250,9 +243,7 @@ impl<'h, H: Handler> Window<'h, H> {
         Ok(Self {
             client,
             handler,
-            font: crate::font::pinned()?,
-            typeface: None,
-            prose: None,
+            painter: Painter::new_in(&WINDOW_STORAGE)?,
             theme: Kept::default(),
             clock: 0,
             frame,
@@ -269,14 +260,14 @@ impl<'h, H: Handler> Window<'h, H> {
     /// Draws the window's text in `typeface`'s outline face, fitted to the
     /// grid at the surface's scale, instead of the bitmap face.
     pub fn with_typeface(mut self, typeface: Typeface) -> Self {
-        self.typeface = Some(typeface);
+        self.painter.typeface = Some(typeface);
         self
     }
 
     /// Draws the window's prose glyphs (`raster::TextFamily`) from
     /// `faces`, sized at the surface's scale, instead of as cells.
     pub fn with_prose(mut self, faces: Faces) -> Self {
-        self.prose = Some(faces);
+        self.painter.prose = Some(faces);
         self
     }
 
@@ -856,22 +847,21 @@ impl<H: Handler> App for Window<'_, H> {
         let Window {
             client,
             handler,
-            font,
-            typeface,
-            prose,
+            frame,
+            painter,
             theme,
             keys,
             ..
         } = self;
         let presented = client.present(surface.width, surface.height, &mut |pixels| {
-            let mut raster = Raster::new(pixels, font, surface, surface.width * 4)
-                .map_err(|why| why.to_string())?
-                .with_typeface(typeface.as_mut())
-                .with_prose(prose.as_mut())
-                .with_theme(theme.theme());
-            handler.paint(&mut raster, surface)?;
-            keys.emit(surface, surface.bounds(), &mut |draw| raster.draw(draw));
-            Ok(())
+            painter.paint_in(
+                &WINDOW_STORAGE,
+                pixels,
+                frame,
+                theme.theme(),
+                keys,
+                |raster, extent| handler.paint(raster, extent),
+            )
         })?;
         if presented {
             if let Some(surface) = self.frame.submitted(self.keys.is_open()) {
