@@ -6,7 +6,7 @@ trust boundary and lists every part; read it first.
 | component | uid | why |
 |---|---|---|
 | `td-svc` | root | the supervisor |
-| `td-seatd` | root, oneshot, and the `[seat-watch]` daemon (`td-seatd watch`) | assigns `/dev/fb0`, the DRM card it selects when present, and `/dev/input/event*`, at boot and, through `watch`, each event node that appears later; makes human `/run/user/1000`, compositor `/run/td-compositor/1000`, and audio `/run/td-audio`; assigns only `/dev/snd/pcmC*D*p` playback nodes and `/dev/snd/controlC*` card control nodes to `audio`, at boot, at each audio start and, through `watch`, each that appears later |
+| `td-seatd` | root, oneshot, and the `[seat-watch]` daemon (`td-seatd watch`) | assigns `/dev/fb0`, the DRM card it selects when present, its eligible amdgpu render node, and `/dev/input/event*`, at boot and, through `watch`, each event node that appears later; makes human `/run/user/1000`, compositor `/run/td-compositor/1000`, and audio `/run/td-audio`; assigns only `/dev/snd/pcmC*D*p` playback nodes and `/dev/snd/controlC*` card control nodes to `audio`, at boot, at each audio start and, through `watch`, each that appears later |
 | `td-compositor` | 993 (`tdc1000`) | owns display/input devices and the private root authority endpoint |
 | `td-busd` | 992 (`tdb1000`) | protected runtime and explicit kernel-UID admission |
 | `td-portal` | 991 (`tdp1000`) | owns the credential store and reads a fixed read-only Downloads view |
@@ -276,13 +276,17 @@ This enables ordinary terminal launches, with no consent path.
 
 ### Device ownership and secure-path prerequisites
 
-1. **Device access belongs to the compositor.** `td-seatd` assigns mode-0600
+1. **Display and input belong to the compositor.** `td-seatd` assigns mode-0600
    `/dev/fb0`, the DRM card it selects when the machine has one, and
    `/dev/input/event*` to UID/GID 993, and its `watch` daemon gives each
    event node that appears later the same assignment
    (td-compositor/DESIGN.md, "Input hotplug"); a late node is root-owned
    until then. The human identity has no supplementary membership in the
-   compositor group. A required boot probe runs as UID 1000, verifies the
+   compositor group. The selected amdgpu render node alone can go to
+   root and group 983, mode 0660, for a qualifying Firefox launch
+   (`applications/hardware-rendering.md`, "The render-node grant").
+   Neither the human nor the compositor gets that group.
+   A required boot probe runs as UID 1000, verifies the
    assigned metadata, and requires `EACCES` when opening each node. Missing
    devices or an unexpectedly successful open fail the probe and deployment
    health. The boot oracle separately requires

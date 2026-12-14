@@ -524,10 +524,9 @@ and it stays in the software profile.
   grant is in effect. GID 983 is reserved without an `/etc/group`
   entry (td-authd/DESIGN.md, "Principal registry prerequisite").
   The launcher checks the probe and the Firefox ledger assignment
-  before granting the group (`td-authd/DESIGN.md`). Until td-seatd
-  assigns the node and the Firefox recipe requests it, the probe
-  selects software. The ownership change amends
-  `td-compositor/DESIGN.md`.
+  before granting the group (`td-authd/DESIGN.md`). The probe
+  requires both seat assignment (`td-compositor/DESIGN.md`) and a
+  request in the installed Firefox spec.
 
   The compositor does not join `td-render`; `td-gpu` uses the card
   descriptor it already holds ("td-gpu").

@@ -16,4 +16,9 @@ version = "0.1.0"
 dependencies = [
  "td-backlight",
  "td-fs",
+ "td-std",
 ]
+
+[[package]]
+name = "td-std"
+version = "0.1.0"

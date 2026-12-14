@@ -1,10 +1,32 @@
 #![forbid(unsafe_code)]
 
+#[allow(dead_code, reason = "render discovery formats paths in caller storage")]
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-alloc/src/lib.rs")]
+mod allocation;
+#[allow(dead_code, reason = "the jail also needs the PCI path and minor")]
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../engine/src/render_node.rs"
+)]
+mod render_node;
+#[allow(
+    dead_code,
+    reason = "the seat needs only the reserved group and open flag"
+)]
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../engine/src/workload_accounts.rs"
+)]
+mod workload_accounts;
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File, FileType, Metadata, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{self as unix_fs, DirEntryExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{
+    self as unix_fs, DirEntryExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -200,6 +222,9 @@ fn parse_assignment(args: &[String]) -> Result<Assignment, String> {
     if uid == 0 || gid == 0 || audio_uid == 0 || audio_gid == 0 {
         return Err("the graphical and audio identities must not use uid or gid 0".into());
     }
+    if [gid, compositor_uid, audio_gid].contains(&workload_accounts::RENDER_GID) {
+        return Err("seat identities cannot use the render group".into());
+    }
     if uid == audio_uid
         || gid == audio_gid
         || uid == compositor_uid
@@ -387,7 +412,6 @@ fn assign_vm_port_path(
     }
     assign_path(path, account, require_char)?;
     let mut options = fs::OpenOptions::new();
-    use std::os::unix::fs::OpenOptionsExt;
     let mut file = options
         .write(true)
         .create_new(true)
@@ -495,6 +519,73 @@ fn device_minor(device: u64) -> u64 {
     (device & 0xff) | ((device >> 12) & 0xffff_ff00)
 }
 
+#[derive(Debug)]
+enum RenderError {
+    Node(&'static str),
+    Io(io::Error),
+}
+
+impl From<io::Error> for RenderError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl std::fmt::Display for RenderError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Node(reason) => out.write_str(reason),
+            Self::Io(error) => error.fmt(out),
+        }
+    }
+}
+
+/// Pin without opening the driver. Both changes follow the descriptor
+/// even if devtmpfs reuses the minor between discovery and assignment.
+fn render_access(
+    path: &Path,
+    assign: bool,
+    account: Account,
+    matches: impl Fn(&Metadata) -> bool,
+) -> Result<(), RenderError> {
+    use RenderError::Node;
+    const O_PATH: i32 = 0o10_000_000;
+    let handle = File::options()
+        .read(true)
+        .custom_flags(O_PATH | workload_accounts::O_NOFOLLOW)
+        .open(path)?;
+    let node = handle.metadata()?;
+    if node.is_symlink() || !matches(&node) {
+        return Err(Node("device changed before assignment"));
+    }
+    if node.uid() != account.uid || (node.gid() != 0 && node.gid() != account.gid) {
+        return Err(Node("unexpected owner or group"));
+    }
+    let granted = |m: &Metadata| {
+        matches(m) && m.uid() == account.uid && m.gid() == account.gid && m.mode() & 0o7777 == 0o660
+    };
+    if !granted(&node) {
+        if !assign {
+            return Err(Node("render access is not assigned"));
+        }
+        if node.mode() & 0o7777 != 0o600 {
+            return Err(Node("unexpected initial mode"));
+        }
+        let mut storage = [0; 48];
+        let pinned = allocation::format_into(
+            &mut storage,
+            format_args!("/proc/self/fd/{}", handle.as_raw_fd()),
+        )
+        .map_err(|_| Node("descriptor path too long"))?;
+        unix_fs::chown(pinned, None, Some(account.gid))?;
+        fs::set_permissions(pinned, Permissions::from_mode(0o660))?;
+    }
+    if !granted(&fs::symlink_metadata(path)?) {
+        return Err(Node("device or permissions changed at readback"));
+    }
+    Ok(())
+}
+
 fn assign_kvm(path: &Path, gid: u32) -> io::Result<()> {
     // PID 1 runs this on root-owned devtmpfs before any login can start.
     let node = match fs::symlink_metadata(path) {
@@ -515,7 +606,9 @@ fn kvm_gid(args: &[String]) -> Option<u32> {
     let [_, gid] = args else {
         return None;
     };
-    gid.parse().ok().filter(|gid| (1..u32::MAX).contains(gid))
+    gid.parse()
+        .ok()
+        .filter(|gid| (1..u32::MAX).contains(gid) && *gid != workload_accounts::RENDER_GID)
 }
 
 /// Refuses a symlink or anything but a character device of the class's
@@ -1274,7 +1367,7 @@ fn probe_access(assignment: Assignment) -> Result<(), String> {
     for card in card_nodes(Path::new(DRI_DIR))? {
         denied_device_read(&card)?;
     }
-    // seatd grants no render node, vgem's included, so the human opens none.
+    // The human never gets the launch-only render group.
     for render in render_nodes(Path::new(DRI_DIR))? {
         denied_device_read(&render)?;
     }
@@ -1340,6 +1433,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 ("1000", "1000", "994", "0"),
                 ("1000", "1000", "1000", "994"),
                 ("1000", "1000", "994", "1000"),
+                ("1000", "983", "994", "994"),
             ]
             .into_iter()
             .any(|(uid, gid, audio_uid, audio_gid)| {
@@ -1403,6 +1497,28 @@ fn run(args: &[String]) -> Result<(), String> {
         publish_card(Path::new(CARD_LINK), selected.as_deref())?;
         assign_vm_port(&compositor_runtime(&runtime)?, assignment.compositor)?;
     }
+    if let Some(node) = render_node::selected(assignment.compositor.uid) {
+        let mut storage = [0; 64];
+        let path = node.path(&mut storage);
+        let account = Account {
+            uid: 0,
+            gid: workload_accounts::RENDER_GID,
+        };
+        let result = path
+            .ok_or(RenderError::Node("device path too long"))
+            .and_then(|path| {
+                render_access(Path::new(path), command == "assign", account, |meta| {
+                    node.matches(meta)
+                })
+            });
+        if let Err(error) = result {
+            let _ = writeln!(
+                io::stderr(),
+                "td-seatd: optional render node renderD{}: {error}",
+                node.minor()
+            );
+        }
+    }
     if let Err(error) = backlight_access(command, assignment.compositor) {
         let _ = writeln!(
             std::io::stderr(),
@@ -1455,9 +1571,69 @@ fn main() {
 }
 
 #[cfg(test)]
+use td_fs as test_temp;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn render_access_pins_the_node_and_probe_changes_nothing() {
+        let root = td_fs::TempDir::new("td-seat-render").unwrap();
+        let path = root.path().join("renderD129");
+        fs::write(&path, []).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let owner = own_account(&path);
+        let inode = fs::metadata(&path).unwrap().ino();
+        let same = |m: &Metadata| m.is_file() && m.ino() == inode && m.nlink() == 1;
+        for mode in [0o644, 0o666, 0o2600, 0o4600] {
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            assert!(render_access(&path, true, owner, same).is_err());
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, mode);
+        }
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let other = Account {
+            uid: owner.uid ^ 1,
+            ..owner
+        };
+        assert!(render_access(&path, true, other, same).is_err());
+        if owner.gid != 0 {
+            let other = Account {
+                gid: owner.gid ^ 1,
+                ..owner
+            };
+            assert!(render_access(&path, true, other, same).is_err());
+        }
+        assert!(render_access(&path, false, owner, same).is_err());
+        assert!(render_access(&path, true, owner, |_| false).is_err());
+        verify_owner_mode(&path, owner, 0o600).unwrap();
+        render_access(&path, true, owner, same).unwrap();
+        verify_owner_mode(&path, owner, 0o660).unwrap();
+        render_access(&path, false, owner, same).unwrap();
+        render_access(&path, true, owner, same).unwrap();
+        let link = root.path().join("alias");
+        unix_fs::symlink(&path, &link).unwrap();
+        assert!(matches!(
+            render_access(&link, true, owner, |_| true),
+            Err(RenderError::Node("device changed before assignment"))
+        ));
+        let old = root.path().join("old");
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let swapped = std::cell::Cell::new(false);
+        assert!(render_access(&path, true, owner, |node| {
+            if !swapped.replace(true) {
+                fs::rename(&path, &old).unwrap();
+                fs::write(&path, []).unwrap();
+                fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+            }
+            same(node)
+        })
+        .is_err());
+        verify_owner_mode(&old, owner, 0o660).unwrap();
+        assert!(render_access(&path, true, owner, same).is_err());
+        verify_owner_mode(&path, owner, 0o600).unwrap();
+    }
 
     #[test]
     fn kvm_assignment_accepts_absence_and_refuses_non_kvm_nodes() {
@@ -1477,6 +1653,7 @@ mod tests {
         for args in [
             &[][..],
             &["0"],
+            &["983"],
             &["4294967295"],
             &["owner"],
             &["1000", "/dev/null"],
@@ -1722,8 +1899,8 @@ mod tests {
     }
 
     /// The grant follows the selection, so vgem's card stays as the kernel
-    /// made it while the card beside it is assigned, and no render node is
-    /// touched, whatever its number. Each node starts 0644 here, a mode the
+    /// made it while the card beside it is assigned. Display assignment
+    /// skips all render nodes. Each node starts 0644 here, a mode the
     /// assignment never leaves, so an untouched node is one still 0644.
     #[test]
     fn vgems_nodes_are_granted_to_no_one() {
@@ -2125,7 +2302,16 @@ mod tests {
 
     #[test]
     fn compositor_identity_is_canonical_dedicated_and_required() {
-        for uid in ["0", "0993", "1000", "994", "65536", "-1", "4294967296"] {
+        for uid in [
+            "0",
+            "0993",
+            "1000",
+            "994",
+            "983",
+            "65536",
+            "-1",
+            "4294967296",
+        ] {
             let arguments = [
                 "--uid",
                 "1000",
@@ -2345,6 +2531,8 @@ mod tests {
             ("1000", "1000", "994", "0"),
             ("1000", "1000", "1000", "994"),
             ("1000", "1000", "994", "1000"),
+            ("1000", "983", "994", "994"),
+            ("1000", "1000", "994", "983"),
         ] {
             assert!(assignment(uid, gid, audio_uid, audio_gid).is_err());
         }
@@ -2585,7 +2773,7 @@ mod tests {
         assert_eq!(fs::read(sound.join("controlC0")).unwrap(), b"control");
         verify_owner_mode(&sound.join("controlC0"), assignment.audio, 0o600).unwrap();
         verify_owner_mode(&dev.join("dri/card0"), assignment.compositor, 0o600).unwrap();
-        // The render node is not the display and stays as it was.
+        // Render access is separate from display assignment.
         assert_eq!(
             fs::metadata(dev.join("dri/renderD128")).unwrap().mode() & 0o777,
             0o644

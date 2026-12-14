@@ -311,8 +311,12 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
         "host and target-static td-firstboot canonical identity parsing and retained reservations",
     ),
     (
+        "engine/src/render_node.rs",
+        "target-static td-seatd and td-jail selection of the amdgpu render node",
+    ),
+    (
         "engine/src/workload_accounts.rs",
-        "host and target-static td-firstboot's workload account ledger seeding and allocation (an application's at install, a sandbox's or workspace's, with a workspace's scratch tree), and its readers: td-login's workload accounts, target-static td-authd's emptying of that tree, target-static td-sandbox's sandbox names, intake socket and account homes, and the application policy td-busd, td-portal, td-jail, td-compositor, td-audio, td-authd and td-secret include",
+        "host and target-static td-firstboot's workload account ledger seeding and allocation (an application's at install, a sandbox's or workspace's, with a workspace's scratch tree), and its readers: td-login's workload accounts, target-static td-seatd's render group, target-static td-authd's emptying of that tree, target-static td-sandbox's sandbox names, intake socket and account homes, and the application policy td-busd, td-portal, td-jail, td-compositor, td-audio, td-authd and td-secret include",
     ),
     (
         "engine/src/workload_grants.rs",
@@ -448,6 +452,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("recipes/src/probes", "recipes/src/recipes/td-link-test.rs"),
     ("td-profiler/src", "recipes/src/recipes/td-profiler.rs"),
     ("td-seatd/src", "recipes/src/recipes/td-seatd.rs"),
+    ("td-std/src", "recipes/src/recipes/td-seatd.rs"),
     ("td-vm-guest/src", "recipes/src/recipes/td-vm-guest.rs"),
     ("td-update/src", "recipes/src/recipes/td-update.rs"),
     ("td-sh/src", "recipes/src/recipes/td-sh.rs"),
@@ -2721,6 +2726,10 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("engine/src/sha256.rs", "recipe-checks");
     assert_contains!("engine/src/principals.rs", "target-static td-firstboot");
     assert_contains!(
+        "engine/src/render_node.rs",
+        "target-static td-seatd and td-jail"
+    );
+    assert_contains!(
         "engine/src/workload_accounts.rs",
         "td-firstboot's workload account ledger"
     );
@@ -2778,6 +2787,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // target binary's sources get.
     let expected_target_included = [
         "engine/src/principals.rs",
+        "engine/src/render_node.rs",
         "engine/src/workload_accounts.rs",
         "engine/src/workload_grants.rs",
         "engine/src/ipc_namespace.rs",

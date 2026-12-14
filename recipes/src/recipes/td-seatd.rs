@@ -6,13 +6,32 @@ const MAIN_RS: &str = include_str!("../../../td-seatd/src/main.rs");
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
+    let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
     let steps = vec![
+        directory,
+        facade,
+        compile_facade,
         Step::MkDir {
             path: "{out}/bin".into(),
         },
         Step::WriteFile {
             path: "{src}/main.rs".into(),
             content: MAIN_RS.into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{src}/allocation.rs".into(),
+            content: include_str!("../../../td-alloc/src/lib.rs").into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{src}/render_node.rs".into(),
+            content: include_str!("../../../engine/src/render_node.rs").into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{src}/workload_accounts.rs".into(),
+            content: include_str!("../../../engine/src/workload_accounts.rs").into(),
             exec: false,
         },
         Step::WriteFile {
@@ -50,6 +69,10 @@ pub fn recipe() -> Recipe {
             &[
                 "--extern",
                 "td_backlight={src}/libtd_backlight.rlib",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
+                "--cfg",
+                "feature=\"target-recipe\"",
                 "--edition",
                 "2021",
                 "-C",
@@ -102,6 +125,32 @@ mod tests {
             )
         }));
         assert!(production.contains("#![forbid(unsafe_code)]"));
+        assert!(steps.iter().any(|step| matches!(step, Step::Run { argv, .. }
+            if argv.iter().any(|arg| arg == "{out}/bin/td-seatd")
+                && argv.windows(2).any(|pair| pair == ["--extern", "td_std={root}/libtd_std.rlib"])
+                && argv.windows(2).any(|pair| pair == ["--cfg", "feature=\"target-recipe\""])
+        )));
+        for name in ["allocation", "render_node", "workload_accounts"] {
+            assert!(production.contains(&format!("mod {name};")));
+        }
+        for (file, source) in [
+            (
+                "{src}/allocation.rs",
+                include_str!("../../../td-alloc/src/lib.rs"),
+            ),
+            (
+                "{src}/render_node.rs",
+                include_str!("../../../engine/src/render_node.rs"),
+            ),
+            (
+                "{src}/workload_accounts.rs",
+                include_str!("../../../engine/src/workload_accounts.rs"),
+            ),
+        ] {
+            assert!(steps.iter().any(|step| matches!(
+                step, Step::WriteFile { path, content, .. } if path == file && content == source
+            )));
+        }
         assert!(production.contains("prepare_owned_runtime(path, account, 0o700)"));
         assert!(production.contains("verify_owner_mode(path, account, mode)"));
         assert!(production.contains(&format!("const AUDIO_RUNTIME: &str = {AUDIO_RUNTIME:?};")));

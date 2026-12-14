@@ -15,11 +15,15 @@ path = "src/main.rs"
 
 [dependencies]
 td-backlight = { path = "../td-backlight" }
+td-std = { path = "../td-std" }
 
 [dev-dependencies]
 td-fs = { path = "../td-fs" }
 
 [workspace]
+
+[features]
+target-recipe = []
 
 [lints.clippy]
 unwrap_used = "deny"

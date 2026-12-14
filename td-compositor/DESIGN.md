@@ -48,9 +48,17 @@ and a machine has none only when its display has neither a UEFI GOP
 framebuffer simple-framebuffer can describe nor a td driver, or when it
 has no display at all. A card that appears after assignment is not taken
 as assigned: the compositor cannot open it until the next assignment.
-The render node is not the display, and seatd leaves it alone; the
-compositor names the selected card's render node to dmabuf clients and
-never opens it ("A dmabuf is imported"). seatd also
+The compositor names the selected card's render node to dmabuf clients
+and never opens it or joins the render group ("A dmabuf is imported").
+Only for the selected amdgpu PCI device, seatd assigns its sole render
+node to root and the launch-only group 983, mode 0660
+(`applications/hardware-rendering.md`, "The render-node grant").
+It pins the discovered inode with O_PATH and O_NOFOLLOW, checks the
+device and ownership, changes group then mode through /proc/self/fd
+and verifies the published node again. It accepts root-owned mode
+0600 with group 0 or 983, or an already complete assignment. A failed
+assignment is logged and does not block display startup. Other render
+nodes stay root's. seatd also
 assigns only playback PCM nodes to the dedicated audio account and
 creates `/run/td-audio`;
 `applications/audio.md#the-daemon-and-its-account` owns that boundary.
