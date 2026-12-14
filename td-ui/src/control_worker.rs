@@ -11,10 +11,10 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
-use td_encoding::control::worker::{Attempt, Response, Session, IO_BYTES};
+use td_encoding::control::worker::{Attempt, Connections, Response, Session, IO_BYTES};
 use td_encoding::control::OwnedFrame;
 
-pub const CONNECTIONS: usize = 8;
+pub use td_encoding::control::worker::CONNECTIONS;
 const DEADLINE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
 const IDLE_POLL: Duration = Duration::from_millis(100);
@@ -273,19 +273,19 @@ fn run<R: Parse>(
     stop: &AtomicBool,
     mut provide: impl FnMut(usize) -> Option<Vec<u8>>,
 ) -> io::Result<()> {
-    let mut connections = Vec::with_capacity(CONNECTIONS);
+    let mut connections = Connections::default();
     let mut scratch = [0; IO_BYTES];
     while !stop.load(Ordering::Relaxed) {
-        for _ in connections.len()..CONNECTIONS {
-            match socket.accept() {
-                Ok(stream) => connections.push(Connection::new(stream, Instant::now())?),
-                Err(error) if retry_accept(&error) => break,
-                Err(error) => return Err(error),
-            }
-        }
-        connections.retain_mut(|connection| {
-            connection.step_with(Instant::now(), &mut scratch, &requests, &mut provide)
-        });
+        connections.turn(
+            || match socket.accept() {
+                Ok(stream) => Connection::new(stream, Instant::now()).map(Some),
+                Err(error) if retry_accept(&error) => Ok(None),
+                Err(error) => Err(error),
+            },
+            |connection| {
+                connection.step_with(Instant::now(), &mut scratch, &requests, &mut provide)
+            },
+        )?;
         thread::park_timeout(poll_interval(connections.is_empty()));
     }
     drop(connections);

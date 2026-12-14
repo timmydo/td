@@ -8,6 +8,55 @@ use td_std::vec::Vec;
 pub const IO_BYTES: usize = 16 * 1024;
 pub const REFUSAL_BYTES: usize = 4 + MAX_REFUSAL;
 
+/// The listener and the consumer's job queue use the same ceiling.
+pub const CONNECTIONS: usize = 8;
+
+/// Inline owner of accepted connections in arrival order.
+pub struct Connections<C> {
+    slots: [Option<C>; CONNECTIONS],
+}
+
+impl<C> Default for Connections<C> {
+    fn default() -> Self {
+        Self {
+            slots: [const { None }; CONNECTIONS],
+        }
+    }
+}
+
+impl<C> Connections<C> {
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    /// Fill vacancies until the first temporary refusal. Step each
+    /// connection once, reusing any slots released on the next turn.
+    pub fn turn<E>(
+        &mut self,
+        mut accept: impl FnMut() -> Result<Option<C>, E>,
+        mut step: impl FnMut(&mut C) -> bool,
+    ) -> Result<(), E> {
+        for slot in self.slots.iter_mut().filter(|slot| slot.is_none()) {
+            let Some(connection) = accept()? else {
+                break;
+            };
+            *slot = Some(connection);
+        }
+        // Stable compaction keeps older requests ahead of later arrivals.
+        let mut next = Self::default();
+        let retained = self
+            .slots
+            .iter_mut()
+            .filter_map(Option::take)
+            .filter_map(|mut connection| step(&mut connection).then_some(connection));
+        for (slot, connection) in next.slots.iter_mut().zip(retained) {
+            *slot = Some(connection);
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
 /// One nonblocking operation. An interrupted call retries on another turn.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Attempt {
@@ -190,6 +239,68 @@ impl<W> Session<W> {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_listener_waits_for_a_free_slot_and_survivors_keep_their_order() {
+        let mut pool = Connections::default();
+        let mut accepted = 0;
+        let mut order = Vec::new();
+        for turn in 0..3 {
+            pool.turn(
+                || {
+                    accepted += 1;
+                    Ok::<_, ()>(Some(accepted))
+                },
+                |id| {
+                    order.push(*id);
+                    match turn {
+                        0 => true,
+                        1 => *id % 2 == 0,
+                        _ => false,
+                    }
+                },
+            )
+            .unwrap();
+            if turn < 2 {
+                assert_eq!(accepted, CONNECTIONS);
+                assert_eq!(order, (1..=CONNECTIONS).collect::<Vec<_>>());
+                assert!(!pool.is_empty());
+                order.clear();
+            }
+        }
+        assert_eq!(order, [2, 4, 6, 8, 9, 10, 11, 12]);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn temporary_accept_refusal_still_steps_every_live_connection() {
+        let mut pool = Connections::default();
+        let mut accepts = 0;
+        let mut steps = 0;
+        pool.turn(
+            || {
+                accepts += 1;
+                Ok::<_, ()>(if accepts == 1 { Some(()) } else { None })
+            },
+            |_| {
+                steps += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!((accepts, steps), (2, 1));
+        assert_eq!(pool.turn(|| Err(7), |_| panic!("fatal accept")), Err(7));
+        pool.turn(
+            || Ok::<_, ()>(None),
+            |_| {
+                steps += 1;
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(steps, 2);
+        assert!(pool.is_empty());
+    }
+
     struct Request;
 
     impl Parse for Request {

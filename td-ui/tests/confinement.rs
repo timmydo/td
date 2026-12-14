@@ -742,7 +742,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     let source = include_str!("../src/control_worker.rs");
     let production = source.split("#[cfg(test)]").next().unwrap();
     for pin in [
-        "pub const CONNECTIONS: usize = 8;",
+        "pub use td_encoding::control::worker::CONNECTIONS;",
         "self.session.step(",
         "let mut scratch = [0; IO_BYTES];",
         ".name(\"td-ui-control\".into())",
@@ -750,7 +750,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         "Duration::from_millis(10)",
         "mpsc::sync_channel(CONNECTIONS)",
         "mpsc::sync_channel(1)",
-        "for _ in connections.len()..CONNECTIONS",
+        "connections.turn(",
         "requests.try_send(job)",
         "self.requests.try_recv()",
         "reply.try_send(response)",
@@ -762,6 +762,8 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     }
     let policy = include_str!("../../td-encoding/src/control/worker.rs");
     let policy = policy.split("#[cfg(test)]").next().unwrap();
+    assert!(policy.contains("pub const CONNECTIONS: usize = 8;"));
+    assert!(policy.contains("slots: [Option<C>; CONNECTIONS]"));
     assert!(policy.contains("pub const IO_BYTES: usize = 16 * 1024;"));
     assert!(policy.contains("IO_BYTES.saturating_sub(suffix.len())"));
     assert!(policy.contains("refusal.response_into(&mut line)?"));

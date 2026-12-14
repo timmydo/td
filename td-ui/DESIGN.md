@@ -1357,8 +1357,10 @@ the consumer is the request type `R: Parse`, whose `parse_owned` it runs on each
 complete payload. The consumer's turn loop owns dispatch and command-line
 opt-in.
 
-The worker admits at most eight connections (`CONNECTIONS`). When all
-slots are occupied, further clients stay in the kernel listener backlog;
+The no_std `Connections` table holds eight inline slots (`CONNECTIONS`).
+Each turn fills vacancies until the listener would block, then steps
+every occupant once in acceptance order. A vacated slot becomes available
+on the next turn. When all slots are occupied, further clients stay in the kernel listener backlog;
 no descriptors, threads or request allocations are created for them. No
 backlog connection deadline or backlog size is promised. The five-second
 whole-request deadline starts when the worker accepts, never renews on
