@@ -281,6 +281,8 @@ impl Title {
 pub trait Presenter {
     fn ready(&self) -> bool;
     fn title(&mut self, title: &str) -> Result<(), String>;
+    fn app_id(&mut self, id: &str) -> Result<(), String>;
+    fn commit(&mut self) -> Result<(), String>;
     fn submit(
         &mut self,
         surface: Surface,
@@ -316,7 +318,45 @@ impl View {
         })
     }
 
-    pub fn title_in(
+    /// Publish the initial surface and report its extent even when the
+    /// first configure has no size of its own.
+    pub fn bind_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        presenter: &mut impl Presenter,
+        handler: &impl Handler,
+    ) -> Result<Input<'static>, String> {
+        self.title_in(admission, presenter, handler.title())?;
+        presenter.app_id(handler.app_id())?;
+        presenter.commit()?;
+        Ok(Input::Resize(self.frame.surface()))
+    }
+
+    /// Return only changed, accepted extents for the host to lay out.
+    pub fn configure(
+        &mut self,
+        size: Option<(i32, i32)>,
+        notice: impl FnOnce(&str),
+    ) -> Option<Surface> {
+        let (width, height) = size?;
+        let surface = match self.frame.configure(width, height) {
+            Ok(surface) => surface?,
+            Err(why) => {
+                let mut scratch = [0; 64];
+                notice(
+                    td_alloc::format_into(
+                        &mut scratch,
+                        format_args!("window extent refused: {why}"),
+                    )
+                    .unwrap_or("window extent refused"),
+                );
+                return None;
+            }
+        };
+        Some(surface)
+    }
+
+    fn title_in(
         &mut self,
         admission: &dyn td_alloc::Reservations,
         presenter: &mut impl Presenter,
@@ -712,6 +752,14 @@ mod tests {
             self.requests.push(title.into());
             Ok(())
         }
+        fn app_id(&mut self, id: &str) -> Result<(), String> {
+            self.requests.push(id.into());
+            Ok(())
+        }
+        fn commit(&mut self) -> Result<(), String> {
+            self.requests.push("commit".into());
+            Ok(())
+        }
         fn submit(
             &mut self,
             surface: Surface,
@@ -723,6 +771,43 @@ mod tests {
             }
             Ok(self.result)
         }
+    }
+
+    #[test]
+    fn binding_and_configure_only_announce_accepted_geometry() -> Result<(), String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut view = View::new_in(&admission)?;
+        let mut display = Display {
+            ready: false,
+            result: Submission::NoBuffer,
+            requests: Vec::new(),
+        };
+        let handler = Content::default();
+        assert_eq!(
+            view.bind_in(&td_alloc::Alloc::new(0), &mut display, &handler),
+            Err(String::new())
+        );
+        assert!(display.requests.is_empty());
+        let initial = view.frame.surface();
+        assert_eq!(
+            view.bind_in(&admission, &mut display, &handler)?,
+            Input::Resize(initial)
+        );
+        assert_eq!(display.requests, ["initial", "test", "commit"]);
+        let mut notices = Vec::new();
+        let mut report = |why: &str| notices.push(why.to_string());
+        assert_eq!(view.configure(None, &mut report), None);
+        assert_eq!(view.configure(Some((0, 0)), &mut report), None);
+        assert_eq!(view.configure(Some((i32::MAX, 480)), &mut report), None);
+        assert_eq!(view.frame.surface(), initial);
+        assert!(
+            matches!(view.configure(Some((640,0)),&mut report),Some(s) if s.width==640 && s.height==initial.height)
+        );
+        assert_eq!(notices.len(), 1);
+        assert!(notices
+            .first()
+            .is_some_and(|s| s.starts_with("window extent refused")));
+        Ok(())
     }
 
     #[test]

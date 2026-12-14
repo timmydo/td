@@ -147,6 +147,13 @@ impl Presenter for Client<Object> {
         self.set_title(title)
     }
 
+    fn app_id(&mut self, id: &str) -> Result<()> {
+        self.set_app_id(id)
+    }
+    fn commit(&mut self) -> Result<()> {
+        Client::commit(self)
+    }
+
     fn submit(
         &mut self,
         surface: Surface,
@@ -368,32 +375,6 @@ impl<'h, H: Handler> Window<'h, H> {
         Ok(())
     }
 
-    /// Lays the surface out for the configured extent, a zero axis keeping
-    /// the current one; an extent the raster refuses keeps the last
-    /// surface, is reported to the handler and delivers nothing. A
-    /// configure that names the extent the surface already has, which
-    /// compositors send for activation and tiling changes, tells the
-    /// handler nothing.
-    fn resize(&mut self, width: i32, height: i32) -> Result<()> {
-        let surface = match self.view.frame.configure(width, height) {
-            Ok(Some(surface)) => surface,
-            Ok(None) => return Ok(()),
-            Err(why) => {
-                let mut scratch = [0; 64];
-                let message = td_alloc::format_into(
-                    &mut scratch,
-                    format_args!("window extent refused: {why}"),
-                )
-                .unwrap_or("window extent refused");
-                self.handler.notice(message);
-                return Ok(());
-            }
-        };
-        self.view.keys.lay_out(surface);
-        self.cancel_pointer()?;
-        self.deliver(Input::Resize(surface))
-    }
-
     /// Opens the key list from its top with the handler's keys as they
     /// are now, then the window's own. A drag under way ends first, as
     /// the list takes the pointer; a closed window opens nothing.
@@ -590,19 +571,16 @@ impl<H: Handler> App for Window<'_, H> {
     fn event(&mut self, message: Message) -> Result<()> {
         match self.client.handle(&message, self.clock)? {
             Handled::Bound => {
-                self.view
-                    .title_in(&WINDOW_STORAGE, &mut self.client, self.handler.title())?;
-                self.client.set_app_id(self.handler.app_id())?;
-                self.client.commit()?;
-                // The surface the window was laid out for, so the handler
-                // has seen an extent before it is first asked to paint,
-                // even when the compositor's configure names none.
-                let surface = self.view.frame.surface();
-                self.deliver(Input::Resize(surface))?;
+                let resize = self
+                    .view
+                    .bind_in(&WINDOW_STORAGE, &mut self.client, self.handler)?;
+                self.deliver(resize)?;
             }
             Handled::Configure { size, serial } => {
-                if let Some((width, height)) = size {
-                    self.resize(width, height)?;
+                if let Some(surface) = self.view.configure(size, |why| self.handler.notice(why)) {
+                    self.view.keys.lay_out(surface);
+                    self.cancel_pointer()?;
+                    self.deliver(Input::Resize(surface))?;
                 }
                 self.client.acknowledge(serial)?;
             }

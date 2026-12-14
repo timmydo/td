@@ -4059,7 +4059,6 @@ td-ui/src/theme_file.rs	unchecked-growth-or-clone	1
 td-ui/src/wayland.rs	heap-owner	1
 td-ui/src/wayland.rs	unchecked-growth-or-clone	3
 td-ui/src/window.rs	allocating-conversion	1
-td-ui/src/window.rs	unchecked-growth-or-clone	1
 td-ui/src/xdg.rs	allocating-conversion	2
 td-ui/src/xdg.rs	allocation-macro	1
 td-ui/tools/import-libvterm.rs	allocating-constructor	2
