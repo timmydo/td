@@ -235,12 +235,7 @@ pub struct Client<T: Tag> {
     required: Vec<u32>,
     objects: [Kind<T>; OBJECTS],
     buffers: Vec<Buffer>,
-    pixels: Vec<u8>,
-    /// The extent of the whole frame `pixels` holds, if it holds one.
-    painted: Option<(usize, usize)>,
-    /// Frames painted, and the frame each pixel row last changed in.
-    frame: u64,
-    row_frames: Vec<u64>,
+    repaint: td_draw::Repaint,
     configured: bool,
     pending_size: Option<(i32, i32)>,
     pending_activated: Option<bool>,
@@ -438,10 +433,7 @@ impl<T: Tag> Client<T> {
             required: Vec::new(),
             objects,
             buffers: Vec::with_capacity(BUFFERS),
-            pixels: Vec::new(),
-            painted: None,
-            frame: 0,
-            row_frames: Vec::new(),
+            repaint: td_draw::Repaint::default(),
             configured: false,
             pending_size: None,
             pending_activated: None,
@@ -1428,7 +1420,7 @@ impl<T: Tag> Client<T> {
 
     /// The bytes of the last painted frame.
     pub fn pixels(&self) -> &[u8] {
-        &self.pixels
+        self.repaint.pixels()
     }
 
     /// The cursor surface and buffer ids once the pointer image exists.
@@ -1618,63 +1610,47 @@ impl<T: Tag> Client<T> {
         } else {
             None
         };
-        self.pixels.resize(size, 0);
-        // A paint that fails leaves the raster holding no known frame.
-        let held = self.painted.take() == Some((width, height));
-        let changed = paint(&mut self.pixels, held)?;
-        self.painted = Some((width, height));
-        let frame = self.frame.checked_add(1).ok_or("frame count")?;
-        self.frame = frame;
-        let bands = changed.into_bands(height, held);
-        match &bands {
-            Some(bands) => {
-                for band in bands {
-                    if let Some(rows) = self.row_frames.get_mut(band.clone()) {
-                        rows.fill(frame);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let surface = td_draw::Surface {
+            width,
+            height,
+            scale: Default::default(),
+        };
+        let painted =
+            self.repaint
+                .paint_in(&admission, surface, paint)
+                .map_err(|error| match error {
+                    td_draw::PaintError::Paint(message) => message,
+                    td_draw::PaintError::Storage => String::new(),
+                    td_draw::PaintError::FrameCount => {
+                        td_alloc::string_in(&admission, "frame count").unwrap_or_default()
                     }
-                }
-            }
-            None => {
-                self.row_frames.clear();
-                self.row_frames.resize(height, frame);
-            }
-        }
+                    td_draw::PaintError::Surface(_) => {
+                        td_alloc::string_in(&admission, "frame size").unwrap_or_default()
+                    }
+                })?;
         let stride = width * 4;
         let buffer = reusable.and_then(|index| self.buffers.get(index));
         let file = fresh
             .as_ref()
             .or_else(|| buffer.map(|b| &b.file))
             .ok_or("buffer slot")?;
-        let written = if let Some(held_frame) = buffer.and_then(|b| b.holds) {
-            let mut row = 0;
-            loop {
-                if row == height {
-                    break Ok(());
-                }
-                let stale = |row: &usize| {
-                    self.row_frames
-                        .get(*row)
-                        .is_none_or(|&changed| changed > held_frame)
-                };
-                if !stale(&row) {
-                    row += 1;
-                    continue;
-                }
-                let end = (row + 1..height)
-                    .find(|later| !stale(later))
-                    .unwrap_or(height);
-                let (start, stop) = (row * stride, end * stride);
-                let rows = self.pixels.get(start..stop).ok_or("raster rows")?;
-                if let Err(error) = write_pixels(file, rows, start as u64, "write Wayland frame") {
-                    break Err(error);
-                }
-                row = end;
+        let mut written = Ok(());
+        for run in painted.stale_rows(buffer.and_then(|b| b.holds)) {
+            let start = run.start * stride;
+            let rows = painted
+                .pixels
+                .get(start..run.end * stride)
+                .ok_or("raster rows")?;
+            written = write_pixels(file, rows, start as u64, "write Wayland frame");
+            if written.is_err() {
+                break;
             }
-        } else {
-            write_pixels(file, &self.pixels, 0, "write Wayland frame")
-        };
+        }
+        let frame = painted.frame;
+        let bands = painted.bands;
         if let Err(error) = written {
-            self.painted = None;
+            self.repaint.invalidate();
             if let Some(buffer) = reusable.and_then(|index| self.buffers.get_mut(index)) {
                 buffer.holds = None;
             }
@@ -1732,13 +1708,7 @@ impl<T: Tag> Client<T> {
     /// now; a buffer still attached is zeroed when it is released. Copies
     /// the compositor made of a frame are its own.
     pub fn scrub_frames(&mut self) -> Result<()> {
-        self.painted = None;
-        self.pixels.fill(0);
-        for byte in self.pixels.spare_capacity_mut() {
-            byte.write(0);
-        }
-        std::hint::black_box(self.pixels.as_mut_slice());
-        std::hint::black_box(self.pixels.spare_capacity_mut());
+        self.repaint.scrub();
         for buffer in &mut self.buffers {
             if buffer.busy {
                 buffer.scrub = true;

@@ -859,6 +859,10 @@ The toolkit owns the display connection and theme file paths.
   changed (`Changed`), at most `DAMAGE_BANDS` bands). The no_std
   `td-draw::Changed::into_bands` clips, sorts and merges those ranges
   in the painter's storage. Without a held frame the damage is full.
+  `td-draw::Repaint` retains the pixels and the frame that last changed
+  each row. It reserves both buffers before painting, invalidates on a
+  failed paint or presentation write, and supplies contiguous stale
+  rows for each released buffer. Scrubbing includes spare pixel capacity.
   The client also exposes `buffers`, `pixels`,
   `frame_callback`, and `scrub_frames`. With `retry_live_pool_writes`, after
   the first submitted frame a full pool filesystem or exhausted quota defers
