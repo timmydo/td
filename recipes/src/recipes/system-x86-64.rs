@@ -11987,6 +11987,22 @@ mod tests {
         assert!(netd_credentials().contains("prm=0000000000001400"));
     }
 
+    #[test]
+    fn the_render_gid_is_never_a_static_membership() {
+        let gid = td_engine::workload_accounts::RENDER_GID.to_string();
+        for sys in [&SYSTEM, &SERVER] {
+            for (table, column) in [(build_passwd(sys), 3), (build_group(sys), 2)] {
+                assert!(!table.is_empty());
+                for line in table.lines() {
+                    let Some(field) = line.split(':').nth(column) else {
+                        panic!("missing gid in {line}");
+                    };
+                    assert_ne!(field, gid, "{line}");
+                }
+            }
+        }
+    }
+
     /// The runtime account is the engine's (td-app, td-jail and td-authd
     /// compile it from `flathub_app`), the desktop's alone, and the one
     /// td-login places in its delegation and td-firstboot makes the store

@@ -302,6 +302,38 @@ fn primary_name_check_refuses_orphan_authority_and_inconsistent_tables() {
     }
 }
 
+#[test]
+fn the_render_group_cannot_be_assigned_through_account_tables() {
+    let registry = Registry::parse(TABLE).unwrap();
+    let passwd = "tester::1000:1000:Tester:/home/tester:/bin/sh\nother::1001:983:Other:/home/other:/bin/sh\n";
+    assert!(registry
+        .verify_accounts(passwd, GROUP)
+        .unwrap_err()
+        .contains("render group"));
+    assert!(registry
+        .check_primary_name(passwd, GROUP, "alice")
+        .unwrap_err()
+        .contains("render group"));
+    for group in ["td-render:x:983:\n", "other-name:x:983:tester\n"] {
+        assert!(registry
+            .verify_accounts(PASSWD, group)
+            .unwrap_err()
+            .contains("render group"));
+        assert!(registry
+            .check_primary_name(PASSWD, group, "alice")
+            .unwrap_err()
+            .contains("render group"));
+    }
+    for group in ["team:x:982:tester\n", "team:x:984:tester\n"] {
+        registry.verify_accounts(PASSWD, group).unwrap();
+    }
+    // No new installation name collision.
+    let renamed = rename_primary_tables(&registry, PASSWD, GROUP, "td-render").unwrap();
+    registry
+        .check_primary_name(&renamed.passwd, &renamed.group, "td-render")
+        .unwrap();
+}
+
 /// A workload account is a ledger row, so neither table may carry
 /// one: not by its name form, not by an id the ledger allocates from, and
 /// not by a retained application reservation's uid.

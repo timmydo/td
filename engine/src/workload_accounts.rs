@@ -68,6 +68,8 @@ pub const WORKLOAD_UIDS: RangeInclusive<u32> = 98304..=131071;
 /// Every uid the ledger allocates, application through workspace: no
 /// passwd or group entry may hold one.
 pub const LEDGER_UIDS: RangeInclusive<u32> = 65536..=131071;
+/// td-render is a launch-only group. No account table assigns it.
+pub const RENDER_GID: u32 = 983;
 /// The reserved name of an application account: this, then its uid.
 pub const APPLICATION_ACCOUNT_PREFIX: &str = "tda";
 /// The reserved name of a sandbox or workspace account: this, then its uid.

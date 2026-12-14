@@ -370,6 +370,15 @@ IDs, and noncanonical numeric IDs are refused. These are immutable generated
 account databases, not the unrelated mutable `/etc` identity symlinks. An
 invalid account edit therefore fails image construction and firstboot.
 
+The render group `td-render` is a numeric reservation, GID 983
+(`workload_accounts::RENDER_GID`). td-firstboot's staged and live
+principal checks reject that primary GID in passwd and any group
+row at that GID. Parsing the registry rejects a service reservation
+that would use it, including a retired one.
+Keeping it out of the account files leaves the spelling available as
+a human name and prevents static membership. No process receives the
+group yet.
+
 The current consumer is td-firstboot's explicit `--enroll-principals`
 mode. It requires the default persistent state directory and all four
 root uid and gid fields. Before reporting machine identity or

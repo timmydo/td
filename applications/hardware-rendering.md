@@ -512,11 +512,14 @@ and it stays in the software profile.
 - **Ownership.** td-seatd assigns the render node to `root:td-render`,
   mode 0660, and leaves every other render node root's. An application
   launch carries `td-render` as a supplementary group only while the
-  grant is in effect. The landing that does this amends:
+  grant is in effect. GID 983 is reserved without an `/etc/group`
+  entry (td-authd/DESIGN.md, "Principal registry prerequisite").
+  Neither device ownership nor the launch group has changed yet.
+  The landing that activates them amends:
   - `td-compositor/DESIGN.md`, which says seatd leaves the render node
     alone;
-  - `td-authd/DESIGN.md`'s principal registry (a new fixed GID) and its
-    statement that launches carry no supplementary membership.
+  - `td-authd/DESIGN.md`'s statement that launches carry no additional
+    supplementary membership.
 
   The compositor does not join `td-render`; `td-gpu` uses the card
   descriptor it already holds ("td-gpu").

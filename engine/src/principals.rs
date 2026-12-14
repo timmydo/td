@@ -96,8 +96,10 @@ impl Registry {
                         return Err("principal sessions are duplicate or unsorted".into());
                     }
                     for uid in [compositor, broker, portal] {
-                        if !assigned.insert(uid) {
-                            return Err("principal uid is assigned more than once".into());
+                        if uid == crate::workload_accounts::RENDER_GID || !assigned.insert(uid) {
+                            return Err(
+                                "principal uid is reserved or assigned more than once".into()
+                            );
                         }
                     }
                     registry.sessions.insert(
@@ -117,6 +119,7 @@ impl Registry {
                     if !registry.sessions.contains_key(&owner)
                         || previous_application.is_some()
                         || previous_notebook.is_some_and(|previous| previous >= owner)
+                        || uid == crate::workload_accounts::RENDER_GID
                         || !assigned.insert(uid)
                     {
                         return Err("invalid, unordered or reused notebook identity".into());
@@ -248,6 +251,19 @@ mod tests {
     use super::*;
 
     const TABLE: &str = "td-principals-v1\nsession\t1000\t993\t991\t989\nsession\t1001\t992\t990\t988\napplication\t1000\tfirefox\t65536\napplication\t1000\tmail\t65538\napplication\t1001\tmail\t65537\n";
+
+    #[test]
+    fn service_reservations_cannot_take_the_render_group() {
+        assert_eq!(crate::workload_accounts::RENDER_GID, 983);
+        for table in [
+            "td-principals-v1\nsession\t1000\t983\t991\t989\n",
+            "td-principals-v1\nsession\t1000\t993\t983\t989\n",
+            "td-principals-v1\nsession\t1000\t993\t991\t983\n",
+            "td-principals-v1\nsession\t1000\t993\t991\t989\nnotebook\t1000\t983\n",
+        ] {
+            assert!(Registry::parse(table).is_err(), "{table}");
+        }
+    }
 
     #[test]
     fn notebook_reservations_are_private_stable_and_retained() {
