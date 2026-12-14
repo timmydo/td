@@ -220,10 +220,6 @@ pub struct Window<'h, H: Handler> {
     clock: u64,
     frame: Frame,
     pointer: Pointer,
-    /// The position the handler was last told Control is held over.
-    hover: Option<(i64, i64)>,
-    /// The position the handler was last told the pointer moves over.
-    moved: Option<(i64, i64)>,
     /// The title the toplevel was last given, re-read from the handler
     /// before each present.
     title: Title,
@@ -251,8 +247,6 @@ impl<'h, H: Handler> Window<'h, H> {
             clock: 0,
             frame,
             pointer: Pointer::default(),
-            hover: None,
-            moved: None,
             title: Title::default(),
             focused: false,
             board: Board::default(),
@@ -408,24 +402,21 @@ impl<'h, H: Handler> Window<'h, H> {
     /// Tells the handler where the pointer is with no button held, or
     /// that it no longer is: a change only.
     fn moved(&mut self) {
-        let at = self.pointer.motion(self.pointer_context());
-        if at == self.moved || self.client.closed() {
-            return;
+        if !self.client.closed() {
+            if let Some(at) = self.pointer.motion_change(self.pointer_context()) {
+                self.handler.motion(at);
+            }
         }
-        self.moved = at;
-        self.handler.motion(at);
     }
 
     /// Tells the handler where the pointer is while Control is held over
     /// the surface, as the keyboard's synchronized state reports it while
     /// the window has focus, or that it no longer is: a change only.
     fn hover(&mut self) -> Result<()> {
-        let at = self.pointer.hover(self.pointer_context());
-        if at == self.hover {
-            return Ok(());
+        if let Some(at) = self.pointer.hover_change(self.pointer_context()) {
+            self.deliver(Input::Hover(at))?;
         }
-        self.hover = at;
-        self.deliver(Input::Hover(at))
+        Ok(())
     }
 
     /// Lays the surface out for the configured extent, a zero axis keeping

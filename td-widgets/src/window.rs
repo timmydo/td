@@ -419,6 +419,8 @@ pub struct Pointer {
     at: (i64, i64),
     held: bool,
     wheel: crate::pointer::Wheel,
+    last_motion: Option<(i64, i64)>,
+    last_hover: Option<(i64, i64)>,
 }
 
 impl Pointer {
@@ -439,6 +441,19 @@ impl Pointer {
 
     pub fn hover(&self, context: PointerContext) -> Option<(i64, i64)> {
         (context.entered && !context.paused && context.modifiers.control).then_some(self.at)
+    }
+
+    /// A change carries the new position, including None when motion
+    /// ends. Resetting a gesture must not erase the previous report.
+    pub fn motion_change(&mut self, context: PointerContext) -> Option<Option<(i64, i64)>> {
+        let at = self.motion(context);
+        (core::mem::replace(&mut self.last_motion, at) != at).then_some(at)
+    }
+
+    /// Control hover is independent of button-free motion.
+    pub fn hover_change(&mut self, context: PointerContext) -> Option<Option<(i64, i64)>> {
+        let at = self.hover(context);
+        (core::mem::replace(&mut self.last_hover, at) != at).then_some(at)
     }
 
     /// Track position even while paused so resumed motion uses the latest
@@ -679,6 +694,37 @@ mod tests {
             button: 0x110,
             pressed,
         }
+    }
+
+    #[test]
+    fn changes_report_departure_once_and_reentry_without_motion() {
+        let mut pointer = Pointer::default();
+        let mut context = PointerContext::default();
+        assert_eq!(pointer.motion_change(context), None);
+        assert_eq!(pointer.hover_change(context), None);
+        context.entered = true;
+        context.modifiers.control = true;
+        assert_eq!(pointer.update(Motion(-1, 256), context), Ok(None));
+        let at = Some(Some((-1, 1)));
+        assert_eq!(pointer.motion_change(context), at);
+        assert_eq!(pointer.hover_change(context), at);
+        assert_eq!(pointer.motion_change(context), None);
+        assert_eq!(pointer.hover_change(context), None);
+        context.keys_open = true;
+        assert_eq!(pointer.motion_change(context), Some(None));
+        assert_eq!(pointer.hover_change(context), None);
+        context.keys_open = false;
+        assert_eq!(pointer.motion_change(context), at);
+        context.paused = true;
+        assert!(!pointer.reset());
+        assert_eq!(pointer.motion_change(context), Some(None));
+        assert_eq!(pointer.hover_change(context), Some(None));
+        assert_eq!(pointer.motion_change(context), None);
+        assert_eq!(pointer.hover_change(context), None);
+        context.paused = false;
+        context.modifiers.control = false;
+        assert_eq!(pointer.motion_change(context), at);
+        assert_eq!(pointer.hover_change(context), None);
     }
 
     #[test]

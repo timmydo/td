@@ -2730,7 +2730,9 @@ reads its input in surface pixels. `window` is the window over the
 client for such a program. It reexports the no_std handler contract,
 input events and default dimensions from `td-widgets::window`.
 Its pointer state translates decoded events into handler input and key
-list actions. The window supplies the current modifiers, focus and pause
+list actions. It remembers motion and Control hover separately across
+gesture resets, including the change to no position for each.
+The window supplies the current modifiers, focus and pause
 state and limits clipboard serials to delivered presses.
 The client gets its fixed cursor image through `wayland` from
 `td-widgets::pointer`. The `Handler` names the toplevel and its
