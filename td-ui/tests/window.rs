@@ -1849,6 +1849,21 @@ fn the_seat_going_cancels_the_send_and_the_focus_with_it() {
 }
 
 #[test]
+fn quitting_on_drag_cancellation_prevents_the_pending_key_list() {
+    let mut handler = Recorder::new();
+    handler.quit_on = Some(Record::CancelPointer);
+    let (mut w, peer, keyboard, pointer) = fixture(&mut handler);
+    focus_with_map(&mut w, &peer, keyboard);
+    w.event(message(pointer, 0, &[16, SURFACE, fixed(20), fixed(20)]))
+        .unwrap();
+    w.event(message(pointer, 3, &[17, 0, 0x110, 1])).unwrap();
+    press(&mut w, keyboard, 18, 59);
+    assert_eq!(last(&w), Some(&Record::CancelPointer));
+    assert!(w.client().closed());
+    assert!(!w.help().is_open());
+}
+
+#[test]
 fn opening_keys_does_not_lend_the_press_serial_to_drag_cancellation() {
     let mut handler = Recorder::new();
     let (mut w, peer, keyboard, pointer, _) = clipboard_fixture(&mut handler);

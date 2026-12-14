@@ -390,6 +390,10 @@ impl<'h, H: Handler> Window<'h, H> {
             return Ok(());
         }
         self.cancel_pointer()?;
+        // The cancellation callback can quit the window.
+        if self.client.closed() {
+            return Ok(());
+        }
         self.keys.open(self.handler.keys(), self.frame.surface());
         self.frame.invalidate();
         self.moved();
