@@ -23,21 +23,23 @@ use std::fs;
 pub const PASSWD: &str = "/etc/passwd";
 pub const GROUP: &str = "/etc/group";
 
-/// Refuse an entry that would make passwd or group speak for a workload
-/// account: the reserved name form, or an id the ledger allocates.
-fn refuse_workload_entry(
+/// Ledger identities are reserved throughout the tables. Check the render
+/// group when this lookup would actually give it to the selected account.
+fn check_entry(
     path: &str,
     lineno: usize,
     name: &str,
-    ids: [u32; 2],
+    [uid, gid]: [u32; 2],
+    grants_group: bool,
 ) -> Result<(), String> {
-    if ledger_name(name) || ids.iter().any(|id| LEDGER_UIDS.contains(id)) {
-        return Err(format!(
-            "{path}:{lineno}: {name:?} takes a workload account's name or id; \
-             workload accounts come from the account ledger alone"
-        ));
-    }
-    Ok(())
+    let reason = if ledger_name(name) || LEDGER_UIDS.contains(&uid) || LEDGER_UIDS.contains(&gid) {
+        "takes a workload account's name or id; workload accounts come from the account ledger alone"
+    } else if grants_group && gid == workload_accounts::RENDER_GID {
+        "would grant the reserved render group"
+    } else {
+        return Ok(());
+    };
+    Err(format!("{path}:{lineno}: {name:?} {reason}"))
 }
 
 /// One `/etc/passwd` entry. `gecos` is carried because `login` has no use for it
@@ -195,7 +197,7 @@ pub fn account_in(text: &str, path: &str, want: &str) -> Result<Account, String>
         // cases being closed. Pinned by `a_malformed_line_fails_the_whole_lookup`.
         let uid = number(path, lineno, "uid", uid)?;
         let gid = number(path, lineno, "gid", gid)?;
-        refuse_workload_entry(path, lineno, name, [uid, gid])?;
+        check_entry(path, lineno, name, [uid, gid], *name == want)?;
         if *name != want {
             aliases.push((uid, lineno, name));
             continue;
@@ -264,7 +266,7 @@ pub fn ledger_account_in(
             number(PASSWD, lineno, "uid", id)?,
             number(PASSWD, lineno, "gid", gid)?,
         ];
-        refuse_workload_entry(PASSWD, lineno, entry, ids)?;
+        check_entry(PASSWD, lineno, entry, ids, false)?;
     }
     // Refuses a workload group or member, so the account has no
     // supplementary group.
@@ -308,7 +310,6 @@ pub fn supplementary_in(text: &str, path: &str, user: &str) -> Result<Vec<u32>, 
         // gid is a broken file, and answering from the lines that happened to
         // parse would hand out a set that is quietly too small.
         let gid = number(path, lineno, "gid", gid)?;
-        refuse_workload_entry(path, lineno, name, [gid, gid])?;
         if let Some(member) = members.split(',').find(|member| ledger_name(member)) {
             return Err(format!(
                 "{path}:{lineno}: group {name:?} lists the workload account {member:?}"
@@ -319,6 +320,7 @@ pub fn supplementary_in(text: &str, path: &str, user: &str) -> Result<Vec<u32>, 
         // in this file is exact. The empty check keeps an empty member slot in
         // `a,,b` from matching an empty user name.
         let member = members.split(',').any(|m| !m.is_empty() && m == user);
+        check_entry(path, lineno, name, [gid, gid], member)?;
         if member {
             gids.push(gid);
         }
@@ -375,6 +377,34 @@ mod tests {
     const PW: &str = "root:!:0:0:root:/root:/bin/sh\n\
                       tester::1000:1000:Test User:/home/tester:/bin/sh\n";
     const GR: &str = "root:x:0:\ntester:x:1000:\nwheel:x:10:tester\ntty:x:5:\n";
+
+    #[test]
+    fn the_database_cannot_give_a_login_the_render_group() {
+        let passwd = "tester::1000:983:Tester:/home/tester:/bin/sh\nother::983:982:Other:/home/other:/bin/sh\n";
+        for text in [passwd, "tester::1000:0983:Tester:/home/tester:/bin/sh\n"] {
+            assert!(account_in(text, PASSWD, "tester")
+                .unwrap_err()
+                .contains("reserved render group"));
+        }
+        assert_eq!(account_in(passwd, PASSWD, "other").unwrap().uid, 983);
+        let ordinary = "td-render::1000:1000:User:/home/td-render:/bin/sh\n";
+        assert_eq!(account_in(ordinary, PASSWD, "td-render").unwrap().gid, 1000);
+        assert_eq!(
+            supplementary_in("td-render:x:984:tester\n", GROUP, "tester").unwrap(),
+            [984]
+        );
+        let group = "other:x:983:tester\nteam:x:984:other\n";
+        assert!(supplementary_in(group, GROUP, "tester")
+            .unwrap_err()
+            .contains("reserved render group"));
+        assert!(ledger_account_in(&ledger(), passwd, group, "tda65536").is_ok());
+        assert_eq!(supplementary_in(group, GROUP, "other").unwrap(), [984]);
+        assert!(supplementary_in("td-render:x:0983:tester\n", GROUP, "tester").is_err());
+        assert!(supplementary_in("td-render:x:983:\n", GROUP, "tester")
+            .unwrap()
+            .is_empty());
+        assert!(ledger_account_in(&ledger(), PW, "misc:x:983:tda65536\n", "tda65536").is_err());
+    }
 
     #[test]
     fn the_shipped_database_resolves() {

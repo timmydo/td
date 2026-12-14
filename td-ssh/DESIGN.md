@@ -393,7 +393,8 @@ refused and `td-admin-key-only` is not; `AllowUsers` names it if present; shell
 exists and is executable; key found in one of the account's files. `td-login/src/db.rs`
 is mounted by `#[path]`, so accounts parse fail-closed exactly as td-login reads
 them, including its refusal of any passwd or group entry that speaks for a
-workload account (`td-login/threat-model/account-database.md`); the
+workload account and of a primary or supplementary render group for
+the requested account (`td-login/threat-model/account-database.md`). The
 crate root mounts the ledger reader `engine/src/workload_accounts.rs`
 that file names, and an application account, being no passwd entry, is
 never an SSH login. This is the account-locking rule

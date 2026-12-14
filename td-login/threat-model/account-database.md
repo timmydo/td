@@ -33,6 +33,12 @@ Against A2, the parsers fail closed rather than fail soft:
 - A `/etc/group` line naming a user is only honoured if the group's gid
   parses; a malformed group file fails the lookup rather than silently
   granting a smaller set.
+- A lookup refuses a primary or supplementary GID of 983 for the
+  selected account. Only a launch grant may supply the render group.
+  td-firstboot excludes it from the deployment tables entirely. The
+  shared login and SSH reader can also run on a development host, so
+  an unrelated account or empty group with this GID leaves the lookup
+  alone. A UID of 983 and the spelling `td-render` remain ordinary.
 
 For an approved task-manager signal the trusted session resolves the
 target's pinned process identity and workload ledger account. The fixed
