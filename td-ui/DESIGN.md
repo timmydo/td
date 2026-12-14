@@ -1413,8 +1413,10 @@ length. The no_std codec's `OwnedFrame` keeps the payload beside its
 header. A vector whose capacity exceeds one MiB goes through the same
 bounded copy path as borrowed bytes from `Job::respond`. The worker
 queues the frame and writes the header and body
-in a single vectored operation while header bytes remain, tracking the
-total sent across both slices. Success means queued. The worker
+in a single vectored operation while header bytes remain. The no_std
+`td_encoding::control::worker::Output` tracks the total sent across
+both slices and limits each attempt to 16 KiB. Zero progress or an
+impossible count closes the connection. Success means queued. The worker
 does not validate the handler's response fields. A disconnected or
 expired job returns false; an invalid payload size returns the shared
 frame error. Closing a connection cancels its queued/held job; a deadline

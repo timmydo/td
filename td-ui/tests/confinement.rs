@@ -743,7 +743,8 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     let production = source.split("#[cfg(test)]").next().unwrap();
     for pin in [
         "pub const CONNECTIONS: usize = 8;",
-        "const IO_BYTES: usize = 16 * 1024;",
+        "output.write_with(",
+        "let mut scratch = [0; IO_BYTES];",
         ".name(\"td-ui-control\".into())",
         "Duration::from_secs(5)",
         "Duration::from_millis(10)",
@@ -760,6 +761,11 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     ] {
         assert!(production.contains(pin), "{pin}");
     }
+    let policy = include_str!("../../td-encoding/src/control/worker.rs");
+    let policy = policy.split("#[cfg(test)]").next().unwrap();
+    assert!(policy.contains("pub const IO_BYTES: usize = 16 * 1024;"));
+    assert!(policy.contains("IO_BYTES.saturating_sub(suffix.len())"));
+    assert!(policy.contains("refusal.response_into(&mut line)?"));
     // The worker parses only through the consumer's `Parse` and touches no
     // consumer state: the one generic parameter is the request type.
     assert_eq!(production.matches("R::parse_owned(").count(), 1);

@@ -2,7 +2,7 @@
 //! consumer state: it parses each request as the consumer's `Parse` type on
 //! its own thread and hands typed jobs to the consumer's turn loop.
 
-use crate::control::{frame_into, Decoder, Error, ErrorCode, Parse, Refusal, MAX_FRAME};
+use crate::control::{Decoder, Error, ErrorCode, Parse, Refusal, MAX_FRAME};
 use crate::control_socket::Socket;
 use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -11,11 +11,10 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
+use td_encoding::control::worker::{Attempt, Output, IO_BYTES};
 use td_encoding::control::OwnedFrame;
 
 pub const CONNECTIONS: usize = 8;
-const REFUSAL_BYTES: usize = 4 + crate::control::MAX_REFUSAL;
-const IO_BYTES: usize = 16 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(10);
 const IDLE_POLL: Duration = Duration::from_millis(100);
@@ -171,15 +170,7 @@ impl<R> Drop for Worker<R> {
 enum Phase {
     Reading(Decoder),
     Waiting(Receiver<OwnedFrame>),
-    Writing {
-        reply: OwnedFrame,
-        sent: usize,
-    },
-    Refusing {
-        bytes: [u8; REFUSAL_BYTES],
-        len: usize,
-        sent: usize,
-    },
+    Writing(Output),
     Closed,
 }
 
@@ -257,13 +248,13 @@ impl Connection {
             },
             Phase::Waiting(response) => match response.try_recv() {
                 Ok(reply) => {
-                    self.phase = Phase::Writing { reply, sent: 0 };
+                    self.phase = Phase::Writing(Output::reply(reply));
                     self.write()
                 }
                 Err(TryRecvError::Empty) => true,
                 Err(TryRecvError::Disconnected) => false,
             },
-            Phase::Writing { .. } | Phase::Refusing { .. } => self.write(),
+            Phase::Writing(_) => self.write(),
             // A failed refusal frame leaves this defensive terminal state.
             Phase::Closed => false,
         }
@@ -271,35 +262,17 @@ impl Connection {
 
     fn write(&mut self) -> bool {
         match &mut self.phase {
-            Phase::Writing { reply, sent } => {
-                write_step(&mut self.stream, reply.header(), reply.payload(), sent)
-            }
-            Phase::Refusing { bytes, len, sent } => {
-                let Some(frame) = bytes.get(..*len) else {
-                    return false;
-                };
-                write_step(&mut self.stream, &[], frame, sent)
-            }
+            Phase::Writing(output) => write_step(&mut self.stream, output),
             _ => false,
         }
     }
 
     fn refuse<E: ErrorCode>(&mut self, refusal: Refusal<E>) -> bool {
-        // Drop a partially allocated request before constructing the response.
         self.phase = Phase::Closed;
-        let mut line = [0; crate::control::MAX_REFUSAL];
-        let Ok(payload) = refusal.response_into(&mut line) else {
+        let Ok(output) = Output::refusal(refusal) else {
             return false;
         };
-        let mut bytes = [0; REFUSAL_BYTES];
-        let Ok(len) = frame_into(payload.as_bytes(), &mut bytes).map(|frame| frame.len()) else {
-            return false;
-        };
-        self.phase = Phase::Refusing {
-            bytes,
-            len,
-            sent: 0,
-        };
+        self.phase = Phase::Writing(output);
         true
     }
 }
@@ -310,29 +283,19 @@ impl Drop for Connection {
     }
 }
 
-/// Resume at a byte offset across both slices with one bounded write.
-fn write_step(stream: &mut impl Write, header: &[u8], payload: &[u8], sent: &mut usize) -> bool {
-    let Some(body) = payload.get(sent.saturating_sub(header.len())..) else {
-        return false;
-    };
-    let head = header.get(*sent..).unwrap_or_default();
-    let take = body.len().min(IO_BYTES.saturating_sub(head.len()));
-    let Some(part) = body.get(..take) else {
-        return false;
-    };
-    let result = if head.is_empty() {
-        stream.write(part)
-    } else {
-        stream.write_vectored(&[IoSlice::new(head), IoSlice::new(part)])
-    };
-    match result {
-        Ok(0) => false,
-        Ok(count) => {
-            *sent = sent.saturating_add(count);
-            count < head.len() + body.len()
+fn write_step(stream: &mut impl Write, output: &mut Output) -> bool {
+    output.write_with(|head, body| {
+        let result = if head.is_empty() {
+            stream.write(body)
+        } else {
+            stream.write_vectored(&[IoSlice::new(head), IoSlice::new(body)])
+        };
+        match result {
+            Ok(count) => Attempt::Count(count),
+            Err(error) if transient(&error) => Attempt::Retry,
+            Err(_) => Attempt::Failed,
         }
-        Err(error) => transient(&error),
-    }
+    })
 }
 
 fn transient(error: &io::Error) -> bool {
@@ -391,6 +354,7 @@ mod tests {
     use crate::control::{envelope, frame, Envelope};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use td_encoding::control::worker::REFUSAL_BYTES;
 
     /// A consumer's request in miniature: three verbs, `insert` carrying one
     /// decoded field, every other verb taking none.
@@ -928,14 +892,12 @@ mod tests {
             }
         }
         let mut sink = Slow(Vec::new());
-        let mut sent = 0;
+        let no = td_alloc::Alloc::new(0);
+        let mut reply = Output::reply(OwnedFrame::take_in(&no, b"abc".to_vec()).unwrap());
         let expected = frame(b"abc").unwrap();
         for position in 1..=expected.len() {
-            assert_eq!(
-                write_step(&mut sink, &3u32.to_be_bytes(), b"abc", &mut sent),
-                position < expected.len()
-            );
-            assert_eq!(sent, position);
+            assert_eq!(write_step(&mut sink, &mut reply), position < expected.len());
+            assert_eq!(sink.0.len(), position);
         }
         assert_eq!(sink.0, expected);
     }
