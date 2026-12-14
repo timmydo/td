@@ -212,6 +212,7 @@ mod test_fonts;"#;
                     | "typeface.rs"
                     | "window.rs"
                     | "wire.rs"
+                    | "xdg.rs"
             )
         {
             assert_eq!(
@@ -315,7 +316,8 @@ mod test_fonts;"#;
             "vt_render_spec.rs",
             "vt_spec.rs",
             "vt_terminfo.rs",
-            "window.rs"
+            "window.rs",
+            "xdg.rs"
         ]
     );
 }

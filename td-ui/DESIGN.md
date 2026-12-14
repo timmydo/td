@@ -569,7 +569,10 @@ The toolkit owns the display connection and theme file paths.
   (the variable when its value is absolute, else the fallback under an
   absolute `HOME`, else none: never a relative or shared directory),
   pure; `parts` borrows the selected root and fallback suffix for
-  callers supplying storage. `from_env` reads the process environment.
+  callers supplying storage. The no_std `td_widgets::xdg::Base` selects
+  from Unix bytes. Its `dir_in` distinguishes a missing root from refused
+  path storage. The toolkit's optional `dir` returns none in either case.
+  `from_env` reads the process environment.
   `theme::path`, td-mail's draft directory and td-agent's configuration
   file and state directory use this selection; td-mail finds its
   configuration, cache, state and data, td-news its configuration and

@@ -45,7 +45,7 @@ pub fn select_in(
     Ok(Endpoint::Path(base))
 }
 
-fn append_in(
+pub(crate) fn append_in(
     admission: &dyn Reservations,
     base: &mut Vec<u8>,
     name: &[u8],

@@ -69,6 +69,7 @@ pub mod vt_terminfo;
 pub mod window;
 #[path = "../../td-compositor/src/wire.rs"]
 pub mod wire;
+pub mod xdg;
 
 #[cfg(test)]
 #[allow(

@@ -8,66 +8,28 @@
 //! neither there is no directory: never one relative to wherever the
 //! program was started, nor a shared one such as `/tmp`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-/// One of the per-user base directories.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Base {
-    /// `XDG_CONFIG_HOME`, else `HOME/.config`.
-    Config,
-    /// `XDG_DATA_HOME`, else `HOME/.local/share`.
-    Data,
-    /// `XDG_STATE_HOME`, else `HOME/.local/state`.
-    State,
-    /// `XDG_CACHE_HOME`, else `HOME/.cache`.
-    Cache,
+pub use td_widgets::xdg::Base;
+
+pub(crate) fn bytes(value: Option<&OsStr>) -> Option<&[u8]> {
+    value.map(OsStrExt::as_bytes)
 }
 
-impl Base {
-    /// The environment variable that names this directory.
-    pub fn variable(self) -> &'static str {
-        match self {
-            Base::Config => "XDG_CONFIG_HOME",
-            Base::Data => "XDG_DATA_HOME",
-            Base::State => "XDG_STATE_HOME",
-            Base::Cache => "XDG_CACHE_HOME",
-        }
-    }
-
-    /// The directory under `HOME` when the variable does not count.
-    pub fn fallback(self) -> &'static str {
-        match self {
-            Base::Config => ".config",
-            Base::Data => ".local/share",
-            Base::State => ".local/state",
-            Base::Cache => ".cache",
-        }
-    }
-
-    /// Why there is no such directory, for a caller to report.
-    pub fn missing(self) -> String {
-        format!(
-            "no {} directory: neither {} nor HOME is an absolute path",
-            match self {
-                Base::Config => "configuration",
-                Base::Data => "data",
-                Base::State => "state",
-                Base::Cache => "cache",
-            },
-            self.variable()
-        )
-    }
+pub(crate) fn path_buf(bytes: Vec<u8>) -> PathBuf {
+    PathBuf::from(OsString::from_vec(bytes))
 }
 
 /// The directory `base` names, given the values of its variable and of
 /// `HOME`.
 pub fn dir(base: Base, value: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    let (root, suffix) = parts(base, value, home)?;
-    Some(match suffix {
-        Some(name) => root.join(name),
-        None => root.to_path_buf(),
-    })
+    let admission = td_alloc::Alloc::UNLIMITED;
+    base.dir_in(&admission, bytes(value), bytes(home))
+        .ok()
+        .flatten()
+        .map(path_buf)
 }
 
 /// Borrow the absolute root and optional fallback suffix so the caller can own storage.
@@ -76,13 +38,8 @@ pub fn parts<'a>(
     value: Option<&'a OsStr>,
     home: Option<&'a OsStr>,
 ) -> Option<(&'a Path, Option<&'static str>)> {
-    fn absolute(value: Option<&OsStr>) -> Option<&Path> {
-        value.map(Path::new).filter(|path| path.is_absolute())
-    }
-    match absolute(value) {
-        Some(path) => Some((path, None)),
-        None => Some((absolute(home)?, Some(base.fallback()))),
-    }
+    let (root, suffix) = base.parts(bytes(value), bytes(home))?;
+    Some((Path::new(OsStr::from_bytes(root)), suffix))
 }
 
 /// The directory `base` names in this process's environment.
