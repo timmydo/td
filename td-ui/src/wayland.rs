@@ -7,6 +7,7 @@
 //! strings, as the wire codec's are; a consumer maps them into its own
 //! diagnostic.
 
+use crate::io_error_in;
 use crate::sys;
 use crate::wire::{Builder, Message};
 use std::ffi::OsString;
@@ -45,15 +46,6 @@ fn receive_error(
                 .unwrap_or_default()
         }
     }
-}
-
-/// Formatting an OS error directly can allocate its description.
-fn io_error_in(admission: &dyn td_alloc::Reservations, operation: &str, e: io::Error) -> String {
-    match e.raw_os_error() {
-        Some(code) => td_alloc::format_in(admission, format_args!("{operation}: os error {code}")),
-        None => td_alloc::format_in(admission, format_args!("{operation}: {:?}", e.kind())),
-    }
-    .unwrap_or_default()
 }
 
 fn write_error(admission: &dyn td_alloc::Reservations, failure: WriteError<io::Error>) -> String {

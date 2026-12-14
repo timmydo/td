@@ -6,6 +6,7 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -14,6 +15,19 @@ use crate::theme::{self, Theme, MAX_FILE_BYTES};
 /// Linux's `O_NONBLOCK` on x86-64 and aarch64: opening a FIFO for reading
 /// returns at once rather than waiting for a writer.
 const O_NONBLOCK: i32 = 0o4000;
+
+static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+fn message(args: std::fmt::Arguments<'_>) -> String {
+    td_alloc::format_in(&STORAGE, args).unwrap_or_default()
+}
+
+fn notice_in(admission: &dyn td_alloc::Reservations, context: &str, why: String) -> String {
+    if why.is_empty() {
+        return why;
+    }
+    td_alloc::format_in(admission, format_args!("{context}: {why}")).unwrap_or_default()
+}
 
 /// A window's theme and the file it is kept in. `default` is `SAND`
 /// with no file, which keeps nothing.
@@ -31,7 +45,7 @@ impl Kept {
     pub fn load(path: PathBuf) -> (Self, Option<String>) {
         let (theme, notice) = match read(&path) {
             Ok(theme) => (theme, None),
-            Err(why) => (None, Some(format!("theme: {why}"))),
+            Err(why) => (None, Some(notice_in(&STORAGE, "theme", why))),
         };
         (
             Self {
@@ -63,7 +77,9 @@ impl Kept {
         let next = self.theme().next();
         self.theme = Some(next);
         match &self.path {
-            Some(path) => write(path, next).map_err(|why| format!("theme not kept: {why}")),
+            Some(path) => {
+                write(path, next).map_err(|why| notice_in(&STORAGE, "theme not kept", why))
+            }
             None => Ok(()),
         }
     }
@@ -84,20 +100,21 @@ pub fn host_path(app_id: &str) -> Option<PathBuf> {
 /// not wait, so a pipe named there cannot hold a program's start. A file
 /// that names no theme is an error, and errors name the path.
 pub fn read(path: &Path) -> Result<Option<&'static Theme>, String> {
-    let named = |why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
+    let named = |why: &dyn std::fmt::Display| message(format_args!("{}: {why}", path.display()));
+    let io = |why| crate::io_error_in(&STORAGE, path.display(), why);
     let check = |metadata: fs::Metadata| {
         if !metadata.is_file() {
             return Err(named(&"not a regular file"));
         }
         if metadata.len() > MAX_FILE_BYTES as u64 {
-            return Err(named(&format!("larger than {MAX_FILE_BYTES} bytes")));
+            return Err(named(&format_args!("larger than {MAX_FILE_BYTES} bytes")));
         }
         Ok(())
     };
     // A file removed between the two looks is no file either.
     let absent = |why: std::io::Error| match why.kind() {
         ErrorKind::NotFound => Ok(None),
-        _ => Err(named(&why)),
+        _ => Err(io(why)),
     };
     match fs::metadata(path) {
         Err(why) => return absent(why),
@@ -111,14 +128,44 @@ pub fn read(path: &Path) -> Result<Option<&'static Theme>, String> {
         Err(why) => return absent(why),
         Ok(file) => file,
     };
-    check(file.metadata().map_err(|why| named(&why))?)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|why| named(&why))?;
-    theme::parse(&bytes)
+    check(file.metadata().map_err(io)?)?;
+    read_name(file)
+        .map_err(io)?
         .map(Some)
         .ok_or_else(|| named(&"names no theme"))
+}
+
+fn read_name(file: impl Read) -> std::io::Result<Option<&'static Theme>> {
+    // A file that grew after the metadata check must fail even when
+    // its first MAX_FILE_BYTES are a valid name.
+    let mut bytes = [0; MAX_FILE_BYTES + 1];
+    let count = std::io::copy(
+        &mut file.take(MAX_FILE_BYTES as u64 + 1),
+        &mut bytes.as_mut_slice(),
+    )?;
+    Ok(bytes.get(..count as usize).and_then(theme::parse))
+}
+
+fn sibling_in(
+    admission: &dyn td_alloc::Reservations,
+    dir: &Path,
+    name: &std::ffi::OsStr,
+) -> Result<PathBuf, td_alloc::Error> {
+    let root = dir.as_os_str().as_bytes();
+    let separator = if root.is_empty() || root.ends_with(b"/") {
+        b"".as_slice()
+    } else {
+        b"/".as_slice()
+    };
+    let parts = [root, separator, name.as_bytes(), b".new"];
+    let size = parts
+        .iter()
+        .fold(0usize, |len, part| len.saturating_add(part.len()));
+    let mut bytes = td_alloc::with_capacity_in(admission, size)?;
+    for part in parts {
+        td_alloc::extend_from_slice_in(admission, &mut bytes, part)?;
+    }
+    Ok(crate::xdg::path_buf(bytes))
 }
 
 /// Replaces the file at `path` with `theme`'s name: its directory made
@@ -131,27 +178,21 @@ pub fn read(path: &Path) -> Result<Option<&'static Theme>, String> {
 /// would hold the window. The sibling's name is fixed, so one a crash
 /// left is removed next time.
 pub fn write(path: &Path, theme: &Theme) -> Result<(), String> {
-    let named = |why: &dyn std::fmt::Display| format!("{}: {why}", path.display());
+    let named = |why: &dyn std::fmt::Display| message(format_args!("{}: {why}", path.display()));
+    let io = |why| crate::io_error_in(&STORAGE, path.display(), why);
     let dir = path.parent().ok_or_else(|| named(&"no directory"))?;
-    let mut name = path
-        .file_name()
-        .ok_or_else(|| named(&"no file name"))?
-        .to_os_string();
-    name.push(".new");
-    let sibling = dir.join(name);
+    let name = path.file_name().ok_or_else(|| named(&"no file name"))?;
+    let sibling = sibling_in(&STORAGE, dir, name).map_err(|_| String::new())?;
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
-        .map_err(|why| named(&why))?;
+        .map_err(io)?;
     // Released when the handle drops, after the rename or the cleanup.
-    let lock = OpenOptions::new()
-        .read(true)
-        .open(dir)
-        .map_err(|why| named(&why))?;
-    lock.try_lock().map_err(|why| named(&why))?;
+    let lock = OpenOptions::new().read(true).open(dir).map_err(io)?;
+    lock.try_lock().map_err(|why| io(why.into()))?;
     match fs::remove_file(&sibling) {
-        Err(why) if why.kind() != ErrorKind::NotFound => return Err(named(&why)),
+        Err(why) if why.kind() != ErrorKind::NotFound => return Err(io(why)),
         _ => {}
     }
     let written = (|| {
@@ -166,7 +207,47 @@ pub fn write(path: &Path, theme: &Theme) -> Result<(), String> {
     })();
     if let Err(why) = written {
         let _ = fs::remove_file(&sibling);
-        return Err(named(&why));
+        return Err(io(why));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use td_alloc::Alloc;
+
+    #[test]
+    fn refused_storage_does_not_fund_another_diagnostic() -> Result<(), td_alloc::Error> {
+        let one = Alloc::new(1);
+        assert!(notice_in(&one, "theme not kept", String::new()).is_empty());
+        td_alloc::Reservations::admit_allocation(&one)
+    }
+
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn growth_past_a_valid_prefix_is_detected_in_fixed_storage() -> std::io::Result<()> {
+        let mut bytes = [b' '; MAX_FILE_BYTES + 2];
+        bytes[..4].copy_from_slice(b"moss");
+        assert_eq!(read_name(&bytes[..MAX_FILE_BYTES])?, Some(&theme::MOSS));
+        let mut longer = bytes.as_slice();
+        assert_eq!(read_name(&mut longer)?, None);
+        assert_eq!(longer.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_storage_is_admitted_before_replacement() -> Result<(), td_alloc::Error> {
+        let name = OsStr::from_bytes(b"\xff.new");
+        for dir in ["", "/", "/cfg", "/cfg/"] {
+            let dir = Path::new(dir);
+            assert!(sibling_in(&Alloc::new(0), dir, name).is_err());
+            assert_eq!(
+                sibling_in(&Alloc::new(1), dir, name)?,
+                dir.join(OsStr::from_bytes(b"\xff.new.new"))
+            );
+        }
+        Ok(())
+    }
 }

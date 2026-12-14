@@ -121,6 +121,19 @@ pub mod window;
 pub use td_widgets::wire;
 pub mod xdg;
 
+/// Formatting an OS error directly can allocate its description.
+fn io_error_in(
+    admission: &dyn td_alloc::Reservations,
+    operation: impl std::fmt::Display,
+    e: std::io::Error,
+) -> String {
+    match e.raw_os_error() {
+        Some(code) => td_alloc::format_in(admission, format_args!("{operation}: os error {code}")),
+        None => td_alloc::format_in(admission, format_args!("{operation}: {:?}", e.kind())),
+    }
+    .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
