@@ -24,8 +24,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, event_word, frame_slot, Dispatch, FrameSlot, Globals, KeyboardState,
-    ObjectEvent, Objects, Removal, SurfaceEvent, SurfaceState,
+    bind_request_in, event_word, frame_slot, Dispatch, FrameSlot, Globals, InitialRequest,
+    KeyboardState, ObjectEvent, Objects, Removal, SurfaceEvent, SurfaceState,
 };
 use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
 
@@ -545,20 +545,25 @@ impl<T: Tag> Client<T> {
         self.surface.buffer_scale()
     }
 
-    fn initialize(&mut self) -> Result<()> {
-        let versions = self.globals.versions(self.surface.prefer_buffer_scale);
-        self.bind("wl_compositor", versions.compositor, COMPOSITOR)?;
-        self.bind("wl_shm", 1, SHM)?;
-        self.bind("xdg_wm_base", 1, WM)?;
-        // Fill fixed ids 7..9 before any dynamic id is published.
-        self.connection.words(COMPOSITOR, 0, &[SURFACE])?;
-        self.connection.words(WM, 2, &[XDG_SURFACE, SURFACE])?;
-        self.connection.words(XDG_SURFACE, 1, &[TOPLEVEL])?;
-        if let Some(version) = versions.seat {
-            let seat = self.allocate_kind(Kind::Seat)?;
-            self.bind("wl_seat", version, seat)?;
-            self.seat = Some(seat);
+    fn send_initial(connection: &mut Connection, request: InitialRequest<'_>) -> Result<()> {
+        match request {
+            InitialRequest::Bind {
+                global,
+                name,
+                version,
+                id,
+            } => Self::bind_global(connection, global, name, version, id),
+            InitialRequest::Words(object, opcode, words) => connection.words(object, opcode, words),
         }
+    }
+
+    fn initialize(&mut self) -> Result<()> {
+        self.seat = self.globals.initialize_in(
+            &EVENT_STORAGE,
+            &mut self.objects,
+            self.surface.prefer_buffer_scale,
+            |request| Self::send_initial(&mut self.connection, request),
+        )?;
         // One seat-bound data device over core v3, capped there and not
         // required; a manager advertised later is not bound. The primary
         // selection's follows the same rules at v1, when asked for.

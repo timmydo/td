@@ -626,6 +626,18 @@ pub enum Removal {
     Global { id: u32, required: bool },
 }
 
+/// Requests for publishing the fixed ids and optional seat and devices.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitialRequest<'a> {
+    Bind {
+        global: u32,
+        name: &'static str,
+        version: u32,
+        id: u32,
+    },
+    Words(u32, u16, &'a [u32]),
+}
+
 /// A registry is ordered by numeric name, even for out-of-order announcements.
 #[derive(Debug, Default)]
 pub struct Globals {
@@ -686,6 +698,51 @@ impl Globals {
             },
             seat: self.find("wl_seat", 5).map(|(_, version)| version.min(7)),
         }
+    }
+
+    /// Publish the fixed ids in order, then allocate the optional seat.
+    /// Record a required global only after its request succeeds.
+    pub fn initialize_in<T: Tag>(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        objects: &mut Objects<T>,
+        prefer_buffer_scale: bool,
+        mut send: impl FnMut(InitialRequest<'_>) -> Result<(), String>,
+    ) -> Result<Option<u32>, String> {
+        let versions = self.versions(prefer_buffer_scale);
+        for (name, version, id) in [
+            ("wl_compositor", versions.compositor, COMPOSITOR),
+            ("wl_shm", 1, SHM),
+            ("xdg_wm_base", 1, WM),
+        ] {
+            self.bind_in(admission, name, version, |global| {
+                send(InitialRequest::Bind {
+                    global,
+                    name,
+                    version,
+                    id,
+                })
+            })?;
+        }
+        send(InitialRequest::Words(COMPOSITOR, 0, &[SURFACE]))?;
+        send(InitialRequest::Words(WM, 2, &[XDG_SURFACE, SURFACE]))?;
+        send(InitialRequest::Words(XDG_SURFACE, 1, &[TOPLEVEL]))?;
+        let Some(version) = versions.seat else {
+            return Ok(None);
+        };
+        let id = objects
+            .allocate(Kind::Seat)
+            .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())?;
+        let name = "wl_seat";
+        self.bind_in(admission, name, version, |global| {
+            send(InitialRequest::Bind {
+                global,
+                name,
+                version,
+                id,
+            })
+        })?;
+        Ok(Some(id))
     }
 
     pub fn required(&self) -> &[u32] {
@@ -1274,6 +1331,76 @@ mod tests {
                 seat: Some(5)
             }
         );
+    }
+
+    #[test]
+    fn initialization_stops_at_the_first_failed_request_before_publishing_later_ids() {
+        let storage = td_alloc::Alloc::UNLIMITED;
+        for stop in 0..=7 {
+            let mut globals = Globals::default();
+            let mut slots = Objects::<bool>::default();
+            for (id, name, version) in [
+                (31, "wl_compositor", 6),
+                (9, "wl_shm", 1),
+                (40, "xdg_wm_base", 1),
+                (5, "wl_seat", 8),
+            ] {
+                globals
+                    .announce_in(&storage, &global(id, name, version))
+                    .unwrap();
+            }
+            let mut count = 0;
+            let result = globals.initialize_in(&storage, &mut slots, true, |request| {
+                let expected = [
+                    InitialRequest::Bind {
+                        global: 31,
+                        name: "wl_compositor",
+                        version: 6,
+                        id: 4,
+                    },
+                    InitialRequest::Bind {
+                        global: 9,
+                        name: "wl_shm",
+                        version: 1,
+                        id: 5,
+                    },
+                    InitialRequest::Bind {
+                        global: 40,
+                        name: "xdg_wm_base",
+                        version: 1,
+                        id: 6,
+                    },
+                    InitialRequest::Words(4, 0, &[7]),
+                    InitialRequest::Words(6, 2, &[8, 7]),
+                    InitialRequest::Words(8, 1, &[9]),
+                    InitialRequest::Bind {
+                        global: 5,
+                        name: "wl_seat",
+                        version: 7,
+                        id: 10,
+                    },
+                ];
+                assert_eq!(expected.get(count), Some(&request));
+                count += 1;
+                if count > stop {
+                    Err(String::new())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(count, (stop + 1).min(7));
+            if stop == 7 {
+                assert_eq!(result, Ok(Some(10)));
+                assert_eq!(globals.required(), [31, 9, 40, 5]);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(globals.required().len(), stop.min(3));
+            }
+            assert_eq!(
+                slots.get(10),
+                Some(if stop >= 6 { Kind::Seat } else { Kind::Free })
+            );
+        }
     }
 
     #[test]
