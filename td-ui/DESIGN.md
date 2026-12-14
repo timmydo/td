@@ -1921,6 +1921,12 @@ and the packed RGB body from the original XRGB storage.
   The no_std `td-widgets::client` decoder borrows native-endian words
   from a complete keyboard event. `Input::focus_words_in` decodes them
   directly into the held-key buffer after admitting its growth.
+  `keymap_in` validates the wire format and advertised size before
+  requesting file metadata. It admits the read buffer, requests one
+  exact read at offset zero and checks termination and UTF-8 before
+  handing the whole map to the compiler. The caller supplies the file
+  operations and the allowance for the input buffer and diagnostics.
+  The compiler retains its own allocation policy.
   Refused held-key growth returns an empty error string and preserves the
   prior state. For empty press or keymap errors the widget window uses a
   static `keyboard: storage refused` notice so the pinentry filter still

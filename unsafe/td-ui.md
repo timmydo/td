@@ -126,12 +126,15 @@ the remaining ordinary bytes are retried. Interrupted calls transfer
 nothing. The complete message has one five-second write deadline, including
 retries, capped by the startup deadline while the consumer holds one.
 
-The client is the toolkit's one consumer of a received right, through two
-pops. `client::read_keymap` pops exactly one per `wl_keyboard.keymap`,
-including unsupported formats and events queued on a retired keyboard, whose
-descriptor is dropped without reading it. An active text-v1 map converts the
-owner to `File` with safe `From`, requires a regular file covering the
-advertised 1..=1 MiB extent, and reads exactly that extent with
+The client consumes received rights through two pops. The keyboard event
+handler pops exactly one per `wl_keyboard.keymap`, including unsupported
+formats and events queued on a retired keyboard. A retired keyboard's
+descriptor is dropped unread. For an active keyboard, `client::read_keymap`
+converts the owner to `File` with safe `From`. The no_std
+`td_widgets::client::keymap_in` checks the text-v1 format and 1..=1 MiB
+extent before asking the host for a regular file's length. It admits
+storage only if that length covers the advertised extent. The host reads
+exactly that extent with
 `FileExt::read_exact_at` at offset zero, so the compositor's shared offset
 never moves. The payload must be UTF-8 with one trailing NUL, and the
 complete bounded compiler must accept it before any press translates. No

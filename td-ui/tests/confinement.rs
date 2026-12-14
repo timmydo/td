@@ -589,10 +589,18 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
     assert_eq!(client.matches("ClipboardEvent::Send(").count(), 1);
     assert_eq!(client.matches("read_keymap(fd, format, size)").count(), 1);
     assert_eq!(client.matches("File::from(fd)").count(), 1);
-    assert_eq!(client.matches("Keymap::parse(source)").count(), 1);
-    assert!(client.contains("file.read_exact_at(&mut bytes, 0)"));
-    assert!(client.contains("if size == 0 || size > 1024 * 1024 {"));
-    assert!(client.contains("!metadata.is_file() || metadata.len() < u64::from(size)"));
+    assert_eq!(client.matches("td_widgets::client::keymap_in(").count(), 1);
+    assert!(client.contains("file.read_exact_at(bytes, 0)"));
+    assert!(client.contains("metadata.is_file().then_some(metadata.len())"));
+    let policy = include_str!("../../td-widgets/src/client.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    assert_eq!(policy.matches("Keymap::parse(source)").count(), 1);
+    assert!(policy.contains("if size == 0 || size > 1024 * 1024 {"));
+    assert!(policy.contains("inspect()?.is_none_or(|len| len < u64::from(size))"));
+    assert!(policy.contains("td_alloc::filled_vec(admission, size as usize, 0u8)"));
+    assert_eq!(policy.matches("read(&mut bytes)?").count(), 1);
     assert!(!client.contains("from_raw_fd") && !client.contains("as_raw_fd"));
     assert!(!client.contains("mmap"));
     let transport = include_str!("../src/wayland.rs");

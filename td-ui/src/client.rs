@@ -1831,31 +1831,37 @@ impl<T: Tag> Client<T> {
     }
 }
 
+fn keymap_io_error_in(admission: &dyn td_alloc::Reservations, error: std::io::Error) -> String {
+    // Formatting the OS error itself may allocate its description.
+    match error.raw_os_error() {
+        Some(code) => diagnostic_in(
+            admission,
+            format_args!("keymap I/O failed (os error {code})"),
+        ),
+        None => diagnostic_in(
+            admission,
+            format_args!("keymap I/O failed ({:?})", error.kind()),
+        ),
+    }
+}
+
 /// The keymap consumer UNSAFE.md, td-ui records: the one right of a
 /// `wl_keyboard.keymap`, read positionally from a regular file covering
 /// its advertised extent and compiled whole.
 fn read_keymap(fd: OwnedFd, format: u32, size: u32) -> Result<Keymap> {
-    if format != 1 {
-        return Err(format!("unsupported keymap format {format}"));
-    }
-    if size == 0 || size > 1024 * 1024 {
-        return Err("keymap byte budget".into());
-    }
     let file = File::from(fd);
-    let metadata = file.metadata().map_err(error)?;
-    if !metadata.is_file() || metadata.len() < u64::from(size) {
-        return Err("keymap must be a regular file covering its advertised size".into());
-    }
-    let mut bytes = vec![0; size as usize];
-    // Positioned reads do not move the compositor's shared file offset, and
-    // truncation is an I/O error rather than a mapped-file SIGBUS.
-    file.read_exact_at(&mut bytes, 0).map_err(error)?;
-    if bytes.last() != Some(&0) {
-        return Err("keymap requires a trailing NUL".into());
-    }
-    let source = std::str::from_utf8(&bytes).map_err(error)?;
-    let admission = td_alloc::Alloc::UNLIMITED;
-    Keymap::parse(source).map_err(|err| err.message_in(&admission))
+    let io_error = |e| keymap_io_error_in(&EVENT_STORAGE, e);
+    td_widgets::client::keymap_in(
+        &EVENT_STORAGE,
+        format,
+        size,
+        || {
+            let metadata = file.metadata().map_err(io_error)?;
+            Ok(metadata.is_file().then_some(metadata.len()))
+        },
+        // Positioned reads preserve the shared offset and report truncation.
+        |bytes| file.read_exact_at(bytes, 0).map_err(io_error),
+    )
 }
 
 /// What `run` drives: a program holding one `Client`.
@@ -2331,6 +2337,23 @@ mod tests {
         fn retired(self) -> bool {
             match self {}
         }
+    }
+
+    #[test]
+    fn keymap_io_diagnostics_admit_only_the_code_or_kind() {
+        let os = || std::io::Error::from_raw_os_error(9);
+        let short = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        let no = td_alloc::Alloc::new(0);
+        assert_eq!(keymap_io_error_in(&no, os()), "");
+        assert_eq!(keymap_io_error_in(&no, short()), "");
+        assert_eq!(
+            keymap_io_error_in(&EVENT_STORAGE, os()),
+            "keymap I/O failed (os error 9)"
+        );
+        assert_eq!(
+            keymap_io_error_in(&EVENT_STORAGE, short()),
+            "keymap I/O failed (UnexpectedEof)"
+        );
     }
 
     #[test]

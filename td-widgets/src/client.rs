@@ -364,6 +364,45 @@ impl Globals {
     }
 }
 
+/// Load a text-v1 map without adopting it. The first callback reports
+/// a regular file's length, or None for a different kind of source.
+/// The second fills the whole admitted slice starting at offset zero.
+/// Admission covers the input buffer and diagnostics, not compiler storage.
+pub fn keymap_in(
+    admission: &dyn td_alloc::Reservations,
+    map_format: u32,
+    size: u32,
+    inspect: impl FnOnce() -> Result<Option<u64>, String>,
+    read: impl FnOnce(&mut [u8]) -> Result<(), String>,
+) -> Result<td_keyboard::keyboard::Keymap, String> {
+    use td_keyboard::keyboard::Keymap;
+    let error = |reason| td_alloc::string_in(admission, reason).unwrap_or_default();
+    if map_format != 1 {
+        return Err(td_alloc::format_in(
+            admission,
+            format_args!("unsupported keymap format {map_format}"),
+        )
+        .unwrap_or_default());
+    }
+    if size == 0 || size > 1024 * 1024 {
+        return Err(error("keymap byte budget"));
+    }
+    if inspect()?.is_none_or(|len| len < u64::from(size)) {
+        return Err(error(
+            "keymap must be a regular file covering its advertised size",
+        ));
+    }
+    let mut bytes =
+        td_alloc::filled_vec(admission, size as usize, 0u8).map_err(|_| String::new())?;
+    read(&mut bytes)?;
+    if bytes.last() != Some(&0) {
+        return Err(error("keymap requires a trailing NUL"));
+    }
+    let source = core::str::from_utf8(&bytes)
+        .map_err(|e| td_alloc::format_in(admission, format_args!("{e}")).unwrap_or_default())?;
+    Keymap::parse(source).map_err(|err| err.message_in(admission))
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum KeyboardMessage<'a> {
     Map(u32, u32),
@@ -623,6 +662,59 @@ mod tests {
             object: 1,
             opcode,
             payload: words.iter().flat_map(|word| word.to_ne_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn invalid_or_refused_keymaps_never_reach_the_reader() {
+        let zero = td_alloc::Alloc::new(0);
+        let inspected = core::cell::Cell::new(0);
+        let inspect = || {
+            inspected.set(inspected.get() + 1);
+            Ok(Some(1024 * 1024))
+        };
+        let read = |_: &mut [u8]| Err("unexpected read".into());
+        for (format, size) in [(1, 0), (1, 1024 * 1024 + 1), (0, 1)] {
+            assert_eq!(
+                keymap_in(&zero, format, size, inspect, read).unwrap_err(),
+                ""
+            );
+        }
+        assert_eq!(inspected.get(), 0);
+        assert_eq!(
+            keymap_in(&zero, 1, 1024 * 1024, inspect, read).unwrap_err(),
+            ""
+        );
+        assert_eq!(inspected.get(), 1);
+        for length in [None, Some(8)] {
+            let one = td_alloc::Alloc::new(1);
+            assert!(keymap_in(&one, 1, 9, || Ok(length), read)
+                .unwrap_err()
+                .contains("regular file"));
+        }
+    }
+
+    #[test]
+    fn keymaps_require_a_complete_read_terminated_text_and_valid_utf8() {
+        let inspect = || Ok(Some(2));
+        let admission = td_alloc::Alloc::UNLIMITED;
+        assert_eq!(
+            keymap_in(&admission, 1, 2, inspect, |_| Err("truncated".into())).unwrap_err(),
+            "truncated"
+        );
+        for (data, reason) in [(*b"xx", "trailing NUL"), ([255, 0], "utf-8")] {
+            for (attempts, expected) in [(1, ""), (8, reason)] {
+                let message = keymap_in(&td_alloc::Alloc::new(attempts), 1, 2, inspect, |buf| {
+                    buf.copy_from_slice(&data);
+                    Ok(())
+                })
+                .unwrap_err();
+                if expected.is_empty() {
+                    assert!(message.is_empty());
+                } else {
+                    assert!(message.contains(expected));
+                }
+            }
         }
     }
 
