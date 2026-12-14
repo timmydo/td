@@ -56,6 +56,18 @@ table increments {
     foreign key (pack) references external_objects,
 }
 
+table attempts {
+    revision u64,
+    context bytes(32),
+    attempt u64,
+    state text(10),
+    evidence bytes(32)?,
+    primary key (revision, context, attempt),
+    check (revision > 0 and attempt > 0),
+    check ((state in ('running', 'superseded') and evidence is null)
+        or (state in ('pass', 'fail') and evidence is not null)),
+}
+
 command initialize(algorithm text(6)) for forge {
     insert repository (singleton, algorithm, generation) values (1, $algorithm, 0);
 }
@@ -148,4 +160,45 @@ command remove(g u64, pos u8, name text(211), old text(64)) for forge {
     delete from branches where name = $name;
     insert events (generation, position, name, old_tip, new_tip)
         values ($g, $pos, $name, $old, '-');
+}
+
+query active_submission(name text(211), revision u64, tip text(64)) for forge {
+    select submission from branches
+    where name = $name and submission = $revision and tip = $tip and $revision > 0
+}
+
+query latest(revision u64, context bytes(32)) for forge {
+    select attempt, state, evidence from attempts
+    where revision = $revision and context = $context
+    order by key desc limit 1
+}
+
+query check_history(revision u64, context bytes(32), after u64) for forge {
+    select attempt, state, evidence from attempts
+    where revision = $revision and context = $context and attempt > $after
+    order by key limit 64
+}
+
+command start_check(name text(211), revision u64, tip text(64),
+                    context bytes(32), previous u64) for forge {
+    require one branches where name = $name and submission = $revision and tip = $tip
+        and $revision > 0 and ($previous = 0 or exists(select attempt from attempts
+            where revision = $revision and context = $context and attempt = $previous))
+        else stale;
+    require none attempts where revision = $revision and context = $context
+        and attempt > $previous else stale;
+    update attempts set state = 'superseded' where revision = $revision
+        and context = $context and attempt = $previous and state = 'running';
+    insert attempts (revision, context, attempt, state)
+        values ($revision, $context, $previous + 1, 'running');
+}
+
+command finish_check(name text(211), revision u64, tip text(64), context bytes(32),
+                     attempt u64, result text(4), evidence bytes(32)) for forge {
+    require one branches where name = $name and submission = $revision and tip = $tip
+        and $revision > 0 else stale;
+    require one attempts where revision = $revision and context = $context
+        and attempt = $attempt and state = 'running' else stale;
+    update attempts set state = $result, evidence = $evidence
+        where revision = $revision and context = $context and attempt = $attempt;
 }

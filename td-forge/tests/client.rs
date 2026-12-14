@@ -20,6 +20,8 @@ const SERVER: &str = env!("CARGO_BIN_EXE_td-forge");
 fn commands_reject_device_paths() {
     let database = Database::start();
     let scratch = TempDir::new("forge-paths").unwrap();
+    let pin = format!("1:{}", "a".repeat(40));
+    let digest = "b".repeat(64);
     for args in [
         &["verify-bundle", "/dev/null"][..],
         &["upload-pack", "/dev/null"],
@@ -65,6 +67,26 @@ fn commands_reject_device_paths() {
         ],
         &["ref-log", "/dev/null"],
         &["inbox", "/dev/null"],
+        &[
+            "start-check",
+            "/dev/null",
+            "refs/heads/a",
+            &pin,
+            &digest,
+            "0",
+        ],
+        &[
+            "finish-check",
+            "/dev/null",
+            "refs/heads/a",
+            &pin,
+            &digest,
+            "1",
+            "pass",
+            &digest,
+        ],
+        &["check-status", "/dev/null", "refs/heads/a", &pin, &digest],
+        &["check-log", "/dev/null", "refs/heads/a", &pin, &digest],
         &["submission-log", "/dev/null", "refs/heads/topic"],
         &[
             "cat-object",

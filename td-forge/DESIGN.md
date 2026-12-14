@@ -629,6 +629,44 @@ error. Revision numbers are local to one repository history. Re-read
 after restoring a backup. These commands are private operator tools
 and make no assertion about authorship or readiness to land.
 
+### Operator check results
+
+Use an inbox pin `REV:TIP` and a CONTEXT per check or suite. CONTEXT
+is the SHA-256 of the operator's canonical input description. Include
+the check definition, toolchain, environment, policy and every other
+input the result depends on. For a topic-only test, moving main alone
+leaves this key unchanged. For integration tests include the target
+commit or candidate tree and recompute the key when it changes.
+EVIDENCE is the SHA-256 of the retained result record. Both digests
+are nonzero, lowercase and full length. The operator must keep and
+verify the records and choose the right context. The forge stores
+the digests and the reported verdict. It does not run code, accept
+check claims from Git or grant approval.
+
+- `check-status REPO TOPIC REV:TIP CONTEXT` reads the latest attempt
+  for an active submission in one snapshot. Output is `unchecked` or
+  `ATTEMPT STATE EVIDENCE`. Only a current `pass` is a reuse candidate.
+- `start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS` compares PREVIOUS
+  with the latest attempt number (0 for unchecked) and prints the new
+  number. A retry immediately displaces a pass or failure and marks
+  any previous running attempt `superseded`.
+- `finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE`
+  completes the running attempt once. Both writes require the active
+  revision, topic and tip in the same transaction. Neither changes
+  the ref generation. Use positive decimal attempts without padding.
+- `check-log REPO TOPIC REV:TIP CONTEXT` lists all attempts oldest
+  first, including after a new push or deletion. In an archived log,
+  `running` records a start without a completion or retry. It can
+  no longer complete.
+
+Both read commands use a single snapshot and print `-` for missing
+evidence. Discard partial output on error.
+Inspect the log after an uncertain outcome. Never infer ownership
+from a failed start. Before restoring a backup, fence old workers
+and discard outstanding requests. An attempt number can recur after
+rollback. A fresh push always starts with no results, even if its
+tip matches an older submission.
+
 ### Backing up a repository
 
 A complete logical backup consists of the export and the pack directory

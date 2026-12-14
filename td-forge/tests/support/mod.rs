@@ -19,7 +19,7 @@ mod sockets;
 static SERVER: Mutex<()> = Mutex::new(());
 
 pub struct Database {
-    _store: TempDir,
+    store: TempDir,
     run: TempDir,
     thread: Option<thread::JoinHandle<()>>,
     _slot: MutexGuard<'static, ()>,
@@ -41,6 +41,16 @@ impl Database {
             },
         )
         .unwrap();
+        let thread = Self::serve(path, &run);
+        Self {
+            store,
+            run,
+            thread: Some(thread),
+            _slot: slot,
+        }
+    }
+
+    fn serve(path: std::path::PathBuf, run: &TempDir) -> thread::JoinHandle<()> {
         let group = fs::metadata("/proc/self").unwrap().gid();
         let config = Config::parse(&format!(
             "connections 8\ncache-frames 2048\nmax-size 128M\nrole forge group {group} quota 8\n"
@@ -75,20 +85,18 @@ impl Database {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        Self {
-            _store: store,
-            run,
-            thread: Some(thread),
-            _slot: slot,
-        }
+        thread
+    }
+
+    pub fn restart(&mut self) {
+        self.stop();
+        self.thread = Some(Self::serve(self.store.join("db"), &self.run));
     }
     pub fn run(&self) -> &Path {
         self.run.path()
     }
-}
 
-impl Drop for Database {
-    fn drop(&mut self) {
+    fn stop(&mut self) {
         let mut buf = vec![0; BUF];
         if let Ok(mut s) = UnixStream::connect(self.run.join("admin/socket")) {
             let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
@@ -110,5 +118,13 @@ impl Drop for Database {
             }
         }
         assert!(thread::panicking(), "could not stop database");
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.stop();
+        }
     }
 }

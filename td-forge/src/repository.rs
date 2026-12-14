@@ -12,6 +12,7 @@ use td_git::refs::{self, Change, Table, MAX_CHANGES};
 use td_git::Format;
 use td_primitives::sha::{Digest, Sha256};
 
+pub(super) mod checks;
 mod db;
 mod objects;
 mod receive;
