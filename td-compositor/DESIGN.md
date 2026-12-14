@@ -39,7 +39,9 @@ and a machine has none only when its display has neither a UEFI GOP
 framebuffer simple-framebuffer can describe nor a td driver, or when it
 has no display at all. A card that appears after assignment is not taken
 as assigned: the compositor cannot open it until the next assignment.
-The render node is not the display, and seatd leaves it alone. It also
+The render node is not the display, and seatd leaves it alone; the
+compositor names the selected card's render node to dmabuf clients and
+never opens it ("A dmabuf is imported"). seatd also
 assigns only playback PCM nodes to the dedicated audio account and
 creates `/run/td-audio`;
 `applications/audio.md#the-daemon-and-its-account` owns that boundary.
@@ -1184,9 +1186,9 @@ an alias would let the compiler accept one wherever the other belongs — the
 exact mix-up the separate namespace exists to prevent. Those two say what a
 client may hand td to copy; a fourcc says what hardware may scan out. fbdev
 advertises `XR24` alone, since `open` refuses anything but 32 bits per pixel.
-`applications/hardware-rendering.md`'s rule that nothing here may be
-advertised to a CLIENT until a linear CPU composition fallback exists is
-untouched: what a backend can put on glass and what td will accept from
+None of these is advertised to a CLIENT for being here: a client is told
+only what CPU composition reads (`dmabuf::FORMATS`, "A dmabuf is
+imported"). What a backend can put on glass and what td will accept from
 a client are separate questions, and this answers only the first.
 
 **The output is named** — `applications/hardware-rendering.md`'s
@@ -1510,16 +1512,25 @@ The first protocol surface is:
 - zxdg_exporter_v2, zxdg_exported_v2, zxdg_importer_v2, and zxdg_imported_v2
 - xdg_wm_base, xdg_surface, xdg_toplevel, xdg_positioner, and xdg_popup
 - zxdg_decoration_manager_v1 and zxdg_toplevel_decoration_v1
+- zwp_linux_dmabuf_v1, zwp_linux_buffer_params_v1 and
+  zwp_linux_dmabuf_feedback_v1, while the compositor names a render node
 - wl_callback completion and wl_buffer release
 
-Those ten globals are the whole of what the public registry advertises, and
+Those ten globals are what the public registry always advertises, and
 the set is a TEST rather than a sentence here: the name, order, and version of
 each are pinned by
 `the_registry_advertises_exactly_the_globals_td_serves`.
 A document cannot notice when the code moves under it, and this list has been
-read as a state claim by work outside this crate.
+read as a state claim by work outside this crate. One more is conditional:
+`zwp_linux_dmabuf_v1` v4 follows them, and binds, only while the compositor
+names a render node ("A dmabuf is imported", below): the driven card's,
+or vgem's in a test boot. With none — a card with no render node such as
+simpledrm, fbdev with no card, the headless compositor — it is neither
+advertised nor bindable and clients use `wl_shm`.
+`dmabuf_is_advertised_only_with_a_render_node` pins both halves.
 
-The private listener serves those ten globals followed by the private-only
+The private listener serves the same globals, the conditional one
+included, followed by the private-only
 `td_portal_manager_v1` v2, which binds at that version only: the portal ships
 with the compositor. Before a private connection consumes either of its
 reserved slots, the accept loop reads one exact 12-byte `SO_PEERCRED` result
@@ -2234,9 +2245,9 @@ their geometry, and the format the client declared — and `DmabufBuffer`, the
 `Dmabuf { planes, fourcc, modifier, fences }` of
 `applications/hardware-rendering.md`: a client's GPU buffer held by its plane
 descriptors, never mapped. Its fence belongs to the commit that waits on it
-rather than to the buffer, which a client may commit again. Nothing
-constructs a dmabuf while `zwp_linux_dmabuf_v1` is not advertised; the
-variant exists so that every answer below is already written for it.
+rather than to the buffer, which a client may commit again. Only
+`zwp_linux_buffer_params_v1`'s import constructs one ("A dmabuf is
+imported", below).
 
 `DmabufBuffer::new` checks what the accessors rely on, as `ShmSnapshot::new`
 does, and refuses with a `Copy` `DmabufRefusal` that allocates nothing: a
@@ -2452,6 +2463,78 @@ whose composition would carry the client or the scene past its host
 limit is refused as a copy that size is. The memfd goes as soon as the
 surface stops showing a dmabuf (below), so the charge and the memory
 leave together.
+
+**A dmabuf is imported.** This is `applications/hardware-rendering.md`'s
+"Accepting GPU buffers", protocol and import (`dmabuf.rs`, `server.rs`).
+
+- **The render node named.** The compositor names one render node and
+  never opens it. At start (`main.rs`, `dmabuf_feedback`) it takes the
+  render minor listed beside the card the KMS backend drives — td-seatd's
+  selected card — under that card's device in sysfs
+  (`/sys/dev/char/226:<card minor>/device/drm/renderD*`, read from its
+  `dev` file), whatever its minor; the card must be a character device. A
+  card with no render node (simpledrm), a device listing more than one, a
+  directory longer than `MAX_DRM_ENTRIES` (256), a framebuffer compositor
+  with no card and the headless compositor name none, and
+  `zwp_linux_dmabuf_v1` is then not advertised. The primary node is never
+  named. Startup logs the node it names, or that it names none.
+- **The test mode.** A boot whose kernel command line carries both
+  `td.autotest=1` and `td.vgem-dmabuf=1`, read once from `/proc/cmdline`
+  at start (at most 8192 bytes; a longer or unreadable line is a normal
+  boot's), names vgem's render node instead: the one render minor in
+  `/sys/class/drm` whose device, or that device's driver, is named `vgem`,
+  and none without one or with two. Either word alone is a normal boot,
+  which names the card's node as above. The compositor reads nothing else
+  of the line for this, and names vgem's node without ever opening it.
+- **What is advertised.** Version 4. Feedback, default and per surface
+  alike (a surface's scanout tranche comes with planes), is sent whole when
+  the feedback object is made: `format_table`; `main_device`, the render
+  node's `dev_t` as eight native bytes; one tranche of
+  `tranche_target_device` (the same node), `tranche_formats` (every table
+  index), `tranche_flags` 0 and `tranche_done`; then `done`. The table
+  lists `XRGB8888` and `ARGB8888`, each with `LINEAR`, in 16-byte entries
+  (format, padding, modifier). It is one memfd made at start, sealed
+  against shrinking, growing, writing and further seals
+  (`sys::sealed_table`), reopened read-only, and that one read-only
+  descriptor is sent to every feedback object; a client maps it
+  privately, as the protocol requires. A version-3 client is told the
+  same pairs as `modifier` events at bind; a client below 3 is told none,
+  since a bare `format` event promises a layout of the driver's choosing
+  that td cannot read.
+- **The import.** `zwp_linux_buffer_params_v1.add` adopts its descriptor
+  before it checks anything, so every refusal closes it. A params object
+  holds at most one plane: an index other than 0 is `plane_idx` (every
+  advertised format has one plane), a second plane 0 is `plane_set`, and
+  any request but `destroy` after `create` or `create_immed` is
+  `already_used`. `create` and `create_immed` check before a buffer exists:
+  a plane (`incomplete`); positive dimensions (`invalid_dimensions`); the
+  format and modifier against the table (`invalid_format`; so a version-1
+  or -2 client offering `DRM_FORMAT_MOD_INVALID`, an implicit layout, is
+  refused with it); then what a client cannot predict — no flags,
+  dimensions within `MAX_UI_DIMENSION`, a stride no narrower than a row (a
+  layout td cannot read), a descriptor that is a dma-buf
+  (`sys::is_dma_buf`: its filesystem is the dma-buf pseudo filesystem, so
+  a memfd, which a client could truncate under its reader, or a regular
+  file is not), and a size `lseek(SEEK_END)` measures; then the plane's
+  offset and rows against that size (`out_of_bounds`, through
+  `DmabufBuffer::new`). A refusal of the second kind is `failed` for
+  `create` and `invalid_wl_buffer`, which ends the client, for
+  `create_immed`. Nothing is mapped. `create`'s buffer takes a
+  server-created id, from the range data offers share, and `created` names
+  it; its `destroy` sends no `delete_id`, as the core sends none for a
+  server's id. `create_immed`'s takes the client's id and no event.
+- **Server ids.** One counter per client allocates every server-created
+  id, data offers' and `create`'s buffers', from `0xff000000` upwards, and
+  each is introduced on the wire under the same client-local data lock as
+  it is allocated (`create_server_buffer`, `send_data_selection`), so ids
+  arrive in the order libwayland-client requires. They are never reused:
+  a client that makes about 16.7 million server objects in one connection
+  exhausts the counter and is disconnected, and libwayland-client's own
+  map refuses a server id past about 15.7 million first. A known bound,
+  far beyond any client's life.
+- **Bounds.** Params and feedback objects and dmabuf buffers count under
+  the client's 512 objects, and each params object or buffer holds one
+  client descriptor. What an attached dmabuf costs is its lease's (below).
 
 **A dmabuf is leased.** This is `applications/hardware-rendering.md`'s
 leases row. A commit step that will place a client's dmabuf on a tile,
@@ -5021,14 +5104,25 @@ The `syscall5` body carries:
 - fcntl(2), with only `F_GETFL` and `F_SETFL`, to add `O_NONBLOCK` while one
   clipboard source writes and restore the destination's prior status, and
   to make the fence waiter's wake pipe non-blocking; and with `F_ADD_SEALS`
-  admitted only with the one seal set `F_SEAL_SHRINK | F_SEAL_GROW |
-  F_SEAL_SEAL`, to seal the copy helper's destination against resizing;
-- memfd_create(2), with the fixed name `td-dmabuf-copy` and fixed flags
-  `MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL` (never executable),
-  for that destination, from `copier.rs` alone through
-  `sys::sealed_memfd`; the descriptor the kernel
-  installs is adopted by the same `ReceivedFd::into_file` as an SCM_RIGHTS
-  one;
+  admitted only with two seal sets: `F_SEAL_SHRINK | F_SEAL_GROW |
+  F_SEAL_SEAL`, to seal the copy helper's destination against resizing,
+  and that set with `F_SEAL_WRITE`, to seal the dmabuf format table
+  against every change once it is written by position (no mapping of it
+  exists for the write seal to refuse);
+- memfd_create(2), with fixed flags `MFD_CLOEXEC | MFD_ALLOW_SEALING |
+  MFD_NOEXEC_SEAL` (never executable) and one of two fixed names, each
+  passed by its one caller: `td-dmabuf-copy` for that destination, from
+  `copier.rs` alone through `sys::sealed_memfd`, and `td-dmabuf-formats`
+  for the format table, from `dmabuf.rs` alone through
+  `sys::sealed_table`; the descriptor the kernel installs is adopted by
+  the same `ReceivedFd::into_file` as an SCM_RIGHTS one;
+- fstatfs(2), into fifteen initialized words, for two readers: the status
+  bar's free space on the home volume (`bar.rs`), and the dmabuf import's
+  dma-buf test (`sys::is_dma_buf`, from `dmabuf.rs` alone), which reads
+  only the filesystem type of a client's plane descriptor and admits it
+  only as `DMA_BUF_MAGIC`, the dma-buf pseudo filesystem's. Asking has no
+  effect on whatever the descriptor is, which a request sent to an
+  unknown driver's ioctl could not promise;
 - ioctl(2), for the two pinned `EVIOCGABS` requests that read an absolute
   pointer's declared axis range and resolution, EVIOCSCLOCKID fixed to
   CLOCK_MONOTONIC, the twenty-two DRM requests below, and
@@ -5770,7 +5864,8 @@ The landing must prove:
 - wl_seat advertises keyboard and pointer, sends a structurally validated
   self-contained keymap descriptor, repeat information, held keys, and all
   four modifier fields;
-- the registry test pins all ten globals by name, order, and version;
+- the registry test pins all ten globals by name, order, and version, and
+  the dmabuf test pins the conditional eleventh;
 - data-device tests pin initial NULL selection,
   selection-before-keyboard-enter and selection-before-sync ordering, no
   re-offer across same-client surface focus, exact per-string, per-source and

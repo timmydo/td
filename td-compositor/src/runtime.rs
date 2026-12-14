@@ -1120,6 +1120,9 @@ pub struct Runtime {
     /// Starts a client's copy worker when its first copy is queued.
     copy_workers: Option<crate::copier::CopyWorkers>,
     next_copy_ticket: u64,
+    /// The dmabuf feedback every client is told, when the compositor names
+    /// a render node; with none, `zwp_linux_dmabuf_v1` is not advertised.
+    dmabuf_feedback: Option<Arc<crate::dmabuf::Feedback>>,
     /// Copy destinations to refuse, as an exhausted host would.
     #[cfg(test)]
     refused_destinations: usize,
@@ -1395,6 +1398,7 @@ impl Runtime {
             copies: BTreeMap::new(),
             copy_workers: None,
             next_copy_ticket: 0,
+            dmabuf_feedback: None,
             #[cfg(test)]
             refused_destinations: 0,
             dragging: None,
@@ -1955,6 +1959,15 @@ impl Runtime {
     /// Where each client's copy worker comes from (`copier.rs`).
     pub(crate) fn set_copy_workers(&mut self, workers: crate::copier::CopyWorkers) {
         self.copy_workers = Some(workers);
+    }
+
+    /// The dmabuf feedback, set once at startup before any client connects.
+    pub(crate) fn set_dmabuf_feedback(&mut self, feedback: Option<Arc<crate::dmabuf::Feedback>>) {
+        self.dmabuf_feedback = feedback;
+    }
+
+    pub(crate) fn dmabuf_feedback(&self) -> Option<Arc<crate::dmabuf::Feedback>> {
+        self.dmabuf_feedback.clone()
     }
 
     /// What a step placing a client dmabuf on `key` stores: the buffer

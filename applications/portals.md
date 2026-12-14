@@ -493,8 +493,9 @@ under that trusted service identity can still occupy both slots; the
 quotas and timeouts provide bounded resource use, not protection from
 the service.
 
-The private listener advertises the same exact ten globals as
-`/run/td-compositor/1000/wayland-0`, followed by private-only
+The private listener advertises the same globals as
+`/run/td-compositor/1000/wayland-0` — the ten, and `zwp_linux_dmabuf_v1`
+while the compositor names a render node — followed by private-only
 `td_portal_manager_v1` v2. Its current request surface is deliberately small:
 `get_dialog(wl_surface, parent_handle, flags)` accepts only an existing
 xdg-toplevel, a handle of at most 128 bytes, and zero flags; it returns a

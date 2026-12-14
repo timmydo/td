@@ -3,10 +3,20 @@
 One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
-The status worker issues x86-64 `fstatfs(2)` (138) through the same
-instruction on an open directory for `/var/home`. The kernel writes its
-120-byte result into fifteen initialized native words. The worker reads
-the available block count and fragment size to display free space.
+One `fstatfs(2)` (138) wrapper issues the call through the same
+instruction, and the kernel writes its 120-byte result into fifteen
+initialized native words. It has two readers. The status worker asks it
+of an open directory for `/var/home` and reads the available block count
+and fragment size to display free space. The dmabuf import
+(`sys::is_dma_buf`, called from `dmabuf.rs` alone) asks it of a client's
+`zwp_linux_buffer_params_v1` plane descriptor and reads only the first
+word, the filesystem type, admitting the descriptor only when it is
+`DMA_BUF_MAGIC` (0x444d4142), the pseudo filesystem every dma-buf's file
+and nothing else lives on. That makes a memfd, regular file, pipe or
+device node refusable before a buffer exists, and asking has no effect
+on whatever the descriptor is: `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` sent to
+an unknown driver would be that driver's request (DRM's dispatch ignores
+the type byte and would run its own request number 2).
 
 The `td-compositor` software Wayland server, whose one `syscall5` body
 in `td-compositor/src/sys.rs` carries `recvmsg(2)` for wl_shm, clipboard
@@ -58,21 +68,29 @@ destination, then restores the exact prior status word. This closes the
 indefinite-write denial of service without holding a registry lock
 across I/O; another command, caller, or flag is an amendment here. The
 one other command is `F_ADD_SEALS=1033`, and the guard admits it only
-with the argument `F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL` (0x2|0x4|0x1):
+with two arguments, each named once and passed by one caller.
+`F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL` (0x2|0x4|0x1):
 `sys::sealed_memfd` seals the copy helper's destination so neither it
 nor the helper can resize it, and no seal can be added after; writing
-stays open, since the helper's copy writes it. The memfd itself is
-x86-64 `memfd_create(2)` (319) through the same `syscall5` body, with
-the name fixed to a static NUL-terminated `td-dmabuf-copy` and the
-flags fixed to `MFD_CLOEXEC|MFD_ALLOW_SEALING|MFD_NOEXEC_SEAL`
-(0x1|0x2|0x8, so the memfd is never executable); the kernel installs the
-descriptor and returns its number, which `ReceivedFd::adopt`
-and its one `into_file` take ownership of as of one SCM_RIGHTS
-installed, before it is sized with `File::set_len` and sealed. Only
-`copier.rs` calls `sealed_memfd`. The helper cannot read seals (its
-filter admits no `F_GET_SEALS`), so the sealing is the compositor's
-obligation, which a host test checks by growing and shrinking the
-result. The surface also carries `ioctl(2)`. The compositor owns no
+stays open, since the helper's copy writes it. That set with
+`F_SEAL_WRITE` (0x8): `sys::sealed_table` seals the dmabuf feedback's
+format table once it has written the table by position, so no holder
+of any descriptor to it, a client's writable reopen through
+`/proc/self/fd` included, can change what every client reads; no
+mapping of it exists for the write seal to refuse. The memfds
+themselves are x86-64 `memfd_create(2)` (319) through the same
+`syscall5` body, in one private `memfd` wrapper with the flags fixed to
+`MFD_CLOEXEC|MFD_ALLOW_SEALING|MFD_NOEXEC_SEAL` (0x1|0x2|0x8, so a memfd
+is never executable) and the name one of two static NUL-terminated
+constants, `td-dmabuf-copy` and `td-dmabuf-formats`, each passed by its
+one caller; the kernel installs the descriptor and returns its number,
+which `ReceivedFd::adopt` and its one `into_file` take ownership of as
+of one SCM_RIGHTS installed, before it is sized with `File::set_len` or
+written, and sealed. Only `copier.rs` calls `sealed_memfd` and only
+`dmabuf.rs` calls `sealed_table`. The helper cannot read seals (its
+filter admits no `F_GET_SEALS`), and neither can td, so the sealing is
+the compositor's obligation, which host tests check by growing,
+shrinking and (the table) writing and reopening the result. The surface also carries `ioctl(2)`. The compositor owns no
 terminal, and its allow-list refuses PTY requests like any other. Two
 requests serve the ABSOLUTE pointer: `EVIOCGABS(ABS_X)`/`EVIOCGABS(ABS_Y)`
 (0x80184540/0x80184541), reached only from `input.rs`. A tablet reports
@@ -392,7 +410,9 @@ modules: transport to `client.rs`/`conn.rs`/`server.rs` and, for the
 copy helper's request alone, `copier.rs`, absolute axis
 queries and evdev clock selection to `input.rs`, peer authentication to
 `server.rs` and `session.rs`, DRM to `drm.rs`, the dmabuf fence export to
-`server.rs`, the copy destination's memfd to `copier.rs`, `poll` to
+`server.rs`, the copy destination's memfd to `copier.rs`, the dmabuf
+format table's memfd and the import's dma-buf test to `dmabuf.rs`,
+`poll` to
 `fence.rs` (which also makes its wake pipe
 non-blocking, the one module beside `conn.rs` to reach that wrapper), and
 the monotonic cutoff
@@ -529,10 +549,12 @@ on the dmabuf's own plane descriptor, with an 8-byte
 descriptor out). The kernel installs the sync file and writes its number
 into the operand; `ReceivedFd::adopt` and its one `into_file` take
 ownership of it exactly as of a descriptor SCM_RIGHTS installed, so it is
-closed once. Only `server.rs` calls the export. On a host the only
-descriptors a test has are not dma-bufs, so host tests reach its refusal
-alone; its success path runs in the QEMU boot check once the dmabuf
-protocol is advertised (`applications/hardware-rendering.md`, "Testing").
+closed once. Only `server.rs` calls the export, and only on a plane the
+import admitted as a dma-buf. On a host the only descriptors a test has
+are not dma-bufs, so host tests reach its refusal alone, and the import's
+dma-buf admission likewise only its refusal; the success of both needs a
+real dma-buf, which only a boot check can offer
+(`applications/hardware-rendering.md`, "Testing").
 
 The trusted evdev profile selects `CLOCK_MONOTONIC` with the additional
 `EVIOCSCLOCKID` request `0x400445a0`. Its operand is one live four-byte

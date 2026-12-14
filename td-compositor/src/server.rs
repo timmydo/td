@@ -33,7 +33,7 @@ use std::io::{Read, Write};
 use std::net::Shutdown;
 #[cfg(test)]
 use std::os::fd::IntoRawFd;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -56,7 +56,33 @@ const GLOBAL_DATA_DEVICE_MANAGER: u32 = 8;
 const GLOBAL_XDG_EXPORTER: u32 = 9;
 const GLOBAL_XDG_IMPORTER: u32 = 10;
 const GLOBAL_PORTAL_MANAGER: u32 = 11;
+const GLOBAL_LINUX_DMABUF: u32 = 12;
 const WL_DISPLAY_ERROR_IMPLEMENTATION: u32 = 3;
+/// `zwp_linux_dmabuf_v1.modifier`, the set a version-3 client is told at
+/// bind; version 4 replaces it with feedback.
+const LINUX_DMABUF_MODIFIER: u16 = 1;
+const LINUX_DMABUF_MODIFIER_SINCE: u32 = 3;
+const LINUX_DMABUF_FEEDBACK_SINCE: u32 = 4;
+const BUFFER_PARAMS_CREATE_IMMED_SINCE: u32 = 2;
+const BUFFER_PARAMS_CREATED: u16 = 0;
+const BUFFER_PARAMS_FAILED: u16 = 1;
+/// `zwp_linux_buffer_params_v1.error`, raised on the params object.
+const BUFFER_PARAMS_ERROR_ALREADY_USED: u32 = 0;
+const BUFFER_PARAMS_ERROR_PLANE_IDX: u32 = 1;
+const BUFFER_PARAMS_ERROR_PLANE_SET: u32 = 2;
+const BUFFER_PARAMS_ERROR_INCOMPLETE: u32 = 3;
+const BUFFER_PARAMS_ERROR_INVALID_FORMAT: u32 = 4;
+const BUFFER_PARAMS_ERROR_INVALID_DIMENSIONS: u32 = 5;
+const BUFFER_PARAMS_ERROR_OUT_OF_BOUNDS: u32 = 6;
+const BUFFER_PARAMS_ERROR_INVALID_WL_BUFFER: u32 = 7;
+/// `zwp_linux_dmabuf_feedback_v1`'s events.
+const FEEDBACK_DONE: u16 = 0;
+const FEEDBACK_FORMAT_TABLE: u16 = 1;
+const FEEDBACK_MAIN_DEVICE: u16 = 2;
+const FEEDBACK_TRANCHE_DONE: u16 = 3;
+const FEEDBACK_TRANCHE_TARGET_DEVICE: u16 = 4;
+const FEEDBACK_TRANCHE_FORMATS: u16 = 5;
+const FEEDBACK_TRANCHE_FLAGS: u16 = 6;
 /// Three of `xdg_surface.error`, each named by the protocol for exactly the
 /// mistake it is raised for: a request to an xdg_surface that has no role
 /// object yet, a second role object on one that already has one, and a
@@ -235,6 +261,13 @@ const PUBLIC_GLOBALS: [(u32, &str, u32); 10] = [
     (GLOBAL_SEAT, "wl_seat", SEAT_VERSION),
 ];
 const PORTAL_MANAGER_GLOBAL: (u32, &str, u32) = (GLOBAL_PORTAL_MANAGER, "td_portal_manager_v1", 2);
+/// Advertised after the others, on both listeners, only while the
+/// compositor names a render node (`dmabuf::render_node`).
+const LINUX_DMABUF_GLOBAL: (u32, &str, u32) = (
+    GLOBAL_LINUX_DMABUF,
+    "zwp_linux_dmabuf_v1",
+    crate::dmabuf::VERSION,
+);
 const MAX_FOREIGN_HANDLE_BYTES: usize = 128;
 const DND_ACTION_MASK: u32 = 1 | 2 | 4;
 
@@ -371,16 +404,25 @@ impl PendingBuffer {
 
 /// A client's dmabuf `wl_buffer`: the buffer, shared by every commit and
 /// surface that holds it, and the serial a release is addressed by.
-/// Nothing creates one over the wire while `zwp_linux_dmabuf_v1` is not
-/// advertised.
+/// `zwp_linux_buffer_params_v1`'s `create` and `create_immed` make one.
 #[derive(Clone)]
 pub(crate) struct DmabufObject {
     serial: u64,
     buffer: Arc<DmabufBuffer>,
 }
 
+/// A `zwp_linux_buffer_params_v1`: the one plane added to it, owned from
+/// the moment its descriptor arrived, until `create` or `create_immed`
+/// uses it. Shared only so `Object` stays `Clone`; params dispatch never
+/// clones the object, so the plane is the sole owner when it is taken.
+#[derive(Clone)]
+struct DmabufParams {
+    version: u32,
+    used: bool,
+    plane: Option<Arc<crate::dmabuf::ParamsPlane>>,
+}
+
 impl DmabufObject {
-    #[cfg(test)]
     fn new(buffer: DmabufBuffer) -> DmabufObject {
         DmabufObject {
             serial: NEXT_BUFFER_SERIAL.fetch_add(1, Ordering::Relaxed),
@@ -615,9 +657,16 @@ enum Object {
     Shm,
     Pool(Pool),
     Buffer(Buffer),
-    /// A dmabuf `wl_buffer`, which only tests construct.
-    #[allow(dead_code)]
+    /// A dmabuf `wl_buffer`.
     Dmabuf(DmabufObject),
+    /// A bound `zwp_linux_dmabuf_v1`, advertised only with a render node
+    /// to name.
+    LinuxDmabuf {
+        version: u32,
+    },
+    DmabufParams(DmabufParams),
+    /// A `zwp_linux_dmabuf_feedback_v1`, sent its whole feedback when made.
+    DmabufFeedback,
     Surface(SurfaceState),
     Callback,
     Output {
@@ -1035,6 +1084,13 @@ struct Client {
     /// Sync files a test stands in for the next dmabufs' fences.
     #[cfg(test)]
     test_fences: VecDeque<File>,
+    /// The dmabuf feedback, when the compositor names a render node: what
+    /// advertises `zwp_linux_dmabuf_v1` to this client.
+    dmabuf: Option<Arc<crate::dmabuf::Feedback>>,
+    /// Imports take a regular file for a dma-buf: no host descriptor is
+    /// one, and every other check still runs.
+    #[cfg(test)]
+    test_dmabuf_files: bool,
     /// Pending stack per parent surface, bottom to top. `None` is the parent
     /// itself; child entries name wl_surface objects rather than protocol ids.
     subsurface_stacks: BTreeMap<u32, Vec<Option<u32>>>,
@@ -2696,7 +2752,7 @@ impl Client {
         let outbound = Outbound::new(writer, deadline)?;
         let resources = Arc::new(ClientResourceHighWater::default());
         resources.observe_objects(objects.len());
-        {
+        let dmabuf = {
             let target = (access == ClientAccess::Public)
                 .then(|| crate::quit_target::Target::capture(&stream))
                 .flatten();
@@ -2707,7 +2763,8 @@ impl Client {
             if let Some(target) = target {
                 runtime.set_quit_target(id, target);
             }
-        }
+            runtime.dmabuf_feedback()
+        };
         Ok(Client {
             id,
             access,
@@ -2732,6 +2789,9 @@ impl Client {
             buffers: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             test_fences: VecDeque::new(),
+            dmabuf,
+            #[cfg(test)]
+            test_dmabuf_files: false,
             subsurface_stacks: BTreeMap::new(),
             runtime,
             keymap,
@@ -4039,6 +4099,11 @@ impl Client {
                 .map_err(poisoned("buffer registration lock poisoned"))?
                 .remove(&id);
         }
+        // A server-created id is retired by the client's destroy alone: the
+        // core sends `delete_id` only for ids the client allocated.
+        if id >= WL_SERVER_ID_START {
+            return Ok(());
+        }
         self.delete_id(id)
     }
 
@@ -4529,6 +4594,47 @@ impl Client {
         if self.objects.contains_key(&id) {
             return Err(format!("object id {id} was reused before delete_id"));
         }
+        self.admit(id, object)
+    }
+
+    /// `zwp_linux_buffer_params_v1.create`'s buffer: a server-created
+    /// object under an id from the range the Wayland core reserves for
+    /// them, shared with data offers, counted like any other object, and
+    /// introduced by `created` on `params`.
+    ///
+    /// The client-local data lock spans the allocation and the `created`
+    /// write, as it spans a data offer's allocation and introduction
+    /// (`send_data_selection`, the same data then outbound order), so
+    /// server ids reach the wire in the order they were allocated:
+    /// libwayland-client refuses a new server id that skips one.
+    fn create_server_buffer(&mut self, params: u32, object: Object) -> Result<(), String> {
+        if self.deferred_outbound.is_some() {
+            return Err("server-created object inside a compound commit".into());
+        }
+        let data_objects = Arc::clone(&self.data_objects);
+        let mut data = data_objects
+            .lock()
+            .map_err(|_| "data-object registration lock poisoned".to_string())?;
+        let id = data.next_server_id;
+        data.next_server_id = id
+            .checked_add(1)
+            .ok_or_else(|| "server-created Wayland object ids exhausted".to_string())?;
+        self.admit(id, object)?;
+        let mut created = wire::Builder::new();
+        created.u32(id);
+        let message = created.message(params, BUFFER_PARAMS_CREATED)?;
+        let sent = self
+            .outbound
+            .lock()
+            .map_err(|_| "Wayland outbound lock poisoned".to_string())?
+            .send(&message);
+        drop(data);
+        sent
+    }
+
+    /// The object bounds and registrations every new object takes, by
+    /// whichever side named it.
+    fn admit(&mut self, id: u32, object: Object) -> Result<(), String> {
         if self.objects.len() >= MAX_OBJECTS {
             return Err(format!("client exceeded the {MAX_OBJECTS}-object limit"));
         }
@@ -4575,6 +4681,10 @@ impl Client {
 
     fn advertise_globals(&mut self, registry: u32) -> Result<(), String> {
         for (name, interface, version) in PUBLIC_GLOBALS {
+            self.global(registry, name, interface, version)?;
+        }
+        if self.dmabuf.is_some() {
+            let (name, interface, version) = LINUX_DMABUF_GLOBAL;
             self.global(registry, name, interface, version)?;
         }
         if self.access == ClientAccess::Portal {
@@ -4644,6 +4754,25 @@ impl Client {
                 if self.access == ClientAccess::Portal && version == 2 =>
             {
                 self.create_portal_manager(id)
+            }
+            (GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1")
+                if self.dmabuf.is_some() && (1..=crate::dmabuf::VERSION).contains(&version) =>
+            {
+                self.insert(id, Object::LinuxDmabuf { version })?;
+                // Below version 4 the set is told at bind. A `format` event
+                // promises a layout of the driver's choosing, which td cannot
+                // read, so only version 3's `modifier` events carry it and a
+                // client below 3 is told none.
+                if version == LINUX_DMABUF_MODIFIER_SINCE {
+                    for (format, modifier) in crate::dmabuf::FORMATS {
+                        let mut event = wire::Builder::new();
+                        event.u32(format.value());
+                        event.u32((modifier >> 32) as u32);
+                        event.u32(*modifier as u32);
+                        self.send(id, LINUX_DMABUF_MODIFIER, event)?;
+                    }
+                }
+                Ok(())
             }
             _ => Err(format!(
                 "global {name} does not provide {interface} version {version}"
@@ -4726,6 +4855,214 @@ impl Client {
             self.send(id, 2, wire::Builder::new())?;
         }
         Ok(())
+    }
+
+    /// An event carrying a descriptor. Never deferred: only a request's
+    /// own answer sends one, and no compound commit is in progress then.
+    fn send_with_fd(
+        &mut self,
+        object: u32,
+        opcode: u16,
+        builder: wire::Builder,
+        fd: RawFd,
+    ) -> Result<(), String> {
+        if self.deferred_outbound.is_some() {
+            return Err("descriptor event inside a compound commit".into());
+        }
+        let message = builder.message(object, opcode)?;
+        self.outbound
+            .lock()
+            .map_err(|_| "Wayland outbound lock poisoned".to_string())?
+            .send_with_fd(&message, fd)
+    }
+
+    /// The whole default feedback, in the protocol's order: the format
+    /// table, the main device, one tranche of every format for the render
+    /// node, and `done`.
+    fn send_dmabuf_feedback(&mut self, feedback: u32) -> Result<(), String> {
+        let Some(dmabuf) = self.dmabuf.clone() else {
+            return Err("dmabuf feedback asked of a compositor naming no render node".into());
+        };
+        let mut table = wire::Builder::new();
+        table.u32(crate::dmabuf::TABLE_SIZE);
+        self.send_with_fd(
+            feedback,
+            FEEDBACK_FORMAT_TABLE,
+            table,
+            dmabuf.table().as_raw_fd(),
+        )?;
+        let device = dmabuf.device();
+        let mut main = wire::Builder::new();
+        main.array(&device)?;
+        self.send(feedback, FEEDBACK_MAIN_DEVICE, main)?;
+        let mut target = wire::Builder::new();
+        target.array(&device)?;
+        self.send(feedback, FEEDBACK_TRANCHE_TARGET_DEVICE, target)?;
+        let mut formats = wire::Builder::new();
+        formats.array(&crate::dmabuf::tranche_indices())?;
+        self.send(feedback, FEEDBACK_TRANCHE_FORMATS, formats)?;
+        let mut flags = wire::Builder::new();
+        flags.u32(0);
+        self.send(feedback, FEEDBACK_TRANCHE_FLAGS, flags)?;
+        self.send(feedback, FEEDBACK_TRANCHE_DONE, wire::Builder::new())?;
+        self.send(feedback, FEEDBACK_DONE, wire::Builder::new())
+    }
+
+    /// `zwp_linux_buffer_params_v1`, dispatched without cloning the object
+    /// so the plane it holds has one owner.
+    fn dispatch_dmabuf_params(
+        &mut self,
+        message: &wire::Message,
+        fds: &mut VecDeque<RawFd>,
+    ) -> Result<(), String> {
+        let params = message.object;
+        let Some(Object::DmabufParams(DmabufParams { version, used, .. })) =
+            self.objects.get(&params)
+        else {
+            return Err(format!("request for non-params object {params}"));
+        };
+        let (version, used) = (*version, *used);
+        let mut args = wire::Cursor::new(&message.payload);
+        match message.opcode {
+            0 => {
+                args.finish()?;
+                self.remove_object(params)
+            }
+            1 => {
+                let plane_idx = args.u32()?;
+                let offset = args.u32()?;
+                let stride = args.u32()?;
+                let modifier = (u64::from(args.u32()?) << 32) | u64::from(args.u32()?);
+                args.finish()?;
+                let fd = fds.pop_front().ok_or_else(|| {
+                    "zwp_linux_buffer_params_v1.add arrived without a descriptor".to_string()
+                })?;
+                // Owned before anything is checked, so a refusal closes it.
+                let fd = OwnedFd::from(sys::take_received(fd)?);
+                if used {
+                    return self.fail_protocol(
+                        BUFFER_PARAMS_ERROR_ALREADY_USED,
+                        "zwp_linux_buffer_params_v1 was already used",
+                    );
+                }
+                // Every format td advertises has one plane, so a params
+                // object holds at most one client descriptor.
+                if plane_idx != 0 {
+                    return self.fail_protocol(
+                        BUFFER_PARAMS_ERROR_PLANE_IDX,
+                        "zwp_linux_buffer_params_v1 plane index past the one plane td's formats have",
+                    );
+                }
+                let Some(Object::DmabufParams(state)) = self.objects.get_mut(&params) else {
+                    return Err(format!("request for non-params object {params}"));
+                };
+                if state.plane.is_some() {
+                    return self.fail_protocol(
+                        BUFFER_PARAMS_ERROR_PLANE_SET,
+                        "zwp_linux_buffer_params_v1 plane 0 was already added",
+                    );
+                }
+                state.plane = Some(Arc::new(crate::dmabuf::ParamsPlane::new(
+                    fd, offset, stride, modifier,
+                )));
+                Ok(())
+            }
+            2 => {
+                let width = args.i32()?;
+                let height = args.i32()?;
+                let format = args.u32()?;
+                let flags = args.u32()?;
+                args.finish()?;
+                self.create_dmabuf(params, None, (width, height), format, flags)
+            }
+            3 if version >= BUFFER_PARAMS_CREATE_IMMED_SINCE => {
+                let buffer = args.u32()?;
+                let width = args.i32()?;
+                let height = args.i32()?;
+                let format = args.u32()?;
+                let flags = args.u32()?;
+                args.finish()?;
+                self.create_dmabuf(params, Some(buffer), (width, height), format, flags)
+            }
+            _ => Err(format!(
+                "unsupported zwp_linux_buffer_params_v1 request {}",
+                message.opcode
+            )),
+        }
+    }
+
+    /// `create` (`immediate` none) or `create_immed`: the import is checked
+    /// before a buffer exists. A refusal the client could have avoided is
+    /// the protocol's error; one it could not is `failed` for `create` and
+    /// `invalid_wl_buffer` for `create_immed`.
+    fn create_dmabuf(
+        &mut self,
+        params: u32,
+        immediate: Option<u32>,
+        (width, height): (i32, i32),
+        format: u32,
+        flags: u32,
+    ) -> Result<(), String> {
+        let Some(Object::DmabufParams(state)) = self.objects.get_mut(&params) else {
+            return Err(format!("request for non-params object {params}"));
+        };
+        let used = std::mem::replace(&mut state.used, true);
+        let plane = state.plane.take();
+        if used {
+            return self.fail_protocol(
+                BUFFER_PARAMS_ERROR_ALREADY_USED,
+                "zwp_linux_buffer_params_v1 was already used",
+            );
+        }
+        let plane = match plane {
+            Some(plane) => Some(
+                Arc::try_unwrap(plane)
+                    .map_err(|_| "zwp_linux_buffer_params_v1 plane is shared".to_string())?,
+            ),
+            None => None,
+        };
+        #[cfg(test)]
+        let require_dma_buf = !self.test_dmabuf_files;
+        #[cfg(not(test))]
+        let require_dma_buf = true;
+        use crate::dmabuf::ImportRefusal;
+        let refusal =
+            match crate::dmabuf::import(plane, width, height, format, flags, require_dma_buf) {
+                Ok(buffer) => {
+                    let object = Object::Dmabuf(DmabufObject::new(buffer));
+                    return match immediate {
+                        Some(buffer) => self.insert(buffer, object),
+                        None => self.create_server_buffer(params, object),
+                    };
+                }
+                Err(refusal) => refusal,
+            };
+        let (code, error) = match refusal {
+            ImportRefusal::Failed => match immediate {
+                None => return self.send(params, BUFFER_PARAMS_FAILED, wire::Builder::new()),
+                Some(_) => (
+                    BUFFER_PARAMS_ERROR_INVALID_WL_BUFFER,
+                    "td cannot import that dmabuf",
+                ),
+            },
+            ImportRefusal::Incomplete => (
+                BUFFER_PARAMS_ERROR_INCOMPLETE,
+                "zwp_linux_buffer_params_v1 has no plane",
+            ),
+            ImportRefusal::InvalidFormat => (
+                BUFFER_PARAMS_ERROR_INVALID_FORMAT,
+                "dmabuf format and modifier were not advertised",
+            ),
+            ImportRefusal::InvalidDimensions => (
+                BUFFER_PARAMS_ERROR_INVALID_DIMENSIONS,
+                "dmabuf width and height must be positive",
+            ),
+            ImportRefusal::OutOfBounds => (
+                BUFFER_PARAMS_ERROR_OUT_OF_BOUNDS,
+                "dmabuf plane reaches past the dmabuf",
+            ),
+        };
+        self.fail_protocol(code, error)
     }
 
     fn create_pool(
@@ -6344,6 +6681,12 @@ impl Client {
         if matches!(self.objects.get(&message.object), Some(Object::Region(_))) {
             return self.dispatch_region(&message);
         }
+        if matches!(
+            self.objects.get(&message.object),
+            Some(Object::DmabufParams(_))
+        ) {
+            return self.dispatch_dmabuf_params(&message, fds);
+        }
         let data_offer = if message.object >= WL_SERVER_ID_START {
             self.data_objects
                 .lock()
@@ -6495,6 +6838,61 @@ impl Client {
                     self.remove_object(message.object)
                 }
                 _ => Err(format!("unsupported wl_buffer request {}", message.opcode)),
+            },
+            Object::LinuxDmabuf { version } => match message.opcode {
+                0 => {
+                    args.finish()?;
+                    self.remove_object(message.object)
+                }
+                1 => {
+                    let params = args.u32()?;
+                    args.finish()?;
+                    self.insert(
+                        params,
+                        Object::DmabufParams(DmabufParams {
+                            version,
+                            used: false,
+                            plane: None,
+                        }),
+                    )
+                }
+                2 if version >= LINUX_DMABUF_FEEDBACK_SINCE => {
+                    let feedback = args.u32()?;
+                    args.finish()?;
+                    self.insert(feedback, Object::DmabufFeedback)?;
+                    self.send_dmabuf_feedback(feedback)
+                }
+                // A surface's feedback is the default one until a plane can
+                // take the surface's buffer.
+                3 if version >= LINUX_DMABUF_FEEDBACK_SINCE => {
+                    let feedback = args.u32()?;
+                    let surface = args.u32()?;
+                    args.finish()?;
+                    if !matches!(self.objects.get(&surface), Some(Object::Surface(_))) {
+                        return Err(format!(
+                            "zwp_linux_dmabuf_v1 surface feedback names non-surface {surface}"
+                        ));
+                    }
+                    self.insert(feedback, Object::DmabufFeedback)?;
+                    self.send_dmabuf_feedback(feedback)
+                }
+                _ => Err(format!(
+                    "unsupported zwp_linux_dmabuf_v1 request {}",
+                    message.opcode
+                )),
+            },
+            Object::DmabufParams(_) => {
+                Err("zwp_linux_buffer_params_v1 dispatch bypassed its own path".into())
+            }
+            Object::DmabufFeedback => match message.opcode {
+                0 => {
+                    args.finish()?;
+                    self.remove_object(message.object)
+                }
+                _ => Err(format!(
+                    "unsupported zwp_linux_dmabuf_feedback_v1 request {}",
+                    message.opcode
+                )),
             },
             Object::Surface(mut state) => match message.opcode {
                 0 => {
@@ -25969,5 +26367,552 @@ mod tests {
         assert_eq!(pointer_fixed(-9).unwrap(), -9 * 256);
         assert!(pointer_fixed(i32::MAX).is_err());
         assert!(pointer_fixed(i32::MIN).is_err());
+    }
+
+    use crate::buffer::DRM_FORMAT_MOD_LINEAR;
+
+    /// `226:129`, a render node no machine need have at that minor.
+    const RENDER_NODE: u64 = (226 << 8) | 129;
+    const XRGB: u32 = crate::output::DRM_FORMAT_XRGB8888.value();
+    const ARGB: u32 = crate::output::DRM_FORMAT_ARGB8888.value();
+
+    fn tell_dmabuf(client: &mut Client) {
+        client.dmabuf = Some(Arc::new(crate::dmabuf::Feedback::new(RENDER_NODE).unwrap()));
+    }
+
+    fn bind_dmabuf(client: &mut Client, id: u32, version: u32) -> Result<(), String> {
+        client.bind_global(GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", version, id)
+    }
+
+    fn create_params(client: &mut Client, dmabuf: u32, params: u32) -> Result<(), String> {
+        let mut body = wire::Builder::new();
+        body.u32(params);
+        client.dispatch(request(dmabuf, 1, body).unwrap(), &mut VecDeque::new())
+    }
+
+    fn add_plane(
+        client: &mut Client,
+        params: u32,
+        fd: OwnedFd,
+        (plane, offset, stride): (u32, u32, u32),
+        modifier: u64,
+    ) -> Result<(), String> {
+        let mut body = wire::Builder::new();
+        body.u32(plane);
+        body.u32(offset);
+        body.u32(stride);
+        body.u32((modifier >> 32) as u32);
+        body.u32(modifier as u32);
+        let mut fds = VecDeque::from([fd.into_raw_fd()]);
+        let result = client.dispatch(request(params, 1, body).unwrap(), &mut fds);
+        assert!(fds.is_empty(), "add left its descriptor queued");
+        result
+    }
+
+    /// `create` (no `immediate`) or `create_immed`.
+    fn create_buffer(
+        client: &mut Client,
+        params: u32,
+        immediate: Option<u32>,
+        (width, height): (i32, i32),
+        format: u32,
+        flags: u32,
+    ) -> Result<(), String> {
+        let mut body = wire::Builder::new();
+        if let Some(buffer) = immediate {
+            body.u32(buffer);
+        }
+        body.i32(width);
+        body.i32(height);
+        body.u32(format);
+        body.u32(flags);
+        let opcode = if immediate.is_some() { 3 } else { 2 };
+        client.dispatch(request(params, opcode, body).unwrap(), &mut VecDeque::new())
+    }
+
+    /// A regular file of `bytes`, standing in for a dmabuf's memory.
+    fn plane_file(bytes: &[u8]) -> OwnedFd {
+        let dir = crate::temp_dir::TempDir::new("td-dmabuf-import").unwrap();
+        let path = dir.path().join("plane");
+        fs::write(&path, bytes).unwrap();
+        OwnedFd::from(File::open(&path).unwrap())
+    }
+
+    /// The globals a client's registry is told, as (name, interface,
+    /// version).
+    fn advertised_globals(client: &mut Client, peer: &mut UnixStream) -> Vec<(u32, String, u32)> {
+        client.advertise_globals(2).unwrap();
+        drain_messages(peer)
+            .iter()
+            .map(|message| {
+                let mut payload = wire::Cursor::new(&message.payload);
+                let global = (
+                    payload.u32().unwrap(),
+                    payload.string().unwrap(),
+                    payload.u32().unwrap(),
+                );
+                payload.finish().unwrap();
+                global
+            })
+            .collect()
+    }
+
+    /// `zwp_linux_dmabuf_v1` is offered only to a client of a compositor
+    /// naming a render node, after the other globals and before the
+    /// portal's own, and binds only then.
+    #[test]
+    fn dmabuf_is_advertised_only_with_a_render_node() {
+        let (mut client, mut peer, runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("dmabuf-advertised");
+        let without = advertised_globals(&mut client, &mut peer);
+        assert_eq!(without.len(), GLOBAL_COUNT);
+        assert!(without
+            .iter()
+            .all(|global| global.1 != "zwp_linux_dmabuf_v1"));
+        assert!(bind_dmabuf(&mut client, 50, 4).is_err());
+
+        tell_dmabuf(&mut client);
+        let with = advertised_globals(&mut client, &mut peer);
+        assert_eq!(with.len(), GLOBAL_COUNT + 1);
+        assert_eq!(&with[..GLOBAL_COUNT], &without[..]);
+        assert_eq!(
+            with.last().unwrap(),
+            &(GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1".to_string(), 4)
+        );
+        assert!(bind_dmabuf(&mut client, 50, 5).is_err());
+        bind_dmabuf(&mut client, 50, 4).unwrap();
+        assert!(matches!(
+            client.objects.get(&50),
+            Some(Object::LinuxDmabuf { version: 4 })
+        ));
+
+        // The runtime's feedback is what a new client is told.
+        let (server, mut portal_peer) = UnixStream::pair().unwrap();
+        runtime
+            .lock()
+            .unwrap()
+            .set_dmabuf_feedback(client.dmabuf.clone());
+        let mut portal =
+            Client::new_portal(89, server, Arc::clone(&runtime), test_keymap()).unwrap();
+        let private = advertised_globals(&mut portal, &mut portal_peer);
+        assert_eq!(private.len(), PRIVATE_GLOBAL_COUNT + 1);
+        assert_eq!(private[GLOBAL_COUNT].1, "zwp_linux_dmabuf_v1");
+        assert_eq!(private[GLOBAL_COUNT + 1].1, "td_portal_manager_v1");
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// Version 4's feedback, default and per surface: the sealed read-only
+    /// format table, the render node as main device and as the one
+    /// tranche's target, every table index, no flags, and the two `done`s.
+    #[test]
+    fn dmabuf_feedback_names_the_render_node_and_the_format_table() {
+        let (mut client, peer, _runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("dmabuf-feedback");
+        tell_dmabuf(&mut client);
+        bind_dmabuf(&mut client, 50, 4).unwrap();
+        let mut device = Vec::new();
+        device.extend_from_slice(&RENDER_NODE.to_ne_bytes());
+        let mut indices = Vec::new();
+        indices.extend_from_slice(&0u16.to_ne_bytes());
+        indices.extend_from_slice(&1u16.to_ne_bytes());
+        for (opcode, extra) in [(2u16, None), (3, Some(5u32))] {
+            let feedback = 51 + u32::from(opcode);
+            let mut body = wire::Builder::new();
+            body.u32(feedback);
+            if let Some(surface) = extra {
+                body.u32(surface);
+            }
+            client
+                .dispatch(request(50, opcode, body).unwrap(), &mut VecDeque::new())
+                .unwrap();
+            assert!(matches!(
+                client.objects.get(&feedback),
+                Some(Object::DmabufFeedback)
+            ));
+            let mut bytes = Vec::new();
+            let mut fds = Vec::new();
+            let mut messages = Vec::new();
+            let mut scratch = [0u8; 4096];
+            while messages.len() < 7 {
+                let received = sys::recv_with_fds(&peer, &mut scratch).unwrap();
+                assert_ne!(received.count, 0);
+                bytes.extend_from_slice(&scratch[..received.count]);
+                fds.extend(received.fds);
+                while let Some(message) = wire::take(&mut bytes).unwrap() {
+                    messages.push(message);
+                }
+            }
+            assert!(messages.iter().all(|message| message.object == feedback));
+            assert_eq!(
+                messages.iter().map(|m| m.opcode).collect::<Vec<u16>>(),
+                vec![
+                    FEEDBACK_FORMAT_TABLE,
+                    FEEDBACK_MAIN_DEVICE,
+                    FEEDBACK_TRANCHE_TARGET_DEVICE,
+                    FEEDBACK_TRANCHE_FORMATS,
+                    FEEDBACK_TRANCHE_FLAGS,
+                    FEEDBACK_TRANCHE_DONE,
+                    FEEDBACK_DONE,
+                ]
+            );
+            let mut size = wire::Cursor::new(&messages[0].payload);
+            assert_eq!(size.u32().unwrap(), 32);
+            size.finish().unwrap();
+            let array = |message: &wire::Message| {
+                let mut payload = wire::Cursor::new(&message.payload);
+                let length = payload.u32().unwrap() as usize;
+                message.payload[4..4 + length].to_vec()
+            };
+            assert_eq!(array(&messages[1]), device);
+            assert_eq!(array(&messages[2]), device);
+            assert_eq!(array(&messages[3]), indices);
+            let mut flags = wire::Cursor::new(&messages[4].payload);
+            assert_eq!(flags.u32().unwrap(), 0);
+            flags.finish().unwrap();
+            assert!(messages[5].payload.is_empty() && messages[6].payload.is_empty());
+
+            // The table: XRGB8888 then ARGB8888, each LINEAR, in a
+            // descriptor the client can neither write nor resize.
+            assert_eq!(fds.len(), 1);
+            let table = sys::take_received(fds[0]).unwrap();
+            let mut contents = [0u8; 32];
+            table.read_exact_at(&mut contents, 0).unwrap();
+            let mut expected = Vec::new();
+            for format in [XRGB, ARGB] {
+                expected.extend_from_slice(&format.to_ne_bytes());
+                expected.extend_from_slice(&[0; 4]);
+                expected.extend_from_slice(&0u64.to_ne_bytes());
+            }
+            assert_eq!(contents.to_vec(), expected);
+            assert_eq!(table.metadata().unwrap().len(), 32);
+            assert!(table.write_all_at(&[1], 0).is_err());
+            assert!(table.set_len(0).is_err());
+            let reopened = OpenOptions::new()
+                .write(true)
+                .open(format!("/proc/self/fd/{}", table.as_raw_fd()))
+                .unwrap();
+            assert!(reopened.write_all_at(&[1], 0).is_err());
+        }
+        // Surface feedback names a surface: object 20 is the fixture's
+        // wl_subcompositor, and no feedback object is made for it.
+        assert!(matches!(
+            client.objects.get(&20),
+            Some(Object::Subcompositor)
+        ));
+        let mut body = wire::Builder::new();
+        body.u32(60);
+        body.u32(20);
+        assert!(client
+            .dispatch(request(50, 3, body).unwrap(), &mut VecDeque::new())
+            .is_err());
+        assert!(!client.objects.contains_key(&60));
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// Below version 4 the set is told at bind: version 3 as `modifier`
+    /// events for exactly the advertised pairs, below 3 not at all, since
+    /// a bare `format` promises a layout td cannot read. Neither may ask
+    /// for feedback.
+    #[test]
+    fn older_dmabuf_clients_are_told_the_pairs_as_modifiers() {
+        let (mut client, mut peer, _runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("dmabuf-v3");
+        tell_dmabuf(&mut client);
+        bind_dmabuf(&mut client, 50, 3).unwrap();
+        let modifiers = drain_messages(&mut peer);
+        assert_eq!(modifiers.len(), 2);
+        for (message, format) in modifiers.iter().zip([XRGB, ARGB]) {
+            assert_eq!(
+                (message.object, message.opcode),
+                (50, LINUX_DMABUF_MODIFIER)
+            );
+            let mut payload = wire::Cursor::new(&message.payload);
+            assert_eq!(payload.u32().unwrap(), format);
+            assert_eq!((payload.u32().unwrap(), payload.u32().unwrap()), (0, 0));
+            payload.finish().unwrap();
+        }
+        let mut body = wire::Builder::new();
+        body.u32(51);
+        assert!(client
+            .dispatch(request(50, 2, body).unwrap(), &mut VecDeque::new())
+            .is_err());
+        for version in [1, 2] {
+            let id = 52 + version;
+            bind_dmabuf(&mut client, id, version).unwrap();
+            assert!(drain_messages(&mut peer).is_empty());
+        }
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// The protocol's own error for each mistake, raised on the params
+    /// object; a refused `add` closes the descriptor it carried.
+    #[test]
+    fn every_params_mistake_is_its_protocol_error() {
+        let fixture = || {
+            let (mut client, peer, runtime, framebuffer_path, pool_path) =
+                subsurface_fixture("dmabuf-errors");
+            tell_dmabuf(&mut client);
+            client.test_dmabuf_files = true;
+            bind_dmabuf(&mut client, 50, 4).unwrap();
+            create_params(&mut client, 50, 51).unwrap();
+            fs::remove_file(pool_path).unwrap();
+            fs::remove_file(framebuffer_path).unwrap();
+            (client, peer, runtime)
+        };
+        let good = || plane_file(&[0u8; 16]);
+        let linear = DRM_FORMAT_MOD_LINEAR;
+        let refused = |client: &Client, result: Result<(), String>, code: u32| {
+            assert!(result.is_err());
+            assert_eq!(client.protocol_error_code, code);
+        };
+
+        // plane_idx: every advertised format has one plane.
+        for plane in [1, 3, 4] {
+            let (mut client, _peer, _runtime) = fixture();
+            let (kept, sent) = UnixStream::pair().unwrap();
+            let result = add_plane(&mut client, 51, OwnedFd::from(sent), (plane, 0, 8), linear);
+            refused(&client, result, BUFFER_PARAMS_ERROR_PLANE_IDX);
+            kept.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            assert_eq!(
+                (&kept).read(&mut [0u8; 1]).unwrap(),
+                0,
+                "kept the descriptor"
+            );
+        }
+        // A refused add's descriptor, closed: the kept end reads EOF.
+        let closed = |kept: UnixStream| {
+            kept.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            assert_eq!(
+                (&kept).read(&mut [0u8; 1]).unwrap(),
+                0,
+                "kept the descriptor"
+            );
+        };
+        // plane_set.
+        let (mut client, _peer, _runtime) = fixture();
+        add_plane(&mut client, 51, good(), (0, 0, 8), linear).unwrap();
+        let (kept, sent) = UnixStream::pair().unwrap();
+        let result = add_plane(&mut client, 51, OwnedFd::from(sent), (0, 0, 8), linear);
+        refused(&client, result, BUFFER_PARAMS_ERROR_PLANE_SET);
+        closed(kept);
+        // incomplete.
+        let (mut client, _peer, _runtime) = fixture();
+        let result = create_buffer(&mut client, 51, Some(60), (2, 2), XRGB, 0);
+        refused(&client, result, BUFFER_PARAMS_ERROR_INCOMPLETE);
+        // already_used: a second create, and an add after one.
+        let (mut client, mut peer, _runtime) = fixture();
+        add_plane(&mut client, 51, good(), (0, 0, 8), linear).unwrap();
+        create_buffer(&mut client, 51, None, (2, 2), XRGB, 0).unwrap();
+        let _ = drain_messages(&mut peer);
+        let result = create_buffer(&mut client, 51, None, (2, 2), XRGB, 0);
+        refused(&client, result, BUFFER_PARAMS_ERROR_ALREADY_USED);
+        let (mut client, _peer, _runtime) = fixture();
+        add_plane(&mut client, 51, good(), (0, 0, 8), linear).unwrap();
+        create_buffer(&mut client, 51, Some(60), (2, 2), XRGB, 0).unwrap();
+        let (kept, sent) = UnixStream::pair().unwrap();
+        let result = add_plane(&mut client, 51, OwnedFd::from(sent), (0, 0, 8), linear);
+        refused(&client, result, BUFFER_PARAMS_ERROR_ALREADY_USED);
+        closed(kept);
+        // invalid_format: an unadvertised format, and a tiled modifier.
+        for (format, modifier) in [(0x3231_4752, linear), (XRGB, 1 << 56 | 1), (XRGB, u64::MAX)] {
+            let (mut client, _peer, _runtime) = fixture();
+            add_plane(&mut client, 51, good(), (0, 0, 8), modifier).unwrap();
+            let result = create_buffer(&mut client, 51, Some(60), (2, 2), format, 0);
+            refused(&client, result, BUFFER_PARAMS_ERROR_INVALID_FORMAT);
+        }
+        // invalid_dimensions.
+        for size in [(0, 2), (2, 0), (-1, 2)] {
+            let (mut client, _peer, _runtime) = fixture();
+            add_plane(&mut client, 51, good(), (0, 0, 8), linear).unwrap();
+            let result = create_buffer(&mut client, 51, Some(60), size, XRGB, 0);
+            refused(&client, result, BUFFER_PARAMS_ERROR_INVALID_DIMENSIONS);
+        }
+        // out_of_bounds: an offset, rows past the end, and a buffer bigger
+        // than its dmabuf.
+        for ((offset, stride), size) in [((4, 8), (2, 2)), ((0, 12), (2, 2)), ((0, 8), (2, 3))] {
+            let (mut client, _peer, _runtime) = fixture();
+            add_plane(&mut client, 51, good(), (0, offset, stride), linear).unwrap();
+            let result = create_buffer(&mut client, 51, Some(60), size, XRGB, 0);
+            refused(&client, result, BUFFER_PARAMS_ERROR_OUT_OF_BOUNDS);
+        }
+        // invalid_wl_buffer: what `create` would answer with `failed` -
+        // flags, a stride narrower than a row, a dimension past td's limit.
+        for ((stride, size), flags) in [((8, (2, 2)), 1), ((4, (2, 2)), 0), ((8, (16_385, 1)), 0)] {
+            let (mut client, _peer, _runtime) = fixture();
+            add_plane(&mut client, 51, good(), (0, 0, stride), linear).unwrap();
+            let result = create_buffer(&mut client, 51, Some(60), size, XRGB, flags);
+            refused(&client, result, BUFFER_PARAMS_ERROR_INVALID_WL_BUFFER);
+            assert!(!client.objects.contains_key(&60));
+        }
+    }
+
+    /// A memfd, or any file, where a dmabuf belongs is refused at import:
+    /// `create` answers `failed` and makes no buffer, `create_immed` is
+    /// `invalid_wl_buffer`. Nothing but the dma-buf test refuses them.
+    #[test]
+    fn a_memfd_offered_as_a_dmabuf_is_refused_at_import() {
+        for immediate in [None, Some(60)] {
+            let (mut client, mut peer, _runtime, framebuffer_path, pool_path) =
+                subsurface_fixture("dmabuf-memfd");
+            tell_dmabuf(&mut client);
+            bind_dmabuf(&mut client, 50, 4).unwrap();
+            for (params, fd) in [
+                (51, OwnedFd::from(crate::copier::destination(2, 2).unwrap())),
+                (52, plane_file(&[0u8; 16])),
+            ] {
+                create_params(&mut client, 50, params).unwrap();
+                add_plane(&mut client, params, fd, (0, 0, 8), DRM_FORMAT_MOD_LINEAR).unwrap();
+                let objects = client.objects.len();
+                let result = create_buffer(&mut client, params, immediate, (2, 2), XRGB, 0);
+                match immediate {
+                    None => {
+                        result.unwrap();
+                        let events = drain_messages(&mut peer);
+                        assert_eq!(events.len(), 1);
+                        assert_eq!(
+                            (events[0].object, events[0].opcode),
+                            (params, BUFFER_PARAMS_FAILED)
+                        );
+                        assert_eq!(client.objects.len(), objects);
+                    }
+                    Some(_) => {
+                        assert!(result.is_err());
+                        assert_eq!(
+                            client.protocol_error_code,
+                            BUFFER_PARAMS_ERROR_INVALID_WL_BUFFER
+                        );
+                        assert!(!client.objects.contains_key(&60));
+                    }
+                }
+            }
+            fs::remove_file(pool_path).unwrap();
+            fs::remove_file(framebuffer_path).unwrap();
+        }
+    }
+
+    /// `create` makes the buffer under a server-created id and says so;
+    /// `create_immed` makes it under the client's and says nothing. The
+    /// params object holds its plane's descriptor until a create takes it
+    /// or the object goes.
+    #[test]
+    fn create_and_create_immed_make_dmabuf_buffers() {
+        let (mut client, mut peer, _runtime, framebuffer_path, pool_path) =
+            subsurface_fixture("dmabuf-create");
+        tell_dmabuf(&mut client);
+        client.test_dmabuf_files = true;
+        bind_dmabuf(&mut client, 50, 4).unwrap();
+        create_params(&mut client, 50, 51).unwrap();
+        add_plane(
+            &mut client,
+            51,
+            plane_file(&[0u8; 64]),
+            (0, 16, 8),
+            DRM_FORMAT_MOD_LINEAR,
+        )
+        .unwrap();
+        create_buffer(&mut client, 51, None, (2, 3), ARGB, 0).unwrap();
+        let events = drain_messages(&mut peer);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (events[0].object, events[0].opcode),
+            (51, BUFFER_PARAMS_CREATED)
+        );
+        let mut payload = wire::Cursor::new(&events[0].payload);
+        let created = payload.u32().unwrap();
+        payload.finish().unwrap();
+        assert!(created >= WL_SERVER_ID_START);
+        let Some(Object::Dmabuf(buffer)) = client.objects.get(&created) else {
+            panic!("no dmabuf at {created}");
+        };
+        assert_eq!((buffer.buffer.width(), buffer.buffer.height()), (2, 3));
+        assert_eq!(buffer.buffer.charge(), BufferCharge::dmabuf(64));
+        assert!(client.buffers.lock().unwrap().contains_key(&created));
+        // Its destroy retires it without a delete_id, as the core does.
+        client
+            .dispatch(
+                request(created, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert!(!client.objects.contains_key(&created));
+        assert!(drain_messages(&mut peer).is_empty());
+
+        create_params(&mut client, 50, 52).unwrap();
+        add_plane(
+            &mut client,
+            52,
+            plane_file(&[0u8; 16]),
+            (0, 0, 8),
+            DRM_FORMAT_MOD_LINEAR,
+        )
+        .unwrap();
+        create_buffer(&mut client, 52, Some(60), (2, 2), XRGB, 0).unwrap();
+        assert!(drain_messages(&mut peer).is_empty());
+        assert!(matches!(client.objects.get(&60), Some(Object::Dmabuf(_))));
+
+        // A destroyed params object closes the descriptor it held.
+        create_params(&mut client, 50, 53).unwrap();
+        let (kept, sent) = UnixStream::pair().unwrap();
+        add_plane(
+            &mut client,
+            53,
+            OwnedFd::from(sent),
+            (0, 0, 8),
+            DRM_FORMAT_MOD_LINEAR,
+        )
+        .unwrap();
+        kept.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        assert!((&kept).read(&mut [0u8; 1]).is_err(), "closed while held");
+        client
+            .dispatch(
+                request(53, 0, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            (&kept).read(&mut [0u8; 1]).unwrap(),
+            0,
+            "kept after destroy"
+        );
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    /// A buffer made through the protocol is attached, committed and
+    /// composited through the copy path like any other dmabuf.
+    #[test]
+    fn an_imported_dmabuf_is_composited_through_the_copy_path() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("dmabuf-imported", 4096);
+        tell_dmabuf(&mut client);
+        client.test_dmabuf_files = true;
+        bind_dmabuf(&mut client, 50, 4).unwrap();
+        create_params(&mut client, 50, 51).unwrap();
+        let image = pixels(7, 4);
+        add_plane(
+            &mut client,
+            51,
+            plane_file(&image),
+            (0, 0, 8),
+            DRM_FORMAT_MOD_LINEAR,
+        )
+        .unwrap();
+        create_buffer(&mut client, 51, Some(61), (2, 2), XRGB, 0).unwrap();
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        let mut copier = crate::copier::FileCopier::default();
+        assert_eq!(copy_turn(&runtime, &mut copier), Turn::Copied);
+        assert_eq!(
+            runtime.lock().unwrap().surface_bytes(CHILD),
+            Some(image.as_slice())
+        );
+        drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
     }
 }

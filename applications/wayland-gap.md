@@ -3,16 +3,19 @@
 One part of `APPLICATIONS.md`, which holds the model, premises and
 trust boundary and lists every part; read it first.
 
-The compositor advertises exactly ten globals: `wl_compositor` v4,
+The compositor always advertises exactly ten globals: `wl_compositor` v4,
 `wl_subcompositor` v1, `wl_shm` v1, `wl_output` v4, `xdg_wm_base` **v1**,
 `zxdg_decoration_manager_v1` v1, `wl_data_device_manager` v3,
 `zxdg_exporter_v2` v1, `zxdg_importer_v2` v1,
-`wl_seat` v7.
+`wl_seat` v7. An eleventh, `zwp_linux_dmabuf_v1` v4, follows them only
+while the compositor names a render node: the driven card's, or vgem's
+in a test boot (`td-compositor/DESIGN.md`, "A dmabuf is imported").
 
 `the_registry_advertises_exactly_the_globals_td_serves` pins the name,
-order and version of each against `advertise_globals`, so the next
-change to the list reds a test in the crate rather than silently
-falsifying this paragraph.
+order and version of each of the ten against `advertise_globals`, and
+`dmabuf_is_advertised_only_with_a_render_node` the eleventh's condition,
+so the next change to the list reds a test in the crate rather than
+silently falsifying this paragraph.
 
 Three facts the obvious assumptions miss, all checked in
 `td-compositor/src/server.rs`:
@@ -124,7 +127,7 @@ decrements by them; a tile ignores them.
 | `zwp_relative_pointer_v1` + `pointer_constraints_v1` | absent | app-specific | 2,500–4,000 |
 | `zwp_text_input_v3` / `input_method_v2` | absent | **R** until an IME exists | 3,000–5,000 each |
 | `wp_fractional_scale_v1`, `wp_presentation` | absent | **R** at scale 1 | — |
-| `zwp_linux_dmabuf_v1` v4 | absent | **U** for GPU clients | `applications/hardware-rendering.md`, "Accepting GPU buffers" |
+| `zwp_linux_dmabuf_v1` v4 | **part** | **U** for GPU clients | Advertised only while the compositor names a render node; linear `XRGB8888`/`ARGB8888` imported and composited on the CPU. GPU clients also need the render-node grant (`applications/hardware-rendering.md`, "Accepting GPU buffers") |
 | `linux-drm-syncobj` explicit sync | absent | **R** | clients use implicit sync |
 | touch, layer shell, output hotplug, Xwayland | absent | **R** | — |
 
@@ -133,9 +136,9 @@ cosmetic, **R** refused.
 
 **dmabuf is advertised only for what td can composite.** Advertising it
 and rejecting every useful format is worse than letting clients pick the
-shm fallback immediately. So nothing is advertised until the CPU
-composition path exists, and then only formats and modifiers some path
-can composite (`applications/hardware-rendering.md`).
+shm fallback immediately. So only formats and modifiers the CPU
+composition path reads are advertised, today `XRGB8888` and `ARGB8888`
+with `LINEAR` (`applications/hardware-rendering.md`).
 
 ## Software rendering
 

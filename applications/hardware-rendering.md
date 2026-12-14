@@ -469,6 +469,10 @@ the machine cannot honour is therefore not a launch failure.
 
 The grant gives exactly one device node: that card's render node. It
 never gives `card*`, `/dev/kfd`, `/dev/udmabuf` or another GPU.
+Every client's dmabuf feedback names that node's `dev_t` ("Accepting GPU
+buffers"), grant or not: a number grants nothing, and a launch without
+the grant has no render node in its `/dev`, so its driver's open fails
+and it stays in the software profile.
 
 - **Ownership.** td-seatd assigns the render node to `root:td-render`,
   mode 0660, and leaves every other render node root's. An application
@@ -528,8 +532,21 @@ Firefox binds `min(advertised, 4)` and ignores the global below version
 3. Mesa learns the render node only from version 4's `main_device` or
 from the legacy `wl_drm`, which td never advertises.
 
-- The default feedback's `main_device` is the render node's `dev_t`. Its
-  format table is a sealed, read-only memfd.
+- **What is named.** The global is advertised only when the driven card
+  (td-seatd's selected card, the one the KMS backend opens) has a render
+  node. The default feedback's `main_device`, and its tranche's
+  `tranche_target_device`, are that render node's `dev_t`, found in sysfs
+  beside the card and never assumed to be `renderD128`. The compositor
+  names the node and never opens it. The primary node is never named.
+  With no render node (simpledrm, fbdev with no card, headless) the global
+  is not advertised and clients use shm.
+- **The test mode.** A boot whose kernel command line carries both
+  `td.autotest=1` and `td.vgem-dmabuf=1` names vgem's render node
+  instead, found by name and never opened, so a QEMU check can run
+  without a GPU ("Kernel", "Testing"). The compositor reads the command
+  line once at start; either word alone is a normal boot.
+- The format table is a sealed, read-only memfd: sealed against
+  shrinking, growing and writing, and sent as a read-only descriptor.
 - Its tranches list exactly what td can composite. Advertising a format
   and failing to composite it is never acceptable
   ("The software-phase seams").
@@ -538,11 +555,13 @@ from the legacy `wl_drm`, which td never advertises.
   - `td-gpu` adds the GFX11 tiled modifiers it can sample, intersected
     with the primary plane's `IN_FORMATS`.
   - `NV12` is added when a path can convert it.
-- A client bound below version 4 receives the same set as version 3's
-  `format` and `modifier` events.
+- A client bound at version 3 receives the same set as `modifier` events.
+  One bound below 3 receives none, since a bare `format` event promises a
+  layout of the driver's choosing, which td cannot read.
 - When the composable set shrinks (`td-gpu` disabled), the compositor
   re-sends feedback with the reduced tranches ("td-gpu", "Failure").
-- Per-surface feedback adds a scanout tranche for a plane candidate.
+- Per-surface feedback answers the default tranche, and adds a scanout
+  tranche for a plane candidate once planes take client buffers.
 - `wp_viewporter` is not advertised in this plan. Firefox's
   `WEBRENDER_COMPOSITOR` needs it, so Firefox composites each window
   into one buffer. One buffer per window is what direct scanout wants.
@@ -554,11 +573,20 @@ from the legacy `wl_drm`, which td never advertises.
 exists:
 
 - each file descriptor must be a dma-buf, not merely a mappable file. A
-  truncatable memfd would let a client fault its reader;
+  truncatable memfd would let a client fault its reader. The test is the
+  descriptor's filesystem type (`fstatfs`), which only a dma-buf has and
+  which asking cannot change;
 - plane count, offsets, strides and sizes are checked against each
-  dmabuf's size;
+  dmabuf's size, measured with `lseek`. Every advertised format has one
+  plane, so a params object holds one descriptor;
 - the format and modifier are checked against the advertised table;
 - dimensions are checked against the surface budgets.
+
+A mistake the client could have avoided is the protocol's error; a
+refusal it could not predict (not a dma-buf, flags, td's limits, a
+stride narrower than a row) is
+`failed` for `create` and `invalid_wl_buffer` for `create_immed`
+(`td-compositor/DESIGN.md`, "A dmabuf is imported").
 
 The buffer becomes `SurfaceBuffer::Dmabuf { planes, fourcc, modifier,
 fences }`, where `fences` is the sync file pending for its latest commit.
@@ -680,7 +708,8 @@ The compositor's syscall roster gains:
 
 - `poll`, for the fence-waiter thread;
 - `memfd_create`, with `fcntl`'s `F_ADD_SEALS`, for the sealed
-  feedback format table and the copy helper's destination.
+  feedback format table and the copy helper's destination;
+- a second reader of its `fstatfs`: the import's dma-buf test.
 
 Each lands with the increment that first uses it.
 
@@ -970,8 +999,9 @@ firmware is pinned.
     machine with no other card, which still falls back to fbdev. The
     render minor is never assumed to be 128.
 - **Test nodes stay root's.** Both test nodes stay `root:root` 0600,
-  td-seatd grants them to no one, and only the privileged test harness
-  opens them.
+  td-seatd grants them to no one, and only the privileged test harness,
+  as root, opens them. In a test boot the compositor names vgem's render
+  node as `main_device` ("Accepting GPU buffers") and never opens it.
 - **New, if admitted.** `CGROUP_DMEM` would be a new enable, if its
   evaluation admits it ("Device memory").
 
@@ -981,7 +1011,8 @@ QEMU runs without VirGL, so no GPU-rendering claim rests on QEMU.
 
 - **QEMU.** A test client allocates linear dmabufs through `udmabuf` and
   exercises the protocol, fences, pending commits, leases, the copy
-  helper and the device ceilings in the boot check. Hostile variants:
+  helper and the device ceilings in the boot check, a test boot in which
+  the compositor names vgem's render node. Hostile variants:
   - offer a memfd where a dmabuf belongs;
   - attach a vgem fence that never signals;
   - render again after commit.

@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 
 // The message headers, ancillary parser and retry loops, one file with
@@ -27,21 +28,31 @@ const SYS_CLOCK_GETTIME: usize = 228;
 const SYS_MEMFD_CREATE: usize = 319;
 const CLOCK_MONOTONIC: i32 = 1;
 
-/// The copy helper's destination (`copier.rs`): a memfd that closes on
-/// exec and admits seals, named for the helper it is handed to.
+/// The copy helper's destination (`copier.rs`) and the dmabuf feedback's
+/// format table (`dmabuf.rs`): memfds that close on exec and admit seals,
+/// each with its own fixed name.
 const MFD_CLOEXEC: usize = 0x1;
 const MFD_ALLOW_SEALING: usize = 0x2;
-/// Never executable, and sealed so: the destination holds pixels.
+/// Never executable, and sealed so: both hold data.
 const MFD_NOEXEC_SEAL: usize = 0x8;
 const MEMFD_NAME: &[u8] = b"td-dmabuf-copy\0";
-/// `fcntl(2)`'s `F_ADD_SEALS`, admitted with one seal set only: no
-/// shrinking, no growing, no further seals. Not against writing, which the
-/// helper's copy is.
+const TABLE_MEMFD_NAME: &[u8] = b"td-dmabuf-formats\0";
+/// `fcntl(2)`'s `F_ADD_SEALS`, admitted with two seal sets only. The
+/// destination's: no shrinking, no growing, no further seals, and not
+/// against writing, which the helper's copy is. The format table's: those
+/// and writing, added once td has written it, so every client reads the
+/// same table.
 const F_ADD_SEALS: usize = 1033;
 const F_SEAL_SEAL: usize = 0x1;
 const F_SEAL_SHRINK: usize = 0x2;
 const F_SEAL_GROW: usize = 0x4;
+const F_SEAL_WRITE: usize = 0x8;
 const SIZE_SEALS: usize = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+const TABLE_SEALS: usize = SIZE_SEALS | F_SEAL_WRITE;
+
+/// `DMA_BUF_MAGIC`, the `f_type` of the pseudo filesystem every dma-buf's
+/// file lives on and nothing else does.
+const DMA_BUF_MAGIC: u64 = 0x444d_4142;
 
 /// The only `fcntl(2)` commands this crate may issue. They temporarily make
 /// one clipboard destination nonblocking so a receiver cannot park the
@@ -399,7 +410,7 @@ fn close_raw(fd: RawFd) -> Result<(), String> {
 fn fcntl(fd: RawFd, command: usize, argument: usize, operation: &str) -> Result<usize, String> {
     if !matches!(
         (command, argument),
-        (F_GETFL, _) | (F_SETFL, _) | (F_ADD_SEALS, SIZE_SEALS)
+        (F_GETFL, _) | (F_SETFL, _) | (F_ADD_SEALS, SIZE_SEALS) | (F_ADD_SEALS, TABLE_SEALS)
     ) {
         return Err(format!(
             "{operation}: refusing unreviewed fcntl command {command:#x}"
@@ -433,14 +444,13 @@ pub fn restore_status_flags(file: &impl AsRawFd, flags: usize) -> Result<(), Str
     Ok(())
 }
 
-/// A memfd of exactly `bytes`, sealed against shrinking, growing and any
-/// further seal: the copy helper's destination, which the helper may write
-/// but neither of them may resize. The kernel installs the descriptor;
-/// `ReceivedFd` adopts it, as it adopts one SCM_RIGHTS installed.
-pub fn sealed_memfd(bytes: u64) -> Result<File, String> {
+/// A new empty memfd named by one of this module's two fixed names. The
+/// kernel installs the descriptor; `ReceivedFd` adopts it, as it adopts one
+/// SCM_RIGHTS installed.
+fn memfd(name: &'static [u8]) -> Result<File, String> {
     let raw = syscall5(
         SYS_MEMFD_CREATE,
-        MEMFD_NAME.as_ptr() as usize,
+        name.as_ptr() as usize,
         MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL,
         0,
         0,
@@ -448,10 +458,30 @@ pub fn sealed_memfd(bytes: u64) -> Result<File, String> {
     );
     let memfd = errno_result(raw, "memfd_create")?;
     let memfd = RawFd::try_from(memfd).map_err(|_| "memfd_create: invalid descriptor")?;
-    let file = ReceivedFd::adopt(memfd)?.into_file();
+    Ok(ReceivedFd::adopt(memfd)?.into_file())
+}
+
+/// A memfd of exactly `bytes`, sealed against shrinking, growing and any
+/// further seal: the copy helper's destination, which the helper may write
+/// but neither of them may resize.
+pub fn sealed_memfd(bytes: u64) -> Result<File, String> {
+    let file = memfd(MEMFD_NAME)?;
     file.set_len(bytes)
         .map_err(|error| format!("size the copy destination: {error}"))?;
     fcntl(file.as_raw_fd(), F_ADD_SEALS, SIZE_SEALS, "F_ADD_SEALS")?;
+    Ok(file)
+}
+
+/// A memfd holding exactly `contents`, then sealed against shrinking,
+/// growing, writing and any further seal: the dmabuf feedback's format
+/// table, which no holder of any descriptor to it can change. Written by
+/// position and never mapped, so no writable mapping stands in the way
+/// of the write seal.
+pub fn sealed_table(contents: &[u8]) -> Result<File, String> {
+    let file = memfd(TABLE_MEMFD_NAME)?;
+    file.write_all_at(contents, 0)
+        .map_err(|error| format!("write the dmabuf format table: {error}"))?;
+    fcntl(file.as_raw_fd(), F_ADD_SEALS, TABLE_SEALS, "F_ADD_SEALS")?;
     Ok(file)
 }
 
@@ -715,24 +745,37 @@ pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> Result<usize, String> {
 }
 
 /// Linux x86-64 struct statfs is fifteen native words, including its tail padding.
-pub(crate) fn available_kib(directory: &File) -> Option<u64> {
+fn fstatfs(file: &impl AsRawFd) -> Option<[u64; 15]> {
     let mut words = [0_u64; 15];
     let result = syscall5(
         SYS_FSTATFS,
-        directory.as_raw_fd() as usize,
+        file.as_raw_fd() as usize,
         words.as_mut_ptr() as usize,
         0,
         0,
         0,
     );
-    let [_, block_size, _, _, available, _, _, _, _, fragment_size, ..] = words;
+    (result == 0).then_some(words)
+}
+
+pub(crate) fn available_kib(directory: &File) -> Option<u64> {
+    let [_, block_size, _, _, available, _, _, _, _, fragment_size, ..] = fstatfs(directory)?;
     let unit = if fragment_size == 0 {
         block_size
     } else {
         fragment_size
     };
-    (result == 0 && unit != 0).then_some(())?;
+    (unit != 0).then_some(())?;
     available.checked_mul(unit).map(|bytes| bytes / 1024)
+}
+
+/// Whether a client's descriptor is a dma-buf: its filesystem's type, the
+/// first word, is the dma-buf pseudo filesystem's. A memfd, a regular
+/// file, a pipe or a device node is not, and asking has no effect on
+/// whatever the descriptor is, which an ioctl sent to an unknown driver
+/// could not promise.
+pub(crate) fn is_dma_buf(file: &impl AsRawFd) -> bool {
+    fstatfs(file).is_some_and(|[kind, ..]| kind == DMA_BUF_MAGIC)
 }
 
 /// The same clock selected on each trusted evdev client, without wrapping.
@@ -3277,5 +3320,50 @@ mod tests {
             !error.contains("refusing"),
             "the request never reached the kernel: {error}"
         );
+    }
+
+    /// The format table holds what it was given and no descriptor can change
+    /// it: not by writing, growing or shrinking, and not through a writable
+    /// reopen, which a client could make of any memfd it was sent.
+    #[test]
+    fn a_format_table_is_sealed_against_every_change() {
+        let table = sealed_table(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert_eq!(table.metadata().unwrap().len(), 8);
+        let mut back = [0u8; 8];
+        table.read_exact_at(&mut back, 0).unwrap();
+        assert_eq!(back, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(table.write_all_at(&[9], 0).is_err(), "wrote");
+        assert!(table.set_len(9).is_err(), "grew");
+        assert!(table.set_len(7).is_err(), "shrank");
+        let reopened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("/proc/self/fd/{}", table.as_raw_fd()))
+            .unwrap();
+        assert!(reopened.write_all_at(&[9], 0).is_err(), "wrote by reopen");
+        assert!(reopened.set_len(0).is_err(), "truncated by reopen");
+        table.read_exact_at(&mut back, 0).unwrap();
+        assert_eq!(back, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    /// Nothing a host test can open is a dma-buf: a memfd, a regular file, a
+    /// pipe and a device node are each refused. A real dma-buf's admission
+    /// needs a boot check that has one.
+    #[test]
+    fn only_a_dma_buf_is_a_dma_buf() {
+        let memfd = sealed_memfd(16).unwrap();
+        assert!(!is_dma_buf(&memfd));
+        let table = sealed_table(&[0; 16]).unwrap();
+        assert!(!is_dma_buf(&table));
+        let dir = crate::temp_dir::TempDir::new("td-compositor-not-dmabuf").unwrap();
+        let path = dir.path().join("plane");
+        fs::write(&path, [0u8; 16]).unwrap();
+        assert!(!is_dma_buf(&File::open(&path).unwrap()));
+        let (reader, _writer) = std::io::pipe().unwrap();
+        assert!(!is_dma_buf(&reader));
+        assert!(!is_dma_buf(&File::open("/dev/null").unwrap()));
+        // The filesystem a regular file is on answers through the same
+        // call, so the refusal above is the type, not a failed syscall.
+        assert!(fstatfs(&File::open(&path).unwrap()).is_some());
     }
 }

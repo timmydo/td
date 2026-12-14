@@ -114,6 +114,7 @@ mod copier;
     path = "../../td-dmabuf-copy/src/wire.rs"
 )]
 mod copy_wire;
+mod dmabuf;
 mod drm;
 mod fence;
 mod filter;
@@ -575,6 +576,10 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
             path.display()
         );
     }
+    let card = match &backend {
+        Backend::Card(path) => Some(*path),
+        Backend::Framebuffer(_) => None,
+    };
     let (mut runtime, flips, described) = match backend {
         Backend::Framebuffer(path) => {
             let framebuffer = Framebuffer::open(path)?;
@@ -592,6 +597,7 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
             (Runtime::new(kms), Some(flips), described)
         }
     };
+    runtime.set_dmabuf_feedback(dmabuf_feedback(card));
     runtime.enable_attention(options.terminal_authority);
     runtime.set_text(text::load(
         env::var_os(face_file::SETTING).as_deref(),
@@ -735,6 +741,33 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
         runtime,
         display_policy,
     )
+}
+
+/// What `zwp_linux_dmabuf_v1` names, decided once at start: the driven
+/// card's render node, or vgem's in a test boot, whose command line is read
+/// for both of its words here and nowhere else. With no render node, or a
+/// format table td could not make, the global is not advertised and
+/// clients use shm; either is reported, never fatal.
+fn dmabuf_feedback(card: Option<&Path>) -> Option<Arc<dmabuf::Feedback>> {
+    let test_mode = dmabuf::boot_test_mode(Path::new("/proc/cmdline"));
+    let Some(device) = dmabuf::render_node(Path::new("/sys"), card, test_mode) else {
+        eprintln!("td-compositor: no render node to name; zwp_linux_dmabuf_v1 not advertised");
+        return None;
+    };
+    let (major, minor) = dmabuf::major_minor(device);
+    match dmabuf::Feedback::new(device) {
+        Ok(feedback) => {
+            let source = if test_mode { "vgem" } else { "card" };
+            eprintln!(
+                "td-compositor: zwp_linux_dmabuf_v1 names {source} render node {major}:{minor}"
+            );
+            Some(Arc::new(feedback))
+        }
+        Err(error) => {
+            eprintln!("td-compositor: zwp_linux_dmabuf_v1 not advertised: {error}");
+            None
+        }
+    }
 }
 
 /// One line for the startup diagnostic: the backend's kind, geometry, and
@@ -1434,6 +1467,7 @@ mod confinement {
             "desktop_wire.rs",
             include_str!("../../td-desktop-protocol/src/wire.rs"),
         ),
+        ("dmabuf.rs", include_str!("dmabuf.rs")),
         ("drm.rs", include_str!("drm.rs")),
         ("fence.rs", include_str!("fence.rs")),
         ("face.rs", include_str!("../../td-coverage/src/face.rs")),
@@ -1854,6 +1888,37 @@ unsafe impl Send for MappedRegion {}"#;
         }
     }
 
+    /// Server-created ids must reach the wire in the order they are
+    /// allocated, or libwayland-client refuses the one that skipped ahead.
+    /// Data offers are allocated and introduced under the client's data
+    /// lock on the seat thread; `create`'s buffer is allocated, admitted
+    /// and introduced by `created` under one hold of the same lock, so
+    /// neither can overtake the other. A scope that let the guard go
+    /// before the send, or a second allocation site, reds this.
+    #[test]
+    fn a_created_buffers_server_id_is_introduced_under_the_data_lock() {
+        let server = production(include_str!("server.rs"));
+        let body = server
+            .split("fn create_server_buffer(")
+            .nth(1)
+            .and_then(|body| body.split("\n    }\n").next())
+            .unwrap();
+        let lock = body.find("let mut data = data_objects").unwrap();
+        let allocate = body.find("data.next_server_id = id").unwrap();
+        let admit = body.find("self.admit(id, object)?;").unwrap();
+        let send = body.find(".send(&message)").unwrap();
+        let release = body.find("drop(data);").unwrap();
+        assert!(lock < allocate && allocate < admit && admit < send && send < release);
+        // One Arc clone of the field and one lock of it.
+        assert_eq!(occurrences(body, "data_objects"), 3);
+        assert_eq!(occurrences(body, "drop(data)"), 1);
+        assert!(!body.contains("self.send("));
+        // The only two allocations of a server id: a data offer's, inside
+        // `send_data_selection`'s hold, and this one.
+        assert_eq!(occurrences(server, ".next_server_id = "), 2);
+        assert_eq!(occurrences(server, "create_server_buffer("), 2);
+    }
+
     #[test]
     fn received_files_share_the_existing_exact_adoption_surface() {
         assert!(production(SYS).contains(
@@ -1863,8 +1928,10 @@ unsafe impl Send for MappedRegion {}"#;
         ));
         assert_eq!(production(SYS).matches("ReceivedFd::adopt(fd)").count(), 1);
         assert_eq!(production(SYS).matches("ReceivedFd::into_file").count(), 1);
-        // The exported sync file and the copy helper's memfd are the other
-        // descriptors `ReceivedFd` adopts, through the same `into_file`.
+        // The exported sync file and the two memfds (the copy helper's
+        // destination and the dmabuf format table, both made by `memfd`)
+        // are the other descriptors `ReceivedFd` adopts, through the same
+        // `into_file`.
         assert_eq!(production(SYS).matches("ReceivedFd::adopt(").count(), 3);
         assert_eq!(
             production(SYS)
@@ -1874,12 +1941,18 @@ unsafe impl Send for MappedRegion {}"#;
         );
         assert_eq!(
             production(SYS)
-                .matches("let file = ReceivedFd::adopt(memfd)?.into_file();")
+                .matches("Ok(ReceivedFd::adopt(memfd)?.into_file())")
                 .count(),
             1
         );
         for (name, source) in OTHER {
-            let expected = usize::from(matches!(*name, "client.rs" | "conn.rs" | "server.rs"));
+            // server.rs adopts a wl_shm pool's descriptor and a dmabuf
+            // plane's (`zwp_linux_buffer_params_v1.add`).
+            let expected = match *name {
+                "client.rs" | "conn.rs" => 1,
+                "server.rs" => 2,
+                _ => 0,
+            };
             assert_eq!(
                 source
                     .split_once("\n#[cfg(test)]\nmod tests {")
@@ -1896,12 +1969,14 @@ unsafe impl Send for MappedRegion {}"#;
         ));
     }
 
-    /// Two file-status commands, and `F_ADD_SEALS` with one seal set: the
+    /// Two file-status commands, and `F_ADD_SEALS` with two seal sets: the
     /// copy helper's destination may be neither shrunk nor grown nor sealed
-    /// further, and stays writable. The guard refuses any other seal
-    /// argument, so a caller cannot compose a write seal or leave one out.
+    /// further, and stays writable; the dmabuf format table is sealed
+    /// against writing as well, once written. The guard refuses any other
+    /// seal argument, so a caller cannot compose a set or leave a seal out,
+    /// and each set has its one caller.
     #[test]
-    fn the_fcntl_surface_is_two_file_status_commands_and_one_seal_set() {
+    fn the_fcntl_surface_is_two_file_status_commands_and_two_seal_sets() {
         for command in [
             "const F_GETFL: usize = 3;",
             "const F_SETFL: usize = 4;",
@@ -1910,13 +1985,18 @@ unsafe impl Send for MappedRegion {}"#;
             "const F_SEAL_SEAL: usize = 0x1;",
             "const F_SEAL_SHRINK: usize = 0x2;",
             "const F_SEAL_GROW: usize = 0x4;",
+            "const F_SEAL_WRITE: usize = 0x8;",
             "const SIZE_SEALS: usize = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;",
+            "const TABLE_SEALS: usize = SIZE_SEALS | F_SEAL_WRITE;",
         ] {
             assert!(SYS.contains(command), "{command}");
         }
-        assert!(!SYS.contains("F_SEAL_WRITE"));
+        // The write seal is named only where it is defined and in the
+        // table's set.
+        assert_eq!(occurrences(production(SYS), "F_SEAL_WRITE"), 2);
         assert!(!SYS.contains("F_GET_SEALS"));
-        assert_eq!(occurrences(production(SYS), "F_ADD_SEALS"), 5);
+        assert_eq!(occurrences(production(SYS), "F_ADD_SEALS"), 8);
+        assert_eq!(occurrences(production(SYS), "TABLE_SEALS"), 3);
         assert_eq!(
             occurrences(
                 production(SYS),
@@ -1924,7 +2004,25 @@ unsafe impl Send for MappedRegion {}"#;
             ),
             1
         );
-        let guard = "    if !matches!(\n        (command, argument),\n        (F_GETFL, _) | (F_SETFL, _) | (F_ADD_SEALS, SIZE_SEALS)\n    ) {";
+        assert_eq!(
+            occurrences(
+                production(SYS),
+                "fcntl(file.as_raw_fd(), F_ADD_SEALS, TABLE_SEALS, \"F_ADD_SEALS\")?;"
+            ),
+            1
+        );
+        // The table is written before it is sealed, by position: no
+        // writable mapping exists for the write seal to refuse.
+        let table = production(SYS)
+            .split("pub fn sealed_table(")
+            .nth(1)
+            .and_then(|body| body.split("\n}\n").next())
+            .unwrap();
+        assert!(
+            table.find("file.write_all_at(contents, 0)").unwrap()
+                < table.find("TABLE_SEALS").unwrap()
+        );
+        let guard = "    if !matches!(\n        (command, argument),\n        (F_GETFL, _) | (F_SETFL, _) | (F_ADD_SEALS, SIZE_SEALS) | (F_ADD_SEALS, TABLE_SEALS)\n    ) {";
         let entry = r#"    errno_result(
         syscall5(SYS_FCNTL, fd as usize, command, argument, 0, 0),
         operation,
@@ -2626,26 +2724,52 @@ unsafe impl Send for MappedRegion {}"#;
             fd as usize,
             offset,"#;
         assert_eq!(occurrences(SYS, "syscall5("), 13);
-        // The copy helper's destination: one memfd, named, closing on exec
-        // and admitting seals, with no caller-supplied flag.
+        // The copy helper's destination and the dmabuf format table: one
+        // memfd call, closing on exec and admitting seals, with no
+        // caller-supplied flag, named by one of two fixed names, each
+        // passed by its one caller.
         assert_eq!(occurrences(SYS, "SYS_MEMFD_CREATE"), 2);
         assert_eq!(
             occurrences(
                 SYS,
-                "    let raw = syscall5(\n        SYS_MEMFD_CREATE,\n        MEMFD_NAME.as_ptr() as usize,\n        MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL,\n        0,\n        0,\n        0,\n    );"
+                "    let raw = syscall5(\n        SYS_MEMFD_CREATE,\n        name.as_ptr() as usize,\n        MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL,\n        0,\n        0,\n        0,\n    );"
             ),
             1
         );
+        assert_eq!(occurrences(production(SYS), " memfd("), 3);
+        assert_eq!(
+            occurrences(production(SYS), "fn memfd(name: &'static [u8])"),
+            1
+        );
+        assert_eq!(occurrences(production(SYS), "memfd(MEMFD_NAME)?"), 1);
+        assert_eq!(occurrences(production(SYS), "memfd(TABLE_MEMFD_NAME)?"), 1);
         for pinned in [
             "const MFD_CLOEXEC: usize = 0x1;",
             "const MFD_ALLOW_SEALING: usize = 0x2;",
             "const MFD_NOEXEC_SEAL: usize = 0x8;",
             "const MEMFD_NAME: &[u8] = b\"td-dmabuf-copy\\0\";",
+            "const TABLE_MEMFD_NAME: &[u8] = b\"td-dmabuf-formats\\0\";",
         ] {
             assert_eq!(occurrences(SYS, pinned), 1, "{pinned}");
         }
+        // One `fstatfs` call into fifteen initialized words, whose two
+        // readers are the status bar's free space and the dmabuf import's
+        // filesystem type.
         assert_eq!(occurrences(SYS, "SYS_FSTATFS"), 2);
-        assert!(SYS.contains("let mut words = [0_u64; 15];\n    let result = syscall5(\n        SYS_FSTATFS,\n        directory.as_raw_fd() as usize,\n        words.as_mut_ptr() as usize,\n        0,\n        0,\n        0,"));
+        assert!(SYS.contains("let mut words = [0_u64; 15];\n    let result = syscall5(\n        SYS_FSTATFS,\n        file.as_raw_fd() as usize,\n        words.as_mut_ptr() as usize,\n        0,\n        0,\n        0,\n    );\n    (result == 0).then_some(words)"));
+        assert_eq!(occurrences(production(SYS), "fstatfs("), 3);
+        assert_eq!(occurrences(production(SYS), "fstatfs(directory)?"), 1);
+        assert_eq!(
+            occurrences(
+                production(SYS),
+                "fstatfs(file).is_some_and(|[kind, ..]| kind == DMA_BUF_MAGIC)"
+            ),
+            1
+        );
+        assert_eq!(
+            occurrences(production(SYS), "const DMA_BUF_MAGIC: u64 = 0x444d_4142;"),
+            1
+        );
         // The definition and the ONE call. `mmap` is the only six-argument
         // syscall this crate makes, and a second caller of `syscall6` would be
         // a second mapping with no region type owning its unmap.
@@ -2962,6 +3086,12 @@ pub struct MappedRegion {
             1
         );
         assert_eq!(occurrences(copier, "sys::sealed_memfd(bytes)"), 1);
+        // The dmabuf format table and the import's dma-buf test, nothing
+        // else.
+        let dmabuf = production(include_str!("dmabuf.rs"));
+        assert_eq!(occurrences(dmabuf, "sys::"), 2);
+        assert_eq!(occurrences(dmabuf, "sys::sealed_table(&table_bytes())?"), 1);
+        assert_eq!(occurrences(dmabuf, "!sys::is_dma_buf(&plane.fd)"), 1);
         for (name, source) in
             std::iter::once(("main.rs", production_main)).chain(OTHER.iter().copied())
         {
@@ -2971,6 +3101,7 @@ pub struct MappedRegion {
                     | "bar.rs"
                     | "conn.rs"
                     | "copier.rs"
+                    | "dmabuf.rs"
                     | "server.rs"
                     | "input.rs"
                     | "drm.rs"
@@ -3141,6 +3272,7 @@ pub struct MappedRegion {
                 &["client.rs", "conn.rs", "copier.rs", "server.rs"],
             ),
             (&["sys::sealed_memfd("], &["copier.rs"]),
+            (&["sys::sealed_table(", "sys::is_dma_buf("], &["dmabuf.rs"]),
             (PEER_AUTH, &["server.rs", "session.rs", "quit_target.rs"]),
             (&["sys::peer_pidfd("], &["quit_target.rs"]),
             (ABSOLUTE, &["input.rs"]),

@@ -39,7 +39,7 @@ impl Fourcc {
     }
 
     /// The number DRM and `zwp_linux_dmabuf_v1` carry, for diagnostics.
-    pub fn value(self) -> u32 {
+    pub const fn value(self) -> u32 {
         self.0
     }
 

@@ -137,9 +137,7 @@ pub struct DmabufPlane {
 }
 
 impl DmabufPlane {
-    // The importer that builds planes is `zwp_linux_buffer_params_v1`, which
-    // is not advertised before CPU composition can read a dmabuf.
-    #[allow(dead_code)]
+    /// What `zwp_linux_buffer_params_v1`'s import builds (`dmabuf::import`).
     pub fn new(fd: OwnedFd, offset: u32, stride: u32, size: u64) -> DmabufPlane {
         DmabufPlane {
             fd,
@@ -194,7 +192,6 @@ pub struct DmabufBuffer {
 }
 
 impl DmabufBuffer {
-    #[allow(dead_code)]
     pub fn new(
         width: usize,
         height: usize,
