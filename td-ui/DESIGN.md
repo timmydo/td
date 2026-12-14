@@ -1781,7 +1781,12 @@ and the packed RGB body from the original XRGB storage.
   worker under `CONNECT_DEADLINE` and drops any late result; each outgoing
   message has one absolute `WRITE_DEADLINE`, including retries after
   temporary backpressure, capped by the remaining startup deadline while the
-  consumer holds one, and reads use the same remaining startup budget; a 16
+  consumer holds one. The no_std `td_widgets::outbox::send` advances the
+  byte slice and clears the borrowed right on the first positive write.
+  It caps sleeps at the remaining time. The host supplies elapsed time,
+  timeout installation, writes and sleep. Write diagnostics report an
+  OS code or error kind under the transport allowance.
+  Reads use the same remaining startup budget. A 16
   KiB read feeds a 128 KiB pending-byte budget and an eight-right FIFO; the
   idle reader waits `IDLE_WAIT` through a socket timeout, or elapsed-time
   backoff for an inherited nonblocking socket whose shared status flags it

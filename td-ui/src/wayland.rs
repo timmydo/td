@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 use td_widgets::inbox::{Error as InboxError, Inbox};
 pub use td_widgets::inbox::{DESCRIPTORS, PENDING_BYTES, READ_BYTES};
 
+use td_widgets::outbox::{self, Error as WriteError};
+use td_widgets::transfer::Attempt;
+
 pub type Result<T> = std::result::Result<T, String>;
 
 static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -36,6 +39,28 @@ fn receive_error(
         InboxError::Budget => td_alloc::string_in(admission, budget).unwrap_or_default(),
     }
 }
+
+fn write_error(admission: &dyn td_alloc::Reservations, failure: WriteError<io::Error>) -> String {
+    let reason = match failure {
+        WriteError::Deadline => "Wayland write deadline",
+        WriteError::EmptyWrite => "Wayland write returned zero",
+        WriteError::Excess => "Wayland write exceeded its buffer",
+        WriteError::Io(e) => {
+            return match e.raw_os_error() {
+                Some(code) => {
+                    td_alloc::format_in(admission, format_args!("Wayland write: os error {code}"))
+                        .unwrap_or_default()
+                }
+                None => {
+                    td_alloc::format_in(admission, format_args!("Wayland write: {:?}", e.kind()))
+                        .unwrap_or_default()
+                }
+            }
+        }
+    };
+    td_alloc::string_in(admission, reason).unwrap_or_default()
+}
+
 /// Every request has this absolute write deadline, retries included,
 /// capped by the startup deadline while one is set.
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);
@@ -191,46 +216,38 @@ impl Connection {
         file: Option<&File>,
     ) -> Result<()> {
         let bytes = body.message(object, opcode)?;
-        let deadline = Instant::now() + self.budget(WRITE_DEADLINE)?;
-        let mut offset = 0;
-        let mut file = file;
-        while offset < bytes.len() {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or("Wayland write deadline")?;
-            self.stream
-                .set_write_timeout(Some(remaining))
-                .map_err(error)?;
-            let suffix = bytes.get(offset..).ok_or("Wayland write offset")?;
-            let sent = if let Some(right) = file {
-                sys::send_file(&self.stream, suffix, right)
-            } else {
-                self.stream.write(suffix)
-            };
-            match sent {
-                Ok(0) => return Err("Wayland write returned zero".into()),
-                Ok(count) if count <= suffix.len() => {
-                    offset += count;
-                    file = None;
+        let started = Instant::now();
+        outbox::send(
+            &bytes,
+            file,
+            self.budget(WRITE_DEADLINE)?,
+            || started.elapsed(),
+            |remaining, suffix, right| {
+                if let Err(e) = self.stream.set_write_timeout(Some(remaining)) {
+                    return Attempt::Failed(e);
                 }
-                Ok(_) => return Err("Wayland write exceeded its buffer".into()),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    std::thread::sleep(
-                        Duration::from_millis(5)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
+                let sent = if let Some(right) = right {
+                    sys::send_file(&self.stream, suffix, right)
+                } else {
+                    self.stream.write(suffix)
+                };
+                match sent {
+                    Ok(count) => Attempt::Count(count),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Attempt::Interrupted,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        Attempt::Blocked
+                    }
+                    Err(e) => Attempt::Failed(e),
                 }
-                Err(e) => return Err(format!("Wayland write: {e}")),
-            }
-        }
-        Ok(())
+            },
+            std::thread::sleep,
+        )
+        .map_err(|failure| write_error(&STORAGE, failure))
     }
 
     /// Sends a request whose body is whole words.
@@ -320,7 +337,10 @@ impl Connection {
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .map(|d| d.min(limit))
-                .ok_or("Wayland initial commit deadline".into()),
+                .ok_or_else(|| {
+                    td_alloc::string_in(&STORAGE, "Wayland initial commit deadline")
+                        .unwrap_or_default()
+                }),
             None => Ok(limit),
         }
     }

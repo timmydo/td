@@ -653,6 +653,14 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         !production.contains("as_raw_fd"),
         "no raw number leaves sys"
     );
+    assert_eq!(transport.matches("outbox::send(").count(), 1);
+    let send = include_str!("../../td-widgets/src/outbox.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap();
+    assert_eq!(send.matches("write(left, bytes, right)").count(), 1);
+    assert_eq!(send.matches("right = None;").count(), 1);
+    assert!(send.contains("bytes = bytes.get(n..).ok_or(Error::Excess)?;"));
     let inbox = include_str!("../../td-widgets/src/inbox.rs")
         .split("#[cfg(test)]")
         .next()

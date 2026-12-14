@@ -121,9 +121,9 @@ carries exactly one borrowed `File` in a 24-byte ancillary extent,
 `cmsg_len=20`, and fixed `SOL_SOCKET`/`SCM_RIGHTS`. The caller supplies only
 the client's unlinked 0600 regular SHM backing files, or a fresh private
 endpoint a consumer's clipboard hands it. `MSG_NOSIGNAL` (0x4000) makes peer
-loss an error. A successful short write transfers the descriptor once; only
-the remaining ordinary bytes are retried. Interrupted calls transfer
-nothing. The complete message has one five-second write deadline, including
+loss an error. The no_std `td_widgets::outbox::send` lends the right
+to the write callback until the first successful write. It retries only
+ordinary bytes after a short write. Interrupted calls transfer nothing. The complete message has one five-second write deadline, including
 retries, capped by the startup deadline while the consumer holds one.
 
 The client consumes received rights through two pops. The keyboard event

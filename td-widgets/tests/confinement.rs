@@ -198,6 +198,7 @@ mod test_fonts;"#;
                     | "control.rs"
                     | "driven.rs"
                     | "messages.rs"
+                    | "outbox.rs"
                     | "pointer.rs"
                     | "entry_model.rs"
                     | "inbox.rs"
@@ -289,6 +290,7 @@ mod test_fonts;"#;
             "list_model.rs",
             "menus.rs",
             "messages.rs",
+            "outbox.rs",
             "pointer.rs",
             "prose.rs",
             "prose/pages.rs",
