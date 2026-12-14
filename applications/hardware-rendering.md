@@ -485,6 +485,16 @@ The roster is amdgpu alone, because the argument below has been made
 only for amdgpu. Adding a driver (i915 on the T430s, virtio-gpu in QEMU)
 means making that argument for it.
 
+`engine/src/render_node.rs` checks the hardware part of the grant.
+It follows the root-owned seat selection, requires the amdgpu PCI
+driver and matches the primary and sole render minor to the same PCI
+device through sysfs and their DRM device numbers. In the initial
+user namespace the primary must belong to the compositor and the
+render node to root. Recheck the render node's type, link count,
+device numbers and inode at assignment or bind time. Its host owner
+may be unmapped after the jail enters its user namespace.
+Discovery opens neither device and confers no permission.
+
 When any condition fails, the launch proceeds without the grant in the
 software profile and says so in its log. A policy that asks for a GPU
 the machine cannot honour is therefore not a launch failure.

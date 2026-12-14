@@ -96,6 +96,7 @@ pub mod ostree;
 pub mod ostree_deploy;
 pub mod permissions;
 pub mod principals;
+pub mod render_node;
 pub mod sha256;
 pub mod target_profile;
 // `workload_accounts` is the workload account ledger, which td-firstboot
