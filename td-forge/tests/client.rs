@@ -36,6 +36,7 @@ fn commands_reject_device_paths() {
         &["show-ref", "/dev/null"],
         &["diff-paths", "/dev/null", "refs/heads/a", "-", "-"],
         &["diff-commit", "/dev/null", "refs/heads/a", "-", "-"],
+        &["diff-series", "/dev/null", "refs/heads/a", "-", "-"],
         &["series", "/dev/null", "refs/heads/a", "-", "-"],
         &[
             "cat-path",
@@ -620,14 +621,37 @@ fn check_full(db: &Database, root: &Path, args: &[&str]) {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("os error 28"));
 }
 
-// Two commits at most in both fixtures. All requests fit in the pipe.
 fn git_series(root: &Path, base: &str, tip: &str) -> Vec<u8> {
+    git_range(root, base, tip, &["cat-file", "--batch"])
+}
+
+fn git_diff_series(root: &Path, base: &str, tip: &str) -> Vec<u8> {
+    git_range(
+        root,
+        base,
+        tip,
+        &[
+            "diff-tree",
+            "--stdin",
+            "--root",
+            "--always",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "-r",
+            "--no-renames",
+        ],
+    )
+}
+
+// Two commits at most in both fixtures. All requests fit in the pipe.
+fn git_range(root: &Path, base: &str, tip: &str, args: &[&str]) -> Vec<u8> {
     use std::io::Write;
     use std::process::Stdio;
     let ids = git_bytes(root, &["rev-list", "--reverse", &format!("{base}..{tip}")]);
     assert!(ids.len() <= 130);
     let mut child = git_command(root, Path::new(""))
-        .args(["cat-file", "--batch"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -684,6 +708,7 @@ fn review_linear_submission() {
         let tip = commit("second\n\ncommit 10\n\ntrailing lines");
         push();
         let series = |tip: &str, base: &str| forge(&["series", "repo", topic, tip, base]);
+        let paths = |tip: &str, base: &str| forge(&["diff-series", "repo", topic, tip, base]);
         let check = |base: &str| {
             let result = series(&tip, base);
             assert!(
@@ -692,6 +717,9 @@ fn review_linear_submission() {
                 String::from_utf8_lossy(&result.stderr)
             );
             assert_eq!(result.stdout, git_series(root, base, &tip));
+            let changes = paths(&tip, base);
+            assert!(changes.status.success());
+            assert_eq!(changes.stdout, git_diff_series(root, base, &tip));
         };
         check(&base);
         check(&mid);
@@ -712,9 +740,14 @@ fn review_linear_submission() {
         }
         check_full(&db, root, &["diff-commit", "repo", topic, &tip, &mid]);
         check_full(&db, root, &["series", "repo", topic, &tip, &base]);
+        check_full(&db, root, &["diff-series", "repo", topic, &tip, &base]);
         let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
         for out in [
             series(&mid, &base),
+            paths(&mid, &base),
+            paths(&tip, tree.trim()),
+            paths(&tip, "HEAD"),
+            paths(&tip, &"1".repeat(tip.len())),
             series(&tip, "HEAD"),
             series(&tip, tree.trim()),
             series(&tip, &"1".repeat(tip.len())),
@@ -746,6 +779,16 @@ fn review_linear_submission() {
         let after = commit("after merge");
         push();
         let result = series(&after, &base);
+        let mixed = paths(&after, &base);
+        assert!(!mixed.status.success());
+        assert!(mixed.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&mixed.stderr).contains("linear commit series"));
+        let unchanged = paths(&after, merge.trim());
+        assert!(unchanged.status.success());
+        assert_eq!(
+            unchanged.stdout,
+            git_diff_series(root, merge.trim(), &after)
+        );
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains("linear commit series"));

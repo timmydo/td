@@ -16,29 +16,42 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     /// Append (base, tip] in replay order, refusing to omit merge parents.
     /// Leave the original records intact on failure.
     pub fn series(&mut self, base: Id, output: &mut Vec<Revision>) -> Result<(), Error> {
+        self.range(base, output, |id, _, body| Revision { id, body })?;
+        Ok(())
+    }
+
+    // Project each checked commit while its body is live. A path
+    // comparison needs only the IDs and the starting tree.
+    pub(super) fn range<T>(
+        &mut self,
+        base: Id,
+        output: &mut Vec<T>,
+        project: impl Fn(Id, Id, Vec<u8>) -> T,
+    ) -> Result<Id, Error> {
         if base == self.tip {
-            return Ok(());
+            return Ok(self.root);
         }
-        self.commit_tree(base)?;
+        let tree = self.commit_tree(base)?;
         collect(
             self.admission,
             self.format,
-            self.tip,
-            base,
+            (self.tip, base),
             |id| self.lookup(id, Kind::Commit),
+            project,
             output,
             (MAX_COMMITS, MAX_BODIES),
-        )
+        )?;
+        Ok(tree)
     }
 }
 
-fn collect(
+fn collect<T>(
     admission: &impl Reservations,
     format: Format,
-    mut id: Id,
-    base: Id,
+    (mut id, base): (Id, Id),
     mut read: impl FnMut(Id) -> Result<Vec<u8>, Error>,
-    output: &mut Vec<Revision>,
+    project: impl Fn(Id, Id, Vec<u8>) -> T,
+    output: &mut Vec<T>,
     (mut count, mut bytes): (usize, usize),
 ) -> Result<(), Error> {
     let start = output.len();
@@ -47,9 +60,9 @@ fn collect(
             count = count.checked_sub(1).ok_or(Error::Limit)?;
             let body = read(id)?;
             bytes = bytes.checked_sub(body.len()).ok_or(Error::Limit)?;
-            let (_, parent) = linear_commit(format, &body)?;
+            let (tree, parent) = linear_commit(format, &body)?;
             let parent = parent.ok_or(Error::NonLinear)?;
-            push_in(admission, output, Revision { id, body })?;
+            push_in(admission, output, project(id, tree, body))?;
             id = parent;
         }
         output.get_mut(start..).ok_or(Error::Index)?.reverse();
@@ -125,9 +138,9 @@ mod tests {
             collect(
                 &a,
                 Format::Sha1,
-                id(1),
-                id(3),
+                (id(1), id(3)),
                 |n| Ok(body(if n == id(1) { 1 } else { 2 }, false)),
+                |id, tree, _| (id, tree),
                 &mut rows,
                 (count, bytes),
             )
@@ -143,6 +156,41 @@ mod tests {
             linear_commit(Format::Sha1, &body(3, false)),
             Ok((id(4), None))
         );
+    }
+
+    #[test]
+    fn reader_diff_series_orders_ids_and_preserves_prefix() {
+        let full = fixture(false);
+        let expected = format!("*{}\0{}\0", id(2), id(1));
+        let a = Alloc::UNLIMITED;
+        let first = (0..128).find(|&n| {
+            let budget = Alloc::new(n);
+            let mut reader = TIP.reader(&a, &full, None, digest).unwrap();
+            reader.admission = &budget;
+            let mut out = vec![42];
+            match reader.diff_series(id(3), &mut out) {
+                Err(Error::Allocation) => {
+                    assert_eq!(out, [42]);
+                    false
+                }
+                other => {
+                    other.unwrap();
+                    assert_eq!(out, expected.as_bytes());
+                    true
+                }
+            }
+        });
+        assert!(first.is_some_and(|n| n > 0));
+        let merge = fixture(true);
+        let mut reader = TIP.reader(&a, &merge, None, digest).unwrap();
+        let mut out = vec![42];
+        assert_eq!(reader.diff_series(id(1), &mut out), Ok(()));
+        assert_eq!(reader.diff_series(id(4), &mut out), Err(Error::WrongKind));
+        assert_eq!(reader.diff_series(id(5), &mut out), Err(Error::Missing));
+        assert_eq!(reader.diff_series(id(3), &mut out), Err(Error::NonLinear));
+        reader.work.remaining = 0;
+        assert_eq!(reader.diff_series(id(3), &mut out), Err(Error::Limit));
+        assert_eq!(out, [42]);
     }
 
     #[test]
@@ -162,9 +210,9 @@ mod tests {
             collect(
                 &denied,
                 Format::Sha1,
-                id(3),
-                id(1),
+                (id(3), id(1)),
                 |_| Ok(body(3, false)),
+                |id, tree, _| (id, tree),
                 &mut Vec::new(),
                 (1, MAX_BODIES)
             ),

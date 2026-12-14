@@ -1,4 +1,4 @@
-//! Compare two commits in one verified closure in Git's raw -r -z order.
+//! Compare trees within one verified closure in Git's raw -r -z order.
 use super::*;
 use crate::object::{Mode, TreeEntry};
 use core::cmp::Ordering;
@@ -20,6 +20,15 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         let (tree, parent) = series::linear_commit(self.format, &self.lookup(id, Kind::Commit)?)?;
         let old = parent.map(|id| self.commit_tree(id)).transpose()?;
         self.changes(old, tree, output)
+    }
+
+    /// Append one NUL-terminated ID and its raw changes per commit.
+    /// A failed range or tree walk leaves the caller's prefix intact.
+    pub fn diff_series(&mut self, base: Id, output: &mut Vec<u8>) -> Result<(), Error> {
+        let mut commits = Vec::new();
+        let old = self.range(base, &mut commits, |id, tree, _| (id, tree))?;
+        Diff::new(self.admission, self.format, output)
+            .series(old, &commits, |id| self.lookup(id, Kind::Tree))
     }
 
     fn changes(&mut self, old: Option<Id>, new: Id, output: &mut Vec<u8>) -> Result<(), Error> {
@@ -63,6 +72,34 @@ impl<'a, A: Reservations> Diff<'a, A> {
             output,
             remaining: MAX_TREES,
         }
+    }
+
+    fn series(
+        mut self,
+        mut old: Id,
+        commits: &[(Id, Id)],
+        mut read: impl FnMut(Id) -> Result<Vec<u8>, Error>,
+    ) -> Result<(), Error> {
+        let result = (|| {
+            for &(id, new) in commits {
+                let mut buf = [0; 65];
+                let header =
+                    format_into(&mut buf, format_args!("{id}\0")).map_err(|_| Error::Limit)?;
+                if self.output.len() - self.start + header.len() > MAX_OUTPUT {
+                    return Err(Error::Limit);
+                }
+                extend_from_slice_in(self.admission, self.output, header.as_bytes())?;
+                if new != old {
+                    self.walk(Some(old), Some(new), 0, &mut read)?;
+                }
+                old = new;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.output.truncate(self.start);
+        }
+        result
     }
 
     fn compare(
@@ -201,6 +238,74 @@ mod tests {
 
     fn entry(name: &[u8], n: u8) -> Vec<u8> {
         [name, &[0], &[n; 20]].concat()
+    }
+
+    #[test]
+    fn sha256_series_headers_share_the_output_limit() {
+        let a = Alloc::UNLIMITED;
+        let tree = Id::Sha256([1; 32]);
+        let commit = Id::Sha256([2; 32]);
+        let header = format!("{commit}\0");
+        assert_eq!(header.len(), 65);
+        let mut out = Vec::with_capacity(MAX_OUTPUT + 1);
+        for extra in [0, 1] {
+            out.clear();
+            out.push(42);
+            let d = Diff::new(&a, Format::Sha256, &mut out);
+            d.output.resize(1 + MAX_OUTPUT - header.len() + extra, 0);
+            let result = d.series(tree, &[(commit, tree)], |_| Err(Error::Read));
+            if extra == 0 {
+                assert_eq!(result, Ok(()));
+                assert_eq!(out.len(), MAX_OUTPUT + 1);
+                assert!(out.ends_with(header.as_bytes()));
+            } else {
+                assert_eq!(result, Err(Error::Limit));
+                assert_eq!(out, [42]);
+            }
+        }
+    }
+
+    #[test]
+    fn series_rolls_back_earlier_commits_on_late_failure() {
+        let file = entry(b"100644 f", 5);
+        let commits = [(id(6), id(2)), (id(7), id(2)), (id(8), id(3))];
+        let run = |a: &Alloc, bytes, fail| {
+            let mut out = vec![42];
+            let mut d = Diff::new(a, Format::Sha1, &mut out);
+            d.remaining = bytes;
+            let result = d.series(id(1), &commits, |tree| {
+                if tree == id(3) && fail {
+                    return Err(Error::Checksum);
+                }
+                Ok(if tree == id(2) {
+                    file.clone()
+                } else {
+                    Vec::new()
+                })
+            });
+            if result.is_err() {
+                assert_eq!(out, [42]);
+            }
+            result?;
+            Ok(out)
+        };
+        let budget = 2 * file.len();
+        let a = Alloc::UNLIMITED;
+        assert_eq!(run(&a, budget - 1, false), Err(Error::Limit));
+        assert_eq!(run(&a, budget, true), Err(Error::Checksum));
+        let out = run(&a, budget, false).unwrap();
+        let adjacent = format!("{}\0{}\0", id(7), id(8));
+        assert!(out
+            .windows(adjacent.len())
+            .any(|w| w == adjacent.as_bytes()));
+        let success = (0..64).find(|&n| match run(&Alloc::new(n), budget, false) {
+            Err(Error::Allocation) => false,
+            result => {
+                assert_eq!(result.unwrap(), out);
+                true
+            }
+        });
+        assert!(success.is_some_and(|n| n > 0));
     }
 
     #[test]

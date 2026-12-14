@@ -456,6 +456,7 @@ pub(super) fn fsck(
 
 pub(super) enum Comparison {
     Series,
+    SeriesPaths,
     Paths,
     Commit,
 }
@@ -476,6 +477,9 @@ pub(super) fn compare(
     objects.inspect(admission, &head, tip, |reader| {
         match mode {
             Comparison::Series => timed("series", || reader.series(id, &mut revisions))?,
+            Comparison::SeriesPaths => {
+                timed("diff-series", || reader.diff_series(id, &mut changes))?
+            }
             Comparison::Paths => timed("diff", || reader.diff_paths(id, &mut changes))?,
             Comparison::Commit => {
                 timed("diff", || reader.diff_commit(id, &mut changes)).map_err(|e| match e {

@@ -249,6 +249,9 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
 - `diff-commit REPO REF EXPECTED COMMIT` lists paths changed by one
   commit reachable from the pinned tip. Use a full ID from `series`
   for a per-commit view.
+- `diff-series REPO REF EXPECTED BASE` lists the paths changed by each
+  commit in the same linear range as `series`, with one index lookup
+  session for the submission.
 - `cat-blobs REPO REF EXPECTED ID...` reads 1–64 blobs by full ID
   from the verified history of that tip. Use the same framing, limits
   and error handling as `cat-paths`. This gives the trusted operator
@@ -391,11 +394,18 @@ Reading a trailer establishes no check result or approval.
 an empty tree for a root commit. Reject merges. Output matches
 `git diff-tree --root --no-commit-id --raw --no-abbrev -r -z
 --no-renames COMMIT`. This command can read any commit in the selected
-closure. It does not require a prior series request. Both diff commands
+closure. It does not require a prior series request. All diff commands
 use the same path, work and output bounds.
 
-`diff-paths` compares the base and tip trees in Git byte order, descending only into
-changed directories. The verified closure contains exactly the commits
+`diff-series` keeps only the commit and tree IDs from the range walk.
+In replay order, write each full commit ID followed by NUL, then its
+raw changes. A commit with an unchanged tree still has an ID record.
+This matches feeding the ordered IDs to `git diff-tree --stdin --root
+--always --raw --no-abbrev -r -z --no-renames`. All comparisons in the
+batch share one tree budget and one output limit including ID records.
+
+`diff-paths` compares the base and tip trees in Git byte order, descending
+only into changed directories. The verified closure contains exactly the commits
 reachable from the pinned tip. Look up the base there and require a
 commit. A missing, malformed or non-commit base fails. No other branch
 can supply it. Treat symlinks and gitlinks as leaves.
@@ -838,7 +848,9 @@ Compare `diff-paths` with the raw recursive Git tree diff between
 When both submitted commits have one parent, also compare `series`
 with `git rev-list --reverse` followed by `git cat-file --batch` on
 that range and `diff-commit` with `git diff-tree --root` for the
-first submitted commit. Use commits within the series size limit.
+first submitted commit. Compare `diff-series` with the same revision
+list passed to `git diff-tree --stdin`. Use ranges within the series
+and diff limits.
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 
