@@ -10,27 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle, Thread};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use td_encoding::control::worker::{Attempt, Connections, Response, Session, IO_BYTES};
 use td_encoding::control::OwnedFrame;
-use td_widgets::control_worker::{next_live, respond_in};
+use td_widgets::control_worker::{next_live, poll_interval, respond_in, Live, DEADLINE};
 
 pub use td_encoding::control::worker::CONNECTIONS;
-const DEADLINE: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(10);
-const IDLE_POLL: Duration = Duration::from_millis(100);
-
-#[derive(Debug)]
-struct Live {
-    active: AtomicBool,
-    deadline: Instant,
-}
-
-impl Live {
-    fn at(&self, now: Instant) -> bool {
-        self.active.load(Ordering::Relaxed) && now < self.deadline
-    }
-}
 
 /// One request. Dropping it without replying closes its connection.
 /// Liveness neither retains a snapshot nor replaces the consumer's own
@@ -38,7 +23,7 @@ impl Live {
 #[derive(Debug)]
 pub struct Job<R> {
     request: R,
-    live: Arc<Live>,
+    live: Arc<Live<Instant>>,
     reply: Option<SyncSender<OwnedFrame>>,
     worker: Thread,
 }
@@ -165,7 +150,7 @@ impl<R> Drop for Worker<R> {
 
 struct Connection {
     stream: UnixStream,
-    live: Arc<Live>,
+    live: Arc<Live<Instant>>,
     session: Session<Receiver<OwnedFrame>>,
 }
 
@@ -176,10 +161,7 @@ impl Connection {
             .ok_or_else(|| io::Error::other("control deadline overflow"))?;
         Ok(Self {
             stream,
-            live: Arc::new(Live {
-                active: AtomicBool::new(true),
-                deadline,
-            }),
+            live: Arc::new(Live::new(deadline)),
             session: Session::default(),
         })
     }
@@ -223,7 +205,7 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.live.active.store(false, Ordering::Relaxed);
+        self.live.cancel();
     }
 }
 
@@ -253,14 +235,6 @@ fn transient(error: &io::Error) -> bool {
 fn retry_accept(error: &io::Error) -> bool {
     // Linux: ENOMEM, ENFILE, EMFILE, ECONNABORTED, ENOBUFS. Retry next park.
     transient(error) || matches!(error.raw_os_error(), Some(12 | 23 | 24 | 103 | 105))
-}
-
-fn poll_interval(idle: bool) -> Duration {
-    if idle {
-        IDLE_POLL
-    } else {
-        POLL
-    }
 }
 
 fn run<R: Parse>(
@@ -299,6 +273,7 @@ mod tests {
     use crate::control::{envelope, frame, Envelope, Error, ErrorCode, Refusal, MAX_FRAME};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
     use td_encoding::control::worker::{Output, REFUSAL_BYTES};
 
     /// A consumer's request in miniature: three verbs, `insert` carrying one
@@ -538,7 +513,7 @@ mod tests {
                 .unwrap();
             assert!(connection.step(now, &mut [0; IO_BYTES], &tx));
             if id + 1 != CONNECTIONS {
-                connection.live.active.store(false, Ordering::Relaxed);
+                connection.live.cancel();
             }
             connections.push((connection, peer));
         }
@@ -547,10 +522,7 @@ mod tests {
         assert!(worker.try_request().unwrap().is_none());
         let (mut expired, mut peer) = connection(now);
         let mut job = request(&mut expired, &mut peer, now);
-        job.live = Arc::new(Live {
-            active: AtomicBool::new(true),
-            deadline: now,
-        });
+        job.live = Arc::new(Live::new(now));
         assert!(!job.is_live());
         assert!(!job.respond(b"late").unwrap());
         drop(tx);

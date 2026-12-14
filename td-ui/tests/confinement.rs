@@ -792,8 +792,8 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         "self.session.step(",
         "let mut scratch = [0; IO_BYTES];",
         ".name(\"td-ui-control\".into())",
-        "Duration::from_secs(5)",
-        "Duration::from_millis(10)",
+        ".checked_add(DEADLINE)",
+        "self.live.at(now)",
         "mpsc::sync_channel(CONNECTIONS)",
         "mpsc::sync_channel(1)",
         "connections.turn(",
@@ -803,7 +803,7 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         "respond_in(",
         "reply.try_send(response)",
         "thread::park_timeout(poll_interval(connections.is_empty()))",
-        "Duration::from_millis(100)",
+        "self.live.cancel()",
         ".join()",
     ] {
         assert!(production.contains(pin), "{pin}");
@@ -812,7 +812,15 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         .split("#[cfg(test)]")
         .next()
         .unwrap();
-    assert!(jobs.contains("for _ in 0..CONNECTIONS"));
+    for pin in [
+        "for _ in 0..CONNECTIONS",
+        "Duration::from_secs(5)",
+        "Duration::from_millis(10)",
+        "Duration::from_millis(100)",
+        "now < self.deadline",
+    ] {
+        assert!(jobs.contains(pin), "{pin}");
+    }
     assert!(!jobs.contains("Controller") && !jobs.contains("App"));
     let policy = include_str!("../../td-encoding/src/control/worker.rs");
     let policy = policy.split("#[cfg(test)]").next().unwrap();

@@ -1428,8 +1428,10 @@ and a full/disconnected queue closes that connection. Each job has a
 one-element response channel and a liveness token combining the
 acceptance deadline and connection lifetime. The no_std
 `td_widgets::control_worker` owns the per-poll receive bound and the
-liveness checks around dispatch. The host supplies the queue, clock
-and consumer callbacks. `try_request` never waits
+liveness checks around dispatch. Its `Live` token compares caller
+timestamps with the original deadline and records cancellation. It
+also supplies the busy and idle poll intervals. The host supplies
+the queue, clock and consumer callbacks. `try_request` never waits
 and makes at most eight receives per call, returning the first live job.
 After eight expired entries it returns no job; remaining arrivals or
 worker disconnection are observed on a later poll. A disconnected worker

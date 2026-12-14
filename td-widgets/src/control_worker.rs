@@ -1,7 +1,44 @@
 //! Consumer-side scheduling for the bounded control worker.
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
 use td_alloc::Reservations;
 use td_encoding::control::{worker::CONNECTIONS, OwnedFrame, Result};
 use td_std::string::String;
+
+pub const DEADLINE: Duration = Duration::from_secs(5);
+
+/// The acceptor supplies a checked absolute deadline. Neither request
+/// progress nor a later poll can move it or reopen a closed connection.
+#[derive(Debug)]
+pub struct Live<D> {
+    active: AtomicBool,
+    deadline: D,
+}
+
+impl<D: Ord> Live<D> {
+    pub fn new(deadline: D) -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            deadline,
+        }
+    }
+
+    pub fn at(&self, now: D) -> bool {
+        self.active.load(Ordering::Relaxed) && now < self.deadline
+    }
+
+    pub fn cancel(&self) {
+        self.active.store(false, Ordering::Relaxed);
+    }
+}
+
+pub fn poll_interval(idle: bool) -> Duration {
+    if idle {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_millis(10)
+    }
+}
 
 /// Discard at most one queue's worth of expired jobs per poll. Never
 /// inspect the next item once this turn's receive allowance is gone.
@@ -41,6 +78,22 @@ mod tests {
     use super::*;
     use td_alloc::Alloc;
     use td_encoding::control::{Error, MAX_FRAME};
+
+    #[test]
+    fn cancellation_and_the_absolute_deadline_both_stop_dispatch() {
+        let live = Live::new(DEADLINE);
+        assert!(live.at(Duration::ZERO));
+        assert!(live.at(DEADLINE - Duration::from_nanos(1)));
+        assert!(!live.at(DEADLINE));
+        assert!(!live.at(Duration::MAX));
+        let early = Live::new(5);
+        assert!(early.at(1));
+        early.cancel();
+        assert!(!early.at(1));
+        assert!(!early.at(4));
+        assert_eq!(poll_interval(false), Duration::from_millis(10));
+        assert_eq!(poll_interval(true), Duration::from_millis(100));
+    }
 
     #[test]
     fn poll_stops_before_the_next_arrival_or_disconnect() {
