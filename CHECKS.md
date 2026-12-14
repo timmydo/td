@@ -72,7 +72,23 @@ rows from the outside in.
   includes the worktree lock, journal lookup and scheduling.
   `cargo_workers_ms` measures all parallel lanes together. Compare
   `cargo_reused` with `cargo_selected` to distinguish warm and cold runs.
-  An early failure can leave selected commands unattempted.
+  An early failure can leave selected commands unattempted. The
+  `cargo_host` prefix identifies the host journal key, including the
+  builder and environment. Zeroes indicate no key. `cargo_misses` counts
+  the plan before execution. After a failure, later commands in the
+  group can count as misses even if never started. Unreached planned
+  hits count in neither field. A forced run counts all commands under
+  `forced`.
+  Otherwise the categories are exclusive, in this order.
+
+  - `unavailable` means no worktree lock, journal, tree or host key.
+  - `empty` means no lines read for this key, including read errors.
+  - `blocked` means a fail or interrupted-run marker on this tree.
+  - `affected` means a compared tree had a pass, but the selection
+    could not clear this command for reuse.
+  - `not_compared` means passes existed only outside the comparisons
+    that succeeded, including unmapped changes and the search limits.
+  - `no_pass` means no standing pass in this host journal for the command.
 - Inside `targets_ms`, the hosted check reports provisioning of stage0
   and the evaluator, host work in `preflight_ms`, warming inputs and computing the journal key, then
   `gates_ms` for the sandbox. See the worktree's

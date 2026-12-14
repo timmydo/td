@@ -4087,6 +4087,7 @@ fn run_cargo_groups_on(
     // One reader graph for every journaled tree weighed: the tree is taken
     // to hold still until the groups start, as each weighing already took
     // it to.
+    let mut misses = crate::check_timing::Misses::default();
     let vouchers = match (&journal, &key, &tree) {
         (Some(journal), Some(key), Some(tree)) => {
             let mut memo = ReaderGraphMemo::default();
@@ -4095,6 +4096,7 @@ fn run_cargo_groups_on(
                 &journal.read_lines(key),
                 tree,
                 &wanted,
+                &mut misses,
                 |from| {
                     let changed = tree_delta(root, from, tree)?;
                     let distance = changed.len();
@@ -4107,8 +4109,17 @@ fn run_cargo_groups_on(
                 },
             )
         }
-        _ => std::collections::HashMap::new(),
+        _ => {
+            misses.unavailable = cmds.len();
+            std::collections::HashMap::new()
+        }
     };
+    if !reuse {
+        misses = crate::check_timing::Misses {
+            forced: cmds.len(),
+            ..Default::default()
+        };
+    }
     // Appends verdicts for this run's tree; nothing without a journal.
     let mark = |lines: &[String]| {
         if let (Some(journal), Some(key)) = (&journal, &key) {
@@ -4327,7 +4338,7 @@ fn run_cargo_groups_on(
     });
     drop(workers);
     let reused = reused.load(Ordering::Relaxed);
-    crate::check_timing::cargo(cmds.len(), reused);
+    crate::check_timing::cargo(cmds.len(), reused, key.as_deref(), misses);
     if reused > 0 {
         println!(
             "affected-checks: {reused} of {} cargo command(s) reused from passes on this host \
@@ -4536,11 +4547,12 @@ fn shared_preflight_passes(
     lines: &[String],
     tree: &str,
     wanted: &[String],
+    misses: &mut crate::check_timing::Misses,
     mut distance: impl FnMut(&str) -> Option<usize>,
     mut cleared: impl FnMut(&str) -> Option<std::collections::HashSet<String>>,
 ) -> std::collections::HashMap<String, Vec<String>> {
     use std::collections::{HashMap, HashSet};
-    let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let wanted_set: HashSet<&str> = wanted.iter().map(String::as_str).collect();
     let mut verdicts: HashMap<(&str, &str), bool> = HashMap::new();
     // Trees with a standing pass, newest first, and what passed on each.
     let mut trees: Vec<&str> = Vec::new();
@@ -4556,7 +4568,10 @@ fn shared_preflight_passes(
             PREFLIGHT_FAIL => false,
             _ => continue,
         };
-        if !wanted.contains(cmd) || !git_object_name(from) || verdicts.contains_key(&(from, cmd)) {
+        if !wanted_set.contains(cmd)
+            || !git_object_name(from)
+            || verdicts.contains_key(&(from, cmd))
+        {
             continue;
         }
         verdicts.insert((from, cmd), pass);
@@ -4588,14 +4603,41 @@ fn shared_preflight_passes(
         .collect();
     // Stable: among equals, the newer first.
     near.sort_by_key(|(d, _)| *d);
-    for (_, from) in near.into_iter().take(SHARED_PREFLIGHT_TREES) {
+    let mut compared = [None; SHARED_PREFLIGHT_TREES];
+    for ((_, from), slot) in near.into_iter().zip(&mut compared) {
         let Some(carried) = cleared(from) else {
             continue;
         };
+        *slot = Some(from);
         for cmd in passes.get(from).into_iter().flatten() {
             if carried.contains(*cmd) {
                 vouch(from, cmd);
             }
+        }
+    }
+    // Classify only after deciding reuse. A fail marker also covers an
+    // interrupted run, and an unreadable journal looks empty.
+    for cmd in wanted.iter().map(String::as_str) {
+        if vouchers.contains_key(cmd) {
+            continue;
+        }
+        if lines.is_empty() {
+            misses.empty += 1;
+        } else if verdicts.get(&(tree, cmd)) == Some(&false) {
+            misses.blocked += 1;
+        } else if compared
+            .iter()
+            .flatten()
+            .any(|from| verdicts.get(&(*from, cmd)) == Some(&true))
+        {
+            misses.affected += 1;
+        } else if trees
+            .iter()
+            .any(|from| verdicts.get(&(*from, cmd)) == Some(&true))
+        {
+            misses.not_compared += 1;
+        } else {
+            misses.no_pass += 1;
         }
     }
     vouchers
@@ -12896,6 +12938,7 @@ mod tests {
             &lines,
             &now,
             &wanted,
+            &mut Default::default(),
             |from| {
                 measured.push(from.to_string());
                 distance(from)
@@ -12923,7 +12966,7 @@ mod tests {
             |_: &str| -> Option<HashSet<String>> { Some(["ws"].map(String::from).into()) };
         let near = |_: &str| Some(1);
         let ws = |lines: &[String]| {
-            shared_preflight_passes(lines, &now, &wanted, near, carried)
+            shared_preflight_passes(lines, &now, &wanted, &mut Default::default(), near, carried)
                 .remove("ws")
                 .unwrap_or_default()
         };
@@ -12955,7 +12998,14 @@ mod tests {
         );
         let mut after = vec![line(&t1, PREFLIGHT_PASS, "ws")];
         after.extend(red);
-        let edited = shared_preflight_passes(&after, &t(9), &wanted, near, carried);
+        let edited = shared_preflight_passes(
+            &after,
+            &t(9),
+            &wanted,
+            &mut Default::default(),
+            near,
+            carried,
+        );
         assert!(!edited.contains_key("ws"), "{edited:?}");
         assert!(red_lines(None, &[t1.clone()], "ws").is_empty());
 
@@ -12970,6 +13020,7 @@ mod tests {
             &many,
             &now,
             &wanted,
+            &mut Default::default(),
             |from| {
                 measured += 1;
                 (1..=count).find(|n| t(*n) == from)
@@ -12986,6 +13037,54 @@ mod tests {
             .collect();
         assert_eq!(weighed, nearest);
         assert_eq!(vouchers.get("ws"), Some(&nearest));
+    }
+
+    #[test]
+    fn preflight_misses_describe_the_latest_usable_evidence() {
+        use crate::check_timing::Misses;
+        let now = "a".repeat(40);
+        let prior = "b".repeat(40);
+        let distant = "c".repeat(40);
+        let wanted = [
+            "blocked", "missing", "missing", "unmapped", "changed", "reused",
+        ]
+        .map(String::from);
+        let lines = [
+            preflight_line(&prior, PREFLIGHT_PASS, "blocked"),
+            preflight_line(&now, PREFLIGHT_FAIL, "blocked"),
+            preflight_line(&distant, PREFLIGHT_PASS, "unmapped"),
+            preflight_line(&distant, PREFLIGHT_PASS, "missing"),
+            preflight_line(&distant, PREFLIGHT_FAIL, "missing"),
+            preflight_line(&distant, PREFLIGHT_PASS, "changed"),
+            preflight_line(&prior, PREFLIGHT_PASS, "changed"),
+            preflight_line(&now, PREFLIGHT_PASS, "reused"),
+        ];
+        let mut misses = Misses::default();
+        let vouchers = shared_preflight_passes(
+            &lines,
+            &now,
+            &wanted,
+            &mut misses,
+            |from| (from == prior).then_some(1),
+            |_| Some(["blocked".to_string()].into()),
+        );
+        assert_eq!(vouchers.len(), 1);
+        assert!(vouchers.contains_key("reused"));
+        assert_eq!(
+            misses,
+            Misses {
+                blocked: 1,
+                no_pass: 2,
+                not_compared: 1,
+                affected: 1,
+                ..Misses::default()
+            }
+        );
+        let mut cold = Misses::default();
+        assert!(
+            shared_preflight_passes(&[], &now, &wanted, &mut cold, |_| None, |_| None).is_empty()
+        );
+        assert_eq!(cold.empty, wanted.len());
     }
 
     /// Between two real trees of this repository: a difference in a test's

@@ -11,8 +11,21 @@ use td_engine::allocation;
 
 pub(crate) const ID_ENV: &str = "TD_LOOP_TIMING_ID";
 
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub(crate) struct Misses {
+    pub forced: usize,
+    pub unavailable: usize,
+    pub empty: usize,
+    pub blocked: usize,
+    pub no_pass: usize,
+    pub not_compared: usize,
+    pub affected: usize,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Times {
+    host_key: u64,
+    misses: Misses,
     forward: Duration,
     selection: Duration,
     preflight: Duration,
@@ -72,10 +85,15 @@ impl Drop for Span {
     }
 }
 
-pub(crate) fn cargo(selected: usize, reused: usize) {
+pub(crate) fn cargo(selected: usize, reused: usize, key: Option<&str>, misses: Misses) {
     let mut times = TIMES.get();
     times.cargo_selected = selected;
     times.cargo_reused = reused;
+    times.host_key = key
+        .and_then(|k| k.get(..16))
+        .and_then(|s| u64::from_str_radix(s, 16).ok())
+        .unwrap_or_default();
+    times.misses = misses;
     TIMES.set(times);
 }
 
@@ -119,7 +137,25 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
         }
     }
     if t.cargo_selected > 0 {
-        let _ = write!(out, " reused={}/{}", t.cargo_reused, t.cargo_selected);
+        let _ = write!(
+            out,
+            " reused={}/{} key={:016x}",
+            t.cargo_reused, t.cargo_selected, t.host_key
+        );
+        let m = t.misses;
+        for (why, count) in [
+            ("forced", m.forced),
+            ("unavailable", m.unavailable),
+            ("empty", m.empty),
+            ("blocked", m.blocked),
+            ("no_pass", m.no_pass),
+            ("not_compared", m.not_compared),
+            ("affected", m.affected),
+        ] {
+            if count > 0 {
+                let _ = write!(out, " {why}={count}");
+            }
+        }
     }
     let _ = writeln!(out);
     drop(out);
@@ -165,18 +201,22 @@ impl Row<'_> {
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return;
         }
-        let mut buf = [0; 1024];
+        let mut buf = [0; 2048];
         let t = &self.times;
+        let m = t.misses;
         let Ok(line) = allocation::format_into(
             &mut buf,
             format_args!(
                 "{{\"run\":\"{}\",\"at\":{},\"command\":\"{}\",\"role\":\"{}\",\"ok\":{},\
                  \"wall_ms\":{},\"forward_ms\":{},\"selection_ms\":{},\"preflight_ms\":{},\
                  \"cargo_setup_ms\":{},\"cargo_workers_ms\":{},\"cargo_selected\":{},\"cargo_reused\":{},\
-                 \"targets_ms\":{},\"provision_ms\":{},\"warm_ms\":{},\"gates_ms\":{}}}\n",
+                \"cargo_host\":\"{:016x}\",\"cargo_misses\":{{\"forced\":{},\"unavailable\":{},\
+                \"empty\":{},\"blocked\":{},\"no_pass\":{},\"not_compared\":{},\"affected\":{}}},\
+                \"targets_ms\":{},\"provision_ms\":{},\"warm_ms\":{},\"gates_ms\":{}}}\n",
                 self.id, self.at, self.verb, self.role, self.ok, self.elapsed.as_millis(),
                 t.forward.as_millis(), t.selection.as_millis(), t.preflight.as_millis(),
                 t.cargo_setup.as_millis(), t.cargo_workers.as_millis(), t.cargo_selected, t.cargo_reused,
+                t.host_key, m.forced, m.unavailable, m.empty, m.blocked, m.no_pass, m.not_compared, m.affected,
                 t.targets.as_millis(), t.provision.as_millis(), t.warm.as_millis(), t.gates.as_millis(),
             ),
         ) else { return };
@@ -208,10 +248,20 @@ mod tests {
             let earlier = now.checked_sub(Duration::from_millis(10)).unwrap();
             drop(Span(Phase::Preflight, earlier));
         }
-        cargo(7, 5);
+        cargo(
+            7,
+            5,
+            Some("1122334455667788abcdef"),
+            Misses {
+                empty: 2,
+                ..Misses::default()
+            },
+        );
         let t = TIMES.get();
         assert!(t.preflight >= Duration::from_millis(20));
         assert!(t.gates.is_zero());
+        assert_eq!(t.host_key, 0x1122334455667788);
+        assert_eq!(t.misses.empty, 2);
         assert_eq!((t.cargo_selected, t.cargo_reused), (7, 5));
     }
 
@@ -230,6 +280,11 @@ mod tests {
                 cargo_workers: Duration::from_millis(45),
                 cargo_selected: 12,
                 cargo_reused: 7,
+                host_key: 0xabc,
+                misses: Misses {
+                    blocked: 5,
+                    ..Misses::default()
+                },
                 ..Times::default()
             },
         };
@@ -249,6 +304,14 @@ mod tests {
         let rows: Vec<_> = text.lines().map(|line| parse(line).unwrap()).collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].get("ok"), Some(&Json::Bool(false)));
+        assert_eq!(
+            rows[0].get("cargo_host"),
+            Some(&Json::Str("0000000000000abc".into()))
+        );
+        assert_eq!(
+            rows[0].get("cargo_misses").unwrap().get("blocked"),
+            Some(&Json::Num("5".into()))
+        );
         assert_eq!(rows[1].get("ok"), Some(&Json::Bool(true)));
         assert_eq!(rows[0].get("run"), Some(&Json::Str(u128::MAX.to_string())));
         for (key, value) in [
