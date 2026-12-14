@@ -186,8 +186,12 @@ The sweep skips primary, invoking and Git-locked checkouts, worktrees
 with recorded runs or recent private Git metadata, and trees with tracked
 or nonignored files in the target paths. Worktrees must be registered
 under their canonical paths. Rolling and unlanded branches are eligible.
-The sweep looks only under Cargo-tagged `target/debug` at the root, in
-`net` and in top-level `td-*` crates. It requires all three lock files
+The sweep looks under Cargo-tagged `target/debug` at the root, in
+`net` and in top-level `td-*` crates. The same rules cover the default
+crypto Cargo cache at `.td-build-cache/crypto-target/<host>/debug`
+for x86-64 Linux GNU and musl. The host directory must carry the tag.
+Vendor trees, custom target directories and host build scripts outside
+the triple directory stay untouched. It requires all three lock files
 used by the host Cargo (.cargo-lock, .cargo-build-lock and
 .cargo-artifact-lock) and takes their locks without waiting. A missing
 lock file skips that target. Both modification and inode change times
@@ -197,7 +201,9 @@ must be old enough.
   waiting and leaves sessions with unfamiliar entries in place.
 - When the whole `deps` directory is idle it removes hashed executables,
   rlibs and metadata with matching compiler dep-info and file headers.
-  Symlinks and files with multiple hard links are excluded.
+  Symlinks and files with multiple hard links are excluded. The sweep
+  also keeps `td_crypto` test executables because a direct mail test
+  can still launch its TLS peer after the Cargo build locks drop.
 
 Named debug binaries outside `deps`, release outputs, source files,
 Git history and review logs stay in place. The next build of an affected

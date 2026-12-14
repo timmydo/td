@@ -818,6 +818,11 @@ mod cargo_cache {
             let Some((krate, hash)) = stem.and_then(|s| s.rsplit_once('-')) else {
                 continue;
             };
+            // A direct crypto-cargo run can spawn this TLS peer after
+            // Cargo releases its locks and the server starts.
+            if krate == "td_crypto" && magic == b"\x7fELF" {
+                continue;
+            }
             if krate.is_empty()
                 || !krate
                     .bytes()
@@ -859,16 +864,29 @@ mod cargo_cache {
         dry: bool,
     ) -> io::Result<u64> {
         let target = child(admission, root, "target")?;
-        if !directory(root) || !directory(&target) {
+        if !directory(root) {
             return Ok(0);
         }
-        let tag = child(admission, &target, "CACHEDIR.TAG")?;
+        prune_target(admission, &target, now, idle, dry)
+    }
+
+    fn prune_target(
+        admission: &allocation::Alloc,
+        target: &Path,
+        now: SystemTime,
+        idle: Duration,
+        dry: bool,
+    ) -> io::Result<u64> {
+        if !directory(target) {
+            return Ok(0);
+        }
+        let tag = child(admission, target, "CACHEDIR.TAG")?;
         use std::io::Read;
         let mut header = [0; TAG.len()];
         if !regular(&tag) || open_file(&tag)?.read_exact(&mut header).is_err() || header != TAG {
             return Ok(0);
         }
-        let debug = child(admission, &target, "debug")?;
+        let debug = child(admission, target, "debug")?;
         let inc = child(admission, &debug, "incremental")?;
         if !directory(&debug) {
             return Ok(0);
@@ -938,6 +956,7 @@ mod cargo_cache {
                     "target",
                     ":(glob)td-*/target/**",
                     "net/target",
+                    ".td-build-cache/crypto-target",
                 ],
             )?
             .is_empty()
@@ -952,6 +971,16 @@ mod cargo_cache {
             return Ok(0);
         }
         let mut bytes = prune(admission, root, now, idle, dry)?;
+        // crypto-cargo passes --target. Only the triple directory carries
+        // Cargo's tag. Never follow a redirect or a caller's target override.
+        let cache = child(admission, root, ".td-build-cache")?;
+        let crypto = child(admission, &cache, "crypto-target")?;
+        if directory(&cache) && directory(&crypto) {
+            for host in [crate::stage0::GNU_TARGET, crate::stage0::MUSL_TARGET] {
+                let target = child(admission, &crypto, host)?;
+                bytes = bytes.saturating_add(prune_target(admission, &target, now, idle, dry)?);
+            }
+        }
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -1108,6 +1137,9 @@ mod cargo_cache {
             for name in [".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"] {
                 fs::write(debug.join(name), []).unwrap();
             }
+            let peer = deps.join("td_crypto-0123456789abcdef");
+            fs::write(&peer, b"\x7fELFpeer").unwrap();
+            fs::write(peer.with_extension("d"), []).unwrap();
             let test = deps.join("unit_test-0123456789abcdef");
             let lib = deps.join("libunit_test-0123456789abcdef.rlib");
             let meta = deps.join("libunit_test-0123456789abcdef.rmeta");
@@ -1139,6 +1171,7 @@ mod cargo_cache {
                 assert_eq!(collect(future, false), 0);
             }
             assert_eq!(collect(future, false), bytes);
+            assert!(peer.exists());
             assert!(!test.exists() && !lib.exists() && !meta.exists());
             assert!(
                 other.exists() && linked.exists() && unknown.exists() && symlinked.is_symlink()
@@ -1188,9 +1221,65 @@ mod cargo_cache {
             fs::rename(&krate, tree.join("net")).unwrap();
             assert!(probe(&repo) > 0);
             fs::rename(tree.join("net"), &krate).unwrap();
+            let crypto = tree.join(".td-build-cache/crypto-target");
+            let host = crypto.join(crate::stage0::GNU_TARGET);
+            fs::create_dir_all(&crypto).unwrap();
+            fs::rename(krate.join("target"), &host).unwrap();
+            assert_eq!(probe(&repo), 0, "nonignored");
+            fs::write(tree.join(".gitignore"), "target/\n.td-build-cache/\n").unwrap();
+            assert!(probe(&repo) > 0);
+            let held = hold(&host.join("debug/.cargo-lock")).unwrap();
+            assert_eq!(probe(&repo), 0);
+            drop(held);
+            let aside = tree.join("aside");
+            for path in [&host, &crypto, &tree.join(".td-build-cache")] {
+                fs::rename(path, &aside).unwrap();
+                symlink(&aside, path).unwrap();
+                assert_eq!(probe(&repo), 0);
+                fs::remove_file(path).unwrap();
+                fs::rename(&aside, path).unwrap();
+            }
+            let tag = host.join("CACHEDIR.TAG");
+            let misplaced = crypto.join("CACHEDIR.TAG");
+            fs::rename(&tag, &misplaced).unwrap();
+            assert_eq!(probe(&repo), 0);
+            fs::rename(&misplaced, &tag).unwrap();
+            git(
+                tree,
+                &[
+                    "add",
+                    "-f",
+                    tag.strip_prefix(tree).unwrap().to_str().unwrap(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(probe(&repo), 0, "tracked");
+            git(tree, &["reset", "--", ".td-build-cache"]).unwrap();
+            fs::rename(&host, krate.join("target")).unwrap();
             git(tree, &["add", "-f", "td-example/target/CACHEDIR.TAG"]).unwrap();
             assert_eq!(probe(&repo), 0);
             assert!(session.exists());
+            git(tree, &["reset", "--", "td-example/target"]).unwrap();
+            let musl = crypto.join(crate::stage0::MUSL_TARGET);
+            fs::rename(krate.join("target"), &musl).unwrap();
+            let sibling = crypto.join("debug");
+            let release = musl.join("release");
+            for dir in [&sibling, &release] {
+                fs::create_dir(dir).unwrap();
+                fs::write(dir.join("keep"), b"untouched").unwrap();
+            }
+            let eligible = probe(&repo);
+            assert!(eligible > 0);
+            assert_eq!(
+                scan(&admission, &repo, &row, &common, Duration::ZERO, false).unwrap(),
+                eligible
+            );
+            assert!(!musl
+                .join("debug/incremental/example-123/s-abc-def-ghi")
+                .exists());
+            for dir in [&sibling, &release] {
+                assert_eq!(fs::read(dir.join("keep")).unwrap(), b"untouched");
+            }
             let stamp = common.join("td-cargo-cache-gc");
             automatic_cache_gc(&repo);
             assert!(!stamp.exists());
