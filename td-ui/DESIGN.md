@@ -400,6 +400,10 @@ The toolkit owns the display connection and theme file paths.
   fixed array. One outstanding barrier marks the generations it covers.
   Replacing a record also clears its mark, so a callback cannot discard
   a later generation even if that too has already retired.
+  `Board::text_request_in` encodes the preferred MIME directly from the
+  selected record. `image_request_in` also retains the exact spelling
+  for the consumer. Both admit all storage before the client sends the
+  request and its endpoint.
 - `raster`: `Rect`, `Scale` (1 through 4), `Weight`, `GlyphStyle` (its
   ink, background, weight, `font_style`, an `atlas::Style`, `family`,
   a `TextFamily`, and `size`, a `prose::Size`; `medium` and `regular`

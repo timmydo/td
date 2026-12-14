@@ -6,7 +6,7 @@
 //! may ask for, and the budgets on offers and their announcements. No
 //! display, descriptor, environment or clock is accessed.
 
-use crate::wire::{Cursor, Message};
+use crate::wire::{Builder, Cursor, Message};
 use td_std::string::String;
 
 static ADMISSION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -90,6 +90,53 @@ impl Board {
             Board::Clipboard => 1,
             Board::Primary => 0,
         }
+    }
+
+    /// Encode a text receive directly from the selected offer.
+    pub fn text_request_in<'a>(
+        self,
+        admission: &'a (dyn td_alloc::Reservations + Sync),
+        offers: Option<&Offers>,
+    ) -> Result<(u32, Builder<'a>), String> {
+        let (id, body, _) = self.request_in(admission, offers, Offer::mime)?;
+        Ok((id, body))
+    }
+
+    /// Keep the announced picture spelling for the consumer. Admit that
+    /// copy before handing the completed request to the transport.
+    pub fn image_request_in<'a>(
+        self,
+        admission: &'a (dyn td_alloc::Reservations + Sync),
+        offers: Option<&Offers>,
+    ) -> Result<(u32, Builder<'a>, String), String> {
+        let (id, body, mime) = self.request_in(admission, offers, Offer::image_mime)?;
+        let retained = td_alloc::string_in(admission, mime).map_err(|_| String::new())?;
+        Ok((id, body, retained))
+    }
+
+    fn request_in<'a, 'b>(
+        self,
+        admission: &'a (dyn td_alloc::Reservations + Sync),
+        offers: Option<&'b Offers>,
+        preferred: fn(&Offer) -> Option<&str>,
+    ) -> Result<(u32, Builder<'a>, &'b str), String> {
+        let id = offers.and_then(Offers::selection).ok_or_else(|| {
+            td_alloc::format_in(admission, format_args!("no {} selection", self.name()))
+                .unwrap_or_default()
+        })?;
+        let mime = offers
+            .and_then(Offers::selected)
+            .and_then(preferred)
+            .ok_or_else(|| {
+                td_alloc::format_in(
+                    admission,
+                    format_args!("no supported {} offer", self.name()),
+                )
+                .unwrap_or_default()
+            })?;
+        let mut body = Builder::new_in(admission);
+        body.string(mime)?;
+        Ok((id, body, mime))
     }
 
     /// An offer's destructor.
@@ -695,6 +742,61 @@ mod tests {
             Err(RegisterError::Exhausted)
         );
         assert!(offers.get(id).unwrap().retired);
+    }
+
+    #[test]
+    fn receives_pay_only_for_the_wire_body_and_any_retained_picture_type() {
+        let mut offers = Offers::default();
+        let id = SERVER_IDS;
+        offers.register_in(&ADMISSION, id, None).unwrap();
+        let zero = td_alloc::Alloc::new(0);
+        for board in [Board::Clipboard, Board::Primary] {
+            assert_eq!(
+                board.text_request_in(&zero, None).err(),
+                Some(String::new())
+            );
+        }
+        offers.select(id).unwrap();
+        let board = Board::Clipboard;
+        assert_eq!(
+            board
+                .image_request_in(&ADMISSION, Some(&offers))
+                .err()
+                .as_deref(),
+            Some("no supported clipboard offer")
+        );
+        for mime in [PLAIN, "TEXT/plain;charset=UTF-8", JPEG, "Image/PNG"] {
+            offers
+                .announce_in(&ADMISSION, id, Some(mime))
+                .unwrap()
+                .unwrap();
+        }
+        for board in [Board::Clipboard, Board::Primary] {
+            let one = td_alloc::Alloc::new(1);
+            assert!(board.text_request_in(&zero, Some(&offers)).is_err());
+            let (object, body) = board.text_request_in(&one, Some(&offers)).unwrap();
+            let message = wire::take(&mut body.message(object, board.receive()).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(message.object, id);
+            assert_eq!(message.payload, text(0, "TEXT/plain;charset=UTF-8").payload);
+        }
+        for allowance in 0..2 {
+            assert_eq!(
+                board
+                    .image_request_in(&td_alloc::Alloc::new(allowance), Some(&offers))
+                    .err(),
+                Some(String::new())
+            );
+        }
+        let two = td_alloc::Alloc::new(2);
+        let (object, body, spelling) = board.image_request_in(&two, Some(&offers)).unwrap();
+        drop(offers);
+        assert_eq!(spelling, "Image/PNG");
+        let message = wire::take(&mut body.message(object, board.receive()).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.payload, text(0, "Image/PNG").payload);
     }
 
     fn words(opcode: u16, words: &[u32]) -> Message {

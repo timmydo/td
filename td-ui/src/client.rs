@@ -787,40 +787,30 @@ impl<T: Tag> Client<T> {
     /// producer side of a socket pair the consumer reads from; the
     /// request names the selection's preferred MIME.
     pub fn receive(&mut self, endpoint: &File) -> Result<()> {
-        let mime = self.mime(Board::Clipboard).map(str::to_string);
-        self.receive_from(Board::Clipboard, mime, endpoint)
-            .map(drop)
+        self.receive_text(Board::Clipboard, endpoint)
     }
 
     /// The same from the primary selection's offer.
     pub fn receive_primary(&mut self, endpoint: &File) -> Result<()> {
-        let mime = self.mime(Board::Primary).map(str::to_string);
-        self.receive_from(Board::Primary, mime, endpoint).map(drop)
+        self.receive_text(Board::Primary, endpoint)
     }
 
     /// Asks the selection's offer for its picture, in its preferred
     /// picture MIME, over `endpoint`; the MIME asked for.
     pub fn receive_image(&mut self, endpoint: &File) -> Result<String> {
-        let mime = self.selection_image_mime().map(str::to_string);
-        self.receive_from(Board::Clipboard, mime, endpoint)
-    }
-
-    fn receive_from(
-        &mut self,
-        board: Board,
-        mime: Option<String>,
-        endpoint: &File,
-    ) -> Result<String> {
-        let offer = self
-            .board(board)
-            .and_then(|d| d.offers.selection())
-            .ok_or_else(|| format!("no {} selection", board.name()))?;
-        let mime = mime.ok_or_else(|| format!("no supported {} offer", board.name()))?;
-        let mut body = Builder::new();
-        body.string(&mime)?;
+        let board = Board::Clipboard;
+        let (offer, body, mime) =
+            board.image_request_in(&EVENT_STORAGE, self.board(board).map(|d| &d.offers))?;
         self.connection
             .send(offer, board.receive(), body, Some(endpoint))?;
         Ok(mime)
+    }
+
+    fn receive_text(&mut self, board: Board, endpoint: &File) -> Result<()> {
+        let (offer, body) =
+            board.text_request_in(&EVENT_STORAGE, self.board(board).map(|d| &d.offers))?;
+        self.connection
+            .send(offer, board.receive(), body, Some(endpoint))
     }
 
     /// Offers text on the clipboard: a fresh source advertising both text
