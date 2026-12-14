@@ -253,7 +253,7 @@ impl Plan {
                     Some(*tdb)
                 }
                 TableMap::Merged { into, .. } | TableMap::Collapsed { into, .. } => Some(*into),
-                TableMap::Dropped { .. } => None,
+                TableMap::Transient { .. } | TableMap::Dropped { .. } => None,
             };
             if named.is_some_and(|n| s.table(n).is_none()) {
                 return Err(Error::Plan("a mapped table the schema lacks"));
@@ -620,6 +620,9 @@ fn column_type(
             let c = columns.iter().find(|c| c.pg.contains(&pg))?;
             Some(expected(c.how, tdb_type(into, c.tdb)?))
         }
+        TableMap::Transient { columns, .. } => columns
+            .iter()
+            .find_map(|(name, types)| (*name == pg && !types.is_empty()).then_some(*types)),
         TableMap::Dropped { .. } => None,
     }
 }
@@ -661,6 +664,11 @@ fn column_count(m: &'static TableMap) -> usize {
             add(order);
             for p in column.pg {
                 add(p);
+            }
+        }
+        TableMap::Transient { columns, .. } => {
+            for (name, _) in *columns {
+                add(name);
             }
         }
         TableMap::Dropped { .. } => {}

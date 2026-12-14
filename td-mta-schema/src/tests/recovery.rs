@@ -186,16 +186,6 @@ command s8_cancel_receipts(account bytes(16), at time, ids [bytes(16); 1024])
                 x, 1, 0, 0, 1, 1, $at);
     }
 }
-command s8_owner_receipts(account bytes(16), at time, ids [bytes(16); 1024])
-        for owner {
-    for x in $ids {
-        insert route_owner_receipts (account, operation, request_digest,
-                generation, claimed_at, expires_at)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, $at - 1, $at);
-    }
-}
 command s8_expiry_receipts(account bytes(16), at time, ids [bytes(16); 1024])
         for owner {
     for x in $ids {
@@ -1319,7 +1309,6 @@ fn the_ledgers_live_counts_are_postgres_s() {
             ("s8_flag_receipts", "capacity_flag_receipts"),
             ("s8_mailbox_receipts", "capacity_mailbox_create_receipts"),
             ("s8_cancel_receipts", "capacity_cancel_receipts"),
-            ("s8_owner_receipts", "capacity_route_owner_receipts"),
             ("s8_expiry_receipts", "capacity_expiry_receipts"),
         ] {
             seed_ids(m, e, 0, 3, 0xEE, |ids| {

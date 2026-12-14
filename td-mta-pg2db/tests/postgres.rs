@@ -397,7 +397,7 @@ fn real_postgres_converts_imports_and_compares() {
     let (a, b) = (std::fs::read(&one).unwrap(), std::fs::read(&two).unwrap());
     assert!(a == b, "two conversions of one state differ");
     assert_eq!(first.encoded.sha256, second.encoded.sha256);
-    assert_eq!(first.encoded.counts.tables, 65);
+    assert_eq!(first.encoded.counts.tables, 64);
     assert_eq!(first.encoded.counts.rows, 79);
     // Nine contents: a body of two chunks, the empty body (and empty
     // blob_search fields and material), one body in two accounts, ...
@@ -407,6 +407,17 @@ fn real_postgres_converts_imports_and_compares() {
         let mode = std::fs::metadata(&one).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+
+    // A fenced PostgreSQL claim cannot be retried after cutover.
+    // Its receipt changes no exported state.
+    server.batch(
+        "INSERT INTO td_mta.route_owner_receipts \
+         SELECT id, id, pg_catalog.sha256(id), '\\x0000000000000001', 1, 30001 \
+         FROM td_mta.accounts",
+    );
+    let third = run_convert(&server, &work.path().join("three.tdx"))
+        .unwrap_or_else(|(e, l)| panic!("{e}: {l:#?}"));
+    assert_eq!(first.encoded.sha256, third.encoded.sha256);
 
     // td-db's own reader: every frame, link, digest and the ledger.
     let summary = td_db_server::logical::verify_export(&one).unwrap();
@@ -423,7 +434,7 @@ fn real_postgres_converts_imports_and_compares() {
     // MAILBOXES' aggregate.
     let (r, lines) = run_compare(&server, &store);
     let done = r.unwrap_or_else(|e| panic!("{e}: {lines:#?}"));
-    assert_eq!(done.tables, 65);
+    assert_eq!(done.tables, 64);
     assert_eq!(done.rows, 79);
     assert_eq!(done.counters, 3);
     assert!(lines.iter().any(|l| l == "mailbox_counts: 3 rows the same"));
@@ -491,7 +502,7 @@ fn real_postgres_converts_imports_and_compares() {
     import(&bare, &bare_store);
     let (r, lines) = run_compare(&server, &bare_store);
     let done = r.unwrap_or_else(|e| panic!("{e}: {lines:#?}"));
-    assert_eq!(done.tables, 65);
+    assert_eq!(done.tables, 64);
     assert_eq!(done.rows, converted.encoded.counts.rows);
     assert!(lines
         .iter()
@@ -500,6 +511,14 @@ fn real_postgres_converts_imports_and_compares() {
     // A service schema present without its tables is incomplete, not
     // absent; a table of no columns is a table the mapping must know.
     for (make, unmake) in [
+        (
+            "ALTER TABLE td_mta.route_owner_receipts ADD COLUMN extra bigint",
+            "ALTER TABLE td_mta.route_owner_receipts DROP COLUMN extra",
+        ),
+        (
+            "ALTER TABLE td_mta.route_owner_receipts ALTER COLUMN claimed_at TYPE numeric",
+            "ALTER TABLE td_mta.route_owner_receipts ALTER COLUMN claimed_at TYPE bigint USING claimed_at::bigint",
+        ),
         ("CREATE SCHEMA td_mta_service", "DROP SCHEMA td_mta_service"),
         ("CREATE TABLE td_mta.stray ()", "DROP TABLE td_mta.stray"),
     ] {

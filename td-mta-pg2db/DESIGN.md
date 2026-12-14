@@ -60,6 +60,17 @@ convert says so; a schema present without them is refused as
 incomplete. A table of no columns is held to the mapping like any
 other.
 
+The converter checks all six column names and types of
+`td_mta.route_owner_receipts`. It omits their rows from the export
+and comparison. They resolve an uncertain lease grant for the
+PostgreSQL claimant, which must stop at the writer fence. The
+`route_owners` rows still carry owner, generation, lease and clock.
+After import, a claimant resends its exact transaction with the same
+role, nonzero operation, epoch, expires_ms and canonical calls to
+recover the grant from td-db. To settle without retrying, or past
+expiry, use Resolve with that role, operation, epoch and expiry.
+A prior grant does not establish that the lease is still current.
+
 ## The export
 
 convert writes through `td_db::export::Encoder`, td-db's one writer of
@@ -224,7 +235,8 @@ is streamed a page of 64 chunks at a time and never held whole.
   made with td-mta's own migrations (applied and recorded as td-mta's
   `initialize` does) and service schema, seeded by `tests/seed.sql`
   with every transform and the counters' boundaries. It converts twice
-  and requires identical bytes, verifies, imports, compares, then
+  and requires identical bytes, adds PostgreSQL claim receipts and
+  requires the same export digest, verifies, imports, compares, then
   removes a membership (compare names `mailbox_counts` first), corrupts
   a body chunk in place (convert refuses and leaves no file), drops
   the service schema (its two tables convert empty, convert says so,

@@ -352,11 +352,6 @@ pub const QUERIES: &[(&str, &str)] = &[
          repair_generation FROM td_mta.route_health_receipts ORDER BY account, operation",
     ),
     (
-        "route_owner_receipts",
-        "SELECT account, operation, request_digest, generation, claimed_at, expires_at \
-         FROM td_mta.route_owner_receipts ORDER BY account, operation",
-    ),
-    (
         "route_owners",
         "SELECT account, route_name, destination, generation, owner_boot, operation, \
          last_clock, expires_at FROM td_mta.route_owners \

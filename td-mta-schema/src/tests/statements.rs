@@ -1817,6 +1817,37 @@ fn grant(generation: u64, at: i64) -> Vec<Vec<V>> {
 }
 
 #[test]
+fn repeated_route_claims_need_no_mail_receipt_slots() {
+    with_fixture(|m, _, e, _| {
+        let request = |generation: u64| {
+            let mut calls = claim(ROUTE, generation - 1, A_);
+            let operation = receipt_op(generation as u16);
+            calls[1].1[5] = a(operation.clone());
+            let op: [u8; 16] = operation.by().try_into().unwrap();
+            (op, calls)
+        };
+        for generation in 1..=1100_u64 {
+            let (op, calls) = request(generation);
+            assert_eq!(
+                ok(m.txn_op(e, RELAY, op, &calls, &[])),
+                grant(generation, NOW)
+            );
+            let mut done = release(generation, A_);
+            done[0].1[5] = a(V::By(op.to_vec()));
+            ok(m.txn(e, RELAY, &done));
+        }
+        for generation in [1, 1100] {
+            let (op, calls) = request(generation);
+            assert_eq!(
+                m.txn_op(e, RELAY, op, &calls, &[]),
+                End::Committed(grant(generation, NOW))
+            );
+        }
+        assert_eq!(old_generation(m, e, ROUTE), 1100);
+    });
+}
+
+#[test]
 fn route_claims_serialize_two_claimants() {
     with_fixture(|m, _, e, clock| {
         let code = |n: &str| m.code(n);
@@ -1844,8 +1875,7 @@ fn route_claims_serialize_two_claimants() {
             End::Refused(1, busy)
         );
         // A resends its claim, say after a lost answer: the engine's
-        // receipt answers the original grant and writes nothing, as
-        // route_owner_receipts did.
+        // receipt answers the original grant and writes nothing.
         let owners = m.query(e, OWNER, "dump_owners", &[a(id(ACCOUNT))]);
         assert_eq!(
             m.txn_op(e, RELAY, op_a, &a_claim, &[]),
@@ -3028,8 +3058,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("route_health_repair", "relay migadu owner"),
     ("route_owners_retire", "relay migadu owner"),
     ("route_health_retire", "relay migadu owner"),
-    ("route_owner_receipt", "relay migadu owner"),
-    ("route_owner_receipt_add", "relay migadu owner"),
     ("upload_receipt", "frontend owner"),
     ("expired_leases", "frontend relay migadu owner"),
     ("lease_reclaim", "frontend relay migadu owner"),
@@ -3115,7 +3143,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("capacity_active_devices", "owner"),
     ("capacity_attempts", "owner"),
     ("capacity_route_owners", "owner"),
-    ("capacity_route_owner_receipts", "owner"),
     ("capacity_reservations", "owner"),
     ("capacity_phase_receipts", "owner"),
     ("capacity_rcpt_receipts", "owner"),

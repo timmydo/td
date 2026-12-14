@@ -509,10 +509,11 @@ command route_reclaim(account bytes(16)) for relay, migadu, owner {
 -- UPDATE made the second wait and see the first's row; here td-mta
 -- maps stale to a re-read of route_owner and a retry, which then
 -- finds the lease live (busy) or claims. The claim's grant is the
--- result, so a resend of the Txn answers it from the engine's receipt;
--- route_owner_receipts stays a table all the same (4d): inspect reads
--- it by the claim operation alone, from any connection, and
--- route_owner_receipt_add writes it as the claim's last call.
+-- result, so a resend of the Txn answers it from the engine's receipt.
+-- Keep the original role, nonzero operation, epoch, expires_ms and
+-- canonical calls on resend. To settle without retrying, or after
+-- expiry, use Resolve with that role, operation, epoch and expiry.
+-- A historical grant never bypasses current owner and expiry checks.
 command route_claim(account bytes(16), route text(64), destination bytes(32),
                     old u64, boot bytes(16), operation bytes(16),
                     generation u64, version bytes(16))
@@ -4038,44 +4039,6 @@ command route_health_retire(account bytes(16), route text(64),
     }
 }
 
--- acquire()'s receipt(): `SELECT request_digest,generation,claimed_at,
--- expires_at FROM td_mta.route_owner_receipts WHERE account=$1 AND
--- operation=$2`.
-query route_owner_receipt(account bytes(16), operation bytes(16))
-        for relay, migadu, owner {
-    select request_digest, generation, claimed_at, expires_at
-    from route_owner_receipts where account = $account and operation = $operation
-}
-
--- acquire()'s receipt writes, after route_claim in its Txn: `DELETE FROM
--- td_mta.route_owner_receipts WHERE account=$1 AND expires_at<$2`, $2
--- the commit's clock less RECEIPT_RETENTION_MS 3,600,000, the count
--- under MAX_ROWS 1,024 (Capacity) and `INSERT INTO
--- td_mta.route_owner_receipts VALUES(..)` with the grant route_claim
--- wrote in this Txn (generation, claimed at the commit's clock, LEASE_MS
--- 30,000 later), which the owner row is required to hold.
-command route_owner_receipt_add(account bytes(16), route text(64),
-                                operation bytes(16), digest bytes(32),
-                                generation u64)
-        for relay, migadu, owner {
-    require one route_owners
-        where account = $account and route_name = $route
-            and generation = $generation and operation = $operation
-            and last_clock = now()
-        else integrity;
-    delete from route_owner_receipts
-        where account = $account and expires_at < now() - 3600000
-        limit 1024 scan 1025;
-    let receipts = select count(*) from route_owner_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and receipts < 1024
-        else capacity;
-    insert route_owner_receipts (account, operation, request_digest,
-            generation, claimed_at, expires_at)
-        values ($account, $operation, $digest, $generation, now(),
-            now() + 30000);
-}
-
 -- ---- the queue's lifecycle and uploads (slice 4d, second part) ------------
 --
 -- postgres_uploads' publication and lease reclamation,
@@ -5967,14 +5930,6 @@ query capacity_attempts(account bytes(16)) for owner {
 
 query capacity_route_owners(account bytes(16)) for owner {
     select count(*) from route_owners where account = $account limit 1025
-}
-
--- postgres_route_owners::RECEIPT_RETENTION_MS on `expires_at`.
-query capacity_route_owner_receipts(account bytes(16), cutoff time)
-        for owner {
-    select count(*) from route_owner_receipts
-    where account = $account and expires_at >= $cutoff
-    limit 1025 scan 4096
 }
 
 -- The claims every reserved ledger adds.

@@ -521,19 +521,6 @@ table route_owners {
     check (expires_at is null or expires_at > last_clock),
 }
 
-table route_owner_receipts {
-    account bytes(16),
-    operation bytes(16),
-    request_digest bytes(32),
-    generation u64,
-    claimed_at time,
-    expires_at time,
-    primary key (account, operation),
-    foreign key (account) references accounts,
-    check (generation > 0),
-    check (expires_at > claimed_at),
-}
-
 table submission_attempts {
     account bytes(16),
     attempt_id bytes(16),

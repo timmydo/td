@@ -49,7 +49,8 @@ fn schema_parses_and_plans() {
     }
     assert_eq!(s.store(), "mail");
     assert_eq!(s.version(), 1);
-    assert_eq!(s.tables().len(), 65);
+    assert!(s.table("route_owner_receipts").is_none());
+    assert_eq!(s.tables().len(), 64);
 }
 
 // ---- tokens: both schemas' expressions compare as token strings -------
@@ -1184,6 +1185,17 @@ fn every_column_maps_both_ways() {
                     assert!(tdb[*into].primary.iter().any(|p| p == parent), "{parent}");
                 }
             }
+            TableMap::Transient { columns, .. } => {
+                for &(name, types) in *columns {
+                    assert!(read.insert(name), "duplicate {}.{name}", m.pg());
+                    let ty = source.column(name).unwrap().ty.as_str();
+                    assert!(
+                        !types.is_empty() && types.contains(&ty),
+                        "{}.{name}: {ty}",
+                        m.pg()
+                    );
+                }
+            }
             TableMap::Dropped { .. } => continue,
         }
         assert_eq!(read, pg_columns, "{}: PostgreSQL's columns", m.pg());
@@ -1229,7 +1241,7 @@ fn filled_by_a_mapping(tdb: &str) -> bool {
                     .any(|c| matches!(c.how, Transform::Elements { table, .. } if table == tdb))
         }
         TableMap::Merged { into, .. } | TableMap::Collapsed { into, .. } => *into == tdb,
-        TableMap::Dropped { .. } => false,
+        TableMap::Transient { .. } | TableMap::Dropped { .. } => false,
     })
 }
 
@@ -1238,7 +1250,7 @@ fn tdb_of(pg: &str) -> Option<&'static str> {
     TABLES.iter().find(|m| m.pg() == pg).and_then(|m| match m {
         TableMap::Kept { tdb, .. } => Some(*tdb),
         TableMap::Merged { into, .. } | TableMap::Collapsed { into, .. } => Some(*into),
-        TableMap::Dropped { .. } => None,
+        TableMap::Transient { .. } | TableMap::Dropped { .. } => None,
     })
 }
 
@@ -1269,6 +1281,12 @@ fn every_foreign_key_and_cascade_is_carried_or_uncarried() {
         let Some(source) = pg.tables.get(m.pg()) else {
             continue;
         };
+        if matches!(m, TableMap::Transient { .. }) {
+            assert_eq!(m.pg(), "td_mta.route_owner_receipts");
+            assert_eq!(source.foreign.len(), 1);
+            assert_eq!(source.foreign[0].parent, "td_mta.accounts");
+            continue;
+        }
         for fk in &source.foreign {
             let parent = &fk.parent;
             let TableMap::Kept { tdb: child, .. } = m else {
@@ -1521,7 +1539,7 @@ fn mapped_columns() -> Vec<(&'static str, &'static str, map::Column)> {
                 out.extend(columns.iter().map(|c| (m.pg(), *into, *c)));
             }
             TableMap::Merged { into, column, .. } => out.push((m.pg(), *into, *column)),
-            TableMap::Dropped { .. } => {}
+            TableMap::Transient { .. } | TableMap::Dropped { .. } => {}
         }
     }
     out
@@ -2133,7 +2151,7 @@ fn every_check_is_carried_or_uncarried() {
                 }
                 continue;
             }
-            TableMap::Dropped { .. } => continue,
+            TableMap::Transient { .. } | TableMap::Dropped { .. } => continue,
         };
         // td-db's column for a PostgreSQL one, by the mapping.
         let rename: BTreeMap<&str, &str> = columns
@@ -2254,8 +2272,8 @@ fn every_check_is_carried_or_uncarried() {
     }
 }
 
-/// Every PostgreSQL check of a converted table at schema 46, after the
-/// constraint ALTERs: the pin a new check must move.
+/// Every PostgreSQL check of a converted or transient table at schema 46,
+/// after the constraint ALTERs: the pin a new check must move.
 const PG_CHECKS: &[(&str, usize)] = &[
     ("td_mta.schema_migrations", 3),
     ("td_mta.config_materials", 8),

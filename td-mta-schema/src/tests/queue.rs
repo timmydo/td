@@ -190,16 +190,6 @@ command s5_health_receipts(account bytes(16), ids [bytes(16); 1024])
                 2, 0, 1, 0, 0);
     }
 }
-command s5_owner_receipts(account bytes(16), expires time,
-                          ids [bytes(16); 1024]) for owner {
-    for x in $ids {
-        insert route_owner_receipts (account, operation, request_digest,
-                generation, claimed_at, expires_at)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, $expires - 30000, $expires);
-    }
-}
 command s5_active(account bytes(16), attempt bytes(16), active bool)
         for owner {
     update submission_attempts set active = $active
@@ -303,10 +293,6 @@ query d5_health_receipts(account bytes(16)) for owner {
         old_revision, new_revision, failure_count, reason, failed_at, next_at,
         repair_generation
     from route_health_receipts where account = $account order by key limit 4096
-}
-query d5_owner_receipts(account bytes(16)) for owner {
-    select operation, request_digest, generation, claimed_at, expires_at
-    from route_owner_receipts where account = $account order by key limit 4096
 }
 query d5_changes(account bytes(16)) for owner {
     select sequence, operation, kind, action, object from changes
@@ -412,7 +398,6 @@ fn world_state(m: &mut Mta<'_>, e: &Eng<'_>) -> Vec<Vec<Vec<V>>> {
         "d5_expiry_receipts",
         "d5_health",
         "d5_health_receipts",
-        "d5_owner_receipts",
         "d2_owners",
         "d5_changes",
     ]
@@ -3339,109 +3324,6 @@ fn the_route_owner_s_upkeep_is_postgres_s() {
             .map(|r| r[0].clone())
             .collect();
         assert_eq!(ops, [id(0x34)]);
-    });
-    // route_owner_receipt_add after route_claim in its Txn.
-    with_world(64, |m, _, e, clock| {
-        claimed(m, e, 1);
-        let now = later(m, e, clock, 4_000_000);
-        let claim = |route: &str, op: u8| {
-            (
-                "route_claim",
-                vec![
-                    acct(),
-                    s(route),
-                    a(dest(DEST)),
-                    u(0),
-                    a(id(0xB1)),
-                    a(id(op)),
-                    u(1),
-                    a(id(VERSION)),
-                ],
-            )
-        };
-        let add = |route: &str, op: u8, generation: u64| {
-            (
-                "route_owner_receipt_add",
-                vec![acct(), s(route), a(id(op)), a(digest(op)), u(generation)],
-            )
-        };
-        let code = |m: &Mta<'_>, n: &str| m.code(n);
-        // The expired go first: before the clock less 3,600,000.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[
-                (
-                    "s5_owner_receipts",
-                    vec![acct(), t(now - 3_600_001), nids(0..3, 0x91)],
-                ),
-                (
-                    "s5_owner_receipts",
-                    vec![acct(), t(now - 3_600_000), nids(0..1, 0x92)],
-                ),
-            ],
-        ));
-        let before = world_state(m, e);
-        for (what, calls, want) in [
-            (
-                "another generation",
-                vec![claim("q1", 0xB2), add("q1", 0xB2, 2)],
-                End::Refused(1, code(m, "integrity")),
-            ),
-            (
-                "another operation",
-                vec![claim("q1", 0xB2), add("q1", 0xB3, 1)],
-                End::Refused(1, code(m, "integrity")),
-            ),
-            (
-                "no claim in the Txn",
-                vec![hold(now), add(ROUTE, OPER, 1)],
-                End::Refused(1, code(m, "integrity")),
-            ),
-        ] {
-            assert_eq!(m.txn(e, RELAY, &calls), want, "{what}");
-            assert_eq!(world_state(m, e), before, "{what}");
-        }
-        ok(m.txn(e, RELAY, &[claim("q1", 0xB2), add("q1", 0xB2, 1)]));
-        assert_eq!(
-            dump(m, e, "d5_owner_receipts"),
-            [
-                vec![
-                    nid(0, 0x92),
-                    digest(0x88),
-                    V::U(1),
-                    V::T(now - 3_630_000),
-                    V::T(now - 3_600_000)
-                ],
-                vec![
-                    id(0xB2),
-                    digest(0xB2),
-                    V::U(1),
-                    V::T(now),
-                    V::T(now + 30_000)
-                ],
-            ]
-        );
-        assert_eq!(
-            m.query(e, RELAY, "route_owner_receipt", &[acct(), a(id(0xB2))]),
-            [vec![digest(0xB2), V::U(1), V::T(now), V::T(now + 30_000)]]
-        );
-        // MAX_ROWS: 1,023 held admit one more, 1,024 refuse.
-        ok(m.txn(
-            e,
-            OWNER,
-            &[(
-                "s5_owner_receipts",
-                vec![acct(), t(now), nids(0..1021, 0x93)],
-            )],
-        ));
-        ok(m.txn(e, RELAY, &[claim("q2", 0xB4), add("q2", 0xB4, 1)]));
-        let before = world_state(m, e);
-        assert_eq!(
-            m.txn(e, RELAY, &[claim("q3", 0xB5), add("q3", 0xB5, 1)]),
-            End::Refused(1, code(m, "capacity"))
-        );
-        assert_eq!(world_state(m, e), before);
     });
 }
 

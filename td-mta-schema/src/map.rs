@@ -1,12 +1,12 @@
 //! Every table of td-mta's PostgreSQL schema [`SOURCE_VERSION`], and
 //! what it becomes in [`SCHEMA`]: kept as a table, merged into another
-//! table's column, collapsed into a singleton row, or dropped; and the
+//! table's column, collapsed, transient or dropped. It also names the
 //! td-db tables no PostgreSQL table fills, which the converter derives
 //! ([`DERIVED`]). The converter reads a PostgreSQL store through this
 //! mapping; the tests hold it to both schemas.
 //!
 //! Table names are PostgreSQL's, schema-qualified. Columns keep their
-//! PostgreSQL names unless an entry says otherwise. A PostgreSQL check
+//! PostgreSQL names unless an entry says otherwise. A converted table's check
 //! or foreign key is either in [`SCHEMA`] (as a declared type or bound,
 //! a `check`, a key, an index or a `foreign key`) or listed in
 //! [`UNCARRIED`] with what enforces it instead.
@@ -106,7 +106,14 @@ pub enum TableMap {
         columns: &'static [Column],
         omitted: &'static [Omitted],
     },
-    /// Not converted.
+    /// A source table whose rows have no meaning past the writer fence.
+    /// Verify its catalog shape but read no rows during conversion.
+    Transient {
+        pg: &'static str,
+        columns: &'static [(&'static str, &'static [&'static str])],
+        why: &'static str,
+    },
+    /// Removed by a PostgreSQL migration. It must be absent.
     Dropped { pg: &'static str, why: &'static str },
 }
 
@@ -117,6 +124,7 @@ impl TableMap {
             TableMap::Kept { pg, .. }
             | TableMap::Merged { pg, .. }
             | TableMap::Collapsed { pg, .. }
+            | TableMap::Transient { pg, .. }
             | TableMap::Dropped { pg, .. } => pg,
         }
     }
@@ -150,7 +158,7 @@ pub enum Why {
     Typing,
 }
 
-/// A PostgreSQL check or foreign key td-db does not hold.
+/// A converted table's check or foreign key td-db does not hold.
 #[derive(Clone, Copy, Debug)]
 pub struct Uncarried {
     /// The PostgreSQL table, schema-qualified.
@@ -666,17 +674,18 @@ pub const TABLES: &[TableMap] = &[
         ],
         omitted: &[],
     },
-    receipt!(
-        "td_mta.route_owner_receipts",
-        "route_owner_receipts",
-        [
-            c!("operation", Same),
-            c!("request_digest", Same),
-            c!("generation", Seq),
-            c!("claimed_at", Time),
-            c!("expires_at", Time),
-        ]
-    ),
+    TableMap::Transient {
+        pg: "td_mta.route_owner_receipts",
+        columns: &[
+            ("account", &["bytea"]),
+            ("operation", &["bytea"]),
+            ("request_digest", &["bytea"]),
+            ("generation", &["bytea"]),
+            ("claimed_at", &["bigint"]),
+            ("expires_at", &["bigint"]),
+        ],
+        why: "Only a PostgreSQL claimant can inspect its grant. The fenced process cannot resume in the imported epoch. New claims use td-db transaction receipts.",
+    },
     TableMap::Kept {
         pg: "td_mta.submission_attempts",
         tdb: "submission_attempts",
