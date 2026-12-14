@@ -611,7 +611,7 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         "sys::inherited(fd)",
         "sys::send_file(&self.stream, suffix, right)",
         "sys::receive(&self.stream, &mut self.read)",
-        "sys::receive(stream, &mut buffer)",
+        "sys::receive(stream, buffer)",
     ] {
         assert_eq!(transport.matches(call).count(), 1, "{call}");
     }
@@ -640,7 +640,7 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
     assert!(read_more.contains("sys::readable(&self.stream, own, millis)"));
     assert_eq!(
         transport
-            .matches("use super::{receive_error, sys, Connection, Inbox, Message, Result, READ_BYTES, STORAGE};")
+            .matches("use super::{sys, Connection, Inbox, Message, Result, STORAGE};")
             .count(),
         1
     );
@@ -688,9 +688,18 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         1
     );
     assert_eq!(
-        tight.matches(".accept_in(&STORAGE,&buffer,read)").count(),
+        tight
+            .matches("Inbox::drain_in(&STORAGE,|buffer|loop{matchsys::receive(stream,buffer)")
+            .count(),
         1
     );
+    assert_eq!(
+        compact(inbox)
+            .matches(".accept_in(admission,&buffer,read)")
+            .count(),
+        1
+    );
+    assert!(inbox.contains("let mut buffer = [0; READ_BYTES]"));
     assert!(inbox.contains("buffer.get(..count).ok_or(Error::Length)?"));
     assert_eq!(
         inbox

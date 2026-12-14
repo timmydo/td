@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use td_widgets::inbox::{Error as InboxError, Inbox, ReadWait};
+use td_widgets::inbox::{Inbox, ReadWait};
 pub use td_widgets::inbox::{DESCRIPTORS, PENDING_BYTES, READ_BYTES};
 
 use td_widgets::outbox::{self, Error as WriteError};
@@ -29,24 +29,6 @@ use td_widgets::transfer::Attempt;
 pub type Result<T> = std::result::Result<T, String>;
 
 static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
-
-fn receive_error(
-    admission: &dyn td_alloc::Reservations,
-    error: InboxError,
-    source: &'static str,
-) -> String {
-    match error {
-        InboxError::Storage => String::new(),
-        InboxError::Budget => {
-            td_alloc::format_in(admission, format_args!("{source} receive budget"))
-                .unwrap_or_default()
-        }
-        InboxError::Length => {
-            td_alloc::format_in(admission, format_args!("{source} receive length"))
-                .unwrap_or_default()
-        }
-    }
-}
 
 fn write_error(admission: &dyn td_alloc::Reservations, failure: WriteError<io::Error>) -> String {
     let reason = match failure {
@@ -307,7 +289,7 @@ impl Connection {
                 if self
                     .inbox
                     .accept_in(&STORAGE, &self.read, read)
-                    .map_err(|e| receive_error(&STORAGE, e, "Wayland"))?
+                    .map_err(|e| e.message_in(&STORAGE, "Wayland"))?
                 {
                     Ok(())
                 } else {
@@ -488,7 +470,7 @@ pub use td_widgets::pointer::{cursor_pixels, CURSOR_HEIGHT, CURSOR_WIDTH};
 /// the client sent, as events and as the files it passed, and a right
 /// delivered to the client without a socket.
 pub mod peer {
-    use super::{receive_error, sys, Connection, Inbox, Message, Result, READ_BYTES, STORAGE};
+    use super::{sys, Connection, Inbox, Message, Result, STORAGE};
     use std::fs::File;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -499,7 +481,7 @@ pub mod peer {
         connection
             .inbox
             .push(fd)
-            .map_err(|e| receive_error(&STORAGE, e, "Wayland"))
+            .map_err(|e| e.message_in(&STORAGE, "Wayland"))
     }
 
     /// Reads until the client's side goes quiet, then parses every complete
@@ -518,31 +500,25 @@ pub mod peer {
                 .set_read_timeout(Some(super::IDLE_WAIT))
                 .map_err(|e| super::io_error_in(&STORAGE, "Wayland", e))?;
         }
-        let mut inbox = Inbox::default();
-        let mut buffer = [0; READ_BYTES];
-        loop {
-            match sys::receive(stream, &mut buffer) {
-                Ok(read) => {
-                    if !inbox
-                        .accept_in(&STORAGE, &buffer, read)
-                        .map_err(|e| receive_error(&STORAGE, e, "peer"))?
+        Inbox::drain_in(
+            &STORAGE,
+            |buffer| loop {
+                match sys::receive(stream, buffer) {
+                    Ok(read) => return Ok(Some(read)),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
                     {
-                        break;
+                        return Ok(None)
                     }
+                    Err(e) => return Err(super::io_error_in(&STORAGE, "peer receive", e)),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    break;
-                }
-                Err(e) => return Err(super::io_error_in(&STORAGE, "peer receive", e)),
-            }
-        }
-        inbox.finish_in(&STORAGE, File::from)
+            },
+            File::from,
+        )
     }
 }
 

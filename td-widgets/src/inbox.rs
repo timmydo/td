@@ -80,6 +80,17 @@ pub enum Error {
     Storage,
 }
 
+impl Error {
+    pub fn message_in(self, admission: &dyn Reservations, source: &str) -> String {
+        let what = match self {
+            Self::Storage => return String::new(),
+            Self::Budget => "budget",
+            Self::Length => "length",
+        };
+        td_alloc::format_in(admission, format_args!("{source} receive {what}")).unwrap_or_default()
+    }
+}
+
 pub struct Inbox<R> {
     pending: Vec<u8>,
     rights: [Option<R>; DESCRIPTORS],
@@ -166,6 +177,26 @@ impl<R> Inbox<R> {
         let right = self.rights.first_mut()?.take()?;
         self.rights.rotate_left(1);
         Some(right)
+    }
+
+    /// Receive a whole scripted batch. Quiet and EOF both end the batch,
+    /// while any failure drops all rights without handing a prefix back.
+    pub fn drain_in<T>(
+        admission: &dyn Reservations,
+        mut receive: impl FnMut(&mut [u8; READ_BYTES]) -> Result<Option<(usize, Vec<R>)>, String>,
+        convert: impl FnMut(R) -> T,
+    ) -> Result<(Vec<Message>, Vec<T>), String> {
+        let mut inbox = Self::default();
+        let mut buffer = [0; READ_BYTES];
+        while let Some(read) = receive(&mut buffer)? {
+            if !inbox
+                .accept_in(admission, &buffer, read)
+                .map_err(|e| e.message_in(admission, "peer"))?
+            {
+                break;
+            }
+        }
+        inbox.finish_in(admission, convert)
     }
 
     /// Consume a scripted peer's entire batch. Publish neither messages
@@ -315,6 +346,50 @@ mod tests {
         assert_eq!(inbox.pending, b"a");
         assert_eq!(inbox.pop(), Some(first));
         assert_eq!(inbox.pop(), None);
+    }
+
+    #[test]
+    fn drain_never_converts_rights_after_a_late_read_failure() {
+        use std::rc::Rc;
+        let owner = Rc::new(4);
+        let frame = wire::Builder::new().message(1, 2).unwrap();
+        for ending in [
+            Ok(None),
+            Ok(Some((0, Vec::new()))),
+            Err(String::from("lost")),
+        ] {
+            let fails = ending.is_err();
+            let mut events = [Ok(Some((frame.len(), vec![owner.clone()]))), ending].into_iter();
+            let mut converted = 0;
+            let admission = Alloc::UNLIMITED;
+            let result = Inbox::drain_in(
+                &admission,
+                |buffer| {
+                    buffer
+                        .get_mut(..frame.len())
+                        .unwrap()
+                        .copy_from_slice(&frame);
+                    events.next().unwrap()
+                },
+                |r| {
+                    converted += 1;
+                    *r
+                },
+            );
+            if fails {
+                assert_eq!(result.unwrap_err(), "lost");
+                assert_eq!(converted, 0);
+            } else {
+                let (messages, rights) = result.unwrap();
+                assert_eq!(messages.len(), 1);
+                assert_eq!(rights, [4]);
+                assert_eq!(converted, 1);
+            }
+            assert_eq!(Rc::strong_count(&owner), 1);
+        }
+        let one = Alloc::new(1);
+        assert_eq!(Error::Storage.message_in(&one, "peer"), "");
+        assert!(one.admit_allocation().is_ok());
     }
 
     #[test]

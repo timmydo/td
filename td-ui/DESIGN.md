@@ -1816,7 +1816,9 @@ and the packed RGB body from the original XRGB storage.
   The client reserves the full byte limit at
   startup. The peer grows its queue on demand and returns the complete
   batch of requests and rights only if every request parsed and all
-  output storage was admitted. A refused read drops its new
+  output storage was admitted. `Inbox::drain_in` owns the receive buffer
+  and stops on a quiet stream or EOF. The host retries interrupted reads
+  and converts the rights to files after the batch passes. A refused read drops its new
   rights immediately. The eight-right FIFO owns previously admitted rights
   independently of message boundaries. Overflow, parse failure, protocol
   failure and disconnect require teardown to close the remaining rights.
