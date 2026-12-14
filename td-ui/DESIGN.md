@@ -1791,8 +1791,9 @@ and the packed RGB body from the original XRGB storage.
   consumer holds one. The no_std `td_widgets::outbox::send` advances the
   byte slice and clears the borrowed right on the first positive write.
   It caps sleeps at the remaining time. The host supplies elapsed time,
-  timeout installation, writes and sleep. Write diagnostics report an
-  OS code or error kind under the transport allowance.
+  timeout installation, writes and sleep. Socket and wake diagnostics
+  report an OS code or error kind under the transport allowance. If the
+  diagnostic is refused it is empty.
   Reads use the same remaining startup budget. A 16
   KiB read feeds a 128 KiB pending-byte budget and an eight-right FIFO; the
   idle reader waits `IDLE_WAIT` through a socket timeout, or elapsed-time

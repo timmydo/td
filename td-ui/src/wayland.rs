@@ -47,23 +47,21 @@ fn receive_error(
     }
 }
 
+/// Formatting an OS error directly can allocate its description.
+fn io_error_in(admission: &dyn td_alloc::Reservations, operation: &str, e: io::Error) -> String {
+    match e.raw_os_error() {
+        Some(code) => td_alloc::format_in(admission, format_args!("{operation}: os error {code}")),
+        None => td_alloc::format_in(admission, format_args!("{operation}: {:?}", e.kind())),
+    }
+    .unwrap_or_default()
+}
+
 fn write_error(admission: &dyn td_alloc::Reservations, failure: WriteError<io::Error>) -> String {
     let reason = match failure {
         WriteError::Deadline => "Wayland write deadline",
         WriteError::EmptyWrite => "Wayland write returned zero",
         WriteError::Excess => "Wayland write exceeded its buffer",
-        WriteError::Io(e) => {
-            return match e.raw_os_error() {
-                Some(code) => {
-                    td_alloc::format_in(admission, format_args!("Wayland write: os error {code}"))
-                        .unwrap_or_default()
-                }
-                None => {
-                    td_alloc::format_in(admission, format_args!("Wayland write: {:?}", e.kind()))
-                        .unwrap_or_default()
-                }
-            }
-        }
+        WriteError::Io(e) => return io_error_in(admission, "Wayland write", e),
     };
     td_alloc::string_in(admission, reason).unwrap_or_default()
 }
@@ -76,10 +74,6 @@ pub const CONNECT_DEADLINE: Duration = Duration::from_secs(5);
 /// The idle reader's wait when nothing else is due.
 pub const IDLE_WAIT: Duration = Duration::from_millis(100);
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn error(value: impl std::fmt::Display) -> String {
-    value.to_string()
-}
 
 /// Where the display is: an inherited socket descriptor, or a socket path.
 #[derive(Debug, Eq, PartialEq)]
@@ -114,21 +108,26 @@ pub fn endpoint(
 /// path is connected by one bounded worker whose late result is dropped.
 pub fn connect(endpoint: Endpoint) -> Result<UnixStream> {
     match endpoint {
-        Endpoint::Inherited(fd) => sys::inherited(fd).map_err(error),
+        Endpoint::Inherited(fd) => {
+            sys::inherited(fd).map_err(|e| io_error_in(&STORAGE, "Wayland", e))
+        }
         Endpoint::Path(path) => {
             // A full Unix listen queue can block connect. One worker owns the
             // attempt; if the deadline wins, any eventual stream is dropped.
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             std::thread::Builder::new()
-                .name("wayland-connect".into())
+                .name(td_alloc::string_in(&STORAGE, "wayland-connect").map_err(|_| String::new())?)
                 .spawn(move || {
                     let _ = sender.send(UnixStream::connect(path));
                 })
-                .map_err(error)?;
+                .map_err(|e| io_error_in(&STORAGE, "Wayland", e))?;
             receiver
                 .recv_timeout(CONNECT_DEADLINE)
-                .map_err(|e| format!("Wayland connect: {e}"))?
-                .map_err(error)
+                .map_err(|e| {
+                    td_alloc::format_in(&STORAGE, format_args!("Wayland connect: {e}"))
+                        .unwrap_or_default()
+                })?
+                .map_err(|e| io_error_in(&STORAGE, "Wayland", e))
         }
     }
 }
@@ -152,7 +151,7 @@ impl Waker {
                 Ok(_) => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("wake: {e}")),
+                Err(e) => return Err(io_error_in(&STORAGE, "wake", e)),
             }
         }
     }
@@ -174,7 +173,9 @@ pub struct Connection {
 
 impl Connection {
     pub fn new(stream: UnixStream) -> Result<Self> {
-        stream.set_read_timeout(Some(IDLE_WAIT)).map_err(error)?;
+        stream
+            .set_read_timeout(Some(IDLE_WAIT))
+            .map_err(|e| io_error_in(&STORAGE, "Wayland", e))?;
         Ok(Self {
             stream,
             inbox: Inbox::new_in(&STORAGE).map_err(|_| String::new())?,
@@ -191,9 +192,12 @@ impl Connection {
         if let Some((_, waker)) = &self.waker {
             return Ok(waker.clone());
         }
-        let (own, other) = UnixDatagram::pair().map_err(error)?;
-        own.set_nonblocking(true).map_err(error)?;
-        other.set_nonblocking(true).map_err(error)?;
+        let (own, other) = UnixDatagram::pair().map_err(|e| io_error_in(&STORAGE, "Wayland", e))?;
+        own.set_nonblocking(true)
+            .map_err(|e| io_error_in(&STORAGE, "Wayland", e))?;
+        other
+            .set_nonblocking(true)
+            .map_err(|e| io_error_in(&STORAGE, "Wayland", e))?;
         let waker = Waker {
             socket: Arc::new(other),
         };
@@ -269,12 +273,15 @@ impl Connection {
             let polled = Instant::now();
             let Some(remaining) = td_widgets::inbox::wait_for_stream(
                 wait,
-                |millis| sys::readable(&self.stream, own, millis).map_err(error),
+                |millis| {
+                    sys::readable(&self.stream, own, millis)
+                        .map_err(|e| io_error_in(&STORAGE, "Wayland", e))
+                },
                 || match own.recv(&mut [0; 1]) {
                     Ok(_) => Ok(true),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(true),
-                    Err(e) => Err(format!("waker: {e}")),
+                    Err(e) => Err(io_error_in(&STORAGE, "waker", e)),
                 },
                 || polled.elapsed(),
             )?
@@ -283,7 +290,9 @@ impl Connection {
             };
             wait = remaining;
         }
-        self.stream.set_read_timeout(Some(wait)).map_err(error)?;
+        self.stream
+            .set_read_timeout(Some(wait))
+            .map_err(|e| io_error_in(&STORAGE, "Wayland", e))?;
         let start = Instant::now();
         match sys::receive(&self.stream, &mut self.read) {
             Ok(read) => {
@@ -315,7 +324,7 @@ impl Connection {
                 }
                 Ok(())
             }
-            Err(e) => Err(format!("Wayland receive: {e}")),
+            Err(e) => Err(io_error_in(&STORAGE, "Wayland receive", e)),
         }
     }
 
@@ -486,10 +495,14 @@ pub mod peer {
     /// is given the idle wait, so the reader always returns; a nonblocking
     /// one returns as soon as nothing is queued.
     pub fn drain(stream: &UnixStream) -> Result<(Vec<Message>, Vec<File>)> {
-        if stream.read_timeout().map_err(super::error)?.is_none() {
+        if stream
+            .read_timeout()
+            .map_err(|e| super::io_error_in(&STORAGE, "Wayland", e))?
+            .is_none()
+        {
             stream
                 .set_read_timeout(Some(super::IDLE_WAIT))
-                .map_err(super::error)?;
+                .map_err(|e| super::io_error_in(&STORAGE, "Wayland", e))?;
         }
         let mut inbox = Inbox::default();
         let mut buffer = [0; READ_BYTES];
@@ -512,7 +525,7 @@ pub mod peer {
                 {
                     break;
                 }
-                Err(e) => return Err(format!("peer receive: {e}")),
+                Err(e) => return Err(super::io_error_in(&STORAGE, "peer receive", e)),
             }
         }
         inbox.finish_in(&STORAGE, File::from)
@@ -538,6 +551,21 @@ mod tests {
         wire::take(&mut b.message(object, opcode).unwrap())
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn transport_errors_admit_only_the_code_or_kind() {
+        let os = || io::Error::from_raw_os_error(9);
+        assert_eq!(io_error_in(&td_alloc::Alloc::new(0), "wake", os()), "");
+        assert_eq!(io_error_in(&STORAGE, "wake", os()), "wake: os error 9");
+        assert_eq!(
+            io_error_in(
+                &STORAGE,
+                "Wayland receive",
+                io::Error::other("private detail")
+            ),
+            "Wayland receive: Other"
+        );
     }
 
     #[test]

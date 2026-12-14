@@ -13,8 +13,8 @@ use crate::keyboard::{Held, Keymap, Stroke};
 use crate::pointer;
 use crate::repeat::Input;
 use crate::wayland::{
-    cursor_pixels, error, try_backing_file, Connection, PoolError, Result, CURSOR_HEIGHT,
-    CURSOR_WIDTH, IDLE_WAIT, WRITE_DEADLINE,
+    cursor_pixels, try_backing_file, Connection, PoolError, Result, CURSOR_HEIGHT, CURSOR_WIDTH,
+    IDLE_WAIT, WRITE_DEADLINE,
 };
 use crate::wire::{Builder, Message};
 use std::fs::File;
@@ -1525,8 +1525,9 @@ impl<T: Tag> Client<T> {
         buffer.holds = Some(frame);
         let id = buffer.id;
         let (w, h) = (
-            u32::try_from(width).map_err(error)?,
-            u32::try_from(height).map_err(error)?,
+            u32::try_from(width).map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
+            u32::try_from(height)
+                .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
         );
         let callback = self.allocate_kind(Kind::Frame)?;
         self.connection
@@ -1538,8 +1539,10 @@ impl<T: Tag> Client<T> {
             Some(bands) if bands.is_empty() => self.connection.words(SURFACE, 9, &[0, 0, w, 1])?,
             Some(bands) => {
                 for band in bands {
-                    let top = u32::try_from(band.start).map_err(error)?;
-                    let rows = u32::try_from(band.len()).map_err(error)?;
+                    let top = u32::try_from(band.start)
+                        .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?;
+                    let rows = u32::try_from(band.len())
+                        .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?;
                     self.connection.words(SURFACE, 9, &[0, top, w, rows])?;
                 }
             }
@@ -1587,7 +1590,9 @@ impl<T: Tag> Client<T> {
         let buffer = self.allocate_kind(Kind::Buffer)?;
         let mut body = Builder::new();
         body.u32(pool);
-        body.u32(u32::try_from(size).map_err(error)?);
+        body.u32(
+            u32::try_from(size).map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
+        );
         self.connection.send(SHM, 0, body, Some(&file))?;
         self.connection.words(
             pool,
@@ -1595,9 +1600,12 @@ impl<T: Tag> Client<T> {
             &[
                 buffer,
                 0,
-                u32::try_from(width).map_err(error)?,
-                u32::try_from(height).map_err(error)?,
-                u32::try_from(width * 4).map_err(error)?,
+                u32::try_from(width)
+                    .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
+                u32::try_from(height)
+                    .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
+                u32::try_from(width * 4)
+                    .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))?,
                 1,
             ],
         )?;
@@ -1891,7 +1899,10 @@ pub trait App {
 /// decides the wait, and a parked event caps it by its remaining deadline.
 pub fn run<A: App>(app: &mut A) -> Result<()> {
     let started = Instant::now();
-    let now = || u64::try_from(started.elapsed().as_millis()).map_err(error);
+    let now = || {
+        u64::try_from(started.elapsed().as_millis())
+            .map_err(|e| diagnostic_in(&EVENT_STORAGE, format_args!("{e}")))
+    };
     let mut dispatch = Dispatch::default();
     let client = app.client();
     client
