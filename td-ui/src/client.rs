@@ -8,7 +8,7 @@
 //! and `handle` hands their events back untouched. Errors are strings, as
 //! the transport's are.
 
-use crate::data::{Board, DeviceEvent, Offer, Offers, RegisterError, SourceRef, PLAIN, UTF8};
+use crate::data::{Board, DeviceEvent, Offer, Offers, RegisterError, SourceAction};
 use crate::keyboard::{Held, Keymap, Stroke};
 use crate::pointer;
 use crate::repeat::Input;
@@ -1055,32 +1055,21 @@ impl<T: Tag> Client<T> {
     /// source is live and the MIME supported, in any ASCII case, or drops
     /// exactly it; cancellation destroys the live source. A retired
     /// source's sends drop their rights.
-    fn source_event(&mut self, board: Board, id: u32, message: &Message) -> Result<Handled> {
-        let event = board.source_ref(&EVENT_STORAGE, message)?;
-        let active = self.board(board).and_then(|d| d.source) == Some(id);
-        Ok(match event {
-            SourceRef::Send(mime) => {
-                let right = self.connection.pop_descriptor().ok_or_else(|| {
-                    diagnostic_in(
-                        &EVENT_STORAGE,
-                        format_args!("missing {} destination", board.name()),
-                    )
-                })?;
-                let supported = mime.eq_ignore_ascii_case(UTF8) || mime.eq_ignore_ascii_case(PLAIN);
-                if active && supported {
-                    outcome(board, ClipboardEvent::Send(right))
-                } else {
-                    Handled::Done
-                }
-            }
-            SourceRef::Cancel if active => {
+    fn source_event(&mut self, board: Board, message: &Message) -> Result<Handled> {
+        let live = self.board(board).and_then(|d| d.source);
+        let action = board.route_source_in(&EVENT_STORAGE, message, live, || {
+            self.connection.pop_descriptor()
+        })?;
+        Ok(match action {
+            SourceAction::Send(right) => outcome(board, ClipboardEvent::Send(right)),
+            SourceAction::Cancel => {
                 let source = self.board_mut(board).and_then(|d| d.source.take());
                 if let Some(source) = source {
                     self.destroy_source(board, source)?;
                 }
                 outcome(board, ClipboardEvent::Cancelled)
             }
-            _ => Handled::Done,
+            SourceAction::Ignore => Handled::Done,
         })
     }
 
@@ -1738,7 +1727,7 @@ impl<T: Tag> Client<T> {
                     .kind(id)?
                     .board()
                     .ok_or_else(|| event_error("data source"))?;
-                self.source_event(board, id, message)
+                self.source_event(board, message)
             }
             (id, 0) if matches!(self.kind(id)?, Kind::DataSync(_)) => {
                 event_word(&EVENT_STORAGE, message)?;

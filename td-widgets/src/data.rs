@@ -222,6 +222,36 @@ impl Board {
         }
     }
 
+    /// Validate before taking any right. Even an ignored send must
+    /// consume its own destination to keep the descriptor FIFO aligned.
+    pub fn route_source_in<R>(
+        self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        live: Option<u32>,
+        pop: impl FnOnce() -> Option<R>,
+    ) -> Result<SourceAction<R>, String> {
+        let active = live == Some(message.object);
+        Ok(match self.source_ref(admission, message)? {
+            SourceRef::Send(mime) => {
+                let right = pop().ok_or_else(|| {
+                    td_alloc::format_in(
+                        admission,
+                        format_args!("missing {} destination", self.name()),
+                    )
+                    .unwrap_or_default()
+                })?;
+                if active && (mime.eq_ignore_ascii_case(UTF8) || mime.eq_ignore_ascii_case(PLAIN)) {
+                    SourceAction::Send(right)
+                } else {
+                    SourceAction::Ignore
+                }
+            }
+            SourceRef::Cancel if active => SourceAction::Cancel,
+            _ => SourceAction::Ignore,
+        })
+    }
+
     /// An offer event under this board's schema: its MIME, if it
     /// announced one.
     pub fn offer(self, message: &Message) -> Result<Option<String>, String> {
@@ -521,6 +551,14 @@ pub enum SourceEvent {
     Other,
 }
 
+/// A validated source outcome. Only a live text send retains the right.
+#[derive(Debug, Eq, PartialEq)]
+pub enum SourceAction<R> {
+    Send(R),
+    Cancel,
+    Ignore,
+}
+
 /// A source event that borrows its send MIME from the message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceRef<'a> {
@@ -672,6 +710,56 @@ fn primary_offer_ref<'a>(
 mod tests {
     use super::*;
     use crate::wire::{self, Builder};
+
+    #[test]
+    fn only_complete_sends_consume_one_destination_and_only_live_text_keeps_it() {
+        use core::cell::Cell;
+        struct Destination<'a>(&'a Cell<usize>);
+        impl Drop for Destination<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let none = td_alloc::Alloc::new(0);
+        for (board, cancel) in [(Board::Clipboard, 2), (Board::Primary, 1)] {
+            for (source, mime, forward) in [
+                (Some(10), "Text/PLAIN", true),
+                (Some(10), "TEXT/plain;charset=UTF-8", true),
+                (Some(10), PNG, false),
+                (Some(9), PLAIN, false),
+                (None, PLAIN, false),
+            ] {
+                let mut message = text(board.send(), mime);
+                let drops = Cell::new(0);
+                let pop = || Some(Destination(&drops));
+                let result = board.route_source_in(&none, &message, source, pop).unwrap();
+                assert_eq!(matches!(result, SourceAction::Send(_)), forward);
+                assert_eq!(drops.get(), usize::from(!forward));
+                drop(result);
+                assert_eq!(drops.get(), 1);
+                assert_eq!(
+                    board.route_source_in(&none, &message, source, || None::<()>),
+                    Err(String::new())
+                );
+                message.payload.extend_from_slice(&[0; 4]);
+                assert!(board.route_source_in(&none, &message, source, pop).is_err());
+                assert_eq!(drops.get(), 1);
+            }
+            let event = words(cancel, &[]);
+            for (live, action) in [
+                (Some(10), SourceAction::Cancel),
+                (Some(9), SourceAction::Ignore),
+            ] {
+                let mut consumed = false;
+                let result = board.route_source_in(&none, &event, live, || {
+                    consumed = true;
+                    None
+                });
+                assert!(!consumed);
+                assert_eq!(result, Ok::<SourceAction<()>, _>(action));
+            }
+        }
+    }
 
     #[test]
     fn publication_admits_both_mimes_and_the_serial_before_any_send() {
