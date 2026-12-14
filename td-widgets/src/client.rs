@@ -432,6 +432,81 @@ impl<T: Tag> Objects<T> {
     }
 }
 
+/// Format announcements and configuration for the client's main surface.
+#[derive(Debug, Default)]
+pub struct SurfaceState {
+    toplevel: Toplevel,
+    scale: Option<u32>,
+    pub prefer_buffer_scale: bool,
+    pub xrgb: bool,
+    pub argb: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SurfaceEvent {
+    Done,
+    ShowCursor,
+    Pong(u32),
+    Configure(Configure),
+    Close,
+}
+
+impl SurfaceState {
+    pub fn activated(&self) -> bool {
+        self.toplevel.activated()
+    }
+
+    pub fn buffer_scale(&self) -> u32 {
+        self.scale.unwrap_or(1)
+    }
+
+    /// Only the first ARGB announcement can make a waiting cursor ready.
+    pub fn handle_in(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        bound: bool,
+    ) -> Result<SurfaceEvent, String> {
+        Ok(match (message.object, message.opcode) {
+            (WM, 0) if bound => SurfaceEvent::Pong(event_word(admission, message)?),
+            (SHM, 0) if bound => {
+                let format = event_word(admission, message)?;
+                self.xrgb |= format == 1;
+                if format == 0 && !self.argb {
+                    self.argb = true;
+                    SurfaceEvent::ShowCursor
+                } else {
+                    SurfaceEvent::Done
+                }
+            }
+            (TOPLEVEL, 0) if bound => {
+                self.toplevel.stage_in(admission, &message.payload)?;
+                SurfaceEvent::Done
+            }
+            (TOPLEVEL, 1) if bound => {
+                empty_event(admission, message)?;
+                SurfaceEvent::Close
+            }
+            (XDG_SURFACE, 0) if bound => {
+                SurfaceEvent::Configure(self.toplevel.apply_in(admission, &message.payload)?)
+            }
+            (SURFACE, 2) if self.prefer_buffer_scale => {
+                self.scale = Some(preferred_scale_in(admission, message)?);
+                SurfaceEvent::Done
+            }
+            (SURFACE, 3) if self.prefer_buffer_scale => {
+                event_word(admission, message)?;
+                SurfaceEvent::Done
+            }
+            (SURFACE, 0 | 1) if bound => {
+                event_word(admission, message)?;
+                SurfaceEvent::Done
+            }
+            _ => return Err(unexpected_event_in(admission, message)),
+        })
+    }
+}
+
 /// Latest complete toplevel proposal and the last applied activation state.
 #[derive(Debug, Default)]
 pub struct Toplevel {
@@ -1271,6 +1346,47 @@ mod tests {
         globals.remove(1);
         globals.announce_in(&unlimited, &extra).unwrap();
         assert_eq!(globals.advertised().count(), GLOBALS);
+    }
+
+    #[test]
+    fn surface_effects_require_complete_events_and_respect_opt_in() {
+        let mut state = SurfaceState::default();
+        let none = td_alloc::Alloc::new(0);
+        let handle = |state: &mut SurfaceState, object, opcode, words: &[u32], bound| {
+            let mut message = event(opcode, words);
+            message.object = object;
+            state.handle_in(&none, &message, bound)
+        };
+        assert!(handle(&mut state, SHM, 0, &[0], false).is_err());
+        assert!(handle(&mut state, SHM, 0, &[0, 1], true).is_err());
+        assert!(!state.argb && !state.xrgb);
+        assert_eq!(
+            handle(&mut state, SHM, 0, &[0], true),
+            Ok(SurfaceEvent::ShowCursor)
+        );
+        assert_eq!(
+            handle(&mut state, SHM, 0, &[0], true),
+            Ok(SurfaceEvent::Done)
+        );
+        assert_eq!(
+            handle(&mut state, SHM, 0, &[1], true),
+            Ok(SurfaceEvent::Done)
+        );
+        assert!(state.xrgb && state.argb);
+        assert!(handle(&mut state, SURFACE, 2, &[3], true).is_err());
+        assert_eq!(state.buffer_scale(), 1);
+        state.prefer_buffer_scale = true;
+        assert_eq!(
+            handle(&mut state, SURFACE, 2, &[3], false),
+            Ok(SurfaceEvent::Done)
+        );
+        assert!(handle(&mut state, SURFACE, 2, &[4, 5], true).is_err());
+        assert_eq!(state.buffer_scale(), 3);
+        assert!(handle(&mut state, TOPLEVEL, 1, &[1], true).is_err());
+        assert_eq!(
+            handle(&mut state, WM, 0, &[8], true),
+            Ok(SurfaceEvent::Pong(8))
+        );
     }
 
     #[test]

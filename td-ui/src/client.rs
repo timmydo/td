@@ -24,8 +24,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    bind_request_in, display_message, empty_event, event_word, frame_slot, preferred_scale_in,
-    Dispatch, DisplayMessage, FrameSlot, Globals, KeyboardState, ObjectEvent, Objects,
+    bind_request_in, display_message, event_word, frame_slot, Dispatch, DisplayMessage, FrameSlot,
+    Globals, KeyboardState, ObjectEvent, Objects, SurfaceEvent, SurfaceState,
 };
 use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
 
@@ -158,10 +158,8 @@ pub struct Client<T: Tag> {
     buffers: Vec<Buffer>,
     repaint: td_draw::Repaint,
     configured: bool,
-    toplevel: td_widgets::client::Toplevel,
+    surface: SurfaceState,
     presented: Option<u32>,
-    xrgb: bool,
-    argb: bool,
     cursor_image: Option<CursorImage>,
     callback: Option<u32>,
     seat: Option<u32>,
@@ -175,8 +173,6 @@ pub struct Client<T: Tag> {
     bound: bool,
     closed: bool,
     temporary: PathBuf,
-    prefer_buffer_scale: bool,
-    buffer_scale: u32,
     pool_diagnostics: td_alloc::Alloc,
     retry_live_pools: bool,
     frame_retry: PoolRetry,
@@ -318,14 +314,12 @@ impl<T: Tag> Client<T> {
                 .map_err(|_| String::new())?,
             repaint: td_draw::Repaint::default(),
             configured: false,
-            toplevel: Default::default(),
+            surface: Default::default(),
             presented: None,
             pool_diagnostics,
             retry_live_pools: false,
             frame_retry: PoolRetry::default(),
             cursor_retry: PoolRetry::default(),
-            xrgb: false,
-            argb: false,
             cursor_image: None,
             callback: None,
             seat: None,
@@ -339,8 +333,6 @@ impl<T: Tag> Client<T> {
             bound: false,
             closed: false,
             temporary,
-            prefer_buffer_scale: false,
-            buffer_scale: 1,
         })
     }
 
@@ -547,14 +539,14 @@ impl<T: Tag> Client<T> {
     /// Opt into wl_surface's preferred integer buffer scale when available.
     /// Call before the initial registry roundtrip.
     pub fn request_buffer_scale(&mut self) {
-        self.prefer_buffer_scale = true;
+        self.surface.prefer_buffer_scale = true;
     }
     pub fn preferred_buffer_scale(&self) -> u32 {
-        self.buffer_scale
+        self.surface.buffer_scale()
     }
 
     fn initialize(&mut self) -> Result<()> {
-        let versions = self.globals.versions(self.prefer_buffer_scale);
+        let versions = self.globals.versions(self.surface.prefer_buffer_scale);
         self.bind("wl_compositor", versions.compositor, COMPOSITOR)?;
         self.bind("wl_shm", 1, SHM)?;
         self.bind("xdg_wm_base", 1, WM)?;
@@ -1067,7 +1059,7 @@ impl<T: Tag> Client<T> {
     /// Whether the last applied toplevel configure carried the `activated`
     /// state: the window is the one the compositor directs input to.
     pub fn activated(&self) -> bool {
-        self.toplevel.activated()
+        self.surface.activated()
     }
 
     /// The buffer the last `present` attached, until another replaces it.
@@ -1134,7 +1126,8 @@ impl<T: Tag> Client<T> {
     /// one immutable ARGB pool on the first call. Nothing happens until
     /// the pointer is inside and ARGB was advertised.
     fn show_cursor(&mut self) -> Result<()> {
-        let (Some(device), Some(serial), true) = (self.pointer, self.enter, self.argb) else {
+        let (Some(device), Some(serial), true) = (self.pointer, self.enter, self.surface.argb)
+        else {
             self.cursor_retry.cleanup();
             self.cursor_retry.timer.clear();
             return Ok(());
@@ -1184,7 +1177,7 @@ impl<T: Tag> Client<T> {
     /// frame callback outstanding, not closed.
     pub fn can_present(&self) -> bool {
         self.configured
-            && self.xrgb
+            && self.surface.xrgb
             && self.callback.is_none()
             && !self.closed
             && self.frame_retry.timer.due(Instant::now)
@@ -1461,46 +1454,22 @@ impl<T: Tag> Client<T> {
                 self.initialize()?;
                 Ok(Handled::Bound)
             }
-            (WM, 0) if self.bound => {
-                let serial = event_word(&EVENT_STORAGE, message)?;
-                self.connection.words(WM, 3, &[serial])?;
-                Ok(Handled::Done)
-            }
-            (SHM, 0) if self.bound => {
-                let format = event_word(&EVENT_STORAGE, message)?;
-                self.xrgb |= format == 1;
-                if format == 0 && !self.argb {
-                    self.argb = true;
-                    // A pointer already inside gets its image now.
-                    self.show_cursor()?;
+            (WM | SHM | TOPLEVEL | XDG_SURFACE | SURFACE, _) => {
+                match self
+                    .surface
+                    .handle_in(&EVENT_STORAGE, message, self.bound)?
+                {
+                    SurfaceEvent::Done => {}
+                    SurfaceEvent::ShowCursor => self.show_cursor()?,
+                    SurfaceEvent::Pong(serial) => self.connection.words(WM, 3, &[serial])?,
+                    SurfaceEvent::Close => return Ok(Handled::CloseRequested),
+                    SurfaceEvent::Configure(configure) => {
+                        return Ok(Handled::Configure {
+                            size: configure.size,
+                            serial: configure.serial,
+                        })
+                    }
                 }
-                Ok(Handled::Done)
-            }
-            (TOPLEVEL, 0) if self.bound => {
-                self.toplevel.stage_in(&EVENT_STORAGE, &message.payload)?;
-                Ok(Handled::Done)
-            }
-            (TOPLEVEL, 1) if self.bound => {
-                empty_event(&EVENT_STORAGE, message)?;
-                Ok(Handled::CloseRequested)
-            }
-            (XDG_SURFACE, 0) if self.bound => {
-                let configure = self.toplevel.apply_in(&EVENT_STORAGE, &message.payload)?;
-                Ok(Handled::Configure {
-                    size: configure.size,
-                    serial: configure.serial,
-                })
-            }
-            (SURFACE, 2) if self.prefer_buffer_scale => {
-                self.buffer_scale = preferred_scale_in(&EVENT_STORAGE, message)?;
-                Ok(Handled::Done)
-            }
-            (SURFACE, 3) if self.prefer_buffer_scale => {
-                event_word(&EVENT_STORAGE, message)?;
-                Ok(Handled::Done)
-            }
-            (SURFACE, 0 | 1) if self.bound => {
-                event_word(&EVENT_STORAGE, message)?;
                 Ok(Handled::Done)
             }
             (id, _) => match self.objects.route_in(
@@ -1508,7 +1477,7 @@ impl<T: Tag> Client<T> {
                 message,
                 self.seat,
                 self.callback,
-                self.prefer_buffer_scale,
+                self.surface.prefer_buffer_scale,
             )? {
                 ObjectEvent::Ignore => Ok(Handled::Done),
                 ObjectEvent::CursorRelease => {
@@ -1741,7 +1710,7 @@ mod tests {
         let expected = backing_file(directory, 16).unwrap_err();
         let (stream, _peer) = UnixStream::pair().unwrap();
         let mut ordinary = Client::<Never>::new(stream, directory.to_owned()).unwrap();
-        ordinary.xrgb = true;
+        ordinary.surface.xrgb = true;
         ordinary.configured = true;
         assert_eq!(
             ordinary.present(2, 2, &mut |_| Ok(())).unwrap_err(),
@@ -1757,7 +1726,7 @@ mod tests {
                 td_alloc::Alloc::new(attempts),
             )
             .unwrap();
-            client.xrgb = true;
+            client.surface.xrgb = true;
             client.configured = true;
             let message = client.present(2, 2, &mut |_| Ok(())).unwrap_err();
             let direct =
@@ -1782,7 +1751,7 @@ mod tests {
         for explicit_close in [false, true] {
             let (stream, _peer) = UnixStream::pair().unwrap();
             let mut client = Client::<Never>::new(stream, std::env::temp_dir()).unwrap();
-            client.xrgb = true;
+            client.surface.xrgb = true;
             client.configured = true;
             for _ in 0..3 {
                 assert!(client
@@ -1845,13 +1814,13 @@ mod tests {
                 td_alloc::Alloc::new(attempts),
             )
             .unwrap();
-            client.xrgb = true;
+            client.surface.xrgb = true;
             client.configured = true;
             assert!(client.present(2, 2, &mut |_| Ok(())).unwrap());
             client.temporary = directory.to_owned();
             client.pointer = Some(client.allocate_kind(Kind::Pointer).unwrap());
             client.enter = Some(1);
-            client.argb = true;
+            client.surface.argb = true;
             {
                 let cursor = client.show_cursor().unwrap_err();
                 assert_eq!(cursor.contains("create Wayland pool"), attempts > 0);
@@ -1914,7 +1883,7 @@ mod tests {
             Client::with_pool_diagnostics(stream, std::env::temp_dir(), td_alloc::Alloc::new(0))
                 .unwrap();
         client.retry_live_pool_writes();
-        client.xrgb = true;
+        client.surface.xrgb = true;
         client.configured = true;
         assert!(client
             .present(2, 2, &mut |p| {
@@ -2015,7 +1984,7 @@ mod tests {
         let (socket, _peer) = UnixStream::pair().unwrap();
         let mut w = Window::new(&mut handler, socket, std::env::temp_dir()).unwrap();
         w.client().configured = true;
-        w.client().xrgb = true;
+        w.client().surface.xrgb = true;
         let pointer = w.client().allocate_kind(Kind::Pointer).unwrap();
         w.client().pointer = Some(pointer);
         w.event(message(pointer, 0, &[1, SURFACE, 0, 0])).unwrap();

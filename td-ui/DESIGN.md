@@ -1928,6 +1928,10 @@ and the packed RGB body from the original XRGB storage.
   configure. Only a complete surface configure applies its activation
   and consumes its size. A serial with no proposal keeps activation
   unchanged and supplies no size.
+- The no_std `SurfaceState` tracks formats, preferred scale and toplevel
+  state. A complete first ARGB format event prompts the host to show
+  any waiting cursor. The host sends ping responses and applies the
+  configure and close outcomes.
 - The no_std `td-widgets::client::Globals` table validates a complete
   registry announcement before copying the name or adding an entry.
   It keeps up to `GLOBALS` entries in numeric order. It reserves space
