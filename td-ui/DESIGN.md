@@ -1819,6 +1819,8 @@ and the packed RGB body from the original XRGB storage.
   The same module checks the exact payload size before a ping reply,
   callback retirement, format change or buffer release. A malformed
   release cannot clear the busy flag or trigger a pending scrub.
+  It checks active and retired seats against the same event schema
+  and validates the entire preferred scale before replacing the old one.
   Diagnostics use the client's allowance, with an empty string on refusal.
   At most 256 events are dispatched before the turn ends and draws again.
   The first buffer must be submitted within 20 seconds of the registry

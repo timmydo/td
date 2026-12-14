@@ -423,6 +423,45 @@ pub fn empty_event(
     Cursor::new_in(admission, &message.payload).finish()
 }
 
+/// A preferred scale is a strictly positive signed Wayland integer.
+pub fn preferred_scale_in(
+    admission: &(dyn td_alloc::Reservations + Sync),
+    message: &Message,
+) -> Result<u32, String> {
+    let scale = event_word(admission, message)?;
+    if !(1..=i32::MAX as u32).contains(&scale) {
+        return Err(
+            td_alloc::string_in(admission, "invalid preferred buffer scale").unwrap_or_default(),
+        );
+    }
+    Ok(scale)
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SeatMessage {
+    Capabilities(u32),
+    Name,
+}
+
+/// Check retired seats against the same schema as the active one.
+pub fn seat_message(
+    admission: &(dyn td_alloc::Reservations + Sync),
+    message: &Message,
+) -> Result<SeatMessage, String> {
+    match message.opcode {
+        0 => event_word(admission, message).map(SeatMessage::Capabilities),
+        1 => {
+            let mut cursor = Cursor::new_in(admission, &message.payload);
+            if cursor.string_ref()?.len() > NAME_BYTES {
+                return Err(td_alloc::string_in(admission, "seat name budget").unwrap_or_default());
+            }
+            cursor.finish()?;
+            Ok(SeatMessage::Name)
+        }
+        _ => Err(td_alloc::string_in(admission, "unknown seat event").unwrap_or_default()),
+    }
+}
+
 /// Decoded only after the entire display event has been validated.
 #[derive(Debug, Eq, PartialEq)]
 pub enum DisplayMessage<'a> {
@@ -728,6 +767,38 @@ mod tests {
         assert_eq!(event_word(&none, &double), Err(String::new()));
         assert_eq!(empty_event(&none, &empty), Ok(()));
         assert_eq!(empty_event(&none, &single), Err(String::new()));
+    }
+
+    #[test]
+    fn scales_and_seats_are_checked_without_owning_input() {
+        let none = td_alloc::Alloc::new(0);
+        for valid in [1, i32::MAX as u32] {
+            assert_eq!(preferred_scale_in(&none, &event(2, &[valid])), Ok(valid));
+        }
+        for bad in [
+            event(2, &[]),
+            event(2, &[0]),
+            event(2, &[0x80000000]),
+            event(2, &[1, 2]),
+        ] {
+            assert_eq!(preferred_scale_in(&none, &bad), Err(String::new()));
+        }
+        assert_eq!(
+            seat_message(&none, &event(0, &[3])),
+            Ok(SeatMessage::Capabilities(3))
+        );
+        assert_eq!(
+            seat_message(&none, &event(1, &[2, u32::from_ne_bytes(*b"A\0\0\0")])),
+            Ok(SeatMessage::Name)
+        );
+        for bad in [
+            event(0, &[3, 0]),
+            event(1, &[0]),
+            event(1, &[1, 0, 1]),
+            event(2, &[]),
+        ] {
+            assert_eq!(seat_message(&none, &bad), Err(String::new()));
+        }
     }
 
     #[test]

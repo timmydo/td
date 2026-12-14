@@ -16,7 +16,7 @@ use crate::wayland::{
     cursor_pixels, error, try_backing_file, Connection, PoolError, Result, CURSOR_HEIGHT,
     CURSOR_WIDTH, IDLE_WAIT, WRITE_DEADLINE,
 };
-use crate::wire::{Builder, Cursor, Message};
+use crate::wire::{Builder, Message};
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::OwnedFd;
@@ -25,8 +25,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{
-    display_message, empty_event, event_word, frame_slot, keyboard_message, unexpected_event_in,
-    DisplayMessage, FrameSlot, Globals, KeyboardMessage, Objects,
+    display_message, empty_event, event_word, frame_slot, keyboard_message, preferred_scale_in,
+    seat_message, unexpected_event_in, DisplayMessage, FrameSlot, Globals, KeyboardMessage,
+    Objects, SeatMessage,
 };
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -1645,29 +1646,26 @@ impl<T: Tag> Client<T> {
         if let Some(board) = self.offer_board(message.object) {
             return self.offer_event(board, message);
         }
-        let mut cursor = Cursor::new(&message.payload);
-        let handled = match (message.object, message.opcode) {
+        match (message.object, message.opcode) {
             (DISPLAY, _) => match display_message(&EVENT_STORAGE, message)? {
                 DisplayMessage::ProtocolError {
                     object,
                     code,
                     detail,
-                } => {
-                    return Err(diagnostic_in(
-                        &EVENT_STORAGE,
-                        format_args!(
-                            "Wayland protocol error on object {object}, code {code}: {detail:?}"
-                        ),
-                    ))
-                }
+                } => Err(diagnostic_in(
+                    &EVENT_STORAGE,
+                    format_args!(
+                        "Wayland protocol error on object {object}, code {code}: {detail:?}"
+                    ),
+                )),
                 DisplayMessage::Delete(id) => {
                     self.objects.delete(id).map_err(event_error)?;
-                    return Ok(Handled::Done);
+                    Ok(Handled::Done)
                 }
             },
             (REGISTRY, 0) => {
                 self.globals.announce_in(&EVENT_STORAGE, &message.payload)?;
-                return Ok(Handled::Done);
+                Ok(Handled::Done)
             }
             (REGISTRY, 1) => {
                 let id = event_word(&EVENT_STORAGE, message)?;
@@ -1688,18 +1686,18 @@ impl<T: Tag> Client<T> {
                     self.forget_global(id);
                     return Ok(Handled::SeatRemoved);
                 }
-                return Ok(Handled::GlobalRemoved { id, required });
+                Ok(Handled::GlobalRemoved { id, required })
             }
             (SYNC, 0) if !self.bound => {
                 event_word(&EVENT_STORAGE, message)?;
                 self.retire(SYNC)?;
                 self.initialize()?;
-                return Ok(Handled::Bound);
+                Ok(Handled::Bound)
             }
             (WM, 0) if self.bound => {
                 let serial = event_word(&EVENT_STORAGE, message)?;
                 self.connection.words(WM, 3, &[serial])?;
-                return Ok(Handled::Done);
+                Ok(Handled::Done)
             }
             (SHM, 0) if self.bound => {
                 let format = event_word(&EVENT_STORAGE, message)?;
@@ -1709,42 +1707,42 @@ impl<T: Tag> Client<T> {
                     // A pointer already inside gets its image now.
                     self.show_cursor()?;
                 }
-                return Ok(Handled::Done);
+                Ok(Handled::Done)
             }
             (TOPLEVEL, 0) if self.bound => {
                 self.toplevel.stage_in(&EVENT_STORAGE, &message.payload)?;
-                return Ok(Handled::Done);
+                Ok(Handled::Done)
             }
-            (TOPLEVEL, 1) if self.bound => Handled::CloseRequested,
+            (TOPLEVEL, 1) if self.bound => {
+                empty_event(&EVENT_STORAGE, message)?;
+                Ok(Handled::CloseRequested)
+            }
             (XDG_SURFACE, 0) if self.bound => {
                 let configure = self.toplevel.apply_in(&EVENT_STORAGE, &message.payload)?;
-                return Ok(Handled::Configure {
+                Ok(Handled::Configure {
                     size: configure.size,
                     serial: configure.serial,
-                });
+                })
             }
             (SURFACE, 2) if self.prefer_buffer_scale => {
-                self.buffer_scale = u32::try_from(cursor.i32()?)
-                    .ok()
-                    .filter(|v| *v > 0)
-                    .ok_or("invalid preferred buffer scale")?;
-                Handled::Done
+                self.buffer_scale = preferred_scale_in(&EVENT_STORAGE, message)?;
+                Ok(Handled::Done)
             }
             (SURFACE, 3) if self.prefer_buffer_scale => {
-                cursor.u32()?;
-                Handled::Done
+                event_word(&EVENT_STORAGE, message)?;
+                Ok(Handled::Done)
             }
             (id, 2 | 3) if self.prefer_buffer_scale && self.kind(id)? == Kind::CursorSurface => {
-                cursor.u32()?;
-                Handled::Done
+                event_word(&EVENT_STORAGE, message)?;
+                Ok(Handled::Done)
             }
             (SURFACE, 0 | 1) if self.bound => {
-                cursor.u32()?;
-                Handled::Done
+                event_word(&EVENT_STORAGE, message)?;
+                Ok(Handled::Done)
             }
             (id, 0 | 1) if self.kind(id)? == Kind::CursorSurface => {
-                cursor.u32()?;
-                Handled::Done
+                event_word(&EVENT_STORAGE, message)?;
+                Ok(Handled::Done)
             }
             (id, 0) if self.kind(id)? == Kind::CursorBuffer => {
                 empty_event(&EVENT_STORAGE, message)?;
@@ -1752,15 +1750,15 @@ impl<T: Tag> Client<T> {
                     .cursor_image
                     .as_mut()
                     .filter(|image| image.buffer == id && image.busy)
-                    .ok_or("unexpected cursor buffer release")?;
+                    .ok_or_else(|| event_error("unexpected cursor buffer release"))?;
                 image.busy = false;
-                return Ok(Handled::Done);
+                Ok(Handled::Done)
             }
             (id, 0) if self.kind(id)? == Kind::Frame && self.callback == Some(id) => {
                 event_word(&EVENT_STORAGE, message)?;
                 self.callback = None;
                 self.retire(id)?;
-                return Ok(Handled::FrameDone);
+                Ok(Handled::FrameDone)
             }
             (id, 0) if self.kind(id)? == Kind::Buffer => {
                 empty_event(&EVENT_STORAGE, message)?;
@@ -1768,9 +1766,9 @@ impl<T: Tag> Client<T> {
                     .buffers
                     .iter_mut()
                     .find(|b| b.id == id)
-                    .ok_or("missing buffer")?;
+                    .ok_or_else(|| event_error("missing buffer"))?;
                 if !buffer.busy {
-                    return Err("duplicate buffer release".into());
+                    return Err(event_error("duplicate buffer release"));
                 }
                 buffer.busy = false;
                 if buffer.scrub {
@@ -1779,36 +1777,25 @@ impl<T: Tag> Client<T> {
                     buffer.scrub = false;
                     buffer.holds = None;
                 }
-                return Ok(Handled::Done);
+                Ok(Handled::Done)
             }
             (id, 0) if self.kind(id)? == Kind::RetiredBuffer => {
                 empty_event(&EVENT_STORAGE, message)?;
-                return Ok(Handled::Done);
+                Ok(Handled::Done)
             }
-            (id, opcode) if self.seat == Some(id) || self.kind(id)? == Kind::RetiredSeat => {
-                match opcode {
-                    0 => {
-                        let capabilities = cursor.u32()?;
-                        cursor.finish()?;
-                        if self.seat != Some(id) {
-                            return Ok(Handled::Done);
-                        }
-                        return self.capabilities(id, capabilities);
+            (id, _) if self.seat == Some(id) || self.kind(id)? == Kind::RetiredSeat => {
+                match seat_message(&EVENT_STORAGE, message)? {
+                    SeatMessage::Capabilities(capabilities) if self.seat == Some(id) => {
+                        self.capabilities(id, capabilities)
                     }
-                    1 => {
-                        if cursor.string_ref()?.len() > NAME_BYTES {
-                            return Err("seat name budget".into());
-                        }
-                        Handled::Done
-                    }
-                    _ => return Err("unknown seat event".into()),
+                    SeatMessage::Name | SeatMessage::Capabilities(_) => Ok(Handled::Done),
                 }
             }
             (id, _) if matches!(self.kind(id)?, Kind::Keyboard | Kind::RetiredKeyboard) => {
-                return self.keyboard_event(id, message, now);
+                self.keyboard_event(id, message, now)
             }
             (id, _) if matches!(self.kind(id)?, Kind::Pointer | Kind::RetiredPointer) => {
-                return self.pointer_event(id, message);
+                self.pointer_event(id, message)
             }
             (id, _)
                 if matches!(
@@ -1816,8 +1803,11 @@ impl<T: Tag> Client<T> {
                     Kind::DataDevice(_) | Kind::RetiredDataDevice(_)
                 ) =>
             {
-                let board = self.kind(id)?.board().ok_or("data device")?;
-                return self.device_event(board, id, message);
+                let board = self
+                    .kind(id)?
+                    .board()
+                    .ok_or_else(|| event_error("data device"))?;
+                self.device_event(board, id, message)
             }
             (id, _)
                 if matches!(
@@ -1825,20 +1815,24 @@ impl<T: Tag> Client<T> {
                     Kind::DataSource(_) | Kind::RetiredDataSource(_)
                 ) =>
             {
-                let board = self.kind(id)?.board().ok_or("data source")?;
-                return self.source_event(board, id, message);
+                let board = self
+                    .kind(id)?
+                    .board()
+                    .ok_or_else(|| event_error("data source"))?;
+                self.source_event(board, id, message)
             }
             (id, 0) if matches!(self.kind(id)?, Kind::DataSync(_)) => {
                 event_word(&EVENT_STORAGE, message)?;
-                let board = self.kind(id)?.board().ok_or("data sync")?;
+                let board = self
+                    .kind(id)?
+                    .board()
+                    .ok_or_else(|| event_error("data sync"))?;
                 self.barrier_done(board, id)?;
-                return Ok(Handled::Done);
+                Ok(Handled::Done)
             }
-            (id, _) if matches!(self.kind(id)?, Kind::App(_)) => return Ok(Handled::Unhandled),
-            _ => return Err(unexpected_event_in(&EVENT_STORAGE, message)),
-        };
-        cursor.finish()?;
-        Ok(handled)
+            (id, _) if matches!(self.kind(id)?, Kind::App(_)) => Ok(Handled::Unhandled),
+            _ => Err(unexpected_event_in(&EVENT_STORAGE, message)),
+        }
     }
 }
 

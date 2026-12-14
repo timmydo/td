@@ -533,6 +533,27 @@ fn malformed_configures_do_not_publish_or_replace_pending_state() {
 }
 
 #[test]
+fn trailing_preference_never_changes_the_buffer_scale() {
+    let (a, peer) = pair();
+    let mut p = Probe::new(a);
+    p.client.request_buffer_scale();
+    for event in [
+        global(1, "wl_compositor", 6),
+        global(2, "wl_shm", 1),
+        global(3, "xdg_wm_base", 1),
+        message(SYNC, 0, &[0]),
+        message(SURFACE, 2, &[2]),
+    ] {
+        p.event(event).unwrap();
+    }
+    drain(&peer);
+    for bad in [&[3, 0][..], &[0], &[u32::MAX], &[]] {
+        assert!(p.event(message(SURFACE, 2, bad)).is_err());
+        assert_eq!(p.client.preferred_buffer_scale(), 2);
+    }
+}
+
+#[test]
 fn trailing_ping_never_sends_a_pong() {
     let (mut p, peer) = fixture();
     drain(&peer);
