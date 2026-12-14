@@ -26,6 +26,7 @@ static IN_PROCESS: Mutex<()> = Mutex::new(());
 
 const LOCK: &str = ".lock";
 const RUN: &str = ".run";
+const DB_TESTS: &str = ".td-db-server.lock";
 
 pub(crate) struct Journal {
     dir: PathBuf,
@@ -65,22 +66,42 @@ impl Journal {
     /// outlive its own failure. None when the lock cannot be taken; the run
     /// then neither reuses nor records.
     pub(crate) fn hold_run(&self) -> Option<File> {
-        std::fs::create_dir_all(&self.dir).ok()?;
+        self.hold_exclusive(RUN, || {
+            eprintln!(
+                "waiting for another run in this worktree to release {}",
+                self.dir.display()
+            )
+        })
+        .ok()
+    }
+
+    /// One server test command across all toolchain keys in the shared journal.
+    pub(crate) fn hold_db_tests(&self, waiting: impl FnOnce()) -> std::io::Result<File> {
+        self.hold_exclusive(DB_TESTS, waiting)
+    }
+
+    fn hold_exclusive(&self, name: &str, waiting: impl FnOnce()) -> std::io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(&self.dir)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.dir.join(RUN))
-            .ok()?;
-        match file.try_lock() {
-            Ok(()) => return Some(file),
-            Err(std::fs::TryLockError::WouldBlock) => eprintln!(
-                "waiting for another run in this worktree to release {}",
-                self.dir.display()
-            ),
-            Err(std::fs::TryLockError::Error(_)) => return None,
+            .mode(0o600)
+            .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32)
+            .open(self.dir.join(name))?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        file.lock().ok().map(|()| file)
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                waiting();
+                file.lock()?;
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        Ok(file)
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -201,7 +222,7 @@ impl Journal {
                 let path = entry.path();
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name == LOCK || name == RUN || name.ends_with(".tmp") {
+                if name == LOCK || name == RUN || name == DB_TESTS || name.ends_with(".tmp") {
                     continue;
                 }
                 forget_in(&path, line, held);

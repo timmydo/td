@@ -70,7 +70,11 @@ rows from the outside in.
 - Hosted ready repeats validation and selection, then runs preflights
   and the selected targets. Within `preflight_ms`, `cargo_setup_ms`
   includes the worktree lock, journal lookup and scheduling.
-  `cargo_workers_ms` measures all parallel lanes together. Compare
+  `cargo_workers_ms` measures all parallel lanes together. Within it,
+  `cargo_db_wait_ms` measures time blocked behind another worktree's
+  td-db-server tests. `cargo_db_run_ms` covers the Cargo test command
+  itself, including compilation and failed attempts. Both are zero
+  when the command is skipped or reused. Compare
   `cargo_reused` with `cargo_selected` to distinguish warm and cold runs.
   An early failure can leave selected commands unattempted. The
   `cargo_host` prefix identifies the host journal key, including the
@@ -207,8 +211,8 @@ on the host then reuses; the journal is the user's, like the rest of
 `~/.td`.
 
 A run holds a lock in `.td-build-cache/preflight-verdicts/` throughout,
-so a second run in the worktree waits; runs in other worktrees do not,
-and a red recorded after a concurrent pass still outweighs it. A gate
+so a second run in the worktree waits. Other worktrees can run in
+parallel. A red recorded after a concurrent pass still outweighs it. A gate
 does not recheck the content, so do not edit a worktree under a running
 `ready`. The journals do not see the rest of the host; `TD_CHECK_FULL`
 runs every gate and preflight, forgetting each gate's pass and marking
@@ -233,6 +237,14 @@ wall time on this host (the journal's `durations` key, read and kept
 under the run's hold, which decides no verdict), a group holding a
 command with no record before every other and one a pass answers
 counting as free.
+
+To limit competing disk writes, each lane about to run `cargo test`
+for td-db-server takes an exclusive file lock in the shared preflight
+journal, across toolchain keys. It keeps its lane while waiting and
+releases the lock when the command exits. The recorded duration used
+for scheduling excludes that wait. Reused passes, Clippy, other crates
+and direct Cargo invocations take no such lock. Without a shared
+journal or if locking fails, the command still runs.
 
 ## Recipe-check verdict memo
 

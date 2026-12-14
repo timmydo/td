@@ -1,5 +1,5 @@
 //! Wall time for one check invocation. Only the dispatch thread changes
-//! phases. Parallel workers contribute to the enclosing wall span once.
+//! phases. A worker's database timings nest inside the parallel wall span.
 
 use std::cell::Cell;
 use std::io::Write;
@@ -23,6 +23,12 @@ pub(crate) struct Misses {
 }
 
 #[derive(Clone, Copy, Default)]
+pub(crate) struct DbTimes {
+    pub wait: Duration,
+    pub run: Duration,
+}
+
+#[derive(Clone, Copy, Default)]
 struct Times {
     host_key: u64,
     misses: Misses,
@@ -31,6 +37,7 @@ struct Times {
     preflight: Duration,
     cargo_setup: Duration,
     cargo_workers: Duration,
+    db: DbTimes,
     targets: Duration,
     provision: Duration,
     stage0: (Duration, &'static str),
@@ -48,6 +55,11 @@ thread_local! {
 
 pub(crate) fn id() -> Option<u128> {
     RUN.get()
+}
+
+#[cfg(test)]
+pub(crate) fn db_times() -> DbTimes {
+    TIMES.get().db
 }
 
 pub(crate) enum Phase {
@@ -99,8 +111,15 @@ pub(crate) fn recipe_eval(elapsed: Duration, source: &'static str) {
     TIMES.set(times);
 }
 
-pub(crate) fn cargo(selected: usize, reused: usize, key: Option<&str>, misses: Misses) {
+pub(crate) fn cargo(
+    selected: usize,
+    reused: usize,
+    key: Option<&str>,
+    misses: Misses,
+    db: DbTimes,
+) {
     let mut times = TIMES.get();
+    times.db = db;
     times.cargo_selected = selected;
     times.cargo_reused = reused;
     times.host_key = key
@@ -141,6 +160,8 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
         ("preflight", t.preflight),
         ("cargo-setup", t.cargo_setup),
         ("cargo-workers", t.cargo_workers),
+        ("cargo-db-wait", t.db.wait),
+        ("cargo-db-run", t.db.run),
         ("targets", t.targets),
         ("provision", t.provision),
         ("warm", t.warm),
@@ -229,6 +250,7 @@ impl Row<'_> {
                 "{{\"run\":\"{}\",\"at\":{},\"command\":\"{}\",\"role\":\"{}\",\"ok\":{},\
                  \"wall_ms\":{},\"forward_ms\":{},\"selection_ms\":{},\"preflight_ms\":{},\
                  \"cargo_setup_ms\":{},\"cargo_workers_ms\":{},\"cargo_selected\":{},\"cargo_reused\":{},\
+                \"cargo_db_wait_ms\":{},\"cargo_db_run_ms\":{},\
                 \"cargo_host\":\"{:016x}\",\"cargo_misses\":{{\"forced\":{},\"unavailable\":{},\
                 \"empty\":{},\"blocked\":{},\"no_pass\":{},\"not_compared\":{},\"affected\":{}}},\
                 \"stage0_ms\":{},\"stage0_source\":\"{}\",\"evaluator_ms\":{},\"evaluator_source\":\"{}\",\
@@ -236,6 +258,7 @@ impl Row<'_> {
                 self.id, self.at, self.verb, self.role, self.ok, self.elapsed.as_millis(),
                 t.forward.as_millis(), t.selection.as_millis(), t.preflight.as_millis(),
                 t.cargo_setup.as_millis(), t.cargo_workers.as_millis(), t.cargo_selected, t.cargo_reused,
+                t.db.wait.as_millis(), t.db.run.as_millis(),
                 t.host_key, m.forced, m.unavailable, m.empty, m.blocked, m.no_pass, m.not_compared, m.affected,
                 t.stage0.0.as_millis(), t.stage0.1, t.evaluator.0.as_millis(), t.evaluator.1,
                 t.targets.as_millis(), t.provision.as_millis(), t.warm.as_millis(), t.gates.as_millis(),
@@ -277,6 +300,7 @@ mod tests {
                 empty: 2,
                 ..Misses::default()
             },
+            DbTimes::default(),
         );
         let t = TIMES.get();
         assert!(t.preflight >= Duration::from_millis(20));
@@ -299,6 +323,10 @@ mod tests {
             times: Times {
                 preflight: Duration::from_millis(50),
                 cargo_workers: Duration::from_millis(45),
+                db: DbTimes {
+                    wait: Duration::from_millis(8),
+                    run: Duration::from_millis(25),
+                },
                 cargo_selected: 12,
                 stage0: (Duration::from_millis(2), "shared"),
                 evaluator: (Duration::from_millis(3), "local"),
@@ -351,6 +379,8 @@ mod tests {
             ("evaluator_ms", 3),
             ("preflight_ms", 50),
             ("cargo_workers_ms", 45),
+            ("cargo_db_wait_ms", 8),
+            ("cargo_db_run_ms", 25),
             ("cargo_selected", 12),
             ("cargo_reused", 7),
         ] {

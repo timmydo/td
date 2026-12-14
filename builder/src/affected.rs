@@ -4079,6 +4079,47 @@ fn run_cargo_groups_with(root: &Path, cmds: &[String], reuse: bool, shared: Opti
     )
 }
 
+fn db_preflight(cmd: &str) -> bool {
+    cmd.starts_with("cargo test ") && cmd_manifest_crate(cmd) == Some("td-db-server")
+}
+
+// The scheduling estimate covers execution alone, even on a contended lane.
+fn time_preflight<T>(
+    cmd: &str,
+    journal: Option<&crate::verdict_journal::Journal>,
+    db: &std::sync::Mutex<crate::check_timing::DbTimes>,
+    report: impl Fn(std::fmt::Arguments<'_>),
+    run: impl FnOnce() -> T,
+) -> (T, std::time::Duration) {
+    use std::time::Instant;
+    let is_db = db_preflight(cmd);
+    let mut waiting = None;
+    let slot = journal.filter(|_| is_db).and_then(|journal| {
+        let slot = journal.hold_db_tests(|| {
+            waiting = Some(Instant::now());
+            report(format_args!("waiting for another td-db-server test run"));
+        });
+        if let Err(e) = &slot {
+            report(format_args!(
+                "running td-db-server without shared lock: {e}"
+            ));
+        }
+        slot.ok()
+    });
+    let waited = waiting.map(|start| start.elapsed()).unwrap_or_default();
+    report(format_args!("running: {cmd}"));
+    let started = Instant::now();
+    let result = run();
+    let elapsed = started.elapsed();
+    drop(slot);
+    if is_db {
+        let mut times = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        times.wait += waited;
+        times.run += elapsed;
+    }
+    (result, elapsed)
+}
+
 /// `run_cargo_groups_with`, and the hosted request's base grant in bytes,
 /// when it has one: its lanes beyond the first then borrow their own
 /// memory tokens (`hosted_lanes`), each returned as its lane runs out of
@@ -4091,7 +4132,7 @@ fn run_cargo_groups_on(
     shared: Option<&Path>,
     base: Option<u64>,
 ) -> i32 {
-    use crate::check_timing::{start, Phase};
+    use crate::check_timing::{start, DbTimes, Phase};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
     let setup = start(Phase::CargoSetup);
@@ -4256,6 +4297,7 @@ fn run_cargo_groups_on(
     // A lane that finds no group left returns one borrowed grant, whichever
     // it is, so the lanes still running hold what they need beyond the base.
     let lane_grants = Mutex::new(lane_grants);
+    let db = Mutex::new(DbTimes::default());
     drop(setup);
     let workers = start(Phase::CargoWorkers);
     std::thread::scope(|scope| {
@@ -4264,6 +4306,7 @@ fn run_cargo_groups_on(
             let (host, tree, vouchers, reused, canon, mark) =
                 (&host, &tree, &vouchers, &reused, &canon, &mark);
             let (order, timings, lane_grants) = (&order, &timings, &lane_grants);
+            let (db, journal) = (&db, journal.as_ref());
             scope.spawn(move || {
                 while let Some(&(_, i)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Some((_, list)) = groups.get(i) else {
@@ -4291,12 +4334,16 @@ fn run_cargo_groups_on(
                             .map(|t| vec![preflight_line(t, PREFLIGHT_FAIL, &line)])
                             .unwrap_or_default();
                         mark(&failed);
-                        {
-                            let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
-                            println!("affected-checks: running: {cmd}");
-                        }
-                        let started = std::time::Instant::now();
-                        let (status, output) = run_shell_captured(root, cmd, jobs);
+                        let ((status, output), elapsed) = time_preflight(
+                            cmd,
+                            journal,
+                            db,
+                            |message| {
+                                let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
+                                println!("affected-checks: {message}");
+                            },
+                            || run_shell_captured(root, cmd, jobs),
+                        );
                         let got = cargo_status(cmd, status, &output);
                         {
                             use std::io::Write;
@@ -4308,7 +4355,7 @@ fn run_cargo_groups_on(
                             let _ = writeln!(
                                 out,
                                 "================ {cmd} ({}s) ================",
-                                started.elapsed().as_secs()
+                                elapsed.as_secs()
                             );
                             let _ = out.write_all(&output);
                             if !output.ends_with(b"\n") {
@@ -4345,7 +4392,7 @@ fn run_cargo_groups_on(
                             break;
                         }
                         if let Some(journal) = timings {
-                            let took = duration_line(started.elapsed().as_secs(), &line);
+                            let took = duration_line(elapsed.as_secs(), &line);
                             journal.record_bounded(DURATIONS_KEY, &[took], Some(DURATIONS_BYTES));
                         }
                         // Only if the content is still what the run started on:
@@ -4372,7 +4419,8 @@ fn run_cargo_groups_on(
     });
     drop(workers);
     let reused = reused.load(Ordering::Relaxed);
-    crate::check_timing::cargo(cmds.len(), reused, key.as_deref(), misses);
+    let db = db.into_inner().unwrap_or_else(PoisonError::into_inner);
+    crate::check_timing::cargo(cmds.len(), reused, key.as_deref(), misses, db);
     if reused > 0 {
         println!(
             "affected-checks: {reused} of {} cargo command(s) reused from passes on this host \
@@ -13009,6 +13057,15 @@ mod tests {
         std::fs::write(other.join("code.rs"), "fn main() { (); }\n").unwrap();
         assert_eq!(run_cargo_groups_with(&other, &cmds, true, Some(&shared)), 0);
         assert_eq!(counts(), (before.0 + 1, before.1 + 1));
+
+        let db = ["cargo test -h --manifest-path td-db-server/Cargo.toml >/dev/null".into()];
+        assert_eq!(run_cargo_groups_with(&repo, &db, true, Some(&shared)), 0);
+        let lock = shared.join(".td-db-server.lock");
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(run_cargo_groups_with(&repo, &db, true, Some(&shared)), 0);
+        assert!(!lock.exists(), "reused tests take no slot");
+        let times = crate::check_timing::db_times();
+        assert!(times.wait.is_zero() && times.run.is_zero());
     }
 
     /// Which recorded passes vouch for a tree: one on the tree itself, any
@@ -13437,6 +13494,87 @@ mod tests {
                     .as_encoded_bytes()
             );
         }
+    }
+
+    #[test]
+    fn db_preflight_only_serializes_the_server_tests() {
+        let cmds = cargo_test_cmds_all(&repo_root()).unwrap();
+        let selected: Vec<_> = cmds.iter().filter(|cmd| db_preflight(cmd)).collect();
+        assert_eq!(selected.len(), 1);
+        assert!(
+            selected[0].starts_with("cargo test --frozen --manifest-path td-db-server/Cargo.toml ")
+        );
+    }
+
+    #[test]
+    fn db_preflight_waits_before_timing_and_holds_through_execution() {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+        let tmp = crate::test_temp::TempDir::new("db-preflight-lock").unwrap();
+        let journal = crate::verdict_journal::Journal::new(tmp.to_path_buf());
+        let first = journal.hold_db_tests(|| panic!("uncontended")).unwrap();
+        let db = Mutex::new(crate::check_timing::DbTimes::default());
+        let cmd = "cargo test --manifest-path td-db-server/Cargo.toml";
+        let path = tmp.join(".td-db-server.lock");
+        let probe = std::fs::File::open(&path).unwrap();
+        std::fs::write(&path, "probe\n").unwrap();
+        journal.forget("probe");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "probe\n");
+        std::thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            let worker = scope.spawn(move || {
+                let _first = first;
+                receive.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            let ((), elapsed) = time_preflight(
+                cmd,
+                Some(&journal),
+                &db,
+                |message| {
+                    if message.to_string().starts_with("waiting") {
+                        send.send(()).unwrap();
+                    }
+                },
+                || {
+                    assert!(matches!(
+                        probe.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    ));
+                },
+            );
+            worker.join().unwrap();
+            let times = db.lock().unwrap();
+            assert!(!times.wait.is_zero());
+            assert_eq!(times.run, elapsed);
+        });
+        // A bad shared lock must not suppress execution or redirect to another file.
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(tmp.join("redirect"), &path).unwrap();
+        assert!(journal.hold_db_tests(|| panic!()).is_err());
+        assert_eq!(
+            time_preflight(cmd, Some(&journal), &db, |_| {}, || 17).0,
+            17
+        );
+        assert!(!tmp.join("redirect").exists());
+    }
+
+    #[test]
+    fn failed_db_preflight_releases_the_shared_slot() {
+        let tmp = crate::test_temp::TempDir::new("db-preflight").unwrap();
+        let shared = tmp.join("shared");
+        let root = tmp.join("empty");
+        std::fs::create_dir(&root).unwrap();
+        let cmd = "cargo test --frozen --manifest-path td-db-server/Cargo.toml";
+        // No manifest here. The failed attempt must still take the slot.
+        assert_ne!(
+            run_cargo_groups_with(&root, &[cmd.into()], false, Some(&shared)),
+            0
+        );
+        let probe = std::fs::File::open(shared.join(".td-db-server.lock")).unwrap();
+        assert!(crate::sandbox::retry_briefly(
+            || probe.try_lock().is_ok(),
+            |ok| *ok
+        ));
     }
 
     /// The cargo groups: one per manifest in table order, run to their end,
