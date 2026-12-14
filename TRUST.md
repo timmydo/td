@@ -145,8 +145,8 @@ metadata must also name that extension and Platform, and its ELF
 dependencies must close against the extension and Platform together.
 It may enter only an application jail with an effective render-node
 grant. Workspaces cannot select it. No recipe, image or td process
-uses its libraries. The declaration and metadata check alone enable
-no fetch, installation or mount.
+uses its libraries. The declaration, metadata and offline ELF checks
+alone enable no fetch, installation or mount.
 
 The image asserts that a dynamic payload's `PT_INTERP` is absent from the
 image root, but this does not prove the bytes can execute only in a jail: an

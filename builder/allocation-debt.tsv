@@ -225,10 +225,10 @@ engine/src/cpio.rs	unchecked-growth-or-clone	1
 engine/src/debian_root.rs	allocating-conversion	6
 engine/src/debian_root.rs	allocation-macro	1
 engine/src/debian_root.rs	unchecked-growth-or-clone	1
-engine/src/dynamic_application.rs	allocating-conversion	17
+engine/src/dynamic_application.rs	allocating-conversion	16
 engine/src/dynamic_application.rs	allocation-macro	80
 engine/src/dynamic_application.rs	heap-owner	5
-engine/src/dynamic_application.rs	unchecked-growth-or-clone	36
+engine/src/dynamic_application.rs	unchecked-growth-or-clone	35
 engine/src/elf.rs	allocating-constructor	1
 engine/src/elf.rs	allocating-conversion	11
 engine/src/elf.rs	allocation-macro	68

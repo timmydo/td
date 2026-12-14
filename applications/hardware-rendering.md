@@ -417,13 +417,20 @@ the application and its runtime:
   `/var/lib/td/runtimes/freedesktop-platform-25-08-gl-default/`. It
   admits the extension by the runtime's rules: the signature, the
   collection-ref binding and a monotonic commit time.
-- It closes the extension's ELF graph against runtime plus extension.
+- `engine/src/dynamic_application.rs` checks the extension's ELF graph
+  against the Platform plus extension without an `/app` mount. It
+  requires a direct Platform GL mount point, hides its original
+  contents and resolves the merge links below. All regular files in
+  the extension undergo the same bounded walk as an application's.
+  Providers in the extension must resolve inside its own `lib`, even
+  though the entire mount lies below a Platform library root. The
+  driver's library directory precedes the Platform defaults.
 - Updates and rollback follow the runtime's (`applications/updates.md`).
 
 The extension is a separate class of foreign payload under
-`TRUST.md`'s "Foreign application payloads". Only the declaration and
-metadata check are implemented. It is never a recipe input, and no td
-process loads it.
+`TRUST.md`'s "Foreign application payloads". The declaration, metadata
+check and offline ELF check are implemented. No installer or launcher
+selects it yet. It is never a recipe input, and no td process loads it.
 
 **Mounts.** td-jail binds the extension generation's `files/` read-only
 at `/usr/lib/x86_64-linux-gnu/GL/default`. This is step 7 of

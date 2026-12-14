@@ -52,6 +52,22 @@ const SDK_25_08: FlathubRuntime = FlathubRuntime {
 
 pub const FLATHUB_RUNTIMES: &[FlathubRuntime] = &[PLATFORM_25_08, SDK_25_08];
 
+/// The 25.08 Platform's GL mount and merge-dirs, shared by admission and the jail.
+pub const GL_ROOT: &str = "/usr/lib/x86_64-linux-gnu/GL";
+pub const GL_DEFAULT: &str = "/usr/lib/x86_64-linux-gnu/GL/default";
+pub const GL_LIBRARY_PATH: &str = "/usr/lib/x86_64-linux-gnu/GL/default/lib";
+pub const GL_MERGE_DIRS: &[&str] = &[
+    "glvnd/egl_vendor.d",
+    "lib/dri",
+    "lib/gbm",
+    "vulkan/icd.d",
+    "vulkan/explicit_layer.d",
+    "vulkan/implicit_layer.d",
+    "egl/egl_external_platform.d",
+    "OpenCL/vendors",
+    "vdpau",
+];
+
 /// A driver tree augments one Platform. It cannot supply a workspace's /usr.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GlExtension {

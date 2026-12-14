@@ -1,10 +1,11 @@
 //! Offline admission for a foreign dynamically linked application.
 //!
-//! This module models only the namespace td-jail assembles: an application at
-//! `/app`, its selected runtime at `/usr`, and the four conventional aliases
-//! into `/usr`. It never executes imported bytes and never asks the host
-//! loader to resolve an edge.
+//! The runtime at `/usr` and its four aliases supply either an application
+//! at `/app` or a GL driver tree at the Platform's extension mount. The
+//! driver's graph must close without an application. No imported bytes
+//! execute and the host loader never resolves an edge.
 
+use crate::flathub_app::{GL_DEFAULT, GL_LIBRARY_PATH, GL_MERGE_DIRS, GL_ROOT};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
@@ -34,9 +35,24 @@ const APPLICATION_ALIASES: &[(&str, &str)] = &[
     ("sbin", "/usr/sbin"),
 ];
 
+#[derive(Clone, Copy, Debug)]
+enum Payload<'a> {
+    Application(&'a Path),
+    Gl(&'a Path),
+}
+
+impl<'a> Payload<'a> {
+    fn mount(self) -> (&'static str, &'a Path) {
+        match self {
+            Self::Application(files) => ("/app", files),
+            Self::Gl(files) => (GL_DEFAULT, files),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Namespace<'a> {
-    app: &'a Path,
+    payload: Payload<'a>,
     usr: &'a Path,
 }
 
@@ -59,21 +75,41 @@ enum PendingComponent {
 }
 
 impl Namespace<'_> {
+    /// An overlaid path outside the actual driver bind. The Platform's
+    /// original entries below GL are hidden by the jail's tmpfs.
+    fn overlay<'p>(&self, path: &'p str) -> Option<&'p str> {
+        match self.payload {
+            Payload::Gl(_) if !is_same_or_child(path, GL_DEFAULT) => {
+                path.strip_prefix(GL_ROOT)?.strip_prefix('/')
+            }
+            _ => None,
+        }
+    }
+
+    fn synthetic_parent(relative: &str) -> bool {
+        GL_MERGE_DIRS.iter().any(|dir| {
+            dir.strip_prefix(relative)
+                .is_some_and(|tail| tail.starts_with('/'))
+        })
+    }
+
     fn physical(&self, virtual_path: &str) -> Result<PathBuf, String> {
-        if virtual_path == "/app" {
-            return Ok(self.app.to_path_buf());
-        }
-        if virtual_path == "/usr" {
-            return Ok(self.usr.to_path_buf());
-        }
-        if let Some(relative) = virtual_path.strip_prefix("/app/") {
-            return Ok(self.app.join(relative));
-        }
-        if let Some(relative) = virtual_path.strip_prefix("/usr/") {
-            return Ok(self.usr.join(relative));
+        // GL_ROOT stands in for a synthetic directory's metadata only.
+        let path = match self.overlay(virtual_path) {
+            Some(relative) if Self::synthetic_parent(relative) => GL_ROOT,
+            Some(_) => return Err("path hidden by the GL overlay".into()),
+            None => virtual_path,
+        };
+        for (mount, files) in [self.payload.mount(), ("/usr", self.usr)] {
+            if path == mount {
+                return Ok(files.to_path_buf());
+            }
+            if let Some(relative) = path.strip_prefix(mount).and_then(|p| p.strip_prefix('/')) {
+                return Ok(files.join(relative));
+            }
         }
         Err(format!(
-            "dynamic application path {virtual_path:?} is outside /app and /usr"
+            "dynamic application path {virtual_path:?} has no mount"
         ))
     }
 
@@ -106,6 +142,20 @@ impl Namespace<'_> {
                     }
                     resolved.push(name);
                     let virtual_path = canonical_virtual(&resolved)?;
+                    if let Some(relative) = self.overlay(&virtual_path) {
+                        if GL_MERGE_DIRS.contains(&relative) {
+                            account_link_traversal(&mut traversals, requested)?;
+                            resolved.clear();
+                            prepend_components(&mut pending, pending_components(relative)?.1);
+                            prepend_components(&mut pending, pending_components(GL_DEFAULT)?.1);
+                            continue;
+                        }
+                        if !Self::synthetic_parent(relative) {
+                            return Ok(ResolveOutcome::Missing(finish_missing_path(
+                                resolved, pending,
+                            )?));
+                        }
+                    }
                     let physical = self.physical(&virtual_path)?;
                     let metadata = match fs::symlink_metadata(&physical) {
                         Ok(metadata) => metadata,
@@ -413,13 +463,14 @@ fn validate_library_paths(paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_application_files(
+fn collect_payload_files(
     namespace: &Namespace<'_>,
     optional_targets: &[String],
 ) -> Result<(Vec<(String, PathBuf)>, usize), String> {
     let mut files = Vec::new();
     let mut missing_optional_links = 0usize;
-    let mut pending = vec![("/app".to_string(), namespace.app.to_path_buf())];
+    let (mount, root) = namespace.payload.mount();
+    let mut pending = vec![(mount.to_string(), root.to_path_buf())];
     let mut entries = 0usize;
     while let Some((virtual_directory, physical_directory)) = pending.pop() {
         let children = fs::read_dir(&physical_directory).map_err(|error| {
@@ -478,6 +529,9 @@ fn collect_application_files(
                 }
                 pending.push((virtual_path, physical_path));
             } else if metadata.file_type().is_file() {
+                if matches!(namespace.payload, Payload::Gl(_)) && mode & 0o004 == 0 {
+                    return Err("GL extension file is not world-readable".into());
+                }
                 if files.len() >= MAX_LOADER_OBJECTS {
                     return Err(format!(
                         "dynamic application tree exceeds {MAX_LOADER_OBJECTS} regular files"
@@ -759,7 +813,7 @@ fn loader_search_paths(
     run_paths: &[String],
     run_path_kind: crate::elf::RuntimeRunPathKind,
     inherited_rpaths: &Arc<Vec<String>>,
-    library_paths: &[String],
+    library_paths: &[impl AsRef<str>],
 ) -> Result<(Vec<String>, Arc<Vec<String>>), String> {
     let origin = object
         .virtual_path
@@ -773,14 +827,15 @@ fn loader_search_paths(
         }
     }
     let mut ordered = Vec::new();
+    let environment = library_paths.iter().map(|path| path.as_ref().to_owned());
     let mut child_rpaths = Arc::clone(inherited_rpaths);
     match run_path_kind {
         crate::elf::RuntimeRunPathKind::None => {
             ordered.extend(inherited_rpaths.iter().cloned());
-            ordered.extend(library_paths.iter().cloned());
+            ordered.extend(environment);
         }
         crate::elf::RuntimeRunPathKind::Rpath => {
-            let mut next = expanded_run_paths.clone();
+            let mut next = expanded_run_paths;
             next.extend(inherited_rpaths.iter().cloned());
             let mut seen = BTreeSet::new();
             next.retain(|path| seen.insert(path.clone()));
@@ -801,13 +856,13 @@ fn loader_search_paths(
             }
             child_rpaths = Arc::new(next);
             ordered.extend(child_rpaths.iter().cloned());
-            ordered.extend(library_paths.iter().cloned());
+            ordered.extend(environment);
         }
         crate::elf::RuntimeRunPathKind::Runpath => {
             // glibc ignores every inherited RPATH when the object causing the
             // lookup has RUNPATH, then searches its own RUNPATH after the
             // environment. RUNPATH itself does not propagate to children.
-            ordered.extend(library_paths.iter().cloned());
+            ordered.extend(environment);
             ordered.extend(expanded_run_paths);
         }
     }
@@ -821,8 +876,13 @@ fn require_loader_provider(
     resolved: ResolvedPath,
     allowed_roots: &[String],
 ) -> Result<ResolvedPath, String> {
+    // The enclosing Platform library directory cannot authorize a
+    // provider elsewhere in a separately mounted driver tree.
+    let driver = is_same_or_child(&resolved.virtual_path, GL_DEFAULT)
+        && allowed_roots.iter().any(|root| root == GL_LIBRARY_PATH);
     if !allowed_roots
         .iter()
+        .filter(|root| !driver || *root == GL_LIBRARY_PATH)
         .any(|root| is_same_or_child(&resolved.virtual_path, root))
     {
         return Err(format!(
@@ -853,12 +913,12 @@ fn require_loader_provider(
 
 fn prepare_library_roots(
     namespace: &Namespace<'_>,
-    library_paths: &[String],
+    library_paths: &[impl AsRef<str>],
 ) -> Result<Vec<String>, String> {
     let mut roots = BTreeSet::new();
     for (path, required) in library_paths
         .iter()
-        .map(|path| (path.as_str(), true))
+        .map(|path| (path.as_ref(), true))
         .chain(RUNTIME_LIBRARY_PATHS.iter().map(|path| (*path, false)))
     {
         let resolved = match namespace.resolve(path)? {
@@ -923,7 +983,7 @@ fn validate_loader_graph(
     namespace: &Namespace<'_>,
     application_files: Vec<(String, PathBuf)>,
     entry_interpreter: Option<ResolvedPath>,
-    library_paths: &[String],
+    library_paths: &[impl AsRef<str>],
     allowed_roots: &[String],
 ) -> Result<(), String> {
     #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -1102,13 +1162,13 @@ pub fn validate_dynamic_application(
     validate_tree_root(&app, "dynamic application files root")?;
     validate_tree_root(&usr, "dynamic application runtime files root")?;
     let namespace = Namespace {
-        app: &app,
+        payload: Payload::Application(&app),
         usr: &usr,
     };
     validate_runtime_alias_targets(&namespace)?;
     let entry_interpreter = validate_entry(&namespace, entry)?;
     let allowed_roots = prepare_library_roots(&namespace, library_paths)?;
-    let (files, optional_links) = collect_application_files(&namespace, optional_targets)?;
+    let (files, optional_links) = collect_payload_files(&namespace, optional_targets)?;
     if optional_links != expected_optional_links {
         return Err(format!(
             "dynamic application has {optional_links} omitted-extension links, expected \
@@ -1122,6 +1182,29 @@ pub fn validate_dynamic_application(
         library_paths,
         &allowed_roots,
     )
+}
+
+/// Validate two deployed `files/` directories while the caller holds the
+/// Platform generation. Driver libraries precede the Platform defaults.
+pub fn validate_gl_extension(driver: &Path, usr: &Path) -> Result<(), String> {
+    let paths = [GL_LIBRARY_PATH];
+    validate_tree_root(driver, "GL extension files root")?;
+    validate_tree_root(usr, "GL Platform files root")?;
+    let namespace = Namespace {
+        payload: Payload::Gl(driver),
+        usr,
+    };
+    let ResolveOutcome::Found(anchor) = namespace.resolve(GL_ROOT)? else {
+        return Err("Platform lacks the GL mount point".into());
+    };
+    if anchor.virtual_path != GL_ROOT {
+        return Err("Platform GL mount point is indirect".into());
+    }
+    validate_tree_root(&anchor.physical_path, "Platform GL mount point")?;
+    validate_runtime_alias_targets(&namespace)?;
+    let allowed = prepare_library_roots(&namespace, &paths)?;
+    let (files, _) = collect_payload_files(&namespace, &[])?;
+    validate_loader_graph(&namespace, files, None, &paths, &allowed)
 }
 
 #[cfg(test)]
@@ -1145,6 +1228,114 @@ mod tests {
     }
 
     #[test]
+    fn gl_graph_closes_only_over_the_driver_and_platform() {
+        use crate::elf_synth::synth_needed_elf;
+        let root = scratch("gl-graph");
+        let usr = root.join("usr");
+        let driver = root.join("driver");
+        let mount = root.join(GL_ROOT.trim_start_matches('/'));
+        for path in ["bin", "lib64", "sbin"] {
+            fs::create_dir_all(usr.join(path)).unwrap();
+        }
+        fs::create_dir_all(&mount).unwrap();
+        fs::create_dir_all(driver.join("lib/dri")).unwrap();
+        let check = || validate_gl_extension(&driver, &usr);
+        let elf = |path, needed: &[&str]| fs::write(path, synth_needed_elf(needed, true)).unwrap();
+        let entry = driver.join("lib/dri/driver.so");
+        elf(entry.clone(), &["libdriver.so"]);
+        elf(driver.join("lib/libdriver.so"), &["libbase.so"]);
+        // The first provider on the GL path must win.
+        elf(usr.join("lib/libdriver.so"), &["libwrong.so"]);
+        let error = check().unwrap_err();
+        assert!(error.contains("libbase.so"), "{error}");
+        elf(usr.join("lib/libbase.so"), &[]);
+        check().unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check().unwrap_err().contains("world-readable"));
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o644)).unwrap();
+
+        elf(entry.clone(), &[&format!("{GL_ROOT}/lib/dri/provider.so")]);
+        elf(driver.join("lib/dri/provider.so"), &[]);
+        check().unwrap();
+        elf(mount.join("covered.so"), &[]);
+        elf(entry.clone(), &[&format!("{GL_ROOT}/covered.so")]);
+        assert!(check().unwrap_err().contains("covered.so"));
+        elf(entry.clone(), &[&format!("{GL_ROOT}/default-old/alias.so")]);
+        fs::create_dir_all(mount.join("default-old")).unwrap();
+        elf(mount.join("default-old/alias.so"), &[]);
+        assert!(check().unwrap_err().contains("alias.so"));
+
+        // /usr/lib is an allowed Platform root but covers the entire bind.
+        elf(driver.join("outside.so"), &[]);
+        symlink("../outside.so", driver.join("lib/wrong.so")).unwrap();
+        elf(entry.clone(), &["wrong.so"]);
+        assert!(check().unwrap_err().contains("outside the reviewed"));
+        fs::remove_file(driver.join("lib/wrong.so")).unwrap();
+        fs::create_dir(driver.join("vdpau")).unwrap();
+        elf(driver.join("vdpau/provider.so"), &[]);
+        elf(entry.clone(), &[&format!("{GL_ROOT}/vdpau/provider.so")]);
+        assert!(check().unwrap_err().contains("outside the reviewed"));
+
+        elf(entry, &[]);
+        symlink("/app/lib/foreign.so", driver.join("lib/bad")).unwrap();
+        assert!(check().unwrap_err().contains("no mount"));
+        fs::remove_file(driver.join("lib/bad")).unwrap();
+        symlink("/run/host", driver.join("escape")).unwrap();
+        assert!(check().is_err());
+        fs::remove_file(driver.join("escape")).unwrap();
+        fs::rename(&mount, usr.join("other")).unwrap();
+        assert!(check().unwrap_err().contains("mount point"));
+        fs::write(&mount, []).unwrap();
+        assert!(check().unwrap_err().contains("not a directory"));
+        fs::remove_file(&mount).unwrap();
+        symlink("/usr/other", &mount).unwrap();
+        assert!(check().unwrap_err().contains("indirect"));
+    }
+
+    #[test]
+    fn gl_merge_links_resolve_before_parent_and_share_the_link_limit() {
+        let root = scratch("gl-links");
+        let usr = root.join("usr");
+        let driver = root.join("gl");
+        fs::create_dir_all(root.join(GL_ROOT.trim_start_matches('/'))).unwrap();
+        fs::create_dir_all(driver.join("lib/dri")).unwrap();
+        let namespace = Namespace {
+            payload: Payload::Gl(&driver),
+            usr: &usr,
+        };
+        let ResolveOutcome::Found(found) =
+            namespace.resolve(&format!("{GL_ROOT}/lib/dri/..")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(found.virtual_path, GL_LIBRARY_PATH);
+        assert_eq!(found.physical_path, driver.join("lib"));
+        assert!(namespace.physical(&format!("{GL_ROOT}/hidden")).is_err());
+        assert!(namespace.physical(&format!("{GL_ROOT}/lib/dri")).is_err());
+        symlink(format!("{GL_ROOT}/lib/gbm"), driver.join("lib/gbm")).unwrap();
+        assert!(namespace
+            .resolve(&format!("{GL_ROOT}/lib/gbm"))
+            .unwrap_err()
+            .contains("traversals"));
+        let plain = Namespace {
+            payload: Payload::Application(&driver),
+            usr: &usr,
+        };
+        assert!(matches!(
+            plain.resolve(GL_DEFAULT).unwrap(),
+            ResolveOutcome::Missing(_)
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires the separately materialized GL.default and Platform files trees"]
+    fn exact_gl_and_platform_deploys_pass_offline_admission() {
+        let driver = PathBuf::from(std::env::var_os("TD_GL_FILES").unwrap());
+        let platform = PathBuf::from(std::env::var_os("TD_PLATFORM_FILES").unwrap());
+        validate_gl_extension(&driver, &platform).unwrap();
+    }
+
+    #[test]
     fn aliases_and_cross_tree_links_resolve_without_host_paths() {
         let root = scratch("aliases");
         let app = root.join("app");
@@ -1154,7 +1345,7 @@ mod tests {
         fs::write(usr.join("lib64/loader"), b"loader").unwrap();
         symlink("/lib64/loader", app.join("lib/loader")).unwrap();
         let resolved = match (Namespace {
-            app: &app,
+            payload: Payload::Application(&app),
             usr: &usr,
         })
         .resolve("/app/lib/loader")
@@ -1177,7 +1368,7 @@ mod tests {
         symlink("/usr/lib/second", app.join("lib/first")).unwrap();
         symlink("/run/host/lib", usr.join("lib/second")).unwrap();
         let error = Namespace {
-            app: &app,
+            payload: Payload::Application(&app),
             usr: &usr,
         }
         .resolve("/app/lib/first")
@@ -1189,7 +1380,7 @@ mod tests {
         fs::create_dir_all(usr.join("safe")).unwrap();
         symlink("/run/host/dir", usr.join("escape")).unwrap();
         let error = Namespace {
-            app: &app,
+            payload: Payload::Application(&app),
             usr: &usr,
         }
         .resolve("/usr/escape/../safe")
@@ -1200,7 +1391,7 @@ mod tests {
         );
 
         let namespace = Namespace {
-            app: &app,
+            payload: Payload::Application(&app),
             usr: &usr,
         };
         let object = ResolvedPath {
@@ -1240,7 +1431,7 @@ mod tests {
         fs::write(&loader, b"loader").unwrap();
         make_executable(&loader);
         let namespace = Namespace {
-            app: &app,
+            payload: Payload::Application(&app),
             usr: &usr,
         };
         let object = ResolvedPath {
@@ -1271,7 +1462,7 @@ mod tests {
         make_executable(&usr.join("bin/env"));
         symlink("/usr/bin", app.join("tools")).unwrap();
         let namespace = Namespace {
-            app: &app,
+            payload: Payload::Application(&app),
             usr: &usr,
         };
         let error = validate_entry(&namespace, "/app/tools/env").unwrap_err();
@@ -1315,7 +1506,7 @@ mod tests {
             physical_path: PathBuf::from("unused"),
         };
         let run_paths = vec!["/app/lib/firefox".into()];
-        let environment = vec!["/app/lib".into()];
+        let environment = ["/app/lib"];
         let inherited = Arc::new(vec!["/app/ancestor".into()]);
         let (paths, child_rpaths) = loader_search_paths(
             &object,
@@ -1376,7 +1567,7 @@ mod tests {
         assert!(error.contains("aggregate bytes"), "{error}");
 
         let namespace = Namespace {
-            app: Path::new("/absent-app"),
+            payload: Payload::Application(Path::new("/absent-app")),
             usr: Path::new("/absent-usr"),
         };
         let object = ResolvedPath {
@@ -1424,7 +1615,7 @@ mod tests {
         symlink("/usr/lib/libok.so", app.join("lib/libok.so")).unwrap();
         symlink("/usr/bin/tool", app.join("lib/escape.so")).unwrap();
         let namespace = Namespace {
-            app: &app,
+            payload: Payload::Application(&app),
             usr: &usr,
         };
         let library_paths = vec!["/app/lib".to_string()];
