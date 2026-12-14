@@ -1,5 +1,6 @@
 //! Clipboard requests independent of the display transport.
 pub use crate::clipboard_text::{OwnedText, TextError, MAX_BYTES};
+use crate::transfer::Source;
 use td_std::sync::Arc;
 
 /// Why the clipboard refused a copy or a paste; `Display` says it for a
@@ -44,6 +45,115 @@ impl core::fmt::Display for Refusal {
             Self::NoEndpoint => "no endpoint for the paste could be made",
             Self::UnsupportedOwnership => "the clipboard adapter cannot retain owned text",
         })
+    }
+}
+
+/// The device and focus visible during one handler callback.
+#[derive(Clone, Copy, Debug)]
+pub struct Access {
+    pub device: bool,
+    pub focused: bool,
+}
+
+impl Access {
+    fn check(self) -> Result<(), Refusal> {
+        if !self.device {
+            return Err(Refusal::NoDevice);
+        }
+        if !self.focused {
+            return Err(Refusal::NoFocus);
+        }
+        Ok(())
+    }
+}
+
+/// Local refusal leaves the previous offer intact. A failed connection
+/// request invalidates it and terminates the host loop after dispatch.
+#[derive(Debug, Eq, PartialEq)]
+pub enum OfferError<E> {
+    Refused(Refusal),
+    Transport(E),
+}
+
+/// A window's current offer and one independent delivery, if any.
+pub struct Offered<O> {
+    text: Option<Source>,
+    outgoing: Option<O>,
+}
+
+impl<O> Default for Offered<O> {
+    fn default() -> Self {
+        Self {
+            text: None,
+            outgoing: None,
+        }
+    }
+}
+
+impl<O> Offered<O> {
+    pub fn offer<E>(
+        &mut self,
+        access: Access,
+        serial: Option<u32>,
+        text: Source,
+        publish: impl FnOnce(u32) -> Result<(), E>,
+    ) -> Result<(), OfferError<E>> {
+        use OfferError::*;
+        access.check().map_err(Refused)?;
+        let serial = serial.ok_or(Refused(Refusal::NoSerial))?;
+        if self.sending() {
+            return Err(Refused(Refusal::Sending));
+        }
+        if text.len() > MAX_BYTES {
+            return Err(Refused(Refusal::TooLong));
+        }
+        if let Err(error) = publish(serial) {
+            self.text = None;
+            return Err(Transport(error));
+        }
+        self.text = Some(text);
+        Ok(())
+    }
+
+    pub fn sending(&self) -> bool {
+        self.outgoing.is_some()
+    }
+
+    /// A busy send ignores the request and drops the unopened endpoint
+    /// held by the callback. A live delivery owns its own text reference.
+    pub fn send(&mut self, begin: impl FnOnce(Source) -> Option<O>) -> Result<(), &'static str> {
+        if self.sending() {
+            return Ok(());
+        }
+        let text = self
+            .text
+            .as_ref()
+            .ok_or("clipboard send: no text behind the source")?;
+        let owned = text
+            .try_clone()
+            .map_err(|_| "clipboard send refused: memory limit")?;
+        self.outgoing = Some(begin(owned).ok_or("clipboard send refused")?);
+        Ok(())
+    }
+
+    /// Cancellation by the compositor leaves an accepted send running.
+    pub fn cancelled(&mut self) {
+        self.text = None;
+    }
+
+    /// A local withdrawal or device loss also takes the active endpoint.
+    pub fn withdraw(&mut self) -> Option<O> {
+        self.cancelled();
+        self.outgoing.take()
+    }
+
+    pub fn advance<E>(&mut self, step: impl FnOnce(&mut O) -> Result<bool, E>) -> Result<(), E> {
+        if let Some(mut transfer) = self.outgoing.take() {
+            if !step(&mut transfer)? {
+                self.outgoing = Some(transfer);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -117,6 +227,104 @@ impl Clipboard for NoClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_delivery_keeps_one_owner_after_source_cancellation() {
+        let budget = td_alloc::Budget::new(4096).unwrap();
+        let empty = budget.used();
+        let text = Source::Owned(OwnedText::copy(&budget, &"x".repeat(81)).unwrap());
+        let access = Access {
+            device: true,
+            focused: true,
+        };
+        let mut offer = Offered::default();
+        offer
+            .offer(access, Some(31), text, |id| {
+                assert_eq!(id, 31);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        offer.send(Some).unwrap();
+        let mut started = false;
+        offer
+            .send(|text| {
+                started = true;
+                Some(text)
+            })
+            .unwrap();
+        assert!(!started);
+        assert_eq!(
+            offer.offer(
+                access,
+                Some(32),
+                Source::Legacy("y".into()),
+                |_| Ok::<_, ()>(())
+            ),
+            Err(OfferError::Refused(Refusal::Sending))
+        );
+        offer.cancelled();
+        assert!(budget.used() > empty);
+        offer
+            .advance(|text| {
+                assert_eq!(text.len(), 81);
+                Ok::<_, ()>(false)
+            })
+            .unwrap();
+        assert!(offer.sending());
+        drop(offer.withdraw());
+        assert_eq!(budget.used(), empty);
+        assert!(!offer.sending());
+        assert!(offer.send(Some).is_err());
+    }
+
+    #[test]
+    fn local_refusal_preserves_an_offer_but_transport_failure_forgets_it() {
+        let mut offer = Offered::<()>::default();
+        let access = Access {
+            device: true,
+            focused: true,
+        };
+        let text = || Source::Legacy("old".into());
+        assert_eq!(
+            offer.offer(access, Some(1), text(), |_| Ok::<_, ()>(())),
+            Ok(())
+        );
+        for (gate, expected) in [
+            (
+                Access {
+                    device: false,
+                    focused: false,
+                },
+                Refusal::NoDevice,
+            ),
+            (
+                Access {
+                    device: true,
+                    focused: false,
+                },
+                Refusal::NoFocus,
+            ),
+            (access, Refusal::NoSerial),
+        ] {
+            assert_eq!(
+                offer.offer(gate, None, Source::Legacy("new".into()), |_| Err(())),
+                Err(OfferError::Refused(expected))
+            );
+        }
+        assert_eq!(
+            offer.send(|text| {
+                assert_eq!(&*text, "old");
+                Some(())
+            }),
+            Ok(())
+        );
+        assert_eq!(offer.advance(|_| Err(7)), Err(7));
+        assert_eq!(
+            offer.offer(access, Some(2), text(), |_| Err(9)),
+            Err(OfferError::Transport(9))
+        );
+        assert!(offer.send(|_| Some(())).is_err());
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

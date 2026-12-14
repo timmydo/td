@@ -2861,6 +2861,10 @@ its implementation, like other caller callbacks, is outside the allocation
 guarantee. A changed iterator cannot exceed the measured capacity. Clones
 are checked and allocation-free, and no conversion to an uncharged Arc is
 available. Payload construction has a strict source allocation guard.
+The no_std `td_widgets::clipboard::Offered` checks device, focus, press
+serial, send state and length before publishing. Local refusal preserves
+the offer. A failed publication drops it. An accepted send acquires a
+separate owner and a busy source drops the next endpoint unopened.
 The window and `Outgoing::begin_owned` retain this owner through every send;
 source cancellation leaves an already started send's owner alive, and release,
 withdrawal, replacement, completion and errors drop their respective owners.

@@ -17,7 +17,7 @@
 //! input.
 
 use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
-use crate::clipboard::{Incoming, Outgoing, OwnedText, Text, MAX_BYTES};
+use crate::clipboard::{Incoming, Outgoing, OwnedText, Text};
 use crate::keys::{Help, Overlay, Step};
 use crate::pointer;
 use crate::prose::Faces;
@@ -30,6 +30,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use td_widgets::clipboard::{Access, OfferError, Offered};
 use td_widgets::window::{
     Frame, Painter, Pointer, PointerAction, PointerContext, Press, Repeat, Title,
 };
@@ -92,32 +93,28 @@ impl Clipboard for WindowClipboard<'_> {
 }
 
 impl WindowClipboard<'_> {
+    fn access(&self) -> Access {
+        Access {
+            device: self.board.error.is_none() && self.client.clipboard(),
+            focused: self.client.input().focused,
+        }
+    }
+
     fn offer(&mut self, text: Text) -> std::result::Result<(), Refusal> {
-        if self.board.error.is_some() {
-            return Err(Refusal::NoDevice);
+        let access = self.access();
+        match self
+            .board
+            .offered
+            .offer(access, self.serial, text, |serial| {
+                self.client.offer_selection(serial).map(drop)
+            }) {
+            Ok(()) => {}
+            Err(OfferError::Refused(why)) => return Err(why),
+            Err(OfferError::Transport(e)) => {
+                self.board.error = Some(e);
+                return Err(Refusal::NoDevice);
+            }
         }
-        if !self.client.clipboard() {
-            return Err(Refusal::NoDevice);
-        }
-        if !self.client.input().focused {
-            return Err(Refusal::NoFocus);
-        }
-        let serial = self.serial.ok_or(Refusal::NoSerial)?;
-        if self.board.outgoing.is_some() {
-            return Err(Refusal::Sending);
-        }
-        if text.len() > MAX_BYTES {
-            return Err(Refusal::TooLong);
-        }
-        // A request the connection refused ends the loop once the input
-        // is handled, as the editor's window ends on it; nothing is kept
-        // behind a source that may not be live.
-        if let Err(e) = self.client.offer_selection(serial) {
-            self.board.text = None;
-            self.board.error = Some(e);
-            return Err(Refusal::NoDevice);
-        }
-        self.board.text = Some(text);
         if self.board.incoming.take().is_some() {
             self.board.notice = Some("paste cancelled: a copy replaced the selection".into());
         }
@@ -186,8 +183,7 @@ impl WindowClipboard<'_> {
 /// The transfers and the text behind the live source, the window's.
 #[derive(Default)]
 struct Board {
-    text: Option<Text>,
-    outgoing: Option<Outgoing>,
+    offered: Offered<Outgoing>,
     /// The paste in flight, with the picture MIME it asked for (none for
     /// text), kept together so neither outlives the other.
     incoming: Option<(Incoming, Option<String>)>,
@@ -555,29 +551,15 @@ impl<'h, H: Handler> Window<'h, H> {
                 }
             }
             ClipboardEvent::Send(right) => {
-                if self.board.outgoing.is_some() {
-                    // A busy send drops exactly its right.
-                    drop(right);
-                    return;
-                }
-                // The live source and the text are set together by `copy`
-                // and cleared together on cancel, release and withdrawal.
-                let Some(text) = self.board.text.as_ref() else {
-                    self.handler
-                        .notice("clipboard send: no text behind the source");
-                    return;
-                };
-                let Ok(text) = text.try_clone() else {
-                    self.handler.notice("clipboard send refused: memory limit");
-                    return;
-                };
-                match Outgoing::begin_text(right, text, self.clock) {
-                    Ok(transfer) => self.board.outgoing = Some(transfer),
-                    Err(_) => self.handler.notice("clipboard send refused"),
+                if let Err(why) = self
+                    .board
+                    .offered
+                    .send(|text| Outgoing::begin_text(right, text, self.clock).ok())
+                {
+                    self.handler.notice(why);
                 }
             }
-            // A send already begun keeps its own copy of the text.
-            ClipboardEvent::Cancelled => self.board.text = None,
+            ClipboardEvent::Cancelled => self.board.offered.cancelled(),
             ClipboardEvent::Released => self.release_clipboard(),
         }
     }
@@ -590,12 +572,11 @@ impl<'h, H: Handler> Window<'h, H> {
         if self.client.closed() || !self.handler.take_withdrawal() {
             return Ok(());
         }
-        if let Some(transfer) = self.board.outgoing.take() {
+        if let Some(transfer) = self.board.offered.withdraw() {
             if transfer.cancel().is_err() {
                 self.handler.notice("clipboard send cancellation failed");
             }
         }
-        self.board.text = None;
         self.client.withdraw_selection().map(drop)
     }
 
@@ -615,13 +596,12 @@ impl<'h, H: Handler> Window<'h, H> {
             self.handler
                 .notice("paste cancelled: the clipboard went away");
         }
-        if let Some(transfer) = self.board.outgoing.take() {
+        if let Some(transfer) = self.board.offered.withdraw() {
             if transfer.cancel().is_err() {
                 self.handler
                     .notice("clipboard send cancelled: destination restore failed");
             }
         }
-        self.board.text = None;
     }
 
     /// Steps the pending transfers at the turn's clock: a paste that is
@@ -665,17 +645,17 @@ impl<'h, H: Handler> Window<'h, H> {
         }
         if self
             .board
-            .outgoing
-            .as_ref()
-            .is_some_and(|outgoing| due(outgoing.expired(now)))
-        {
-            if let Some(mut outgoing) = self.board.outgoing.take() {
-                match outgoing.step(now) {
-                    Ok(false) => self.board.outgoing = Some(outgoing),
-                    Ok(true) => {}
-                    Err(_) => self.handler.notice("clipboard send failed"),
+            .offered
+            .advance(|outgoing| {
+                if due(outgoing.expired(now)) {
+                    outgoing.step(now)
+                } else {
+                    Ok(false)
                 }
-            }
+            })
+            .is_err()
+        {
+            self.handler.notice("clipboard send failed");
         }
         Ok(())
     }
@@ -798,7 +778,7 @@ impl<H: Handler> App for Window<'_, H> {
             }
         }
         let mut wait = self.client.wait_ms(now).min(self.handler.wait_ms(now));
-        if self.board.incoming.is_some() || self.board.outgoing.is_some() {
+        if self.board.incoming.is_some() || self.board.offered.sending() {
             wait = wait.min(TRANSFER_WAIT);
         }
         self.client
