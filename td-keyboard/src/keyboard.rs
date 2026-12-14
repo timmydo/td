@@ -67,6 +67,33 @@ pub enum TranslationError<'a> {
     ChordTooLong,
 }
 
+impl TranslationError<'_> {
+    pub(crate) fn message_in(self, admission: &dyn td_alloc::Reservations) -> String {
+        let (item, reason) = match self {
+            Self::UnsupportedState(reason) => {
+                (td_alloc::string_in(admission, "keymap").ok(), reason)
+            }
+            Self::UnsupportedSymbol { key, name } => (
+                td_alloc::format_in(admission, format_args!("<{key}>:{name}")).ok(),
+                "unsupported keysym",
+            ),
+            Self::ChordTooLong => (
+                td_alloc::string_in(admission, "keymap").ok(),
+                "chord exceeds key bound",
+            ),
+        };
+        let Some(item) = item else {
+            return String::new();
+        };
+        Diagnostic {
+            offset: 0,
+            item,
+            reason,
+        }
+        .message_in(admission)
+    }
+}
+
 impl From<TranslationError<'_>> for InputError {
     fn from(error: TranslationError<'_>) -> Self {
         match error {

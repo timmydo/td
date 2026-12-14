@@ -587,7 +587,10 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         1
     );
     assert_eq!(client.matches("ClipboardEvent::Send(").count(), 1);
-    assert_eq!(client.matches("read_keymap(fd, format, size)").count(), 1);
+    assert_eq!(client.matches("read_keymap").count(), 2);
+    assert!(compact(client).contains(
+        "self.keys.dispatch_in(&EVENT_STORAGE,message,self.keyboard,now,||self.connection.pop_descriptor(),read_keymap,)?"
+    ));
     assert_eq!(client.matches("File::from(fd)").count(), 1);
     assert_eq!(client.matches("td_widgets::client::keymap_in(").count(), 1);
     assert!(client.contains("file.read_exact_at(bytes, 0)"));
@@ -596,6 +599,7 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
         .split("#[cfg(test)]")
         .next()
         .unwrap();
+    assert_eq!(policy.matches("read(right, format, size)").count(), 1);
     assert_eq!(policy.matches("Keymap::parse(source)").count(), 1);
     assert!(policy.contains("if size == 0 || size > 1024 * 1024 {"));
     assert!(policy.contains("inspect()?.is_none_or(|len| len < u64::from(size))"));

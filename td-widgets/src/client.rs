@@ -3,7 +3,10 @@
 use crate::data::Board;
 use crate::wire::{Cursor, Message};
 use core::time::Duration;
-use td_keyboard::{keyboard::Modifiers, repeat::MAX_DOWN};
+use td_keyboard::{
+    keyboard::{Held, Keymap, Modifiers, Stroke},
+    repeat::{Input, MAX_DOWN},
+};
 use td_std::{string::String, vec::Vec};
 
 /// Events processed before the turn checks redraw and close again.
@@ -518,7 +521,6 @@ pub fn keymap_in(
     inspect: impl FnOnce() -> Result<Option<u64>, String>,
     read: impl FnOnce(&mut [u8]) -> Result<(), String>,
 ) -> Result<td_keyboard::keyboard::Keymap, String> {
-    use td_keyboard::keyboard::Keymap;
     let error = |reason| td_alloc::string_in(admission, reason).unwrap_or_default();
     if map_format != 1 {
         return Err(td_alloc::format_in(
@@ -643,6 +645,130 @@ pub fn unexpected_event_in(admission: &dyn td_alloc::Reservations, message: &Mes
         ),
     )
     .unwrap_or_default()
+}
+
+/// What the live keyboard did, after the client applied it to its `Input`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KeyboardEvent {
+    /// A keymap arrived and its right was consumed: compiled and installed,
+    /// or refused with the reason. Either way the old map is gone, repeat
+    /// is cancelled and a modifier snapshot is awaited.
+    Keymap(Result<(), String>),
+    /// Keyboard focus entered the surface, installing its held keys without
+    /// typing, or left it, clearing them.
+    Focus(bool),
+    /// The first modifier snapshot after a map and focus: presses translate
+    /// from now on.
+    Ready,
+    /// A press translated under the map and snapshot, with its serial for
+    /// activation; the consumer arms repeat for `key` when it accepted the
+    /// stroke.
+    Key {
+        serial: u32,
+        key: u32,
+        stroke: Stroke,
+    },
+    /// A press the map refused; the map stays.
+    Refused(String),
+    /// The roles the modifier state holds changed while the keyboard was
+    /// ready: once per change, from the snapshot after `Ready` on. The
+    /// `Ready` snapshot's roles are the baseline, not reported: a consumer
+    /// starts from none, and a release from there is a change. Leaving,
+    /// and a new map, clear the roles without a report; `Focus(false)` and
+    /// `Keymap` are the consumer's cues.
+    Held(Held),
+}
+
+/// The live keyboard's focus, held keys, and last reported roles.
+#[derive(Default)]
+pub struct KeyboardState {
+    pub input: Input,
+    held: Held,
+    focus_serial: Option<u32>,
+}
+
+impl KeyboardState {
+    pub fn focus_serial(&self) -> Option<u32> {
+        self.focus_serial
+    }
+
+    /// Always drain a valid map right, even after keyboard release.
+    /// Read it only for the current device, with the old map invalidated.
+    pub fn dispatch_in<R>(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        message: &Message,
+        live: Option<u32>,
+        now: u64,
+        pop: impl FnOnce() -> Option<R>,
+        read: impl FnOnce(R, u32, u32) -> Result<Keymap, String>,
+    ) -> Result<Option<KeyboardEvent>, String> {
+        let error = |reason| td_alloc::string_in(admission, reason).unwrap_or_default();
+        let active = live == Some(message.object);
+        Ok(match keyboard_message(admission, message)? {
+            KeyboardMessage::Map(format, size) => {
+                let right = pop().ok_or_else(|| error("missing keymap descriptor"))?;
+                if !active {
+                    return Ok(None);
+                }
+                self.input.map = None;
+                self.input.cancel_repeat();
+                self.input.synchronized = false;
+                self.held = Held::default();
+                let result = read(right, format, size).map(|map| self.input.map = Some(map));
+                Some(KeyboardEvent::Keymap(result))
+            }
+            _ if !active => None,
+            KeyboardMessage::Enter(serial, surface, keys) => {
+                if surface != SURFACE {
+                    return Err(error("keyboard enter for unknown surface"));
+                }
+                self.input.focus_words_in(admission, keys)?;
+                self.focus_serial = Some(serial);
+                Some(KeyboardEvent::Focus(true))
+            }
+            KeyboardMessage::Leave(surface) => {
+                if surface != SURFACE {
+                    return Err(error("keyboard leave for unknown surface"));
+                }
+                self.input.focus(&[], false)?;
+                self.focus_serial = None;
+                self.held = Held::default();
+                Some(KeyboardEvent::Focus(false))
+            }
+            KeyboardMessage::Modifiers(modifiers) => {
+                let ready =
+                    !self.input.synchronized && self.input.focused && self.input.map.is_some();
+                let was = self.input.synchronized && self.input.focused;
+                self.input.modifiers(modifiers);
+                let held = self.input.map.as_ref().map(|map| map.held(modifiers));
+                if ready {
+                    self.held = held.unwrap_or_default();
+                    Some(KeyboardEvent::Ready)
+                } else if let Some(held) = held.filter(|held| was && *held != self.held) {
+                    self.held = held;
+                    Some(KeyboardEvent::Held(held))
+                } else {
+                    None
+                }
+            }
+            KeyboardMessage::Timing(rate, delay) => {
+                self.input.timing_in(rate, delay, now, admission)?;
+                None
+            }
+            KeyboardMessage::Key(serial, key, pressed) => {
+                match self.input.key_in(key, pressed, admission) {
+                    Ok(Some(stroke)) => Some(KeyboardEvent::Key {
+                        serial,
+                        key,
+                        stroke,
+                    }),
+                    Ok(None) => None,
+                    Err(detail) => Some(KeyboardEvent::Refused(detail)),
+                }
+            }
+        })
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1172,6 +1298,83 @@ mod tests {
             opcode,
             payload: words.iter().flat_map(|word| word.to_ne_bytes()).collect(),
         }
+    }
+
+    #[test]
+    fn keyboard_focus_changes_only_after_a_live_snapshot_is_admitted() {
+        let mut state = KeyboardState::default();
+        let mut send = |message: Message, live| {
+            state.dispatch_in(
+                &Alloc::new(0),
+                &message,
+                live,
+                1,
+                || None,
+                |(), _, _| Err(String::new()),
+            )
+        };
+        assert_eq!(
+            send(event(1, &[17, SURFACE, 0]), Some(1)),
+            Ok(Some(KeyboardEvent::Focus(true)))
+        );
+        assert_eq!(
+            send(event(1, &[18, SURFACE, 4, 2]), Some(1)),
+            Err(String::new())
+        );
+        assert_eq!(send(event(1, &[18, 0, 0]), Some(1)), Err(String::new()));
+        assert_eq!(send(event(2, &[19, 0]), Some(1)), Err(String::new()));
+        assert_eq!(send(event(2, &[19, SURFACE]), None), Ok(None));
+        assert_eq!(send(event(2, &[19]), None), Err(String::new()));
+        assert_eq!(state.focus_serial(), Some(17));
+        assert!(state.input.focused);
+        let leave = event(2, &[20, SURFACE]);
+        assert_eq!(
+            state.dispatch_in(
+                &Alloc::new(0),
+                &leave,
+                Some(1),
+                2,
+                || None,
+                |(), _, _| Err(String::new())
+            ),
+            Ok(Some(KeyboardEvent::Focus(false)))
+        );
+        assert_eq!(state.focus_serial(), None);
+        assert!(!state.input.focused);
+    }
+
+    #[test]
+    fn malformed_maps_never_pop_and_retired_maps_never_read() {
+        let mut state = KeyboardState::default();
+        state.input.synchronized = true;
+        let none = Alloc::new(0);
+        let mut pops = 0;
+        let mut reads = 0;
+        let mut map = |message: Message, live| {
+            state.dispatch_in(
+                &none,
+                &message,
+                live,
+                0,
+                || {
+                    pops += 1;
+                    Some(67)
+                },
+                |right, format, size| {
+                    reads += 1;
+                    assert_eq!((right, format, size), (67, 1, 9));
+                    Err(String::new())
+                },
+            )
+        };
+        assert_eq!(map(event(0, &[1, 9, 3]), Some(1)), Err(String::new()));
+        assert_eq!(map(event(0, &[1, 9]), Some(2)), Ok(None));
+        assert_eq!(
+            map(event(0, &[1, 9]), Some(1)),
+            Ok(Some(KeyboardEvent::Keymap(Err(String::new()))))
+        );
+        assert_eq!((pops, reads), (2, 1));
+        assert!(!state.input.synchronized);
     }
 
     #[test]

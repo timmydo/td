@@ -2079,7 +2079,6 @@ td-kexec/src/main.rs	allocation-macro	16
 td-keyboard/src/keyboard.rs	allocating-conversion	5
 td-keyboard/src/keyboard.rs	allocation-macro	1
 td-keyboard/src/keyboard.rs	unchecked-growth-or-clone	4
-td-keyboard/src/repeat.rs	allocating-conversion	1
 td-keyboard/src/xkb.rs	allocating-conversion	7
 td-keyboard/src/xkb.rs	allocation-macro	1
 td-keyboard/src/xkb.rs	unchecked-growth-or-clone	7

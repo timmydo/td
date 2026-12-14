@@ -1,6 +1,6 @@
 //! Explicit-clock held-key policy. No socket, descriptor or ambient clock.
 
-use crate::keyboard::{Held, Keymap, Modifiers, Stroke};
+use crate::keyboard::{Held, Keymap, Modifiers, Stroke, KEY_BYTES};
 use td_alloc::{Alloc, Reservations};
 use td_std::prelude::*;
 
@@ -89,8 +89,21 @@ impl Input {
     }
 
     pub fn timing(&mut self, rate: i32, delay: i32, now: u64) -> Result<(), String> {
+        let admission = Alloc::UNLIMITED;
+        self.timing_in(rate, delay, now, &admission)
+    }
+
+    pub fn timing_in(
+        &mut self,
+        rate: i32,
+        delay: i32,
+        now: u64,
+        admission: &dyn Reservations,
+    ) -> Result<(), String> {
         if rate < 0 || delay < 0 {
-            return Err("negative repeat rate or delay".into());
+            return Err(
+                td_alloc::string_in(admission, "negative repeat rate or delay").unwrap_or_default(),
+            );
         }
         // At most one repeat per millisecond; excess compositor rates clamp.
         self.rate = (rate as u64).min(1000);
@@ -108,7 +121,8 @@ impl Input {
         self.key_in(key, pressed, &admission)
     }
 
-    fn key_in(
+    /// A storage refusal leaves the press retryable and repeat armed.
+    pub fn key_in(
         &mut self,
         key: u32,
         pressed: bool,
@@ -125,21 +139,43 @@ impl Input {
             return Ok(None);
         }
         if self.down.len() >= MAX_DOWN {
-            return Err("held-key budget".into());
+            return Err(td_alloc::string_in(admission, "held-key budget").unwrap_or_default());
+        }
+        td_alloc::reserve_vec(admission, &mut self.down, 1).map_err(|_| String::new())?;
+        let result = self.translate_in(key, admission);
+        // A real translation refusal still counts as a held press.
+        if result.as_ref().is_err_and(String::is_empty) {
+            return result;
         }
         td_alloc::push_in(admission, &mut self.down, key).map_err(|_| String::new())?;
         self.cancel_repeat();
-        self.translate(key)
+        result
     }
 
-    fn translate(&self, key: u32) -> Result<Option<Stroke>, String> {
-        if !self.focused || !self.synchronized {
+    fn translate_in(
+        &self,
+        key: u32,
+        admission: &dyn Reservations,
+    ) -> Result<Option<Stroke>, String> {
+        let Some(map) = self
+            .map
+            .as_ref()
+            .filter(|_| self.focused && self.synchronized)
+        else {
             return Ok(None);
-        }
-        self.map.as_ref().map_or(Ok(None), |map| {
-            map.translate(key, self.modifiers)
-                .map_err(|e| e.to_string())
-        })
+        };
+        let mut storage = [0; KEY_BYTES];
+        let Some(stroke) = map
+            .translate_into(key, self.modifiers, &mut storage)
+            .map_err(|error| error.message_in(admission))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Stroke {
+            chord: td_alloc::string_in(admission, stroke.chord).map_err(|_| String::new())?,
+            repeat: stroke.repeat,
+            text: stroke.text,
+        }))
     }
 
     pub fn arm(&mut self, key: u32, now: u64) {
@@ -155,7 +191,8 @@ impl Input {
         let interval = 1000u64.div_ceil(self.rate.max(1));
         // Drop missed repetitions after a stall; never burst old keystrokes.
         self.repeat = now.max(due).checked_add(interval).map(|next| (key, next));
-        self.translate(key)
+        let admission = Alloc::UNLIMITED;
+        self.translate_in(key, &admission)
     }
 
     pub fn wait_ms(&self, now: u64) -> u64 {
@@ -170,6 +207,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn translation_diagnostics_match_the_owned_error_or_refuse_cleanly() {
+        use crate::keyboard::{InputError, TranslationError};
+        for error in [
+            TranslationError::UnsupportedState("invalid group"),
+            TranslationError::UnsupportedSymbol {
+                key: "AB01",
+                name: "Multi_key",
+            },
+            TranslationError::ChordTooLong,
+        ] {
+            let expected = InputError::from(error).to_string();
+            let mut done = false;
+            for attempts in 0..=32 {
+                let detail = error.message_in(&Alloc::new(attempts));
+                if !detail.is_empty() {
+                    assert!(attempts > 0);
+                    assert_eq!(detail, expected);
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done);
+        }
+    }
+
+    #[test]
     fn refused_growth_preserves_focus_and_repeat_and_spare_capacity_is_free() {
         let mut input = Input::default();
         let deny = Alloc::new(0);
@@ -177,6 +240,7 @@ mod tests {
         input.modifiers(Modifiers::default());
         input.timing(10, 20, 0).unwrap();
         input.arm(42, 0);
+        assert_eq!(input.timing_in(-1, 10, 0, &deny), Err(String::new()));
         assert!(matches!(input.focus_in(&[30], false, &deny), Err(s) if s.is_empty()));
         assert!(matches!(input.key_in(30, true, &deny), Err(s) if s.is_empty()));
         assert!(input.focused && input.synchronized);
@@ -226,6 +290,7 @@ mod tests {
             input.key_in(key, true, &deny).unwrap();
         }
         assert!(input.key(u32::MAX, true).unwrap().is_none());
+        assert_eq!(input.key_in(9999, true, &deny), Err(String::new()));
         assert_eq!(input.key(9999, true).unwrap_err(), "held-key budget");
         input.key(0, false).unwrap();
         input.key_in(9999, true, &deny).unwrap();

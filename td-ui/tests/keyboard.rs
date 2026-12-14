@@ -797,6 +797,45 @@ mod repeat {
     }
 
     #[test]
+    fn refused_press_preserves_repeat_until_its_chord_is_admitted() {
+        use td_widgets::client::{KeyboardEvent, KeyboardState};
+        use td_widgets::wire::Message;
+        let mut keys = KeyboardState::default();
+        keys.input = input();
+        keys.input.arm(48, 0);
+        let press = Message {
+            object: 2,
+            opcode: 3,
+            payload: [17u32, 0, 30, 1]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect(),
+        };
+        let send = |keys: &mut KeyboardState, attempts| {
+            keys.dispatch_in(
+                &td_alloc::Alloc::new(attempts),
+                &press,
+                Some(2),
+                0,
+                || None,
+                |(), _, _| Err(String::new()),
+            )
+        };
+        for attempts in [0, 1] {
+            assert_eq!(
+                send(&mut keys, attempts),
+                Ok(Some(KeyboardEvent::Refused(String::new())))
+            );
+            assert_eq!(keys.input.wait_ms(590), 10);
+        }
+        assert!(
+            matches!(send(&mut keys, 2), Ok(Some(KeyboardEvent::Key { stroke, .. })) if stroke.chord == "a")
+        );
+        assert_eq!(keys.input.wait_ms(590), 100);
+        assert_eq!(send(&mut keys, 0), Ok(None));
+    }
+
+    #[test]
     fn repeat_has_exact_delay_no_catchup_and_matching_release() {
         let mut input = input();
         assert_eq!(input.key(30, true).unwrap().unwrap().chord, "a");

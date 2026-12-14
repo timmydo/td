@@ -1975,7 +1975,11 @@ and the packed RGB body from the original XRGB storage.
 - The repeat policy (`repeat`) keeps up to 768 distinct keys in reusable
   storage. The focus snapshot is capped at 768 entries before deduplication.
   The no_std `td-widgets::client` decoder borrows native-endian words
-  from a complete keyboard event. `Input::focus_words_in` decodes them
+  from a complete keyboard event. Its `KeyboardState` owns focus, repeat
+  and modifier transitions. A complete keymap event consumes one right
+  even on a retired keyboard. Only the live keyboard calls the host
+  reader. The host clears both selections on focus loss.
+  `Input::focus_words_in` decodes the words
   directly into the held-key buffer after admitting its growth.
   `keymap_in` validates the wire format and advertised size before
   requesting file metadata. It admits the read buffer, requests one
@@ -1983,8 +1987,10 @@ and the packed RGB body from the original XRGB storage.
   handing the whole map to the compiler. The caller supplies the file
   operations and the allowance for the input buffer and diagnostics.
   The compiler retains its own allocation policy.
-  Refused held-key growth returns an empty error string and preserves the
-  prior state. For empty press or keymap errors the widget window uses a
+  Presses share the dispatch allowance for held keys, the translated
+  chord and refusal diagnostics. Storage refusal returns an empty error
+  string and preserves the prior held keys and repeat. For empty press
+  or keymap errors the widget window uses a
   static `keyboard: storage refused` notice so the pinentry filter still
   recognizes it.
   Focus gain installs its held keys without typing or arming repeat, and

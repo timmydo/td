@@ -9,7 +9,7 @@
 //! the transport's are.
 
 use crate::data::{Board, DeviceAction, Offer, Offers, SourceAction};
-use crate::keyboard::{Held, Keymap, Stroke};
+use crate::keyboard::{Keymap, Stroke};
 use crate::pointer;
 use crate::repeat::Input;
 use crate::wayland::{
@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use td_widgets::client::{
     bind_request_in, display_message, empty_event, event_word, frame_slot, keyboard_message,
     preferred_scale_in, seat_message, unexpected_event_in, Dispatch, DisplayMessage, FrameSlot,
-    Globals, KeyboardMessage, Objects, SeatMessage,
+    Globals, KeyboardState, Objects, SeatMessage,
 };
 use td_widgets::present::{BufferState, CursorImage, Geometry, Layout, Retry};
 
@@ -42,8 +42,8 @@ fn diagnostic_in(admission: &dyn td_alloc::Reservations, args: std::fmt::Argumen
 
 pub use td_draw::{Changed, DAMAGE_BANDS};
 pub use td_widgets::client::{
-    Kind, Tag, BUFFERS, COMPOSITOR, DISPLAY, GLOBALS, MESSAGES_PER_TURN, NAME_BYTES, OBJECTS,
-    REGISTRY, SHM, SURFACE, SYNC, TOPLEVEL, WM, XDG_SURFACE,
+    KeyboardEvent, Kind, Tag, BUFFERS, COMPOSITOR, DISPLAY, GLOBALS, MESSAGES_PER_TURN, NAME_BYTES,
+    OBJECTS, REGISTRY, SHM, SURFACE, SYNC, TOPLEVEL, WM, XDG_SURFACE,
 };
 /// The first buffer must be submitted this soon after the registry request.
 pub const INITIAL_DEADLINE: Duration = Duration::from_secs(20);
@@ -83,38 +83,6 @@ impl Buffer {
     pub fn busy(&self) -> bool {
         self.state.busy()
     }
-}
-
-/// What the live keyboard did, after the client applied it to its `Input`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum KeyboardEvent {
-    /// A keymap arrived and its right was consumed: compiled and installed,
-    /// or refused with the reason. Either way the old map is gone, repeat
-    /// is cancelled and a modifier snapshot is awaited.
-    Keymap(Result<()>),
-    /// Keyboard focus entered the surface, installing its held keys without
-    /// typing, or left it, clearing them.
-    Focus(bool),
-    /// The first modifier snapshot after a map and focus: presses translate
-    /// from now on.
-    Ready,
-    /// A press translated under the map and snapshot, with its serial for
-    /// activation; the consumer arms repeat for `key` when it accepted the
-    /// stroke.
-    Key {
-        serial: u32,
-        key: u32,
-        stroke: Stroke,
-    },
-    /// A press the map refused; the map stays.
-    Refused(String),
-    /// The roles the modifier state holds changed while the keyboard was
-    /// ready: once per change, from the snapshot after `Ready` on. The
-    /// `Ready` snapshot's roles are the baseline, not reported: a consumer
-    /// starts from none, and a release from there is a change. Leaving,
-    /// and a new map, clear the roles without a report; `Focus(false)` and
-    /// `Keymap` are the consumer's cues.
-    Held(Held),
 }
 
 /// What one of the seat's selections hands the consumer: the clipboard's
@@ -200,10 +168,8 @@ pub struct Client<T: Tag> {
     seat: Option<u32>,
     keyboard: Option<u32>,
     pointer: Option<u32>,
-    input: Input,
-    held: Held,
+    keys: KeyboardState,
     enter: Option<u32>,
-    focus_serial: Option<u32>,
     data: Option<Data>,
     primary: Option<Data>,
     wants_primary: bool,
@@ -366,10 +332,8 @@ impl<T: Tag> Client<T> {
             seat: None,
             keyboard: None,
             pointer: None,
-            input: Input::default(),
-            held: Held::default(),
+            keys: KeyboardState::default(),
             enter: None,
-            focus_serial: None,
             data: None,
             primary: None,
             wants_primary: false,
@@ -456,7 +420,7 @@ impl<T: Tag> Client<T> {
     /// The serial of the keyboard's enter while the surface has focus, so
     /// one focus can be told from the next.
     pub fn focus_serial(&self) -> Option<u32> {
-        self.focus_serial
+        self.keys.focus_serial()
     }
 
     /// The serial of the pointer's enter while it is inside the surface.
@@ -467,7 +431,7 @@ impl<T: Tag> Client<T> {
     /// The keyboard's state: its map, focus, modifier snapshot, held keys
     /// and armed repeat.
     pub fn input(&self) -> &Input {
-        &self.input
+        &self.keys.input
     }
 
     /// Test support, public because a consumer's tests are another crate:
@@ -476,26 +440,26 @@ impl<T: Tag> Client<T> {
     /// `handle`.
     #[doc(hidden)]
     pub fn input_mut(&mut self) -> &mut Input {
-        &mut self.input
+        &mut self.keys.input
     }
 
     pub fn cancel_repeat(&mut self) {
-        self.input.cancel_repeat();
+        self.keys.input.cancel_repeat();
     }
 
     /// Arms repeat at `now` for `key`, whose stroke the consumer accepted.
     pub fn arm(&mut self, key: u32, now: u64) {
-        self.input.arm(key, now);
+        self.keys.input.arm(key, now);
     }
 
     /// The repeated stroke due at `now`, at most one per call.
     pub fn repeat(&mut self, now: u64) -> Result<Option<Stroke>> {
-        self.input.repeat(now)
+        self.keys.input.repeat(now)
     }
 
     /// Milliseconds until the armed repeat is due, between 1 and 100.
     pub fn wait_ms(&self, now: u64) -> u64 {
-        self.input.wait_ms(now)
+        self.keys.input.wait_ms(now)
     }
 
     /// The first free dynamic id, given to one of the consumer's own
@@ -683,8 +647,7 @@ impl<T: Tag> Client<T> {
             self.connection.words(device, 0, &[])?;
             self.retire(device)?;
         }
-        self.input = Input::default();
-        self.focus_serial = None;
+        self.keys = KeyboardState::default();
         self.clear_selections()
     }
 
@@ -1043,74 +1006,19 @@ impl<T: Tag> Client<T> {
     /// The live keyboard's events are applied to its state; a retired
     /// keyboard's are schema-checked and drained, a keymap's right dropped
     /// unread. `now` retimes an armed repeat when the timing changes.
-    fn keyboard_event(&mut self, id: u32, message: &Message, now: u64) -> Result<Handled> {
-        let event = keyboard_message(&EVENT_STORAGE, message)?;
-        let active = self.keyboard == Some(id);
-        Ok(match event {
-            KeyboardMessage::Map(format, size) => {
-                let fd = self
-                    .connection
-                    .pop_descriptor()
-                    .ok_or("missing keymap descriptor")?;
-                if !active {
-                    return Ok(Handled::Done);
-                }
-                self.input.map = None;
-                self.input.cancel_repeat();
-                self.input.synchronized = false;
-                self.held = Held::default();
-                let result = read_keymap(fd, format, size).map(|map| self.input.map = Some(map));
-                Handled::Keyboard(KeyboardEvent::Keymap(result))
-            }
-            _ if !active => Handled::Done,
-            KeyboardMessage::Enter(serial, surface, keys) => {
-                if surface != SURFACE {
-                    return Err("keyboard enter for unknown surface".into());
-                }
-                self.input.focus_words_in(&EVENT_STORAGE, keys)?;
-                self.focus_serial = Some(serial);
-                Handled::Keyboard(KeyboardEvent::Focus(true))
-            }
-            KeyboardMessage::Leave(surface) => {
-                if surface != SURFACE {
-                    return Err("keyboard leave for unknown surface".into());
-                }
-                self.input.focus(&[], false)?;
-                self.focus_serial = None;
-                self.held = Held::default();
-                self.clear_selections()?;
-                Handled::Keyboard(KeyboardEvent::Focus(false))
-            }
-            KeyboardMessage::Modifiers(modifiers) => {
-                let ready =
-                    !self.input.synchronized && self.input.focused && self.input.map.is_some();
-                let was = self.input.synchronized && self.input.focused;
-                self.input.modifiers(modifiers);
-                let held = self.input.map.as_ref().map(|map| map.held(modifiers));
-                if ready {
-                    self.held = held.unwrap_or_default();
-                    Handled::Keyboard(KeyboardEvent::Ready)
-                } else if let Some(held) = held.filter(|held| was && *held != self.held) {
-                    self.held = held;
-                    Handled::Keyboard(KeyboardEvent::Held(held))
-                } else {
-                    Handled::Done
-                }
-            }
-            KeyboardMessage::Timing(rate, delay) => {
-                self.input.timing(rate, delay, now)?;
-                Handled::Done
-            }
-            KeyboardMessage::Key(serial, key, pressed) => match self.input.key(key, pressed) {
-                Ok(Some(stroke)) => Handled::Keyboard(KeyboardEvent::Key {
-                    serial,
-                    key,
-                    stroke,
-                }),
-                Ok(None) => Handled::Done,
-                Err(detail) => Handled::Keyboard(KeyboardEvent::Refused(detail)),
-            },
-        })
+    fn keyboard_event(&mut self, message: &Message, now: u64) -> Result<Handled> {
+        let event = self.keys.dispatch_in(
+            &EVENT_STORAGE,
+            message,
+            self.keyboard,
+            now,
+            || self.connection.pop_descriptor(),
+            read_keymap,
+        )?;
+        if matches!(event, Some(KeyboardEvent::Focus(false))) {
+            self.clear_selections()?;
+        }
+        Ok(event.map_or(Handled::Done, Handled::Keyboard))
     }
 
     /// The live pointer's events are decoded and handed on; enter and
@@ -1653,7 +1561,7 @@ impl<T: Tag> Client<T> {
                 }
             }
             (id, _) if matches!(self.kind(id)?, Kind::Keyboard | Kind::RetiredKeyboard) => {
-                self.keyboard_event(id, message, now)
+                self.keyboard_event(message, now)
             }
             (id, _) if matches!(self.kind(id)?, Kind::Pointer | Kind::RetiredPointer) => {
                 self.pointer_event(message)
