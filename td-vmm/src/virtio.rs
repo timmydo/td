@@ -1408,7 +1408,7 @@ mod tests {
     fn dma_accepts_each_ram_bank_and_rejects_the_aperture() {
         let low = crate::boot::LOW_LIMIT as u64;
         let high = crate::boot::HIGH_BASE as u64;
-        let end = high + (1 << 30);
+        let end = high + (9 << 30);
         for (address, count) in [(low - 1, 1), (high, 4096), (end - 4096, 4096)] {
             assert!(checked(end, address, count).is_ok());
         }

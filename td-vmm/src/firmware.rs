@@ -714,6 +714,16 @@ mod tests {
             ),
             (Some(0), Some(0x40), Some(0))
         );
+        // A 12 GiB guest has 9 GiB above the PCI hole, in 64 KiB units.
+        let build = Platform::new(crate::boot::HIGH_BASE + (9 << 30), None, None, false).unwrap();
+        assert_eq!(
+            (
+                build.memory_cmos(0x5b),
+                build.memory_cmos(0x5c),
+                build.memory_cmos(0x5d)
+            ),
+            (Some(0), Some(0x40), Some(2))
+        );
         for (selector, expected) in [
             (0u16, b"QEMU\0".as_slice()),
             (5, &[1, 0, 0]),

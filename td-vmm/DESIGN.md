@@ -22,7 +22,7 @@ the Linux boot parameters in ESI and the protected-mode payload at
 its preferred address (its linked address for a fixed kernel). The loader prepares a zeroed parameter page, a bounded command
 line, an E820 memory map and a page-aligned initramfs below the kernel's
 address limit in guest RAM. The default is 256 MiB. `--memory-mib N` accepts 256
-through 4096 MiB for the live desktop and installed system fixtures.
+through 16384 MiB, including the 12288 MiB used for in-guest builds.
 Up to 3 GiB is low RAM. Additional memory starts at guest address 4 GiB.
 E820 and the firmware CMOS registers describe the two ranges. KVM registers
 them separately, and virtio rejects rings or descriptors in the PCI hole.

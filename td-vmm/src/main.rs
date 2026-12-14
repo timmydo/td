@@ -97,11 +97,18 @@ fn listen_control(
     Ok(())
 }
 
+fn guest_bytes(mib: &str) -> Option<usize> {
+    let mib = mib.parse::<usize>().ok()?;
+    Some(mib)
+        .filter(|n| (256..=16384).contains(n))
+        .map(|n| n << 20)
+}
+
 fn run() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..4096]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -124,7 +131,7 @@ fn run() -> io::Result<()> {
     let mut pointer = None;
     let mut keyboard = None;
     let mut serial_input = None;
-    let mut memory_mib = None;
+    let mut memory_bytes = None;
     let mut tpm_state = None;
     let mut side_serial = None;
     let mut cut = None;
@@ -240,13 +247,8 @@ fn run() -> io::Result<()> {
             cut = Some(serial::Cut::new(path.as_bytes()).ok_or_else(usage)?);
         } else if flag == "--rtc-base" && rtc_base.is_none() {
             rtc_base = Some(path.to_str().and_then(rtc_time).ok_or_else(usage)?);
-        } else if flag == "--memory-mib" && memory_mib.is_none() {
-            let mib = path
-                .to_str()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|mib| (256..=4096).contains(mib))
-                .ok_or_else(usage)?;
-            memory_mib = Some(mib);
+        } else if flag == "--memory-mib" && memory_bytes.is_none() {
+            memory_bytes = Some(path.to_str().and_then(guest_bytes).ok_or_else(usage)?);
         } else {
             return Err(usage());
         }
@@ -284,7 +286,7 @@ fn run() -> io::Result<()> {
             "OVMF requires a boot medium and does not accept --cloud",
         ));
     }
-    let bytes = memory_mib.unwrap_or(256) << 20;
+    let bytes = memory_bytes.unwrap_or(256 << 20);
     if sata_cdrom {
         let Some(virtio::Medium::Optical(drive)) = medium.take() else {
             return Err(invalid("--cdrom-bus requires --cdrom-ro"));
@@ -467,6 +469,16 @@ fn main() -> ExitCode {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_memory_is_bounded_before_conversion_to_bytes() {
+        for mib in [256, 3072, 4096, 4097, 8192, 12288, 16384] {
+            assert_eq!(guest_bytes(&mib.to_string()), Some(mib << 20));
+        }
+        for invalid in ["255", "16385", "18446744073709551615", "12G"] {
+            assert_eq!(guest_bytes(invalid), None);
+        }
+    }
 
     #[test]
     fn the_rtc_base_is_a_utc_time_with_z() {
