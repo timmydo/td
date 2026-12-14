@@ -258,6 +258,7 @@ impl Handler for Recorder {
                 phase: PointerPhase::Release,
                 ..
             } => Some("release".to_string()),
+            Input::CancelPointer => Some("cancel".to_string()),
             _ => None,
         };
         if let Some(name) = name {
@@ -1845,6 +1846,22 @@ fn the_seat_going_cancels_the_send_and_the_focus_with_it() {
     assert!(w.handler().notices.is_empty(), "{:?}", w.handler().notices);
     w.end_turn(200, true).unwrap();
     assert_eq!(w.client().connection().wait(), IDLE_WAIT);
+}
+
+#[test]
+fn opening_keys_does_not_lend_the_press_serial_to_drag_cancellation() {
+    let mut handler = Recorder::new();
+    let (mut w, peer, keyboard, pointer, _) = clipboard_fixture(&mut handler);
+    focus_with_map(&mut w, &peer, keyboard);
+    w.event(message(pointer, 0, &[16, SURFACE, fixed(20), fixed(20)]))
+        .unwrap();
+    drain(&peer);
+    w.handler_mut().copy_on = Some(("cancel".into(), Arc::from("cancelled")));
+    w.handler_mut().show_keys = true;
+    w.event(message(pointer, 3, &[17, 0, 0x110, 1])).unwrap();
+    assert_eq!(last(&w), Some(&Record::CancelPointer));
+    assert_eq!(w.handler().outcomes, [Err(Refusal::NoSerial)]);
+    assert!(drain(&peer).0.is_empty());
 }
 
 #[test]

@@ -20,7 +20,7 @@ use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
 use crate::clipboard::{Incoming, Outgoing, OwnedText, Text, MAX_BYTES};
 use crate::font::Font;
 use crate::keys::{self, Help, Overlay, Step};
-use crate::pointer::{self, Wheel};
+use crate::pointer;
 use crate::prose::Faces;
 use crate::raster::{Raster, Scale, Surface};
 use crate::theme::{self, Theme};
@@ -31,15 +31,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use td_widgets::window::{Pointer, PointerAction, PointerContext};
 
 type Result<T> = std::result::Result<T, String>;
-
-/// The left button, as `wl_pointer.button` names it.
-const LEFT: u32 = 0x110;
-/// The right button, which asks for a context menu.
-const RIGHT: u32 = 0x111;
-/// The middle button, which a handler may take (`Handler::middle`).
-const MIDDLE: u32 = 0x112;
 
 /// The longest a turn waits while a clipboard transfer is pending: its
 /// endpoint is not in the loop's wait, so the transfer is stepped at
@@ -55,6 +49,8 @@ pub use td_widgets::window::{
 pub struct WindowClipboard<'w> {
     client: &'w mut Client<Object>,
     board: &'w mut Board,
+    /// Only this callback may copy at the press serial.
+    serial: Option<u32>,
     clock: u64,
 }
 
@@ -103,7 +99,7 @@ impl WindowClipboard<'_> {
         if !self.client.input().focused {
             return Err(Refusal::NoFocus);
         }
-        let serial = self.board.serial.ok_or(Refusal::NoSerial)?;
+        let serial = self.serial.ok_or(Refusal::NoSerial)?;
         if self.board.outgoing.is_some() {
             return Err(Refusal::Sending);
         }
@@ -188,8 +184,6 @@ struct Board {
     /// The paste in flight, with the picture MIME it asked for (none for
     /// text), kept together so neither outlives the other.
     incoming: Option<(Incoming, Option<String>)>,
-    /// The serial of the press being delivered, for a copy it asks.
-    serial: Option<u32>,
     /// A notice a request raised, given to the handler once the input
     /// it came from is handled.
     notice: Option<std::borrow::Cow<'static, str>>,
@@ -225,15 +219,11 @@ pub struct Window<'h, H: Handler> {
     surface: Surface,
     /// The configured extent; a refused one is put back to the surface's.
     size: (usize, usize),
-    /// The pointer's last position in surface pixels.
-    pointer: (i64, i64),
-    /// Whether the left button is held: motion is a drag until release.
-    held: bool,
+    pointer: Pointer,
     /// The position the handler was last told Control is held over.
     hover: Option<(i64, i64)>,
     /// The position the handler was last told the pointer moves over.
     moved: Option<(i64, i64)>,
-    wheel: Wheel,
     dirty: bool,
     input_paused: bool,
     /// The title the toplevel was last given, re-read from the handler
@@ -264,11 +254,9 @@ impl<'h, H: Handler> Window<'h, H> {
             clock: 0,
             surface,
             size: (DEFAULT_WIDTH, DEFAULT_HEIGHT),
-            pointer: (0, 0),
-            held: false,
+            pointer: Pointer::default(),
             hover: None,
             moved: None,
-            wheel: Wheel::default(),
             dirty: true,
             input_paused: false,
             title: String::new(),
@@ -329,13 +317,14 @@ impl<'h, H: Handler> Window<'h, H> {
     /// that followed the input it quit on. A clipboard request the
     /// connection refused is the loop's error once the input is handled.
     fn deliver(&mut self, input: Input<'_>) -> Result<()> {
-        self.deliver_with(|handler, clipboard| handler.input(input, clipboard))
+        self.deliver_with(None, |handler, clipboard| handler.input(input, clipboard))
     }
 
     /// `deliver`, the handler told by `tell`, and the same edges asked
     /// after it.
     fn deliver_with(
         &mut self,
+        serial: Option<u32>,
         tell: impl FnOnce(&mut H, &mut dyn Clipboard) -> Flow,
     ) -> Result<()> {
         if self.client.closed() {
@@ -349,6 +338,7 @@ impl<'h, H: Handler> Window<'h, H> {
             ..
         } = self;
         let mut clipboard = WindowClipboard {
+            serial,
             client,
             board,
             clock: *clock,
@@ -378,10 +368,9 @@ impl<'h, H: Handler> Window<'h, H> {
     /// Hands the handler an input answering a press of the user's, whose
     /// serial a copy it asks for is made at.
     fn deliver_at(&mut self, serial: u32, input: Input<'_>) -> Result<()> {
-        self.board.serial = Some(serial);
-        let delivered = self.deliver(input);
-        self.board.serial = None;
-        delivered
+        self.deliver_with(Some(serial), |handler, clipboard| {
+            handler.input(input, clipboard)
+        })
     }
 
     /// Keyboard focus as the handler is told it: a change only, so a
@@ -400,21 +389,32 @@ impl<'h, H: Handler> Window<'h, H> {
 
     /// Ends a held button without a release.
     fn cancel_pointer(&mut self) -> Result<()> {
-        if self.held {
-            self.held = false;
+        if self.pointer.cancel() {
             self.deliver(Input::CancelPointer)?;
         }
         Ok(())
     }
 
+    fn reset_pointer(&mut self) -> Result<()> {
+        if self.pointer.reset() {
+            self.deliver(Input::CancelPointer)?;
+        }
+        Ok(())
+    }
+
+    fn pointer_context(&self) -> PointerContext {
+        PointerContext {
+            entered: self.client.entered().is_some(),
+            paused: self.input_paused,
+            keys_open: self.keys.is_open(),
+            modifiers: self.client.input().held(),
+        }
+    }
+
     /// Tells the handler where the pointer is with no button held, or
     /// that it no longer is: a change only.
     fn moved(&mut self) {
-        let at = (!self.input_paused
-            && self.client.entered().is_some()
-            && !self.held
-            && !self.keys.is_open())
-        .then_some(self.pointer);
+        let at = self.pointer.motion(self.pointer_context());
         if at == self.moved || self.client.closed() {
             return;
         }
@@ -426,10 +426,7 @@ impl<'h, H: Handler> Window<'h, H> {
     /// the surface, as the keyboard's synchronized state reports it while
     /// the window has focus, or that it no longer is: a change only.
     fn hover(&mut self) -> Result<()> {
-        let at = (!self.input_paused
-            && self.client.entered().is_some()
-            && self.client.input().held().control)
-            .then_some(self.pointer);
+        let at = self.pointer.hover(self.pointer_context());
         if at == self.hover {
             return Ok(());
         }
@@ -555,121 +552,29 @@ impl<'h, H: Handler> Window<'h, H> {
         Ok(())
     }
 
-    /// The left button's press, at its serial, with Shift and Control as
-    /// the keyboard's synchronized state reports them while the window
-    /// has focus (a keyboard the window lacks holds neither), or its
-    /// release, at none: a selection is set at a press.
-    fn button(&mut self, serial: u32, phase: PointerPhase) -> Result<()> {
-        let (x, y) = self.pointer;
-        let held = if phase == PointerPhase::Press {
-            self.client.input().held()
-        } else {
-            Default::default()
-        };
-        let input = Input::Pointer {
-            phase,
-            x,
-            y,
-            extend: held.shift,
-            follow: held.control,
-        };
-        if phase == PointerPhase::Press {
-            self.deliver_at(serial, input)
-        } else {
-            self.deliver(input)
-        }
-    }
-
     fn pointer(&mut self, event: pointer::Event) -> Result<()> {
-        use pointer::Event as P;
-        match event {
-            // Coordinates arrive in 24.8 fixed point.
-            P::Enter { x, y, .. } | P::Motion(x, y) => {
-                self.pointer = (i64::from(x).div_euclid(256), i64::from(y).div_euclid(256));
-                if self.held {
-                    let (x, y) = self.pointer;
-                    self.deliver(Input::Pointer {
-                        phase: PointerPhase::Move,
-                        x,
-                        y,
-                        extend: false,
-                        follow: false,
-                    })?;
-                }
+        let context = self.pointer_context();
+        let action = self.pointer.update(event, context).map_err(|why| {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            td_alloc::string_in(&admission, why).unwrap_or_default()
+        })?;
+        match action {
+            Some(PointerAction::Deliver(input)) => self.deliver(input)?,
+            Some(PointerAction::Press(serial, input)) => self.deliver_at(serial, input)?,
+            Some(PointerAction::Middle(x, y)) => {
+                self.deliver_with(None, |handler, _| handler.middle(x, y))?;
             }
-            _ if self.input_paused => {}
-            P::Leave(_) => {
-                self.wheel = Wheel::default();
-                self.cancel_pointer()?;
-            }
-            P::Button {
-                serial,
-                button: LEFT,
-                pressed,
-            } if self.client.entered().is_some() => {
-                // A press closes the key list over the frame and reaches
-                // nobody else; nothing is held, so neither does the
-                // release after it. A reading key held through it stops
-                // repeating, so it reaches no handler once the list is gone.
-                if pressed && self.keys.is_open() {
-                    if self.keys.press() == Step::Closed {
-                        self.client.cancel_repeat();
-                        self.dirty = true;
-                    }
-                    return Ok(());
-                }
-                if pressed && !self.held {
-                    self.held = true;
-                    self.button(serial, PointerPhase::Press)?;
-                } else if !pressed && self.held {
-                    self.held = false;
-                    self.button(serial, PointerPhase::Release)?;
-                }
-            }
-            // A right press asks for a context menu, unless a drag is
-            // under way or the key list is open, which only the left
-            // button closes, as in every window. Its release is nothing.
-            P::Button {
-                serial,
-                button: RIGHT,
-                pressed: true,
-            } if self.client.entered().is_some() => {
-                if !self.held && !self.keys.is_open() {
-                    let (x, y) = self.pointer;
-                    self.deliver_at(serial, Input::Context { x, y })?;
-                }
-            }
-            // A middle press is the handler's `middle` where the pointer
-            // is, under the same conditions; its release is nothing. A
-            // handler that does not take it hears nothing of it.
-            P::Button {
-                serial,
-                button: MIDDLE,
-                pressed: true,
-            } if self.client.entered().is_some() => {
-                if !self.held && !self.keys.is_open() {
-                    let (x, y) = self.pointer;
-                    self.board.serial = Some(serial);
-                    let delivered = self.deliver_with(|handler, _| handler.middle(x, y));
-                    self.board.serial = None;
-                    delivered?;
-                }
-            }
-            P::Axis(..) | P::Source(_) | P::Stop(_) | P::Discrete(..)
-                if self.client.entered().is_some() =>
-            {
-                self.wheel.update(event)?;
-            }
-            P::Frame => {
-                let (rows, columns) = self.wheel.frame();
-                if rows != 0 && self.keys.is_open() {
-                    self.keys.wheel(rows, self.surface);
+            Some(PointerAction::CloseKeys) => {
+                if self.keys.press() == Step::Closed {
+                    self.client.cancel_repeat();
                     self.dirty = true;
-                } else if (rows != 0 || columns != 0) && !self.keys.is_open() {
-                    self.deliver(Input::Wheel { rows, columns })?;
                 }
             }
-            _ => {}
+            Some(PointerAction::ScrollKeys(rows)) => {
+                self.keys.wheel(rows, self.surface);
+                self.dirty = true;
+            }
+            None => {}
         }
         Ok(())
     }
@@ -860,8 +765,7 @@ impl<H: Handler> App for Window<'_, H> {
             Handled::Primary(_) => {}
             Handled::Capabilities { keyboard, pointer } => {
                 if !pointer {
-                    self.wheel = Wheel::default();
-                    self.cancel_pointer()?;
+                    self.reset_pointer()?;
                 }
                 if !keyboard {
                     self.focus(false)?;
@@ -869,8 +773,7 @@ impl<H: Handler> App for Window<'_, H> {
             }
             // The client released the data device with the seat.
             Handled::SeatRemoved => {
-                self.wheel = Wheel::default();
-                self.cancel_pointer()?;
+                self.reset_pointer()?;
                 self.release_clipboard();
                 self.focus(false)?;
             }
@@ -983,8 +886,7 @@ impl<H: Handler> App for Window<'_, H> {
             // A paint can advance a handler's hit targets before the file
             // write fails. Discard gestures aimed at the old frame.
             self.client.cancel_repeat();
-            self.wheel = Wheel::default();
-            self.cancel_pointer()?;
+            self.reset_pointer()?;
             if self.board.incoming.take().is_some() {
                 self.handler.notice("paste cancelled: frame storage full");
             }

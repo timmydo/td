@@ -2663,6 +2663,9 @@ to draw in: it paints compositions into a raster over the surface and
 reads its input in surface pixels. `window` is the window over the
 client for such a program. It reexports the no_std handler contract,
 input events and default dimensions from `td-widgets::window`.
+Its pointer state translates decoded events into handler input and key
+list actions. The window supplies the current modifiers, focus and pause
+state and limits clipboard serials to delivered presses.
 The client gets its fixed cursor image through `wayland` from
 `td-widgets::pointer`. The `Handler` names the toplevel and its
 title, reads each `Input`, is polled every turn with the loop's clock,
@@ -2790,7 +2793,9 @@ delivered, the window focused, the data device live, no earlier copy
 still being sent and the text within `clipboard::MAX_BYTES`; it refuses
 otherwise with a `Refusal` that says which, and a copy asked outside a
 press (from a poll, a repeat, a paste or the button's release) has no
-serial and is refused, as td-editor refuses it. The text is kept behind
+serial and is refused. A press serial belongs to its handler callback
+alone. Opening the key list can deliver a nested pointer cancellation,
+which gets no serial. The text is kept behind
 the live source: each `wl_data_source.send` the client hands on begins
 an `Outgoing` over its right, a send arriving while one is pending
 drops exactly its right, the source's cancellation drops the text (a

@@ -172,3 +172,231 @@ pub trait Handler {
         false
     }
 }
+
+/// Window state at one pointer event.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PointerContext {
+    pub entered: bool,
+    pub paused: bool,
+    pub keys_open: bool,
+    pub modifiers: td_keyboard::keyboard::Held,
+}
+
+/// A serial accompanies only a press that can authorize a copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PointerAction {
+    Deliver(Input<'static>),
+    Press(u32, Input<'static>),
+    Middle(i64, i64),
+    CloseKeys,
+    ScrollKeys(isize),
+}
+
+#[derive(Debug, Default)]
+pub struct Pointer {
+    at: (i64, i64),
+    held: bool,
+    wheel: crate::pointer::Wheel,
+}
+
+impl Pointer {
+    /// End a drag on a resize or when the key list opens.
+    pub fn cancel(&mut self) -> bool {
+        core::mem::take(&mut self.held)
+    }
+
+    /// Forget the wheel frame too when the device, seat or frame goes away.
+    pub fn reset(&mut self) -> bool {
+        self.wheel = crate::pointer::Wheel::default();
+        self.cancel()
+    }
+
+    pub fn motion(&self, context: PointerContext) -> Option<(i64, i64)> {
+        (context.entered && !context.paused && !self.held && !context.keys_open).then_some(self.at)
+    }
+
+    pub fn hover(&self, context: PointerContext) -> Option<(i64, i64)> {
+        (context.entered && !context.paused && context.modifiers.control).then_some(self.at)
+    }
+
+    /// Track position even while paused so resumed motion uses the latest
+    /// coordinates. Reset outstanding gestures when pausing input.
+    pub fn update(
+        &mut self,
+        event: crate::pointer::Event,
+        context: PointerContext,
+    ) -> Result<Option<PointerAction>, &'static str> {
+        use crate::pointer::Event as P;
+        use PointerAction::*;
+        use PointerPhase::{Move, Release};
+        const LEFT: u32 = 0x110;
+        const RIGHT: u32 = 0x111;
+        const MIDDLE: u32 = 0x112;
+        let (x, y) = self.at;
+        Ok(match event {
+            P::Enter { x, y, .. } | P::Motion(x, y) => {
+                let x = i64::from(x).div_euclid(256);
+                let y = i64::from(y).div_euclid(256);
+                self.at = (x, y);
+                (self.held && !context.paused).then_some(Deliver(Input::Pointer {
+                    phase: Move,
+                    x,
+                    y,
+                    extend: false,
+                    follow: false,
+                }))
+            }
+            _ if context.paused => None,
+            P::Leave(_) => self.reset().then_some(Deliver(Input::CancelPointer)),
+            P::Button {
+                serial,
+                button,
+                pressed,
+            } if context.entered => match (button, pressed) {
+                (LEFT, true) if context.keys_open => Some(CloseKeys),
+                (LEFT, true) if !self.held => {
+                    self.held = true;
+                    Some(PointerAction::Press(
+                        serial,
+                        Input::Pointer {
+                            phase: PointerPhase::Press,
+                            x,
+                            y,
+                            extend: context.modifiers.shift,
+                            follow: context.modifiers.control,
+                        },
+                    ))
+                }
+                (LEFT, false) if self.held => {
+                    self.held = false;
+                    Some(Deliver(Input::Pointer {
+                        phase: Release,
+                        x,
+                        y,
+                        extend: false,
+                        follow: false,
+                    }))
+                }
+                (RIGHT, true) if !self.held && !context.keys_open => {
+                    Some(PointerAction::Press(serial, Input::Context { x, y }))
+                }
+                (MIDDLE, true) if !self.held && !context.keys_open => Some(Middle(x, y)),
+                _ => None,
+            },
+            P::Axis(..) | P::Source(_) | P::Stop(_) | P::Discrete(..) if context.entered => {
+                self.wheel.try_update(event)?;
+                None
+            }
+            P::Frame => {
+                let (rows, columns) = self.wheel.frame();
+                if context.keys_open {
+                    (rows != 0).then_some(ScrollKeys(rows))
+                } else {
+                    (rows != 0 || columns != 0).then_some(Deliver(Input::Wheel { rows, columns }))
+                }
+            }
+            _ => None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pointer::Event::*;
+
+    fn left(pressed: bool) -> crate::pointer::Event {
+        Button {
+            serial: 42,
+            button: 0x110,
+            pressed,
+        }
+    }
+
+    #[test]
+    fn negative_positions_and_press_authority_survive_only_their_own_events() {
+        let mut pointer = Pointer::default();
+        let mut context = PointerContext {
+            entered: true,
+            ..Default::default()
+        };
+        context.modifiers.shift = true;
+        context.modifiers.control = true;
+        assert_eq!(pointer.update(Motion(-1, -257), context), Ok(None));
+        assert_eq!(pointer.motion(context), Some((-1, -2)));
+        assert_eq!(
+            pointer.update(left(true), context),
+            Ok(Some(PointerAction::Press(
+                42,
+                Input::Pointer {
+                    phase: PointerPhase::Press,
+                    x: -1,
+                    y: -2,
+                    extend: true,
+                    follow: true
+                }
+            )))
+        );
+        assert_eq!(pointer.motion(context), None);
+        assert_eq!(pointer.hover(context), Some((-1, -2)));
+        assert_eq!(pointer.update(left(true), context), Ok(None));
+        assert_eq!(
+            pointer.update(left(false), context),
+            Ok(Some(PointerAction::Deliver(Input::Pointer {
+                phase: PointerPhase::Release,
+                x: -1,
+                y: -2,
+                extend: false,
+                follow: false
+            })))
+        );
+        assert_eq!(pointer.update(left(false), context), Ok(None));
+    }
+
+    #[test]
+    fn paused_input_tracks_position_but_drops_drag_and_wheel() {
+        let mut pointer = Pointer::default();
+        let mut context = PointerContext {
+            entered: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            pointer.update(left(true), context),
+            Ok(Some(PointerAction::Press(..)))
+        ));
+        assert_eq!(pointer.update(Discrete(0, 1), context), Ok(None));
+        assert!(pointer.reset());
+        assert!(!pointer.reset());
+        context.paused = true;
+        for event in [Motion(512, 256), left(true), Discrete(0, 1)] {
+            assert_eq!(pointer.update(event, context), Ok(None));
+        }
+        assert_eq!(pointer.motion(context), None);
+        context.paused = false;
+        assert_eq!(pointer.motion(context), Some((2, 1)));
+        assert_eq!(pointer.update(Frame, context), Ok(None));
+        assert_eq!(pointer.update(left(false), context), Ok(None));
+    }
+
+    #[test]
+    fn the_key_list_consumes_wheel_frames_and_the_closing_press() {
+        let mut pointer = Pointer::default();
+        let mut context = PointerContext {
+            entered: true,
+            keys_open: true,
+            ..Default::default()
+        };
+        assert_eq!(pointer.update(Discrete(0, -2), context), Ok(None));
+        assert_eq!(
+            pointer.update(Frame, context),
+            Ok(Some(PointerAction::ScrollKeys(-6)))
+        );
+        assert_eq!(
+            pointer.update(left(true), context),
+            Ok(Some(PointerAction::CloseKeys))
+        );
+        context.keys_open = false;
+        assert_eq!(pointer.update(left(false), context), Ok(None));
+        assert_eq!(pointer.update(Frame, context), Ok(None));
+    }
+}
