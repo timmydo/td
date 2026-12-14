@@ -92,8 +92,9 @@ separate requirements.
 
 Run from the repository root with KVM and QEMU's `blklogwrites` driver.
 The helper is host test preparation, never a target recipe input. It needs
-the host's static C runtime as described in `../README.md`, and compiles the
-repository's std-only td-json locally. No external Rust crate is used.
+the host's ordinary static C runtime development libraries (on Guix, the
+matching glibc static output in the host's `LIBRARY_PATH`), and compiles
+the repository's std-only td-json locally. No external Rust crate is used.
 
 ```text
 mkdir -p .td-build-cache/agent-scratch

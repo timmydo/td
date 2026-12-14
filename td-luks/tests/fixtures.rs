@@ -1,4 +1,4 @@
-//! Persistent cryptsetup 2.8.8 answers. No cryptsetup, AF_ALG or QEMU at test time.
+//! Persistent cryptsetup 2.8.8 answers. No cryptsetup, AF_ALG or VM at test time.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

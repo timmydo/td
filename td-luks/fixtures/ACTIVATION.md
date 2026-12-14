@@ -1,29 +1,33 @@
 # Activation interoperability oracle
 
-`activation.rs` boots a disposable KVM guest with a statically linked
-host test build of td-luks, the pinned cryptsetup 2.8.8 KERNEL_CAPI
-binary, td-init and the test kernel. Host builds are test preparation;
-none becomes a target recipe input. It never opens the host's
+`activation.rs` boots a disposable guest under td-vmm with the td-luks
+recipe's static `bin/td-luks`, the pinned cryptsetup 2.8.8 KERNEL_CAPI
+binary, td-init and the test kernel. The helper is built only by the
+host-diagnostic `vm-fixture-runners` recipe, which no image or other
+recipe consumes. It never opens the host's
 `/dev/mapper/control`. The helper's own ioctl module runs only as guest
 PID 1, and is the same source the td-luks binary compiles.
 
-Build td-luks into a private target directory with the host's normal GCC
-and matching static glibc available (a static non-PIE executable is
-required). For example, from the worktree root:
+The guest's td-luks is the target recipe's static `bin/td-luks`, and the
+helper is `luks-activation` from the `vm-fixture-runners` recipe, built
+static with td's target toolchain. From the worktree root:
 
 ```text
 mkdir -p .td-build-cache/agent-scratch/activation
-RUSTFLAGS='-C relocation-model=static -C target-feature=+crt-static -C linker=gcc' cargo build --release --manifest-path td-luks/Cargo.toml --target-dir .td-build-cache/agent-scratch/activation/target
-rustc --edition=2021 -Dunused -Copt-level=2 -Crelocation-model=static -Ctarget-feature=+crt-static -Clinker=gcc td-luks/fixtures/activation.rs -o .td-build-cache/agent-scratch/activation/oracle
-TMPDIR="$PWD/.td-build-cache/agent-scratch/activation" .td-build-cache/agent-scratch/activation/oracle KERNEL TD-INIT CRYPTSETUP .td-build-cache/agent-scratch/activation/target/release/td-luks NEW-OUTPUT-DIR
+target/release/td-recipe-eval build-run td-luks
+target/release/td-recipe-eval build-run vm-fixture-runners
+TMPDIR="$PWD/.td-build-cache/agent-scratch/activation" RUNNERS/bin/luks-activation /absolute/path/to/td-vmm KERNEL TD-INIT CRYPTSETUP TD_LUKS/bin/td-luks NEW-OUTPUT-DIR
 ```
 
-If static glibc is installed separately, host compiler preparation sets
-`LIBRARY_PATH` to its library directory for both builds. `NEW-OUTPUT-DIR`
-must not exist. Inputs are the same pinned cryptsetup, kernel and td-init
-used by the fixture generator in [README.md](README.md). The helper owns
-and reaps QEMU, bounds the run to 180 seconds and requires the guest's
-completion marker; success retains the disposable volume and guest log.
+`TD_LUKS` and `RUNNERS` are those two outputs. Every input path must be
+absolute, and `NEW-OUTPUT-DIR` must not exist. Inputs are the same
+pinned cryptsetup, kernel and td-init used by the fixture generator in
+[README.md](README.md). The helper boots
+the guest directly under td-vmm with `--acpi`, so the guest's power-off
+ends the monitor, one vCPU, 512 MiB and the volume as `--disk-rw`
+(td-vmm/DESIGN.md, "Direct boot"). It owns and reaps td-vmm, bounds the
+run to 180 seconds and requires the guest's completion marker; success
+retains the disposable volume and guest log.
 It checks the cryptsetup version before booting. The complete test needs
 no host root privilege or host AF_ALG, only access to `/dev/kvm`.
 

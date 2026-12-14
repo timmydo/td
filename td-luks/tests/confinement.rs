@@ -64,6 +64,10 @@ fn device_mapper_is_the_only_program_syscall_surface() {
     assert!(runtime_oracle.contains("#![deny(unsafe_code)]"));
     assert_eq!(runtime_oracle.matches("unsafe_code").count(), 1);
     assert!(runtime_oracle.contains("#[path = \"../bin/dm_sys.rs\"]"));
+    let metadata_oracle = include_str!("../fixtures/metadata.rs");
+    assert!(metadata_oracle.contains("#![deny(unsafe_code)]"));
+    assert_eq!(metadata_oracle.matches("unsafe_code").count(), 1);
+    assert!(metadata_oracle.contains("#[path = \"../bin/dm_sys.rs\"]"));
     let source = include_bytes!("../bin/dm_sys.rs");
     let hash: String = td_fido::digest(source)
         .iter()

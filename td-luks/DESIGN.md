@@ -708,9 +708,10 @@ detached form, and it writes nothing.
   recoverable states must restore the known plaintext; the all-new layout
   still carrying the requirement is retained as negative evidence and
   must never be emitted by td-luks. A recorded procedure regenerates them
-  in a qemu guest. They keep the interoperability
-  evidence after cryptsetup leaves the tree.
-- **Interop oracle:** a qemu guest with both programs runs each verb
+  in a td-vmm guest, except the reencryption prefixes, whose capture
+  needs QEMU's block write log (`fixtures/reencrypt/README.md`). They keep
+  the interoperability evidence after cryptsetup leaves the tree.
+- **Interop oracle:** a td-vmm guest with both programs runs each verb
   with td-luks and checks the result with cryptsetup, and the other way
   round. It covers activation tables, locking and reencryption with
   interruption and resumption at each step. It runs until the cutover,
@@ -744,7 +745,7 @@ Each increment is one landable commit, or a short series:
     tests (`tests/cli.rs`) and the program in the interop tests. No
     recipe ships it until E. Status: landed.
   - **B4a.** Ordinary cryptsetup fixtures: fresh format, added slot and
-    token, killed slot and unbound slot, captured in QEMU by
+    token, killed slot and unbound slot, captured in a VM by
     `fixtures/generate.rs`; `fixtures/README.md` records the procedure.
     `tests/fixtures.rs` consumes the committed answers without AF_ALG.
   - **B4b.** Reencryption fixtures under both resilience modes:
@@ -758,7 +759,7 @@ Each increment is one landable commit, or a short series:
   `unsafe/td-luks.md` and the interop oracle for activation. The binary
   uses `bin/dm.rs` and `bin/dm_sys.rs`; `tests/activation.rs` and
   `tests/confinement.rs` hold authorization and the syscall boundary.
-  `fixtures/activation.rs` runs the pinned stock comparison in QEMU;
+  `fixtures/activation.rs` runs the pinned stock comparison under td-vmm;
   `fixtures/ACTIVATION.md` records its scope and procedure.
 - **D.** Reencryption: `reencrypt`, `reencrypt-resume` and `open` on a
   header mid-reencryption, in both directions, with the ordered start

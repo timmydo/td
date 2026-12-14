@@ -23,7 +23,7 @@ All keys are public test data. Slot 0 uses 48 ASCII zeroes; slot 1 uses
 to dump slot 0's volume key, compares it with those bytes, and checks that
 the dump operations did not alter the captured prefix. Ordinary tests check
 the keyslots, digests, token membership and both independent header copies.
-They need neither AF_ALG nor cryptsetup nor QEMU.
+They need neither AF_ALG nor cryptsetup nor a VM.
 
 This is increment B4a. B4b adds the interrupted checksum/journal
 reencryption fixtures and stock-resumption proof in `reencrypt/README.md`.
@@ -31,31 +31,34 @@ These ordinary snapshots make no reencryption or device-mapper claim.
 
 ## Regeneration
 
-Run from the repository root. Supply the paths of the realized td recipes
-`linux-x86-64` (`bzImage`), `td-init` (`bin/td-init`) and
-`cryptsetup-x86-64` (`bin/cryptsetup`). The generator checks cryptsetup's
-exact version/feature line, boots with KVM, has no guest network, and only
-attaches two newly created disposable disks. It refuses an existing output
-directory. `TMPDIR` must point inside this worktree's agent scratch.
+Run from the repository root. Supply the absolute path of a td-vmm build
+and the paths of the realized td recipes `linux-x86-64` (`bzImage`),
+`td-init` (`bin/td-init`) and `cryptsetup-x86-64` (`bin/cryptsetup`). The
+generator checks cryptsetup's exact version/feature line, boots the guest
+directly under td-vmm (td-vmm/DESIGN.md, "Direct boot") with `--acpi`, one
+vCPU and 512 MiB, has no guest network, and only attaches two newly created
+disposable disks: the volume as `--disk-rw` (`/dev/vda`) and the output as
+`--install-target` (`/dev/vdb`). It refuses an existing output directory.
+`TMPDIR` must point inside this worktree's agent scratch.
 
 ```text
 mkdir -p .td-build-cache/agent-scratch
-rustc --edition 2021 -C opt-level=2 -C relocation-model=static \
-  -C target-feature=+crt-static -C linker=gcc \
-  td-luks/fixtures/generate.rs -o .td-build-cache/agent-scratch/luks-generate
+target/release/td-recipe-eval build-run vm-fixture-runners
 TMPDIR="$PWD/.td-build-cache/agent-scratch" \
-  .td-build-cache/agent-scratch/luks-generate \
+  RUNNERS/bin/luks-generate /absolute/path/to/td-vmm \
   KERNEL/bzImage TD_INIT/bin/td-init CRYPTSETUP/bin/cryptsetup \
   .td-build-cache/agent-scratch/captured
 ```
 
-The host needs its ordinary static C runtime development libraries for the
-standalone, host-built capture helper. On Guix, expose the matching glibc
-static output in the host's `LIBRARY_PATH` when compiling it. This helper is
-test preparation, never a target recipe input. The guest runs no host file
-or program other than the helper embedded in its initramfs.
+`RUNNERS` is the `vm-fixture-runners` output, which builds td-luks's four
+td-vmm helpers (this generator, `activation.rs`, `metadata.rs` and
+`reencryption.rs`) static with td's target toolchain
+(`recipes/src/recipes/vm-fixture-runners.rs`). The helpers are host test
+preparation: no image or other recipe consumes that output. Every input
+path must be absolute. The guest runs no host file or program other than
+the helper embedded in its initramfs.
 
-The process exits successfully only after QEMU powers down and the output
+The process exits successfully only after the guest powers td-vmm down and the output
 disk carries the guest's completion marker. Inspect `captured/guest.log`,
 which records the kernel, cryptsetup version and each command. Copy the
 `.bin` and `.json` files into this directory together, then run:
@@ -66,8 +69,8 @@ cargo test --release --manifest-path td-luks/Cargo.toml --test fixtures
 
 Salts, AF split stripes and erased area bytes are random, so regeneration
 produces different binary answers. Review the new hashes and metadata, run
-the tests and record the generation inputs again. Delete owned disposable
-capture output and the helper when finished.
+the tests and record the generation inputs again. Delete the owned
+disposable capture output when finished.
 
 ## Capture receipt
 
@@ -94,6 +97,13 @@ closure pins and AF_ALG-enabled kernel remain in git at
 To reproduce it, use an isolated checkout of that commit under the owning
 worktree's `.td-build-cache/agent-scratch/`, follow TESTING.md's host
 preparation, and build `cryptsetup-x86-64` and `linux-x86-64` there.
+That checkout's warm needs the x86_64 kernel-header seed, which the
+current td-net no longer derives. Derive it with that checkout's builder,
+`target/release/td-builder kernel-headers SOURCE SHA256 x86_64
+NEW-WORK-DIR > linux-headers-4.14.67-x86_64.tar`, where SOURCE is the
+warmed `linux-4.14.67.tar.xz` and SHA256 its `linux-source` pin, and place
+the tar in the shared sources directory beside it.
+The rebuilt `bin/cryptsetup` matches the receipt above byte for byte.
 Keep those outputs for the stock interoperability modes; never introduce
 them as inputs to the current distribution recipes. The `cutover` runtime
 mode instead uses the current target-built td-luks and AF_ALG-disabled

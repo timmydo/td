@@ -1,8 +1,8 @@
 use crate::shared::{split_target_debug, target_rustc};
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
-// vm-fixture-runners: builds the static runners for td-svc's, td-authd's
-// and td-time's disposable-VM proofs with td's target toolchain.
+// vm-fixture-runners: builds the static runners for td-svc's, td-authd's,
+// td-time's and td-luks's disposable-VM proofs with td's target toolchain.
 //
 // Each runner is both the host driver that boots its guest and the guest's
 // PID 1: it copies its own executable into the initramfs as
@@ -12,17 +12,69 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // output, and the guest programs they boot come from their own recipes.
 //
 // The committed trees are staged as one local source so the runners'
-// `#[path]` modules resolve exactly as they do in the checkout.
+// `#[path]` modules and `include_bytes!` fixtures (td-luks's captured
+// headers are binary) resolve exactly as they do in the checkout.
 const TREE: &str = "{src}/tree";
 const MAIN_TREE: &str = "td-svc";
-const SIBLING_TREES: &[&str] = &["td-authd", "td-time", "td-calendar", "td-fs", "engine"];
-
-/// Output name and crate source, by checkout path.
-const RUNNERS: &[(&str, &str)] = &[
-    ("pair-vm", "td-svc/tests/pair_vm.rs"),
-    ("terminal-vm", "td-authd/tests/launch_vm.rs"),
-    ("clock-vm", "td-time/fixtures/clock_vm.rs"),
+const SIBLING_TREES: &[&str] = &[
+    "td-authd",
+    "td-time",
+    "td-calendar",
+    "td-fs",
+    "engine",
+    "td-luks",
+    "td-fido",
+    "td-json",
+    "td-std",
+    "td-alloc",
+    "td-encoding",
 ];
+
+/// Library name, crate root and the libraries it links, built as rlibs
+/// for the td-luks runners that call td-luks itself.
+const LIBRARIES: &[(&str, &str, &[&str])] = &[
+    ("td_std", "td-std/src/lib.rs", &[]),
+    ("td_fido", "td-fido/src/lib.rs", &[]),
+    ("td_alloc", "td-alloc/src/owned.rs", &["td_std"]),
+    ("td_json", "td-json/src/lib.rs", &["td_alloc", "td_std"]),
+    (
+        "td_luks",
+        "td-luks/src/lib.rs",
+        &["td_fido", "td_json", "td_std"],
+    ),
+];
+
+/// Output name, crate source, panic=abort, and the libraries it links.
+/// The rlibs and the runners that link them build with panic=abort, the
+/// panic strategy td-luks's own release profile uses; a runner links only
+/// crates built with its own strategy.
+const RUNNERS: &[(&str, &str, bool, &[&str])] = &[
+    ("pair-vm", "td-svc/tests/pair_vm.rs", false, &[]),
+    ("terminal-vm", "td-authd/tests/launch_vm.rs", false, &[]),
+    ("clock-vm", "td-time/fixtures/clock_vm.rs", false, &[]),
+    (
+        "luks-activation",
+        "td-luks/fixtures/activation.rs",
+        false,
+        &[],
+    ),
+    ("luks-generate", "td-luks/fixtures/generate.rs", false, &[]),
+    (
+        "luks-metadata",
+        "td-luks/fixtures/metadata.rs",
+        true,
+        &["td_luks", "td_json", "td_fido"],
+    ),
+    (
+        "luks-reencryption",
+        "td-luks/fixtures/reencryption.rs",
+        true,
+        &["td_luks", "td_json"],
+    ),
+];
+
+/// Where td-luks's helpers live: standalone sources, not Cargo targets.
+const LUKS_FIXTURES: &str = "td-luks/fixtures/";
 
 const PROFILE: &[&str] = &[
     "--edition",
@@ -35,7 +87,21 @@ const PROFILE: &[&str] = &[
     "target-feature=+crt-static",
     "-C",
     "relocation-model=static",
+    "-L",
+    "dependency={root}",
 ];
+
+fn externs(names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .flat_map(|name| {
+            [
+                "--extern".to_string(),
+                format!("{name}={{root}}/lib{name}.rlib"),
+            ]
+        })
+        .collect()
+}
 
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
@@ -48,12 +114,35 @@ pub fn recipe() -> Recipe {
             dest: TREE.into(),
         },
     ];
-    let mut outputs = Vec::new();
-    for (name, source) in RUNNERS {
-        let output = format!("{{out}}/bin/{name}");
+    for (name, source, dependencies) in LIBRARIES {
+        let output = format!("{{root}}/lib{name}.rlib");
         let source = format!("{TREE}/{source}");
+        let dependencies = externs(dependencies);
         let mut args: Vec<&str> = PROFILE.to_vec();
-        args.extend(["-o", &output, &source]);
+        args.extend(["-C", "panic=abort", "--crate-type", "rlib"]);
+        args.extend(["--crate-name", name, "-o", &output]);
+        args.extend(dependencies.iter().map(String::as_str));
+        args.push(&source);
+        steps.push(target_rustc(TREE, rustc, &args).env("SOURCE_DATE_EPOCH", "1"));
+    }
+    let mut outputs = Vec::new();
+    for (name, source, abort, dependencies) in RUNNERS {
+        let output = format!("{{out}}/bin/{name}");
+        let luks = source.starts_with(LUKS_FIXTURES);
+        let source = format!("{TREE}/{source}");
+        let dependencies = externs(dependencies);
+        let mut args: Vec<&str> = PROFILE.to_vec();
+        if *abort {
+            args.extend(["-C", "panic=abort"]);
+        }
+        // td-luks's helpers are no Cargo target, so no clippy leg sees them:
+        // the recipe itself refuses their unused code.
+        if luks {
+            args.extend(["-D", "unused"]);
+        }
+        args.extend(["-o", &output]);
+        args.extend(dependencies.iter().map(String::as_str));
+        args.push(&source);
         steps.push(target_rustc(TREE, rustc, &args).env("SOURCE_DATE_EPOCH", "1"));
         outputs.push(output);
     }
@@ -81,12 +170,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_runner_source_is_inside_a_staged_tree() {
+    fn every_runner_and_library_source_is_inside_a_staged_tree() {
         let recipe = recipe();
         let mut staged = vec![recipe.local_source.clone().unwrap_or_default()];
         staged.extend(recipe.local_source_trees.clone().unwrap_or_default());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        for (_, source) in RUNNERS {
+        for source in LIBRARIES
+            .iter()
+            .map(|(_, source, _)| *source)
+            .chain(RUNNERS.iter().map(|(_, source, _, _)| *source))
+        {
             let tree = source.split('/').next().unwrap_or_default();
             assert!(
                 staged.iter().any(|staged| staged == tree),
@@ -107,7 +200,7 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default();
-        for (name, _) in RUNNERS {
+        for (name, ..) in RUNNERS {
             let output = format!("{{out}}/bin/{name}");
             assert!(
                 asserted.contains(&output),

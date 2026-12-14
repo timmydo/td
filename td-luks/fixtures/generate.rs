@@ -184,9 +184,15 @@ impl Drop for GuestProcess {
     }
 }
 fn host(args: &[String]) -> Result<()> {
-    let [kernel, init, cryptsetup, destination] = args else {
-        return Err("usage: generate KERNEL TD-INIT CRYPTSETUP NEW-OUTPUT-DIR".into());
+    let [monitor, kernel, init, cryptsetup, destination] = args else {
+        return Err("usage: luks-generate TD-VMM KERNEL TD-INIT CRYPTSETUP NEW-OUTPUT-DIR".into());
     };
+    if ![monitor, kernel, init, cryptsetup]
+        .iter()
+        .all(|path| Path::new(path).is_absolute())
+    {
+        return Err("TD-VMM, KERNEL, TD-INIT and CRYPTSETUP must be absolute paths".into());
+    }
     let version = Command::new(cryptsetup).arg("--version").output()?;
     if !version.status.success()
         || version.stdout != b"cryptsetup 2.8.8 flags: BLKID KERNEL_CAPI \n"
@@ -229,30 +235,23 @@ fn host(args: &[String]) -> Result<()> {
     File::create(&disk)?.set_len(32 << 20)?;
     File::create(&output)?.set_len((4096 + NAMES.len() * (SIZE + JSON_SIZE)) as u64)?;
     let log = scratch.path().join("guest.log");
+    // One open file for both streams, so td-vmm's own messages and the
+    // console interleave instead of overwriting each other.
+    let console = File::create(&log)?;
     let mut child = GuestProcess(
-        Command::new("qemu-system-x86_64")
-            .args([
-                "-enable-kvm",
-                "-m",
-                "512",
-                "-smp",
-                "2",
-                "-nographic",
-                "-no-reboot",
-                "-nic",
-                "none",
-                "-kernel",
-            ])
+        // ACPI lets the guest's power-off end the monitor. The volume is
+        // /dev/vda and the output, td-vmm's second writable disk, /dev/vdb.
+        Command::new(monitor)
             .arg(kernel)
-            .arg("-initrd")
             .arg(archive_path)
-            .args(["-append", "console=ttyS0 panic=-1", "-drive"])
-            .arg(format!("file={},format=raw,if=virtio", disk.display()))
-            .arg("-drive")
-            .arg(format!("file={},format=raw,if=virtio", output.display()))
+            .args(["console=ttyS0 panic=-1", "--acpi", "--memory-mib", "512"])
+            .arg("--disk-rw")
+            .arg(&disk)
+            .arg("--install-target")
+            .arg(&output)
             .stdin(Stdio::null())
-            .stdout(File::create(&log)?)
-            .stderr(File::options().append(true).open(&log)?)
+            .stdout(console.try_clone()?)
+            .stderr(console)
             .spawn()?,
     );
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -264,14 +263,14 @@ fn host(args: &[String]) -> Result<()> {
             child.0.kill()?;
             child.0.wait()?;
             eprintln!("{}", fs::read_to_string(&log)?);
-            return Err("QEMU timed out".into());
+            return Err("td-vmm timed out".into());
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     let log_bytes = fs::read(&log)?;
     eprintln!("{}", String::from_utf8_lossy(&log_bytes));
     if !status.success() {
-        return Err(format!("QEMU: {status}").into());
+        return Err(format!("td-vmm: {status}").into());
     }
     let mut output = File::open(output)?;
     let mut marker = [0; b"td-luks-fixtures-v1\n".len()];

@@ -80,11 +80,18 @@ data or reusing resilience; clean/final commits follow the data sync.
 `tests/confinement.rs` pins the complete syscall module, allowance and
 program module inventory; packet tests exercise exact encoding and
 malformed replies. `fixtures/activation.rs` compiles the same module
-into a disposable QEMU oracle to inspect both programs' tables, exercise
+into a disposable td-vmm oracle to inspect both programs' tables, exercise
 suspend/resume and failed-load cleanup, and verify cross-program
 activation, plaintext and removal. That helper runs control ioctls only
-as guest PID 1; host preparation adds no target input or syscall surface.
+as guest PID 1.
 `fixtures/reencryption.rs` also uses this pinned module only in its guest,
 covering both resilience modes, stock interruption prefixes, live process
 kills, concurrent data I/O, UUID exclusion and helper cleanup. Its host
-owns a bounded QEMU child and temporary image; it does not issue ioctls.
+owns a bounded td-vmm child and temporary image; it does not issue ioctls.
+`fixtures/metadata.rs` uses it the same way, only in its guest, to create
+and remove the temporary dm-crypt mappings that encrypt its plaintext
+into the old and new ciphertext. The confinement test pins all three
+helpers to `#![deny(unsafe_code)]` and this one module. They are built only
+by the host-diagnostic `vm-fixture-runners` recipe, which no image or
+other recipe consumes, so they add no shipped target input or host
+syscall surface.

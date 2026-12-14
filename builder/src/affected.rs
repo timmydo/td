@@ -457,6 +457,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-civil-std/src", "recipes/src/recipes/td-util.rs"),
     ("td-std/src", "recipes/src/recipes/td-util.rs"),
     ("td-std/src", "recipes/src/recipes/td-compositor.rs"),
+    ("td-std/src", "recipes/src/recipes/vm-fixture-runners.rs"),
 ];
 
 /// Where a `#[path]` include resolves to in a recipe's STAGED tree.

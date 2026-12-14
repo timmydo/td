@@ -1,6 +1,6 @@
 # Reencryption metadata interoperability oracle
 
-`metadata.rs` is a disposable host/PID-1 QEMU helper. It uses the library's
+`metadata.rs` is a disposable host/PID-1 td-vmm helper. It uses the library's
 start, dirty-hotzone, completion and header commit APIs, and the existing
 device-mapper module to produce old/new ciphertext. It checks every resulting
 semantic header with pinned cryptsetup 2.8.8, asks stock repair/resume to finish
@@ -21,23 +21,23 @@ start/final header write and sync, checking which valid copy survives.
 
 ## Run
 
-Use a Linux x86-64 host with KVM, QEMU, the pinned kernel and td-init, and the
+Use a Linux x86-64 host with KVM, a td-vmm build, the pinned kernel and td-init, and the
 cryptsetup 2.8.8 KERNEL_CAPI output. The helper checks its exact version banner.
-The host needs GCC and matching static glibc for this test binary; provision
-those as host test tools, never as target recipe inputs. If static glibc is
-outside the compiler's search path, set `LIBRARY_PATH` to its library directory.
-
-From the repository root, choose a fresh static build directory:
+The helper is `luks-metadata` from the `vm-fixture-runners` recipe, built
+static with td's target toolchain against td-luks. From the repository root:
 
 ```text
 mkdir -p .td-build-cache/agent-scratch
-RUSTFLAGS='-C relocation-model=static -C target-feature=+crt-static -C linker=gcc' cargo build --release --lib --manifest-path td-luks/Cargo.toml --target-dir .td-build-cache/agent-scratch/metadata-static
-rustc --edition=2021 -Dunused -Copt-level=2 -Cpanic=abort -Crelocation-model=static -Ctarget-feature=+crt-static -Clinker=gcc -Lall=.td-build-cache/agent-scratch/metadata-static/release/deps --extern td_luks=.td-build-cache/agent-scratch/metadata-static/release/libtd_luks.rlib --extern td_json --extern td_fido td-luks/fixtures/metadata.rs -o .td-build-cache/agent-scratch/metadata-oracle
-TMPDIR="$PWD/.td-build-cache/agent-scratch" .td-build-cache/agent-scratch/metadata-oracle KERNEL TD-INIT CRYPTSETUP NEW-OUTPUT-DIR
+target/release/td-recipe-eval build-run vm-fixture-runners
+TMPDIR="$PWD/.td-build-cache/agent-scratch" RUNNERS/bin/luks-metadata /absolute/path/to/td-vmm KERNEL TD-INIT CRYPTSETUP NEW-OUTPUT-DIR
 ```
+
+`RUNNERS` is that output. Every input path must be absolute.
 
 The output directory must not exist. Success retains `guest.log` and the final
 `volume.img`; the log ends with `TD-LUKS-METADATA-PASS`. The helper owns its
-scratch through `td-fs::TempDir`, reaps its QEMU child and imposes a ten-minute
-deadline. All device-mapper calls occur in the guest. Remove the owned build,
-helper and output directories after recording the result.
+scratch through `td-fs::TempDir`, boots the guest directly under td-vmm with
+`--acpi`, one vCPU, 512 MiB and the volume as `--disk-rw` (td-vmm/DESIGN.md,
+"Direct boot"), reaps that child and imposes a ten-minute deadline. All
+device-mapper calls occur in the guest. Remove the owned output directory
+after recording the result.

@@ -594,12 +594,20 @@ impl Drop for GuestProcess {
     }
 }
 fn host(args: &[String]) -> Result<()> {
-    let [mode, kernel, init, cryptsetup, td_luks, destination] = args else {
+    let [mode, monitor, kernel, init, cryptsetup, td_luks, destination] = args else {
         return Err(
-            "usage: reencryption-oracle MODE KERNEL TD-INIT CRYPTSETUP TD-LUKS NEW-OUTPUT-DIR"
+            "usage: luks-reencryption MODE TD-VMM KERNEL TD-INIT CRYPTSETUP TD-LUKS NEW-OUTPUT-DIR"
                 .into(),
         );
     };
+    if ![monitor, kernel, init, cryptsetup, td_luks]
+        .iter()
+        .all(|path| Path::new(path).is_absolute())
+    {
+        return Err(
+            "TD-VMM, KERNEL, TD-INIT, CRYPTSETUP and TD-LUKS must be absolute paths".into(),
+        );
+    }
     if !matches!(
         mode.as_str(),
         "smoke" | "prefixes" | "concurrent" | "interrupt" | "locks" | "cutover"
@@ -650,39 +658,26 @@ fn host(args: &[String]) -> Result<()> {
     let archive_path = scratch.path().join("initramfs");
     fs::write(&archive_path, archive)?;
     let disk = scratch.path().join("volume");
-    if disk.to_str().is_none_or(|name| name.contains(',')) {
-        return Err("QEMU disk path must be UTF-8 without commas".into());
-    }
     File::create(&disk)?.set_len(if mode == "prefixes" {
         18 << 20
     } else {
         48 << 20
     })?;
     let log = scratch.path().join("guest.log");
+    // One open file for both streams, so td-vmm's own messages and the
+    // console interleave instead of overwriting each other.
+    let console = File::create(&log)?;
+    // ACPI lets the guest's power-off end the monitor.
     let mut child = GuestProcess(
-        Command::new("qemu-system-x86_64")
-            .args([
-                "-enable-kvm",
-                "-m",
-                "512",
-                "-smp",
-                "2",
-                "-nographic",
-                "-no-reboot",
-                "-nic",
-                "none",
-                "-kernel",
-            ])
+        Command::new(monitor)
             .arg(kernel)
-            .arg("-initrd")
             .arg(archive_path)
-            .arg("-append")
             .arg(format!("console=ttyS0 panic=-1 td_luks_oracle={mode}"))
-            .arg("-drive")
-            .arg(format!("file={},format=raw,if=virtio", disk.display()))
+            .args(["--acpi", "--memory-mib", "512", "--disk-rw"])
+            .arg(&disk)
             .stdin(Stdio::null())
-            .stdout(File::create(&log)?)
-            .stderr(File::options().append(true).open(&log)?)
+            .stdout(console.try_clone()?)
+            .stderr(console)
             .spawn()?,
     );
     let deadline = Instant::now() + Duration::from_secs(600);
@@ -694,14 +689,14 @@ fn host(args: &[String]) -> Result<()> {
             child.0.kill()?;
             child.0.wait()?;
             eprintln!("{}", fs::read_to_string(&log)?);
-            return Err("QEMU timed out".into());
+            return Err("td-vmm timed out".into());
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     let log_bytes = fs::read(&log)?;
     eprintln!("{}", String::from_utf8_lossy(&log_bytes));
     if !status.success() {
-        return Err(format!("QEMU: {status}").into());
+        return Err(format!("td-vmm: {status}").into());
     }
     if !String::from_utf8_lossy(&log_bytes).contains("TD-LUKS-FIXTURES-PASS") {
         return Err("guest failed".into());
