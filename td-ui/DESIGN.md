@@ -2811,7 +2811,12 @@ and the seat's removal, or the pointer capability's loss, ends a held
 button without a release and drops the wheel's accumulation. A press
 whose key repeats arms the client's repeat clock, and a turn that
 drained the queue with no event parked delivers the repeat that is due
-as a `Key` marked `repeat`, at most one a turn. Every turn's end first
+as a `Key` marked `repeat`, at most one a turn. The no_std `Frame` routes
+presses and repeats independently. A press can change theme or open the
+key list. While the list is open, only movement through it arms repeat,
+and reaching its limit ends repeat. Paused input cancels a due repeat.
+The client drives the repeat clock. Only the physical press callback
+receives the serial. Every turn's end first
 polls the handler at the loop's clock, milliseconds since the loop
 began, and asks for a withdrawal; then it steps the clipboard transfers,
 which may deliver a paste, and delivers a due repeat. A paste or repeat

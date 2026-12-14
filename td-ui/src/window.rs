@@ -18,11 +18,11 @@
 
 use crate::client::{App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
 use crate::clipboard::{Incoming, Outgoing, OwnedText, Text, MAX_BYTES};
-use crate::keys::{self, Help, Overlay, Step};
+use crate::keys::{Help, Overlay, Step};
 use crate::pointer;
 use crate::prose::Faces;
 use crate::raster::Surface;
-use crate::theme::{self, Theme};
+use crate::theme::Theme;
 use crate::theme_file::Kept;
 use crate::typeface::Typeface;
 use crate::wire::Message;
@@ -30,7 +30,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use td_widgets::window::{Frame, Painter, Pointer, PointerAction, PointerContext, Title};
+use td_widgets::window::{
+    Frame, Painter, Pointer, PointerAction, PointerContext, Press, Repeat, Title,
+};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -465,17 +467,7 @@ impl<'h, H: Handler> Window<'h, H> {
         Ok(())
     }
 
-    /// A chord the open key list takes in the handler's stead.
-    fn help_key(&mut self, chord: &str) -> Step {
-        let step = self.keys.key(chord, self.frame.surface());
-        if step != Step::Kept {
-            self.frame.invalidate();
-        }
-        step
-    }
-
     fn next_theme(&mut self) {
-        self.frame.invalidate();
         if let Err(why) = self.theme.advance() {
             self.handler.notice(&why);
         }
@@ -483,41 +475,32 @@ impl<'h, H: Handler> Window<'h, H> {
 
     fn keyboard(&mut self, event: KeyboardEvent) -> Result<()> {
         match event {
-            KeyboardEvent::Key { .. } if self.frame.paused() => {}
             KeyboardEvent::Key {
                 serial,
                 key,
                 stroke,
             } => {
-                // The window's own chord: the next theme, painted at once
-                // and kept, the handler never hearing the press.
-                if stroke.chord == theme::CHORD {
-                    self.next_theme();
-                    return Ok(());
-                }
-                // The key list, open, takes every other press, its reading
-                // keys repeating as the handler's would; `keys::CHORD`
-                // opens it.
-                if self.keys.is_open() {
-                    let step = self.help_key(&stroke.chord);
-                    if stroke.repeat && step == Step::Moved {
-                        self.client.arm(key, self.clock);
+                match self
+                    .frame
+                    .press(&mut self.keys, &stroke.chord, stroke.repeat)
+                {
+                    Press::Theme => self.next_theme(),
+                    Press::OpenKeys => self.show_keys()?,
+                    Press::Arm => self.client.arm(key, self.clock),
+                    Press::Ignore => {}
+                    Press::Deliver => {
+                        self.deliver_at(
+                            serial,
+                            Input::Key {
+                                chord: &stroke.chord,
+                                repeat: false,
+                            },
+                        )?;
+                        // A key that opened the list repeats nowhere.
+                        if stroke.repeat && !self.client.closed() && !self.keys.is_open() {
+                            self.client.arm(key, self.clock);
+                        }
                     }
-                    return Ok(());
-                }
-                if stroke.chord == keys::CHORD {
-                    return self.show_keys();
-                }
-                self.deliver_at(
-                    serial,
-                    Input::Key {
-                        chord: &stroke.chord,
-                        repeat: false,
-                    },
-                )?;
-                // A key that opened the list repeats nowhere.
-                if stroke.repeat && !self.client.closed() && !self.keys.is_open() {
-                    self.client.arm(key, self.clock);
                 }
             }
             KeyboardEvent::Focus(focused) => self.focus(focused)?,
@@ -804,17 +787,13 @@ impl<H: Handler> App for Window<'_, H> {
         self.transfers(now, idle)?;
         if idle && !self.client.closed() {
             if let Some(stroke) = self.client.repeat(now)? {
-                if self.keys.is_open() {
-                    // A repeat that stops moving the list stops; the next
-                    // press arms another.
-                    if self.help_key(&stroke.chord) != Step::Moved {
-                        self.client.cancel_repeat();
-                    }
-                } else {
-                    self.deliver(Input::Key {
+                match self.frame.route_repeat(&mut self.keys, &stroke.chord) {
+                    Repeat::Consumed => {}
+                    Repeat::Cancel => self.client.cancel_repeat(),
+                    Repeat::Deliver => self.deliver(Input::Key {
                         chord: &stroke.chord,
                         repeat: true,
-                    })?;
+                    })?,
                 }
             }
         }

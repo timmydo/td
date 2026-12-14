@@ -326,6 +326,75 @@ impl Frame {
     }
 }
 
+/// A physical press can arm repeat and authorize a handler copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Press {
+    Theme,
+    OpenKeys,
+    Arm,
+    Deliver,
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Repeat {
+    Consumed,
+    Cancel,
+    Deliver,
+}
+
+impl Frame {
+    fn help_key(&mut self, keys: &mut crate::keys::Overlay, chord: &str) -> crate::keys::Step {
+        let step = keys.key(chord, self.surface);
+        if step != crate::keys::Step::Kept {
+            self.invalidate();
+        }
+        step
+    }
+
+    pub fn press(
+        &mut self,
+        keys: &mut crate::keys::Overlay,
+        chord: &str,
+        repeatable: bool,
+    ) -> Press {
+        if self.paused {
+            return Press::Ignore;
+        }
+        if chord == crate::theme::CHORD {
+            self.invalidate();
+            return Press::Theme;
+        }
+        if keys.is_open() {
+            return if self.help_key(keys, chord) == crate::keys::Step::Moved && repeatable {
+                Press::Arm
+            } else {
+                Press::Ignore
+            };
+        }
+        if chord == crate::keys::CHORD {
+            Press::OpenKeys
+        } else {
+            Press::Deliver
+        }
+    }
+
+    /// A timer tick has no press authority. Stop at the list boundary.
+    pub fn route_repeat(&mut self, keys: &mut crate::keys::Overlay, chord: &str) -> Repeat {
+        if self.paused {
+            return Repeat::Cancel;
+        }
+        if !keys.is_open() {
+            return Repeat::Deliver;
+        }
+        if self.help_key(keys, chord) == crate::keys::Step::Moved {
+            Repeat::Consumed
+        } else {
+            Repeat::Cancel
+        }
+    }
+}
+
 /// Window state at one pointer event.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PointerContext {
@@ -562,6 +631,46 @@ mod tests {
             })
             .unwrap();
         assert!(pixels.iter().any(|&byte| byte != 0));
+    }
+
+    #[test]
+    fn only_movement_repeats_in_the_key_list() -> Result<(), crate::raster::Error> {
+        let mut frame = super::Frame::new()?;
+        frame.configure(400, 240)?;
+        let mut keys = crate::keys::Overlay::default();
+        assert_eq!(frame.press(&mut keys, "x", true), Press::Deliver);
+        assert_eq!(frame.route_repeat(&mut keys, "x"), Repeat::Deliver);
+        assert_eq!(
+            frame.press(&mut keys, crate::keys::CHORD, true),
+            Press::OpenKeys
+        );
+        keys.open(
+            vec![Section::new("Keys", &[("x", "test"); 40])],
+            frame.surface(),
+        );
+        assert_eq!(
+            frame.press(&mut keys, crate::theme::CHORD, false),
+            Press::Theme
+        );
+        frame.submitted(true);
+        assert_eq!(frame.press(&mut keys, "x", true), Press::Ignore);
+        assert!(!frame.needs_redraw());
+        assert_eq!(frame.press(&mut keys, "j", true), Press::Arm);
+        assert!(frame.needs_redraw());
+        assert_eq!(frame.route_repeat(&mut keys, "j"), Repeat::Consumed);
+        for _ in 0..keys.lines().len() {
+            frame.route_repeat(&mut keys, "j");
+        }
+        assert_eq!(frame.route_repeat(&mut keys, "j"), Repeat::Cancel);
+        assert_eq!(frame.press(&mut keys, "Escape", false), Press::Ignore);
+        assert!(!keys.is_open());
+        assert!(frame.deferred());
+        assert_eq!(
+            frame.press(&mut keys, crate::theme::CHORD, false),
+            Press::Ignore
+        );
+        assert_eq!(frame.route_repeat(&mut keys, "j"), Repeat::Cancel);
+        Ok(())
     }
 
     fn left(pressed: bool) -> crate::pointer::Event {
