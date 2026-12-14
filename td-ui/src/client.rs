@@ -26,7 +26,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use td_widgets::client::{keyboard_message, KeyboardMessage};
+use td_widgets::client::{keyboard_message, Globals, KeyboardMessage};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -48,9 +48,7 @@ const DYNAMIC: usize = 10;
 const ACTIVATED: u32 = 4;
 /// The client id table: slots are reused only after `wl_display.delete_id`.
 pub const OBJECTS: usize = 128;
-/// At most this many live registry entries, each name at most `NAME_BYTES`.
-pub const GLOBALS: usize = 128;
-pub const NAME_BYTES: usize = 256;
+pub use td_widgets::client::{GLOBALS, NAME_BYTES};
 /// At most this many backing files stay live; a busy one is never rewritten.
 pub const BUFFERS: usize = 3;
 pub use td_draw::{Changed, DAMAGE_BANDS};
@@ -232,7 +230,7 @@ pub enum Handled {
 /// buffers, seat and pointer image.
 pub struct Client<T: Tag> {
     connection: Connection,
-    globals: BTreeMap<u32, (String, u32)>,
+    globals: Globals,
     required: Vec<u32>,
     objects: [Kind<T>; OBJECTS],
     buffers: Vec<Buffer>,
@@ -430,7 +428,7 @@ impl<T: Tag> Client<T> {
             .fill(Kind::Fixed);
         Ok(Self {
             connection: Connection::new(stream)?,
-            globals: BTreeMap::new(),
+            globals: Globals::default(),
             required: Vec::new(),
             objects,
             buffers: Vec::with_capacity(BUFFERS),
@@ -635,14 +633,11 @@ impl<T: Tag> Client<T> {
     /// The id and version of the lowest-numbered global called `name`
     /// offering at least `minimum`; `bind` selects the same one.
     pub fn find_global(&self, name: &str, minimum: u32) -> Option<(u32, u32)> {
-        self.globals
-            .iter()
-            .find(|(_, (n, v))| n == name && *v >= minimum)
-            .map(|(id, (_, v))| (*id, *v))
+        self.globals.find(name, minimum)
     }
 
     pub fn global_name(&self, id: u32) -> Option<&str> {
-        self.globals.get(&id).map(|(name, _)| name.as_str())
+        self.globals.name(id)
     }
 
     /// Every advertised global as `(interface, version)`, in registry-name
@@ -653,9 +648,7 @@ impl<T: Tag> Client<T> {
     /// global nor an unexpected version. td-portal's private registry check
     /// is the one caller.
     pub fn globals(&self) -> impl Iterator<Item = (&str, u32)> + '_ {
-        self.globals
-            .values()
-            .map(|(name, version)| (name.as_str(), *version))
+        self.globals.advertised()
     }
 
     /// The bound globals whose removal is fatal unless the consumer
@@ -672,21 +665,18 @@ impl<T: Tag> Client<T> {
     /// bound through it.
     pub fn forget_global(&mut self, id: u32) {
         self.required.retain(|global| *global != id);
-        self.globals.remove(&id);
+        self.globals.remove(id);
     }
 
     /// Binds the lowest-numbered global called `name` offering at least
     /// `version` as `id`, and marks it required.
     pub fn bind(&mut self, name: &str, version: u32, id: u32) -> Result<()> {
-        let global = self
-            .globals
-            .iter()
-            .find(|(_, (n, v))| n == name && *v >= version)
-            .map(|(id, _)| *id)
+        let (global, _) = self
+            .find_global(name, version)
             .ok_or_else(|| format!("required Wayland global {name} v{version} is missing"))?;
+        td_alloc::reserve_vec(&EVENT_STORAGE, &mut self.required, 1).map_err(|_| String::new())?;
         self.bind_global(global, name, version, id)?;
-        self.required.push(global);
-        Ok(())
+        td_alloc::push_in(&EVENT_STORAGE, &mut self.required, global).map_err(|_| String::new())
     }
 
     /// Sends `wl_registry.bind` for `global` as `name` v`version` at `id`.
@@ -1805,27 +1795,15 @@ impl<T: Tag> Client<T> {
                 Handled::Done
             }
             (REGISTRY, 0) => {
-                let id = cursor.u32()?;
-                let name = cursor.string()?;
-                let version = cursor.u32()?;
-                if id == 0
-                    || name.len() > NAME_BYTES
-                    || name.contains('\0')
-                    || version == 0
-                    || self.globals.len() >= GLOBALS
-                    || self.globals.contains_key(&id)
-                {
-                    return Err("invalid or excessive Wayland globals".into());
-                }
-                self.globals.insert(id, (name, version));
-                Handled::Done
+                self.globals.announce_in(&EVENT_STORAGE, &message.payload)?;
+                return Ok(Handled::Done);
             }
             (REGISTRY, 1) => {
                 let id = cursor.u32()?;
                 cursor.finish()?;
                 let required = self.required.contains(&id);
                 if !required {
-                    self.globals.remove(&id);
+                    self.globals.remove(id);
                     for board in [Board::Clipboard, Board::Primary] {
                         if self
                             .board(board)

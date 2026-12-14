@@ -4030,7 +4030,7 @@ td-txt/src/util.rs	unchecked-growth-or-clone	41
 td-ui/src/client.rs	allocating-constructor	1
 td-ui/src/client.rs	allocating-conversion	5
 td-ui/src/client.rs	allocation-macro	19
-td-ui/src/client.rs	unchecked-growth-or-clone	5
+td-ui/src/client.rs	unchecked-growth-or-clone	3
 td-ui/src/clipboard.rs	allocating-conversion	1
 td-ui/src/clipboard.rs	allocation-macro	1
 td-ui/src/clipboard.rs	direct-reservation	1

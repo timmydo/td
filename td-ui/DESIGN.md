@@ -1809,6 +1809,10 @@ and the packed RGB body from the original XRGB storage.
   wait; an event whose right has not arrived is parked in wire order,
   capping the wait by its remaining write deadline, and the consumer's
   `descriptor_wait` is told each turn it waits.
+- The no_std `td-widgets::client::Globals` table validates a complete
+  registry announcement before copying the name or adding an entry.
+  It keeps up to `GLOBALS` entries in numeric order. The client reserves
+  a required binding's slot before sending the bind request.
 - The seat is bound on the initial roundtrip, after the toplevel: the lowest
   global offering `wl_seat` v5 or newer, at the lesser of its version and 7,
   and marked required; without one the client is still bound and the
