@@ -237,17 +237,38 @@ fn trusted_ancestor(metadata: &Metadata, uid: u32) -> io::Result<()> {
 }
 
 fn current_uid() -> io::Result<u32> {
-    let mut bytes = Vec::with_capacity(STATUS_BYTES + 1);
-    File::open("/proc/self/status")?
-        .take(STATUS_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let uid = status_uid(&bytes).map_err(record_error)?;
-    let mut bytes = Vec::with_capacity(UID_BYTES + 1);
-    File::open("/proc/sys/kernel/overflowuid")?
-        .take(UID_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let overflow = overflow_uid(&bytes).map_err(record_error)?;
+    let admission = td_alloc::Alloc::UNLIMITED;
+    current_uid_in(&admission)
+}
+
+fn current_uid_in(admission: &dyn td_alloc::Reservations) -> io::Result<u32> {
+    let mut status = td_alloc::filled_vec(admission, STATUS_BYTES + 1, 0)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    let bytes = read_record(File::open("/proc/self/status")?, &mut status)?;
+    let uid = status_uid(bytes).map_err(record_error)?;
+    let mut value = [0; UID_BYTES + 1];
+    let bytes = read_record(File::open("/proc/sys/kernel/overflowuid")?, &mut value)?;
+    let overflow = overflow_uid(bytes).map_err(record_error)?;
     unambiguous_uid(uid, overflow).map_err(record_error)
+}
+
+// Each buffer includes the overflow byte. A full buffer always reaches
+// the parser intact, even if the record arrived in several reads.
+fn read_record(mut input: impl Read, bytes: &mut [u8]) -> io::Result<&[u8]> {
+    let mut used = 0;
+    while used < bytes.len() {
+        let rest = bytes.get_mut(used..).ok_or(io::ErrorKind::InvalidData)?;
+        match input.read(rest) {
+            Ok(0) => break,
+            Ok(n) if n <= rest.len() => used += n,
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    bytes
+        .get(..used)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 fn record_error(error: RecordError) -> io::Error {
@@ -488,6 +509,26 @@ mod tests {
         assert!(result.is_err());
         assert!(!dir.path("old-parent/control").exists());
         assert_eq!(fs::read(&path).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn ownership_reads_admit_storage_and_stop_after_the_overflow_byte() {
+        assert_eq!(
+            current_uid_in(&td_alloc::Alloc::new(0)).unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        assert_eq!(
+            current_uid_in(&td_alloc::Alloc::new(1)).unwrap(),
+            current_uid().unwrap()
+        );
+        let mut bytes = [0; UID_BYTES + 1];
+        let mut reader = (&b"42949"[..]).chain(&b"67295\nxy"[..]);
+        let record = read_record(&mut reader, &mut bytes).unwrap();
+        assert_eq!(record, b"4294967295\nx");
+        assert!(overflow_uid(record).is_err());
+        assert_eq!(reader.into_inner().1, b"y");
+        let record = read_record(&b"12\n"[..], &mut bytes).unwrap();
+        assert_eq!(overflow_uid(record).unwrap(), 12);
     }
 
     #[test]
